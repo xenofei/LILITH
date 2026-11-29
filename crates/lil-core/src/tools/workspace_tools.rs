@@ -26,9 +26,10 @@
 //! 2. `workspace.path_invalid`: a folder with a component Claude Code loads as instructions
 //!    or settings (`.claude`, `CLAUDE*.md`, `AGENTS.md`, `.mcp.json`; CORE-040), each
 //!    component compared as Win32 opens it (cut at `:`, without trailing dots and spaces), as
-//!    given (before anything is made) and in its long form, for every caller (`data.reason: "instruction_surface"`, `data.path`,
-//!    `data.component`); a file, the install folder or a folder inside it (ARCH-094,
-//!    [`refuse_inside`]), or a folder inside another registered workspace.
+//!    given (before anything is made) and in its long form, for every caller
+//!    (`data.reason: "instruction_surface"`, `data.path`, `data.component`); a file, the
+//!    install folder or a folder inside it (ARCH-094, [`refuse_inside`]), or a folder inside
+//!    another registered workspace.
 //! 3. A folder that holds a workspace file (`names::workspace_file_in`: `lilith.yaml`, or the
 //!    legacy one, R4) is registered only (`created: false`); nothing
 //!    is written in it.
