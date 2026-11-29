@@ -142,13 +142,14 @@ jobs:
       - name: Install the Qt pair with naqt (Qt 6.12.0 + Qt WebEngine 6.140.0)
         shell: pwsh
         env:
-          # naqt's rolling `latest` release zip, built from commit 43da90f1 ("Support Qt 6.12"):
+          # naqt's dated release v2026-11-26.30237db (commit 30237db; the rolling `latest`
+          # release is gone):
           # only a zip with this sha256 is run (QA-078).
-          NAQT_ZIP_SHA256: 59825326d65895c7f0d57716768e014c5e1f8fb6e1e10244ea1a00acb886cc8f
+          NAQT_ZIP_SHA256: 007f0b66a160d206fe2eb38f2d953ddfaf54c1724d867c747993055716df666f
         run: |
           $start = Get-Date
           $zip = Join-Path $env:RUNNER_TEMP 'naqt.zip'
-          Invoke-WebRequest https://github.com/jdpurcell/naqt/releases/download/latest/naqt.zip -OutFile $zip
+          Invoke-WebRequest https://github.com/jdpurcell/naqt/releases/download/v2026-11-26.30237db/naqt.zip -OutFile $zip
           $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($sha -ne $env:NAQT_ZIP_SHA256) { Write-Host "::error::naqt.zip sha256 is $sha, not the pinned $env:NAQT_ZIP_SHA256; not running it"; exit 1 }
           Expand-Archive $zip (Join-Path $env:RUNNER_TEMP 'naqt')
