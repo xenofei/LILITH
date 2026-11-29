@@ -61,6 +61,20 @@ const ALLOW: &[Allow] = &[
         until: "kept: `.worldwright\\` stays reserved and `ww://` still parses for sealed \
                 snapshots (no planned end)",
     },
+    // Plan 4b, Task 17 (audit H-1): the instruction-name check reads the store's own temp,
+    // backup and conflict names through to their target, the legacy `.ww-` forms included.
+    Allow {
+        globs: &[
+            "crates/lil-core/src/store/paths.rs",
+            "crates/lil-core/src/store/write.rs",
+            "crates/lil-core/tests/assets.rs",
+            "crates/lil-core/tests/store_write.rs",
+        ],
+        lines_with: &[".ww-bak-", ".ww-tmp-", ".ww-conflict-", "`.ww-` forms"],
+        why: "the legacy leftover names recovery still reads (R4), named by the instruction-name \
+              check's docs and tests (CORE-040)",
+        until: "the legacy workspace readers go",
+    },
     Allow {
         globs: &["crates/lil-platform/src/guard.rs"],
         lines_with: &["// legacy-guard"],
