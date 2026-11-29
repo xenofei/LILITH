@@ -83,7 +83,7 @@ use lil_schema::{
 use super::fsops;
 use super::git_gate::GIT_WAIT;
 use super::order::{list, version_folder};
-use super::paths::{Writer, WsPath, is_instruction_name, name_key, path_key};
+use super::paths::{Writer, WsPath, name_key, names_instruction, path_key};
 use super::staging::SEAL_PREFIX;
 use super::write::{
     PathLock, Seen, Store, StoreError, blocking, exists, link_refused, lock, remove_if_hash, see,
@@ -226,7 +226,8 @@ fn unsafe_entry(probe: &dyn Probe, dir: &Path) -> io::Result<Option<(String, boo
 }
 
 /// The first entry under `dir` (a file or a folder; links aren't followed) whose name Claude
-/// Code loads ([`is_instruction_name`]), as `(its path under dir, with '/', its name)`.
+/// Code loads, or a store name for one ([`names_instruction`]), as `(its path under dir, with
+/// '/', its name)`.
 pub(super) fn instruction_entry(dir: &Path) -> io::Result<Option<(String, String)>> {
     let mut folders = vec![(String::new(), dir.to_path_buf())];
     while let Some((prefix, folder)) = folders.pop() {
@@ -234,7 +235,7 @@ pub(super) fn instruction_entry(dir: &Path) -> io::Result<Option<(String, String
             let entry = entry?;
             let own = entry.file_name().to_string_lossy().into_owned();
             let name = format!("{prefix}{own}");
-            if is_instruction_name(&own) {
+            if names_instruction(&own) {
                 return Ok(Some((name, own)));
             }
             if entry.file_type()?.is_dir() {

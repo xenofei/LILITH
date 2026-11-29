@@ -47,7 +47,10 @@
 //!   version; `handoff.refs` is empty.
 //! - **`asset.collect`** re-hashes each external file (a difference is `ref.hash_mismatch`),
 //!   copies them in as a candidate run like `copy`, and removes `external` (the other keys
-//!   keep their order).
+//!   keep their order). An agent's or a script's collect of a file named like Claude Code's
+//!   instructions or settings fails before anything is staged, as its import would
+//!   (CORE-040: `store.path_invalid`, reason `instruction_surface`, naming the file in the
+//!   asset's folder).
 //! - **`asset.signoff`**: an asset with `external` files is `asset.link_external` (fix
 //!   "Collect into workspace", agent hint `asset.collect`). Otherwise, holding the asset's
 //!   version lock from here to the end of the Record stage: run files of a pre-2b run without
@@ -236,7 +239,7 @@ use crate::projects::{
 };
 use crate::store::{
     ASSET_TRASH_REASON, CommitOp, ManifestEdit, OutputMove, SNAPSHOT, SealRequest, StagingHandle,
-    Store, StoreError, VersionDir, Writer, Written, WsPath, instruction_ok, is_instruction_name,
+    Store, StoreError, VersionDir, Writer, Written, WsPath, instruction_ok, names_instruction,
     path_key,
 };
 use crate::workspace::OpenWorkspace;
@@ -1060,11 +1063,11 @@ struct Kept {
     left_out: Vec<LeftOut>,
 }
 
-/// CORE-040's rule for the names Claude Code loads ([`is_instruction_name`]) among an import's
-/// `files`: an agent's or a script's import of one fails as a whole, before anything is
-/// staged (`store.path_invalid`, reason `instruction_surface`); yours from the app leaves them
-/// out and lists them, unless `include`, which imports them as your own write. Leaving every
-/// file out is `params.invalid`.
+/// CORE-040's rule for the names Claude Code loads, and the store's own names for them
+/// ([`names_instruction`]), among an import's `files`: an agent's or a script's import of one
+/// fails as a whole, before anything is staged (`store.path_invalid`, reason
+/// `instruction_surface`); yours from the app leaves them out and lists them, unless
+/// `include`, which imports them as your own write. Leaving every file out is `params.invalid`.
 fn instruction_files(
     ctx: &CallCtx,
     a: &Asset,
@@ -1078,7 +1081,7 @@ fn instruction_files(
         left_out: Vec::new(),
     };
     for (i, (source, name)) in files.into_iter().enumerate() {
-        if !is_instruction_name(&name) || (who == Writer::Owner && include) {
+        if !names_instruction(&name) || (who == Writer::Owner && include) {
             kept.files.push((source, name));
             kept.positions.push(i + 1);
             continue;
@@ -1350,6 +1353,12 @@ async fn collect(ctx: &CallCtx, args: AssetArgs) -> Result<(CollectResult, Strin
     }
     let paths: Vec<String> = view.external.iter().map(|e| e.path.clone()).collect();
     let files = sources(ctx, &paths)?;
+    // CORE-040 (P4b-R29): the copies are the caller's writes, checked before anything is
+    // staged and named as the file in the asset's folder.
+    let who = Writer::of(&ctx.session.caller);
+    for (_, name) in &files {
+        instruction_ok(&a.dir.join(name).map_err(error)?, who).map_err(error)?;
+    }
     let mut expected = HashMap::new();
     for ((source, name), recorded) in files.iter().zip(&view.external) {
         let found = a.store().hash_outside(source).await.map_err(error)?;
@@ -1375,16 +1384,7 @@ async fn collect(ctx: &CallCtx, args: AssetArgs) -> Result<(CollectResult, Strin
         refs,
         names,
         ..
-    } = stage_candidate_run(
-        ctx,
-        &a,
-        &asset_type,
-        &files,
-        Some(&expected),
-        true,
-        Writer::of(&ctx.session.caller),
-    )
-    .await?;
+    } = stage_candidate_run(ctx, &a, &asset_type, &files, Some(&expected), true, who).await?;
     let summary = format!(
         "collecting {} file(s) into {} as candidate run {run_id}",
         files.len(),

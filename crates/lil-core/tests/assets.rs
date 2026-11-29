@@ -5379,6 +5379,103 @@ async fn agent_import_of_an_instruction_file_fails() {
     fx.shutdown().await;
 }
 
+/// A store-shaped name standing for an instruction name (a backup recovery would restore as
+/// `CLAUDE.md`, a legacy backup, a temp, a conflict copy) is one too (audit H-1): an agent's
+/// import of it fails as for the name itself, naming it in the asset's folder, and nothing is
+/// staged. A store-shaped name of any other file imports as before.
+#[tokio::test] // spec: CORE-040
+async fn agent_import_of_a_store_name_for_an_instruction_file_fails() {
+    let fx = Fx::new();
+    for name in [
+        ".CLAUDE.md.lil-bak-1-1",
+        "..mcp.json.ww-bak-2-3",
+        ".AGENTS.md.lil-tmp-1-1",
+        "CLAUDE.md.lil-conflict-20270101T000000Z",
+    ] {
+        let got = import_as(
+            &fx,
+            CallerKind::Mcp,
+            "prop_rules",
+            &[("kite.png", b"kite"), (name, b"# rules\n")],
+            json!({}),
+        )
+        .await;
+        let Outcome::Error { error } = got else {
+            panic!("{name}: {got:?}");
+        };
+        assert_eq!(error.code, "store.path_invalid", "{name}: {error:?}");
+        assert_eq!(
+            error.data,
+            Some(json!({
+                "path": format!("projects/sketchbook/assets/prop_rules/{name}"),
+                "reason": "instruction_surface",
+            })),
+            "{name}: {error:?}"
+        );
+    }
+    assert!(!fx.path("projects/sketchbook/assets/prop_rules").exists());
+    let left: Vec<_> = std::fs::read_dir(fx.path(".lilith/staging"))
+        .map(|d| d.map(|e| e.unwrap().file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "staging holds {left:?}");
+    match import_as(
+        &fx,
+        CallerKind::Mcp,
+        "prop_plain",
+        &[("kite.png", b"kite"), (".kite.png.lil-bak-1-1", b"kite")],
+        json!({}),
+    )
+    .await
+    {
+        Outcome::Ok(_) => {}
+        other => panic!("a store-shaped name of another file: {other:?}"),
+    }
+    fx.shutdown().await;
+}
+
+/// An agent's `asset.collect` of a link to an instruction file you linked fails before
+/// anything is staged, naming the file in the asset's folder (audit L-1).
+#[tokio::test] // spec: CORE-040, CORE-029
+async fn agent_collect_of_a_linked_instruction_file_fails_before_staging() {
+    let fx = Fx::new();
+    match import_as(
+        &fx,
+        app(),
+        KITE,
+        &[("kite.png", b"kite"), ("CLAUDE.md", b"# notes\n")],
+        json!({"mode": "link_external", "include_instruction_files": true}),
+    )
+    .await
+    {
+        Outcome::Ok(_) => {}
+        other => panic!("your link: {other:?}"),
+    }
+    let before = fx.manifest(KITE);
+    let got = fx
+        .call_as(
+            CallerKind::Mcp,
+            true,
+            "asset.collect",
+            json!({"project": "sketchbook", "asset_id": KITE}),
+        )
+        .await;
+    let Outcome::Error { error } = got else {
+        panic!("{got:?}");
+    };
+    assert_eq!(error.code, "store.path_invalid", "{error:?}");
+    assert_eq!(
+        error.data,
+        Some(json!({"path": format!("{KITE_DIR}/CLAUDE.md"), "reason": "instruction_surface"})),
+        "{error:?}"
+    );
+    assert_eq!(fx.manifest(KITE), before, "the manifest changed");
+    let left: Vec<_> = std::fs::read_dir(fx.path(".lilith/staging"))
+        .map(|d| d.map(|e| e.unwrap().file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "staging holds {left:?}");
+    fx.shutdown().await;
+}
+
 /// Your import whose every file is left out answers `params.invalid` with the files left out
 /// in `data`, on one line, and writes nothing (I-1).
 #[tokio::test] // spec: CORE-040

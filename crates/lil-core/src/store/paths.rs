@@ -107,7 +107,8 @@ fn is_version_folder(name: &str) -> bool {
 /// Who a store write is for (CORE-040; P4b-R29). Every store writer takes one, with no
 /// default, so each call site chooses: [`Writer::of`] the session's caller for a call, `Other`
 /// for the core's own writes (the watcher, maintenance, the inbox), and the submitting
-/// caller's writer for a job's completion (`RecordPlan.writer`).
+/// caller's writer for a job's completion (`RecordPlan.writer`; a retry keeps the writer of
+/// the job it retries).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Writer {
     /// You, in an app (a verified `ui:*` session): writes any name.
@@ -141,6 +142,24 @@ pub fn is_instruction_name(component: &str) -> bool {
         || ["AGENTS.MD", ".CLAUDE", ".MCP.JSON"].contains(&key.as_str())
 }
 
+/// [`is_instruction_name`], or one of the store's own temp, backup or conflict-copy names
+/// standing for one (`.CLAUDE.md.lil-bak-1-1`, `CLAUDE.md.lil-conflict-<utc>`, the legacy
+/// `.ww-` forms, a backup of such a backup), read by recovery's own parser (`write::stood_for`):
+/// recovery would restore such a backup as the instruction file (CORE-040; P4b-R29, audit
+/// H-1). A store-shaped name of any other file isn't one.
+pub fn names_instruction(component: &str) -> bool {
+    let mut name = component.to_string();
+    loop {
+        if is_instruction_name(&name) {
+            return true;
+        }
+        match super::write::stood_for(&name) {
+            Some(target) => name = target,
+            None => return false,
+        }
+    }
+}
+
 /// The first component of the folder path `path` that is an instruction name
 /// ([`is_instruction_name`]) as Win32 opens it ([`win32_name`]), if any, as given: a workspace
 /// folder there would put everything the store writes under it (CORE-040; the workspace tools
@@ -162,7 +181,8 @@ fn win32_name(name: &str) -> &str {
 }
 
 /// `store.path_invalid` (reason `instruction_surface`) when `who` may not write `rel`: a
-/// component of it is an instruction name ([`is_instruction_name`]) and `who` isn't `Owner`,
+/// component of it is an instruction name, or a store name for one ([`names_instruction`]),
+/// and `who` isn't `Owner`,
 /// nor `Doctor` at [`DOCTOR_EXEMPT_PATH`] (CORE-040; P4b-R29). Checks the path as given; the
 /// on-disk check points also run it on the long form ([`instruction_on_disk`]).
 pub fn instruction_ok(rel: &WsPath, who: Writer) -> Result<(), StoreError> {
@@ -171,7 +191,7 @@ pub fn instruction_ok(rel: &WsPath, who: Writer) -> Result<(), StoreError> {
         Writer::Doctor if path_key(rel.as_str()) == path_key(DOCTOR_EXEMPT_PATH) => return Ok(()),
         Writer::Doctor | Writer::Other => {}
     }
-    match rel.as_str().split('/').find(|c| is_instruction_name(c)) {
+    match rel.as_str().split('/').find(|c| names_instruction(c)) {
         Some(component) => Err(StoreError::InstructionSurface {
             path: rel.as_str().to_string(),
             component: component.to_string(),
@@ -500,6 +520,45 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    /// The store's own temp, backup and conflict-copy names stand for their target, as recovery
+    /// reads them (audit H-1): one for an instruction name is one, in any case and nested;
+    /// one for any other name, or a name that only looks like one, isn't.
+    #[test] // spec: CORE-040
+    fn store_names_for_instruction_files_are_instruction_names() {
+        for name in [
+            ".CLAUDE.md.lil-bak-1-1",
+            ".claude.local.md.lil-tmp-12-7",
+            "..mcp.json.ww-bak-3-4",
+            ".AGENTS.md.ww-tmp-1-2",
+            "..Claude.lil-bak-1-1",
+            "CLAUDE.md.lil-conflict-20270101T000000Z",
+            "AGENTS.md.ww-conflict-20270101T000000Z-2",
+            "..CLAUDE.md.lil-bak-1-1.lil-bak-2-2",
+            ".CLAUDE.md.lil-conflict-x.lil-bak-1-1",
+        ] {
+            assert!(names_instruction(name), "{name}");
+        }
+        for name in [
+            ".kite.png.lil-bak-1-1",
+            "notes.md.lil-conflict-20270101T000000Z",
+            ".CLAUDE.md.lil-bak-1",
+            "CLAUDE.md.lil-bak-1-1",
+            ".lil-conflict-x",
+            "kite.png",
+        ] {
+            assert!(!names_instruction(name), "{name}");
+        }
+        let refused = instruction_ok(
+            &WsPath::parse("notes/.CLAUDE.md.lil-bak-1-1").unwrap(),
+            Writer::Other,
+        );
+        assert!(
+            matches!(&refused, Err(StoreError::InstructionSurface { component, .. })
+                if component == ".CLAUDE.md.lil-bak-1-1"),
+            "{refused:?}"
+        );
     }
 
     /// `Owner` writes any name; `Other` none, in any component; `Doctor` exactly AI-114's root

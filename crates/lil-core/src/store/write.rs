@@ -33,8 +33,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use lil_platform::fs::{FileIdentity, Probe, RetryClass, classify};
 use lil_platform::names::{
-    BAK_MARKER, CONFLICT_MARKER, LEGACY_BAK_MARKER, LEGACY_TMP_MARKER, LEGACY_WORKSPACE_DIR,
-    TMP_MARKER, is_workspace_dir,
+    BAK_MARKER, CONFLICT_MARKER, LEGACY_BAK_MARKER, LEGACY_CONFLICT_MARKER, LEGACY_TMP_MARKER,
+    LEGACY_WORKSPACE_DIR, TMP_MARKER, is_workspace_dir,
 };
 use lil_platform::{Clock, IdSource};
 use lil_protocol::ErrorBody;
@@ -829,6 +829,24 @@ fn parse_leftover(file_name: &str) -> Option<(LeftoverKind, String, u32, u64)> {
         return None;
     }
     Some((kind, target.to_string(), pid.parse().ok()?, n.parse().ok()?))
+}
+
+/// The name the store's own working name `name` stands for: the target of a temp or backup
+/// file, as recovery reads it ([`parse_leftover`]: `.<target>.lil-tmp-<pid>-<n>`,
+/// `.<target>.lil-bak-<pid>-<n>`, the legacy `.ww-` forms), or of a conflict copy
+/// (`<target>.lil-conflict-<utc>[-<k>]`, legacy too). `None` for any other name. The
+/// instruction-name check reads names through it ([`super::paths::names_instruction`];
+/// CORE-040, audit H-1).
+pub(super) fn stood_for(name: &str) -> Option<String> {
+    if let Some((_, target, ..)) = parse_leftover(name) {
+        return Some(target);
+    }
+    [CONFLICT_MARKER, LEGACY_CONFLICT_MARKER]
+        .into_iter()
+        .filter_map(|marker| name.rfind(marker))
+        .max()
+        .filter(|&i| i > 0)
+        .map(|i| name[..i].to_string())
 }
 
 /// A temp or backup file found by the recovery scan.
@@ -2913,6 +2931,18 @@ impl Store {
     ) -> Result<(), StoreError> {
         let rel = self.rel_of(target);
         if !self.path_exists(target).await {
+            // No row journalled this backup, so whoever left it chose its target: an
+            // instruction name (its long form too) is set aside, never restored (CORE-040;
+            // P4b-R29, audit H-1).
+            if let Err(e) = self.instruction_on_disk(&rel, Writer::Other).await {
+                tracing::warn!(backup = %backup.display(), path = %rel, error = %e, "a backup of an instruction-file name is set aside, not restored");
+                let kept = self
+                    .move_aside(backup, dir, name)
+                    .await
+                    .map_err(|e| StoreError::io(&rel, &e))?;
+                report.conflicts_kept.push(kept);
+                return Ok(());
+            }
             let (from, to) = (backup.to_path_buf(), target.to_path_buf());
             match self
                 .fs_retry(None, move || fsops::move_new(&from, &to))

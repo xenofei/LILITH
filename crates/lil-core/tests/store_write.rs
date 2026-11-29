@@ -3218,3 +3218,105 @@ async fn stage_copy_refuses_a_short_name_of_an_instruction_file() {
     assert_instruction_refusal(got, &staged, "stage_copy");
     assert!(!handle.dir.join("INSTR~1.MD").exists());
 }
+
+// The store's own working names (audit H-1): a temp, backup or conflict-copy name whose target
+// is an instruction name counts as one, and recovery never restores a backup onto one.
+
+/// Store-shaped names standing for an instruction name: the backup recovery restores, the
+/// legacy backup, a temp, a conflict copy, and a backup of a backup.
+const STORE_SHAPED: [&str; 6] = [
+    "notes/.CLAUDE.md.lil-bak-1-1",
+    "notes/..mcp.json.lil-bak-1-1",
+    "notes/.AGENTS.md.ww-bak-1-1",
+    "notes/.CLAUDE.md.lil-tmp-1-1",
+    "notes/CLAUDE.md.lil-conflict-20270101T000000Z",
+    "notes/..CLAUDE.md.lil-bak-1-1.lil-bak-2-2",
+];
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn agent_writes_of_store_names_for_instruction_files_are_refused() {
+    let ws = workspace();
+    let store = ws.plain();
+    for rel in STORE_SHAPED {
+        let got = store
+            .write(&p(rel), b"# rules\n".to_vec(), Expect::New, Writer::Other)
+            .await;
+        assert_instruction_refusal(got, rel, rel);
+        assert!(!ws.file(rel).exists(), "{rel} was written");
+    }
+    // Only those: a store-shaped name of any other file is written as before, and you write
+    // any name.
+    put(&store, "notes/.a.txt.lil-bak-1-1", "a", Expect::New).await;
+    store
+        .write(
+            &p(STORE_SHAPED[0]),
+            b"# notes\n".to_vec(),
+            Expect::New,
+            Writer::Owner,
+        )
+        .await
+        .expect("you write any name");
+}
+
+/// Backups no pending row accounts for, of an instruction name whose target is missing, are
+/// set aside as conflict copies (never restored, never deleted); an ordinary one is restored
+/// as before.
+#[tokio::test(start_paused = true)] // spec: CORE-040, CORE-038
+async fn recover_sets_aside_a_loose_backup_of_an_instruction_name() {
+    let ws = workspace();
+    let planted = [
+        (".CLAUDE.md.lil-bak-1-1", "CLAUDE.md"),
+        (".AGENTS.md.lil-bak-1-1", "AGENTS.md"),
+        ("..mcp.json.lil-bak-1-1", ".mcp.json"),
+        (".CLAUDE.local.md.ww-bak-1-1", "CLAUDE.local.md"),
+    ];
+    for (name, _) in planted {
+        write_file(&ws.file(&format!("notes/{name}")), name.as_bytes());
+    }
+    write_file(&ws.file("notes/.plain.txt.lil-bak-1-1"), b"plain");
+
+    let report = ws.plain().recover().await.expect("recover");
+    assert_eq!(
+        report.backups_restored,
+        [p("notes/.plain.txt.lil-bak-1-1")],
+        "{report:?}"
+    );
+    assert_eq!(ws.read("notes/plain.txt"), b"plain");
+    let names = ws.names("notes");
+    for (name, target) in planted {
+        assert!(
+            !names.iter().any(|n| n.eq_ignore_ascii_case(target)),
+            "{target} was restored: {names:?}"
+        );
+        assert!(!names.iter().any(|n| n == name), "{name} stays: {names:?}");
+        let kept: Vec<&WsPath> = report
+            .conflicts_kept
+            .iter()
+            .filter(|k| {
+                k.as_str()
+                    .starts_with(&format!("notes/{target}.lil-conflict-"))
+            })
+            .collect();
+        assert_eq!(kept.len(), 1, "{target}: {report:?}");
+        assert_eq!(ws.read(kept[0].as_str()), name.as_bytes(), "{target}");
+    }
+    assert_eq!(report.conflicts_kept.len(), planted.len(), "{report:?}");
+}
+
+/// The check before the rename takes the long form too: a backup in an 8.3 short name of an
+/// instruction folder is set aside.
+#[tokio::test(start_paused = true)] // spec: CORE-040, CORE-038
+async fn recover_sets_aside_a_loose_backup_under_a_short_name_of_an_instruction_folder() {
+    let ws = workspace();
+    write_file(&ws.file("notes/INSTR~1/.settings.json.lil-bak-1-1"), b"{}");
+    let report = short_store(&ws).recover().await.expect("recover");
+    assert!(report.backups_restored.is_empty(), "{report:?}");
+    assert!(!ws.file("notes/INSTR~1/settings.json").exists());
+    assert_eq!(report.conflicts_kept.len(), 1, "{report:?}");
+    assert!(
+        report.conflicts_kept[0]
+            .as_str()
+            .starts_with("notes/INSTR~1/settings.json.lil-conflict-"),
+        "{report:?}"
+    );
+}

@@ -107,7 +107,7 @@ use crate::jobs::{
     Lane, Priority, Substatus, Withdraw, WithdrawOutcome, cancelled_error,
 };
 use crate::jobs::{RETRY_ACTION, record};
-use crate::store::{Writer, WsPath, fsops, instruction_ok, is_instruction_name};
+use crate::store::{Writer, WsPath, fsops, instruction_ok, names_instruction};
 
 /// The job kind.
 pub const PROMPT_KIND: &str = "comfy.prompt";
@@ -387,7 +387,7 @@ fn instruction_output(file: &OutputFile, who: Writer) -> Option<String> {
     };
     let refused = match WsPath::parse(&named) {
         Ok(rel) => instruction_ok(&rel, who).is_err(),
-        Err(_) => who != Writer::Owner && named.split('/').any(is_instruction_name),
+        Err(_) => who != Writer::Owner && named.split('/').any(names_instruction),
     };
     refused.then_some(named)
 }
