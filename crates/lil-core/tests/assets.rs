@@ -5428,6 +5428,97 @@ async fn owner_import_of_only_instruction_files_answers_what_was_left_out() {
     fx.shutdown().await;
 }
 
+/// `v1.0.0` of `KITE` holding `CLAUDE.md` beside `kite.png`: your import with
+/// `include_instruction_files`, signed off by you.
+async fn kite_version_with_claude_md(fx: &Fx) {
+    let out = match import_as(
+        fx,
+        app(),
+        KITE,
+        &[("kite.png", b"kite"), ("CLAUDE.md", b"# notes\n")],
+        json!({"include_instruction_files": true}),
+    )
+    .await
+    {
+        Outcome::Ok(out) => out.structured,
+        other => panic!("your import: {other:?}"),
+    };
+    let run = out["run_id"].as_str().unwrap();
+    let args = json!({"project": "sketchbook", "asset_id": KITE, "run_id": run,
+                      "files": ["kite.png", "CLAUDE.md"]});
+    let signed = match fx.call_as(app(), true, "asset.signoff", args).await {
+        Outcome::Ok(out) => out.structured,
+        other => panic!("your sign-off: {other:?}"),
+    };
+    assert_eq!(signed["version"], "1.0.0", "{signed}");
+    assert!(fx.path(&format!("{KITE_DIR}/v1.0.0/CLAUDE.md")).is_file());
+}
+
+/// An agent's restore of a version that holds an instruction file is refused in the
+/// pre-flight, naming the file in the asset's folder: nothing is staged or written (P4b-R29).
+#[tokio::test] // spec: CORE-040, CORE-177
+async fn agent_restore_of_a_version_holding_an_instruction_file_is_refused_before_staging() {
+    let fx = Fx::new();
+    kite_version_with_claude_md(&fx).await;
+    let manifest = fx.path(&format!("{KITE_DIR}/{KITE}.manifest.json"));
+    let before = std::fs::read(&manifest).unwrap();
+
+    let got = fx
+        .call_as(
+            CallerKind::Mcp,
+            true,
+            "asset.restore_version",
+            restore_args("1.0.0"),
+        )
+        .await;
+    let Outcome::Error { error } = got else {
+        panic!("{got:?}");
+    };
+    assert_eq!(error.code, "store.path_invalid", "{error:?}");
+    assert_eq!(
+        error.data,
+        Some(json!({"path": format!("{KITE_DIR}/CLAUDE.md"), "reason": "instruction_surface"})),
+        "{error:?}"
+    );
+    assert_eq!(
+        std::fs::read(&manifest).unwrap(),
+        before,
+        "the manifest changed"
+    );
+    assert!(!fx.path(&format!("{KITE_DIR}/v1.1.0")).exists());
+    let left: Vec<_> = std::fs::read_dir(fx.path(".lilith/staging"))
+        .map(|d| d.map(|e| e.unwrap().file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "staging holds {left:?}");
+    fx.shutdown().await;
+}
+
+/// Your restore of that version seals a copy of it, the instruction file included.
+#[tokio::test] // spec: CORE-040, CORE-177
+async fn owner_restore_of_a_version_holding_an_instruction_file_succeeds() {
+    let fx = Fx::new();
+    kite_version_with_claude_md(&fx).await;
+
+    let r = match fx
+        .call_as(app(), true, "asset.restore_version", restore_args("1.0.0"))
+        .await
+    {
+        Outcome::Ok(out) => out.structured,
+        other => panic!("your restore: {other:?}"),
+    };
+    assert_eq!(r["version"], "1.1.0", "{r}");
+    assert_eq!(r["restored_from"], "1.0.0", "{r}");
+    assert_eq!(
+        std::fs::read(fx.path(&format!("{KITE_DIR}/v1.1.0/CLAUDE.md"))).unwrap(),
+        b"# notes\n"
+    );
+    assert_eq!(
+        std::fs::read(fx.path(&format!("{KITE_DIR}/v1.1.0/kite.png"))).unwrap(),
+        b"kite"
+    );
+    fx.shutdown().await;
+}
+
 /// `got` is `workspace.path_invalid` for a folder under an instruction name, naming `path`.
 fn assert_instruction_folder_refused(got: Outcome<ToolOutput>, path: &Path, what: &str) {
     let Outcome::Error { error } = got else {

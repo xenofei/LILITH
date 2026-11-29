@@ -84,27 +84,29 @@
 //!   compared by `path_key`), a missing or unrecorded file being `store.hash_conflict` naming
 //!   it, and a version with no entries giving the files there are; the new version is the
 //!   bump (default `minor`) on the approved version, or on the highest version folder when
-//!   none is approved, and its folder must not exist (`version.exists`); and the sign-off is
-//!   planned as a dry run on the planned run, so its status, version and empty-choice
-//!   refusals come before anything is written. 2. Every top-level and `source/**` file is
-//!   copied with `Store::stage_copy_writable` (never moved out of the sealed folder; each
-//!   copy must match its hash, and a refusal removes the copies made) and committed as a new
-//!   open run with `restored_from`, `target_version` and the caller's `actor`
-//!   (`pipeline::restored_run`, `pipeline::add_restored_run`, which carries the version's
-//!   trust records to the run's paths), with no status change. 3. The run is signed off as
-//!   `asset.signoff` does, as the planned version, choosing what the old sign-off chose (its
-//!   takes, else its files; every file for a legacy version). The status-log entry carries
-//!   `{code: "restored", ref: "<asset_id>@<version>"}`, the trust records go on to the new
-//!   version's paths as every sign-off carries them, and once the Record stage has recorded
-//!   the sign-off (`RecordSlot::after`; never when it fails) `{kind: "restored", version,
-//!   restored_from}` goes out on the asset's topic. As with any sign-off without `keep_runs`,
-//!   the other open runs for the new version are rejected. An unknown version is
-//!   `asset.unknown`. A restore writes no pick-log line. A restore whose Record stage failed
-//!   leaves its run open with a sealed, unrecorded `v<target>/`: a retry of the same restore
-//!   adopts that run and signs it off as its target (the seal adopts the folder, ruling Q31)
-//!   instead of making a new run, keeping the `restored` reason and event. The run can also
-//!   be finished with `asset.signoff`, but that sign-off is a plain one: no `restored` reason
-//!   in the status log and no `restored` event.
+//!   none is approved, and its folder must not exist (`version.exists`); a caller other than
+//!   you can't restore a version holding a file named like Claude Code's instructions or
+//!   settings (CORE-040: `store.path_invalid`, reason `instruction_surface`, naming the file in
+//!   the asset's folder); and the sign-off is planned as a dry run on the planned run, so its
+//!   status, version and empty-choice refusals come before anything is written. 2. Every
+//!   top-level and `source/**` file is copied with `Store::stage_copy_writable` (never moved
+//!   out of the sealed folder; each copy must match its hash, and a refusal removes the copies
+//!   made) and committed as a new open run with `restored_from`, `target_version` and the
+//!   caller's `actor` (`pipeline::restored_run`, `pipeline::add_restored_run`, which carries
+//!   the version's trust records to the run's paths), with no status change. 3. The run is
+//!   signed off as `asset.signoff` does, as the planned version, choosing what the old sign-off
+//!   chose (its takes, else its files; every file for a legacy version). The status-log entry
+//!   carries `{code: "restored", ref: "<asset_id>@<version>"}`, the trust records go on to the
+//!   new version's paths as every sign-off carries them, and once the Record stage has recorded
+//!   the sign-off (`RecordSlot::after`; never when it fails)
+//!   `{kind: "restored", version, restored_from}` goes out on the asset's topic. As with any
+//!   sign-off without `keep_runs`, the other open runs for the new version are rejected. An
+//!   unknown version is `asset.unknown`. A restore writes no pick-log line. A restore whose
+//!   Record stage failed leaves its run open with a sealed, unrecorded `v<target>/`: a retry of
+//!   the same restore adopts that run and signs it off as its target (the seal adopts the
+//!   folder, ruling Q31) instead of making a new run, keeping the `restored` reason and event.
+//!   The run can also be finished with `asset.signoff`, but that sign-off is a plain one: no
+//!   `restored` reason in the status log and no `restored` event.
 //! - **`asset.request_signoff`** moves the status to `in_review` (CORE-053) with a manifest
 //!   edit; an asset already `in_review` is left as it is, and an `approved`, `exported` or
 //!   `released` asset with an open (kept) run takes `CandidateRun` first (ruling Q23). It is not a Record branch, so it
@@ -234,7 +236,8 @@ use crate::projects::{
 };
 use crate::store::{
     ASSET_TRASH_REASON, CommitOp, ManifestEdit, OutputMove, SNAPSHOT, SealRequest, StagingHandle,
-    Store, StoreError, VersionDir, Writer, Written, WsPath, is_instruction_name, path_key,
+    Store, StoreError, VersionDir, Writer, Written, WsPath, instruction_ok, is_instruction_name,
+    path_key,
 };
 use crate::workspace::OpenWorkspace;
 
@@ -2131,6 +2134,12 @@ async fn restore_version(
         ),
     };
     let files = restore_files(ctx, &a, &m, old).await?;
+    // CORE-040 (P4b-R29): the copies are the caller's writes, so an agent can't restore a
+    // version that holds an instruction file, named as the file in the asset's folder.
+    let who = Writer::of(&ctx.session.caller);
+    for f in &files {
+        instruction_ok(&a.dir.join(&f.inside).map_err(error)?, who).map_err(error)?;
+    }
     let listed: Vec<(String, String)> = files
         .iter()
         .map(|f| (f.inside.clone(), f.sha256.clone()))
@@ -2209,7 +2218,6 @@ async fn restore_version(
     // 3. The copies, then the run.
     let handle = store.staging_handle().await.map_err(error)?;
     let mut staged = Vec::new();
-    let who = Writer::of(&ctx.session.caller);
     let outputs = match stage_restore(&a, &handle, &files, &run_id, &mut staged, who).await {
         Ok(outputs) => outputs,
         Err(e) => {
