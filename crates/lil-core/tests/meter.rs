@@ -33,7 +33,7 @@ use lil_core::meter::{
 };
 use lil_core::session::Session;
 use lil_core::state::StateRegistry;
-use lil_core::store::FailPoints;
+use lil_core::store::{FailPoints, Writer};
 use lil_core::telemetry::{
     EnergySlice, EngineState, Fit, HwSources, JobEnergy, JobEnergyQuery, PowerSettings, Telemetry,
     TickMode,
@@ -146,10 +146,12 @@ fn record_plan() -> lil_core::pipeline::RecordPlan {
             manifest: None,
             job_line: None,
             progress: None,
+            who: Writer::Other,
         },
         progress_entry: "a job's run".to_string(),
         refs: Vec::new(),
         version_guard: None,
+        writer: Writer::Other,
     }
 }
 

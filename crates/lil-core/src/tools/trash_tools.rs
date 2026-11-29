@@ -68,7 +68,7 @@ use super::workspace_tools::WORKSPACE_MODULE;
 use crate::pipeline::{actor_of, asset_topic, collections, status_by};
 use crate::projects::Resolver;
 use crate::projects::repair::restored_as;
-use crate::store::{Personal, RestoreRewrite, Store, StoreError, TrashRecord, WsPath};
+use crate::store::{Personal, RestoreRewrite, Store, StoreError, TrashRecord, Writer, WsPath};
 use crate::workspace::OpenWorkspace;
 
 const LIST_DESCRIPTION: &str = "List the entries in the trash, oldest first: each with its \
@@ -358,6 +358,7 @@ async fn restore_workspace(
         .map_err(|e| Refused::Body(Box::new(e)))?
         .clone();
     let store: &Store = &open.store;
+    let who = Writer::of(&ctx.session.caller);
     // A deleted saved search or collection merges back into its file by id (CORE-155).
     if let Ok(record) = store.trash_entry(&args.entry_id).await
         && record.reason == collections::DELETE_REASON
@@ -365,13 +366,17 @@ async fn restore_workspace(
         return restore_collection(ctx, &open, args, warnings).await;
     }
     let Some(to) = args.to.as_deref() else {
-        return Ok(store.trash_restore(&args.entry_id).await?);
+        return Ok(store
+            .trash_restore_to(&args.entry_id, None, None, who)
+            .await?);
     };
     let record = store.trash_entry(&args.entry_id).await?;
     let kind = entry_kind(TrashScope::Workspace, &record.original_path);
     // `to` naming the entry's own name is a plain restore (no redirect to itself).
     if to == current_name(&kind, &record.original_path) {
-        return Ok(store.trash_restore(&args.entry_id).await?);
+        return Ok(store
+            .trash_restore_to(&args.entry_id, None, None, who)
+            .await?);
     }
     match kind {
         EntryKind::InsideAsset => Err(inside_asset(&record.original_path)),
@@ -397,7 +402,7 @@ async fn restore_workspace(
             // The new name's version lock, as a sign-off or a repair of it would hold it.
             let guard = store.version_lock(&project, to).lock_owned().await;
             let path = store
-                .trash_restore_to(&args.entry_id, Some(to), None)
+                .trash_restore_to(&args.entry_id, Some(to), None, who)
                 .await?;
             let by = status_by(&ctx.session.caller);
             let who = Some(actor_of(&ctx.session.caller));
@@ -435,11 +440,16 @@ async fn restore_workspace(
         EntryKind::Resource => {
             let rewrite = resource_rewrite(services, to)?;
             Ok(store
-                .trash_restore_to(&args.entry_id, Some(&format!("{to}.json")), Some(rewrite))
+                .trash_restore_to(
+                    &args.entry_id,
+                    Some(&format!("{to}.json")),
+                    Some(rewrite),
+                    who,
+                )
                 .await?)
         }
         EntryKind::Other => Ok(store
-            .trash_restore_to(&args.entry_id, Some(to), None)
+            .trash_restore_to(&args.entry_id, Some(to), None, who)
             .await?),
     }
 }

@@ -58,7 +58,9 @@ use crate::index::Index;
 use crate::projects::{
     ProjectFile, Resolver, add_done_entry, dependents_of, read_project, stale_ref,
 };
-use crate::store::{CommitOp, StagingHandle, Store, StoreError, WsPath, from_file, path_key};
+use crate::store::{
+    CommitOp, StagingHandle, Store, StoreError, Writer, WsPath, from_file, path_key,
+};
 
 /// Which Record branch a plan takes (CORE-020).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +104,10 @@ pub struct RecordPlan {
     /// no second sign-off runs between the seal and the manifest edit, and no second run takes
     /// the same run id.
     pub version_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    /// Who the operation writes for: the caller that submitted it ([`Writer::of`]), kept by a
+    /// job for its completion. The one source of the `commit.who` [`apply_record`] applies,
+    /// and of the dependents' stale edits (CORE-040; P4b-R29).
+    pub writer: Writer,
 }
 
 impl std::fmt::Debug for RecordPlan {
@@ -114,6 +120,7 @@ impl std::fmt::Debug for RecordPlan {
             .field("progress_entry", &self.progress_entry)
             .field("refs", &self.refs)
             .field("version_guard", &self.version_guard.is_some())
+            .field("writer", &self.writer)
             .finish()
     }
 }
@@ -206,7 +213,9 @@ pub async fn apply_record(
         progress_entry,
         refs,
         version_guard,
+        writer,
     } = plan;
+    commit.who = writer;
     debug_assert!(
         commit.progress.is_none(),
         "a tool leaves commit.progress to the Record stage"
@@ -272,6 +281,7 @@ pub async fn apply_record(
                 ws_id,
                 (&project, &asset_id),
                 *version,
+                writer,
                 &mut handoff,
                 &mut warnings,
             )
@@ -487,6 +497,7 @@ async fn hand_off_dependents(
     ws_id: &str,
     sealed: (&str, &str),
     version: Version,
+    who: Writer,
     handoff: &mut HandOff,
     warnings: &mut Vec<String>,
 ) {
@@ -556,7 +567,7 @@ async fn hand_off_dependents(
                     continue;
                 };
                 let changed = (sealed.1, version, input.r#ref.as_str());
-                match mark_stale(store, &project, &asset_id, changed).await {
+                match mark_stale(store, &project, &asset_id, changed, who).await {
                     Ok(Some(after)) => {
                         let r = stale_ref(
                             store,
@@ -633,6 +644,7 @@ async fn mark_stale(
     project: &str,
     asset_id: &str,
     changed: (&str, Version, &str),
+    who: Writer,
 ) -> Result<Option<Manifest>, StoreError> {
     let rel = manifest_rel(project, asset_id)?;
     let (input, version, input_ref) = changed;
@@ -646,17 +658,21 @@ async fn mark_stale(
     let marked = Arc::new(AtomicBool::new(false));
     let did = marked.clone();
     let (after, _) = store
-        .edit_manifest(&rel, &move |m: &mut Manifest| {
-            did.store(false, Ordering::SeqCst);
-            let ev = StatusEvent::MarkStale;
-            let by = StatusBy::Core;
-            if change_status(m, &ev, by, None, Some(reason.clone()), &utc).is_err() {
-                return Ok(());
-            }
-            m.set("status_reason", Value::from(note.as_str()));
-            did.store(true, Ordering::SeqCst);
-            Ok(())
-        })
+        .edit_manifest(
+            &rel,
+            &move |m: &mut Manifest| {
+                did.store(false, Ordering::SeqCst);
+                let ev = StatusEvent::MarkStale;
+                let by = StatusBy::Core;
+                if change_status(m, &ev, by, None, Some(reason.clone()), &utc).is_err() {
+                    return Ok(());
+                }
+                m.set("status_reason", Value::from(note.as_str()));
+                did.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            who,
+        )
         .await?;
     Ok(marked.load(Ordering::SeqCst).then_some(after))
 }

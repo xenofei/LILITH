@@ -17,7 +17,7 @@ use lil_schema::workspace_yaml::{HardwareYaml, read_hardware};
 use lil_schema::{YamlEdit, YamlValue};
 
 use super::{Snapshot, Telemetry, parse_ts};
-use crate::store::{StoreError, WsPath};
+use crate::store::{StoreError, Writer, WsPath};
 use crate::workspace::{Access, OpenWorkspace};
 
 /// What `hardware.gpu` says when the machine has no GPU.
@@ -108,6 +108,7 @@ pub async fn profile_check(open: &OpenWorkspace, snap: &Snapshot) -> Result<bool
                     ("detected".to_string(), YamlValue::Str(detected)),
                 ],
             }],
+            Writer::Other,
         )
         .await
         .map_err(store_error)?;

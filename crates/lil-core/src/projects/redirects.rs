@@ -16,7 +16,7 @@ use lil_schema::workspace_yaml::read_yaml_mapping;
 use lil_schema::{Actor, ActorKind, YamlEdit, YamlValue, is_asset_id, is_slug};
 use serde_json::{Map, Value};
 
-use crate::store::{Store, StoreError, Written, WsPath};
+use crate::store::{Store, StoreError, Writer, Written, WsPath};
 
 /// The redirects file, workspace-relative.
 pub const REDIRECTS_YAML: &str = "registry/redirects.yaml";
@@ -196,22 +196,26 @@ pub async fn append_redirect(store: &Store, r: &Redirect) -> Result<Written, Sto
         entries,
     }];
     store
-        .edit_text(&redirects_path(), &|text: &str| {
-            // A file that doesn't parse is never edited (the edit would keep what's wrong).
-            let before = parse_redirects(text).map_err(unreadable)?.len();
-            let after = lil_schema::yaml_edit::apply(text, &edits)
-                .map_err(|e| StoreError::YamlUnsupported(e.to_string()))?;
-            match parse_redirects(&after) {
-                Ok(read) if read.len() == before + 1 => Ok(after),
-                Ok(_) => Err(StoreError::YamlUnsupported(format!(
-                    "{REDIRECTS_YAML}: the appended entry doesn't read back as one redirect"
-                ))),
-                Err(why) => Err(StoreError::Invalid(format!(
-                    "This redirect can't be written: {REDIRECTS_YAML} would no longer read \
+        .edit_text(
+            &redirects_path(),
+            &|text: &str| {
+                // A file that doesn't parse is never edited (the edit would keep what's wrong).
+                let before = parse_redirects(text).map_err(unreadable)?.len();
+                let after = lil_schema::yaml_edit::apply(text, &edits)
+                    .map_err(|e| StoreError::YamlUnsupported(e.to_string()))?;
+                match parse_redirects(&after) {
+                    Ok(read) if read.len() == before + 1 => Ok(after),
+                    Ok(_) => Err(StoreError::YamlUnsupported(format!(
+                        "{REDIRECTS_YAML}: the appended entry doesn't read back as one redirect"
+                    ))),
+                    Err(why) => Err(StoreError::Invalid(format!(
+                        "This redirect can't be written: {REDIRECTS_YAML} would no longer read \
                      ({why})."
-                ))),
-            }
-        })
+                    ))),
+                }
+            },
+            Writer::Other,
+        )
         .await
 }
 

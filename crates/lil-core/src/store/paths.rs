@@ -1,12 +1,14 @@
 //! Workspace-relative paths (CORE-040), the paths the store never writes (ARCH-082,
-//! CORE-026) and the ones the trash never touches (ARCH-058), each also checked by its long
-//! form so an 8.3 short name can't get past them.
+//! CORE-026), the instruction-file names only you write (CORE-040; P4b-R29) and the ones the
+//! trash never touches (ARCH-058), each also checked by its long form so an 8.3 short name
+//! can't get past them.
 
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use lil_platform::names::{LEGACY_WORKSPACE_DIR, is_workspace_dir};
+use lil_protocol::CallerKind;
 use lil_schema::{CandidateFile, Version, check_rel_path};
 
 use super::trash::TRASH_DIR;
@@ -102,13 +104,89 @@ fn is_version_folder(name: &str) -> bool {
         .is_some_and(|rest| rest.parse::<Version>().is_ok())
 }
 
+/// Who a store write is for (CORE-040; P4b-R29). Every store writer takes one, with no
+/// default, so each call site chooses: [`Writer::of`] the session's caller for a call, `Other`
+/// for the core's own writes (the watcher, maintenance, the inbox), and the submitting
+/// caller's writer for a job's completion (`RecordPlan.writer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Writer {
+    /// You, in an app (a verified `ui:*` session): writes any name.
+    Owner,
+    /// Everyone else: an agent, a script, the core itself. Never writes an instruction name.
+    Other,
+    /// `workspace.doctor`'s AI-114 fix: [`DOCTOR_EXEMPT_PATH`], and `Other` everywhere else.
+    Doctor,
+}
+
+impl Writer {
+    /// `Owner` for a verified `ui:*` caller, `Other` for everyone else.
+    pub fn of(caller: &CallerKind) -> Writer {
+        match caller {
+            CallerKind::Ui(_) => Writer::Owner,
+            _ => Writer::Other,
+        }
+    }
+}
+
+/// The one file [`Writer::Doctor`] writes like you: AI-114's `.claude/settings.json` at the
+/// workspace root (compared by [`path_key`]).
+pub const DOCTOR_EXEMPT_PATH: &str = ".claude/settings.json";
+
+/// A path component Claude Code loads as instructions or settings, compared by [`path_key`]
+/// (the file system's own fold): `CLAUDE*.md` (`CLAUDE.local.md` too), `AGENTS.md`, `.claude`
+/// and `.mcp.json` (CORE-040).
+pub fn is_instruction_name(component: &str) -> bool {
+    let key = path_key(component);
+    (key.starts_with("CLAUDE") && key.ends_with(".MD"))
+        || ["AGENTS.MD", ".CLAUDE", ".MCP.JSON"].contains(&key.as_str())
+}
+
+/// `store.path_invalid` (reason `instruction_surface`) when `who` may not write `rel`: a
+/// component of it is an instruction name ([`is_instruction_name`]) and `who` isn't `Owner`,
+/// nor `Doctor` at [`DOCTOR_EXEMPT_PATH`] (CORE-040; P4b-R29). Checks the path as given; the
+/// on-disk check points also run it on the long form ([`instruction_on_disk`]).
+pub fn instruction_ok(rel: &WsPath, who: Writer) -> Result<(), StoreError> {
+    match who {
+        Writer::Owner => return Ok(()),
+        Writer::Doctor if path_key(rel.as_str()) == path_key(DOCTOR_EXEMPT_PATH) => return Ok(()),
+        Writer::Doctor | Writer::Other => {}
+    }
+    match rel.as_str().split('/').find(|c| is_instruction_name(c)) {
+        Some(component) => Err(StoreError::InstructionSurface {
+            path: rel.as_str().to_string(),
+            component: component.to_string(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// [`instruction_ok`] on `rel` as given and on its long form ([`long_rel`] with `resolve`), so
+/// an 8.3 short name (`CLAUDE~1.MD`, `CLAUDE~1`) can't reach an instruction file or folder. A
+/// refusal of the long form names `rel`; a resolver error refuses the path (fail closed).
+/// `Owner` writes any name, so its long form isn't looked up.
+pub(crate) fn instruction_on_disk(
+    root: &Path,
+    rel: &WsPath,
+    who: Writer,
+    resolve: &dyn Fn(&Path) -> io::Result<PathBuf>,
+) -> Result<(), StoreError> {
+    instruction_ok(rel, who)?;
+    if who == Writer::Owner {
+        return Ok(());
+    }
+    let long = long_rel(root, rel, resolve)?;
+    instruction_ok(&long, who).map_err(|e| e.naming(rel))
+}
+
 /// Refuses the paths the store never writes, compared without regard to case:
 /// - `registry/ledger.csv`, which only the user edits (ARCH-082);
 /// - anything in a sealed version folder, `projects/<p>/assets/<a>/v<semver>/…` (CORE-026),
 ///   and a file named like that folder;
 /// - the root's workspace data folder from before the rename and anything in it (R4: only
-///   read; it stays reserved after the rename's cleanup).
-pub fn writable(rel: &WsPath) -> Result<(), StoreError> {
+///   read; it stays reserved after the rename's cleanup);
+/// - an instruction-file name, unless `who` may write it ([`instruction_ok`]), checked last
+///   so every other refusal stays as it was.
+pub fn writable(rel: &WsPath, who: Writer) -> Result<(), StoreError> {
     let parts: Vec<String> = rel.as_str().split('/').map(str::to_lowercase).collect();
     let refuse = |why: &str| {
         Err(StoreError::PathInvalid {
@@ -131,7 +209,7 @@ pub fn writable(rel: &WsPath) -> Result<(), StoreError> {
             "the workspace data folder from before the rename is only read; the suite never writes in it",
         );
     }
-    Ok(())
+    instruction_ok(rel, who)
 }
 
 /// The long form of `rel` under `root`, workspace-relative: `resolve` (`Probe::long_form` in
@@ -274,7 +352,7 @@ mod tests {
             "projects/p/assets/a/v1.0.0",
         ] {
             let p = WsPath::parse(refused).unwrap();
-            assert!(writable(&p).is_err(), "{refused}");
+            assert!(writable(&p, Writer::Owner).is_err(), "{refused}");
         }
         // The legacy workspace data folder, in any case (R4).
         for refused in [
@@ -283,10 +361,10 @@ mod tests {
             format!("{}/x", LEGACY_WORKSPACE_DIR.to_uppercase()),
         ] {
             let p = WsPath::parse(&refused).unwrap();
-            assert!(writable(&p).is_err(), "{refused}");
+            assert!(writable(&p, Writer::Owner).is_err(), "{refused}");
         }
         let deeper = WsPath::parse(&format!("notes/{LEGACY_WORKSPACE_DIR}/x")).unwrap();
-        assert!(writable(&deeper).is_ok());
+        assert!(writable(&deeper, Writer::Other).is_ok());
         for allowed in [
             "registry/ledger.csv.bak",
             "registry/other/ledger.csv",
@@ -297,7 +375,7 @@ mod tests {
             "projects/p/notes/v1.0.0/x.png",
         ] {
             let p = WsPath::parse(allowed).unwrap();
-            assert!(writable(&p).is_ok(), "{allowed}");
+            assert!(writable(&p, Writer::Other).is_ok(), "{allowed}");
         }
     }
 
@@ -343,5 +421,155 @@ mod tests {
             matches!(closed, Err(StoreError::PathInvalid { .. })),
             "{closed:?}"
         );
+    }
+
+    /// The names Claude Code loads, in any case, and the edges that aren't them.
+    #[test] // spec: CORE-040
+    fn instruction_names_and_their_edges() {
+        for name in [
+            "CLAUDE.md",
+            "claude.md",
+            "ClAuDe.Md",
+            "CLAUDE.local.md",
+            "claude-x.md",
+            "AGENTS.md",
+            "agents.MD",
+            ".claude",
+            ".Claude",
+            ".mcp.json",
+            ".MCP.JSON",
+        ] {
+            assert!(is_instruction_name(name), "{name}");
+        }
+        for name in [
+            "claude_notes.txt",
+            "agents.md.bak",
+            "xclaude.md",
+            ".claude.bak",
+            "claude",
+            "claude.mdx",
+            "my_agents.md",
+            "mcp.json",
+            ".mcp.json.bak",
+            "claude.md.txt",
+        ] {
+            assert!(!is_instruction_name(name), "{name}");
+        }
+    }
+
+    /// `Owner` writes any name; `Other` none, in any component; `Doctor` exactly AI-114's root
+    /// file, compared by the store's fold. The refusal names the component.
+    #[test] // spec: CORE-040, AI-114
+    fn instruction_ok_by_writer() {
+        let p = |s: &str| WsPath::parse(s).unwrap();
+        for rel in ["CLAUDE.md", "x/.Claude/y", "notes/AGENTS.md", ".mcp.json"] {
+            assert!(instruction_ok(&p(rel), Writer::Owner).is_ok(), "{rel}");
+            assert!(writable(&p(rel), Writer::Owner).is_ok(), "{rel}");
+            for who in [Writer::Other, Writer::Doctor] {
+                assert!(
+                    matches!(
+                        writable(&p(rel), who),
+                        Err(StoreError::InstructionSurface { .. })
+                    ),
+                    "{rel} {who:?}"
+                );
+            }
+        }
+        assert_eq!(
+            instruction_ok(&p("x/.Claude/y"), Writer::Other),
+            Err(StoreError::InstructionSurface {
+                path: "x/.Claude/y".to_string(),
+                component: ".Claude".to_string(),
+            })
+        );
+        assert!(instruction_ok(&p(".claude/settings.json"), Writer::Doctor).is_ok());
+        assert!(instruction_ok(&p(".CLAUDE/Settings.JSON"), Writer::Doctor).is_ok());
+        for refused in [
+            "x/.claude/settings.json",
+            ".claude/settings.local.json",
+            "CLAUDE.md",
+        ] {
+            assert!(
+                instruction_ok(&p(refused), Writer::Doctor).is_err(),
+                "{refused}"
+            );
+        }
+        assert!(instruction_ok(&p(".claude/settings.json"), Writer::Other).is_err());
+        assert!(instruction_ok(&p("notes/claude_notes.txt"), Writer::Other).is_ok());
+        // A path the other rules refuse keeps its old answer, whoever writes.
+        assert!(matches!(
+            writable(&p("registry/ledger.csv"), Writer::Other),
+            Err(StoreError::PathInvalid { .. })
+        ));
+        assert_eq!(
+            Writer::of(&CallerKind::Ui("image".to_string())),
+            Writer::Owner
+        );
+        for caller in [CallerKind::Mcp, CallerKind::Cli, CallerKind::Assistant] {
+            assert_eq!(Writer::of(&caller), Writer::Other, "{caller:?}");
+        }
+    }
+
+    /// The instruction-name check runs on the long form a resolver gives too: a short name of
+    /// an instruction file or folder is refused, naming the path as given. `Owner` never looks
+    /// the long form up; a resolver that fails refuses anyone else (fail closed).
+    #[test] // spec: CORE-040
+    fn instruction_check_runs_on_the_long_name() {
+        let ws = Path::new(r"C:\ws");
+        let map: Vec<(&str, &str)> = vec![
+            (r"CLAUDE~1.MD", r"CLAUDE.md"),
+            (r"CLAUDE~1\x", r".claude\x"),
+            (r"notes\AGENTS~1.MD", r"notes\AGENTS.md"),
+            (r"NOTES~1\x", r"notes.claude\x"),
+        ];
+        let resolve = |p: &Path| -> io::Result<PathBuf> {
+            if p == ws {
+                return Ok(ws.to_path_buf());
+            }
+            let inside = p.strip_prefix(ws).map_err(io::Error::other)?;
+            map.iter()
+                .find(|(short, _)| inside == Path::new(short))
+                .map(|(_, long)| ws.join(long))
+                .ok_or_else(|| io::Error::other("not in the stub"))
+        };
+        for short in ["CLAUDE~1.MD", "CLAUDE~1/x", "notes/AGENTS~1.MD"] {
+            let got =
+                instruction_on_disk(ws, &WsPath::parse(short).unwrap(), Writer::Other, &resolve);
+            match got {
+                Err(StoreError::InstructionSurface { path, .. }) => assert_eq!(path, short),
+                other => panic!("{short}: {other:?}"),
+            }
+            let doctor =
+                instruction_on_disk(ws, &WsPath::parse(short).unwrap(), Writer::Doctor, &resolve);
+            assert!(doctor.is_err(), "{short}: {doctor:?}");
+            let owner =
+                instruction_on_disk(ws, &WsPath::parse(short).unwrap(), Writer::Owner, &resolve);
+            assert_eq!(owner, Ok(()), "{short}");
+        }
+        let other = instruction_on_disk(
+            ws,
+            &WsPath::parse("NOTES~1/x").unwrap(),
+            Writer::Other,
+            &resolve,
+        );
+        assert_eq!(other, Ok(()));
+        let failing = |_: &Path| -> io::Result<PathBuf> { Err(io::Error::from_raw_os_error(5)) };
+        let closed = instruction_on_disk(
+            ws,
+            &WsPath::parse("notes/x").unwrap(),
+            Writer::Other,
+            &failing,
+        );
+        assert!(
+            matches!(closed, Err(StoreError::PathInvalid { .. })),
+            "{closed:?}"
+        );
+        let owner = instruction_on_disk(
+            ws,
+            &WsPath::parse("notes/x").unwrap(),
+            Writer::Owner,
+            &failing,
+        );
+        assert_eq!(owner, Ok(()));
     }
 }

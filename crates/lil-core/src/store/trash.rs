@@ -66,8 +66,8 @@ use serde_json::Value;
 use super::fsops;
 use super::git_gate::GIT_WAIT;
 use super::order::{list, version_folder};
-use super::paths::{WsPath, path_key, writable};
-use super::versions::{SNAPSHOT, files_under, set_readonly_all};
+use super::paths::{Writer, WsPath, instruction_ok, path_key, writable};
+use super::versions::{SNAPSHOT, files_under, instruction_entry, set_readonly_all};
 use super::write::{
     ChangeKind, Seen, Store, StoreError, StoreEvent, blocking, hash_file, link_refused, read_all,
     see,
@@ -453,8 +453,10 @@ impl Store {
     pub async fn trash(&self, rel: &WsPath, reason: &str) -> Result<TrashRecord, StoreError> {
         self.writable_store()?;
         let long = self.reserved_on_disk(rel, "moved to the trash").await?;
-        writable(rel)?;
-        writable(&long)?;
+        // Moving a file away creates none: never refused for an instruction-file name, so the
+        // other path rules run as for you (P4b-R29, m-i).
+        writable(rel, Writer::Owner)?;
+        writable(&long, Writer::Owner)?;
         self.check_locks(rel).await?;
         self.check_long_locks(rel, &long).await?;
         // A folder holding a locked path is never moved either (ruling P3-R7), except a whole
@@ -907,15 +909,6 @@ impl Store {
         Ok(found.into_iter().map(|e| e.record).collect())
     }
 
-    /// Moves trash entry `entry_id` back to its original path and returns that path (module
-    /// docs): [`Store::trash_restore_to`] without `to` or a rewrite.
-    ///
-    /// # Errors
-    /// As [`Store::trash_restore_to`].
-    pub async fn trash_restore(&self, entry_id: &str) -> Result<WsPath, StoreError> {
-        self.trash_restore_to(entry_id, None, None).await
-    }
-
     /// A rewritten restore's write (module docs): the claimed payload `claimed` read, rewritten
     /// and written as the new file `to_abs` (never over one); its SHA-256.
     async fn write_rewritten(
@@ -997,12 +990,15 @@ impl Store {
     /// them. A path in a sealed version folder is the exception: it is restored, read-only
     /// again (module docs). Also `store.path_invalid` when a folder on the way to it is now a
     /// link. On every refusal the payload and `restore.json` stay in the trash, untouched.
-    /// `store.io` when a file call fails.
+    /// `store.path_invalid` (reason `instruction_surface`) when the target, by any name, or a
+    /// file or folder in a folder payload, has a name Claude Code loads, unless `who` is you
+    /// (CORE-040; in a sealed version folder too). `store.io` when a file call fails.
     pub async fn trash_restore_to(
         &self,
         entry_id: &str,
         to: Option<&str>,
         rewrite: Option<RestoreRewrite>,
+        who: Writer,
     ) -> Result<WsPath, StoreError> {
         self.writable_store()?;
         let entry = self.find_entry(entry_id).await?;
@@ -1024,9 +1020,12 @@ impl Store {
         // the long one), then a write's, before anything moves; the entry stays as it is. A
         // sealed path is the one exception: it restores, read-only again (CORE-026).
         let long = self.reserved_on_disk(&rel, "restored to").await?;
-        if !in_version_folder(&rel) {
-            writable(&rel)?;
-            writable(&long)?;
+        if in_version_folder(&rel) {
+            instruction_ok(&rel, who)?;
+            instruction_ok(&long, who).map_err(|e| e.naming(&rel))?;
+        } else {
+            writable(&rel, who)?;
+            writable(&long, who).map_err(|e| e.naming(&rel))?;
         }
         // Manifest `locks` (CORE-035), by the path as recorded and by its long form; a folder
         // with a locked entry beneath it now is never restored either (ruling P3-R7).
@@ -1056,6 +1055,19 @@ impl Store {
             }
         };
         let (payload, payload_is_folder) = payload;
+        // A folder brings back every name inside it: an instruction-file name only for you.
+        if payload_is_folder && who != Writer::Owner {
+            let dir = payload.clone();
+            let found = blocking(move || instruction_entry(&dir))
+                .await
+                .map_err(|e| StoreError::io(&rel, &e))?;
+            if let Some((inside, component)) = found {
+                return Err(StoreError::InstructionSurface {
+                    path: format!("{rel}/{inside}"),
+                    component,
+                });
+            }
+        }
         if rewrite.is_some() && payload_is_folder {
             return Err(StoreError::Invalid(format!(
                 "the trash entry {entry_id} holds a folder; only a file is restored with a new id \
@@ -1405,15 +1417,19 @@ impl Store {
                 entry.moved_utc.clone()
             };
             let id = run.run_id.clone();
-            self.edit_manifest(&manifest_rel, &|m: &mut Manifest| {
-                for entry in m.runs_mut() {
-                    let this = entry.get("run_id").and_then(Value::as_str) == Some(id.as_str());
-                    if this && !entry.contains_key("trashed_utc") {
-                        entry.insert("trashed_utc".to_string(), Value::from(stamp.as_str()));
+            self.edit_manifest(
+                &manifest_rel,
+                &|m: &mut Manifest| {
+                    for entry in m.runs_mut() {
+                        let this = entry.get("run_id").and_then(Value::as_str) == Some(id.as_str());
+                        if this && !entry.contains_key("trashed_utc") {
+                            entry.insert("trashed_utc".to_string(), Value::from(stamp.as_str()));
+                        }
                     }
-                }
-                Ok(())
-            })
+                    Ok(())
+                },
+                Writer::Other,
+            )
             .await?;
         }
         Ok(trashed)

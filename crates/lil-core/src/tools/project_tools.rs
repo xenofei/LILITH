@@ -56,7 +56,7 @@ use crate::projects::{
     PROJECT_STATUSES, ProjectFile, ProjectStatus, add_done_entry, apply_staleness, plan_staleness,
     progress_path, project_status, project_yaml_path, read_project, unknown_project,
 };
-use crate::store::{Expect, StoreError};
+use crate::store::{Expect, StoreError, Writer};
 
 /// The LILITH module of `projects.list` (Appendix G).
 pub const PROJECTS_MODULE: &str = "projects";
@@ -243,7 +243,12 @@ async fn create(ctx: &CallCtx, args: CreateArgs) -> Result<(CreateResult, String
     let entry = format!("- {date}: project created");
     match store.read(&yaml_rel).await.map_err(error)? {
         None => match store
-            .write(&yaml_rel, yaml.clone().into_bytes(), Expect::New)
+            .write(
+                &yaml_rel,
+                yaml.clone().into_bytes(),
+                Expect::New,
+                Writer::of(&ctx.session.caller),
+            )
             .await
         {
             Ok(_) => {}
@@ -271,17 +276,21 @@ async fn create(ctx: &CallCtx, args: CreateArgs) -> Result<(CreateResult, String
     }
     let template = PROGRESS_TEMPLATE.replace("<name>", name);
     store
-        .edit_text(&progress_rel, &move |current: &str| {
-            let text = if current.is_empty() {
-                template.as_str()
-            } else {
-                current
-            };
-            add_done_entry(text, &date, "project created").map_err(|why| StoreError::Io {
-                path: "progress.md".to_string(),
-                why,
-            })
-        })
+        .edit_text(
+            &progress_rel,
+            &move |current: &str| {
+                let text = if current.is_empty() {
+                    template.as_str()
+                } else {
+                    current
+                };
+                add_done_entry(text, &date, "project created").map_err(|why| StoreError::Io {
+                    path: "progress.md".to_string(),
+                    why,
+                })
+            },
+            Writer::of(&ctx.session.caller),
+        )
         .await
         .map_err(error)?;
     ctx.events
@@ -329,6 +338,7 @@ async fn set_status(
                 path: vec!["status".to_string()],
                 value: status.to_string(),
             }],
+            Writer::of(&ctx.session.caller),
         )
         .await
         .map_err(error)?;

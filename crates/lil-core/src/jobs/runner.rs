@@ -865,6 +865,7 @@ impl Shared {
             reservation: row.reservation.clone(),
             windows: Arc::default(),
             jobs: self.clone(),
+            writer: StartedBy::writer(row.started_by.as_ref()),
         })
     }
 
@@ -1694,6 +1695,7 @@ impl Shared {
             reservation: info.reservation.clone(),
             windows: info.windows.clone(),
             jobs: self.clone(),
+            writer: StartedBy::writer(info.started_by.as_ref()),
         }
     }
 
@@ -2144,7 +2146,10 @@ impl Shared {
     /// step gave up on the job before its Record step began, so nothing is recorded.
     async fn recorded(&self, info: &Info, mut done: JobDone, now: i64) -> Option<Change> {
         let mut structured = std::mem::take(&mut done.structured);
-        if let Some(plan) = done.record.take() {
+        if let Some(mut plan) = done.record.take() {
+            // The job's writer, whatever the handler put in the plan: a handler never writes
+            // for anyone but the caller that submitted the job (CORE-040).
+            plan.writer = StartedBy::writer(info.started_by.as_ref());
             // Claimed under the queue's lock: from here on the shutdown step leaves the job to
             // write its own final state, so the row agrees with the recorded run.
             {

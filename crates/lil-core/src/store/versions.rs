@@ -83,7 +83,7 @@ use lil_schema::{
 use super::fsops;
 use super::git_gate::GIT_WAIT;
 use super::order::{list, version_folder};
-use super::paths::{WsPath, name_key, path_key};
+use super::paths::{Writer, WsPath, is_instruction_name, name_key, path_key};
 use super::staging::SEAL_PREFIX;
 use super::write::{
     PathLock, Seen, Store, StoreError, blocking, exists, link_refused, lock, remove_if_hash, see,
@@ -225,6 +225,26 @@ fn unsafe_entry(probe: &dyn Probe, dir: &Path) -> io::Result<Option<(String, boo
     Ok(None)
 }
 
+/// The first entry under `dir` (a file or a folder; links aren't followed) whose name Claude
+/// Code loads ([`is_instruction_name`]), as `(its path under dir, with '/', its name)`.
+pub(super) fn instruction_entry(dir: &Path) -> io::Result<Option<(String, String)>> {
+    let mut folders = vec![(String::new(), dir.to_path_buf())];
+    while let Some((prefix, folder)) = folders.pop() {
+        for entry in std::fs::read_dir(lil_platform::fs::long_path(&folder))? {
+            let entry = entry?;
+            let own = entry.file_name().to_string_lossy().into_owned();
+            let name = format!("{prefix}{own}");
+            if is_instruction_name(&own) {
+                return Ok(Some((name, own)));
+            }
+            if entry.file_type()?.is_dir() {
+                folders.push((format!("{name}/"), folder.join(entry.file_name())));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Sets (or clears) the read-only attribute of `path`, and of every file under it when it is
 /// a folder.
 pub(super) fn set_readonly_all(path: &Path, on: bool) -> io::Result<()> {
@@ -349,12 +369,15 @@ impl Store {
     /// `store.path_invalid` for names that aren't single path components, or a link (also one
     /// inside `source/`); `version.exists`; `store.hash_conflict` for a cloud-only file (it
     /// would have to be read); `store.io` for a chosen file that isn't in the run, or a failed
-    /// file call (`store.busy` when a file stays held, `store.disk_full`); and any error after
-    /// the final move, which leaves the sealed folder for the orphan list.
+    /// file call (`store.busy` when a file stays held, `store.disk_full`); `store.path_invalid`
+    /// (reason `instruction_surface`) for a file or a folder in `source/` it would seal under a
+    /// name Claude Code loads, unless `who` is you (CORE-040); and any error after the final
+    /// move, which leaves the sealed folder for the orphan list.
     pub async fn seal(
         &self,
         guard: &OwnedMutexGuard<()>,
         req: SealRequest,
+        who: Writer,
     ) -> Result<Sealed, StoreError> {
         self.writable_store()?;
         let asset = WsPath::parse(&format!("projects/{}/assets/{}", req.project, req.asset_id))?;
@@ -416,6 +439,9 @@ impl Store {
         let run_abs = run.abs(self.root());
         let mut planned: Vec<(String, bool)> = Vec::new();
         for (name, copy) in plan_names(&chosen, &records) {
+            // The sealed name is a new file: an instruction-file name only for you (CORE-040).
+            self.instruction_on_disk(&version_rel.join(&name)?, who)
+                .await?;
             let rel = run.join(&name)?;
             let is_chosen = chosen.iter().any(|c| path_key(c) == path_key(&name));
             match self
@@ -473,6 +499,19 @@ impl Store {
                 } else {
                     StoreError::cloud_only(&rel)
                 });
+            }
+            // Nor anything it would seal under an instruction-file name, unless for you.
+            if who != Writer::Owner {
+                let dir = source.abs(self.root());
+                let found = blocking(move || instruction_entry(&dir))
+                    .await
+                    .map_err(|e| StoreError::io(&source, &e))?;
+                if let Some((inside, component)) = found {
+                    return Err(StoreError::InstructionSurface {
+                        path: format!("{version_rel}/source/{inside}"),
+                        component,
+                    });
+                }
             }
         }
 

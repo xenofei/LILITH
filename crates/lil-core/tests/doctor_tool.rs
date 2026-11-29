@@ -572,3 +572,75 @@ fn doctor_restores_read_only_on_matching_sealed_files() {
         "{differ}"
     );
 }
+
+/// The checks of `workspace.doctor {fix}`, whatever their ids: `(id, state, detail)`.
+fn all_checks(pipe: &mut RawPipe, fix: bool) -> Vec<(String, String, String)> {
+    let out = pipe.tool_ok("workspace.doctor", json!({"fix": fix}), Some(&key()));
+    out["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no checks: {out}"))
+        .iter()
+        .map(|c| {
+            (
+                c["id"].as_str().unwrap().to_string(),
+                c["state"].as_str().unwrap().to_string(),
+                c["detail"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// `instruction.files` (`info`) lists every instruction-named path, the trash's included,
+/// except AI-114's `.claude/settings.json` at the root and anything in `.git/`; links are
+/// listed, never followed. A workspace without any lists nothing (the other tests' check list).
+#[test] // spec: CORE-040, AI-114
+fn doctor_lists_them_except_its_own_root_files() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let ws = git_fixture(&env, "instructions");
+    for rel in [
+        ".claude/settings.json",
+        ".git/CLAUDE.md",
+        ".git/hooks/.claude/settings.json",
+        "CLAUDE.md",
+        "notes/Agents.MD",
+        "projects/sketchbook/.claude/settings.json",
+        ".claude/commands/go.md",
+        ".trash/2027-01-15/te_00000000000000a1/payload/claude.local.md",
+        "notes/.mcp.json",
+        "notes/claude_notes.txt",
+    ] {
+        write_file(&file(&ws, rel), b"# a file\n");
+    }
+    let _core = core(&env);
+    let mut pipe = session(&env, &ws);
+    for fix in [false, true] {
+        let checks = all_checks(&mut pipe, fix);
+        let ids: Vec<&str> = checks.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(ids.last(), Some(&"instruction.files"), "{ids:?}");
+        let (state, detail) = check(&checks, "instruction.files");
+        assert_eq!(state, "info", "{detail}");
+        for listed in [
+            ".claude/commands/go.md",
+            ".trash/2027-01-15/te_00000000000000a1/payload/claude.local.md",
+            "CLAUDE.md",
+            "notes/.mcp.json",
+            "notes/Agents.MD",
+            "projects/sketchbook/.claude/settings.json",
+        ] {
+            assert!(detail.contains(listed), "{listed}: {detail}");
+        }
+        assert!(detail.starts_with("6 "), "{detail}");
+        assert!(!detail.contains(".git/"), "{detail}");
+        assert!(!detail.contains("claude_notes"), "{detail}");
+        assert!(
+            !detail.contains(", .claude/settings.json")
+                && !detail.contains(": .claude/settings.json"),
+            "AI-114's own file is not listed: {detail}"
+        );
+    }
+    // Nothing was changed.
+    assert_eq!(
+        std::fs::read(file(&ws, "CLAUDE.md")).unwrap(),
+        b"# a file\n"
+    );
+}

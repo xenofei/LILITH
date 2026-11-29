@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use lil_core::state::{StateDb, StateScope};
-use lil_core::store::{CommitOp, FailPoints, ManifestEdit, OutputMove, Store, StoreError, WsPath};
+use lil_core::store::{
+    CommitOp, FailPoints, ManifestEdit, OutputMove, Store, StoreError, Writer, WsPath,
+};
 use lil_platform::fs::{Share, SystemProbe};
 use lil_schema::Manifest;
 use lil_schema::logs::read_lines;
@@ -435,6 +437,7 @@ async fn held_manifest_during_commit_is_retried() {
         manifest: Some((p(manifest_rel), edit)),
         job_line: None,
         progress: None,
+        who: Writer::Other,
     };
 
     // A preview pane holds the manifest while the commit runs.

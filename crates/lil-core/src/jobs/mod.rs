@@ -121,6 +121,7 @@ use serde::{Deserialize, Serialize};
 use crate::events::EventBus;
 use crate::pipeline::RecordPlan;
 use crate::state::StateDb;
+use crate::store::Writer;
 use crate::workspace::OpenWorkspace;
 
 pub use runner::{Jobs, RETRY_ACTION, cancelled_error};
@@ -685,6 +686,16 @@ pub struct StartedBy {
 }
 
 impl StartedBy {
+    /// Who a job's store writes are for (CORE-040; P4b-R29): you for a job submitted from the
+    /// app (`surface: "panel"`, a verified `ui:*` caller), everyone else otherwise, a job with
+    /// no recorded origin included.
+    pub fn writer(started_by: Option<&StartedBy>) -> Writer {
+        match started_by {
+            Some(s) if s.surface == Surface::Panel => Writer::Owner,
+            _ => Writer::Other,
+        }
+    }
+
     /// The origin of a job `caller` submits (P4a-R12): `{surface: "panel", id: <app>}` for a
     /// verified `ui:<app>`, `mcp`, `agent_session` for the assistant, `cli`; and `core` for a
     /// job the core submits itself (a `cli` caller with no tool call, Appendix F).
@@ -834,6 +845,9 @@ pub struct JobCtx {
     /// The execution windows the job's attempts reported ([`JobCtx::add_window`]).
     pub(crate) windows: Arc<Mutex<Vec<ExecWindow>>>,
     pub(crate) jobs: Arc<runner::Shared>,
+    /// Who the job writes for: the caller that submitted it ([`StartedBy::writer`]). A handler
+    /// puts it in its `RecordPlan.writer`; the Record step applies it whatever the plan says.
+    pub writer: Writer,
 }
 
 impl fmt::Debug for JobCtx {

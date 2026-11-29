@@ -32,7 +32,7 @@ use lil_core::jobs::{
 use lil_core::lifecycle::{DrainReason, Lifecycle, ShutdownPhase, ShutdownStep};
 use lil_core::pipeline::{RecordBranch, RecordPlan, start_candidate_run};
 use lil_core::state::StateRegistry;
-use lil_core::store::{CommitOp, FailPoints, ManifestEdit, WsPath};
+use lil_core::store::{CommitOp, FailPoints, ManifestEdit, Writer, WsPath};
 use lil_core::telemetry::{HwSources, JobStatsRow, PowerSettings, Telemetry, TickMode};
 use lil_core::workspace::{OpenWorkspace, WorkspaceHub, WorkspaceRef};
 use lil_platform::fs::SystemProbe;
@@ -70,7 +70,8 @@ struct Seen {
 /// cancel; `gate_self: true` gates on the job's own id), `on_cancel` (what a gated attempt
 /// that sees its cancel returns: `unknown`, `interrupted`, else the cancelled error), `fail`
 /// (`retryable` on attempts 1–2, `retryable_always`, `disk_full`, `unknown`, `interrupted`),
-/// `record` (leave a candidate-run record plan), `in_engine: true` (the attempt shows
+/// `record` (leave a candidate-run record plan, its manifest at `record_at` when given, with the
+/// job's writer), `in_engine: true` (the attempt shows
 /// `queued_in_engine` first), `external_id` (the engine id it persists first), `progress_on`
 /// (a gate: once it opens, a gated attempt reports one progress), `structured` (an object
 /// whose keys join the result's `structured`).
@@ -190,11 +191,12 @@ impl TestHandler {
             Some("interrupted") => return Err(interrupted()),
             _ => {}
         }
+        let record_at = args.get("record_at").and_then(Value::as_str);
         let record = args
             .get("record")
             .and_then(Value::as_bool)
             .unwrap_or(false)
-            .then(record_plan);
+            .then(|| record_plan(record_at, job.writer));
         let mut structured = json!({"ran": job.attempt});
         if let Some(Value::Object(extra)) = args.get("structured") {
             for (k, v) in extra {
@@ -248,11 +250,13 @@ impl JobHandler for Director {
     }
 }
 
-/// A candidate run of a new asset `prop_jobrec` in `sketchbook`, with no output files.
-fn record_plan() -> RecordPlan {
+/// A candidate run of a new asset `prop_jobrec` in `sketchbook`, with no output files, its
+/// manifest at `at` (workspace-relative) when given; `writer` is the job's (`JobCtx::writer`).
+fn record_plan(at: Option<&str>, writer: Writer) -> RecordPlan {
     let (project, asset, run_id) = ("sketchbook", "prop_jobrec", "r_20270115_0800");
-    let manifest = WsPath::parse(&format!(
-        "projects/{project}/assets/{asset}/{asset}.manifest.json"
+    let manifest = WsPath::parse(&at.map_or_else(
+        || format!("projects/{project}/assets/{asset}/{asset}.manifest.json"),
+        str::to_string,
     ))
     .unwrap();
     let edit: ManifestEdit = Arc::new(move |m: &mut Manifest| {
@@ -294,10 +298,12 @@ fn record_plan() -> RecordPlan {
             manifest: Some((manifest, edit)),
             job_line: None,
             progress: None,
+            who: writer,
         },
         progress_entry: "a job's run".to_string(),
         refs: Vec::new(),
         version_guard: None,
+        writer,
     }
 }
 
@@ -1631,6 +1637,52 @@ async fn completion_runs_meter_then_caps_then_record_in_write_order() {
         .unwrap()
         .join(r"projects\sketchbook\assets\prop_jobrec\prop_jobrec.manifest.json");
     assert!(manifest.is_file(), "the Record step wrote the manifest");
+    fx.shutdown().await;
+}
+
+/// A job's Record step writes as the caller that submitted the job (P4b-R29): one from your
+/// app records into an instruction-named path, one from an agent or `lil` is refused there.
+#[tokio::test] // spec: CORE-040, CORE-015
+async fn a_job_submitted_from_the_app_completes_with_the_owners_writer() {
+    let fx = Fx::workspace().await;
+    let at = "projects/sketchbook/.claude/jobrec.manifest.json";
+    let args = json!({"record": true, "record_at": at});
+    let target = fx
+        .ws
+        .as_ref()
+        .unwrap()
+        .join(r"projects\sketchbook\.claude\jobrec.manifest.json");
+    for caller in [CallerKind::Mcp, CallerKind::Cli] {
+        let job = fx
+            .jobs
+            .submit(
+                &fx.ctx_as(caller.clone(), None, "t_agent"),
+                spec(Lane::Cpu, Priority::Agent, args.clone()),
+            )
+            .await
+            .unwrap();
+        let end = fx.finished(&job.job_id).await;
+        assert_eq!(end.status, JobStatus::Failed, "{caller:?}: {end:?}");
+        let error = end.error.unwrap_or_else(|| panic!("{caller:?}: no error"));
+        assert_eq!(error.code, "store.path_invalid", "{caller:?}: {error:?}");
+        assert_eq!(
+            error.data.as_ref().map(|d| d["reason"].clone()),
+            Some(json!("instruction_surface")),
+            "{caller:?}: {error:?}"
+        );
+        assert!(!target.exists(), "{caller:?}");
+    }
+    let job = fx
+        .jobs
+        .submit(
+            &fx.ctx_as(CallerKind::Ui("image".into()), None, "t_app"),
+            spec(Lane::Cpu, Priority::User, args),
+        )
+        .await
+        .unwrap();
+    let end = fx.finished(&job.job_id).await;
+    assert_eq!(end.status, JobStatus::Succeeded, "{end:?}");
+    assert!(target.is_file(), "your job's Record step wrote it");
     fx.shutdown().await;
 }
 

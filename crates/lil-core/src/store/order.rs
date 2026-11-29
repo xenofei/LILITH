@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 use super::fsops;
 use super::git_gate::GIT_WAIT;
 use super::logs::LogKind;
-use super::paths::{WsPath, path_key, writable};
+use super::paths::{Writer, WsPath, path_key, writable};
 use super::write::{ChangeKind, Seen, Store, StoreError, StoreEvent, Written, blocking, event};
 
 /// An output to ingest: a file in a staging handle, moved (renamed, same volume) to `to`.
@@ -42,8 +42,9 @@ pub type ManifestEdit = Arc<dyn Fn(&mut Manifest) -> Result<(), StoreError> + Se
 /// A text edit (`progress.md`) run by [`Store::commit`].
 pub type TextEdit = Arc<dyn Fn(&str) -> Result<String, StoreError> + Send + Sync>;
 
-/// One operation's writes, in the ARCH-075 order.
-#[derive(Clone, Default)]
+/// One operation's writes, in the ARCH-075 order, for `who` (no default: each caller chooses;
+/// CORE-040, P4b-R29).
+#[derive(Clone)]
 pub struct CommitOp {
     pub outputs: Vec<OutputMove>,
     /// Files a caller already moved into place (a sealed version): they reach the index in
@@ -57,6 +58,9 @@ pub struct CommitOp {
     pub manifest: Option<(WsPath, ManifestEdit)>,
     pub job_line: Option<Map<String, Value>>,
     pub progress: Option<(WsPath, TextEdit)>,
+    /// Who the outputs, the manifest edit and the progress entry are written for: the targets'
+    /// instruction-file names are checked for it (CORE-040).
+    pub who: Writer,
 }
 
 impl std::fmt::Debug for CommitOp {
@@ -68,6 +72,7 @@ impl std::fmt::Debug for CommitOp {
             .field("manifest", &self.manifest.as_ref().map(|(p, _)| p))
             .field("job_line", &self.job_line)
             .field("progress", &self.progress.as_ref().map(|(p, _)| p))
+            .field("who", &self.who)
             .finish()
     }
 }
@@ -294,9 +299,9 @@ impl Store {
                         why: "an output is ingested only from a staging handle".to_string(),
                     });
                 }
-                writable(&out.to)?;
+                writable(&out.to, op.who)?;
                 self.check_locks(&out.to).await?;
-                let long = self.writable_on_disk(&out.to).await?;
+                let long = self.writable_on_disk(&out.to, op.who).await?;
                 self.check_long_locks(&out.to, &long).await?;
             }
             let mut outputs = Vec::with_capacity(op.outputs.len());
@@ -358,7 +363,8 @@ impl Store {
             // 2. Manifest.
             let mut manifest = None;
             if let Some((rel, edit)) = &op.manifest {
-                let (edited, written, kind) = self.edit_manifest_quiet(rel, &**edit).await?;
+                let (edited, written, kind) =
+                    self.edit_manifest_quiet(rel, &**edit, op.who).await?;
                 if let Some(kind) = kind {
                     events.push(event(&written, kind));
                 }
@@ -411,7 +417,7 @@ impl Store {
 
         // 4. progress.md.
         if let Some((rel, edit)) = &op.progress {
-            match self.edit_text_quiet(rel, &**edit).await {
+            match self.edit_text_quiet(rel, &**edit, op.who).await {
                 Ok((written, Some(kind))) => events.push(event(&written, kind)),
                 Ok((_, None)) => {}
                 Err(e) => warn("the progress.md entry", &e),

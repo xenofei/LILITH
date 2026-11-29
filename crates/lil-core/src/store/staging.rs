@@ -19,7 +19,7 @@ use lil_platform::fs::{RetryClass, classify};
 use lil_platform::names::{LEGACY_WORKSPACE_DIR, WORKSPACE_DIR};
 
 use super::fsops;
-use super::paths::WsPath;
+use super::paths::{Writer, WsPath};
 use super::write::{Seen, Store, StoreError, blocking};
 
 /// The staging folder, workspace-relative.
@@ -200,12 +200,14 @@ impl Store {
     /// `name` that isn't one path component, or a source that is a link or a folder;
     /// `store.hash_conflict` when `name` is already in the handle (nothing is overwritten);
     /// the errors of [`Store::hash_outside`] for the source; `store.io` (`store.busy`,
-    /// `store.disk_full`) for a failed copy or read.
+    /// `store.disk_full`) for a failed copy or read; `store.path_invalid` (reason
+    /// `instruction_surface`) for a `name` Claude Code loads, unless `who` is you (CORE-040).
     pub async fn stage_copy(
         &self,
         h: &StagingHandle,
         from: &Path,
         name: &str,
+        who: Writer,
     ) -> Result<(PathBuf, String), StoreError> {
         self.writable_store()?;
         let live = self
@@ -226,6 +228,8 @@ impl Store {
                 why: "a staged file name is one path component".to_string(),
             });
         }
+        // An instruction-file name only for you, by the long name too (CORE-040).
+        self.instruction_on_disk(&staged_rel, who).await?;
         // The source must be a local file that is not a link (never read through one).
         self.hash_outside(from).await?;
         let to = h.dir.join(name);
@@ -254,8 +258,9 @@ impl Store {
         }
     }
 
-    /// As [`Store::stage_copy`], with the staged copy's read-only attribute cleared: a copy of
-    /// a sealed (read-only) file that becomes a run file (CORE-177's restore).
+    /// As [`Store::stage_copy`] for `who` (its instruction-file check included, by the long
+    /// name too), with the staged copy's read-only attribute cleared: a copy of a sealed
+    /// (read-only) file that becomes a run file (CORE-177's restore).
     ///
     /// # Errors
     /// As [`Store::stage_copy`]; `store.io` when the attribute can't be cleared.
@@ -264,8 +269,9 @@ impl Store {
         h: &StagingHandle,
         from: &Path,
         name: &str,
+        who: Writer,
     ) -> Result<(PathBuf, String), StoreError> {
-        let (to, sha256) = self.stage_copy(h, from, name).await?;
+        let (to, sha256) = self.stage_copy(h, from, name, who).await?;
         let path = to.clone();
         blocking(move || fsops::set_readonly(&path, false))
             .await

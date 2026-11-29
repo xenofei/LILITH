@@ -234,7 +234,7 @@ use crate::projects::{
 };
 use crate::store::{
     ASSET_TRASH_REASON, CommitOp, ManifestEdit, OutputMove, SNAPSHOT, SealRequest, StagingHandle,
-    Store, StoreError, VersionDir, Written, WsPath, path_key,
+    Store, StoreError, VersionDir, Writer, Written, WsPath, is_instruction_name, path_key,
 };
 use crate::workspace::OpenWorkspace;
 
@@ -325,6 +325,17 @@ struct ImportArgs {
     /// Absolute paths of the files.
     files: Vec<String>,
     mode: ImportMode,
+    /// From the app (`ui:*`): also import the files named like Claude Code's instructions or
+    /// settings (`CLAUDE*.md`, `AGENTS.md`, `.claude`, `.mcp.json`), which are otherwise left
+    /// out (CORE-040). Ignored for anyone else, whose import of such a file is refused.
+    include_instruction_files: Option<bool>,
+}
+
+/// A file `asset.import` left out, and why (`instruction_surface`; CORE-040).
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+struct LeftOut {
+    name: String,
+    reason: String,
 }
 
 /// An imported or collected file: its name, which is untrusted data (ARCH-060).
@@ -344,6 +355,9 @@ struct ImportResult {
     files: Vec<NamedFile>,
     /// What failed after the manifest recorded the operation (ruling Q31).
     warnings: Vec<String>,
+    /// The files left out of your import from the app (CORE-040), when any were.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    left_out: Vec<LeftOut>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -798,7 +812,8 @@ struct StagedRun {
 /// Copies `files` into a staging handle and leaves a candidate-run plan for the Record stage.
 /// With `remove_external` (`asset.collect`) the manifest edit also removes `external`. Each
 /// file gets an `untrusted` trust record (ARCH-060), its source `import` or, with
-/// `remove_external`, `collect`, and `ref` the path it came from.
+/// `remove_external`, `collect`, and `ref` the path it came from. Staged, committed and
+/// recorded for `who` (CORE-040).
 async fn stage_candidate_run(
     ctx: &CallCtx,
     a: &Asset,
@@ -806,6 +821,7 @@ async fn stage_candidate_run(
     files: &[(PathBuf, String)],
     expected: Option<&HashMap<String, String>>,
     remove_external: bool,
+    who: Writer,
 ) -> Result<StagedRun, ErrorBody> {
     let store = a.store().clone();
     let error = |e: StoreError| e.to_error(&ctx.trace_id);
@@ -838,7 +854,7 @@ async fn stage_candidate_run(
         TrustSourceKind::Import
     };
     for (source, name) in files {
-        let staged = store.stage_copy(&handle, source, name).await;
+        let staged = store.stage_copy(&handle, source, name, who).await;
         let (staged, sha256) = match staged {
             Ok(staged) => staged,
             Err(e) => {
@@ -958,10 +974,12 @@ async fn stage_candidate_run(
             manifest: Some((a.manifest.clone(), edit)),
             job_line: None,
             progress: None,
+            who,
         },
         progress_entry: entry,
         refs: refs.clone(),
         version_guard: Some(guard),
+        writer: who,
     });
     Ok(StagedRun {
         run_id,
@@ -982,6 +1000,13 @@ async fn import(ctx: &CallCtx, args: ImportArgs) -> Result<(ImportResult, String
         return Err(invalid(ctx, "type is one non-empty line".to_string()));
     }
     let files = sources(ctx, &args.files)?;
+    let who = Writer::of(&ctx.session.caller);
+    let include = args.include_instruction_files == Some(true);
+    let Kept {
+        files,
+        positions,
+        left_out,
+    } = instruction_files(ctx, &a, files, who, include)?;
     let mut warnings = creation_warnings(ctx, &a).await?;
     match args.mode {
         ImportMode::Copy => {
@@ -993,8 +1018,8 @@ async fn import(ctx: &CallCtx, args: ImportArgs) -> Result<(ImportResult, String
                 refs,
                 names,
                 hashes,
-            } = stage_candidate_run(ctx, &a, asset_type, &files, None, false).await?;
-            warnings.extend(same_bytes_warnings(&a, ready, &hashes).await);
+            } = stage_candidate_run(ctx, &a, asset_type, &files, None, false, who).await?;
+            warnings.extend(same_bytes_warnings(&a, ready, &hashes, &positions).await);
             let summary = format!(
                 "importing {} file(s) into {} as candidate run {run_id}",
                 files.len(),
@@ -1010,12 +1035,71 @@ async fn import(ctx: &CallCtx, args: ImportArgs) -> Result<(ImportResult, String
                     },
                     files: untrusted(&names),
                     warnings,
+                    left_out,
                 },
                 summary,
             ))
         }
-        ImportMode::LinkExternal => link_external(ctx, &a, asset_type, &files, warnings).await,
+        ImportMode::LinkExternal => {
+            let (mut result, summary) =
+                link_external(ctx, &a, asset_type, &files, &positions, warnings, who).await?;
+            result.left_out = left_out;
+            Ok((result, summary))
+        }
     }
+}
+
+/// The files an import keeps, the 1-based place of each in the call's `files`, and the files
+/// it left out.
+struct Kept {
+    files: Vec<(PathBuf, String)>,
+    positions: Vec<usize>,
+    left_out: Vec<LeftOut>,
+}
+
+/// CORE-040's rule for the names Claude Code loads ([`is_instruction_name`]) among an import's
+/// `files`: an agent's or a script's import of one fails as a whole, before anything is
+/// staged (`store.path_invalid`, reason `instruction_surface`); yours from the app leaves them
+/// out and lists them, unless `include`, which imports them as your own write. Leaving every
+/// file out is `params.invalid`.
+fn instruction_files(
+    ctx: &CallCtx,
+    a: &Asset,
+    files: Vec<(PathBuf, String)>,
+    who: Writer,
+    include: bool,
+) -> Result<Kept, ErrorBody> {
+    let mut kept = Kept {
+        files: Vec::with_capacity(files.len()),
+        positions: Vec::with_capacity(files.len()),
+        left_out: Vec::new(),
+    };
+    for (i, (source, name)) in files.into_iter().enumerate() {
+        if !is_instruction_name(&name) || (who == Writer::Owner && include) {
+            kept.files.push((source, name));
+            kept.positions.push(i + 1);
+            continue;
+        }
+        if who != Writer::Owner {
+            let e = StoreError::InstructionSurface {
+                path: format!("{}/{name}", a.dir),
+                component: name,
+            };
+            return Err(e.to_error(&ctx.trace_id));
+        }
+        kept.left_out.push(LeftOut {
+            name,
+            reason: "instruction_surface".to_string(),
+        });
+    }
+    if kept.files.is_empty() {
+        return Err(invalid(
+            ctx,
+            "every file is named like Claude Code's instructions or settings, so all were left              out; import them with include_instruction_files: true"
+                .to_string(),
+        ));
+    }
+    Ok(kept)
 }
 
 /// Whether `m`, a manifest an import or a link would write, is damaged: it has keys but no
@@ -1060,7 +1144,8 @@ async fn index_ready(a: &Asset) -> Result<(), String> {
 /// CORE-168's warning (Appendix H "Duplicates") for each of `hashes` (bare hex, in file order)
 /// that a sealed or candidate file in the workspace already has: "same bytes as <ref> (file
 /// <n>)", the first such file's ref, a sealed one first (`Index::same_bytes`), and `n` the
-/// imported file's 1-based position (its name is untrusted text), when the index was `ready`
+/// file's 1-based place in the call's `files` (`positions`, one per hash: a file left out
+/// keeps its place; its name is untrusted text), when the index was `ready`
 /// ([`index_ready`]); this never waits. It never blocks the import: an index that wasn't ready,
 /// or that can't answer, is one warning saying the check wasn't made (after the warnings
 /// already found, when it fails part-way).
@@ -1068,6 +1153,7 @@ async fn same_bytes_warnings(
     a: &Asset,
     ready: Result<(), String>,
     hashes: &[String],
+    positions: &[usize],
 ) -> Vec<String> {
     let index = &a.open.index;
     let unchecked = |why: String| {
@@ -1078,11 +1164,11 @@ async fn same_bytes_warnings(
         return vec![unchecked(why)];
     }
     let mut warnings = Vec::new();
-    for (i, sha256) in hashes.iter().enumerate() {
+    for (sha256, n) in hashes.iter().zip(positions) {
         match index.same_bytes(sha256).await {
             Ok(Some(path)) => {
                 if let Some(r) = file_ref(&a.open.ws.id, &path) {
-                    warnings.push(format!("same bytes as {r} (file {})", i + 1));
+                    warnings.push(format!("same bytes as {r} (file {n})"));
                 }
             }
             Ok(None) => {}
@@ -1152,13 +1238,16 @@ pub(super) async fn takeover_warnings_for(
     }
 }
 
-/// `asset.import` with `mode: link_external` (module docs).
+/// `asset.import` with `mode: link_external` (module docs), for `who`; `positions` are the
+/// files' places in the call's `files`.
 async fn link_external(
     ctx: &CallCtx,
     a: &Asset,
     asset_type: &str,
     files: &[(PathBuf, String)],
+    positions: &[usize],
     mut warnings: Vec<String>,
+    who: Writer,
 ) -> Result<(ImportResult, String), ErrorBody> {
     let store = a.store();
     let error = |e: StoreError| e.to_error(&ctx.trace_id);
@@ -1169,7 +1258,7 @@ async fn link_external(
     }
     let hashes: Vec<String> = linked.iter().map(|(_, h)| h.clone()).collect();
     let ready = index_ready(a).await;
-    warnings.extend(same_bytes_warnings(a, ready, &hashes).await);
+    warnings.extend(same_bytes_warnings(a, ready, &hashes, positions).await);
     let uuid = store.ids().uuid();
     let (project, asset_id, asset_type) = (
         a.project.clone(),
@@ -1214,7 +1303,7 @@ async fn link_external(
         Ok(())
     };
     store
-        .edit_manifest(&a.manifest, &edit)
+        .edit_manifest(&a.manifest, &edit, who)
         .await
         .map_err(error)?;
     ctx.events.publish(&a.topic(), json!({"kind": "manifest"}));
@@ -1231,6 +1320,7 @@ async fn link_external(
             handoff: HandOff::default(),
             files: untrusted(&names),
             warnings,
+            left_out: Vec::new(),
         },
         summary,
     ))
@@ -1276,7 +1366,16 @@ async fn collect(ctx: &CallCtx, args: AssetArgs) -> Result<(CollectResult, Strin
         refs,
         names,
         ..
-    } = stage_candidate_run(ctx, &a, &asset_type, &files, Some(&expected), true).await?;
+    } = stage_candidate_run(
+        ctx,
+        &a,
+        &asset_type,
+        &files,
+        Some(&expected),
+        true,
+        Writer::of(&ctx.session.caller),
+    )
+    .await?;
     let summary = format!(
         "collecting {} file(s) into {} as candidate run {run_id}",
         files.len(),
@@ -1588,6 +1687,7 @@ async fn signoff_locked(
                 snapshot: planned.clone(),
                 expected,
             },
+            Writer::of(&ctx.session.caller),
         )
         .await
         .map_err(error)?;
@@ -1747,10 +1847,12 @@ async fn signoff_locked(
             manifest: Some((a.manifest.clone(), edit)),
             job_line: None,
             progress: None,
+            who: Writer::of(&ctx.session.caller),
         },
         progress_entry: format!("signed off {} {version}", a.asset_id),
         refs: vec![r#ref.clone()],
         version_guard: Some(guard),
+        writer: Writer::of(&ctx.session.caller),
     });
     let summary = format!("signed off {} {version}", a.asset_id);
     Ok((
@@ -1867,21 +1969,22 @@ async fn restore_files(
 }
 
 /// The files `files` of a version copied into the handle `h` for the run `run_id`
-/// (CORE-177), writable, each checked against its SHA-256. Each copy goes into `staged` as it
-/// is made, so a refusal can remove them ([`Store::discard_staged`]). Returns the moves into
-/// `candidates/<run_id>/`.
+/// (CORE-177), writable, each checked against its SHA-256, as `who`. Each copy goes into
+/// `staged` as it is made, so a refusal can remove them ([`Store::discard_staged`]). Returns
+/// the moves into `candidates/<run_id>/`.
 async fn stage_restore(
     a: &Asset,
     h: &StagingHandle,
     files: &[RestoreFile],
     run_id: &str,
     staged: &mut Vec<(PathBuf, String)>,
+    who: Writer,
 ) -> Result<Vec<OutputMove>, StoreError> {
     let store = a.store();
     let mut outputs = Vec::with_capacity(files.len());
     for (i, f) in files.iter().enumerate() {
         let (copy, sha256) = store
-            .stage_copy_writable(h, &f.path, &format!("f{i}"))
+            .stage_copy_writable(h, &f.path, &format!("f{i}"), who)
             .await?;
         staged.push((copy.clone(), sha256.clone()));
         if sha256 != f.sha256 {
@@ -2100,7 +2203,8 @@ async fn restore_version(
     // 3. The copies, then the run.
     let handle = store.staging_handle().await.map_err(error)?;
     let mut staged = Vec::new();
-    let outputs = match stage_restore(&a, &handle, &files, &run_id, &mut staged).await {
+    let who = Writer::of(&ctx.session.caller);
+    let outputs = match stage_restore(&a, &handle, &files, &run_id, &mut staged, who).await {
         Ok(outputs) => outputs,
         Err(e) => {
             store.discard_staged(&handle, &staged).await;
@@ -2123,6 +2227,7 @@ async fn restore_version(
             manifest: Some((a.manifest.clone(), edit)),
             job_line: None,
             progress: None,
+            who,
         })
         .await;
     if committed.is_err() {
@@ -2182,7 +2287,7 @@ async fn request_signoff(
     };
     let (after, _) = a
         .store()
-        .edit_manifest(&a.manifest, &edit)
+        .edit_manifest(&a.manifest, &edit, Writer::of(&ctx.session.caller))
         .await
         .map_err(error)?;
     let status = after
@@ -2248,7 +2353,7 @@ async fn deprecate(
         .await;
     let (after, _) = a
         .store()
-        .edit_manifest(&a.manifest, &edit)
+        .edit_manifest(&a.manifest, &edit, Writer::of(&ctx.session.caller))
         .await
         .map_err(error)?;
     drop(guard);
@@ -2624,7 +2729,7 @@ async fn mark(
     };
     // The manifest, then the index (the store's change sink refreshes it), then the events.
     let (after, _) = store
-        .edit_manifest(&a.manifest, &edit)
+        .edit_manifest(&a.manifest, &edit, Writer::of(&ctx.session.caller))
         .await
         .map_err(error)?;
     let Applied { result, previous } = applied
@@ -2864,6 +2969,7 @@ async fn pin_input(ctx: &CallCtx, args: PinArgs) -> Result<(PinResult, String), 
                             path: vec!["links".to_string()],
                             item: source,
                         }],
+                        Writer::of(&ctx.session.caller),
                     )
                     .await
                     .map_err(error)?;
@@ -2891,7 +2997,7 @@ async fn pin_input(ctx: &CallCtx, args: PinArgs) -> Result<(PinResult, String), 
     };
     let (after, _) = a
         .store()
-        .edit_manifest(&a.manifest, &edit)
+        .edit_manifest(&a.manifest, &edit, Writer::of(&ctx.session.caller))
         .await
         .map_err(error)?;
     ctx.events.publish(&a.topic(), json!({"kind": "manifest"}));
@@ -3181,6 +3287,7 @@ pub(crate) async fn ai_edit(
     project: &str,
     p: &lil_protocol::app::AiEditParams,
     trace_id: &str,
+    who: Writer,
 ) -> Result<lil_protocol::app::AiEditResult, ErrorBody> {
     let manifest = app_manifest_path(open, project, &p.asset_id, trace_id).await?;
     let error = |e: StoreError| e.to_error(trace_id);
@@ -3216,7 +3323,7 @@ pub(crate) async fn ai_edit(
     };
     let (after, _) = open
         .store
-        .edit_manifest(&manifest, &edit)
+        .edit_manifest(&manifest, &edit, who)
         .await
         .map_err(error)?;
     let want = bare_sha256(&p.sha256);
@@ -3294,6 +3401,7 @@ pub(crate) async fn trust(
     project: &str,
     p: &lil_protocol::app::AssetTrustParams,
     trace_id: &str,
+    who: Writer,
 ) -> Result<lil_protocol::app::AssetTrustResult, ErrorBody> {
     let manifest = app_manifest_path(open, project, &p.asset_id, trace_id).await?;
     let error = |e: StoreError| e.to_error(trace_id);
@@ -3335,7 +3443,7 @@ pub(crate) async fn trust(
     {
         return Err(unknown("no manifest"));
     }
-    let edited = open.store.edit_manifest(&manifest, &edit).await;
+    let edited = open.store.edit_manifest(&manifest, &edit, who).await;
     let found = found
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

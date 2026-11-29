@@ -63,7 +63,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::registry::{CallCtx, Registry, typed_tool};
-use crate::store::{StoreError, WsPath, fsops, register_workspace};
+use crate::store::{StoreError, Writer, WsPath, fsops, register_workspace};
 use crate::workspace::{Access, WorkspaceHub, WorkspaceRef};
 
 /// The LILITH module of every product tool: always available, never filtered (CORE-058).
@@ -544,30 +544,43 @@ async fn write_layout(
     };
     let project = new_project_yaml(SKETCHBOOK, "Sketchbook", "media", &today);
     store
-        .edit_text(&rel("projects/sketchbook/project.yaml"), &keep_or(project))
+        .edit_text(
+            &rel("projects/sketchbook/project.yaml"),
+            &keep_or(project),
+            Writer::Other,
+        )
         .await
         .map_err(error)?;
     let progress = PROGRESS_TEMPLATE.replace("<name>", "Sketchbook");
     store
-        .edit_text(&rel("projects/sketchbook/progress.md"), &keep_or(progress))
+        .edit_text(
+            &rel("projects/sketchbook/progress.md"),
+            &keep_or(progress),
+            Writer::Other,
+        )
         .await
         .map_err(error)?;
     store
-        .edit_text(&rel(".gitignore"), &|current| {
-            Ok(with_lines(current, &GITIGNORE_ENTRIES))
-        })
+        .edit_text(
+            &rel(".gitignore"),
+            &|current| Ok(with_lines(current, &GITIGNORE_ENTRIES)),
+            Writer::Other,
+        )
         .await
         .map_err(error)?;
     store
-        .edit_text(&rel(".gitattributes"), &|current| {
-            Ok(with_lines(current, &[GITATTRIBUTES_ENTRY]))
-        })
+        .edit_text(
+            &rel(".gitattributes"),
+            &|current| Ok(with_lines(current, &[GITATTRIBUTES_ENTRY])),
+            Writer::Other,
+        )
         .await
         .map_err(error)?;
     store
         .edit_text(
             &rel(WORKSPACE_FILE),
             &keep_or(new_workspace_yaml(name, &today)),
+            Writer::Other,
         )
         .await
         .map_err(error)?;

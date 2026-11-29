@@ -58,7 +58,7 @@ use serde_json::{Map, Value};
 use crate::projects::Resolver;
 use crate::projects::redirects::parse_name;
 use crate::store::trash::parse_rfc3339;
-use crate::store::{Store, StoreError, TrashRecord, WsPath};
+use crate::store::{Store, StoreError, TrashRecord, Writer, WsPath};
 
 /// The collections file, workspace-relative.
 pub const COLLECTIONS_YAML: &str = "registry/collections.yaml";
@@ -475,7 +475,7 @@ pub async fn save(
         }
     };
     store
-        .edit_text(&collections_path(), &edit)
+        .edit_text(&collections_path(), &edit, Writer::Other)
         .await
         .map_err(|e| refusal(&refused, e))?;
     Ok(saved
@@ -601,7 +601,10 @@ pub async fn delete(
             ),
         }
     };
-    let Err(e) = store.edit_text(&collections_path(), &edit).await else {
+    let Err(e) = store
+        .edit_text(&collections_path(), &edit, Writer::Other)
+        .await
+    else {
         return Ok((record, entry, Vec::new()));
     };
     // The store may fail after its replace (audit H-1): the file is read again before anything
@@ -698,7 +701,7 @@ pub async fn restore(
         )
     };
     store
-        .edit_text(&collections_path(), &edit)
+        .edit_text(&collections_path(), &edit, Writer::Other)
         .await
         .map_err(|e| refusal(&refused, e))?;
     // The merge edit was the commit point (Appendix E): the entry leaves the trash after it,

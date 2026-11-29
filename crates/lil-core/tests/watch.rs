@@ -20,7 +20,7 @@ use lil_core::events::EventBus;
 use lil_core::index::FileState;
 use lil_core::pipeline::asset_detail;
 use lil_core::state::StateRegistry;
-use lil_core::store::{Expect, FailPoints, StoreError, WsPath};
+use lil_core::store::{Expect, FailPoints, StoreError, Writer, WsPath};
 use lil_core::watch::{CLAIM_WINDOW, WatchConfig, Watcher};
 use lil_core::workspace::{OpenWorkspace, WorkspaceHub, WorkspaceRef};
 use lil_platform::fs::{Probe, Share, SystemProbe};
@@ -365,6 +365,7 @@ async fn outside_edit_to_candidate_or_sealed_file_is_recorded_never_overwritten(
             &p(CANDIDATE),
             b"the core's".to_vec(),
             Expect::Hash(CANDIDATE_SHA256.into()),
+            Writer::Other,
         )
         .await;
     assert!(
@@ -454,10 +455,14 @@ async fn invalid_manifest_is_needs_repair_and_edits_refuse() {
     let refused = core
         .open
         .store
-        .edit_manifest(&p(LAMP_MANIFEST), &|m| {
-            m.push("human_edits", json!({"path": "x", "sha256": SEALED_SHA256}))
-                .map_err(|e| StoreError::manifest_edit(&p(LAMP_MANIFEST), &e))
-        })
+        .edit_manifest(
+            &p(LAMP_MANIFEST),
+            &|m| {
+                m.push("human_edits", json!({"path": "x", "sha256": SEALED_SHA256}))
+                    .map_err(|e| StoreError::manifest_edit(&p(LAMP_MANIFEST), &e))
+            },
+            Writer::Other,
+        )
         .await;
     let error = refused
         .map(|_| ())
@@ -516,6 +521,7 @@ async fn index_lock_pauses_store_writes_until_the_rescan() {
                     &p("notes/after_git.txt"),
                     b"after git".to_vec(),
                     Expect::New,
+                    Writer::Other,
                 )
                 .await;
             // What was published when the write came back.
@@ -818,7 +824,12 @@ async fn checkout_of_3000_files_overflows_then_rescans_without_false_human_edits
     }
     core.open
         .store
-        .write(&p("notes/after.txt"), b"after".to_vec(), Expect::New)
+        .write(
+            &p("notes/after.txt"),
+            b"after".to_vec(),
+            Expect::New,
+            Writer::Other,
+        )
         .await
         .expect("a write after the checkout");
 }
@@ -1599,6 +1610,7 @@ async fn an_agent_edit_is_never_overwritten() {
             &p(CANDIDATE),
             b"the core's".to_vec(),
             Expect::Hash(CANDIDATE_SHA256.into()),
+            Writer::Other,
         )
         .await;
     assert!(
@@ -1964,4 +1976,83 @@ async fn a_given_up_parked_read_drops_its_reporter() {
     assert_eq!(edits.len(), 1, "{edits:?}");
     assert_eq!(edits[0]["sha256"], sha256_bytes(yours));
     assert!(edits[0].get("actor").is_none(), "still yours: {edits:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Instruction-file names (CORE-040; P4b-R29).
+// ---------------------------------------------------------------------------------------------
+
+/// The `instruction_file` events published on `workspace` so far, as `(path, change)`.
+async fn instruction_events(core: &Core) -> Vec<(String, String)> {
+    core.published("workspace")
+        .await
+        .into_iter()
+        .filter(|e| e["kind"] == "instruction_file")
+        .map(|e| {
+            (
+                e["path"].as_str().unwrap_or_default().to_string(),
+                e["change"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// An outside change to an instruction-named path is published on `workspace` as
+/// `{kind: "instruction_file", path, change}`; the suite's own write of one, a path in `.git/`
+/// and any other file are not.
+#[tokio::test(flavor = "multi_thread")] // spec: CORE-040
+async fn the_watcher_reports_an_outside_change_to_one() {
+    let core = Core::fixture(fast()).await;
+    core.fence().await;
+    write_file(&core.path("CLAUDE.md"), b"# outside\n");
+    write_file(&core.path("notes/.claude/settings.json"), b"{}\n");
+    write_file(&core.path("notes/plain.md"), b"plain\n");
+    write_file(&core.path(".git/CLAUDE.md"), b"# git's\n");
+    core.fence().await;
+    let seen = instruction_events(&core).await;
+    for path in ["CLAUDE.md", "notes/.claude/settings.json"] {
+        assert!(
+            seen.iter().any(|(p, c)| p == path && c == "created"),
+            "{path}: {seen:?}"
+        );
+    }
+    assert!(
+        seen.iter()
+            .all(|(p, _)| p == "CLAUDE.md" || p == "notes/.claude/settings.json"),
+        "{seen:?}"
+    );
+
+    edit_outside(&core.path("CLAUDE.md"), b"# edited outside\n");
+    core.fence().await;
+    let seen = instruction_events(&core).await;
+    assert!(
+        seen.iter()
+            .any(|(p, c)| p == "CLAUDE.md" && c == "modified"),
+        "{seen:?}"
+    );
+
+    delete_outside(&core.path("notes/.claude/settings.json"));
+    core.fence().await;
+    let seen = instruction_events(&core).await;
+    assert!(
+        seen.iter()
+            .any(|(p, c)| p == "notes/.claude/settings.json" && c == "deleted"),
+        "{seen:?}"
+    );
+
+    // Your own write through the store is no outside change.
+    let before = instruction_events(&core).await.len();
+    core.open
+        .store
+        .write(
+            &p("notes/AGENTS.md"),
+            b"# mine\n".to_vec(),
+            Expect::New,
+            lil_core::store::Writer::Owner,
+        )
+        .await
+        .expect("your own write");
+    core.fence().await;
+    let seen = instruction_events(&core).await;
+    assert_eq!(seen.len(), before, "{seen:?}");
 }

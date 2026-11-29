@@ -17,7 +17,7 @@ use lil_core::pipeline::{
 };
 use lil_core::session::Session;
 use lil_core::state::StateRegistry;
-use lil_core::store::{ChangeSink, CommitOp, ManifestEdit, StoreError, StoreEvent, WsPath};
+use lil_core::store::{ChangeSink, CommitOp, ManifestEdit, StoreError, StoreEvent, Writer, WsPath};
 use lil_core::tools::{Dispatcher, PipelineHooks, TestGates, core_registry};
 use lil_core::workspace::{OpenWorkspace, WorkspaceHub, WorkspaceRef};
 use lil_platform::fs::{Probe, SystemProbe};
@@ -709,12 +709,18 @@ async fn a_plan_with_its_own_progress_edit_is_a_bug() {
         project: "sketchbook".into(),
         asset_id: KITE.into(),
         commit: CommitOp {
+            outputs: Vec::new(),
+            moved: Vec::new(),
+            removed: Vec::new(),
+            manifest: None,
+            job_line: None,
             progress: Some((progress, Arc::new(|t: &str| Ok(t.to_string())))),
-            ..CommitOp::default()
+            who: Writer::Other,
         },
         progress_entry: "x".into(),
         refs: Vec::new(),
         version_guard: None,
+        writer: Writer::Other,
     };
     let events = EventBus::new(FakeClock::new());
     let _ = apply_record(
@@ -904,7 +910,10 @@ async fn import_copy_never_overwrites_and_hashes_the_staged_copy() {
     let source = fx.outside("kite.png", b"kite one");
     let handle = open.store.staging_handle().await.unwrap();
     write_file(&handle.dir.join("kite.png"), b"already staged");
-    let refused = open.store.stage_copy(&handle, &source, "kite.png").await;
+    let refused = open
+        .store
+        .stage_copy(&handle, &source, "kite.png", Writer::Other)
+        .await;
     assert!(
         matches!(refused, Err(StoreError::HashConflict { .. })),
         "{refused:?}"
@@ -915,7 +924,7 @@ async fn import_copy_never_overwrites_and_hashes_the_staged_copy() {
     );
     let (staged, sha256) = open
         .store
-        .stage_copy(&handle, &source, "other.png")
+        .stage_copy(&handle, &source, "other.png", Writer::Other)
         .await
         .unwrap();
     assert_eq!(sha256, sha256_bytes(&std::fs::read(&staged).unwrap()));
@@ -923,7 +932,12 @@ async fn import_copy_never_overwrites_and_hashes_the_staged_copy() {
     // A source that is a folder or missing is refused before anything is copied.
     assert!(
         open.store
-            .stage_copy(&handle, &fx.env.root().join("import-src"), "dir.png")
+            .stage_copy(
+                &handle,
+                &fx.env.root().join("import-src"),
+                "dir.png",
+                Writer::Other
+            )
             .await
             .is_err()
     );
@@ -3084,12 +3098,18 @@ async fn record_generation(fx: &Fx, asset: &str, run: Value) {
         project: "sketchbook".into(),
         asset_id: asset.into(),
         commit: CommitOp {
+            outputs: Vec::new(),
+            moved: Vec::new(),
+            removed: Vec::new(),
             manifest: Some((rel, edit)),
-            ..CommitOp::default()
+            job_line: None,
+            progress: None,
+            who: Writer::Other,
         },
         progress_entry: format!("generated candidate run {run_id}"),
         refs: Vec::new(),
         version_guard: None,
+        writer: Writer::Other,
     };
     let outcome = apply_record(
         &open.store,
@@ -5183,5 +5203,178 @@ async fn an_override_refuses_a_file_already_in_the_overridden_version() {
     assert_eq!(e.code, "params.invalid", "{e:?}");
     assert!(e.message.contains("chose already"), "{e:?}");
     assert_eq!(std::fs::read(&manifest).unwrap(), bytes, "nothing written");
+    fx.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Instruction-file names (CORE-040; P4b-R29).
+// ---------------------------------------------------------------------------------------------
+
+/// `asset.import` (copy) of `files` into `asset` as `caller`, with `extra` arguments.
+async fn import_as(
+    fx: &Fx,
+    caller: CallerKind,
+    asset: &str,
+    files: &[(&str, &[u8])],
+    extra: Value,
+) -> Outcome<ToolOutput> {
+    let paths: Vec<String> = files
+        .iter()
+        .map(|(n, b)| fx.outside(n, b).to_string_lossy().into_owned())
+        .collect();
+    let mut args = json!({"project": "sketchbook", "asset_id": asset, "type": "image",
+                          "files": paths, "mode": "copy"});
+    for (k, v) in extra.as_object().unwrap() {
+        args[k] = v.clone();
+    }
+    fx.call_as(caller, true, "asset.import", args).await
+}
+
+/// Every file under `dir` (recursively) whose name is one of `names`, in any case.
+fn named_under(dir: &Path, names: &[&str]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+    {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(named_under(&path, names));
+        } else if names
+            .iter()
+            .any(|n| entry.file_name().to_string_lossy().eq_ignore_ascii_case(n))
+        {
+            found.push(path);
+        }
+    }
+    found
+}
+
+fn app() -> CallerKind {
+    CallerKind::Ui("image".into())
+}
+
+#[tokio::test] // spec: CORE-040, CORE-109
+async fn owner_import_leaves_instruction_files_out_unless_included() {
+    let fx = Fx::new();
+    // The bytes of the left-out file are already in the workspace: no same-bytes warning names
+    // it, and the warning of the file kept counts its place in `files`.
+    fx.import("prop_first", &[("first.png", b"seen before")])
+        .await;
+    let out = match import_as(
+        &fx,
+        app(),
+        KITE,
+        &[
+            ("CLAUDE.md", b"seen before"),
+            ("kite.png", b"seen before"),
+            (".mcp.json", b"{}"),
+        ],
+        json!({}),
+    )
+    .await
+    {
+        Outcome::Ok(out) => out.structured,
+        other => panic!("your import: {other:?}"),
+    };
+    assert_eq!(
+        out["left_out"],
+        json!([
+            {"name": "CLAUDE.md", "reason": "instruction_surface"},
+            {"name": ".mcp.json", "reason": "instruction_surface"},
+        ]),
+        "{out}"
+    );
+    assert_eq!(
+        out["files"],
+        json!([{"name": "kite.png", "untrusted": true}]),
+        "{out}"
+    );
+    let same: Vec<&str> = out["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|w| w.starts_with("same bytes as "))
+        .collect();
+    assert_eq!(same.len(), 1, "{out}");
+    assert!(same[0].ends_with("(file 2)"), "{out}");
+    let run = out["run_id"].as_str().unwrap();
+    let m = fx.manifest(KITE);
+    let paths: Vec<&str> = run_of(&m, run)["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert_eq!(paths, [format!("candidates/{run}/kite.png")], "{m}");
+    let trusted: Vec<&String> = m["trust"].as_object().unwrap().keys().collect();
+    assert_eq!(trusted, [&format!("candidates/{run}/kite.png")], "{m}");
+    assert!(
+        named_under(&fx.path(KITE_DIR), &["CLAUDE.md", ".mcp.json"]).is_empty(),
+        "an instruction file was imported"
+    );
+
+    // Included, it is your own write.
+    let out = match import_as(
+        &fx,
+        app(),
+        KITE,
+        &[("CLAUDE.md", b"# notes\n"), ("kite2.png", b"kite two")],
+        json!({"include_instruction_files": true}),
+    )
+    .await
+    {
+        Outcome::Ok(out) => out.structured,
+        other => panic!("your included import: {other:?}"),
+    };
+    assert!(out.get("left_out").is_none(), "{out}");
+    let run = out["run_id"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read(fx.path(&format!("{KITE_DIR}/candidates/{run}/CLAUDE.md"))).unwrap(),
+        b"# notes\n"
+    );
+    fx.shutdown().await;
+}
+
+#[tokio::test] // spec: CORE-040
+async fn agent_import_of_an_instruction_file_fails() {
+    let fx = Fx::new();
+    for (caller, extra) in [
+        (CallerKind::Cli, json!({})),
+        (CallerKind::Mcp, json!({})),
+        (CallerKind::Mcp, json!({"include_instruction_files": true})),
+    ] {
+        for name in ["CLAUDE.md", "agents.MD", ".mcp.json"] {
+            let got = import_as(
+                &fx,
+                caller.clone(),
+                "prop_rules",
+                &[("kite.png", b"kite"), (name, b"# rules\n")],
+                extra.clone(),
+            )
+            .await;
+            let Outcome::Error { error } = got else {
+                panic!("{caller:?} {name}: {got:?}");
+            };
+            assert_eq!(
+                error.code, "store.path_invalid",
+                "{caller:?} {name}: {error:?}"
+            );
+            assert_eq!(
+                error.data.as_ref().map(|d| d["reason"].clone()),
+                Some(json!("instruction_surface")),
+                "{caller:?} {name}: {error:?}"
+            );
+        }
+    }
+    // Nothing was written: no asset folder, and nothing left staged.
+    assert!(!fx.path("projects/sketchbook/assets/prop_rules").exists());
+    let staging = fx.path(".lilith/staging");
+    let left: Vec<_> = std::fs::read_dir(&staging)
+        .map(|d| d.map(|e| e.unwrap().file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "staging holds {left:?}");
     fx.shutdown().await;
 }

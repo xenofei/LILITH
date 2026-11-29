@@ -38,7 +38,7 @@ use super::resolve::Resolver;
 use super::{ProjectFile, read_project};
 use crate::graph::is_stale;
 use crate::index::{Index, IndexError};
-use crate::store::{Store, StoreError, WsPath};
+use crate::store::{Store, StoreError, Writer, WsPath};
 use crate::workspace::OpenWorkspace;
 
 fn index_error(e: &IndexError) -> StoreError {
@@ -350,20 +350,24 @@ pub async fn apply_staleness(
         let did = marked.clone();
         let (after, _written) = ws
             .store
-            .edit_manifest(&rel, &move |m: &mut Manifest| {
-                did.store(false, Ordering::SeqCst);
-                if manifest_sha256(m) != planned {
-                    return Ok(());
-                }
-                let ev = StatusEvent::MarkStale;
-                let by = StatusBy::Core;
-                if change_status(m, &ev, by, None, Some(reason.clone()), &utc).is_err() {
-                    return Ok(());
-                }
-                m.set("status_reason", Value::from(note.as_str()));
-                did.store(true, Ordering::SeqCst);
-                Ok(())
-            })
+            .edit_manifest(
+                &rel,
+                &move |m: &mut Manifest| {
+                    did.store(false, Ordering::SeqCst);
+                    if manifest_sha256(m) != planned {
+                        return Ok(());
+                    }
+                    let ev = StatusEvent::MarkStale;
+                    let by = StatusBy::Core;
+                    if change_status(m, &ev, by, None, Some(reason.clone()), &utc).is_err() {
+                        return Ok(());
+                    }
+                    m.set("status_reason", Value::from(note.as_str()));
+                    did.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+                Writer::Other,
+            )
             .await?;
         if marked.load(Ordering::SeqCst) {
             let approved = after.view().approved_version;
