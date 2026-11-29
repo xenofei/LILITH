@@ -44,6 +44,7 @@ use lil_protocol::codes::{
     TRASH_RESTORE_CONFLICT, TRASH_UNKNOWN, VERSION_EXISTS, WORKSPACE_READ_ONLY,
     YAML_UNSUPPORTED_EDIT,
 };
+use lil_schema::paths::check_component;
 use lil_schema::{EditError, Manifest, YamlEdit, YamlEditError, sha256_hex};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -2810,6 +2811,24 @@ impl Store {
                 .await
                 .map_err(|e| StoreError::io(&rel, &e))?
         };
+        // A row whose target the store wouldn't write (it never journals one): nothing is
+        // restored onto it; its backups are set aside and the row cleared (audit H-2).
+        if let Err(problem) = check_component(&name) {
+            tracing::warn!(path = %rel, why = %problem, "a pending row's target is no name the store writes; its backups are set aside");
+            for backup in backups {
+                let kept = self
+                    .move_aside(&backup, &dir, &name)
+                    .await
+                    .map_err(|e| StoreError::io(&rel, &e))?;
+                report.conflicts_kept.push(kept);
+            }
+            self.state
+                .finish_pending(rel.as_str(), None)
+                .await
+                .map_err(|e| StoreError::state(&rel, &e))?;
+            report.pending_resolved.push(rel);
+            return Ok(());
+        }
 
         // 1. The core's own new bytes in a backup are removed (but never the last copy of the
         // content while the target is missing).
@@ -2930,19 +2949,30 @@ impl Store {
         report: &mut RecoveryReport,
     ) -> Result<(), StoreError> {
         let rel = self.rel_of(target);
+        // No row journalled this backup, so whoever left it chose its target. A name the store
+        // wouldn't write (`check_component`: Win32 would open `CLAUDE.md ` as `CLAUDE.md`),
+        // and, when the target is missing, a path it wouldn't write for anyone but you
+        // (`writable` on it and its long form: an instruction name, a sealed folder) is set
+        // aside, never restored or removed (CORE-040; P4b-R29, audit H-1, H-2).
+        let refused = match check_component(name) {
+            Err(problem) => Some(problem.to_string()),
+            Ok(()) if self.path_exists(target).await => None,
+            Ok(()) => self
+                .writable_on_disk(&rel, Writer::Other)
+                .await
+                .err()
+                .map(|e| e.to_string()),
+        };
+        if let Some(why) = refused {
+            tracing::warn!(backup = %backup.display(), path = %rel, why = %why, "a backup whose target the store wouldn't write is set aside, not restored");
+            let kept = self
+                .move_aside(backup, dir, name)
+                .await
+                .map_err(|e| StoreError::io(&rel, &e))?;
+            report.conflicts_kept.push(kept);
+            return Ok(());
+        }
         if !self.path_exists(target).await {
-            // No row journalled this backup, so whoever left it chose its target: an
-            // instruction name (its long form too) is set aside, never restored (CORE-040;
-            // P4b-R29, audit H-1).
-            if let Err(e) = self.instruction_on_disk(&rel, Writer::Other).await {
-                tracing::warn!(backup = %backup.display(), path = %rel, error = %e, "a backup of an instruction-file name is set aside, not restored");
-                let kept = self
-                    .move_aside(backup, dir, name)
-                    .await
-                    .map_err(|e| StoreError::io(&rel, &e))?;
-                report.conflicts_kept.push(kept);
-                return Ok(());
-            }
             let (from, to) = (backup.to_path_buf(), target.to_path_buf());
             match self
                 .fs_retry(None, move || fsops::move_new(&from, &to))

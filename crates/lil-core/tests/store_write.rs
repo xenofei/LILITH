@@ -3320,3 +3320,79 @@ async fn recover_sets_aside_a_loose_backup_under_a_short_name_of_an_instruction_
         "{report:?}"
     );
 }
+
+/// Backup names whose target ends in a space or a dot, which Win32 opens without them (audit
+/// H-2): `CLAUDE.md `, `AGENTS.md.`, `.mcp.json. `, and a backup of such a backup.
+const TRAILING_SHAPED: [(&str, &str); 4] = [
+    (".CLAUDE.md .lil-bak-1-1", "CLAUDE.md "),
+    (".AGENTS.md..lil-bak-1-2", "AGENTS.md."),
+    ("..mcp.json. .lil-bak-1-3", ".mcp.json. "),
+    (
+        "..CLAUDE.local.md .lil-bak-1-5.lil-bak-2-2",
+        ".CLAUDE.local.md .lil-bak-1-5",
+    ),
+];
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn agent_writes_of_store_names_for_trailing_spellings_are_refused() {
+    let ws = workspace();
+    let store = ws.plain();
+    for (name, _) in TRAILING_SHAPED {
+        let rel = format!("notes/{name}");
+        let got = store
+            .write(&p(&rel), b"# rules\n".to_vec(), Expect::New, Writer::Other)
+            .await;
+        assert_instruction_refusal(got, &rel, name);
+        assert!(!ws.file(&rel).exists(), "{rel} was written");
+    }
+}
+
+/// Recovery restores a loose backup only onto a target the store would write (audit H-2):
+/// one whose target ends in a space or a dot is set aside, never restored or deleted, whether
+/// it names an instruction file or `kite.png `; an ordinary one is restored.
+#[tokio::test(start_paused = true)] // spec: CORE-040, CORE-038
+async fn recover_sets_aside_a_loose_backup_whose_target_the_store_would_not_write() {
+    let ws = workspace();
+    let mut planted: Vec<(&str, &str)> = TRAILING_SHAPED.to_vec();
+    planted.push((".kite.png .lil-bak-1-4", "kite.png "));
+    for (name, _) in &planted {
+        write_file(&ws.file(&format!("notes/{name}")), name.as_bytes());
+    }
+    write_file(&ws.file("notes/.plain.txt.lil-bak-1-1"), b"plain");
+
+    let report = ws.plain().recover().await.expect("recover");
+    assert_eq!(
+        report.backups_restored,
+        [p("notes/.plain.txt.lil-bak-1-1")],
+        "{report:?}"
+    );
+    let names = ws.names("notes");
+    for gone in [
+        "CLAUDE.md",
+        "AGENTS.md",
+        ".mcp.json",
+        "CLAUDE.local.md",
+        "kite.png",
+    ] {
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(gone)),
+            "{gone} was restored: {names:?}"
+        );
+    }
+    for (name, target) in &planted {
+        assert!(!names.iter().any(|n| n == name), "{name} stays: {names:?}");
+        let kept: Vec<&WsPath> = report
+            .conflicts_kept
+            .iter()
+            .filter(|k| {
+                k.as_str()
+                    .starts_with(&format!("notes/{target}.lil-conflict-"))
+            })
+            .collect();
+        assert_eq!(kept.len(), 1, "{target:?}: {report:?}");
+        assert_eq!(ws.read(kept[0].as_str()), name.as_bytes(), "{target:?}");
+    }
+    assert_eq!(report.conflicts_kept.len(), planted.len(), "{report:?}");
+}

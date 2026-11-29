@@ -146,14 +146,17 @@ pub fn is_instruction_name(component: &str) -> bool {
 /// standing for one (`.CLAUDE.md.lil-bak-1-1`, `CLAUDE.md.lil-conflict-<utc>`, the legacy
 /// `.ww-` forms, a backup of such a backup), read by recovery's own parser (`write::stood_for`):
 /// recovery would restore such a backup as the instruction file (CORE-040; P4b-R29, audit
-/// H-1). A store-shaped name of any other file isn't one.
+/// H-1). Each name, the component and every target on the way, is compared as Win32 opens it
+/// ([`win32_name`], as the workspace-folder check does), so `.CLAUDE.md .lil-bak-1-1` is one
+/// too (audit H-2). A store-shaped name of any other file isn't one.
 pub fn names_instruction(component: &str) -> bool {
     let mut name = component.to_string();
     loop {
-        if is_instruction_name(&name) {
+        let opened = win32_name(&name);
+        if is_instruction_name(opened) {
             return true;
         }
-        match super::write::stood_for(&name) {
+        match super::write::stood_for(opened) {
             Some(target) => name = target,
             None => return false,
         }
@@ -537,6 +540,15 @@ mod tests {
             "AGENTS.md.ww-conflict-20270101T000000Z-2",
             "..CLAUDE.md.lil-bak-1-1.lil-bak-2-2",
             ".CLAUDE.md.lil-conflict-x.lil-bak-1-1",
+            // Win32 opens a target with trailing dots and spaces without them (audit H-2).
+            ".CLAUDE.md .lil-bak-1-1",
+            ".AGENTS.md..lil-bak-1-2",
+            "..mcp.json. .lil-bak-1-3",
+            "..CLAUDE.local.md .lil-bak-1-5.lil-bak-2-2",
+            ".CLAUDE.md. .lil-tmp-1-1",
+            "CLAUDE.md .lil-conflict-20270101T000000Z",
+            ".CLAUDE.md.lil-bak-1-1.",
+            ".CLAUDE.md.lil-bak-1-1::$DATA",
         ] {
             assert!(names_instruction(name), "{name}");
         }

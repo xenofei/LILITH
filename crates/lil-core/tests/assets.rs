@@ -5391,6 +5391,8 @@ async fn agent_import_of_a_store_name_for_an_instruction_file_fails() {
         "..mcp.json.ww-bak-2-3",
         ".AGENTS.md.lil-tmp-1-1",
         "CLAUDE.md.lil-conflict-20270101T000000Z",
+        // A target with a trailing space, which Win32 opens as `CLAUDE.md` (audit H-2).
+        ".CLAUDE.md .lil-bak-1-1",
     ] {
         let got = import_as(
             &fx,
