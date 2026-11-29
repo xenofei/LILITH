@@ -88,7 +88,7 @@ use crate::store::versions::SNAPSHOT;
 use crate::store::write::Expect;
 use crate::store::{
     DOCTOR_EXEMPT_PATH, Store, StoreError, Writer, WsPath, fsops, instruction_component,
-    is_instruction_name, path_key,
+    names_instruction, path_key,
 };
 use crate::workspace::OpenWorkspace;
 
@@ -1424,8 +1424,9 @@ async fn instruction_check(open: &OpenWorkspace) -> Option<DoctorCheck> {
     }
 }
 
-/// Every workspace-relative path under `root` with an instruction-named component
-/// ([`is_instruction_name`]): files, links (never followed) and empty folders, sorted, except
+/// Every workspace-relative path under `root` with an instruction-named component, or the
+/// store's own name for one ([`names_instruction`]): files, links (never followed) and empty
+/// folders, sorted, except
 /// [`DOCTOR_EXEMPT_PATH`] and anything in a `.git` folder. A folder below the root that can't
 /// be read is logged and left out; the root itself is an error.
 fn instruction_paths(root: &Path) -> std::io::Result<Vec<String>> {
@@ -1449,7 +1450,7 @@ fn instruction_paths(root: &Path) -> std::io::Result<Vec<String>> {
                 continue;
             }
             let rel = format!("{prefix}{own}");
-            let here = inside || is_instruction_name(&own);
+            let here = inside || names_instruction(&own);
             match entry.file_type() {
                 Ok(kind) if kind.is_dir() => {
                     folders.push((format!("{rel}/"), folder.join(entry.file_name()), here));

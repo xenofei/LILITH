@@ -696,3 +696,40 @@ fn doctor_warns_about_a_workspace_folder_under_an_instruction_name() {
     let long = long.strip_prefix(r"\\?\").unwrap_or(&long);
     assert!(detail.contains(long), "the folder isn't named: {detail}");
 }
+
+/// The store's own name for an instruction file is listed as one; another file's isn't (audit
+/// H-1, follow-up). A backup planted before the open is set aside by recovery as a conflict
+/// copy, which is listed; one planted while the workspace is open is listed as it is.
+#[test] // spec: CORE-040
+fn doctor_lists_a_store_name_for_an_instruction_file() {
+    let env = TestEnv::new();
+    let ws = git_fixture(&env, "instructions");
+    write_file(
+        &file(&ws, "notes/.CLAUDE.md.lil-bak-1-1"),
+        b"# planted
+",
+    );
+    write_file(
+        &file(&ws, "notes/.kite.png.lil-bak-1-1"),
+        b"kite
+",
+    );
+    let _core = core(&env);
+    let mut pipe = session(&env, &ws);
+    let checks = all_checks(&mut pipe, false);
+    let (state, detail) = check(&checks, "instruction.files");
+    assert_eq!(state, "info", "{detail}");
+    assert!(detail.starts_with("1 "), "{detail}");
+    assert!(detail.contains("notes/CLAUDE.md.lil-conflict-"), "{detail}");
+
+    write_file(
+        &file(&ws, "notes/.AGENTS.md.lil-bak-2-2"),
+        b"# planted
+",
+    );
+    let checks = all_checks(&mut pipe, false);
+    let (_, detail) = check(&checks, "instruction.files");
+    assert!(detail.starts_with("2 "), "{detail}");
+    assert!(detail.contains("notes/.AGENTS.md.lil-bak-2-2"), "{detail}");
+    assert!(!detail.contains("kite.png"), "{detail}");
+}
