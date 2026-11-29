@@ -3960,3 +3960,72 @@ async fn an_agents_job_leaves_an_instruction_named_output_in_comfyui() {
         "ComfyUI's copy stays"
     );
 }
+
+/// A retry keeps the writer of the job it retries (audit L-2): your retry of an agent's job
+/// re-runs the agent's arguments, so an instruction-named output is still left in ComfyUI with
+/// the warning, as in the agent's own job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-040, ARCH-060
+async fn your_retry_of_an_agents_job_keeps_the_agents_writer() {
+    let env = TestEnv::new();
+    let fake = FakeComfy::start();
+    attach(&env, &fake);
+    let rig = Rig::new(&env);
+    let spec = || {
+        prompt_spec(
+            tiny_args(1),
+            Priority::Agent,
+            "test",
+            None,
+            DEFAULT_EXPECTED_SECS,
+        )
+    };
+    fake.report_extra_output("CLAUDE.md", true);
+    let agent = rig.caller_as(CallerKind::Mcp);
+    let original = rig.jobs.submit(&agent, spec()).await.unwrap().job_id;
+    let (done, ended) = rig
+        .jobs
+        .wait(&agent, &JobId(original.clone()), DEADLINE)
+        .await
+        .unwrap();
+    assert!(ended, "the agent's job did not end: {done:?}");
+
+    // Your retry, as `job.retry` submits it.
+    fake.report_extra_output("CLAUDE.md", true);
+    let mut you = rig.caller_as(CallerKind::Ui("image".into()));
+    you.retry_of = Some(JobId(original.clone()));
+    let retry = rig.jobs.submit(&you, spec()).await.unwrap().job_id;
+    let (done, ended) = rig
+        .jobs
+        .wait(&you, &JobId(retry.clone()), DEADLINE)
+        .await
+        .unwrap();
+    assert!(ended, "the retry did not end: {done:?}");
+    assert_eq!(done.status, JobStatus::Succeeded, "{done:?}");
+    let result = done.result.unwrap();
+    let names: Vec<String> = result
+        .artifacts
+        .iter()
+        .map(|a| {
+            Path::new(&a.path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert!(!names.iter().any(|n| n == "CLAUDE.md"), "{names:?}");
+    let warnings: Vec<&str> = result.structured["warnings"]
+        .as_array()
+        .map(|w| w.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|w| w.contains("CLAUDE.md") && w.contains("instruction_surface"))
+            .count(),
+        1,
+        "{warnings:?}"
+    );
+    let cache = env.env.local_dir().join("cache").join("jobs").join(&retry);
+    assert!(!cache.join("CLAUDE.md").is_file(), "the retry staged it");
+}
