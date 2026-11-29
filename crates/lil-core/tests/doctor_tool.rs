@@ -611,6 +611,14 @@ fn doctor_lists_them_except_its_own_root_files() {
     ] {
         write_file(&file(&ws, rel), b"# a file\n");
     }
+    // A link named like instructions is listed; a link to a folder that holds them is not
+    // followed.
+    let elsewhere = env.root().join("elsewhere");
+    write_file(&elsewhere.join("x.txt"), b"x\n");
+    junction(&file(&ws, "notes/.claude"), &elsewhere);
+    let held = env.root().join("held");
+    write_file(&held.join("CLAUDE.md"), b"# held\n");
+    junction(&file(&ws, "notes/linked"), &held);
     let _core = core(&env);
     let mut pipe = session(&env, &ws);
     for fix in [false, true] {
@@ -623,13 +631,22 @@ fn doctor_lists_them_except_its_own_root_files() {
             ".claude/commands/go.md",
             ".trash/2027-01-15/te_00000000000000a1/payload/claude.local.md",
             "CLAUDE.md",
+            "notes/.claude",
             "notes/.mcp.json",
             "notes/Agents.MD",
             "projects/sketchbook/.claude/settings.json",
         ] {
             assert!(detail.contains(listed), "{listed}: {detail}");
         }
-        assert!(detail.starts_with("6 "), "{detail}");
+        assert!(detail.starts_with("7 "), "{detail}");
+        assert!(
+            !detail.contains("notes/.claude/"),
+            "a link was followed: {detail}"
+        );
+        assert!(
+            !detail.contains("notes/linked"),
+            "a link was followed: {detail}"
+        );
         assert!(!detail.contains(".git/"), "{detail}");
         assert!(!detail.contains("claude_notes"), "{detail}");
         assert!(
@@ -643,4 +660,30 @@ fn doctor_lists_them_except_its_own_root_files() {
         std::fs::read(file(&ws, "CLAUDE.md")).unwrap(),
         b"# a file\n"
     );
+}
+
+/// A junction at `link` to the folder `target` (no privilege needed).
+#[allow(clippy::disallowed_methods)]
+fn junction(link: &Path, target: &Path) {
+    lil_platform::fs::create_junction(link, target)
+        .unwrap_or_else(|e| panic!("cannot create a junction at {}: {e}", link.display()));
+}
+
+/// A workspace registered earlier at a folder with an instruction-named component is still
+/// served, and `instruction.files` warns about it, naming the folder (C-1).
+#[test] // spec: CORE-040
+fn doctor_warns_about_a_workspace_folder_under_an_instruction_name() {
+    let env = TestEnv::new();
+    let ws = env.root().join("someproj").join(".claude").join("rules");
+    write_file(&ws.join("lilith.yaml"), b"name: rules\n");
+    env.register_workspace(&ws, true);
+    let _core = core(&env);
+    let mut pipe = session(&env, &ws);
+    let checks = all_checks(&mut pipe, false);
+    let (state, detail) = check(&checks, "instruction.files");
+    assert_eq!(state, "warning", "{detail}");
+    let long = std::fs::canonicalize(&ws).unwrap();
+    let long = long.to_string_lossy();
+    let long = long.strip_prefix(r"\\?\").unwrap_or(&long);
+    assert!(detail.contains(long), "the folder isn't named: {detail}");
 }

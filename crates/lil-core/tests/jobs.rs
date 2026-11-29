@@ -71,7 +71,7 @@ struct Seen {
 /// that sees its cancel returns: `unknown`, `interrupted`, else the cancelled error), `fail`
 /// (`retryable` on attempts 1–2, `retryable_always`, `disk_full`, `unknown`, `interrupted`),
 /// `record` (leave a candidate-run record plan, its manifest at `record_at` when given, with the
-/// job's writer), `in_engine: true` (the attempt shows
+/// job's writer, or `Writer::Owner` with `record_as_owner: true`), `in_engine: true` (the attempt shows
 /// `queued_in_engine` first), `external_id` (the engine id it persists first), `progress_on`
 /// (a gate: once it opens, a gated attempt reports one progress), `structured` (an object
 /// whose keys join the result's `structured`).
@@ -192,11 +192,16 @@ impl TestHandler {
             _ => {}
         }
         let record_at = args.get("record_at").and_then(Value::as_str);
+        let writer = if args.get("record_as_owner") == Some(&Value::Bool(true)) {
+            Writer::Owner
+        } else {
+            job.writer
+        };
         let record = args
             .get("record")
             .and_then(Value::as_bool)
             .unwrap_or(false)
-            .then(|| record_plan(record_at, job.writer));
+            .then(|| record_plan(record_at, writer));
         let mut structured = json!({"ran": job.attempt});
         if let Some(Value::Object(extra)) = args.get("structured") {
             for (k, v) in extra {
@@ -1683,6 +1688,42 @@ async fn a_job_submitted_from_the_app_completes_with_the_owners_writer() {
     let end = fx.finished(&job.job_id).await;
     assert_eq!(end.status, JobStatus::Succeeded, "{end:?}");
     assert!(target.is_file(), "your job's Record step wrote it");
+    fx.shutdown().await;
+}
+
+/// A handler can't write for anyone but the caller that submitted the job: a plan that says
+/// `Writer::Owner` in an agent's job is recorded with the agent's writer, and refused (M-2).
+#[tokio::test] // spec: CORE-040, CORE-015
+async fn a_handler_that_claims_the_owners_writer_is_overridden() {
+    let fx = Fx::workspace().await;
+    let at = "projects/sketchbook/.claude/jobrec.manifest.json";
+    let target = fx
+        .ws
+        .as_ref()
+        .unwrap()
+        .join(r"projects\sketchbook\.claude\jobrec.manifest.json");
+    let job = fx
+        .jobs
+        .submit(
+            &fx.ctx_as(CallerKind::Mcp, None, "t_agent"),
+            spec(
+                Lane::Cpu,
+                Priority::Agent,
+                json!({"record": true, "record_at": at, "record_as_owner": true}),
+            ),
+        )
+        .await
+        .unwrap();
+    let end = fx.finished(&job.job_id).await;
+    assert_eq!(end.status, JobStatus::Failed, "{end:?}");
+    let error = end.error.expect("an error");
+    assert_eq!(error.code, "store.path_invalid", "{error:?}");
+    assert_eq!(
+        error.data.as_ref().map(|d| d["reason"].clone()),
+        Some(json!("instruction_surface")),
+        "{error:?}"
+    );
+    assert!(!target.exists());
     fx.shutdown().await;
 }
 

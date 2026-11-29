@@ -1093,11 +1093,17 @@ fn instruction_files(
         });
     }
     if kept.files.is_empty() {
-        return Err(invalid(
+        let mut error = invalid(
             ctx,
-            "every file is named like Claude Code's instructions or settings, so all were left              out; import them with include_instruction_files: true"
+            "every file is named like Claude Code's instructions or settings, so all were left \
+             out; import them again with include_instruction_files: true"
                 .to_string(),
-        ));
+        );
+        error.data = Some(json!({
+            "reason": "instruction_surface",
+            "left_out": kept.left_out,
+        }));
+        return Err(error);
     }
     Ok(kept)
 }

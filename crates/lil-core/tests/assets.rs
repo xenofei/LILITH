@@ -5378,3 +5378,135 @@ async fn agent_import_of_an_instruction_file_fails() {
     assert!(left.is_empty(), "staging holds {left:?}");
     fx.shutdown().await;
 }
+
+/// Your import whose every file is left out answers `params.invalid` with the files left out
+/// in `data`, on one line, and writes nothing (I-1).
+#[tokio::test] // spec: CORE-040
+async fn owner_import_of_only_instruction_files_answers_what_was_left_out() {
+    let fx = Fx::new();
+    let got = import_as(
+        &fx,
+        app(),
+        "prop_only_rules",
+        &[("CLAUDE.md", b"# rules\n"), (".mcp.json", b"{}")],
+        json!({}),
+    )
+    .await;
+    let Outcome::Error { error } = got else {
+        panic!("{got:?}");
+    };
+    assert_eq!(error.code, "params.invalid", "{error:?}");
+    assert_eq!(
+        error.data,
+        Some(json!({
+            "reason": "instruction_surface",
+            "left_out": [
+                {"name": "CLAUDE.md", "reason": "instruction_surface"},
+                {"name": ".mcp.json", "reason": "instruction_surface"},
+            ],
+        })),
+        "{error:?}"
+    );
+    assert!(
+        !error.message.contains("  ") && !error.message.contains('\n'),
+        "{:?}",
+        error.message
+    );
+    assert!(
+        error.message.contains("include_instruction_files: true"),
+        "{:?}",
+        error.message
+    );
+    assert!(
+        !fx.path("projects/sketchbook/assets/prop_only_rules")
+            .exists()
+    );
+    let left: Vec<_> = std::fs::read_dir(fx.path(".lilith/staging"))
+        .map(|d| d.map(|e| e.unwrap().file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "staging holds {left:?}");
+    fx.shutdown().await;
+}
+
+/// `got` is `workspace.path_invalid` for a folder under an instruction name, naming `path`.
+fn assert_instruction_folder_refused(got: Outcome<ToolOutput>, path: &Path, what: &str) {
+    let Outcome::Error { error } = got else {
+        panic!("{what}: {got:?}");
+    };
+    assert_eq!(error.code, "workspace.path_invalid", "{what}: {error:?}");
+    let data = error.data.clone().unwrap_or_default();
+    assert_eq!(data["reason"], "instruction_surface", "{what}: {error:?}");
+    assert_eq!(
+        data["path"],
+        json!(path.to_str().unwrap()),
+        "{what}: {error:?}"
+    );
+}
+
+/// `workspace.create` and `workspace.set_default` refuse a folder with an instruction-named
+/// component for every caller, the app's included, as given and in its 8.3 form; nothing is
+/// created and nothing is registered (C-1).
+#[tokio::test] // spec: CORE-040
+async fn workspace_tools_refuse_a_folder_under_an_instruction_name_for_every_caller() {
+    let fx = Fx::new();
+    let claude = fx.env.root().join("someproj").join(".claude");
+    let ready = claude.join("ready");
+    write_file(&ready.join("lilith.yaml"), b"name: ready\n");
+    let rules = claude.join("rules");
+    let registry = std::fs::read(fx.env.env.suite_toml()).unwrap();
+    for caller in [CallerKind::Mcp, app(), CallerKind::Cli] {
+        let got = fx
+            .call_as(
+                caller.clone(),
+                false,
+                "workspace.create",
+                json!({"path": rules.to_str().unwrap(), "default": true}),
+            )
+            .await;
+        assert_instruction_folder_refused(got, &rules, &format!("{caller:?} create"));
+        assert!(!rules.exists(), "{caller:?}: the folder was created");
+        let got = fx
+            .call_as(
+                caller.clone(),
+                false,
+                "workspace.set_default",
+                json!({"path": ready.to_str().unwrap()}),
+            )
+            .await;
+        assert_instruction_folder_refused(got, &ready, &format!("{caller:?} set_default"));
+    }
+
+    // The 8.3 form, which only the long form names.
+    let short = lil_platform::fs::short_name(&claude).unwrap();
+    if short.file_name() == claude.file_name() {
+        println!("8.3 names are off on this volume: the short-name cases are skipped");
+    } else {
+        let short_rules = short.join("rules");
+        let got = fx
+            .call_as(
+                CallerKind::Mcp,
+                false,
+                "workspace.create",
+                json!({"path": short_rules.to_str().unwrap()}),
+            )
+            .await;
+        assert_instruction_folder_refused(got, &short_rules, "8.3 create");
+        assert!(!rules.exists(), "8.3: the folder was created");
+        let short_ready = short.join("ready");
+        let got = fx
+            .call_as(
+                app(),
+                false,
+                "workspace.set_default",
+                json!({"path": short_ready.to_str().unwrap()}),
+            )
+            .await;
+        assert_instruction_folder_refused(got, &short_ready, "8.3 set_default");
+    }
+    assert_eq!(
+        std::fs::read(fx.env.env.suite_toml()).unwrap(),
+        registry,
+        "the registry was changed"
+    );
+    fx.shutdown().await;
+}

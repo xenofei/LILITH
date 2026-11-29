@@ -141,6 +141,18 @@ pub fn is_instruction_name(component: &str) -> bool {
         || ["AGENTS.MD", ".CLAUDE", ".MCP.JSON"].contains(&key.as_str())
 }
 
+/// The first component of the folder path `path` that is an instruction name
+/// ([`is_instruction_name`]), if any: a workspace folder there would put everything the store
+/// writes under it (CORE-040; the workspace tools refuse it, the doctor warns about it).
+pub fn instruction_component(path: &Path) -> Option<String> {
+    path.components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .find(|name| is_instruction_name(name))
+}
+
 /// `store.path_invalid` (reason `instruction_surface`) when `who` may not write `rel`: a
 /// component of it is an instruction name ([`is_instruction_name`]) and `who` isn't `Owner`,
 /// nor `Doctor` at [`DOCTOR_EXEMPT_PATH`] (CORE-040; P4b-R29). Checks the path as given; the

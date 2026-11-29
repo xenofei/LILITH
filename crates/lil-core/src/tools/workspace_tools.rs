@@ -23,7 +23,10 @@
 //!    junction or a short name can lead elsewhere). A refusal at the second check (or a failure
 //!    between the two) removes the folder this call made, if it is still empty
 //!    (`discard_new_folder`); the fail point `workspace.after_create` marks the window.
-//! 2. `workspace.path_invalid`: a file, the install folder or a folder inside it (ARCH-094,
+//! 2. `workspace.path_invalid`: a folder with a component Claude Code loads as instructions
+//!    or settings (`.claude`, `CLAUDE*.md`, `AGENTS.md`, `.mcp.json`; CORE-040), as given and
+//!    in its long form, for every caller (`data.reason: "instruction_surface"`, `data.path`,
+//!    `data.component`); a file, the install folder or a folder inside it (ARCH-094,
 //!    [`refuse_inside`]), or a folder inside another registered workspace.
 //! 3. A folder that holds a workspace file (`names::workspace_file_in`: `lilith.yaml`, or the
 //!    legacy one, R4) is registered only (`created: false`); nothing
@@ -40,7 +43,8 @@
 //! workspace is created and served as one without stable IDs.
 //!
 //! **`workspace.set_default`:** the folder must hold a workspace file (`lilith.yaml`, or the
-//! legacy one). It is registered as the default, the hub re-reads the default,
+//! legacy one), and is refused like `workspace.create`'s under an instruction-named component
+//! (as given and in its long form). It is registered as the default, the hub re-reads the default,
 //! `{kind: "default_changed", id, path}` goes out on the `workspace` topic, and the old default
 //! is let go of: it closes once no call holds it.
 
@@ -63,7 +67,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::registry::{CallCtx, Registry, typed_tool};
-use crate::store::{StoreError, Writer, WsPath, fsops, register_workspace};
+use crate::store::{StoreError, Writer, WsPath, fsops, instruction_component, register_workspace};
 use crate::workspace::{Access, WorkspaceHub, WorkspaceRef};
 
 /// The LILITH module of every product tool: always available, never filtered (CORE-058).
@@ -393,6 +397,27 @@ fn path_invalid(path: &str, why: &str, trace_id: &str) -> ErrorBody {
     error
 }
 
+/// `workspace.path_invalid` (`data.reason: "instruction_surface"`) for a folder `path` (as
+/// given) whose form `checked` has a component Claude Code loads as instructions or settings:
+/// everything the suite writes in the workspace would land under it (CORE-040). `None` for
+/// any other folder. Refused for every caller, the app's included.
+fn instruction_refusal(path: &str, checked: &Path, trace_id: &str) -> Option<ErrorBody> {
+    let component = instruction_component(checked)?;
+    let mut error = path_invalid(
+        path,
+        &format!(
+            "its folder \"{component}\" is one Claude Code loads as instructions or settings, \
+             so nothing the suite writes may go there"
+        ),
+        trace_id,
+    );
+    if let Some(serde_json::Value::Object(data)) = error.data.as_mut() {
+        data.insert("reason".into(), json!("instruction_surface"));
+        data.insert("component".into(), json!(component));
+    }
+    Some(error)
+}
+
 /// `path` made absolute (relative paths are taken from the core's folder).
 fn absolute(path: &str, trace_id: &str) -> Result<PathBuf, ErrorBody> {
     if path.trim().is_empty() {
@@ -639,6 +664,9 @@ async fn create(
     let abs = absolute(&args.path, trace_id)?;
     check_workspace(&abs);
     // 2.
+    if let Some(e) = instruction_refusal(&args.path, &abs, trace_id) {
+        return Err(e);
+    }
     if let Some(why) = refusal(&abs, &t.env) {
         return Err(path_invalid(&args.path, &why, trace_id));
     }
@@ -684,6 +712,11 @@ async fn create(
             return Err(e);
         }
     };
+    // The long form too: an 8.3 short name (`CLAUDE~1`) is only told apart by it.
+    if let Some(e) = instruction_refusal(&args.path, &ws.path, trace_id) {
+        discard_new_folder(&abs, existed);
+        return Err(e);
+    }
     if let Some(why) = refusal(&ws.path, &t.env) {
         discard_new_folder(&abs, existed);
         return Err(path_invalid(&args.path, &why, trace_id));
@@ -746,6 +779,9 @@ async fn set_default(
     let trace_id = ctx.trace_id.as_str();
     let abs = absolute(&args.path, trace_id)?;
     check_workspace(&abs);
+    if let Some(e) = instruction_refusal(&args.path, &abs, trace_id) {
+        return Err(e);
+    }
     if workspace_file_in(&abs).is_none() {
         return Err(path_invalid(
             &args.path,
@@ -754,6 +790,9 @@ async fn set_default(
         ));
     }
     let ws = resolve(&abs, &args.path, trace_id)?;
+    if let Some(e) = instruction_refusal(&args.path, &ws.path, trace_id) {
+        return Err(e);
+    }
     t.hub.refresh_default();
     let old = t.hub.default_ref();
     register_workspace(&t.env, &ws.path, true, t.hub.failpoints())

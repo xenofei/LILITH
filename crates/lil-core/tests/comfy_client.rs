@@ -3876,3 +3876,87 @@ async fn a_restart_holds_a_waiting_retry_only_without_external_side_effects() {
         fake.release(&outside);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Instruction-file names (CORE-040; P4b-R29; Task 17 fix round 1, I-2).
+// ---------------------------------------------------------------------------------------------
+
+/// An output named like Claude Code's instructions isn't staged for an agent's job: it is
+/// left in ComfyUI, a warning names it, and the job still succeeds. Your own job (from the
+/// app) stages it as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-040, ARCH-060
+async fn an_agents_job_leaves_an_instruction_named_output_in_comfyui() {
+    let env = TestEnv::new();
+    let fake = FakeComfy::start();
+    attach(&env, &fake);
+    let rig = Rig::new(&env);
+    for (caller, staged) in [
+        (CallerKind::Mcp, false),
+        (CallerKind::Cli, false),
+        (CallerKind::Ui("image".into()), true),
+    ] {
+        // The next prompt's history reports it (a custom node that saves text).
+        fake.report_extra_output("CLAUDE.md", true);
+        let who = rig.caller_as(caller.clone());
+        let spec = prompt_spec(
+            tiny_args(1),
+            Priority::Agent,
+            "test",
+            None,
+            DEFAULT_EXPECTED_SECS,
+        );
+        let id = rig.jobs.submit(&who, spec).await.unwrap().job_id;
+        let (done, ended) = rig
+            .jobs
+            .wait(&who, &JobId(id.clone()), DEADLINE)
+            .await
+            .unwrap();
+        assert!(ended, "{caller:?}: the job did not end: {done:?}");
+        assert_eq!(done.status, JobStatus::Succeeded, "{caller:?}: {done:?}");
+        let result = done.result.unwrap();
+        let names: Vec<String> = result
+            .artifacts
+            .iter()
+            .map(|a| {
+                Path::new(&a.path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            names.iter().any(|n| n == "CLAUDE.md"),
+            staged,
+            "{caller:?}: {names:?}"
+        );
+        assert_eq!(
+            names.len(),
+            if staged { 2 } else { 1 },
+            "{caller:?}: {names:?}"
+        );
+        let warnings: Vec<&str> = result.structured["warnings"]
+            .as_array()
+            .map(|w| w.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let named: Vec<&&str> = warnings
+            .iter()
+            .filter(|w| w.contains("CLAUDE.md") && w.contains("instruction_surface"))
+            .collect();
+        assert_eq!(
+            named.len(),
+            usize::from(!staged),
+            "{caller:?}: {warnings:?}"
+        );
+        let cache = env.env.local_dir().join("cache").join("jobs").join(&id);
+        assert_eq!(
+            cache.join("CLAUDE.md").is_file(),
+            staged,
+            "{caller:?}: staged or not"
+        );
+    }
+    assert!(
+        fake.output_dir().join("CLAUDE.md").is_file(),
+        "ComfyUI's copy stays"
+    );
+}

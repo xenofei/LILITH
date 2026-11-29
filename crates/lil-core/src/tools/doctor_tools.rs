@@ -54,7 +54,9 @@
 //!   `CLAUDE*.md`, `AGENTS.md`, `.claude` or `.mcp.json`; `.trash/` included, since a file there
 //!   can still be read), except AI-114's own `.claude/settings.json` at the root and anything in
 //!   a `.git` folder. Links are listed, never followed. At most 200 paths are named, then "and
-//!   N more". Nothing is changed.
+//!   N more". A workspace folder that itself has such a component (registered before the
+//!   workspace tools refused one) makes it a `warning` that names the folder, whatever is in
+//!   it. Nothing is changed.
 //!
 //! Git runs go through [`Store::git`](crate::store::Store::git) with the core's git
 //! environment. A second run changes nothing (QA-060).
@@ -83,7 +85,8 @@ use crate::projects::active::STATE_JSON;
 use crate::store::versions::SNAPSHOT;
 use crate::store::write::Expect;
 use crate::store::{
-    DOCTOR_EXEMPT_PATH, Store, StoreError, Writer, WsPath, fsops, is_instruction_name, path_key,
+    DOCTOR_EXEMPT_PATH, Store, StoreError, Writer, WsPath, fsops, instruction_component,
+    is_instruction_name, path_key,
 };
 use crate::workspace::OpenWorkspace;
 
@@ -107,6 +110,9 @@ const PROBLEM: &str = "problem";
 const INFO: &str = "info";
 /// The `skipped` state: left as it is on purpose.
 const SKIPPED: &str = "skipped";
+/// The `warning` state: worth acting on, but not a problem (`lil doctor`'s exit code is
+/// unchanged).
+const WARNING: &str = "warning";
 
 /// `workspace.doctor`'s arguments.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -1380,20 +1386,37 @@ async fn claude_rules_check(store: &Store, tools: &[ToolDescriptor], write: bool
 /// The most paths `instruction.files` names; the rest are counted.
 const INSTRUCTION_LIST_MAX: usize = 200;
 
-/// `instruction.files` (module docs): `None` when the workspace has none.
+/// `instruction.files` (module docs): `None` when the workspace has none and its folder is
+/// under no instruction-named component.
 async fn instruction_check(open: &OpenWorkspace) -> Option<DoctorCheck> {
     const ID: &str = "instruction.files";
     let root = open.store.root().to_path_buf();
+    let around = instruction_component(&root).map(|component| {
+        format!(
+            "the workspace folder {} is under \"{component}\", which Claude Code loads as \
+             instructions or settings, so everything the suite writes in it lands there — move \
+             the workspace to another folder",
+            root.display()
+        )
+    });
     let found = tokio::task::spawn_blocking(move || instruction_paths(&root))
         .await
         .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-    match found {
-        Ok(paths) => instruction_detail(&paths).map(|detail| DoctorCheck::new(ID, INFO, detail)),
-        Err(e) => Some(DoctorCheck::new(
-            ID,
+    let (state, listed) = match found {
+        Ok(paths) => (INFO, instruction_detail(&paths)),
+        Err(e) => (
             SKIPPED,
-            format!("the files Claude Code loads as instructions couldn't be listed: {e}"),
-        )),
+            Some(format!(
+                "the files Claude Code loads as instructions couldn't be listed: {e}"
+            )),
+        ),
+    };
+    match (around, listed) {
+        (Some(around), Some(listed)) => {
+            Some(DoctorCheck::new(ID, WARNING, format!("{around}; {listed}")))
+        }
+        (Some(around), None) => Some(DoctorCheck::new(ID, WARNING, around)),
+        (None, listed) => listed.map(|detail| DoctorCheck::new(ID, state, detail)),
     }
 }
 

@@ -2572,8 +2572,12 @@ async fn git_gate_sees_index_lock_without_the_watcher() {
 // Instruction-file names (CORE-040; P4b-R29).
 // ---------------------------------------------------------------------------------------------
 
-/// `store.path_invalid` with `data.reason: "instruction_surface"` and `data.path`.
-fn assert_instruction_refusal<T: std::fmt::Debug>(got: Result<T, StoreError>, what: &str) {
+/// `store.path_invalid` with `data.reason: "instruction_surface"` and `data.path` = `path`.
+fn assert_instruction_refusal<T: std::fmt::Debug>(
+    got: Result<T, StoreError>,
+    path: &str,
+    what: &str,
+) {
     let e = match got {
         Err(e) => e,
         Ok(v) => panic!("{what}: not refused: {v:?}"),
@@ -2584,7 +2588,7 @@ fn assert_instruction_refusal<T: std::fmt::Debug>(got: Result<T, StoreError>, wh
         .data
         .unwrap_or_else(|| panic!("{what}: no data: {e:?}"));
     assert_eq!(data["reason"], "instruction_surface", "{what}: {data}");
-    assert!(data["path"].is_string(), "{what}: {data}");
+    assert_eq!(data["path"], path, "{what}: {data}");
 }
 
 /// Single-component instruction names, in several cases.
@@ -2666,7 +2670,7 @@ async fn agent_writes_of_instruction_names_are_refused_in_any_case_and_component
         let got = store
             .write(&p(rel), b"# rules\n".to_vec(), Expect::New, Writer::Other)
             .await;
-        assert_instruction_refusal(got, rel);
+        assert_instruction_refusal(got, rel, rel);
         assert!(!ws.file(rel).exists(), "{rel} was written");
     }
     // A stage, as an agent's import stages its files.
@@ -2676,7 +2680,8 @@ async fn agent_writes_of_instruction_names_are_refused_in_any_case_and_component
         let got = store
             .stage_copy(&handle, &source, name, Writer::Other)
             .await;
-        assert_instruction_refusal(got, name);
+        let staged = format!(".lilith/staging/{}/{name}", handle.id);
+        assert_instruction_refusal(got, &staged, name);
         assert!(!handle.dir.join(name).exists(), "{name} was staged");
     }
     // A seal of a run file with such a name, or of a `source/` holding one.
@@ -2684,7 +2689,7 @@ async fn agent_writes_of_instruction_names_are_refused_in_any_case_and_component
         let run = format!("r_{}", i + 1);
         seal_run(&ws, &run, &["kite.png", name]);
         let got = seal_as(&store, &run, "1.0.0", &["kite.png", name], Writer::Other).await;
-        assert_instruction_refusal(got, name);
+        assert_instruction_refusal(got, &format!("{SEAL_DIR}/v1.0.0/{name}"), name);
         assert!(!ws.file(&format!("{SEAL_DIR}/v1.0.0")).exists(), "{name}");
         assert!(
             ws.file(&format!("{SEAL_DIR}/candidates/{run}/{name}"))
@@ -2694,7 +2699,11 @@ async fn agent_writes_of_instruction_names_are_refused_in_any_case_and_component
     }
     seal_run(&ws, "r_src", &["kite.png", "source/.claude/settings.json"]);
     let got = seal_as(&store, "r_src", "1.0.0", &["kite.png"], Writer::Other).await;
-    assert_instruction_refusal(got, "a source/ folder holding .claude");
+    assert_instruction_refusal(
+        got,
+        &format!("{SEAL_DIR}/v1.0.0/source/.claude"),
+        "a source/ folder holding .claude",
+    );
     assert!(!ws.file(&format!("{SEAL_DIR}/v1.0.0")).exists());
     // A rename, at either end.
     put(&store, "notes/plain.txt", "plain", Expect::New).await;
@@ -2702,14 +2711,14 @@ async fn agent_writes_of_instruction_names_are_refused_in_any_case_and_component
         let got = store
             .rename_new(&p("notes/plain.txt"), &p(rel), Writer::Other)
             .await;
-        assert_instruction_refusal(got, rel);
+        assert_instruction_refusal(got, rel, rel);
         assert!(ws.file("notes/plain.txt").exists(), "{rel}");
     }
     write_file(&ws.file("notes/AGENTS.md"), b"# outside\n");
     let got = store
         .rename_new(&p("notes/AGENTS.md"), &p("notes/agents.txt"), Writer::Other)
         .await;
-    assert_instruction_refusal(got, "moving an instruction file away");
+    assert_instruction_refusal(got, "notes/AGENTS.md", "moving an instruction file away");
     assert!(ws.file("notes/AGENTS.md").exists());
     fsops::remove_file(&ws.file("notes/AGENTS.md")).unwrap();
     // A restore, under such a name or of a folder that holds one.
@@ -2718,7 +2727,7 @@ async fn agent_writes_of_instruction_names_are_refused_in_any_case_and_component
         let got = store
             .trash_restore_to(&plain.entry_id, Some(name), None, Writer::Other)
             .await;
-        assert_instruction_refusal(got, name);
+        assert_instruction_refusal(got, &format!("notes/{name}"), name);
         assert!(!ws.file(&format!("notes/{name}")).exists(), "{name}");
     }
     write_file(&ws.file("notes/dir/deeper/CLAUDE.md"), b"# outside\n");
@@ -2726,7 +2735,11 @@ async fn agent_writes_of_instruction_names_are_refused_in_any_case_and_component
     let got = store
         .trash_restore_to(&folder.entry_id, None, None, Writer::Other)
         .await;
-    assert_instruction_refusal(got, "a folder holding CLAUDE.md");
+    assert_instruction_refusal(
+        got,
+        "notes/dir/deeper/CLAUDE.md",
+        "a folder holding CLAUDE.md",
+    );
     assert!(!ws.file("notes/dir").exists());
     // Both entries stay in the trash: a plain name comes back for anyone, the folder for you.
     store
@@ -2790,8 +2803,9 @@ async fn claude_notes_txt_and_agents_md_bak_are_allowed() {
 
 #[tokio::test(start_paused = true)] // spec: CORE-040
 async fn an_unscoped_core_write_of_claude_md_is_refused() {
-    // The core's own writes (the watcher's claims, maintenance, the inbox) and the completion of
-    // a job an agent submitted pass `Writer::Other`: no store-wide scope lets them through.
+    // `Writer::Other`, the writer the core's own writes pass, is refused at a manifest edit, a
+    // text edit and a commit's manifest: the store has no scope that lets it through. (Job
+    // completions are covered in `tests/jobs.rs`.)
     let ws = workspace();
     let store = ws.plain();
     let got = store
@@ -2801,7 +2815,11 @@ async fn an_unscoped_core_write_of_claude_md_is_refused() {
             Writer::Other,
         )
         .await;
-    assert_instruction_refusal(got, "a manifest edit in .claude");
+    assert_instruction_refusal(
+        got,
+        "x/.claude/a.manifest.json",
+        "a manifest edit in .claude",
+    );
     let got = store
         .edit_text(
             &p("CLAUDE.md"),
@@ -2809,7 +2827,7 @@ async fn an_unscoped_core_write_of_claude_md_is_refused() {
             Writer::Other,
         )
         .await;
-    assert_instruction_refusal(got, "a text edit of CLAUDE.md");
+    assert_instruction_refusal(got, "CLAUDE.md", "a text edit of CLAUDE.md");
     let manifest_edit: ManifestEdit = Arc::new(|_: &mut Manifest| Ok(()));
     let got = store
         .commit(CommitOp {
@@ -2822,7 +2840,7 @@ async fn an_unscoped_core_write_of_claude_md_is_refused() {
             who: Writer::Other,
         })
         .await;
-    assert_instruction_refusal(got.map(|r| r.outputs), "a commit's manifest");
+    assert_instruction_refusal(got.map(|r| r.outputs), "AGENTS.md", "a commit's manifest");
     for rel in ["x", "CLAUDE.md", "AGENTS.md"] {
         assert!(!ws.file(rel).exists(), "{rel}");
     }
@@ -2854,7 +2872,7 @@ async fn agent_import_through_commit_is_refused() {
             who: Writer::Other,
         })
         .await;
-    assert_instruction_refusal(got.map(|r| r.outputs), "an output named CLAUDE.md");
+    assert_instruction_refusal(got.map(|r| r.outputs), &target, "an output named CLAUDE.md");
     assert!(staged.exists(), "the staged file stays where it was");
     assert!(!ws.file(&target).exists());
 }
@@ -2871,7 +2889,7 @@ async fn edit_yaml_cannot_create_an_instruction_file_for_others() {
         let got = store
             .edit_yaml(&p(rel), std::slice::from_ref(&edit), Writer::Other)
             .await;
-        assert_instruction_refusal(got, rel);
+        assert_instruction_refusal(got, rel, rel);
         assert!(!ws.file(rel).exists(), "{rel}");
     }
     store
@@ -2971,7 +2989,12 @@ async fn every_public_writer_runs_the_check() {
     ));
     assert_eq!(refusals.len(), 9);
     for (writer, got) in refusals {
-        assert_instruction_refusal(got, writer);
+        let path = match writer {
+            "stage_copy" => format!(".lilith/staging/{}/CLAUDE.md", handle.id),
+            "seal" => format!("{SEAL_DIR}/v1.0.0/CLAUDE.md"),
+            _ => "notes/CLAUDE.md".to_string(),
+        };
+        assert_instruction_refusal(got, &path, writer);
     }
     assert!(!ws.file("notes/CLAUDE.md").exists());
 }
@@ -3033,7 +3056,7 @@ async fn doctor_still_writes_its_settings_file() {
         let got = store
             .write(&p(rel), b"{}\n".to_vec(), Expect::New, Writer::Doctor)
             .await;
-        assert_instruction_refusal(got, rel);
+        assert_instruction_refusal(got, rel, rel);
         assert!(!ws.file(rel).exists(), "{rel}");
     }
     // Everyone but the doctor is refused at the doctor's own path.
@@ -3044,5 +3067,154 @@ async fn doctor_still_writes_its_settings_file() {
             Writer::Other,
         )
         .await;
-    assert_instruction_refusal(got, "an agent at .claude/settings.json");
+    assert_instruction_refusal(
+        got,
+        ".claude/settings.json",
+        "an agent at .claude/settings.json",
+    );
+}
+
+/// The real probe, except that the long form of a path maps the made-up 8.3 short names
+/// `INSTR~1.MD` to `CLAUDE.md` and `INSTR~1` to `.claude` in any component, as Windows would
+/// for the short names of an existing `CLAUDE.md` and `.claude` (I-3).
+#[derive(Debug)]
+struct InstructionShortProbe;
+
+impl Probe for InstructionShortProbe {
+    fn identity(&self, path: &Path) -> io::Result<FileIdentity> {
+        SystemProbe.identity(path)
+    }
+
+    fn volume_info(&self, path: &Path) -> io::Result<VolumeInfo> {
+        SystemProbe.volume_info(path)
+    }
+
+    fn open_read(&self, path: &Path) -> io::Result<std::fs::File> {
+        SystemProbe.open_read(path)
+    }
+
+    fn long_form(&self, path: &Path) -> io::Result<PathBuf> {
+        let long = SystemProbe.long_form(path)?;
+        Ok(long
+            .iter()
+            .map(|c| match c.to_str() {
+                Some("INSTR~1.MD") => std::ffi::OsStr::new("CLAUDE.md"),
+                Some("INSTR~1") => std::ffi::OsStr::new(".claude"),
+                _ => c,
+            })
+            .collect())
+    }
+}
+
+/// The store with [`InstructionShortProbe`] over `ws` (I-3).
+fn short_store(ws: &Ws) -> Arc<Store> {
+    ws.store_with_probe(FailPoints::none(), Arc::new(InstructionShortProbe))
+}
+
+// Each writer's long-form check (I-3): a short name whose long form is an instruction name is
+// refused for `Writer::Other`, naming the path as given, though the name itself passes.
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn write_refuses_a_short_name_of_an_instruction_folder() {
+    let ws = workspace();
+    // The short name alone passes the name check.
+    put(&ws.plain(), "notes/INSTR~1/plain.md", "plain", Expect::New).await;
+    let got = short_store(&ws)
+        .write(
+            &p("notes/INSTR~1/new.md"),
+            b"# rules\n".to_vec(),
+            Expect::New,
+            Writer::Other,
+        )
+        .await;
+    assert_instruction_refusal(got, "notes/INSTR~1/new.md", "write");
+    assert!(!ws.file("notes/INSTR~1/new.md").exists());
+}
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn rename_new_refuses_a_short_name_of_an_instruction_file() {
+    let ws = workspace();
+    let store = short_store(&ws);
+    put(&store, "notes/a.txt", "a", Expect::New).await;
+    let got = store
+        .rename_new(&p("notes/a.txt"), &p("notes/INSTR~1.MD"), Writer::Other)
+        .await;
+    assert_instruction_refusal(got, "notes/INSTR~1.MD", "rename_new");
+    assert!(ws.file("notes/a.txt").exists());
+    assert!(!ws.file("notes/INSTR~1.MD").exists());
+}
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn commit_refuses_a_target_under_a_short_name_of_an_instruction_folder() {
+    let ws = workspace();
+    let store = short_store(&ws);
+    let handle = store.staging_handle().await.unwrap();
+    let (staged, _) = store
+        .stage_copy(&handle, &outside_file(&ws, "c.bin"), "c.bin", Writer::Other)
+        .await
+        .expect("a plain name stages");
+    let got = store
+        .commit(CommitOp {
+            outputs: vec![OutputMove {
+                from: staged.clone(),
+                to: p("notes/INSTR~1/c.bin"),
+            }],
+            moved: Vec::new(),
+            removed: Vec::new(),
+            manifest: None,
+            job_line: None,
+            progress: None,
+            who: Writer::Other,
+        })
+        .await;
+    assert_instruction_refusal(got.map(|r| r.outputs), "notes/INSTR~1/c.bin", "commit");
+    assert!(staged.exists(), "the staged file stays where it was");
+    assert!(!ws.file("notes/INSTR~1/c.bin").exists());
+}
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn trash_restore_to_refuses_a_short_name_of_an_instruction_file() {
+    let ws = workspace();
+    let store = short_store(&ws);
+    put(&store, "notes/a.txt", "a", Expect::New).await;
+    let entry = store.trash(&p("notes/a.txt"), "test").await.unwrap();
+    let got = store
+        .trash_restore_to(&entry.entry_id, Some("INSTR~1.MD"), None, Writer::Other)
+        .await;
+    assert_instruction_refusal(got, "notes/INSTR~1.MD", "trash_restore_to");
+    assert!(!ws.file("notes/INSTR~1.MD").exists());
+}
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn seal_refuses_a_short_name_of_an_instruction_file() {
+    let ws = workspace();
+    seal_run(&ws, "r_short", &["kite.png", "INSTR~1.MD"]);
+    let got = seal_as(
+        &short_store(&ws),
+        "r_short",
+        "1.0.0",
+        &["kite.png", "INSTR~1.MD"],
+        Writer::Other,
+    )
+    .await;
+    assert_instruction_refusal(got, &format!("{SEAL_DIR}/v1.0.0/INSTR~1.MD"), "seal");
+    assert!(!ws.file(&format!("{SEAL_DIR}/v1.0.0")).exists());
+}
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn stage_copy_refuses_a_short_name_of_an_instruction_file() {
+    let ws = workspace();
+    let store = short_store(&ws);
+    let handle = store.staging_handle().await.unwrap();
+    let got = store
+        .stage_copy(
+            &handle,
+            &outside_file(&ws, "d.bin"),
+            "INSTR~1.MD",
+            Writer::Other,
+        )
+        .await;
+    let staged = format!(".lilith/staging/{}/INSTR~1.MD", handle.id);
+    assert_instruction_refusal(got, &staged, "stage_copy");
+    assert!(!handle.dir.join("INSTR~1.MD").exists());
 }

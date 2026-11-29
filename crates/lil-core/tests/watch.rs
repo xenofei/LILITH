@@ -2056,3 +2056,43 @@ async fn the_watcher_reports_an_outside_change_to_one() {
     let seen = instruction_events(&core).await;
     assert_eq!(seen.len(), before, "{seen:?}");
 }
+
+/// A store write the index hasn't heard of yet (here a store without the index as its sink,
+/// as after a restart that recovered a write the index never saw) reaches the watcher's
+/// reconcile as a change; the hash the store accepts as its own keeps it from being announced
+/// as an instruction-file change (M-3).
+#[tokio::test(flavor = "multi_thread")] // spec: CORE-040
+async fn an_own_write_the_index_has_not_seen_is_not_announced() {
+    let core = Core::fixture(fast()).await;
+    core.fence().await;
+    let before = instruction_events(&core).await.len();
+    let unsunk = lil_core::store::Store::new(
+        core.open.store.root().to_path_buf(),
+        core.open.state.clone(),
+        FailPoints::none(),
+        core.clock.clone(),
+        Arc::new(SeqIds::new()),
+        Arc::new(SystemProbe),
+    );
+    unsunk
+        .write(
+            &p("notes/AGENTS.md"),
+            b"# mine, unseen\n".to_vec(),
+            Expect::New,
+            Writer::Owner,
+        )
+        .await
+        .expect("your own write");
+    core.fence().await;
+    let seen = instruction_events(&core).await;
+    assert_eq!(seen.len(), before, "{seen:?}");
+    // An outside edit afterwards is announced.
+    edit_outside(&core.path("notes/AGENTS.md"), b"# edited outside\n");
+    core.fence().await;
+    let seen = instruction_events(&core).await;
+    assert!(
+        seen.iter()
+            .any(|(p, c)| p == "notes/AGENTS.md" && c == "modified"),
+        "{seen:?}"
+    );
+}

@@ -33,11 +33,14 @@
 //!    the core's own (owned) engine has stopped.
 //! 4. **The end.** Success: `ingesting`, the outputs from `/history` (names checked first,
 //!    [`safe_name`]) streamed through `/view` into the staging handle
-//!    ([`super::salvage::Staging`]), each verified (size, and the staged file's SHA-256 equal to
-//!    the stream's); only then, with `root` known, each ComfyUI-side copy **with the job's
-//!    prefix** is removed. The executed graph comes from `/history`. Every attempt that
-//!    executed reports its window (from `execution_start`, with the engine's processes) through
-//!    [`JobCtx::add_window`], whatever its outcome (CORE-065); a success's is also in
+//!    ([`super::salvage::Staging`]); an output named like Claude Code's instructions or
+//!    settings is left in ComfyUI for a job that isn't yours, with a warning that names it
+//!    (`instruction_surface`; CORE-040). Each staged file is verified (size, and the staged
+//!    file's SHA-256 equal to the stream's); only then, with `root` known, each ComfyUI-side
+//!    copy **with the job's prefix** is removed. The executed graph comes from `/history`.
+//!    Every attempt that executed reports its window (from `execution_start`, with the
+//!    engine's processes) through [`JobCtx::add_window`], whatever its outcome (CORE-065); a
+//!    success's is also in
 //!    [`JobDone::windows`]. An `execution_error` is `comfyui.execution_failed` with ComfyUI's
 //!    text as untrusted detail (ARCH-060); CUDA out of memory ([`is_oom`]) posts `/free`,
 //!    re-reads the VRAM and, for a local job, is retried while `attempt <= OOM_RETRIES`; it
@@ -104,7 +107,7 @@ use crate::jobs::{
     Lane, Priority, Substatus, Withdraw, WithdrawOutcome, cancelled_error,
 };
 use crate::jobs::{RETRY_ACTION, record};
-use crate::store::{WsPath, fsops};
+use crate::store::{Writer, WsPath, fsops, instruction_ok, is_instruction_name};
 
 /// The job kind.
 pub const PROMPT_KIND: &str = "comfy.prompt";
@@ -372,6 +375,21 @@ pub fn safe_name(name: &str) -> bool {
             && stem.len() == 4
             && stem.as_bytes()[3].is_ascii_digit());
     !device
+}
+
+/// The output's name (`subfolder/filename`) when `who` may not stage it: a component of it is
+/// one Claude Code loads as instructions or settings ([`instruction_ok`]; CORE-040).
+fn instruction_output(file: &OutputFile, who: Writer) -> Option<String> {
+    let named = if file.subfolder.is_empty() {
+        file.filename.clone()
+    } else {
+        format!("{}/{}", file.subfolder, file.filename)
+    };
+    let refused = match WsPath::parse(&named) {
+        Ok(rel) => instruction_ok(&rel, who).is_err(),
+        Err(_) => who != Writer::Owner && named.split('/').any(is_instruction_name),
+    };
+    refused.then_some(named)
 }
 
 /// Whether `subfolder` (ComfyUI's, `/`-separated) is empty or made only of [`safe_name`]s.
@@ -2282,10 +2300,22 @@ impl Attempt<'_> {
             .await
             .unwrap_or_default();
         let mut bad: Option<String> = None;
+        let mut warnings: Vec<String> = Vec::new();
         for file in output_files(&history) {
             // Untrusted names (ARCH-060): checked before anything is joined (I7).
             if !safe_name(&file.filename) || !safe_subfolder(&file.subfolder) {
                 tracing::warn!(name = ?file.filename, subfolder = ?file.subfolder, "an output with a name the suite doesn't take is left in ComfyUI");
+                continue;
+            }
+            // A name Claude Code loads as instructions or settings is staged only for your own
+            // job (CORE-040; P4b-R29); an agent's job leaves it in ComfyUI and says so.
+            if let Some(named) = instruction_output(&file, self.job.writer) {
+                tracing::warn!(name = %named, "an output named like Claude Code's instructions is left in ComfyUI");
+                warnings.push(format!(
+                    "{named} was left in ComfyUI (instruction_surface): Claude Code loads that \
+                     name as instructions or settings, so only a job you start from the app \
+                     stages it"
+                ));
                 continue;
             }
             // Two outputs of one name (in two subfolders) are staged side by side.
@@ -2375,12 +2405,16 @@ impl Attempt<'_> {
             .and_then(|p| p.get(2))
             .cloned()
             .unwrap_or(Value::Null);
+        let mut structured = json!({
+            "prompt_id": prompt_id,
+            "outputs": artifacts.len(),
+            "executed_graph": executed,
+        });
+        if !warnings.is_empty() {
+            structured["warnings"] = json!(warnings);
+        }
         Ok(JobDone {
-            structured: json!({
-                "prompt_id": prompt_id,
-                "outputs": artifacts.len(),
-                "executed_graph": executed,
-            }),
+            structured,
             artifacts,
             record: None,
             windows,

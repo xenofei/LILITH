@@ -85,8 +85,11 @@
 //! component Claude Code loads ([`is_instruction_name`]; never in a `.git` folder) publish
 //! `{kind: "instruction_file", path, change}` on `workspace`: `change` is `created`,
 //! `modified`, `renamed` (the batch's first event of the path) or `deleted`, and `modified` for
-//! a change no event named (a rescan's). The suite's own write isn't one: a file whose hash the
-//! store accepts as its own ([`Store::accepts_as_own`]) publishes nothing.
+//! a change no event named (a rescan's). The suite's own write isn't one: the index's update
+//! from the store's write keeps it out of the changed paths, and a write the index hasn't seen
+//! (one the reconcile meets before that update, or whose update was lost, as at a crash) is
+//! told by the hash the store accepts as its own ([`Store::accepts_as_own`]); either way it
+//! publishes nothing.
 
 pub mod git;
 pub mod reconcile;
