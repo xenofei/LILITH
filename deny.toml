@@ -24,6 +24,11 @@ reason = "chrono is unmaintained (informational; no known vulnerability); transi
 id = "RUSTSEC-2026-0387"
 reason = "crypto-bigint 0.5.5 timing leaks; transitive via age 0.12.1 -> p256 (p256tag recipients). lil-cli uses only age's scrypt passphrase recipient and identity (crates/lil-cli/src/dev/reviewer.rs), never p256 arithmetic on secrets. The fix is in crypto-bigint 0.7.6, which age 0.12.1 can't use; revisit when age moves to it"
 
+# Owner decision 2026-11-29: recorded exception, not affected.
+[[advisories.ignore]]
+id = "RUSTSEC-2026-0620"
+reason = "curve25519-dalek 4.1.3 AVX-512 backend scalar multiplication bug; transitive via age 0.12.1 -> x25519-dalek 2.0.1. Not affected: 4.1.3 uses the AVX-512 backend only when built on nightly, and the suite builds on the pinned stable toolchain; the advisory says x25519's x-only multiplication is unaffected; lil-cli uses only age's scrypt passphrase recipient (crates/lil-cli/src/dev/reviewer_key.rs). The fix is curve25519-dalek 5.1, which age 0.12.1 can't use; revisit when age moves to it"
+
 [licenses]
 # Third-party crates: permissive licences only, all compatible with distributing the
 # suite's binaries under AGPL-3.0-or-later (the suite's own licence; see LICENSE).
