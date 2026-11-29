@@ -5510,3 +5510,76 @@ async fn workspace_tools_refuse_a_folder_under_an_instruction_name_for_every_cal
     );
     fx.shutdown().await;
 }
+
+/// `workspace.create` at `<root>\edges\<tail>` from an agent is refused as `instruction_surface`
+/// before anything is made: `edges` stays absent, and the registry unchanged (fix round 2, M-1).
+async fn refused_as_given_leaving_nothing(tail: &str) {
+    let fx = Fx::new();
+    let base = fx.env.root().join("edges");
+    let registry = std::fs::read(fx.env.env.suite_toml()).unwrap();
+    let path = format!(r"{}\{tail}", base.display());
+    let got = fx
+        .call_as(
+            CallerKind::Mcp,
+            false,
+            "workspace.create",
+            json!({"path": path}),
+        )
+        .await;
+    assert_instruction_folder_refused(got, Path::new(&path), tail);
+    assert!(!base.exists(), "{tail}: {} was created", base.display());
+    assert_eq!(std::fs::read(fx.env.env.suite_toml()).unwrap(), registry);
+    fx.shutdown().await;
+}
+
+/// Win32 opens `.claude ` (a trailing space) as `.claude`.
+#[tokio::test] // spec: CORE-040
+async fn workspace_create_refuses_a_trailing_space_spelling_leaving_nothing() {
+    refused_as_given_leaving_nothing(r".claude \rules").await;
+}
+
+/// Win32 opens `.claude.` (a trailing dot) as `.claude`.
+#[tokio::test] // spec: CORE-040
+async fn workspace_create_refuses_a_trailing_dot_spelling_leaving_nothing() {
+    refused_as_given_leaving_nothing(r".claude.\rules").await;
+}
+
+/// `.claude::$INDEX_ALLOCATION` is the folder `.claude` itself (its index stream).
+#[tokio::test] // spec: CORE-040
+async fn workspace_create_refuses_a_stream_suffix_spelling_leaving_nothing() {
+    refused_as_given_leaving_nothing(r".claude::$INDEX_ALLOCATION\rules").await;
+}
+
+/// The 8.3 form of an existing `.claude`, with two folders below it that don't exist yet: only
+/// the long form shows it, after creation, and every folder the call made is removed again;
+/// the `.claude` that was there stays.
+#[tokio::test] // spec: CORE-040
+async fn workspace_create_refuses_a_short_name_spelling_removing_what_it_made() {
+    let fx = Fx::new();
+    let claude = fx.env.root().join("someproj").join(".claude");
+    lil_core::store::ensure_dir(&claude).unwrap();
+    let short = lil_platform::fs::short_name(&claude).unwrap();
+    if short.file_name() == claude.file_name() {
+        println!("8.3 names are off on this volume: the short-name case is skipped");
+        fx.shutdown().await;
+        return;
+    }
+    let registry = std::fs::read(fx.env.env.suite_toml()).unwrap();
+    let deeper = short.join("new").join("deeper");
+    let got = fx
+        .call_as(
+            CallerKind::Mcp,
+            false,
+            "workspace.create",
+            json!({"path": deeper.to_str().unwrap()}),
+        )
+        .await;
+    assert_instruction_folder_refused(got, &deeper, "8.3 nested");
+    assert!(
+        !claude.join("new").exists(),
+        "a folder the call made was left"
+    );
+    assert!(claude.is_dir(), "the folder that was there stays");
+    assert_eq!(std::fs::read(fx.env.env.suite_toml()).unwrap(), registry);
+    fx.shutdown().await;
+}

@@ -670,18 +670,27 @@ fn junction(link: &Path, target: &Path) {
 }
 
 /// A workspace registered earlier at a folder with an instruction-named component is still
-/// served, and `instruction.files` warns about it, naming the folder (C-1).
+/// served, and `instruction.workspace_folder` is a `problem` naming the folder; the listing of
+/// instruction files stays `info` (C-1; fix round 2, I-1).
 #[test] // spec: CORE-040
 fn doctor_warns_about_a_workspace_folder_under_an_instruction_name() {
     let env = TestEnv::new();
     let ws = env.root().join("someproj").join(".claude").join("rules");
     write_file(&ws.join("lilith.yaml"), b"name: rules\n");
+    write_file(&ws.join("notes").join("CLAUDE.md"), b"# a file\n");
     env.register_workspace(&ws, true);
     let _core = core(&env);
     let mut pipe = session(&env, &ws);
     let checks = all_checks(&mut pipe, false);
-    let (state, detail) = check(&checks, "instruction.files");
-    assert_eq!(state, "warning", "{detail}");
+    let (state, listed) = check(&checks, "instruction.files");
+    assert_eq!(state, "info", "{listed}");
+    assert!(listed.contains("notes/CLAUDE.md"), "{listed}");
+    let (state, detail) = check(&checks, "instruction.workspace_folder");
+    assert_eq!(state, "problem", "{detail}");
+    assert!(
+        detail.contains(" — "),
+        "a problem says what to do: {detail}"
+    );
     let long = std::fs::canonicalize(&ws).unwrap();
     let long = long.to_string_lossy();
     let long = long.strip_prefix(r"\\?\").unwrap_or(&long);

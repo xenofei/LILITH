@@ -142,15 +142,23 @@ pub fn is_instruction_name(component: &str) -> bool {
 }
 
 /// The first component of the folder path `path` that is an instruction name
-/// ([`is_instruction_name`]), if any: a workspace folder there would put everything the store
-/// writes under it (CORE-040; the workspace tools refuse it, the doctor warns about it).
+/// ([`is_instruction_name`]) as Win32 opens it ([`win32_name`]), if any, as given: a workspace
+/// folder there would put everything the store writes under it (CORE-040; the workspace tools
+/// refuse it, the doctor reports it as a problem).
 pub fn instruction_component(path: &Path) -> Option<String> {
     path.components()
         .filter_map(|c| match c {
             std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
             _ => None,
         })
-        .find(|name| is_instruction_name(name))
+        .find(|name| is_instruction_name(win32_name(name)))
+}
+
+/// The folder or file name Win32 opens for the path component `name`: cut at the first `:`
+/// (a stream suffix such as `::$INDEX_ALLOCATION`), then without trailing dots and spaces.
+fn win32_name(name: &str) -> &str {
+    let name = name.split(':').next().unwrap_or(name);
+    name.trim_end_matches(['.', ' '])
 }
 
 /// `store.path_invalid` (reason `instruction_surface`) when `who` may not write `rel`: a
@@ -466,6 +474,31 @@ mod tests {
             "claude.md.txt",
         ] {
             assert!(!is_instruction_name(name), "{name}");
+        }
+    }
+
+    /// A folder's components are compared as Win32 opens them: cut at `:`, without trailing
+    /// dots and spaces; the component is named as given.
+    #[test] // spec: CORE-040
+    fn instruction_component_compares_as_win32_opens_it() {
+        for (path, found) in [
+            (r"C:\p\.claude\rules", Some(".claude")),
+            (r"C:\p\.claude \rules", Some(".claude ")),
+            (r"C:\p\.CLAUDE. .\rules", Some(".CLAUDE. .")),
+            (
+                r"C:\p\.claude::$INDEX_ALLOCATION\rules",
+                Some(".claude::$INDEX_ALLOCATION"),
+            ),
+            (r"C:\p\AGENTS.md:x\y", Some("AGENTS.md:x")),
+            (r"C:\p\.claude.bak\rules", None),
+            (r"C:\p\claude\rules", None),
+            (r"C:\p\...\rules", None),
+        ] {
+            assert_eq!(
+                instruction_component(Path::new(path)).as_deref(),
+                found,
+                "{path}"
+            );
         }
     }
 

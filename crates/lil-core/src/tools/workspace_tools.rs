@@ -21,11 +21,12 @@
 //! 1. The path is made absolute and passed through `check_workspace` before anything is
 //!    created (QA-040), then created (`fsops::ensure_dir`), canonicalised and checked again (a
 //!    junction or a short name can lead elsewhere). A refusal at the second check (or a failure
-//!    between the two) removes the folder this call made, if it is still empty
-//!    (`discard_new_folder`); the fail point `workspace.after_create` marks the window.
+//!    between the two) removes every folder this call made, deepest first, while it is empty
+//!    (`discard_new_folders`); the fail point `workspace.after_create` marks the window.
 //! 2. `workspace.path_invalid`: a folder with a component Claude Code loads as instructions
-//!    or settings (`.claude`, `CLAUDE*.md`, `AGENTS.md`, `.mcp.json`; CORE-040), as given and
-//!    in its long form, for every caller (`data.reason: "instruction_surface"`, `data.path`,
+//!    or settings (`.claude`, `CLAUDE*.md`, `AGENTS.md`, `.mcp.json`; CORE-040), each
+//!    component compared as Win32 opens it (cut at `:`, without trailing dots and spaces), as
+//!    given (before anything is made) and in its long form, for every caller (`data.reason: "instruction_surface"`, `data.path`,
 //!    `data.component`); a file, the install folder or a folder inside it (ARCH-094,
 //!    [`refuse_inside`]), or a folder inside another registered workspace.
 //! 3. A folder that holds a workspace file (`names::workspace_file_in`: `lilith.yaml`, or the
@@ -642,14 +643,26 @@ async fn close_unless_default(t: &Tools, ws: &WorkspaceRef) {
     }
 }
 
-/// Takes back the folder `workspace.create` made when a later check refuses the call. Only a
-/// folder the call made (`existed` is false) and only while it is empty: `RemoveDirectoryW`
-/// refuses one that isn't, so nothing is ever deleted (CORE-110). Parents that `ensure_dir`
-/// made stay. A link at the path is removed as a link (`RemoveDirectoryW` never follows it),
-/// never its target. Best effort.
-fn discard_new_folder(path: &Path, existed: bool) {
-    if !existed {
-        let _ = fsops::remove_empty_dir(path);
+/// The folders `ensure_dir` will make for `path`: `path` and each parent that isn't there,
+/// deepest first. Only `NotFound` says a folder is missing; any other answer counts as there,
+/// so the cleanup never removes what it can't be sure the call made.
+fn missing_folders(path: &Path) -> Vec<PathBuf> {
+    path.ancestors()
+        .take_while(|p| {
+            !p.as_os_str().is_empty()
+                && matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// Takes back the folders `workspace.create` made (`made`, deepest first) when a later check
+/// refuses the call. Each only while it is empty: `RemoveDirectoryW` refuses one that isn't,
+/// so nothing is ever deleted (CORE-110). A link at a path is removed as a link
+/// (`RemoveDirectoryW` never follows it), never its target. Best effort.
+fn discard_new_folders(made: &[PathBuf]) {
+    for folder in made {
+        let _ = fsops::remove_empty_dir(folder);
     }
 }
 
@@ -671,15 +684,11 @@ async fn create(
         return Err(path_invalid(&args.path, &why, trace_id));
     }
     let dir = abs.clone();
-    // Only `NotFound` says the call makes the folder; any other answer counts as "existed", so
-    // the cleanup never removes what it can't be sure it made.
-    let existed = {
+    let made = {
         let probe = abs.clone();
-        tokio::task::spawn_blocking(move || {
-            !matches!(std::fs::metadata(&probe), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-        })
-        .await
-        .unwrap_or(true)
+        tokio::task::spawn_blocking(move || missing_folders(&probe))
+            .await
+            .unwrap_or_default()
     };
     tokio::task::spawn_blocking(move || fsops::ensure_dir(&dir))
         .await
@@ -708,17 +717,17 @@ async fn create(
     let ws = match ws {
         Ok(ws) => ws,
         Err(e) => {
-            discard_new_folder(&abs, existed);
+            discard_new_folders(&made);
             return Err(e);
         }
     };
     // The long form too: an 8.3 short name (`CLAUDE~1`) is only told apart by it.
     if let Some(e) = instruction_refusal(&args.path, &ws.path, trace_id) {
-        discard_new_folder(&abs, existed);
+        discard_new_folders(&made);
         return Err(e);
     }
     if let Some(why) = refusal(&ws.path, &t.env) {
-        discard_new_folder(&abs, existed);
+        discard_new_folders(&made);
         return Err(path_invalid(&args.path, &why, trace_id));
     }
     let warnings = volume_warnings(t.probe.as_ref(), &ws.path);
