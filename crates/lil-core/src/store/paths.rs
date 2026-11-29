@@ -107,8 +107,8 @@ fn is_version_folder(name: &str) -> bool {
 /// Who a store write is for (CORE-040; P4b-R29). Every store writer takes one, with no
 /// default, so each call site chooses: [`Writer::of`] the session's caller for a call, `Other`
 /// for the core's own writes (the watcher, maintenance, the inbox), and the submitting
-/// caller's writer for a job's completion (`RecordPlan.writer`; a retry keeps the writer of
-/// the job it retries).
+/// caller's writer for a job's completion (`RecordPlan.writer`; a retry's is the stricter of
+/// its own and the retried job's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Writer {
     /// You, in an app (a verified `ui:*` session): writes any name.

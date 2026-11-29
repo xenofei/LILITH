@@ -3961,11 +3961,10 @@ async fn an_agents_job_leaves_an_instruction_named_output_in_comfyui() {
     );
 }
 
-/// A retry keeps the writer of the job it retries (audit L-2): your retry of an agent's job
-/// re-runs the agent's arguments, so an instruction-named output is still left in ComfyUI with
-/// the warning, as in the agent's own job.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-040, ARCH-060
-async fn your_retry_of_an_agents_job_keeps_the_agents_writer() {
+/// `retrier`'s retry (as `job.retry` submits it) of a job `original` submitted, whose output
+/// is `CLAUDE.md`: it succeeds and leaves that output in ComfyUI with the warning, staging
+/// nothing of it.
+async fn a_retry_leaves_the_instruction_output(original: CallerKind, retrier: CallerKind) {
     let env = TestEnv::new();
     let fake = FakeComfy::start();
     attach(&env, &fake);
@@ -3980,23 +3979,22 @@ async fn your_retry_of_an_agents_job_keeps_the_agents_writer() {
         )
     };
     fake.report_extra_output("CLAUDE.md", true);
-    let agent = rig.caller_as(CallerKind::Mcp);
-    let original = rig.jobs.submit(&agent, spec()).await.unwrap().job_id;
+    let first = rig.caller_as(original);
+    let original = rig.jobs.submit(&first, spec()).await.unwrap().job_id;
     let (done, ended) = rig
         .jobs
-        .wait(&agent, &JobId(original.clone()), DEADLINE)
+        .wait(&first, &JobId(original.clone()), DEADLINE)
         .await
         .unwrap();
-    assert!(ended, "the agent's job did not end: {done:?}");
+    assert!(ended, "the first job did not end: {done:?}");
 
-    // Your retry, as `job.retry` submits it.
     fake.report_extra_output("CLAUDE.md", true);
-    let mut you = rig.caller_as(CallerKind::Ui("image".into()));
-    you.retry_of = Some(JobId(original.clone()));
-    let retry = rig.jobs.submit(&you, spec()).await.unwrap().job_id;
+    let mut again = rig.caller_as(retrier);
+    again.retry_of = Some(JobId(original.clone()));
+    let retry = rig.jobs.submit(&again, spec()).await.unwrap().job_id;
     let (done, ended) = rig
         .jobs
-        .wait(&you, &JobId(retry.clone()), DEADLINE)
+        .wait(&again, &JobId(retry.clone()), DEADLINE)
         .await
         .unwrap();
     assert!(ended, "the retry did not end: {done:?}");
@@ -4028,4 +4026,19 @@ async fn your_retry_of_an_agents_job_keeps_the_agents_writer() {
     );
     let cache = env.env.local_dir().join("cache").join("jobs").join(&retry);
     assert!(!cache.join("CLAUDE.md").is_file(), "the retry staged it");
+}
+
+/// A retry runs as the stricter of its job's writer and its own caller's (audit L-2): your
+/// retry of an agent's job re-runs the agent's arguments, so an instruction-named output is
+/// still left in ComfyUI with the warning, as in the agent's own job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-040, ARCH-060
+async fn your_retry_of_an_agents_job_keeps_the_agents_writer() {
+    a_retry_leaves_the_instruction_output(CallerKind::Mcp, CallerKind::Ui("image".into())).await;
+}
+
+/// An agent's retry of your job is an agent's: the instruction-named output is left in
+/// ComfyUI with the warning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-040, ARCH-060
+async fn an_agents_retry_of_your_job_runs_as_the_agent() {
+    a_retry_leaves_the_instruction_output(CallerKind::Ui("image".into()), CallerKind::Mcp).await;
 }

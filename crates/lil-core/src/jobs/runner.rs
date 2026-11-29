@@ -878,32 +878,34 @@ impl Shared {
     }
 
     /// Who a job's store writes are for (CORE-040; P4b-R29): its `started_by`'s
-    /// ([`StartedBy::writer`]), and a retry's the writer of the job it retries, `retry_of`
-    /// followed to the first job that isn't a retry: `job.retry` runs that job's arguments
-    /// again, whoever asks (audit L-2). A job on the way that can't be read gives `Other`
-    /// (fail closed).
+    /// ([`StartedBy::writer`]); a retry's is the stricter of that and the writer of the job it
+    /// retries, `retry_of` followed to the first job that isn't a retry, so it is `Owner` only
+    /// when every job on the way is yours (audit L-2: `job.retry` runs the original arguments
+    /// again, and an agent's retry of your job is still an agent's). A job on the way that
+    /// can't be read gives `Other` (fail closed).
     async fn job_writer(
         &self,
         scope: &Scope,
         started_by: Option<&StartedBy>,
         retry_of: Option<&str>,
     ) -> Writer {
-        let Some(mut of) = retry_of.map(str::to_string) else {
-            return StartedBy::writer(started_by);
-        };
-        loop {
+        if StartedBy::writer(started_by) != Writer::Owner {
+            return Writer::Other;
+        }
+        let mut next = retry_of.map(str::to_string);
+        while let Some(of) = next {
             match record::get(scope.db(), &of).await {
-                Ok(Some(row)) => match row.retry_of {
-                    Some(earlier) => of = earlier,
-                    None => return StartedBy::writer(row.started_by.as_ref()),
-                },
-                Ok(None) => return Writer::Other,
+                Ok(Some(row)) if StartedBy::writer(row.started_by.as_ref()) == Writer::Owner => {
+                    next = row.retry_of;
+                }
+                Ok(_) => return Writer::Other,
                 Err(e) => {
                     tracing::warn!(job_id = %of, error = %e, "the job a retry retries can't be read; its writes are an agent's");
                     return Writer::Other;
                 }
             }
         }
+        Writer::Owner
     }
 
     /// Runs the completions, in registration order.
