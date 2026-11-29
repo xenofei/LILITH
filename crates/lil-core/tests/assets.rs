@@ -5700,9 +5700,20 @@ async fn workspace_tools_refuse_a_folder_under_an_instruction_name_for_every_cal
 }
 
 /// `workspace.create` at `<root>\edges\<tail>` from an agent is refused as `instruction_surface`
-/// before anything is made: `edges` stays absent, and the registry unchanged (fix round 2, M-1).
+/// before anything is made: the fail point after the folder's creation is never reached, `edges`
+/// stays absent, and the registry unchanged (fix round 2, M-1; audit L-3).
 async fn refused_as_given_leaving_nothing(tail: &str) {
-    let fx = Fx::new();
+    let created = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fp = lil_core::store::FailPoints::none();
+    let seen = created.clone();
+    fp.on(
+        "workspace.after_create",
+        Box::new(move || {
+            seen.store(true, Ordering::SeqCst);
+            Ok(())
+        }),
+    );
+    let fx = Fx::build_with(|_| {}, |_| Arc::new(SystemProbe), fp);
     let base = fx.env.root().join("edges");
     let registry = std::fs::read(fx.env.env.suite_toml()).unwrap();
     let path = format!(r"{}\{tail}", base.display());
@@ -5715,6 +5726,10 @@ async fn refused_as_given_leaving_nothing(tail: &str) {
         )
         .await;
     assert_instruction_folder_refused(got, Path::new(&path), tail);
+    assert!(
+        !created.load(Ordering::SeqCst),
+        "{tail}: refused only after the folder was made"
+    );
     assert!(!base.exists(), "{tail}: {} was created", base.display());
     assert_eq!(std::fs::read(fx.env.env.suite_toml()).unwrap(), registry);
     fx.shutdown().await;
