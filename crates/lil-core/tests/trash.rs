@@ -1009,6 +1009,210 @@ async fn trash_of_a_folder_holding_a_locked_path_is_refused() {
     }
 }
 
+/// Plan 3 carry (Task 21 review M9): a `locks` entry written as the 8.3 alias of a folder that
+/// is now in the trash names nothing on disk while the folder is away, and the folder takes that
+/// alias again when it comes back. A restore onto it is `store.locked`, and the entry stays in
+/// the trash as it was. On a volume with 8.3 names off the test has nothing to check.
+#[tokio::test(start_paused = true)] // spec: CORE-035, CORE-037, ARCH-058
+async fn a_lock_written_as_an_8_3_alias_refuses_a_restore_onto_it() {
+    let ws = workspace();
+    let store = ws.store();
+    let manifest = |locks: Value| {
+        let mut m = Manifest::new(
+            "sketchbook",
+            "crane",
+            "image",
+            "00000000-0000-4000-8000-0000000000aa",
+        );
+        m.set("locks", locks);
+        write_file(&ws.file(MANIFEST), m.to_text().as_bytes());
+    };
+    manifest(json!([]));
+    let rel = format!("{ASSET}/promptsfolder");
+    let folder = ws.file(&rel);
+    write_file(&folder.join("x.txt"), b"x");
+    let short = lil_platform::fs::short_name(&folder).unwrap();
+    if short == folder {
+        println!("8.3 names are off on this volume: the short-alias lock entry is skipped");
+        return;
+    }
+    let alias = short.file_name().unwrap().to_string_lossy().into_owned();
+    let record = store.trash(&p(&rel), "test").await.unwrap();
+    assert!(!ws.exists(&rel));
+    // The lock is written while the folder is in the trash, by the alias it had.
+    manifest(json!([format!("{alias}/")]));
+
+    let restored = store
+        .trash_restore_to(&record.entry_id, None, None, Writer::Other)
+        .await;
+    assert!(
+        matches!(&restored, Err(StoreError::Locked(_))),
+        "restore of {rel} (locked as {alias}/): {restored:?}"
+    );
+    assert!(!ws.exists(&rel), "a refused restore left {rel}");
+    let entry = entry_dir(&ws, &record);
+    assert_eq!(
+        std::fs::read(entry.join("payload/promptsfolder/x.txt")).unwrap(),
+        b"x"
+    );
+    assert!(entry.join("restore.json").is_file());
+    assert_eq!(store.trash_list().await.unwrap().len(), 1);
+}
+
+/// The crane asset's manifest with `locks`.
+fn crane_locks(ws: &Ws, locks: Value) {
+    let mut m = Manifest::new(
+        "sketchbook",
+        "crane",
+        "image",
+        "00000000-0000-4000-8000-0000000000aa",
+    );
+    m.set("locks", locks);
+    write_file(&ws.file(MANIFEST), m.to_text().as_bytes());
+}
+
+/// Restores `record` and asserts it is `store.locked`, with nothing at `rel` and the entry
+/// kept in the trash.
+async fn assert_restore_locked(ws: &Ws, store: &Store, record: &TrashRecord, rel: &str) {
+    let restored = store
+        .trash_restore_to(&record.entry_id, None, None, Writer::Other)
+        .await;
+    assert!(
+        matches!(&restored, Err(StoreError::Locked(_))),
+        "restore of {rel}: {restored:?}"
+    );
+    assert!(!ws.exists(rel), "a refused restore left {rel}");
+    assert!(entry_dir(ws, record).join("restore.json").is_file());
+    assert_eq!(store.trash_list().await.unwrap().len(), 1);
+}
+
+/// Ruling E2: an alias-shaped `locks` entry that leaves the restore's path in a folder that is
+/// already on disk (the restore creates no name there) leaves the restore alone, whether its
+/// folder exists or not. No real short name is needed: the rule goes by shape.
+#[tokio::test(start_paused = true)] // spec: CORE-035, CORE-037
+async fn an_alias_shaped_lock_in_a_folder_the_restore_does_not_touch_does_not_block_it() {
+    let ws = workspace();
+    let store = ws.store();
+    crane_locks(&ws, json!([]));
+    write_file(&ws.file(&format!("{ASSET}/prompts/keep.txt")), b"keep");
+    let rel = format!("{ASSET}/prompts/promptsfolder");
+    write_file(&ws.file(&format!("{rel}/x.txt")), b"x");
+    let record = store.trash(&p(&rel), "test").await.unwrap();
+    // Each leaves the path at `prompts`, which is on disk.
+    crane_locks(
+        &ws,
+        json!(["PROMPT~1/", "gone/PROMPT~1/", "ZQUILL~1/x.txt"]),
+    );
+
+    let restored = store
+        .trash_restore_to(&record.entry_id, None, None, Writer::Other)
+        .await;
+    assert_eq!(restored.map(|r| r.as_str().to_string()), Ok(rel.clone()));
+    assert_eq!(ws.read(&format!("{rel}/x.txt")), b"x");
+    assert!(store.trash_list().await.unwrap().is_empty());
+}
+
+/// Ruling E2 (review I-3): a restore that recreates a missing parent creates names at the
+/// parent's depth too, so a `locks` entry that follows the target into the parent and then
+/// has an alias-shaped name refuses the restore. No real short name is needed.
+#[tokio::test(start_paused = true)] // spec: CORE-035, CORE-037
+async fn a_lock_with_an_alias_under_a_parent_the_restore_recreates_refuses_it() {
+    let ws = workspace();
+    let store = ws.store();
+    crane_locks(&ws, json!([]));
+    let rel = format!("{ASSET}/sub/promptsfolder");
+    write_file(&ws.file(&format!("{rel}/x.txt")), b"x");
+    let record = store.trash(&p(&rel), "test").await.unwrap();
+    remove_empty_outside(&ws.file(&format!("{ASSET}/sub")));
+    crane_locks(&ws, json!(["sub/PROMPT~1/"]));
+
+    assert_restore_locked(&ws, &store, &record, &rel).await;
+    assert!(!ws.exists(&format!("{ASSET}/sub")));
+}
+
+/// Ruling E2 (review I-2): NTFS drops non-ASCII characters from a short name, so no prefix of
+/// the long name predicts it; the lock written as the folder's alias still refuses the
+/// restore. On a volume with 8.3 names off the test has nothing to check.
+#[tokio::test(start_paused = true)] // spec: CORE-035, CORE-037
+async fn a_non_ascii_name_restore_is_refused_by_an_alias_shaped_lock() {
+    let ws = workspace();
+    let store = ws.store();
+    crane_locks(&ws, json!([]));
+    let rel = format!("{ASSET}/\u{e9}clairfolder");
+    let folder = ws.file(&rel);
+    write_file(&folder.join("x.txt"), b"x");
+    let short = lil_platform::fs::short_name(&folder).unwrap();
+    if short == folder {
+        println!("8.3 names are off on this volume: the short-alias lock entry is skipped");
+        return;
+    }
+    let alias = short.file_name().unwrap().to_string_lossy().into_owned();
+    let record = store.trash(&p(&rel), "test").await.unwrap();
+    crane_locks(&ws, json!([format!("{alias}/")]));
+
+    assert_restore_locked(&ws, &store, &record, &rel).await;
+}
+
+/// Ruling E2: the inside of the restored folder isn't on disk while it is in the trash, so a
+/// `locks` entry that walks through the target and then has an alias-shaped name refuses the
+/// restore. No real short name is needed.
+#[tokio::test(start_paused = true)] // spec: CORE-035, CORE-037
+async fn a_lock_with_an_alias_inside_the_restored_folder_refuses_it() {
+    let ws = workspace();
+    let store = ws.store();
+    crane_locks(&ws, json!([]));
+    let rel = format!("{ASSET}/promptsfolder");
+    write_file(&ws.file(&format!("{rel}/innerfolder/x.txt")), b"x");
+    let record = store.trash(&p(&rel), "test").await.unwrap();
+    crane_locks(&ws, json!(["promptsfolder/INNERF~1/"]));
+
+    assert_restore_locked(&ws, &store, &record, &rel).await;
+}
+
+/// Ruling M-1 at restore: an alias-shaped `locks` entry with a trailing dot is read as Win32
+/// opens it (without the dot) and refuses the restore like the alias itself.
+#[tokio::test(start_paused = true)] // spec: CORE-035, CORE-037
+async fn a_lock_alias_with_a_trailing_dot_refuses_a_restore() {
+    let ws = workspace();
+    let store = ws.store();
+    crane_locks(&ws, json!([]));
+    let rel = format!("{ASSET}/promptsfolder");
+    write_file(&ws.file(&format!("{rel}/x.txt")), b"x");
+    let record = store.trash(&p(&rel), "test").await.unwrap();
+    crane_locks(&ws, json!(["PROMPT~1./"]));
+
+    assert_restore_locked(&ws, &store, &record, &rel).await;
+}
+
+/// Task 21 audit fix 1 (PR #120 M-1): an 8.3 alias whose extension holds a `~`
+/// (`promptsfolder.~old` is `PROMPT~1.~OL`) is alias-shaped, so the lock written as it while
+/// the folder is in the trash refuses the restore. On a volume with 8.3 names off the test has
+/// nothing to check.
+#[tokio::test(start_paused = true)] // spec: CORE-035, CORE-037
+async fn a_lock_with_a_tilde_in_the_alias_extension_refuses_a_restore() {
+    let ws = workspace();
+    let store = ws.store();
+    crane_locks(&ws, json!([]));
+    let rel = format!("{ASSET}/promptsfolder.~old");
+    let folder = ws.file(&rel);
+    write_file(&folder.join("x.txt"), b"x");
+    let short = lil_platform::fs::short_name(&folder).unwrap();
+    if short == folder {
+        println!("8.3 names are off on this volume: the short-alias lock entry is skipped");
+        return;
+    }
+    let alias = short.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(alias.contains('.'), "short name {alias} has no extension");
+    let record = store.trash(&p(&rel), "test").await.unwrap();
+    crane_locks(&ws, json!([format!("{alias}/")]));
+
+    assert_restore_locked(&ws, &store, &record, &rel).await;
+    assert_eq!(
+        std::fs::read(entry_dir(&ws, &record).join("payload/promptsfolder.~old/x.txt")).unwrap(),
+        b"x"
+    );
+}
+
 #[tokio::test(start_paused = true)] // spec: ARCH-002, ARCH-058
 async fn restore_refuses_a_linked_folder_on_the_way() {
     let ws = workspace();

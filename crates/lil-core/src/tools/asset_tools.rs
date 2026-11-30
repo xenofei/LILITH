@@ -237,6 +237,7 @@ use crate::projects::repair as folder_repair;
 use crate::projects::{
     ProjectFile, REDIRECTS_YAML, Resolver, project_yaml_path, read_project, unknown_project,
 };
+use crate::store::versions::with_recorded;
 use crate::store::{
     ASSET_TRASH_REASON, CommitOp, ManifestEdit, OutputMove, SNAPSHOT, SealRequest, StagingHandle,
     Store, StoreError, VersionDir, Writer, Written, WsPath, instruction_ok, names_instruction,
@@ -1429,40 +1430,6 @@ fn link_external_refusal(ctx: &CallCtx, a: &Asset) -> ErrorBody {
     e
 }
 
-/// `m` with each listed run file record that has no `sha256` given the hash in `filled` (by
-/// bare name).
-fn with_hashes(m: &Manifest, run_id: &str, filled: &HashMap<String, String>) -> Manifest {
-    let mut out = m.clone();
-    if filled.is_empty() {
-        return out;
-    }
-    for run in out.runs_mut() {
-        let id = run
-            .get("run_id")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if !id.eq_ignore_ascii_case(run_id) {
-            continue;
-        }
-        let Some(Value::Array(files)) = run.get_mut("files") else {
-            continue;
-        };
-        for file in files.iter_mut().filter_map(Value::as_object_mut) {
-            let name = file
-                .get("path")
-                .and_then(Value::as_str)
-                .map(|p| p.rsplit('/').next().unwrap_or(p).to_string());
-            let missing = file.get("sha256").is_none_or(Value::is_null);
-            if let (Some(name), true) = (name, missing)
-                && let Some(hex) = filled.get(&path_key(&name))
-            {
-                file.insert("sha256".into(), Value::from(hex.as_str()));
-            }
-        }
-    }
-    out
-}
-
 /// The hashes of the chosen files of run `run_id` whose records have none (a pre-2b run),
 /// keyed by the bare name's `path_key`.
 async fn hash_unrecorded(
@@ -1470,8 +1437,8 @@ async fn hash_unrecorded(
     m: &Manifest,
     run_id: &str,
     files: &[String],
-) -> Result<HashMap<String, String>, StoreError> {
-    let mut filled = HashMap::new();
+) -> Result<BTreeMap<String, String>, StoreError> {
+    let mut filled = BTreeMap::new();
     let view = m.view();
     let Some(run) = view
         .candidate_runs
@@ -1617,7 +1584,7 @@ async fn signoff_locked(
     let now = store.now_utc();
     let bump = args.bump.map(Bump::from);
     let (planned, version) = plan_signoff_with(
-        &with_hashes(&m, &args.run_id, &filled),
+        &with_recorded(&m, &args.run_id, &filled),
         &args.run_id,
         &chosen,
         bump,
@@ -1739,7 +1706,7 @@ async fn signoff_locked(
     );
     let edit: ManifestEdit = Arc::new(move |m: &mut Manifest| {
         let (mut out, again) = plan_signoff_with(
-            &with_hashes(m, &run_id, &filled),
+            &with_recorded(m, &run_id, &filled),
             &run_id,
             &chosen,
             bump,

@@ -340,9 +340,79 @@ pub(crate) fn reserved_on_disk(
     Ok(long)
 }
 
+/// Whether `name` has the shape of an 8.3 alias. It has at most one `.`, which splits it into
+/// a base and an extension of 0–3 characters with no space (a `~` may be in it,
+/// `PROMPT~1.~OL`). The base splits at its last `~`: before it a stem of 1–6 characters with
+/// no space (a `~` may be in it, `A~BCDE~1`); after it 1–6 ASCII digits and nothing else
+/// (`PROMPT~1`, `PR3A7F~1`, `A~1.TXT`).
+pub(crate) fn alias_shaped(name: &str) -> bool {
+    let (base, ext) = match name.split_once('.') {
+        Some((base, ext)) => (base, Some(ext)),
+        None => (name, None),
+    };
+    let Some((stem, digits)) = base.rsplit_once('~') else {
+        return false;
+    };
+    (1..=6).contains(&stem.chars().count())
+        && !stem.contains(' ')
+        && (1..=6).contains(&digits.len())
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && ext.is_none_or(|ext| ext.chars().count() <= 3 && !ext.contains(['.', ' ']))
+}
+
+/// A manifest `locks` entry as Win32 opens it: without its trailing `/`, each component as
+/// [`win32_name`] reads it (`PROMPT~1.` and `promptsfolder ` name `PROMPT~1` and
+/// `promptsfolder`), joined with `/` for [`WsPath::parse`].
+pub(crate) fn lock_entry_path(entry: &str) -> String {
+    entry
+        .trim_end_matches('/')
+        .split('/')
+        .map(win32_name)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The unresolved-alias rule of a restore (`Store::trash_restore_to`): which names have
+    /// the 8.3 alias shape. A `locks` entry is read as Win32 opens each component.
+    #[test] // spec: CORE-035, CORE-037, ARCH-058
+    fn alias_shape_and_lock_entry_text() {
+        for alias in [
+            "PROMPT~1",
+            "PR3A7F~1",
+            "A~1.TXT",
+            "A~BCDE~1",
+            "AB~1FO~1",
+            "603B~1",
+            "prompt~1",
+            "A~1.",
+            "PROMPT~1.~OL",
+            "PROMPT~1.A~B",
+        ] {
+            assert!(alias_shaped(alias), "{alias}");
+        }
+        for not_alias in [
+            "PROMPT~",
+            "PROMPTS~1",
+            "PROM PT~1",
+            "promptsfolder",
+            "~1",
+            "PROMPT~1A",
+            "PROMPT~1234567",
+            "A~1.TEXT",
+            "A.B~1",
+            "A~1.B.C",
+            "A~1.ABCD",
+        ] {
+            assert!(!alias_shaped(not_alias), "{not_alias}");
+        }
+        assert_eq!(lock_entry_path("PROMPT~1./"), "PROMPT~1");
+        assert_eq!(lock_entry_path("held_folder /x.txt."), "held_folder/x.txt");
+        assert_eq!(lock_entry_path("prompts/crane.txt"), "prompts/crane.txt");
+    }
 
     #[test] // spec: CORE-040
     fn parse_join_and_abs() {

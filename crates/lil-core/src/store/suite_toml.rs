@@ -25,7 +25,10 @@
 //!    store's `set_aside` keeps beside the file as `suite.toml.lil-conflict-<utc>`.
 //!
 //! The fail points are the store's at the same steps: `store.replace` just before the replace,
-//! `store.after_replace` just after it, and `store.put_back` after the put-back's replace.
+//! or before the `move_new` that creates a file that doesn't exist yet (as before the store's
+//! own create of a new file), `store.after_replace` just after the replace, and
+//! `store.put_back` after the put-back's replace. A create has no backup, so the last two come
+//! only when the file existed.
 //!
 //! An outside change re-reads and re-applies once; a second one is `store.hash_conflict`, and
 //! so is a put-back that kept a newer save (`data.kept` names the copy). Sharing violations
@@ -341,8 +344,9 @@ struct Names<'a> {
 }
 
 /// Moves `temp` onto `file` and checks the backup (steps 5 and 6). The fail points
-/// `store.replace` (just before the replace), `store.after_replace` (just after it) and
-/// `store.put_back` (after the put-back's replace) are the store's, at the same steps.
+/// `store.replace` (just before the replace, or before the create of a new file),
+/// `store.after_replace` (just after the replace) and `store.put_back` (after the put-back's
+/// replace) are the store's, at the same steps.
 async fn place(
     file: &Path,
     temp: &Path,
@@ -352,6 +356,7 @@ async fn place(
     fp: &FailPoints,
 ) -> Result<Swap, SwapError> {
     let Some(expected) = expected else {
+        fp.hit("store.replace").map_err(SwapError::Before)?;
         return match fsops::move_new(temp, file) {
             Ok(()) => Ok(Swap::Done),
             Err(e) if classify(&e) == RetryClass::TargetExists => Ok(Swap::Changed),

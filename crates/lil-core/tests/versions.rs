@@ -526,6 +526,147 @@ async fn held_file_during_seal_is_retried() {
     ws.shutdown().await;
 }
 
+/// Plan 2b carry (final review 102): the seal's look for links and cloud-only files in
+/// `source/` opens each file there inside the store's `fs_retry`. A `source/` file held without
+/// sharing past the budget ends the seal with `store.busy` before anything moves; one released
+/// within it is retried, and the seal goes on.
+#[tokio::test(start_paused = true)] // spec: CORE-026, CORE-028, ARCH-074
+async fn unsafe_entry_opens_source_files_inside_fs_retry() {
+    let ws = workspace();
+    let m = ws.run(
+        "r_1",
+        &[("a.png", "candidate", None), ("source/a.psd", "", None)],
+    );
+    let run = format!("{ASSET}/candidates/r_1");
+    let held = ws.file(&format!("{run}/source/a.psd"));
+    let before = ws.tree(&run);
+    let store = ws.plain();
+
+    // Held past the budget: `store.busy`, and nothing has moved.
+    let holder = HandleHolder::hold(&held, Share::None);
+    let start = tokio::time::Instant::now();
+    let busy = seal(&store, request("r_1", "1.0.0", &["a.png"], m.clone())).await;
+    assert!(matches!(&busy, Err(StoreError::Busy(_))), "{busy:?}");
+    assert!(
+        start.elapsed() >= Duration::from_secs(5),
+        "store.busy after {:?}, without retrying",
+        start.elapsed()
+    );
+    assert_eq!(ws.tree(&run), before);
+    assert!(!ws.exists(&format!("{ASSET}/v1.0.0")));
+    assert!(ws.seal_folders().is_empty(), "{:?}", ws.seal_folders());
+
+    // Released within the budget: the seal goes on.
+    let start = tokio::time::Instant::now();
+    let mut sealing = {
+        let store = store.clone();
+        tokio::spawn(async move { seal(&store, request("r_1", "1.0.0", &["a.png"], m)).await })
+    };
+    tokio::select! {
+        done = &mut sealing => panic!("the seal ended while a source file was held: {done:?}"),
+        () = tokio::time::sleep(Duration::from_secs(3)) => {}
+    }
+    assert!(!ws.exists(&format!("{ASSET}/v1.0.0")));
+    holder.release();
+    let sealed = sealing.await.unwrap().expect("the seal after the release");
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(
+        ws.tree(&format!("{ASSET}/v1.0.0")),
+        ["a.png", "manifest.snapshot.json", "source/a.psd"]
+    );
+    assert_eq!(sealed.files.len(), 2);
+    ws.shutdown().await;
+}
+
+/// Plan 2b carry (final review 148): a chosen file whose run record has no `sha256` (a pre-2b
+/// run) and no `expected` entry is hashed before the seal moves anything, from the hash the
+/// seal's plan takes. It is checked in the sealing folder like any other, so an outside save
+/// after that hash is never sealed, and the snapshot records the hash in the run's file record.
+/// A record that has a hash keeps it, and a file that isn't chosen gets none.
+#[tokio::test(start_paused = true)] // spec: CORE-026, ARCH-079
+async fn chosen_names_without_a_recorded_sha256_are_hashed_before_seal() {
+    let ws = workspace();
+    let mut m = ws.run(
+        "r_1",
+        &[
+            ("a.png", "candidate", None),
+            ("b.png", "candidate", None),
+            ("c.png", "candidate", None),
+        ],
+    );
+    // A pre-2b run: only `c.png` has a recorded hash.
+    for run in m.runs_mut() {
+        for file in run["files"].as_array_mut().unwrap() {
+            if file["path"] != "candidates/r_1/c.png" {
+                file.as_object_mut().unwrap().shift_remove("sha256");
+            }
+        }
+    }
+    write_file(&ws.file(MANIFEST), m.to_text().as_bytes());
+    let a = format!("{ASSET}/candidates/r_1/a.png");
+
+    // An outside save lands after the plan's hash, just before the file moves.
+    let fp = FailPoints::none();
+    let (file, saved) = (ws.file(&a), Arc::new(AtomicUsize::new(0)));
+    let once = saved.clone();
+    fp.on(
+        "store.replace",
+        Box::new(move || {
+            if once.fetch_add(1, Ordering::SeqCst) == 0 {
+                write_file(&file, b"saved outside");
+            }
+            Ok(())
+        }),
+    );
+    let refused = seal(
+        &ws.store(fp),
+        request("r_1", "1.0.0", &["a.png", "c.png"], m.clone()),
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(StoreError::Changed { path, .. }) if path.as_str() == a),
+        "{refused:?}"
+    );
+    assert!(saved.load(Ordering::SeqCst) >= 1);
+    assert!(!ws.exists(&format!("{ASSET}/v1.0.0")));
+    assert_eq!(ws.read(&a), b"saved outside");
+    assert!(ws.seal_folders().is_empty(), "{:?}", ws.seal_folders());
+
+    // Sealed: the snapshot records the hash of each chosen file.
+    let sealed = seal(&ws.plain(), request("r_1", "1.0.0", &["a.png", "c.png"], m))
+        .await
+        .expect("the seal");
+    let a_sha = sha256_bytes(b"saved outside");
+    let c_sha = sha256_bytes(&bytes_of("r_1", "c.png"));
+    assert_eq!(
+        sealed.files,
+        [
+            ("v1.0.0/a.png".to_string(), a_sha.clone()),
+            ("v1.0.0/c.png".to_string(), c_sha.clone())
+        ]
+    );
+    let text = ws.read(&format!("{ASSET}/v1.0.0/manifest.snapshot.json"));
+    let (snapshot, _) = Manifest::parse(std::str::from_utf8(&text).unwrap()).unwrap();
+    let view = snapshot.view();
+    let run = view
+        .candidate_runs
+        .iter()
+        .find(|r| r.run_id == "r_1")
+        .unwrap();
+    let recorded = |name: &str| {
+        run.files
+            .iter()
+            .find(|f| f.path == format!("candidates/r_1/{name}"))
+            .unwrap()
+            .sha256
+            .clone()
+    };
+    assert_eq!(recorded("a.png"), Some(a_sha));
+    assert_eq!(recorded("c.png"), Some(c_sha));
+    assert_eq!(recorded("b.png"), None, "b.png isn't chosen");
+    ws.shutdown().await;
+}
+
 /// Where each name of `names` is now: the number of copies in the run folder and in any
 /// sealing folder.
 fn copies(ws: &Ws, run: &str, names: &[&str]) -> HashMap<String, usize> {
@@ -1237,6 +1378,38 @@ async fn adoption_makes_writable_sealed_files_read_only_again() {
     }
     assert_eq!(ws.read(&a), bytes_of("r_1", "a.png"));
     assert_eq!(sealed.signed_off_date.as_deref(), Some("2027-01-15"));
+    ws.shutdown().await;
+}
+
+/// Task 21 fix 1 (M-2): adoption opens the unrecorded seal's files inside `fs_retry` too. A
+/// sealed file held with no sharing past the retry budget ends the retry in `store.busy`, and
+/// after the release the retry adopts the seal.
+#[tokio::test(start_paused = true)] // spec: CORE-026, ARCH-079 (ruling Q34)
+async fn adoption_opens_sealed_files_inside_fs_retry() {
+    let ws = workspace();
+    let req = unrecorded_seal(&ws, &[("a.png", "candidate", None)], &["a.png"]).await;
+    let held = ws.file(&format!("{ASSET}/v1.0.0/a.png"));
+    let store = ws.plain();
+
+    let holder = HandleHolder::hold(&held, Share::None);
+    let start = tokio::time::Instant::now();
+    let busy = seal(&store, req.clone()).await;
+    assert!(matches!(&busy, Err(StoreError::Busy(_))), "{busy:?}");
+    assert!(
+        start.elapsed() >= Duration::from_secs(5),
+        "store.busy after {:?}, without retrying",
+        start.elapsed()
+    );
+    holder.release();
+
+    let sealed = seal(&store, req)
+        .await
+        .expect("the retry after the release adopts");
+    assert!(sealed.adopted);
+    assert_eq!(
+        ws.read(&format!("{ASSET}/v1.0.0/a.png")),
+        bytes_of("r_1", "a.png")
+    );
     ws.shutdown().await;
 }
 

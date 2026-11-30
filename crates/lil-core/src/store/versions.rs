@@ -13,12 +13,15 @@
 //!    run file was derived from (I5), and moves `source/` if the run has one. Before anything
 //!    moves, each of them that the run records a `sha256` for must still have it (a derived
 //!    file is checked like a chosen one): one changed outside the suite is
-//!    `store.hash_conflict`;
-//! 4. writes `manifest.snapshot.json` (`snapshot.to_text()`);
+//!    `store.hash_conflict`. A chosen file with neither an `expected` entry nor a recorded
+//!    `sha256` (a pre-2b run) keeps the hash this check takes as its expected one;
+//! 4. writes `manifest.snapshot.json` (`snapshot.to_text()`, with the hash step 3 took as the
+//!    `sha256` of each such file's run record);
 //! 5. sets the read-only attribute on every file, then checks each of those files in the
 //!    sealing folder against its expected hash (`SealRequest::expected` for the chosen files,
-//!    the run's recorded `sha256` for derived ones): a file changed outside the suite
-//!    meanwhile is `store.hash_conflict` and the seal is undone;
+//!    step 3's for a chosen file without one, the run's recorded `sha256` for derived ones): a
+//!    file changed outside the suite meanwhile is `store.hash_conflict` and the seal is
+//!    undone;
 //! 6. waits at the git gate (ARCH-083; `store.git_busy` after 60 s undoes the seal), then
 //!    moves the folder to `projects/<p>/assets/<a>/v<version>/` with `move_new`, so a version
 //!    folder never appears in the tracked tree in the middle of a checkout;
@@ -51,7 +54,8 @@
 //! [`Sealed::adopted`] is set, and [`Sealed::signed_off_date`] carries the snapshot's
 //! `signed_off.date`, which the manifest then records (ruling Q34).
 //!
-//! Every copy and move hits the fail point `store.replace` and retries sharing violations
+//! Every copy and move hits the fail point `store.replace`. They, and the look for links and
+//! cloud-only files in `source/` (which opens each file there), retry sharing violations
 //! under the store's budget (`store.busy` after it). On an error before step 6 finishes, each
 //! moved file goes back to the run (writable again), each copy in the sealing folder is
 //! removed only if it still holds the original's bytes (the store's `remove_if_hash`), the
@@ -72,6 +76,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
+use serde_json::Value;
 use tokio::sync::OwnedMutexGuard;
 
 use lil_platform::fs::{FileIdentity, Probe, RetryClass, classify};
@@ -110,7 +115,9 @@ pub struct SealRequest {
     /// The SHA-256 (bare hex) each chosen file must have, by name (the run's recorded
     /// `files[].sha256`): checked in the sealing folder before the final move, so a file
     /// changed outside the suite during the seal is never sealed. A chosen name without an
-    /// entry isn't checked.
+    /// entry is checked against the hash the seal takes before anything moves when its run
+    /// file record has no `sha256` either (the snapshot then records that hash), and isn't
+    /// checked when the record has one.
     pub expected: BTreeMap<String, String>,
 }
 
@@ -421,7 +428,7 @@ impl Store {
             .find(|r| path_key(&r.run_id) == path_key(&req.run_id))
             .map(|r| r.files)
             .unwrap_or_default();
-        let want = expected_hashes(&req, &records);
+        let mut want = expected_hashes(&req, &records);
         // 1.
         if self.exists_now(&version_abs).await? {
             let found = Found {
@@ -439,6 +446,8 @@ impl Store {
         // The plan: every name is checked before anything moves.
         let run_abs = run.abs(self.root());
         let mut planned: Vec<(String, bool)> = Vec::new();
+        // The chosen files with no hash to check (a pre-2b run's): the plan's hash, by name.
+        let mut unrecorded: BTreeMap<String, String> = BTreeMap::new();
         for (name, copy) in plan_names(&chosen, &records) {
             // The sealed name is a new file: an instruction-file name only for you (CORE-040).
             self.instruction_on_disk(&version_rel.join(&name)?, who)
@@ -452,7 +461,8 @@ impl Store {
             {
                 Seen::Found(h) => {
                     // A chosen or derived file edited outside the suite is never sealed.
-                    if let Some(expected) = want.get(&path_key(&name))
+                    let key = path_key(&name);
+                    if let Some(expected) = want.get(&key)
                         && *expected != h.sha256
                     {
                         return Err(StoreError::Changed {
@@ -460,6 +470,13 @@ impl Store {
                             expected: expected.clone(),
                             found: h.sha256,
                         });
+                    }
+                    // A chosen file with neither an `expected` entry nor a recorded `sha256`
+                    // is checked against this hash from here on (step 5), and the snapshot
+                    // records it; it isn't hashed again for that.
+                    if is_chosen && !want.contains_key(&key) && !has_sha256(&records, &key) {
+                        want.insert(key.clone(), h.sha256.clone());
+                        unrecorded.insert(key, h.sha256);
                     }
                     planned.push((name, copy));
                 }
@@ -488,9 +505,12 @@ impl Store {
         };
         if has_source {
             // Nothing inside `source/` is a link (never moved through or sealed) or a
-            // cloud-only file (step 7 would have to read it).
+            // cloud-only file (step 7 would have to read it). The look opens each file there,
+            // so a held one is retried like every other open (`store.busy` past the budget,
+            // before anything moves).
             let (probe, dir) = (self.probe().clone(), source.abs(self.root()));
-            let found = blocking(move || unsafe_entry(probe.as_ref(), &dir))
+            let found = self
+                .fs_retry(None, move || unsafe_entry(probe.as_ref(), &dir))
                 .await
                 .map_err(|e| StoreError::io(&source, &e))?;
             if let Some((inside, link)) = found {
@@ -536,9 +556,10 @@ impl Store {
             });
         }
 
+        let snapshot = with_recorded(&req.snapshot, &req.run_id, &unrecorded);
         let mut done: Vec<Done> = Vec::new();
         let staged = self
-            .fill_sealing(&run, &items, &req.snapshot, &sealing, &mut done)
+            .fill_sealing(&run, &items, &snapshot, &sealing, &mut done)
             .await;
         // 5b. Each chosen file, as it is in the sealing folder, is still what the run recorded.
         let staged = match staged {
@@ -916,7 +937,8 @@ impl Store {
             return refuse("it isn't a plain folder (a link, a file or a cloud-only placeholder)");
         }
         let (probe, dir) = (self.probe().clone(), abs.clone());
-        let unsafe_inside = blocking(move || unsafe_entry(probe.as_ref(), &dir))
+        let unsafe_inside = self
+            .fs_retry(None, move || unsafe_entry(probe.as_ref(), &dir))
             .await
             .map_err(|e| StoreError::io(version_rel, &e))?;
         if unsafe_inside.is_some() {
@@ -1206,6 +1228,51 @@ fn expected_hashes(req: &SealRequest, records: &[CandidateFile]) -> BTreeMap<Str
         want.insert(path_key(name), hex.clone());
     }
     want
+}
+
+/// Whether run file `records` hold a `sha256` for the file whose name's `path_key` is `key`.
+fn has_sha256(records: &[CandidateFile], key: &str) -> bool {
+    records
+        .iter()
+        .any(|r| r.sha256.is_some() && path_key(bare_name(&r.path)) == key)
+}
+
+/// `snapshot` with each hash of `unrecorded` (bare hex, by the name's `path_key`) written as
+/// the `sha256` of run `run_id`'s file record of that name, where it has none. The snapshot
+/// is unchanged when `unrecorded` is empty. The sign-off's manifest edit uses it too.
+pub(crate) fn with_recorded(
+    snapshot: &Manifest,
+    run_id: &str,
+    unrecorded: &BTreeMap<String, String>,
+) -> Manifest {
+    let mut out = snapshot.clone();
+    if unrecorded.is_empty() {
+        return out;
+    }
+    for run in out.runs_mut() {
+        let id = run
+            .get("run_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if path_key(id) != path_key(run_id) {
+            continue;
+        }
+        let Some(Value::Array(files)) = run.get_mut("files") else {
+            continue;
+        };
+        for file in files.iter_mut().filter_map(Value::as_object_mut) {
+            let hex = file
+                .get("path")
+                .and_then(Value::as_str)
+                .and_then(|p| unrecorded.get(&path_key(bare_name(p))));
+            if let Some(hex) = hex
+                && file.get("sha256").is_none_or(Value::is_null)
+            {
+                file.insert("sha256".into(), Value::from(hex.as_str()));
+            }
+        }
+    }
+    out
 }
 
 fn step_path(step: &Done) -> &Path {
