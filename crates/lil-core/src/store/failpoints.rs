@@ -72,6 +72,9 @@ pub const NAMES: &[&str] = &[
     // (plan 4b, Task 18; CORE-179).
     "inbox.before_stage",
     "inbox.after_stage",
+    // After the ComfyUI inbox wrote a new entry's `inbox.json`, before the file's seen row
+    // (plan 4b, Task 18; CORE-179).
+    "inbox.after_record",
 ];
 
 /// The exit code of the `abort` action.

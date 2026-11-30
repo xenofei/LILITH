@@ -1,8 +1,9 @@
 //! The ComfyUI inbox (CORE-179, ARCH-060, CORE-130; P4b-R14, P4b-R32, P4b-R35; Appendix H
 //! "ComfyUI inbox"): a stable new file in an owned engine's `<root>\output` is copied to the
 //! default workspace's `inbox/` as untrusted, with its PNG metadata; the seen table, the
-//! refusals, the stability wait, the crash after the copy, `inbox.keep`, `inbox.dismiss` and
-//! the retention.
+//! refusals, the stability wait, the crashes after the copy and after the record, cloud-only
+//! files, a linked output folder, sources that grow while they are read, OS metadata files,
+//! an output folder that can't be listed, `inbox.keep`, `inbox.dismiss` and the retention.
 //!
 //! Every test that needs the watch first waits until `inbox.list`'s `watch.state` is `on`, then
 //! writes straight into the owned `lil-fake-comfyui` engine's `<root>\output`; nothing real is
@@ -1287,6 +1288,7 @@ fn a_new_file_under_a_seen_name_is_inboxed_once() {
     until_listed(&mut pipe, "ComfyUI_00001_.png");
     remove_output(&rig.output.join("ComfyUI_00001_.png"));
     rig.write_output("ComfyUI_00001_.png", &second);
+    let new_id = file_id(&rig.output.join("ComfyUI_00001_.png"));
     let sha = sha256_bytes(&second);
     poll("the new file under the seen name", || {
         entries(&mut pipe)
@@ -1303,6 +1305,13 @@ fn a_new_file_under_a_seen_name_is_inboxed_once() {
         named.iter().filter(|e| e["sha256"] == sha.as_str()).count(),
         1,
         "{all:?}"
+    );
+    // The seen row holds the new file's id, so a rescan doesn't open it again.
+    let rows = seen_rows(&rig);
+    assert_eq!(
+        rows.get("ComfyUI_00001_.png"),
+        Some(&Some(new_id)),
+        "{rows:?}"
     );
 }
 
@@ -1469,4 +1478,420 @@ fn keep_writes_as_its_caller() {
     assert_eq!(owner["status"], "ok", "{owner}");
     let entry = until_listed(&mut pipe, "AGENTS.md");
     assert_eq!(entry["state"], "kept", "{entry}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Audit fix 1: cloud-only files, the same bytes again, a crash after the record, a linked
+// output folder, sources that grow, OS metadata files and an output folder that can't be
+// listed.
+// ---------------------------------------------------------------------------------------------
+
+/// The `inbox_seen` rows of the rig's workspace (read-only): each key's file id.
+fn seen_rows(rig: &Rig) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+    let db = rig.env.workspace_local_dir(&rig.ws).join("state.db");
+    let conn = rusqlite::Connection::open_with_flags(
+        &db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .unwrap_or_else(|e| panic!("cannot open {} read-only: {e}", db.display()));
+    let mut stmt = conn.prepare("SELECT key, file_id FROM inbox_seen").unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// The file id of `path`.
+fn file_id(path: &Path) -> Vec<u8> {
+    lil_platform::fs::identity(path)
+        .unwrap()
+        .file_id
+        .expect("a file id")
+        .to_vec()
+}
+
+/// Sets (`+O`) or clears (`-O`) `FILE_ATTRIBUTE_OFFLINE` on `path` with `attrib`: the store's
+/// cloud-only rule takes such a file for a placeholder whose data isn't on this machine.
+fn set_offline(path: &Path, on: bool) {
+    let status = std::process::Command::new("attrib")
+        .arg(if on { "+O" } else { "-O" })
+        .arg(path)
+        .status()
+        .expect("attrib runs");
+    assert!(status.success(), "attrib {}", path.display());
+    assert_eq!(
+        lil_platform::fs::identity(path)
+            .unwrap()
+            .is_cloud_placeholder(),
+        on
+    );
+}
+
+/// An in-process core from `base` (its environment and fail points) with the inbox's stability
+/// wait `stable_ms`.
+fn in_process(base: CoreConfig, stable_ms: u64) -> lil_core::CoreThread {
+    start_in_thread(CoreConfig {
+        test_parent_pid: None,
+        inbox_stable: Some(Duration::from_millis(stable_ms)),
+        ..base
+    })
+}
+
+#[test] // spec: CORE-179, ARCH-060
+fn a_cloud_only_output_is_never_read_and_is_taken_once_it_is_local() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let rig = Rig::new(true);
+    let base = CoreConfig::for_env(rig.env.env.clone()).expect("core config");
+    // Every open of a source for its copy.
+    let opened = Arc::new(AtomicUsize::new(0));
+    let count = opened.clone();
+    base.failpoints.on(
+        "inbox.before_copy",
+        Box::new(move || {
+            count.fetch_add(1, SeqCst);
+            Ok(())
+        }),
+    );
+    let _core = in_process(base, 300);
+    let mut pipe = rig.session(true);
+    start_engine(&mut pipe);
+    until_on(&mut pipe);
+    // The placeholder arrives whole (as a sync client puts it there), already cloud-only.
+    let bytes = comfy_png(40);
+    let outside = rig.env.root().join("synced").join("ComfyUI_00001_.png");
+    lil_testkit::files::write_file(&outside, &bytes);
+    set_offline(&outside, true);
+    let path = rig.output.join("ComfyUI_00001_.png");
+    #[allow(clippy::disallowed_methods)] // the test moves the outside program's file in
+    std::fs::rename(&outside, &path).unwrap();
+    std::thread::sleep(QUIET);
+    assert_eq!(
+        opened.load(SeqCst),
+        0,
+        "a cloud-only file was opened to be read"
+    );
+    assert!(entries(&mut pipe).is_empty());
+    assert!(
+        !seen_rows(&rig).contains_key("ComfyUI_00001_.png"),
+        "a cloud-only file is not seen"
+    );
+    // On this machine now: taken, once.
+    set_offline(&path, false);
+    let entry = until_listed(&mut pipe, "ComfyUI_00001_.png");
+    assert_eq!(entry["sha256"], sha256_bytes(&bytes).as_str(), "{entry}");
+    rig.write_output("ComfyUI_00002_.png", &comfy_png(50));
+    until_listed(&mut pipe, "ComfyUI_00002_.png");
+    let all = entries(&mut pipe);
+    assert_eq!(named(&all, "ComfyUI_00001_.png").len(), 1, "{all:?}");
+}
+
+#[test] // spec: CORE-179, P4b-R35
+fn the_same_bytes_written_again_under_a_seen_name_are_listed_again() {
+    let rig = Rig::new(true);
+    let (_core, mut pipe) = rig.start();
+    let bytes = comfy_png(40);
+    let path = rig.output.join("ComfyUI_00001_.png");
+    rig.write_output("ComfyUI_00001_.png", &bytes);
+    let first = id_of(&until_listed(&mut pipe, "ComfyUI_00001_.png"));
+    let first_id = file_id(&path);
+    write_ok(&mut pipe, "inbox.dismiss", json!({"import_ids": [first]}));
+    // ComfyUI's folder cleared, the same workflow run again: the same bytes, another file.
+    remove_output(&path);
+    rig.write_output("ComfyUI_00001_.png", &bytes);
+    assert_ne!(file_id(&path), first_id, "another file under the name");
+    let again = poll("the same bytes listed again", || {
+        entries(&mut pipe)
+            .into_iter()
+            .find(|e| e["name"] == "ComfyUI_00001_.png" && e["state"] == "new")
+    });
+    assert_ne!(id_of(&again), first);
+    assert_eq!(again["sha256"], sha256_bytes(&bytes).as_str(), "{again}");
+    rig.write_output("ComfyUI_00002_.png", &comfy_png(50));
+    until_listed(&mut pipe, "ComfyUI_00002_.png");
+    std::thread::sleep(QUIET);
+    let all = entries(&mut pipe);
+    let states: Vec<&Value> = named(&all, "ComfyUI_00001_.png")
+        .iter()
+        .map(|e| &e["state"])
+        .collect();
+    assert_eq!(states.len(), 2, "{all:?}");
+    assert!(states.contains(&&json!("dismissed")) && states.contains(&&json!("new")));
+}
+
+#[test] // spec: CORE-179
+fn a_crash_between_the_record_and_the_seen_row_lists_the_file_once() {
+    let rig = Rig::new(true);
+    let bytes = comfy_png(40);
+    let failpoints = lil_testkit::failpoints::spec(&[("inbox.after_record", "abort")]);
+    {
+        let mut core = rig.core(&[("LIL_TEST_FAILPOINTS", &failpoints)]);
+        let mut pipe = rig.session(true);
+        start_engine(&mut pipe);
+        until_on(&mut pipe);
+        rig.write_output("ComfyUI_00001_.png", &bytes);
+        assert!(
+            core.wait_exit(DEADLINE).is_some(),
+            "the fail point ends the core"
+        );
+    }
+    // The entry is written; the file's seen row isn't, its taking row is.
+    let folders = rig.inbox_folders();
+    assert_eq!(folders.len(), 1, "{folders:?}");
+    assert!(rig.inbox_file(&folders[0], "inbox.json").is_file());
+    let rows = seen_rows(&rig);
+    assert!(!rows.contains_key("ComfyUI_00001_.png"), "{rows:?}");
+    assert!(rows.contains_key(":taking:ComfyUI_00001_.png"), "{rows:?}");
+
+    rig.own("");
+    let (_core, mut pipe) = rig.start();
+    // The catch-up scan finds the file unseen and adopts the entry taken from it.
+    rig.write_output("ComfyUI_00002_.png", &comfy_png(50));
+    until_listed(&mut pipe, "ComfyUI_00002_.png");
+    std::thread::sleep(QUIET);
+    let all = entries(&mut pipe);
+    let named = named(&all, "ComfyUI_00001_.png");
+    assert_eq!(named.len(), 1, "{all:?}");
+    assert_eq!(id_of(named[0]), folders[0]);
+    assert_eq!(rig.inbox_folders().len(), 2);
+    let id = file_id(&rig.output.join("ComfyUI_00001_.png"));
+    let rows = seen_rows(&rig);
+    assert_eq!(rows.get("ComfyUI_00001_.png"), Some(&Some(id)), "{rows:?}");
+    assert!(rows.keys().all(|k| !k.starts_with(":taking:")), "{rows:?}");
+}
+
+#[test] // spec: CORE-179, ARCH-060
+fn a_linked_output_folder_is_watched_at_its_target() {
+    let rig = Rig::new(true);
+    // `output` moved to another folder with a junction, before the core starts.
+    let target = rig.env.root().join("elsewhere-out");
+    let elsewhere = rig.env.root().join("elsewhere");
+    lil_testkit::files::write_file(&elsewhere.join("secret.png"), &comfy_png(5));
+    #[allow(clippy::disallowed_methods)] // the test makes the outside program's folders
+    {
+        std::fs::remove_dir(&rig.output).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        lil_platform::fs::create_junction(&rig.output, &target).unwrap();
+    }
+    let (_core, mut pipe) = rig.start();
+    assert_eq!(watch_state(&mut pipe), "on");
+    let bytes = comfy_png(40);
+    lil_testkit::files::write_file(&target.join("ComfyUI_00001_.png"), &bytes);
+    let entry = until_listed(&mut pipe, "ComfyUI_00001_.png");
+    assert_eq!(entry["sha256"], sha256_bytes(&bytes).as_str(), "{entry}");
+    // Found at the target, which is what is listed and watched.
+    let real = lil_platform::paths::strip_verbatim(&std::fs::canonicalize(&target).unwrap());
+    assert_eq!(
+        entry["original"],
+        path_str(&real.join("ComfyUI_00001_.png")).as_str(),
+        "{entry}"
+    );
+    // A link inside it is still refused, never followed.
+    #[allow(clippy::disallowed_methods)] // the test makes the outside link
+    lil_platform::fs::create_junction(&target.join("linked"), &elsewhere).unwrap();
+    let link = until_listed(&mut pipe, "linked");
+    assert_eq!(link["refused"], "link", "{link}");
+    assert!(link["sha256"].is_null(), "{link}");
+    rig.write_output("ComfyUI_00002_.png", &comfy_png(50));
+    until_listed(&mut pipe, "ComfyUI_00002_.png");
+    let all = entries(&mut pipe);
+    assert!(named(&all, "secret.png").is_empty(), "{all:?}");
+    assert_eq!(all.len(), 3, "{all:?}");
+    assert_eq!(watch_state(&mut pipe), "on");
+}
+
+/// Appends `n` bytes to the outside program's file `path`.
+#[allow(clippy::disallowed_methods)] // the test writes the outside program's file
+fn append(path: &Path, n: usize) -> std::io::Result<()> {
+    use std::io::Write as _;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)?
+        .write_all(&vec![0u8; n])
+}
+
+#[test] // spec: CORE-179
+fn a_source_that_grows_while_it_is_read_is_never_staged_past_its_size() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = Rig::new(true);
+    let path = rig.output.join("ComfyUI_00001_.png");
+    let base = CoreConfig::for_env(rig.env.env.clone()).expect("core config");
+    // Before each attempt's open, the size the inbox found (nothing changes it until the
+    // staging); before the first staging, the source grows by 256 KiB.
+    let probed = Arc::new(Mutex::new(0u64));
+    let (source, size) = (path.clone(), probed.clone());
+    base.failpoints.on(
+        "inbox.before_copy",
+        Box::new(move || {
+            *size.lock().unwrap() = std::fs::metadata(&source)?.len();
+            Ok(())
+        }),
+    );
+    let grown = Arc::new(AtomicBool::new(false));
+    let (source, once) = (path.clone(), grown.clone());
+    base.failpoints.on(
+        "inbox.before_stage",
+        Box::new(move || {
+            if !once.swap(true, SeqCst) {
+                append(&source, 256 * 1024)?;
+            }
+            Ok(())
+        }),
+    );
+    // After each staging: nothing staged is longer than the size found for that attempt.
+    let past = Arc::new(AtomicBool::new(false));
+    let (ws, size, bad) = (rig.ws.clone(), probed.clone(), past.clone());
+    base.failpoints.on(
+        "inbox.after_stage",
+        Box::new(move || {
+            let found = *size.lock().unwrap();
+            if staged_bytes(&ws).iter().any(|b| b.len() as u64 > found) {
+                bad.store(true, SeqCst);
+            }
+            Ok(())
+        }),
+    );
+    let _core = in_process(base, 300);
+    let mut pipe = rig.session(true);
+    start_engine(&mut pipe);
+    until_on(&mut pipe);
+    rig.write_output("ComfyUI_00001_.png", &comfy_png(40));
+    poll("the source grown", || grown.load(SeqCst).then_some(()));
+    // Taken once it holds still, whole.
+    let whole = std::fs::read(&path).unwrap();
+    let entry = until_listed(&mut pipe, "ComfyUI_00001_.png");
+    assert_eq!(entry["sha256"], sha256_bytes(&whole).as_str(), "{entry}");
+    assert_eq!(entry["size"], whole.len(), "{entry}");
+    assert!(!past.load(SeqCst), "a staging went past the size found");
+}
+
+#[test] // spec: CORE-179
+fn a_source_that_keeps_growing_while_it_is_read_is_given_up_after_20_tries() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let rig = Rig::new(true);
+    let path = rig.output.join("ComfyUI_00001_.png");
+    let base = CoreConfig::for_env(rig.env.env.clone()).expect("core config");
+    // Every attempt finds the source a byte longer than its size when it stages it.
+    let tries = Arc::new(AtomicUsize::new(0));
+    let (source, count) = (path.clone(), tries.clone());
+    base.failpoints.on(
+        "inbox.before_stage",
+        Box::new(move || {
+            if source.exists() {
+                count.fetch_add(1, SeqCst);
+                append(&source, 1)?;
+            }
+            Ok(())
+        }),
+    );
+    let _core = in_process(base, 100);
+    let mut pipe = rig.session(true);
+    start_engine(&mut pipe);
+    until_on(&mut pipe);
+    rig.write_output("ComfyUI_00001_.png", &comfy_png(40));
+    poll("20 tries", || (tries.load(SeqCst) >= 20).then_some(()));
+    // Many stability waits later, no other try was made.
+    std::thread::sleep(QUIET);
+    assert_eq!(tries.load(SeqCst), 20, "given up after 20 tries");
+    let all = entries(&mut pipe);
+    assert!(named(&all, "ComfyUI_00001_.png").is_empty(), "{all:?}");
+    assert!(
+        seen_rows(&rig).contains_key("ComfyUI_00001_.png"),
+        "a file given up is seen"
+    );
+}
+
+#[test] // spec: CORE-179
+fn os_metadata_files_are_never_inboxed_or_seeded() {
+    let rig = Rig::new(true);
+    rig.write_output("Thumbs.db", b"thumbs");
+    rig.write_output("ComfyUI_00001_.png", &comfy_png(10));
+    let (_core, mut pipe) = rig.start();
+    let rows = seen_rows(&rig);
+    assert!(rows.contains_key("ComfyUI_00001_.png"), "{rows:?}");
+    assert!(!rows.contains_key("Thumbs.db"), "{rows:?}");
+    rig.write_output("desktop.ini", b"[.ShellClassInfo]\n");
+    rig.write_output("sub/THUMBS.DB", b"thumbs");
+    rig.write_output(".DS_Store", b"store");
+    std::thread::sleep(Duration::from_secs(1));
+    rig.write_output("ComfyUI_00002_.png", &comfy_png(20));
+    until_listed(&mut pipe, "ComfyUI_00002_.png");
+    std::thread::sleep(QUIET);
+    let all = entries(&mut pipe);
+    assert_eq!(all.len(), 1, "{all:?}");
+    let rows = seen_rows(&rig);
+    for name in ["Thumbs.db", "desktop.ini", "sub/THUMBS.DB", ".DS_Store"] {
+        assert!(!rows.contains_key(name), "{name}: {rows:?}");
+    }
+}
+
+#[test] // spec: CORE-179
+fn an_output_folder_that_cant_be_listed_seeds_nothing_until_it_can() {
+    let rig = Rig::new(true);
+    // ComfyUI saves to `--output-directory`, which is a file: listing it fails, and not as a
+    // missing folder.
+    let renders = rig.env.root().join("renders");
+    lil_testkit::files::write_file(&renders, b"not a folder");
+    rig.own(&format!(
+        "extra_args = ['--output-directory', '{}']\n",
+        path_str(&renders)
+    ));
+    // The folder it becomes, ready beside it with an old output in it.
+    let ready = rig.env.root().join("renders-ready");
+    lil_testkit::files::write_file(&ready.join("ComfyUI_00001_.png"), &comfy_png(10));
+    let _core = rig.core(&[]);
+    let mut pipe = rig.session(true);
+    let subscribed = pipe.call("lil/subscribe", json!({"topics": ["inbox"]}));
+    assert!(subscribed.get("error").is_none(), "{subscribed}");
+    start_engine(&mut pipe);
+    // Three failed starts (each `seeding`, then `off`): the next one is 4 s away at least.
+    let mut failed = 0;
+    let deadline = Instant::now() + DEADLINE;
+    while failed < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "three failed starts: not within {DEADLINE:?}"
+        );
+        let Some(event) = pipe.next_event(Duration::from_millis(500)) else {
+            continue;
+        };
+        if event["topic"] == "inbox" && event["data"]["kind"] == "watching" {
+            assert_ne!(event["data"]["state"], "on", "{event}");
+            if event["data"]["state"] == "off" {
+                failed += 1;
+            }
+        }
+    }
+    assert!(seen_rows(&rig).is_empty(), "nothing is seeded");
+    // A folder now: the seed takes the old output, and nothing old is inboxed.
+    #[allow(clippy::disallowed_methods)] // the test makes the outside program's folder
+    {
+        std::fs::remove_file(&renders).unwrap();
+        std::fs::rename(&ready, &renders).unwrap();
+    }
+    until_on(&mut pipe);
+    let list = ok(&mut pipe, "inbox.list", json!({}), None);
+    assert_eq!(
+        list["watch"]["folder"],
+        path_str(&renders).as_str(),
+        "{list}"
+    );
+    assert!(seen_rows(&rig).contains_key("ComfyUI_00001_.png"));
+    lil_testkit::files::write_file(&renders.join("ComfyUI_00002_.png"), &comfy_png(20));
+    until_listed(&mut pipe, "ComfyUI_00002_.png");
+    std::thread::sleep(QUIET);
+    let all = entries(&mut pipe);
+    assert_eq!(all.len(), 1, "{all:?}");
+}
+
+#[test] // spec: CORE-179
+fn a_missing_output_folder_seeds_empty_and_its_first_files_are_new() {
+    let rig = Rig::new(true);
+    #[allow(clippy::disallowed_methods)] // the test makes the outside program's folder
+    std::fs::remove_dir(&rig.output).unwrap();
+    let (_core, mut pipe) = rig.start();
+    assert!(seen_rows(&rig).contains_key(":seeded"));
+    // ComfyUI makes its folder at its first save: that file is new.
+    rig.write_output("ComfyUI_00001_.png", &comfy_png(10));
+    until_listed(&mut pipe, "ComfyUI_00001_.png");
 }

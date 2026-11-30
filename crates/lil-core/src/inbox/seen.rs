@@ -1,6 +1,12 @@
 //! The workspace `state.db` table `inbox_seen` (P4b-R35; workspace migration 10): the
 //! output-relative paths the inbox has seen, each with the size, last write and file id it had,
 //! so "new" means not in it, or another file under a seen name ([`SeenRow::is_new`]).
+//!
+//! Two kinds of row have a key that is never an output-relative path (a path never starts with
+//! `:`): the first run's marker [`SEEDED`], and a taking row, `:taking:<path>` ([`taking_key`]),
+//! written with the file's size, last write and file id before its entry's `inbox.json` and
+//! removed in the same transaction as the path's own row ([`upsert`]). A taking row left by a
+//! crash between the two says which file that entry was taken from.
 
 use std::collections::HashMap;
 
@@ -13,6 +19,13 @@ use crate::state::{StateDb, StateError};
 /// The key of the row that marks the first run's seed done: never an output-relative path
 /// (a path never starts with `:`).
 pub(super) const SEEDED: &str = ":seeded";
+/// The prefix of a taking row's key (module docs).
+const TAKING: &str = ":taking:";
+
+/// The key of the taking row of the output-relative path `key`.
+pub(super) fn taking_key(key: &str) -> String {
+    format!("{TAKING}{key}")
+}
 
 /// FILETIME units (100 ns) per millisecond, and the milliseconds from 1601 to 1970.
 const TICKS_PER_MS: i64 = 10_000;
@@ -49,6 +62,14 @@ impl SeenRow {
             size: i64::try_from(file.identity.size).unwrap_or(i64::MAX),
             mtime: mtime_ms(file.identity.last_write),
             file_id: file.identity.file_id.map(|id| id.to_vec()),
+        }
+    }
+
+    /// The taking row of `file` (module docs): its identity under [`taking_key`].
+    pub(super) fn taking(file: &OutputFile) -> SeenRow {
+        SeenRow {
+            key: taking_key(&file.rel),
+            ..SeenRow::of(file)
         }
     }
 
@@ -104,7 +125,8 @@ pub(super) async fn load(state: &StateDb) -> Result<HashMap<String, SeenRow>, St
 }
 
 /// Writes `rows` in one transaction; a key already there takes the new row's size, last write
-/// and file id.
+/// and file id. The taking row of each output-relative path written goes in the same
+/// transaction.
 pub(super) async fn upsert(state: &StateDb, rows: Vec<SeenRow>) -> Result<(), StateError> {
     if rows.is_empty() {
         return Ok(());
@@ -123,9 +145,17 @@ pub(super) async fn upsert(state: &StateDb, rows: Vec<SeenRow>) -> Result<(), St
                              file_id = excluded.file_id",
                     )
                     .map_err(|e| sql(&e))?;
+                let mut taken = tx
+                    .prepare("DELETE FROM inbox_seen WHERE key = ?1")
+                    .map_err(|e| sql(&e))?;
                 for row in &rows {
                     stmt.execute(params![row.key, row.size, row.mtime, row.file_id])
                         .map_err(|e| sql(&e))?;
+                    if !row.key.starts_with(':') {
+                        taken
+                            .execute(params![taking_key(&row.key)])
+                            .map_err(|e| sql(&e))?;
+                    }
                 }
             }
             tx.commit().map_err(|e| sql(&e))

@@ -63,7 +63,7 @@ pub struct InboxMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed: Option<i64>,
+    pub seed: Option<u64>,
     pub untrusted: bool,
 }
 
@@ -238,9 +238,11 @@ pub(super) async fn all_entries(store: &Store) -> Vec<InboxEntry> {
     found
 }
 
-/// What `take` matches a file against: an entry already written for the same `original`.
+/// What `take` matches a file against: an entry already written for the same `original`, by
+/// its `import_id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Known {
+    pub import_id: String,
     pub size: u64,
     pub sha256: Option<String>,
     pub refused: Option<Refusal>,
@@ -249,10 +251,16 @@ pub(super) struct Known {
 impl Known {
     pub(super) fn of(entry: &InboxEntry) -> Known {
         Known {
+            import_id: entry.import_id.clone(),
             size: entry.size,
             sha256: entry.sha256.clone(),
             refused: entry.refused,
         }
+    }
+
+    /// Whether the entry holds these bytes (or this refusal) of a file of `size`.
+    pub(super) fn holds(&self, size: u64, sha256: Option<&str>, refused: Option<Refusal>) -> bool {
+        self.size == size && self.sha256.as_deref() == sha256 && self.refused == refused
     }
 }
 

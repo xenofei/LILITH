@@ -237,7 +237,9 @@ impl Store {
     /// As [`Store::stage_copy`], from the open file `from` instead of a path: its bytes, from
     /// the start, are written to the new file `name` in the live handle `h` through that handle
     /// alone (the caller has checked what the handle is; nothing opens the source's path
-    /// again). Returns the staged path and the SHA-256 of the staged copy.
+    /// again). At most `len` bytes (the size the caller found) are staged: at most `len + 1`
+    /// are read, and a source that holds more (it grew since) stages nothing and returns
+    /// `None`. Returns the staged path and the SHA-256 of the staged copy.
     ///
     /// # Errors
     /// As [`Store::stage_copy`], except the source checks, which are the caller's; `store.io`
@@ -246,29 +248,40 @@ impl Store {
         &self,
         h: &StagingHandle,
         mut from: std::fs::File,
+        len: u64,
         name: &str,
         who: Writer,
-    ) -> Result<(PathBuf, String), StoreError> {
+    ) -> Result<Option<(PathBuf, String)>, StoreError> {
         use std::io::{Read as _, Seek as _};
         let staged_rel = self.staged_name(h, name, who).await?;
         let to = h.dir.join(name);
         let dst = to.clone();
-        blocking(move || {
+        let longer = blocking(move || {
             from.rewind()?;
             let mut out = fsops::create_streamed(&dst)?;
+            let mut source = from.take(len.saturating_add(1));
             let mut buf = vec![0u8; 64 * 1024];
+            let mut staged = 0u64;
             loop {
-                let n = from.read(&mut buf)?;
+                let n = source.read(&mut buf)?;
                 if n == 0 {
                     break;
                 }
+                staged += n as u64;
+                // Longer than `len`: the unfinished copy is dropped, which removes it.
+                if staged > len {
+                    return Ok(true);
+                }
                 out.write(&buf[..n])?;
             }
-            out.finish().map(drop)
+            out.finish().map(|_| false)
         })
         .await
         .map_err(|e| staged_error(&staged_rel, &e))?;
-        self.staged_hash(&staged_rel, to).await
+        if longer {
+            return Ok(None);
+        }
+        self.staged_hash(&staged_rel, to).await.map(Some)
     }
 
     /// The checks [`Store::stage_copy`] and [`Store::stage_from_file`] make before they write

@@ -9,15 +9,19 @@
 //!   entered; a subfolder that became one while it was listed is listed as that link, and what
 //!   was listed in it is dropped. A name that isn't valid Unicode is listed with `lossy` set.
 //! - [`open_source`] opens a listed file for reading as the inbox copies it, never through a
-//!   reparse point at its last component, with one of three outcomes ([`Source`]): opened
+//!   reparse point at its last component, with one of four outcomes ([`Source`]): opened
 //!   (a plain file inside the output folder, every link on the way followed, and still the
-//!   file the scan saw, its file id), refused (a reparse point, or a path that leads outside)
-//!   or gone (missing, or another file than the one listed).
+//!   file the scan saw, its file id), refused (a reparse point, or a path that leads outside),
+//!   cloud-only (a placeholder whose data isn't on this machine: never read, since reading
+//!   would download it) or gone (missing, or another file than the one listed).
 //! - [`being_written`] tells a file another handle still writes from one that is done.
+//! - [`resolve_output`] gives the folder to list and watch: an output folder that is itself a
+//!   link (moved to another drive with a junction, say) is resolved once to its final target;
+//!   links below it are still listed as links and never followed.
 //! - [`OutputWatch`] is a `ReadDirectoryChangesW` watch of the folder ([`DirWatcher`]): its
 //!   changes only say that the folder should be scanned again. It refuses a folder that is
-//!   itself a reparse point, so the watch never reaches through a link either. The caller
-//!   rescans on a timer as well (the inbox's 10 s fallback), since a watch can lose changes.
+//!   itself a reparse point, so the caller watches the resolved folder. The caller rescans on a
+//!   timer as well (the inbox's 10 s fallback), since a watch can lose changes.
 
 use std::fs::File;
 use std::io;
@@ -27,6 +31,7 @@ use std::path::{Path, PathBuf};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::fs::{FileIdentity, file_inside, identity, identity_of, long_path, open_read_no_follow};
+use crate::paths::strip_verbatim;
 use crate::watcher::{DirChange, DirWatcher, MAX_BUFFER_BYTES};
 
 /// `FILE_ATTRIBUTE_DIRECTORY`.
@@ -176,6 +181,8 @@ pub enum Source {
     /// A reparse point (or a folder) at the path, or a path that leads outside the folder once
     /// every link on the way is followed (a folder on the way swapped for a junction).
     Refused,
+    /// A cloud-only placeholder ([`FileIdentity::is_cloud_placeholder`]): nothing was read.
+    CloudOnly,
     /// No file at the path, or a plain file inside the folder that isn't the one listed (a
     /// save that replaced it), or a file the scan didn't open for its id: the caller scans
     /// again.
@@ -183,8 +190,9 @@ pub enum Source {
 }
 
 /// Opens the listed `file` for reading (module docs): the handle is refused when it isn't a
-/// plain file or lies outside `folder`, then gone when it isn't the file the scan saw
-/// ([`same_file`] with its opened identity).
+/// plain file or lies outside `folder`, cloud-only when its attributes mark a placeholder (no
+/// byte is read through it), then gone when it isn't the file the scan saw ([`same_file`] with
+/// its opened identity).
 ///
 /// # Errors
 /// The file can't be opened for another reason than its absence, or its identity read.
@@ -197,6 +205,9 @@ pub fn open_source(folder: &Path, file: &OutputFile) -> io::Result<Source> {
     let now = identity_of(&handle)?;
     if now.attributes & (REPARSE_POINT | DIRECTORY) != 0 || file_inside(&handle, folder).is_none() {
         return Ok(Source::Refused);
+    }
+    if now.is_cloud_placeholder() {
+        return Ok(Source::CloudOnly);
     }
     if !file.opened || !same_file(&now, &file.identity) {
         return Ok(Source::Gone);
@@ -217,6 +228,17 @@ pub fn being_written(path: &Path) -> bool {
             false
         }
         Err(e) => e.raw_os_error() == Some(SHARING_VIOLATION),
+    }
+}
+
+/// The folder to list and watch for the output folder `folder` (module docs): its final target
+/// when `folder` is itself a reparse point, once, with every link on the way followed; `folder`
+/// itself otherwise, and when it can't be looked at (it doesn't exist yet, say).
+pub fn resolve_output(folder: &Path) -> PathBuf {
+    match identity(folder) {
+        Ok(id) if id.attributes & REPARSE_POINT != 0 => std::fs::canonicalize(long_path(folder))
+            .map_or_else(|_| folder.to_path_buf(), |c| strip_verbatim(&c)),
+        _ => folder.to_path_buf(),
     }
 }
 
@@ -372,6 +394,72 @@ mod tests {
         ));
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(open_source(&out, &file).unwrap(), Source::Gone));
+    }
+
+    #[test] // spec: CORE-179
+    fn open_source_never_reads_a_cloud_only_file() {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE, FILE_FLAGS_AND_ATTRIBUTES,
+            SetFileAttributesW,
+        };
+        let set = |path: &Path, attributes: u32| {
+            let w: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str())
+                .chain(Some(0))
+                .collect();
+            // SAFETY: `w` is NUL-terminated and outlives the call.
+            unsafe {
+                SetFileAttributesW(
+                    windows::core::PCWSTR(w.as_ptr()),
+                    FILE_FLAGS_AND_ATTRIBUTES(attributes),
+                )
+            }
+            .unwrap();
+        };
+        let (_dir, out, _, file) = source_rig();
+        let path = out.join("sub").join("x.png");
+        set(&path, FILE_ATTRIBUTE_OFFLINE.0);
+        // The scan's attribute-only identity already shows it; the opened handle says so too.
+        let listed = scan_output(&out, |_| true).unwrap();
+        let listed = listed.iter().find(|f| f.rel == "sub/x.png").unwrap();
+        assert!(listed.identity.is_cloud_placeholder());
+        assert!(matches!(
+            open_source(&out, listed).unwrap(),
+            Source::CloudOnly
+        ));
+        // Local again: opened.
+        set(&path, FILE_ATTRIBUTE_NORMAL.0);
+        assert!(matches!(
+            open_source(&out, &file).unwrap(),
+            Source::Opened(_)
+        ));
+    }
+
+    #[test] // spec: CORE-179
+    fn a_linked_output_folder_resolves_to_its_target_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere-out");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(target.join("a.png"), b"aa").unwrap();
+        let out = dir.path().join("output");
+        crate::fs::create_junction(&out, &target).unwrap();
+        crate::fs::create_junction(&target.join("inner"), &elsewhere).unwrap();
+        let resolved = resolve_output(&out);
+        assert_eq!(
+            resolved,
+            crate::paths::strip_verbatim(&std::fs::canonicalize(&target).unwrap())
+        );
+        // The resolved folder is watched and listed; a link below it is still a link.
+        let (watch, _rx) = OutputWatch::start(&resolved).unwrap();
+        drop(watch);
+        let found = scan_output(&resolved, |_| true).unwrap();
+        let rels: Vec<(&str, bool)> = found.iter().map(|f| (f.rel.as_str(), f.link)).collect();
+        assert_eq!(rels, [("a.png", false), ("inner", true)]);
+        // A plain folder, and one that doesn't exist yet, are themselves.
+        assert_eq!(resolve_output(&target), target);
+        let missing = dir.path().join("missing");
+        assert_eq!(resolve_output(&missing), missing);
     }
 
     #[test] // spec: CORE-179

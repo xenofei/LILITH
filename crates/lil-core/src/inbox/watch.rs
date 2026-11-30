@@ -8,13 +8,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lil_parse::{MetaError, PngTextError, PngTextLimits, comfy_meta, read_text_chunk_from};
+use lil_platform::FileIdentity;
 use lil_platform::output_watch::{
-    OutputFile, OutputWatch, Source, being_written, open_source, output_identity, same_file,
-    scan_output,
+    OutputFile, OutputWatch, Source, being_written, open_source, output_identity, resolve_output,
+    same_file, scan_output,
 };
 use lil_platform::watcher::DirChange;
-use lil_schema::media_kind_of;
 use lil_schema::time::rfc3339;
+use lil_schema::{is_os_metadata, media_kind_of};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -22,7 +23,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::entry::{self, EntryState, InboxEntry, InboxMetadata, Known, MetadataState, Refusal};
-use super::seen::{self, SEEDED, SeenRow};
+use super::seen::{self, SEEDED, SeenRow, taking_key};
 use super::{INBOX_TOPIC, Inbox, MAX_FILE, RESCAN, WatchState};
 use crate::store::{
     CommitOp, OutputMove, Store, StoreError, Writer, WsPath, is_instruction_name, path_key,
@@ -35,6 +36,13 @@ const OFF_CHECK: Duration = Duration::from_secs(1);
 const MIN_WAKE: Duration = Duration::from_millis(50);
 /// Failed attempts at one file before it is given up (logged and marked seen).
 const MAX_TRIES: u32 = 5;
+/// Attempts in a row at one file that found it changed while it was read, before it is given up
+/// as [`MAX_TRIES`] failures are.
+const MAX_CHANGED: u32 = 20;
+/// The first wait before a failed watch start is tried again; it doubles at each failure, up to
+/// [`START_RETRY_MAX`].
+const START_RETRY: Duration = Duration::from_secs(1);
+const START_RETRY_MAX: Duration = Duration::from_secs(60);
 /// The thumbnail tier rendered for a new entry.
 const THUMB_PX: u32 = 256;
 /// The text chunk whose ComfyUI graph the metadata comes from.
@@ -43,26 +51,40 @@ const PROMPT_CHUNK: &str = "prompt";
 /// Runs until `stop` (module docs of [`super`]).
 pub(super) async fn run(inbox: Arc<Inbox>, stop: CancellationToken) {
     let mut watching: Option<Watching> = None;
+    let mut retry = StartRetry::default();
     loop {
         let target = inbox.target();
         let same = match (&watching, &target) {
-            (Some(w), Some((open, folder))) => Arc::ptr_eq(&w.open, open) && w.folder == *folder,
+            (Some(w), Some((open, folder))) => {
+                Arc::ptr_eq(&w.open, open) && w.configured == *folder
+            }
             _ => false,
         };
         if !same {
             watching = None;
             match target {
-                None => inbox.set_watch(WatchState::Off, None),
+                None => {
+                    retry = StartRetry::default();
+                    inbox.set_watch(WatchState::Off, None);
+                }
                 Some((open, folder)) => {
-                    inbox.set_watch(WatchState::Seeding, Some(&folder));
-                    match Watching::start(open, folder.clone()).await {
-                        Ok(w) => {
-                            watching = Some(w);
-                            inbox.set_watch(WatchState::On, Some(&folder));
-                        }
-                        Err(why) => {
-                            tracing::warn!(folder = %folder.display(), why, "the ComfyUI inbox can't watch the output folder; it tries again later");
-                            inbox.set_watch(WatchState::Off, None);
+                    let key = format!("{}|{}", open.ws.id, folder.display());
+                    if retry.may_try(&key, Instant::now()) {
+                        inbox.set_watch(WatchState::Seeding, Some(&folder));
+                        match Watching::start(open, folder.clone()).await {
+                            Ok(w) => {
+                                retry = StartRetry::default();
+                                watching = Some(w);
+                                inbox.set_watch(WatchState::On, Some(&folder));
+                            }
+                            Err(why) => {
+                                if retry.failed(&key, &why, Instant::now()) {
+                                    tracing::warn!(folder = %folder.display(), why, "the ComfyUI inbox can't watch the output folder; it tries again later");
+                                } else {
+                                    tracing::debug!(folder = %folder.display(), why, "the ComfyUI inbox still can't watch the output folder");
+                                }
+                                inbox.set_watch(WatchState::Off, None);
+                            }
                         }
                     }
                 }
@@ -105,17 +127,87 @@ async fn next_change(rx: Option<&mut UnboundedReceiver<DirChange>>) -> bool {
     got
 }
 
+/// When a failed watch start is tried again: [`START_RETRY`] after the first failure, twice as
+/// long after each next one, up to [`START_RETRY_MAX`]. Each distinct error is warned once.
+/// Another target (workspace and folder) starts afresh, and so does a start that succeeds (the
+/// caller drops it then).
+#[derive(Debug, Default)]
+struct StartRetry {
+    /// The target that failed.
+    target: Option<String>,
+    /// The wait after the last failure.
+    delay: Duration,
+    /// Not tried again before this.
+    at: Option<Instant>,
+    /// The errors already warned.
+    warned: HashSet<String>,
+}
+
+impl StartRetry {
+    /// Whether the start of `target` may be tried at `now`.
+    fn may_try(&mut self, target: &str, now: Instant) -> bool {
+        if self.target.as_deref() != Some(target) {
+            *self = StartRetry::default();
+        }
+        self.at.is_none_or(|at| now >= at)
+    }
+
+    /// Records a failed start of `target` at `now` with the error `why`; whether `why` wasn't
+    /// warned yet.
+    fn failed(&mut self, target: &str, why: &str, now: Instant) -> bool {
+        self.target = Some(target.to_string());
+        self.delay = if self.delay.is_zero() {
+            START_RETRY
+        } else {
+            (self.delay * 2).min(START_RETRY_MAX)
+        };
+        self.at = Some(now + self.delay);
+        self.warned.insert(why.to_string())
+    }
+}
+
 /// A new file waiting for its stability wait.
 #[derive(Debug, Clone)]
 struct Pending {
     file: OutputFile,
     since: Instant,
+    /// Failed attempts.
     tries: u32,
+    /// Attempts in a row that found the file changed while it was read.
+    changed: u32,
+    /// The identity a cloud-only wait was last logged for (once per identity).
+    cloud_logged: Option<FileIdentity>,
+}
+
+impl Pending {
+    fn new(file: OutputFile, since: Instant) -> Pending {
+        Pending {
+            file,
+            since,
+            tries: 0,
+            changed: 0,
+            cloud_logged: None,
+        }
+    }
+
+    /// The file is a cloud-only placeholder with `identity` (its attributes say so): it waits,
+    /// unseen, until a check finds it on this machine. Logged once per identity.
+    fn wait_cloud_only(&mut self, identity: FileIdentity) {
+        if self.cloud_logged != Some(identity) {
+            tracing::info!(file = %self.file.path.display(), "the ComfyUI inbox waits for a cloud-only file to be on this machine; it never downloads one");
+            self.cloud_logged = Some(identity);
+        }
+        self.since = Instant::now();
+    }
 }
 
 /// The watch of one folder for one workspace.
 struct Watching {
     open: Arc<OpenWorkspace>,
+    /// The output folder as the engine names it.
+    configured: PathBuf,
+    /// What is listed and watched: `configured` resolved once at the start
+    /// ([`resolve_output`]); the copy's containment checks are made against it.
     folder: PathBuf,
     watch: Option<OutputWatch>,
     changes: Option<UnboundedReceiver<DirChange>>,
@@ -138,32 +230,93 @@ fn suite_output(name: &str) -> bool {
     })
 }
 
+/// A name the inbox skips: the suite's own job outputs, and the OS metadata files that are
+/// ignored everywhere (`Thumbs.db`, `desktop.ini`, `.DS_Store`, any case).
+fn skipped(name: &str) -> bool {
+    suite_output(name) || is_os_metadata(name)
+}
+
 /// The last component of an output-relative path.
 fn name_of(rel: &str) -> &str {
     rel.rsplit('/').next().unwrap_or(rel)
 }
 
-/// Every file under `folder` (none when it can't be listed: it doesn't exist yet, say). A file
-/// is opened for its file id only when it may be new: its key isn't in `seen`, or its listed
-/// size or last write differs from its row (the suite's own outputs never are).
-async fn scan(folder: &Path, seen: Arc<HashMap<String, SeenRow>>) -> Vec<OutputFile> {
+/// Every file under `folder`: none when it doesn't exist (yet), an error when it can't be
+/// listed for another reason. A file is opened for its file id only when it may be new: its
+/// key isn't in `seen`, or its listed size or last write differs from its row (the names the
+/// inbox skips never are).
+async fn scan(
+    folder: &Path,
+    seen: Arc<HashMap<String, SeenRow>>,
+) -> Result<Vec<OutputFile>, String> {
     let folder = folder.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    let listed = tokio::task::spawn_blocking(move || {
         scan_output(&folder, |f| {
-            !suite_output(name_of(&f.rel))
-                && seen.get(&f.rel).is_none_or(|row| row.differs(&f.identity))
+            !skipped(name_of(&f.rel)) && seen.get(&f.rel).is_none_or(|row| row.differs(&f.identity))
         })
     })
     .await
-    .ok()
-    .and_then(Result::ok)
-    .unwrap_or_default()
+    .map_err(|e| e.to_string())?;
+    match listed {
+        Ok(files) => Ok(files),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("the output folder can't be listed: {e}")),
+    }
+}
+
+/// Adds the new files of a scan to `pending` (module docs of [`super`]): a pending file the
+/// scan no longer lists is dropped, and one listed with another identity waits again. Returns
+/// the rows of seen files that are the same files with another size or last write, to be
+/// written so they aren't opened again.
+fn consider(
+    pending: &mut HashMap<String, Pending>,
+    seen: &HashMap<String, SeenRow>,
+    files: Vec<OutputFile>,
+    now: Instant,
+) -> Vec<SeenRow> {
+    let listed: HashSet<&str> = files.iter().map(|f| f.rel.as_str()).collect();
+    pending.retain(|rel, _| listed.contains(rel.as_str()));
+    let mut refresh = Vec::new();
+    for file in files {
+        if skipped(name_of(&file.rel)) {
+            continue;
+        }
+        if let Some(row) = seen.get(&file.rel) {
+            // Listed as it was: not opened, not new.
+            if !file.opened || !row.is_new(&file.identity) {
+                if file.opened && row.differs(&file.identity) {
+                    refresh.push(SeenRow::of(&file));
+                }
+                continue;
+            }
+        }
+        match pending.get_mut(&file.rel) {
+            Some(p) if p.file.identity == file.identity => {}
+            Some(p) => {
+                p.file = file;
+                p.since = now;
+            }
+            None => {
+                pending.insert(file.rel.clone(), Pending::new(file, now));
+            }
+        }
+    }
+    refresh
 }
 
 impl Watching {
-    /// The seed or catch-up scan (module docs of [`super`]).
-    async fn start(open: Arc<OpenWorkspace>, folder: PathBuf) -> Result<Watching, String> {
+    /// The seed or catch-up scan (module docs of [`super`]) of the output folder `configured`,
+    /// resolved first ([`resolve_output`]). A folder that can't be listed (other than one that
+    /// doesn't exist) is an error: nothing is seeded, and the start is tried again later.
+    async fn start(open: Arc<OpenWorkspace>, configured: PathBuf) -> Result<Watching, String> {
         let seen = Arc::new(seen::load(&open.state).await.map_err(|e| e.to_string())?);
+        let folder = {
+            let configured = configured.clone();
+            tokio::task::spawn_blocking(move || resolve_output(&configured))
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        let files = scan(&folder, seen.clone()).await?;
         let (watch, changes) = match OutputWatch::start(&folder) {
             Ok((watch, rx)) => (Some(watch), Some(rx)),
             Err(e) => {
@@ -177,9 +330,9 @@ impl Watching {
         for import_id in &unfinished {
             entry::discard_folder(&open.store, import_id).await;
         }
-        let files = scan(&folder, seen.clone()).await;
         let mut w = Watching {
             open,
+            configured,
             folder,
             watch,
             changes,
@@ -196,7 +349,7 @@ impl Watching {
             // The first run: everything already there is seen, nothing is inboxed.
             let rows: Vec<SeenRow> = files
                 .iter()
-                .filter(|f| !suite_output(name_of(&f.rel)))
+                .filter(|f| !skipped(name_of(&f.rel)))
                 .map(SeenRow::of)
                 .chain([SeenRow::seeded()])
                 .collect();
@@ -209,51 +362,13 @@ impl Watching {
         Ok(w)
     }
 
-    /// Adds the new files of a scan to the pending ones (module docs of [`super`]): a pending
-    /// file the scan no longer lists is dropped, and one listed with another identity waits
-    /// again. Returns the rows of seen files that are the same files with another size or last
-    /// write, to be written so they aren't opened again.
+    /// [`consider`] over this watch's pending files and seen rows.
     fn consider(&mut self, files: Vec<OutputFile>) -> Vec<SeenRow> {
-        let now = Instant::now();
-        let listed: HashSet<&str> = files.iter().map(|f| f.rel.as_str()).collect();
-        self.pending.retain(|rel, _| listed.contains(rel.as_str()));
-        let mut refresh = Vec::new();
-        for file in files {
-            if suite_output(name_of(&file.rel)) {
-                continue;
-            }
-            if let Some(row) = self.seen.get(&file.rel) {
-                // Listed as it was: not opened, not new.
-                if !file.opened || !row.is_new(&file.identity) {
-                    if file.opened && row.differs(&file.identity) {
-                        refresh.push(SeenRow::of(&file));
-                    }
-                    continue;
-                }
-            }
-            match self.pending.get_mut(&file.rel) {
-                Some(p) if p.file.identity == file.identity => {}
-                Some(p) => {
-                    p.file = file;
-                    p.since = now;
-                }
-                None => {
-                    self.pending.insert(
-                        file.rel.clone(),
-                        Pending {
-                            file,
-                            since: now,
-                            tries: 0,
-                        },
-                    );
-                }
-            }
-        }
-        refresh
+        consider(&mut self.pending, &self.seen, files, Instant::now())
     }
 
-    /// Writes `rows` to `inbox_seen` and the map (a failure is logged: the file may be taken
-    /// again).
+    /// Writes `rows` to `inbox_seen` and the map, with their taking rows gone from both (a
+    /// failure is logged: the file may be taken again).
     async fn remember(&mut self, rows: Vec<SeenRow>) {
         if rows.is_empty() {
             return;
@@ -262,7 +377,45 @@ impl Watching {
             tracing::warn!(error = %e, "the inbox_seen rows can't be written");
         }
         let map = Arc::make_mut(&mut self.seen);
-        map.extend(rows.into_iter().map(|r| (r.key.clone(), r)));
+        for row in rows {
+            if !row.key.starts_with(':') {
+                map.remove(&taking_key(&row.key));
+            }
+            map.insert(row.key.clone(), row);
+        }
+    }
+
+    /// Writes the taking row of `file` (module docs of [`seen`]) to `inbox_seen` and the map.
+    async fn mark_taking(&mut self, file: &OutputFile) -> Result<(), String> {
+        let row = SeenRow::taking(file);
+        seen::upsert(&self.open.state, vec![row.clone()])
+            .await
+            .map_err(|e| format!("inbox_seen: {e}"))?;
+        Arc::make_mut(&mut self.seen).insert(row.key.clone(), row);
+        Ok(())
+    }
+
+    /// Whether an entry already written holds `file` (its size, `sha256` and `refused`): only
+    /// when the taking row of its path names this very file, as a crash between the entry's
+    /// `inbox.json` and its seen row leaves it. Any other file with the same bytes is new.
+    fn taken_before(
+        &self,
+        file: &OutputFile,
+        sha256: Option<&str>,
+        refused: Option<Refusal>,
+    ) -> bool {
+        let taking = self
+            .seen
+            .get(&taking_key(&file.rel))
+            .is_some_and(|row| file.opened && !row.is_new(&file.identity));
+        taking
+            && self
+                .known
+                .get(&path_key(&file.path.display().to_string()))
+                .is_some_and(|k| {
+                    k.iter()
+                        .any(|k| k.holds(file.identity.size, sha256, refused))
+                })
     }
 
     /// How long the loop may sleep: until the next rescan or the next pending file's wait ends.
@@ -281,6 +434,14 @@ impl Watching {
     /// A rescan when one is due or [`RESCAN`] has passed, then every pending file whose wait is
     /// over.
     async fn pass(&mut self, inbox: &Inbox) {
+        // The entries the retention moved to the trash are forgotten.
+        let retired = inbox.take_retired();
+        if !retired.is_empty() {
+            for known in self.known.values_mut() {
+                known.retain(|k| !retired.contains(&k.import_id));
+            }
+            self.known.retain(|_, known| !known.is_empty());
+        }
         if self.dirty || self.last_scan.elapsed() >= RESCAN {
             self.dirty = false;
             self.last_scan = Instant::now();
@@ -290,9 +451,16 @@ impl Watching {
                 self.watch = Some(watch);
                 self.changes = Some(rx);
             }
-            let files = scan(&self.folder, self.seen.clone()).await;
-            let refresh = self.consider(files);
-            self.remember(refresh).await;
+            match scan(&self.folder, self.seen.clone()).await {
+                Ok(files) => {
+                    let refresh = self.consider(files);
+                    self.remember(refresh).await;
+                }
+                // The pending files wait for a scan that lists the folder.
+                Err(why) => {
+                    tracing::debug!(folder = %self.folder.display(), why, "the ComfyUI inbox's rescan failed");
+                }
+            }
         }
         let stable = inbox.options.stable;
         let mut keys: Vec<String> = self.pending.keys().cloned().collect();
@@ -324,6 +492,13 @@ impl Watching {
                     self.pending.insert(key, p);
                     continue;
                 }
+                // A cloud-only placeholder is never opened for its data (that would download
+                // it): it waits, unseen, until it is on this machine.
+                if now.is_cloud_placeholder() {
+                    p.wait_cloud_only(now);
+                    self.pending.insert(key, p);
+                    continue;
+                }
                 if p.since.elapsed() < stable {
                     self.pending.insert(key, p);
                     continue;
@@ -341,11 +516,22 @@ impl Watching {
             match self.take(inbox, &p.file).await {
                 Ok(()) => {}
                 Err(Retry::Gone) => self.dirty = true,
-                Err(Retry::Changed) => {
-                    p.since = Instant::now();
+                Err(Retry::CloudOnly) => {
+                    p.wait_cloud_only(p.file.identity);
                     self.pending.insert(key, p);
                 }
+                Err(Retry::Changed) => {
+                    p.changed += 1;
+                    if p.changed >= MAX_CHANGED {
+                        tracing::warn!(file = %p.file.path.display(), "the ComfyUI inbox gives up on a file that keeps changing while it is read");
+                        self.mark_seen(&p.file).await;
+                    } else {
+                        p.since = Instant::now();
+                        self.pending.insert(key, p);
+                    }
+                }
                 Err(Retry::Failed(why)) => {
+                    p.changed = 0;
                     p.tries += 1;
                     if p.tries >= MAX_TRIES {
                         tracing::warn!(file = %p.file.path.display(), why, "the ComfyUI inbox gives up on a file");
@@ -389,18 +575,9 @@ impl Watching {
                 None => refused = Some(Refusal::Link),
             }
         }
-        // An entry already written for these bytes there (a crash before its seen row): only
+        // The entry already written for this very file (a crash before its seen row): only
         // the row.
-        let this = Known {
-            size: file.identity.size,
-            sha256: sha256.clone(),
-            refused,
-        };
-        if self
-            .known
-            .get(&path_key(&original))
-            .is_some_and(|k| k.contains(&this))
-        {
+        if self.taken_before(file, sha256.as_deref(), refused) {
             self.mark_seen(file).await;
             return Ok(());
         }
@@ -443,16 +620,26 @@ impl Watching {
                 Err(CopyFail::Retry(retry)) => return Err(retry),
             }
         }
-        if let Err(e) = entry::write_new(&store, &entry).await {
+        // The taking row first: a crash after `inbox.json` leaves the file it was taken from.
+        let written = match self.mark_taking(file).await {
+            Ok(()) => entry::write_new(&store, &entry)
+                .await
+                .map_err(|e| format!("inbox.json: {e}")),
+            Err(e) => Err(e),
+        };
+        if let Err(why) = written {
             if folder_exists(&store, &import_id).await {
                 entry::discard_folder(&store, &import_id).await;
             }
-            return Err(Retry::Failed(format!("inbox.json: {e}")));
+            return Err(Retry::Failed(why));
         }
         self.known
             .entry(path_key(&original))
             .or_default()
             .push(Known::of(&entry));
+        if let Err(e) = store.failpoints().hit("inbox.after_record") {
+            return Err(Retry::Failed(format!("fail point inbox.after_record: {e}")));
+        }
         self.mark_seen(file).await;
         inbox.events.publish(
             INBOX_TOPIC,
@@ -471,8 +658,10 @@ impl Watching {
 enum Retry {
     /// It is gone: the next scan looks again.
     Gone,
-    /// It changed while it was read: it waits again.
+    /// It changed while it was read: it waits again ([`MAX_CHANGED`] times in a row at most).
     Changed,
+    /// It is a cloud-only placeholder: nothing was read, and it waits until it is local.
+    CloudOnly,
     Failed(String),
 }
 
@@ -516,7 +705,9 @@ fn hex(digest: &[u8]) -> String {
 
 /// The SHA-256 of `file` read through a handle [`open_source`] opened (inside `folder`, the
 /// file the scan saw), and that handle; `None` when the check refuses it ([`Source::Refused`]),
-/// [`Retry::Gone`] when the file is gone or another file is there ([`Source::Gone`]).
+/// [`Retry::Gone`] when the file is gone or another file is there ([`Source::Gone`]),
+/// [`Retry::CloudOnly`] for a placeholder ([`Source::CloudOnly`], nothing read). At most its
+/// listed size and one byte more are read: a byte more is [`Retry::Changed`].
 async fn checked_hash(
     folder: &Path,
     file: &OutputFile,
@@ -527,13 +718,15 @@ async fn checked_hash(
         let mut handle = match open_source(&folder, &source)? {
             Source::Opened(handle) => handle,
             Source::Refused => return Ok(Ok(None)),
+            Source::CloudOnly => return Ok(Err(Retry::CloudOnly)),
             Source::Gone => return Ok(Err(Retry::Gone)),
         };
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 64 * 1024];
         let mut size = 0u64;
+        let mut bounded = (&mut handle).take(source.identity.size.saturating_add(1));
         loop {
-            let n = handle.read(&mut buf)?;
+            let n = bounded.read(&mut buf)?;
             if n == 0 {
                 break;
             }
@@ -576,9 +769,9 @@ async fn folder_exists(store: &Store, import_id: &str) -> bool {
 
 /// Copies the `checked` source to `rel` through a staging handle, from the checked handle
 /// itself (`Store::stage_from_file`: the path is never opened again, so nothing a swap put
-/// there reaches the staging), and a commit (as [`Writer::Other`]); after the staging the
-/// source must pass [`still_the_source`]. A failure after the commit moves the folder to the
-/// trash.
+/// there reaches the staging; at most the listed size is staged, and a source that grew is
+/// [`Retry::Changed`]), and a commit (as [`Writer::Other`]); after the staging the source must
+/// pass [`still_the_source`]. A failure after the commit moves the folder to the trash.
 async fn copy(
     store: &Store,
     folder: &Path,
@@ -601,10 +794,14 @@ async fn copy(
         ))));
     }
     let staged = store
-        .stage_from_file(&handle, source, name, Writer::Other)
+        .stage_from_file(&handle, source, file.identity.size, name, Writer::Other)
         .await;
     let (staged, staged_sha) = match staged {
-        Ok(staged) => staged,
+        Ok(Some(staged)) => staged,
+        Ok(None) => {
+            let _ = store.release_handle(handle).await;
+            return Err(CopyFail::Retry(Retry::Changed));
+        }
         Err(e) => {
             let _ = store.release_handle(handle).await;
             return Err(failed(e));
@@ -675,6 +872,7 @@ async fn still_the_source(
     match check {
         Ok(Ok(Source::Opened(_))) => {}
         Ok(Ok(Source::Refused)) => return Err(CopyFail::Link),
+        Ok(Ok(Source::CloudOnly)) => return Err(CopyFail::Retry(Retry::CloudOnly)),
         Ok(Ok(Source::Gone)) => return Err(CopyFail::Retry(Retry::Gone)),
         _ => return Err(CopyFail::Retry(Retry::Changed)),
     }
@@ -723,5 +921,101 @@ mod tests {
         assert!(!suite_output("lil_0123456789abcdef.png"));
         assert!(!suite_output("ComfyUI_00001_.png"));
         assert_eq!(name_of("sub/a.png"), "a.png");
+    }
+
+    /// A listed, opened file `rel` with file id `id`.
+    fn listed(rel: &str, id: u8) -> OutputFile {
+        OutputFile {
+            rel: rel.to_string(),
+            path: PathBuf::from(r"C:\out").join(rel),
+            link: false,
+            lossy: false,
+            opened: true,
+            identity: FileIdentity {
+                volume_serial: 7,
+                file_id: Some([id; 16]),
+                size: 10,
+                last_write: 133_000_000_000_000_000,
+                change_time: None,
+                attributes: 0x20,
+            },
+        }
+    }
+
+    #[test] // spec: CORE-179
+    fn consider_drops_a_pending_file_the_scan_no_longer_lists() {
+        let now = Instant::now();
+        let mut pending = HashMap::new();
+        let seen = HashMap::new();
+        consider(
+            &mut pending,
+            &seen,
+            vec![listed("a.png", 1), listed("sub/b.png", 2)],
+            now,
+        );
+        let mut keys: Vec<&String> = pending.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["a.png", "sub/b.png"]);
+        // The next scan lists `sub/b.png` alone: `a.png` is dropped, `sub/b.png` waits on.
+        consider(&mut pending, &seen, vec![listed("sub/b.png", 2)], now);
+        assert_eq!(pending.keys().collect::<Vec<_>>(), ["sub/b.png"]);
+        // An empty listing drops every pending file.
+        consider(&mut pending, &seen, Vec::new(), now);
+        assert!(pending.is_empty());
+    }
+
+    #[test] // spec: CORE-179
+    fn consider_skips_seen_files_os_metadata_and_suite_outputs() {
+        let now = Instant::now();
+        let mut pending = HashMap::new();
+        let seen: HashMap<String, SeenRow> = [SeenRow::of(&listed("seen.png", 3))]
+            .into_iter()
+            .map(|r| (r.key.clone(), r))
+            .collect();
+        consider(
+            &mut pending,
+            &seen,
+            vec![
+                listed("seen.png", 3),
+                listed("Thumbs.db", 4),
+                listed("sub/DESKTOP.INI", 5),
+                listed("lil_0123456789abcdef_00001_.png", 6),
+            ],
+            now,
+        );
+        assert!(pending.is_empty(), "{:?}", pending.keys());
+        // Another file under the seen name (another file id) is new.
+        consider(&mut pending, &seen, vec![listed("seen.png", 9)], now);
+        assert_eq!(pending.keys().collect::<Vec<_>>(), ["seen.png"]);
+    }
+
+    #[test] // spec: CORE-179
+    fn a_failed_watch_start_backs_off_and_warns_once_per_error() {
+        let t0 = Instant::now();
+        let mut retry = StartRetry::default();
+        assert!(retry.may_try("ws|out", t0));
+        // 1 s, then doubling, up to 60 s.
+        let mut at = t0;
+        let mut waits = Vec::new();
+        let mut warned = Vec::new();
+        for i in 0..9 {
+            let why = if i < 4 { "damaged" } else { "denied" };
+            warned.push(retry.failed("ws|out", why, at));
+            let wait = retry.at.unwrap() - at;
+            waits.push(wait.as_secs());
+            assert!(!retry.may_try("ws|out", at + wait - Duration::from_millis(1)));
+            assert!(retry.may_try("ws|out", at + wait));
+            at += wait;
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(
+            warned,
+            [true, false, false, false, true, false, false, false, false],
+            "each distinct error is warned once"
+        );
+        // Another target starts afresh.
+        assert!(retry.may_try("ws|elsewhere", at));
+        retry.failed("ws|elsewhere", "damaged", at);
+        assert_eq!(retry.at.unwrap() - at, START_RETRY);
     }
 }

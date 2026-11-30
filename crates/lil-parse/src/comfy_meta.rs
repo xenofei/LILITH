@@ -8,7 +8,8 @@
 //! [`MAX_NODES`] nodes. A node counts by its `class_type` prefix (Appendix H's "…-class
 //! node"), and the first such node wins, with the graph's keys in order and numeric keys
 //! compared as numbers:
-//! - `seed`: the first `KSampler…` node's `seed`, else its `noise_seed` (a whole number);
+//! - `seed`: the first `KSampler…` node's `seed`, else its `noise_seed` (a whole number from 0
+//!   to 2^64 - 1, as ComfyUI's samplers take; a negative or fractional one is left out);
 //! - `prompt` and `negative`: the `text` of the first `CLIPTextEncode…` node that that
 //!   sampler's `positive` and `negative` links reach, walking links depth first, each node at
 //!   most once (a visited set, so a cycle ends);
@@ -34,7 +35,7 @@ pub struct ComfyMeta {
     pub prompt: Option<String>,
     pub negative: Option<String>,
     pub model: Option<String>,
-    pub seed: Option<i64>,
+    pub seed: Option<u64>,
 }
 
 /// Why a `prompt` wasn't read.
@@ -99,7 +100,7 @@ pub fn comfy_meta(prompt_json: &str) -> Result<ComfyMeta, MetaError> {
         let inputs = inputs_of(nodes, sampler);
         meta.seed = ["seed", "noise_seed"]
             .iter()
-            .find_map(|k| inputs.and_then(|i| i.get(*k)).and_then(Value::as_i64));
+            .find_map(|k| inputs.and_then(|i| i.get(*k)).and_then(whole));
         meta.prompt = inputs
             .and_then(|i| i.get("positive"))
             .and_then(|link| encoded_text(nodes, link));
@@ -108,6 +109,13 @@ pub fn comfy_meta(prompt_json: &str) -> Result<ComfyMeta, MetaError> {
             .and_then(|link| encoded_text(nodes, link));
     }
     Ok(meta)
+}
+
+/// `v` as a seed: a whole number from 0 to `u64::MAX`, read as an unsigned or a non-negative
+/// signed integer.
+fn whole(v: &Value) -> Option<u64> {
+    v.as_u64()
+        .or_else(|| v.as_i64().and_then(|n| u64::try_from(n).ok()))
 }
 
 /// How deeply `v` nests (a scalar is 1), counted without recursion.
@@ -243,8 +251,23 @@ mod tests {
                 "2": {"class_type": "UNETLoader", "inputs": {"unet_name": "u.gguf"}}}"#,
         )
         .unwrap();
-        assert_eq!(other.seed, Some(-5));
+        assert_eq!(other.seed, None, "a negative seed is left out");
         assert_eq!(other.model.as_deref(), Some("u.gguf"));
+        // A seed up to 2^64 - 1 is kept; a fractional one is left out, and `noise_seed` stands
+        // in for a `seed` that isn't a whole number.
+        let big = comfy_meta(
+            r#"{"1": {"class_type": "KSampler", "inputs": {"seed": 18446744073709551615}}}"#,
+        )
+        .unwrap();
+        assert_eq!(big.seed, Some(u64::MAX));
+        let fraction =
+            comfy_meta(r#"{"1": {"class_type": "KSampler", "inputs": {"seed": 1.5}}}"#).unwrap();
+        assert_eq!(fraction.seed, None);
+        let stand_in = comfy_meta(
+            r#"{"1": {"class_type": "KSampler", "inputs": {"seed": -1, "noise_seed": 9}}}"#,
+        )
+        .unwrap();
+        assert_eq!(stand_in.seed, Some(9));
         // A long text is cut to 8 KiB on a character boundary.
         let long = "\u{e9}".repeat(MAX_STRING);
         let graph = serde_json::json!({

@@ -2719,6 +2719,32 @@ fn outside_file(ws: &Ws, name: &str) -> PathBuf {
     path
 }
 
+#[tokio::test(start_paused = true)] // spec: CORE-179
+async fn stage_from_file_stages_at_most_the_length_given() {
+    let ws = workspace();
+    let store = ws.plain();
+    let handle = store.staging_handle().await.unwrap();
+    let source = outside_file(&ws, "grown.bin");
+    let open = || std::fs::File::open(&source).unwrap();
+    // The caller found 5 bytes; the source holds 13 now: nothing is staged.
+    let got = store
+        .stage_from_file(&handle, open(), 5, "grown.bin", Writer::Other)
+        .await
+        .unwrap();
+    assert!(got.is_none());
+    assert!(!handle.dir.join("grown.bin").exists(), "nothing staged");
+    // The size found: staged whole, from the start.
+    let mut file = open();
+    std::io::Read::read_exact(&mut file, &mut [0u8; 4]).unwrap();
+    let (staged, sha) = store
+        .stage_from_file(&handle, file, 13, "grown.bin", Writer::Other)
+        .await
+        .unwrap()
+        .expect("staged");
+    assert_eq!(std::fs::read(&staged).unwrap(), b"outside bytes");
+    assert_eq!(sha, sha256_bytes(b"outside bytes"));
+}
+
 #[tokio::test(start_paused = true)] // spec: CORE-040
 async fn agent_writes_of_instruction_names_are_refused_in_any_case_and_component() {
     let ws = workspace();

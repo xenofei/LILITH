@@ -46,6 +46,8 @@ pub const NAMES: &[&str] = &[
     // Before the inbox stages a checked source from its handle, and after the staging.
     "inbox.before_stage",
     "inbox.after_stage",
+    // After the inbox wrote a new entry's `inbox.json`, before the file's seen row.
+    "inbox.after_record",
 ];
 
 /// Every fail point action, a closed list.
@@ -92,7 +94,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (24, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (29, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

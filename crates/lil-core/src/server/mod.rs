@@ -1197,12 +1197,35 @@ impl EngineOutput for EnginesOutput {
         if status.class != EngineClass::Owned || status.state != EngineState::Ready {
             return None;
         }
-        engines
-            .comfy_config()?
-            .root
-            .as_ref()
-            .map(|root| root.join("output"))
+        let config = engines.comfy_config()?;
+        let root = config.root.as_ref()?;
+        Some(comfy_output_folder(root, &config.extra_args))
     }
+}
+
+/// The folder an owned ComfyUI at `root` started with `extra_args` saves its outputs in: the
+/// last `--output-directory <dir>`, else `<dir>\output` of the last `--base-directory <dir>`,
+/// else `<root>\output`. Each flag is read in its `--flag value` and `--flag=value` forms (as
+/// ComfyUI's argparse takes them, the last one wins); a relative `<dir>` is under `root`.
+fn comfy_output_folder(root: &std::path::Path, extra_args: &[String]) -> std::path::PathBuf {
+    let last = |flag: &str| {
+        let mut found = None;
+        let mut args = extra_args.iter();
+        while let Some(arg) = args.next() {
+            if arg == flag {
+                found = args.next().cloned().or(found);
+            } else if let Some(value) = arg
+                .strip_prefix(flag)
+                .and_then(|rest| rest.strip_prefix('='))
+            {
+                found = Some(value.to_string());
+            }
+        }
+        found.map(|dir| root.join(dir))
+    };
+    last("--output-directory")
+        .or_else(|| last("--base-directory").map(|base| base.join("output")))
+        .unwrap_or_else(|| root.join("output"))
 }
 
 /// `suite.toml`'s `[engines.comfyui] watch_output` (default on), read at core start; a file
@@ -1601,5 +1624,45 @@ mod tests {
     #[test] // spec: CORE-179
     fn no_output_folder_until_the_engines_slot_is_filled() {
         assert_eq!(EnginesOutput(EnginesSlot::default()).owned_output(), None);
+    }
+
+    #[test] // spec: CORE-179
+    fn the_output_folder_is_the_one_comfyui_saves_in() {
+        let root = std::path::Path::new(r"C:\comfy");
+        let args = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let folder = |a: &[&str]| comfy_output_folder(root, &args(a));
+        assert_eq!(folder(&[]), root.join("output"));
+        assert_eq!(folder(&["--lowvram"]), root.join("output"));
+        // `--output-directory` in both forms; a relative one is under the root.
+        assert_eq!(
+            folder(&["--output-directory", r"D:\renders"]),
+            std::path::Path::new(r"D:\renders")
+        );
+        assert_eq!(
+            folder(&[r"--output-directory=D:\renders"]),
+            std::path::Path::new(r"D:\renders")
+        );
+        assert_eq!(folder(&["--output-directory", "out"]), root.join("out"));
+        // `--base-directory` gives its `output`, in both forms.
+        assert_eq!(
+            folder(&["--base-directory", r"E:\base"]),
+            std::path::Path::new(r"E:\base\output")
+        );
+        assert_eq!(
+            folder(&[r"--base-directory=E:\base"]),
+            std::path::Path::new(r"E:\base\output")
+        );
+        // `--output-directory` wins over `--base-directory`, and the last of a flag wins.
+        assert_eq!(
+            folder(&["--output-directory=a", "--base-directory", "b"]),
+            root.join("a")
+        );
+        assert_eq!(
+            folder(&["--output-directory", "a", "--output-directory=c"]),
+            root.join("c")
+        );
+        // A flag with no value after it, or another flag's name, names nothing.
+        assert_eq!(folder(&["--output-directory"]), root.join("output"));
+        assert_eq!(folder(&["--output-directoryx=a"]), root.join("output"));
     }
 }

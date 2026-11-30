@@ -22,6 +22,13 @@
 //!   [`seen::SEEDED`]);
 //! - a later start's catch-up scan finds the files written while the core was down: new.
 //!
+//! The folder is the one the owned ComfyUI saves in (`server` reads its `extra_args`). An
+//! output folder that is itself a link is resolved once, at the start, to its final target,
+//! which is listed and watched, and against which the copy's containment checks run; links
+//! below it are still refused. A folder that doesn't exist (yet) seeds empty; one that can't
+//! be listed for another reason seeds nothing, and the start is tried again after 1 s, then
+//! twice as long after each failure, up to 60 s (each distinct error warned once).
+//!
 //! "New" means not in `inbox_seen` (keyed by the output-relative path), or another file under
 //! a seen name: another file id, or, without file ids, another size or last write. A rescan
 //! takes each file's size and last write from the folder listing and opens a file for its
@@ -29,7 +36,11 @@
 //! once it kept the same size and identity for the stability wait ([`STABLE_WAIT`]) and no
 //! other handle still writes it; a pending file the latest scan no longer lists is dropped,
 //! and one whose file id changed waits for the next scan to see it again. Files named
-//! `lil_<16 hex>_*` (the suite's own job outputs, CORE-130) are skipped. A file over
+//! `lil_<16 hex>_*` (the suite's own job outputs, CORE-130) and OS metadata files
+//! (`Thumbs.db`, `desktop.ini`, `.DS_Store`, any case) are skipped, never seeded either. A
+//! cloud-only placeholder (its attributes say its data isn't on this machine) is never
+//! opened for its data: it stays pending and unseen, logged once per identity, and is taken
+//! once a check finds it local. A file over
 //! [`MAX_FILE`], a reparse point (never followed), an instruction-file name, `inbox.json` (in
 //! any case: the entry's own record), a name that isn't valid Unicode or a name the workspace
 //! path rules refuse is listed with `refused` and not copied. Every name and the metadata
@@ -47,16 +58,22 @@
 //! refused at a check (a reparse point, or a path that leads outside) is discarded with
 //! nothing copied and listed as refused `link`; one that is gone (missing, or another file
 //! than the scan's, as when a save replaced it) isn't listed: the folder is scanned again and
-//! the file there is taken as it is. `inbox.json` is written after the commit, then the
-//! `inbox_seen` row. A
-//! failed attempt moves the folder it made to the trash (reason [`FAILED_REASON`]); so does a
-//! watch start, for any entry folder without an `inbox.json` (a crash after the copy, fail
-//! point `inbox.after_copy`), whose file isn't seen and is taken again. An entry already
-//! written for the same bytes under the same `original` is never written twice.
+//! the file there is taken as it is. At most the listed size and one byte more are read,
+//! and at most the listed size is staged: a source that grew waits again, and one that grew
+//! at 20 attempts in a row is given up (logged and marked seen) as 5 failed attempts are.
+//! After the commit, the file's taking row (`inbox_seen` key `:taking:<path>`, its file id)
+//! is written, then `inbox.json`, then its `inbox_seen` row, which removes the taking row.
+//! A failed attempt moves the folder it made to the trash (reason [`FAILED_REASON`]); so does
+//! a watch start, for any entry folder without an `inbox.json` (a crash after the copy, fail
+//! point `inbox.after_copy`), whose file isn't seen and is taken again. A crash after
+//! `inbox.json` (fail point `inbox.after_record`) leaves the taking row: the file it names,
+//! by file id, is adopted by the entry with its bytes under its `original`, with no second
+//! entry. Any other file, the same bytes included, is new.
 //!
 //! **Retention** (P4b-R35): the inbox's own daily pass ([`retention_pass`], on the core's
 //! clock) moves the folders of kept and dismissed entries to the trash through
-//! `Store::trash` 30 days after `state_utc`; the trash purges them 30 days later.
+//! `Store::trash` 30 days after `state_utc`; the trash purges them 30 days later. The watch
+//! forgets the entries it moved.
 //!
 //! Topic [`INBOX_TOPIC`]: `{kind: "new" | "kept" | "dismissed", import_id}`, and
 //! `{kind: "watching", state}` when `watch.state` changes.
@@ -164,6 +181,9 @@ pub struct Inbox {
     /// Held while an `inbox.json` is changed or its folder moved (`inbox.keep`,
     /// `inbox.dismiss`, the retention pass), so two never act on the same old bytes.
     entries: tokio::sync::Mutex<()>,
+    /// The entries the retention pass moved to the trash since the watch last looked: it
+    /// forgets them.
+    retired: Mutex<Vec<String>>,
 }
 
 impl std::fmt::Debug for Inbox {
@@ -194,6 +214,7 @@ impl Inbox {
             watch: Mutex::new((WatchState::Off, None)),
             kick: Notify::new(),
             entries: tokio::sync::Mutex::new(()),
+            retired: Mutex::new(Vec::new()),
         })
     }
 
@@ -242,6 +263,11 @@ impl Inbox {
         (open.access == Access::ReadWrite).then_some((open, folder))
     }
 
+    /// The entries the retention pass moved to the trash since the last call.
+    fn take_retired(&self) -> Vec<String> {
+        std::mem::take(&mut *self.retired.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     /// Starts the watch loop and the daily retention pass; both end at `stop`.
     pub fn spawn(self: &Arc<Self>, stop: CancellationToken) {
         tokio::spawn(watch::run(self.clone(), stop.clone()));
@@ -268,6 +294,11 @@ async fn retention_loop(inbox: Arc<Inbox>, stop: CancellationToken) {
                 let trashed = retention_pass(&open.store, now, &inbox.entries).await;
                 if !trashed.is_empty() {
                     tracing::info!(?trashed, "inbox entries moved to the trash");
+                    inbox
+                        .retired
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .extend(trashed);
                 }
             }
         }
