@@ -2042,3 +2042,34 @@ fn the_hook_passes_a_submodule_added_or_bumped() {
         "{tree}"
     );
 }
+
+/// A staged regular file whose blob the repository lacks can't be sized, and it isn't a
+/// submodule, so the hook refuses it (it fails closed) and names it.
+#[test] // spec: ARCH-086
+fn the_hook_refuses_a_staged_blob_it_cannot_read() {
+    let env = TestEnv::new();
+    let ws = env.root().join("guarded");
+    init_repo(&env, &ws);
+    write_file(
+        &ws.join(".git").join("hooks").join("pre-commit"),
+        PRE_COMMIT_V1.as_bytes(),
+    );
+    let ghost = "2".repeat(40);
+    let missing = git_run(&env, &ws, &["cat-file", "-e", &ghost]);
+    assert!(!missing.status.success(), "{ghost} is in the repository");
+    let entry = format!("100644,{ghost},ghost.bin");
+    git_ok(&env, &ws, &["update-index", "--add", "--cacheinfo", &entry]);
+
+    let (code, stderr) = commit(&env, &ws, "ghost");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("ghost.bin (its staged size could not be read)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("LILITH: this commit is refused."),
+        "{stderr}"
+    );
+    let head = git_run(&env, &ws, &["rev-parse", "--verify", "--quiet", "HEAD"]);
+    assert!(!head.status.success(), "nothing was committed");
+}
