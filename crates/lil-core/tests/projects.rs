@@ -1131,7 +1131,13 @@ async fn project_context_suggests_tools_of_enabled_modules() {
     });
     let make: &MakeRegistry = &|hub, env, probe| {
         let mut reg = Registry::new();
-        register_workspace_tools(&mut reg, hub.clone(), env.env.clone(), probe.clone());
+        register_workspace_tools(
+            &mut reg,
+            hub.clone(),
+            env.env.clone(),
+            probe.clone(),
+            Arc::new(env.git_env()),
+        );
         reg.register(module_tool("x.concept_sketch", "concept"));
         reg.register(module_tool("x.sprite_slice", "2d"));
         reg.register(module_tool("x.voice_line", "voice"));

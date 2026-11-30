@@ -75,8 +75,9 @@ fn doctor_fixes_git_config_and_gitignore_then_changes_nothing() {
         std::fs::remove_file(&gitattributes).unwrap();
     }
 
-    // `y` sets up the notification shortcut and handlers (plan 4a, APP-022), the only questions.
-    let first = env.lil_with_stdin(&["doctor"], "y\ny\n");
+    // `y` to every question, in the order doctor asks them: the LFS baseline block and the
+    // pre-commit hook (ARCH-086), then the notification shortcut and handlers (plan 4a, APP-022).
+    let first = env.lil_with_stdin(&["doctor"], "y\ny\ny\ny\n");
     assert_eq!(first.code, 0, "{first:?}");
     let lines = printed(&first);
     assert!(
@@ -101,6 +102,22 @@ fn doctor_fixes_git_config_and_gitignore_then_changes_nothing() {
         attributes.iter().any(|l| l == "projects/** -text"),
         ".gitattributes lacks `projects/** -text`: {attributes:?}"
     );
+    let begin = attributes
+        .iter()
+        .position(|l| l == "# >>> LILITH LFS baseline v1");
+    let end = attributes
+        .iter()
+        .position(|l| l == "# <<< LILITH LFS baseline v1");
+    assert!(
+        matches!((begin, end), (Some(b), Some(e)) if b < e),
+        ".gitattributes lacks the LFS baseline block: {attributes:?}"
+    );
+    let hook = lines_of(&ws.join(".git").join("hooks").join("pre-commit"));
+    assert_eq!(
+        hook.get(1).map(String::as_str),
+        Some("# lilith-pre-commit v1"),
+        "the pre-commit hook isn't LILITH's: {hook:?}"
+    );
     let ignored = lines_of(&gitignore);
     for entry in GITIGNORE_ENTRIES {
         assert!(
@@ -120,9 +137,27 @@ fn doctor_fixes_git_config_and_gitignore_then_changes_nothing() {
     assert_eq!(second.code, 0, "{second:?}");
     let lines = printed(&second);
     assert!(!lines.is_empty(), "{second:?}");
+    // Every line is `ok:` but one: `git.plain_binaries` reports the fixture's PNGs, which
+    // `git_init` committed in plain git (ARCH-086).
+    let plain_binaries = |l: &str| {
+        l.strip_prefix("info: ")
+            .and_then(|rest| rest.split_once(' '))
+            .is_some_and(|(count, rest)| {
+                count.parse::<u32>().is_ok()
+                    && rest.starts_with(
+                        "tracked file(s) of the LFS baseline's classes are in plain git, \
+                         not in Git LFS: ",
+                    )
+            })
+    };
+    let others: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| !l.starts_with("ok:"))
+        .collect();
     assert!(
-        lines.iter().all(|l| l.starts_with("ok:")),
-        "a second run prints only `ok:` lines: {second:?}"
+        others.len() == 1 && plain_binaries(others[0]),
+        "a second run prints only `ok:` lines and the plain-binaries `info:` line: {second:?}"
     );
     for (path, before) in watched.iter().zip(&hashes) {
         assert_eq!(

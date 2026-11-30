@@ -36,7 +36,20 @@
 //! 4. Otherwise the hub opens it and its store writes `projects/sketchbook/project.yaml`,
 //!    `projects/sketchbook/progress.md` (ARCH-098), the five `.gitignore` entries and the
 //!    `.gitattributes` entry `projects/** -text` (CORE-040), each appended to a file that
-//!    exists, and **last** `lilith.yaml`, whose presence makes the folder a workspace.
+//!    exists, then the LFS baseline block ([`LFS_BASELINE_V1`], ARCH-086), appended as the
+//!    caller's write when `.gitattributes` has neither of its marker lines (with only one, or
+//!    the two out of order, the file is left as it is, with a warning to repair the block by
+//!    hand: [`BROKEN_BLOCK_WARNING`]), and **last**
+//!    `lilith.yaml`, whose presence makes the folder a workspace. When the caller is you (a
+//!    verified `ui:*` session, [`Writer::Owner`]) and the folder holds `.git`, the pre-commit
+//!    size guard ([`PRE_COMMIT_V1`]) is then written create-new through
+//!    `fsops::write_git_hook_new` (never the store, which refuses `.git` paths), only when
+//!    `.git\hooks\pre-commit` doesn't exist and `core.hooksPath` is unset (P4b-R31), and never
+//!    when `.git` is a file (a linked worktree, whose hooks live in the main repository: no hook
+//!    and no warning); when that can't be checked or written, the call succeeds with a warning
+//!    that says to run `lil doctor`. Any other caller's create (an agent, a script, `lil`)
+//!    writes no hook, since installing an executable needs your yes (P4b-R31, plan 4b audit):
+//!    `lil doctor` then reports `git.pre_commit` and offers it.
 //! 5. It is registered (the default when `default` says so, or when none is set), the hub
 //!    re-reads the default, and a workspace that isn't the default is closed again.
 //!
@@ -51,8 +64,10 @@
 //! is let go of: it closes once no call holds it.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 use lil_platform::fs::{PLACEHOLDER_ATTRIBUTES, Probe};
@@ -69,7 +84,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::registry::{CallCtx, Registry, typed_tool};
-use crate::store::{StoreError, Writer, WsPath, fsops, instruction_component, register_workspace};
+use crate::store::{
+    Store, StoreError, Writer, WsPath, fsops, instruction_component, register_workspace,
+};
 use crate::workspace::{Access, WorkspaceHub, WorkspaceRef};
 
 /// The LILITH module of every product tool: always available, never filtered (CORE-058).
@@ -86,6 +103,246 @@ pub const GITIGNORE_ENTRIES: [&str; 5] = [
 
 /// The `.gitattributes` entry `workspace.create` writes (CORE-040 clarification).
 pub const GITATTRIBUTES_ENTRY: &str = "projects/** -text";
+
+/// The first line of the LFS baseline block (ARCH-086; Appendix H "LFS baseline and size
+/// guard").
+pub const LFS_BEGIN: &str = "# >>> LILITH LFS baseline v1";
+/// The last line of the LFS baseline block.
+pub const LFS_END: &str = "# <<< LILITH LFS baseline v1";
+
+/// The binary classes of the LFS baseline, in the block's order: the extensions of a class
+/// (a row each, in lower and upper case), or none for a folder class, whose row is
+/// `projects/**/<name>/**` (document chunks and thumbnails).
+pub const LFS_CLASSES: [(&str, &[&str]); 8] = [
+    (
+        "raster",
+        &[
+            "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "psd", "exr", "hdr", "tga",
+            "dds", "ktx2", "avif",
+        ],
+    ),
+    ("chunks", &[]),
+    ("thumbs", &[]),
+    (
+        "3D",
+        &["glb", "fbx", "obj", "blend", "usd", "usdc", "usdz", "abc"],
+    ),
+    (
+        "audio",
+        &["wav", "flac", "ogg", "mp3", "m4a", "aif", "aiff"],
+    ),
+    ("video", &["mp4", "mov", "webm", "mkv", "avi"]),
+    ("fonts", &["ttf", "otf", "woff", "woff2"]),
+    ("archives", &["zip", "7z", "rar", "tar", "gz"]),
+];
+
+/// The block `workspace.create` and `lil doctor` (after `y`) append to `.gitattributes`, as
+/// Appendix H gives it: every row active (OD-13), LF line endings (an append uses the file's).
+pub const LFS_BASELINE_V1: &str = r##"# >>> LILITH LFS baseline v1
+projects/**/*.png filter=lfs diff=lfs merge=lfs -text
+projects/**/*.PNG filter=lfs diff=lfs merge=lfs -text
+projects/**/*.jpg filter=lfs diff=lfs merge=lfs -text
+projects/**/*.JPG filter=lfs diff=lfs merge=lfs -text
+projects/**/*.jpeg filter=lfs diff=lfs merge=lfs -text
+projects/**/*.JPEG filter=lfs diff=lfs merge=lfs -text
+projects/**/*.webp filter=lfs diff=lfs merge=lfs -text
+projects/**/*.WEBP filter=lfs diff=lfs merge=lfs -text
+projects/**/*.gif filter=lfs diff=lfs merge=lfs -text
+projects/**/*.GIF filter=lfs diff=lfs merge=lfs -text
+projects/**/*.bmp filter=lfs diff=lfs merge=lfs -text
+projects/**/*.BMP filter=lfs diff=lfs merge=lfs -text
+projects/**/*.tif filter=lfs diff=lfs merge=lfs -text
+projects/**/*.TIF filter=lfs diff=lfs merge=lfs -text
+projects/**/*.tiff filter=lfs diff=lfs merge=lfs -text
+projects/**/*.TIFF filter=lfs diff=lfs merge=lfs -text
+projects/**/*.psd filter=lfs diff=lfs merge=lfs -text
+projects/**/*.PSD filter=lfs diff=lfs merge=lfs -text
+projects/**/*.exr filter=lfs diff=lfs merge=lfs -text
+projects/**/*.EXR filter=lfs diff=lfs merge=lfs -text
+projects/**/*.hdr filter=lfs diff=lfs merge=lfs -text
+projects/**/*.HDR filter=lfs diff=lfs merge=lfs -text
+projects/**/*.tga filter=lfs diff=lfs merge=lfs -text
+projects/**/*.TGA filter=lfs diff=lfs merge=lfs -text
+projects/**/*.dds filter=lfs diff=lfs merge=lfs -text
+projects/**/*.DDS filter=lfs diff=lfs merge=lfs -text
+projects/**/*.ktx2 filter=lfs diff=lfs merge=lfs -text
+projects/**/*.KTX2 filter=lfs diff=lfs merge=lfs -text
+projects/**/*.avif filter=lfs diff=lfs merge=lfs -text
+projects/**/*.AVIF filter=lfs diff=lfs merge=lfs -text
+projects/**/chunks/** filter=lfs diff=lfs merge=lfs -text
+projects/**/thumbs/** filter=lfs diff=lfs merge=lfs -text
+projects/**/*.glb filter=lfs diff=lfs merge=lfs -text
+projects/**/*.GLB filter=lfs diff=lfs merge=lfs -text
+projects/**/*.fbx filter=lfs diff=lfs merge=lfs -text
+projects/**/*.FBX filter=lfs diff=lfs merge=lfs -text
+projects/**/*.obj filter=lfs diff=lfs merge=lfs -text
+projects/**/*.OBJ filter=lfs diff=lfs merge=lfs -text
+projects/**/*.blend filter=lfs diff=lfs merge=lfs -text
+projects/**/*.BLEND filter=lfs diff=lfs merge=lfs -text
+projects/**/*.usd filter=lfs diff=lfs merge=lfs -text
+projects/**/*.USD filter=lfs diff=lfs merge=lfs -text
+projects/**/*.usdc filter=lfs diff=lfs merge=lfs -text
+projects/**/*.USDC filter=lfs diff=lfs merge=lfs -text
+projects/**/*.usdz filter=lfs diff=lfs merge=lfs -text
+projects/**/*.USDZ filter=lfs diff=lfs merge=lfs -text
+projects/**/*.abc filter=lfs diff=lfs merge=lfs -text
+projects/**/*.ABC filter=lfs diff=lfs merge=lfs -text
+projects/**/*.wav filter=lfs diff=lfs merge=lfs -text
+projects/**/*.WAV filter=lfs diff=lfs merge=lfs -text
+projects/**/*.flac filter=lfs diff=lfs merge=lfs -text
+projects/**/*.FLAC filter=lfs diff=lfs merge=lfs -text
+projects/**/*.ogg filter=lfs diff=lfs merge=lfs -text
+projects/**/*.OGG filter=lfs diff=lfs merge=lfs -text
+projects/**/*.mp3 filter=lfs diff=lfs merge=lfs -text
+projects/**/*.MP3 filter=lfs diff=lfs merge=lfs -text
+projects/**/*.m4a filter=lfs diff=lfs merge=lfs -text
+projects/**/*.M4A filter=lfs diff=lfs merge=lfs -text
+projects/**/*.aif filter=lfs diff=lfs merge=lfs -text
+projects/**/*.AIF filter=lfs diff=lfs merge=lfs -text
+projects/**/*.aiff filter=lfs diff=lfs merge=lfs -text
+projects/**/*.AIFF filter=lfs diff=lfs merge=lfs -text
+projects/**/*.mp4 filter=lfs diff=lfs merge=lfs -text
+projects/**/*.MP4 filter=lfs diff=lfs merge=lfs -text
+projects/**/*.mov filter=lfs diff=lfs merge=lfs -text
+projects/**/*.MOV filter=lfs diff=lfs merge=lfs -text
+projects/**/*.webm filter=lfs diff=lfs merge=lfs -text
+projects/**/*.WEBM filter=lfs diff=lfs merge=lfs -text
+projects/**/*.mkv filter=lfs diff=lfs merge=lfs -text
+projects/**/*.MKV filter=lfs diff=lfs merge=lfs -text
+projects/**/*.avi filter=lfs diff=lfs merge=lfs -text
+projects/**/*.AVI filter=lfs diff=lfs merge=lfs -text
+projects/**/*.ttf filter=lfs diff=lfs merge=lfs -text
+projects/**/*.TTF filter=lfs diff=lfs merge=lfs -text
+projects/**/*.otf filter=lfs diff=lfs merge=lfs -text
+projects/**/*.OTF filter=lfs diff=lfs merge=lfs -text
+projects/**/*.woff filter=lfs diff=lfs merge=lfs -text
+projects/**/*.WOFF filter=lfs diff=lfs merge=lfs -text
+projects/**/*.woff2 filter=lfs diff=lfs merge=lfs -text
+projects/**/*.WOFF2 filter=lfs diff=lfs merge=lfs -text
+projects/**/*.zip filter=lfs diff=lfs merge=lfs -text
+projects/**/*.ZIP filter=lfs diff=lfs merge=lfs -text
+projects/**/*.7z filter=lfs diff=lfs merge=lfs -text
+projects/**/*.7Z filter=lfs diff=lfs merge=lfs -text
+projects/**/*.rar filter=lfs diff=lfs merge=lfs -text
+projects/**/*.RAR filter=lfs diff=lfs merge=lfs -text
+projects/**/*.tar filter=lfs diff=lfs merge=lfs -text
+projects/**/*.TAR filter=lfs diff=lfs merge=lfs -text
+projects/**/*.gz filter=lfs diff=lfs merge=lfs -text
+projects/**/*.GZ filter=lfs diff=lfs merge=lfs -text
+# <<< LILITH LFS baseline v1
+"##;
+
+/// LILITH's pre-commit hook, as Appendix H describes it (OD-14: 50 MiB by default): a POSIX
+/// `sh` script whose line 1 is `#!/bin/sh` (Git for Windows runs an extensionless hook only
+/// when it starts with `#!`) and whose line 2 is the marker [`PRE_COMMIT_MARKER`]. It judges
+/// the staged object's size, never the attributes, with one git process for all the staged
+/// paths (plan 4b audit, 2026-11-29): `git diff --cached --raw -z` lists each added or
+/// modified entry's mode, object and path; GNU `sed -z` turns them into `<object> <mode>
+/// <path>` records, leaving out submodules (gitlinks, mode `160000`, which have no blob here);
+/// one `git cat-file -Z --batch-check` sizes them all; and one `sh` per `xargs -0 -r` batch
+/// judges the sizes, so a commit that only deletes judges nothing. Each step writes a file in
+/// the `.git` folder first, so any failing step stops the commit (POSIX `sh` has no
+/// `pipefail`). Replace refs are ignored (`GIT_NO_REPLACE_OBJECTS`), so the size is the stored
+/// object's.
+pub const PRE_COMMIT_V1: &str = r##"#!/bin/sh
+# lilith-pre-commit v1
+# LILITH's pre-commit size guard (ARCH-086). It refuses a commit that stages a file whose blob
+# is larger than lilith.maxPlainBlobMiB (default 50, clamped to 1-100). A blob that large can't
+# be a Git LFS pointer, so the file isn't in LFS, whatever .gitattributes says. It judges the
+# staged object only. git commit --no-verify skips it.
+limit=$(git config --get lilith.maxPlainBlobMiB)
+sign=
+case "$limit" in
+  -*) sign=-; limit=${limit#-} ;;
+  +*) limit=${limit#+} ;;
+esac
+case "$limit" in
+  ''|*[!0-9]*) sign=; limit=50 ;;
+esac
+# Without its leading zeros, a long value is clamped by its length, never by arithmetic.
+limit=${limit#"${limit%%[!0]*}"}
+if [ -n "$sign" ] || [ -z "$limit" ]; then
+  limit=1
+elif [ ${#limit} -gt 3 ] || [ "$limit" -gt 100 ]; then
+  limit=100
+fi
+LILITH_LIMIT_BYTES=$((limit * 1048576))
+export LILITH_LIMIT_BYTES
+# The object actually stored is judged: a replace ref doesn't change its size.
+GIT_NO_REPLACE_OBJECTS=1
+export GIT_NO_REPLACE_OBJECTS
+stop() {
+  echo "LILITH: the size guard $1, so this commit is stopped. git commit --no-verify skips the check." >&2
+  exit 1
+}
+gitdir=$(git rev-parse --absolute-git-dir) || stop "couldn't find the repository's .git folder"
+raw="$gitdir/lilith-pre-commit.$$.raw.tmp"
+staged="$gitdir/lilith-pre-commit.$$.staged.tmp"
+sizes="$gitdir/lilith-pre-commit.$$.sizes.tmp"
+trap 'rm -f "$raw" "$staged" "$sizes"' EXIT
+# Each staged added or modified entry (a renamed file counts as added) with its mode, object
+# and path, NUL-separated. Every step writes a file first, so a failing one stops the commit
+# (sh has no pipefail).
+git diff --cached --raw -z --no-abbrev --no-renames --diff-filter=AM >"$raw" ||
+  stop "couldn't list the staged files (git diff --cached failed)"
+# One "<object> <mode> <path>" record per entry. A submodule (a gitlink, mode 160000) stages a
+# commit of another repository, not a blob, so it is left out.
+sed -z 'N;s/^:[0-7]* \([0-7]*\) [0-9a-f]* \([0-9a-f]*\) [AM]\x00/\2 \1 /;/^[0-9a-f]* 160000 /d' "$raw" >"$staged" ||
+  stop "couldn't read the staged list (sed failed)"
+# One git process sizes them all: "<size> <mode> <path>", or "<object> missing".
+git cat-file -Z --batch-check='%(objectsize) %(rest)' <"$staged" >"$sizes" ||
+  stop "couldn't size the staged files (git cat-file failed)"
+refused=$(xargs -0 -r sh -c '
+  for r do
+    size=${r%% *}
+    rest=${r#* }
+    mode=${rest%% *}
+    path=${rest#* }
+    case "$size$mode" in
+      ""|*[!0-9]*) printf "?%s\n" "$size"; continue ;;
+    esac
+    if [ "$size" -gt "$LILITH_LIMIT_BYTES" ]; then
+      name=${path##*/}
+      case "$name" in
+        *.*) track="*.${name##*.}" ;;
+        *) track=$path ;;
+      esac
+      printf "  %s (%s MiB): git lfs install, then git lfs track \"%s\", then git add .gitattributes \"%s\"\n" \
+        "$path" "$(( (size + 1048575) / 1048576 ))" "$track" "$path"
+    fi
+  done
+  ' _ <"$sizes") || stop "couldn't check the staged files (xargs exited $?)"
+# An object git couldn't size is named by its path, and refused.
+missing=$(printf '%s\n' "$refused" | sed -n 's/^?//p')
+if [ -n "$missing" ]; then
+  refused=$(printf '%s\n' "$refused" | sed '/^?/d')
+  LILITH_MISSING=" $(printf '%s ' $missing)"
+  export LILITH_MISSING
+  unread=$(xargs -0 -r sh -c '
+    for r do
+      case "$LILITH_MISSING" in
+        *" ${r%% *} "*) rest=${r#* }; printf "  %s (its staged size could not be read)\n" "${rest#* }" ;;
+      esac
+    done
+    ' _ <"$staged") || stop "couldn't check the staged files (xargs exited $?)"
+  [ -n "$unread" ] || unread=$(printf '  %s (its staged size could not be read)\n' $missing)
+  refused="$refused${refused:+
+}$unread"
+fi
+if [ -n "$refused" ]; then
+  {
+    echo "LILITH: this commit is refused. These staged files are larger than $limit MiB and are not in Git LFS:"
+    printf '%s\n' "$refused"
+    echo "Track each one with Git LFS as shown (git lfs install is needed once in each clone), or set another limit with git config lilith.maxPlainBlobMiB <1-100>."
+    echo "git commit --no-verify skips this check."
+  } >&2
+  exit 1
+fi
+exit 0
+"##;
+
+/// Line 2 of [`PRE_COMMIT_V1`], by which `lil doctor` recognises the suite's hook (PF-31).
+pub const PRE_COMMIT_MARKER: &str = "# lilith-pre-commit v1";
 
 /// The first project of every workspace (ARCH-098).
 const SKETCHBOOK: &str = "sketchbook";
@@ -190,6 +447,8 @@ struct Tools {
     hub: Arc<WorkspaceHub>,
     env: Env,
     probe: Arc<dyn Probe>,
+    /// Added to every `git` `workspace.create` runs (`CoreConfig.git_env`).
+    git_env: Arc<Vec<(OsString, OsString)>>,
 }
 
 const CREATE_DESCRIPTION: &str = "Create a LILITH workspace in a folder, or register a \
@@ -202,14 +461,21 @@ const SET_DEFAULT_DESCRIPTION: &str = "Make a workspace folder (one that holds \
     lilith.yaml) the default workspace, the one the core serves. It is registered in \
     suite.toml if it isn't yet. Sessions in the old default get workspace.unsupported.";
 
-/// Registers `workspace.create` and `workspace.set_default` (module `workspace`).
+/// Registers `workspace.create` and `workspace.set_default` (module `workspace`). `git_env`
+/// is added to every `git` `workspace.create` runs.
 pub fn register_workspace_tools(
     reg: &mut Registry,
     hub: Arc<WorkspaceHub>,
     env: Env,
     probe: Arc<dyn Probe>,
+    git_env: Arc<Vec<(OsString, OsString)>>,
 ) {
-    let tools = Arc::new(Tools { hub, env, probe });
+    let tools = Arc::new(Tools {
+        hub,
+        env,
+        probe,
+        git_env,
+    });
     let t = tools.clone();
     reg.register(typed_tool(
         "workspace.create",
@@ -532,6 +798,152 @@ pub(crate) fn with_lines(text: &str, lines: &[&str]) -> String {
     out
 }
 
+/// `workspace.create`'s warning when `.gitattributes` holds a broken LFS baseline block
+/// ([`LfsBlock::Broken`]), which it leaves as it is.
+pub const BROKEN_BLOCK_WARNING: &str = ".gitattributes has only one of the LILITH LFS baseline \
+     block's marker lines, or the two out of order, so it was left as it is. Repair the block \
+     by hand (it starts with `# >>> LILITH LFS baseline v1` and ends with `# <<< LILITH LFS \
+     baseline v1`), then run lil doctor.";
+
+/// Where a `.gitattributes` text stands with the LFS baseline block ([`lfs_block`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LfsBlock {
+    /// Its begin line ([`LFS_BEGIN`]) and, after it, its end line ([`LFS_END`]).
+    Present,
+    /// Neither marker line.
+    Missing,
+    /// One marker line without the other, or the end before the begin: repaired by hand.
+    Broken,
+}
+
+/// Where `text` stands with the LFS baseline block. Only the marker lines count (compared
+/// without trailing white space): you may edit the lines inside the block.
+pub(crate) fn lfs_block(text: &str) -> LfsBlock {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    match lines.iter().position(|l| *l == LFS_BEGIN) {
+        Some(begin) if lines[begin + 1..].contains(&LFS_END) => LfsBlock::Present,
+        None if !lines.contains(&LFS_END) => LfsBlock::Missing,
+        _ => LfsBlock::Broken,
+    }
+}
+
+/// `text` with [`LFS_BASELINE_V1`] appended in the file's own line ending (LF for a new
+/// file) when it has neither marker line ([`LfsBlock::Missing`]); the text itself otherwise.
+pub(crate) fn with_lfs_block(text: &str) -> String {
+    if lfs_block(text) != LfsBlock::Missing {
+        return text.to_string();
+    }
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = text.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    for line in LFS_BASELINE_V1.lines() {
+        out.push_str(line);
+        out.push_str(eol);
+    }
+    out
+}
+
+/// Where the workspace repository's pre-commit hook stands ([`hook_state`]; P4b-R31).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HookState {
+    /// The workspace root holds no `.git`.
+    NoRepository,
+    /// `core.hooksPath` is set (to this value): git runs the hooks there, never
+    /// `.git\hooks`, so the suite's hook isn't installed.
+    HooksPath(String),
+    /// `.git` is a file: the workspace is a linked worktree, whose hooks live in the main
+    /// repository's git folder, so the suite's hook isn't installed here.
+    LinkedWorktree,
+    /// `.git\hooks\pre-commit` is the suite's hook: its line 2 is [`PRE_COMMIT_MARKER`].
+    Ours,
+    /// Something else is at `.git\hooks\pre-commit`.
+    Other,
+    /// Neither a hook nor `core.hooksPath`: the suite's hook can be installed.
+    Missing,
+}
+
+/// The pre-commit hook's state. `core.hooksPath` is read through the store's git runner in the
+/// workspace repository, with git's normal scopes (the ones git itself honours).
+///
+/// # Errors
+/// Why `core.hooksPath` can't be read (no `git` on `PATH`, a failing `git config`).
+pub(crate) async fn hook_state(
+    store: &Store,
+    git_env: &[(OsString, OsString)],
+) -> Result<HookState, String> {
+    let git_dir = store.root().join(".git");
+    if !git_dir.exists() {
+        return Ok(HookState::NoRepository);
+    }
+    let out = store
+        .git(&["config", "--get", "core.hooksPath"], git_env)
+        .await
+        .map_err(|e| e.to_string())?;
+    match out.code {
+        Some(0) => return Ok(HookState::HooksPath(out.stdout.trim().to_string())),
+        // `git config --get` exits 1 for an unset key.
+        Some(1) => {}
+        _ => {
+            return Err(format!(
+                "`git config --get core.hooksPath` failed: {}",
+                out.stderr.trim()
+            ));
+        }
+    }
+    if std::fs::symlink_metadata(&git_dir).is_ok_and(|m| m.is_file()) {
+        return Ok(HookState::LinkedWorktree);
+    }
+    let hook = git_dir.join("hooks").join("pre-commit");
+    let found = tokio::task::spawn_blocking(move || {
+        let long = lil_platform::fs::long_path(&hook);
+        match std::fs::symlink_metadata(&long) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            // A folder, a link or a file that can't be read is another hook all the same.
+            _ => Some(std::fs::read(&long).unwrap_or_default()),
+        }
+    })
+    .await
+    .map_err(|e| format!("the hook can't be read: {e}"))?;
+    Ok(match found {
+        None => HookState::Missing,
+        Some(bytes) if second_line(&bytes) == Some(PRE_COMMIT_MARKER.as_bytes()) => HookState::Ours,
+        Some(_) => HookState::Other,
+    })
+}
+
+/// Line 2 of `bytes`, without its line ending.
+fn second_line(bytes: &[u8]) -> Option<&[u8]> {
+    let line = bytes.split(|b| *b == b'\n').nth(1)?;
+    Some(line.strip_suffix(b"\r").unwrap_or(line))
+}
+
+/// Writes [`PRE_COMMIT_V1`] as `<root>\.git\hooks\pre-commit`, create-new
+/// ([`fsops::write_git_hook_new`]).
+pub(crate) async fn write_hook(root: PathBuf) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || fsops::write_git_hook_new(&root, PRE_COMMIT_V1.as_bytes()))
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(format!("the call stopped: {e}"))))
+}
+
+/// `workspace.create`'s hook step (module docs): the hook is written only when it is
+/// [`HookState::Missing`]; a warning when its state can't be read or the write fails.
+async fn install_hook(store: &Store, git_env: &[(OsString, OsString)]) -> Option<String> {
+    let why = match hook_state(store, git_env).await {
+        Ok(HookState::Missing) => match write_hook(store.root().to_path_buf()).await {
+            Ok(()) => return None,
+            Err(e) => e.to_string(),
+        },
+        Ok(_) => return None,
+        Err(why) => why,
+    };
+    Some(format!(
+        "LILITH's pre-commit size guard wasn't installed in .git\\hooks ({why}). Run lil \
+         doctor to install it."
+    ))
+}
+
 fn today(hub: &WorkspaceHub) -> String {
     let secs = hub
         .clock()
@@ -542,13 +954,17 @@ fn today(hub: &WorkspaceHub) -> String {
 }
 
 /// Step 4: the new workspace's files, through its store, `lilith.yaml` last. Files that
-/// exist keep their content (`.gitignore` and `.gitattributes` gain the entries they lack).
+/// exist keep their content (`.gitignore` and `.gitattributes` gain the entries they lack, and
+/// `.gitattributes` the LFS baseline block, as `who`'s write; a broken block is left as it is,
+/// with a warning). Then, for your own create (`who` is [`Writer::Owner`]) only, the
+/// pre-commit hook, when the folder holds `.git`: a warning when it can't be installed.
 async fn write_layout(
     t: &Tools,
     ws: &WorkspaceRef,
     name: &str,
     trace_id: &str,
-) -> Result<(), ErrorBody> {
+    who: Writer,
+) -> Result<Vec<String>, ErrorBody> {
     let open = t.hub.open(ws).await.map_err(|mut e| {
         e.trace_id = trace_id.to_string();
         e
@@ -603,6 +1019,22 @@ async fn write_layout(
         )
         .await
         .map_err(error)?;
+    let broken = AtomicBool::new(false);
+    store
+        .edit_text(
+            &rel(".gitattributes"),
+            &|current| {
+                broken.store(lfs_block(current) == LfsBlock::Broken, Ordering::Relaxed);
+                Ok(with_lfs_block(current))
+            },
+            who,
+        )
+        .await
+        .map_err(error)?;
+    let mut warnings = Vec::new();
+    if broken.load(Ordering::Relaxed) {
+        warnings.push(BROKEN_BLOCK_WARNING.to_string());
+    }
     store
         .edit_text(
             &rel(WORKSPACE_FILE),
@@ -611,7 +1043,12 @@ async fn write_layout(
         )
         .await
         .map_err(error)?;
-    Ok(())
+    // The hook is an executable git runs on every commit: only your own create installs it
+    // (P4b-R31, plan 4b audit); for anyone else `lil doctor` offers it, and asks you.
+    if who == Writer::Owner {
+        warnings.extend(install_hook(store, &t.git_env).await);
+    }
+    Ok(warnings)
 }
 
 /// After `suite.toml` named `new` the default: `{kind: "default_changed"}` on the `workspace`
@@ -731,7 +1168,7 @@ async fn create(
         discard_new_folders(&made);
         return Err(path_invalid(&args.path, &why, trace_id));
     }
-    let warnings = volume_warnings(t.probe.as_ref(), &ws.path);
+    let mut warnings = volume_warnings(t.probe.as_ref(), &ws.path);
     // 3. and 4.
     let created = workspace_file_in(&ws.path).is_none();
     if created {
@@ -741,9 +1178,12 @@ async fn create(
                 |n| n.to_string_lossy().into_owned(),
             )
         });
-        if let Err(e) = write_layout(t, &ws, &name, trace_id).await {
-            close_unless_default(t, &ws).await;
-            return Err(e);
+        match write_layout(t, &ws, &name, trace_id, Writer::of(&ctx.session.caller)).await {
+            Ok(layout_warnings) => warnings.extend(layout_warnings),
+            Err(e) => {
+                close_unless_default(t, &ws).await;
+                return Err(e);
+            }
         }
     }
     // 5.
@@ -872,5 +1312,17 @@ mod tests {
         let out = with_lines(&legacy, &GITIGNORE_ENTRIES);
         assert!(out.starts_with(&legacy), "{out}");
         assert!(out.lines().any(|l| l == ".lilith/"), "{out}");
+    }
+
+    /// The hook is LF only (`sh` reads a CR as part of a word), Git for Windows runs it (line
+    /// 1 `#!/bin/sh`), and `lil doctor` recognises it (line 2, PF-31).
+    #[test] // spec: ARCH-086
+    fn the_hook_is_lf_with_its_shebang_and_marker() {
+        assert!(!PRE_COMMIT_V1.contains('\r'));
+        let mut lines = PRE_COMMIT_V1.split('\n');
+        assert_eq!(lines.next(), Some("#!/bin/sh"));
+        assert_eq!(lines.next(), Some(PRE_COMMIT_MARKER));
+        assert_eq!(PRE_COMMIT_MARKER, "# lilith-pre-commit v1");
+        assert!(PRE_COMMIT_V1.ends_with("exit 0\n"));
     }
 }

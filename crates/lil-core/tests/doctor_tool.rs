@@ -1,6 +1,7 @@
 //! `workspace.doctor` over the real pipe of an in-process core (ARCH-085, CORE-026, CORE-038,
 //! CORE-040, QA-060): the repository's git config, the `.gitignore` and `.gitattributes`
-//! entries, the read-only attribute of sealed files, and the problems it lists without fixing.
+//! entries, the LFS baseline block, the pre-commit hook and the binaries committed outside LFS
+//! (ARCH-086), the read-only attribute of sealed files, and the problems it lists without fixing.
 //!
 //! Every core gets the test profile's git environment through `CoreConfig.git_env`, so its git
 //! runs never read the system or user config (QA-038); every workspace is under the test's
@@ -22,13 +23,16 @@ use serde_json::{Value, json};
 
 /// The checks, in the order the tool reports them (`legacy.sealed_refs` follows
 /// `legacy.names` only when a sealed snapshot holds a legacy ref).
-const CHECK_IDS: [&str; 14] = [
+const CHECK_IDS: [&str; 17] = [
     "git.repository",
     "git.core_longpaths",
     "git.lfs_setlockablereadonly",
     "git.core_autocrlf",
     "gitignore.entries",
     "gitattributes.entries",
+    "lfs.baseline",
+    "git.pre_commit",
+    "git.plain_binaries",
     "sealed.readonly",
     "workspace.volume",
     "workspace.watcher",
@@ -237,7 +241,10 @@ fn doctor_sets_git_config_and_gitignore_then_changes_nothing() {
         assert_eq!(check(&first, id).0, "fixed", "{id}: {first:?}");
     }
     for (id, state, _) in &first {
-        assert_ne!(state, "problem", "{id}: {first:?}");
+        // The LFS block and the hook are written only through their offers (after your y).
+        if id != "lfs.baseline" && id != "git.pre_commit" {
+            assert_ne!(state, "problem", "{id}: {first:?}");
+        }
     }
     assert_eq!(
         env.git(&ws, &["config", "--local", "core.longpaths"])
@@ -264,8 +271,13 @@ fn doctor_sets_git_config_and_gitignore_then_changes_nothing() {
     let hashes: Vec<String> = watched.iter().map(|p| sha256_file(p)).collect();
     let second = doctor(&mut pipe, true);
     for (id, state, detail) in &second {
-        // `fix` never adds the Claude Code rules: only the `claude_rules` offer does.
-        let want = if id == "claude.rules" { "info" } else { "ok" };
+        // `fix` never adds the Claude Code rules, the LFS block or the hook: only their offers
+        // do. The fixture's images are committed in plain git.
+        let want = match id.as_str() {
+            "claude.rules" | "git.plain_binaries" => "info",
+            "lfs.baseline" | "git.pre_commit" => "problem",
+            _ => "ok",
+        };
         assert_eq!(state, want, "{id}: {detail}");
     }
     for (path, before) in watched.iter().zip(&hashes) {
@@ -329,6 +341,12 @@ fn doctor_without_git_skips_with_a_note() {
     );
     for id in &CHECK_IDS[1..4] {
         assert_eq!(check(&checks, id), ("ok", "not a git repository; skipped"));
+    }
+    for id in ["git.pre_commit", "git.plain_binaries"] {
+        assert_eq!(
+            check(&checks, id),
+            ("skipped", "not a git repository; skipped")
+        );
     }
     assert!(!ws.join(".git").exists(), "the doctor made a repository");
     // The ignore and attribute entries are still the store's to add.
@@ -732,4 +750,389 @@ fn doctor_lists_a_store_name_for_an_instruction_file() {
     assert!(detail.starts_with("2 "), "{detail}");
     assert!(detail.contains("notes/.AGENTS.md.lil-bak-2-2"), "{detail}");
     assert!(!detail.contains("kite.png"), "{detail}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The LFS baseline and the pre-commit size guard (ARCH-086; P4b-R31)
+// ---------------------------------------------------------------------------------------------
+
+/// `git <args>` in `ws` with the test's git isolation (no system config, the global config an
+/// empty file in the test root), which must succeed; its stdout.
+fn git_here(env: &TestEnv, ws: &Path, args: &[&str]) -> String {
+    let git = lil_platform::process::find_on_path("git").expect("git is on PATH");
+    let mut cmd = std::process::Command::new(git);
+    for var in lil_platform::process::GIT_REPO_VARS {
+        cmd.env_remove(var);
+    }
+    for var in ["GIT_CONFIG_SYSTEM", "GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"] {
+        cmd.env_remove(var);
+    }
+    let out = cmd
+        .args(args)
+        .current_dir(ws)
+        .envs(env.git_env())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run git: {e}"));
+    assert!(
+        out.status.success(),
+        "`git {}` failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The fixture workspace as the default, a new repository (its identity in its own config
+/// only) with every file committed in plain git.
+fn committed_fixture(env: &TestEnv, name: &str) -> PathBuf {
+    let ws = env.copy_fixture_workspace(name);
+    env.register_workspace(&ws, true);
+    let global = env.git_profile().join(".gitconfig");
+    if !global.exists() {
+        write_file(&global, b"");
+    }
+    git_here(env, &ws, &["init", "--quiet", "--initial-branch=main"]);
+    for (key, value) in [
+        ("user.name", "test"),
+        ("user.email", "test@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git_here(env, &ws, &["config", "--local", key, value]);
+    }
+    git_here(env, &ws, &["add", "--all"]);
+    git_here(
+        env,
+        &ws,
+        &["commit", "--quiet", "--no-verify", "-m", "fixture"],
+    );
+    ws
+}
+
+/// `workspace.doctor {fix: true, offers}`: the raw checks.
+fn doctor_offers(pipe: &mut RawPipe, offers: &[&str]) -> Vec<Value> {
+    let out = pipe.tool_ok(
+        "workspace.doctor",
+        json!({"fix": true, "offers": offers}),
+        Some(&key()),
+    );
+    out["checks"].as_array().cloned().unwrap_or_default()
+}
+
+/// Check `id` of raw checks.
+fn raw<'a>(checks: &'a [Value], id: &str) -> &'a Value {
+    checks
+        .iter()
+        .find(|c| c["id"] == id)
+        .unwrap_or_else(|| panic!("no {id} in {checks:?}"))
+}
+
+#[test] // spec: ARCH-086
+fn doctor_reports_plain_binaries_with_the_migrate_command_and_runs_nothing() {
+    let env = TestEnv::new();
+    let ws = committed_fixture(&env, "plain");
+    // A git-lfs pointer committed under a raster name, and a large plain file in a folder class.
+    let pointer = "projects/sketchbook/assets/chr_paper_crane/prompts/ref.png";
+    write_file(
+        &file(&ws, pointer),
+        format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 4096\n",
+            "cd".repeat(32)
+        )
+        .as_bytes(),
+    );
+    let chunk = "projects/sketchbook/assets/prop_signal_lamp/work/doc/chunks/c0001.bin";
+    write_file(&file(&ws, chunk), &[7_u8; 4096]);
+    // 2 KiB that start with the pointer line: a pointer is under 1 KiB, so this is plain.
+    let not_pointer = "projects/sketchbook/assets/chr_paper_crane/prompts/long.png";
+    let mut long = b"version https://git-lfs.github.com/spec/v1\n".to_vec();
+    long.resize(2048, b'x');
+    write_file(&file(&ws, not_pointer), &long);
+    git_here(&env, &ws, &["add", "--all", "--force"]);
+    git_here(
+        &env,
+        &ws,
+        &["commit", "--quiet", "--no-verify", "-m", "more"],
+    );
+    let head = git_here(&env, &ws, &["rev-parse", "HEAD"]);
+    let index = git_here(&env, &ws, &["ls-files", "-s"]);
+    let sealed = file(&ws, &format!("{CRANE}/v1.0.0/crane_b.png"));
+    let sealed_hash = sha256_file(&sealed);
+    let _core = core(&env);
+    let mut pipe = session(&env, &ws);
+
+    let checks = doctor(&mut pipe, true);
+    let (state, detail) = check(&checks, "git.plain_binaries");
+    assert_eq!(state, "info", "{detail}");
+    assert!(
+        detail.contains(&format!("{CRANE}/v1.0.0/crane_b.png")),
+        "{detail}"
+    );
+    assert!(detail.contains(chunk), "{detail}");
+    assert!(!detail.contains(pointer), "a pointer is in LFS: {detail}");
+    assert!(
+        detail.contains(not_pointer),
+        "2 KiB isn't a pointer, whatever its first line: {detail}"
+    );
+    assert!(
+        detail.contains("git lfs migrate import --include=\"projects/**/*.png,projects/**/*.PNG,"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains(",projects/**/chunks/**\" --everything"),
+        "only the classes found: {detail}"
+    );
+    for absent in ["*.wav", "thumbs/**", "*.zip"] {
+        assert!(!detail.contains(absent), "{absent}: {detail}");
+    }
+    // Nothing ran: the history, the index and the files are as they were.
+    assert_eq!(git_here(&env, &ws, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git_here(&env, &ws, &["ls-files", "-s"]), index);
+    assert_eq!(sha256_file(&sealed), sealed_hash);
+    assert!(!ws.join(".git").join("lfs").exists());
+}
+
+#[test] // spec: ARCH-086 (P4b-R31)
+fn doctor_writes_the_block_and_the_hook_only_after_yes() {
+    let env = TestEnv::new();
+    let ws = committed_fixture(&env, "offers");
+    let attributes = ws.join(".gitattributes");
+    write_file(&attributes, b"projects/** -text\r\n");
+    let hook = ws.join(".git").join("hooks").join("pre-commit");
+    let _core = core(&env);
+    let mut pipe = session(&env, &ws);
+
+    // Reported with their offers; `fix` alone writes neither.
+    let checks = doctor_offers(&mut pipe, &[]);
+    for (id, offer) in [
+        ("lfs.baseline", "lfs_baseline"),
+        ("git.pre_commit", "pre_commit"),
+    ] {
+        let c = raw(&checks, id);
+        assert_eq!(c["state"], "problem", "{c}");
+        assert_eq!(c["offer"], offer, "{c}");
+        assert!(c["detail"].as_str().unwrap().contains(" — "), "{c}");
+    }
+    assert_eq!(
+        std::fs::read(&attributes).unwrap(),
+        b"projects/** -text\r\n"
+    );
+    assert!(!hook.exists());
+
+    // An agent can't run the offers.
+    let mut agent = session_as(&env, &ws, "mcp");
+    let refused = agent.tool(
+        "workspace.doctor",
+        json!({"fix": true, "offers": ["lfs_baseline", "pre_commit"]}),
+        Some(&key()),
+    );
+    assert_eq!(refused["error"]["code"], "caller.not_allowed", "{refused}");
+    assert_eq!(
+        std::fs::read(&attributes).unwrap(),
+        b"projects/** -text\r\n"
+    );
+    assert!(!hook.exists());
+
+    // After your y, `lil doctor` lists them: the block (in the file's line ending) and the hook.
+    let checks = doctor_offers(&mut pipe, &["lfs_baseline", "pre_commit"]);
+    assert_eq!(raw(&checks, "lfs.baseline")["state"], "fixed", "{checks:?}");
+    assert_eq!(
+        raw(&checks, "git.pre_commit")["state"],
+        "fixed",
+        "{checks:?}"
+    );
+    let written = format!(
+        "projects/** -text\r\n{}",
+        lil_core::tools::workspace_tools::LFS_BASELINE_V1.replace('\n', "\r\n")
+    );
+    assert_eq!(std::fs::read_to_string(&attributes).unwrap(), written);
+    assert_eq!(
+        std::fs::read(&hook).unwrap(),
+        lil_core::tools::workspace_tools::PRE_COMMIT_V1.as_bytes()
+    );
+
+    // Again: both are there, and nothing changes.
+    let checks = doctor_offers(&mut pipe, &["lfs_baseline", "pre_commit"]);
+    for id in ["lfs.baseline", "git.pre_commit"] {
+        let c = raw(&checks, id);
+        assert_eq!(c["state"], "ok", "{c}");
+        assert!(c.get("offer").is_none(), "{c}");
+    }
+    assert_eq!(std::fs::read_to_string(&attributes).unwrap(), written);
+
+    // Another hook, or a set core.hooksPath, is reported and kept.
+    write_file(&hook, b"#!/bin/sh\necho mine\n");
+    let checks = doctor_offers(&mut pipe, &["pre_commit"]);
+    let c = raw(&checks, "git.pre_commit");
+    assert_eq!(c["state"], "info", "{c}");
+    assert!(
+        c["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("another hook is installed"),
+        "{c}"
+    );
+    assert_eq!(std::fs::read(&hook).unwrap(), b"#!/bin/sh\necho mine\n");
+    git_here(
+        &env,
+        &ws,
+        &["config", "--local", "core.hooksPath", ".githooks"],
+    );
+    let checks = doctor_offers(&mut pipe, &["pre_commit"]);
+    let c = raw(&checks, "git.pre_commit");
+    assert_eq!(c["state"], "info", "{c}");
+    assert!(
+        c["detail"]
+            .as_str()
+            .unwrap()
+            .contains("core.hooksPath is set (.githooks)"),
+        "{c}"
+    );
+    assert!(!ws.join(".githooks").exists());
+
+    // Half a block is a problem to repair by hand: no offer, and the offer changes nothing.
+    let half = "projects/** -text\n# <<< LILITH LFS baseline v1\n";
+    write_file(&attributes, half.as_bytes());
+    let checks = doctor_offers(&mut pipe, &["lfs_baseline"]);
+    let c = raw(&checks, "lfs.baseline");
+    assert_eq!(c["state"], "problem", "{c}");
+    assert!(c.get("offer").is_none(), "{c}");
+    assert!(
+        c["detail"]
+            .as_str()
+            .unwrap()
+            .contains("repair the block by hand"),
+        "{c}"
+    );
+    assert_eq!(std::fs::read_to_string(&attributes).unwrap(), half);
+}
+
+/// `git.plain_binaries` matches the rows as git matches `.gitattributes`: without letter case
+/// when the repository's `core.ignorecase` is true, by case otherwise.
+#[test] // spec: ARCH-086
+fn doctor_plain_binaries_follow_core_ignorecase() {
+    let env = TestEnv::new();
+    let ws = committed_fixture(&env, "icase");
+    let mixed = format!("{CRANE}/prompts/a.Png");
+    write_file(&file(&ws, &mixed), &[9_u8; 4096]);
+    git_here(&env, &ws, &["add", "--force", "--", &mixed]);
+    git_here(
+        &env,
+        &ws,
+        &["commit", "--quiet", "--no-verify", "-m", "mixed case"],
+    );
+    let _core = core(&env);
+    let mut pipe = session(&env, &ws);
+
+    git_here(&env, &ws, &["config", "--local", "core.ignorecase", "true"]);
+    let checks = doctor(&mut pipe, false);
+    let (state, detail) = check(&checks, "git.plain_binaries");
+    assert_eq!(state, "info", "{detail}");
+    assert!(detail.contains(&mixed), "{detail}");
+
+    git_here(
+        &env,
+        &ws,
+        &["config", "--local", "core.ignorecase", "false"],
+    );
+    let checks = doctor(&mut pipe, false);
+    let (state, detail) = check(&checks, "git.plain_binaries");
+    assert_eq!(state, "info", "{detail}");
+    assert!(!detail.contains(&mixed), "{detail}");
+    assert!(
+        detail.contains(&format!("{CRANE}/v1.0.0/crane_b.png")),
+        "{detail}"
+    );
+}
+
+/// A linked worktree (`.git` is a file): its hooks live in the main repository's git folder,
+/// so `git.pre_commit` is `info` with no offer, and an offer sent anyway writes nothing.
+#[test] // spec: ARCH-086 (P4b-R31)
+fn doctor_reports_a_linked_worktree_and_offers_no_hook() {
+    let env = TestEnv::new();
+    let main = committed_fixture(&env, "main");
+    let linked = env.root().join("linked");
+    let target = linked.to_str().expect("a UTF-8 test path");
+    git_here(
+        &env,
+        &main,
+        &["worktree", "add", "--quiet", "-b", "side", target],
+    );
+    assert!(linked.join(".git").is_file());
+    env.register_workspace(&linked, true);
+    let _core = core(&env);
+    let mut pipe = session(&env, &linked);
+
+    for offers in [&[][..], &["pre_commit"][..]] {
+        let checks = doctor_offers(&mut pipe, offers);
+        let c = raw(&checks, "git.pre_commit");
+        assert_eq!(c["state"], "info", "{c}");
+        assert!(c.get("offer").is_none(), "{c}");
+        let detail = c["detail"].as_str().unwrap();
+        assert!(detail.contains("linked git worktree"), "{c}");
+        assert!(detail.contains("main repository"), "{c}");
+    }
+    assert!(linked.join(".git").is_file());
+    assert!(!main.join(".git").join("hooks").join("pre-commit").exists());
+}
+
+/// In a partial clone, `git.plain_binaries` never fetches (`GIT_NO_LAZY_FETCH`): the files
+/// whose content this clone lacks are counted as unchecked, and the object store is as it was
+/// after a report-only run (plan 4b audit, 2026-11-29).
+#[test] // spec: ARCH-086
+fn doctor_never_fetches_in_a_partial_clone() {
+    let env = TestEnv::new();
+    let source = committed_fixture(&env, "source");
+    git_here(
+        &env,
+        &source,
+        &["config", "--local", "uploadpack.allowFilter", "true"],
+    );
+    let clone = env.root().join("partial");
+    let url = format!(
+        "file:///{}",
+        source
+            .to_str()
+            .expect("a UTF-8 test path")
+            .replace('\\', "/")
+    );
+    git_here(
+        &env,
+        env.root(),
+        &[
+            "clone",
+            "--quiet",
+            "--filter=blob:none",
+            "--sparse",
+            &url,
+            clone.to_str().expect("a UTF-8 test path"),
+        ],
+    );
+    let missing = || {
+        git_here(
+            &env,
+            &clone,
+            &["rev-list", "--objects", "--all", "--missing=print"],
+        )
+        .lines()
+        .filter(|l| l.starts_with('?'))
+        .count()
+    };
+    let before = missing();
+    assert!(before > 0, "the clone holds every blob");
+    env.register_workspace(&clone, true);
+    let _core = core(&env);
+    let mut pipe = session(&env, &clone);
+
+    let checks = doctor(&mut pipe, false);
+    let (state, detail) = check(&checks, "git.plain_binaries");
+    assert_eq!(missing(), before, "the doctor fetched: {detail}");
+    assert_eq!(state, "info", "{detail}");
+    assert!(
+        detail.contains(
+            "tracked file(s) of these classes couldn't be checked: this clone doesn't have \
+             their content (a partial clone), and lil doctor never fetches it"
+        ),
+        "{detail}"
+    );
 }

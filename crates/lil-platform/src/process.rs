@@ -875,12 +875,61 @@ pub fn run_hidden_without(
     remove: &[&str],
     within: Duration,
 ) -> io::Result<Captured> {
+    let raw = run_raw(exe, args, cwd, env, remove, None, within)?;
+    Ok(Captured {
+        code: raw.code,
+        stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&raw.stderr).into_owned(),
+    })
+}
+
+/// What a [`run_hidden_with_input`] child printed, as bytes, and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedBytes {
+    /// The exit code; `None` when the child was killed because it ran past its time.
+    pub code: Option<i32>,
+    /// Standard output, as it came.
+    pub stdout: Vec<u8>,
+    /// Standard error, as it came.
+    pub stderr: Vec<u8>,
+}
+
+/// [`run_hidden_without`], with `input` written to the child's stdin (from a thread, which
+/// then closes it) and the output kept as bytes: `git cat-file --batch` reads object names
+/// from stdin and prints objects that need not be text.
+pub fn run_hidden_with_input(
+    exe: &Path,
+    args: &[&OsStr],
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+    remove: &[&str],
+    input: &[u8],
+    within: Duration,
+) -> io::Result<CapturedBytes> {
+    run_raw(exe, args, cwd, env, remove, Some(input.to_vec()), within)
+}
+
+/// The run of [`run_hidden_without`] and [`run_hidden_with_input`]: stdin empty, or fed
+/// `input` from a thread.
+fn run_raw(
+    exe: &Path,
+    args: &[&OsStr],
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+    remove: &[&str],
+    input: Option<Vec<u8>>,
+    within: Duration,
+) -> io::Result<CapturedBytes> {
     use std::os::windows::process::CommandExt as _;
     let mut command = std::process::Command::new(exe);
     command
         .args(args)
         .current_dir(cwd)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW_FLAG);
@@ -895,6 +944,12 @@ pub fn run_hidden_without(
         let _spawning = spawn_lock();
         command.spawn()?
     };
+    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+        // A child that stops reading early only ends the write; the pipe closes on drop.
+        std::thread::spawn(move || {
+            let _ = io::Write::write_all(&mut stdin, &input);
+        });
+    }
     let stdout = reader(child.stdout.take());
     let stderr = reader(child.stderr.take());
     let millis = u32::try_from(within.as_millis()).unwrap_or(u32::MAX - 1);
@@ -911,7 +966,7 @@ pub fn run_hidden_without(
     };
     // One deadline for both pipes, so a grandchild holding both never doubles the wait.
     let deadline = std::time::Instant::now() + READER_GRACE;
-    Ok(Captured {
+    Ok(CapturedBytes {
         code,
         stdout: collect(&stdout, deadline),
         stderr: collect(&stderr, deadline),
@@ -937,7 +992,7 @@ fn reader<R: io::Read + Send + 'static>(pipe: Option<R>) -> Output {
 }
 
 /// What `rx` delivers until its pipe ends or `deadline` passes; what arrived is kept either way.
-fn collect(rx: &Output, deadline: std::time::Instant) -> String {
+fn collect(rx: &Output, deadline: std::time::Instant) -> Vec<u8> {
     let mut bytes = Vec::new();
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -951,7 +1006,7 @@ fn collect(rx: &Output, deadline: std::time::Instant) -> String {
             Err(_) => break,
         }
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    bytes
 }
 
 /// The first `name` on `PATH`. A name without an extension is tried with each `PATHEXT`
@@ -1210,18 +1265,18 @@ mod tests {
         held.send(b"partial ".to_vec()).unwrap();
         held.send("Ünïcödé space".as_bytes().to_vec()).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_millis(50);
-        assert_eq!(collect(&rx, deadline), "partial Ünïcödé space");
+        assert_eq!(collect(&rx, deadline), "partial Ünïcödé space".as_bytes());
         // The second pipe shares the deadline, which has passed: what is queued is returned
         // without another wait.
         let (also_held, rx2) = std::sync::mpsc::channel();
         also_held.send(b"late".to_vec()).unwrap();
-        assert_eq!(collect(&rx2, deadline), "late");
+        assert_eq!(collect(&rx2, deadline), b"late");
         // A pipe that ended returns at once.
         let (ended, rx3) = std::sync::mpsc::channel();
         ended.send(b"done".to_vec()).unwrap();
         drop(ended);
         let far = std::time::Instant::now() + Duration::from_secs(3600);
-        assert_eq!(collect(&rx3, far), "done");
+        assert_eq!(collect(&rx3, far), b"done");
         drop((held, also_held));
     }
 

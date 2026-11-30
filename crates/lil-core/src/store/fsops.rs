@@ -370,6 +370,57 @@ pub fn remove_workspace_local_file(local_dir: &Path, path: &Path) -> std::io::Re
     remove_file(path)
 }
 
+/// Writes `bytes` as the new file `<ws>\.git\hooks\pre-commit`, the suite's pre-commit size
+/// guard (ARCH-086; P4b-R31), and nothing else: the path is made here from `ws`, never given.
+/// Create-new only: whatever is at `pre-commit` is never replaced (`AlreadyExists`). `<ws>\.git`
+/// must be a folder (not a link, not the `.git` file of a linked worktree or a submodule);
+/// `hooks` is made when it is missing, and must otherwise be a folder that isn't a link. The
+/// data goes to a new temp file in `hooks` (flushed to disk) and is moved to `pre-commit`
+/// without replacing anything; the temp file is removed again when the move fails.
+///
+/// # Errors
+/// `PermissionDenied` before anything is written or made: a relative `ws`, or a `.git` or
+/// `hooks` that is a link or not a folder; `NotFound` without `.git`; `AlreadyExists` when
+/// anything is at `pre-commit`; then the write's errors.
+pub fn write_git_hook_new(ws: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let refuse = |path: &Path, why: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "the pre-commit hook isn't written: {} {why}",
+                path.display()
+            ),
+        )
+    };
+    if !ws.is_absolute() {
+        return Err(refuse(ws, "is a relative path"));
+    }
+    let git = ws.join(".git");
+    let meta = std::fs::symlink_metadata(long_path(&git))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(refuse(&git, "is a link or not a folder"));
+    }
+    let hooks = git.join("hooks");
+    match std::fs::symlink_metadata(long_path(&hooks)) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(refuse(&hooks, "is a link or not a folder"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_dir_new(&hooks)?,
+        Err(e) => return Err(e),
+    }
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = format!(".pre-commit.{}-{n}.tmp", std::process::id());
+    let temp = write_temp(&hooks, &name, bytes, &FailPoints::none())?;
+    if let Err(e) = move_new(&temp, &hooks.join("pre-commit")) {
+        let _ = remove_file(&temp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// `path`'s folder and file name when it is a file below one of `allowed` (each a folder of
 /// `local_dir`, by its parts), named without `.` or `..`, with a plain file name, and reached
 /// through no link: each folder on the way that exists must be a folder and not a link.
@@ -1167,6 +1218,41 @@ mod tests {
         set_readonly(&tree.join("sub"), true).unwrap();
         remove_dir_all(&tree).unwrap();
         assert!(!tree.exists());
+    }
+
+    #[test] // spec: ARCH-086
+    fn the_git_hook_is_written_create_new_and_only_into_a_real_git_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        ensure_dir(&ws).unwrap();
+        let hook = ws.join(".git").join("hooks").join("pre-commit");
+        let err = write_git_hook_new(&ws, b"one").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+        // A `.git` file (a linked worktree's) is refused, and nothing is made.
+        write_new_file(
+            &ws.join(".git"),
+            "git.tmp",
+            b"gitdir: x",
+            &FailPoints::none(),
+        )
+        .unwrap();
+        let err = write_git_hook_new(&ws, b"one").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        remove_file(&ws.join(".git")).unwrap();
+        // `hooks` is made when missing; the hook is never replaced.
+        ensure_dir(&ws.join(".git")).unwrap();
+        write_git_hook_new(&ws, b"one").unwrap();
+        assert_eq!(std::fs::read(&hook).unwrap(), b"one");
+        let err = write_git_hook_new(&ws, b"two").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(std::fs::read(&hook).unwrap(), b"one");
+        let left: Vec<_> = std::fs::read_dir(hook.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["pre-commit"], "no temp file is left");
+        let err = write_git_hook_new(Path::new(r"relative\ws"), b"one").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
     }
 
     #[test] // spec: ARCH-074

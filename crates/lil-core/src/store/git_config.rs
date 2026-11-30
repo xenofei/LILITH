@@ -12,7 +12,9 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::time::Duration;
 
-use lil_platform::process::{Captured, GIT_REPO_VARS, find_on_path, run_hidden_without};
+use lil_platform::process::{
+    Captured, CapturedBytes, GIT_REPO_VARS, find_on_path, run_hidden_with_input, run_hidden_without,
+};
 
 use super::write::{Store, StoreError, blocking};
 
@@ -40,6 +42,53 @@ impl Store {
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "git is not on PATH"))?;
             let args: Vec<&OsStr> = owned.iter().map(OsString::as_os_str).collect();
             run_hidden_without(&git, &args, &root, &env, GIT_REPO_VARS, GIT_RUN_LIMIT)
+        })
+        .await;
+        let captured = run.map_err(|e| StoreError::Io {
+            path: ".git".to_string(),
+            why: format!("`{shown}` could not run: {e}"),
+        })?;
+        if captured.code.is_none() {
+            tracing::warn!(command = %shown, "git ran past its time limit and was stopped");
+            return Err(StoreError::Io {
+                path: ".git".to_string(),
+                why: format!(
+                    "`{shown}` did not finish within {} s and was stopped",
+                    GIT_RUN_LIMIT.as_secs()
+                ),
+            });
+        }
+        Ok(captured)
+    }
+
+    /// [`Store::git`] with `input` on `git`'s stdin and the output kept as bytes
+    /// (`git cat-file --batch-check` and `--batch`, the doctor's `git.plain_binaries`).
+    ///
+    /// # Errors
+    /// As [`Store::git`].
+    pub async fn git_with_input(
+        &self,
+        args: &[&str],
+        input: Vec<u8>,
+        git_env: &[(OsString, OsString)],
+    ) -> Result<CapturedBytes, StoreError> {
+        let shown = format!("git {}", args.join(" "));
+        let root = self.root().to_path_buf();
+        let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let env = git_env.to_vec();
+        let run = blocking(move || {
+            let git = find_on_path("git")
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "git is not on PATH"))?;
+            let args: Vec<&OsStr> = owned.iter().map(OsString::as_os_str).collect();
+            run_hidden_with_input(
+                &git,
+                &args,
+                &root,
+                &env,
+                GIT_REPO_VARS,
+                &input,
+                GIT_RUN_LIMIT,
+            )
         })
         .await;
         let captured = run.map_err(|e| StoreError::Io {
