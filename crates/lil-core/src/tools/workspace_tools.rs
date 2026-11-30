@@ -37,7 +37,9 @@
 //!    `projects/sketchbook/progress.md` (ARCH-098), the five `.gitignore` entries and the
 //!    `.gitattributes` entry `projects/** -text` (CORE-040), each appended to a file that
 //!    exists, then the LFS baseline block ([`LFS_BASELINE_V1`], ARCH-086), appended as the
-//!    caller's write when `.gitattributes` has neither of its marker lines, and **last**
+//!    caller's write when `.gitattributes` has neither of its marker lines (with only one, or
+//!    the two out of order, the file is left as it is, with a warning to repair the block by
+//!    hand: [`BROKEN_BLOCK_WARNING`]), and **last**
 //!    `lilith.yaml`, whose presence makes the folder a workspace. When the folder holds `.git`,
 //!    the pre-commit size guard ([`PRE_COMMIT_V1`]) is then written create-new through
 //!    `fsops::write_git_hook_new` (never the store, which refuses `.git` paths), only when
@@ -61,6 +63,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 use lil_platform::fs::{PLACEHOLDER_ATTRIBUTES, Probe};
@@ -228,8 +231,10 @@ projects/**/*.GZ filter=lfs diff=lfs merge=lfs -text
 /// LILITH's pre-commit hook, as Appendix H describes it (OD-14: 50 MiB by default): a POSIX
 /// `sh` script whose line 1 is `#!/bin/sh` (Git for Windows runs an extensionless hook only
 /// when it starts with `#!`) and whose line 2 is the marker [`PRE_COMMIT_MARKER`]. It judges
-/// the staged blob's size, never the attributes, and pipes the staged paths into
-/// `xargs -0 -r`, so a commit that only deletes runs nothing (PF-30).
+/// the staged blob's size, never the attributes, and feeds the staged paths to
+/// `xargs -0 -r`, so a commit that only deletes runs nothing (PF-30). The list is written to
+/// a file in the `.git` folder first, so a failing `git diff --cached` stops the commit
+/// (POSIX `sh` has no `pipefail`).
 pub const PRE_COMMIT_V1: &str = r##"#!/bin/sh
 # lilith-pre-commit v1
 # LILITH's pre-commit size guard (ARCH-086). It refuses a commit that stages a file whose blob
@@ -254,8 +259,19 @@ elif [ ${#limit} -gt 3 ] || [ "$limit" -gt 100 ]; then
 fi
 LILITH_LIMIT_BYTES=$((limit * 1048576))
 export LILITH_LIMIT_BYTES
-refused=$(git diff --cached --name-only --no-renames --diff-filter=AM -z |
-  xargs -0 -r -n1 sh -c '
+# The staged list goes to a file first, so a failing git diff stops the commit (sh has no
+# pipefail).
+gitdir=$(git rev-parse --absolute-git-dir) || {
+  echo "LILITH: the size guard couldn't find the repository's .git folder, so this commit is stopped. git commit --no-verify skips the check." >&2
+  exit 1
+}
+list="$gitdir/lilith-pre-commit.$$.tmp"
+trap 'rm -f "$list"' EXIT
+if ! git diff --cached --name-only --no-renames --diff-filter=AM -z >"$list"; then
+  echo "LILITH: the size guard couldn't list the staged files (git diff --cached failed), so this commit is stopped. git commit --no-verify skips the check." >&2
+  exit 1
+fi
+refused=$(xargs -0 -r -n1 sh -c '
     size=$(git cat-file -s ":$1") || {
       printf "  %s (its staged size could not be read)\n" "$1"
       exit 0
@@ -269,7 +285,7 @@ refused=$(git diff --cached --name-only --no-renames --diff-filter=AM -z |
       printf "  %s (%s MiB): git lfs track \"%s\", then git add it again\n" \
         "$1" "$(( (size + 1048575) / 1048576 ))" "$track"
     fi
-  ' _)
+  ' _ <"$list")
 status=$?
 if [ "$status" -ne 0 ]; then
   echo "LILITH: the size guard could not check the staged files (xargs exited $status), so this commit is stopped. git commit --no-verify skips the check." >&2
@@ -744,6 +760,13 @@ pub(crate) fn with_lines(text: &str, lines: &[&str]) -> String {
     out
 }
 
+/// `workspace.create`'s warning when `.gitattributes` holds a broken LFS baseline block
+/// ([`LfsBlock::Broken`]), which it leaves as it is.
+pub const BROKEN_BLOCK_WARNING: &str = ".gitattributes has only one of the LILITH LFS baseline \
+     block's marker lines, or the two out of order, so it was left as it is. Repair the block \
+     by hand (it starts with `# >>> LILITH LFS baseline v1` and ends with `# <<< LILITH LFS \
+     baseline v1`), then run lil doctor.";
+
 /// Where a `.gitattributes` text stands with the LFS baseline block ([`lfs_block`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LfsBlock {
@@ -888,15 +911,16 @@ fn today(hub: &WorkspaceHub) -> String {
 
 /// Step 4: the new workspace's files, through its store, `lilith.yaml` last. Files that
 /// exist keep their content (`.gitignore` and `.gitattributes` gain the entries they lack, and
-/// `.gitattributes` the LFS baseline block, as `who`'s write). Then the pre-commit hook, when
-/// the folder holds `.git`: a warning when it can't be installed.
+/// `.gitattributes` the LFS baseline block, as `who`'s write; a broken block is left as it is,
+/// with a warning). Then the pre-commit hook, when the folder holds `.git`: a warning when it
+/// can't be installed.
 async fn write_layout(
     t: &Tools,
     ws: &WorkspaceRef,
     name: &str,
     trace_id: &str,
     who: Writer,
-) -> Result<Option<String>, ErrorBody> {
+) -> Result<Vec<String>, ErrorBody> {
     let open = t.hub.open(ws).await.map_err(|mut e| {
         e.trace_id = trace_id.to_string();
         e
@@ -951,14 +975,22 @@ async fn write_layout(
         )
         .await
         .map_err(error)?;
+    let broken = AtomicBool::new(false);
     store
         .edit_text(
             &rel(".gitattributes"),
-            &|current| Ok(with_lfs_block(current)),
+            &|current| {
+                broken.store(lfs_block(current) == LfsBlock::Broken, Ordering::Relaxed);
+                Ok(with_lfs_block(current))
+            },
             who,
         )
         .await
         .map_err(error)?;
+    let mut warnings = Vec::new();
+    if broken.load(Ordering::Relaxed) {
+        warnings.push(BROKEN_BLOCK_WARNING.to_string());
+    }
     store
         .edit_text(
             &rel(WORKSPACE_FILE),
@@ -967,7 +999,8 @@ async fn write_layout(
         )
         .await
         .map_err(error)?;
-    Ok(install_hook(store, &t.git_env).await)
+    warnings.extend(install_hook(store, &t.git_env).await);
+    Ok(warnings)
 }
 
 /// After `suite.toml` named `new` the default: `{kind: "default_changed"}` on the `workspace`
@@ -1098,7 +1131,7 @@ async fn create(
             )
         });
         match write_layout(t, &ws, &name, trace_id, Writer::of(&ctx.session.caller)).await {
-            Ok(hook_warning) => warnings.extend(hook_warning),
+            Ok(layout_warnings) => warnings.extend(layout_warnings),
             Err(e) => {
                 close_unless_default(t, &ws).await;
                 return Err(e);

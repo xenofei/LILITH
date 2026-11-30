@@ -18,7 +18,8 @@ use lil_core::events::EventBus;
 use lil_core::state::StateRegistry;
 use lil_core::store::{FailPoints, StoreError, register_workspace};
 use lil_core::tools::workspace_tools::{
-    LFS_BASELINE_V1, LFS_BEGIN, LFS_END, NETWORK_WARNING, NO_FILE_IDS_WARNING, PRE_COMMIT_V1,
+    BROKEN_BLOCK_WARNING, LFS_BASELINE_V1, LFS_BEGIN, LFS_END, NETWORK_WARNING,
+    NO_FILE_IDS_WARNING, PRE_COMMIT_V1,
 };
 use lil_core::workspace::{Access, WorkspaceHub, WorkspaceRef};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
@@ -1555,6 +1556,16 @@ fn core_with_git(env: &TestEnv) -> CoreThread {
 fn git_run(env: &TestEnv, ws: &Path, args: &[&str]) -> std::process::Output {
     let git = lil_platform::process::find_on_path("git").expect("git is on PATH");
     let mut cmd = std::process::Command::new(git);
+    isolated(env, &mut cmd);
+    cmd.args(args)
+        .current_dir(ws)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run git: {e}"))
+}
+
+/// `cmd` with [`git_run`]'s git isolation.
+fn isolated(env: &TestEnv, cmd: &mut std::process::Command) {
     for var in lil_platform::process::GIT_REPO_VARS {
         cmd.env_remove(var);
     }
@@ -1567,12 +1578,7 @@ fn git_run(env: &TestEnv, ws: &Path, args: &[&str]) -> std::process::Output {
     ] {
         cmd.env_remove(var);
     }
-    cmd.args(args)
-        .current_dir(ws)
-        .envs(env.git_env())
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap_or_else(|e| panic!("cannot run git: {e}"))
+    cmd.envs(env.git_env());
 }
 
 /// [`git_run`], which must succeed.
@@ -1688,6 +1694,48 @@ fn workspace_create_appends_the_lfs_block_once() {
         std::fs::read_to_string(broken.join(".gitattributes")).unwrap(),
         half
     );
+}
+
+/// A broken LFS baseline block (one marker line, or the two out of order) is left as it is,
+/// and `workspace.create` warns, naming the file and saying to repair it by hand.
+#[test] // spec: ARCH-086
+fn workspace_create_warns_about_a_broken_block_and_leaves_it() {
+    let env = TestEnv::new();
+    let _core = core(&env);
+    let mut pipe = none(&env);
+    assert!(BROKEN_BLOCK_WARNING.starts_with(".gitattributes "));
+    assert!(BROKEN_BLOCK_WARNING.contains("Repair the block by hand"));
+
+    let cases = [
+        ("begin only", format!("projects/** -text\n{LFS_BEGIN}\n")),
+        ("end only", format!("projects/** -text\r\n{LFS_END}\r\n")),
+        (
+            "out of order",
+            format!("projects/** -text\n{LFS_END}\n*.png binary\n{LFS_BEGIN}\n"),
+        ),
+    ];
+    for (name, text) in cases {
+        let ws = env.root().join(name);
+        write_file(&ws.join(".gitattributes"), text.as_bytes());
+        let out = create(&mut pipe, json!({"path": arg(&ws)}));
+        assert_eq!(out["status"], "ok", "{name}: {out}");
+        assert_eq!(
+            out["structured"]["warnings"],
+            json!([BROKEN_BLOCK_WARNING]),
+            "{name}: {out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.join(".gitattributes")).unwrap(),
+            text,
+            "{name}"
+        );
+    }
+
+    // A file without the block gets it, and no warning.
+    let fine = env.root().join("fine");
+    write_file(&fine.join(".gitattributes"), b"projects/** -text\n");
+    let out = create(&mut pipe, json!({"path": arg(&fine)}));
+    assert_eq!(out["structured"]["warnings"], json!([]), "{out}");
 }
 
 #[test] // spec: ARCH-086 (P4b-R31)
@@ -1829,4 +1877,72 @@ size 53477376
     git_ok(&env, &ws, &["add", "small.png"]);
     let (code, stderr) = commit(&env, &ws, "small");
     assert_eq!(code, Some(0), "{stderr}");
+}
+
+/// The hook fails closed: when `git diff --cached` itself fails, it says so and stops the
+/// commit. It runs under Git for Windows' own `sh.exe`, with a `git` first on PATH that fails
+/// `diff` and passes everything else to the real git (`git commit` puts git's own folders
+/// first on a hook's PATH, so a fake `git` can't be put in front of it there).
+#[test] // spec: ARCH-086
+fn the_hook_stops_the_commit_when_it_cannot_list_the_staged_files() {
+    let env = TestEnv::new();
+    let ws = env.root().join("guarded");
+    init_repo(&env, &ws);
+    let hook = ws.join(".git").join("hooks").join("pre-commit");
+    write_file(&hook, PRE_COMMIT_V1.as_bytes());
+    write_file(&ws.join("small.txt"), b"small");
+    git_ok(&env, &ws, &["add", "small.txt"]);
+
+    let exec_path = git_run(&env, &ws, &["--exec-path"]).stdout;
+    let exec_path = PathBuf::from(String::from_utf8(exec_path).unwrap().trim());
+    let real_git = exec_path.join("git.exe");
+    assert!(real_git.is_file(), "{}", real_git.display());
+    let sh = exec_path
+        .ancestors()
+        .map(|p| p.join("usr").join("bin").join("sh.exe"))
+        .find(|p| p.is_file())
+        .expect("Git for Windows' sh.exe");
+    let fake = env.root().join("fake git");
+    write_file(
+        &fake.join("git"),
+        b"#!/bin/sh\nif [ \"$1\" = diff ]; then exit 3; fi\nexec \"$LILITH_TEST_REAL_GIT\" \"$@\"\n",
+    );
+    let run = |first: Option<&Path>| {
+        let mut cmd = std::process::Command::new(&sh);
+        isolated(&env, &mut cmd);
+        if let Some(first) = first {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut paths = vec![first.to_path_buf()];
+            paths.extend(std::env::split_paths(&path));
+            cmd.env("PATH", std::env::join_paths(paths).unwrap());
+        }
+        let out = cmd
+            .arg(&hook)
+            .current_dir(&ws)
+            .env("LILITH_TEST_REAL_GIT", &real_git)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run sh: {e}"));
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // With the real git the same run passes, so the run itself works.
+    let (code, stderr) = run(None);
+    assert_eq!(code, Some(0), "{stderr}");
+    let (code, stderr) = run(Some(&fake));
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("couldn't list the staged files (git diff --cached failed)"),
+        "{stderr}"
+    );
+    // The staged list's file is removed either way.
+    let left: Vec<_> = std::fs::read_dir(ws.join(".git"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("lilith-pre-commit."))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }
