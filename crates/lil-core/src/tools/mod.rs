@@ -91,7 +91,13 @@ pub fn core_registry(
     services: &AssetServices,
 ) -> Registry {
     let mut reg = Registry::new();
-    register_workspace_tools(&mut reg, hub.clone(), env.clone(), probe.clone());
+    register_workspace_tools(
+        &mut reg,
+        hub.clone(),
+        env.clone(),
+        probe.clone(),
+        git_env.clone(),
+    );
     register_doctor_tools(&mut reg, probe.clone(), git_env);
     let personal = Arc::new(Personal::new(
         env.data_dir().join("resources"),

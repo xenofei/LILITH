@@ -10,8 +10,9 @@
 
 use std::path::{Path, PathBuf};
 
-/// `y` to every question: the one a test is about, then the notification setup's.
-const YES: &str = "y\ny\ny\ny\n";
+/// `y` to every question: the one a test is about, the LFS baseline block's and the
+/// pre-commit hook's (ARCH-086), then the notification setup's.
+const YES: &str = "y\ny\ny\ny\ny\ny\n";
 
 use lil_testkit::{LilOutput, TestEnv, sha256_file};
 

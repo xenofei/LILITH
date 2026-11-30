@@ -27,6 +27,11 @@
 //!    here (step 4); when `claude.rules` reports missing rules, `lil` asks, and only a `y` calls
 //!    `workspace.doctor {fix: true, offers: ["claude_rules"]}`, so the core adds them to the
 //!    workspace's `.claude/settings.json` through its store; never with `--non-interactive`.
+//!    A check that names an `offer` (`lfs.baseline`'s `lfs_baseline`, `git.pre_commit`'s
+//!    `pre_commit`; ARCH-086) is asked about the same way, and only a `y` calls
+//!    `workspace.doctor {fix: true, offers: [<offer>]}`, so the core appends the LFS baseline
+//!    block to `.gitattributes` or installs the pre-commit size guard; never with
+//!    `--non-interactive`.
 //! 4. Claude Code (AI-114, AI-117, ARCH-104, ARCH-108): `claude.exe` on `PATH` (on a test channel
 //!    only the test kit's, in this executable's folder); the plugin `worldwright@lilith` at
 //!    1.3.1 in the default profile (the folder `CLAUDE_CONFIG_DIR` names, else Claude Code's
@@ -450,7 +455,7 @@ const STOP_THE_CORE: &str = "a LILITH core is running and holds it open; stop it
     (lil core stop), then run lil doctor again";
 
 /// Step 3: `workspace.doctor {fix: true}` in the default workspace, then the `core.autocrlf`,
-/// legacy-name and Claude Code rules questions. The `claude.*` checks are left out when
+/// legacy-name, Claude Code rules and offer questions. The `claude.*` checks are left out when
 /// Claude Code isn't here (`claude_here`).
 fn workspace_checks(
     global: &GlobalArgs,
@@ -492,6 +497,7 @@ fn workspace_checks(
     let mut autocrlf_problem = false;
     let mut legacy_problem = false;
     let mut rules_missing = false;
+    let mut offers: Vec<(String, String, bool)> = Vec::new();
     for check in output.structured["checks"].as_array().into_iter().flatten() {
         let state = check["state"].as_str().unwrap_or("problem");
         let detail = check["detail"].as_str().unwrap_or_default();
@@ -507,6 +513,9 @@ fn workspace_checks(
         }
         if check["id"] == LEGACY_CHECK && state == "problem" {
             legacy_problem = true;
+        }
+        if let Some(offer) = check["offer"].as_str() {
+            offers.push((id.to_string(), offer.to_string(), state == "problem"));
         }
         report.line(state, detail);
     }
@@ -536,6 +545,76 @@ fn workspace_checks(
     }
     if rules_missing && interactive {
         claude_rules(&client, report)?;
+    }
+    if interactive {
+        for (id, offer, problem) in &offers {
+            offered_fix(&client, report, id, offer, *problem)?;
+        }
+    }
+    Ok(())
+}
+
+/// The question for a check that names an offer (ARCH-086): only a `y` lists the offer, and
+/// the check's line from that call answers the line printed before (`problem` when it was a
+/// problem). Offers this `lil` doesn't know are not asked about.
+fn offered_fix(
+    client: &BlockingClient,
+    report: &mut Report,
+    id: &str,
+    offer: &str,
+    problem: bool,
+) -> Result<(), Exit> {
+    let (explain, question) = match offer {
+        "lfs_baseline" => (
+            "The workspace's .gitattributes lacks LILITH's LFS baseline block: the rows that \
+             keep images, document chunks, thumbnails, 3D, audio, video, fonts and archives \
+             under projects/ in Git LFS. Nothing has been changed. The core can append the \
+             block; the rest of the file stays as it is.",
+            "Add the LFS baseline block to .gitattributes? [y/N] ",
+        ),
+        "pre_commit" => (
+            "The workspace's git repository has no pre-commit hook. Nothing has been changed. \
+             LILITH's hook refuses a commit that stages a file over 50 MiB that isn't in Git \
+             LFS (git config lilith.maxPlainBlobMiB sets another limit, 1 to 100 MiB); git \
+             commit --no-verify skips it.",
+            "Install the pre-commit size guard in .git\\hooks? [y/N] ",
+        ),
+        _ => return Ok(()),
+    };
+    say(explain);
+    if !ask(question) {
+        return Ok(());
+    }
+    let mut args = Map::new();
+    args.insert("fix".into(), Value::Bool(true));
+    args.insert("offers".into(), Value::Array(vec![Value::from(offer)]));
+    let output = match client
+        .call_tool("workspace.doctor", args, None)
+        .map_err(cannot_run)?
+    {
+        Outcome::Ok(output) => output,
+        Outcome::Error { error } => {
+            report.problem(&format!(
+                "{id} couldn't be fixed: {} — run lil doctor again",
+                error.message
+            ));
+            return Ok(());
+        }
+        Outcome::PendingConfirmation(_) => {
+            return Err(cannot_run(
+                "workspace.doctor is waiting for a confirmation in the LILITH app.",
+            ));
+        }
+    };
+    for check in output.structured["checks"].as_array().into_iter().flatten() {
+        if check["id"] == id {
+            if problem {
+                // The problem printed above is answered by this line.
+                report.problems -= 1;
+            }
+            let state = check["state"].as_str().unwrap_or("problem");
+            report.line(state, check["detail"].as_str().unwrap_or_default());
+        }
     }
     Ok(())
 }

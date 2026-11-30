@@ -18,6 +18,21 @@
 //!   confirmation; `lil doctor` asks, then sets it itself).
 //! - `gitignore.entries` and `gitattributes.entries`: the five `.gitignore` entries and
 //!   `projects/** -text`, appended through the store when missing (CORE-040 clarification).
+//! - `lfs.baseline` (ARCH-086): `ok` when `.gitattributes` has the LFS baseline block (its begin
+//!   line, then its end line; the lines inside aren't compared). Without either marker line it
+//!   is a `problem` whose check names the offer `lfs_baseline`; only that offer appends the block
+//!   (as [`Writer::Doctor`]'s write), which `lil doctor` lists after you answer y. One marker
+//!   without the other, or the two out of order, is a `problem` to repair by hand.
+//! - `git.pre_commit` (ARCH-086; P4b-R31): `ok` when `.git\hooks\pre-commit` is the suite's
+//!   hook (line 2 is `# lilith-pre-commit v1`); `info` "another hook is installed" when another
+//!   hook is there or `core.hooksPath` is set (read with git's normal scopes); otherwise a
+//!   `problem` naming the offer `pre_commit`, the only way the hook is written (create-new,
+//!   through `fsops::write_git_hook_new`). `skipped` without a repository.
+//! - `git.plain_binaries` (`info`; ARCH-086): the tracked files of the baseline's classes whose
+//!   blob isn't a git-lfs pointer (`git ls-files` with the rows as pathspecs, one
+//!   `git cat-file --batch-check` for the sizes, the blobs under 1 KiB read for the pointer
+//!   test), at most 200 named, with `git lfs migrate import --include="<patterns>" --everything`
+//!   for the classes found. It never runs it. `skipped` without a repository or `git` on `PATH`.
 //! - `sealed.readonly` (CORE-026): a sealed file (a `hashes` entry of a `v<semver>/` folder that
 //!   holds `manifest.snapshot.json`) without the read-only attribute gets it back with `fix`
 //!   when its SHA-256 matches the manifest (a clone or checkout drops the attribute); one that
@@ -63,6 +78,7 @@
 //! Git runs go through [`Store::git`](crate::store::Store::git) with the core's git
 //! environment. A second run changes nothing (QA-060).
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -80,7 +96,9 @@ use serde_json::Value;
 
 use super::registry::{CallCtx, Registry, typed_tool};
 use super::workspace_tools::{
-    GITATTRIBUTES_ENTRY, GITIGNORE_ENTRIES, WORKSPACE_MODULE, volume_warnings, with_lines,
+    GITATTRIBUTES_ENTRY, GITIGNORE_ENTRIES, HookState, LFS_BEGIN, LFS_CLASSES, LFS_END, LfsBlock,
+    WORKSPACE_MODULE, hook_state, lfs_block, volume_warnings, with_lfs_block, with_lines,
+    write_hook,
 };
 use crate::index::FileState;
 use crate::projects::active::STATE_JSON;
@@ -96,7 +114,9 @@ const DOCTOR_DESCRIPTION: &str = "Check the session's workspace and repair what 
     repair: the git repository's core.longpaths=true and lfs.setlockablereadonly=false (in the \
     repository's own config), the .gitignore and .gitattributes entries, and the read-only \
     attribute of sealed files whose bytes still match their manifest. It also reports, without \
-    changing anything, an inherited core.autocrlf, sealed files edited outside the suite, a \
+    changing anything, a missing LFS baseline block in .gitattributes or pre-commit size guard \
+    (added only through the lfs_baseline and pre_commit offers), binaries committed outside \
+    Git LFS, an inherited core.autocrlf, sealed files edited outside the suite, a \
     network, cloud or ID-less volume, a missing folder watch, orphans, manifests that need \
     repair, missing files and missing Claude Code permission rules for the suite's tools in \
     .claude/settings.json. With fix false nothing is changed. Running it twice changes \
@@ -135,6 +155,10 @@ pub enum DoctorOffer {
     /// Add the missing Claude Code permission rules to `.claude/settings.json`
     /// ([`claude_rules_check`]).
     ClaudeRules,
+    /// Append the LFS baseline block to `.gitattributes` ([`lfs_check`]).
+    LfsBaseline,
+    /// Install the pre-commit size guard in `.git\hooks` ([`pre_commit_check`]).
+    PreCommit,
 }
 
 /// One check's outcome.
@@ -148,6 +172,10 @@ pub struct DoctorCheck {
     pub state: String,
     /// What was found or done, in plain words; a `problem` ends with ` — <what to do>`.
     pub detail: String,
+    /// The offer that fixes it (`lfs_baseline`, `pre_commit`), which `lil doctor` lists after
+    /// you answer y; absent when no offer does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<String>,
 }
 
 impl DoctorCheck {
@@ -156,6 +184,15 @@ impl DoctorCheck {
             id: id.to_string(),
             state: state.to_string(),
             detail: detail.into(),
+            offer: None,
+        }
+    }
+
+    /// [`DoctorCheck::new`], fixed by `offer`.
+    fn offering(id: &str, state: &str, detail: impl Into<String>, offer: &str) -> DoctorCheck {
+        DoctorCheck {
+            offer: Some(offer.to_string()),
+            ..DoctorCheck::new(id, state, detail)
         }
     }
 }
@@ -205,6 +242,8 @@ async fn run(
     let fix = args.fix;
     let rename = args.offers.contains(&DoctorOffer::LegacyNames);
     let rules = args.offers.contains(&DoctorOffer::ClaudeRules);
+    let lfs = args.offers.contains(&DoctorOffer::LfsBaseline);
+    let hook = args.offers.contains(&DoctorOffer::PreCommit);
     if !args.offers.is_empty() {
         refuse_offers(ctx)?;
     }
@@ -232,6 +271,9 @@ async fn run(
         )
         .await,
     );
+    checks.push(lfs_check(&open.store, lfs).await);
+    checks.push(pre_commit_check(d, &open.store, hook).await);
+    checks.push(plain_binaries_check(d, &open.store).await);
     checks.push(sealed_check(d, &open, fix).await);
     checks.push(volume_check(d, &open.ws.path));
     checks.push(watcher_check(&open));
@@ -469,6 +511,363 @@ async fn lines_check(
             format!("{file} can't be written: {e} — add {listed} yourself"),
         ),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The LFS baseline and the size guard (ARCH-086; P4b-R31).
+// ---------------------------------------------------------------------------------------------
+
+/// The offer that adds the LFS baseline block, as `lfs.baseline` names it.
+const LFS_OFFER: &str = "lfs_baseline";
+/// The offer that installs the pre-commit hook, as `git.pre_commit` names it.
+const HOOK_OFFER: &str = "pre_commit";
+
+/// `lfs.baseline`: `ok` with the block, a `problem` offering [`LFS_OFFER`] without either
+/// marker line (added, as [`Writer::Doctor`]'s write, only when `offered`), a `problem` to repair
+/// by hand with only one marker line or the two out of order.
+async fn lfs_check(store: &Store, offered: bool) -> DoctorCheck {
+    const ID: &str = "lfs.baseline";
+    let rel = WsPath::parse(".gitattributes").expect("the doctor's file names are valid");
+    let text = match store.read(&rel).await {
+        Ok(Some(bytes)) => match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) => {
+                return DoctorCheck::new(
+                    ID,
+                    PROBLEM,
+                    ".gitattributes is not UTF-8 text â€” save it as UTF-8, then run lil doctor",
+                );
+            }
+        },
+        Ok(None) => String::new(),
+        Err(e) => {
+            return DoctorCheck::new(
+                ID,
+                PROBLEM,
+                format!(".gitattributes can't be read: {e} â€” check the file"),
+            );
+        }
+    };
+    match lfs_block(&text) {
+        LfsBlock::Present => {
+            return DoctorCheck::new(ID, OK, ".gitattributes has the LILITH LFS baseline block");
+        }
+        LfsBlock::Broken => {
+            return DoctorCheck::new(
+                ID,
+                PROBLEM,
+                format!(
+                    ".gitattributes has only one of the LILITH LFS baseline block's marker \
+                     lines, or the two out of order, so lil doctor leaves it as it is â€” repair \
+                     the block by hand: it starts with `{LFS_BEGIN}` and ends with `{LFS_END}`"
+                ),
+            );
+        }
+        LfsBlock::Missing => {}
+    }
+    if !offered {
+        return DoctorCheck::offering(
+            ID,
+            PROBLEM,
+            ".gitattributes lacks the LILITH LFS baseline block, the Git LFS rows for images, \
+             document chunks, thumbnails, 3D, audio, video, fonts and archives under projects/ \
+             â€” run lil doctor in a terminal and answer y to add it",
+            LFS_OFFER,
+        );
+    }
+    match store
+        .edit_text(&rel, &|current| Ok(with_lfs_block(current)), Writer::Doctor)
+        .await
+    {
+        Ok(_) => DoctorCheck::new(
+            ID,
+            FIXED,
+            "added the LILITH LFS baseline block to .gitattributes",
+        ),
+        Err(e) => DoctorCheck::new(
+            ID,
+            PROBLEM,
+            format!(".gitattributes can't be written: {e} â€” run lil doctor again"),
+        ),
+    }
+}
+
+/// `git.pre_commit`: `ok` with the suite's hook, `info` with another hook or a set
+/// `core.hooksPath`, a `problem` offering [`HOOK_OFFER`] with neither (installed, create-new,
+/// only when `offered`), `skipped` without a repository.
+async fn pre_commit_check(d: &Doctor, store: &Store, offered: bool) -> DoctorCheck {
+    const ID: &str = "git.pre_commit";
+    let state = match hook_state(store, d.git_env.as_slice()).await {
+        Ok(state) => state,
+        Err(why) => {
+            return DoctorCheck::new(
+                ID,
+                PROBLEM,
+                format!(
+                    "the pre-commit hook can't be checked: {why} â€” make sure git is installed \
+                     and on PATH"
+                ),
+            );
+        }
+    };
+    match state {
+        HookState::NoRepository => DoctorCheck::new(ID, SKIPPED, "not a git repository; skipped"),
+        HookState::Ours => DoctorCheck::new(
+            ID,
+            OK,
+            "LILITH's pre-commit size guard is installed in .git\\hooks\\pre-commit",
+        ),
+        HookState::Other => DoctorCheck::new(
+            ID,
+            INFO,
+            "another hook is installed: .git\\hooks\\pre-commit isn't LILITH's, so LILITH's \
+             pre-commit size guard isn't installed; the hook is left as it is",
+        ),
+        HookState::HooksPath(path) => DoctorCheck::new(
+            ID,
+            INFO,
+            format!(
+                "another hook is installed: core.hooksPath is set ({path}), so git runs the \
+                 hooks there, not in .git\\hooks, and LILITH's pre-commit size guard isn't \
+                 installed"
+            ),
+        ),
+        HookState::Missing if !offered => DoctorCheck::offering(
+            ID,
+            PROBLEM,
+            "the repository has no pre-commit hook, so nothing stops a commit of a large file \
+             that isn't in Git LFS â€” run lil doctor in a terminal and answer y to install \
+             LILITH's size guard",
+            HOOK_OFFER,
+        ),
+        HookState::Missing => match write_hook(store.root().to_path_buf()).await {
+            Ok(()) => DoctorCheck::new(
+                ID,
+                FIXED,
+                "installed LILITH's pre-commit size guard in .git\\hooks\\pre-commit",
+            ),
+            Err(e) => DoctorCheck::new(
+                ID,
+                PROBLEM,
+                format!(".git\\hooks\\pre-commit can't be written: {e} â€” run lil doctor again"),
+            ),
+        },
+    }
+}
+
+/// How many paths `git.plain_binaries` names before "and N more".
+const PLAIN_LISTED: usize = 200;
+/// A git-lfs pointer is under 1 KiB ...
+const POINTER_MAX: u64 = 1024;
+/// ... and starts with this line.
+const POINTER_START: &[u8] = b"version https://git-lfs.github.com/spec/v1";
+
+/// The rows of LFS baseline class `class` ([`LFS_CLASSES`]), as `.gitattributes` patterns.
+fn class_patterns(class: usize) -> Vec<String> {
+    let (name, exts) = LFS_CLASSES[class];
+    if exts.is_empty() {
+        return vec![format!("projects/**/{name}/**")];
+    }
+    exts.iter()
+        .flat_map(|e| [e.to_string(), e.to_uppercase()])
+        .map(|e| format!("projects/**/*.{e}"))
+        .collect()
+}
+
+/// The first LFS baseline class whose rows match the tracked path `path` (`/`-separated, from
+/// the repository root), as `.gitattributes` matches them, case and all.
+fn lfs_class(path: &str) -> Option<usize> {
+    let rest = path.strip_prefix("projects/")?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    let (name, folders) = parts.split_last()?;
+    LFS_CLASSES.iter().position(|(class, exts)| {
+        if exts.is_empty() {
+            folders.contains(class)
+        } else {
+            exts.iter().any(|e| {
+                name.ends_with(&format!(".{e}"))
+                    || name.ends_with(&format!(".{}", e.to_uppercase()))
+            })
+        }
+    })
+}
+
+/// `git.plain_binaries` (`info`; ARCH-086): the tracked files of the baseline's classes whose
+/// blob isn't a git-lfs pointer, with the command that migrates them, which it never runs.
+/// `skipped` without a repository or `git` on `PATH`.
+async fn plain_binaries_check(d: &Doctor, store: &Store) -> DoctorCheck {
+    const ID: &str = "git.plain_binaries";
+    if !store.root().join(".git").exists() {
+        return DoctorCheck::new(ID, SKIPPED, "not a git repository; skipped");
+    }
+    if lil_platform::process::find_on_path("git").is_none() {
+        return DoctorCheck::new(ID, SKIPPED, "git isn't on PATH; skipped");
+    }
+    let plain = match plain_binaries(d, store).await {
+        Ok(plain) => plain,
+        Err(why) => return DoctorCheck::new(ID, SKIPPED, format!("{why}; skipped")),
+    };
+    if plain.is_empty() {
+        return DoctorCheck::new(
+            ID,
+            OK,
+            "no tracked file of the LFS baseline's classes is in plain git",
+        );
+    }
+    let mut classes: Vec<usize> = plain.iter().map(|(_, class)| *class).collect();
+    classes.sort_unstable();
+    classes.dedup();
+    let patterns: Vec<String> = classes.into_iter().flat_map(class_patterns).collect();
+    let named: Vec<&str> = plain
+        .iter()
+        .take(PLAIN_LISTED)
+        .map(|(path, _)| path.as_str())
+        .collect();
+    let more = plain.len().saturating_sub(PLAIN_LISTED);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    DoctorCheck::new(
+        ID,
+        INFO,
+        format!(
+            "{} tracked file(s) of the LFS baseline's classes are in plain git, not in Git LFS: \
+             {}{more}. To move them and their history into LFS, run `git lfs migrate import \
+             --include=\"{}\" --everything` (it rewrites the history); lil doctor never runs \
+             it",
+            plain.len(),
+            named.join(", "),
+            patterns.join(",")
+        ),
+    )
+}
+
+/// The tracked files of the baseline's classes (`git ls-files -z -s` with the classes' rows as
+/// `:(glob)` pathspecs) whose blob isn't a git-lfs pointer, by path, with their class. The
+/// sizes come from one `git cat-file --batch-check`; only the blobs under 1 KiB are read
+/// (`git cat-file --batch`) for the pointer test. A blob the repository lacks (a partial
+/// clone) is left out.
+async fn plain_binaries(d: &Doctor, store: &Store) -> Result<Vec<(String, usize)>, String> {
+    let env = d.git_env.as_slice();
+    let specs: Vec<String> = (0..LFS_CLASSES.len())
+        .flat_map(class_patterns)
+        .map(|p| format!(":(glob){p}"))
+        .collect();
+    let mut args = vec!["ls-files", "-z", "-s", "--"];
+    args.extend(specs.iter().map(String::as_str));
+    let listed = store.git(&args, env).await.map_err(|e| e.to_string())?;
+    if listed.code != Some(0) {
+        return Err(format!("`git ls-files` failed: {}", listed.stderr.trim()));
+    }
+    // `<mode> <oid> <stage>\t<path>`; regular files only (no links, no submodules).
+    let mut tracked: Vec<(String, String, usize)> = Vec::new();
+    for entry in listed.stdout.split('\0') {
+        let Some((meta, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        let mut meta = meta.split(' ');
+        let (Some(mode), Some(oid)) = (meta.next(), meta.next()) else {
+            continue;
+        };
+        if !matches!(mode, "100644" | "100755") || tracked.iter().any(|t| t.0 == path) {
+            continue;
+        }
+        if let Some(class) = lfs_class(path) {
+            tracked.push((path.to_string(), oid.to_string(), class));
+        }
+    }
+    if tracked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut oids: Vec<&str> = tracked.iter().map(|t| t.1.as_str()).collect();
+    oids.sort_unstable();
+    oids.dedup();
+    let input: Vec<u8> = oids
+        .iter()
+        .flat_map(|o| format!("{o}\n").into_bytes())
+        .collect();
+    let checked = store
+        .git_with_input(
+            &["cat-file", "--batch-check=%(objectname) %(objectsize)"],
+            input,
+            env,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    if checked.code != Some(0) {
+        return Err(format!(
+            "`git cat-file --batch-check` failed: {}",
+            String::from_utf8_lossy(&checked.stderr).trim()
+        ));
+    }
+    let sizes: std::collections::HashMap<String, u64> = String::from_utf8_lossy(&checked.stdout)
+        .lines()
+        .filter_map(|l| {
+            let (oid, size) = l.split_once(' ')?;
+            Some((oid.to_string(), size.parse().ok()?))
+        })
+        .collect();
+    let small: Vec<&str> = oids
+        .iter()
+        .copied()
+        .filter(|o| sizes.get(*o).is_some_and(|s| *s < POINTER_MAX))
+        .collect();
+    let pointers = pointer_oids(store, &small, env).await?;
+    Ok(tracked
+        .into_iter()
+        .filter(|(_, oid, _)| sizes.contains_key(oid) && !pointers.contains(oid))
+        .map(|(path, _, class)| (path, class))
+        .collect())
+}
+
+/// Which of the blobs `oids` (each under 1 KiB) are git-lfs pointers: read with one
+/// `git cat-file --batch` (`<oid> <type> <size>\n<content>\n` each).
+async fn pointer_oids(
+    store: &Store,
+    oids: &[&str],
+    env: &[(OsString, OsString)],
+) -> Result<HashSet<String>, String> {
+    let mut pointers = HashSet::new();
+    if oids.is_empty() {
+        return Ok(pointers);
+    }
+    let input: Vec<u8> = oids
+        .iter()
+        .flat_map(|o| format!("{o}\n").into_bytes())
+        .collect();
+    let read = store
+        .git_with_input(&["cat-file", "--batch"], input, env)
+        .await
+        .map_err(|e| e.to_string())?;
+    if read.code != Some(0) {
+        return Err(format!(
+            "`git cat-file --batch` failed: {}",
+            String::from_utf8_lossy(&read.stderr).trim()
+        ));
+    }
+    let mut rest = read.stdout.as_slice();
+    while let Some(nl) = rest.iter().position(|b| *b == b'\n') {
+        let header = String::from_utf8_lossy(&rest[..nl]).into_owned();
+        rest = &rest[nl + 1..];
+        let mut parts = header.split(' ');
+        let (Some(oid), Some(_kind), Some(size)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue; // `<oid> missing`
+        };
+        let Ok(size) = size.parse::<usize>() else {
+            continue;
+        };
+        let Some(content) = rest.get(..size) else {
+            break;
+        };
+        if content.starts_with(POINTER_START) {
+            pointers.insert(oid.to_string());
+        }
+        rest = rest.get(size + 1..).unwrap_or_default();
+    }
+    Ok(pointers)
 }
 
 /// `FILE_ATTRIBUTE_READONLY`.
@@ -1488,6 +1887,67 @@ fn instruction_detail(paths: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::workspace_tools::LFS_BASELINE_V1;
+
+    /// The block's text is its classes' rows, in order, between its marker lines; each row's
+    /// class is found again from a path it matches.
+    #[test] // spec: ARCH-086
+    fn the_block_is_the_classes_rows_and_paths_map_back_to_their_class() {
+        let mut rows = vec![LFS_BEGIN.to_string()];
+        for class in 0..LFS_CLASSES.len() {
+            rows.extend(
+                class_patterns(class)
+                    .into_iter()
+                    .map(|p| format!("{p} filter=lfs diff=lfs merge=lfs -text")),
+            );
+        }
+        rows.push(LFS_END.to_string());
+        assert_eq!(LFS_BASELINE_V1, format!("{}\n", rows.join("\n")));
+        assert!(!LFS_BASELINE_V1.contains('\r'));
+        for (path, class) in [
+            ("projects/a.png", Some(0)),
+            ("projects/p/assets/a/v1.0.0/x.TGA", Some(0)),
+            ("projects/p/assets/a/v1.0.0/x.Png", None),
+            ("projects/p/work/doc/chunks/c1.bin", Some(1)),
+            ("projects/chunks/c1.bin", Some(1)),
+            ("projects/p/chunks", None),
+            ("projects/p/thumbs/t.webp", Some(0)),
+            ("projects/p/thumbs/t.dat", Some(2)),
+            ("projects/p/m.usdz", Some(3)),
+            ("projects/p/s.AIFF", Some(4)),
+            ("projects/p/v.webm", Some(5)),
+            ("projects/p/f.woff2", Some(6)),
+            ("projects/p/k.7Z", Some(7)),
+            ("projects/p/a.manifest.json", None),
+            ("assets/x.png", None),
+        ] {
+            assert_eq!(lfs_class(path), class, "{path}");
+        }
+    }
+
+    #[test] // spec: ARCH-086
+    fn the_block_is_added_once_and_a_broken_one_is_left_alone() {
+        assert_eq!(lfs_block(""), LfsBlock::Missing);
+        assert_eq!(with_lfs_block(""), LFS_BASELINE_V1);
+        let crlf = with_lfs_block("a -text\r\nb");
+        assert_eq!(
+            crlf,
+            format!("a -text\r\nb\r\n{}", LFS_BASELINE_V1.replace('\n', "\r\n"))
+        );
+        assert_eq!(lfs_block(&crlf), LfsBlock::Present);
+        assert_eq!(with_lfs_block(&crlf), crlf);
+        for broken in [
+            format!("{LFS_BEGIN}\n"),
+            format!("{LFS_END}\n"),
+            format!("{LFS_END}\n{LFS_BEGIN}\n"),
+        ] {
+            assert_eq!(lfs_block(&broken), LfsBlock::Broken, "{broken:?}");
+            assert_eq!(with_lfs_block(&broken), broken);
+        }
+        // Edited rows inside the block don't count.
+        let edited = format!("{LFS_BEGIN}\n# mine\n{LFS_END}  \n");
+        assert_eq!(lfs_block(&edited), LfsBlock::Present);
+    }
 
     #[test] // spec: CORE-040
     fn instruction_detail_names_at_most_200() {

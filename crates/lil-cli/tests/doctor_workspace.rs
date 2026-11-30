@@ -3,7 +3,8 @@
 //! - the workspace's `state.db` in its local folder: damaged, or `-wal`/`-shm`/`-journal` files
 //!   left without it, is set aside only after `y`, never with `--non-interactive`;
 //! - a plugin-era workspace (`worldwright.yaml`, `.worldwright\state.json`, `ww://` refs) is
-//!   registered as it is, reported, and renamed only after `y`.
+//!   registered as it is, reported, and renamed only after `y`;
+//! - the LFS baseline block and the pre-commit hook are written only after `y` (ARCH-086).
 //!
 //! The prompts are answered through stdin. Every test runs on its own `TestEnv` channel with
 //! isolated git (QA-038); any core `lil` starts is drained when the env drops (QA-041). Since
@@ -14,8 +15,9 @@ use std::path::{Path, PathBuf};
 
 use lil_testkit::{LilOutput, TestEnv, sha256_file};
 
-/// `y` to every question: the one a test is about, then the notification setup's.
-const YES: &str = "y\ny\ny\n";
+/// `y` to every question: the one a test is about, the LFS baseline block's and the
+/// pre-commit hook's (ARCH-086), then the notification setup's.
+const YES: &str = "y\ny\ny\ny\ny\ny\n";
 
 /// The non-empty stdout lines.
 fn printed(out: &LilOutput) -> Vec<&str> {
@@ -374,4 +376,68 @@ fn lil_call_refuses_the_doctor_offers() {
         before
     );
     assert!(!ws.join(WORKSPACE_FILE).exists(), "{out:?}");
+}
+
+/// The LFS baseline block and the pre-commit hook (ARCH-086; P4b-R31): reported, asked about,
+/// and written only after `y`; never with `--non-interactive`, never after `n`.
+#[test] // spec: ARCH-086
+fn doctor_adds_the_lfs_block_and_the_hook_only_after_yes() {
+    let env = TestEnv::new();
+    let ws = env.make_workspace("lfs");
+    env.register_workspace(&ws, true);
+    std::fs::create_dir_all(env.git_profile()).unwrap();
+    std::fs::write(env.git_profile().join(".gitconfig"), b"").unwrap();
+    env.git(&ws, &["init", "--quiet", "--initial-branch=main"]);
+    let attributes = ws.join(".gitattributes");
+    let hook = ws.join(".git").join("hooks").join("pre-commit");
+    let has_block = || {
+        std::fs::read_to_string(&attributes)
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.trim_end() == "# >>> LILITH LFS baseline v1")
+    };
+    let lfs_problem = "problem: .gitattributes lacks the LILITH LFS baseline block";
+    let hook_problem = "problem: the repository has no pre-commit hook";
+    let lfs_question = "Add the LFS baseline block to .gitattributes? [y/N]";
+    let hook_question = "Install the pre-commit size guard in .git\\hooks? [y/N]";
+
+    let quiet = env.lil_with_stdin(&["--non-interactive", "doctor"], YES);
+    assert_eq!(quiet.code, 1, "{quiet:?}");
+    for line in [lfs_problem, hook_problem] {
+        assert!(
+            printed(&quiet).iter().any(|l| l.starts_with(line)),
+            "{line}: {quiet:?}"
+        );
+    }
+    assert!(!quiet.stderr.contains("[y/N]"), "{quiet:?}");
+    assert!(!has_block() && !hook.exists(), "{quiet:?}");
+
+    let no = env.lil_with_stdin(&["doctor"], "n\nn\nn\nn\n");
+    assert_eq!(no.code, 1, "{no:?}");
+    for question in [lfs_question, hook_question] {
+        assert!(no.stderr.contains(question), "{question}: {no:?}");
+    }
+    assert!(!has_block() && !hook.exists(), "{no:?}");
+
+    // `y` to both, then to the notification setup's two questions.
+    let yes = env.lil_with_stdin(&["doctor"], "y\ny\ny\ny\n");
+    assert_eq!(yes.code, 0, "{yes:?}");
+    let lines = printed(&yes);
+    for line in [
+        "fixed: added the LILITH LFS baseline block to .gitattributes",
+        "fixed: installed LILITH's pre-commit size guard in .git\\hooks\\pre-commit",
+    ] {
+        assert!(lines.contains(&line), "{line}: {yes:?}");
+    }
+    assert!(has_block(), "{yes:?}");
+    let installed = std::fs::read_to_string(&hook).unwrap();
+    let mut first = installed.lines();
+    assert_eq!(first.next(), Some("#!/bin/sh"));
+    assert_eq!(first.next(), Some("# lilith-pre-commit v1"));
+
+    // Nothing is asked again.
+    let again = env.lil_with_stdin(&["doctor"], YES);
+    assert!(!again.stderr.contains(lfs_question), "{again:?}");
+    assert!(!again.stderr.contains(hook_question), "{again:?}");
+    assert_eq!(std::fs::read_to_string(&hook).unwrap(), installed);
 }

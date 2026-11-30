@@ -1,6 +1,8 @@
 //! The workspace tools over the real pipe of an in-process core (ARCH-003, ARCH-090, ARCH-094,
 //! ARCH-098, CORE-007, CORE-040, QA-003; owner decisions 1 and 2): `workspace.create`,
-//! `workspace.set_default`, `suite.toml` writes and the `workspace.unsupported` hint.
+//! `workspace.set_default`, `suite.toml` writes and the `workspace.unsupported` hint; the LFS
+//! baseline block, the pre-commit hook `workspace.create` installs, and that hook run by real
+//! `git` (ARCH-086).
 //!
 //! Every workspace is under the test's `TestEnv` root, and every `suite.toml` is the test
 //! channel's (QA-040). Volumes are faked through the core's `Probe` (Review Focus 4).
@@ -15,7 +17,9 @@ use std::time::{Duration, Instant};
 use lil_core::events::EventBus;
 use lil_core::state::StateRegistry;
 use lil_core::store::{FailPoints, StoreError, register_workspace};
-use lil_core::tools::workspace_tools::{NETWORK_WARNING, NO_FILE_IDS_WARNING};
+use lil_core::tools::workspace_tools::{
+    LFS_BASELINE_V1, LFS_BEGIN, LFS_END, NETWORK_WARNING, NO_FILE_IDS_WARNING, PRE_COMMIT_V1,
+};
 use lil_core::workspace::{Access, WorkspaceHub, WorkspaceRef};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
 use lil_platform::fs::{FileIdentity, Probe, SystemProbe, VolumeInfo};
@@ -541,7 +545,10 @@ fn create_writes_gitattributes_and_appends_to_an_existing_one() {
     assert_eq!(out["status"], "ok", "{out}");
     assert_eq!(
         std::fs::read_to_string(ws.join(".gitattributes")).unwrap(),
-        "*.png binary\r\n*.psd -text\r\nprojects/** -text\r\n"
+        format!(
+            "*.png binary\r\n*.psd -text\r\nprojects/** -text\r\n{}",
+            LFS_BASELINE_V1.replace('\n', "\r\n")
+        )
     );
     let ignore = lines(&ws.join(".gitignore"));
     assert_eq!(&ignore[..2], ["/build", ".trash/"], "{ignore:?}");
@@ -560,11 +567,11 @@ fn create_writes_gitattributes_and_appends_to_an_existing_one() {
     assert_eq!(out["status"], "ok", "{out}");
     assert_eq!(
         std::fs::read_to_string(ws.join(".gitattributes")).unwrap(),
-        "projects/** -text\n"
+        format!("projects/** -text\n{LFS_BASELINE_V1}")
     );
     let ws = env.root().join("new");
     create(&mut pipe, json!({"path": arg(&ws)}));
-    assert_eq!(lines(&ws.join(".gitattributes")), ["projects/** -text"]);
+    assert_eq!(lines(&ws.join(".gitattributes"))[0], "projects/** -text");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1525,4 +1532,301 @@ fn a_failed_move_then_a_new_workspace_file_leaves_the_legacy_one_alone() {
     );
     assert_eq!(read_bytes(&new_file), b"name: made by hand\n");
     armed.store(false, Ordering::SeqCst);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The LFS baseline and the pre-commit size guard (ARCH-086; P4b-R31)
+// ---------------------------------------------------------------------------------------------
+
+/// An in-process core whose `git` runs read the test's git profile only (QA-038).
+fn core_with_git(env: &TestEnv) -> CoreThread {
+    start_in_thread(CoreConfig {
+        clock: FakeClock::new(),
+        ids: Arc::new(SeqIds::new()),
+        test_parent_pid: None,
+        git_env: env.git_env(),
+        ..CoreConfig::for_env(env.env.clone()).expect("core config")
+    })
+}
+
+/// `git <args>` in `ws` with the test's git isolation: no system config, the global config an
+/// empty file in the test root, and none of the variables that point git at another
+/// repository or identity.
+fn git_run(env: &TestEnv, ws: &Path, args: &[&str]) -> std::process::Output {
+    let git = lil_platform::process::find_on_path("git").expect("git is on PATH");
+    let mut cmd = std::process::Command::new(git);
+    for var in lil_platform::process::GIT_REPO_VARS {
+        cmd.env_remove(var);
+    }
+    for var in [
+        "GIT_CONFIG_SYSTEM",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.args(args)
+        .current_dir(ws)
+        .envs(env.git_env())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run git: {e}"))
+}
+
+/// [`git_run`], which must succeed.
+fn git_ok(env: &TestEnv, ws: &Path, args: &[&str]) {
+    let out = git_run(env, ws, args);
+    assert!(
+        out.status.success(),
+        "`git {}` failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `ws` (made) as a new repository with its identity in its own config only.
+fn init_repo(env: &TestEnv, ws: &Path) {
+    let global = env.git_profile().join(".gitconfig");
+    if !global.exists() {
+        write_file(&global, b"");
+    }
+    write_file(&ws.join(".keep"), b"");
+    git_ok(env, ws, &["init", "--quiet", "--initial-branch=main"]);
+    for (key, value) in [
+        ("user.name", "test"),
+        ("user.email", "test@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git_ok(env, ws, &["config", "--local", key, value]);
+    }
+}
+
+/// `git commit -m <message>` (the hook runs): its exit code and stderr.
+fn commit(env: &TestEnv, ws: &Path, message: &str) -> (Option<i32>, String) {
+    let out = git_run(env, ws, &["commit", "--quiet", "-m", message]);
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// A file of `mib` MiB of zeros (git stores it compressed; its blob has the full size).
+fn zeros(path: &Path, mib: usize) {
+    write_file(path, &vec![0_u8; mib << 20]);
+}
+
+#[test] // spec: ARCH-086, CORE-040
+fn workspace_create_appends_the_lfs_block_once() {
+    let env = TestEnv::new();
+    let _core = core(&env);
+    let mut pipe = none(&env);
+
+    // An existing CRLF file keeps its content and its line ending.
+    let ws = env.root().join("has attributes");
+    write_file(&ws.join(".gitattributes"), b"*.png binary\r\n*.psd -text");
+    let out = create(&mut pipe, json!({"path": arg(&ws)}));
+    assert_eq!(out["status"], "ok", "{out}");
+    let text = std::fs::read_to_string(ws.join(".gitattributes")).unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "*.png binary\r\n*.psd -text\r\nprojects/** -text\r\n{}",
+            LFS_BASELINE_V1.replace('\n', "\r\n")
+        )
+    );
+    // The reserved rows are active lines, like every row of the block.
+    let all = lines(&ws.join(".gitattributes"));
+    let begin = all.iter().position(|l| l == LFS_BEGIN).unwrap();
+    let end = all.iter().position(|l| l == LFS_END).unwrap();
+    for row in &all[begin + 1..end] {
+        assert!(
+            row.starts_with("projects/**/")
+                && row.ends_with(" filter=lfs diff=lfs merge=lfs -text"),
+            "{row:?} is not an active LFS row"
+        );
+    }
+    for pattern in [
+        "*.glb", "*.USDZ", "*.wav", "*.AIFF", "*.mp4", "*.MKV", "*.ttf", "*.WOFF2", "*.zip",
+        "*.7Z", "*.png", "*.KTX2",
+    ] {
+        let row = format!("projects/**/{pattern} filter=lfs diff=lfs merge=lfs -text");
+        assert_eq!(all.iter().filter(|l| **l == row).count(), 1, "{row}");
+    }
+    for folder in ["chunks", "thumbs"] {
+        let row = format!("projects/**/{folder}/** filter=lfs diff=lfs merge=lfs -text");
+        assert_eq!(all.iter().filter(|l| **l == row).count(), 1, "{row}");
+    }
+
+    // A second run over a file that has the block adds nothing.
+    let again = env.root().join("has the block");
+    write_file(&again.join(".gitattributes"), text.as_bytes());
+    let out = create(&mut pipe, json!({"path": arg(&again)}));
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(
+        std::fs::read_to_string(again.join(".gitattributes")).unwrap(),
+        text
+    );
+
+    // A new file is LF.
+    let new = env.root().join("new");
+    let out = create(&mut pipe, json!({"path": arg(&new)}));
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(
+        std::fs::read_to_string(new.join(".gitattributes")).unwrap(),
+        format!("projects/** -text\n{LFS_BASELINE_V1}")
+    );
+
+    // A block with its begin line only is left as it is: the doctor says to repair it.
+    let broken = env.root().join("broken block");
+    let half = format!("projects/** -text\n{LFS_BEGIN}\nprojects/**/*.png filter=lfs\n");
+    write_file(&broken.join(".gitattributes"), half.as_bytes());
+    let out = create(&mut pipe, json!({"path": arg(&broken)}));
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(
+        std::fs::read_to_string(broken.join(".gitattributes")).unwrap(),
+        half
+    );
+}
+
+#[test] // spec: ARCH-086 (P4b-R31)
+fn the_hook_is_installed_only_where_none_exists_and_hooks_path_is_unset() {
+    let env = TestEnv::new();
+    let _core = core_with_git(&env);
+    let mut pipe = none(&env);
+    let hook = |ws: &Path| ws.join(".git").join("hooks").join("pre-commit");
+
+    // No repository: none is made.
+    let plain = env.root().join("no git");
+    let out = create(&mut pipe, json!({"path": arg(&plain)}));
+    assert_eq!(out["status"], "ok", "{out}");
+    assert!(!plain.join(".git").exists());
+
+    // A repository without a hook gets the suite's, as it is.
+    let repo = env.root().join("repo");
+    init_repo(&env, &repo);
+    let out = create(&mut pipe, json!({"path": arg(&repo)}));
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(out["structured"]["warnings"], json!([]), "{out}");
+    assert_eq!(
+        std::fs::read(hook(&repo)).unwrap(),
+        PRE_COMMIT_V1.as_bytes()
+    );
+
+    // Another hook is kept as it is.
+    let other = env.root().join("other hook");
+    init_repo(&env, &other);
+    write_file(&hook(&other), b"#!/bin/sh\necho mine\n");
+    let out = create(&mut pipe, json!({"path": arg(&other)}));
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(
+        std::fs::read(hook(&other)).unwrap(),
+        b"#!/bin/sh\necho mine\n"
+    );
+
+    // With core.hooksPath set, git runs the hooks elsewhere: nothing is written.
+    let elsewhere = env.root().join("hooks path");
+    init_repo(&env, &elsewhere);
+    git_ok(
+        &env,
+        &elsewhere,
+        &["config", "--local", "core.hooksPath", ".githooks"],
+    );
+    let out = create(&mut pipe, json!({"path": arg(&elsewhere)}));
+    assert_eq!(out["status"], "ok", "{out}");
+    assert!(!hook(&elsewhere).exists());
+    assert!(!elsewhere.join(".githooks").exists());
+}
+
+#[test] // spec: ARCH-086
+fn the_hook_refuses_a_large_staged_blob_whatever_its_attributes() {
+    let env = TestEnv::new();
+    let ws = env.root().join("guarded");
+    init_repo(&env, &ws);
+    write_file(
+        &ws.join(".git").join("hooks").join("pre-commit"),
+        PRE_COMMIT_V1.as_bytes(),
+    );
+
+    // 51 MiB is over the default 50 MiB.
+    zeros(&ws.join("big.bin"), 51);
+    git_ok(&env, &ws, &["add", "big.bin"]);
+    let (code, stderr) = commit(&env, &ws, "big");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("big.bin (51 MiB)"), "{stderr}");
+    assert!(stderr.contains("git lfs track \"*.bin\""), "{stderr}");
+
+    // An LFS attribute without a filter driver (git-lfs not installed or configured): the
+    // staged blob is still the whole file, and still refused.
+    write_file(
+        &ws.join(".gitattributes"),
+        b"*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    );
+    git_ok(&env, &ws, &["add", ".gitattributes", "big.bin"]);
+    let (code, stderr) = commit(&env, &ws, "big, tracked");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("big.bin"), "{stderr}");
+
+    // A value that isn't an integer means 50.
+    git_ok(
+        &env,
+        &ws,
+        &["config", "--local", "lilith.maxPlainBlobMiB", "lots"],
+    );
+    let (code, stderr) = commit(&env, &ws, "big, odd limit");
+    assert_eq!(code, Some(1), "{stderr}");
+
+    // 200 is clamped to 100: 51 MiB passes that limit, 101 MiB never does.
+    git_ok(
+        &env,
+        &ws,
+        &["config", "--local", "lilith.maxPlainBlobMiB", "200"],
+    );
+    zeros(&ws.join("huge.bin"), 101);
+    git_ok(&env, &ws, &["add", "huge.bin"]);
+    let (code, stderr) = commit(&env, &ws, "huge");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("huge.bin (101 MiB)"), "{stderr}");
+    assert!(!stderr.contains("big.bin"), "{stderr}");
+    git_ok(&env, &ws, &["rm", "--quiet", "--cached", "huge.bin"]);
+    git_ok(
+        &env,
+        &ws,
+        &["config", "--local", "--unset", "lilith.maxPlainBlobMiB"],
+    );
+
+    git_ok(
+        &env,
+        &ws,
+        &["commit", "--quiet", "--no-verify", "-m", "big, by choice"],
+    );
+
+    // A small blob that is an LFS pointer passes.
+    let pointer = format!(
+        "version https://git-lfs.github.com/spec/v1
+oid sha256:{}
+size 53477376
+",
+        "ab".repeat(32)
+    );
+    write_file(&ws.join("pic.png"), pointer.as_bytes());
+    git_ok(&env, &ws, &["add", "pic.png"]);
+    let (code, stderr) = commit(&env, &ws, "pointer");
+    assert_eq!(code, Some(0), "{stderr}");
+
+    // A large plain file renamed with git mv counts as added.
+    git_ok(&env, &ws, &["mv", "big.bin", "moved.bin"]);
+    let (code, stderr) = commit(&env, &ws, "moved");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("moved.bin (51 MiB)"), "{stderr}");
+
+    // A commit that only deletes runs no check on any path (`xargs -r`), and passes.
+    git_ok(&env, &ws, &["rm", "--quiet", "--cached", "moved.bin"]);
+    let (code, stderr) = commit(&env, &ws, "deleted");
+    assert_eq!(code, Some(0), "{stderr}");
+    write_file(&ws.join("small.png"), b"not a pointer, but small");
+    git_ok(&env, &ws, &["add", "small.png"]);
+    let (code, stderr) = commit(&env, &ws, "small");
+    assert_eq!(code, Some(0), "{stderr}");
 }

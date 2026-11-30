@@ -85,7 +85,13 @@ fn rig(env: &TestEnv, failpoints: Arc<FailPoints>) -> Rig {
         FailPoints::none(),
     );
     let mut reg = Registry::new();
-    register_workspace_tools(&mut reg, hub, env.env.clone(), probe);
+    register_workspace_tools(
+        &mut reg,
+        hub,
+        env.env.clone(),
+        probe,
+        Arc::new(env.git_env()),
+    );
     let ctx = CallCtx {
         session: Arc::new(Session {
             id: "s_1".into(),
