@@ -66,7 +66,7 @@ use serde_json::Value;
 use super::fsops;
 use super::git_gate::GIT_WAIT;
 use super::order::{list, version_folder};
-use super::paths::{Writer, WsPath, instruction_ok, path_key, writable};
+use super::paths::{Writer, WsPath, alias_shaped, instruction_ok, path_key, writable};
 use super::versions::{SNAPSHOT, files_under, instruction_entry, set_readonly_all};
 use super::write::{
     ChangeKind, Seen, Store, StoreError, StoreEvent, blocking, hash_file, link_refused, read_all,
@@ -508,6 +508,93 @@ impl Store {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Restore only (ruling E2): `store.locked` naming `rel` when a manifest `locks` entry of
+    /// the asset holding `long` (the long form of `rel`) could name a path the restore creates
+    /// once it is back. Each entry is resolved as [`Store::long_lock_entries`] resolves it and
+    /// walked side by side with `long`: a component matches while it is `long`'s component at
+    /// that depth (by `path_key`; the part that exists is in long form on both sides, the part
+    /// the restore creates compares as written). At the first component that doesn't match,
+    /// the entry refuses when the restore creates names at that depth (the first component of
+    /// `long` that doesn't exist on disk, or any depth below it, the restored payload's inside
+    /// included) and that component or one after it has the 8.3 alias shape
+    /// ([`alias_shaped`]): NTFS gives a restored name its short name only once it exists, so an
+    /// alias that names nothing now may name it then. No name is compared with the alias. An
+    /// entry that is `long` or a folder above it is the other lock checks' to refuse. Before
+    /// anything moves; an error other than a missing component refuses (fail closed). A target
+    /// that is an asset folder or above has no manifest on disk to read, so nothing is checked
+    /// for it.
+    async fn refuse_unresolved_aliases(
+        &self,
+        rel: &WsPath,
+        long: &WsPath,
+    ) -> Result<(), StoreError> {
+        let parts: Vec<&str> = long.as_str().split('/').collect();
+        if parts.len() < 5
+            || !parts[0].eq_ignore_ascii_case("projects")
+            || !parts[2].eq_ignore_ascii_case("assets")
+        {
+            return Ok(());
+        }
+        let asset = parts[..4].join("/");
+        let mut entries = Vec::new();
+        for (manifest, locks) in self.asset_locks(&asset, None).await? {
+            entries.extend(self.long_lock_entries(&asset, &manifest, &locks).await?);
+        }
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let (root, probe, target) = (
+            self.root().to_path_buf(),
+            self.probe().clone(),
+            long.clone(),
+        );
+        let conflict = blocking(move || {
+            let target: Vec<&str> = target.as_str().split('/').collect();
+            // The first depth where the restore creates a name: the first component of the
+            // target that isn't on disk (its parents are made on the way).
+            let mut created = target.len();
+            let mut at = root.clone();
+            for (depth, name) in target.iter().enumerate() {
+                at.push(name);
+                match probe.identity(&at) {
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        created = depth;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            for entry in &entries {
+                let names: Vec<&str> = entry.as_str().split('/').collect();
+                let diverges = names
+                    .iter()
+                    .zip(&target)
+                    .take_while(|(a, b)| path_key(a) == path_key(b))
+                    .count();
+                if diverges < names.len()
+                    && diverges >= created
+                    && names[diverges..].iter().any(|n| alias_shaped(n))
+                {
+                    return Ok(Some(entry.clone()));
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .map_err(|e| StoreError::io(rel, &e))?;
+        if let Some(entry) = conflict {
+            tracing::warn!(path = %rel, entry = %entry, "a locks entry with an 8.3 alias that names nothing on disk could name this path once restored; the restore is refused");
+            return Err(StoreError::Locked(rel.clone()));
         }
         Ok(())
     }
@@ -993,6 +1080,13 @@ impl Store {
     /// `store.path_invalid` (reason `instruction_surface`) when the target, by any name, or a
     /// file or folder in a folder payload, has a name Claude Code loads, unless `who` is you
     /// (CORE-040; in a sealed version folder too). `store.io` when a file call fails.
+    ///
+    /// An 8.3 alias in a `locks` entry names nothing while what it named is in the trash, and
+    /// NTFS may give the restored name that alias again, so a `locks` entry that leaves the
+    /// target's path where the restore creates names, with an alias-shaped component from
+    /// there on, refuses the restore as `store.locked`. No name is compared with the alias, so
+    /// such an entry may refuse a restore it would never name: write the long name in `locks`
+    /// instead.
     pub async fn trash_restore_to(
         &self,
         entry_id: &str,
@@ -1028,10 +1122,12 @@ impl Store {
             writable(&long, who).map_err(|e| e.naming(&rel))?;
         }
         // Manifest `locks` (CORE-035), by the path as recorded and by its long form; a folder
-        // with a locked entry beneath it now is never restored either (ruling P3-R7).
+        // with a locked entry beneath it now is never restored either (ruling P3-R7); nor a
+        // path an entry's unresolved 8.3 alias could name once it is back.
         self.check_locks(&rel).await?;
         self.check_long_locks(&rel, &long).await?;
         self.refuse_locks_within(&rel, &long).await?;
+        self.refuse_unresolved_aliases(&rel, &long).await?;
         let payload = {
             let dir = entry.dir.join(PAYLOAD);
             let probe = self.probe().clone();

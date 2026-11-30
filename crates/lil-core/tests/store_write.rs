@@ -2517,6 +2517,64 @@ async fn writes_resolve_short_alias_lock_entries() {
         .unwrap();
 }
 
+/// Task 21 fix 1 (M-1): a `locks` entry whose component ends in a dot or a space locks what
+/// Win32 opens by that name (the name without them), as a file entry and as a folder entry
+/// above a new file. An unlocked sibling is written as before.
+#[tokio::test(start_paused = true)] // spec: CORE-035
+async fn a_lock_with_a_trailing_dot_or_space_still_locks() {
+    use serde_json::json;
+    const ASSET: &str = "projects/sketchbook/assets/crane";
+    let ws = workspace();
+    let store = ws.plain();
+    let mut m = Manifest::new(
+        "sketchbook",
+        "crane",
+        "image",
+        "00000000-0000-4000-8000-0000000000aa",
+    );
+    m.set(
+        "locks",
+        json!(["prompts/crane_prompt.txt.", "promptsfolder /", "notes. /"]),
+    );
+    write_file(
+        &ws.file(&format!("{ASSET}/crane.manifest.json")),
+        m.to_text().as_bytes(),
+    );
+    let file = format!("{ASSET}/prompts/crane_prompt.txt");
+    write_file(&ws.file(&file), b"a crane");
+    write_file(&ws.file(&format!("{ASSET}/promptsfolder/old.txt")), b"old");
+    let over = || Expect::Hash(sha256_bytes(b"a crane"));
+
+    let written = store
+        .write(&p(&file), b"over".to_vec(), over(), Writer::Other)
+        .await;
+    assert!(
+        matches!(&written, Err(StoreError::Locked(_))),
+        "{written:?}"
+    );
+    assert_eq!(ws.read(&file), b"a crane");
+    for new in [
+        format!("{ASSET}/promptsfolder/new.txt"),
+        format!("{ASSET}/notes/new.txt"),
+    ] {
+        let written = store
+            .write(&p(&new), b"new".to_vec(), Expect::New, Writer::Other)
+            .await;
+        assert!(
+            matches!(&written, Err(StoreError::Locked(_))),
+            "{new}: {written:?}"
+        );
+        assert!(!ws.file(&new).exists(), "{new}");
+    }
+
+    let sibling = format!("{ASSET}/prompts/other.txt");
+    store
+        .write(&p(&sibling), b"other".to_vec(), Expect::New, Writer::Other)
+        .await
+        .unwrap();
+    assert_eq!(ws.read(&sibling), b"other");
+}
+
 /// Moved here from the store's unit tests, which name no `state` type (CORE-010).
 #[tokio::test(start_paused = true)] // spec: ARCH-083
 async fn git_gate_sees_index_lock_without_the_watcher() {
@@ -3395,4 +3453,64 @@ async fn recover_sets_aside_a_loose_backup_whose_target_the_store_would_not_writ
         assert_eq!(ws.read(kept[0].as_str()), name.as_bytes(), "{target:?}");
     }
     assert_eq!(report.conflicts_kept.len(), planted.len(), "{report:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// suite.toml (plan 2b carry, final review 91).
+// ---------------------------------------------------------------------------------------------
+
+/// The first `suite.toml` is created with `move_new`, and the fail point `store.replace` comes
+/// just before that create as it does before a replace. A file another program creates in
+/// between is never overwritten: the create fails, that file stays under the name as it was
+/// saved, and the edit is read again and applied to it. Only the test's own profile folder is
+/// used.
+#[tokio::test(start_paused = true)] // spec: CORE-007, ARCH-074
+async fn suite_toml_failed_create_is_put_back() {
+    let env = TestEnv::new();
+    let suite = env.env.suite_toml();
+    assert!(!suite.exists());
+    let ws = env.make_workspace("created");
+    let fp = FailPoints::none();
+    let (file, calls) = (suite.clone(), Arc::new(AtomicUsize::new(0)));
+    let seen = calls.clone();
+    fp.on(
+        "store.replace",
+        Box::new(move || {
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                write_file(&file, b"# outside\n[other]\nkey = \"kept\"\n");
+            }
+            Ok(())
+        }),
+    );
+    let written = lil_core::store::register_workspace(&env.env, &ws, true, &fp)
+        .await
+        .expect("register");
+    assert!(written);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the create, then the replace of the file read again"
+    );
+    let text = std::fs::read_to_string(&suite).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.contains(&"# outside"), "{text}");
+    assert!(
+        lines.windows(2).any(|w| w == ["[other]", "key = \"kept\""]),
+        "the outside file was lost:\n{text}"
+    );
+    let (default, listed) = env.registered();
+    assert!(
+        listed.iter().any(|p| folder_key(p) == folder_key(&ws)),
+        "{listed:?}"
+    );
+    assert!(
+        default.is_some_and(|d| folder_key(&d) == folder_key(&ws)),
+        "{text}"
+    );
+    let leftovers: Vec<String> = std::fs::read_dir(suite.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".lil-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }

@@ -2029,8 +2029,9 @@ impl Store {
 
     /// CORE-035: `store.locked` for a path under an asset folder,
     /// `projects/<p>/assets/<a>/<rest>`, whose manifest lists `<rest>` (or a folder above it)
-    /// in `locks`. Entries are relative to the asset folder (I5) and compare without regard to
-    /// case, as written and by their long forms ([`Store::long_lock_entries`]), so an entry
+    /// in `locks`. Entries are relative to the asset folder (I5), read as Win32 opens each
+    /// component (trailing dots and spaces dropped), and compare without regard to case, as
+    /// written and by their long forms ([`Store::long_lock_entries`]), so an entry
     /// recorded as an 8.3 alias locks the long name too (the callers check the long form of
     /// `rel` as well). The manifest itself is never locked by its own list, an asset without a
     /// manifest locks nothing, and one whose manifest doesn't parse is logged and locks
@@ -2065,7 +2066,7 @@ impl Store {
         };
         let locks = m.view().locks;
         let locked = locks.iter().any(|entry| {
-            let entry = super::paths::path_key(entry.trim_end_matches('/'));
+            let entry = super::paths::path_key(&super::paths::lock_entry_path(entry));
             !entry.is_empty() && covers(&entry, &inside)
         });
         if locked {
@@ -2084,8 +2085,9 @@ impl Store {
     /// The `locks` entries of the manifest `manifest` of the asset folder `asset`
     /// (workspace-relative), each as the long form of its path under that folder
     /// (`probe.long_form`), so an entry recorded as an 8.3 alias comes back by its long name.
-    /// An empty entry and the manifest itself are left out, and an entry that isn't a valid
-    /// path is skipped with a warning.
+    /// Each component is read as Win32 opens it first (`PROMPT~1.` is `PROMPT~1`). An empty
+    /// entry and the manifest itself are left out, and an entry that isn't a valid path is
+    /// skipped with a warning.
     ///
     /// # Errors
     /// `store.io` (naming the manifest) or `store.path_invalid` when a long form can't be read.
@@ -2097,7 +2099,8 @@ impl Store {
     ) -> Result<Vec<WsPath>, StoreError> {
         let mut entries = Vec::new();
         for entry in locks {
-            let trimmed = entry.trim_end_matches('/');
+            // As Win32 opens it: `PROMPT~1.` locks what `PROMPT~1` names.
+            let trimmed = super::paths::lock_entry_path(entry);
             match WsPath::parse(&format!("{asset}/{trimmed}")) {
                 Ok(path) if !trimmed.is_empty() && path.key() != manifest.key() => {
                     entries.push(path);
