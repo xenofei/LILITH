@@ -535,7 +535,7 @@ async fn lfs_check(store: &Store, offered: bool) -> DoctorCheck {
                 return DoctorCheck::new(
                     ID,
                     PROBLEM,
-                    ".gitattributes is not UTF-8 text â€” save it as UTF-8, then run lil doctor",
+                    ".gitattributes is not UTF-8 text — save it as UTF-8, then run lil doctor",
                 );
             }
         },
@@ -544,7 +544,7 @@ async fn lfs_check(store: &Store, offered: bool) -> DoctorCheck {
             return DoctorCheck::new(
                 ID,
                 PROBLEM,
-                format!(".gitattributes can't be read: {e} â€” check the file"),
+                format!(".gitattributes can't be read: {e} — check the file"),
             );
         }
     };
@@ -558,7 +558,7 @@ async fn lfs_check(store: &Store, offered: bool) -> DoctorCheck {
                 PROBLEM,
                 format!(
                     ".gitattributes has only one of the LILITH LFS baseline block's marker \
-                     lines, or the two out of order, so lil doctor leaves it as it is â€” repair \
+                     lines, or the two out of order, so lil doctor leaves it as it is — repair \
                      the block by hand: it starts with `{LFS_BEGIN}` and ends with `{LFS_END}`"
                 ),
             );
@@ -571,7 +571,7 @@ async fn lfs_check(store: &Store, offered: bool) -> DoctorCheck {
             PROBLEM,
             ".gitattributes lacks the LILITH LFS baseline block, the Git LFS rows for images, \
              document chunks, thumbnails, 3D, audio, video, fonts and archives under projects/ \
-             â€” run lil doctor in a terminal and answer y to add it",
+             — run lil doctor in a terminal and answer y to add it",
             LFS_OFFER,
         );
     }
@@ -587,7 +587,7 @@ async fn lfs_check(store: &Store, offered: bool) -> DoctorCheck {
         Err(e) => DoctorCheck::new(
             ID,
             PROBLEM,
-            format!(".gitattributes can't be written: {e} â€” run lil doctor again"),
+            format!(".gitattributes can't be written: {e} — run lil doctor again"),
         ),
     }
 }
@@ -604,7 +604,7 @@ async fn pre_commit_check(d: &Doctor, store: &Store, offered: bool) -> DoctorChe
                 ID,
                 PROBLEM,
                 format!(
-                    "the pre-commit hook can't be checked: {why} â€” make sure git is installed \
+                    "the pre-commit hook can't be checked: {why} — make sure git is installed \
                      and on PATH"
                 ),
             );
@@ -636,7 +636,7 @@ async fn pre_commit_check(d: &Doctor, store: &Store, offered: bool) -> DoctorChe
             ID,
             PROBLEM,
             "the repository has no pre-commit hook, so nothing stops a commit of a large file \
-             that isn't in Git LFS â€” run lil doctor in a terminal and answer y to install \
+             that isn't in Git LFS — run lil doctor in a terminal and answer y to install \
              LILITH's size guard",
             HOOK_OFFER,
         ),
@@ -649,7 +649,7 @@ async fn pre_commit_check(d: &Doctor, store: &Store, offered: bool) -> DoctorChe
             Err(e) => DoctorCheck::new(
                 ID,
                 PROBLEM,
-                format!(".git\\hooks\\pre-commit can't be written: {e} â€” run lil doctor again"),
+                format!(".git\\hooks\\pre-commit can't be written: {e} — run lil doctor again"),
             ),
         },
     }

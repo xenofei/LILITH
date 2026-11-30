@@ -902,7 +902,7 @@ fn doctor_writes_the_block_and_the_hook_only_after_yes() {
         let c = raw(&checks, id);
         assert_eq!(c["state"], "problem", "{c}");
         assert_eq!(c["offer"], offer, "{c}");
-        assert!(c["detail"].as_str().unwrap().contains(" â€” "), "{c}");
+        assert!(c["detail"].as_str().unwrap().contains(" — "), "{c}");
     }
     assert_eq!(
         std::fs::read(&attributes).unwrap(),
