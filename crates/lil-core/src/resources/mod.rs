@@ -39,7 +39,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::store::{Expect, Personal, Store, StoreError, WsPath, list_files};
+use crate::store::{Expect, Personal, Store, StoreError, Writer, WsPath, list_files};
 use crate::tools::{CallCtx, ResourceIds};
 
 pub use tools::register_resource_tools;
@@ -164,7 +164,10 @@ impl Place {
 
     async fn write_new(&self, rel: &WsPath, bytes: Vec<u8>) -> Result<(), StoreError> {
         match self {
-            Place::Workspace(store) => store.write(rel, bytes, Expect::New).await.map(drop),
+            Place::Workspace(store) => store
+                .write(rel, bytes, Expect::New, Writer::Other)
+                .await
+                .map(drop),
             Place::Personal(personal) => personal.write_new(rel, bytes).await,
         }
     }
@@ -179,7 +182,11 @@ impl Place {
 
     async fn untrash(&self, entry_id: &str) -> Result<WsPath, StoreError> {
         match self {
-            Place::Workspace(store) => store.trash_restore(entry_id).await,
+            Place::Workspace(store) => {
+                store
+                    .trash_restore_to(entry_id, None, None, Writer::Other)
+                    .await
+            }
             Place::Personal(personal) => personal.trash_restore(entry_id).await,
         }
     }

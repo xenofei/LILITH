@@ -28,7 +28,7 @@ use lil_core::session::Session;
 use lil_core::state::{StateDb, StateRegistry, StateScope};
 use lil_core::store::{
     ASSET_TRASH_REASON, FailPoints, SealRequest, Store, StoreError, TRASH_KEEP_DAYS, TrashRecord,
-    WsPath,
+    Writer, WsPath,
 };
 use lil_core::tools::{
     AssetServices, AssetUse, Dispatcher, InUse, PipelineHooks, TestGates, core_registry,
@@ -178,6 +178,7 @@ async fn sealed_version(ws: &Ws, store: &Store) {
                 snapshot: m,
                 expected: Default::default(),
             },
+            Writer::Other,
         )
         .await
         .expect("the seal");
@@ -245,7 +246,7 @@ async fn trash_moves_with_a_restore_record() {
     );
 
     let restored = store
-        .trash_restore(&record.entry_id)
+        .trash_restore_to(&record.entry_id, None, None, Writer::Other)
         .await
         .expect("the restore");
     assert_eq!(restored.as_str(), "notes/Ünïcödé space.txt");
@@ -263,7 +264,10 @@ async fn trash_moves_with_a_restore_record() {
         std::fs::read(entry_dir(&ws, &folder).join("payload/dir/sub/b.txt")).unwrap(),
         b"b"
     );
-    let back = store.trash_restore(&folder.entry_id).await.unwrap();
+    let back = store
+        .trash_restore_to(&folder.entry_id, None, None, Writer::Other)
+        .await
+        .unwrap();
     assert_eq!(back.as_str(), "notes/dir");
     assert_eq!(ws.read("notes/dir/sub/b.txt"), b"b");
 
@@ -358,7 +362,10 @@ async fn legacy_folder_stays_reserved_after_pr_d() {
         ),
         (format!("{LEGACY}/new.txt"), lil_core::store::Expect::New),
     ] {
-        let refused = open.store.write(&p(&rel), b"new".to_vec(), expect).await;
+        let refused = open
+            .store
+            .write(&p(&rel), b"new".to_vec(), expect, Writer::Other)
+            .await;
         assert!(
             matches!(&refused, Err(StoreError::PathInvalid { .. })),
             "write {rel}: {refused:?}"
@@ -409,7 +416,9 @@ async fn restore_refuses_an_occupied_path() {
     let record = store.trash(&p("notes/a.txt"), "test").await.unwrap();
     write_file(&ws.file("notes/a.txt"), b"new");
 
-    let refused = store.trash_restore(&record.entry_id).await;
+    let refused = store
+        .trash_restore_to(&record.entry_id, None, None, Writer::Other)
+        .await;
     assert_eq!(refused, Err(StoreError::RestoreConflict(p("notes/a.txt"))));
     let error = refused.unwrap_err().to_error("t");
     assert_eq!(error.code, "trash.restore_conflict");
@@ -425,7 +434,9 @@ async fn restore_refuses_an_occupied_path() {
     );
 
     for unknown in ["te_00000000000000ff", "nonsense", "../x", ""] {
-        let missing = store.trash_restore(unknown).await;
+        let missing = store
+            .trash_restore_to(unknown, None, None, Writer::Other)
+            .await;
         assert_eq!(
             missing,
             Err(StoreError::TrashUnknown(unknown.to_string())),
@@ -546,7 +557,7 @@ async fn restore_refuses_reserved_targets() {
         let name = target.rsplit('/').next().unwrap();
         let record = std::fs::read(dir.join("restore.json")).unwrap();
 
-        let refused = store.trash_restore(&id).await;
+        let refused = store.trash_restore_to(&id, None, None, Writer::Other).await;
         assert!(
             matches!(&refused, Err(StoreError::PathInvalid { .. })),
             "{target}: {refused:?}"
@@ -596,7 +607,10 @@ async fn restore_under_a_version_folder_reapplies_read_only() {
     for name in ["a.png", "manifest.snapshot.json"] {
         clear_read_only(&payload.join("v1.0.0").join(name));
     }
-    store.trash_restore(&whole.entry_id).await.unwrap();
+    store
+        .trash_restore_to(&whole.entry_id, None, None, Writer::Other)
+        .await
+        .unwrap();
     for name in ["a.png", "manifest.snapshot.json"] {
         assert!(
             read_only(&ws.file(&format!("{ASSET}/v1.0.0/{name}"))),
@@ -608,7 +622,10 @@ async fn restore_under_a_version_folder_reapplies_read_only() {
     // An entry for a sealed file, made before that rule (here by hand), restores read-only.
     let away = store.trash(&p(ASSET), "test").await.unwrap();
     entry_by_hand(&ws, "te_00000000000000a1", &sealed, &[("", &a)]);
-    let restored = store.trash_restore("te_00000000000000a1").await.unwrap();
+    let restored = store
+        .trash_restore_to("te_00000000000000a1", None, None, Writer::Other)
+        .await
+        .unwrap();
     assert_eq!(restored.as_str(), sealed);
     assert!(
         read_only(&ws.file(&sealed)),
@@ -623,7 +640,10 @@ async fn restore_under_a_version_folder_reapplies_read_only() {
         &version,
         &[("a.png", &a), ("manifest.snapshot.json", &snapshot)],
     );
-    store.trash_restore("te_00000000000000a2").await.unwrap();
+    store
+        .trash_restore_to("te_00000000000000a2", None, None, Writer::Other)
+        .await
+        .unwrap();
     for name in ["a.png", "manifest.snapshot.json"] {
         assert!(read_only(&ws.file(&format!("{version}/{name}"))), "{name}");
     }
@@ -632,7 +652,10 @@ async fn restore_under_a_version_folder_reapplies_read_only() {
     // Elsewhere a restored file keeps the attributes it had.
     write_file(&ws.file("notes/a.txt"), b"a");
     let plain = store.trash(&p("notes/a.txt"), "test").await.unwrap();
-    store.trash_restore(&plain.entry_id).await.unwrap();
+    store
+        .trash_restore_to(&plain.entry_id, None, None, Writer::Other)
+        .await
+        .unwrap();
     assert!(!read_only(&ws.file("notes/a.txt")));
 }
 
@@ -770,7 +793,7 @@ async fn trash_of_a_reserved_folder_by_short_name_is_refused() {
             &format!("{short}/restored.txt"),
             &[("", b"payload")],
         );
-        let refused = store.trash_restore(&id).await;
+        let refused = store.trash_restore_to(&id, None, None, Writer::Other).await;
         assert!(
             matches!(&refused, Err(StoreError::PathInvalid { .. })),
             "restore to {short}: {refused:?}"
@@ -873,6 +896,7 @@ async fn locked_files_by_short_name_are_refused() {
                 &p(rel),
                 b"over".to_vec(),
                 Expect::Hash(sha256_bytes(b"a crane")),
+                Writer::Other,
             )
             .await;
         assert!(
@@ -893,7 +917,9 @@ async fn locked_files_by_short_name_are_refused() {
         name(&short_projects)
     );
     entry_by_hand(&ws, "te_00000000000000e1", &target, &[("", b"payload")]);
-    let restored = store.trash_restore("te_00000000000000e1").await;
+    let restored = store
+        .trash_restore_to("te_00000000000000e1", None, None, Writer::Other)
+        .await;
     assert!(
         matches!(&restored, Err(StoreError::Locked(_))),
         "restore {target}: {restored:?}"
@@ -994,7 +1020,9 @@ async fn restore_refuses_a_linked_folder_on_the_way() {
     write_file(&outside.join("keep.txt"), b"keep");
     remove_empty_outside(&ws.file("notes/sub"));
     junction(&ws.file("notes/sub"), &outside);
-    let refused = store.trash_restore(&record.entry_id).await;
+    let refused = store
+        .trash_restore_to(&record.entry_id, None, None, Writer::Other)
+        .await;
     assert!(
         matches!(&refused, Err(StoreError::PathInvalid { why, .. }) if why.contains("link")),
         "{refused:?}"
@@ -1571,7 +1599,9 @@ async fn cloud_only_restore_records_are_skipped_never_read() {
     assert!(report.purged.is_empty(), "{report:?}");
     assert!(dir.join("payload").join("old.txt").exists());
     assert_eq!(
-        store.trash_restore("te_00000000000000c1").await,
+        store
+            .trash_restore_to("te_00000000000000c1", None, None, Writer::Other)
+            .await,
         Err(StoreError::TrashUnknown("te_00000000000000c1".to_string()))
     );
 }
@@ -1656,7 +1686,9 @@ async fn folder_restore_with_a_locked_entry_beneath_is_refused() {
 
     for lock in [json!(["prompts/crane_prompt.txt"]), json!(["PROMPTS/"])] {
         manifest(lock.clone());
-        let refused = store.trash_restore(&record.entry_id).await;
+        let refused = store
+            .trash_restore_to(&record.entry_id, None, None, Writer::Other)
+            .await;
         assert!(
             matches!(&refused, Err(StoreError::Locked(_))),
             "{lock}: {refused:?}"
@@ -1672,7 +1704,10 @@ async fn folder_restore_with_a_locked_entry_beneath_is_refused() {
     }
 
     manifest(json!([]));
-    store.trash_restore(&record.entry_id).await.unwrap();
+    store
+        .trash_restore_to(&record.entry_id, None, None, Writer::Other)
+        .await
+        .unwrap();
     assert_eq!(ws.read(&inside), b"a crane");
 }
 
@@ -3572,6 +3607,7 @@ async fn a_held_payload_makes_a_restore_with_a_new_id_busy_and_keeps_the_entry()
             &record.entry_id,
             Some("res_dusk.json"),
             Some(rewrite.clone()),
+            Writer::Other,
         )
         .await
         .unwrap_err();
@@ -3588,7 +3624,12 @@ async fn a_held_payload_makes_a_restore_with_a_new_id_busy_and_keeps_the_entry()
     holder.release();
 
     let restored = store
-        .trash_restore_to(&record.entry_id, Some("res_dusk.json"), Some(rewrite))
+        .trash_restore_to(
+            &record.entry_id,
+            Some("res_dusk.json"),
+            Some(rewrite),
+            Writer::Other,
+        )
         .await
         .unwrap();
     assert_eq!(restored.as_str(), "library/resources/swatch/res_dusk.json");
@@ -3601,7 +3642,9 @@ async fn a_held_payload_makes_a_restore_with_a_new_id_busy_and_keeps_the_entry()
         "the entry is gone"
     );
     assert!(matches!(
-        store.trash_restore(&record.entry_id).await,
+        store
+            .trash_restore_to(&record.entry_id, None, None, Writer::Other)
+            .await,
         Err(StoreError::TrashUnknown(_))
     ));
     assert!(!ws.exists(original), "never restored twice");
@@ -4000,7 +4043,10 @@ async fn a_restore_takes_its_entry_out_before_it_reseals() {
     sealed_version(&ws, &store).await;
     let record = store.trash(&p(ASSET), ASSET_TRASH_REASON).await.unwrap();
     *probe.record.lock().unwrap() = Some(entry_dir(&ws, &record).join("restore.json"));
-    store.trash_restore(&record.entry_id).await.unwrap();
+    store
+        .trash_restore_to(&record.entry_id, None, None, Writer::Other)
+        .await
+        .unwrap();
     assert_eq!(
         *probe.seen.lock().unwrap(),
         Some(false),

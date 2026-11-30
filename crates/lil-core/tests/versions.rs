@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lil_core::state::{StateDb, StateScope};
-use lil_core::store::{Expect, FailPoints, SealRequest, Store, StoreError, WsPath};
+use lil_core::store::{Expect, FailPoints, SealRequest, Store, StoreError, Writer, WsPath};
 use lil_platform::fs::{Probe, Share, SystemProbe};
 use lil_schema::{Manifest, Version, version_content_hash};
 use lil_testkit::files::write_file;
@@ -244,7 +244,7 @@ async fn seal(store: &Store, req: SealRequest) -> Result<lil_core::store::Sealed
         .version_lock(&req.project, &req.asset_id)
         .lock_owned()
         .await;
-    store.seal(&guard, req).await
+    store.seal(&guard, req, Writer::Other).await
 }
 
 fn bytes_of(run: &str, name: &str) -> Vec<u8> {
@@ -450,7 +450,9 @@ async fn seals_of_one_asset_are_serialised() {
             let guard = store.version_lock(PROJECT, ASSET_ID).lock_owned().await;
             log.lock().unwrap().push(format!("start {version}"));
             tokio::task::yield_now().await;
-            let sealed = store.seal(&guard, request(run, version, &[file], m)).await;
+            let sealed = store
+                .seal(&guard, request(run, version, &[file], m), Writer::Other)
+                .await;
             tokio::task::yield_now().await;
             log.lock().unwrap().push(format!("end {version}"));
             drop(guard);
@@ -652,16 +654,20 @@ async fn writes_into_sealed_folders_are_refused() {
         (format!("{ASSET}/v1.0.0/new.txt"), Expect::New),
         (format!("{ASSET}/v1.0.0/sub/new.txt"), Expect::New),
     ] {
-        let result = store.write(&p(&rel), b"over".to_vec(), expect).await;
+        let result = store
+            .write(&p(&rel), b"over".to_vec(), expect, Writer::Other)
+            .await;
         let Err(e) = result else {
             panic!("{rel} was written");
         };
         assert_eq!(e.to_error("t").code, "store.path_invalid", "{rel}: {e}");
     }
     let edit = store
-        .edit_text(&p(&format!("{ASSET}/v1.0.0/notes.txt")), &|t| {
-            Ok(format!("{t}x"))
-        })
+        .edit_text(
+            &p(&format!("{ASSET}/v1.0.0/notes.txt")),
+            &|t| Ok(format!("{t}x")),
+            Writer::Other,
+        )
         .await;
     assert!(
         matches!(edit, Err(StoreError::PathInvalid { .. })),
@@ -696,7 +702,7 @@ async fn locked_paths_are_refused_with_store_locked() {
         format!("{ASSET}/work/held"),
     ] {
         let result = store
-            .write(&p(&rel), b"over".to_vec(), Expect::Generated)
+            .write(&p(&rel), b"over".to_vec(), Expect::Generated, Writer::Other)
             .await;
         let Err(e) = result else {
             panic!("{rel} was written");
@@ -708,9 +714,11 @@ async fn locked_paths_are_refused_with_store_locked() {
         assert_eq!(e.to_error("t").code, "store.locked", "{rel}");
     }
     let edit = store
-        .edit_text(&p(&format!("{ASSET}/prompts/crane.txt")), &|t| {
-            Ok(format!("{t}!"))
-        })
+        .edit_text(
+            &p(&format!("{ASSET}/prompts/crane.txt")),
+            &|t| Ok(format!("{t}!")),
+            Writer::Other,
+        )
         .await;
     assert!(matches!(edit, Err(StoreError::Locked(_))), "{edit:?}");
     assert_eq!(ws.read(&format!("{ASSET}/prompts/crane.txt")), b"a crane");
@@ -723,16 +731,20 @@ async fn locked_paths_are_refused_with_store_locked() {
         "projects/sketchbook/assets/kite/prompts/crane.txt".to_string(),
     ] {
         store
-            .write(&p(&rel), b"fine".to_vec(), Expect::New)
+            .write(&p(&rel), b"fine".to_vec(), Expect::New, Writer::Other)
             .await
             .unwrap_or_else(|e| panic!("{rel}: {e}"));
     }
     // The manifest itself stays editable.
     store
-        .edit_manifest(&p(MANIFEST), &|m| {
-            m.set("notes", Value::from("edited"));
-            Ok(())
-        })
+        .edit_manifest(
+            &p(MANIFEST),
+            &|m| {
+                m.set("notes", Value::from("edited"));
+                Ok(())
+            },
+            Writer::Other,
+        )
         .await
         .expect("the manifest edit");
     ws.shutdown().await;
@@ -788,7 +800,11 @@ async fn seal_refuses_a_guard_that_isnt_the_assets_version_lock() {
     let stray = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
     for guard in [&other_asset, &stray] {
         let refused = store
-            .seal(guard, request("r_1", "1.0.0", &["a.png"], m.clone()))
+            .seal(
+                guard,
+                request("r_1", "1.0.0", &["a.png"], m.clone()),
+                Writer::Other,
+            )
             .await;
         let Err(StoreError::Io { why, .. }) = &refused else {
             panic!("a seal under another lock ran: {refused:?}");
@@ -801,7 +817,7 @@ async fn seal_refuses_a_guard_that_isnt_the_assets_version_lock() {
     // The asset's own lock, spelled another way, is the same lock.
     let own = store.version_lock("Sketchbook", "CRANE").lock_owned().await;
     store
-        .seal(&own, request("r_1", "1.0.0", &["a.png"], m))
+        .seal(&own, request("r_1", "1.0.0", &["a.png"], m), Writer::Other)
         .await
         .expect("the seal under the asset's lock");
     ws.shutdown().await;

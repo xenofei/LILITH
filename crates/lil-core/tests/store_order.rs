@@ -16,7 +16,7 @@ use lil_core::index::Index;
 use lil_core::state::{StateDb, StateScope};
 use lil_core::store::{
     ChangeKind, ChangeSink, CommitOp, FailPoints, LogKind, ManifestEdit, OutputMove, Store,
-    StoreError, StoreEvent, TextEdit, Written, WsPath, append_loose_usage, fsops,
+    StoreError, StoreEvent, TextEdit, Writer, Written, WsPath, append_loose_usage, fsops,
 };
 use lil_core::workspace::Access;
 use lil_platform::fs::{Probe, SystemProbe};
@@ -150,6 +150,7 @@ fn ingest_op(from: PathBuf, run: &str, name: &str) -> CommitOp {
         manifest: Some((p(MANIFEST), manifest)),
         job_line: Some(record(json!({"kind": "ingest", "run_id": run}))),
         progress: Some((p("projects/sketchbook/progress.md"), progress)),
+        who: Writer::Other,
     }
 }
 
@@ -362,7 +363,10 @@ async fn a_failed_signoff_commit_still_lists_the_sealed_version() {
         moved: vec![written(&sealed), written(&snapshot)],
         removed: vec![p(&taken)],
         manifest: Some((p(MANIFEST), record)),
-        ..CommitOp::default()
+        outputs: Vec::new(),
+        job_line: None,
+        progress: None,
+        who: Writer::Other,
     };
     let store = ws.store(Arc::new(
         FailPoints::parse("store.after_output=io").unwrap(),
@@ -559,6 +563,7 @@ async fn a_read_only_store_never_writes_or_resolves() {
             &p("notes/a.txt"),
             b"v1".to_vec(),
             lil_core::store::Expect::New,
+            Writer::Other,
         )
         .await
         .unwrap();
@@ -574,6 +579,7 @@ async fn a_read_only_store_never_writes_or_resolves() {
             &p("notes/a.txt"),
             b"v2".to_vec(),
             lil_core::store::Expect::Generated,
+            Writer::Other,
         )
         .await
         .expect_err("the write stops");
@@ -623,11 +629,12 @@ async fn a_read_only_store_never_writes_or_resolves() {
                 &p("notes/b.txt"),
                 b"x".to_vec(),
                 lil_core::store::Expect::New,
+                Writer::Other,
             )
             .await
             .unwrap_err(),
         read_only
-            .edit_text(&p("notes/c.txt"), &|t| Ok(format!("{t}x")))
+            .edit_text(&p("notes/c.txt"), &|t| Ok(format!("{t}x")), Writer::Other)
             .await
             .unwrap_err(),
         read_only

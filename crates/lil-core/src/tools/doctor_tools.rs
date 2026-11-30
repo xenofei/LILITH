@@ -49,6 +49,16 @@
 //!   moved. Missing rules are `info`; only the offer `claude_rules` adds them, keeping
 //!   everything else in the file, and `lil doctor` lists it after you answer y. A file that is
 //!   not a JSON object is a `problem` and is left as it is.
+//! - `instruction.files` (`info`; CORE-040), only when there are any: every path Claude Code
+//!   loads as instructions or settings (a file, link or empty folder under a component named
+//!   `CLAUDE*.md`, `AGENTS.md`, `.claude` or `.mcp.json`; `.trash/` included, since a file there
+//!   can still be read), except AI-114's own `.claude/settings.json` at the root and anything in
+//!   a `.git` folder. Links are listed, never followed. At most 200 paths are named, then "and
+//!   N more". Nothing is changed.
+//! - `instruction.workspace_folder` (`problem`; CORE-040), only when it applies: the workspace
+//!   folder itself has such a component (registered before the workspace tools refused one),
+//!   so every write the core makes in it lands in a folder Claude Code reads. The detail names
+//!   the folder and says to move the workspace out of it. Nothing is changed.
 //!
 //! Git runs go through [`Store::git`](crate::store::Store::git) with the core's git
 //! environment. A second run changes nothing (QA-060).
@@ -76,7 +86,10 @@ use crate::index::FileState;
 use crate::projects::active::STATE_JSON;
 use crate::store::versions::SNAPSHOT;
 use crate::store::write::Expect;
-use crate::store::{Store, StoreError, WsPath, fsops};
+use crate::store::{
+    DOCTOR_EXEMPT_PATH, Store, StoreError, Writer, WsPath, fsops, instruction_component,
+    names_instruction, path_key,
+};
 use crate::workspace::OpenWorkspace;
 
 const DOCTOR_DESCRIPTION: &str = "Check the session's workspace and repair what is safe to \
@@ -129,7 +142,9 @@ pub enum DoctorOffer {
 pub struct DoctorCheck {
     /// The check, for example `git.core_longpaths`.
     pub id: String,
-    /// `ok`, `fixed` or `problem`.
+    /// One of five states: `ok` (nothing to do), `fixed` (repaired by this run), `problem`
+    /// (needs you; the detail says what to do), `info` (worth knowing, nothing to do) or
+    /// `skipped` (left as it is on purpose).
     pub state: String,
     /// What was found or done, in plain words; a `problem` ends with ` — <what to do>`.
     pub detail: String,
@@ -193,6 +208,7 @@ async fn run(
     if !args.offers.is_empty() {
         refuse_offers(ctx)?;
     }
+    let who = Writer::of(&ctx.session.caller);
     let mut checks = git_checks(d, &open.store, fix).await;
     checks.push(
         lines_check(
@@ -201,6 +217,7 @@ async fn run(
             "gitignore.entries",
             &GITIGNORE_ENTRIES,
             fix,
+            who,
         )
         .await,
     );
@@ -211,6 +228,7 @@ async fn run(
             "gitattributes.entries",
             &[GITATTRIBUTES_ENTRY],
             fix,
+            who,
         )
         .await,
     );
@@ -218,9 +236,11 @@ async fn run(
     checks.push(volume_check(d, &open.ws.path));
     checks.push(watcher_check(&open));
     checks.extend(listed_checks(&open).await);
-    checks.extend(legacy_checks(&open, rename).await);
+    checks.extend(legacy_checks(&open, rename, who).await);
     let tools = d.tools.get().map_or(&[][..], Vec::as_slice);
     checks.push(claude_rules_check(&open.store, tools, rules).await);
+    checks.extend(instruction_folder_check(&open));
+    checks.extend(instruction_check(&open).await);
     let count = |state: &str| checks.iter().filter(|c| c.state == state).count();
     let summary = format!(
         "{} ok, {} fixed, {} problem(s)",
@@ -396,6 +416,7 @@ async fn lines_check(
     id: &str,
     lines: &[&str],
     fix: bool,
+    who: Writer,
 ) -> DoctorCheck {
     let rel = WsPath::parse(file).expect("the doctor's file names are valid");
     let text = match store.read(&rel).await {
@@ -440,7 +461,7 @@ async fn lines_check(
         let wanted: Vec<&str> = entries.iter().map(String::as_str).collect();
         Ok(with_lines(current, &wanted))
     };
-    match store.edit_text(&rel, &edit).await {
+    match store.edit_text(&rel, &edit, who).await {
         Ok(_) => DoctorCheck::new(id, FIXED, format!("added to {file}: {listed}")),
         Err(e) => DoctorCheck::new(
             id,
@@ -1051,7 +1072,10 @@ async fn sealed_legacy_refs(open: &OpenWorkspace) -> Vec<String> {
 ///
 /// # Errors
 /// The first store error; the steps before it stay done.
-pub async fn rename_legacy(open: &OpenWorkspace) -> Result<(LegacyNames, Vec<String>), ErrorBody> {
+pub async fn rename_legacy(
+    open: &OpenWorkspace,
+    who: Writer,
+) -> Result<(LegacyNames, Vec<String>), ErrorBody> {
     let found = legacy_names(open).await?;
     let store = &open.store;
     let mut renamed = LegacyNames::default();
@@ -1060,7 +1084,7 @@ pub async fn rename_legacy(open: &OpenWorkspace) -> Result<(LegacyNames, Vec<Str
         if let Some(bytes) = store.read(&legacy).await.map_err(|e| e.to_error(""))? {
             let new_hint = WsPath::parse(STATE_JSON).expect("the state.json path is valid");
             store
-                .write(&new_hint, bytes, Expect::New)
+                .write(&new_hint, bytes, Expect::New, who)
                 .await
                 .map_err(|e| e.to_error(""))?;
             renamed.state_json = true;
@@ -1071,7 +1095,7 @@ pub async fn rename_legacy(open: &OpenWorkspace) -> Result<(LegacyNames, Vec<Str
         let rel = WsPath::parse(manifest).map_err(|e| e.to_error(""))?;
         let edit_rel = rel.clone();
         let edit = move |current: &str| rewrite_legacy_refs(&edit_rel, current);
-        match store.edit_text(&rel, &edit).await {
+        match store.edit_text(&rel, &edit, who).await {
             Ok(_) => renamed.legacy_refs.push(manifest.clone()),
             // It went cloud-only since it was read: skipped like the others.
             Err(StoreError::HashConflict {
@@ -1086,7 +1110,7 @@ pub async fn rename_legacy(open: &OpenWorkspace) -> Result<(LegacyNames, Vec<Str
             WsPath::from_disk(WORKSPACE_FILE.to_string()),
         );
         store
-            .rename_new(&from, &to)
+            .rename_new(&from, &to, who)
             .await
             .map_err(|e| e.to_error(""))?;
         renamed.workspace_file = true;
@@ -1096,7 +1120,7 @@ pub async fn rename_legacy(open: &OpenWorkspace) -> Result<(LegacyNames, Vec<Str
 }
 
 /// `legacy.names` and, when sealed snapshots hold legacy refs, `legacy.sealed_refs`.
-async fn legacy_checks(open: &OpenWorkspace, rename: bool) -> Vec<DoctorCheck> {
+async fn legacy_checks(open: &OpenWorkspace, rename: bool, who: Writer) -> Vec<DoctorCheck> {
     const ID: &str = "legacy.names";
     let found = match legacy_names(open).await {
         Ok(found) => found,
@@ -1126,7 +1150,7 @@ async fn legacy_checks(open: &OpenWorkspace, rename: bool) -> Vec<DoctorCheck> {
             ),
         )
     } else {
-        match rename_legacy(open).await {
+        match rename_legacy(open, who).await {
             Ok((renamed, _)) => {
                 unreadable.clone_from(&renamed.unreadable);
                 DoctorCheck::new(
@@ -1198,7 +1222,7 @@ async fn legacy_checks(open: &OpenWorkspace, rename: bool) -> Vec<DoctorCheck> {
 // ---------------------------------------------------------------------------------------------
 
 /// The workspace's Claude Code project settings.
-const CLAUDE_SETTINGS: &str = ".claude/settings.json";
+const CLAUDE_SETTINGS: &str = crate::store::DOCTOR_EXEMPT_PATH;
 
 /// Claude Code's two names for the plugin's `lil` server's tools: in your sessions, and in
 /// Engine A (AI-110).
@@ -1346,12 +1370,139 @@ async fn claude_rules_check(store: &Store, tools: &[ToolDescriptor], write: bool
                 why: "it is not a JSON object with permissions lists".to_string(),
             })
     };
-    match store.edit_text(&rel, &edit).await {
+    // AI-114's file: the one path the doctor writes as you (CORE-040; P4b-R29).
+    match store.edit_text(&rel, &edit, Writer::Doctor).await {
         Ok(_) => DoctorCheck::new(ID, FIXED, format!("added to {CLAUDE_SETTINGS}: {counted}")),
         Err(e) => DoctorCheck::new(
             ID,
             PROBLEM,
             format!("{CLAUDE_SETTINGS} can't be written: {e} — run lil doctor again"),
         ),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Instruction files (CORE-040).
+// ---------------------------------------------------------------------------------------------
+
+/// The most paths `instruction.files` names; the rest are counted.
+const INSTRUCTION_LIST_MAX: usize = 200;
+
+/// `instruction.workspace_folder` (module docs): `None` unless the workspace folder has an
+/// instruction-named component.
+fn instruction_folder_check(open: &OpenWorkspace) -> Option<DoctorCheck> {
+    let root = open.store.root();
+    instruction_component(root).map(|component| {
+        DoctorCheck::new(
+            "instruction.workspace_folder",
+            PROBLEM,
+            format!(
+                "the workspace folder {} is in \"{component}\", which Claude Code reads as \
+                 instructions or settings, so every file the suite writes in the workspace \
+                 lands there — move the workspace out of that folder (and register it again \
+                 with lil workspace use)",
+                root.display()
+            ),
+        )
+    })
+}
+
+/// `instruction.files` (module docs): `None` when the workspace has none.
+async fn instruction_check(open: &OpenWorkspace) -> Option<DoctorCheck> {
+    const ID: &str = "instruction.files";
+    let root = open.store.root().to_path_buf();
+    let found = tokio::task::spawn_blocking(move || instruction_paths(&root))
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+    match found {
+        Ok(paths) => instruction_detail(&paths).map(|detail| DoctorCheck::new(ID, INFO, detail)),
+        Err(e) => Some(DoctorCheck::new(
+            ID,
+            SKIPPED,
+            format!("the files Claude Code loads as instructions couldn't be listed: {e}"),
+        )),
+    }
+}
+
+/// Every workspace-relative path under `root` with an instruction-named component, or the
+/// store's own name for one ([`names_instruction`]): files, links (never followed) and empty
+/// folders, sorted, except
+/// [`DOCTOR_EXEMPT_PATH`] and anything in a `.git` folder. A folder below the root that can't
+/// be read is logged and left out; the root itself is an error.
+fn instruction_paths(root: &Path) -> std::io::Result<Vec<String>> {
+    let mut found = Vec::new();
+    let mut folders = vec![(String::new(), root.to_path_buf(), false)];
+    while let Some((prefix, folder, inside)) = folders.pop() {
+        let entries = match std::fs::read_dir(lil_platform::fs::long_path(&folder)) {
+            Ok(entries) => entries,
+            Err(e) if prefix.is_empty() => return Err(e),
+            Err(e) => {
+                tracing::warn!(folder = %prefix, error = %e, "a folder can't be read for instruction files");
+                continue;
+            }
+        };
+        let mut empty = true;
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            empty = false;
+            let own = entry.file_name().to_string_lossy().into_owned();
+            if own.eq_ignore_ascii_case(".git") {
+                continue;
+            }
+            let rel = format!("{prefix}{own}");
+            let here = inside || names_instruction(&own);
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => {
+                    folders.push((format!("{rel}/"), folder.join(entry.file_name()), here));
+                }
+                _ if here && path_key(&rel) != path_key(DOCTOR_EXEMPT_PATH) => found.push(rel),
+                _ => {}
+            }
+        }
+        if empty && inside {
+            found.push(prefix.trim_end_matches('/').to_string());
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// `instruction.files`'s detail for `paths`: `None` for none; at most
+/// [`INSTRUCTION_LIST_MAX`] named, then "and N more".
+fn instruction_detail(paths: &[String]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let shown = paths.len().min(INSTRUCTION_LIST_MAX);
+    let mut detail = format!(
+        "{} path(s) Claude Code loads as instructions or settings: {}",
+        paths.len(),
+        paths[..shown].join(", ")
+    );
+    if paths.len() > shown {
+        detail.push_str(&format!(", and {} more", paths.len() - shown));
+    }
+    Some(detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test] // spec: CORE-040
+    fn instruction_detail_names_at_most_200() {
+        assert_eq!(instruction_detail(&[]), None);
+        let two = ["CLAUDE.md".to_string(), "notes/.mcp.json".to_string()];
+        assert_eq!(
+            instruction_detail(&two).as_deref(),
+            Some(
+                "2 path(s) Claude Code loads as instructions or settings: CLAUDE.md, notes/.mcp.json"
+            )
+        );
+        let many: Vec<String> = (0..203).map(|i| format!("p{i:03}/CLAUDE.md")).collect();
+        let detail = instruction_detail(&many).unwrap();
+        assert!(detail.starts_with("203 path(s) "), "{detail}");
+        assert!(detail.contains("p199/CLAUDE.md, and 3 more"), "{detail}");
+        assert!(!detail.contains("p200/"), "{detail}");
     }
 }

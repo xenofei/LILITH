@@ -78,7 +78,7 @@ use super::redirects::{Redirect, append_redirect, parse_name};
 use super::resolve::Resolver;
 use crate::index::repair::{RepairKind, agrees, claim, uuid_key};
 use crate::index::{AssetRow, Index, OnDisk, Scope, asset_folder_on_disk};
-use crate::store::{Store, StoreError, WsPath};
+use crate::store::{Store, StoreError, Writer, WsPath};
 
 /// `(project, asset_id)`.
 type Name = (String, String);
@@ -400,7 +400,7 @@ async fn rename_manifest(store: &Store, row: &AssetRow) -> Result<WsPath, ErrorB
     let (canonical, renamed) = canonical_manifest(row)?;
     if renamed {
         store
-            .rename_new(&row.manifest, &canonical)
+            .rename_new(&row.manifest, &canonical, Writer::Other)
             .await
             .map_err(|e| store_error(&e))?;
     }
@@ -638,7 +638,7 @@ pub async fn accept_move(
         }
     };
     store
-        .edit_manifest(&rel, &edit)
+        .edit_manifest(&rel, &edit, Writer::Other)
         .await
         .map_err(|e| store_error(&e))?;
     // The old place is now known to be a folder the move left behind: the index drops it,
@@ -755,7 +755,7 @@ pub async fn restored_as(
     };
     if !has(&canonical).await && has(&old_file).await {
         store
-            .rename_new(&old_file, &canonical)
+            .rename_new(&old_file, &canonical, Writer::Other)
             .await
             .map_err(|e| store_error(&e))?;
     }
@@ -767,7 +767,7 @@ pub async fn restored_as(
         Ok(())
     };
     store
-        .edit_manifest(&canonical, &edit)
+        .edit_manifest(&canonical, &edit, Writer::Other)
         .await
         .map_err(|e| store_error(&e))?;
     index
@@ -849,7 +849,7 @@ pub async fn make_independent(
         Ok(())
     };
     store
-        .edit_manifest(&rel, &edit)
+        .edit_manifest(&rel, &edit, Writer::Other)
         .await
         .map_err(|e| store_error(&e))?;
     Ok(fresh)

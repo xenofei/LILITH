@@ -21,10 +21,15 @@
 //! 1. The path is made absolute and passed through `check_workspace` before anything is
 //!    created (QA-040), then created (`fsops::ensure_dir`), canonicalised and checked again (a
 //!    junction or a short name can lead elsewhere). A refusal at the second check (or a failure
-//!    between the two) removes the folder this call made, if it is still empty
-//!    (`discard_new_folder`); the fail point `workspace.after_create` marks the window.
-//! 2. `workspace.path_invalid`: a file, the install folder or a folder inside it (ARCH-094,
-//!    [`refuse_inside`]), or a folder inside another registered workspace.
+//!    between the two) removes every folder this call made, deepest first, while it is empty
+//!    (`discard_new_folders`); the fail point `workspace.after_create` marks the window.
+//! 2. `workspace.path_invalid`: a folder with a component Claude Code loads as instructions
+//!    or settings (`.claude`, `CLAUDE*.md`, `AGENTS.md`, `.mcp.json`; CORE-040), each
+//!    component compared as Win32 opens it (cut at `:`, without trailing dots and spaces), as
+//!    given (before anything is made) and in its long form, for every caller
+//!    (`data.reason: "instruction_surface"`, `data.path`, `data.component`); a file, the
+//!    install folder or a folder inside it (ARCH-094, [`refuse_inside`]), or a folder inside
+//!    another registered workspace.
 //! 3. A folder that holds a workspace file (`names::workspace_file_in`: `lilith.yaml`, or the
 //!    legacy one, R4) is registered only (`created: false`); nothing
 //!    is written in it.
@@ -40,7 +45,8 @@
 //! workspace is created and served as one without stable IDs.
 //!
 //! **`workspace.set_default`:** the folder must hold a workspace file (`lilith.yaml`, or the
-//! legacy one). It is registered as the default, the hub re-reads the default,
+//! legacy one), and is refused like `workspace.create`'s under an instruction-named component
+//! (as given and in its long form). It is registered as the default, the hub re-reads the default,
 //! `{kind: "default_changed", id, path}` goes out on the `workspace` topic, and the old default
 //! is let go of: it closes once no call holds it.
 
@@ -63,7 +69,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::registry::{CallCtx, Registry, typed_tool};
-use crate::store::{StoreError, WsPath, fsops, register_workspace};
+use crate::store::{StoreError, Writer, WsPath, fsops, instruction_component, register_workspace};
 use crate::workspace::{Access, WorkspaceHub, WorkspaceRef};
 
 /// The LILITH module of every product tool: always available, never filtered (CORE-058).
@@ -393,6 +399,27 @@ fn path_invalid(path: &str, why: &str, trace_id: &str) -> ErrorBody {
     error
 }
 
+/// `workspace.path_invalid` (`data.reason: "instruction_surface"`) for a folder `path` (as
+/// given) whose form `checked` has a component Claude Code loads as instructions or settings:
+/// everything the suite writes in the workspace would land under it (CORE-040). `None` for
+/// any other folder. Refused for every caller, the app's included.
+fn instruction_refusal(path: &str, checked: &Path, trace_id: &str) -> Option<ErrorBody> {
+    let component = instruction_component(checked)?;
+    let mut error = path_invalid(
+        path,
+        &format!(
+            "its folder \"{component}\" is one Claude Code loads as instructions or settings, \
+             so nothing the suite writes may go there"
+        ),
+        trace_id,
+    );
+    if let Some(serde_json::Value::Object(data)) = error.data.as_mut() {
+        data.insert("reason".into(), json!("instruction_surface"));
+        data.insert("component".into(), json!(component));
+    }
+    Some(error)
+}
+
 /// `path` made absolute (relative paths are taken from the core's folder).
 fn absolute(path: &str, trace_id: &str) -> Result<PathBuf, ErrorBody> {
     if path.trim().is_empty() {
@@ -544,30 +571,43 @@ async fn write_layout(
     };
     let project = new_project_yaml(SKETCHBOOK, "Sketchbook", "media", &today);
     store
-        .edit_text(&rel("projects/sketchbook/project.yaml"), &keep_or(project))
+        .edit_text(
+            &rel("projects/sketchbook/project.yaml"),
+            &keep_or(project),
+            Writer::Other,
+        )
         .await
         .map_err(error)?;
     let progress = PROGRESS_TEMPLATE.replace("<name>", "Sketchbook");
     store
-        .edit_text(&rel("projects/sketchbook/progress.md"), &keep_or(progress))
+        .edit_text(
+            &rel("projects/sketchbook/progress.md"),
+            &keep_or(progress),
+            Writer::Other,
+        )
         .await
         .map_err(error)?;
     store
-        .edit_text(&rel(".gitignore"), &|current| {
-            Ok(with_lines(current, &GITIGNORE_ENTRIES))
-        })
+        .edit_text(
+            &rel(".gitignore"),
+            &|current| Ok(with_lines(current, &GITIGNORE_ENTRIES)),
+            Writer::Other,
+        )
         .await
         .map_err(error)?;
     store
-        .edit_text(&rel(".gitattributes"), &|current| {
-            Ok(with_lines(current, &[GITATTRIBUTES_ENTRY]))
-        })
+        .edit_text(
+            &rel(".gitattributes"),
+            &|current| Ok(with_lines(current, &[GITATTRIBUTES_ENTRY])),
+            Writer::Other,
+        )
         .await
         .map_err(error)?;
     store
         .edit_text(
             &rel(WORKSPACE_FILE),
             &keep_or(new_workspace_yaml(name, &today)),
+            Writer::Other,
         )
         .await
         .map_err(error)?;
@@ -604,14 +644,26 @@ async fn close_unless_default(t: &Tools, ws: &WorkspaceRef) {
     }
 }
 
-/// Takes back the folder `workspace.create` made when a later check refuses the call. Only a
-/// folder the call made (`existed` is false) and only while it is empty: `RemoveDirectoryW`
-/// refuses one that isn't, so nothing is ever deleted (CORE-110). Parents that `ensure_dir`
-/// made stay. A link at the path is removed as a link (`RemoveDirectoryW` never follows it),
-/// never its target. Best effort.
-fn discard_new_folder(path: &Path, existed: bool) {
-    if !existed {
-        let _ = fsops::remove_empty_dir(path);
+/// The folders `ensure_dir` will make for `path`: `path` and each parent that isn't there,
+/// deepest first. Only `NotFound` says a folder is missing; any other answer counts as there,
+/// so the cleanup never removes what it can't be sure the call made.
+fn missing_folders(path: &Path) -> Vec<PathBuf> {
+    path.ancestors()
+        .take_while(|p| {
+            !p.as_os_str().is_empty()
+                && matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .map(Path::to_path_buf)
+        .collect()
+}
+
+/// Takes back the folders `workspace.create` made (`made`, deepest first) when a later check
+/// refuses the call. Each only while it is empty: `RemoveDirectoryW` refuses one that isn't,
+/// so nothing is ever deleted (CORE-110). A link at a path is removed as a link
+/// (`RemoveDirectoryW` never follows it), never its target. Best effort.
+fn discard_new_folders(made: &[PathBuf]) {
+    for folder in made {
+        let _ = fsops::remove_empty_dir(folder);
     }
 }
 
@@ -626,19 +678,18 @@ async fn create(
     let abs = absolute(&args.path, trace_id)?;
     check_workspace(&abs);
     // 2.
+    if let Some(e) = instruction_refusal(&args.path, &abs, trace_id) {
+        return Err(e);
+    }
     if let Some(why) = refusal(&abs, &t.env) {
         return Err(path_invalid(&args.path, &why, trace_id));
     }
     let dir = abs.clone();
-    // Only `NotFound` says the call makes the folder; any other answer counts as "existed", so
-    // the cleanup never removes what it can't be sure it made.
-    let existed = {
+    let made = {
         let probe = abs.clone();
-        tokio::task::spawn_blocking(move || {
-            !matches!(std::fs::metadata(&probe), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-        })
-        .await
-        .unwrap_or(true)
+        tokio::task::spawn_blocking(move || missing_folders(&probe))
+            .await
+            .unwrap_or_default()
     };
     tokio::task::spawn_blocking(move || fsops::ensure_dir(&dir))
         .await
@@ -667,12 +718,17 @@ async fn create(
     let ws = match ws {
         Ok(ws) => ws,
         Err(e) => {
-            discard_new_folder(&abs, existed);
+            discard_new_folders(&made);
             return Err(e);
         }
     };
+    // The long form too: an 8.3 short name (`CLAUDE~1`) is only told apart by it.
+    if let Some(e) = instruction_refusal(&args.path, &ws.path, trace_id) {
+        discard_new_folders(&made);
+        return Err(e);
+    }
     if let Some(why) = refusal(&ws.path, &t.env) {
-        discard_new_folder(&abs, existed);
+        discard_new_folders(&made);
         return Err(path_invalid(&args.path, &why, trace_id));
     }
     let warnings = volume_warnings(t.probe.as_ref(), &ws.path);
@@ -733,6 +789,9 @@ async fn set_default(
     let trace_id = ctx.trace_id.as_str();
     let abs = absolute(&args.path, trace_id)?;
     check_workspace(&abs);
+    if let Some(e) = instruction_refusal(&args.path, &abs, trace_id) {
+        return Err(e);
+    }
     if workspace_file_in(&abs).is_none() {
         return Err(path_invalid(
             &args.path,
@@ -741,6 +800,9 @@ async fn set_default(
         ));
     }
     let ws = resolve(&abs, &args.path, trace_id)?;
+    if let Some(e) = instruction_refusal(&args.path, &ws.path, trace_id) {
+        return Err(e);
+    }
     t.hub.refresh_default();
     let old = t.hub.default_ref();
     register_workspace(&t.env, &ws.path, true, t.hub.failpoints())

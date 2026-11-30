@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use lil_core::state::{PRUNE_DONE_SQL, StateDb, StateScope};
 use lil_core::store::{
-    Expect, FailPoints, Phase, Step, Store, StoreError, WsPath, armed, fsops, lfs_pointer_oid,
-    next_step,
+    CommitOp, Expect, FailPoints, ManifestEdit, OutputMove, Phase, SealRequest, Step, Store,
+    StoreError, Writer, WsPath, armed, fsops, lfs_pointer_oid, next_step,
 };
 use lil_platform::fs::{
     FileIdentity, PLACEHOLDER_ATTRIBUTES, Probe, RetryClass, Share, SystemProbe, VolumeInfo,
@@ -136,7 +136,7 @@ fn sha(bytes: &[u8]) -> String {
 /// A write of `text` that must succeed.
 async fn put(store: &Store, rel: &str, text: &str, expect: Expect) {
     store
-        .write(&p(rel), text.as_bytes().to_vec(), expect)
+        .write(&p(rel), text.as_bytes().to_vec(), expect, Writer::Other)
         .await
         .unwrap_or_else(|e| panic!("writing {rel}: {e}"));
 }
@@ -201,7 +201,12 @@ async fn new_file_write_records_generated_hash() {
     let ws = workspace();
     let store = ws.plain();
     let written = store
-        .write(&p("notes/a.txt"), b"core".to_vec(), Expect::New)
+        .write(
+            &p("notes/a.txt"),
+            b"core".to_vec(),
+            Expect::New,
+            Writer::Other,
+        )
         .await
         .expect("a new file");
     assert_eq!(written.path.as_str(), "notes/a.txt");
@@ -217,7 +222,12 @@ async fn new_file_write_records_generated_hash() {
 
     // The next generation replaces it; the generated hash follows.
     let second = store
-        .write(&p("notes/a.txt"), b"core 2".to_vec(), Expect::Generated)
+        .write(
+            &p("notes/a.txt"),
+            b"core 2".to_vec(),
+            Expect::Generated,
+            Writer::Other,
+        )
         .await
         .expect("a generated file is the core's to replace");
     assert_eq!(ws.read("notes/a.txt"), b"core 2");
@@ -241,7 +251,12 @@ async fn full_write_over_outside_edit_is_hash_conflict() {
     write_file(&ws.file("notes/a.txt"), b"mine");
 
     let result = store
-        .write(&p("notes/a.txt"), b"core 2".to_vec(), Expect::Generated)
+        .write(
+            &p("notes/a.txt"),
+            b"core 2".to_vec(),
+            Expect::Generated,
+            Writer::Other,
+        )
         .await;
     conflict_without_backup(result, "notes/a.txt");
     let by_hash = store
@@ -249,11 +264,17 @@ async fn full_write_over_outside_edit_is_hash_conflict() {
             &p("notes/a.txt"),
             b"core 2".to_vec(),
             Expect::Hash(sha(b"core")),
+            Writer::Other,
         )
         .await;
     conflict_without_backup(by_hash, "notes/a.txt");
     let as_new = store
-        .write(&p("notes/a.txt"), b"core 2".to_vec(), Expect::New)
+        .write(
+            &p("notes/a.txt"),
+            b"core 2".to_vec(),
+            Expect::New,
+            Writer::Other,
+        )
         .await;
     conflict_without_backup(as_new, "notes/a.txt");
     assert_eq!(
@@ -276,7 +297,12 @@ async fn edit_between_check_and_replace_puts_the_outside_version_back() {
     let store = ws.store(fp);
 
     let result = store
-        .write(&p("notes/a.txt"), b"v2".to_vec(), Expect::Generated)
+        .write(
+            &p("notes/a.txt"),
+            b"v2".to_vec(),
+            Expect::Generated,
+            Writer::Other,
+        )
         .await;
     conflict_without_backup(result, "notes/a.txt");
     assert_eq!(ws.read("notes/a.txt"), b"outside");
@@ -312,7 +338,12 @@ async fn put_back_held_past_budget_names_the_backup_and_recovers() {
         let store = store.clone();
         tokio::spawn(async move {
             store
-                .write(&p("notes/a.txt"), b"v2".to_vec(), Expect::Generated)
+                .write(
+                    &p("notes/a.txt"),
+                    b"v2".to_vec(),
+                    Expect::Generated,
+                    Writer::Other,
+                )
                 .await
         })
     };
@@ -389,7 +420,12 @@ async fn crash_after_replace_keeps_outside_edit_visible() {
     );
     let crashed = ws.store(fp);
     let result = crashed
-        .write(&p("notes/a.txt"), b"v2".to_vec(), Expect::Generated)
+        .write(
+            &p("notes/a.txt"),
+            b"v2".to_vec(),
+            Expect::Generated,
+            Writer::Other,
+        )
         .await;
     assert!(matches!(result, Err(StoreError::Io { .. })), "{result:?}");
     drop(crashed);
@@ -432,7 +468,12 @@ async fn crash_after_replace_does_not_flag_own_write_as_human_edit() {
         FailPoints::parse("store.after_replace=io").unwrap(),
     ));
     let result = crashed
-        .write(&p("notes/a.txt"), b"v2".to_vec(), Expect::Generated)
+        .write(
+            &p("notes/a.txt"),
+            b"v2".to_vec(),
+            Expect::Generated,
+            Writer::Other,
+        )
         .await;
     assert!(matches!(result, Err(StoreError::Io { .. })), "{result:?}");
     drop(crashed);
@@ -470,7 +511,12 @@ async fn expect_generated_without_a_row_is_conflict_or_new() {
     let store = ws.plain();
     write_file(&ws.file("notes/hand.txt"), b"by hand");
     let result = store
-        .write(&p("notes/hand.txt"), b"core".to_vec(), Expect::Generated)
+        .write(
+            &p("notes/hand.txt"),
+            b"core".to_vec(),
+            Expect::Generated,
+            Writer::Other,
+        )
         .await;
     conflict_without_backup(result, "notes/hand.txt");
     assert_eq!(ws.read("notes/hand.txt"), b"by hand");
@@ -534,12 +580,16 @@ async fn cloud_only_target_is_a_conflict_and_never_read() {
         Expect::New,
         Expect::Hash(sha(b"{\"asset_id\":\"a\"}\n")),
     ] {
-        let result = store.write(&rel, b"x".to_vec(), expect.clone()).await;
+        let result = store
+            .write(&rel, b"x".to_vec(), expect.clone(), Writer::Other)
+            .await;
         cloud_only_conflict(result, "notes/cloud.json");
     }
-    let manifest = store.edit_manifest(&rel, &|_| Ok(())).await;
+    let manifest = store.edit_manifest(&rel, &|_| Ok(()), Writer::Other).await;
     cloud_only_conflict(manifest, "notes/cloud.json");
-    let text = store.edit_text(&rel, &|t| Ok(format!("{t}x"))).await;
+    let text = store
+        .edit_text(&rel, &|t| Ok(format!("{t}x")), Writer::Other)
+        .await;
     cloud_only_conflict(text, "notes/cloud.json");
     let read = store.read(&rel).await;
     let Err(e @ StoreError::Io { .. }) = &read else {
@@ -586,7 +636,12 @@ async fn crash_during_put_back_keeps_the_outside_edit() {
         );
         let crashed = ws.store(fp);
         let result = crashed
-            .write(&p("notes/a.txt"), b"v2".to_vec(), Expect::Generated)
+            .write(
+                &p("notes/a.txt"),
+                b"v2".to_vec(),
+                Expect::Generated,
+                Writer::Other,
+            )
             .await;
         assert!(
             matches!(result, Err(StoreError::HashConflict { .. })),
@@ -652,7 +707,12 @@ async fn held_target_is_retried_until_released() {
         let store = store.clone();
         tokio::spawn(async move {
             store
-                .write(&p("notes/a.txt"), b"v2".to_vec(), Expect::Generated)
+                .write(
+                    &p("notes/a.txt"),
+                    b"v2".to_vec(),
+                    Expect::Generated,
+                    Writer::Other,
+                )
                 .await
         })
     };
@@ -691,7 +751,12 @@ async fn target_held_past_budget_fails_with_store_busy_and_no_temp() {
         let store = store.clone();
         tokio::spawn(async move {
             store
-                .write(&p("notes/a.txt"), b"v2".to_vec(), Expect::Generated)
+                .write(
+                    &p("notes/a.txt"),
+                    b"v2".to_vec(),
+                    Expect::Generated,
+                    Writer::Other,
+                )
                 .await
         })
     };
@@ -740,6 +805,7 @@ async fn relative_path_over_180_chars_is_refused_before_any_write() {
             &p("projects/p/assets/a/v1.0.0/new/x.txt"),
             b"x".to_vec(),
             Expect::New,
+            Writer::Other,
         )
         .await;
     assert!(
@@ -803,13 +869,16 @@ async fn ledger_csv_and_sealed_folders_are_refused() {
                 &p(rel),
                 b"date,amount\n".to_vec(),
                 Expect::Hash(sha(ledger)),
+                Writer::Other,
             )
             .await;
         assert!(
             matches!(result, Err(StoreError::PathInvalid { .. })),
             "{result:?}"
         );
-        let edit = store.edit_text(&p(rel), &|t| Ok(format!("{t}x\n"))).await;
+        let edit = store
+            .edit_text(&p(rel), &|t| Ok(format!("{t}x\n")), Writer::Other)
+            .await;
         assert!(
             matches!(edit, Err(StoreError::PathInvalid { .. })),
             "{edit:?}"
@@ -821,7 +890,12 @@ async fn ledger_csv_and_sealed_folders_are_refused() {
         "projects/p/assets/a/V1.0.0/x.png",
     ] {
         let result = store
-            .write(&p(rel), b"new".to_vec(), Expect::Hash(sha(b"sealed")))
+            .write(
+                &p(rel),
+                b"new".to_vec(),
+                Expect::Hash(sha(b"sealed")),
+                Writer::Other,
+            )
             .await;
         let err = result.expect_err(rel);
         assert_eq!(err.to_error("t").code, "store.path_invalid", "{rel}");
@@ -843,7 +917,12 @@ async fn replace_falls_back_to_two_renames_where_unsupported() {
         FailPoints::parse("store.replace=unsupported").unwrap(),
     ));
     let written = store
-        .write(&p("notes/a.txt"), b"v2".to_vec(), Expect::Generated)
+        .write(
+            &p("notes/a.txt"),
+            b"v2".to_vec(),
+            Expect::Generated,
+            Writer::Other,
+        )
         .await
         .expect("the two-rename fallback");
     assert_eq!(ws.read("notes/a.txt"), b"v2");
@@ -869,7 +948,12 @@ async fn fallback_crash_between_renames_is_restored_by_recover() {
     );
     let crashed = ws.store(fp);
     let result = crashed
-        .write(&p("notes/a.txt"), b"v2".to_vec(), Expect::Generated)
+        .write(
+            &p("notes/a.txt"),
+            b"v2".to_vec(),
+            Expect::Generated,
+            Writer::Other,
+        )
         .await;
     assert!(matches!(result, Err(StoreError::Io { .. })), "{result:?}");
     drop(crashed);
@@ -925,7 +1009,12 @@ async fn fallback_second_rename_never_replaces_a_new_outside_file() {
         };
         let result = ws
             .store(fp)
-            .write(&p("notes/a.txt"), b"v2".to_vec(), Expect::Generated)
+            .write(
+                &p("notes/a.txt"),
+                b"v2".to_vec(),
+                Expect::Generated,
+                Writer::Other,
+            )
             .await;
         let Err(StoreError::HashConflict {
             backup: None,
@@ -1020,7 +1109,12 @@ async fn new_target_created_by_an_outside_writer_is_hash_conflict() {
     );
     let result = ws
         .store(fp)
-        .write(&p("notes/new.txt"), b"core".to_vec(), Expect::New)
+        .write(
+            &p("notes/new.txt"),
+            b"core".to_vec(),
+            Expect::New,
+            Writer::Other,
+        )
         .await;
     conflict_without_backup(result, "notes/new.txt");
     assert_eq!(ws.read("notes/new.txt"), b"outside");
@@ -1037,7 +1131,12 @@ async fn disk_full_leaves_no_temp_and_the_target_unchanged() {
         FailPoints::parse("store.write_temp=disk_full").unwrap(),
     ));
     let result = store
-        .write(&p("notes/a.txt"), b"v2".to_vec(), Expect::Generated)
+        .write(
+            &p("notes/a.txt"),
+            b"v2".to_vec(),
+            Expect::Generated,
+            Writer::Other,
+        )
         .await;
     assert!(
         matches!(&result, Err(StoreError::DiskFull(path)) if path.as_str() == "notes/a.txt"),
@@ -1046,7 +1145,12 @@ async fn disk_full_leaves_no_temp_and_the_target_unchanged() {
     assert_eq!(result.unwrap_err().to_error("t").code, "store.disk_full");
     assert_eq!(ws.read("notes/a.txt"), b"v1");
     let fresh = store
-        .write(&p("notes/b.txt"), b"v2".to_vec(), Expect::New)
+        .write(
+            &p("notes/b.txt"),
+            b"v2".to_vec(),
+            Expect::New,
+            Writer::Other,
+        )
         .await;
     assert!(matches!(fresh, Err(StoreError::DiskFull(_))), "{fresh:?}");
     assert_eq!(ws.names("notes"), ["a.txt"], "no temp file stays");
@@ -1079,7 +1183,12 @@ async fn lfs_pointer_compares_by_oid() {
     write_file(&ws.file("art/b.png"), other.as_bytes());
     ws.state.set_generated("art/b.png", &real, 0).await.unwrap();
     let result = store
-        .write(&p("art/b.png"), b"x".to_vec(), Expect::Generated)
+        .write(
+            &p("art/b.png"),
+            b"x".to_vec(),
+            Expect::Generated,
+            Writer::Other,
+        )
         .await;
     conflict_without_backup(result, "art/b.png");
 }
@@ -1114,11 +1223,15 @@ async fn manifest_edit_rereads_and_reapplies_after_an_outside_change() {
     let store = ws.store(fp);
     let calls = AtomicUsize::new(0);
     let (manifest, written) = store
-        .edit_manifest(&p(rel), &|m: &mut Manifest| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            m.push("log", serde_json::json!("edited"))
-                .map_err(|e| StoreError::manifest_edit(&p(rel), &e))
-        })
+        .edit_manifest(
+            &p(rel),
+            &|m: &mut Manifest| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                m.push("log", serde_json::json!("edited"))
+                    .map_err(|e| StoreError::manifest_edit(&p(rel), &e))
+            },
+            Writer::Other,
+        )
         .await
         .expect("the edit after re-reading");
     assert_eq!(
@@ -1147,7 +1260,9 @@ async fn invalid_manifest_is_needs_repair_and_untouched() {
     let store = ws.plain();
     let rel = "projects/p/assets/a/a.manifest.json";
     write_file(&ws.file(rel), b"{ not json");
-    let result = store.edit_manifest(&p(rel), &|_| Ok(())).await;
+    let result = store
+        .edit_manifest(&p(rel), &|_| Ok(()), Writer::Other)
+        .await;
     assert!(
         matches!(&result, Err(StoreError::NeedsRepair(path)) if path.as_str() == rel),
         "{result:?}"
@@ -1162,10 +1277,14 @@ async fn invalid_manifest_is_needs_repair_and_untouched() {
     let text = b"{\n  \"asset_id\": \"a\",\n  \"human_edits\": \"oops\"\n}\n";
     write_file(&ws.file(rel), text);
     let result = store
-        .edit_manifest(&p(rel), &|m: &mut Manifest| {
-            m.push("human_edits", serde_json::json!({"path": "x"}))
-                .map_err(|e| StoreError::manifest_edit(&p(rel), &e))
-        })
+        .edit_manifest(
+            &p(rel),
+            &|m: &mut Manifest| {
+                m.push("human_edits", serde_json::json!({"path": "x"}))
+                    .map_err(|e| StoreError::manifest_edit(&p(rel), &e))
+            },
+            Writer::Other,
+        )
         .await;
     assert!(
         matches!(result, Err(StoreError::NeedsRepair(_))),
@@ -1206,7 +1325,7 @@ async fn yaml_edit_keeps_comments_and_is_hash_checked() {
         value: "paused".to_string(),
     };
     store
-        .edit_yaml(&p(rel), &[edit])
+        .edit_yaml(&p(rel), &[edit], Writer::Other)
         .await
         .expect("the YAML edit");
     assert_eq!(
@@ -1218,7 +1337,10 @@ async fn yaml_edit_keeps_comments_and_is_hash_checked() {
         path: vec!["missing".to_string(), "deeper".to_string()],
         value: "x".to_string(),
     };
-    let refused = ws.plain().edit_yaml(&p(rel), &[nested]).await;
+    let refused = ws
+        .plain()
+        .edit_yaml(&p(rel), &[nested], Writer::Other)
+        .await;
     let err = refused.expect_err("a missing nested key");
     assert_eq!(err.to_error("t").code, "yaml.unsupported_edit");
     assert_eq!(ws.names("projects/p"), ["project.yaml"]);
@@ -1530,7 +1652,12 @@ async fn second_outside_save_during_put_back_is_kept_visibly() {
         );
         let result = ws
             .store(fp)
-            .write(&p("notes/a.txt"), b"v2".to_vec(), Expect::Generated)
+            .write(
+                &p("notes/a.txt"),
+                b"v2".to_vec(),
+                Expect::Generated,
+                Writer::Other,
+            )
             .await;
         let Err(StoreError::HashConflict {
             backup: None,
@@ -1585,7 +1712,12 @@ async fn stopped_between_renames(ws: &Ws) -> StoreError {
     );
     let err = ws
         .store(fp)
-        .write(&p("notes/a.txt"), b"v2".to_vec(), Expect::Generated)
+        .write(
+            &p("notes/a.txt"),
+            b"v2".to_vec(),
+            Expect::Generated,
+            Writer::Other,
+        )
         .await
         .expect_err("the write stops");
     assert!(!ws.file("notes/a.txt").exists());
@@ -1614,7 +1746,11 @@ async fn read_after_a_stopped_swap_resolves_the_backup() {
     let ws = workspace();
     stopped_between_renames(&ws).await;
     ws.plain()
-        .edit_text(&p("notes/a.txt"), &|t| Ok(format!("{t}+edit")))
+        .edit_text(
+            &p("notes/a.txt"),
+            &|t| Ok(format!("{t}+edit")),
+            Writer::Other,
+        )
         .await
         .expect("the edit");
     assert_eq!(ws.read("notes/a.txt"), b"v1+edit");
@@ -1680,7 +1816,12 @@ async fn short_names_are_checked_by_their_long_form_and_fail_closed() {
         "PROJEC~1/p/assets/a/v1.0.0/new.png",
     ] {
         let result = short
-            .write(&p(rel), b"new".to_vec(), Expect::Hash(sha(b"sealed")))
+            .write(
+                &p(rel),
+                b"new".to_vec(),
+                Expect::Hash(sha(b"sealed")),
+                Writer::Other,
+            )
             .await;
         assert!(
             matches!(result, Err(StoreError::PathInvalid { .. })),
@@ -1698,6 +1839,7 @@ async fn short_names_are_checked_by_their_long_form_and_fail_closed() {
             &p("notes/a.txt"),
             b"x".to_vec(),
             Expect::Hash(sha(b"plain")),
+            Writer::Other,
         )
         .await;
     assert!(
@@ -1731,7 +1873,12 @@ async fn another_spelling_finds_the_generated_and_pending_rows() {
         FailPoints::parse("store.after_replace=io").unwrap(),
     ));
     let result = crashed
-        .write(&p("notes/a.txt"), b"v3".to_vec(), Expect::Generated)
+        .write(
+            &p("notes/a.txt"),
+            b"v3".to_vec(),
+            Expect::Generated,
+            Writer::Other,
+        )
         .await;
     assert!(matches!(result, Err(StoreError::Io { .. })), "{result:?}");
     let pending = ws
@@ -1774,7 +1921,12 @@ async fn unchecked_backup_is_named_and_left_for_recovery() {
     );
     let result = ws
         .store(fp)
-        .write(&p("notes/a.txt"), b"v2".to_vec(), Expect::Generated)
+        .write(
+            &p("notes/a.txt"),
+            b"v2".to_vec(),
+            Expect::Generated,
+            Writer::Other,
+        )
         .await;
     let Err(StoreError::HashConflict {
         backup: Some(backup),
@@ -1836,6 +1988,7 @@ async fn link_targets_are_refused_and_never_followed() {
                 &p("notes/link.txt"),
                 b"core".to_vec(),
                 Expect::Hash(sha(b"real")),
+                Writer::Other,
             )
             .await;
         assert!(
@@ -1873,7 +2026,12 @@ async fn non_ascii_case_variant_finds_the_pending_row() {
     );
     let stopped = ws
         .store(fp)
-        .write(&p("notes/Ärger.txt"), b"v2".to_vec(), Expect::Generated)
+        .write(
+            &p("notes/Ärger.txt"),
+            b"v2".to_vec(),
+            Expect::Generated,
+            Writer::Other,
+        )
         .await;
     assert!(stopped.is_err());
     assert!(!ws.file("notes/Ärger.txt").exists());
@@ -1910,7 +2068,12 @@ async fn read_only_target_is_refused_on_both_paths() {
         make_read_only(&ws.file("notes/a.txt"));
         let result = ws
             .store(Arc::new(FailPoints::parse(spec).unwrap()))
-            .write(&p("notes/a.txt"), b"v2".to_vec(), Expect::Generated)
+            .write(
+                &p("notes/a.txt"),
+                b"v2".to_vec(),
+                Expect::Generated,
+                Writer::Other,
+            )
             .await;
         let Err(e @ StoreError::Io { .. }) = &result else {
             panic!("{spec:?}: a read-only target is store.io, got {result:?}");
@@ -1981,6 +2144,7 @@ async fn a_link_at_the_target_is_refused_at_the_hash_check() {
             &p("notes/link.txt"),
             b"core".to_vec(),
             Expect::Hash(sha(b"through the link")),
+            Writer::Other,
         )
         .await;
     let Err(e @ StoreError::PathInvalid { .. }) = &result else {
@@ -1993,7 +2157,11 @@ async fn a_link_at_the_target_is_refused_at_the_hash_check() {
     for refused in [
         store.read(&p("notes/link.txt")).await.map(drop),
         store
-            .edit_text(&p("notes/link.txt"), &|t| Ok(format!("{t}!")))
+            .edit_text(
+                &p("notes/link.txt"),
+                &|t| Ok(format!("{t}!")),
+                Writer::Other,
+            )
             .await
             .map(drop),
     ] {
@@ -2038,7 +2206,12 @@ async fn put_back_names_every_outside_version_it_sets_aside() {
     fp.on("store.put_back", outside_writer(target, "outside 3"));
     let result = ws
         .store(fp)
-        .write(&p("notes/a.txt"), b"v2".to_vec(), Expect::Generated)
+        .write(
+            &p("notes/a.txt"),
+            b"v2".to_vec(),
+            Expect::Generated,
+            Writer::Other,
+        )
         .await;
     let Err(StoreError::HashConflict {
         backup: None, kept, ..
@@ -2070,11 +2243,15 @@ async fn a_junction_at_the_target_is_refused_through_the_real_reparse_tag() {
     junction(&ws.file("notes/link"), &outside);
     let store = ws.plain();
     let rel = p("notes/link");
-    let write = store.write(&rel, b"core".to_vec(), Expect::New).await;
-    let generated = store.write(&rel, b"core".to_vec(), Expect::Generated).await;
+    let write = store
+        .write(&rel, b"core".to_vec(), Expect::New, Writer::Other)
+        .await;
+    let generated = store
+        .write(&rel, b"core".to_vec(), Expect::Generated, Writer::Other)
+        .await;
     let read = store.read(&rel).await.map(drop);
     let edit = store
-        .edit_text(&rel, &|t| Ok(format!("{t}!")))
+        .edit_text(&rel, &|t| Ok(format!("{t}!")), Writer::Other)
         .await
         .map(drop);
     for (what, result) in [
@@ -2173,7 +2350,12 @@ async fn recovery_never_deletes_a_backup_that_changed_after_its_hash() {
         FailPoints::parse("store.after_replace=io").unwrap(),
     ));
     let result = crashed
-        .write(&p("notes/a.txt"), b"v2".to_vec(), Expect::Generated)
+        .write(
+            &p("notes/a.txt"),
+            b"v2".to_vec(),
+            Expect::Generated,
+            Writer::Other,
+        )
         .await;
     assert!(matches!(result, Err(StoreError::Io { .. })), "{result:?}");
     drop(crashed);
@@ -2209,20 +2391,31 @@ async fn a_linked_folder_above_the_target_is_refused_for_every_write() {
     junction(&ws.file("projects/linked"), &outside);
     let store = ws.plain();
     let new = store
-        .write(&p("projects/linked/new.txt"), b"core".to_vec(), Expect::New)
+        .write(
+            &p("projects/linked/new.txt"),
+            b"core".to_vec(),
+            Expect::New,
+            Writer::Other,
+        )
         .await
         .map(drop);
     let edit = store
-        .edit_text(&p("projects/linked/progress.md"), &|t| {
-            Ok(format!("{t}- 2027-01-15: an entry\n"))
-        })
+        .edit_text(
+            &p("projects/linked/progress.md"),
+            &|t| Ok(format!("{t}- 2027-01-15: an entry\n")),
+            Writer::Other,
+        )
         .await
         .map(drop);
     let manifest = store
-        .edit_manifest(&p("projects/linked/assets/kite/kite.manifest.json"), &|m| {
-            m.set("status", serde_json::Value::from("planned"));
-            Ok(())
-        })
+        .edit_manifest(
+            &p("projects/linked/assets/kite/kite.manifest.json"),
+            &|m| {
+                m.set("status", serde_json::Value::from("planned"));
+                Ok(())
+            },
+            Writer::Other,
+        )
         .await
         .map(drop);
     for (what, result) in [("write", new), ("edit", edit), ("manifest edit", manifest)] {
@@ -2279,7 +2472,9 @@ async fn writes_resolve_short_alias_lock_entries() {
 
     // A file entry by its alias, written by the long name.
     manifest(json!([format!("prompts/{}", name(&short_file))]));
-    let written = store.write(&p(&file), b"over".to_vec(), over()).await;
+    let written = store
+        .write(&p(&file), b"over".to_vec(), over(), Writer::Other)
+        .await;
     assert!(
         matches!(&written, Err(StoreError::Locked(_))),
         "{written:?}"
@@ -2289,7 +2484,9 @@ async fn writes_resolve_short_alias_lock_entries() {
     // A folder entry by its alias, and a new file beneath it by the long name.
     manifest(json!([format!("{}/", name(&short_folder))]));
     let new = format!("{folder}/new.txt");
-    let written = store.write(&p(&new), b"new".to_vec(), Expect::New).await;
+    let written = store
+        .write(&p(&new), b"new".to_vec(), Expect::New, Writer::Other)
+        .await;
     assert!(
         matches!(&written, Err(StoreError::Locked(_))),
         "{written:?}"
@@ -2299,7 +2496,9 @@ async fn writes_resolve_short_alias_lock_entries() {
     // The reverse: a long-name entry, written by the alias.
     manifest(json!(["prompts/crane_prompt.txt"]));
     let alias = format!("{ASSET}/prompts/{}", name(&short_file));
-    let written = store.write(&p(&alias), b"over".to_vec(), over()).await;
+    let written = store
+        .write(&p(&alias), b"over".to_vec(), over(), Writer::Other)
+        .await;
     assert!(
         matches!(&written, Err(StoreError::Locked(_))),
         "{written:?}"
@@ -2312,6 +2511,7 @@ async fn writes_resolve_short_alias_lock_entries() {
             &p(&format!("{ASSET}/prompts/other.txt")),
             b"free".to_vec(),
             Expect::New,
+            Writer::Other,
         )
         .await
         .unwrap();
@@ -2345,7 +2545,11 @@ async fn git_gate_sees_index_lock_without_the_watcher() {
     let rel = WsPath::parse("notes/after.txt").unwrap();
     let waiting = {
         let (store, rel) = (store.clone(), rel.clone());
-        tokio::spawn(async move { store.write(&rel, b"after".to_vec(), Expect::New).await })
+        tokio::spawn(async move {
+            store
+                .write(&rel, b"after".to_vec(), Expect::New, Writer::Other)
+                .await
+        })
     };
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert!(
@@ -2362,4 +2566,833 @@ async fn git_gate_sees_index_lock_without_the_watcher() {
         .expect("the write goes on once the lock is gone");
     assert_eq!(written.path, rel);
     assert_eq!(std::fs::read(rel.abs(&root)).unwrap(), b"after");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Instruction-file names (CORE-040; P4b-R29).
+// ---------------------------------------------------------------------------------------------
+
+/// `store.path_invalid` with `data.reason: "instruction_surface"` and `data.path` = `path`.
+fn assert_instruction_refusal<T: std::fmt::Debug>(
+    got: Result<T, StoreError>,
+    path: &str,
+    what: &str,
+) {
+    let e = match got {
+        Err(e) => e,
+        Ok(v) => panic!("{what}: not refused: {v:?}"),
+    };
+    let body = e.to_error("t_1");
+    assert_eq!(body.code, "store.path_invalid", "{what}: {e:?}");
+    let data = body
+        .data
+        .unwrap_or_else(|| panic!("{what}: no data: {e:?}"));
+    assert_eq!(data["reason"], "instruction_surface", "{what}: {data}");
+    assert_eq!(data["path"], path, "{what}: {data}");
+}
+
+/// Single-component instruction names, in several cases.
+const INSTRUCTION_NAMES: [&str; 6] = [
+    "CLAUDE.md",
+    "claude.local.md",
+    "ClAuDe.Md",
+    "AGENTS.md",
+    ".Claude",
+    ".mcp.json",
+];
+
+/// Workspace paths with an instruction name in some component.
+const INSTRUCTION_PATHS: [&str; 6] = [
+    "notes/CLAUDE.md",
+    "notes/claude.local.md",
+    "ClAuDe.Md",
+    "notes/AGENTS.md",
+    "x/.Claude/y",
+    ".mcp.json",
+];
+
+const SEAL_PROJECT: &str = "sketchbook";
+const SEAL_ASSET: &str = "crane";
+const SEAL_DIR: &str = "projects/sketchbook/assets/crane";
+
+/// Writes `files` (names under `candidates/<run>/`, `/` for a `source/` file) as a run.
+fn seal_run(ws: &Ws, run: &str, files: &[&str]) {
+    for name in files {
+        write_file(
+            &ws.file(&format!("{SEAL_DIR}/candidates/{run}/{name}")),
+            format!("{run}/{name}").as_bytes(),
+        );
+    }
+}
+
+/// Seals `files` of run `run` as `version` under the asset's version lock, as `who`.
+async fn seal_as(
+    store: &Store,
+    run: &str,
+    version: &str,
+    files: &[&str],
+    who: Writer,
+) -> Result<lil_core::store::Sealed, StoreError> {
+    let guard = store
+        .version_lock(SEAL_PROJECT, SEAL_ASSET)
+        .lock_owned()
+        .await;
+    let req = SealRequest {
+        project: SEAL_PROJECT.to_string(),
+        asset_id: SEAL_ASSET.to_string(),
+        version: version.parse().unwrap(),
+        run_id: run.to_string(),
+        files: files.iter().map(|f| (*f).to_string()).collect(),
+        snapshot: Manifest::new(
+            SEAL_PROJECT,
+            SEAL_ASSET,
+            "image",
+            "00000000-0000-4000-8000-0000000000aa",
+        ),
+        expected: Default::default(),
+    };
+    store.seal(&guard, req, who).await
+}
+
+/// A file outside the workspace to stage.
+fn outside_file(ws: &Ws, name: &str) -> PathBuf {
+    let path = ws._env.root().join("outside").join(name);
+    write_file(&path, b"outside bytes");
+    path
+}
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn agent_writes_of_instruction_names_are_refused_in_any_case_and_component() {
+    let ws = workspace();
+    let store = ws.plain();
+    // A write, in any case and in any component.
+    for rel in INSTRUCTION_PATHS {
+        let got = store
+            .write(&p(rel), b"# rules\n".to_vec(), Expect::New, Writer::Other)
+            .await;
+        assert_instruction_refusal(got, rel, rel);
+        assert!(!ws.file(rel).exists(), "{rel} was written");
+    }
+    // A stage, as an agent's import stages its files.
+    let handle = store.staging_handle().await.unwrap();
+    for name in INSTRUCTION_NAMES {
+        let source = outside_file(&ws, "source.bin");
+        let got = store
+            .stage_copy(&handle, &source, name, Writer::Other)
+            .await;
+        let staged = format!(".lilith/staging/{}/{name}", handle.id);
+        assert_instruction_refusal(got, &staged, name);
+        assert!(!handle.dir.join(name).exists(), "{name} was staged");
+    }
+    // A seal of a run file with such a name, or of a `source/` holding one.
+    for (i, name) in INSTRUCTION_NAMES.iter().enumerate() {
+        let run = format!("r_{}", i + 1);
+        seal_run(&ws, &run, &["kite.png", name]);
+        let got = seal_as(&store, &run, "1.0.0", &["kite.png", name], Writer::Other).await;
+        assert_instruction_refusal(got, &format!("{SEAL_DIR}/v1.0.0/{name}"), name);
+        assert!(!ws.file(&format!("{SEAL_DIR}/v1.0.0")).exists(), "{name}");
+        assert!(
+            ws.file(&format!("{SEAL_DIR}/candidates/{run}/{name}"))
+                .exists(),
+            "{name} stays in its run"
+        );
+    }
+    seal_run(&ws, "r_src", &["kite.png", "source/.claude/settings.json"]);
+    let got = seal_as(&store, "r_src", "1.0.0", &["kite.png"], Writer::Other).await;
+    assert_instruction_refusal(
+        got,
+        &format!("{SEAL_DIR}/v1.0.0/source/.claude"),
+        "a source/ folder holding .claude",
+    );
+    assert!(!ws.file(&format!("{SEAL_DIR}/v1.0.0")).exists());
+    // A rename, at either end.
+    put(&store, "notes/plain.txt", "plain", Expect::New).await;
+    for rel in INSTRUCTION_PATHS {
+        let got = store
+            .rename_new(&p("notes/plain.txt"), &p(rel), Writer::Other)
+            .await;
+        assert_instruction_refusal(got, rel, rel);
+        assert!(ws.file("notes/plain.txt").exists(), "{rel}");
+    }
+    write_file(&ws.file("notes/AGENTS.md"), b"# outside\n");
+    let got = store
+        .rename_new(&p("notes/AGENTS.md"), &p("notes/agents.txt"), Writer::Other)
+        .await;
+    assert_instruction_refusal(got, "notes/AGENTS.md", "moving an instruction file away");
+    assert!(ws.file("notes/AGENTS.md").exists());
+    fsops::remove_file(&ws.file("notes/AGENTS.md")).unwrap();
+    // A restore, under such a name or of a folder that holds one.
+    let plain = store.trash(&p("notes/plain.txt"), "test").await.unwrap();
+    for name in INSTRUCTION_NAMES {
+        let got = store
+            .trash_restore_to(&plain.entry_id, Some(name), None, Writer::Other)
+            .await;
+        assert_instruction_refusal(got, &format!("notes/{name}"), name);
+        assert!(!ws.file(&format!("notes/{name}")).exists(), "{name}");
+    }
+    write_file(&ws.file("notes/dir/deeper/CLAUDE.md"), b"# outside\n");
+    let folder = store.trash(&p("notes/dir"), "test").await.unwrap();
+    let got = store
+        .trash_restore_to(&folder.entry_id, None, None, Writer::Other)
+        .await;
+    assert_instruction_refusal(
+        got,
+        "notes/dir/deeper/CLAUDE.md",
+        "a folder holding CLAUDE.md",
+    );
+    assert!(!ws.file("notes/dir").exists());
+    // Both entries stay in the trash: a plain name comes back for anyone, the folder for you.
+    store
+        .trash_restore_to(&plain.entry_id, None, None, Writer::Other)
+        .await
+        .expect("a plain name restores");
+    store
+        .trash_restore_to(&folder.entry_id, None, None, Writer::Owner)
+        .await
+        .expect("your own restore");
+    assert!(ws.file("notes/dir/deeper/CLAUDE.md").exists());
+    // Your own writes are never refused for a name.
+    for rel in INSTRUCTION_PATHS {
+        store
+            .write(&p(rel), b"# mine\n".to_vec(), Expect::New, Writer::Owner)
+            .await
+            .unwrap_or_else(|e| panic!("{rel}: {e:?}"));
+    }
+    let staged = store
+        .stage_copy(
+            &handle,
+            &outside_file(&ws, "s.bin"),
+            "CLAUDE.md",
+            Writer::Owner,
+        )
+        .await;
+    assert!(staged.is_ok(), "{staged:?}");
+    seal_run(&ws, "r_own", &["kite.png", "AGENTS.md"]);
+    let sealed = seal_as(
+        &store,
+        "r_own",
+        "1.0.0",
+        &["kite.png", "AGENTS.md"],
+        Writer::Owner,
+    )
+    .await;
+    assert!(sealed.is_ok(), "{sealed:?}");
+}
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn claude_notes_txt_and_agents_md_bak_are_allowed() {
+    let ws = workspace();
+    let store = ws.plain();
+    for rel in [
+        "notes/claude_notes.txt",
+        "notes/agents.md.bak",
+        "notes/xclaude.md",
+        "notes/.claude.bak/a.txt",
+        "notes/claude.txt",
+        "notes/my_agents.md",
+        "notes/.mcp.json.old",
+        "notes/mcp.json",
+        "notes/claude/a.md",
+    ] {
+        store
+            .write(&p(rel), b"fine".to_vec(), Expect::New, Writer::Other)
+            .await
+            .unwrap_or_else(|e| panic!("{rel}: {e:?}"));
+    }
+}
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn an_unscoped_core_write_of_claude_md_is_refused() {
+    // `Writer::Other`, the writer the core's own writes pass, is refused at a manifest edit, a
+    // text edit and a commit's manifest: the store has no scope that lets it through. (Job
+    // completions are covered in `tests/jobs.rs`.)
+    let ws = workspace();
+    let store = ws.plain();
+    let got = store
+        .edit_manifest(
+            &p("x/.claude/a.manifest.json"),
+            &|_: &mut Manifest| Ok(()),
+            Writer::Other,
+        )
+        .await;
+    assert_instruction_refusal(
+        got,
+        "x/.claude/a.manifest.json",
+        "a manifest edit in .claude",
+    );
+    let got = store
+        .edit_text(
+            &p("CLAUDE.md"),
+            &|t: &str| Ok(format!("{t}x\n")),
+            Writer::Other,
+        )
+        .await;
+    assert_instruction_refusal(got, "CLAUDE.md", "a text edit of CLAUDE.md");
+    let manifest_edit: ManifestEdit = Arc::new(|_: &mut Manifest| Ok(()));
+    let got = store
+        .commit(CommitOp {
+            outputs: Vec::new(),
+            moved: Vec::new(),
+            removed: Vec::new(),
+            manifest: Some((p("AGENTS.md"), manifest_edit)),
+            job_line: None,
+            progress: None,
+            who: Writer::Other,
+        })
+        .await;
+    assert_instruction_refusal(got.map(|r| r.outputs), "AGENTS.md", "a commit's manifest");
+    for rel in ["x", "CLAUDE.md", "AGENTS.md"] {
+        assert!(!ws.file(rel).exists(), "{rel}");
+    }
+}
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn agent_import_through_commit_is_refused() {
+    // A file staged under a plain name, committed to an instruction name: `commit`'s target
+    // check refuses it before anything moves.
+    let ws = workspace();
+    let store = ws.plain();
+    let handle = store.staging_handle().await.unwrap();
+    let (staged, _) = store
+        .stage_copy(&handle, &outside_file(&ws, "a.bin"), "a.bin", Writer::Other)
+        .await
+        .expect("a plain name stages");
+    let target = format!("{SEAL_DIR}/candidates/r_1/CLAUDE.md");
+    let got = store
+        .commit(CommitOp {
+            outputs: vec![OutputMove {
+                from: staged.clone(),
+                to: p(&target),
+            }],
+            moved: Vec::new(),
+            removed: Vec::new(),
+            manifest: None,
+            job_line: None,
+            progress: None,
+            who: Writer::Other,
+        })
+        .await;
+    assert_instruction_refusal(got.map(|r| r.outputs), &target, "an output named CLAUDE.md");
+    assert!(staged.exists(), "the staged file stays where it was");
+    assert!(!ws.file(&target).exists());
+}
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn edit_yaml_cannot_create_an_instruction_file_for_others() {
+    let ws = workspace();
+    let store = ws.plain();
+    let edit = lil_schema::YamlEdit::SetScalar {
+        path: vec!["model".to_string()],
+        value: "x".to_string(),
+    };
+    for rel in [".claude/rules.yaml", "notes/CLAUDE.md", "AGENTS.md"] {
+        let got = store
+            .edit_yaml(&p(rel), std::slice::from_ref(&edit), Writer::Other)
+            .await;
+        assert_instruction_refusal(got, rel, rel);
+        assert!(!ws.file(rel).exists(), "{rel}");
+    }
+    store
+        .edit_yaml(&p(".claude/rules.yaml"), &[edit], Writer::Owner)
+        .await
+        .expect("your own edit");
+    assert_eq!(ws.read(".claude/rules.yaml"), b"model: x\n");
+}
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn every_public_writer_runs_the_check() {
+    // Each public writer P4b-R29 lists, with `Writer::Other` and an instruction path. The
+    // crate-internal `_quiet` edits are what these edits and `commit` call.
+    let ws = workspace();
+    let store = ws.plain();
+    let rel = p("notes/CLAUDE.md");
+    let mut refusals: Vec<(&str, Result<(), StoreError>)> = Vec::new();
+    refusals.push((
+        "write",
+        store
+            .write(&rel, b"x".to_vec(), Expect::New, Writer::Other)
+            .await
+            .map(drop),
+    ));
+    refusals.push((
+        "edit_manifest",
+        store
+            .edit_manifest(&rel, &|_: &mut Manifest| Ok(()), Writer::Other)
+            .await
+            .map(drop),
+    ));
+    let yaml = lil_schema::YamlEdit::SetScalar {
+        path: vec!["a".to_string()],
+        value: "b".to_string(),
+    };
+    refusals.push((
+        "edit_yaml",
+        store
+            .edit_yaml(&rel, &[yaml], Writer::Other)
+            .await
+            .map(drop),
+    ));
+    refusals.push((
+        "edit_text",
+        store
+            .edit_text(&rel, &|_: &str| Ok("x".to_string()), Writer::Other)
+            .await
+            .map(drop),
+    ));
+    put(&store, "notes/a.txt", "a", Expect::New).await;
+    refusals.push((
+        "rename_new",
+        store
+            .rename_new(&p("notes/a.txt"), &rel, Writer::Other)
+            .await
+            .map(drop),
+    ));
+    let handle = store.staging_handle().await.unwrap();
+    let source = outside_file(&ws, "b.bin");
+    refusals.push((
+        "stage_copy",
+        store
+            .stage_copy(&handle, &source, "CLAUDE.md", Writer::Other)
+            .await
+            .map(drop),
+    ));
+    seal_run(&ws, "r_1", &["CLAUDE.md"]);
+    refusals.push((
+        "seal",
+        seal_as(&store, "r_1", "1.0.0", &["CLAUDE.md"], Writer::Other)
+            .await
+            .map(drop),
+    ));
+    let manifest_edit: ManifestEdit = Arc::new(|_: &mut Manifest| Ok(()));
+    refusals.push((
+        "commit",
+        store
+            .commit(CommitOp {
+                outputs: Vec::new(),
+                moved: Vec::new(),
+                removed: Vec::new(),
+                manifest: Some((rel.clone(), manifest_edit)),
+                job_line: None,
+                progress: None,
+                who: Writer::Other,
+            })
+            .await
+            .map(drop),
+    ));
+    let entry = store.trash(&p("notes/a.txt"), "test").await.unwrap();
+    refusals.push((
+        "trash_restore_to",
+        store
+            .trash_restore_to(&entry.entry_id, Some("CLAUDE.md"), None, Writer::Other)
+            .await
+            .map(drop),
+    ));
+    assert_eq!(refusals.len(), 9);
+    for (writer, got) in refusals {
+        let path = match writer {
+            "stage_copy" => format!(".lilith/staging/{}/CLAUDE.md", handle.id),
+            "seal" => format!("{SEAL_DIR}/v1.0.0/CLAUDE.md"),
+            _ => "notes/CLAUDE.md".to_string(),
+        };
+        assert_instruction_refusal(got, &path, writer);
+    }
+    assert!(!ws.file("notes/CLAUDE.md").exists());
+}
+
+#[tokio::test(start_paused = true)] // spec: CORE-040, CORE-037
+async fn trash_of_an_instruction_file_is_not_refused_by_the_name_check() {
+    let ws = workspace();
+    let store = ws.plain();
+    for rel in [
+        "CLAUDE.md",
+        "notes/AGENTS.md",
+        ".claude/settings.json",
+        ".mcp.json",
+    ] {
+        write_file(&ws.file(rel), b"# outside\n");
+        let record = store
+            .trash(&p(rel), "test")
+            .await
+            .unwrap_or_else(|e| panic!("{rel}: {e:?}"));
+        assert_eq!(record.original_path, rel);
+        assert!(!ws.file(rel).exists(), "{rel}");
+    }
+    write_file(&ws.file(".claude/agents/a.md"), b"# outside\n");
+    store
+        .trash(&p(".claude"), "test")
+        .await
+        .expect("a whole .claude folder moves to the trash");
+    assert!(!ws.file(".claude").exists());
+}
+
+#[tokio::test(start_paused = true)] // spec: CORE-040, AI-114
+async fn doctor_still_writes_its_settings_file() {
+    let ws = workspace();
+    let store = ws.plain();
+    store
+        .write(
+            &p(".claude/settings.json"),
+            b"{}\n".to_vec(),
+            Expect::New,
+            Writer::Doctor,
+        )
+        .await
+        .expect("the doctor's own file");
+    store
+        .edit_text(
+            &p(".CLAUDE/Settings.JSON"),
+            &|_: &str| Ok("{\"permissions\": {}}\n".to_string()),
+            Writer::Doctor,
+        )
+        .await
+        .expect("the same file by another spelling");
+    assert_eq!(ws.read(".claude/settings.json"), b"{\"permissions\": {}}\n");
+    for rel in [
+        "x/.claude/settings.json",
+        "CLAUDE.md",
+        ".claude/settings.local.json",
+        ".mcp.json",
+    ] {
+        let got = store
+            .write(&p(rel), b"{}\n".to_vec(), Expect::New, Writer::Doctor)
+            .await;
+        assert_instruction_refusal(got, rel, rel);
+        assert!(!ws.file(rel).exists(), "{rel}");
+    }
+    // Everyone but the doctor is refused at the doctor's own path.
+    let got = store
+        .edit_text(
+            &p(".claude/settings.json"),
+            &|_: &str| Ok("{}\n".to_string()),
+            Writer::Other,
+        )
+        .await;
+    assert_instruction_refusal(
+        got,
+        ".claude/settings.json",
+        "an agent at .claude/settings.json",
+    );
+}
+
+/// The real probe, except that the long form of a path maps the made-up 8.3 short names
+/// `INSTR~1.MD` to `CLAUDE.md` and `INSTR~1` to `.claude` in any component, as Windows would
+/// for the short names of an existing `CLAUDE.md` and `.claude` (I-3).
+#[derive(Debug)]
+struct InstructionShortProbe;
+
+impl Probe for InstructionShortProbe {
+    fn identity(&self, path: &Path) -> io::Result<FileIdentity> {
+        SystemProbe.identity(path)
+    }
+
+    fn volume_info(&self, path: &Path) -> io::Result<VolumeInfo> {
+        SystemProbe.volume_info(path)
+    }
+
+    fn open_read(&self, path: &Path) -> io::Result<std::fs::File> {
+        SystemProbe.open_read(path)
+    }
+
+    fn long_form(&self, path: &Path) -> io::Result<PathBuf> {
+        let long = SystemProbe.long_form(path)?;
+        Ok(long
+            .iter()
+            .map(|c| match c.to_str() {
+                Some("INSTR~1.MD") => std::ffi::OsStr::new("CLAUDE.md"),
+                Some("INSTR~1") => std::ffi::OsStr::new(".claude"),
+                _ => c,
+            })
+            .collect())
+    }
+}
+
+/// The store with [`InstructionShortProbe`] over `ws` (I-3).
+fn short_store(ws: &Ws) -> Arc<Store> {
+    ws.store_with_probe(FailPoints::none(), Arc::new(InstructionShortProbe))
+}
+
+// Each writer's long-form check (I-3): a short name whose long form is an instruction name is
+// refused for `Writer::Other`, naming the path as given, though the name itself passes.
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn write_refuses_a_short_name_of_an_instruction_folder() {
+    let ws = workspace();
+    // The short name alone passes the name check.
+    put(&ws.plain(), "notes/INSTR~1/plain.md", "plain", Expect::New).await;
+    let got = short_store(&ws)
+        .write(
+            &p("notes/INSTR~1/new.md"),
+            b"# rules\n".to_vec(),
+            Expect::New,
+            Writer::Other,
+        )
+        .await;
+    assert_instruction_refusal(got, "notes/INSTR~1/new.md", "write");
+    assert!(!ws.file("notes/INSTR~1/new.md").exists());
+}
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn rename_new_refuses_a_short_name_of_an_instruction_file() {
+    let ws = workspace();
+    let store = short_store(&ws);
+    put(&store, "notes/a.txt", "a", Expect::New).await;
+    let got = store
+        .rename_new(&p("notes/a.txt"), &p("notes/INSTR~1.MD"), Writer::Other)
+        .await;
+    assert_instruction_refusal(got, "notes/INSTR~1.MD", "rename_new");
+    assert!(ws.file("notes/a.txt").exists());
+    assert!(!ws.file("notes/INSTR~1.MD").exists());
+}
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn commit_refuses_a_target_under_a_short_name_of_an_instruction_folder() {
+    let ws = workspace();
+    let store = short_store(&ws);
+    let handle = store.staging_handle().await.unwrap();
+    let (staged, _) = store
+        .stage_copy(&handle, &outside_file(&ws, "c.bin"), "c.bin", Writer::Other)
+        .await
+        .expect("a plain name stages");
+    let got = store
+        .commit(CommitOp {
+            outputs: vec![OutputMove {
+                from: staged.clone(),
+                to: p("notes/INSTR~1/c.bin"),
+            }],
+            moved: Vec::new(),
+            removed: Vec::new(),
+            manifest: None,
+            job_line: None,
+            progress: None,
+            who: Writer::Other,
+        })
+        .await;
+    assert_instruction_refusal(got.map(|r| r.outputs), "notes/INSTR~1/c.bin", "commit");
+    assert!(staged.exists(), "the staged file stays where it was");
+    assert!(!ws.file("notes/INSTR~1/c.bin").exists());
+}
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn trash_restore_to_refuses_a_short_name_of_an_instruction_file() {
+    let ws = workspace();
+    let store = short_store(&ws);
+    put(&store, "notes/a.txt", "a", Expect::New).await;
+    let entry = store.trash(&p("notes/a.txt"), "test").await.unwrap();
+    let got = store
+        .trash_restore_to(&entry.entry_id, Some("INSTR~1.MD"), None, Writer::Other)
+        .await;
+    assert_instruction_refusal(got, "notes/INSTR~1.MD", "trash_restore_to");
+    assert!(!ws.file("notes/INSTR~1.MD").exists());
+}
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn seal_refuses_a_short_name_of_an_instruction_file() {
+    let ws = workspace();
+    seal_run(&ws, "r_short", &["kite.png", "INSTR~1.MD"]);
+    let got = seal_as(
+        &short_store(&ws),
+        "r_short",
+        "1.0.0",
+        &["kite.png", "INSTR~1.MD"],
+        Writer::Other,
+    )
+    .await;
+    assert_instruction_refusal(got, &format!("{SEAL_DIR}/v1.0.0/INSTR~1.MD"), "seal");
+    assert!(!ws.file(&format!("{SEAL_DIR}/v1.0.0")).exists());
+}
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn stage_copy_refuses_a_short_name_of_an_instruction_file() {
+    let ws = workspace();
+    let store = short_store(&ws);
+    let handle = store.staging_handle().await.unwrap();
+    let got = store
+        .stage_copy(
+            &handle,
+            &outside_file(&ws, "d.bin"),
+            "INSTR~1.MD",
+            Writer::Other,
+        )
+        .await;
+    let staged = format!(".lilith/staging/{}/INSTR~1.MD", handle.id);
+    assert_instruction_refusal(got, &staged, "stage_copy");
+    assert!(!handle.dir.join("INSTR~1.MD").exists());
+}
+
+// The store's own working names (audit H-1): a temp, backup or conflict-copy name whose target
+// is an instruction name counts as one, and recovery never restores a backup onto one.
+
+/// Store-shaped names standing for an instruction name: the backup recovery restores, the
+/// legacy backup, a temp, a conflict copy, and a backup of a backup.
+const STORE_SHAPED: [&str; 6] = [
+    "notes/.CLAUDE.md.lil-bak-1-1",
+    "notes/..mcp.json.lil-bak-1-1",
+    "notes/.AGENTS.md.ww-bak-1-1",
+    "notes/.CLAUDE.md.lil-tmp-1-1",
+    "notes/CLAUDE.md.lil-conflict-20270101T000000Z",
+    "notes/..CLAUDE.md.lil-bak-1-1.lil-bak-2-2",
+];
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn agent_writes_of_store_names_for_instruction_files_are_refused() {
+    let ws = workspace();
+    let store = ws.plain();
+    for rel in STORE_SHAPED {
+        let got = store
+            .write(&p(rel), b"# rules\n".to_vec(), Expect::New, Writer::Other)
+            .await;
+        assert_instruction_refusal(got, rel, rel);
+        assert!(!ws.file(rel).exists(), "{rel} was written");
+    }
+    // Only those: a store-shaped name of any other file is written as before, and you write
+    // any name.
+    put(&store, "notes/.a.txt.lil-bak-1-1", "a", Expect::New).await;
+    store
+        .write(
+            &p(STORE_SHAPED[0]),
+            b"# notes\n".to_vec(),
+            Expect::New,
+            Writer::Owner,
+        )
+        .await
+        .expect("you write any name");
+}
+
+/// Backups no pending row accounts for, of an instruction name whose target is missing, are
+/// set aside as conflict copies (never restored, never deleted); an ordinary one is restored
+/// as before.
+#[tokio::test(start_paused = true)] // spec: CORE-040, CORE-038
+async fn recover_sets_aside_a_loose_backup_of_an_instruction_name() {
+    let ws = workspace();
+    let planted = [
+        (".CLAUDE.md.lil-bak-1-1", "CLAUDE.md"),
+        (".AGENTS.md.lil-bak-1-1", "AGENTS.md"),
+        ("..mcp.json.lil-bak-1-1", ".mcp.json"),
+        (".CLAUDE.local.md.ww-bak-1-1", "CLAUDE.local.md"),
+    ];
+    for (name, _) in planted {
+        write_file(&ws.file(&format!("notes/{name}")), name.as_bytes());
+    }
+    write_file(&ws.file("notes/.plain.txt.lil-bak-1-1"), b"plain");
+
+    let report = ws.plain().recover().await.expect("recover");
+    assert_eq!(
+        report.backups_restored,
+        [p("notes/.plain.txt.lil-bak-1-1")],
+        "{report:?}"
+    );
+    assert_eq!(ws.read("notes/plain.txt"), b"plain");
+    let names = ws.names("notes");
+    for (name, target) in planted {
+        assert!(
+            !names.iter().any(|n| n.eq_ignore_ascii_case(target)),
+            "{target} was restored: {names:?}"
+        );
+        assert!(!names.iter().any(|n| n == name), "{name} stays: {names:?}");
+        let kept: Vec<&WsPath> = report
+            .conflicts_kept
+            .iter()
+            .filter(|k| {
+                k.as_str()
+                    .starts_with(&format!("notes/{target}.lil-conflict-"))
+            })
+            .collect();
+        assert_eq!(kept.len(), 1, "{target}: {report:?}");
+        assert_eq!(ws.read(kept[0].as_str()), name.as_bytes(), "{target}");
+    }
+    assert_eq!(report.conflicts_kept.len(), planted.len(), "{report:?}");
+}
+
+/// The check before the rename takes the long form too: a backup in an 8.3 short name of an
+/// instruction folder is set aside.
+#[tokio::test(start_paused = true)] // spec: CORE-040, CORE-038
+async fn recover_sets_aside_a_loose_backup_under_a_short_name_of_an_instruction_folder() {
+    let ws = workspace();
+    write_file(&ws.file("notes/INSTR~1/.settings.json.lil-bak-1-1"), b"{}");
+    let report = short_store(&ws).recover().await.expect("recover");
+    assert!(report.backups_restored.is_empty(), "{report:?}");
+    assert!(!ws.file("notes/INSTR~1/settings.json").exists());
+    assert_eq!(report.conflicts_kept.len(), 1, "{report:?}");
+    assert!(
+        report.conflicts_kept[0]
+            .as_str()
+            .starts_with("notes/INSTR~1/settings.json.lil-conflict-"),
+        "{report:?}"
+    );
+}
+
+/// Backup names whose target ends in a space or a dot, which Win32 opens without them (audit
+/// H-2): `CLAUDE.md `, `AGENTS.md.`, `.mcp.json. `, and a backup of such a backup.
+const TRAILING_SHAPED: [(&str, &str); 4] = [
+    (".CLAUDE.md .lil-bak-1-1", "CLAUDE.md "),
+    (".AGENTS.md..lil-bak-1-2", "AGENTS.md."),
+    ("..mcp.json. .lil-bak-1-3", ".mcp.json. "),
+    (
+        "..CLAUDE.local.md .lil-bak-1-5.lil-bak-2-2",
+        ".CLAUDE.local.md .lil-bak-1-5",
+    ),
+];
+
+#[tokio::test(start_paused = true)] // spec: CORE-040
+async fn agent_writes_of_store_names_for_trailing_spellings_are_refused() {
+    let ws = workspace();
+    let store = ws.plain();
+    for (name, _) in TRAILING_SHAPED {
+        let rel = format!("notes/{name}");
+        let got = store
+            .write(&p(&rel), b"# rules\n".to_vec(), Expect::New, Writer::Other)
+            .await;
+        assert_instruction_refusal(got, &rel, name);
+        assert!(!ws.file(&rel).exists(), "{rel} was written");
+    }
+}
+
+/// Recovery restores a loose backup only onto a target the store would write (audit H-2):
+/// one whose target ends in a space or a dot is set aside, never restored or deleted, whether
+/// it names an instruction file or `kite.png `; an ordinary one is restored.
+#[tokio::test(start_paused = true)] // spec: CORE-040, CORE-038
+async fn recover_sets_aside_a_loose_backup_whose_target_the_store_would_not_write() {
+    let ws = workspace();
+    let mut planted: Vec<(&str, &str)> = TRAILING_SHAPED.to_vec();
+    planted.push((".kite.png .lil-bak-1-4", "kite.png "));
+    for (name, _) in &planted {
+        write_file(&ws.file(&format!("notes/{name}")), name.as_bytes());
+    }
+    write_file(&ws.file("notes/.plain.txt.lil-bak-1-1"), b"plain");
+
+    let report = ws.plain().recover().await.expect("recover");
+    assert_eq!(
+        report.backups_restored,
+        [p("notes/.plain.txt.lil-bak-1-1")],
+        "{report:?}"
+    );
+    let names = ws.names("notes");
+    for gone in [
+        "CLAUDE.md",
+        "AGENTS.md",
+        ".mcp.json",
+        "CLAUDE.local.md",
+        "kite.png",
+    ] {
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(gone)),
+            "{gone} was restored: {names:?}"
+        );
+    }
+    for (name, target) in &planted {
+        assert!(!names.iter().any(|n| n == name), "{name} stays: {names:?}");
+        let kept: Vec<&WsPath> = report
+            .conflicts_kept
+            .iter()
+            .filter(|k| {
+                k.as_str()
+                    .starts_with(&format!("notes/{target}.lil-conflict-"))
+            })
+            .collect();
+        assert_eq!(kept.len(), 1, "{target:?}: {report:?}");
+        assert_eq!(ws.read(kept[0].as_str()), name.as_bytes(), "{target:?}");
+    }
+    assert_eq!(report.conflicts_kept.len(), planted.len(), "{report:?}");
 }

@@ -17,7 +17,7 @@ use lil_platform::names::LEGACY_WORKSPACE_DIR;
 use lil_schema::is_slug;
 use serde_json::{Map, Value};
 
-use crate::store::{Store, StoreError, WsPath};
+use crate::store::{Store, StoreError, Writer, WsPath};
 use crate::workspace::{Access, OpenWorkspace};
 
 /// The project of a call that names none, with no active project and no hint (ARCH-098).
@@ -130,15 +130,19 @@ pub async fn write_hint(store: &Store, slug: &str) -> Result<(), StoreError> {
     };
     let slug = slug.to_string();
     store
-        .edit_text(&state_json(), &move |current: &str| {
-            let mut map = match serde_json::from_str::<Value>(current) {
-                Ok(Value::Object(map)) => map,
-                _ if current.is_empty() => legacy.clone(),
-                _ => Map::new(),
-            };
-            map.insert("active_project".to_string(), Value::from(slug.as_str()));
-            Ok(Value::Object(map).to_string())
-        })
+        .edit_text(
+            &state_json(),
+            &move |current: &str| {
+                let mut map = match serde_json::from_str::<Value>(current) {
+                    Ok(Value::Object(map)) => map,
+                    _ if current.is_empty() => legacy.clone(),
+                    _ => Map::new(),
+                };
+                map.insert("active_project".to_string(), Value::from(slug.as_str()));
+                Ok(Value::Object(map).to_string())
+            },
+            Writer::Other,
+        )
         .await
         .map(drop)
 }

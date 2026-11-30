@@ -395,7 +395,14 @@ impl Dispatcher {
                 trace_id,
             )
             .await?;
-        let relabelled = super::asset_tools::ai_edit(&open, &project, &p, trace_id).await?;
+        let relabelled = super::asset_tools::ai_edit(
+            &open,
+            &project,
+            &p,
+            trace_id,
+            crate::store::Writer::of(&session.caller),
+        )
+        .await?;
         // The asset's views re-read it, as after any other manifest edit.
         self.events().publish(
             &crate::pipeline::asset_topic(&open.ws.id, &project, &p.asset_id),
@@ -431,7 +438,14 @@ impl Dispatcher {
                 trace_id,
             )
             .await?;
-        let marked = super::asset_tools::trust(&open, &project, &p, trace_id).await?;
+        let marked = super::asset_tools::trust(
+            &open,
+            &project,
+            &p,
+            trace_id,
+            crate::store::Writer::of(&session.caller),
+        )
+        .await?;
         if !marked.trusted.is_empty() {
             self.events().publish(
                 &crate::pipeline::asset_topic(&open.ws.id, &project, &p.asset_id),

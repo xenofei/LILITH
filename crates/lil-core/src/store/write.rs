@@ -33,8 +33,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use lil_platform::fs::{FileIdentity, Probe, RetryClass, classify};
 use lil_platform::names::{
-    BAK_MARKER, CONFLICT_MARKER, LEGACY_BAK_MARKER, LEGACY_TMP_MARKER, LEGACY_WORKSPACE_DIR,
-    TMP_MARKER, is_workspace_dir,
+    BAK_MARKER, CONFLICT_MARKER, LEGACY_BAK_MARKER, LEGACY_CONFLICT_MARKER, LEGACY_TMP_MARKER,
+    LEGACY_WORKSPACE_DIR, TMP_MARKER, is_workspace_dir,
 };
 use lil_platform::{Clock, IdSource};
 use lil_protocol::ErrorBody;
@@ -44,6 +44,7 @@ use lil_protocol::codes::{
     TRASH_RESTORE_CONFLICT, TRASH_UNKNOWN, VERSION_EXISTS, WORKSPACE_READ_ONLY,
     YAML_UNSUPPORTED_EDIT,
 };
+use lil_schema::paths::check_component;
 use lil_schema::{EditError, Manifest, YamlEdit, YamlEditError, sha256_hex};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -51,7 +52,7 @@ use sha2::{Digest as _, Sha256};
 use super::failpoints::FailPoints;
 use super::fsops;
 use super::git_gate::{GIT_WAIT, GitGate};
-use super::paths::{WsPath, long_rel, reserved_on_disk, writable};
+use super::paths::{Writer, WsPath, instruction_on_disk, long_rel, reserved_on_disk, writable};
 
 /// The first pause of a retry.
 pub const RETRY_FIRST: Duration = Duration::from_millis(10);
@@ -106,6 +107,12 @@ pub enum StoreError {
         path: String,
         why: String,
     },
+    /// `component` of `path` is a name Claude Code loads as instructions or settings, and the
+    /// writer isn't you (CORE-040; P4b-R29): `store.path_invalid`, reason `instruction_surface`.
+    InstructionSurface {
+        path: String,
+        component: String,
+    },
     DiskFull(WsPath),
     Io {
         path: String,
@@ -157,6 +164,18 @@ impl StoreError {
         }
     }
 
+    /// An instruction-name refusal of a long form or a staged path, naming `rel`, the path the
+    /// caller gave; every other error as it is.
+    pub(crate) fn naming(self, rel: &WsPath) -> StoreError {
+        match self {
+            StoreError::InstructionSurface { component, .. } => StoreError::InstructionSurface {
+                path: rel.as_str().to_string(),
+                component,
+            },
+            other => other,
+        }
+    }
+
     pub(super) fn state(path: &WsPath, e: &dyn std::fmt::Display) -> StoreError {
         StoreError::Io {
             path: path.as_str().to_string(),
@@ -193,7 +212,8 @@ impl StoreError {
 
     /// The Appendix D error: `store.hash_conflict` (with `data.backup`, the backup's
     /// workspace-relative path, when a put-back couldn't finish), `store.busy`,
-    /// `store.path_invalid`, `store.disk_full`, `store.io`, `store.locked`, `store.git_busy`,
+    /// `store.path_invalid` (with `data {path, reason: "instruction_surface"}` for an
+    /// instruction-file name), `store.disk_full`, `store.io`, `store.locked`, `store.git_busy`,
     /// `store.hash_conflict` with `data {path, expected, found}` for a recorded file that
     /// changed, `workspace.read_only`, `manifest.needs_repair`, `yaml.unsupported_edit`,
     /// `version.exists`, `status.invalid_transition`, `trash.unknown` (with `data.entry_id`),
@@ -220,6 +240,10 @@ impl StoreError {
             StoreError::PathInvalid { path, why } => (
                 &STORE_PATH_INVALID,
                 Some(json!({ "path": path, "why": why })),
+            ),
+            StoreError::InstructionSurface { path, .. } => (
+                &STORE_PATH_INVALID,
+                Some(json!({ "path": path, "reason": "instruction_surface" })),
             ),
             StoreError::DiskFull(path) => {
                 (&STORE_DISK_FULL, Some(json!({ "path": path.as_str() })))
@@ -297,6 +321,11 @@ impl std::fmt::Display for StoreError {
                 "`{path}` is held open by another program; close it and try again"
             ),
             StoreError::PathInvalid { path, why } => write!(f, "`{path}` can't be written: {why}"),
+            StoreError::InstructionSurface { path, component } => write!(
+                f,
+                "`{path}` can't be written: `{component}` is a name Claude Code loads as \
+                 instructions or settings, and only you can write it, from the app"
+            ),
             StoreError::DiskFull(path) => write!(f, "the disk is full; `{path}` was not changed"),
             StoreError::Io { path, why } => write!(f, "`{path}`: {why}"),
             StoreError::Locked(path) => write!(f, "`{path}` is locked in its manifest"),
@@ -801,6 +830,24 @@ fn parse_leftover(file_name: &str) -> Option<(LeftoverKind, String, u32, u64)> {
         return None;
     }
     Some((kind, target.to_string(), pid.parse().ok()?, n.parse().ok()?))
+}
+
+/// The name the store's own working name `name` stands for: the target of a temp or backup
+/// file, as recovery reads it ([`parse_leftover`]: `.<target>.lil-tmp-<pid>-<n>`,
+/// `.<target>.lil-bak-<pid>-<n>`, the legacy `.ww-` forms), or of a conflict copy
+/// (`<target>.lil-conflict-<utc>[-<k>]`, legacy too). `None` for any other name. The
+/// instruction-name check reads names through it ([`super::paths::names_instruction`];
+/// CORE-040, audit H-1).
+pub(super) fn stood_for(name: &str) -> Option<String> {
+    if let Some((_, target, ..)) = parse_leftover(name) {
+        return Some(target);
+    }
+    [CONFLICT_MARKER, LEGACY_CONFLICT_MARKER]
+        .into_iter()
+        .filter_map(|marker| name.rfind(marker))
+        .max()
+        .filter(|&i| i > 0)
+        .map(|i| name[..i].to_string())
 }
 
 /// A temp or backup file found by the recovery scan.
@@ -1606,14 +1653,16 @@ impl Store {
     // Writes.
     // -----------------------------------------------------------------------------------------
 
-    /// A full write of `bytes` to `rel`, checked against `expect` (Appendix E steps 1–8).
+    /// A full write of `bytes` to `rel`, checked against `expect` (Appendix E steps 1–8), for
+    /// `who` (an instruction-file name only for you; CORE-040, P4b-R29).
     pub async fn write(
         &self,
         rel: &WsPath,
         bytes: Vec<u8>,
         expect: Expect,
+        who: Writer,
     ) -> Result<Written, StoreError> {
-        let (written, kind) = self.write_quiet(rel, bytes, expect).await?;
+        let (written, kind) = self.write_quiet(rel, bytes, expect, who).await?;
         self.emit(vec![event(&written, kind)]).await;
         Ok(written)
     }
@@ -1621,13 +1670,15 @@ impl Store {
     /// [`Store::edit_manifest`]: reads the manifest (an empty one when there is no file), runs
     /// `f` on its ordered map, and writes it with `Expect::Hash` of what was read. An outside
     /// change re-reads and re-applies, at most 3 times. A manifest that isn't a JSON object,
-    /// or isn't UTF-8, is `manifest.needs_repair` and is never written.
+    /// or isn't UTF-8, is `manifest.needs_repair` and is never written. For `who`, as
+    /// [`Store::write`].
     pub async fn edit_manifest(
         &self,
         rel: &WsPath,
         f: &(dyn Fn(&mut Manifest) -> Result<(), StoreError> + Send + Sync),
+        who: Writer,
     ) -> Result<(Manifest, Written), StoreError> {
-        let (manifest, written, kind) = self.edit_manifest_quiet(rel, f).await?;
+        let (manifest, written, kind) = self.edit_manifest_quiet(rel, f, who).await?;
         if let Some(kind) = kind {
             self.emit(vec![event(&written, kind)]).await;
         }
@@ -1635,22 +1686,30 @@ impl Store {
     }
 
     /// Targeted YAML edits that keep comments (`lil_schema::yaml_edit`), hash-checked like a
-    /// manifest edit. A form the editor can't change is `yaml.unsupported_edit`.
-    pub async fn edit_yaml(&self, rel: &WsPath, edits: &[YamlEdit]) -> Result<Written, StoreError> {
-        let (written, kind) = self.edit_yaml_quiet(rel, edits).await?;
+    /// manifest edit. A form the editor can't change is `yaml.unsupported_edit`. For `who`, as
+    /// [`Store::write`].
+    pub async fn edit_yaml(
+        &self,
+        rel: &WsPath,
+        edits: &[YamlEdit],
+        who: Writer,
+    ) -> Result<Written, StoreError> {
+        let (written, kind) = self.edit_yaml_quiet(rel, edits, who).await?;
         if let Some(kind) = kind {
             self.emit(vec![event(&written, kind)]).await;
         }
         Ok(written)
     }
 
-    /// A text edit (`progress.md`), hash-checked like a manifest edit. No file is `""`.
+    /// A text edit (`progress.md`), hash-checked like a manifest edit. No file is `""`. For
+    /// `who`, as [`Store::write`].
     pub async fn edit_text(
         &self,
         rel: &WsPath,
         f: &(dyn Fn(&str) -> Result<String, StoreError> + Send + Sync),
+        who: Writer,
     ) -> Result<Written, StoreError> {
-        let (written, kind) = self.edit_text_quiet(rel, f).await?;
+        let (written, kind) = self.edit_text_quiet(rel, f, who).await?;
         if let Some(kind) = kind {
             self.emit(vec![event(&written, kind)]).await;
         }
@@ -1663,18 +1722,24 @@ impl Store {
     /// folder among them, a linked folder on the way, a manifest lock), and the move waits at
     /// the git gate. The index hears `from` removed and `to` written. The legacy workspace
     /// file's rename to [`names::WORKSPACE_FILE`](lil_platform::names::WORKSPACE_FILE) uses it
-    /// (owner question 1).
+    /// (owner question 1). Both ends are checked for `who`'s instruction-file names: moving one,
+    /// or moving a file into an instruction folder, edits that surface (CORE-040).
     ///
     /// # Errors
     /// `workspace.read_only`; `store.path_invalid` (also for a folder or a link at `from`);
     /// `store.locked`; `store.git_busy`; `store.hash_conflict` when a file is already at `to`
     /// or `from` is cloud-only; `store.io` when there is no file at `from` or the move fails.
-    pub async fn rename_new(&self, from: &WsPath, to: &WsPath) -> Result<Written, StoreError> {
+    pub async fn rename_new(
+        &self,
+        from: &WsPath,
+        to: &WsPath,
+        who: Writer,
+    ) -> Result<Written, StoreError> {
         self.writable_store()?;
         for rel in [from, to] {
-            writable(rel)?;
+            writable(rel, who)?;
             self.check_locks(rel).await?;
-            let long = self.writable_on_disk(rel).await?;
+            let long = self.writable_on_disk(rel, who).await?;
             self.check_long_locks(rel, &long).await?;
             self.refuse_links(rel).await?;
         }
@@ -1751,8 +1816,9 @@ impl Store {
         &self,
         rel: &WsPath,
         f: &(dyn Fn(&mut Manifest) -> Result<(), StoreError> + Send + Sync),
+        who: Writer,
     ) -> Result<(Manifest, Written, Option<ChangeKind>), StoreError> {
-        self.edit_with(rel, &|current| {
+        self.edit_with(rel, who, &|current| {
             let mut manifest = match current {
                 None => Manifest::parse("{}").expect("an empty object parses").0,
                 Some(bytes) => {
@@ -1778,9 +1844,10 @@ impl Store {
         &self,
         rel: &WsPath,
         edits: &[YamlEdit],
+        who: Writer,
     ) -> Result<(Written, Option<ChangeKind>), StoreError> {
         let (_, written, kind) = self
-            .edit_with(rel, &|current| {
+            .edit_with(rel, who, &|current| {
                 let text = match current {
                     None => "",
                     Some(bytes) => std::str::from_utf8(bytes).map_err(|_| {
@@ -1804,9 +1871,10 @@ impl Store {
         &self,
         rel: &WsPath,
         f: &(dyn Fn(&str) -> Result<String, StoreError> + Send + Sync),
+        who: Writer,
     ) -> Result<(Written, Option<ChangeKind>), StoreError> {
         let (_, written, kind) = self
-            .edit_with(rel, &|current| {
+            .edit_with(rel, who, &|current| {
                 let text = match current {
                     None => "",
                     Some(bytes) => std::str::from_utf8(bytes).map_err(|_| StoreError::Io {
@@ -1822,14 +1890,15 @@ impl Store {
 
     /// Read → `apply` → write with `Expect::Hash` of what was read (`New` for no file). An
     /// outside change between the read and the write re-reads and re-applies, at most
-    /// [`EDIT_RETRIES`] times. Unchanged bytes are not written.
+    /// [`EDIT_RETRIES`] times. Unchanged bytes are not written. For `who`, as [`Store::write`].
     async fn edit_with<T: Send>(
         &self,
         rel: &WsPath,
+        who: Writer,
         apply: &EditFn<'_, T>,
     ) -> Result<(T, Written, Option<ChangeKind>), StoreError> {
         self.writable_store()?;
-        writable(rel)?;
+        writable(rel, who)?;
         self.check_locks(rel).await?;
         let mut attempt = 0;
         loop {
@@ -1848,7 +1917,7 @@ impl Store {
                 None => Expect::New,
                 Some(read) => Expect::Hash(sha256_hex(read)),
             };
-            match self.write_quiet(rel, bytes, expect).await {
+            match self.write_quiet(rel, bytes, expect, who).await {
                 Ok((written, kind)) => return Ok((value, written, Some(kind))),
                 Err(StoreError::HashConflict {
                     backup: None,
@@ -1875,8 +1944,14 @@ impl Store {
     /// `probe.long_form`), so an 8.3 short name (`PROJEC~1`, or one set with
     /// `SetFileShortName`) never reaches a sealed folder, the ledger or the legacy workspace
     /// data folder. A lookup that fails, or a long form that isn't under the workspace root,
-    /// refuses the write (fail closed). Returns the long form, for [`Store::check_long_locks`].
-    pub(super) async fn writable_on_disk(&self, rel: &WsPath) -> Result<WsPath, StoreError> {
+    /// refuses the write (fail closed). `who`'s instruction-file names are checked on the long
+    /// form too, so `CLAUDE~1.MD` is refused like `CLAUDE.md`, naming `rel` (CORE-040). Returns
+    /// the long form, for [`Store::check_long_locks`].
+    pub(super) async fn writable_on_disk(
+        &self,
+        rel: &WsPath,
+        who: Writer,
+    ) -> Result<WsPath, StoreError> {
         let (root, owned, probe) = (self.root.clone(), rel.clone(), self.probe.clone());
         let long = blocking(move || Ok(long_rel(&root, &owned, &|p| probe.long_form(p))))
             .await
@@ -1884,8 +1959,32 @@ impl Store {
                 path: rel.as_str().to_string(),
                 why: format!("its long form can't be read: {e}"),
             })??;
-        writable(&long)?;
+        writable(&long, who).map_err(|e| e.naming(rel))?;
         Ok(long)
+    }
+
+    /// `who`'s instruction-file names on `rel` and on its long form through `probe.long_form`
+    /// ([`instruction_on_disk`]), for the check points that don't reach [`writable`]
+    /// (`stage_copy`, `seal`; CORE-040, P4b-R29). A lookup that fails refuses (fail closed).
+    pub(super) async fn instruction_on_disk(
+        &self,
+        rel: &WsPath,
+        who: Writer,
+    ) -> Result<(), StoreError> {
+        if who == Writer::Owner {
+            return Ok(());
+        }
+        let (root, owned, probe) = (self.root.clone(), rel.clone(), self.probe.clone());
+        blocking(move || {
+            Ok(instruction_on_disk(&root, &owned, who, &|p| {
+                probe.long_form(p)
+            }))
+        })
+        .await
+        .map_err(|e| StoreError::PathInvalid {
+            path: rel.as_str().to_string(),
+            why: format!("its long form can't be read: {e}"),
+        })?
     }
 
     /// [`Store::check_locks`] on `long`, the long form of `rel` (from
@@ -2057,12 +2156,13 @@ impl Store {
         rel: &WsPath,
         bytes: Vec<u8>,
         expect: Expect,
+        who: Writer,
     ) -> Result<(Written, ChangeKind), StoreError> {
         self.writable_store()?;
         // Step 1.
-        writable(rel)?;
+        writable(rel, who)?;
         self.check_locks(rel).await?;
-        let long = self.writable_on_disk(rel).await?;
+        let long = self.writable_on_disk(rel, who).await?;
         self.check_long_locks(rel, &long).await?;
         // A linked folder on the way would let the write land outside the workspace (the
         // target itself is checked again at step 3). Attributes only, once per call.
@@ -2711,6 +2811,24 @@ impl Store {
                 .await
                 .map_err(|e| StoreError::io(&rel, &e))?
         };
+        // A row whose target the store wouldn't write (it never journals one): nothing is
+        // restored onto it; its backups are set aside and the row cleared (audit H-2).
+        if let Err(problem) = check_component(&name) {
+            tracing::warn!(path = %rel, why = %problem, "a pending row's target is no name the store writes; its backups are set aside");
+            for backup in backups {
+                let kept = self
+                    .move_aside(&backup, &dir, &name)
+                    .await
+                    .map_err(|e| StoreError::io(&rel, &e))?;
+                report.conflicts_kept.push(kept);
+            }
+            self.state
+                .finish_pending(rel.as_str(), None)
+                .await
+                .map_err(|e| StoreError::state(&rel, &e))?;
+            report.pending_resolved.push(rel);
+            return Ok(());
+        }
 
         // 1. The core's own new bytes in a backup are removed (but never the last copy of the
         // content while the target is missing).
@@ -2831,6 +2949,29 @@ impl Store {
         report: &mut RecoveryReport,
     ) -> Result<(), StoreError> {
         let rel = self.rel_of(target);
+        // No row journalled this backup, so whoever left it chose its target. A name the store
+        // wouldn't write (`check_component`: Win32 would open `CLAUDE.md ` as `CLAUDE.md`),
+        // and, when the target is missing, a path it wouldn't write for anyone but you
+        // (`writable` on it and its long form: an instruction name, a sealed folder) is set
+        // aside, never restored or removed (CORE-040; P4b-R29, audit H-1, H-2).
+        let refused = match check_component(name) {
+            Err(problem) => Some(problem.to_string()),
+            Ok(()) if self.path_exists(target).await => None,
+            Ok(()) => self
+                .writable_on_disk(&rel, Writer::Other)
+                .await
+                .err()
+                .map(|e| e.to_string()),
+        };
+        if let Some(why) = refused {
+            tracing::warn!(backup = %backup.display(), path = %rel, why = %why, "a backup whose target the store wouldn't write is set aside, not restored");
+            let kept = self
+                .move_aside(backup, dir, name)
+                .await
+                .map_err(|e| StoreError::io(&rel, &e))?;
+            report.conflicts_kept.push(kept);
+            return Ok(());
+        }
         if !self.path_exists(target).await {
             let (from, to) = (backup.to_path_buf(), target.to_path_buf());
             match self

@@ -28,7 +28,9 @@ use lil_core::index::{
 };
 use lil_core::session::Session;
 use lil_core::state::{StateDb, StateRegistry, StateScope};
-use lil_core::store::{ChangeKind, ChangeSink, Expect, FailPoints, Store, StoreEvent, WsPath};
+use lil_core::store::{
+    ChangeKind, ChangeSink, Expect, FailPoints, Store, StoreEvent, Writer, WsPath,
+};
 use lil_core::tools::{CallCtx, Registry, Settings, register_asset_read_tools};
 use lil_core::workspace::{Access, OpenWorkspace, WorkspaceHub, WorkspaceRef};
 use lil_platform::fs::{FileIdentity, Probe, SystemProbe, VolumeInfo};
@@ -655,7 +657,12 @@ async fn store_writes_feed_the_index_without_rehashing() {
     store.set_sink(index.clone());
 
     let written = store
-        .write(&p("notes/new.txt"), b"from the store".to_vec(), Expect::New)
+        .write(
+            &p("notes/new.txt"),
+            b"from the store".to_vec(),
+            Expect::New,
+            Writer::Other,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -675,7 +682,12 @@ async fn store_writes_feed_the_index_without_rehashing() {
     // A manifest written by the store becomes an asset row.
     let manifest = p("projects/p/assets/a/a.manifest.json");
     store
-        .write(&manifest, manifest_json("p", "a", json!({})), Expect::New)
+        .write(
+            &manifest,
+            manifest_json("p", "a", json!({})),
+            Expect::New,
+            Writer::Other,
+        )
         .await
         .unwrap();
     let asset = index.asset("p", "a").await.unwrap().expect("an asset row");
@@ -1967,7 +1979,7 @@ async fn machine_local_files_never_land_in_the_workspace() {
     let open = hub.open(&ws).await.unwrap();
     open.index.ready().await;
     open.store
-        .write(&p("notes/a.txt"), b"a".to_vec(), Expect::New)
+        .write(&p("notes/a.txt"), b"a".to_vec(), Expect::New, Writer::Other)
         .await
         .unwrap();
     open.index.reconcile(Scope::All).await.unwrap();
@@ -2404,14 +2416,19 @@ async fn assets_query_cursor_survives_an_unrelated_write() {
             &p("projects/p/assets/a01/notes.txt"),
             b"n".to_vec(),
             Expect::New,
+            Writer::Other,
         )
         .await
         .unwrap();
     open.store
-        .edit_manifest(&p("projects/p/assets/a05/a05.manifest.json"), &|m| {
-            m.set("status", json!("in_progress"));
-            Ok(())
-        })
+        .edit_manifest(
+            &p("projects/p/assets/a05/a05.manifest.json"),
+            &|m| {
+                m.set("status", json!("in_progress"));
+                Ok(())
+            },
+            Writer::Other,
+        )
         .await
         .unwrap();
     open.index.rebuild().await.unwrap();

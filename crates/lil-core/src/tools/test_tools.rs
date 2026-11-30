@@ -87,7 +87,7 @@ use crate::jobs::{
     JobSummary, Lane, Priority, Substatus, runner::cancelled_error,
 };
 use crate::state::StateRegistry;
-use crate::store::{CommitOp, Expect, ManifestEdit, OutputMove, StoreError, WsPath, fsops};
+use crate::store::{CommitOp, Expect, ManifestEdit, OutputMove, StoreError, Writer, WsPath, fsops};
 use crate::telemetry::Telemetry;
 
 /// The module every test tool declares.
@@ -625,7 +625,12 @@ async fn store_write(
         }
     };
     let written = store
-        .write(&rel, args.text.into_bytes(), expect)
+        .write(
+            &rel,
+            args.text.into_bytes(),
+            expect,
+            Writer::of(&ctx.session.caller),
+        )
         .await
         .map_err(error)?;
     let summary = format!("wrote {rel}");
@@ -794,6 +799,7 @@ async fn ingest_run(ctx: &CallCtx, args: IngestArgs) -> Result<(IngestResult, St
                 manifest: Some((manifest_rel, manifest)),
                 job_line,
                 progress: None,
+                who: Writer::of(&ctx.session.caller),
             })
             .await
             .map_err(error)

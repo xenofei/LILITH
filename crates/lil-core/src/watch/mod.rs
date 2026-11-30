@@ -80,6 +80,16 @@
 //!   your relabel changes (OD-10). The first claim wins.
 //! - An entry that has an actor keeps it: an agent edit is never later made a human one. What
 //!   the watcher sees by itself and the verification record no actor.
+//!
+//! **Instruction files** (CORE-040). Each reconcile's changed, removed and missing paths with a
+//! component Claude Code loads ([`is_instruction_name`]; never in a `.git` folder) publish
+//! `{kind: "instruction_file", path, change}` on `workspace`: `change` is `created`,
+//! `modified`, `renamed` (the batch's first event of the path) or `deleted`, and `modified` for
+//! a change no event named (a rescan's). The suite's own write isn't one: the index's update
+//! from the store's write keeps it out of the changed paths, and a write the index hasn't seen
+//! (one the reconcile meets before that update, or whose update was lost, as at a crash) is
+//! told by the hash the store accepts as its own ([`Store::accepts_as_own`]); either way it
+//! publishes nothing.
 
 pub mod git;
 pub mod reconcile;
@@ -102,7 +112,7 @@ use tokio_util::sync::CancellationToken;
 use crate::events::EventBus;
 use crate::index::{FileKind, FileState, Index, Mismatch, ReconcileOrder, ReconcileReport, Scope};
 use crate::index::{asset_of, kind_of};
-use crate::store::{Store, StoreError, WsPath, path_key};
+use crate::store::{Store, StoreError, Writer, WsPath, is_instruction_name, path_key};
 
 pub use reconcile::{Action, Observed, Recorded, decide, map_notify_path};
 
@@ -243,6 +253,16 @@ struct Shared {
     unavailable: AtomicBool,
     /// Wakes the loop when git starts outside a batch (`lil notify`, the verification).
     wake: Notify,
+    /// The first event of each instruction-named path since its last announcement, by path
+    /// key: `created`, `modified` or `renamed` (module docs, "Instruction files").
+    instruction_changes: Mutex<HashMap<String, &'static str>>,
+}
+
+/// Whether `path` is one Claude Code loads ([`is_instruction_name`] in any component) and not
+/// in a `.git` folder.
+fn instruction_path(path: &WsPath) -> bool {
+    let parts = || path.as_str().split('/');
+    parts().any(is_instruction_name) && !parts().any(|p| p.eq_ignore_ascii_case(".git"))
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -424,6 +444,7 @@ impl Watcher {
             deferring: Mutex::new(HashMap::new()),
             parked_actors: Mutex::new(HashMap::new()),
             unclaimed: Mutex::new(HashMap::new()),
+            instruction_changes: Mutex::new(HashMap::new()),
             unavailable: AtomicBool::new(false),
             wake: Notify::new(),
         });
@@ -740,7 +761,7 @@ impl Shared {
         let mut fences = Vec::new();
         let mut paths: Vec<WsPath> = Vec::new();
         for change in changes {
-            let (rel, modified) = match change {
+            let (rel, modified, change) = match change {
                 DirChange::Overflow => {
                     overflow = true;
                     continue;
@@ -749,11 +770,10 @@ impl Shared {
                     failed = Some(code);
                     continue;
                 }
-                DirChange::Modified(p) => (p, true),
-                DirChange::Added(p)
-                | DirChange::RenamedTo(p)
-                | DirChange::Removed(p)
-                | DirChange::RenamedFrom(p) => (p, false),
+                DirChange::Modified(p) => (p, true, "modified"),
+                DirChange::Added(p) => (p, false, "created"),
+                DirChange::RenamedTo(p) | DirChange::RenamedFrom(p) => (p, false, "renamed"),
+                DirChange::Removed(p) => (p, false, "deleted"),
             };
             if modified && self.is_folder(&rel) {
                 // A folder's last write or attributes changed: its entries' own events say
@@ -775,7 +795,14 @@ impl Shared {
                 Class::Fence(name) => fences.push(name),
                 Class::GitLock | Class::GitHead => self.git_activity(),
                 Class::Ignored => {}
-                Class::Path => paths.push(path),
+                Class::Path => {
+                    if instruction_path(&path) {
+                        lock(&self.instruction_changes)
+                            .entry(path_key(path.as_str()))
+                            .or_insert(change);
+                    }
+                    paths.push(path);
+                }
             }
         }
         if matches!(
@@ -803,6 +830,11 @@ impl Shared {
             self.events.publish("workspace", json!({"kind": "rescan"}));
         } else {
             self.reconcile_paths(paths, None).await;
+        }
+        if !busy {
+            // What no report named (the store's own writes, which the index already has) is
+            // forgotten; while git works, the post-git rescan still needs it.
+            lock(&self.instruction_changes).clear();
         }
         self.fences.send_modify(|s| s.seen.extend(fences));
 
@@ -1004,7 +1036,11 @@ impl Shared {
             claimed.store(fill, Ordering::SeqCst);
             Ok(())
         };
-        match self.store.edit_manifest(&manifest, &edit).await {
+        match self
+            .store
+            .edit_manifest(&manifest, &edit, Writer::Other)
+            .await
+        {
             Ok(_) if claimed.load(Ordering::SeqCst) => {
                 lock(&self.unclaimed).remove(&path_key(path.as_str()));
                 tracing::info!(path = %path, kind = actor.kind.as_str(), "a recorded human edit was claimed by the agent that reported it");
@@ -1048,9 +1084,52 @@ impl Shared {
         }
     }
 
+    /// Publishes `instruction_file` for each changed, removed or missing path of `report` with
+    /// an instruction-named component, unless the store wrote it (module docs, "Instruction
+    /// files"). The batch's first event of the path names the change; removed and missing are
+    /// `deleted`.
+    async fn announce_instruction_files(&self, report: &ReconcileReport) {
+        let gone = report.removed.iter().chain(&report.missing);
+        let mut announced: Vec<(WsPath, &'static str)> = gone
+            .filter(|p| instruction_path(p))
+            .map(|p| (p.clone(), "deleted"))
+            .collect();
+        for path in report.changed.iter().filter(|p| instruction_path(p)) {
+            let own = match self.index.files_of_path(path).await {
+                Ok(Some(row)) => match row.sha256 {
+                    Some(sha256) => self
+                        .store
+                        .accepts_as_own(path, &sha256)
+                        .await
+                        .unwrap_or(false),
+                    None => false,
+                },
+                _ => false,
+            };
+            if own {
+                lock(&self.instruction_changes).remove(&path_key(path.as_str()));
+                continue;
+            }
+            announced.push((path.clone(), "modified"));
+        }
+        for (path, default) in announced {
+            let seen = lock(&self.instruction_changes).remove(&path_key(path.as_str()));
+            let change = match (default, seen) {
+                ("modified", Some(seen)) if seen != "deleted" => seen,
+                _ => default,
+            };
+            self.events.publish(
+                "workspace",
+                json!({"kind": "instruction_file", "path": path.as_str(), "change": change}),
+            );
+        }
+    }
+
     /// Observations for every changed, missing and needs-repair path of `report`, and for
-    /// `extra`, decided (with git not busy).
+    /// `extra`, decided (with git not busy). Announces the instruction files first
+    /// ([`Shared::announce_instruction_files`]).
     async fn decide_report(&self, report: &ReconcileReport, extra: &[WsPath]) -> Vec<Decided> {
+        self.announce_instruction_files(report).await;
         let missing: HashSet<String> = report
             .missing
             .iter()
@@ -1392,7 +1471,11 @@ impl Shared {
             m.push("human_edits", entry.clone())
                 .map_err(|e| StoreError::manifest_edit(manifest, &e))
         };
-        match self.store.edit_manifest(manifest, &edit).await {
+        match self
+            .store
+            .edit_manifest(manifest, &edit, Writer::Other)
+            .await
+        {
             Ok(_) if claimed.load(Ordering::SeqCst) => {
                 lock(&self.unclaimed).remove(&path_key(path.as_str()));
                 self.accept(path, sha256, FileState::HumanEdit).await;

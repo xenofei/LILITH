@@ -12,7 +12,7 @@ use tokio::sync::mpsc::unbounded_channel;
 
 use super::*;
 use crate::state::{StateDb, StateScope};
-use crate::store::{Expect, FailPoints};
+use crate::store::{Expect, FailPoints, Writer};
 
 /// A failure deadline only.
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -153,7 +153,12 @@ async fn watcher_failure_drops_to_no_watcher_mode() {
 
     // Writes keep working, and `lil notify` still decides.
     let written = store
-        .write(&p("notes/a.txt"), b"still served".to_vec(), Expect::New)
+        .write(
+            &p("notes/a.txt"),
+            b"still served".to_vec(),
+            Expect::New,
+            Writer::Other,
+        )
         .await
         .expect("a write without a watcher");
     assert_eq!(written.path, p("notes/a.txt"));

@@ -52,7 +52,7 @@ use crate::events::{EventBus, SnapshotProvider};
 use crate::lifecycle::{IdleBlocker, ShutdownPhase, ShutdownStep};
 use crate::pipeline::apply_record;
 use crate::state::{StateDb, StateError, StateRegistry};
-use crate::store::{FailPoints, LogKind};
+use crate::store::{FailPoints, LogKind, Writer};
 use crate::workspace::{Access, OpenWorkspace, WorkspaceHub};
 
 /// The error a cancelled job's completions get as its outcome ([`super::is_cancelled`]).
@@ -161,6 +161,8 @@ struct Info {
     idem_scope: Option<String>,
     /// Who started it (an automatic re-run keeps it).
     started_by: Option<StartedBy>,
+    /// Who its store writes are for ([`Shared::job_writer`]).
+    writer: Writer,
     /// Its batch and its index in it (a retry keeps them).
     batch: (String, u32),
     /// The execution windows its attempts reported (`JobCtx::add_window`), shared by every
@@ -848,7 +850,7 @@ impl Shared {
     /// The context a job's completions get for `row`, outside a run (recovery, the shutdown
     /// step, resolving an `interrupted_unknown` job). `None` (logged) when no handler runs its
     /// kind any more.
-    fn ctx_from_row(self: &Arc<Self>, row: &JobRow, scope: &Scope) -> Option<JobCtx> {
+    async fn ctx_from_row(self: &Arc<Self>, row: &JobRow, scope: &Scope) -> Option<JobCtx> {
         let Some(kind) = self.static_kind(&row.kind) else {
             tracing::error!(job_id = %row.job_id, kind = %row.kind, "no handler runs this kind any more; the job's completions can't run");
             return None;
@@ -865,7 +867,45 @@ impl Shared {
             reservation: row.reservation.clone(),
             windows: Arc::default(),
             jobs: self.clone(),
+            writer: self.row_writer(row, scope).await,
         })
+    }
+
+    /// [`Shared::job_writer`] of the row `row`.
+    async fn row_writer(&self, row: &JobRow, scope: &Scope) -> Writer {
+        self.job_writer(scope, row.started_by.as_ref(), row.retry_of.as_deref())
+            .await
+    }
+
+    /// Who a job's store writes are for (CORE-040; P4b-R29): its `started_by`'s
+    /// ([`StartedBy::writer`]); a retry's is the stricter of that and the writer of the job it
+    /// retries, `retry_of` followed to the first job that isn't a retry, so it is `Owner` only
+    /// when every job on the way is yours (audit L-2: `job.retry` runs the original arguments
+    /// again, and an agent's retry of your job is still an agent's). A job on the way that
+    /// can't be read gives `Other` (fail closed).
+    async fn job_writer(
+        &self,
+        scope: &Scope,
+        started_by: Option<&StartedBy>,
+        retry_of: Option<&str>,
+    ) -> Writer {
+        if StartedBy::writer(started_by) != Writer::Owner {
+            return Writer::Other;
+        }
+        let mut next = retry_of.map(str::to_string);
+        while let Some(of) = next {
+            match record::get(scope.db(), &of).await {
+                Ok(Some(row)) if StartedBy::writer(row.started_by.as_ref()) == Writer::Owner => {
+                    next = row.retry_of;
+                }
+                Ok(_) => return Writer::Other,
+                Err(e) => {
+                    tracing::warn!(job_id = %of, error = %e, "the job a retry retries can't be read; its writes are an agent's");
+                    return Writer::Other;
+                }
+            }
+        }
+        Writer::Owner
     }
 
     /// Runs the completions, in registration order.
@@ -926,7 +966,7 @@ impl Shared {
             if mine.contains(&row.job_id) || row.substatus == Some(Substatus::InterruptedUnknown) {
                 continue;
             }
-            if self.adopt(&row, scope) {
+            if self.adopt(&row, scope).await {
                 continue;
             }
             if self.hold(&row, scope).await? {
@@ -940,7 +980,7 @@ impl Shared {
                 tracing::warn!(job_id = %after.job_id, substatus = ?after.substatus, "a job of an earlier core run is interrupted; it doesn't run again");
                 self.announce(scope.workspace(), &after).await;
                 if never_ran(before)
-                    && let Some(ctx) = self.ctx_from_row(&after, scope)
+                    && let Some(ctx) = self.ctx_from_row(&after, scope).await
                 {
                     self.run_completions(&ctx, &not_started(&after.trace_id), None)
                         .await;
@@ -970,6 +1010,7 @@ impl Shared {
             origin: row.origin.clone(),
             idem_scope: row.idem_scope.clone(),
             started_by: row.started_by.clone(),
+            writer: self.row_writer(row, scope).await,
             batch: (row.batch_id.clone(), row.batch_index),
             windows: Arc::default(),
             wall: row.estimate.as_ref().and_then(|e| e.wall_s.clone()),
@@ -999,7 +1040,7 @@ impl Shared {
     /// taken up again rather than marked: its handler asks the engine about that id first
     /// (CORE-120), follows a prompt that is still there, ingests one that finished, and ends
     /// any other `interrupted_unknown`; it never posts it again. `true` when it was queued.
-    fn adopt(self: &Arc<Self>, row: &JobRow, scope: &Scope) -> bool {
+    async fn adopt(self: &Arc<Self>, row: &JobRow, scope: &Scope) -> bool {
         let in_engine = matches!(
             row.substatus,
             Some(Substatus::QueuedInEngine | Substatus::Executing | Substatus::Ingesting)
@@ -1029,6 +1070,7 @@ impl Shared {
             origin: row.origin.clone(),
             idem_scope: row.idem_scope.clone(),
             started_by: row.started_by.clone(),
+            writer: self.row_writer(row, scope).await,
             batch: (row.batch_id.clone(), row.batch_index),
             windows: Arc::default(),
             wall: row.estimate.as_ref().and_then(|e| e.wall_s.clone()),
@@ -1175,6 +1217,9 @@ impl Shared {
                 estimate: estimate.clone(),
                 estimate_key,
             });
+            let writer = self
+                .job_writer(scope, started_by.as_ref(), retry_of.as_deref())
+                .await;
             infos.push(Info {
                 id: JobId(id),
                 spec,
@@ -1185,6 +1230,7 @@ impl Shared {
                 origin,
                 idem_scope,
                 started_by,
+                writer,
                 batch: (batch_id, batch_index),
                 windows: Arc::default(),
                 wall: estimate.and_then(|e| e.wall_s),
@@ -1694,6 +1740,7 @@ impl Shared {
             reservation: info.reservation.clone(),
             windows: info.windows.clone(),
             jobs: self.clone(),
+            writer: info.writer,
         }
     }
 
@@ -1886,7 +1933,7 @@ impl Shared {
         c.error = Some(Some(job_error(error, info.id.as_str(), how)));
         c.finished_utc = Some(self.now());
         if let Some(row) = self.apply(info.id.as_str(), &info.scope, c, None).await
-            && let Some(ctx) = self.ctx_from_row(&row, &info.scope)
+            && let Some(ctx) = self.ctx_from_row(&row, &info.scope).await
         {
             self.run_completions(&ctx, &not_started(&info.trace_id), None)
                 .await;
@@ -2144,7 +2191,10 @@ impl Shared {
     /// step gave up on the job before its Record step began, so nothing is recorded.
     async fn recorded(&self, info: &Info, mut done: JobDone, now: i64) -> Option<Change> {
         let mut structured = std::mem::take(&mut done.structured);
-        if let Some(plan) = done.record.take() {
+        if let Some(mut plan) = done.record.take() {
+            // The job's writer, whatever the handler put in the plan: a handler never writes
+            // for anyone but the caller that submitted the job (CORE-040).
+            plan.writer = info.writer;
             // Claimed under the queue's lock: from here on the shutdown step leaves the job to
             // write its own final state, so the row agrees with the recorded run.
             {
@@ -2862,7 +2912,7 @@ impl Shared {
         let c = interrupt_change(&row, self.now());
         if let Some(after) = self.apply(info.id.as_str(), &info.scope, c, None).await
             && never
-            && let Some(ctx) = self.ctx_from_row(&after, &info.scope)
+            && let Some(ctx) = self.ctx_from_row(&after, &info.scope).await
         {
             self.run_completions(&ctx, &not_started(&info.trace_id), None)
                 .await;
@@ -3557,7 +3607,7 @@ impl Jobs {
         c.finished_utc = Some(s.now());
         let resolved = s.apply(&row.job_id, scope, c, None).await;
         if resolved.is_some()
-            && let Some(mut ctx) = s.ctx_from_row(&row, scope)
+            && let Some(mut ctx) = s.ctx_from_row(&row, scope).await
         {
             tracing::info!(job_id = %row.job_id, "an interrupted_unknown job is resolved: cancelled");
             // The windows it reported, when this core run saw them.

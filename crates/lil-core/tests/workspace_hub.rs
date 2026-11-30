@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use lil_core::events::EventBus;
 use lil_core::state::{IdemBegin, StateDb, StateRegistry, StateScope, WORKSPACE_MIGRATIONS};
-use lil_core::store::{Expect, FailPoints, StoreError, WsPath, fsops};
+use lil_core::store::{Expect, FailPoints, StoreError, Writer, WsPath, fsops};
 use lil_core::workspace::{Access, WorkspaceHub, WorkspaceRef};
 use lil_platform::fs::SystemProbe;
 use lil_platform::names::LEGACY_WORKSPACE_DIR;
@@ -219,6 +219,7 @@ fn second_hub_without_the_lock_is_read_only_and_keeps_rows() {
             &WsPath::parse("notes/b.txt").unwrap(),
             b"b".to_vec(),
             Expect::New,
+            Writer::Other,
         ))
         .unwrap_err();
     assert_eq!(refused, StoreError::ReadOnly);
@@ -518,6 +519,7 @@ fn held_legacy_core_lock_keeps_the_new_core_read_only() {
             &WsPath::parse("notes/b.txt").unwrap(),
             b"b".to_vec(),
             Expect::New,
+            Writer::Other,
         ))
         .unwrap_err();
     assert_eq!(refused, StoreError::ReadOnly);

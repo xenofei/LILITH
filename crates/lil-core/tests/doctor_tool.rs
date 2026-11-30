@@ -572,3 +572,164 @@ fn doctor_restores_read_only_on_matching_sealed_files() {
         "{differ}"
     );
 }
+
+/// The checks of `workspace.doctor {fix}`, whatever their ids: `(id, state, detail)`.
+fn all_checks(pipe: &mut RawPipe, fix: bool) -> Vec<(String, String, String)> {
+    let out = pipe.tool_ok("workspace.doctor", json!({"fix": fix}), Some(&key()));
+    out["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no checks: {out}"))
+        .iter()
+        .map(|c| {
+            (
+                c["id"].as_str().unwrap().to_string(),
+                c["state"].as_str().unwrap().to_string(),
+                c["detail"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// `instruction.files` (`info`) lists every instruction-named path, the trash's included,
+/// except AI-114's `.claude/settings.json` at the root and anything in `.git/`; links are
+/// listed, never followed. A workspace without any lists nothing (the other tests' check list).
+#[test] // spec: CORE-040, AI-114
+fn doctor_lists_them_except_its_own_root_files() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let ws = git_fixture(&env, "instructions");
+    for rel in [
+        ".claude/settings.json",
+        ".git/CLAUDE.md",
+        ".git/hooks/.claude/settings.json",
+        "CLAUDE.md",
+        "notes/Agents.MD",
+        "projects/sketchbook/.claude/settings.json",
+        ".claude/commands/go.md",
+        ".trash/2027-01-15/te_00000000000000a1/payload/claude.local.md",
+        "notes/.mcp.json",
+        "notes/claude_notes.txt",
+    ] {
+        write_file(&file(&ws, rel), b"# a file\n");
+    }
+    // A link named like instructions is listed; a link to a folder that holds them is not
+    // followed.
+    let elsewhere = env.root().join("elsewhere");
+    write_file(&elsewhere.join("x.txt"), b"x\n");
+    junction(&file(&ws, "notes/.claude"), &elsewhere);
+    let held = env.root().join("held");
+    write_file(&held.join("CLAUDE.md"), b"# held\n");
+    junction(&file(&ws, "notes/linked"), &held);
+    let _core = core(&env);
+    let mut pipe = session(&env, &ws);
+    for fix in [false, true] {
+        let checks = all_checks(&mut pipe, fix);
+        let ids: Vec<&str> = checks.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(ids.last(), Some(&"instruction.files"), "{ids:?}");
+        let (state, detail) = check(&checks, "instruction.files");
+        assert_eq!(state, "info", "{detail}");
+        for listed in [
+            ".claude/commands/go.md",
+            ".trash/2027-01-15/te_00000000000000a1/payload/claude.local.md",
+            "CLAUDE.md",
+            "notes/.claude",
+            "notes/.mcp.json",
+            "notes/Agents.MD",
+            "projects/sketchbook/.claude/settings.json",
+        ] {
+            assert!(detail.contains(listed), "{listed}: {detail}");
+        }
+        assert!(detail.starts_with("7 "), "{detail}");
+        assert!(
+            !detail.contains("notes/.claude/"),
+            "a link was followed: {detail}"
+        );
+        assert!(
+            !detail.contains("notes/linked"),
+            "a link was followed: {detail}"
+        );
+        assert!(!detail.contains(".git/"), "{detail}");
+        assert!(!detail.contains("claude_notes"), "{detail}");
+        assert!(
+            !detail.contains(", .claude/settings.json")
+                && !detail.contains(": .claude/settings.json"),
+            "AI-114's own file is not listed: {detail}"
+        );
+    }
+    // Nothing was changed.
+    assert_eq!(
+        std::fs::read(file(&ws, "CLAUDE.md")).unwrap(),
+        b"# a file\n"
+    );
+}
+
+/// A junction at `link` to the folder `target` (no privilege needed).
+#[allow(clippy::disallowed_methods)]
+fn junction(link: &Path, target: &Path) {
+    lil_platform::fs::create_junction(link, target)
+        .unwrap_or_else(|e| panic!("cannot create a junction at {}: {e}", link.display()));
+}
+
+/// A workspace registered earlier at a folder with an instruction-named component is still
+/// served, and `instruction.workspace_folder` is a `problem` naming the folder; the listing of
+/// instruction files stays `info` (C-1; fix round 2, I-1).
+#[test] // spec: CORE-040
+fn doctor_warns_about_a_workspace_folder_under_an_instruction_name() {
+    let env = TestEnv::new();
+    let ws = env.root().join("someproj").join(".claude").join("rules");
+    write_file(&ws.join("lilith.yaml"), b"name: rules\n");
+    write_file(&ws.join("notes").join("CLAUDE.md"), b"# a file\n");
+    env.register_workspace(&ws, true);
+    let _core = core(&env);
+    let mut pipe = session(&env, &ws);
+    let checks = all_checks(&mut pipe, false);
+    let (state, listed) = check(&checks, "instruction.files");
+    assert_eq!(state, "info", "{listed}");
+    assert!(listed.contains("notes/CLAUDE.md"), "{listed}");
+    let (state, detail) = check(&checks, "instruction.workspace_folder");
+    assert_eq!(state, "problem", "{detail}");
+    assert!(
+        detail.contains(" — "),
+        "a problem says what to do: {detail}"
+    );
+    let long = std::fs::canonicalize(&ws).unwrap();
+    let long = long.to_string_lossy();
+    let long = long.strip_prefix(r"\\?\").unwrap_or(&long);
+    assert!(detail.contains(long), "the folder isn't named: {detail}");
+}
+
+/// The store's own name for an instruction file is listed as one; another file's isn't (audit
+/// H-1, follow-up). A backup planted before the open is set aside by recovery as a conflict
+/// copy, which is listed; one planted while the workspace is open is listed as it is.
+#[test] // spec: CORE-040
+fn doctor_lists_a_store_name_for_an_instruction_file() {
+    let env = TestEnv::new();
+    let ws = git_fixture(&env, "instructions");
+    write_file(
+        &file(&ws, "notes/.CLAUDE.md.lil-bak-1-1"),
+        b"# planted
+",
+    );
+    write_file(
+        &file(&ws, "notes/.kite.png.lil-bak-1-1"),
+        b"kite
+",
+    );
+    let _core = core(&env);
+    let mut pipe = session(&env, &ws);
+    let checks = all_checks(&mut pipe, false);
+    let (state, detail) = check(&checks, "instruction.files");
+    assert_eq!(state, "info", "{detail}");
+    assert!(detail.starts_with("1 "), "{detail}");
+    assert!(detail.contains("notes/CLAUDE.md.lil-conflict-"), "{detail}");
+
+    write_file(
+        &file(&ws, "notes/.AGENTS.md.lil-bak-2-2"),
+        b"# planted
+",
+    );
+    let checks = all_checks(&mut pipe, false);
+    let (_, detail) = check(&checks, "instruction.files");
+    assert!(detail.starts_with("2 "), "{detail}");
+    assert!(detail.contains("notes/.AGENTS.md.lil-bak-2-2"), "{detail}");
+    assert!(!detail.contains("kite.png"), "{detail}");
+}
