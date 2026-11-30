@@ -1,8 +1,10 @@
 //! The workspace `state.db` table `inbox_seen` (P4b-R35; workspace migration 10): the
-//! output-relative paths the inbox has seen, so "new" means not in it.
+//! output-relative paths the inbox has seen, each with the size, last write and file id it had,
+//! so "new" means not in it, or another file under a seen name ([`SeenRow::is_new`]).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
+use lil_platform::FileIdentity;
 use lil_platform::output_watch::OutputFile;
 use rusqlite::params;
 
@@ -25,8 +27,13 @@ fn sql(e: &rusqlite::Error) -> StateError {
     }
 }
 
+/// A last write (FILETIME) as the table keeps it: Unix milliseconds.
+fn mtime_ms(last_write: i64) -> i64 {
+    last_write / TICKS_PER_MS - EPOCH_GAP_MS
+}
+
 /// One `inbox_seen` row.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SeenRow {
     pub key: String,
     pub size: i64,
@@ -40,7 +47,7 @@ impl SeenRow {
         SeenRow {
             key: file.rel.clone(),
             size: i64::try_from(file.identity.size).unwrap_or(i64::MAX),
-            mtime: file.identity.last_write / TICKS_PER_MS - EPOCH_GAP_MS,
+            mtime: mtime_ms(file.identity.last_write),
             file_id: file.identity.file_id.map(|id| id.to_vec()),
         }
     }
@@ -54,24 +61,51 @@ impl SeenRow {
             file_id: None,
         }
     }
+
+    /// Whether the size or last write in `identity` differs from the row's: only then is a
+    /// seen file opened again for its file id.
+    pub(super) fn differs(&self, identity: &FileIdentity) -> bool {
+        self.size != i64::try_from(identity.size).unwrap_or(i64::MAX)
+            || self.mtime != mtime_ms(identity.last_write)
+    }
+
+    /// Whether the opened file `identity` is another file than the row's under the same key:
+    /// another file id, or, when either has none, another size or last write.
+    pub(super) fn is_new(&self, identity: &FileIdentity) -> bool {
+        match (&self.file_id, identity.file_id) {
+            (Some(row), Some(now)) => row.as_slice() != now.as_slice(),
+            _ => self.differs(identity),
+        }
+    }
 }
 
-/// Every key of the table.
-pub(super) async fn load(state: &StateDb) -> Result<HashSet<String>, StateError> {
+/// Every row of the table, by key.
+pub(super) async fn load(state: &StateDb) -> Result<HashMap<String, SeenRow>, StateError> {
     state
         .call(|conn| {
             let mut stmt = conn
-                .prepare("SELECT key FROM inbox_seen")
+                .prepare("SELECT key, size, mtime, file_id FROM inbox_seen")
                 .map_err(|e| sql(&e))?;
-            stmt.query_map([], |r| r.get::<_, String>(0))
-                .and_then(|rows| rows.collect::<rusqlite::Result<HashSet<_>>>())
-                .map_err(|e| sql(&e))
+            stmt.query_map([], |r| {
+                Ok(SeenRow {
+                    key: r.get(0)?,
+                    size: r.get(1)?,
+                    mtime: r.get(2)?,
+                    file_id: r.get(3)?,
+                })
+            })
+            .and_then(|rows| {
+                rows.map(|row| row.map(|row| (row.key.clone(), row)))
+                    .collect::<rusqlite::Result<HashMap<_, _>>>()
+            })
+            .map_err(|e| sql(&e))
         })
         .await
 }
 
-/// Adds `rows` in one transaction; a key already there keeps its row.
-pub(super) async fn insert(state: &StateDb, rows: Vec<SeenRow>) -> Result<(), StateError> {
+/// Writes `rows` in one transaction; a key already there takes the new row's size, last write
+/// and file id.
+pub(super) async fn upsert(state: &StateDb, rows: Vec<SeenRow>) -> Result<(), StateError> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -81,8 +115,12 @@ pub(super) async fn insert(state: &StateDb, rows: Vec<SeenRow>) -> Result<(), St
             {
                 let mut stmt = tx
                     .prepare(
-                        "INSERT OR IGNORE INTO inbox_seen (key, size, mtime, file_id)
-                         VALUES (?1, ?2, ?3, ?4)",
+                        "INSERT INTO inbox_seen (key, size, mtime, file_id)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT (key) DO UPDATE SET
+                             size = excluded.size,
+                             mtime = excluded.mtime,
+                             file_id = excluded.file_id",
                     )
                     .map_err(|e| sql(&e))?;
                 for row in &rows {

@@ -12,9 +12,13 @@
 //! entry's copy as `asset.import` does in copy mode, the file untrusted with source `inbox`
 //! and the run's `recipe` `{tool: "comfyui", source: "inbox", prompt?, negative?, model?,
 //! seed?, untrusted: true}`, then marks the entry `kept` with `kept_as` the import's ref (for
-//! the caller, CORE-040). `inbox.dismiss` only marks entries `dismissed`; their files stay,
-//! and a kept entry stays kept. An unknown `import_id` is `inbox.unknown` (nothing is changed),
-//! and a refused entry, which has no copy, can't be kept (`params.invalid`).
+//! the caller, CORE-040). Before the import the copy's size and SHA-256 must be the entry's
+//! (`store.hash_conflict` naming the file when not). A kept entry kept again answers its
+//! `kept_as` (`{ref, kept_as}`) and imports nothing; a dismissed entry can still be kept.
+//! `inbox.dismiss` only marks entries `dismissed`; their files stay, and a kept entry stays
+//! kept. An unknown `import_id` is `inbox.unknown` (nothing is changed; so is an entry that
+//! disappeared while it was kept), and a refused entry, which has no copy, can't be kept
+//! (`params.invalid`).
 
 use std::sync::Arc;
 
@@ -40,8 +44,9 @@ const LIST_DESCRIPTION: &str = "List the ComfyUI inbox: the files ComfyUI saved 
 
 const KEEP_DESCRIPTION: &str = "Import an inbox entry into an asset as a candidate run, as \
     asset.import does: the file stays untrusted, and the run's recipe records the ComfyUI \
-    metadata (untrusted). The entry is then marked kept. import_id is an inbox.list entry's; \
-    project (default: the call's project), asset_id and type as for asset.import.";
+    metadata (untrusted). The entry is then marked kept; keeping a kept entry again answers its \
+    kept_as and imports nothing. import_id is an inbox.list entry's; project (default: the \
+    call's project), asset_id and type as for asset.import.";
 
 const DISMISS_DESCRIPTION: &str = "Mark inbox entries dismissed (1-500 import_ids). Only the \
     state changes: their files stay in the inbox until the retention moves them to the trash, \
@@ -199,10 +204,47 @@ async fn keep(ctx: &CallCtx, inbox: &Inbox, args: KeepArgs) -> Result<(Value, St
                 .to_string(),
         ));
     }
+    // Kept already: its result, nothing imported again.
+    if entry.state == EntryState::Kept
+        && let Some(kept_as) = entry.kept_as.clone()
+    {
+        let summary = format!(
+            "inbox entry {} is already kept as {kept_as}",
+            entry.import_id
+        );
+        return Ok((json!({ "ref": kept_as, "kept_as": kept_as }), summary));
+    }
     let rel = format!("{}/{}/{}", entry::INBOX_DIR, entry.import_id, entry.name);
-    let source = crate::store::WsPath::parse(&rel)
-        .map_err(|e| store_error(ctx, &e))?
-        .abs(open.store.root());
+    let ws_rel = crate::store::WsPath::parse(&rel).map_err(|e| store_error(ctx, &e))?;
+    let source = ws_rel.abs(open.store.root());
+    // The copy must still be the bytes the entry records.
+    let found = open
+        .store
+        .hash(&ws_rel)
+        .await
+        .map_err(|e| store_error(ctx, &e))?;
+    let size = {
+        let path = source.clone();
+        tokio::task::spawn_blocking(move || {
+            std::fs::symlink_metadata(lil_platform::fs::long_path(&path))
+                .ok()
+                .map(|m| m.len())
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let expected = entry.sha256.clone().unwrap_or_default();
+    if found.as_deref() != Some(expected.as_str()) || size != Some(entry.size) {
+        return Err(store_error(
+            ctx,
+            &StoreError::Changed {
+                path: ws_rel,
+                expected,
+                found: found.unwrap_or_default(),
+            },
+        ));
+    }
     let meta = entry.metadata.clone().unwrap_or(super::InboxMetadata {
         prompt: None,
         negative: None,
@@ -247,12 +289,14 @@ async fn keep(ctx: &CallCtx, inbox: &Inbox, args: KeepArgs) -> Result<(Value, St
     )
     .await;
     match marked {
-        Ok(_) => {
+        Ok(true) => {
             ctx.events.publish(
                 INBOX_TOPIC,
                 json!({ "kind": "kept", "import_id": args.import_id }),
             );
         }
+        // The entry disappeared while it was kept (the import stays recorded).
+        Ok(false) => return Err(unknown(ctx, &args.import_id)),
         Err(e) => {
             tracing::warn!(import_id = %args.import_id, error = %e, "the kept inbox entry can't be marked kept");
             if let Some(Value::Array(warnings)) = structured.get_mut("warnings") {

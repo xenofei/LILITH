@@ -8,7 +8,7 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{KEEP_DAYS, RETENTION_REASON};
+use super::{FAILED_REASON, KEEP_DAYS, RETENTION_REASON};
 use crate::store::{Expect, Store, StoreError, Writer, WsPath, parse_rfc3339, path_key};
 use crate::workspace::OpenWorkspace;
 
@@ -86,9 +86,11 @@ pub enum MetadataState {
     Read,
     /// Not a PNG, or no `prompt` text chunk.
     None,
-    /// A text chunk over 1 MiB, too many of them, or a graph over the depth or node limits.
+    /// The `prompt` text chunk over 1 MiB, more chunks than a read walks, or a graph over the
+    /// depth or node limits.
     TooLarge,
-    /// Damaged chunks, or a `prompt` that isn't an API graph.
+    /// The `prompt` chunk damaged (or chunks that can't be walked to it), or a `prompt` that
+    /// isn't an API graph.
     Unreadable,
 }
 
@@ -109,7 +111,8 @@ pub enum Refusal {
     TooLarge,
     /// A reparse point, never followed.
     Link,
-    /// A name the workspace path rules refuse.
+    /// A name the workspace path rules refuse, `inbox.json` (the entry's own record), or a
+    /// name that isn't valid Unicode.
     PathInvalid,
     /// A name Claude Code loads (CORE-040).
     InstructionSurface,
@@ -235,49 +238,69 @@ pub(super) async fn all_entries(store: &Store) -> Vec<InboxEntry> {
     found
 }
 
-/// A folder in `inbox/` with one file and no `inbox.json`: what a crash after the copy
-/// leaves (fail point `inbox.after_copy`).
-#[derive(Debug, Clone)]
-pub(super) struct Orphan {
-    pub import_id: String,
-    pub name: String,
+/// What `take` matches a file against: an entry already written for the same `original`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Known {
+    pub size: u64,
+    pub sha256: Option<String>,
+    pub refused: Option<Refusal>,
 }
 
-/// The entries already written, by the path key of their `original`, and the orphan folders.
-pub(super) async fn existing(store: &Store) -> (HashMap<String, String>, Vec<Orphan>) {
-    let mut known = HashMap::new();
-    let mut orphans = Vec::new();
+impl Known {
+    pub(super) fn of(entry: &InboxEntry) -> Known {
+        Known {
+            size: entry.size,
+            sha256: entry.sha256.clone(),
+            refused: entry.refused,
+        }
+    }
+}
+
+/// The entries already written, by the path key of their `original`, and the ids of the entry
+/// folders without an `inbox.json`: what a failed or interrupted copy left (fail point
+/// `inbox.after_copy`). A folder whose `inbox.json` is there but doesn't parse isn't one.
+pub(super) async fn existing(store: &Store) -> (HashMap<String, Vec<Known>>, Vec<String>) {
+    let mut known: HashMap<String, Vec<Known>> = HashMap::new();
+    let mut unfinished = Vec::new();
     for id in entry_ids(store.root()).await {
         match read_entry(store, &id).await {
             Ok(Some((entry, _))) => {
-                known.insert(path_key(&entry.original), entry.import_id);
+                known
+                    .entry(path_key(&entry.original))
+                    .or_default()
+                    .push(Known::of(&entry));
             }
             Ok(None) => {
-                let dir = store.root().join(INBOX_DIR).join(&id);
-                let names = tokio::task::spawn_blocking(move || {
-                    std::fs::read_dir(lil_platform::fs::long_path(&dir))
-                        .map(|d| {
-                            d.flatten()
-                                .map(|e| e.file_name().to_string_lossy().into_owned())
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default()
+                let record = store.root().join(INBOX_DIR).join(&id).join(ENTRY_FILE);
+                let absent = tokio::task::spawn_blocking(move || {
+                    matches!(
+                        std::fs::symlink_metadata(lil_platform::fs::long_path(&record)),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    )
                 })
                 .await
-                .unwrap_or_default();
-                if let [name] = names.as_slice()
-                    && !name.eq_ignore_ascii_case(ENTRY_FILE)
-                {
-                    orphans.push(Orphan {
-                        import_id: id,
-                        name: name.clone(),
-                    });
+                .unwrap_or(false);
+                if absent {
+                    unfinished.push(id);
                 }
             }
             Err(e) => tracing::warn!(import_id = %id, error = %e, "an inbox entry can't be read"),
         }
     }
-    (known, orphans)
+    (known, unfinished)
+}
+
+/// Moves the entry folder `import_id`, which has no `inbox.json` (a failed or interrupted
+/// copy), to the trash through `Store::trash` (reason [`FAILED_REASON`]); a folder that can't
+/// be moved is logged and tried again at the next watch start.
+pub(super) async fn discard_folder(store: &Store, import_id: &str) {
+    let moved = match entry_dir(import_id) {
+        Ok(dir) => store.trash(&dir, FAILED_REASON).await.map(drop),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = moved {
+        tracing::warn!(import_id, error = %e, "an unfinished inbox folder can't be moved to the trash yet");
+    }
 }
 
 /// The SHA-256 of every entry's copy: the thumbnail clean-up keeps their cache entries
@@ -290,21 +313,34 @@ pub async fn live_hashes(open: Arc<OpenWorkspace>) -> HashSet<String> {
         .collect()
 }
 
+/// Whether `entry` is kept or dismissed and its `state_utc` [`KEEP_DAYS`] days or more before
+/// `now_utc`.
+fn expired(entry: &InboxEntry, now_utc: i64) -> bool {
+    entry.state != EntryState::New
+        && parse_rfc3339(&entry.state_utc)
+            .is_some_and(|changed| now_utc >= changed.saturating_add(KEEP_DAYS * 86_400))
+}
+
 /// Moves the folder of every kept or dismissed entry whose `state_utc` is [`KEEP_DAYS`] days or
-/// more before `now_utc` (Unix seconds) to the trash (P4b-R35), and returns their ids. A folder
-/// that can't be moved is logged and tried again at the next pass.
-pub async fn retention_pass(store: &Store, now_utc: i64) -> Vec<String> {
+/// more before `now_utc` (Unix seconds) to the trash (P4b-R35), and returns their ids. Each
+/// entry is read again under `entries` (the lock `inbox.keep` and `inbox.dismiss` hold) before
+/// its folder moves, so a keep or a dismiss in between is seen. A folder that can't be moved
+/// is logged and tried again at the next pass.
+pub async fn retention_pass(
+    store: &Store,
+    now_utc: i64,
+    entries: &tokio::sync::Mutex<()>,
+) -> Vec<String> {
     let mut trashed = Vec::new();
-    for entry in all_entries(store).await {
-        if entry.state == EntryState::New {
+    for candidate in all_entries(store).await {
+        if !expired(&candidate, now_utc) {
             continue;
         }
-        let Some(changed) = parse_rfc3339(&entry.state_utc) else {
-            continue;
+        let _held = entries.lock().await;
+        let entry = match read_entry(store, &candidate.import_id).await {
+            Ok(Some((entry, _))) if expired(&entry, now_utc) => entry,
+            _ => continue,
         };
-        if now_utc < changed.saturating_add(KEEP_DAYS * 86_400) {
-            continue;
-        }
         let moved = match entry_dir(&entry.import_id) {
             Ok(dir) => store.trash(&dir, RETENTION_REASON).await.map(drop),
             Err(e) => Err(e),

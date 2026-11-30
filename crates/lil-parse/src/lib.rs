@@ -23,5 +23,8 @@ pub use lil_url::{
     LilUrl, UrlRefusal, confirm_url, deny_url, open_url, parse_lil_url, strip_argument, task_url,
 };
 pub use model_header::{Family, HeaderError, gguf_family, safetensors_family};
-pub use png_text::{PngTextError, PngTextLimits, read_text_chunks, read_text_chunks_from};
+pub use png_text::{
+    MAX_WALK, PngTextError, PngTextLimits, read_text_chunk_from, read_text_chunks,
+    read_text_chunks_from,
+};
 pub use text::{is_invisible, shown_text, without_default_ignorables};

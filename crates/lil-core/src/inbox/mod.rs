@@ -22,20 +22,32 @@
 //!   [`seen::SEEDED`]);
 //! - a later start's catch-up scan finds the files written while the core was down: new.
 //!
-//! "New" means not in `inbox_seen`, keyed by the output-relative path. A new file is taken
+//! "New" means not in `inbox_seen` (keyed by the output-relative path), or another file under
+//! a seen name: another file id, or, without file ids, another size or last write. A rescan
+//! takes each file's size and last write from the folder listing and opens a file for its
+//! file id only when its key isn't seen or those differ from its row. A new file is taken
 //! once it kept the same size and identity for the stability wait ([`STABLE_WAIT`]) and no
-//! other handle still writes it. Files named `lil_<16 hex>_*` (the suite's own job outputs,
-//! CORE-130) are skipped. A file over [`MAX_FILE`], a reparse point (never followed), an
-//! instruction-file name or a name the workspace path rules refuse is listed with `refused`
-//! and not copied. Every name and the metadata carry `untrusted: true`.
+//! other handle still writes it; a pending file the latest scan no longer lists is dropped,
+//! and one whose file id changed waits for the next scan to see it again. Files named
+//! `lil_<16 hex>_*` (the suite's own job outputs, CORE-130) are skipped. A file over
+//! [`MAX_FILE`], a reparse point (never followed), an instruction-file name, `inbox.json` (in
+//! any case: the entry's own record), a name that isn't valid Unicode or a name the workspace
+//! path rules refuse is listed with `refused` and not copied. Every name and the metadata
+//! carry `untrusted: true`.
 //!
-//! **The copy** goes through `Store::stage_copy` and `Store::commit` (detection, the copy, its
-//! commit and `inbox.json` are written as [`Writer::Other`](crate::store::Writer)), checked
-//! against the source's identity after the staging and the committed size and SHA-256 after
-//! the commit; `inbox.json` is written after that, then the `inbox_seen` row. A crash after
-//! the copy (fail point `inbox.after_copy`) leaves a folder without `inbox.json`, which the
-//! next start adopts for the same file instead of copying it again; an entry already written
-//! for the file is never written twice.
+//! **The copy** reads the source only through a handle that is checked first: opened without
+//! following a reparse point at its last component, the file id the scan saw, and, every link
+//! on the way followed, inside the output folder (`lil_platform::output_watch::open_source`);
+//! the SHA-256 is taken from that handle. The copy then goes through `Store::stage_copy` and
+//! `Store::commit` (detection, the copy, its commit and `inbox.json` are written as
+//! [`Writer::Other`](crate::store::Writer)); after the staging, the source is checked the same
+//! way again and the staged copy's hash must equal the handle's. A source that fails a check
+//! (a folder on the way swapped for a junction) is discarded with nothing copied and listed
+//! as refused `link`. `inbox.json` is written after the commit, then the `inbox_seen` row. A
+//! failed attempt moves the folder it made to the trash (reason [`FAILED_REASON`]); so does a
+//! watch start, for any entry folder without an `inbox.json` (a crash after the copy, fail
+//! point `inbox.after_copy`), whose file isn't seen and is taken again. An entry already
+//! written for the same bytes under the same `original` is never written twice.
 //!
 //! **Retention** (P4b-R35): the inbox's own daily pass ([`retention_pass`], on the core's
 //! clock) moves the folders of kept and dismissed entries to the trash through
@@ -84,6 +96,8 @@ pub const KEEP_DAYS: i64 = 30;
 pub const RETENTION_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
 /// The trash reason of a folder the retention pass moves.
 pub const RETENTION_REASON: &str = "inbox.retention";
+/// The trash reason of an entry folder without an `inbox.json` (a failed or interrupted copy).
+pub const FAILED_REASON: &str = "inbox.failed";
 
 /// The owned engine's output folder, as `server` knows it (P4b-R32): implemented over the
 /// engines slot, so the inbox never names `engines`.
@@ -142,8 +156,8 @@ pub struct Inbox {
     options: InboxOptions,
     watch: Mutex<(WatchState, Option<PathBuf>)>,
     kick: Notify,
-    /// Held while an `inbox.json` is changed (`inbox.keep`, `inbox.dismiss`), so two calls
-    /// never write one from the same old bytes.
+    /// Held while an `inbox.json` is changed or its folder moved (`inbox.keep`,
+    /// `inbox.dismiss`, the retention pass), so two never act on the same old bytes.
     entries: tokio::sync::Mutex<()>,
 }
 
@@ -246,7 +260,7 @@ async fn retention_loop(inbox: Arc<Inbox>, stop: CancellationToken) {
             let now = open.store.now_utc();
             if next.is_none_or(|due| now >= due) {
                 next = Some(now.saturating_add(period));
-                let trashed = retention_pass(&open.store, now).await;
+                let trashed = retention_pass(&open.store, now, &inbox.entries).await;
                 if !trashed.is_empty() {
                     tracing::info!(?trashed, "inbox entries moved to the trash");
                 }

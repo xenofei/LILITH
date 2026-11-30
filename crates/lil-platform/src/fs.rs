@@ -457,18 +457,25 @@ fn open_attributes(path: &Path) -> io::Result<File> {
 /// The [`FileIdentity`] of `path` through an attribute-only open (see `open_attributes`):
 /// `GetFileInformationByHandleEx` with `FileIdInfo`, `FileBasicInfo` and `FileStandardInfo`.
 pub fn identity(path: &Path) -> io::Result<FileIdentity> {
-    let file = open_attributes(path)?;
+    identity_of(&open_attributes(path)?)
+}
+
+/// The [`FileIdentity`] of the open `file`, read as [`identity`] reads a path's.
+///
+/// # Errors
+/// When Windows can't say.
+pub fn identity_of(file: &File) -> io::Result<FileIdentity> {
     // SAFETY: each class is read into its documented structure.
-    let basic: FILE_BASIC_INFO = unsafe { info(&file, FileBasicInfo) }?;
+    let basic: FILE_BASIC_INFO = unsafe { info(file, FileBasicInfo) }?;
     // SAFETY: as above.
-    let standard: FILE_STANDARD_INFO = unsafe { info(&file, FileStandardInfo) }?;
+    let standard: FILE_STANDARD_INFO = unsafe { info(file, FileStandardInfo) }?;
     // SAFETY: as above.
-    let (volume_serial, file_id) = match unsafe { info::<FILE_ID_INFO>(&file, FileIdInfo) } {
+    let (volume_serial, file_id) = match unsafe { info::<FILE_ID_INFO>(file, FileIdInfo) } {
         Ok(id) => (id.VolumeSerialNumber, file_id_from(id.FileId.Identifier)),
         Err(_) => {
             let mut by_handle = BY_HANDLE_FILE_INFORMATION::default();
             // SAFETY: `by_handle` is a valid out-pointer; the handle is open.
-            unsafe { GetFileInformationByHandle(handle(&file), &mut by_handle) }
+            unsafe { GetFileInformationByHandle(handle(file), &mut by_handle) }
                 .map_err(|e| io_error(&e))?;
             (u64::from(by_handle.dwVolumeSerialNumber), None)
         }
@@ -514,6 +521,31 @@ pub fn final_path(file: &File) -> io::Result<PathBuf> {
     }
     buf.truncate(len);
     Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf)))
+}
+
+/// Where the open `file` lies relative to the folder `root`, `/`-separated, when it is inside
+/// it once every link on the way has been followed ([`final_path`], then
+/// [`relative_inside`](crate::paths::relative_inside)); `None` when it is outside (a junction
+/// on the way led out), or when Windows can't say where it is.
+pub fn file_inside(file: &File, root: &Path) -> Option<String> {
+    let real = crate::paths::strip_verbatim(&final_path(file).ok()?);
+    crate::paths::relative_inside(root, &real)
+}
+
+/// Opens the file `path` for reading without following a reparse point at its last component
+/// (`FILE_FLAG_OPEN_REPARSE_POINT`; a link there opens as the link itself), sharing read,
+/// write and delete, so the program that owns the file may go on writing, renaming or
+/// deleting it. A folder doesn't open. A link earlier on the way is followed by Windows:
+/// [`file_inside`] on the handle says where it really is.
+///
+/// # Errors
+/// The file can't be opened.
+pub fn open_read_no_follow(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(long_path(path))
 }
 
 /// The facts of a volume that decide whether file ids can be trusted (CORE-041, ARCH-089).

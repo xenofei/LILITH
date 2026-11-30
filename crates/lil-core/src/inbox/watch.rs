@@ -2,27 +2,30 @@
 //! scans, the stability wait, and taking a new file into the inbox.
 
 use std::collections::{HashMap, HashSet};
-use std::io::BufReader;
+use std::io::{BufReader, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use lil_parse::{MetaError, PngTextError, PngTextLimits, comfy_meta, read_text_chunks_from};
+use lil_parse::{MetaError, PngTextError, PngTextLimits, comfy_meta, read_text_chunk_from};
 use lil_platform::output_watch::{
-    OutputFile, OutputWatch, being_written, output_identity, scan_output,
+    OutputFile, OutputWatch, being_written, open_source, output_identity, same_file, scan_output,
 };
 use lil_platform::watcher::DirChange;
 use lil_schema::media_kind_of;
 use lil_schema::time::rfc3339;
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::entry::{self, EntryState, InboxEntry, InboxMetadata, MetadataState, Orphan, Refusal};
+use super::entry::{self, EntryState, InboxEntry, InboxMetadata, Known, MetadataState, Refusal};
 use super::seen::{self, SEEDED, SeenRow};
 use super::{INBOX_TOPIC, Inbox, MAX_FILE, RESCAN, WatchState};
-use crate::store::{CommitOp, OutputMove, Store, Writer, WsPath, is_instruction_name, path_key};
+use crate::store::{
+    CommitOp, OutputMove, Store, StoreError, Writer, WsPath, is_instruction_name, path_key,
+};
 use crate::workspace::OpenWorkspace;
 
 /// How often the loop checks for a folder to watch while it watches none.
@@ -33,6 +36,8 @@ const MIN_WAKE: Duration = Duration::from_millis(50);
 const MAX_TRIES: u32 = 5;
 /// The thumbnail tier rendered for a new entry.
 const THUMB_PX: u32 = 256;
+/// The text chunk whose ComfyUI graph the metadata comes from.
+const PROMPT_CHUNK: &str = "prompt";
 
 /// Runs until `stop` (module docs of [`super`]).
 pub(super) async fn run(inbox: Arc<Inbox>, stop: CancellationToken) {
@@ -113,13 +118,13 @@ struct Watching {
     folder: PathBuf,
     watch: Option<OutputWatch>,
     changes: Option<UnboundedReceiver<DirChange>>,
-    /// The keys of `inbox_seen`.
-    seen: HashSet<String>,
+    /// The rows of `inbox_seen`, by key (shared with the blocking scan).
+    seen: Arc<HashMap<String, SeenRow>>,
     pending: HashMap<String, Pending>,
     /// The entries already written, by the path key of their `original`.
-    known: HashMap<String, String>,
-    orphans: Vec<Orphan>,
+    known: HashMap<String, Vec<Known>>,
     last_scan: Instant,
+    /// A scan is due (a change came in, or a pending file's identity changed).
     dirty: bool,
 }
 
@@ -137,20 +142,27 @@ fn name_of(rel: &str) -> &str {
     rel.rsplit('/').next().unwrap_or(rel)
 }
 
-/// Every file under `folder`; none when it can't be listed (it doesn't exist yet, say).
-async fn scan(folder: &Path) -> Vec<OutputFile> {
+/// Every file under `folder` (none when it can't be listed: it doesn't exist yet, say). A file
+/// is opened for its file id only when it may be new: its key isn't in `seen`, or its listed
+/// size or last write differs from its row (the suite's own outputs never are).
+async fn scan(folder: &Path, seen: Arc<HashMap<String, SeenRow>>) -> Vec<OutputFile> {
     let folder = folder.to_path_buf();
-    tokio::task::spawn_blocking(move || scan_output(&folder))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default()
+    tokio::task::spawn_blocking(move || {
+        scan_output(&folder, |f| {
+            !suite_output(name_of(&f.rel))
+                && seen.get(&f.rel).is_none_or(|row| row.differs(&f.identity))
+        })
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default()
 }
 
 impl Watching {
     /// The seed or catch-up scan (module docs of [`super`]).
     async fn start(open: Arc<OpenWorkspace>, folder: PathBuf) -> Result<Watching, String> {
-        let seen = seen::load(&open.state).await.map_err(|e| e.to_string())?;
+        let seen = Arc::new(seen::load(&open.state).await.map_err(|e| e.to_string())?);
         let (watch, changes) = match OutputWatch::start(&folder) {
             Ok((watch, rx)) => (Some(watch), Some(rx)),
             Err(e) => {
@@ -158,8 +170,13 @@ impl Watching {
                 (None, None)
             }
         };
-        let files = scan(&folder).await;
-        let (known, orphans) = entry::existing(&open.store).await;
+        // A folder a failed or interrupted copy left goes to the trash; its file isn't seen,
+        // so this scan takes it again.
+        let (known, unfinished) = entry::existing(&open.store).await;
+        for import_id in &unfinished {
+            entry::discard_folder(&open.store, import_id).await;
+        }
+        let files = scan(&folder, seen.clone()).await;
         let mut w = Watching {
             open,
             folder,
@@ -168,12 +185,12 @@ impl Watching {
             seen,
             pending: HashMap::new(),
             known,
-            orphans,
             last_scan: Instant::now(),
             dirty: false,
         };
-        if w.seen.contains(SEEDED) {
-            w.consider(files);
+        if w.seen.contains_key(SEEDED) {
+            let refresh = w.consider(files);
+            w.remember(refresh).await;
         } else {
             // The first run: everything already there is seen, nothing is inboxed.
             let rows: Vec<SeenRow> = files
@@ -182,21 +199,36 @@ impl Watching {
                 .map(SeenRow::of)
                 .chain([SeenRow::seeded()])
                 .collect();
-            w.seen.extend(rows.iter().map(|r| r.key.clone()));
-            seen::insert(&w.open.state, rows)
+            seen::upsert(&w.open.state, rows.clone())
                 .await
                 .map_err(|e| e.to_string())?;
+            let map = Arc::make_mut(&mut w.seen);
+            map.extend(rows.into_iter().map(|r| (r.key.clone(), r)));
         }
         Ok(w)
     }
 
-    /// Adds the new files of a scan to the pending ones; a pending file whose identity changed
-    /// waits again.
-    fn consider(&mut self, files: Vec<OutputFile>) {
+    /// Adds the new files of a scan to the pending ones (module docs of [`super`]): a pending
+    /// file the scan no longer lists is dropped, and one listed with another identity waits
+    /// again. Returns the rows of seen files that are the same files with another size or last
+    /// write, to be written so they aren't opened again.
+    fn consider(&mut self, files: Vec<OutputFile>) -> Vec<SeenRow> {
         let now = Instant::now();
+        let listed: HashSet<&str> = files.iter().map(|f| f.rel.as_str()).collect();
+        self.pending.retain(|rel, _| listed.contains(rel.as_str()));
+        let mut refresh = Vec::new();
         for file in files {
-            if suite_output(name_of(&file.rel)) || self.seen.contains(&file.rel) {
+            if suite_output(name_of(&file.rel)) {
                 continue;
+            }
+            if let Some(row) = self.seen.get(&file.rel) {
+                // Listed as it was: not opened, not new.
+                if !file.opened || !row.is_new(&file.identity) {
+                    if file.opened && row.differs(&file.identity) {
+                        refresh.push(SeenRow::of(&file));
+                    }
+                    continue;
+                }
             }
             match self.pending.get_mut(&file.rel) {
                 Some(p) if p.file.identity == file.identity => {}
@@ -216,10 +248,27 @@ impl Watching {
                 }
             }
         }
+        refresh
+    }
+
+    /// Writes `rows` to `inbox_seen` and the map (a failure is logged: the file may be taken
+    /// again).
+    async fn remember(&mut self, rows: Vec<SeenRow>) {
+        if rows.is_empty() {
+            return;
+        }
+        if let Err(e) = seen::upsert(&self.open.state, rows.clone()).await {
+            tracing::warn!(error = %e, "the inbox_seen rows can't be written");
+        }
+        let map = Arc::make_mut(&mut self.seen);
+        map.extend(rows.into_iter().map(|r| (r.key.clone(), r)));
     }
 
     /// How long the loop may sleep: until the next rescan or the next pending file's wait ends.
     fn wait(&self, stable: Duration) -> Duration {
+        if self.dirty {
+            return MIN_WAKE;
+        }
         let rescan = RESCAN.saturating_sub(self.last_scan.elapsed());
         self.pending
             .values()
@@ -228,8 +277,8 @@ impl Watching {
             .max(MIN_WAKE)
     }
 
-    /// A rescan when a change came in or [`RESCAN`] has passed, then every pending file whose
-    /// wait is over.
+    /// A rescan when one is due or [`RESCAN`] has passed, then every pending file whose wait is
+    /// over.
     async fn pass(&mut self, inbox: &Inbox) {
         if self.dirty || self.last_scan.elapsed() >= RESCAN {
             self.dirty = false;
@@ -240,8 +289,9 @@ impl Watching {
                 self.watch = Some(watch);
                 self.changes = Some(rx);
             }
-            let files = scan(&self.folder).await;
-            self.consider(files);
+            let files = scan(&self.folder, self.seen.clone()).await;
+            let refresh = self.consider(files);
+            self.remember(refresh).await;
         }
         let stable = inbox.options.stable;
         let mut keys: Vec<String> = self.pending.keys().cloned().collect();
@@ -260,6 +310,13 @@ impl Watching {
                 let Some(now) = now else {
                     continue;
                 };
+                // Another file at the path, or a path that leads elsewhere now: never learned
+                // through the path. The next scan sees it as it is.
+                if !same_file(&now, &p.file.identity) {
+                    self.dirty = true;
+                    continue;
+                }
+                // The same file, still changing: it waits again.
                 if now != p.file.identity {
                     p.file.identity = now;
                     p.since = Instant::now();
@@ -282,6 +339,7 @@ impl Watching {
             }
             match self.take(inbox, &p.file).await {
                 Ok(()) => {}
+                Err(Retry::Gone) => self.dirty = true,
                 Err(Retry::Changed) => {
                     p.since = Instant::now();
                     self.pending.insert(key, p);
@@ -301,12 +359,9 @@ impl Watching {
         }
     }
 
-    /// Adds `file` to `inbox_seen` (a failure is logged: the file may be taken again).
+    /// Adds `file` to `inbox_seen`.
     async fn mark_seen(&mut self, file: &OutputFile) {
-        self.seen.insert(file.rel.clone());
-        if let Err(e) = seen::insert(&self.open.state, vec![SeenRow::of(file)]).await {
-            tracing::warn!(file = %file.path.display(), error = %e, "the inbox_seen row can't be written");
-        }
+        self.remember(vec![SeenRow::of(file)]).await;
     }
 
     /// Takes the stable new `file` into the inbox: an entry (copied, or refused), its seen row,
@@ -314,19 +369,36 @@ impl Watching {
     async fn take(&mut self, inbox: &Inbox, file: &OutputFile) -> Result<(), Retry> {
         let store = self.open.store.clone();
         let original = file.path.display().to_string();
-        // An entry already written for it (a crash before its seen row): only the row.
-        if self.known.contains_key(&path_key(&original)) {
+        let name = name_of(&file.rel).to_string();
+        let import_id = store.ids().id("in");
+        let mut refused = refusal(file, &name, &import_id);
+        // The bytes, read only through a checked handle (the copy, module docs of [`super`]).
+        let mut sha256 = None;
+        if refused.is_none() {
+            if let Err(e) = store.failpoints().hit("inbox.before_copy") {
+                return Err(Retry::Failed(format!("fail point inbox.before_copy: {e}")));
+            }
+            match checked_hash(&self.folder, file).await? {
+                Some(hash) => sha256 = Some(hash),
+                None => refused = Some(Refusal::Link),
+            }
+        }
+        // An entry already written for these bytes there (a crash before its seen row): only
+        // the row.
+        let this = Known {
+            size: file.identity.size,
+            sha256: sha256.clone(),
+            refused,
+        };
+        if self
+            .known
+            .get(&path_key(&original))
+            .is_some_and(|k| k.contains(&this))
+        {
             self.mark_seen(file).await;
             return Ok(());
         }
-        let name = name_of(&file.rel).to_string();
-        let adopted = self.adoptable(&store, file, &name).await;
-        let import_id = match &adopted {
-            Some(id) => id.clone(),
-            None => store.ids().id("in"),
-        };
         let detected = rfc3339(store.now_utc());
-        let refused = refusal(file, &name, &import_id);
         let mut entry = InboxEntry {
             import_id: import_id.clone(),
             source: entry::SOURCE.to_string(),
@@ -345,25 +417,31 @@ impl Watching {
             refused,
         };
         let mut copied = None;
-        if refused.is_none() {
+        if let Some(sha256) = sha256 {
             let rel = WsPath::parse(&format!("{}/{import_id}/{name}", entry::INBOX_DIR))
                 .map_err(|e| Retry::Failed(e.to_string()))?;
-            let (sha256, size) = match adopted {
-                Some(_) => adopted_hash(&store, &rel, file).await?,
-                None => copy(&store, file, &name, &rel).await?,
-            };
-            let (metadata, state) = read_metadata(rel.abs(store.root())).await;
-            entry.sha256 = Some(sha256.clone());
-            entry.size = size;
-            entry.metadata = metadata;
-            entry.metadata_state = state;
-            copied = Some((rel, sha256));
+            match copy(&store, &self.folder, file, &name, &rel, &import_id, &sha256).await {
+                Ok(()) => {
+                    let (metadata, state) = read_metadata(rel.abs(store.root())).await;
+                    entry.sha256 = Some(sha256.clone());
+                    entry.metadata = metadata;
+                    entry.metadata_state = state;
+                    copied = Some((rel, sha256));
+                }
+                Err(CopyFail::Link) => entry.refused = Some(Refusal::Link),
+                Err(CopyFail::Retry(retry)) => return Err(retry),
+            }
         }
-        entry::write_new(&store, &entry)
-            .await
-            .map_err(|e| Retry::Failed(format!("inbox.json: {e}")))?;
-        self.orphans.retain(|o| o.import_id != import_id);
-        self.known.insert(path_key(&original), import_id.clone());
+        if let Err(e) = entry::write_new(&store, &entry).await {
+            if folder_exists(&store, &import_id).await {
+                entry::discard_folder(&store, &import_id).await;
+            }
+            return Err(Retry::Failed(format!("inbox.json: {e}")));
+        }
+        self.known
+            .entry(path_key(&original))
+            .or_default()
+            .push(Known::of(&entry));
         self.mark_seen(file).await;
         inbox.events.publish(
             INBOX_TOPIC,
@@ -376,40 +454,23 @@ impl Watching {
         }
         Ok(())
     }
-
-    /// An orphan folder (a crash after the copy) holding this file's bytes under its name:
-    /// its id, taken instead of copying again.
-    async fn adoptable(&self, store: &Store, file: &OutputFile, name: &str) -> Option<String> {
-        let candidates: Vec<&Orphan> = self
-            .orphans
-            .iter()
-            .filter(|o| o.name.eq_ignore_ascii_case(name))
-            .collect();
-        if candidates.is_empty() || file.link {
-            return None;
-        }
-        let source = store.hash_outside(&file.path).await.ok()?;
-        for orphan in candidates {
-            let rel = WsPath::parse(&format!(
-                "{}/{}/{}",
-                entry::INBOX_DIR,
-                orphan.import_id,
-                orphan.name
-            ))
-            .ok()?;
-            if store.hash(&rel).await.ok().flatten().as_deref() == Some(source.as_str()) {
-                return Some(orphan.import_id.clone());
-            }
-        }
-        None
-    }
 }
 
 /// Why a file wasn't taken this time.
 enum Retry {
-    /// It changed while it was copied: it waits again.
+    /// It is gone: the next scan looks again.
+    Gone,
+    /// It changed while it was read: it waits again.
     Changed,
     Failed(String),
+}
+
+/// Why a copy was given up.
+enum CopyFail {
+    /// The source failed a check (module docs of [`super`]): nothing was copied, and it is
+    /// listed as refused `link`.
+    Link,
+    Retry(Retry),
 }
 
 /// Why `file` named `name` is listed and not copied (P4b-R35), if it is.
@@ -423,41 +484,95 @@ fn refusal(file: &OutputFile, name: &str, import_id: &str) -> Option<Refusal> {
     if is_instruction_name(name) {
         return Some(Refusal::InstructionSurface);
     }
+    // `inbox.json` is the entry's own record; a lossy name is not the file's name.
+    if file.lossy || name.eq_ignore_ascii_case(entry::ENTRY_FILE) {
+        return Some(Refusal::PathInvalid);
+    }
     if WsPath::parse(&format!("{}/{import_id}/{name}", entry::INBOX_DIR)).is_err() {
         return Some(Refusal::PathInvalid);
     }
     None
 }
 
-/// Copies `file` to `rel` through a staging handle and a commit (as [`Writer::Other`]),
-/// checked against the source's identity after the staging and the committed size and hash.
+/// Lowercase hex.
+fn hex(digest: &[u8]) -> String {
+    use std::fmt::Write as _;
+    digest.iter().fold(String::with_capacity(64), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// The SHA-256 of `file` read through a handle [`open_source`] checked (inside `folder`, the
+/// file the scan saw); `None` when the check refuses it.
+async fn checked_hash(folder: &Path, file: &OutputFile) -> Result<Option<String>, Retry> {
+    let (folder, source) = (folder.to_path_buf(), file.clone());
+    let read = tokio::task::spawn_blocking(move || -> std::io::Result<Option<(String, u64)>> {
+        let Some(mut handle) = open_source(&folder, &source)? else {
+            return Ok(None);
+        };
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut size = 0u64;
+        loop {
+            let n = handle.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            size += n as u64;
+        }
+        Ok(Some((hex(&hasher.finalize()), size)))
+    })
+    .await
+    .map_err(|e| Retry::Failed(e.to_string()))?;
+    match read {
+        Ok(Some((sha256, size))) if size == file.identity.size => Ok(Some(sha256)),
+        Ok(Some(_)) => Err(Retry::Changed),
+        Ok(None) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Retry::Gone),
+        Err(e) => Err(Retry::Failed(e.to_string())),
+    }
+}
+
+/// Whether the entry folder `import_id` exists.
+async fn folder_exists(store: &Store, import_id: &str) -> bool {
+    let dir = store.root().join(entry::INBOX_DIR).join(import_id);
+    tokio::task::spawn_blocking(move || {
+        std::fs::symlink_metadata(lil_platform::fs::long_path(&dir)).is_ok()
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Copies the checked `file` (whose checked handle hashed to `sha256`) to `rel` through a
+/// staging handle and a commit (as [`Writer::Other`]); after the staging the source must pass
+/// [`still_the_source`]. A failure after the commit moves the folder to the trash.
 async fn copy(
     store: &Store,
+    folder: &Path,
     file: &OutputFile,
     name: &str,
     rel: &WsPath,
-) -> Result<(String, u64), Retry> {
-    let failed = |e: crate::store::StoreError| Retry::Failed(e.to_string());
+    import_id: &str,
+    sha256: &str,
+) -> Result<(), CopyFail> {
+    let failed = |e: StoreError| CopyFail::Retry(Retry::Failed(e.to_string()));
     let handle = store.staging_handle().await.map_err(failed)?;
     let staged = store
         .stage_copy(&handle, &file.path, name, Writer::Other)
         .await;
-    let (staged, sha256) = match staged {
+    let (staged, staged_sha) = match staged {
         Ok(staged) => staged,
         Err(e) => {
             let _ = store.release_handle(handle).await;
             return Err(failed(e));
         }
     };
-    let path = file.path.clone();
-    let now = tokio::task::spawn_blocking(move || output_identity(&path))
-        .await
-        .ok()
-        .and_then(Result::ok);
-    if now != Some(file.identity) {
-        store.discard_staged(&handle, &[(staged, sha256)]).await;
+    if let Err(fail) = still_the_source(folder, file, sha256, &staged_sha).await {
+        store.discard_staged(&handle, &[(staged, staged_sha)]).await;
         let _ = store.release_handle(handle).await;
-        return Err(Retry::Changed);
+        return Err(fail);
     }
     let committed = store
         .commit(CommitOp {
@@ -475,57 +590,78 @@ async fn copy(
         .await;
     let _ = store.release_handle(handle).await;
     let report = committed.map_err(failed)?;
-    if let Err(e) = store.failpoints().hit("inbox.after_copy") {
-        return Err(Retry::Failed(format!("fail point inbox.after_copy: {e}")));
-    }
-    let Some(written) = report.outputs.first() else {
-        return Err(Retry::Failed("the commit moved no output".to_string()));
+    // From here the folder exists: a failure moves it to the trash.
+    let wrong = match (
+        store.failpoints().hit("inbox.after_copy"),
+        report.outputs.first(),
+    ) {
+        (Err(e), _) => Some(format!("fail point inbox.after_copy: {e}")),
+        (Ok(()), None) => Some("the commit moved no output".to_string()),
+        (Ok(()), Some(written))
+            if written.sha256 != sha256 || written.identity.size != file.identity.size =>
+        {
+            Some(format!(
+                "{} doesn't hold the bytes that were checked",
+                rel.as_str()
+            ))
+        }
+        (Ok(()), Some(_)) => None,
     };
-    if written.sha256 != sha256 || written.identity.size != file.identity.size {
-        return Err(Retry::Failed(format!(
-            "{} doesn't hold the bytes that were copied",
-            rel.as_str()
-        )));
+    if let Some(why) = wrong {
+        entry::discard_folder(store, import_id).await;
+        return Err(CopyFail::Retry(Retry::Failed(why)));
     }
-    Ok((sha256, file.identity.size))
+    Ok(())
 }
 
-/// The hash and size of an adopted orphan's file, checked against `file`'s size.
-async fn adopted_hash(
-    store: &Store,
-    rel: &WsPath,
+/// The check after the staging: the source, opened and checked again ([`open_source`]), is
+/// still the file the scan saw inside `folder`, and the staged copy holds the bytes the first
+/// checked handle hashed to `sha256`.
+async fn still_the_source(
+    folder: &Path,
     file: &OutputFile,
-) -> Result<(String, u64), Retry> {
-    match store.hash(rel).await {
-        Ok(Some(sha256)) => Ok((sha256, file.identity.size)),
-        Ok(None) => Err(Retry::Failed(format!("{} is gone", rel.as_str()))),
-        Err(e) => Err(Retry::Failed(e.to_string())),
+    sha256: &str,
+    staged_sha: &str,
+) -> Result<(), CopyFail> {
+    let (folder, source) = (folder.to_path_buf(), file.clone());
+    let check =
+        tokio::task::spawn_blocking(move || open_source(&folder, &source).map(|h| h.is_some()))
+            .await;
+    match check {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return Err(CopyFail::Link),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CopyFail::Retry(Retry::Gone));
+        }
+        _ => return Err(CopyFail::Retry(Retry::Changed)),
     }
+    if staged_sha != sha256 {
+        return Err(CopyFail::Retry(Retry::Changed));
+    }
+    Ok(())
 }
 
 /// The metadata of the copy at `path` (Appendix H): the `prompt` text chunk of a PNG, read with
-/// [`PngTextLimits::default`] and walked by [`comfy_meta`].
+/// [`PngTextLimits::default`] in a blocking task (bounded by `lil_parse::MAX_WALK` chunks) and
+/// walked by [`comfy_meta`]. Only the `prompt` chunk's size and damage count.
 async fn read_metadata(path: PathBuf) -> (Option<InboxMetadata>, MetadataState) {
     tokio::task::spawn_blocking(move || {
         let Ok(file) = std::fs::File::open(lil_platform::fs::long_path(&path)) else {
             return (None, MetadataState::Unreadable);
         };
         let mut reader = BufReader::new(file);
-        match read_text_chunks_from(&mut reader, &PngTextLimits::default()) {
-            Err(PngTextError::NotPng) => (None, MetadataState::None),
+        match read_text_chunk_from(&mut reader, PROMPT_CHUNK, &PngTextLimits::default()) {
+            Err(PngTextError::NotPng) | Ok(None) => (None, MetadataState::None),
             Err(PngTextError::TooLarge) => (None, MetadataState::TooLarge),
             Err(PngTextError::Malformed(_) | PngTextError::Io(_)) => {
                 (None, MetadataState::Unreadable)
             }
-            Ok(chunks) => match chunks.into_iter().find(|(k, _)| k == "prompt") {
-                None => (None, MetadataState::None),
-                Some((_, text)) => match comfy_meta(&text) {
-                    Ok(meta) => (Some(InboxMetadata::from(meta)), MetadataState::Read),
-                    Err(MetaError::TooDeep | MetaError::TooManyNodes) => {
-                        (None, MetadataState::TooLarge)
-                    }
-                    Err(MetaError::NotAGraph) => (None, MetadataState::Unreadable),
-                },
+            Ok(Some(text)) => match comfy_meta(&text) {
+                Ok(meta) => (Some(InboxMetadata::from(meta)), MetadataState::Read),
+                Err(MetaError::TooDeep | MetaError::TooManyNodes) => {
+                    (None, MetadataState::TooLarge)
+                }
+                Err(MetaError::NotAGraph) => (None, MetadataState::Unreadable),
             },
         }
     })

@@ -4,10 +4,16 @@
 //!
 //! Only these two are read: a `zTXt` chunk and a compressed `iTXt` are skipped, so nothing is
 //! ever inflated. Every chunk length is checked before anything it announces is read, and no
-//! buffer is sized from an announced length: a text chunk over [`PngTextLimits::max_chunk`], or
-//! more text chunks than [`PngTextLimits::max_chunks`], refuses the whole read
-//! ([`PngTextError::TooLarge`]). Other chunks are skipped by seeking, never read. Each text
-//! chunk's CRC-32 is checked. The walk ends at `IEND`; bytes after it are ignored.
+//! buffer is sized from an announced length. Other chunks are skipped by their length (a seek),
+//! never read. The walk ends at `IEND`, or refuses the read after [`MAX_WALK`] chunks of any
+//! type ([`PngTextError::TooLarge`]); bytes after `IEND` are ignored.
+//!
+//! - [`read_text_chunks`] reads every text chunk: one over [`PngTextLimits::max_chunk`], or more
+//!   than [`PngTextLimits::max_chunks`] of them, refuses the whole read, and so does a damaged
+//!   one (its CRC-32 is checked).
+//! - [`read_text_chunk_from`] reads the one chunk with a given keyword (the inbox's `prompt`):
+//!   only that chunk's size counts, so a large or damaged chunk with another keyword is
+//!   skipped by its length without being read (only its keyword's first bytes are).
 //!
 //! A `tEXt` keyword and text are Latin-1 (each byte one character); an `iTXt` keyword is
 //! Latin-1 and its text UTF-8 (PNG 1.2 §11.3.4).
@@ -18,6 +24,10 @@ use std::io::{self, Read, Seek, SeekFrom};
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
 /// The largest chunk length PNG allows (2^31 - 1).
 const MAX_CHUNK_LEN: u32 = 0x7fff_ffff;
+/// The most chunks of any type a read walks before it refuses ([`PngTextError::TooLarge`]).
+pub const MAX_WALK: usize = 4096;
+/// The longest keyword PNG allows (79 bytes) and its NUL.
+const KEYWORD_AND_NUL: usize = 80;
 
 /// How much text a read takes: each text chunk's data at most `max_chunk` bytes, and at most
 /// `max_chunks` text chunks.
@@ -42,7 +52,8 @@ impl Default for PngTextLimits {
 pub enum PngTextError {
     /// It doesn't start with the PNG signature.
     NotPng,
-    /// A text chunk over the size limit, or more text chunks than the limit.
+    /// A text chunk over the size limit, more text chunks than the limit, or more than
+    /// [`MAX_WALK`] chunks of any type.
     TooLarge,
     /// The chunks are damaged: cut short, a length over 2^31 - 1, a bad CRC, a keyword that
     /// isn't 1–79 bytes, an `iTXt` that isn't laid out as PNG says or whose text isn't UTF-8.
@@ -96,16 +107,9 @@ pub fn read_text_chunks_from<R: Read + Seek>(
     r.seek(SeekFrom::Start(at)).map_err(PngTextError::Io)?;
     let mut found = Vec::new();
     let mut text_chunks = 0usize;
+    let mut walked = 0usize;
     loop {
-        let mut header = [0u8; 8];
-        if !read_exact(r, &mut header)? {
-            return Err(PngTextError::Malformed("the chunks end before IEND"));
-        }
-        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-        if len > MAX_CHUNK_LEN {
-            return Err(PngTextError::Malformed("a chunk length over 2^31 - 1"));
-        }
-        let kind = [header[4], header[5], header[6], header[7]];
+        let (len, kind) = next_header(r, &mut walked)?;
         match &kind {
             b"IEND" => return Ok(found),
             b"tEXt" | b"iTXt" => {
@@ -135,18 +139,112 @@ pub fn read_text_chunks_from<R: Read + Seek>(
                 };
                 found.extend(entry);
             }
-            _ => {
-                // Skip the data and the CRC, checking that they are there.
-                let skip = u64::from(len) + 4;
-                let at = r.stream_position().map_err(PngTextError::Io)?;
-                if end.saturating_sub(at) < skip {
-                    return Err(PngTextError::Malformed("a chunk is cut short"));
-                }
-                r.seek(SeekFrom::Start(at + skip))
-                    .map_err(PngTextError::Io)?;
-            }
+            _ => skip(r, u64::from(len) + 4, end)?,
         }
     }
+}
+
+/// The text of the first `tEXt` or uncompressed `iTXt` chunk whose keyword is `keyword`, read
+/// from the PNG `r` (module docs); `None` when the walk reaches `IEND` without one. A chunk
+/// with another keyword is skipped by its length, however large or damaged it is.
+///
+/// # Errors
+/// [`PngTextError::NotPng`]; [`PngTextError::TooLarge`] when that chunk is over
+/// [`PngTextLimits::max_chunk`] or the walk passes [`MAX_WALK`] chunks;
+/// [`PngTextError::Malformed`] when that chunk is damaged or the chunks can't be walked (cut
+/// short, a length over 2^31 - 1); [`PngTextError::Io`] when `r` fails.
+pub fn read_text_chunk_from<R: Read + Seek>(
+    r: &mut R,
+    keyword: &str,
+    lim: &PngTextLimits,
+) -> Result<Option<String>, PngTextError> {
+    let mut signature = [0u8; 8];
+    match read_exact(r, &mut signature)? {
+        true if signature == SIGNATURE => {}
+        _ => return Err(PngTextError::NotPng),
+    }
+    let at = r.stream_position().map_err(PngTextError::Io)?;
+    let end = r.seek(SeekFrom::End(0)).map_err(PngTextError::Io)?;
+    r.seek(SeekFrom::Start(at)).map_err(PngTextError::Io)?;
+    let wanted = keyword.as_bytes();
+    let mut walked = 0usize;
+    loop {
+        let (len, kind) = next_header(r, &mut walked)?;
+        match &kind {
+            b"IEND" => return Ok(None),
+            b"tEXt" | b"iTXt" => {
+                // The keyword's bytes only, at most 80 of them, then the rest skipped unless
+                // it is the one wanted.
+                let mut head = Vec::new();
+                r.by_ref()
+                    .take(u64::from(len).min(KEYWORD_AND_NUL as u64))
+                    .read_to_end(&mut head)
+                    .map_err(PngTextError::Io)?;
+                let ours = head.len() > wanted.len()
+                    && head.starts_with(wanted)
+                    && head[wanted.len()] == 0;
+                let rest = u64::from(len) - head.len() as u64;
+                if !ours {
+                    skip(r, rest + 4, end)?;
+                    continue;
+                }
+                if len as usize > lim.max_chunk {
+                    return Err(PngTextError::TooLarge);
+                }
+                let mut data = head;
+                r.by_ref()
+                    .take(rest)
+                    .read_to_end(&mut data)
+                    .map_err(PngTextError::Io)?;
+                let mut crc = [0u8; 4];
+                if data.len() != len as usize || !read_exact(r, &mut crc)? {
+                    return Err(PngTextError::Malformed("a text chunk is cut short"));
+                }
+                let mut covered = kind.to_vec();
+                covered.extend_from_slice(&data);
+                if crc32(&covered) != u32::from_be_bytes(crc) {
+                    return Err(PngTextError::Malformed("a text chunk's CRC doesn't match"));
+                }
+                let entry = if &kind == b"tEXt" {
+                    Some(text(&data)?)
+                } else {
+                    itxt(&data)?
+                };
+                // A compressed iTXt is never inflated: the walk goes on.
+                if let Some((_, value)) = entry {
+                    return Ok(Some(value));
+                }
+            }
+            _ => skip(r, u64::from(len) + 4, end)?,
+        }
+    }
+}
+
+/// The next chunk's length and type, counting it against [`MAX_WALK`].
+fn next_header<R: Read>(r: &mut R, walked: &mut usize) -> Result<(u32, [u8; 4]), PngTextError> {
+    *walked += 1;
+    if *walked > MAX_WALK {
+        return Err(PngTextError::TooLarge);
+    }
+    let mut header = [0u8; 8];
+    if !read_exact(r, &mut header)? {
+        return Err(PngTextError::Malformed("the chunks end before IEND"));
+    }
+    let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    if len > MAX_CHUNK_LEN {
+        return Err(PngTextError::Malformed("a chunk length over 2^31 - 1"));
+    }
+    Ok((len, [header[4], header[5], header[6], header[7]]))
+}
+
+/// Seeks past `n` bytes, checking that they are there (before `end`).
+fn skip<R: Seek>(r: &mut R, n: u64, end: u64) -> Result<(), PngTextError> {
+    let at = r.stream_position().map_err(PngTextError::Io)?;
+    if end.saturating_sub(at) < n {
+        return Err(PngTextError::Malformed("a chunk is cut short"));
+    }
+    r.seek(SeekFrom::Start(at + n)).map_err(PngTextError::Io)?;
+    Ok(())
 }
 
 /// Fills `buf`; `false` when the bytes ended first.
@@ -339,6 +437,78 @@ mod tests {
             read_text_chunks(&bad_utf8, &PngTextLimits::default()),
             Err(PngTextError::Malformed(_))
         ));
+    }
+
+    #[test] // spec: CORE-179, ARCH-060
+    fn a_walk_over_many_chunks_stops_at_the_cap() {
+        // 10,000 empty chunks of a type nothing reads: the walk stops at the cap.
+        let empty: Vec<Vec<u8>> = (0..10_000).map(|_| chunk(b"zzZz", &[])).collect();
+        let many = png(&empty);
+        assert!(matches!(
+            read_text_chunks(&many, &PngTextLimits::default()),
+            Err(PngTextError::TooLarge)
+        ));
+        assert!(matches!(
+            read_text_chunk_from(
+                &mut io::Cursor::new(&many),
+                "prompt",
+                &PngTextLimits::default()
+            ),
+            Err(PngTextError::TooLarge)
+        ));
+        // Up to the cap, the walk goes on to IEND.
+        let fewer: Vec<Vec<u8>> = (0..MAX_WALK - 4).map(|_| chunk(b"zzZz", &[])).collect();
+        let mut chunks = fewer;
+        chunks.push(chunk(b"tEXt", b"prompt\0{}"));
+        let read = read_text_chunk_from(
+            &mut io::Cursor::new(png(&chunks)),
+            "prompt",
+            &PngTextLimits::default(),
+        );
+        assert_eq!(read.unwrap().as_deref(), Some("{}"));
+    }
+
+    #[test] // spec: CORE-179, ARCH-060
+    fn only_the_wanted_chunks_size_and_damage_count() {
+        let lim = PngTextLimits::default();
+        let read = |bytes: &[u8]| read_text_chunk_from(&mut io::Cursor::new(bytes), "prompt", &lim);
+        // A 2 MiB workflow chunk before the prompt is skipped, never read.
+        let mut workflow = b"workflow\0".to_vec();
+        workflow.resize(2 * 1024 * 1024, b'x');
+        let big = png(&[
+            chunk(b"tEXt", &workflow),
+            chunk(b"tEXt", b"prompt\0{\"a\": 1}"),
+        ]);
+        assert_eq!(read(&big).unwrap().as_deref(), Some("{\"a\": 1}"));
+        // A damaged chunk with another keyword: a bad CRC, a keyword too long, a bad iTXt.
+        let mut bad_crc = chunk(b"tEXt", b"comment\0hello");
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 0xff;
+        let long_key = chunk(b"tEXt", &[b'k'; 120]);
+        let bad_itxt = chunk(b"iTXt", &itxt_data("comment", false, b"\xff\xfe"));
+        let damaged = png(&[bad_crc, long_key, bad_itxt, chunk(b"tEXt", b"prompt\0ok")]);
+        assert_eq!(read(&damaged).unwrap().as_deref(), Some("ok"));
+        // The prompt itself over the limit, or damaged: refused.
+        let mut prompt = b"prompt\0".to_vec();
+        prompt.resize(lim.max_chunk + 1, b'x');
+        assert!(matches!(
+            read(&png(&[chunk(b"tEXt", &prompt)])),
+            Err(PngTextError::TooLarge)
+        ));
+        let mut bad_prompt = chunk(b"tEXt", b"prompt\0ok");
+        let last = bad_prompt.len() - 1;
+        bad_prompt[last] ^= 0xff;
+        assert!(matches!(
+            read(&png(&[bad_prompt])),
+            Err(PngTextError::Malformed(_))
+        ));
+        // A keyword that only starts with the wanted one, a compressed iTXt and none at all.
+        let other = png(&[
+            chunk(b"tEXt", b"prompts\0no"),
+            chunk(b"iTXt", &itxt_data("prompt", true, b"\x78\x9c")),
+        ]);
+        assert_eq!(read(&other).unwrap(), None);
+        assert!(matches!(read(b"GIF89a"), Err(PngTextError::NotPng)));
     }
 
     proptest! {

@@ -888,18 +888,26 @@ fn crash_after_copy_lists_the_entry_once() {
 
     rig.own("");
     let (_core, mut pipe) = rig.start();
+    // The folder the crash left goes to the trash; the file isn't seen, so it is taken again.
     let entry = until_listed(&mut pipe, "ComfyUI_00001_.png");
-    assert_eq!(
-        id_of(&entry),
-        folders[0],
-        "the folder the crash left is taken"
-    );
+    assert_ne!(id_of(&entry), folders[0], "{entry}");
     assert_eq!(entry["sha256"], sha256_bytes(&bytes).as_str(), "{entry}");
+    let trash = ok(&mut pipe, "trash.list", json!({"scope": "workspace"}), None);
+    let left = format!("inbox/{}", folders[0]);
+    assert!(
+        trash["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| { e["original_path"] == left.as_str() && e["reason"] == "inbox.failed" }),
+        "{trash}"
+    );
     rig.write_output("ComfyUI_00002_.png", &comfy_png(50));
     until_listed(&mut pipe, "ComfyUI_00002_.png");
     let all = entries(&mut pipe);
     assert_eq!(named(&all, "ComfyUI_00001_.png").len(), 1, "{all:?}");
     assert_eq!(rig.inbox_folders().len(), 2);
+    assert_eq!(folders_without_a_record(&rig), Vec::<String>::new());
 }
 
 #[test] // spec: CORE-179
@@ -925,4 +933,358 @@ fn the_comfyui_output_file_is_never_touched() {
         after.permissions().readonly(),
         before.permissions().readonly()
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Links swapped in, names the inbox holds, reused names.
+// ---------------------------------------------------------------------------------------------
+
+/// The bytes of every file under the workspace's `inbox/`.
+fn inbox_bytes(rig: &Rig) -> Vec<Vec<u8>> {
+    let mut found = Vec::new();
+    let mut todo = vec![rig.ws.join("inbox")];
+    while let Some(dir) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                todo.push(path);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                found.push(bytes);
+            }
+        }
+    }
+    found
+}
+
+/// Renames `output\sub` to `output\sub_old` and makes `output\sub` a junction to `elsewhere`.
+#[allow(clippy::disallowed_methods)] // the test changes the outside program's folder
+fn swap_for_junction(sub: &Path, elsewhere: &Path) -> std::io::Result<()> {
+    std::fs::rename(sub, sub.with_file_name("sub_old"))?;
+    lil_platform::fs::create_junction(sub, elsewhere)
+}
+
+/// Nothing from `elsewhere` (bytes `outside`) reached the inbox, and the swapped-in link and
+/// the file moved with the old folder are listed.
+fn nothing_from_outside(rig: &Rig, pipe: &mut RawPipe, outside: &[u8]) {
+    let link = poll("the swapped-in link listed", || {
+        entries(pipe).into_iter().find(|e| e["name"] == "sub")
+    });
+    assert_eq!(link["refused"], "link", "{link}");
+    let moved = path_str(&rig.output.join("sub_old").join("x.png"));
+    poll("the file in the old folder listed", || {
+        entries(pipe)
+            .into_iter()
+            .find(|e| e["original"] == moved.as_str())
+    });
+    rig.write_output("ComfyUI_barrier_.png", &comfy_png(1));
+    until_listed(pipe, "ComfyUI_barrier_.png");
+    let all = entries(pipe);
+    let sha = sha256_bytes(outside);
+    assert!(
+        all.iter().all(|e| e["sha256"] != sha.as_str()),
+        "an outside file was listed: {all:?}"
+    );
+    assert!(
+        !inbox_bytes(rig).iter().any(|b| b == outside),
+        "an outside file was copied: {all:?}"
+    );
+    let through = path_str(&rig.output.join("sub").join("x.png"));
+    for e in all.iter().filter(|e| e["original"] == through.as_str()) {
+        assert_eq!(e["refused"], "link", "{e}");
+        assert!(e["sha256"].is_null(), "{e}");
+    }
+}
+
+#[test] // spec: CORE-179, ARCH-060
+fn a_folder_swapped_for_a_junction_while_a_file_waits_is_never_read_through() {
+    let rig = Rig::new(true);
+    let elsewhere = rig.env.root().join("elsewhere");
+    let outside = comfy_png(99);
+    lil_testkit::files::write_file(&elsewhere.join("x.png"), &outside);
+    let _core = rig.core(&[("LIL_TEST_INBOX_STABLE_MS", "3000")]);
+    let mut pipe = rig.session(true);
+    start_engine(&mut pipe);
+    until_on(&mut pipe);
+    rig.write_output("sub/x.png", &comfy_png(40));
+    // Within the stability wait: the file is pending when its folder becomes a link.
+    std::thread::sleep(Duration::from_millis(800));
+    swap_for_junction(&rig.output.join("sub"), &elsewhere).unwrap();
+    nothing_from_outside(&rig, &mut pipe, &outside);
+}
+
+#[test] // spec: CORE-179, ARCH-060
+fn a_folder_swapped_for_a_junction_before_the_copy_is_never_read_through() {
+    let rig = Rig::new(true);
+    let elsewhere = rig.env.root().join("elsewhere");
+    let outside = comfy_png(99);
+    lil_testkit::files::write_file(&elsewhere.join("x.png"), &outside);
+    let base = CoreConfig::for_env(rig.env.env.clone()).expect("core config");
+    // Once, between the inbox's look at the file and its copy.
+    let swapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (sub, target, once) = (rig.output.join("sub"), elsewhere.clone(), swapped.clone());
+    base.failpoints.on(
+        "inbox.before_copy",
+        Box::new(move || {
+            if sub.exists() && !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                swap_for_junction(&sub, &target)?;
+            }
+            Ok(())
+        }),
+    );
+    let _core = start_in_thread(CoreConfig {
+        test_parent_pid: None,
+        inbox_stable: Some(Duration::from_millis(300)),
+        ..base
+    });
+    let mut pipe = rig.session(true);
+    start_engine(&mut pipe);
+    until_on(&mut pipe);
+    rig.write_output("sub/x.png", &comfy_png(40));
+    poll("the swap", || {
+        swapped
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .then_some(())
+    });
+    nothing_from_outside(&rig, &mut pipe, &outside);
+}
+
+/// The entry folders in `inbox/` without an `inbox.json`.
+fn folders_without_a_record(rig: &Rig) -> Vec<String> {
+    rig.inbox_folders()
+        .into_iter()
+        .filter(|id| !rig.inbox_file(id, "inbox.json").is_file())
+        .collect()
+}
+
+#[test] // spec: CORE-179, P4b-R35
+fn an_output_named_inbox_json_is_listed_refused_and_not_copied() {
+    let rig = Rig::new(true);
+    let (_core, mut pipe) = rig.start();
+    rig.write_output("Inbox.JSON", br#"{"hello": 1}"#);
+    rig.write_output("ComfyUI_00001_.png", &comfy_png(10));
+    until_listed(&mut pipe, "ComfyUI_00001_.png");
+    let entry = until_listed(&mut pipe, "Inbox.JSON");
+    assert_eq!(entry["refused"], "path_invalid", "{entry}");
+    assert!(entry["sha256"].is_null(), "{entry}");
+    assert_eq!(rig.inbox_folders().len(), 2);
+    assert_eq!(folders_without_a_record(&rig), Vec::<String>::new());
+}
+
+#[test] // spec: CORE-179, P4b-R35
+fn a_failed_attempt_leaves_no_folder_behind() {
+    let rig = Rig::new(true);
+    let failpoints = lil_testkit::failpoints::spec(&[("inbox.after_copy", "io")]);
+    let _core = rig.core(&[("LIL_TEST_FAILPOINTS", &failpoints)]);
+    let mut pipe = rig.session(true);
+    start_engine(&mut pipe);
+    until_on(&mut pipe);
+    rig.write_output("ComfyUI_00001_.png", &comfy_png(10));
+    // Every attempt fails after its copy; each folder it made goes to the trash.
+    let trashed = poll("the failed attempts' folders in the trash", || {
+        let trash = ok(&mut pipe, "trash.list", json!({"scope": "workspace"}), None);
+        let n = trash["entries"].as_array().map_or(0, |e| {
+            e.iter().filter(|e| e["reason"] == "inbox.failed").count()
+        });
+        (n >= 2).then_some(n)
+    });
+    assert!(trashed >= 2);
+    std::thread::sleep(QUIET);
+    assert_eq!(folders_without_a_record(&rig), Vec::<String>::new());
+    assert!(entries(&mut pipe).is_empty());
+}
+
+#[test] // spec: CORE-179, P4b-R35
+fn a_new_file_under_a_seen_name_is_inboxed_once() {
+    let rig = Rig::new(true);
+    let (_core, mut pipe) = rig.start();
+    let (first, second) = (comfy_png(10), comfy_png(20));
+    rig.write_output("ComfyUI_00001_.png", &first);
+    until_listed(&mut pipe, "ComfyUI_00001_.png");
+    remove_output(&rig.output.join("ComfyUI_00001_.png"));
+    rig.write_output("ComfyUI_00001_.png", &second);
+    let sha = sha256_bytes(&second);
+    poll("the new file under the seen name", || {
+        entries(&mut pipe)
+            .into_iter()
+            .find(|e| e["sha256"] == sha.as_str())
+    });
+    rig.write_output("ComfyUI_00002_.png", &comfy_png(30));
+    until_listed(&mut pipe, "ComfyUI_00002_.png");
+    std::thread::sleep(QUIET);
+    let all = entries(&mut pipe);
+    let named = named(&all, "ComfyUI_00001_.png");
+    assert_eq!(named.len(), 2, "{all:?}");
+    assert_eq!(
+        named.iter().filter(|e| e["sha256"] == sha.as_str()).count(),
+        1,
+        "{all:?}"
+    );
+}
+
+/// Removes the outside program's file `path`.
+#[allow(clippy::disallowed_methods)] // the test removes the outside program's file
+fn remove_output(path: &Path) {
+    std::fs::remove_file(path).unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// The metadata read, lossy names, repeated keeps, the copy's check and the keep's writer.
+// ---------------------------------------------------------------------------------------------
+
+/// `png` with its first chunk after `IHDR` (one [`png::with_text`] put there) given a wrong
+/// CRC.
+fn damage_first_text_chunk(mut png: Vec<u8>) -> Vec<u8> {
+    let at = 8 + 12 + 13;
+    let len = u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
+    png[at + 8 + len] ^= 0xff;
+    png
+}
+
+#[test] // spec: CORE-179
+fn only_the_prompt_chunk_counts_for_the_metadata() {
+    let rig = Rig::new(true);
+    let (_core, mut pipe) = rig.start();
+    let big = png::with_text(&comfy_png(10), "workflow", &"x".repeat(2 << 20));
+    let damaged = damage_first_text_chunk(png::with_text(&comfy_png(20), "workflow", "{}"));
+    rig.write_output("ComfyUI_big_.png", &big);
+    rig.write_output("ComfyUI_damaged_.png", &damaged);
+    for name in ["ComfyUI_big_.png", "ComfyUI_damaged_.png"] {
+        let entry = until_listed(&mut pipe, name);
+        assert_eq!(entry["metadata_state"], "read", "{name}: {entry}");
+        assert_eq!(entry["metadata"]["seed"], 4242, "{name}: {entry}");
+        assert_eq!(
+            entry["metadata"]["prompt"], "a paper crane at dawn",
+            "{name}: {entry}"
+        );
+    }
+}
+
+#[test] // spec: CORE-179, P4b-R35
+fn a_name_that_isnt_unicode_is_listed_refused() {
+    use std::os::windows::ffi::OsStringExt as _;
+    let rig = Rig::new(true);
+    let (_core, mut pipe) = rig.start();
+    let wide: Vec<u16> = [0xD800].into_iter().chain("a.png".encode_utf16()).collect();
+    let path = rig.output.join(std::ffi::OsString::from_wide(&wide));
+    #[allow(clippy::disallowed_methods)] // the test writes the outside program's file
+    std::fs::write(&path, comfy_png(10)).unwrap();
+    let entry = until_listed(&mut pipe, "\u{FFFD}a.png");
+    assert_eq!(entry["refused"], "path_invalid", "{entry}");
+    assert!(entry["sha256"].is_null(), "{entry}");
+    let id = id_of(&entry);
+    let held: Vec<String> = std::fs::read_dir(rig.ws.join("inbox").join(&id))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(held, ["inbox.json"], "not copied");
+}
+
+/// The candidate runs of `asset_id`'s manifest.
+fn runs_of(ws: &Path, asset_id: &str) -> usize {
+    manifest_of(ws, asset_id)["candidate_runs"]
+        .as_array()
+        .map_or(0, Vec::len)
+}
+
+#[test] // spec: CORE-179
+fn a_kept_entry_kept_again_answers_its_result_and_a_dismissed_one_can_be_kept() {
+    let rig = Rig::new(true);
+    let (_core, mut pipe) = rig.start();
+    rig.write_output("ComfyUI_00001_.png", &comfy_png(10));
+    rig.write_output("ComfyUI_00002_.png", &comfy_png(20));
+    let one = id_of(&until_listed(&mut pipe, "ComfyUI_00001_.png"));
+    let two = id_of(&until_listed(&mut pipe, "ComfyUI_00002_.png"));
+    let args =
+        json!({"import_id": one, "project": PROJECT, "asset_id": "prop_twice", "type": "image"});
+    let first = write_ok(&mut pipe, "inbox.keep", args.clone());
+    let again = write_ok(&mut pipe, "inbox.keep", args);
+    assert_eq!(again["ref"], first["ref"], "{again}");
+    assert_eq!(again["kept_as"], first["ref"], "{again}");
+    assert_eq!(runs_of(&rig.ws, "prop_twice"), 1, "nothing imported again");
+
+    write_ok(&mut pipe, "inbox.dismiss", json!({"import_ids": [two]}));
+    let kept = write_ok(
+        &mut pipe,
+        "inbox.keep",
+        json!({"import_id": two, "project": PROJECT, "asset_id": "prop_after", "type": "image"}),
+    );
+    let entry = until_listed(&mut pipe, "ComfyUI_00002_.png");
+    assert_eq!(entry["state"], "kept", "{entry}");
+    assert_eq!(entry["kept_as"], kept["ref"], "{entry}");
+    assert_eq!(runs_of(&rig.ws, "prop_after"), 1);
+}
+
+#[test] // spec: CORE-179
+fn keep_refuses_a_copy_that_changed() {
+    let rig = Rig::new(true);
+    let (_core, mut pipe) = rig.start();
+    rig.write_output("ComfyUI_00001_.png", &comfy_png(10));
+    let id = id_of(&until_listed(&mut pipe, "ComfyUI_00001_.png"));
+    lil_testkit::files::write_file(&rig.inbox_file(&id, "ComfyUI_00001_.png"), &comfy_png(11));
+    let out = pipe.tool(
+        "inbox.keep",
+        json!({"import_id": id, "project": PROJECT, "asset_id": "prop_changed", "type": "image"}),
+        Some(&key()),
+    );
+    assert_eq!(error_code(&out), "store.hash_conflict", "{out}");
+    assert_eq!(
+        out["error"]["data"]["path"],
+        format!("inbox/{id}/ComfyUI_00001_.png").as_str(),
+        "{out}"
+    );
+    assert_eq!(
+        until_listed(&mut pipe, "ComfyUI_00001_.png")["state"],
+        "new"
+    );
+    assert!(
+        !rig.ws
+            .join("projects")
+            .join(PROJECT)
+            .join("assets")
+            .join("prop_changed")
+            .exists()
+    );
+}
+
+#[test] // spec: CORE-179, CORE-040
+fn keep_writes_as_its_caller() {
+    let rig = Rig::new(true);
+    // An entry for a file the owner may keep and an agent may not: an instruction-file name.
+    let (id, bytes) = ("in_00000000000000b1", b"# notes\n".to_vec());
+    let at = lil_schema::time::rfc3339(1_800_000_000);
+    let record = json!({
+        "import_id": id, "source": "comfyui_output", "name": "AGENTS.md",
+        "original": "C:\\comfy\\output\\AGENTS.md", "untrusted": true,
+        "sha256": sha256_bytes(&bytes), "size": bytes.len(), "detected_utc": at,
+        "media_kind": "text", "metadata_state": "none", "state": "new", "state_utc": at,
+    });
+    lil_testkit::files::write_file(&rig.inbox_file(id, "AGENTS.md"), &bytes);
+    lil_testkit::files::write_file(
+        &rig.inbox_file(id, "inbox.json"),
+        serde_json::to_string_pretty(&record).unwrap().as_bytes(),
+    );
+    let base = CoreConfig::for_env(rig.env.env.clone()).expect("core config");
+    let _core = start_in_thread(CoreConfig {
+        test_parent_pid: None,
+        trusted: lil_core::identity::TrustedDirs {
+            app_dirs: vec![ensure_built().dir.clone()],
+            test_app: true,
+            ..base.trusted.clone()
+        },
+        ..base
+    });
+    let args = json!({"import_id": id, "project": PROJECT, "asset_id": "doc_owned", "type": "doc"});
+    let mut pipe = rig.session(true);
+    let agent = pipe.tool("inbox.keep", args.clone(), Some(&key()));
+    assert_eq!(error_code(&agent), "store.path_invalid", "{agent}");
+    let mut app =
+        TestApp::start_with_capabilities(&rig.env, Some(&rig.ws), &[], lil_protocol::CAPABILITIES);
+    let owner = app.tool("inbox.keep", args, Some(&key()));
+    assert_eq!(owner["status"], "ok", "{owner}");
+    let entry = until_listed(&mut pipe, "AGENTS.md");
+    assert_eq!(entry["state"], "kept", "{entry}");
 }

@@ -1,22 +1,30 @@
 //! The ComfyUI inbox's view of an engine's output folder (CORE-179, P4b-R14): a folder outside
 //! every workspace, listed and watched without ever following a reparse point.
 //!
-//! - [`scan_output`] lists every file under the folder, recursively, with its size, last write
-//!   and file id from an attribute-only open (`FILE_FLAG_OPEN_REPARSE_POINT`: a link is never
-//!   followed, a cloud placeholder never hydrated). A reparse point, file or folder, is listed
-//!   as one [`OutputFile`] with `link` set and is never entered.
+//! - [`scan_output`] lists every file under the folder, recursively, from the folder listings
+//!   themselves: each entry's size, last write and attributes come from its directory entry,
+//!   and a file is opened for its file id (an attribute-only open, `FILE_FLAG_OPEN_REPARSE_POINT`:
+//!   never followed, a cloud placeholder never hydrated) only when the caller asks. A reparse
+//!   point, file or folder, is listed as one [`OutputFile`] with `link` set and is never
+//!   entered; a subfolder that became one while it was listed is listed as that link, and what
+//!   was listed in it is dropped. A name that isn't valid Unicode is listed with `lossy` set.
+//! - [`open_source`] opens a listed file for reading as the inbox copies it: never through a
+//!   reparse point at its last component, still the file the scan saw (its file id), and,
+//!   every link on the way followed, still inside the output folder.
 //! - [`being_written`] tells a file another handle still writes from one that is done.
 //! - [`OutputWatch`] is a `ReadDirectoryChangesW` watch of the folder ([`DirWatcher`]): its
 //!   changes only say that the folder should be scanned again. It refuses a folder that is
 //!   itself a reparse point, so the watch never reaches through a link either. The caller
 //!   rescans on a timer as well (the inbox's 10 s fallback), since a watch can lose changes.
 
+use std::fs::File;
 use std::io;
+use std::os::windows::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::fs::{FileIdentity, identity, long_path};
+use crate::fs::{FileIdentity, file_inside, identity, identity_of, long_path, open_read_no_follow};
 use crate::watcher::{DirChange, DirWatcher, MAX_BUFFER_BYTES};
 
 /// `FILE_ATTRIBUTE_DIRECTORY`.
@@ -29,25 +37,35 @@ pub const MAX_DEPTH: usize = 32;
 /// One entry [`scan_output`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputFile {
-    /// Relative to the scanned folder, `/`-separated, as found on disk.
+    /// Relative to the scanned folder, `/`-separated; shown lossily when `lossy`.
     pub rel: String,
+    /// The entry's real path (its name as on disk, Unicode or not).
     pub path: PathBuf,
     /// A reparse point (a symbolic link, a junction, a mount point or any other): never
     /// followed or read.
     pub link: bool,
-    /// Its identity from an attribute-only open of the entry itself.
+    /// Its name, or a folder's name on the way, isn't valid Unicode.
+    pub lossy: bool,
+    /// `identity` comes from an open of the entry itself, with its volume and file id; without
+    /// it, only the size, the last write and the attributes are known (from the listing).
+    pub opened: bool,
     pub identity: FileIdentity,
 }
 
-/// Every file under `folder` (module docs), sorted by `rel`. A subfolder that can't be listed
-/// is skipped; entries that vanish while the scan runs are left out.
+/// Every file under `folder` (module docs), sorted by `rel`. A file `open` says yes to (given
+/// as listed) is opened for its identity; one that vanished meanwhile is left out. A subfolder
+/// that can't be listed is skipped.
 ///
 /// # Errors
 /// `folder` itself can't be listed (it doesn't exist, say).
-pub fn scan_output(folder: &Path) -> io::Result<Vec<OutputFile>> {
+pub fn scan_output(
+    folder: &Path,
+    open: impl Fn(&OutputFile) -> bool,
+) -> io::Result<Vec<OutputFile>> {
     let mut found = Vec::new();
-    let mut todo: Vec<(PathBuf, String, usize)> = vec![(folder.to_path_buf(), String::new(), 0)];
-    while let Some((dir, prefix, depth)) = todo.pop() {
+    let mut todo: Vec<(PathBuf, String, bool, usize)> =
+        vec![(folder.to_path_buf(), String::new(), false, 0)];
+    while let Some((dir, prefix, lossy_dir, depth)) = todo.pop() {
         let entries = match std::fs::read_dir(long_path(&dir)) {
             Ok(entries) => entries,
             Err(e) if depth == 0 => return Err(e),
@@ -56,29 +74,53 @@ pub fn scan_output(folder: &Path) -> io::Result<Vec<OutputFile>> {
         let mut files = Vec::new();
         let mut dirs = Vec::new();
         for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let path = dir.join(&name);
+            let os_name = entry.file_name();
+            let (name, lossy) = match os_name.to_str() {
+                Some(name) => (name.to_string(), lossy_dir),
+                None => (os_name.to_string_lossy().into_owned(), true),
+            };
+            let path = dir.join(&os_name);
             let rel = if prefix.is_empty() {
-                name.clone()
+                name
             } else {
                 format!("{prefix}/{name}")
             };
-            let Ok(id) = identity(&path) else {
+            // The directory entry's own data: no open.
+            let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            let link = id.attributes & REPARSE_POINT != 0;
-            if !link && id.attributes & DIRECTORY != 0 {
+            let attributes = meta.file_attributes();
+            let link = attributes & REPARSE_POINT != 0;
+            if !link && attributes & DIRECTORY != 0 {
                 if depth < MAX_DEPTH {
-                    dirs.push((path, rel, depth + 1));
+                    dirs.push((path, rel, lossy, depth + 1));
                 }
                 continue;
             }
-            files.push(OutputFile {
+            let mut file = OutputFile {
                 rel,
                 path,
                 link,
-                identity: id,
-            });
+                lossy,
+                opened: false,
+                identity: FileIdentity {
+                    volume_serial: 0,
+                    file_id: None,
+                    size: meta.file_size(),
+                    last_write: i64::try_from(meta.last_write_time()).unwrap_or(i64::MAX),
+                    change_time: None,
+                    attributes,
+                },
+            };
+            if !link && open(&file) {
+                let Ok(id) = identity(&file.path) else {
+                    continue;
+                };
+                file.link = id.attributes & REPARSE_POINT != 0;
+                file.identity = id;
+                file.opened = true;
+            }
+            files.push(file);
         }
         // A subfolder made a link after its entry was read (a junction is a folder first,
         // then a reparse point) may have been listed through the link: what was listed is
@@ -91,6 +133,8 @@ pub fn scan_output(folder: &Path) -> io::Result<Vec<OutputFile>> {
                         rel: prefix,
                         path: dir,
                         link: true,
+                        lossy: lossy_dir,
+                        opened: true,
                         identity: id,
                     });
                     continue;
@@ -105,13 +149,41 @@ pub fn scan_output(folder: &Path) -> io::Result<Vec<OutputFile>> {
     Ok(found)
 }
 
-/// The identity of the file `path` itself (an attribute-only open that never follows a link):
-/// what the inbox compares across its stability wait.
+/// The identity of the file `path` itself (an attribute-only open that never follows a link
+/// at its last component): what the inbox compares across its stability wait.
 ///
 /// # Errors
 /// The file can't be opened for its attributes.
 pub fn output_identity(path: &Path) -> io::Result<FileIdentity> {
     identity(path)
+}
+
+/// Whether two identities name the same file: the same volume and file id, or, where there is
+/// no file id (FAT), the same size and last write.
+pub fn same_file(a: &FileIdentity, b: &FileIdentity) -> bool {
+    a.volume_serial == b.volume_serial
+        && a.file_id == b.file_id
+        && (a.file_id.is_some() || (a.size == b.size && a.last_write == b.last_write))
+}
+
+/// Opens the listed `file` for reading (module docs): `Ok(None)` when the open handle isn't a
+/// plain file, isn't the file the scan saw ([`same_file`] with its opened identity), or lies
+/// outside `folder` once every link on the way is followed (a folder on the way was swapped
+/// for a junction). Read through the handle only.
+///
+/// # Errors
+/// The file can't be opened (it is gone, say) or its identity read.
+pub fn open_source(folder: &Path, file: &OutputFile) -> io::Result<Option<File>> {
+    let handle = open_read_no_follow(&file.path)?;
+    let now = identity_of(&handle)?;
+    let plain = now.attributes & (REPARSE_POINT | DIRECTORY) == 0;
+    if !file.opened || !plain || !same_file(&now, &file.identity) {
+        return Ok(None);
+    }
+    if file_inside(&handle, folder).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(handle))
 }
 
 /// Whether another handle may still be writing `path`: a read-only open that lets others only
@@ -170,18 +242,89 @@ mod tests {
         std::fs::write(out.join("sub").join("b.png"), b"bbb").unwrap();
         std::fs::write(elsewhere.join("secret.png"), b"s").unwrap();
         crate::fs::create_junction(&out.join("linked"), &elsewhere).unwrap();
-        let found = scan_output(&out).unwrap();
+        let found = scan_output(&out, |_| true).unwrap();
         let rels: Vec<(&str, bool)> = found.iter().map(|f| (f.rel.as_str(), f.link)).collect();
         assert_eq!(
             rels,
             [("a.png", false), ("linked", true), ("sub/b.png", false)]
         );
         assert_eq!(found[2].identity.size, 3);
-        assert!(scan_output(&dir.path().join("missing")).is_err());
+        assert!(found[2].opened && found[2].identity.file_id.is_some());
+        assert!(scan_output(&dir.path().join("missing"), |_| true).is_err());
         // A linked output folder is never watched.
         assert!(OutputWatch::start(&out.join("linked")).is_err());
         let (watch, _rx) = OutputWatch::start(&out).unwrap();
         drop(watch);
+    }
+
+    #[test] // spec: CORE-179
+    fn the_scan_opens_only_the_files_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("output");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("seen.png"), b"aaaa").unwrap();
+        std::fs::write(out.join("new.png"), b"bb").unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let found = scan_output(&out, |f| {
+            asked.borrow_mut().push((f.rel.clone(), f.identity.size));
+            f.rel == "new.png"
+        })
+        .unwrap();
+        // Each file is offered with its listed size; only the one asked for is opened.
+        assert_eq!(
+            asked.into_inner(),
+            [("new.png".to_string(), 2), ("seen.png".to_string(), 4)]
+        );
+        let opened: Vec<(&str, bool)> = found.iter().map(|f| (f.rel.as_str(), f.opened)).collect();
+        assert_eq!(opened, [("new.png", true), ("seen.png", false)]);
+        assert!(found[1].identity.file_id.is_none());
+        let listed = crate::fs::identity(&out.join("seen.png")).unwrap();
+        assert_eq!(found[1].identity.size, listed.size);
+        assert_eq!(found[1].identity.last_write, listed.last_write);
+    }
+
+    #[test] // spec: CORE-179
+    fn a_name_that_isnt_unicode_is_listed_lossily() {
+        use std::os::windows::ffi::OsStringExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("output");
+        std::fs::create_dir_all(&out).unwrap();
+        let name = std::ffi::OsString::from_wide(&[0xD800, u16::from(b'a'), u16::from(b'.')])
+            .into_string()
+            .unwrap_err();
+        let mut name = name;
+        name.push("png");
+        std::fs::write(out.join(&name), b"x").unwrap();
+        let found = scan_output(&out, |_| true).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].lossy);
+        assert_eq!(found[0].rel, "\u{FFFD}a.png");
+        assert!(found[0].opened, "its real path opens");
+    }
+
+    #[test] // spec: CORE-179, ARCH-060
+    fn open_source_refuses_a_file_reached_through_a_swapped_in_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("output");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(out.join("sub")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(out.join("sub").join("x.png"), b"inside").unwrap();
+        std::fs::write(elsewhere.join("x.png"), b"outside").unwrap();
+        let found = scan_output(&out, |_| true).unwrap();
+        let file = found.iter().find(|f| f.rel == "sub/x.png").unwrap().clone();
+        assert!(open_source(&out, &file).unwrap().is_some());
+        // The folder becomes a junction to a folder outside: the same path is refused.
+        std::fs::rename(out.join("sub"), out.join("sub_old")).unwrap();
+        crate::fs::create_junction(&out.join("sub"), &elsewhere).unwrap();
+        assert!(open_source(&out, &file).unwrap().is_none());
+        // So is another file at the scanned path, and a file the scan didn't open.
+        std::fs::remove_dir(out.join("sub")).unwrap();
+        std::fs::create_dir(out.join("sub")).unwrap();
+        std::fs::write(out.join("sub").join("x.png"), b"inside").unwrap();
+        assert!(open_source(&out, &file).unwrap().is_none());
+        let unopened = scan_output(&out, |_| false).unwrap();
+        assert!(open_source(&out, &unopened[0]).unwrap().is_none());
     }
 
     #[test] // spec: CORE-179
