@@ -40,13 +40,16 @@
 //!    caller's write when `.gitattributes` has neither of its marker lines (with only one, or
 //!    the two out of order, the file is left as it is, with a warning to repair the block by
 //!    hand: [`BROKEN_BLOCK_WARNING`]), and **last**
-//!    `lilith.yaml`, whose presence makes the folder a workspace. When the folder holds `.git`,
-//!    the pre-commit size guard ([`PRE_COMMIT_V1`]) is then written create-new through
+//!    `lilith.yaml`, whose presence makes the folder a workspace. When the caller is you (a
+//!    verified `ui:*` session, [`Writer::Owner`]) and the folder holds `.git`, the pre-commit
+//!    size guard ([`PRE_COMMIT_V1`]) is then written create-new through
 //!    `fsops::write_git_hook_new` (never the store, which refuses `.git` paths), only when
 //!    `.git\hooks\pre-commit` doesn't exist and `core.hooksPath` is unset (P4b-R31), and never
 //!    when `.git` is a file (a linked worktree, whose hooks live in the main repository: no hook
 //!    and no warning); when that can't be checked or written, the call succeeds with a warning
-//!    that says to run `lil doctor`.
+//!    that says to run `lil doctor`. Any other caller's create (an agent, a script, `lil`)
+//!    writes no hook, since installing an executable needs your yes (P4b-R31, plan 4b audit):
+//!    `lil doctor` then reports `git.pre_commit` and offers it.
 //! 5. It is registered (the default when `default` says so, or when none is set), the hub
 //!    re-reads the default, and a workspace that isn't the default is closed again.
 //!
@@ -232,11 +235,15 @@ projects/**/*.GZ filter=lfs diff=lfs merge=lfs -text
 /// LILITH's pre-commit hook, as Appendix H describes it (OD-14: 50 MiB by default): a POSIX
 /// `sh` script whose line 1 is `#!/bin/sh` (Git for Windows runs an extensionless hook only
 /// when it starts with `#!`) and whose line 2 is the marker [`PRE_COMMIT_MARKER`]. It judges
-/// the staged blob's size, never the attributes, and feeds the staged paths to
-/// `xargs -0 -r`, so a commit that only deletes runs nothing (PF-30). The list is written to
-/// a file in the `.git` folder first, so a failing `git diff --cached` stops the commit
-/// (POSIX `sh` has no `pipefail`). A staged submodule (a gitlink, mode `160000`) has no blob
-/// and isn't judged.
+/// the staged object's size, never the attributes, with one git process for all the staged
+/// paths (plan 4b audit, 2026-11-29): `git diff --cached --raw -z` lists each added or
+/// modified entry's mode, object and path; GNU `sed -z` turns them into `<object> <mode>
+/// <path>` records, leaving out submodules (gitlinks, mode `160000`, which have no blob here);
+/// one `git cat-file -Z --batch-check` sizes them all; and one `sh` per `xargs -0 -r` batch
+/// judges the sizes, so a commit that only deletes judges nothing. Each step writes a file in
+/// the `.git` folder first, so any failing step stops the commit (POSIX `sh` has no
+/// `pipefail`). Replace refs are ignored (`GIT_NO_REPLACE_OBJECTS`), so the size is the stored
+/// object's.
 pub const PRE_COMMIT_V1: &str = r##"#!/bin/sh
 # lilith-pre-commit v1
 # LILITH's pre-commit size guard (ARCH-086). It refuses a commit that stages a file whose blob
@@ -261,48 +268,72 @@ elif [ ${#limit} -gt 3 ] || [ "$limit" -gt 100 ]; then
 fi
 LILITH_LIMIT_BYTES=$((limit * 1048576))
 export LILITH_LIMIT_BYTES
-# The staged list goes to a file first, so a failing git diff stops the commit (sh has no
-# pipefail).
-gitdir=$(git rev-parse --absolute-git-dir) || {
-  echo "LILITH: the size guard couldn't find the repository's .git folder, so this commit is stopped. git commit --no-verify skips the check." >&2
+# The object actually stored is judged: a replace ref doesn't change its size.
+GIT_NO_REPLACE_OBJECTS=1
+export GIT_NO_REPLACE_OBJECTS
+stop() {
+  echo "LILITH: the size guard $1, so this commit is stopped. git commit --no-verify skips the check." >&2
   exit 1
 }
-list="$gitdir/lilith-pre-commit.$$.tmp"
-trap 'rm -f "$list"' EXIT
-if ! git diff --cached --name-only --no-renames --diff-filter=AM -z >"$list"; then
-  echo "LILITH: the size guard couldn't list the staged files (git diff --cached failed), so this commit is stopped. git commit --no-verify skips the check." >&2
-  exit 1
-fi
-refused=$(xargs -0 -r -n1 sh -c '
-    size=$(git cat-file -s ":$1" 2>/dev/null) || {
-      # A submodule (a gitlink, mode 160000) stages a commit of another repository, not a
-      # blob, so it is not judged.
-      case "$(git ls-files -s -- ":(literal)$1")" in
-        160000\ *) exit 0 ;;
-      esac
-      printf "  %s (its staged size could not be read)\n" "$1"
-      exit 0
-    }
+gitdir=$(git rev-parse --absolute-git-dir) || stop "couldn't find the repository's .git folder"
+raw="$gitdir/lilith-pre-commit.$$.raw.tmp"
+staged="$gitdir/lilith-pre-commit.$$.staged.tmp"
+sizes="$gitdir/lilith-pre-commit.$$.sizes.tmp"
+trap 'rm -f "$raw" "$staged" "$sizes"' EXIT
+# Each staged added or modified entry (a renamed file counts as added) with its mode, object
+# and path, NUL-separated. Every step writes a file first, so a failing one stops the commit
+# (sh has no pipefail).
+git diff --cached --raw -z --no-abbrev --no-renames --diff-filter=AM >"$raw" ||
+  stop "couldn't list the staged files (git diff --cached failed)"
+# One "<object> <mode> <path>" record per entry. A submodule (a gitlink, mode 160000) stages a
+# commit of another repository, not a blob, so it is left out.
+sed -z 'N;s/^:[0-7]* \([0-7]*\) [0-9a-f]* \([0-9a-f]*\) [AM]\x00/\2 \1 /;/^[0-9a-f]* 160000 /d' "$raw" >"$staged" ||
+  stop "couldn't read the staged list (sed failed)"
+# One git process sizes them all: "<size> <mode> <path>", or "<object> missing".
+git cat-file -Z --batch-check='%(objectsize) %(rest)' <"$staged" >"$sizes" ||
+  stop "couldn't size the staged files (git cat-file failed)"
+refused=$(xargs -0 -r sh -c '
+  for r do
+    size=${r%% *}
+    rest=${r#* }
+    mode=${rest%% *}
+    path=${rest#* }
+    case "$size$mode" in
+      ""|*[!0-9]*) printf "?%s\n" "$size"; continue ;;
+    esac
     if [ "$size" -gt "$LILITH_LIMIT_BYTES" ]; then
-      name=${1##*/}
+      name=${path##*/}
       case "$name" in
         *.*) track="*.${name##*.}" ;;
-        *) track=$1 ;;
+        *) track=$path ;;
       esac
-      printf "  %s (%s MiB): git lfs track \"%s\", then git add it again\n" \
-        "$1" "$(( (size + 1048575) / 1048576 ))" "$track"
+      printf "  %s (%s MiB): git lfs install, then git lfs track \"%s\", then git add .gitattributes \"%s\"\n" \
+        "$path" "$(( (size + 1048575) / 1048576 ))" "$track" "$path"
     fi
-  ' _ <"$list")
-status=$?
-if [ "$status" -ne 0 ]; then
-  echo "LILITH: the size guard could not check the staged files (xargs exited $status), so this commit is stopped. git commit --no-verify skips the check." >&2
-  exit 1
+  done
+  ' _ <"$sizes") || stop "couldn't check the staged files (xargs exited $?)"
+# An object git couldn't size is named by its path, and refused.
+missing=$(printf '%s\n' "$refused" | sed -n 's/^?//p')
+if [ -n "$missing" ]; then
+  refused=$(printf '%s\n' "$refused" | sed '/^?/d')
+  LILITH_MISSING=" $(printf '%s ' $missing)"
+  export LILITH_MISSING
+  unread=$(xargs -0 -r sh -c '
+    for r do
+      case "$LILITH_MISSING" in
+        *" ${r%% *} "*) rest=${r#* }; printf "  %s (its staged size could not be read)\n" "${rest#* }" ;;
+      esac
+    done
+    ' _ <"$staged") || stop "couldn't check the staged files (xargs exited $?)"
+  [ -n "$unread" ] || unread=$(printf '  %s (its staged size could not be read)\n' $missing)
+  refused="$refused${refused:+
+}$unread"
 fi
 if [ -n "$refused" ]; then
   {
     echo "LILITH: this commit is refused. These staged files are larger than $limit MiB and are not in Git LFS:"
     printf '%s\n' "$refused"
-    echo "Track each one with Git LFS as shown, or set another limit with git config lilith.maxPlainBlobMiB <1-100>."
+    echo "Track each one with Git LFS as shown (git lfs install is needed once in each clone), or set another limit with git config lilith.maxPlainBlobMiB <1-100>."
     echo "git commit --no-verify skips this check."
   } >&2
   exit 1
@@ -925,8 +956,8 @@ fn today(hub: &WorkspaceHub) -> String {
 /// Step 4: the new workspace's files, through its store, `lilith.yaml` last. Files that
 /// exist keep their content (`.gitignore` and `.gitattributes` gain the entries they lack, and
 /// `.gitattributes` the LFS baseline block, as `who`'s write; a broken block is left as it is,
-/// with a warning). Then the pre-commit hook, when the folder holds `.git`: a warning when it
-/// can't be installed.
+/// with a warning). Then, for your own create (`who` is [`Writer::Owner`]) only, the
+/// pre-commit hook, when the folder holds `.git`: a warning when it can't be installed.
 async fn write_layout(
     t: &Tools,
     ws: &WorkspaceRef,
@@ -1012,7 +1043,11 @@ async fn write_layout(
         )
         .await
         .map_err(error)?;
-    warnings.extend(install_hook(store, &t.git_env).await);
+    // The hook is an executable git runs on every commit: only your own create installs it
+    // (P4b-R31, plan 4b audit); for anyone else `lil doctor` offers it, and asks you.
+    if who == Writer::Owner {
+        warnings.extend(install_hook(store, &t.git_env).await);
+    }
     Ok(warnings)
 }
 

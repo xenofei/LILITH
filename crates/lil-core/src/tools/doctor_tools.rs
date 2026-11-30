@@ -34,7 +34,10 @@
 //!   when the repository's `core.ignorecase` is true, one
 //!   `git cat-file --batch-check` for the sizes, the blobs under 1 KiB read for the pointer
 //!   test), at most 200 named, with `git lfs migrate import --include="<patterns>" --everything`
-//!   for the classes found. It never runs it. `skipped` without a repository or `git` on `PATH`.
+//!   for the classes found. It never runs it, and never fetches (`GIT_NO_LAZY_FETCH=1`): in a
+//!   partial clone the files whose content isn't here are counted as unchecked. Replace refs
+//!   are ignored (`GIT_NO_REPLACE_OBJECTS=1`). `skipped` without a repository or `git` on
+//!   `PATH`.
 //! - `sealed.readonly` (CORE-026): a sealed file (a `hashes` entry of a `v<semver>/` folder that
 //!   holds `manifest.snapshot.json`) without the read-only attribute gets it back with `fix`
 //!   when its SHA-256 matches the manifest (a clone or checkout drops the attribute); one that
@@ -724,15 +727,33 @@ async fn plain_binaries_check(d: &Doctor, store: &Store) -> DoctorCheck {
     if lil_platform::process::find_on_path("git").is_none() {
         return DoctorCheck::new(ID, SKIPPED, "git isn't on PATH; skipped");
     }
-    let plain = match plain_binaries(d, store).await {
-        Ok(plain) => plain,
+    let (plain, unchecked) = match plain_binaries(d, store).await {
+        Ok(found) => found,
         Err(why) => return DoctorCheck::new(ID, SKIPPED, format!("{why}; skipped")),
     };
+    let unchecked = if unchecked > 0 {
+        format!(
+            "{unchecked} tracked file(s) of these classes couldn't be checked: this clone \
+             doesn't have their content (a partial clone), and lil doctor never fetches it"
+        )
+    } else {
+        String::new()
+    };
     if plain.is_empty() {
+        if unchecked.is_empty() {
+            return DoctorCheck::new(
+                ID,
+                OK,
+                "no tracked file of the LFS baseline's classes is in plain git",
+            );
+        }
         return DoctorCheck::new(
             ID,
-            OK,
-            "no tracked file of the LFS baseline's classes is in plain git",
+            INFO,
+            format!(
+                "no tracked file of the LFS baseline's classes that this clone has is in plain \
+                 git; {unchecked}"
+            ),
         );
     }
     let mut classes: Vec<usize> = plain.iter().map(|(_, class)| *class).collect();
@@ -750,6 +771,11 @@ async fn plain_binaries_check(d: &Doctor, store: &Store) -> DoctorCheck {
     } else {
         String::new()
     };
+    let unchecked = if unchecked.is_empty() {
+        unchecked
+    } else {
+        format!(". {unchecked}")
+    };
     DoctorCheck::new(
         ID,
         INFO,
@@ -757,7 +783,7 @@ async fn plain_binaries_check(d: &Doctor, store: &Store) -> DoctorCheck {
             "{} tracked file(s) of the LFS baseline's classes are in plain git, not in Git LFS: \
              {}{more}. To move them and their history into LFS, run `git lfs migrate import \
              --include=\"{}\" --everything` (it rewrites the history); lil doctor never runs \
-             it",
+             it{unchecked}",
             plain.len(),
             named.join(", "),
             patterns.join(",")
@@ -768,11 +794,22 @@ async fn plain_binaries_check(d: &Doctor, store: &Store) -> DoctorCheck {
 /// The tracked files of the baseline's classes (`git ls-files -z -s` with the classes' rows as
 /// `:(glob)` pathspecs, `:(glob,icase)` when the repository's `core.ignorecase` is true, since
 /// git then matches `.gitattributes` without letter case) whose blob isn't a git-lfs pointer,
-/// by path, with their class. The sizes come from one `git cat-file --batch-check`; only the
-/// blobs under 1 KiB are read (`git cat-file --batch`) for the pointer test. A blob the
-/// repository lacks (a partial clone) is left out.
-async fn plain_binaries(d: &Doctor, store: &Store) -> Result<Vec<(String, usize)>, String> {
-    let env = d.git_env.as_slice();
+/// by path, with their class, and how many such files couldn't be checked. The sizes come from
+/// one `git cat-file --batch-check`; only the blobs under 1 KiB are read (`git cat-file
+/// --batch`) for the pointer test. Every git here runs with `GIT_NO_LAZY_FETCH=1`, so a blob
+/// the repository lacks (a partial clone) is never fetched: it is left out and counted as
+/// unchecked; and with `GIT_NO_REPLACE_OBJECTS=1`, so a replace ref doesn't hide the size of
+/// the object actually stored (plan 4b audit, 2026-11-29).
+async fn plain_binaries(
+    d: &Doctor,
+    store: &Store,
+) -> Result<(Vec<(String, usize)>, usize), String> {
+    let mut env = d.git_env.as_ref().clone();
+    env.extend(
+        [("GIT_NO_LAZY_FETCH", "1"), ("GIT_NO_REPLACE_OBJECTS", "1")]
+            .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+    );
+    let env = env.as_slice();
     let ignorecase = store
         .git(&["config", "--bool", "--get", "core.ignorecase"], env)
         .await
@@ -809,7 +846,7 @@ async fn plain_binaries(d: &Doctor, store: &Store) -> Result<Vec<(String, usize)
         }
     }
     if tracked.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let mut oids: Vec<&str> = tracked.iter().map(|t| t.1.as_str()).collect();
     oids.sort_unstable();
@@ -845,11 +882,17 @@ async fn plain_binaries(d: &Doctor, store: &Store) -> Result<Vec<(String, usize)
         .filter(|o| sizes.get(*o).is_some_and(|s| *s < POINTER_MAX))
         .collect();
     let pointers = pointer_oids(store, &small, env).await?;
-    Ok(tracked
+    // `<oid> missing` (no size): the clone doesn't have it.
+    let unchecked = tracked
+        .iter()
+        .filter(|(_, oid, _)| !sizes.contains_key(oid))
+        .count();
+    let plain = tracked
         .into_iter()
         .filter(|(_, oid, _)| sizes.contains_key(oid) && !pointers.contains(oid))
         .map(|(path, _, class)| (path, class))
-        .collect())
+        .collect();
+    Ok((plain, unchecked))
 }
 
 /// Which of the blobs `oids` (each under 1 KiB) are git-lfs pointers: read with one

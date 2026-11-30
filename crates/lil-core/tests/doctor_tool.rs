@@ -1075,3 +1075,64 @@ fn doctor_reports_a_linked_worktree_and_offers_no_hook() {
     assert!(linked.join(".git").is_file());
     assert!(!main.join(".git").join("hooks").join("pre-commit").exists());
 }
+
+/// In a partial clone, `git.plain_binaries` never fetches (`GIT_NO_LAZY_FETCH`): the files
+/// whose content this clone lacks are counted as unchecked, and the object store is as it was
+/// after a report-only run (plan 4b audit, 2026-11-29).
+#[test] // spec: ARCH-086
+fn doctor_never_fetches_in_a_partial_clone() {
+    let env = TestEnv::new();
+    let source = committed_fixture(&env, "source");
+    git_here(
+        &env,
+        &source,
+        &["config", "--local", "uploadpack.allowFilter", "true"],
+    );
+    let clone = env.root().join("partial");
+    let url = format!(
+        "file:///{}",
+        source
+            .to_str()
+            .expect("a UTF-8 test path")
+            .replace('\\', "/")
+    );
+    git_here(
+        &env,
+        env.root(),
+        &[
+            "clone",
+            "--quiet",
+            "--filter=blob:none",
+            "--sparse",
+            &url,
+            clone.to_str().expect("a UTF-8 test path"),
+        ],
+    );
+    let missing = || {
+        git_here(
+            &env,
+            &clone,
+            &["rev-list", "--objects", "--all", "--missing=print"],
+        )
+        .lines()
+        .filter(|l| l.starts_with('?'))
+        .count()
+    };
+    let before = missing();
+    assert!(before > 0, "the clone holds every blob");
+    env.register_workspace(&clone, true);
+    let _core = core(&env);
+    let mut pipe = session(&env, &clone);
+
+    let checks = doctor(&mut pipe, false);
+    let (state, detail) = check(&checks, "git.plain_binaries");
+    assert_eq!(missing(), before, "the doctor fetched: {detail}");
+    assert_eq!(state, "info", "{detail}");
+    assert!(
+        detail.contains(
+            "tracked file(s) of these classes couldn't be checked: this clone doesn't have \
+             their content (a partial clone), and lil doctor never fetches it"
+        ),
+        "{detail}"
+    );
+}

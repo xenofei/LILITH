@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lil_core::events::EventBus;
+use lil_core::identity::TrustedDirs;
 use lil_core::state::StateRegistry;
 use lil_core::store::{FailPoints, StoreError, register_workspace};
 use lil_core::tools::workspace_tools::{
@@ -26,7 +27,7 @@ use lil_core::{CoreConfig, CoreThread, start_in_thread};
 use lil_platform::fs::{FileIdentity, Probe, SystemProbe, VolumeInfo};
 use lil_platform::{Clock, Env};
 use lil_testkit::files::{sha256_file, write_file};
-use lil_testkit::{FakeClock, RawPipe, SeqIds, TestEnv};
+use lil_testkit::{FakeClock, RawPipe, SeqIds, TestApp, TestEnv, ensure_built};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
@@ -1541,13 +1542,25 @@ fn a_failed_move_then_a_new_workspace_file_leaves_the_legacy_one_alone() {
 
 /// An in-process core whose `git` runs read the test's git profile only (QA-038).
 fn core_with_git(env: &TestEnv) -> CoreThread {
+    let base = CoreConfig::for_env(env.env.clone()).expect("core config");
     start_in_thread(CoreConfig {
         clock: FakeClock::new(),
         ids: Arc::new(SeqIds::new()),
         test_parent_pid: None,
         git_env: env.git_env(),
-        ..CoreConfig::for_env(env.env.clone()).expect("core config")
+        // `lil-test-app` may say hello as `ui:test`: your own calls (`Writer::Owner`).
+        trusted: TrustedDirs {
+            app_dirs: vec![ensure_built().dir.clone()],
+            test_app: true,
+            ..base.trusted.clone()
+        },
+        ..base
     })
+}
+
+/// `workspace.create` as you, from an app (a verified `ui:test` session).
+fn ui_create(app: &mut TestApp, args: Value) -> Value {
+    app.tool("workspace.create", args, Some(&key()))
 }
 
 /// `git <args>` in `ws` with the test's git isolation: no system config, the global config an
@@ -1742,19 +1755,19 @@ fn workspace_create_warns_about_a_broken_block_and_leaves_it() {
 fn the_hook_is_installed_only_where_none_exists_and_hooks_path_is_unset() {
     let env = TestEnv::new();
     let _core = core_with_git(&env);
-    let mut pipe = none(&env);
+    let mut app = TestApp::start(&env, None, &[]);
     let hook = |ws: &Path| ws.join(".git").join("hooks").join("pre-commit");
 
     // No repository: none is made.
     let plain = env.root().join("no git");
-    let out = create(&mut pipe, json!({"path": arg(&plain)}));
+    let out = ui_create(&mut app, json!({"path": arg(&plain)}));
     assert_eq!(out["status"], "ok", "{out}");
     assert!(!plain.join(".git").exists());
 
     // A repository without a hook gets the suite's, as it is.
     let repo = env.root().join("repo");
     init_repo(&env, &repo);
-    let out = create(&mut pipe, json!({"path": arg(&repo)}));
+    let out = ui_create(&mut app, json!({"path": arg(&repo)}));
     assert_eq!(out["status"], "ok", "{out}");
     assert_eq!(out["structured"]["warnings"], json!([]), "{out}");
     assert_eq!(
@@ -1766,7 +1779,7 @@ fn the_hook_is_installed_only_where_none_exists_and_hooks_path_is_unset() {
     let other = env.root().join("other hook");
     init_repo(&env, &other);
     write_file(&hook(&other), b"#!/bin/sh\necho mine\n");
-    let out = create(&mut pipe, json!({"path": arg(&other)}));
+    let out = ui_create(&mut app, json!({"path": arg(&other)}));
     assert_eq!(out["status"], "ok", "{out}");
     assert_eq!(
         std::fs::read(hook(&other)).unwrap(),
@@ -1781,7 +1794,7 @@ fn the_hook_is_installed_only_where_none_exists_and_hooks_path_is_unset() {
         &elsewhere,
         &["config", "--local", "core.hooksPath", ".githooks"],
     );
-    let out = create(&mut pipe, json!({"path": arg(&elsewhere)}));
+    let out = ui_create(&mut app, json!({"path": arg(&elsewhere)}));
     assert_eq!(out["status"], "ok", "{out}");
     assert!(!hook(&elsewhere).exists());
     assert!(!elsewhere.join(".githooks").exists());
@@ -1793,7 +1806,7 @@ fn the_hook_is_installed_only_where_none_exists_and_hooks_path_is_unset() {
 fn workspace_create_installs_no_hook_in_a_linked_worktree() {
     let env = TestEnv::new();
     let _core = core_with_git(&env);
-    let mut pipe = none(&env);
+    let mut app = TestApp::start(&env, None, &[]);
     let main = env.root().join("main");
     init_repo(&env, &main);
     git_ok(&env, &main, &["add", ".keep"]);
@@ -1806,11 +1819,41 @@ fn workspace_create_installs_no_hook_in_a_linked_worktree() {
     );
     assert!(linked.join(".git").is_file());
 
-    let out = create(&mut pipe, json!({"path": arg(&linked)}));
+    let out = ui_create(&mut app, json!({"path": arg(&linked)}));
     assert_eq!(out["status"], "ok", "{out}");
     assert_eq!(out["structured"]["warnings"], json!([]), "{out}");
     assert!(linked.join(".git").is_file());
     assert!(!main.join(".git").join("hooks").join("pre-commit").exists());
+}
+
+/// Installing an executable needs your yes: another caller's `workspace.create` (here `lil`
+/// or a script, a `cli` session) writes the LFS block but no hook, and `lil doctor` then
+/// reports the missing hook with its usual offer (P4b-R31, plan 4b audit).
+#[test] // spec: ARCH-086 (P4b-R31)
+fn an_agents_workspace_create_installs_no_hook_and_the_doctor_offers_it() {
+    let env = TestEnv::new();
+    let _core = core_with_git(&env);
+    let mut pipe = none(&env);
+    let repo = env.root().join("repo");
+    init_repo(&env, &repo);
+
+    let out = create(&mut pipe, json!({"path": arg(&repo), "default": true}));
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(out["structured"]["warnings"], json!([]), "{out}");
+    assert!(!repo.join(".git").join("hooks").join("pre-commit").exists());
+    let attributes = lines(&repo.join(".gitattributes"));
+    assert!(attributes.iter().any(|l| l == LFS_BEGIN), "{attributes:?}");
+
+    let mut agent = session(&env, &repo);
+    let report = agent.tool_ok("workspace.doctor", json!({"fix": false}), Some(&key()));
+    let checks = report["checks"].as_array().unwrap();
+    let hook = checks
+        .iter()
+        .find(|c| c["id"] == "git.pre_commit")
+        .unwrap_or_else(|| panic!("no git.pre_commit: {report}"));
+    assert_eq!(hook["state"], "problem", "{hook}");
+    assert_eq!(hook["offer"], "pre_commit", "{hook}");
+    assert!(!repo.join(".git").join("hooks").join("pre-commit").exists());
 }
 
 #[test] // spec: ARCH-086
@@ -1829,7 +1872,14 @@ fn the_hook_refuses_a_large_staged_blob_whatever_its_attributes() {
     let (code, stderr) = commit(&env, &ws, "big");
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("big.bin (51 MiB)"), "{stderr}");
-    assert!(stderr.contains("git lfs track \"*.bin\""), "{stderr}");
+    // The advice works in a clone where git-lfs was never set up: install, track, add.
+    assert!(
+        stderr.contains(
+            "big.bin (51 MiB): git lfs install, then git lfs track \"*.bin\", then git add \
+             .gitattributes \"big.bin\""
+        ),
+        "{stderr}"
+    );
 
     // An LFS attribute without a filter driver (git-lfs not installed or configured): the
     // staged blob is still the whole file, and still refused.
@@ -2072,4 +2122,104 @@ fn the_hook_refuses_a_staged_blob_it_cannot_read() {
     );
     let head = git_run(&env, &ws, &["rev-parse", "--verify", "--quiet", "HEAD"]);
     assert!(!head.status.success(), "nothing was committed");
+}
+
+/// `git <args>` in `ws`, which must succeed: its stdout, trimmed.
+fn git_out(env: &TestEnv, ws: &Path, args: &[&str]) -> String {
+    let out = git_run(env, ws, args);
+    assert!(
+        out.status.success(),
+        "`git {}` failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// A replace ref doesn't hide the size of the object actually stored: a 51 MiB staged blob
+/// "replaced" by a 2-byte one is still refused.
+#[test] // spec: ARCH-086
+fn the_hook_judges_the_stored_object_not_a_replace_ref() {
+    let env = TestEnv::new();
+    let ws = env.root().join("guarded");
+    init_repo(&env, &ws);
+    write_file(
+        &ws.join(".git").join("hooks").join("pre-commit"),
+        PRE_COMMIT_V1.as_bytes(),
+    );
+    zeros(&ws.join("big.bin"), 51);
+    git_ok(&env, &ws, &["add", "big.bin"]);
+    let big = git_out(&env, &ws, &["rev-parse", ":big.bin"]);
+    let tiny_file = env.root().join("tiny");
+    write_file(&tiny_file, b"hi");
+    let tiny = git_out(&env, &ws, &["hash-object", "-w", arg(&tiny_file)]);
+    git_ok(&env, &ws, &["replace", "-f", &big, &tiny]);
+    assert_eq!(git_out(&env, &ws, &["cat-file", "-s", ":big.bin"]), "2");
+
+    let (code, stderr) = commit(&env, &ws, "replaced");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("big.bin (51 MiB)"), "{stderr}");
+}
+
+/// One git process judges every staged path (plan 4b audit): hundreds of small files pass;
+/// one large blob among hundreds is refused and named exactly, with spaces, non-ASCII letters
+/// or a newline in its name.
+#[test] // spec: ARCH-086
+fn the_hook_judges_hundreds_of_staged_files_at_once() {
+    let env = TestEnv::new();
+    let ws = env.root().join("guarded");
+    init_repo(&env, &ws);
+    write_file(
+        &ws.join(".git").join("hooks").join("pre-commit"),
+        PRE_COMMIT_V1.as_bytes(),
+    );
+    let small = |batch: &str| {
+        for i in 0..300 {
+            write_file(
+                &ws.join(batch).join(format!("f {i:03}.txt")),
+                format!("{batch} {i}\n").as_bytes(),
+            );
+        }
+    };
+
+    small("first");
+    git_ok(&env, &ws, &["add", "--all"]);
+    let (code, stderr) = commit(&env, &ws, "300 small files");
+    assert_eq!(code, Some(0), "{stderr}");
+
+    small("second");
+    let odd = "Ünï cöde big.bin";
+    zeros(&ws.join("second").join(odd), 51);
+    git_ok(&env, &ws, &["add", "--all"]);
+    let (code, stderr) = commit(&env, &ws, "300 small files and a big one");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!("  second/{odd} (51 MiB): git lfs install")),
+        "{stderr}"
+    );
+    assert_eq!(stderr.matches(" MiB): ").count(), 1, "{stderr}");
+
+    // The same blob staged (in the index only) under a name with a newline.
+    let oid = git_out(&env, &ws, &["rev-parse", &format!(":second/{odd}")]);
+    git_ok(
+        &env,
+        &ws,
+        &["rm", "--quiet", "--cached", "--", &format!("second/{odd}")],
+    );
+    let entry = format!("100644,{oid},new\nline.bin");
+    git_ok(
+        &env,
+        &ws,
+        &[
+            "-c",
+            "core.protectNTFS=false",
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &entry,
+        ],
+    );
+    let (code, stderr) = commit(&env, &ws, "a newline in a name");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("  new\nline.bin (51 MiB): "), "{stderr}");
 }
