@@ -2757,4 +2757,142 @@ mod tests {
         assert_eq!(folder_key_of(&path_key("notes/a.txt")), None);
         assert_eq!(folder_key_of(&path_key("projects/p")), None);
     }
+
+    /// A seeded xorshift64 (the differential probe's steps).
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn below(&mut self, n: usize) -> usize {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            usize::try_from(x % n as u64).unwrap()
+        }
+    }
+
+    type AssetCols = Vec<(String, String, Option<String>, Option<String>, i64)>;
+
+    /// Every asset row: its place, creation UUID, `repair` and `needs_repair`.
+    fn asset_rows(tx: &Transaction<'_>) -> AssetCols {
+        tx.prepare(
+            "SELECT project, asset_id, creation_uuid, repair, needs_repair FROM assets
+             ORDER BY 1, 2",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    /// The `files` row of the manifest `rel`, present.
+    fn manifest_row(rel: &WsPath) -> DbFile {
+        let id = FileIdentity {
+            volume_serial: 1,
+            file_id: None,
+            size: 10,
+            last_write: 0,
+            change_time: None,
+            attributes: 0x20,
+        };
+        DbFile::new(rel, &id, Some("0".repeat(64)), FileState::Ok, true)
+    }
+
+    #[test] // spec: CORE-154
+    fn the_incremental_repair_refresh_always_matches_the_full_one() {
+        // A differential probe: 60 seeds of 120 random store changes to five asset folders
+        // (a manifest written with one of three creation UUIDs, half of them naming another
+        // place, a third of those in upper case; a manifest that doesn't parse; a folder
+        // removed; the manifest's `files` row set `missing` or back, refreshed as
+        // `Index::set_state` refreshes it). After each, the rows the incremental path left
+        // must be the full refresh's.
+        const FOLDERS: [&str; 5] = ["a0", "a1", "a2", "a3", "a4"];
+        let root = std::env::temp_dir().join("lil-index-near-probe-none");
+        for seed in 1..=60u64 {
+            let mut conn = super::super::schema::open_memory().unwrap();
+            let tx = conn.transaction().unwrap();
+            let mut rng = XorShift(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            for step in 0..120 {
+                let folder = FOLDERS[rng.below(FOLDERS.len())];
+                let rel = p(&format!(
+                    "projects/p/assets/{folder}/{folder}.manifest.json"
+                ));
+                let folder_key = path_key(&format!("projects/p/assets/{folder}"));
+                match rng.below(4) {
+                    0 => {
+                        let uuid = uuid(rng.below(3));
+                        let names = (rng.below(2) == 0).then(|| {
+                            let other = FOLDERS[rng.below(FOLDERS.len())];
+                            if rng.below(3) == 0 {
+                                ("P".to_string(), other.to_uppercase())
+                            } else {
+                                ("p".to_string(), other.to_string())
+                            }
+                        });
+                        let parsed = manifest_in(
+                            "p",
+                            folder,
+                            &uuid,
+                            names.as_ref().map(|(p, a)| (p.as_str(), a.as_str())),
+                        );
+                        let changes = StoreChanges {
+                            rows: vec![manifest_row(&rel)],
+                            parsed: vec![parsed],
+                            ..StoreChanges::default()
+                        };
+                        write_store_changes(&tx, &root, &changes).unwrap();
+                    }
+                    1 => {
+                        let changes = StoreChanges {
+                            rows: vec![manifest_row(&rel)],
+                            parsed: vec![parse_manifest(&rel, b"{", 0).unwrap()],
+                            ..StoreChanges::default()
+                        };
+                        write_store_changes(&tx, &root, &changes).unwrap();
+                    }
+                    2 => {
+                        let changes = StoreChanges {
+                            removed: vec![folder_key.clone()],
+                            ..StoreChanges::default()
+                        };
+                        write_store_changes(&tx, &root, &changes).unwrap();
+                    }
+                    _ => {
+                        let key = path_key(rel.as_str());
+                        let Some(row) = current(&tx, &key).unwrap() else {
+                            continue;
+                        };
+                        let next = if row.state == FileState::Missing {
+                            FileState::Ok
+                        } else {
+                            FileState::Missing
+                        };
+                        tx.execute(
+                            "UPDATE files SET state = ?2 WHERE key = ?1",
+                            params![key, next.as_str()],
+                        )
+                        .unwrap();
+                        refresh_repairs_near(
+                            &tx,
+                            &root,
+                            Near::default(),
+                            &HashSet::from([folder_key.clone()]),
+                        )
+                        .unwrap();
+                    }
+                }
+                let incremental = asset_rows(&tx);
+                refresh_repairs(&tx, &root).unwrap();
+                assert_eq!(
+                    asset_rows(&tx),
+                    incremental,
+                    "seed {seed}, step {step}: the incremental refresh differs from the full one"
+                );
+            }
+        }
+    }
 }
