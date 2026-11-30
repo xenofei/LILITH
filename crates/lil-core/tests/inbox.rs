@@ -1015,21 +1015,68 @@ fn a_folder_swapped_for_a_junction_while_a_file_waits_is_never_read_through() {
     nothing_from_outside(&rig, &mut pipe, &outside);
 }
 
-#[test] // spec: CORE-179, ARCH-060
-fn a_folder_swapped_for_a_junction_before_the_copy_is_never_read_through() {
+/// The bytes of every file under the workspace's staging folder.
+fn staged_bytes(ws: &Path) -> Vec<Vec<u8>> {
+    let mut found = Vec::new();
+    let mut todo = vec![ws.join(".lilith").join("staging")];
+    while let Some(dir) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                todo.push(path);
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                found.push(bytes);
+            }
+        }
+    }
+    found
+}
+
+/// An in-process core whose fail point `at` swaps `output\sub` for a junction to an outside
+/// folder once, while `sub\x.png` is being taken, and whose `inbox.after_stage` looks at every
+/// staged file: nothing from outside is ever staged, listed or copied.
+fn swapped_at(at: &str) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     let rig = Rig::new(true);
     let elsewhere = rig.env.root().join("elsewhere");
     let outside = comfy_png(99);
     lil_testkit::files::write_file(&elsewhere.join("x.png"), &outside);
     let base = CoreConfig::for_env(rig.env.env.clone()).expect("core config");
-    // Once, between the inbox's look at the file and its copy.
-    let swapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let swapped = Arc::new(AtomicBool::new(false));
     let (sub, target, once) = (rig.output.join("sub"), elsewhere.clone(), swapped.clone());
     base.failpoints.on(
-        "inbox.before_copy",
+        at,
         Box::new(move || {
-            if sub.exists() && !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if sub.exists() && !once.load(SeqCst) {
                 swap_for_junction(&sub, &target)?;
+                once.store(true, SeqCst);
+            }
+            Ok(())
+        }),
+    );
+    // Every staging after the swap: whether it holds the outside bytes.
+    let (looked, staged_outside) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (ws, bytes, after, seen, bad) = (
+        rig.ws.clone(),
+        outside.clone(),
+        swapped.clone(),
+        looked.clone(),
+        staged_outside.clone(),
+    );
+    base.failpoints.on(
+        "inbox.after_stage",
+        Box::new(move || {
+            if after.load(SeqCst) {
+                seen.fetch_add(1, SeqCst);
+            }
+            if staged_bytes(&ws).contains(&bytes) {
+                bad.store(true, SeqCst);
             }
             Ok(())
         }),
@@ -1043,12 +1090,147 @@ fn a_folder_swapped_for_a_junction_before_the_copy_is_never_read_through() {
     start_engine(&mut pipe);
     until_on(&mut pipe);
     rig.write_output("sub/x.png", &comfy_png(40));
-    poll("the swap", || {
-        swapped
-            .load(std::sync::atomic::Ordering::SeqCst)
-            .then_some(())
-    });
+    poll("the swap", || swapped.load(SeqCst).then_some(()));
     nothing_from_outside(&rig, &mut pipe, &outside);
+    assert!(
+        looked.load(SeqCst) >= 1,
+        "no staging was looked at after the swap"
+    );
+    assert!(
+        !staged_outside.load(SeqCst),
+        "the outside file reached the staging"
+    );
+}
+
+#[test] // spec: CORE-179, ARCH-060
+fn a_folder_swapped_for_a_junction_before_the_copy_is_never_read_through() {
+    // Between the inbox's last look at the file and its first open.
+    swapped_at("inbox.before_copy");
+}
+
+#[test] // spec: CORE-179, ARCH-060
+fn a_folder_cant_be_swapped_between_the_checked_open_and_the_staging() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    let rig = Rig::new(true);
+    let elsewhere = rig.env.root().join("elsewhere");
+    let outside = comfy_png(99);
+    lil_testkit::files::write_file(&elsewhere.join("x.png"), &outside);
+    let base = CoreConfig::for_env(rig.env.env.clone()).expect("core config");
+    // Once, between the checked open (and its hash) and the staging: the swap is tried, and
+    // the staging goes on whatever it gave.
+    let tried: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+    let (sub, target, result) = (rig.output.join("sub"), elsewhere.clone(), tried.clone());
+    base.failpoints.on(
+        "inbox.before_stage",
+        Box::new(move || {
+            let mut result = result.lock().unwrap();
+            if sub.exists() && result.is_none() {
+                *result = Some(swap_for_junction(&sub, &target).is_ok());
+            }
+            Ok(())
+        }),
+    );
+    let (looked, staged_outside) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (ws, bytes, seen, bad) = (
+        rig.ws.clone(),
+        outside.clone(),
+        looked.clone(),
+        staged_outside.clone(),
+    );
+    base.failpoints.on(
+        "inbox.after_stage",
+        Box::new(move || {
+            seen.fetch_add(1, SeqCst);
+            if staged_bytes(&ws).contains(&bytes) {
+                bad.store(true, SeqCst);
+            }
+            Ok(())
+        }),
+    );
+    let _core = start_in_thread(CoreConfig {
+        test_parent_pid: None,
+        inbox_stable: Some(Duration::from_millis(300)),
+        ..base
+    });
+    let mut pipe = rig.session(true);
+    start_engine(&mut pipe);
+    until_on(&mut pipe);
+    let inside = comfy_png(40);
+    rig.write_output("sub/x.png", &inside);
+    let swapped = poll("the swap tried", || *tried.lock().unwrap());
+    rig.write_output("ComfyUI_barrier_.png", &comfy_png(1));
+    until_listed(&mut pipe, "ComfyUI_barrier_.png");
+    let all = entries(&mut pipe);
+    assert!(
+        !staged_outside.load(SeqCst),
+        "the outside file reached the staging: {all:?}"
+    );
+    assert!(looked.load(SeqCst) >= 2, "the stagings weren't looked at");
+    assert!(
+        !inbox_bytes(&rig).contains(&outside),
+        "an outside file was copied: {all:?}"
+    );
+    // The checked handle, held through the staging, keeps every folder on its path in place.
+    assert!(!swapped, "a folder on the held handle's path was swapped");
+    let x = named(&all, "x.png");
+    assert_eq!(x.len(), 1, "{all:?}");
+    assert_eq!(x[0]["sha256"], sha256_bytes(&inside).as_str(), "{all:?}");
+}
+
+#[test] // spec: CORE-179
+fn a_file_replaced_before_its_copy_is_scanned_again_not_refused() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let rig = Rig::new(true);
+    let (first, second) = (comfy_png(10), comfy_png(20));
+    let spare = rig.env.root().join("spare.png");
+    lil_testkit::files::write_file(&spare, &second);
+    let base = CoreConfig::for_env(rig.env.env.clone()).expect("core config");
+    // Once, between the inbox's last look at the file and its open: a save that renames
+    // another file over it (another file id at the path).
+    let replaced = Arc::new(AtomicBool::new(false));
+    let (path, from, once) = (
+        rig.output.join("ComfyUI_00001_.png"),
+        spare.clone(),
+        replaced.clone(),
+    );
+    base.failpoints.on(
+        "inbox.before_copy",
+        Box::new(move || {
+            if path.exists() && !once.load(SeqCst) {
+                #[allow(clippy::disallowed_methods)] // the test replaces the outside file
+                std::fs::rename(&from, &path)?;
+                once.store(true, SeqCst);
+            }
+            Ok(())
+        }),
+    );
+    let _core = start_in_thread(CoreConfig {
+        test_parent_pid: None,
+        inbox_stable: Some(Duration::from_millis(300)),
+        ..base
+    });
+    let mut pipe = rig.session(true);
+    start_engine(&mut pipe);
+    until_on(&mut pipe);
+    rig.write_output("ComfyUI_00001_.png", &first);
+    poll("the replacement", || replaced.load(SeqCst).then_some(()));
+    // Gone, so scanned again: the replacement is taken, and nothing is listed as a link.
+    let sha = sha256_bytes(&second);
+    let entry = poll("the replacement listed", || {
+        entries(&mut pipe)
+            .into_iter()
+            .find(|e| e["sha256"] == sha.as_str())
+    });
+    assert!(entry.get("refused").is_none(), "{entry}");
+    rig.write_output("ComfyUI_00002_.png", &comfy_png(30));
+    until_listed(&mut pipe, "ComfyUI_00002_.png");
+    let all = entries(&mut pipe);
+    assert_eq!(named(&all, "ComfyUI_00001_.png").len(), 1, "{all:?}");
+    assert!(all.iter().all(|e| e.get("refused").is_none()), "{all:?}");
 }
 
 /// The entry folders in `inbox/` without an `inbox.json`.

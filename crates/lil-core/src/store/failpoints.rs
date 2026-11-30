@@ -67,6 +67,11 @@ pub const NAMES: &[&str] = &[
     // After the ComfyUI inbox's last look at a stable new file, before it opens and checks the
     // source for its copy (plan 4b, Task 18; CORE-179).
     "inbox.before_copy",
+    // After the ComfyUI inbox checked and hashed a source through its handle, before it stages
+    // the copy from that handle; and after the staging, before the source is checked again
+    // (plan 4b, Task 18; CORE-179).
+    "inbox.before_stage",
+    "inbox.after_stage",
 ];
 
 /// The exit code of the `abort` action.

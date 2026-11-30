@@ -43,6 +43,9 @@ pub const NAMES: &[&str] = &[
     // `inbox.json`; and after its last look at a stable new file, before it opens the source.
     "inbox.after_copy",
     "inbox.before_copy",
+    // Before the inbox stages a checked source from its handle, and after the staging.
+    "inbox.before_stage",
+    "inbox.after_stage",
 ];
 
 /// Every fail point action, a closed list.

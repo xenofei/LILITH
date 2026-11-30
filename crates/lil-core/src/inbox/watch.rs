@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use lil_parse::{MetaError, PngTextError, PngTextLimits, comfy_meta, read_text_chunk_from};
 use lil_platform::output_watch::{
-    OutputFile, OutputWatch, being_written, open_source, output_identity, same_file, scan_output,
+    OutputFile, OutputWatch, Source, being_written, open_source, output_identity, same_file,
+    scan_output,
 };
 use lil_platform::watcher::DirChange;
 use lil_schema::media_kind_of;
@@ -372,14 +373,19 @@ impl Watching {
         let name = name_of(&file.rel).to_string();
         let import_id = store.ids().id("in");
         let mut refused = refusal(file, &name, &import_id);
-        // The bytes, read only through a checked handle (the copy, module docs of [`super`]).
+        // The bytes, read only through a checked handle (the copy, module docs of [`super`]),
+        // which the staging then copies from.
         let mut sha256 = None;
+        let mut source = None;
         if refused.is_none() {
             if let Err(e) = store.failpoints().hit("inbox.before_copy") {
                 return Err(Retry::Failed(format!("fail point inbox.before_copy: {e}")));
             }
             match checked_hash(&self.folder, file).await? {
-                Some(hash) => sha256 = Some(hash),
+                Some((hash, handle)) => {
+                    sha256 = Some(hash);
+                    source = Some(handle);
+                }
                 None => refused = Some(Refusal::Link),
             }
         }
@@ -417,10 +423,15 @@ impl Watching {
             refused,
         };
         let mut copied = None;
-        if let Some(sha256) = sha256 {
+        if let (Some(sha256), Some(source)) = (sha256, source) {
             let rel = WsPath::parse(&format!("{}/{import_id}/{name}", entry::INBOX_DIR))
                 .map_err(|e| Retry::Failed(e.to_string()))?;
-            match copy(&store, &self.folder, file, &name, &rel, &import_id, &sha256).await {
+            let checked = Checked {
+                file,
+                handle: source,
+                sha256: &sha256,
+            };
+            match copy(&store, &self.folder, checked, &name, &rel, &import_id).await {
                 Ok(()) => {
                     let (metadata, state) = read_metadata(rel.abs(store.root())).await;
                     entry.sha256 = Some(sha256.clone());
@@ -467,8 +478,8 @@ enum Retry {
 
 /// Why a copy was given up.
 enum CopyFail {
-    /// The source failed a check (module docs of [`super`]): nothing was copied, and it is
-    /// listed as refused `link`.
+    /// The source was refused at its check after the staging ([`Source::Refused`], module docs
+    /// of [`super`]): nothing was copied, and it is listed as refused `link`.
     Link,
     Retry(Retry),
 }
@@ -503,13 +514,20 @@ fn hex(digest: &[u8]) -> String {
     })
 }
 
-/// The SHA-256 of `file` read through a handle [`open_source`] checked (inside `folder`, the
-/// file the scan saw); `None` when the check refuses it.
-async fn checked_hash(folder: &Path, file: &OutputFile) -> Result<Option<String>, Retry> {
+/// The SHA-256 of `file` read through a handle [`open_source`] opened (inside `folder`, the
+/// file the scan saw), and that handle; `None` when the check refuses it ([`Source::Refused`]),
+/// [`Retry::Gone`] when the file is gone or another file is there ([`Source::Gone`]).
+async fn checked_hash(
+    folder: &Path,
+    file: &OutputFile,
+) -> Result<Option<(String, std::fs::File)>, Retry> {
     let (folder, source) = (folder.to_path_buf(), file.clone());
-    let read = tokio::task::spawn_blocking(move || -> std::io::Result<Option<(String, u64)>> {
-        let Some(mut handle) = open_source(&folder, &source)? else {
-            return Ok(None);
+    type Read = Option<(String, u64, std::fs::File)>;
+    let read = tokio::task::spawn_blocking(move || -> std::io::Result<Result<Read, Retry>> {
+        let mut handle = match open_source(&folder, &source)? {
+            Source::Opened(handle) => handle,
+            Source::Refused => return Ok(Ok(None)),
+            Source::Gone => return Ok(Err(Retry::Gone)),
         };
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 64 * 1024];
@@ -522,17 +540,28 @@ async fn checked_hash(folder: &Path, file: &OutputFile) -> Result<Option<String>
             hasher.update(&buf[..n]);
             size += n as u64;
         }
-        Ok(Some((hex(&hasher.finalize()), size)))
+        Ok(Ok(Some((hex(&hasher.finalize()), size, handle))))
     })
     .await
     .map_err(|e| Retry::Failed(e.to_string()))?;
     match read {
-        Ok(Some((sha256, size))) if size == file.identity.size => Ok(Some(sha256)),
-        Ok(Some(_)) => Err(Retry::Changed),
-        Ok(None) => Ok(None),
+        Ok(Ok(Some((sha256, size, handle)))) if size == file.identity.size => {
+            Ok(Some((sha256, handle)))
+        }
+        Ok(Ok(Some(_))) => Err(Retry::Changed),
+        Ok(Ok(None)) => Ok(None),
+        Ok(Err(retry)) => Err(retry),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Retry::Gone),
         Err(e) => Err(Retry::Failed(e.to_string())),
     }
+}
+
+/// A source [`checked_hash`] checked: the listed file, its open handle and the handle's
+/// SHA-256.
+struct Checked<'a> {
+    file: &'a OutputFile,
+    handle: std::fs::File,
+    sha256: &'a str,
 }
 
 /// Whether the entry folder `import_id` exists.
@@ -545,22 +574,34 @@ async fn folder_exists(store: &Store, import_id: &str) -> bool {
     .unwrap_or(false)
 }
 
-/// Copies the checked `file` (whose checked handle hashed to `sha256`) to `rel` through a
-/// staging handle and a commit (as [`Writer::Other`]); after the staging the source must pass
-/// [`still_the_source`]. A failure after the commit moves the folder to the trash.
+/// Copies the `checked` source to `rel` through a staging handle, from the checked handle
+/// itself (`Store::stage_from_file`: the path is never opened again, so nothing a swap put
+/// there reaches the staging), and a commit (as [`Writer::Other`]); after the staging the
+/// source must pass [`still_the_source`]. A failure after the commit moves the folder to the
+/// trash.
 async fn copy(
     store: &Store,
     folder: &Path,
-    file: &OutputFile,
+    checked: Checked<'_>,
     name: &str,
     rel: &WsPath,
     import_id: &str,
-    sha256: &str,
 ) -> Result<(), CopyFail> {
+    let Checked {
+        file,
+        handle: source,
+        sha256,
+    } = checked;
     let failed = |e: StoreError| CopyFail::Retry(Retry::Failed(e.to_string()));
     let handle = store.staging_handle().await.map_err(failed)?;
+    if let Err(e) = store.failpoints().hit("inbox.before_stage") {
+        let _ = store.release_handle(handle).await;
+        return Err(CopyFail::Retry(Retry::Failed(format!(
+            "fail point inbox.before_stage: {e}"
+        ))));
+    }
     let staged = store
-        .stage_copy(&handle, &file.path, name, Writer::Other)
+        .stage_from_file(&handle, source, name, Writer::Other)
         .await;
     let (staged, staged_sha) = match staged {
         Ok(staged) => staged,
@@ -569,7 +610,13 @@ async fn copy(
             return Err(failed(e));
         }
     };
-    if let Err(fail) = still_the_source(folder, file, sha256, &staged_sha).await {
+    let checks = match store.failpoints().hit("inbox.after_stage") {
+        Err(e) => Err(CopyFail::Retry(Retry::Failed(format!(
+            "fail point inbox.after_stage: {e}"
+        )))),
+        Ok(()) => still_the_source(folder, file, sha256, &staged_sha).await,
+    };
+    if let Err(fail) = checks {
         store.discard_staged(&handle, &[(staged, staged_sha)]).await;
         let _ = store.release_handle(handle).await;
         return Err(fail);
@@ -624,15 +671,11 @@ async fn still_the_source(
     staged_sha: &str,
 ) -> Result<(), CopyFail> {
     let (folder, source) = (folder.to_path_buf(), file.clone());
-    let check =
-        tokio::task::spawn_blocking(move || open_source(&folder, &source).map(|h| h.is_some()))
-            .await;
+    let check = tokio::task::spawn_blocking(move || open_source(&folder, &source)).await;
     match check {
-        Ok(Ok(true)) => {}
-        Ok(Ok(false)) => return Err(CopyFail::Link),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(CopyFail::Retry(Retry::Gone));
-        }
+        Ok(Ok(Source::Opened(_))) => {}
+        Ok(Ok(Source::Refused)) => return Err(CopyFail::Link),
+        Ok(Ok(Source::Gone)) => return Err(CopyFail::Retry(Retry::Gone)),
         _ => return Err(CopyFail::Retry(Retry::Changed)),
     }
     if staged_sha != sha256 {

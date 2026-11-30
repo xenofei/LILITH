@@ -8,9 +8,11 @@
 //!   point, file or folder, is listed as one [`OutputFile`] with `link` set and is never
 //!   entered; a subfolder that became one while it was listed is listed as that link, and what
 //!   was listed in it is dropped. A name that isn't valid Unicode is listed with `lossy` set.
-//! - [`open_source`] opens a listed file for reading as the inbox copies it: never through a
-//!   reparse point at its last component, still the file the scan saw (its file id), and,
-//!   every link on the way followed, still inside the output folder.
+//! - [`open_source`] opens a listed file for reading as the inbox copies it, never through a
+//!   reparse point at its last component, with one of three outcomes ([`Source`]): opened
+//!   (a plain file inside the output folder, every link on the way followed, and still the
+//!   file the scan saw, its file id), refused (a reparse point, or a path that leads outside)
+//!   or gone (missing, or another file than the one listed).
 //! - [`being_written`] tells a file another handle still writes from one that is done.
 //! - [`OutputWatch`] is a `ReadDirectoryChangesW` watch of the folder ([`DirWatcher`]): its
 //!   changes only say that the folder should be scanned again. It refuses a folder that is
@@ -166,24 +168,40 @@ pub fn same_file(a: &FileIdentity, b: &FileIdentity) -> bool {
         && (a.file_id.is_some() || (a.size == b.size && a.last_write == b.last_write))
 }
 
-/// Opens the listed `file` for reading (module docs): `Ok(None)` when the open handle isn't a
-/// plain file, isn't the file the scan saw ([`same_file`] with its opened identity), or lies
-/// outside `folder` once every link on the way is followed (a folder on the way was swapped
-/// for a junction). Read through the handle only.
+/// What [`open_source`] found at a listed file's path.
+#[derive(Debug)]
+pub enum Source {
+    /// The file the scan saw, a plain file inside the folder: read through this handle only.
+    Opened(File),
+    /// A reparse point (or a folder) at the path, or a path that leads outside the folder once
+    /// every link on the way is followed (a folder on the way swapped for a junction).
+    Refused,
+    /// No file at the path, or a plain file inside the folder that isn't the one listed (a
+    /// save that replaced it), or a file the scan didn't open for its id: the caller scans
+    /// again.
+    Gone,
+}
+
+/// Opens the listed `file` for reading (module docs): the handle is refused when it isn't a
+/// plain file or lies outside `folder`, then gone when it isn't the file the scan saw
+/// ([`same_file`] with its opened identity).
 ///
 /// # Errors
-/// The file can't be opened (it is gone, say) or its identity read.
-pub fn open_source(folder: &Path, file: &OutputFile) -> io::Result<Option<File>> {
-    let handle = open_read_no_follow(&file.path)?;
+/// The file can't be opened for another reason than its absence, or its identity read.
+pub fn open_source(folder: &Path, file: &OutputFile) -> io::Result<Source> {
+    let handle = match open_read_no_follow(&file.path) {
+        Ok(handle) => handle,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Source::Gone),
+        Err(e) => return Err(e),
+    };
     let now = identity_of(&handle)?;
-    let plain = now.attributes & (REPARSE_POINT | DIRECTORY) == 0;
-    if !file.opened || !plain || !same_file(&now, &file.identity) {
-        return Ok(None);
+    if now.attributes & (REPARSE_POINT | DIRECTORY) != 0 || file_inside(&handle, folder).is_none() {
+        return Ok(Source::Refused);
     }
-    if file_inside(&handle, folder).is_none() {
-        return Ok(None);
+    if !file.opened || !same_file(&now, &file.identity) {
+        return Ok(Source::Gone);
     }
-    Ok(Some(handle))
+    Ok(Source::Opened(handle))
 }
 
 /// Whether another handle may still be writing `path`: a read-only open that lets others only
@@ -302,8 +320,9 @@ mod tests {
         assert!(found[0].opened, "its real path opens");
     }
 
-    #[test] // spec: CORE-179, ARCH-060
-    fn open_source_refuses_a_file_reached_through_a_swapped_in_junction() {
+    /// `output\sub\x.png` and `elsewhere\x.png` under a temp folder, and the scan's
+    /// `sub/x.png`.
+    fn source_rig() -> (tempfile::TempDir, PathBuf, PathBuf, OutputFile) {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("output");
         let elsewhere = dir.path().join("elsewhere");
@@ -313,18 +332,46 @@ mod tests {
         std::fs::write(elsewhere.join("x.png"), b"outside").unwrap();
         let found = scan_output(&out, |_| true).unwrap();
         let file = found.iter().find(|f| f.rel == "sub/x.png").unwrap().clone();
-        assert!(open_source(&out, &file).unwrap().is_some());
+        (dir, out, elsewhere, file)
+    }
+
+    #[test] // spec: CORE-179, ARCH-060
+    fn open_source_opens_the_listed_file() {
+        use std::io::Read as _;
+        let (_dir, out, _, file) = source_rig();
+        let Source::Opened(mut handle) = open_source(&out, &file).unwrap() else {
+            panic!("the listed file is opened");
+        };
+        let mut bytes = Vec::new();
+        handle.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"inside");
+    }
+
+    #[test] // spec: CORE-179, ARCH-060
+    fn open_source_refuses_a_path_through_a_swapped_in_junction() {
+        let (_dir, out, elsewhere, file) = source_rig();
         // The folder becomes a junction to a folder outside: the same path is refused.
         std::fs::rename(out.join("sub"), out.join("sub_old")).unwrap();
         crate::fs::create_junction(&out.join("sub"), &elsewhere).unwrap();
-        assert!(open_source(&out, &file).unwrap().is_none());
-        // So is another file at the scanned path, and a file the scan didn't open.
-        std::fs::remove_dir(out.join("sub")).unwrap();
-        std::fs::create_dir(out.join("sub")).unwrap();
-        std::fs::write(out.join("sub").join("x.png"), b"inside").unwrap();
-        assert!(open_source(&out, &file).unwrap().is_none());
+        assert!(matches!(open_source(&out, &file).unwrap(), Source::Refused));
+    }
+
+    #[test] // spec: CORE-179
+    fn open_source_calls_a_missing_or_replaced_file_gone() {
+        let (_dir, out, _, file) = source_rig();
+        let path = out.join("sub").join("x.png");
+        // Another file under the listed name (a save that replaced it): gone, not refused.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"inside").unwrap();
+        assert!(matches!(open_source(&out, &file).unwrap(), Source::Gone));
+        // So is a file the scan didn't open for its id, and no file at all.
         let unopened = scan_output(&out, |_| false).unwrap();
-        assert!(open_source(&out, &unopened[0]).unwrap().is_none());
+        assert!(matches!(
+            open_source(&out, &unopened[0]).unwrap(),
+            Source::Gone
+        ));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(open_source(&out, &file).unwrap(), Source::Gone));
     }
 
     #[test] // spec: CORE-179

@@ -27,6 +27,20 @@ pub const STAGING_DIR: &str = ".lilith/staging";
 /// The prefix of a sealing folder in the staging folder (`seal-<sh_…>`).
 pub const SEAL_PREFIX: &str = "seal-";
 
+/// A failed write of the staged file `staged_rel`: `store.hash_conflict` when a file is already
+/// there (nothing is overwritten), `store.io` otherwise.
+fn staged_error(staged_rel: &WsPath, e: &io::Error) -> StoreError {
+    match classify(e) {
+        RetryClass::TargetExists => StoreError::HashConflict {
+            path: staged_rel.clone(),
+            backup: None,
+            cloud_only: false,
+            kept: Vec::new(),
+        },
+        _ => StoreError::io(staged_rel, e),
+    }
+}
+
 /// A staging handle: its id `sh_<16 hex>` and its folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagingHandle {
@@ -209,6 +223,62 @@ impl Store {
         name: &str,
         who: Writer,
     ) -> Result<(PathBuf, String), StoreError> {
+        let staged_rel = self.staged_name(h, name, who).await?;
+        // The source must be a local file that is not a link (never read through one).
+        self.hash_outside(from).await?;
+        let to = h.dir.join(name);
+        let (src, dst) = (from.to_path_buf(), to.clone());
+        self.fs_retry(None, move || fsops::copy_new(&src, &dst).map(drop))
+            .await
+            .map_err(|e| staged_error(&staged_rel, &e))?;
+        self.staged_hash(&staged_rel, to).await
+    }
+
+    /// As [`Store::stage_copy`], from the open file `from` instead of a path: its bytes, from
+    /// the start, are written to the new file `name` in the live handle `h` through that handle
+    /// alone (the caller has checked what the handle is; nothing opens the source's path
+    /// again). Returns the staged path and the SHA-256 of the staged copy.
+    ///
+    /// # Errors
+    /// As [`Store::stage_copy`], except the source checks, which are the caller's; `store.io`
+    /// when the source can't be read.
+    pub async fn stage_from_file(
+        &self,
+        h: &StagingHandle,
+        mut from: std::fs::File,
+        name: &str,
+        who: Writer,
+    ) -> Result<(PathBuf, String), StoreError> {
+        use std::io::{Read as _, Seek as _};
+        let staged_rel = self.staged_name(h, name, who).await?;
+        let to = h.dir.join(name);
+        let dst = to.clone();
+        blocking(move || {
+            from.rewind()?;
+            let mut out = fsops::create_streamed(&dst)?;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = from.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                out.write(&buf[..n])?;
+            }
+            out.finish().map(drop)
+        })
+        .await
+        .map_err(|e| staged_error(&staged_rel, &e))?;
+        self.staged_hash(&staged_rel, to).await
+    }
+
+    /// The checks [`Store::stage_copy`] and [`Store::stage_from_file`] make before they write
+    /// `name` in `h`; returns the staged file's workspace-relative path.
+    async fn staged_name(
+        &self,
+        h: &StagingHandle,
+        name: &str,
+        who: Writer,
+    ) -> Result<WsPath, StoreError> {
         self.writable_store()?;
         let live = self
             .live_handles
@@ -230,25 +300,19 @@ impl Store {
         }
         // An instruction-file name only for you, by the long name too (CORE-040).
         self.instruction_on_disk(&staged_rel, who).await?;
-        // The source must be a local file that is not a link (never read through one).
-        self.hash_outside(from).await?;
-        let to = h.dir.join(name);
-        let (src, dst) = (from.to_path_buf(), to.clone());
-        self.fs_retry(None, move || fsops::copy_new(&src, &dst).map(drop))
-            .await
-            .map_err(|e| match classify(&e) {
-                RetryClass::TargetExists => StoreError::HashConflict {
-                    path: staged_rel.clone(),
-                    backup: None,
-                    cloud_only: false,
-                    kept: Vec::new(),
-                },
-                _ => StoreError::io(&staged_rel, &e),
-            })?;
+        Ok(staged_rel)
+    }
+
+    /// The staged copy `to` (`staged_rel`) and its SHA-256, read back.
+    async fn staged_hash(
+        &self,
+        staged_rel: &WsPath,
+        to: PathBuf,
+    ) -> Result<(PathBuf, String), StoreError> {
         match self
             .see_hash(&to)
             .await
-            .map_err(|e| StoreError::io(&staged_rel, &e))?
+            .map_err(|e| StoreError::io(staged_rel, &e))?
         {
             Seen::Found(h) => Ok((to, h.sha256)),
             _ => Err(StoreError::Io {

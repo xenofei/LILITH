@@ -36,14 +36,19 @@
 //! carry `untrusted: true`.
 //!
 //! **The copy** reads the source only through a handle that is checked first: opened without
-//! following a reparse point at its last component, the file id the scan saw, and, every link
-//! on the way followed, inside the output folder (`lil_platform::output_watch::open_source`);
-//! the SHA-256 is taken from that handle. The copy then goes through `Store::stage_copy` and
-//! `Store::commit` (detection, the copy, its commit and `inbox.json` are written as
-//! [`Writer::Other`](crate::store::Writer)); after the staging, the source is checked the same
-//! way again and the staged copy's hash must equal the handle's. A source that fails a check
-//! (a folder on the way swapped for a junction) is discarded with nothing copied and listed
-//! as refused `link`. `inbox.json` is written after the commit, then the `inbox_seen` row. A
+//! following a reparse point at its last component, every link on the way followed and still
+//! inside the output folder, and the file id the scan saw
+//! (`lil_platform::output_watch::open_source`); the SHA-256 is taken from that handle. The
+//! staging copies from that same handle (`Store::stage_from_file`), which stays open until it
+//! is done, so the source's path is never opened again and no folder on it can be swapped
+//! meanwhile; then `Store::commit` (detection, the copy, its commit and `inbox.json` are
+//! written as [`Writer::Other`](crate::store::Writer)). After the staging, the source is
+//! checked the same way again and the staged copy's hash must equal the handle's. A source
+//! refused at a check (a reparse point, or a path that leads outside) is discarded with
+//! nothing copied and listed as refused `link`; one that is gone (missing, or another file
+//! than the scan's, as when a save replaced it) isn't listed: the folder is scanned again and
+//! the file there is taken as it is. `inbox.json` is written after the commit, then the
+//! `inbox_seen` row. A
 //! failed attempt moves the folder it made to the trash (reason [`FAILED_REASON`]); so does a
 //! watch start, for any entry folder without an `inbox.json` (a crash after the copy, fail
 //! point `inbox.after_copy`), whose file isn't seen and is taken again. An entry already
