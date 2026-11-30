@@ -28,7 +28,8 @@
 //! the key; enrolment's create prompt is followed by such a re-checked sign.
 //!
 //! **In front first (QA-088, Phase B ruling).** The window that owns the Windows Hello prompt
-//! shows what you are confirming (for a merge, the summary and the audit, P4a-R38). When
+//! shows what you are confirming (for a merge, the summary and the audit, P4a-R38; for a batch
+//! of merges, each PR's in turn, in its scrolling text, owner decision 2026-11-29). When
 //! Windows keeps it behind, it flashes in the taskbar and waits, within
 //! `lil_platform::hello::HELLO_WAIT`, for you to bring it forward; it doesn't fall back to the
 //! passphrase for that. Not brought forward in time is a refusal for a merge or an approval
@@ -369,6 +370,18 @@ impl HelloPlatform for WindowsHello {
 /// Unlocks the reviewer key's PEM. A fake in tests.
 pub trait Unlocker {
     fn unlock(&self) -> Result<Zeroizing<Vec<u8>>, KeyError>;
+    /// The same, to `what` (a batch's PRs, known only once the checks before your
+    /// authentication are done): the passphrase prompt names it ([`passphrase_label`]). The
+    /// others ignore it.
+    fn unlock_to(&self, what: &str) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+        let _ = what;
+        self.unlock()
+    }
+}
+
+/// The passphrase prompt's label when you authenticate to `what` ("merge PR #42").
+pub fn passphrase_label(what: &str) -> String {
+    format!("Reviewer key passphrase (to {what}): ")
 }
 
 /// The passphrase path: `app-key.age` with the passphrase `ask` reads. A damaged file is
@@ -401,13 +414,22 @@ fn key_error(e: &anyhow::Error) -> KeyError {
         .unwrap_or(KeyError::Damaged)
 }
 
-impl Unlocker for PassphraseUnlocker<'_> {
-    fn unlock(&self) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+impl PassphraseUnlocker<'_> {
+    fn unlock_labelled(&self, label: &str) -> Result<Zeroizing<Vec<u8>>, KeyError> {
         check_encrypted(self.encrypted_pem).map_err(|_| KeyError::Damaged)?;
-        let passphrase = (self.ask)(self.label);
+        let passphrase = (self.ask)(label);
         decrypt_key(self.encrypted_pem, &passphrase)
             .map(Zeroizing::new)
             .map_err(|e| key_error(&e))
+    }
+}
+
+impl Unlocker for PassphraseUnlocker<'_> {
+    fn unlock(&self) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+        self.unlock_labelled(self.label)
+    }
+    fn unlock_to(&self, what: &str) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+        self.unlock_labelled(&passphrase_label(what))
     }
 }
 
@@ -484,6 +506,18 @@ impl HelloUnlocker<'_> {
 impl Unlocker for HelloUnlocker<'_> {
     fn unlock(&self) -> Result<Zeroizing<Vec<u8>>, KeyError> {
         self.unlock_showing(&self.message)
+    }
+}
+
+/// An [`Unlocker`] asked to unlock to `what` ([`Unlocker::unlock_to`]).
+struct To<'a> {
+    unlocker: &'a dyn Unlocker,
+    what: &'a str,
+}
+
+impl Unlocker for To<'_> {
+    fn unlock(&self) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+        self.unlocker.unlock_to(self.what)
     }
 }
 
@@ -582,6 +616,10 @@ pub fn unlock_reviewer_key(
 /// passphrase. The PEM it returns is the proof, and what an approval signs with. A fake in tests.
 pub trait Authenticator {
     fn authenticate(&self, summary: &str, audit: &str) -> Result<Zeroizing<Vec<u8>>, KeyError>;
+    /// The same for a batch of merges (owner decision 2026-11-29): `shown` is already put
+    /// together, each PR's facts, summary and audit in turn, the agents' lines quoted, and
+    /// `what` names the PRs left ("merge PRs #1, #3"), for the passphrase prompt (review m-1).
+    fn authenticate_batch(&self, what: &str, shown: &str) -> Result<Zeroizing<Vec<u8>>, KeyError>;
 }
 
 /// The real [`Authenticator`]. The summary and the audit, made safe to show by `render`, go to
@@ -637,9 +675,15 @@ pub fn presentation(summary: &str, audit: &str) -> String {
     )
 }
 
-impl Authenticator for KeyAuthenticator<'_> {
-    fn authenticate(&self, summary: &str, audit: &str) -> Result<Zeroizing<Vec<u8>>, KeyError> {
-        let shown = (self.render)(&presentation(summary, audit));
+impl KeyAuthenticator<'_> {
+    /// Shows `presented`, made safe by `render`, in the terminal and in the window that owns
+    /// the Windows Hello prompt, then unlocks: Windows Hello, else `passphrase`.
+    fn show_and_unlock(
+        &self,
+        presented: &str,
+        passphrase: &dyn Unlocker,
+    ) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+        let shown = (self.render)(presented);
         (self.show)(&shown);
         let hello = self.hello.map(|hello| Showing {
             hello,
@@ -647,9 +691,27 @@ impl Authenticator for KeyAuthenticator<'_> {
         });
         unlock_reviewer_key(
             hello.as_ref().map(|h| h as &dyn Unlocker),
-            self.passphrase,
+            passphrase,
             self.say,
         )
+    }
+}
+
+impl Authenticator for KeyAuthenticator<'_> {
+    fn authenticate(&self, summary: &str, audit: &str) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+        self.show_and_unlock(&presentation(summary, audit), self.passphrase)
+    }
+
+    fn authenticate_batch(
+        &self,
+        what: &str,
+        presented: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+        let passphrase = To {
+            unlocker: self.passphrase,
+            what,
+        };
+        self.show_and_unlock(presented, &passphrase)
     }
 }
 

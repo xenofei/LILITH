@@ -28,7 +28,7 @@ pub const EXPECTED_FAIL_PATH: &str = "crates/lil-spec-tests/expected-fail.toml";
 /// The crate directory that `ExpectedFail::file` is relative to.
 const SPEC_CRATE_DIR: &str = "crates/lil-spec-tests";
 /// Repo-relative path of the protected-path list.
-const PROTECTED_PATHS_FILE: &str = "dev/protected-paths.txt";
+pub(crate) const PROTECTED_PATHS_FILE: &str = "dev/protected-paths.txt";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeKind {

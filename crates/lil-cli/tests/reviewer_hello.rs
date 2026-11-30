@@ -27,7 +27,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use merge_flow::{Facts, MergeFlowSteps, MergeGate, NO_AUDIT, Wait, merge_alone, merge_flow};
+use merge_flow::{
+    BATCH_CHARS, BatchEnd, BatchPr, Facts, FilesError, GUARD_SETTINGS, MergeFlowSteps, MergeGate,
+    NO_AUDIT, Outcome, Wait, batch_caps, flow_files, merge_alone, merge_batch, merge_flow,
+};
 use reviewer_hello::{
     Authenticator, CREDENTIAL, FaceSignIn, HelloFile, HelloPlatform, KeyAuthenticator, NoTerminal,
     PassphraseUnlocker, QUOTE, Route, Unlocker, discard_enrolment_beside, enroll, enrolled_hello,
@@ -652,6 +655,34 @@ fn the_window_that_owns_the_prompt_shows_the_summary_and_the_audit() {
     );
 }
 
+/// Review m-1: a batch's passphrase prompt names what the batch merges, the PRs left after the
+/// checks before your authentication; the one-PR flow keeps the label it was given.
+#[test] // spec: QA-036
+fn a_batch_passphrase_prompt_names_the_prs_left() {
+    let home = Home::with_key();
+    let key = home.key();
+    let labels = RefCell::new(Vec::new());
+    let ask = |label: &str| {
+        labels.borrow_mut().push(label.to_string());
+        Zeroizing::new(PASS.to_string())
+    };
+    let passphrase =
+        PassphraseUnlocker::new(&key.encrypted_pem, &ask).labelled("Reviewer key passphrase: ");
+    let auth = KeyAuthenticator::new(&quiet, &as_is, None, &passphrase, &quiet);
+    let pem = auth
+        .authenticate_batch("merge PRs #101, #103", "the batch")
+        .unwrap();
+    assert_eq!(&pem[..], PEM);
+    auth.authenticate("s", "a").unwrap();
+    assert_eq!(
+        *labels.borrow(),
+        [
+            "Reviewer key passphrase (to merge PRs #101, #103): ",
+            "Reviewer key passphrase: "
+        ]
+    );
+}
+
 /// M9: the agent's summary and the audit can't pass for lil's own lines.
 #[test] // spec: QA-036
 fn the_agents_texts_are_quoted_so_they_cannot_imitate_lils_facts() {
@@ -722,10 +753,21 @@ struct FakeSteps {
     merge_error: Option<&'static str>,
     /// Makes `withdraw_approval` fail.
     withdraw_fails: bool,
+    /// Makes `withdraw_approval` panic.
+    withdraw_panics: bool,
     /// Ctrl+C comes during the second read of the facts.
     ctrl_c_on_reread: bool,
     /// Whether Ctrl+C came.
     ctrl_c: std::cell::Cell<bool>,
+    /// A batch's PR ([`FakeSteps::numbered`]): the events that don't name the PR end with
+    /// ` #<PR>`, and the merge commit starts with it.
+    tagged: bool,
+    /// The PR `merge` asks the gate about, when not its own.
+    merge_pr: Option<u64>,
+    /// Ctrl+C comes during the wait before your authentication, which then stops.
+    ctrl_c_in_before_auth_wait: bool,
+    /// Ctrl+C comes during the merge, after GitHub merged.
+    ctrl_c_on_merge: bool,
 }
 
 impl FakeSteps {
@@ -756,15 +798,46 @@ impl FakeSteps {
             merge_panics: false,
             merge_error: None,
             withdraw_fails: false,
+            withdraw_panics: false,
             ctrl_c_on_reread: false,
             ctrl_c: std::cell::Cell::new(false),
+            tagged: false,
+            merge_pr: None,
+            ctrl_c_in_before_auth_wait: false,
+            ctrl_c_on_merge: false,
+        }
+    }
+
+    /// PR `pr` of a batch, with its own head (starting with the PR, padded to 7 digits) and two
+    /// files of its own.
+    fn numbered(log: &Log, pr: u64) -> Self {
+        let mut steps = Self::new(log, &[]);
+        steps.facts.pr = pr;
+        steps.facts.title = format!("PR {pr}'s change");
+        steps.facts.head = head_of(pr);
+        steps.facts.files = vec![format!("src/pr{pr}.rs"), format!("docs/pr{pr}.md")];
+        steps.tagged = true;
+        steps
+    }
+
+    /// `event`, with ` #<PR>` for a batch's PR.
+    fn event(&self, event: &str) -> String {
+        if self.tagged {
+            format!("{event} #{}", self.facts.pr)
+        } else {
+            event.to_string()
         }
     }
 }
 
+/// A batch PR's head commit.
+fn head_of(pr: u64) -> String {
+    format!("{pr:07}890abcdef1234567890abcdef12345678")
+}
+
 impl MergeFlowSteps for FakeSteps {
     fn facts(&self) -> anyhow::Result<Facts> {
-        self.log.borrow_mut().push("steps:facts".into());
+        self.log.borrow_mut().push(self.event("steps:facts"));
         let reads = self.reads.get();
         self.reads.set(reads + 1);
         if reads > 0 && self.ctrl_c_on_reread {
@@ -804,7 +877,13 @@ impl MergeFlowSteps for FakeSteps {
             Wait::Others => ("steps:wait others".to_string(), self.others_error),
             Wait::Guard { rerun } => (format!("steps:wait guard rerun={rerun}"), self.wait_error),
         };
-        self.log.borrow_mut().push(event);
+        self.log.borrow_mut().push(self.event(&event));
+        if wait == Wait::BeforeAuth && self.ctrl_c_in_before_auth_wait {
+            self.ctrl_c.set(true);
+            anyhow::bail!(
+                "stopped by Ctrl+C while waiting for CI; nothing was asked, approved or merged"
+            );
+        }
         match error {
             Some(e) => Err(anyhow::anyhow!("{e}")),
             None => Ok(()),
@@ -812,23 +891,36 @@ impl MergeFlowSteps for FakeSteps {
     }
     fn merge(&self, gate: &dyn MergeGate) -> anyhow::Result<String> {
         let head = self.merge_head.as_deref().unwrap_or(&self.facts.head);
-        gate.authorize(&subject(self.facts.pr, head))
+        let pr = self.merge_pr.unwrap_or(self.facts.pr);
+        gate.authorize(&subject(pr, head))
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         if let Some(e) = self.merge_error {
             return Err(anyhow::anyhow!("{e}"));
         }
         assert!(!self.merge_panics, "a bug in the merge step");
-        self.log.borrow_mut().push("steps:merge".into());
+        self.log.borrow_mut().push(self.event("steps:merge"));
+        if self.ctrl_c_on_merge {
+            self.ctrl_c.set(true);
+        }
+        if self.tagged {
+            return Ok(format!("{:07}feedface", self.facts.pr));
+        }
         Ok("feedface".into())
     }
     fn interrupted(&self) -> bool {
         self.ctrl_c.get()
+    }
+    fn waits_before_auth_over(&self) {
+        self.log
+            .borrow_mut()
+            .push(self.event("steps:waits-before-auth-over"));
     }
     fn withdraw_approval(&self, pem: &[u8], facts: &Facts) -> anyhow::Result<String> {
         assert_eq!(pem, PEM);
         self.log
             .borrow_mut()
             .push(format!("steps:withdraw {}", &facts.head[..7]));
+        assert!(!self.withdraw_panics, "a bug in the withdrawal");
         if self.withdraw_fails {
             anyhow::bail!("HTTP 403 from GitHub");
         }
@@ -843,6 +935,10 @@ impl MergeFlowSteps for FakeSteps {
 struct FakeAuth {
     log: Log,
     seen: RefCell<Vec<(String, String)>>,
+    /// What each batch authentication showed.
+    batch_seen: RefCell<Vec<String>>,
+    /// What each batch authentication was for ("merge PRs #101, #103").
+    batch_what: RefCell<Vec<String>>,
     answer: Result<(), KeyError>,
 }
 
@@ -851,6 +947,8 @@ impl FakeAuth {
         Self {
             log: log.clone(),
             seen: RefCell::default(),
+            batch_seen: RefCell::default(),
+            batch_what: RefCell::default(),
             answer,
         }
     }
@@ -862,6 +960,12 @@ impl Authenticator for FakeAuth {
         self.seen
             .borrow_mut()
             .push((summary.to_string(), audit.to_string()));
+        self.answer.map(|()| Zeroizing::new(PEM.to_vec()))
+    }
+    fn authenticate_batch(&self, what: &str, shown: &str) -> Result<Zeroizing<Vec<u8>>, KeyError> {
+        self.log.borrow_mut().push("auth".into());
+        self.batch_seen.borrow_mut().push(shown.to_string());
+        self.batch_what.borrow_mut().push(what.to_string());
         self.answer.map(|()| Zeroizing::new(PEM.to_vec()))
     }
 }
@@ -1969,4 +2073,931 @@ fn a_long_summary_is_cut_before_the_audit() {
     let (kept, cut) = merge_flow::capped("ééé", 60, 2);
     assert_eq!(kept, "éé");
     assert!(cut.unwrap().contains("1 more character "));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The batch (owner decision 2026-11-29: one authentication per batch).
+// ---------------------------------------------------------------------------------------------
+
+/// PRs 101, 102 and 103 of a batch, recording into `l`.
+fn three(l: &Log) -> Vec<FakeSteps> {
+    [101, 102, 103]
+        .into_iter()
+        .map(|pr| FakeSteps::numbered(l, pr))
+        .collect()
+}
+
+/// Each PR's summary and audit.
+fn texts_of(steps: &[FakeSteps]) -> Vec<(String, String)> {
+    steps
+        .iter()
+        .map(|s| {
+            (
+                format!("Summary of PR {}.", s.facts.pr),
+                format!("Audit of PR {}.", s.facts.pr),
+            )
+        })
+        .collect()
+}
+
+/// The batch flow over `steps`, with `texts`; a panic that stopped it goes on.
+fn run_batch_with(
+    steps: &[FakeSteps],
+    texts: &[(String, String)],
+    auth: &FakeAuth,
+) -> Vec<(u64, Outcome)> {
+    let end = batch_end(steps, texts, auth);
+    if let Some(panic) = end.panic {
+        std::panic::resume_unwind(panic);
+    }
+    end.outcomes
+}
+
+/// The batch flow over `steps`, with `texts`, as it ends.
+fn batch_end(steps: &[FakeSteps], texts: &[(String, String)], auth: &FakeAuth) -> BatchEnd {
+    let prs: Vec<BatchPr> = steps
+        .iter()
+        .zip(texts)
+        .map(|(s, (summary, audit))| BatchPr {
+            pr: s.facts.pr,
+            summary,
+            audit,
+            steps: s,
+        })
+        .collect();
+    merge_batch(&prs, auth)
+}
+
+/// The batch flow over `steps`, with each PR's own summary and audit.
+fn run_batch(steps: &[FakeSteps], auth: &FakeAuth) -> Vec<(u64, Outcome)> {
+    run_batch_with(steps, &texts_of(steps), auth)
+}
+
+/// The merge commit the fake reports for a batch's PR.
+fn merged(pr: u64) -> Outcome {
+    Outcome::Merged(format!("{pr:07}feedface"))
+}
+
+/// At most one approval stands at any moment: an approval is posted only while none stands, and
+/// the PR's merge or the withdrawal of its approval ends it before the next one is posted.
+fn assert_one_approval_at_a_time(events: &[String]) {
+    let mut standing: Option<u64> = None;
+    for e in events {
+        if let Some(pr) = e.strip_prefix("steps:post_approval ") {
+            assert_eq!(standing, None, "posted while one stood: {events:?}");
+            standing = Some(pr.parse().unwrap());
+        } else if let Some(pr) = e.strip_prefix("steps:merge #") {
+            assert_eq!(standing, Some(pr.parse().unwrap()), "{events:?}");
+            standing = None;
+        } else if let Some(head) = e.strip_prefix("steps:withdraw ") {
+            assert_eq!(standing, Some(head.parse().unwrap()), "{events:?}");
+            standing = None;
+        }
+    }
+    assert_eq!(standing, None, "an approval was left standing: {events:?}");
+}
+
+/// What the PR's events are, in the order they came.
+fn events_of(l: &Log, pr: u64) -> Vec<String> {
+    let tag = format!(" #{pr}");
+    events(l)
+        .into_iter()
+        .filter(|e| {
+            e.ends_with(&tag)
+                || *e == format!("steps:post_approval {pr}")
+                || *e == format!("steps:withdraw {pr:07}")
+        })
+        .collect()
+}
+
+/// Owner decision 2026-11-29: a batch of three is read, waited on and read again with nothing
+/// unlocked, then shown in one authentication, every PR's facts, summary and audit in order, and
+/// merged one PR at a time, in order.
+#[test] // spec: QA-036, QA-033
+fn a_batch_of_three_merges_all_three_in_order_after_one_authentication() {
+    let l = log();
+    let auth = FakeAuth::new(&l, Ok(()));
+    let steps = three(&l);
+    let outcomes = run_batch(&steps, &auth);
+    assert_eq!(
+        outcomes,
+        [(101, merged(101)), (102, merged(102)), (103, merged(103))]
+    );
+    let mut expected: Vec<String> = Vec::new();
+    for step in ["steps:facts", "steps:wait before-auth", "steps:facts"] {
+        expected.extend([101, 102, 103].map(|pr| format!("{step} #{pr}")));
+    }
+    expected.push("steps:waits-before-auth-over #101".into());
+    expected.push("auth".into());
+    for pr in [101, 102, 103] {
+        expected.extend([
+            format!("steps:wait others #{pr}"),
+            format!("steps:post_approval {pr}"),
+            format!("steps:wait guard rerun=true #{pr}"),
+            format!("steps:merge #{pr}"),
+        ]);
+    }
+    assert_eq!(events(&l), expected);
+    assert_one_approval_at_a_time(&events(&l));
+    // Exactly one authentication, which showed all three PRs, each in order: its facts, then the
+    // agent's summary, then the audit.
+    assert!(auth.seen.borrow().is_empty());
+    assert_eq!(*auth.batch_what.borrow(), ["merge PRs #101, #102, #103"]);
+    let shown = auth.batch_seen.borrow();
+    assert_eq!(shown.len(), 1);
+    let shown = &shown[0];
+    assert!(
+        shown.starts_with(
+            "One authentication merges 3 PRs, one at a time, in this order: #101, #102, #103."
+        ),
+        "{shown}"
+    );
+    let mut at = 0;
+    for pr in [101, 102, 103] {
+        for part in [
+            format!("=== PR #{pr} ({} of 3) ===", pr - 100),
+            format!("PR #{pr}: PR {pr}'s change"),
+            format!("(head commit {})", head_of(pr)),
+            format!("  src/pr{pr}.rs"),
+            "  every-push: success".to_string(),
+            "Summary of the change (written by the agent that ran the flow):".into(),
+            format!("{QUOTE}Summary of PR {pr}."),
+            "Independent audit:".into(),
+            format!("{QUOTE}Audit of PR {pr}."),
+        ] {
+            let found = shown[at..]
+                .find(&part)
+                .unwrap_or_else(|| panic!("{part:?} not after {at}: {shown}"));
+            at += found + part.len();
+        }
+    }
+    assert!(!shown.contains("lil cut"), "{shown}");
+}
+
+/// Owner decision 2026-11-29: before your authentication, a PR whose check already failed, that
+/// failed or ran out during the wait, whose head moved or that is no longer open is left out
+/// with its reason, alone; the other two merge after one authentication.
+#[test] // spec: QA-036, QA-033
+fn a_pr_that_fails_before_authentication_is_left_out_and_the_rest_merge() {
+    type Setup = fn(&mut FakeSteps);
+    let cases: [(&str, Setup, &str); 4] = [
+        (
+            "a check that already failed",
+            |s| s.facts.checks = vec![("pr-ready".into(), "failure".into())],
+            "CI check pr-ready finished as failure on 0000102; nothing was asked, approved or merged",
+        ),
+        (
+            "a check that failed during the wait",
+            |s| {
+                s.before_auth_error = Some(
+                    "CI check pr-ready finished as failure on 0000102; nothing was asked, approved or merged",
+                )
+            },
+            "CI check pr-ready finished as failure on 0000102",
+        ),
+        (
+            "a moved head",
+            |s| {
+                let mut moved = s.facts.clone();
+                moved.head = "0000000000000000000000000000000000000abc".into();
+                s.rereads.borrow_mut().push_back(Ok(moved));
+            },
+            "PR #102 moved from 0000102 to 0000000 while waiting for CI; the summary and audit were for 0000102; nothing was asked, approved or merged",
+        ),
+        (
+            "a closed PR",
+            |s| {
+                s.rereads.borrow_mut().push_back(Err(
+                    "PR #102 is closed, not open; nothing was approved or merged",
+                ))
+            },
+            "PR #102 is closed, not open",
+        ),
+    ];
+    for (what, setup, why) in cases {
+        let l = log();
+        let auth = FakeAuth::new(&l, Ok(()));
+        let mut steps = three(&l);
+        setup(&mut steps[1]);
+        let outcomes = run_batch(&steps, &auth);
+        assert_eq!(outcomes[0], (101, merged(101)), "{what}");
+        assert_eq!(outcomes[2], (103, merged(103)), "{what}");
+        match &outcomes[1] {
+            (102, Outcome::Dropped(reason)) => assert!(reason.contains(why), "{what}: {reason}"),
+            other => panic!("{what}: {other:?}"),
+        }
+        let e = events(&l);
+        assert_eq!(e.iter().filter(|x| *x == "auth").count(), 1, "{what}");
+        assert!(
+            !e.contains(&"steps:post_approval 102".to_string()),
+            "{what}"
+        );
+        assert!(!events_of(&l, 102).iter().any(|x| x.contains("others")));
+        assert_one_approval_at_a_time(&e);
+        // Nothing of PR 102 comes after the authentication, and the window says why it is out.
+        let auth_at = e.iter().position(|x| x == "auth").unwrap();
+        assert!(!e[auth_at..].iter().any(|x| x.ends_with("#102")), "{what}");
+        let shown = &auth.batch_seen.borrow()[0];
+        assert!(
+            shown.contains("in this order: #101, #103."),
+            "{what}: {shown}"
+        );
+        assert!(
+            shown.contains("PR #102: left out of the batch:"),
+            "{what}: {shown}"
+        );
+        assert!(!shown.contains("=== PR #102"), "{what}: {shown}");
+        // Review m-1: the passphrase prompt names only the PRs left.
+        assert_eq!(
+            *auth.batch_what.borrow(),
+            ["merge PRs #101, #103"],
+            "{what}"
+        );
+    }
+}
+
+/// Owner decision 2026-11-29: a PR that changes a file an earlier PR of the batch changes is
+/// left out (its CI ran on a main without the earlier PR), and the rest merge. A PR already
+/// left out claims no files.
+#[test] // spec: QA-036
+fn a_pr_that_changes_a_file_an_earlier_pr_changes_is_left_out() {
+    let l = log();
+    let auth = FakeAuth::new(&l, Ok(()));
+    let mut steps = three(&l);
+    steps[2].facts.files.push("src/pr101.rs".into());
+    let outcomes = run_batch(&steps, &auth);
+    assert_eq!(outcomes[0], (101, merged(101)));
+    assert_eq!(outcomes[1], (102, merged(102)));
+    match &outcomes[2] {
+        (103, Outcome::Dropped(reason)) => {
+            assert!(
+                reason.contains(
+                    "it changes src/pr101.rs, which PR #101 earlier in this batch changes too"
+                ),
+                "{reason}"
+            );
+            assert!(
+                reason.contains("merge it in a later batch, after rebasing"),
+                "{reason}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!events(&l).contains(&"steps:post_approval 103".to_string()));
+    assert_one_approval_at_a_time(&events(&l));
+
+    // Review I-1: PR 101 renames src/a.rs to src/b.rs, and the listing names both paths
+    // (`--no-renames`, tested in reviewer.rs); PR 102 edits src/a.rs, so it is left out.
+    let l = log();
+    let auth = FakeAuth::new(&l, Ok(()));
+    let mut steps = three(&l);
+    steps[0].facts.files = vec!["src/a.rs".into(), "src/b.rs".into()];
+    steps[1].facts.files = vec!["src/a.rs".into()];
+    let outcomes = run_batch(&steps, &auth);
+    assert_eq!(outcomes[0], (101, merged(101)));
+    match &outcomes[1] {
+        (102, Outcome::Dropped(reason)) => {
+            assert!(
+                reason.contains(
+                    "it changes src/a.rs, which PR #101 earlier in this batch changes too"
+                ),
+                "{reason}"
+            );
+            assert!(
+                reason.contains("merge it in a later batch, after rebasing"),
+                "{reason}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(outcomes[2], (103, merged(103)));
+
+    // Audit L-1: paths that differ only in letter case are one file on Windows, so PR 102,
+    // which adds Crates/x/A.rs after PR 101 added crates/x/a.rs, is left out.
+    let l = log();
+    let auth = FakeAuth::new(&l, Ok(()));
+    let mut steps = three(&l);
+    steps[0].facts.files = vec!["crates/x/a.rs".into()];
+    steps[1].facts.files = vec!["Crates/x/A.rs".into()];
+    let outcomes = run_batch(&steps, &auth);
+    assert_eq!(outcomes[0], (101, merged(101)));
+    match &outcomes[1] {
+        (102, Outcome::Dropped(reason)) => {
+            assert!(
+                reason.contains(
+                    "it changes Crates/x/A.rs, which PR #101 earlier in this batch changes too (as crates/x/a.rs: paths that differ only in letter case are one file on Windows)"
+                ),
+                "{reason}"
+            );
+            assert!(
+                reason.contains("merge it in a later batch, after rebasing"),
+                "{reason}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(outcomes[2], (103, merged(103)));
+
+    // Review I-2: a PR left out, however it was, claims no files: PR 103 changes a file of PR
+    // 101 (left out at the first read, during the wait or by a moved head) or of PR 102 (left
+    // out for its overlap with PR 101), and merges.
+    type Setup = fn(&mut [FakeSteps]);
+    let cases: [(&str, Setup); 4] = [
+        ("a check that already failed", |s| {
+            s[0].facts.checks = vec![("pr-ready".into(), "failure".into())];
+            s[2].facts.files.push("src/pr101.rs".into());
+        }),
+        ("a failure during the wait", |s| {
+            s[0].before_auth_error = Some("CI check pr-ready finished as failure on 0000101");
+            s[2].facts.files.push("src/pr101.rs".into());
+        }),
+        ("a moved head", |s| {
+            let mut moved = s[0].facts.clone();
+            moved.head = "0000000000000000000000000000000000000abc".into();
+            s[0].rereads.borrow_mut().push_back(Ok(moved));
+            s[2].facts.files.push("src/pr101.rs".into());
+        }),
+        ("an overlap", |s| {
+            s[0].facts.files.push("src/shared.rs".into());
+            s[1].facts.files.push("src/shared.rs".into());
+            s[2].facts.files.push("src/pr102.rs".into());
+        }),
+    ];
+    for (what, setup) in cases {
+        let l = log();
+        let auth = FakeAuth::new(&l, Ok(()));
+        let mut steps = three(&l);
+        setup(&mut steps);
+        let outcomes = run_batch(&steps, &auth);
+        let out = if what == "an overlap" { 1 } else { 0 };
+        assert!(
+            matches!(outcomes[out], (_, Outcome::Dropped(_))),
+            "{what}: {outcomes:?}"
+        );
+        assert_eq!(outcomes[2], (103, merged(103)), "{what}");
+        assert_one_approval_at_a_time(&events(&l));
+    }
+}
+
+/// Audit L-4: before any PR's section, the header says, for each PR left, how many protected
+/// files it changes, from the lines its facts show, so a protected change deep in a long batch
+/// is named at the top. These lines are never cut.
+#[test] // spec: QA-036
+fn the_batch_header_says_which_prs_change_protected_files() {
+    let l = log();
+    let auth = FakeAuth::new(&l, Ok(()));
+    let mut steps = three(&l);
+    steps[0].facts.checks = vec![("pr-ready".into(), "failure".into())];
+    steps[2].facts.protected = vec![
+        "the protected file `crates/lil-cli/src/dev/merge.rs` was modified.".into(),
+        "the protected file `dev/merge-guard.toml` was modified.".into(),
+    ];
+    // Long texts, so the agents' texts are cut and the header still says it all.
+    let long = "x".repeat(10_000);
+    let texts = vec![(long.clone(), long.clone()); 3];
+    let outcomes = run_batch_with(&steps, &texts, &auth);
+    assert_eq!(outcomes[1], (102, merged(102)));
+    let shown = &auth.batch_seen.borrow()[0];
+    let header = "PR #102: no protected files changed\nPR #103: 2 protected files changed\n";
+    let at = shown.find(header).unwrap_or_else(|| panic!("{shown}"));
+    assert!(at < shown.find("=== PR #102").unwrap(), "{shown}");
+    assert!(!shown.contains("PR #101: no protected"), "{shown}");
+    assert!(shown.contains("lil cut 4 of the agents' texts"), "{shown}");
+
+    let l = log();
+    let auth = FakeAuth::new(&l, Ok(()));
+    let mut steps = three(&l);
+    steps[2].facts.protected = vec!["the protected file `x` was modified.".into()];
+    run_batch(&steps, &auth);
+    let shown = &auth.batch_seen.borrow()[0];
+    let header = "PR #101: no protected files changed\nPR #102: no protected files changed\nPR #103: 1 protected file changed\n";
+    let at = shown.find(header).unwrap_or_else(|| panic!("{shown}"));
+    assert!(at < shown.find("=== PR #101").unwrap(), "{shown}");
+}
+
+/// Review m-2: a PR that changes which files are protected, or the merge guard's settings, is
+/// the last PR of its batch: once it merges, a later PR's protected changes may be more than you
+/// were shown, so every later PR is left out, to merge in a later batch, after rebasing. A PR
+/// that changes them but is left out itself ends nothing.
+#[test] // spec: QA-036
+fn a_pr_that_changes_the_guard_settings_is_the_last_of_its_batch() {
+    for file in GUARD_SETTINGS {
+        let l = log();
+        let auth = FakeAuth::new(&l, Ok(()));
+        let mut steps = three(&l);
+        steps[1].facts.files.push(file.into());
+        let outcomes = run_batch(&steps, &auth);
+        assert_eq!(outcomes[0], (101, merged(101)), "{file}");
+        assert_eq!(outcomes[1], (102, merged(102)), "{file}");
+        match &outcomes[2] {
+            (103, Outcome::Dropped(reason)) => {
+                assert!(
+                    reason.contains(&format!("PR #102 earlier in this batch changes {file}")),
+                    "{reason}"
+                );
+                assert!(
+                    reason.contains("merge it in a later batch, after rebasing"),
+                    "{reason}"
+                );
+            }
+            other => panic!("{file}: {other:?}"),
+        }
+        let shown = &auth.batch_seen.borrow()[0];
+        assert!(shown.contains("in this order: #101, #102."), "{shown}");
+        assert!(!events(&l).contains(&"steps:post_approval 103".to_string()));
+        assert_eq!(*auth.batch_what.borrow(), ["merge PRs #101, #102"]);
+
+        // PR 102 left out for its failed check: PR 103 merges.
+        let l = log();
+        let auth = FakeAuth::new(&l, Ok(()));
+        let mut steps = three(&l);
+        steps[1].facts.files.push(file.into());
+        steps[1].facts.checks = vec![("pr-ready".into(), "failure".into())];
+        let outcomes = run_batch(&steps, &auth);
+        assert_eq!(outcomes[0], (101, merged(101)), "{file}");
+        assert!(matches!(outcomes[1], (102, Outcome::Dropped(_))), "{file}");
+        assert_eq!(outcomes[2], (103, merged(103)), "{file}");
+    }
+}
+
+/// Owner decision 2026-11-29: the first failure after your authentication withdraws that PR's
+/// approval exactly as the single flow does and stops the batch. The PR before it stays merged,
+/// and the next PR's approval is never posted. A failure before its approval was posted
+/// withdraws nothing.
+#[test] // spec: QA-036, QA-033
+fn a_failure_after_authentication_withdraws_that_approval_and_stops_the_batch() {
+    type Setup = fn(&mut FakeSteps);
+    let cases: [(&str, Setup, bool); 5] = [
+        (
+            "a CI failure",
+            |s| s.wait_error = Some("CI check every-push finished as failure; nothing was merged"),
+            true,
+        ),
+        (
+            "GitHub reports it not mergeable",
+            |s| s.merge_error = Some("GitHub won't merge PR #102: it is not mergeable"),
+            true,
+        ),
+        (
+            "a failed post",
+            |s| s.post_error = Some("posting the approval on PR #102 failed"),
+            true,
+        ),
+        (
+            "a moved head at the merge",
+            |s| s.merge_head = Some("0000000000000000000000000000000000000abc".into()),
+            true,
+        ),
+        (
+            "the other checks failing before the approval",
+            |s| {
+                s.others_error =
+                    Some("CI check pr-ready finished as failure; nothing was approved or merged")
+            },
+            false,
+        ),
+    ];
+    for (what, setup, posted) in cases {
+        let l = log();
+        let auth = FakeAuth::new(&l, Ok(()));
+        let mut steps = three(&l);
+        setup(&mut steps[1]);
+        let outcomes = run_batch(&steps, &auth);
+        assert_eq!(outcomes[0], (101, merged(101)), "{what}");
+        match &outcomes[1] {
+            (102, Outcome::Failed(why)) => {
+                assert_eq!(why.contains("was withdrawn"), posted, "{what}: {why}")
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+        assert_eq!(
+            outcomes[2],
+            (
+                103,
+                Outcome::NotApproved("the batch stopped at PR #102".into())
+            ),
+            "{what}"
+        );
+        let e = events(&l);
+        let withdrawals: Vec<&String> = e
+            .iter()
+            .filter(|x| x.starts_with("steps:withdraw"))
+            .collect();
+        if posted {
+            assert_eq!(withdrawals, ["steps:withdraw 0000102"], "{what}");
+            assert_eq!(e.last().unwrap(), "steps:withdraw 0000102", "{what}");
+        } else {
+            assert!(withdrawals.is_empty(), "{what}");
+            assert_eq!(e.last().unwrap(), "steps:wait others #102", "{what}");
+        }
+        assert!(
+            events_of(&l, 103).iter().all(|x| !x.contains("others")),
+            "{what}"
+        );
+        assert!(
+            !e.contains(&"steps:post_approval 103".to_string()),
+            "{what}"
+        );
+        assert_one_approval_at_a_time(&e);
+    }
+}
+
+/// A panic after an approval was posted withdraws it, stops the batch and goes on as a panic.
+#[test] // spec: QA-036, QA-033
+fn a_panic_in_a_batch_withdraws_that_approval_and_stops() {
+    let l = log();
+    let auth = FakeAuth::new(&l, Ok(()));
+    let mut steps = three(&l);
+    steps[1].merge_panics = true;
+    let panicked =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_batch(&steps, &auth)));
+    assert!(panicked.is_err(), "the panic was swallowed");
+    let e = events(&l);
+    assert_eq!(e.last().unwrap(), "steps:withdraw 0000102");
+    assert!(e.contains(&"steps:merge #101".to_string()));
+    assert!(!e.contains(&"steps:post_approval 103".to_string()));
+    assert_one_approval_at_a_time(&e);
+}
+
+/// Review m-3: a batch stopped by a panic tells every PR's outcome before the panic goes on.
+/// When the withdrawal itself didn't finish, it says the approval may still stand, and how to
+/// dismiss it, as the single flow does.
+#[test] // spec: QA-036
+fn a_panic_in_a_batch_reports_what_holds_of_the_approval() {
+    let stopped = Outcome::NotApproved("lil stopped on an internal error at PR #102".into());
+    type Setup = fn(&mut FakeSteps);
+    let cases: [(&str, Setup, &str); 3] = [
+        (
+            "a panic in the merge, withdrawn",
+            |s| s.merge_panics = true,
+            "after this PR's approval was posted; the line above says what holds of it",
+        ),
+        (
+            "a panic in the merge, then in the withdrawal",
+            |s| {
+                s.merge_panics = true;
+                s.withdraw_panics = true;
+            },
+            "could NOT be withdrawn",
+        ),
+        (
+            "a CI failure, then a panic in the withdrawal",
+            |s| {
+                s.wait_error = Some("CI check every-push finished as failure; nothing was merged");
+                s.withdraw_panics = true;
+            },
+            "could NOT be withdrawn",
+        ),
+    ];
+    for (what, setup, says) in cases {
+        let l = log();
+        let auth = FakeAuth::new(&l, Ok(()));
+        let mut steps = three(&l);
+        setup(&mut steps[1]);
+        let end = batch_end(&steps, &texts_of(&steps), &auth);
+        assert!(end.panic.is_some(), "{what}: the panic was swallowed");
+        assert_eq!(end.outcomes[0], (101, merged(101)), "{what}");
+        match &end.outcomes[1] {
+            (102, Outcome::Failed(why)) => {
+                assert!(why.contains(says), "{what}: {why}");
+                if says == "could NOT be withdrawn" {
+                    assert!(
+                        why.contains("Dismiss the approval on the PR's page, then re-run protected-test-check"),
+                        "{what}: {why}"
+                    );
+                }
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+        assert_eq!(end.outcomes[2], (103, stopped.clone()), "{what}");
+        assert!(!events(&l).contains(&"steps:post_approval 103".to_string()));
+    }
+}
+
+/// Owner decision 2026-11-29: the gate holds exactly the `(PR, head)` pairs you were shown. A PR
+/// outside them, a head outside them, another shown PR's head, and a PR left out before your
+/// authentication are refused, and that PR's approval is withdrawn.
+#[test] // spec: QA-036
+fn the_batch_gate_refuses_a_pr_or_a_head_outside_what_you_authenticated() {
+    type Setup = fn(&mut [FakeSteps]);
+    let out_103 =
+        "you authenticated PR #101 at 0000101, PR #102 at 0000102, not PR #103 at 0000103";
+    let cases: [(&str, Setup, &str); 8] = [
+        (
+            "another head",
+            |s| s[1].merge_head = Some("0000000000000000000000000000000000000abc".into()),
+            "you authenticated PR #101 at 0000101, PR #102 at 0000102, PR #103 at 0000103, not PR #102 at 0000000; nothing was merged",
+        ),
+        (
+            // Audit L-5 (MU-I): the whole head counts, not its first 7 digits.
+            "a head sharing the shown head's first 7 digits",
+            |s| s[1].merge_head = Some(format!("{}{}", &head_of(102)[..7], "f".repeat(33))),
+            "not PR #102 at 0000102; nothing was merged",
+        ),
+        (
+            "a PR outside the batch",
+            |s| s[1].merge_pr = Some(999),
+            "not PR #999 at 0000102",
+        ),
+        (
+            "an earlier PR's head",
+            |s| s[1].merge_head = Some(head_of(101)),
+            "not PR #102 at 0000101",
+        ),
+        (
+            "a PR left out before the authentication",
+            |s| {
+                s[2].facts.checks = vec![("pr-ready".into(), "failure".into())];
+                s[1].merge_pr = Some(103);
+                s[1].merge_head = Some(head_of(103));
+            },
+            out_103,
+        ),
+        (
+            "a PR left out during the wait",
+            |s| {
+                s[2].before_auth_error = Some("CI check pr-ready finished as failure on 0000103");
+                s[1].merge_pr = Some(103);
+                s[1].merge_head = Some(head_of(103));
+            },
+            out_103,
+        ),
+        (
+            "a PR left out because its head moved",
+            |s| {
+                let mut moved = s[2].facts.clone();
+                moved.head = "0000000000000000000000000000000000000abc".into();
+                s[2].rereads.borrow_mut().push_back(Ok(moved));
+                s[1].merge_pr = Some(103);
+                s[1].merge_head = Some(head_of(103));
+            },
+            out_103,
+        ),
+        (
+            "a PR left out for an overlap",
+            |s| {
+                s[2].facts.files.push("src/pr101.rs".into());
+                s[1].merge_pr = Some(103);
+                s[1].merge_head = Some(head_of(103));
+            },
+            out_103,
+        ),
+    ];
+    for (what, setup, refusal) in cases {
+        let l = log();
+        let auth = FakeAuth::new(&l, Ok(()));
+        let mut steps = three(&l);
+        setup(&mut steps);
+        let outcomes = run_batch(&steps, &auth);
+        assert_eq!(outcomes[0], (101, merged(101)), "{what}");
+        match &outcomes[1] {
+            (102, Outcome::Failed(why)) => {
+                assert!(why.contains(refusal), "{what}: {why}");
+                assert!(why.contains("was withdrawn"), "{what}: {why}");
+            }
+            other => panic!("{what}: {other:?}"),
+        }
+        assert!(
+            !events(&l).contains(&"steps:merge #102".to_string()),
+            "{what}"
+        );
+        assert!(!events(&l).contains(&"steps:post_approval 103".to_string()));
+        assert_one_approval_at_a_time(&events(&l));
+    }
+}
+
+/// Owner decision 2026-11-29: Ctrl+C before your authentication asks nothing, as in the single
+/// flow; Ctrl+C after it stops the batch before the next approval.
+#[test] // spec: QA-036, QA-033
+fn ctrl_c_before_authentication_asks_nothing_and_after_it_stops_the_batch() {
+    let stop =
+        "stopped by Ctrl+C before your authentication; nothing was asked, approved or merged";
+    type Setup = fn(&mut [FakeSteps]);
+    let before: [(&str, Setup); 2] = [
+        ("during the wait", |s| {
+            s[1].ctrl_c_in_before_auth_wait = true
+        }),
+        ("during the second read", |s| s[0].ctrl_c_on_reread = true),
+    ];
+    for (what, setup) in before {
+        let l = log();
+        let auth = FakeAuth::new(&l, Ok(()));
+        let mut steps = three(&l);
+        setup(&mut steps);
+        let outcomes = run_batch(&steps, &auth);
+        for (pr, outcome) in &outcomes {
+            assert_eq!(
+                *outcome,
+                Outcome::NotApproved(stop.into()),
+                "{what}: PR #{pr}"
+            );
+        }
+        assert!(!events(&l).contains(&"auth".to_string()), "{what}");
+        assert!(auth.batch_seen.borrow().is_empty(), "{what}");
+        assert!(
+            !events(&l).iter().any(|e| e.starts_with("steps:post")),
+            "{what}"
+        );
+    }
+
+    // After your authentication: PR 101 merged, then Ctrl+C. PR 102's approval is never posted.
+    let l = log();
+    let auth = FakeAuth::new(&l, Ok(()));
+    let mut steps = three(&l);
+    steps[0].ctrl_c_on_merge = true;
+    let outcomes = run_batch(&steps, &auth);
+    assert_eq!(outcomes[0], (101, merged(101)));
+    for (pr, outcome) in &outcomes[1..] {
+        assert_eq!(
+            *outcome,
+            Outcome::NotApproved(
+                "stopped by Ctrl+C after your authentication, before PR #102's approval was posted; nothing more was approved or merged".into()
+            ),
+            "PR #{pr}"
+        );
+    }
+    assert_eq!(events(&l).last().unwrap(), "steps:merge #101");
+}
+
+/// Owner decision 2026-11-29: with every PR left out, or your authentication refused, nothing is
+/// approved or merged; with none left, nothing is asked at all.
+#[test] // spec: QA-036
+fn a_batch_with_nothing_left_or_no_authentication_approves_nothing() {
+    let l = log();
+    let auth = FakeAuth::new(&l, Ok(()));
+    let mut steps = three(&l);
+    for s in &mut steps {
+        s.facts.checks = vec![("pr-ready".into(), "failure".into())];
+    }
+    let outcomes = run_batch(&steps, &auth);
+    assert!(
+        outcomes
+            .iter()
+            .all(|(_, o)| matches!(o, Outcome::Dropped(_))),
+        "{outcomes:?}"
+    );
+    assert!(!events(&l).contains(&"auth".to_string()));
+
+    // One PR left: the passphrase prompt names it alone (review m-1).
+    let l = log();
+    let auth = FakeAuth::new(&l, Ok(()));
+    let mut steps = three(&l);
+    for i in [0, 2] {
+        steps[i].facts.checks = vec![("pr-ready".into(), "failure".into())];
+    }
+    let outcomes = run_batch(&steps, &auth);
+    assert_eq!(outcomes[1], (102, merged(102)));
+    assert_eq!(*auth.batch_what.borrow(), ["merge PR #102"]);
+
+    for answer in [
+        KeyError::Cancelled,
+        KeyError::Denied,
+        KeyError::WrongPassphrase,
+    ] {
+        let l = log();
+        let auth = FakeAuth::new(&l, Err(answer));
+        let steps = three(&l);
+        let outcomes = run_batch(&steps, &auth);
+        for (pr, outcome) in &outcomes {
+            match outcome {
+                Outcome::NotApproved(why) => {
+                    assert!(why.ends_with("nothing was approved or merged"), "{why}")
+                }
+                other => panic!("{answer:?}: PR #{pr}: {other:?}"),
+            }
+        }
+        assert_eq!(events(&l).last().unwrap(), "auth", "{answer:?}");
+    }
+}
+
+/// Owner decision 2026-11-29: each PR keeps the single flow's cut for each text, and the batch
+/// has a cap of its own, so eight long summaries and audits can't bury a later PR's facts. lil's
+/// facts are never cut, and every cut is said in lil's own words.
+#[test] // spec: QA-036
+fn a_batch_caps_the_agents_texts_and_says_what_was_cut() {
+    let l = log();
+    let auth = FakeAuth::new(&l, Ok(()));
+    let steps: Vec<FakeSteps> = (101..=108).map(|pr| FakeSteps::numbered(&l, pr)).collect();
+    let long = "x".repeat(64 * 1024);
+    let texts: Vec<(String, String)> = steps.iter().map(|_| (long.clone(), long.clone())).collect();
+    let outcomes = run_batch_with(&steps, &texts, &auth);
+    assert!(
+        outcomes
+            .iter()
+            .all(|(_, o)| matches!(o, Outcome::Merged(_)))
+    );
+    let shown = &auth.batch_seen.borrow()[0];
+    let (lines, chars) = batch_caps(8);
+    assert_eq!((lines, chars), (30, 1_500));
+    let quoted: Vec<usize> = shown
+        .lines()
+        .filter_map(|l| l.strip_prefix(QUOTE))
+        .map(|l| l.chars().count())
+        .collect();
+    assert_eq!(quoted, vec![chars; 16], "each text cut to its share");
+    assert!(quoted.iter().sum::<usize>() <= BATCH_CHARS);
+    for pr in 101..=108 {
+        assert!(shown.contains(&format!("=== PR #{pr} (")), "{pr}");
+        assert!(
+            shown.contains(&format!("(head commit {})", head_of(pr))),
+            "{pr}"
+        );
+        for file in [
+            format!("pr-{pr}-summary.txt in the --dir folder"),
+            format!("pr-{pr}-audit.txt in the --dir folder"),
+        ] {
+            let cut: Vec<&str> = shown.lines().filter(|l| l.contains(&file)).collect();
+            assert_eq!(cut.len(), 1, "{file}");
+            assert!(!cut[0].starts_with(QUOTE), "the cut is lil's line");
+            assert!(cut[0].contains(&format!("{} more characters not shown", 64 * 1024 - chars)));
+        }
+    }
+    assert!(
+        shown.contains("lil cut 16 of the agents' texts below: in a batch of 8, each summary and each audit shows at most 30 lines and 1500 characters (24000 characters in all)."),
+        "{shown}"
+    );
+    // A batch of one or two keeps the single flow's caps.
+    assert_eq!(batch_caps(1), (60, 4_000));
+    assert_eq!(batch_caps(2), (60, 4_000));
+}
+
+/// Owner decision 2026-11-29: `merge-flow <PR> --summary <f> --audit <f>` is unchanged, `--dir`
+/// takes one to eight different PRs, and the other combinations are usage errors. A missing file
+/// in the folder refuses before anything is read from GitHub.
+#[test] // spec: QA-036
+fn merge_flow_arguments_and_missing_files_refuse_before_github() {
+    let (s, a) = (Path::new("s.txt"), Path::new("a.txt"));
+    let usage = |r: Result<merge_flow::FlowFiles, FilesError>, says: &str| match r {
+        Err(FilesError::Usage(e)) => assert!(e.contains(says), "{says}: {e}"),
+        other => panic!("{says}: {other:?}"),
+    };
+    // The single form, unchanged.
+    let one = flow_files(&[5], Some(s), Some(a), None).unwrap();
+    assert!(!one.batch);
+    assert_eq!(one.prs, [(5, s.to_path_buf(), a.to_path_buf())]);
+    usage(flow_files(&[5], Some(s), None, None), "give both --summary");
+    usage(flow_files(&[5], None, None, None), "or --dir <folder>");
+    usage(
+        flow_files(&[], Some(s), Some(a), None),
+        "give the PR number",
+    );
+    // Two or more PRs need --dir.
+    usage(
+        flow_files(&[5, 6], Some(s), Some(a), None),
+        "2 PRs need --dir",
+    );
+    usage(flow_files(&[5, 6], None, None, None), "2 PRs need --dir");
+    // --summary or --audit with --dir.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for (summary, audit) in [(Some(s), None), (None, Some(a)), (Some(s), Some(a))] {
+        usage(
+            flow_files(&[5], summary, audit, Some(dir)),
+            "--summary and --audit don't go with --dir",
+        );
+    }
+    // At most eight, each once.
+    let nine: Vec<u64> = (1..=9).collect();
+    usage(
+        flow_files(&nine, None, None, Some(dir)),
+        "9 PRs given; one batch merges at most 8",
+    );
+    usage(
+        flow_files(&[5, 6, 5], None, None, Some(dir)),
+        "PR #5 is given twice",
+    );
+    // Every file must be there.
+    for pr in [101, 102] {
+        std::fs::write(dir.join(format!("pr-{pr}-summary.txt")), "s").unwrap();
+    }
+    std::fs::write(dir.join("pr-101-audit.txt"), "a").unwrap();
+    match flow_files(&[101, 102], None, None, Some(dir)) {
+        Err(FilesError::Missing(e)) => {
+            assert!(e.contains("PR #102's audit file"), "{e}");
+            assert!(e.contains("pr-102-audit.txt isn't there"), "{e}");
+            assert!(!e.contains("PR #101"), "{e}");
+            assert!(e.ends_with("nothing was read from GitHub"), "{e}");
+        }
+        other => panic!("{other:?}"),
+    }
+    std::fs::write(dir.join("pr-102-audit.txt"), "a").unwrap();
+    let batch = flow_files(&[102, 101], None, None, Some(dir)).unwrap();
+    assert!(batch.batch);
+    assert_eq!(
+        batch.prs,
+        [
+            (
+                102,
+                dir.join("pr-102-summary.txt"),
+                dir.join("pr-102-audit.txt")
+            ),
+            (
+                101,
+                dir.join("pr-101-summary.txt"),
+                dir.join("pr-101-audit.txt")
+            ),
+        ]
+    );
+    // --dir also takes one PR.
+    assert!(flow_files(&[101], None, None, Some(dir)).unwrap().batch);
 }

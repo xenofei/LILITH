@@ -74,12 +74,12 @@ use super::merge::{
     is_commit_sha, one_line, short,
 };
 use super::merge_flow::{
-    Facts, GUARD_CHECK, MergeFlowSteps, MergeGate, PENDING_NEWER_RUN, Wait, merge_alone,
-    merge_flow, moved_while_waiting,
+    BatchPr, Facts, FilesError, GUARD_CHECK, MergeFlowSteps, MergeGate, Outcome, PENDING_NEWER_RUN,
+    Wait, flow_files, merge_alone, merge_batch, merge_flow, moved_while_waiting, outcome_line,
 };
 use super::reviewer_hello::{
     Authenticator, HelloPlatform, KeyAuthenticator, NoTerminal, PassphraseUnlocker, Unlocker,
-    WindowsHello, enrolled_hello, unlock_reviewer_key,
+    WindowsHello, enrolled_hello, passphrase_label, unlock_reviewer_key,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use reqwest::Method;
@@ -1440,7 +1440,7 @@ pub(crate) fn with_owner_authenticator_in<T>(
         );
     }
     let ask = |label: &str| Zeroizing::new(prompt.passphrase(label));
-    let label = format!("Reviewer key passphrase (to {what}): ");
+    let label = passphrase_label(what);
     let at_terminal = PassphraseUnlocker::new(&key_file.encrypted_pem, &ask).labelled(&label);
     // Without a terminal nobody can type the passphrase, so a failed Hello ends there; the
     // console is never read (rpassword opens it directly, where no one may be looking).
@@ -1635,9 +1635,12 @@ struct FlowSteps<'a, 'g> {
     release_interrupts: &'a dyn Fn(),
     /// How many times Ctrl+C came since then.
     interrupts: &'a dyn Fn() -> u32,
-    /// How long the wait before your authentication has waited so far, once it started: a
-    /// second round (review M-5) goes on from there, within the same [`CI_WAIT_BEFORE_AUTH`].
-    before_auth_waited: std::cell::Cell<Option<Duration>>,
+    /// How long the waits before your authentication have waited so far: a second round
+    /// (review M-5) goes on from there, within the same [`CI_WAIT_BEFORE_AUTH`]. A batch's PRs
+    /// share it (owner decision 2026-11-29), so the whole batch waits at most that long.
+    before_auth_spent: std::rc::Rc<std::cell::Cell<Duration>>,
+    /// Whether this PR's wait before your authentication already ran once.
+    before_auth_started: std::cell::Cell<bool>,
 }
 
 impl FlowSteps<'_, '_> {
@@ -1667,25 +1670,56 @@ impl FlowSteps<'_, '_> {
         (self.interrupts)() <= seen
     }
 
-    /// `git diff --name-only <base>...<head>`, escaped for display.
+    /// The files the PR changes ([`changed_files`]).
     fn files(&self, base: &str, head: &str) -> Result<Vec<String>> {
-        let out = super::root::git_command()
-            .arg("-C")
-            .arg(self.repo)
-            .args(["diff", "--name-only", "-z", &format!("{base}...{head}")])
-            .output()
-            .context("could not run git diff")?;
-        if !out.status.success() {
-            bail!(
-                "git diff failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        Ok(String::from_utf8_lossy(&out.stdout)
-            .split_terminator('\0')
-            .map(guard::escape_controls)
-            .collect())
+        changed_files(self.repo, base, head)
     }
+}
+
+/// `git diff --name-only --no-renames <base>...<head>` in `repo`, escaped for display. A rename
+/// lists both its paths (review I-1): the old path is a file the PR changes too, so a later PR
+/// of a batch that edits it is left out.
+fn changed_files(repo: &Path, base: &str, head: &str) -> Result<Vec<String>> {
+    let out = super::root::git_command()
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &format!("{base}...{head}"),
+        ])
+        .output()
+        .context("could not run git diff")?;
+    if !out.status.success() {
+        bail!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .split_terminator('\0')
+        .map(guard::escape_controls)
+        .collect())
+}
+
+/// One [`FlowSteps`] for each of `prs`, each made by `one` and then given its PR and the
+/// batch's one budget for the waits before your authentication (owner decision 2026-11-29:
+/// shared, not per PR).
+fn batch_flow_steps<'a, 'g>(
+    prs: &[u64],
+    one: impl Fn() -> FlowSteps<'a, 'g>,
+) -> Vec<FlowSteps<'a, 'g>> {
+    let spent = std::rc::Rc::new(std::cell::Cell::new(Duration::ZERO));
+    prs.iter()
+        .map(|&pr| FlowSteps {
+            pr,
+            before_auth_spent: spent.clone(),
+            before_auth_started: std::cell::Cell::new(false),
+            ..one()
+        })
+        .collect()
 }
 
 impl MergeFlowSteps for FlowSteps<'_, '_> {
@@ -1841,7 +1875,8 @@ impl MergeFlowSteps for FlowSteps<'_, '_> {
         let result = self.with_gh(|cfg, gh| {
             let mut waited = Duration::ZERO;
             if before {
-                if let Some(spent) = self.before_auth_waited.get() {
+                let spent = self.before_auth_spent.get();
+                if self.before_auth_started.get() {
                     // Back after the second read showed a check that isn't green again: look
                     // after one poll, with what is left of the same budget (review M-5). With
                     // the budget spent it stops before looking, so a check that flaps can't
@@ -1863,8 +1898,12 @@ impl MergeFlowSteps for FlowSteps<'_, '_> {
                     waited = spent;
                     self.sleep_watching(CHECKS_POLL, 0);
                     waited += CHECKS_POLL;
+                } else {
+                    // A batch's later PR goes on from what the earlier ones spent.
+                    waited = spent;
                 }
-                self.before_auth_waited.set(Some(waited));
+                self.before_auth_started.set(true);
+                self.before_auth_spent.set(waited);
             }
             loop {
                 if (self.interrupts)() > 0 {
@@ -1908,7 +1947,7 @@ impl MergeFlowSteps for FlowSteps<'_, '_> {
                 self.sleep_watching(CHECKS_POLL, 0);
                 waited += CHECKS_POLL;
                 if before {
-                    self.before_auth_waited.set(Some(waited));
+                    self.before_auth_spent.set(waited);
                 }
             }
         });
@@ -1958,6 +1997,10 @@ impl MergeFlowSteps for FlowSteps<'_, '_> {
         (self.interrupts)() > 0
     }
 
+    fn waits_before_auth_over(&self) {
+        (self.release_interrupts)();
+    }
+
     fn withdraw_approval(&self, pem: &[u8], facts: &Facts) -> Result<String> {
         // A further Ctrl+C from now on stops only the wait for the red check.
         let seen = (self.interrupts)();
@@ -1978,10 +2021,42 @@ impl MergeFlowSteps for FlowSteps<'_, '_> {
     }
 }
 
-/// `lil dev merge-flow <pr> --summary <file> --audit <file> [--passphrase]` (P4a-R38): exit 0
-/// when merged, 1 otherwise. With `passphrase_only`, Windows Hello is skipped and the passphrase
-/// is asked at the terminal.
+/// `lil dev merge-flow <pr> --summary <file> --audit <file> [--passphrase]` (P4a-R38), or
+/// `lil dev merge-flow <pr>... --dir <folder> [--passphrase]` (owner decision 2026-11-29: one
+/// authentication per batch): exit 0 when every PR merged, 1 otherwise, 2 on a usage error.
+/// With `passphrase_only`, Windows Hello is skipped and the passphrase is asked at the terminal.
 pub fn run_merge_flow(
+    prs: &[u64],
+    summary: Option<&Path>,
+    audit: Option<&Path>,
+    dir: Option<&Path>,
+    passphrase_only: bool,
+) -> i32 {
+    // Local checks first, before any network call.
+    let files = match flow_files(prs, summary, audit, dir) {
+        Ok(files) => files,
+        Err(FilesError::Usage(e)) => {
+            eprintln!("lil dev merge-flow: {e}");
+            return 2;
+        }
+        Err(FilesError::Missing(e)) => {
+            eprintln!(
+                "lil dev merge-flow refused: {}",
+                guard::escape_controls(&one_line(&e))
+            );
+            return 1;
+        }
+    };
+    match files.prs.as_slice() {
+        [(pr, summary, audit)] if !files.batch => {
+            run_one_merge_flow(*pr, summary, audit, passphrase_only)
+        }
+        prs => run_batch(prs, passphrase_only),
+    }
+}
+
+/// `lil dev merge-flow <pr> --summary <file> --audit <file>`: exit 0 when merged, 1 otherwise.
+fn run_one_merge_flow(
     pr: u64,
     summary_path: &Path,
     audit_path: &Path,
@@ -2001,6 +2076,40 @@ pub fn run_merge_flow(
         }
     };
     run_flow(pr, Some(texts), passphrase_only)
+}
+
+/// GitHub's REST API with the agent token, for the settings' repo.
+fn rest_github(cfg: &MergeGuardConfig) -> Result<Box<dyn GitHubApi>> {
+    Ok(Box::new(super::github::RestClient::new(
+        &cfg.owner,
+        &cfg.repo,
+        &super::github::github_token()?,
+    )?))
+}
+
+/// The flow's `catch_interrupts`: Ctrl+C is recorded instead of ending lil during each CI wait.
+fn catch_flow_interrupts(wait: Wait) {
+    // Before your authentication there is nothing to withdraw, and a Ctrl+C that can't be
+    // caught just ends lil.
+    let before = wait == Wait::BeforeAuth;
+    if !before {
+        lil_platform::interrupt::say_on_repeat(
+            "Ctrl+C again: lil is stopping the merge and withdrawing the reviewer App's approval if it was posted. Wait for its last message, and don't close this window.".into(),
+        );
+    }
+    if let Err(e) = lil_platform::interrupt::catch_interrupts()
+        && !before
+    {
+        eprintln!(
+            "Ctrl+C can't be caught ({e}); if you stop the merge with it, dismiss the approval on the PR's page and re-run protected-test-check."
+        );
+    }
+}
+
+/// The flow's `release_interrupts`. If this fails, Ctrl+C stays caught: the flow then stops
+/// before it asks, or right after your authentication, and nothing is approved or merged.
+fn release_flow_interrupts() {
+    let _ = lil_platform::interrupt::release_interrupts();
 }
 
 /// `lil dev merge <pr> [--passphrase]`: the flow without an agent's summary or audit. Exit 0 when
@@ -2037,13 +2146,6 @@ fn run_flow(pr: u64, texts: Option<(String, String)>, passphrase_only: bool) -> 
     if let Err(r) = check_origin(&repo, &checked) {
         return refuse(&explain(&[r]));
     }
-    let github = |cfg: &MergeGuardConfig| -> Result<Box<dyn GitHubApi>> {
-        Ok(Box::new(super::github::RestClient::new(
-            &cfg.owner,
-            &cfg.repo,
-            &super::github::github_token()?,
-        )?))
-    };
     let what = format!("merge PR #{pr}");
     let outcome = with_owner_authenticator(&what, passphrase_only, |key_file, auth| {
         let steps = FlowSteps {
@@ -2052,7 +2154,7 @@ fn run_flow(pr: u64, texts: Option<(String, String)>, passphrase_only: bool) -> 
             checked: &checked,
             hooks,
             key_file,
-            github: &github,
+            github: &rest_github,
             tokens: &GitHubAppTokens,
             pause: &std::thread::sleep,
             now_unix: &unix_now,
@@ -2062,30 +2164,11 @@ fn run_flow(pr: u64, texts: Option<(String, String)>, passphrase_only: bool) -> 
             } else {
                 ApprovedVia::Merge
             },
-            catch_interrupts: &|wait| {
-                // Before your authentication there is nothing to withdraw, and a Ctrl+C that
-                // can't be caught just ends lil.
-                let before = wait == Wait::BeforeAuth;
-                if !before {
-                    lil_platform::interrupt::say_on_repeat(
-                        "Ctrl+C again: lil is stopping the merge and withdrawing the reviewer App's approval if it was posted. Wait for its last message, and don't close this window.".into(),
-                    );
-                }
-                if let Err(e) = lil_platform::interrupt::catch_interrupts()
-                    && !before
-                {
-                    eprintln!(
-                        "Ctrl+C can't be caught ({e}); if you stop the merge with it, dismiss the approval on the PR's page and re-run protected-test-check."
-                    );
-                }
-            },
-            // If this fails, Ctrl+C stays caught: the flow then stops before it asks, or right
-            // after your authentication, and nothing is approved or merged.
-            release_interrupts: &|| {
-                let _ = lil_platform::interrupt::release_interrupts();
-            },
+            catch_interrupts: &catch_flow_interrupts,
+            release_interrupts: &release_flow_interrupts,
             interrupts: &lil_platform::interrupt::interrupt_count,
-            before_auth_waited: std::cell::Cell::new(None),
+            before_auth_spent: std::rc::Rc::default(),
+            before_auth_started: std::cell::Cell::new(false),
         };
         match &texts {
             Some((summary, audit)) => merge_flow(summary, audit, &steps, auth),
@@ -2098,6 +2181,101 @@ fn run_flow(pr: u64, texts: Option<(String, String)>, passphrase_only: bool) -> 
             0
         }
         Ok(Err(e)) | Err(e) => refuse(&format!("{e:#}")),
+    }
+}
+
+/// The batch's wiring (owner decision 2026-11-29): every summary and audit is read before any
+/// network call, then one [`FlowSteps`] per PR, all sharing the wait before your
+/// authentication, and one authentication for the batch ([`merge_batch`]). Exit 0 when every
+/// PR merged, 1 otherwise; each PR's outcome is printed.
+fn run_batch(files: &[(u64, PathBuf, PathBuf)], passphrase_only: bool) -> i32 {
+    let list: Vec<String> = files.iter().map(|(pr, ..)| format!("#{pr}")).collect();
+    let list = list.join(", ");
+    let refuse = |message: &str| {
+        eprintln!(
+            "lil dev merge-flow refused the batch ({list}): {}",
+            guard::escape_controls(&one_line(message))
+        );
+        1
+    };
+    // Local checks first, before any network call.
+    let mut texts = Vec::new();
+    for (pr, summary, audit) in files {
+        let read = read_flow_text(summary, "summary")
+            .and_then(|summary| Ok((summary, read_flow_text(audit, "audit")?)));
+        match read {
+            Ok(t) => texts.push(t),
+            Err(e) => return refuse(&format!("PR #{pr}: {e:#}; nothing was read from GitHub")),
+        }
+    }
+    let repo = match super::root::repo_root() {
+        Ok(r) => r,
+        Err(e) => return refuse(&e),
+    };
+    // QA-034: the committed settings and the hooks come first, before any network call.
+    let (checked, hooks) = match merge::preflight(&repo) {
+        Ok(x) => x,
+        Err(refusals) => return refuse(&explain(&refusals)),
+    };
+    // R13: only fetch from, and merge through, the repo the settings name.
+    if let Err(r) = check_origin(&repo, &checked) {
+        return refuse(&explain(&[r]));
+    }
+    // Only the refusals before anything is read name every PR given; the passphrase prompt names
+    // the PRs left after the checks before your authentication (review m-1).
+    let what = format!("merge PRs {list}");
+    let outcome = with_owner_authenticator(&what, passphrase_only, |key_file, auth| {
+        let prs: Vec<u64> = files.iter().map(|&(pr, ..)| pr).collect();
+        let steps = batch_flow_steps(&prs, || FlowSteps {
+            repo: &repo,
+            pr: 0,
+            checked: &checked,
+            hooks: hooks.clone(),
+            key_file,
+            github: &rest_github,
+            tokens: &GitHubAppTokens,
+            pause: &std::thread::sleep,
+            now_unix: &unix_now,
+            state: std::cell::RefCell::new(None),
+            via: ApprovedVia::MergeFlow,
+            catch_interrupts: &catch_flow_interrupts,
+            release_interrupts: &release_flow_interrupts,
+            interrupts: &lil_platform::interrupt::interrupt_count,
+            before_auth_spent: std::rc::Rc::default(),
+            before_auth_started: std::cell::Cell::new(false),
+        });
+        let batch: Vec<BatchPr> = files
+            .iter()
+            .zip(&texts)
+            .zip(&steps)
+            .map(|(((pr, ..), (summary, audit)), steps)| BatchPr {
+                pr: *pr,
+                summary,
+                audit,
+                steps,
+            })
+            .collect();
+        merge_batch(&batch, auth)
+    });
+    match outcome {
+        Ok(end) => {
+            let mut all_merged = true;
+            for (pr, outcome) in &end.outcomes {
+                let line = outcome_line(*pr, outcome);
+                if matches!(outcome, Outcome::Merged(_)) {
+                    println!("{line}");
+                } else {
+                    all_merged = false;
+                    eprintln!("{}", guard::escape_controls(&one_line(&line)));
+                }
+            }
+            // An internal error goes on as one, once every PR's outcome was told (review m-3).
+            if let Some(panic) = end.panic {
+                std::panic::resume_unwind(panic);
+            }
+            if all_merged { 0 } else { 1 }
+        }
+        Err(e) => refuse(&format!("{e:#}")),
     }
 }
 
@@ -4358,6 +4536,13 @@ mod tests {
         ) -> std::result::Result<Zeroizing<Vec<u8>>, KeyError> {
             Ok(Zeroizing::new(test_pem().to_vec()))
         }
+        fn authenticate_batch(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> std::result::Result<Zeroizing<Vec<u8>>, KeyError> {
+            Ok(Zeroizing::new(test_pem().to_vec()))
+        }
     }
 
     /// A fake GitHub whose PR head moves to `to` right after the approval is posted.
@@ -4445,7 +4630,8 @@ mod tests {
             catch_interrupts: &|_| {},
             release_interrupts: &|| {},
             interrupts: &|| 0,
-            before_auth_waited: std::cell::Cell::new(None),
+            before_auth_spent: std::rc::Rc::default(),
+            before_auth_started: std::cell::Cell::new(false),
         }
     }
 
@@ -5286,6 +5472,114 @@ mod tests {
         assert_eq!(slices.get(), before + slices_per_poll);
     }
 
+    /// Owner decision 2026-11-29: a batch's PRs share the 100 minutes before your
+    /// authentication. A later PR's first wait goes on from what the earlier ones spent, looks at
+    /// once, and ends with the batch's budget.
+    #[test] // spec: QA-033
+    fn a_batch_shares_one_wait_before_authentication() {
+        let (_tmp, work, protected, _) = glue_fixture();
+        let fake = FakeGitHub::new();
+        fake.add_pr(42, &protected, "main");
+        green(&fake, &protected);
+        fake.set_check(&protected, "pr-ready", CheckState::Pending);
+        let github = |_: &MergeGuardConfig| -> Result<Box<dyn GitHubApi + '_>> {
+            Ok(Box::new(FakeRef(&fake)))
+        };
+        let (checked, key, exchange) = (cfg(), key_file(), Exchange::default());
+        let slices_per_poll = (CHECKS_POLL.as_millis() / SLICE.as_millis()) as usize;
+        let slices = std::cell::Cell::new(0usize);
+        // Green after 60 minutes of polls.
+        let pause = |_: Duration| {
+            slices.set(slices.get() + 1);
+            if slices.get() == 240 * slices_per_poll {
+                fake.set_check(&protected, "pr-ready", CheckState::Success);
+            }
+        };
+        // Review I-2 (M8): the batch's steps as `run_batch` makes them.
+        let steps = batch_flow_steps(&[42, 42, 42], || {
+            flow_steps(&work, &checked, &key, &github, &exchange, &pause)
+        });
+        let [first, second, third] = &steps[..] else {
+            panic!("three steps");
+        };
+        let facts = first.facts().unwrap();
+        first.wait_for_checks(&facts, Wait::BeforeAuth).unwrap();
+        assert_eq!(slices.get(), 240 * slices_per_poll);
+        // The next PR, still pending: its wait goes on from 60 minutes and ends at 100.
+        fake.set_check(&protected, "pr-ready", CheckState::Pending);
+        let facts = second.facts().unwrap();
+        let e = format!(
+            "{:#}",
+            second
+                .wait_for_checks(&facts, Wait::BeforeAuth)
+                .unwrap_err()
+        );
+        assert!(e.contains("after 100 minutes"), "{e}");
+        assert_eq!(slices.get(), 400 * slices_per_poll);
+        // A PR already green looks once, with the budget spent, and goes on.
+        fake.set_check(&protected, "pr-ready", CheckState::Success);
+        let facts = third.facts().unwrap();
+        third.wait_for_checks(&facts, Wait::BeforeAuth).unwrap();
+        assert_eq!(slices.get(), 400 * slices_per_poll, "it looked at once");
+    }
+
+    /// Review I-2: each batch step is for its own PR, in order.
+    #[test] // spec: QA-036
+    fn a_batch_has_one_step_per_pr_in_order() {
+        let (checked, key, exchange) = (cfg(), key_file(), Exchange::default());
+        let github = |_: &MergeGuardConfig| -> Result<Box<dyn GitHubApi + '_>> {
+            bail!("not read in this test")
+        };
+        let work = PathBuf::from("unused");
+        let steps = batch_flow_steps(&[7, 3, 9], || {
+            flow_steps(&work, &checked, &key, &github, &exchange, &|_| {})
+        });
+        let prs: Vec<u64> = steps.iter().map(|s| s.pr).collect();
+        assert_eq!(prs, [7, 3, 9]);
+    }
+
+    /// Review I-1: a rename lists both its paths, so the overlap check of a batch sees that the
+    /// PR changes the old path too. Without `--no-renames`, git lists only the new one.
+    #[test] // spec: QA-036
+    fn the_files_a_pr_changes_list_both_paths_of_a_rename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path();
+        git_t(work, &["-c", "init.defaultBranch=main", "init", "-q"]);
+        for (k, v) in [
+            ("user.name", "Files Test"),
+            ("user.email", "files@test.invalid"),
+            ("commit.gpgsign", "false"),
+            ("core.autocrlf", "false"),
+        ] {
+            git_t(work, &["config", k, v]);
+        }
+        let body: String = (0..40).map(|i| format!("line {i}\n")).collect();
+        write_t(work, "src/a.rs", &body);
+        write_t(work, "README.md", "readme\n");
+        commit_t(work, "base");
+        git_t(work, &["checkout", "-q", "-b", "pr"]);
+        git_t(work, &["mv", "src/a.rs", "src/b.rs"]);
+        commit_t(work, "rename");
+        // The rename is detected as one (diff.renames is on by default).
+        assert_eq!(
+            git_t(work, &["diff", "--name-only", "main...pr"]),
+            "src/b.rs"
+        );
+        assert_eq!(
+            changed_files(work, "main", "pr").unwrap(),
+            ["src/a.rs", "src/b.rs"]
+        );
+    }
+
+    /// Review m-2: the files that end a batch are the guard's own settings files.
+    #[test] // spec: QA-036
+    fn the_files_that_end_a_batch_are_the_guard_settings() {
+        assert_eq!(
+            super::super::merge_flow::GUARD_SETTINGS,
+            [guard::PROTECTED_PATHS_FILE, CONFIG_PATH]
+        );
+    }
+
     /// A fake GitHub whose `pr-ready` goes back to pending on every read of the PR (a check
     /// that flaps: green whenever the wait looks, not green whenever the facts are read).
     struct PendingOnRead<'a> {
@@ -5442,6 +5736,13 @@ mod tests {
 
     impl Authenticator for NeverAsked {
         fn authenticate(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> std::result::Result<Zeroizing<Vec<u8>>, KeyError> {
+            panic!("asked for your authentication")
+        }
+        fn authenticate_batch(
             &self,
             _: &str,
             _: &str,
