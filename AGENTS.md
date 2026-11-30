@@ -12,7 +12,7 @@ Run `lil` through cargo from this checkout: a `lil` built in another checkout re
 - `cargo run -q -p lil-cli -- dev spec-report`: rule counts, dangling rule citations and private ruling citations. It must report 0 of each.
 - `cargo run -q -p lil-cli -- dev privacy-scan --tree HEAD`: nothing personal in tracked files. Run it before every commit you push.
 - `cargo clippy -p <crate> --all-targets -- -D warnings` and `cargo fmt -p <crate>` for each crate you changed.
-- **Never run `lil dev approve` or `lil dev merge`** (QA-036). You push and open PRs; the owner approves and merges.
+- **Never run `lil dev approve` or `lil dev merge`** (QA-036). You push and open PRs; the owner approves and merges, with one authentication per batch of PRs (`merge-flow --dir`, owner decision 2026-11-29).
 - Files listed in `dev/protected-paths.txt` need the owner's approval at the PR. Say in the PR which ones you changed.
 
 ## Rule ids

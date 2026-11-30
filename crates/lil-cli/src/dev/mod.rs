@@ -183,16 +183,33 @@ pub enum DevCommand {
     /// first, then the reviewer key's passphrase. Only after that succeeds does it post the
     /// reviewer approval of that commit (on every merge), wait for CI on that commit and
     /// merge with `lil dev merge`'s checks. Without it nothing is approved or merged.
+    ///
+    /// With --dir, up to 8 PRs, in the order given, after one authentication (owner
+    /// decision 2026-11-29). Each PR's texts are <folder>/pr-<N>-summary.txt and
+    /// <folder>/pr-<N>-audit.txt. Before you are asked, a PR whose check failed, whose
+    /// head moved, that is no longer open, or that changes a file an earlier PR of the
+    /// batch changes is left out, and so is every PR after one that changes
+    /// dev/protected-paths.txt or dev/merge-guard.toml; the wait for CI covers the whole
+    /// batch within the same 100 minutes. You see every PR that is left, in order (each
+    /// summary and audit cut to its share, even with one PR), and authenticate once. Then
+    /// they go one at a time: at most one approval posted by the batch stands at a time,
+    /// and the first PR that doesn't merge has its approval withdrawn and stops the batch.
+    /// The key stays unlocked for the whole batch: typically about one guard re-run (4 to
+    /// 5 minutes) per PR, at worst about an hour per PR.
     #[command(verbatim_doc_comment)]
     MergeFlow {
-        /// The pull request number.
-        pr: u64,
-        /// A file with the change's summary.
+        /// The pull request number; with --dir, up to 8 of them, merged in this order.
+        #[arg(required = true)]
+        prs: Vec<u64>,
+        /// A file with the change's summary (one PR, without --dir).
         #[arg(long)]
-        summary: std::path::PathBuf,
+        summary: Option<std::path::PathBuf>,
         /// A file with the independent audit (a review by an agent that didn't make it).
         #[arg(long)]
-        audit: std::path::PathBuf,
+        audit: Option<std::path::PathBuf>,
+        /// A folder with pr-<N>-summary.txt and pr-<N>-audit.txt for each PR.
+        #[arg(long)]
+        dir: Option<std::path::PathBuf>,
         /// Skip Windows Hello: show the same texts, then ask for the passphrase at a terminal.
         #[arg(long)]
         passphrase: bool,
@@ -417,11 +434,18 @@ pub fn run(cmd: DevCommand) -> i32 {
         } => post_merge::run_revert_pr(&before, &after, tests_result.as_deref()),
         DevCommand::Merge { pr, passphrase } => merge::run_merge(pr, passphrase),
         DevCommand::MergeFlow {
-            pr,
+            prs,
             summary,
             audit,
+            dir,
             passphrase,
-        } => reviewer::run_merge_flow(pr, &summary, &audit, passphrase),
+        } => reviewer::run_merge_flow(
+            &prs,
+            summary.as_deref(),
+            audit.as_deref(),
+            dir.as_deref(),
+            passphrase,
+        ),
         DevCommand::ReviewerHello(cmd) => match cmd {
             ReviewerHelloCommand::Enroll => reviewer_hello::run_enroll(),
             ReviewerHelloCommand::Status => reviewer_hello::run_status(),
@@ -474,6 +498,55 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<DevCommand, clap::Error> {
         T::try_parse_from(std::iter::once("lil-dev").chain(args.iter().copied())).map(|t| t.cmd)
+    }
+
+    /// Owner decision 2026-11-29: one PR with --summary and --audit, or PRs with --dir. The
+    /// combinations clap can't tell apart are `merge_flow::flow_files`'s usage errors.
+    #[test] // spec: QA-036
+    fn merge_flow_cli() {
+        match parse(&["merge-flow", "101", "102", "103", "--dir", "batch"]).unwrap() {
+            DevCommand::MergeFlow {
+                prs,
+                summary: None,
+                audit: None,
+                dir: Some(dir),
+                passphrase: false,
+            } => {
+                assert_eq!(prs, [101, 102, 103]);
+                assert_eq!(dir, std::path::Path::new("batch"));
+            }
+            _ => panic!("not the batch form"),
+        }
+        match parse(&[
+            "merge-flow",
+            "5",
+            "--summary",
+            "s",
+            "--audit",
+            "a",
+            "--passphrase",
+        ])
+        .unwrap()
+        {
+            DevCommand::MergeFlow {
+                prs,
+                summary: Some(s),
+                audit: Some(a),
+                dir: None,
+                passphrase: true,
+            } => {
+                assert_eq!(prs, [5]);
+                assert_eq!((s.to_str(), a.to_str()), (Some("s"), Some("a")));
+            }
+            _ => panic!("not the single form"),
+        }
+        for bad in [
+            &["merge-flow", "--dir", "batch"][..],
+            &["merge-flow", "x", "--dir", "batch"],
+            &["merge-flow", "5", "--dir"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
