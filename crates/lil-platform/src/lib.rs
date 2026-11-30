@@ -7,8 +7,8 @@
 //! guard, the file layer (`fs`, `paths`) every file write goes through, the hardware and
 //! engine-process layer (`hw`, `job_object`, `engine_spawn`), the desktop (`desktop`: toasts,
 //! the AUMID shortcut, the handlers, fullscreen, the foreground and the power request; and its
-//! fake, `desktop_fake`), Windows Hello for the reviewer key (`hello`) and the shared log setup
-//! (`logs`).
+//! fake, `desktop_fake`), Windows Hello for the reviewer key (`hello`), the shared log setup
+//! (`logs`) and the ComfyUI inbox's output-folder scan and watch (`output_watch`).
 
 mod classes;
 pub mod clock;
@@ -32,6 +32,7 @@ pub mod known_folders;
 pub mod logs;
 pub mod named_mutex;
 pub mod names;
+pub mod output_watch;
 pub mod paths;
 pub mod pipe;
 mod power;

@@ -229,8 +229,8 @@ use crate::pipeline::record::trust_key;
 use crate::pipeline::signoff::{file_named, top_level_file};
 use crate::pipeline::{
     Chosen, HandOff, RecordBranch, RecordPlan, RecordSlot, SignedOffBy, SignoffRecord, actor_of,
-    add_restored_run, asset_topic, chosen_files, plan_signoff_with, restored_run, signed_off_by,
-    start_candidate_run, status_by,
+    add_restored_run, apply_record, asset_topic, chosen_files, merge_warnings, plan_signoff_with,
+    restored_run, signed_off_by, start_candidate_run, status_by,
 };
 use crate::projects::redirects::{name_of, read_redirects};
 use crate::projects::repair as folder_repair;
@@ -819,8 +819,10 @@ struct StagedRun {
 /// Copies `files` into a staging handle and leaves a candidate-run plan for the Record stage.
 /// With `remove_external` (`asset.collect`) the manifest edit also removes `external`. Each
 /// file gets an `untrusted` trust record (ARCH-060), its source `import` or, with
-/// `remove_external`, `collect`, and `ref` the path it came from. Staged, committed and
-/// recorded for `who` (CORE-040).
+/// `remove_external`, `collect`, and `ref` the path it came from; with `inbox` (`inbox.keep`,
+/// CORE-179) its source is `inbox` with the inbox's `ref`, and the run gets its `recipe`.
+/// Staged, committed and recorded for `who` (CORE-040).
+#[allow(clippy::too_many_arguments)] // the inbox's origin joined the import's and collect's
 async fn stage_candidate_run(
     ctx: &CallCtx,
     a: &Asset,
@@ -829,6 +831,7 @@ async fn stage_candidate_run(
     expected: Option<&HashMap<String, String>>,
     remove_external: bool,
     who: Writer,
+    inbox: Option<&InboxOrigin>,
 ) -> Result<StagedRun, ErrorBody> {
     let store = a.store().clone();
     let error = |e: StoreError| e.to_error(&ctx.trace_id);
@@ -855,7 +858,9 @@ async fn stage_candidate_run(
     let mut names = Vec::with_capacity(files.len());
     let mut hashes = Vec::with_capacity(files.len());
     let mut trust = Vec::with_capacity(files.len());
-    let kind = if remove_external {
+    let kind = if inbox.is_some() {
+        TrustSourceKind::Inbox
+    } else if remove_external {
         TrustSourceKind::Collect
     } else {
         TrustSourceKind::Import
@@ -900,7 +905,7 @@ async fn stage_candidate_run(
                 state: TrustState::Untrusted,
                 sources: vec![TrustSource {
                     kind,
-                    r#ref: source.display().to_string(),
+                    r#ref: inbox.map_or_else(|| source.display().to_string(), |o| o.r#ref.clone()),
                 }],
                 marked_trusted: None,
             },
@@ -917,7 +922,7 @@ async fn stage_candidate_run(
         );
         names.push(name.clone());
     }
-    let run = json!({
+    let mut run = json!({
         "run_id": run_id,
         "path": format!("candidates/{run_id}/"),
         "status": "open",
@@ -928,6 +933,9 @@ async fn stage_candidate_run(
         "signed_off": null,
         "pinned": false,
     });
+    if let Some(origin) = inbox {
+        run["recipe"] = origin.recipe.clone();
+    }
     let (project, asset_id, asset_type) = (
         a.project.clone(),
         a.asset_id.clone(),
@@ -1025,7 +1033,7 @@ async fn import(ctx: &CallCtx, args: ImportArgs) -> Result<(ImportResult, String
                 refs,
                 names,
                 hashes,
-            } = stage_candidate_run(ctx, &a, asset_type, &files, None, false, who).await?;
+            } = stage_candidate_run(ctx, &a, asset_type, &files, None, false, who, None).await?;
             warnings.extend(same_bytes_warnings(&a, ready, &hashes, &positions).await);
             let summary = format!(
                 "importing {} file(s) into {} as candidate run {run_id}",
@@ -1054,6 +1062,92 @@ async fn import(ctx: &CallCtx, args: ImportArgs) -> Result<(ImportResult, String
             Ok((result, summary))
         }
     }
+}
+
+/// Where an `inbox.keep` file comes from (CORE-179): the trust records' `ref` (the inbox
+/// file's workspace path) and the run's `recipe`.
+pub(crate) struct InboxOrigin {
+    pub r#ref: String,
+    pub recipe: Value,
+}
+
+/// `inbox.keep`'s import (CORE-179): `asset.import`'s copy path for the one inbox file `source`
+/// named `name`, for the caller (CORE-040), its trust record `untrusted` with source `inbox`
+/// and the run's `recipe` from `origin`. The operation is recorded before this returns (the
+/// inbox marks its entry kept only once it is), so the result is `asset.import`'s with the
+/// Record stage's `handoff` and `warnings` in it, as the dispatcher's Record stage would put
+/// them; the dispatcher then finds no plan left.
+///
+/// # Errors
+/// `asset.import`'s, and the Record stage's store error.
+pub(crate) async fn import_inbox_file(
+    ctx: &CallCtx,
+    project: Option<String>,
+    asset_id: &str,
+    asset_type: &str,
+    source: PathBuf,
+    name: String,
+    origin: &InboxOrigin,
+) -> Result<(Value, String), ErrorBody> {
+    let a = asset_of(ctx, project, asset_id).await?;
+    let asset_type = asset_type.trim();
+    if asset_type.is_empty() || asset_type.chars().any(char::is_control) {
+        return Err(invalid(ctx, "type is one non-empty line".to_string()));
+    }
+    let who = Writer::of(&ctx.session.caller);
+    let mut warnings = creation_warnings(ctx, &a).await?;
+    let ready = index_ready(&a).await;
+    let files = [(source, name)];
+    let StagedRun {
+        run_id,
+        refs,
+        names,
+        hashes,
+    } = stage_candidate_run(ctx, &a, asset_type, &files, None, false, who, Some(origin)).await?;
+    warnings.extend(same_bytes_warnings(&a, ready, &hashes, &[1]).await);
+    let summary = format!(
+        "imported the inbox file into {} as candidate run {run_id}",
+        a.asset_id
+    );
+    let result = ImportResult {
+        r#ref: refs[0].clone(),
+        run_id: Some(run_id),
+        handoff: HandOff {
+            refs,
+            ..HandOff::default()
+        },
+        files: untrusted(&names),
+        warnings,
+        left_out: Vec::new(),
+    };
+    let mut structured = serde_json::to_value(&result).expect("an import result serialises");
+    let Some(plan) = ctx.record.take() else {
+        return Err(ErrorBody::new(
+            &CORE_BUG,
+            "inbox.keep staged no record. This is a bug in LILITH.",
+            ctx.trace_id.clone(),
+        ));
+    };
+    let open = &a.open;
+    let today = lil_schema::time::date(open.store.now_utc());
+    let recorded = apply_record(
+        &open.store,
+        &open.index,
+        &ctx.events,
+        &open.ws.id,
+        &today,
+        plan,
+    )
+    .await
+    .map_err(|e| e.to_error(&ctx.trace_id))?;
+    if let Value::Object(map) = &mut structured {
+        map.insert(
+            "handoff".into(),
+            serde_json::to_value(&recorded.handoff).expect("a hand-off block serialises"),
+        );
+        merge_warnings(map, recorded.warnings);
+    }
+    Ok((structured, summary))
 }
 
 /// The files an import keeps, the 1-based place of each in the call's `files`, and the files
@@ -1385,7 +1479,17 @@ async fn collect(ctx: &CallCtx, args: AssetArgs) -> Result<(CollectResult, Strin
         refs,
         names,
         ..
-    } = stage_candidate_run(ctx, &a, &asset_type, &files, Some(&expected), true, who).await?;
+    } = stage_candidate_run(
+        ctx,
+        &a,
+        &asset_type,
+        &files,
+        Some(&expected),
+        true,
+        who,
+        None,
+    )
+    .await?;
     let summary = format!(
         "collecting {} file(s) into {} as candidate run {run_id}",
         files.len(),

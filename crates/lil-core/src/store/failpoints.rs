@@ -61,6 +61,9 @@ pub const NAMES: &[&str] = &[
     // After `collection.delete` put the deleted entry in the trash, before the YAML edit takes
     // it out of `registry/collections.yaml` (plan 4b, Task 9; CORE-155).
     "collections.after_payload",
+    // After the ComfyUI inbox committed a copy into `inbox/<import_id>/`, before its
+    // `inbox.json` and seen row are written (plan 4b, Task 18; CORE-179).
+    "inbox.after_copy",
 ];
 
 /// The exit code of the `abort` action.

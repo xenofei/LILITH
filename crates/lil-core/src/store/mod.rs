@@ -52,7 +52,7 @@ pub use staging::{STAGING_DIR, StagingHandle};
 pub use suite_toml::{register_workspace, set_caps, set_desktop};
 pub use trash::{
     ASSET_TRASH_REASON, MaintenanceReport, REJECTED_KEEP_DAYS, RestoreRewrite, TRASH_DIR,
-    TRASH_KEEP_DAYS, TrashRecord,
+    TRASH_KEEP_DAYS, TrashRecord, parse_rfc3339,
 };
 pub use versions::{SNAPSHOT, SealRequest, Sealed, VersionDir};
 pub use write::{

@@ -84,6 +84,10 @@ CREATE INDEX assets_by_status ON assets(COALESCE(status, ''), project, asset_id)
 CREATE INDEX assets_by_type ON assets(COALESCE(asset_type, ''), project, asset_id);
 CREATE INDEX assets_by_updated ON assets(updated, project, asset_id);
 CREATE INDEX assets_folder_key ON assets(folder_key);
+CREATE INDEX assets_by_uuid ON assets(lower(creation_uuid));
+CREATE INDEX assets_by_place ON assets(
+    lower(COALESCE(manifest_project, project)), lower(COALESCE(manifest_asset_id, asset_id))
+);
 CREATE TABLE asset_tags (
     project TEXT NOT NULL,
     asset_id TEXT NOT NULL,
@@ -225,9 +229,13 @@ fn open_existing(path: &Path) -> Result<Connection, String> {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| e.to_string())?;
-    let version: i64 = conn
+    let mut version: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(|e| e.to_string())?;
+    if version == 3 {
+        migrate_3_to_4(&conn).map_err(|e| format!("migrating from schema 3: {e}"))?;
+        version = INDEX_SCHEMA_VERSION;
+    }
     if version != INDEX_SCHEMA_VERSION {
         return Err(format!(
             "user_version {version}, not {INDEX_SCHEMA_VERSION}"
@@ -257,6 +265,21 @@ fn open_existing(path: &Path) -> Result<Connection, String> {
         .map_err(|e| format!("assets' recorded runs and versions: {e}"))?;
     configure(&conn, true).map_err(|e| e.to_string())?;
     Ok(conn)
+}
+
+/// Schema 3 to 4: the two indexes a store change's incremental repair refresh looks rows up by
+/// (CORE-154), in one transaction with the new `user_version`.
+fn migrate_3_to_4(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "BEGIN;
+         CREATE INDEX IF NOT EXISTS assets_by_uuid ON assets(lower(creation_uuid));
+         CREATE INDEX IF NOT EXISTS assets_by_place ON assets(
+             lower(COALESCE(manifest_project, project)),
+             lower(COALESCE(manifest_asset_id, asset_id))
+         );
+         PRAGMA user_version = 4;
+         COMMIT;",
+    )
 }
 
 /// `path` with `suffix` appended to its file name (`index.db-wal`).

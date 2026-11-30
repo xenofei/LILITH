@@ -53,9 +53,11 @@ pub use query::{
 
 /// `PRAGMA user_version` of `index.db`: 2 since plan 4b (marks, tags, takes, file kinds, tile
 /// fields), 3 since its orphans come from the index (each asset's folder key and recorded runs
-/// and versions, and the conflict copies). An index of another version is removed and rebuilt,
+/// and versions, and the conflict copies), 4 since a store change refreshes the repairs of the
+/// rows near it alone (the indexes on `lower(creation_uuid)` and on the place a manifest names;
+/// a schema-3 file is migrated in place). An index of another version is removed and rebuilt,
 /// so a core of either schema never writes into the other's file.
-pub const INDEX_SCHEMA_VERSION: i64 = 3;
+pub const INDEX_SCHEMA_VERSION: i64 = 4;
 
 /// Paths parked after an unstable or locked read, at most (beyond that, the next rescan picks
 /// them up).
@@ -1337,8 +1339,19 @@ impl Index {
                     params![key, state.as_str()],
                 )
                 .map_err(|e| sql(&e))?;
+                // Only the file's asset folder, and the rows whose `repair` reads its row, are
+                // refreshed (CORE-154).
                 if manifest {
-                    reconcile::refresh_repairs(&tx, &root).map_err(|e| sql(&e))?;
+                    match reconcile::folder_key_of(&key) {
+                        Some(folder) => reconcile::refresh_repairs_near(
+                            &tx,
+                            &root,
+                            reconcile::Near::default(),
+                            &HashSet::from([folder]),
+                        ),
+                        None => reconcile::refresh_repairs(&tx, &root),
+                    }
+                    .map_err(|e| sql(&e))?;
                 }
                 tx.commit().map_err(|e| sql(&e))
             })

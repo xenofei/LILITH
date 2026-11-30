@@ -798,7 +798,8 @@ async fn old_confirmation_rows_read_after_the_migration() {
     .expect("the stored outcome");
     db.close().expect("close");
 
-    // A workspace database at 8 with one too: it migrates to 9 with the three columns NULL.
+    // A workspace database at 8 with one too: it migrates to the newest (9 added the three
+    // columns, NULL here; 10 the inbox's seen files).
     let ws_db = env.root().join("ws-local").join("state.db");
     env.write_state_db_version(&ws_db, 8, true);
     let db = Connection::open(&ws_db).expect("open the old workspace database");
@@ -808,8 +809,8 @@ async fn old_confirmation_rows_read_after_the_migration() {
     insert_row(&db, "cf_00000000000000b1", "cli|ws1");
     db.close().expect("close");
     let migrated = StateDb::open(&ws_db, StateScope::Workspace, no_fatal()).expect("migrate");
-    assert_eq!(migrated.schema_version(), 9);
-    assert_eq!(lil_schema::WORKSPACE_STATE_SCHEMA, 9);
+    assert_eq!(migrated.schema_version(), 10);
+    assert_eq!(lil_schema::WORKSPACE_STATE_SCHEMA, 10);
     migrated.close();
     let nulls: (Option<String>, Option<String>, Option<String>) = read_only(&ws_db)
         .query_row(

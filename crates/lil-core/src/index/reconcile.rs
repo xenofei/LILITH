@@ -32,7 +32,9 @@
 //! own `project` and `asset_id`, and after every run (and every store change) that touched an
 //! asset, each row's `repair` and `needs_repair` are computed again across the workspace from
 //! `creation_uuid` ([`refresh_repairs`], [`super::repair::detect`]; CORE-154): only the index
-//! changes. With [`ReconcileOrder::ManifestsFirst`]
+//! changes. A store change (and [`Index::set_state`]) recomputes only the rows near the asset
+//! folders it touched ([`refresh_repairs_near`]), with the same result. With
+//! [`ReconcileOrder::ManifestsFirst`]
 //! every manifest is looked at, and its results written, before any other file.
 //!
 //! **Removed files:** a file the suite still expects on disk (a manifest, a file in its
@@ -1289,16 +1291,186 @@ pub(super) fn refresh_repairs(tx: &Transaction<'_>, root: &Path) -> rusqlite::Re
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let rows: Vec<AssetRow> = tx
-        .prepare_cached(
-            "SELECT project, asset_id, manifest, creation_uuid, needs_repair, repair,
-                 manifest_project, manifest_asset_id, manifest_parses
-             FROM assets",
-        )?
+        .prepare_cached(&format!("SELECT {REPAIR_COLUMNS} FROM assets"))?
         .query_map([], repair_input)?
         .collect::<rusqlite::Result<_>>()?;
+    read_count(&rows);
     let (live, gone): (Vec<AssetRow>, Vec<AssetRow>) = rows
         .into_iter()
         .partition(|r| !missing.contains(&path_key(r.manifest.as_str())));
+    settle_repairs(tx, root, live, gone, &|_| true)
+}
+
+/// The columns [`repair_input`] reads.
+const REPAIR_COLUMNS: &str = "project, asset_id, manifest, creation_uuid, needs_repair, repair,
+    manifest_project, manifest_asset_id, manifest_parses";
+
+// The asset folders whose rows the repair refreshes on this thread have read (a unit test's
+// log).
+#[cfg(test)]
+thread_local! {
+    static REPAIR_ROWS_READ: std::cell::RefCell<std::collections::BTreeSet<String>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+fn read_count(rows: &[AssetRow]) {
+    #[cfg(test)]
+    REPAIR_ROWS_READ.with(|log| {
+        log.borrow_mut()
+            .extend(rows.iter().map(|r| format!("{}/{}", r.project, r.asset_id)));
+    });
+    #[cfg(not(test))]
+    let _ = rows;
+}
+
+/// What the rows of a change were or are, for [`refresh_repairs_near`] (CORE-154): their
+/// creation UUIDs (lowercased, whether or not the manifest parses) and their places (each
+/// folder and the place it claims, lowercased), the only things another row's `repair` reads
+/// of them.
+#[derive(Debug, Default)]
+pub(super) struct Near {
+    uuids: HashSet<String>,
+    places: HashSet<(String, String)>,
+}
+
+impl Near {
+    fn add(&mut self, row: &AssetRow) {
+        if let Some(uuid) = row.creation_uuid.as_deref().filter(|u| !u.is_empty()) {
+            self.uuids.insert(uuid.to_ascii_lowercase());
+        }
+        self.places.insert((
+            row.project.to_ascii_lowercase(),
+            row.asset_id.to_ascii_lowercase(),
+        ));
+        if let Some(((p, a), _)) = repair::claim(row) {
+            self.places
+                .insert((p.to_ascii_lowercase(), a.to_ascii_lowercase()));
+        }
+    }
+
+    /// Adds the rows of the asset folders `folders` (by `assets.folder_key`) as they are now.
+    pub(super) fn add_folders(
+        &mut self,
+        tx: &Transaction<'_>,
+        folders: &HashSet<String>,
+    ) -> rusqlite::Result<()> {
+        let mut stmt = tx.prepare_cached(&format!(
+            "SELECT {REPAIR_COLUMNS} FROM assets WHERE folder_key = ?1"
+        ))?;
+        for key in folders {
+            let rows = stmt
+                .query_map(params![key], repair_input)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            read_count(&rows);
+            for row in &rows {
+                self.add(row);
+            }
+        }
+        Ok(())
+    }
+
+    /// The rows that hold one of the UUIDs, are at one of the places or claim one, by folder:
+    /// indexed lookups only (`assets_by_uuid`, `assets_folder_key`, `assets_by_place`).
+    fn rows(&self, tx: &Transaction<'_>) -> rusqlite::Result<HashMap<(String, String), AssetRow>> {
+        let mut found = HashMap::new();
+        let mut keep = |rows: Vec<AssetRow>| {
+            read_count(&rows);
+            for row in rows {
+                found.insert((row.project.clone(), row.asset_id.clone()), row);
+            }
+        };
+        let mut by_uuid = tx.prepare_cached(&format!(
+            "SELECT {REPAIR_COLUMNS} FROM assets WHERE lower(creation_uuid) = ?1"
+        ))?;
+        for uuid in &self.uuids {
+            keep(
+                by_uuid
+                    .query_map(params![uuid], repair_input)?
+                    .collect::<rusqlite::Result<_>>()?,
+            );
+        }
+        let mut at = tx.prepare_cached(&format!(
+            "SELECT {REPAIR_COLUMNS} FROM assets WHERE folder_key = ?1"
+        ))?;
+        let mut claiming = tx.prepare_cached(&format!(
+            "SELECT {REPAIR_COLUMNS} FROM assets
+             WHERE lower(COALESCE(manifest_project, project)) = ?1
+               AND lower(COALESCE(manifest_asset_id, asset_id)) = ?2"
+        ))?;
+        for (p, a) in &self.places {
+            let folder = path_key(&format!("projects/{p}/assets/{a}"));
+            keep(
+                at.query_map(params![folder], repair_input)?
+                    .collect::<rusqlite::Result<_>>()?,
+            );
+            keep(
+                claiming
+                    .query_map(params![p, a], repair_input)?
+                    .collect::<rusqlite::Result<_>>()?,
+            );
+        }
+        Ok(found)
+    }
+}
+
+/// The asset folder key (`assets.folder_key`) of a file key under `projects/<p>/assets/<a>/`,
+/// or of that folder itself.
+pub(super) fn folder_key_of(key: &str) -> Option<String> {
+    let mut parts = key.splitn(5, '/');
+    let (projects, p, assets, a) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    (projects == path_key("projects")
+        && assets == path_key("assets")
+        && !p.is_empty()
+        && !a.is_empty())
+    .then(|| format!("{projects}/{p}/{assets}/{a}"))
+}
+
+/// [`refresh_repairs`] for a change to the asset folders `folders` (by folder key) alone, whose
+/// rows were `before` before the change (CORE-154): only the rows whose `repair` can read one
+/// of those rows, old or new (sharing a creation UUID, at one of their places or claiming
+/// one), are recomputed, against every row they read in turn; no other folder's row is read,
+/// and each lookup is indexed. Every row ends as the full refresh leaves it. The full refresh
+/// stays for reconciles and cold rebuilds.
+pub(super) fn refresh_repairs_near(
+    tx: &Transaction<'_>,
+    root: &Path,
+    mut before: Near,
+    folders: &HashSet<String>,
+) -> rusqlite::Result<()> {
+    before.add_folders(tx, folders)?;
+    let affected = before.rows(tx)?;
+    let mut reads = Near::default();
+    for row in affected.values() {
+        reads.add(row);
+    }
+    let context = reads.rows(tx)?;
+    let mut is_missing = tx.prepare_cached(
+        "SELECT 1 FROM files WHERE key = ?1 AND state = 'missing' AND kind = 'other'",
+    )?;
+    let mut live = Vec::new();
+    let mut gone = Vec::new();
+    for row in context.into_values() {
+        if is_missing.exists(params![path_key(row.manifest.as_str())])? {
+            gone.push(row);
+        } else {
+            live.push(row);
+        }
+    }
+    drop(is_missing);
+    settle_repairs(tx, root, live, gone, &|row| {
+        affected.contains_key(&(row.project.clone(), row.asset_id.clone()))
+    })
+}
+
+/// The body of [`refresh_repairs`] over `live` and `gone` (its docs): a gone folder is dropped,
+/// and a row's `repair` written, only when `mine` holds for it.
+fn settle_repairs(
+    tx: &Transaction<'_>,
+    root: &Path,
+    live: Vec<AssetRow>,
+    gone: Vec<AssetRow>,
+    mine: &dyn Fn(&AssetRow) -> bool,
+) -> rusqlite::Result<()> {
     let found = repair::detect_known(&live, &gone);
     let live_uuids: HashSet<String> = live.iter().filter_map(repair::uuid_key).collect();
     let live_folders: HashSet<String> = live
@@ -1319,6 +1491,10 @@ pub(super) fn refresh_repairs(tx: &Transaction<'_>, root: &Path) -> rusqlite::Re
     }
     let mut kept = Vec::with_capacity(gone.len());
     for row in gone {
+        if !mine(&row) {
+            kept.push(row);
+            continue;
+        }
         let folder = path_key(&format!("projects/{}/assets/{}", row.project, row.asset_id));
         let mine = repair::uuid_key(&row);
         let evidence = claimed
@@ -1360,7 +1536,7 @@ pub(super) fn refresh_repairs(tx: &Transaction<'_>, root: &Path) -> rusqlite::Re
             gone.iter()
                 .map(|row| (row, None, repair::needs_repair_alone(row))),
         );
-    for (row, kind, needs) in kinds {
+    for (row, kind, needs) in kinds.filter(|(row, _, _)| mine(row)) {
         let value = kind.as_ref().map(repair::RepairKind::to_json);
         if value != row.repair || needs != row.needs_repair {
             update.execute(params![
@@ -1434,9 +1610,21 @@ async fn runs_elsewhere(index: &Index, parsed: &[Parsed]) -> Result<HashSet<Stri
 /// Removes the asset rows whose manifest is `key` or under it, with their tags, takes, edges,
 /// text and expected files (the store moved the folder or the manifest away).
 fn delete_assets_under(tx: &Transaction<'_>, key: &str) -> rusqlite::Result<()> {
-    let mut stmt = tx.prepare_cached("SELECT id, project, asset_id, manifest FROM assets")?;
+    // A path in an asset folder (or the folder) can only hold that folder's manifest, found by
+    // its folder key (CORE-154); a path elsewhere under `projects` may hold any, and one
+    // outside it none.
+    let projects = path_key("projects");
+    let folder = folder_key_of(key);
+    if folder.is_none() && key != projects && !key.starts_with(&format!("{projects}/")) {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare_cached(if folder.is_some() {
+        "SELECT id, project, asset_id, manifest FROM assets WHERE folder_key = ?1"
+    } else {
+        "SELECT id, project, asset_id, manifest FROM assets WHERE ?1 IS NULL"
+    })?;
     let doomed: Vec<(i64, String, String)> = stmt
-        .query_map([], |r| {
+        .query_map(params![folder], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?))
         })?
         .filter_map(Result::ok)
@@ -1679,6 +1867,30 @@ pub(super) struct StoreChanges {
     removed: Vec<String>,
     rows: Vec<DbFile>,
     parsed: Vec<Parsed>,
+}
+
+impl StoreChanges {
+    /// The asset folders (by folder key) the changes touch: those of the removed paths, the
+    /// written files and the parsed manifests. `None` when a removed path holds asset folders
+    /// (`projects`, a project, its `assets`): the full refresh runs then.
+    fn folders(&self) -> Option<HashSet<String>> {
+        let projects = path_key("projects");
+        let above = |key: &String| {
+            folder_key_of(key).is_none()
+                && (*key == projects || key.starts_with(&format!("{projects}/")))
+        };
+        if self.removed.iter().any(above) {
+            return None;
+        }
+        Some(
+            self.removed
+                .iter()
+                .chain(self.rows.iter().map(|r| &r.key))
+                .filter_map(|key| folder_key_of(key))
+                .chain(self.parsed.iter().map(folder_key))
+                .collect(),
+        )
+    }
 }
 
 /// While it lives, a reconcile or a cold rebuild is running: `apply_events` logs what it
@@ -1987,6 +2199,28 @@ fn write_conflicts(
     Ok(())
 }
 
+/// Writes the store's `changes` and refreshes the repairs they can change: only the asset
+/// folders they touched, and the rows whose `repair` reads theirs (CORE-154).
+fn write_store_changes(
+    tx: &Transaction<'_>,
+    root: &Path,
+    changes: &StoreChanges,
+) -> rusqlite::Result<()> {
+    let folders = changes.folders();
+    let mut before = Near::default();
+    if let Some(folders) = &folders {
+        before.add_folders(tx, folders)?;
+    }
+    store_changes(tx, &changes.removed, &changes.rows, &changes.parsed)?;
+    if !changes.parsed.is_empty() || !changes.removed.is_empty() {
+        match &folders {
+            Some(folders) => refresh_repairs_near(tx, root, before, folders)?,
+            None => refresh_repairs(tx, root)?,
+        }
+    }
+    Ok(())
+}
+
 /// The store's changes in one transaction: removals (with everything under them, conflict
 /// copies included), then rows, then asset rows.
 fn store_changes(
@@ -2108,11 +2342,7 @@ pub(super) async fn apply_events(index: &Index, events: &[StoreEvent]) -> Result
             .db
             .call(move |conn| {
                 let tx = conn.transaction().map_err(|e| sql(&e))?;
-                store_changes(&tx, &changes.removed, &changes.rows, &changes.parsed)
-                    .map_err(|e| sql(&e))?;
-                if !changes.parsed.is_empty() || !changes.removed.is_empty() {
-                    refresh_repairs(&tx, &root).map_err(|e| sql(&e))?;
-                }
+                write_store_changes(&tx, &root, &changes).map_err(|e| sql(&e))?;
                 tx.commit().map_err(|e| sql(&e))
             })
             .await?;
@@ -2383,5 +2613,148 @@ mod tests {
             1_800_000_000
         );
         assert_eq!(unix_secs(EPOCH_GAP * TICKS), 0);
+    }
+
+    /// A parsed manifest in `projects/<project>/assets/<asset_id>/` naming `names` (its folder
+    /// when `None`) and holding `uuid`.
+    fn manifest_in(
+        project: &str,
+        asset_id: &str,
+        uuid: &str,
+        names: Option<(&str, &str)>,
+    ) -> Parsed {
+        let rel = p(&format!(
+            "projects/{project}/assets/{asset_id}/{asset_id}.manifest.json"
+        ));
+        let (mp, ma) = names.unwrap_or((project, asset_id));
+        let m = Manifest::new(mp, ma, "image", uuid);
+        let bytes = serde_json::to_vec(m.as_map()).unwrap();
+        parse_manifest(&rel, &bytes, 0).unwrap()
+    }
+
+    fn change(parsed: Parsed) -> StoreChanges {
+        StoreChanges {
+            parsed: vec![parsed],
+            ..StoreChanges::default()
+        }
+    }
+
+    type RepairCols = Vec<(String, String, Option<String>, i64)>;
+
+    fn repairs(tx: &Transaction<'_>) -> RepairCols {
+        tx.prepare("SELECT project, asset_id, repair, needs_repair FROM assets ORDER BY 1, 2")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn uuid(n: usize) -> String {
+        format!("00000000-0000-4000-8000-{n:012}")
+    }
+
+    #[test] // spec: CORE-154
+    fn a_store_change_refreshes_only_the_rows_near_it() {
+        let mut conn = super::super::schema::open_memory().unwrap();
+        let root = std::env::temp_dir().join("lil-index-near-none");
+        let tx = conn.transaction().unwrap();
+        // Forty unrelated assets, two folders sharing a creation UUID, and a folder whose
+        // manifest names another place (a move).
+        for i in 0..40 {
+            let asset = format!("prop_{i:02}");
+            write_store_changes(
+                &tx,
+                &root,
+                &change(manifest_in("p", &asset, &uuid(i), None)),
+            )
+            .unwrap();
+        }
+        let shared = uuid(100);
+        write_store_changes(
+            &tx,
+            &root,
+            &change(manifest_in("p", "dup_a", &shared, None)),
+        )
+        .unwrap();
+        write_store_changes(
+            &tx,
+            &root,
+            &change(manifest_in("p", "dup_b", &shared, None)),
+        )
+        .unwrap();
+        write_store_changes(
+            &tx,
+            &root,
+            &change(manifest_in(
+                "p",
+                "moved",
+                &uuid(200),
+                Some(("p", "old_place")),
+            )),
+        )
+        .unwrap();
+        let before = repairs(&tx);
+        refresh_repairs(&tx, &root).unwrap();
+        assert_eq!(
+            repairs(&tx),
+            before,
+            "each change left what the full refresh does"
+        );
+        let dup = |rows: &RepairCols, a: &str| rows.iter().find(|r| r.1 == a).cloned().unwrap();
+        assert!(
+            dup(&before, "dup_a")
+                .2
+                .as_deref()
+                .is_some_and(|r| r.contains("duplicate")),
+            "{before:?}"
+        );
+        assert!(
+            dup(&before, "moved")
+                .2
+                .as_deref()
+                .is_some_and(|r| r.contains("moved")),
+            "{before:?}"
+        );
+
+        // A keep-like change of one manifest (a new run; here a new creation UUID, so the
+        // other folder stops being a duplicate) reads only the rows near it.
+        let take = || REPAIR_ROWS_READ.with(|log| std::mem::take(&mut *log.borrow_mut()));
+        take();
+        write_store_changes(
+            &tx,
+            &root,
+            &change(manifest_in("p", "dup_b", &uuid(300), None)),
+        )
+        .unwrap();
+        assert_eq!(
+            take().into_iter().collect::<Vec<_>>(),
+            ["p/dup_a", "p/dup_b"],
+            "only the changed row and the one sharing its old creation UUID are read"
+        );
+        let near = repairs(&tx);
+        assert_eq!(dup(&near, "dup_a").2, None, "{near:?}");
+        assert_eq!(dup(&near, "dup_b").2, None, "{near:?}");
+        refresh_repairs(&tx, &root).unwrap();
+        assert_eq!(take().len(), 43, "the full refresh reads every row");
+        assert_eq!(repairs(&tx), near, "the same result as the full refresh");
+
+        // A file's state set by the watcher refreshes its folder's neighbours alone too.
+        let folder = folder_key_of(&path_key("projects/p/assets/moved/moved.manifest.json"));
+        assert_eq!(
+            folder.as_deref(),
+            Some(path_key("projects/p/assets/moved").as_str())
+        );
+        refresh_repairs_near(
+            &tx,
+            &root,
+            Near::default(),
+            &HashSet::from([folder.unwrap()]),
+        )
+        .unwrap();
+        assert_eq!(take().into_iter().collect::<Vec<_>>(), ["p/moved"]);
+        assert_eq!(repairs(&tx), near);
+        assert_eq!(folder_key_of(&path_key("notes/a.txt")), None);
+        assert_eq!(folder_key_of(&path_key("projects/p")), None);
     }
 }

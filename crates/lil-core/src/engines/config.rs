@@ -44,6 +44,9 @@ pub struct ComfyConfig {
     /// owned start ([`ComfyConfig::launch_args`]); attaching, the inventory and the outside-jobs
     /// watch don't use the profile (plan 4a ruling, 2026-10-24).
     pub profile_invalid: Vec<(String, String)>,
+    /// Whether the ComfyUI inbox watches an owned engine's `<root>\output` (CORE-179, P4b-R14;
+    /// default `true`). Read at core start; the server passes it to the inbox.
+    pub watch_output: bool,
 }
 
 /// An owned ComfyUI's launch profile (ARCH-126; Appendix G "ComfyUI launch profile"): the VRAM
@@ -103,6 +106,7 @@ struct RawComfy {
     idle_free_after_s: Option<u64>,
     comfy_cli: Option<PathBuf>,
     pass_env: Option<Vec<String>>,
+    watch_output: Option<bool>,
     // The launch profile's keys are read from the TOML itself (`read_profile`): a bad one never
     // makes the table invalid, and a non-finite float isn't lost to JSON's `null`.
 }
@@ -205,6 +209,7 @@ impl ComfyConfig {
             pass_env_rejected,
             profile,
             profile_invalid,
+            watch_output: raw.watch_output.unwrap_or(true),
         }))
     }
 
@@ -449,8 +454,13 @@ mod tests {
                 pass_env_rejected: Vec::new(),
                 profile: LaunchProfile::default(),
                 profile_invalid: Vec::new(),
+                watch_output: true,
             }
         );
+        let off = ComfyConfig::from_suite_toml("[engines.comfyui]\nwatch_output = false\n")
+            .unwrap()
+            .unwrap();
+        assert!(!off.watch_output);
         assert_eq!(ComfyConfig::from_suite_toml("theme = 'dark'\n"), Ok(None));
         for bad in [
             "[engines.comfyui]\nport = 0\n",

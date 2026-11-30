@@ -39,6 +39,9 @@ pub const NAMES: &[&str] = &[
     "store.after_asset_trash",
     // Plan 4b, Task 9: after `collection.delete` put the entry in the trash, before the YAML edit.
     "collections.after_payload",
+    // Plan 4b, Task 18: after the inbox copied a file into `inbox/<import_id>/`, before its
+    // `inbox.json`.
+    "inbox.after_copy",
 ];
 
 /// Every fail point action, a closed list.

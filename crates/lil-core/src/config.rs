@@ -40,6 +40,9 @@ pub const ENV_TEST_DESKTOP_POLL_MS: &str = "LIL_TEST_DESKTOP_POLL_MS";
 /// Test channels only: each thumbnail render waits this many milliseconds first, so a request
 /// answers `pending` (APP-038; plan 4b's test override).
 pub const ENV_TEST_THUMB_SLOW_MS: &str = "LIL_TEST_THUMB_SLOW_MS";
+/// Test channels only: the ComfyUI inbox's stability wait in milliseconds instead of 2 s
+/// (CORE-179; plan 4b's test override).
+pub const ENV_TEST_INBOX_STABLE_MS: &str = "LIL_TEST_INBOX_STABLE_MS";
 
 /// The plan-3 test knobs, all `None` off a test channel.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -56,6 +59,8 @@ struct TestKnobs {
     desktop_poll: Option<Duration>,
     /// `LIL_TEST_THUMB_SLOW_MS`; a value that does not parse, or 0, is `None`.
     thumb_slow: Option<Duration>,
+    /// `LIL_TEST_INBOX_STABLE_MS`; a value that does not parse, or 0, is `None`.
+    inbox_stable: Option<Duration>,
 }
 
 fn test_knobs(channel: &Channel, var: &dyn Fn(&str) -> Option<String>) -> TestKnobs {
@@ -77,6 +82,10 @@ fn test_knobs(channel: &Channel, var: &dyn Fn(&str) -> Option<String>) -> TestKn
             .filter(|ms| *ms > 0)
             .map(Duration::from_millis),
         thumb_slow: var(ENV_TEST_THUMB_SLOW_MS)
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis),
+        inbox_stable: var(ENV_TEST_INBOX_STABLE_MS)
             .and_then(|v| v.trim().parse().ok())
             .filter(|ms| *ms > 0)
             .map(Duration::from_millis),
@@ -173,6 +182,9 @@ pub struct CoreConfig {
     /// How long each thumbnail render waits before it decodes: `LIL_TEST_THUMB_SLOW_MS` on a
     /// test channel, else `None` (no wait).
     pub thumb_slow: Option<Duration>,
+    /// How long a new ComfyUI output must keep its size and identity before the inbox copies
+    /// it (CORE-179, P4b-R14): `LIL_TEST_INBOX_STABLE_MS` on a test channel, else `None` (2 s).
+    pub inbox_stable: Option<Duration>,
     /// Test channels only: the fake hardware script `LIL_TEST_FAKE_HW` names, read instead of
     /// NVML, PDH and `sysinfo`.
     pub fake_hw: Option<PathBuf>,
@@ -252,6 +264,7 @@ impl CoreConfig {
                 .unwrap_or(crate::jobs::runner::STALL_AFTER),
             desktop_poll: knobs.desktop_poll,
             thumb_slow: knobs.thumb_slow,
+            inbox_stable: knobs.inbox_stable,
             fake_hw: knobs.fake_hw,
             sockets,
             test_tools,
@@ -345,7 +358,8 @@ mod tests {
     }
 
     /// `LIL_TEST_FAKE_HW`, `LIL_TEST_CONFIRM_LIFETIME_SECS`, `LIL_TEST_FAKE_SOCKETS`,
-    /// `LIL_TEST_STALL_SECS`, `LIL_TEST_DESKTOP_POLL_MS` and `LIL_TEST_THUMB_SLOW_MS` count on
+    /// `LIL_TEST_STALL_SECS`, `LIL_TEST_DESKTOP_POLL_MS`, `LIL_TEST_THUMB_SLOW_MS` and
+    /// `LIL_TEST_INBOX_STABLE_MS` count on
     /// test channels only; a lifetime that does not parse is ignored.
     #[test] // spec: QA-066, CORE-115
     fn test_knobs_are_read_on_test_channels_only() {
@@ -356,6 +370,7 @@ mod tests {
             ENV_TEST_STALL_SECS => Some("2".to_string()),
             ENV_TEST_DESKTOP_POLL_MS => Some("50".to_string()),
             ENV_TEST_THUMB_SLOW_MS => Some("2000".to_string()),
+            ENV_TEST_INBOX_STABLE_MS => Some("300".to_string()),
             _ => None,
         };
         let test = Channel::Test("ab12cd34".into());
@@ -368,6 +383,7 @@ mod tests {
                 stall_after: Some(Duration::from_secs(2)),
                 desktop_poll: Some(Duration::from_millis(50)),
                 thumb_slow: Some(Duration::from_millis(2000)),
+                inbox_stable: Some(Duration::from_millis(300)),
             }
         );
         let unparsable =

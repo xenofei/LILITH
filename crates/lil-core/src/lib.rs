@@ -22,6 +22,7 @@ pub mod engines;
 pub mod events;
 pub mod graph;
 pub mod identity;
+pub mod inbox;
 pub mod index;
 pub mod interchange;
 pub mod jobs;

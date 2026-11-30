@@ -1,0 +1,260 @@
+//! The ComfyUI inbox (CORE-179, ARCH-060, CORE-130; P4b-R14, P4b-R32, P4b-R35; Appendix H
+//! "ComfyUI inbox"): each stable new file under an owned engine's `<root>\output` is copied,
+//! never moved, into the default workspace's `inbox/<import_id>/` as untrusted, with the
+//! metadata read from its PNG text chunk; `inbox.keep` imports one into an asset and
+//! `inbox.dismiss` only marks it.
+//!
+//! **Where it sits** (CORE-010, CORE-014, P4b-R32): a leaf that may use `tools`, `pipeline`,
+//! `index`, `store`, `state`, `workspace` and `events`, never `engines`, `jobs`, `config` or
+//! `interchange`. `server` makes the [`Inbox`], passes in the `watch_output` setting and the
+//! stability wait ([`InboxOptions`]), tells it the owned engine's output folder through
+//! [`EngineOutput`] (none until the engines exist: `watch.state` `off`), kicks it when the
+//! engine becomes ready or stops ([`Inbox::kick`]), registers its tools
+//! ([`register_inbox_tools`]) after the core's own registry is built, and gives the thumbnail
+//! clean-up the entries' hashes ([`live_hashes`]).
+//!
+//! **The watch** ([`watch`]): the inbox checks the output folder again at each kick and every
+//! [`RESCAN`] (and every second while it watches nothing). It watches only when the setting is
+//! on, the owned engine is ready and the default workspace is open read-write. Starting the
+//! watch, `watch.state` is `seeding` while the scan runs, then `on`:
+//! - the first run with the watch on in a workspace seeds the `state.db` table `inbox_seen`
+//!   with everything already in `output` and inboxes nothing (its marker row is
+//!   [`seen::SEEDED`]);
+//! - a later start's catch-up scan finds the files written while the core was down: new.
+//!
+//! "New" means not in `inbox_seen`, keyed by the output-relative path. A new file is taken
+//! once it kept the same size and identity for the stability wait ([`STABLE_WAIT`]) and no
+//! other handle still writes it. Files named `lil_<16 hex>_*` (the suite's own job outputs,
+//! CORE-130) are skipped. A file over [`MAX_FILE`], a reparse point (never followed), an
+//! instruction-file name or a name the workspace path rules refuse is listed with `refused`
+//! and not copied. Every name and the metadata carry `untrusted: true`.
+//!
+//! **The copy** goes through `Store::stage_copy` and `Store::commit` (detection, the copy, its
+//! commit and `inbox.json` are written as [`Writer::Other`](crate::store::Writer)), checked
+//! against the source's identity after the staging and the committed size and SHA-256 after
+//! the commit; `inbox.json` is written after that, then the `inbox_seen` row. A crash after
+//! the copy (fail point `inbox.after_copy`) leaves a folder without `inbox.json`, which the
+//! next start adopts for the same file instead of copying it again; an entry already written
+//! for the file is never written twice.
+//!
+//! **Retention** (P4b-R35): the inbox's own daily pass ([`retention_pass`], on the core's
+//! clock) moves the folders of kept and dismissed entries to the trash through
+//! `Store::trash` 30 days after `state_utc`; the trash purges them 30 days later.
+//!
+//! Topic [`INBOX_TOPIC`]: `{kind: "new" | "kept" | "dismissed", import_id}`, and
+//! `{kind: "watching", state}` when `watch.state` changes.
+
+mod entry;
+mod seen;
+mod tools;
+mod watch;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
+
+use schemars::JsonSchema;
+use serde::Serialize;
+use serde_json::json;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+pub use entry::{
+    EntryState, InboxEntry, InboxMetadata, MetadataState, Refusal, live_hashes, retention_pass,
+};
+pub use tools::register_inbox_tools;
+
+use crate::events::EventBus;
+use crate::store::Access;
+use crate::tools::Thumbnails;
+use crate::workspace::{OpenWorkspace, WorkspaceHub};
+
+/// The topic the inbox publishes on.
+pub const INBOX_TOPIC: &str = "inbox";
+/// How long a new file must keep its size and identity before it is taken.
+pub const STABLE_WAIT: Duration = Duration::from_secs(2);
+/// How often the output folder is scanned again while it is watched (a watch can lose
+/// changes) and the engine's output folder checked again.
+pub const RESCAN: Duration = Duration::from_secs(10);
+/// The largest file the inbox copies: 1 GiB (P4b-R35).
+pub const MAX_FILE: u64 = 1 << 30;
+/// Days after `state_utc` a kept or dismissed entry's folder goes to the trash (P4b-R35).
+pub const KEEP_DAYS: i64 = 30;
+/// How often the retention pass runs.
+pub const RETENTION_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
+/// The trash reason of a folder the retention pass moves.
+pub const RETENTION_REASON: &str = "inbox.retention";
+
+/// The owned engine's output folder, as `server` knows it (P4b-R32): implemented over the
+/// engines slot, so the inbox never names `engines`.
+pub trait EngineOutput: Send + Sync {
+    /// `<root>\output` of the owned ComfyUI engine while it is ready; `None` while the engines
+    /// don't exist yet, for an attached engine or none, or while it isn't ready.
+    fn owned_output(&self) -> Option<PathBuf>;
+}
+
+/// What `server` passes in from the configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InboxOptions {
+    /// `suite.toml` `[engines.comfyui] watch_output`, read at core start.
+    pub watch_output: bool,
+    /// [`STABLE_WAIT`], shorter only in tests (`LIL_TEST_INBOX_STABLE_MS`).
+    pub stable: Duration,
+}
+
+impl Default for InboxOptions {
+    fn default() -> InboxOptions {
+        InboxOptions {
+            watch_output: true,
+            stable: STABLE_WAIT,
+        }
+    }
+}
+
+/// `inbox.list`'s `watch.state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchState {
+    /// Nothing is watched.
+    Off,
+    /// The first run's seed scan, or a start's catch-up scan, runs.
+    Seeding,
+    /// New files are inboxed.
+    On,
+}
+
+impl WatchState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WatchState::Off => "off",
+            WatchState::Seeding => "seeding",
+            WatchState::On => "on",
+        }
+    }
+}
+
+/// The default workspace's ComfyUI inbox (module docs).
+pub struct Inbox {
+    hub: Arc<WorkspaceHub>,
+    events: Arc<EventBus>,
+    output: Arc<dyn EngineOutput>,
+    thumbs: Arc<OnceLock<Arc<dyn Thumbnails>>>,
+    options: InboxOptions,
+    watch: Mutex<(WatchState, Option<PathBuf>)>,
+    kick: Notify,
+    /// Held while an `inbox.json` is changed (`inbox.keep`, `inbox.dismiss`), so two calls
+    /// never write one from the same old bytes.
+    entries: tokio::sync::Mutex<()>,
+}
+
+impl std::fmt::Debug for Inbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Inbox")
+            .field("options", &self.options)
+            .field("watch", &self.watch_state())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Inbox {
+    /// An inbox over `hub`'s default workspace; `thumbs` is the late-bound thumbnail service
+    /// (`AssetServices.thumbs`), asked for each copied file's thumbnail once it is filled.
+    pub fn new(
+        hub: Arc<WorkspaceHub>,
+        events: Arc<EventBus>,
+        output: Arc<dyn EngineOutput>,
+        thumbs: Arc<OnceLock<Arc<dyn Thumbnails>>>,
+        options: InboxOptions,
+    ) -> Arc<Inbox> {
+        Arc::new(Inbox {
+            hub,
+            events,
+            output,
+            thumbs,
+            options,
+            watch: Mutex::new((WatchState::Off, None)),
+            kick: Notify::new(),
+            entries: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// Checks the output folder again now (the engine became ready or stopped).
+    pub fn kick(&self) {
+        self.kick.notify_one();
+    }
+
+    /// `watch.state` and the folder watched.
+    pub fn watch_state(&self) -> (WatchState, Option<PathBuf>) {
+        self.watch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Sets `watch.state`, publishing `{kind: "watching", state}` when it changes.
+    fn set_watch(&self, state: WatchState, folder: Option<&Path>) {
+        let changed = {
+            let mut watch = self.watch.lock().unwrap_or_else(PoisonError::into_inner);
+            let changed = watch.0 != state;
+            *watch = (state, folder.map(Path::to_path_buf));
+            changed
+        };
+        if changed {
+            tracing::info!(state = state.as_str(), "the ComfyUI inbox's watch");
+            self.events.publish(
+                INBOX_TOPIC,
+                json!({ "kind": "watching", "state": state.as_str() }),
+            );
+        }
+    }
+
+    /// The workspace and folder to watch now (module docs), if any.
+    fn target(&self) -> Option<(Arc<OpenWorkspace>, PathBuf)> {
+        if !self.options.watch_output {
+            return None;
+        }
+        let folder = self.output.owned_output()?;
+        let id = self.hub.default_id()?;
+        let open = self
+            .hub
+            .opened()
+            .into_iter()
+            .find(|o| o.ws.id == id && !o.state.is_closed())?;
+        (open.access == Access::ReadWrite).then_some((open, folder))
+    }
+
+    /// Starts the watch loop and the daily retention pass; both end at `stop`.
+    pub fn spawn(self: &Arc<Self>, stop: CancellationToken) {
+        tokio::spawn(watch::run(self.clone(), stop.clone()));
+        tokio::spawn(retention_loop(self.clone(), stop));
+    }
+}
+
+/// The retention pass ([`retention_pass`]) of the default workspace, first at once, then each
+/// time [`RETENTION_PERIOD`] has passed on the core's clock (checked every second).
+async fn retention_loop(inbox: Arc<Inbox>, stop: CancellationToken) {
+    let mut next: Option<i64> = None;
+    let period = i64::try_from(RETENTION_PERIOD.as_secs()).unwrap_or(i64::MAX);
+    loop {
+        let open =
+            inbox.hub.default_id().and_then(|id| {
+                inbox.hub.opened().into_iter().find(|o| {
+                    o.ws.id == id && o.access == Access::ReadWrite && !o.state.is_closed()
+                })
+            });
+        if let Some(open) = open {
+            let now = open.store.now_utc();
+            if next.is_none_or(|due| now >= due) {
+                next = Some(now.saturating_add(period));
+                let trashed = retention_pass(&open.store, now).await;
+                if !trashed.is_empty() {
+                    tracing::info!(?trashed, "inbox entries moved to the trash");
+                }
+            }
+        }
+        tokio::select! {
+            () = stop.cancelled() => break,
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
+}
