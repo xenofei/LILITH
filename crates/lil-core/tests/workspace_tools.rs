@@ -1787,6 +1787,32 @@ fn the_hook_is_installed_only_where_none_exists_and_hooks_path_is_unset() {
     assert!(!elsewhere.join(".githooks").exists());
 }
 
+/// A linked worktree (`.git` is a file): its hooks live in the main repository's git folder,
+/// so `workspace.create` installs none and doesn't send you to `lil doctor` for one.
+#[test] // spec: ARCH-086 (P4b-R31)
+fn workspace_create_installs_no_hook_in_a_linked_worktree() {
+    let env = TestEnv::new();
+    let _core = core_with_git(&env);
+    let mut pipe = none(&env);
+    let main = env.root().join("main");
+    init_repo(&env, &main);
+    git_ok(&env, &main, &["add", ".keep"]);
+    git_ok(&env, &main, &["commit", "--quiet", "-m", "first"]);
+    let linked = env.root().join("linked");
+    git_ok(
+        &env,
+        &main,
+        &["worktree", "add", "--quiet", "-b", "side", arg(&linked)],
+    );
+    assert!(linked.join(".git").is_file());
+
+    let out = create(&mut pipe, json!({"path": arg(&linked)}));
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(out["structured"]["warnings"], json!([]), "{out}");
+    assert!(linked.join(".git").is_file());
+    assert!(!main.join(".git").join("hooks").join("pre-commit").exists());
+}
+
 #[test] // spec: ARCH-086
 fn the_hook_refuses_a_large_staged_blob_whatever_its_attributes() {
     let env = TestEnv::new();
@@ -1816,7 +1842,8 @@ fn the_hook_refuses_a_large_staged_blob_whatever_its_attributes() {
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("big.bin"), "{stderr}");
 
-    // A value that isn't an integer means 50.
+    // A value that isn't an integer means 50, neither the clamp's 1 nor its 100: 51 MiB is
+    // refused, 2 MiB passes.
     git_ok(
         &env,
         &ws,
@@ -1824,6 +1851,13 @@ fn the_hook_refuses_a_large_staged_blob_whatever_its_attributes() {
     );
     let (code, stderr) = commit(&env, &ws, "big, odd limit");
     assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("big.bin (51 MiB)"), "{stderr}");
+    git_ok(&env, &ws, &["rm", "--quiet", "--cached", "big.bin"]);
+    zeros(&ws.join("two.bin"), 2);
+    git_ok(&env, &ws, &["add", "two.bin"]);
+    let (code, stderr) = commit(&env, &ws, "two, odd limit");
+    assert_eq!(code, Some(0), "{stderr}");
+    git_ok(&env, &ws, &["add", "big.bin"]);
 
     // 200 is clamped to 100: 51 MiB passes that limit, 101 MiB never does.
     git_ok(
@@ -1850,16 +1884,26 @@ fn the_hook_refuses_a_large_staged_blob_whatever_its_attributes() {
         &["commit", "--quiet", "--no-verify", "-m", "big, by choice"],
     );
 
-    // A small blob that is an LFS pointer passes.
+    // A 51 MiB file staged as git-lfs would stage it, as its pointer (the clean filter's
+    // output, staged here by hand), passes: the hook judges the staged blob, not the file.
+    let pic = ws.join("pic.png");
+    zeros(&pic, 51);
     let pointer = format!(
-        "version https://git-lfs.github.com/spec/v1
-oid sha256:{}
-size 53477376
-",
-        "ab".repeat(32)
+        "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize {}\n",
+        sha256_file(&pic),
+        51 << 20
     );
-    write_file(&ws.join("pic.png"), pointer.as_bytes());
-    git_ok(&env, &ws, &["add", "pic.png"]);
+    let pointer_file = env.root().join("pic.pointer");
+    write_file(&pointer_file, pointer.as_bytes());
+    let oid = git_run(
+        &env,
+        &ws,
+        &["hash-object", "-w", "--no-filters", arg(&pointer_file)],
+    );
+    assert!(oid.status.success(), "{oid:?}");
+    let oid = String::from_utf8(oid.stdout).unwrap();
+    let entry = format!("100644,{},pic.png", oid.trim());
+    git_ok(&env, &ws, &["update-index", "--add", "--cacheinfo", &entry]);
     let (code, stderr) = commit(&env, &ws, "pointer");
     assert_eq!(code, Some(0), "{stderr}");
 
@@ -1945,4 +1989,56 @@ fn the_hook_stops_the_commit_when_it_cannot_list_the_staged_files() {
         .filter(|n| n.starts_with("lilith-pre-commit."))
         .collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+/// A staged submodule (a gitlink, mode 160000) has no blob in this repository: the hook
+/// doesn't judge it, so adding one and bumping its pointer both pass, while a large blob staged
+/// beside it is still refused.
+#[test] // spec: ARCH-086
+fn the_hook_passes_a_submodule_added_or_bumped() {
+    let env = TestEnv::new();
+    let inner = env.root().join("inner");
+    init_repo(&env, &inner);
+    let mut commits = Vec::new();
+    for message in ["one", "two"] {
+        git_ok(
+            &env,
+            &inner,
+            &["commit", "--quiet", "--allow-empty", "-m", message],
+        );
+        let head = git_run(&env, &inner, &["rev-parse", "HEAD"]);
+        commits.push(String::from_utf8(head.stdout).unwrap().trim().to_string());
+    }
+    let ws = env.root().join("guarded");
+    init_repo(&env, &ws);
+    write_file(
+        &ws.join(".git").join("hooks").join("pre-commit"),
+        PRE_COMMIT_V1.as_bytes(),
+    );
+    // The submodule's commits are in its own repository, not in this one.
+    let missing = git_run(&env, &ws, &["cat-file", "-e", &commits[0]]);
+    assert!(!missing.status.success());
+
+    let added = format!("160000,{},sub", commits[0]);
+    git_ok(&env, &ws, &["update-index", "--add", "--cacheinfo", &added]);
+    let (code, stderr) = commit(&env, &ws, "add the submodule");
+    assert_eq!(code, Some(0), "{stderr}");
+
+    let bumped = format!("160000,{},sub", commits[1]);
+    git_ok(&env, &ws, &["update-index", "--cacheinfo", &bumped]);
+    zeros(&ws.join("big.bin"), 51);
+    git_ok(&env, &ws, &["add", "big.bin"]);
+    let (code, stderr) = commit(&env, &ws, "bump, with a big file");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("big.bin (51 MiB)"), "{stderr}");
+    assert!(!stderr.contains("  sub "), "{stderr}");
+    git_ok(&env, &ws, &["rm", "--quiet", "--cached", "big.bin"]);
+    let (code, stderr) = commit(&env, &ws, "bump the submodule");
+    assert_eq!(code, Some(0), "{stderr}");
+    let tree = git_run(&env, &ws, &["ls-tree", "HEAD", "sub"]);
+    let tree = String::from_utf8(tree.stdout).unwrap();
+    assert!(
+        tree.starts_with(&format!("160000 commit {}", commits[1])),
+        "{tree}"
+    );
 }

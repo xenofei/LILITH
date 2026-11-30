@@ -843,6 +843,11 @@ fn doctor_reports_plain_binaries_with_the_migrate_command_and_runs_nothing() {
     );
     let chunk = "projects/sketchbook/assets/prop_signal_lamp/work/doc/chunks/c0001.bin";
     write_file(&file(&ws, chunk), &[7_u8; 4096]);
+    // 2 KiB that start with the pointer line: a pointer is under 1 KiB, so this is plain.
+    let not_pointer = "projects/sketchbook/assets/chr_paper_crane/prompts/long.png";
+    let mut long = b"version https://git-lfs.github.com/spec/v1\n".to_vec();
+    long.resize(2048, b'x');
+    write_file(&file(&ws, not_pointer), &long);
     git_here(&env, &ws, &["add", "--all", "--force"]);
     git_here(
         &env,
@@ -865,6 +870,10 @@ fn doctor_reports_plain_binaries_with_the_migrate_command_and_runs_nothing() {
     );
     assert!(detail.contains(chunk), "{detail}");
     assert!(!detail.contains(pointer), "a pointer is in LFS: {detail}");
+    assert!(
+        detail.contains(not_pointer),
+        "2 KiB isn't a pointer, whatever its first line: {detail}"
+    );
     assert!(
         detail.contains("git lfs migrate import --include=\"projects/**/*.png,projects/**/*.PNG,"),
         "{detail}"
@@ -996,4 +1005,73 @@ fn doctor_writes_the_block_and_the_hook_only_after_yes() {
         "{c}"
     );
     assert_eq!(std::fs::read_to_string(&attributes).unwrap(), half);
+}
+
+/// `git.plain_binaries` matches the rows as git matches `.gitattributes`: without letter case
+/// when the repository's `core.ignorecase` is true, by case otherwise.
+#[test] // spec: ARCH-086
+fn doctor_plain_binaries_follow_core_ignorecase() {
+    let env = TestEnv::new();
+    let ws = committed_fixture(&env, "icase");
+    let mixed = format!("{CRANE}/prompts/a.Png");
+    write_file(&file(&ws, &mixed), &[9_u8; 4096]);
+    git_here(&env, &ws, &["add", "--force", "--", &mixed]);
+    git_here(
+        &env,
+        &ws,
+        &["commit", "--quiet", "--no-verify", "-m", "mixed case"],
+    );
+    let _core = core(&env);
+    let mut pipe = session(&env, &ws);
+
+    git_here(&env, &ws, &["config", "--local", "core.ignorecase", "true"]);
+    let checks = doctor(&mut pipe, false);
+    let (state, detail) = check(&checks, "git.plain_binaries");
+    assert_eq!(state, "info", "{detail}");
+    assert!(detail.contains(&mixed), "{detail}");
+
+    git_here(
+        &env,
+        &ws,
+        &["config", "--local", "core.ignorecase", "false"],
+    );
+    let checks = doctor(&mut pipe, false);
+    let (state, detail) = check(&checks, "git.plain_binaries");
+    assert_eq!(state, "info", "{detail}");
+    assert!(!detail.contains(&mixed), "{detail}");
+    assert!(
+        detail.contains(&format!("{CRANE}/v1.0.0/crane_b.png")),
+        "{detail}"
+    );
+}
+
+/// A linked worktree (`.git` is a file): its hooks live in the main repository's git folder,
+/// so `git.pre_commit` is `info` with no offer, and an offer sent anyway writes nothing.
+#[test] // spec: ARCH-086 (P4b-R31)
+fn doctor_reports_a_linked_worktree_and_offers_no_hook() {
+    let env = TestEnv::new();
+    let main = committed_fixture(&env, "main");
+    let linked = env.root().join("linked");
+    let target = linked.to_str().expect("a UTF-8 test path");
+    git_here(
+        &env,
+        &main,
+        &["worktree", "add", "--quiet", "-b", "side", target],
+    );
+    assert!(linked.join(".git").is_file());
+    env.register_workspace(&linked, true);
+    let _core = core(&env);
+    let mut pipe = session(&env, &linked);
+
+    for offers in [&[][..], &["pre_commit"][..]] {
+        let checks = doctor_offers(&mut pipe, offers);
+        let c = raw(&checks, "git.pre_commit");
+        assert_eq!(c["state"], "info", "{c}");
+        assert!(c.get("offer").is_none(), "{c}");
+        let detail = c["detail"].as_str().unwrap();
+        assert!(detail.contains("linked git worktree"), "{c}");
+        assert!(detail.contains("main repository"), "{c}");
+    }
+    assert!(linked.join(".git").is_file());
+    assert!(!main.join(".git").join("hooks").join("pre-commit").exists());
 }

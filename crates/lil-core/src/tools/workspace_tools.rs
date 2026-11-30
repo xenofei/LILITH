@@ -43,9 +43,10 @@
 //!    `lilith.yaml`, whose presence makes the folder a workspace. When the folder holds `.git`,
 //!    the pre-commit size guard ([`PRE_COMMIT_V1`]) is then written create-new through
 //!    `fsops::write_git_hook_new` (never the store, which refuses `.git` paths), only when
-//!    `.git\hooks\pre-commit` doesn't exist and `core.hooksPath` is unset (P4b-R31); when that
-//!    can't be checked or written, the call succeeds with a warning that says to run
-//!    `lil doctor`.
+//!    `.git\hooks\pre-commit` doesn't exist and `core.hooksPath` is unset (P4b-R31), and never
+//!    when `.git` is a file (a linked worktree, whose hooks live in the main repository: no hook
+//!    and no warning); when that can't be checked or written, the call succeeds with a warning
+//!    that says to run `lil doctor`.
 //! 5. It is registered (the default when `default` says so, or when none is set), the hub
 //!    re-reads the default, and a workspace that isn't the default is closed again.
 //!
@@ -234,7 +235,8 @@ projects/**/*.GZ filter=lfs diff=lfs merge=lfs -text
 /// the staged blob's size, never the attributes, and feeds the staged paths to
 /// `xargs -0 -r`, so a commit that only deletes runs nothing (PF-30). The list is written to
 /// a file in the `.git` folder first, so a failing `git diff --cached` stops the commit
-/// (POSIX `sh` has no `pipefail`).
+/// (POSIX `sh` has no `pipefail`). A staged submodule (a gitlink, mode `160000`) has no blob
+/// and isn't judged.
 pub const PRE_COMMIT_V1: &str = r##"#!/bin/sh
 # lilith-pre-commit v1
 # LILITH's pre-commit size guard (ARCH-086). It refuses a commit that stages a file whose blob
@@ -272,7 +274,12 @@ if ! git diff --cached --name-only --no-renames --diff-filter=AM -z >"$list"; th
   exit 1
 fi
 refused=$(xargs -0 -r -n1 sh -c '
-    size=$(git cat-file -s ":$1") || {
+    size=$(git cat-file -s ":$1" 2>/dev/null) || {
+      # A submodule (a gitlink, mode 160000) stages a commit of another repository, not a
+      # blob, so it is not judged.
+      case "$(git ls-files -s -- ":(literal)$1")" in
+        160000\ *) exit 0 ;;
+      esac
       printf "  %s (its staged size could not be read)\n" "$1"
       exit 0
     }
@@ -815,6 +822,9 @@ pub(crate) enum HookState {
     /// `core.hooksPath` is set (to this value): git runs the hooks there, never
     /// `.git\hooks`, so the suite's hook isn't installed.
     HooksPath(String),
+    /// `.git` is a file: the workspace is a linked worktree, whose hooks live in the main
+    /// repository's git folder, so the suite's hook isn't installed here.
+    LinkedWorktree,
     /// `.git\hooks\pre-commit` is the suite's hook: its line 2 is [`PRE_COMMIT_MARKER`].
     Ours,
     /// Something else is at `.git\hooks\pre-commit`.
@@ -850,6 +860,9 @@ pub(crate) async fn hook_state(
                 out.stderr.trim()
             ));
         }
+    }
+    if std::fs::symlink_metadata(&git_dir).is_ok_and(|m| m.is_file()) {
+        return Ok(HookState::LinkedWorktree);
     }
     let hook = git_dir.join("hooks").join("pre-commit");
     let found = tokio::task::spawn_blocking(move || {
@@ -1264,5 +1277,17 @@ mod tests {
         let out = with_lines(&legacy, &GITIGNORE_ENTRIES);
         assert!(out.starts_with(&legacy), "{out}");
         assert!(out.lines().any(|l| l == ".lilith/"), "{out}");
+    }
+
+    /// The hook is LF only (`sh` reads a CR as part of a word), Git for Windows runs it (line
+    /// 1 `#!/bin/sh`), and `lil doctor` recognises it (line 2, PF-31).
+    #[test] // spec: ARCH-086
+    fn the_hook_is_lf_with_its_shebang_and_marker() {
+        assert!(!PRE_COMMIT_V1.contains('\r'));
+        let mut lines = PRE_COMMIT_V1.split('\n');
+        assert_eq!(lines.next(), Some("#!/bin/sh"));
+        assert_eq!(lines.next(), Some(PRE_COMMIT_MARKER));
+        assert_eq!(PRE_COMMIT_MARKER, "# lilith-pre-commit v1");
+        assert!(PRE_COMMIT_V1.ends_with("exit 0\n"));
     }
 }

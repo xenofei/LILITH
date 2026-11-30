@@ -25,11 +25,13 @@
 //!   without the other, or the two out of order, is a `problem` to repair by hand.
 //! - `git.pre_commit` (ARCH-086; P4b-R31): `ok` when `.git\hooks\pre-commit` is the suite's
 //!   hook (line 2 is `# lilith-pre-commit v1`); `info` "another hook is installed" when another
-//!   hook is there or `core.hooksPath` is set (read with git's normal scopes); otherwise a
-//!   `problem` naming the offer `pre_commit`, the only way the hook is written (create-new,
-//!   through `fsops::write_git_hook_new`). `skipped` without a repository.
+//!   hook is there or `core.hooksPath` is set (read with git's normal scopes); `info` with no
+//!   offer when `.git` is a file (a linked worktree, whose hooks live in the main repository);
+//!   otherwise a `problem` naming the offer `pre_commit`, the only way the hook is written
+//!   (create-new, through `fsops::write_git_hook_new`). `skipped` without a repository.
 //! - `git.plain_binaries` (`info`; ARCH-086): the tracked files of the baseline's classes whose
-//!   blob isn't a git-lfs pointer (`git ls-files` with the rows as pathspecs, one
+//!   blob isn't a git-lfs pointer (`git ls-files` with the rows as pathspecs, case-insensitive
+//!   when the repository's `core.ignorecase` is true, one
 //!   `git cat-file --batch-check` for the sizes, the blobs under 1 KiB read for the pointer
 //!   test), at most 200 named, with `git lfs migrate import --include="<patterns>" --everything`
 //!   for the classes found. It never runs it. `skipped` without a repository or `git` on `PATH`.
@@ -592,9 +594,9 @@ async fn lfs_check(store: &Store, offered: bool) -> DoctorCheck {
     }
 }
 
-/// `git.pre_commit`: `ok` with the suite's hook, `info` with another hook or a set
-/// `core.hooksPath`, a `problem` offering [`HOOK_OFFER`] with neither (installed, create-new,
-/// only when `offered`), `skipped` without a repository.
+/// `git.pre_commit`: `ok` with the suite's hook, `info` with another hook, a set
+/// `core.hooksPath` or a linked worktree (no offer), a `problem` offering [`HOOK_OFFER`] with
+/// none of these (installed, create-new, only when `offered`), `skipped` without a repository.
 async fn pre_commit_check(d: &Doctor, store: &Store, offered: bool) -> DoctorCheck {
     const ID: &str = "git.pre_commit";
     let state = match hook_state(store, d.git_env.as_slice()).await {
@@ -631,6 +633,13 @@ async fn pre_commit_check(d: &Doctor, store: &Store, offered: bool) -> DoctorChe
                  hooks there, not in .git\\hooks, and LILITH's pre-commit size guard isn't \
                  installed"
             ),
+        ),
+        HookState::LinkedWorktree => DoctorCheck::new(
+            ID,
+            INFO,
+            "the workspace is a linked git worktree (.git is a file), so its hooks live in the \
+             main repository's git folder: install a pre-commit hook there; lil doctor installs \
+             none here",
         ),
         HookState::Missing if !offered => DoctorCheck::offering(
             ID,
@@ -675,18 +684,30 @@ fn class_patterns(class: usize) -> Vec<String> {
 }
 
 /// The first LFS baseline class whose rows match the tracked path `path` (`/`-separated, from
-/// the repository root), as `.gitattributes` matches them, case and all.
-fn lfs_class(path: &str) -> Option<usize> {
-    let rest = path.strip_prefix("projects/")?;
+/// the repository root). With `icase` (the repository's `core.ignorecase`, as git then matches
+/// `.gitattributes`), letter case doesn't count; without it, a row matches its own case only,
+/// so `x.Png` matches neither `*.png` nor `*.PNG`.
+fn lfs_class(path: &str, icase: bool) -> Option<usize> {
+    let same = |a: &str, b: &str| {
+        if icase {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    let (top, rest) = path.split_once('/')?;
+    if !same(top, "projects") {
+        return None;
+    }
     let parts: Vec<&str> = rest.split('/').collect();
     let (name, folders) = parts.split_last()?;
     LFS_CLASSES.iter().position(|(class, exts)| {
         if exts.is_empty() {
-            folders.contains(class)
+            folders.iter().any(|f| same(f, class))
         } else {
-            exts.iter().any(|e| {
-                name.ends_with(&format!(".{e}"))
-                    || name.ends_with(&format!(".{}", e.to_uppercase()))
+            name.rsplit_once('.').is_some_and(|(_, ext)| {
+                exts.iter()
+                    .any(|e| same(ext, e) || same(ext, &e.to_uppercase()))
             })
         }
     })
@@ -745,15 +766,22 @@ async fn plain_binaries_check(d: &Doctor, store: &Store) -> DoctorCheck {
 }
 
 /// The tracked files of the baseline's classes (`git ls-files -z -s` with the classes' rows as
-/// `:(glob)` pathspecs) whose blob isn't a git-lfs pointer, by path, with their class. The
-/// sizes come from one `git cat-file --batch-check`; only the blobs under 1 KiB are read
-/// (`git cat-file --batch`) for the pointer test. A blob the repository lacks (a partial
-/// clone) is left out.
+/// `:(glob)` pathspecs, `:(glob,icase)` when the repository's `core.ignorecase` is true, since
+/// git then matches `.gitattributes` without letter case) whose blob isn't a git-lfs pointer,
+/// by path, with their class. The sizes come from one `git cat-file --batch-check`; only the
+/// blobs under 1 KiB are read (`git cat-file --batch`) for the pointer test. A blob the
+/// repository lacks (a partial clone) is left out.
 async fn plain_binaries(d: &Doctor, store: &Store) -> Result<Vec<(String, usize)>, String> {
     let env = d.git_env.as_slice();
+    let ignorecase = store
+        .git(&["config", "--bool", "--get", "core.ignorecase"], env)
+        .await
+        .map_err(|e| e.to_string())?;
+    let icase = ignorecase.code == Some(0) && ignorecase.stdout.trim() == "true";
+    let magic = if icase { ":(glob,icase)" } else { ":(glob)" };
     let specs: Vec<String> = (0..LFS_CLASSES.len())
         .flat_map(class_patterns)
-        .map(|p| format!(":(glob){p}"))
+        .map(|p| format!("{magic}{p}"))
         .collect();
     let mut args = vec!["ls-files", "-z", "-s", "--"];
     args.extend(specs.iter().map(String::as_str));
@@ -761,8 +789,10 @@ async fn plain_binaries(d: &Doctor, store: &Store) -> Result<Vec<(String, usize)
     if listed.code != Some(0) {
         return Err(format!("`git ls-files` failed: {}", listed.stderr.trim()));
     }
-    // `<mode> <oid> <stage>\t<path>`; regular files only (no links, no submodules).
+    // `<mode> <oid> <stage>\t<path>`; regular files only (no links, no submodules), each path
+    // once (a conflicted path has an entry per stage).
     let mut tracked: Vec<(String, String, usize)> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for entry in listed.stdout.split('\0') {
         let Some((meta, path)) = entry.split_once('\t') else {
             continue;
@@ -771,10 +801,10 @@ async fn plain_binaries(d: &Doctor, store: &Store) -> Result<Vec<(String, usize)
         let (Some(mode), Some(oid)) = (meta.next(), meta.next()) else {
             continue;
         };
-        if !matches!(mode, "100644" | "100755") || tracked.iter().any(|t| t.0 == path) {
+        if !matches!(mode, "100644" | "100755") || !seen.insert(path) {
             continue;
         }
-        if let Some(class) = lfs_class(path) {
+        if let Some(class) = lfs_class(path, icase) {
             tracked.push((path.to_string(), oid.to_string(), class));
         }
     }
@@ -1921,7 +1951,19 @@ mod tests {
             ("projects/p/a.manifest.json", None),
             ("assets/x.png", None),
         ] {
-            assert_eq!(lfs_class(path), class, "{path}");
+            assert_eq!(lfs_class(path, false), class, "{path}");
+        }
+        // With `core.ignorecase`, as git then matches the rows: letter case doesn't count.
+        for (path, class) in [
+            ("projects/p/assets/a/v1.0.0/x.Png", Some(0)),
+            ("projects/p/Chunks/c1.bin", Some(1)),
+            ("projects/p/THUMBS/t.dat", Some(2)),
+            ("projects/p/k.Zip", Some(7)),
+            ("projects/p/a.manifest.JSON", None),
+            ("Projects/p/x.png", Some(0)),
+            ("assets/x.PNG", None),
+        ] {
+            assert_eq!(lfs_class(path, true), class, "{path}");
         }
     }
 
