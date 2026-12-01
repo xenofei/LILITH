@@ -968,8 +968,9 @@ fn swap_for_junction(sub: &Path, elsewhere: &Path) -> std::io::Result<()> {
     lil_platform::fs::create_junction(sub, elsewhere)
 }
 
-/// Nothing from `elsewhere` (bytes `outside`) reached the inbox, and the swapped-in link and
-/// the file moved with the old folder are listed.
+/// Nothing from `elsewhere` (bytes `outside`) reached the inbox, the path through the link has
+/// no entry (it led outside: gone, not refused), and the swapped-in link and the file moved
+/// with the old folder are listed.
 fn nothing_from_outside(rig: &Rig, pipe: &mut RawPipe, outside: &[u8]) {
     let link = poll("the swapped-in link listed", || {
         entries(pipe).into_iter().find(|e| e["name"] == "sub")
@@ -994,10 +995,10 @@ fn nothing_from_outside(rig: &Rig, pipe: &mut RawPipe, outside: &[u8]) {
         "an outside file was copied: {all:?}"
     );
     let through = path_str(&rig.output.join("sub").join("x.png"));
-    for e in all.iter().filter(|e| e["original"] == through.as_str()) {
-        assert_eq!(e["refused"], "link", "{e}");
-        assert!(e["sha256"].is_null(), "{e}");
-    }
+    assert!(
+        all.iter().all(|e| e["original"] != through.as_str()),
+        "a file reached through the link has an entry: {all:?}"
+    );
 }
 
 #[test] // spec: CORE-179, ARCH-060
