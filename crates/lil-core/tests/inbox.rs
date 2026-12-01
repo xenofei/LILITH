@@ -2194,10 +2194,11 @@ fn a_file_replaced_by_the_same_bytes_after_a_crash_after_the_record_is_new() {
 // ---------------------------------------------------------------------------------------------
 
 /// An in-process core whose fail point `inbox.before_scan` swaps the rig's output folder for a
-/// junction to a folder outside once `trigger.txt` is in it, and which counts every open of a
-/// source to be hashed.
+/// junction to a folder outside once armed, and which counts every open of a source to be
+/// hashed.
 struct SwapBeforeScan {
     _core: lil_core::CoreThread,
+    arm: Arc<std::sync::atomic::AtomicBool>,
     swapped: Arc<std::sync::atomic::AtomicBool>,
     opened: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -2207,8 +2208,9 @@ impl SwapBeforeScan {
     fn start(rig: &Rig, elsewhere: &Path) -> SwapBeforeScan {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
         let base = CoreConfig::for_env(rig.env.env.clone()).expect("core config");
+        let arm = Arc::new(AtomicBool::new(false));
         let swapped = Arc::new(AtomicBool::new(false));
-        let once = swapped.clone();
+        let (armed, once) = (arm.clone(), swapped.clone());
         let (output, old, target) = (
             rig.output.clone(),
             rig.root.join("output_old"),
@@ -2217,7 +2219,7 @@ impl SwapBeforeScan {
         base.failpoints.on(
             "inbox.before_scan",
             Box::new(move || {
-                if output.join("trigger.txt").exists() && !once.swap(true, SeqCst) {
+                if armed.load(SeqCst) && !once.swap(true, SeqCst) {
                     // The root check passed; the folder is swapped before it is listed.
                     std::fs::rename(&output, &old)?;
                     lil_platform::fs::create_junction(&output, &target)?;
@@ -2236,6 +2238,7 @@ impl SwapBeforeScan {
         );
         SwapBeforeScan {
             _core: in_process(base, 300),
+            arm,
             swapped,
             opened,
         }
@@ -2245,12 +2248,13 @@ impl SwapBeforeScan {
         self.opened.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Arms the swap with a change in the folder (the next pass rescans; it is renamed with
-    /// the folder), and waits for the swap and for the new folder's seed (its seen row of
-    /// `seeded`).
+    /// Arms the swap once the folder's changes are quiet, and waits for the swap and for the
+    /// new folder's seed (its seen row of `seeded`). The timed rescan swaps it, with no change
+    /// in either folder after it: no other rescan comes before a file listed in it is stable.
     fn swap(&self, rig: &Rig, seeded: &str) {
         use std::sync::atomic::Ordering::SeqCst;
-        rig.write_output("trigger.txt", b"x");
+        std::thread::sleep(Duration::from_secs(1));
+        self.arm.store(true, SeqCst);
         poll("the swap", || self.swapped.load(SeqCst).then_some(()));
         poll("the new folder seeded", || {
             seen_rows(rig).contains_key(seeded).then_some(())
