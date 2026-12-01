@@ -10,8 +10,8 @@ use std::time::Duration;
 use lil_parse::{MetaError, PngTextError, PngTextLimits, comfy_meta, read_text_chunk_from};
 use lil_platform::FileIdentity;
 use lil_platform::output_watch::{
-    OutputFile, OutputWatch, Source, being_written, open_source, output_identity, resolve_output,
-    same_file, scan_output,
+    OutputFile, OutputRoot, OutputWatch, Source, being_written, open_source, output_identity,
+    resolve_output, same_file, scan_output,
 };
 use lil_platform::watcher::DirChange;
 use lil_schema::time::rfc3339;
@@ -23,7 +23,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::entry::{self, EntryState, InboxEntry, InboxMetadata, Known, MetadataState, Refusal};
-use super::seen::{self, SEEDED, SeenRow, taking_key};
+use super::seen::{self, SeenRow, seeded_key, taking_key};
 use super::{INBOX_TOPIC, Inbox, MAX_FILE, RESCAN, WatchState};
 use crate::store::{
     CommitOp, OutputMove, Store, StoreError, Writer, WsPath, is_instruction_name, path_key,
@@ -110,7 +110,11 @@ pub(super) async fn run(inbox: Arc<Inbox>, stop: CancellationToken) {
                 }
                 None => {}
             }
-            w.pass(&inbox).await;
+            // The output folder changed (module docs of [`super`]): the watch and its pending
+            // files are dropped, and the loop starts it again at once.
+            if !w.pass(&inbox).await {
+                watching = None;
+            }
         }
     }
     inbox.set_watch(WatchState::Off, None);
@@ -207,8 +211,9 @@ struct Watching {
     /// The output folder as the engine names it.
     configured: PathBuf,
     /// What is listed and watched: `configured` resolved once at the start
-    /// ([`resolve_output`]); the copy's containment checks are made against it.
-    folder: PathBuf,
+    /// ([`resolve_output`]); the copy's containment checks are made against its canonical
+    /// path, and each scan first checks that it is still the folder ([`OutputRoot::unchanged`]).
+    root: OutputRoot,
     watch: Option<OutputWatch>,
     changes: Option<UnboundedReceiver<DirChange>>,
     /// The rows of `inbox_seen`, by key (shared with the blocking scan).
@@ -306,21 +311,24 @@ fn consider(
 
 impl Watching {
     /// The seed or catch-up scan (module docs of [`super`]) of the output folder `configured`,
-    /// resolved first ([`resolve_output`]). A folder that can't be listed (other than one that
-    /// doesn't exist) is an error: nothing is seeded, and the start is tried again later.
+    /// resolved first ([`resolve_output`]). A folder that can't be resolved or listed (other
+    /// than one that doesn't exist) is an error: nothing is seeded, and the start is tried
+    /// again later. The rows seeded from another folder than this one (or none) are replaced
+    /// by this folder's seed.
     async fn start(open: Arc<OpenWorkspace>, configured: PathBuf) -> Result<Watching, String> {
         let seen = Arc::new(seen::load(&open.state).await.map_err(|e| e.to_string())?);
-        let folder = {
+        let root = {
             let configured = configured.clone();
             tokio::task::spawn_blocking(move || resolve_output(&configured))
                 .await
                 .map_err(|e| e.to_string())?
+                .map_err(|e| format!("the output folder can't be resolved: {e}"))?
         };
-        let files = scan(&folder, seen.clone()).await?;
-        let (watch, changes) = match OutputWatch::start(&folder) {
+        let files = scan(&root.folder, seen.clone()).await?;
+        let (watch, changes) = match OutputWatch::start(&root.folder) {
             Ok((watch, rx)) => (Some(watch), Some(rx)),
             Err(e) => {
-                tracing::debug!(folder = %folder.display(), error = %e, "no folder watch yet; the rescans look");
+                tracing::debug!(folder = %root.folder.display(), error = %e, "no folder watch yet; the rescans look");
                 (None, None)
             }
         };
@@ -330,10 +338,11 @@ impl Watching {
         for import_id in &unfinished {
             entry::discard_folder(&open.store, import_id).await;
         }
+        let seeded = seeded_key(&root.key);
         let mut w = Watching {
             open,
             configured,
-            folder,
+            root,
             watch,
             changes,
             seen,
@@ -342,22 +351,22 @@ impl Watching {
             last_scan: Instant::now(),
             dirty: false,
         };
-        if w.seen.contains_key(SEEDED) {
+        if w.seen.contains_key(&seeded) {
             let refresh = w.consider(files);
             w.remember(refresh).await;
         } else {
-            // The first run: everything already there is seen, nothing is inboxed.
+            // The first run in this folder: everything already there is seen, nothing is
+            // inboxed, and the rows of any other folder go.
             let rows: Vec<SeenRow> = files
                 .iter()
                 .filter(|f| !skipped(name_of(&f.rel)))
                 .map(SeenRow::of)
-                .chain([SeenRow::seeded()])
+                .chain([SeenRow::seeded(&w.root.key)])
                 .collect();
-            seen::upsert(&w.open.state, rows.clone())
+            seen::reseed(&w.open.state, rows.clone())
                 .await
                 .map_err(|e| e.to_string())?;
-            let map = Arc::make_mut(&mut w.seen);
-            map.extend(rows.into_iter().map(|r| (r.key.clone(), r)));
+            w.seen = Arc::new(rows.into_iter().map(|r| (r.key.clone(), r)).collect());
         }
         Ok(w)
     }
@@ -397,17 +406,22 @@ impl Watching {
 
     /// Whether an entry already written holds `file` (its size, `sha256` and `refused`): only
     /// when the taking row of its path names this very file, as a crash between the entry's
-    /// `inbox.json` and its seen row leaves it. Any other file with the same bytes is new.
+    /// `inbox.json` and its seen row leaves it: the same file id (and size and last write) for
+    /// an opened file; for a link, which is never opened and so has no file id, the same size
+    /// and last write as listed. Any other file with the same bytes is new.
     fn taken_before(
         &self,
         file: &OutputFile,
         sha256: Option<&str>,
         refused: Option<Refusal>,
     ) -> bool {
-        let taking = self
-            .seen
-            .get(&taking_key(&file.rel))
-            .is_some_and(|row| file.opened && !row.is_new(&file.identity));
+        let taking = self.seen.get(&taking_key(&file.rel)).is_some_and(|row| {
+            if file.opened {
+                !row.is_new(&file.identity)
+            } else {
+                file.link && !row.differs(&file.identity)
+            }
+        });
         taking
             && self
                 .known
@@ -431,9 +445,24 @@ impl Watching {
             .max(MIN_WAKE)
     }
 
+    /// Whether the output folder is still the one resolved at the start
+    /// ([`OutputRoot::unchanged`]); a change is logged.
+    async fn root_unchanged(&self) -> bool {
+        let (root, configured) = (self.root.clone(), self.configured.clone());
+        let unchanged = tokio::task::spawn_blocking(move || root.unchanged(&configured))
+            .await
+            .unwrap_or(false);
+        if !unchanged {
+            tracing::info!(folder = %self.configured.display(), "the ComfyUI inbox's output folder changed; its watch starts again");
+        }
+        unchanged
+    }
+
     /// A rescan when one is due or [`RESCAN`] has passed, then every pending file whose wait is
-    /// over.
-    async fn pass(&mut self, inbox: &Inbox) {
+    /// over. False when the output folder changed (module docs of [`super`]): checked before
+    /// each scan, and when a file turns out to lie outside it; nothing more is opened then, and
+    /// the caller drops this watch.
+    async fn pass(&mut self, inbox: &Inbox) -> bool {
         // The entries the retention moved to the trash are forgotten.
         let retired = inbox.take_retired();
         if !retired.is_empty() {
@@ -445,20 +474,23 @@ impl Watching {
         if self.dirty || self.last_scan.elapsed() >= RESCAN {
             self.dirty = false;
             self.last_scan = Instant::now();
+            if !self.root_unchanged().await {
+                return false;
+            }
             if self.watch.is_none()
-                && let Ok((watch, rx)) = OutputWatch::start(&self.folder)
+                && let Ok((watch, rx)) = OutputWatch::start(&self.root.folder)
             {
                 self.watch = Some(watch);
                 self.changes = Some(rx);
             }
-            match scan(&self.folder, self.seen.clone()).await {
+            match scan(&self.root.folder, self.seen.clone()).await {
                 Ok(files) => {
                     let refresh = self.consider(files);
                     self.remember(refresh).await;
                 }
                 // The pending files wait for a scan that lists the folder.
                 Err(why) => {
-                    tracing::debug!(folder = %self.folder.display(), why, "the ComfyUI inbox's rescan failed");
+                    tracing::debug!(folder = %self.root.folder.display(), why, "the ComfyUI inbox's rescan failed");
                 }
             }
         }
@@ -516,6 +548,14 @@ impl Watching {
             match self.take(inbox, &p.file).await {
                 Ok(()) => {}
                 Err(Retry::Gone) => self.dirty = true,
+                // Never read, and gone as far as this folder goes: the folder itself may have
+                // been swapped.
+                Err(Retry::Outside) => {
+                    self.dirty = true;
+                    if !self.root_unchanged().await {
+                        return false;
+                    }
+                }
                 Err(Retry::CloudOnly) => {
                     p.wait_cloud_only(p.file.identity);
                     self.pending.insert(key, p);
@@ -544,6 +584,7 @@ impl Watching {
                 }
             }
         }
+        true
     }
 
     /// Adds `file` to `inbox_seen`.
@@ -567,7 +608,7 @@ impl Watching {
             if let Err(e) = store.failpoints().hit("inbox.before_copy") {
                 return Err(Retry::Failed(format!("fail point inbox.before_copy: {e}")));
             }
-            match checked_hash(&self.folder, file).await? {
+            match checked_hash(&self.root.canonical, file).await? {
                 Some((hash, handle)) => {
                     sha256 = Some(hash);
                     source = Some(handle);
@@ -608,7 +649,16 @@ impl Watching {
                 handle: source,
                 sha256: &sha256,
             };
-            match copy(&store, &self.folder, checked, &name, &rel, &import_id).await {
+            match copy(
+                &store,
+                &self.root.canonical,
+                checked,
+                &name,
+                &rel,
+                &import_id,
+            )
+            .await
+            {
                 Ok(()) => {
                     let (metadata, state) = read_metadata(rel.abs(store.root())).await;
                     entry.sha256 = Some(sha256.clone());
@@ -658,6 +708,9 @@ impl Watching {
 enum Retry {
     /// It is gone: the next scan looks again.
     Gone,
+    /// Its path leads outside the output folder ([`Source::Outside`]): nothing was read, it is
+    /// gone as [`Retry::Gone`] is, and the folder itself is checked.
+    Outside,
     /// It changed while it was read: it waits again ([`MAX_CHANGED`] times in a row at most).
     Changed,
     /// It is a cloud-only placeholder: nothing was read, and it waits until it is local.
@@ -667,8 +720,9 @@ enum Retry {
 
 /// Why a copy was given up.
 enum CopyFail {
-    /// The source was refused at its check after the staging ([`Source::Refused`], module docs
-    /// of [`super`]): nothing was copied, and it is listed as refused `link`.
+    /// The source was refused at its check after the staging ([`Source::Refused`]: a reparse
+    /// point at its path, module docs of [`super`]): nothing was copied, and it is listed as
+    /// refused `link`.
     Link,
     Retry(Retry),
 }
@@ -703,20 +757,23 @@ fn hex(digest: &[u8]) -> String {
     })
 }
 
-/// The SHA-256 of `file` read through a handle [`open_source`] opened (inside `folder`, the
-/// file the scan saw), and that handle; `None` when the check refuses it ([`Source::Refused`]),
-/// [`Retry::Gone`] when the file is gone or another file is there ([`Source::Gone`]),
-/// [`Retry::CloudOnly`] for a placeholder ([`Source::CloudOnly`], nothing read). At most its
-/// listed size and one byte more are read: a byte more is [`Retry::Changed`].
+/// The SHA-256 of `file` read through a handle [`open_source`] opened (inside `root`, the
+/// output folder's kept canonical path; the file the scan saw), and that handle; `None` when
+/// the check refuses it ([`Source::Refused`]), [`Retry::Outside`] when its path leads outside
+/// `root` ([`Source::Outside`]), [`Retry::Gone`] when the file is gone or another file is
+/// there ([`Source::Gone`]), [`Retry::CloudOnly`] for a placeholder ([`Source::CloudOnly`]);
+/// nothing is read in those. At most its listed size and one byte more are read: a byte more
+/// is [`Retry::Changed`].
 async fn checked_hash(
-    folder: &Path,
+    root: &Path,
     file: &OutputFile,
 ) -> Result<Option<(String, std::fs::File)>, Retry> {
-    let (folder, source) = (folder.to_path_buf(), file.clone());
+    let (root, source) = (root.to_path_buf(), file.clone());
     type Read = Option<(String, u64, std::fs::File)>;
     let read = tokio::task::spawn_blocking(move || -> std::io::Result<Result<Read, Retry>> {
-        let mut handle = match open_source(&folder, &source)? {
+        let mut handle = match open_source(&root, &source)? {
             Source::Opened(handle) => handle,
+            Source::Outside => return Ok(Err(Retry::Outside)),
             Source::Refused => return Ok(Ok(None)),
             Source::CloudOnly => return Ok(Err(Retry::CloudOnly)),
             Source::Gone => return Ok(Err(Retry::Gone)),
@@ -771,10 +828,11 @@ async fn folder_exists(store: &Store, import_id: &str) -> bool {
 /// itself (`Store::stage_from_file`: the path is never opened again, so nothing a swap put
 /// there reaches the staging; at most the listed size is staged, and a source that grew is
 /// [`Retry::Changed`]), and a commit (as [`Writer::Other`]); after the staging the source must
-/// pass [`still_the_source`]. A failure after the commit moves the folder to the trash.
+/// pass [`still_the_source`] (inside `root`). A failure after the commit moves the folder to
+/// the trash.
 async fn copy(
     store: &Store,
-    folder: &Path,
+    root: &Path,
     checked: Checked<'_>,
     name: &str,
     rel: &WsPath,
@@ -811,7 +869,7 @@ async fn copy(
         Err(e) => Err(CopyFail::Retry(Retry::Failed(format!(
             "fail point inbox.after_stage: {e}"
         )))),
-        Ok(()) => still_the_source(folder, file, sha256, &staged_sha).await,
+        Ok(()) => still_the_source(root, file, sha256, &staged_sha).await,
     };
     if let Err(fail) = checks {
         store.discard_staged(&handle, &[(staged, staged_sha)]).await;
@@ -859,18 +917,19 @@ async fn copy(
 }
 
 /// The check after the staging: the source, opened and checked again ([`open_source`]), is
-/// still the file the scan saw inside `folder`, and the staged copy holds the bytes the first
-/// checked handle hashed to `sha256`.
+/// still the file the scan saw inside `root` (the kept canonical path), and the staged copy
+/// holds the bytes the first checked handle hashed to `sha256`.
 async fn still_the_source(
-    folder: &Path,
+    root: &Path,
     file: &OutputFile,
     sha256: &str,
     staged_sha: &str,
 ) -> Result<(), CopyFail> {
-    let (folder, source) = (folder.to_path_buf(), file.clone());
-    let check = tokio::task::spawn_blocking(move || open_source(&folder, &source)).await;
+    let (root, source) = (root.to_path_buf(), file.clone());
+    let check = tokio::task::spawn_blocking(move || open_source(&root, &source)).await;
     match check {
         Ok(Ok(Source::Opened(_))) => {}
+        Ok(Ok(Source::Outside)) => return Err(CopyFail::Retry(Retry::Outside)),
         Ok(Ok(Source::Refused)) => return Err(CopyFail::Link),
         Ok(Ok(Source::CloudOnly)) => return Err(CopyFail::Retry(Retry::CloudOnly)),
         Ok(Ok(Source::Gone)) => return Err(CopyFail::Retry(Retry::Gone)),

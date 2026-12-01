@@ -460,6 +460,20 @@ pub fn identity(path: &Path) -> io::Result<FileIdentity> {
     identity_of(&open_attributes(path)?)
 }
 
+/// The [`FileIdentity`] of `path` and where it really is ([`final_path`], without `\\?\`), both
+/// through one attribute-only open (see `open_attributes`; no data access): they describe the
+/// same object, whatever is put at the path meanwhile.
+///
+/// # Errors
+/// `path` can't be opened for its attributes (`NotFound` when it doesn't exist), or Windows
+/// can't say where it is or what it is (never `NotFound`: it was opened).
+pub fn identity_and_place(path: &Path) -> io::Result<(FileIdentity, PathBuf)> {
+    let file = open_attributes(path)?;
+    let opened = |e: io::Error| io::Error::other(format!("{}: {e}", path.display()));
+    let place = crate::paths::strip_verbatim(&final_path(&file).map_err(opened)?);
+    Ok((identity_of(&file).map_err(opened)?, place))
+}
+
 /// The [`FileIdentity`] of the open `file`, read as [`identity`] reads a path's.
 ///
 /// # Errors
@@ -530,6 +544,14 @@ pub fn final_path(file: &File) -> io::Result<PathBuf> {
 pub fn file_inside(file: &File, root: &Path) -> Option<String> {
     let real = crate::paths::strip_verbatim(&final_path(file).ok()?);
     crate::paths::relative_inside(root, &real)
+}
+
+/// [`file_inside`] against a folder whose canonical path was kept (`canonical_root`, as
+/// [`std::fs::canonicalize`] gave it once): the handle's [`final_path`] is compared with it as
+/// it is ([`relative_under`](crate::paths::relative_under)), and the folder is never
+/// canonicalised again, so a link put at its path since then doesn't move the boundary.
+pub fn file_under(file: &File, canonical_root: &Path) -> Option<String> {
+    crate::paths::relative_under(canonical_root, &final_path(file).ok()?)
 }
 
 /// Opens the file `path` for reading without following a reparse point at its last component
@@ -1028,6 +1050,33 @@ mod tests {
             remote,
             cloud_sync_root,
         }
+    }
+
+    #[test] // spec: CORE-179, ARCH-060
+    fn file_under_refuses_a_file_outside_the_kept_root_even_through_a_link_at_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("output");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(out.join("sub")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(out.join("sub").join("a.png"), b"in").unwrap();
+        std::fs::write(elsewhere.join("secret.png"), b"out").unwrap();
+        // The root's canonical path, kept once.
+        let kept = crate::paths::strip_verbatim(&std::fs::canonicalize(&out).unwrap());
+        let inside = open_read_no_follow(&out.join("sub").join("a.png")).unwrap();
+        assert_eq!(file_under(&inside, &kept).as_deref(), Some("sub/a.png"));
+        drop(inside);
+        // The root swapped for a junction to a folder outside: a file opened through it.
+        std::fs::rename(&out, dir.path().join("output_old")).unwrap();
+        create_junction(&out, &elsewhere).unwrap();
+        let through = open_read_no_follow(&out.join("secret.png")).unwrap();
+        assert_eq!(file_under(&through, &kept), None, "outside the kept root");
+        // `file_inside` canonicalises the root again, through the new link: it calls it inside.
+        assert_eq!(
+            file_inside(&through, &out).as_deref(),
+            Some("secret.png"),
+            "the store's check follows the root as it is now"
+        );
     }
 
     #[test] // spec: CORE-041, ARCH-089

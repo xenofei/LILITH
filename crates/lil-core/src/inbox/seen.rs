@@ -3,10 +3,15 @@
 //! so "new" means not in it, or another file under a seen name ([`SeenRow::is_new`]).
 //!
 //! Two kinds of row have a key that is never an output-relative path (a path never starts with
-//! `:`): the first run's marker [`SEEDED`], and a taking row, `:taking:<path>` ([`taking_key`]),
-//! written with the file's size, last write and file id before its entry's `inbox.json` and
-//! removed in the same transaction as the path's own row ([`upsert`]). A taking row left by a
-//! crash between the two says which file that entry was taken from.
+//! `:`): the seed's marker, `:seeded:<folder>` ([`seeded_key`]), which names the folder the rows
+//! were seeded from (its `lil_platform::paths::folder_key`), and a taking row, `:taking:<path>`
+//! ([`taking_key`]), written with the file's size, last write and file id before its entry's
+//! `inbox.json` and removed in the same transaction as the path's own row ([`upsert`]). A
+//! taking row left by a crash between the two says which file that entry was taken from.
+//!
+//! The rows are of one folder: a watch that starts on a folder the marker doesn't name seeds
+//! it afresh ([`reseed`]): every row goes, the folder's files are seen and the marker names it,
+//! in one transaction.
 
 use std::collections::HashMap;
 
@@ -16,11 +21,16 @@ use rusqlite::params;
 
 use crate::state::{StateDb, StateError};
 
-/// The key of the row that marks the first run's seed done: never an output-relative path
-/// (a path never starts with `:`).
-pub(super) const SEEDED: &str = ":seeded";
+/// The prefix of the seed marker's key (module docs): never an output-relative path (a path
+/// never starts with `:`).
+const SEEDED: &str = ":seeded:";
 /// The prefix of a taking row's key (module docs).
 const TAKING: &str = ":taking:";
+
+/// The key of the seed marker of the folder whose `folder_key` is `folder`.
+pub(super) fn seeded_key(folder: &str) -> String {
+    format!("{SEEDED}{folder}")
+}
 
 /// The key of the taking row of the output-relative path `key`.
 pub(super) fn taking_key(key: &str) -> String {
@@ -73,10 +83,10 @@ impl SeenRow {
         }
     }
 
-    /// The first run's marker row.
-    pub(super) fn seeded() -> SeenRow {
+    /// The seed marker row of the folder whose `folder_key` is `folder`.
+    pub(super) fn seeded(folder: &str) -> SeenRow {
         SeenRow {
-            key: SEEDED.to_string(),
+            key: seeded_key(folder),
             size: 0,
             mtime: 0,
             file_id: None,
@@ -156,6 +166,26 @@ pub(super) async fn upsert(state: &StateDb, rows: Vec<SeenRow>) -> Result<(), St
                             .execute(params![taking_key(&row.key)])
                             .map_err(|e| sql(&e))?;
                     }
+                }
+            }
+            tx.commit().map_err(|e| sql(&e))
+        })
+        .await
+}
+
+/// Replaces every row of the table with `rows` (a seed, module docs), in one transaction.
+pub(super) async fn reseed(state: &StateDb, rows: Vec<SeenRow>) -> Result<(), StateError> {
+    state
+        .call(move |conn| {
+            let tx = conn.transaction().map_err(|e| sql(&e))?;
+            tx.execute("DELETE FROM inbox_seen", []).map_err(|e| sql(&e))?;
+            {
+                let mut stmt = tx
+                    .prepare("INSERT INTO inbox_seen (key, size, mtime, file_id) VALUES (?1, ?2, ?3, ?4)")
+                    .map_err(|e| sql(&e))?;
+                for row in &rows {
+                    stmt.execute(params![row.key, row.size, row.mtime, row.file_id])
+                        .map_err(|e| sql(&e))?;
                 }
             }
             tx.commit().map_err(|e| sql(&e))
