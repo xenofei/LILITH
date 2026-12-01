@@ -39,7 +39,7 @@ Keep the workspace under git, with LFS (or the configured VCS) for binaries. `.g
 
 Outside the workspace, the user-level file `%APPDATA%\LILITH\suite.toml` holds the user's spending caps (I10). It belongs to the user; agents read it and never write it.
 
-**Inbox entries** (plan 4b clarification: spec Appendix H). The suite copies each new file ComfyUI saves in an owned engine's `output` folder to `inbox/<import_id>/<name>` (`import_id` is `in_<16 hex>`), and records it in `inbox/<import_id>/inbox.json`:
+**Inbox entries** (plan 4b clarification: spec Appendix H). The suite copies each new file an owned ComfyUI saves in its output folder to `inbox/<import_id>/<name>` (`import_id` is `in_<16 hex>`), and records it in `inbox/<import_id>/inbox.json`:
 
 ```json
 {"import_id": "in_0123456789abcdef", "source": "comfyui_output", "name": "ComfyUI_00012_.png",
@@ -50,10 +50,13 @@ Outside the workspace, the user-level file `%APPDATA%\LILITH\suite.toml` holds t
 ```
 
 - `original` is the absolute path the file was found at. `sha256` is the copy's, and `null` for a refused file, which was never copied.
-- `metadata` is read only from the PNG's `prompt` text chunk; `seed` is an integer. `metadata_state` is `read`, `none` (not a PNG, or no `prompt` chunk), `too_large` or `unreadable`.
+- `metadata` is read only from the PNG's `prompt` text chunk; `seed` is an unsigned 64-bit integer (0 to 2^64−1), and a negative or fractional seed is left out. `metadata_state` is `read`, `none` (not a PNG, or no `prompt` chunk), `too_large` or `unreadable`.
 - `state` is `new`, `kept` or `dismissed`; `state_utc` is the time of its last change. `kept_as` (optional) is the ref `inbox.keep` imported it as.
 - `refused` (optional) says why the file was listed and not copied: `too_large` (over 1 GiB), `link` (a reparse point, never followed), `path_invalid` or `instruction_surface`.
-- A file is new when its output-relative name hasn't been seen, or when the file under a seen name is another one: another file id, or, where either has no file id, another size or last write.
+- A file is new when its output-relative name hasn't been seen, or when the file under a seen name is another one: another file id, or, where either has no file id, another size or last write. A file re-created under a seen name with a new file id is new, even with the same bytes. Only after a crash between an entry's `inbox.json` and its seen row is the entry adopted without a second listing; an `inbox_seen` row with the key `:taking:<path>`, written before `inbox.json`, records it.
+- The output folder is the one ComfyUI saves in: the last `--output-directory <dir>` in the engine's `extra_args`, else `<dir>\output` of the last `--base-directory <dir>`, else `<root>\output`. Both `--flag value` and `--flag=value` are read, with the exact flag names only, and a relative path is under the root. An output folder that is itself a link is resolved once, when the watch starts; links below it are refused as `link` and never followed.
+- Skipped, never inboxed: the suite's own job outputs (`lil_<16 hex>_*`) and OS metadata files (`Thumbs.db`, `desktop.ini`, `.DS_Store`, any case). A cloud-only placeholder is never read: it waits, unseen and with no entry, until it is on this machine.
+- The copy is staged from a handle the inbox opened and checked (`Store::stage_from_file`), never from the path: the open doesn't follow a link at the last component, the file is inside the output folder, it is the file the scan saw, and it isn't a cloud-only placeholder. At most the listed size is staged; a source that grew waits again. A file that keeps changing while it is read is given up after 20 tries in a row, and a file that fails after 5.
 - The name, the file and the metadata are untrusted data. `inbox.keep` imports the copy into an asset as untrusted, with trust source kind `inbox` (I5). Kept and dismissed entries go to the trash 30 days after `state_utc`.
 
 **Local data.** The suite keeps some per-workspace data outside the workspace, in its local data folder; none of it is committed or synced. The pick log, `picks.jsonl`, has one line per pick, reject or sign-off you make in Review (plan 4b clarification: spec Appendix H). A line's `recipe` is a ref, `sha256:<hex>`: the SHA-256 of the run's `recipe` as JSON (`serde_json::to_vec`). The recipe itself is kept once, at `picks\recipes\<hex>.json`; the write is atomic and skipped when the file is already there. A run with no recipe has `recipe: null` and no file.

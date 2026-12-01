@@ -12,10 +12,10 @@ Snapshot as of 2026-10-11. IDs, prices and deprecations change monthly; confirm 
 
 | Role | Model | API ID | Price per million tokens (input / output) | Notes |
 |---|---|---|---|---|
-| Orchestrator | Claude Opus 5.5 | `claude-opus-5-5` | $4 / $20 | 1M context, 128K output; default effort medium |
+| Orchestrator | Claude Fable 5.2 | `claude-fable-5-2` | $8 / $40 | 1M context, 128K output; start at effort high (price checked 2026-11-03) |
+| Hands-on implementation (subagents) | Claude Opus 5.5 | `claude-opus-5-5` | $4 / $20 | 1M context, 128K output; default effort medium |
 | Code, pipelines, rigging logic | Claude Sonnet 5.5 | `claude-sonnet-5-5` | $2 / $10 | |
 | Bulk QA, tagging, triage | Claude Haiku 5.5 | `claude-haiku-5-5` | $0.10 / $0.50 up to 100K input; $0.50 / $2.50 above | Batch API is 50% off |
-| Hardest long-horizon work | Claude Fable 5.1 | `claude-fable-5-1` | $10 / $50 | Only on request or after failed evals |
 | Restricted | Claude Mythos 5.1 | — | — | Project Glasswing participants only |
 
 - In Claude Code, subagents take the model aliases `opus`, `sonnet`, `haiku`, `fable` or `inherit`.

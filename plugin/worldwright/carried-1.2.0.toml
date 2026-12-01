@@ -1,7 +1,9 @@
 # The files carried from plugin 1.2.0 (owner question 2), one entry per file, with the
 # SHA-256 of the copy committed here. The 1.2.0 sources had LF line ends, and each copy is byte
-# for byte its source, except skills/manifest/SKILL.md, whose example hardware and author were
-# replaced by placeholders before publishing (the Task 20 copy list records each change).
+# for byte its source, except two files. skills/manifest/SKILL.md's example hardware and author
+# were replaced by placeholders before publishing (the Task 20 copy list records each change).
+# skills/models/SKILL.md's Claude roles table (A1) was updated on 2026-11-30 to name the
+# orchestrator model in use (owner decision).
 
 [[file]]
 path = "skills/engines/SKILL.md"
@@ -17,7 +19,7 @@ sha256 = "a9d30aec696c3370ff654edde106cef6b250cd136092ecb4f49c708119e61958"
 
 [[file]]
 path = "skills/models/SKILL.md"
-sha256 = "72788bb1969378845bfed97d68ea247e1c05b2f948b89fab87c58eeb6d945e39"
+sha256 = "6b37e9406dd53c7f60976732097331d8dac986e100869702f9f0111e6acf887e"
 
 [[file]]
 path = "skills/production/SKILL.md"
