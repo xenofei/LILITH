@@ -2,9 +2,10 @@
 //! "ComfyUI inbox"): a stable new file in an owned engine's `<root>\output` is copied to the
 //! default workspace's `inbox/` as untrusted, with its PNG metadata; the seen table, the
 //! refusals, the stability wait, the crashes after the copy and after the record, cloud-only
-//! files, a linked output folder, an output folder swapped or made again after the start, the
-//! seed of each folder, sources that grow while they are read, OS metadata files, an output
-//! folder that can't be listed, `inbox.keep`, `inbox.dismiss` and the retention.
+//! files, a linked output folder (or a linked parent), an output folder swapped or made again
+//! after the start or while it is listed, the seed of each folder, sources that grow while they
+//! are read, OS metadata files, an output folder that can't be listed, `inbox.keep`,
+//! `inbox.dismiss` and the retention.
 //!
 //! Every test that needs the watch first waits until `inbox.list`'s `watch.state` is `on`, then
 //! writes straight into the owned `lil-fake-comfyui` engine's `<root>\output`; nothing real is
@@ -50,6 +51,12 @@ const PROMPT: &str = r#"{
 // ---------------------------------------------------------------------------------------------
 // Helpers.
 // ---------------------------------------------------------------------------------------------
+
+/// Where the existing `path` really is: canonical, without `\\?\` (how the inbox names the
+/// output folder and its files).
+fn real(path: &Path) -> PathBuf {
+    lil_platform::paths::strip_verbatim(&std::fs::canonicalize(path).unwrap())
+}
 
 fn path_str(path: &Path) -> String {
     path.to_str().expect("a UTF-8 test path").to_string()
@@ -114,7 +121,8 @@ impl Rig {
         let env = TestEnv::new();
         let ws = env.copy_fixture_workspace("p4b");
         env.register_workspace(&ws, default);
-        let root = env.root().join("comfy-owned");
+        // Spelled as the inbox names its files (the output folder's true location).
+        let root = real(env.root()).join("comfy-owned");
         let output = root.join("output");
         std::fs::create_dir_all(&output).unwrap();
         lil_testkit::files::write_file(&root.join("main.py"), b"");
@@ -2001,7 +2009,7 @@ fn an_output_folder_that_cant_be_listed_seeds_nothing_until_it_can() {
     let list = ok(&mut pipe, "inbox.list", json!({}), None);
     assert_eq!(
         list["watch"]["folder"],
-        path_str(&renders).as_str(),
+        path_str(&real(&renders)).as_str(),
         "{list}"
     );
     assert!(seen_rows(&rig).contains_key("ComfyUI_00001_.png"));
@@ -2177,4 +2185,248 @@ fn a_file_replaced_by_the_same_bytes_after_a_crash_after_the_record_is_new() {
         Some(&Some(file_id(&path))),
         "{rows:?}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// A root swapped between the root check and the listing, a refused file reached through a
+// swapped root, an output folder named through a linked parent, and a refused link replaced
+// between a crash and the restart.
+// ---------------------------------------------------------------------------------------------
+
+/// An in-process core whose fail point `inbox.before_scan` swaps the rig's output folder for a
+/// junction to a folder outside once `trigger.txt` is in it, and which counts every open of a
+/// source to be hashed.
+struct SwapBeforeScan {
+    _core: lil_core::CoreThread,
+    swapped: Arc<std::sync::atomic::AtomicBool>,
+    opened: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl SwapBeforeScan {
+    #[allow(clippy::disallowed_methods)] // the fail point swaps the outside folder
+    fn start(rig: &Rig, elsewhere: &Path) -> SwapBeforeScan {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let base = CoreConfig::for_env(rig.env.env.clone()).expect("core config");
+        let swapped = Arc::new(AtomicBool::new(false));
+        let once = swapped.clone();
+        let (output, old, target) = (
+            rig.output.clone(),
+            rig.root.join("output_old"),
+            elsewhere.to_path_buf(),
+        );
+        base.failpoints.on(
+            "inbox.before_scan",
+            Box::new(move || {
+                if output.join("trigger.txt").exists() && !once.swap(true, SeqCst) {
+                    // The root check passed; the folder is swapped before it is listed.
+                    std::fs::rename(&output, &old)?;
+                    lil_platform::fs::create_junction(&output, &target)?;
+                }
+                Ok(())
+            }),
+        );
+        let opened = Arc::new(AtomicUsize::new(0));
+        let count = opened.clone();
+        base.failpoints.on(
+            "inbox.before_copy",
+            Box::new(move || {
+                count.fetch_add(1, SeqCst);
+                Ok(())
+            }),
+        );
+        SwapBeforeScan {
+            _core: in_process(base, 300),
+            swapped,
+            opened,
+        }
+    }
+
+    fn opened(&self) -> usize {
+        self.opened.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Arms the swap with a change in the folder (the next pass rescans; it is renamed with
+    /// the folder), and waits for the swap and for the new folder's seed (its seen row of
+    /// `seeded`).
+    fn swap(&self, rig: &Rig, seeded: &str) {
+        use std::sync::atomic::Ordering::SeqCst;
+        rig.write_output("trigger.txt", b"x");
+        poll("the swap", || self.swapped.load(SeqCst).then_some(()));
+        poll("the new folder seeded", || {
+            seen_rows(rig).contains_key(seeded).then_some(())
+        });
+    }
+}
+
+#[test] // spec: CORE-179, ARCH-060
+fn an_output_folder_swapped_between_the_root_check_and_the_listing_gives_nothing_an_entry() {
+    let rig = Rig::new(true);
+    // The folder swapped in holds a link, an instruction-file name, a file over 1 GiB and a
+    // plain file.
+    let elsewhere = rig.env.root().join("elsewhere");
+    let far = rig.env.root().join("far");
+    lil_testkit::files::write_file(&far.join("x.png"), &comfy_png(7));
+    lil_testkit::files::write_file(&elsewhere.join("AGENTS.md"), b"# notes\n");
+    lil_testkit::files::write_file(&elsewhere.join("zz_secret.png"), &comfy_png(99));
+    sized_file(&elsewhere.join("big.bin"), (1 << 30) + 1);
+    #[allow(clippy::disallowed_methods)] // the test makes the outside link
+    lil_platform::fs::create_junction(&elsewhere.join("alink"), &far).unwrap();
+    let core = SwapBeforeScan::start(&rig, &elsewhere);
+    let mut pipe = rig.session(true);
+    start_engine(&mut pipe);
+    until_on(&mut pipe);
+    rig.write_output("ComfyUI_00001_.png", &comfy_png(10));
+    until_listed(&mut pipe, "ComfyUI_00001_.png");
+    let before = core.opened();
+    // The rescan's root check passes, the root is swapped, the folder is listed: the check
+    // after the listing drops it, and the watch starts again on the new folder, seeded.
+    core.swap(&rig, "AGENTS.md");
+    until_on(&mut pipe);
+    lil_testkit::files::write_file(&elsewhere.join("ComfyUI_barrier_.png"), &comfy_png(1));
+    until_listed(&mut pipe, "ComfyUI_barrier_.png");
+    let all = entries(&mut pipe);
+    for name in ["alink", "AGENTS.md", "big.bin", "zz_secret.png"] {
+        assert!(named(&all, name).is_empty(), "{name}: {all:?}");
+    }
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert_eq!(core.opened(), before + 1, "only the barrier was opened");
+    assert_eq!(watch_state(&mut pipe), "on");
+}
+
+#[test] // spec: CORE-179, ARCH-060
+fn a_file_listed_from_a_root_swapped_before_the_listing_is_never_opened() {
+    let rig = Rig::new(true);
+    // Only a plain file outside: nothing but the check after the listing keeps it from being
+    // opened once its stability wait is over.
+    let elsewhere = rig.env.root().join("elsewhere");
+    lil_testkit::files::write_file(&elsewhere.join("secret.png"), &comfy_png(99));
+    let core = SwapBeforeScan::start(&rig, &elsewhere);
+    let mut pipe = rig.session(true);
+    start_engine(&mut pipe);
+    until_on(&mut pipe);
+    rig.write_output("ComfyUI_00001_.png", &comfy_png(10));
+    until_listed(&mut pipe, "ComfyUI_00001_.png");
+    let before = core.opened();
+    core.swap(&rig, "secret.png");
+    until_on(&mut pipe);
+    // Several stability waits later, nothing has been opened since the swap.
+    std::thread::sleep(QUIET);
+    assert_eq!(core.opened(), before, "a file from outside was opened");
+    assert!(named(&entries(&mut pipe), "secret.png").is_empty());
+    assert_eq!(watch_state(&mut pipe), "on");
+}
+
+#[test] // spec: CORE-179, ARCH-060
+fn a_refused_file_reached_through_a_swapped_root_gets_no_entry() {
+    let rig = Rig::new(true);
+    let elsewhere = rig.env.root().join("elsewhere");
+    lil_testkit::files::write_file(&elsewhere.join("AGENTS.md"), b"# notes\n");
+    // A long stability wait: the root is swapped while the file waits, and nothing rescans
+    // before it is taken (renaming the watched folder itself raises no change).
+    let base = CoreConfig::for_env(rig.env.env.clone()).expect("core config");
+    let _core = in_process(base, 3000);
+    let mut pipe = rig.session(true);
+    start_engine(&mut pipe);
+    until_on(&mut pipe);
+    // The same file under both names (a hard link): reached through the swapped root, it is
+    // still the file listed, so it stays stable, but its path leads outside.
+    #[allow(clippy::disallowed_methods)] // the test makes the outside program's file
+    std::fs::hard_link(elsewhere.join("AGENTS.md"), rig.output.join("AGENTS.md")).unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    #[allow(clippy::disallowed_methods)] // the test swaps the outside folder
+    {
+        std::fs::rename(&rig.output, rig.root.join("output_old")).unwrap();
+        lil_platform::fs::create_junction(&rig.output, &elsewhere).unwrap();
+    }
+    // Its wait over, the look before its refused entry finds it outside: the watch starts
+    // again on the new folder, which seeds it.
+    poll("the new folder seeded", || {
+        seen_rows(&rig).contains_key("AGENTS.md").then_some(())
+    });
+    until_on(&mut pipe);
+    lil_testkit::files::write_file(&elsewhere.join("ComfyUI_barrier_.png"), &comfy_png(1));
+    until_listed(&mut pipe, "ComfyUI_barrier_.png");
+    let all = entries(&mut pipe);
+    assert!(named(&all, "AGENTS.md").is_empty(), "{all:?}");
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(watch_state(&mut pipe), "on");
+}
+
+#[test] // spec: CORE-179
+fn an_output_folder_named_through_a_linked_parent_is_listed_at_its_true_location() {
+    let rig = Rig::new(true);
+    // `--output-directory <outer>\out`, where `outer` is a junction to `target`.
+    let target = rig.env.root().join("target");
+    let outer = rig.env.root().join("outer");
+    #[allow(clippy::disallowed_methods)] // the test makes the outside program's folders
+    {
+        std::fs::create_dir_all(target.join("out")).unwrap();
+        lil_platform::fs::create_junction(&outer, &target).unwrap();
+    }
+    rig.own(&format!(
+        "extra_args = ['--output-directory', '{}']\n",
+        path_str(&outer.join("out"))
+    ));
+    let (_core, mut pipe) = rig.start();
+    let kept = real(&target.join("out"));
+    let list = ok(&mut pipe, "inbox.list", json!({}), None);
+    assert_eq!(list["watch"]["folder"], path_str(&kept).as_str(), "{list}");
+    let bytes = comfy_png(40);
+    lil_testkit::files::write_file(&target.join("out").join("ComfyUI_00001_.png"), &bytes);
+    let entry = until_listed(&mut pipe, "ComfyUI_00001_.png");
+    assert_eq!(entry["sha256"], sha256_bytes(&bytes).as_str(), "{entry}");
+    assert_eq!(
+        entry["original"],
+        path_str(&kept.join("ComfyUI_00001_.png")).as_str(),
+        "{entry}"
+    );
+}
+
+#[test] // spec: CORE-179, ARCH-060
+fn a_refused_link_replaced_after_a_crash_after_the_record_is_new() {
+    let rig = Rig::new(true);
+    let elsewhere = rig.env.root().join("elsewhere");
+    lil_testkit::files::write_file(&elsewhere.join("secret.png"), &comfy_png(5));
+    let linked = rig.output.join("linked");
+    let failpoints = lil_testkit::failpoints::spec(&[("inbox.after_record", "abort")]);
+    {
+        let mut core = rig.core(&[("LIL_TEST_FAILPOINTS", &failpoints)]);
+        let mut pipe = rig.session(true);
+        start_engine(&mut pipe);
+        until_on(&mut pipe);
+        #[allow(clippy::disallowed_methods)] // the test makes the outside link
+        lil_platform::fs::create_junction(&linked, &elsewhere).unwrap();
+        assert!(
+            core.wait_exit(DEADLINE).is_some(),
+            "the fail point ends the core"
+        );
+    }
+    let folders = rig.inbox_folders();
+    assert_eq!(folders.len(), 1, "{folders:?}");
+    assert!(seen_rows(&rig).contains_key(":taking:linked"));
+    // Before the restart, the link is replaced by another one under the same name: its last
+    // write differs, so the taking row doesn't name it.
+    let first = lil_platform::fs::identity(&linked).unwrap().last_write;
+    std::thread::sleep(Duration::from_millis(50));
+    #[allow(clippy::disallowed_methods)] // the test replaces the outside link
+    {
+        std::fs::remove_dir(&linked).unwrap();
+        lil_platform::fs::create_junction(&linked, &elsewhere).unwrap();
+    }
+    assert_ne!(
+        lil_platform::fs::identity(&linked).unwrap().last_write,
+        first,
+        "another link under the name"
+    );
+
+    rig.own("");
+    let (_core, mut pipe) = rig.start();
+    rig.write_output("ComfyUI_00001_.png", &comfy_png(50));
+    until_listed(&mut pipe, "ComfyUI_00001_.png");
+    std::thread::sleep(QUIET);
+    let all = entries(&mut pipe);
+    let named = named(&all, "linked");
+    assert_eq!(named.len(), 2, "the replacement is new: {all:?}");
+    assert!(named.iter().all(|e| e["refused"] == "link"), "{all:?}");
+    assert!(named.iter().any(|e| id_of(e) == folders[0]), "{all:?}");
 }

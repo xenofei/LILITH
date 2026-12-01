@@ -48,6 +48,8 @@ pub const NAMES: &[&str] = &[
     "inbox.after_stage",
     // After the inbox wrote a new entry's `inbox.json`, before the file's seen row.
     "inbox.after_record",
+    // After a rescan's check of the inbox's output folder, before it lists the folder.
+    "inbox.before_scan",
 ];
 
 /// Every fail point action, a closed list.
@@ -94,7 +96,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (29, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (30, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

@@ -74,8 +74,9 @@ pub(super) async fn run(inbox: Arc<Inbox>, stop: CancellationToken) {
                         match Watching::start(open, folder.clone()).await {
                             Ok(w) => {
                                 retry = StartRetry::default();
+                                let kept = w.root.folder.clone();
                                 watching = Some(w);
-                                inbox.set_watch(WatchState::On, Some(&folder));
+                                inbox.set_watch(WatchState::On, Some(&kept));
                             }
                             Err(why) => {
                                 if retry.failed(&key, &why, Instant::now()) {
@@ -210,9 +211,10 @@ struct Watching {
     open: Arc<OpenWorkspace>,
     /// The output folder as the engine names it.
     configured: PathBuf,
-    /// What is listed and watched: `configured` resolved once at the start
-    /// ([`resolve_output`]); the copy's containment checks are made against its canonical
-    /// path, and each scan first checks that it is still the folder ([`OutputRoot::unchanged`]).
+    /// What is listed, watched and named: `configured` resolved once at the start
+    /// ([`resolve_output`]), its canonical path once it exists; the copy's containment checks
+    /// are made against it, and each scan is checked before and after it lists the folder
+    /// ([`OutputRoot::unchanged`]).
     root: OutputRoot,
     watch: Option<OutputWatch>,
     changes: Option<UnboundedReceiver<DirChange>>,
@@ -325,6 +327,17 @@ impl Watching {
                 .map_err(|e| format!("the output folder can't be resolved: {e}"))?
         };
         let files = scan(&root.folder, seen.clone()).await?;
+        // A folder swapped while it was listed: nothing listed is used, and the start is tried
+        // again.
+        let still = {
+            let (root, configured) = (root.clone(), configured.clone());
+            tokio::task::spawn_blocking(move || root.unchanged(&configured))
+                .await
+                .unwrap_or(false)
+        };
+        if !still {
+            return Err("the output folder changed while it was listed".to_string());
+        }
         let (watch, changes) = match OutputWatch::start(&root.folder) {
             Ok((watch, rx)) => (Some(watch), Some(rx)),
             Err(e) => {
@@ -460,8 +473,8 @@ impl Watching {
 
     /// A rescan when one is due or [`RESCAN`] has passed, then every pending file whose wait is
     /// over. False when the output folder changed (module docs of [`super`]): checked before
-    /// each scan, and when a file turns out to lie outside it; nothing more is opened then, and
-    /// the caller drops this watch.
+    /// and after each scan, and when a file turns out to lie outside it; nothing more is
+    /// opened then, and the caller drops this watch.
     async fn pass(&mut self, inbox: &Inbox) -> bool {
         // The entries the retention moved to the trash are forgotten.
         let retired = inbox.take_retired();
@@ -483,7 +496,13 @@ impl Watching {
                 self.watch = Some(watch);
                 self.changes = Some(rx);
             }
-            match scan(&self.root.folder, self.seen.clone()).await {
+            let listed = match self.open.store.failpoints().hit("inbox.before_scan") {
+                Ok(()) => scan(&self.root.folder, self.seen.clone()).await,
+                Err(e) => Err(format!("fail point inbox.before_scan: {e}")),
+            };
+            match listed {
+                // The folder swapped while it was listed: nothing listed is considered.
+                Ok(_) if !self.root_unchanged().await => return false,
                 Ok(files) => {
                     let refresh = self.consider(files);
                     self.remember(refresh).await;
@@ -600,6 +619,11 @@ impl Watching {
         let name = name_of(&file.rel).to_string();
         let import_id = store.ids().id("in");
         let mut refused = refusal(file, &name, &import_id);
+        // A refused entry is written without opening the file: an attribute-only look first
+        // says it is still inside the output folder (one swapped while it was listed is not).
+        if refused.is_some() {
+            still_inside(&self.root.folder, file).await?;
+        }
         // The bytes, read only through a checked handle (the copy, module docs of [`super`]),
         // which the staging then copies from.
         let mut sha256 = None;
@@ -608,7 +632,7 @@ impl Watching {
             if let Err(e) = store.failpoints().hit("inbox.before_copy") {
                 return Err(Retry::Failed(format!("fail point inbox.before_copy: {e}")));
             }
-            match checked_hash(&self.root.canonical, file).await? {
+            match checked_hash(&self.root.folder, file).await? {
                 Some((hash, handle)) => {
                     sha256 = Some(hash);
                     source = Some(handle);
@@ -649,16 +673,7 @@ impl Watching {
                 handle: source,
                 sha256: &sha256,
             };
-            match copy(
-                &store,
-                &self.root.canonical,
-                checked,
-                &name,
-                &rel,
-                &import_id,
-            )
-            .await
-            {
+            match copy(&store, &self.root.folder, checked, &name, &rel, &import_id).await {
                 Ok(()) => {
                     let (metadata, state) = read_metadata(rel.abs(store.root())).await;
                     entry.sha256 = Some(sha256.clone());
@@ -801,6 +816,26 @@ async fn checked_hash(
         Ok(Ok(Some(_))) => Err(Retry::Changed),
         Ok(Ok(None)) => Ok(None),
         Ok(Err(retry)) => Err(retry),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Retry::Gone),
+        Err(e) => Err(Retry::Failed(e.to_string())),
+    }
+}
+
+/// Whether the listed `file` still lies inside `root` (the kept folder), by an attribute-only
+/// look at its path that reads no data and never follows a link at its last component
+/// (`lil_platform::fs::identity_and_place`): [`Retry::Outside`] when its final path isn't under
+/// `root`, [`Retry::Gone`] when nothing is there.
+async fn still_inside(root: &Path, file: &OutputFile) -> Result<(), Retry> {
+    let (root, path) = (root.to_path_buf(), file.path.clone());
+    let looked = tokio::task::spawn_blocking(move || {
+        lil_platform::fs::identity_and_place(&path)
+            .map(|(_, place)| lil_platform::paths::relative_under(&root, &place).is_some())
+    })
+    .await
+    .map_err(|e| Retry::Failed(e.to_string()))?;
+    match looked {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Retry::Outside),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Retry::Gone),
         Err(e) => Err(Retry::Failed(e.to_string())),
     }

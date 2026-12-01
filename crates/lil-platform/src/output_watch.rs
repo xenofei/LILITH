@@ -25,9 +25,11 @@
 //!   up to the cloud provider).
 //! - [`resolve_output`] gives the folder to list and watch ([`OutputRoot`]): an output folder
 //!   that is itself a link (moved to another drive with a junction, say) is resolved once to
-//!   its final target; links below it are still listed as links and never followed. Its
-//!   identity and canonical path are kept: [`OutputRoot::unchanged`] tells whether the folder
-//!   at its path is still that directory and the configured folder still resolves to it.
+//!   its final target; links below it are still listed as links and never followed. The folder
+//!   kept is its canonical path (every link on the way resolved, so no link above it is walked
+//!   and a file's path is its true location), with its identity: [`OutputRoot::unchanged`]
+//!   tells whether the folder at that path is still that directory and the configured folder
+//!   still resolves to it.
 //! - [`OutputWatch`] is a `ReadDirectoryChangesW` watch of the folder ([`DirWatcher`]): its
 //!   changes only say that the folder should be scanned again. It refuses a folder that is
 //!   itself a reparse point, so the caller watches the resolved folder. The caller rescans on a
@@ -219,7 +221,7 @@ fn looked(inside: bool, now: &FileIdentity) -> Option<Source> {
 }
 
 /// Opens the listed `file` for reading (module docs). `root` is the output folder's canonical
-/// path as the watch kept it ([`OutputRoot::canonical`]); it is never canonicalised again. An
+/// path as the watch kept it ([`OutputRoot::folder`]); it is never canonicalised again. An
 /// attribute-only open looks first: outside when its final path isn't under `root`, refused
 /// when it isn't a plain file, cloud-only when its attributes mark a placeholder. Only then is
 /// the file opened for reading, and the handle is checked the same way (no byte is read
@@ -271,13 +273,12 @@ pub fn being_written(path: &Path) -> bool {
 /// The output folder as a watch resolved it at its start ([`resolve_output`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputRoot {
-    /// What is listed and watched: the configured folder, or its final target when it is
-    /// itself a link.
+    /// What is listed, watched and named: where the configured folder (or its final target,
+    /// when it is itself a link) really is, every link on the way resolved
+    /// ([`crate::fs::final_path`] of the same open that read `identity`); the configured
+    /// spelling while it doesn't exist. What [`open_source`] compares a file's final path
+    /// with, never canonicalised again.
     pub folder: PathBuf,
-    /// Where `folder` really is ([`crate::fs::final_path`] of the same open that read
-    /// `identity`; `folder` itself when it doesn't exist): what [`open_source`] compares a
-    /// file's final path with, never canonicalised again.
-    pub canonical: PathBuf,
     /// [`folder_key`] of `folder`: how folders are compared.
     pub key: String,
     /// The folder's identity (its volume and file id); `None` when it didn't exist.
@@ -310,8 +311,9 @@ impl OutputRoot {
 
 /// The folder to list and watch for the configured output folder `configured` (module docs):
 /// its final target when `configured` is itself a reparse point, once, with every link on the
-/// way followed; `configured` itself otherwise. Its identity and canonical path come from one
-/// attribute-only open; a folder that doesn't exist (yet) has neither.
+/// way followed; `configured` itself otherwise. The folder kept is its canonical path, read
+/// with its identity through one attribute-only open; a folder that doesn't exist (yet) has
+/// neither, and keeps the configured spelling.
 ///
 /// # Errors
 /// The folder is a link whose target can't be reached (it is never read through one), or it
@@ -323,7 +325,7 @@ pub fn resolve_output(configured: &Path) -> io::Result<OutputRoot> {
         }
         _ => configured.to_path_buf(),
     };
-    let (identity, canonical) = match identity_and_place(&folder) {
+    let (identity, place) = match identity_and_place(&folder) {
         Ok((id, _)) if id.attributes & REPARSE_POINT != 0 => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -336,8 +338,7 @@ pub fn resolve_output(configured: &Path) -> io::Result<OutputRoot> {
     };
     Ok(OutputRoot {
         key: folder_key(&folder),
-        folder,
-        canonical,
+        folder: place,
         identity,
     })
 }
@@ -452,7 +453,7 @@ mod tests {
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(out.join("sub").join("x.png"), b"inside").unwrap();
         std::fs::write(elsewhere.join("x.png"), b"outside").unwrap();
-        let kept = resolve_output(&out).unwrap().canonical;
+        let kept = resolve_output(&out).unwrap().folder;
         let found = scan_output(&out, |_| true).unwrap();
         let file = found.iter().find(|f| f.rel == "sub/x.png").unwrap().clone();
         (dir, out, kept, elsewhere, file)
@@ -595,7 +596,6 @@ mod tests {
         let real = crate::paths::strip_verbatim(&std::fs::canonicalize(&target).unwrap());
         let resolved = resolve_output(&out).unwrap();
         assert_eq!(resolved.folder, real);
-        assert_eq!(resolved.canonical, real);
         assert_eq!(resolved.key, folder_key(&target));
         assert_eq!(
             resolved.identity.map(|id| id.file_id),
@@ -607,8 +607,8 @@ mod tests {
         let found = scan_output(&resolved.folder, |_| true).unwrap();
         let rels: Vec<(&str, bool)> = found.iter().map(|f| (f.rel.as_str(), f.link)).collect();
         assert_eq!(rels, [("a.png", false), ("inner", true)]);
-        // A plain folder, and one that doesn't exist yet, are themselves.
-        assert_eq!(resolve_output(&target).unwrap().folder, target);
+        // A plain folder is its canonical path; one that doesn't exist yet is as given.
+        assert_eq!(resolve_output(&target).unwrap().folder, real);
         let missing = dir.path().join("missing");
         let none = resolve_output(&missing).unwrap();
         assert_eq!((none.folder, none.identity), (missing, None));

@@ -27,15 +27,18 @@
 //!   new.
 //!
 //! The folder is the one the owned ComfyUI saves in (`server` reads its `extra_args`). An
-//! output folder that is itself a link is resolved once, at the start, to its final target,
-//! which is listed and watched; links below it are still refused. The start keeps the
-//! resolved folder's identity (volume and file id) and its canonical path, which the copy's
-//! containment checks compare a handle's final path with (the folder is never canonicalised
-//! again). Before each scan, and when a file's path turns out to lead outside it, the watch
-//! checks that the folder at that path is still that directory, not a reparse point, and
-//! that the configured folder still resolves to it; if not (a folder swapped for a link,
-//! deleted and made again, or configured elsewhere), the watch and its pending files are
-//! dropped, nothing more is opened, and it starts again at once through the start above. A
+//! output folder that is itself a link is resolved once, at the start, to its final target;
+//! links below it are still refused. The start keeps the resolved folder's canonical path
+//! (every link on the way resolved) and its identity (volume and file id). That path is what
+//! is listed and watched, what `watch.folder` and each entry's `original` name, and what the
+//! copy's containment checks compare a final path with (it is never canonicalised again); a
+//! folder that doesn't exist yet keeps the configured spelling until it does. Before and
+//! after each scan (the start's included), and when a file's path turns out to lead outside
+//! it, the watch checks that the folder at that path is still that directory, not a reparse
+//! point, and that the configured folder still resolves to it; if not (a folder swapped for
+//! a link, deleted and made again, or configured elsewhere), the watch and its pending files
+//! are dropped, nothing listed is used and nothing more is opened, and it starts again at
+//! once through the start above. A
 //! folder that doesn't exist (yet) seeds empty (and its appearance is such a change); one
 //! that can't be resolved (a link whose target is gone) or listed for another reason seeds
 //! nothing, and the start is tried again after 1 s, then twice as long after each failure,
@@ -73,7 +76,9 @@
 //! written as [`Writer::Other`](crate::store::Writer)). After the staging, the source is
 //! checked the same way again and the staged copy's hash must equal the handle's. A source
 //! refused at a check (a reparse point at its path) is discarded with nothing copied and
-//! listed as refused `link`. One whose path leads outside the output folder (a folder on the
+//! listed as refused `link`. A file refused without being opened (a link, a file too large,
+//! an instruction-file or invalid name) is first looked at through an attribute-only open:
+//! its entry is written only when its final path is inside the output folder. One whose path leads outside the output folder (a folder on the
 //! way, or the folder itself, swapped for a link) is never hashed, copied or given an entry:
 //! it is gone, and the folder itself is checked (above). One that is gone (missing, or
 //! another file than the scan's, as when a save replaced it) isn't listed: the folder is
