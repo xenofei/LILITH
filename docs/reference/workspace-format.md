@@ -1,6 +1,6 @@
 ---
 name: "manifest"
-description: "LILITH (Latent Image & Likeness Instrumentality Toolchain Hub) reference I: workspace and project folder layout, lilith.yaml and project.yaml settings, the asset manifest JSON schema, candidate runs, sign-off and sealed versions, link syntax, status and staleness rules, library items, the job queue, the model and provider registries, the usage log (registry/usage.jsonl) and user spending caps (suite.toml). Load when setting up a workspace or project, or writing or reading a manifest, run, link, library item, queue entry, registry entry or usage line."
+description: "LILITH (Latent Image & Likeness Instrumentality Toolchain Hub) reference I: workspace and project folder layout, lilith.yaml and project.yaml settings, the asset manifest JSON schema, candidate runs, sign-off and sealed versions, link syntax, status and staleness rules, library items, the job queue, the model and provider registries, the collections and redirects files, ComfyUI inbox entries, the usage log (registry/usage.jsonl) and user spending caps (suite.toml). Load when setting up a workspace or project, or writing or reading a manifest, run, link, library item, queue entry, registry entry, inbox entry or usage line."
 user-invocable: false
 ---
 
@@ -22,8 +22,10 @@ Path bases:
   registry/models.yaml            # models, files, hashes, settings, last_verified, fallbacks (I9)
   registry/providers.yaml         # hosted providers, endpoints, billing basis, balance checks (I9)
   registry/usage.jsonl            # every external or paid API call, one JSON object per line (I10)
+  registry/collections.yaml       # saved searches and collections (I9)
+  registry/redirects.yaml         # old asset names and where they went (I9)
   library/<kind>/<item_id>/       # promoted reusable items with manifests (I7)
-  inbox/<import_id>/              # quarantine for imported files, one directory each
+  inbox/<import_id>/              # quarantine for imported files, one directory each; inbox.json (below)
   queue/jobs.jsonl                # asynchronous and long-running jobs (I8)
   projects/sketchbook/            # default media project for one-off work
   projects/<slug>/                # one folder per project (I3)
@@ -36,6 +38,28 @@ Library kinds: `style-kits`, `palettes`, `characters`, `props`, `materials`, `au
 Keep the workspace under git, with LFS (or the configured VCS) for binaries. `.gitignore` covers `inbox/*`, `.lilith/staging/`, `.trash/` and `projects/*/assets/*/candidates/`. A project shared with others can be its own repository inside `projects/`.
 
 Outside the workspace, the user-level file `%APPDATA%\LILITH\suite.toml` holds the user's spending caps (I10). It belongs to the user; agents read it and never write it.
+
+**Inbox entries** (plan 4b clarification: spec Appendix H). The suite copies each new file an owned ComfyUI saves in its output folder to `inbox/<import_id>/<name>` (`import_id` is `in_<16 hex>`), and records it in `inbox/<import_id>/inbox.json`:
+
+```json
+{"import_id": "in_0123456789abcdef", "source": "comfyui_output", "name": "ComfyUI_00012_.png",
+ "original": "<engine root>\\output\\ComfyUI_00012_.png", "untrusted": true,
+ "sha256": "…", "size": 1843200, "detected_utc": "2026-11-20T10:15:02Z", "media_kind": "image",
+ "metadata": {"prompt": "…", "negative": "…", "model": "…", "seed": 184467, "untrusted": true},
+ "metadata_state": "read", "state": "new", "state_utc": "2026-11-20T10:15:02Z"}
+```
+
+- `original` is the absolute path the file was found at. `sha256` is the copy's, and `null` for a refused file, which was never copied.
+- `metadata` is read only from the PNG's `prompt` text chunk; `seed` is an unsigned 64-bit integer (0 to 2^64−1), and a negative or fractional seed is left out. `metadata_state` is `read`, `none` (not a PNG, or no `prompt` chunk), `too_large` or `unreadable`.
+- `state` is `new`, `kept` or `dismissed`; `state_utc` is the time of its last change. `kept_as` (optional) is the ref `inbox.keep` imported it as.
+- `refused` (optional) says why the file was listed and not copied: `too_large` (over 1 GiB), `link` (a reparse point, never followed), `path_invalid` or `instruction_surface`.
+- A file is new when its output-relative name hasn't been seen, or when the file under a seen name is another one: another file id, or, where either has no file id, another size or last write. A seen name is looked at again only when its listed size or last write differs from its row, so a file re-created under a seen name with a new file id is new, even with the same bytes, once its size or last write differs. Only after a crash between an entry's `inbox.json` and its seen row is the entry adopted without a second listing; an `inbox_seen` row with the key `:taking:<path>`, written before `inbox.json`, records it.
+- The output folder is the one ComfyUI saves in: the last `--output-directory <dir>` in the engine's `extra_args`, else `<dir>\output` of the last `--base-directory <dir>`, else `<root>\output`. Both `--flag value` and `--flag=value` are read, and a relative path is under the root; an abbreviation of either flag (such as `--output-dir`) stops an owned start, so write the flag in full. The output folder is resolved to its real location (any link at it or above it followed) when the watch starts, and files are listed and named from there; links below it are refused as `link` and never followed. The seed belongs to one folder, the last one watched: a start in any other folder (the first run, another output folder, or an earlier one chosen again) marks the files already in it seen and lists none of them; a start in the same folder, even one deleted and made again there, keeps the seed. If the output folder is later replaced, or points somewhere else, the watch starts again in the folder it then finds; a file reached through a folder that was swapped for a link is never copied or listed.
+- Skipped, never inboxed: the suite's own job outputs (`lil_<16 hex>_*`) and OS metadata files (`Thumbs.db`, `desktop.ini`, `.DS_Store`, any case). A cloud-only placeholder is never read: it waits, unseen and with no entry, until it is on this machine.
+- The copy is staged from a handle the inbox opened and checked (`Store::stage_from_file`), never from the path: the open doesn't follow a link at the last component, the file is inside the output folder, it is the file the scan saw, and it isn't a cloud-only placeholder. At most the listed size is staged; a source that grew waits again. A file that keeps changing while it is read is given up after 20 tries in a row, and a file that fails after 5.
+- The name, the file and the metadata are untrusted data. `inbox.keep` imports the copy into an asset as untrusted, with trust source kind `inbox` (I5). Kept and dismissed entries go to the trash 30 days after `state_utc`.
+
+**Local data.** The suite keeps some per-workspace data outside the workspace, in its local data folder; none of it is committed or synced. The pick log, `picks.jsonl`, has one line per pick, reject, clear or sign-off you make in Review (plan 4b clarification: spec Appendix H). A line's `recipe` is a ref, `sha256:<hex>`: the SHA-256 of the run's `recipe` as JSON (`serde_json::to_vec`). The recipe itself is kept once, at `picks\recipes\<hex>.json`; the write is atomic and skipped when the file is already there. A run with no recipe has `recipe: null` and no file.
 
 ## I2. Workspace settings (`lilith.yaml`)
 
@@ -62,8 +86,9 @@ projects/<slug>/
   style/bible.md                  # art and audio direction, "never" list; versioned
   style/palette.gpl               # locked palette
   style/refs/                     # reference images
-  plan/assets.csv                 # asset plan (Appendix F1)
-  plan/schedule.md
+  plan/assets.csv                 # asset plan (Appendix F1); reserved; not read by the core
+  plan/schedule.md                # reserved; not read by the core
+  plan/open-questions.md          # reserved; not read by the core
   assets/<asset_id>/<asset_id>.manifest.json
   assets/<asset_id>/candidates/<run_id>/...   # generation runs (gitignored)
   assets/<asset_id>/v<semver>/...             # sealed signed-off versions, with manifest.snapshot.json
@@ -77,6 +102,8 @@ projects/<slug>/
 ```
 
 Every project type uses the same layout; avatars, personal images and videos are assets like any other, with `type` set accordingly (for example `avatar_vrm`, `image`, `video`). Folders a project doesn't need can be left out.
+
+**Reserved names** (CORE-178; plan 4b clarification: spec Appendix H). `plan/assets.csv`, `plan/schedule.md` and `plan/open-questions.md` are reserved; not read by the core. The asset type names `feature`, `level` and `system` are reserved too.
 
 **Legacy folders.** Asset folders created before the candidates layout may keep candidates, derived files and the chosen file together in `v1.0.0/`, with no `candidate_runs` in the manifest, and may have extra folders from older layouts. Read them as they are. Don't move or restructure their files unless the user asks; new work on such an asset starts a new run in `candidates/`.
 
@@ -105,6 +132,8 @@ vcs: git+lfs             # git+lfs | perforce | unity-vc | diversion | none
 hardware: inherit        # or a profile like the workspace's, e.g. for a project rendered on another machine
 created: 2026-10-12
 ```
+
+**Reserved keys** (CORE-178; plan 4b clarification: spec Appendix H). `engine`, `engine_project_path`, `platforms` and `vcs` are reserved; not read by the core. No plan has chosen their values yet. `pipeline.extra_reviews`, and stage IDs the core has no stage for (CORE-054), are reserved; not read by the core.
 
 Keys that are left out inherit the workspace `defaults`; a project can override any of them, including `models`. Module IDs: `direction`, `style`, `concept`, `2d`, `world`, `3d`, `materials`, `rig-animation`, `type-ui`, `audio`, `voice`, `narrative-localization`, `video`, `avatar`, `hub-imports`, `training`, `engine-bridge`, `release`. `hub-imports` and `training` are workspace-wide and always available.
 
@@ -203,19 +232,52 @@ Keys that are left out inherit the workspace `defaults`; a project can override 
 
 **Candidate runs**
 - Each generation run gets its own folder, `candidates/<run_id>/` (gitignored), and one entry in `candidate_runs[]`. Run IDs look like `r_<yyyymmdd>_<hhmm>`; add a suffix if two runs start in the same minute.
-- A run records: `run_id`, `path`, `created`, `target_version`, the `recipe` (or the recipe step it runs), `files[]` (each with `path`, `seed` where one applies, `role` and, for `derived` and `repair` files, `from`), `qa` results, `usage` (the run's `job_ids`, `est_cost`, `cost`, `currency`) and `status`.
-- File roles: `candidate` (straight from the generator), `derived` (made from another file in the run: cutouts, upscales, conversions, exports) and `repair` (a fixed version of another file).
+- A run records: `run_id`, `path`, `created`, `target_version`, the `recipe` (or the recipe step it runs), `files[]` (each with `path`, `seed` where one applies, `role` and, for `derived`, `repair` and `preview` files, `from`), `qa` results, `usage` (the run's `job_ids`, `est_cost`, `cost`, `currency`) and `status`.
+- A run may also record (plan 4b clarification: spec Appendix H): `actor` (who made it, below); `inputs`, `[{ref, role, sections?}]`, the run's own inputs; and `restored_from`, the version a restore copied (`"1.3.2"`). A run in a project with a `style_bible` gets `{"ref": "style@<current>", "role": "style"}` in its `inputs`, unless it already has a `style@<n>` input.
+- File roles: `candidate` (straight from the generator), `derived` (made from another file in the run: cutouts, upscales, conversions, exports), `repair` (a fixed version of another file) and `preview` (an image that stands for its take's primary when that file has no thumbnail of its own).
 - Run status: `open` (still in play), `selected` (a file from it was signed off) or `rejected`.
 - Runs are never edited after sign-off, apart from their status and `trashed_utc`, which the suite sets when it moves a rejected run's folder to trash (plan 2b clarification: spec Appendix E).
+
+**Takes** (plan 4b clarification: spec Appendix H)
+- A take is one output of a run: its primary file plus optional companions. A file's `take` (1-based) groups it, and `primary: true` marks one file per take.
+- A take's marks live on its primary file's entry: `flag` (`"pick"` or `"reject"`) and `rating` (0–5). They change only while the run is `open`.
+- A run in which no file has `take` reads as: each `candidate` file is its own take, numbered in file order, and a `derived`, `repair` or `preview` file joins the take of its `from` file as a companion.
+- A take whose primary has no thumbnail of its own takes its thumbnail from its `preview` file.
 
 **Sign-off**
 - The user, the suite's assistant or Claude Code may sign off. There's no approval gate; record who did it.
 - Steps:
   1. Move the chosen file or files from the run into a new `v<version>/` folder. Copy instead of moving when other files in the run were derived from them.
   2. Record their hashes under `hashes`.
-  3. Set `approved_version` to `version`, set `status: approved`, set the run's `status: selected`, `selected` (the chosen file names) and `signed_off: {"by": "user" | "assistant" | "claude-code" | "cli", "date": "…", "version": "1.4.0"}`. Mark other open runs for that version `rejected` unless the user wants to keep them open.
+  3. Set `approved_version` to `version`, set `status: approved`, set the run's `status: selected`, `selected` (the chosen file names) and `signed_off: {"by": "user" | "assistant" | "claude-code" | "cli" | "auto", "date": "…", "version": "1.4.0"}`. Mark other open runs for that version `rejected` unless the user wants to keep them open.
   4. Write `v<version>/manifest.snapshot.json`: a copy of the manifest as it stands after step 3.
 - From then on the `v<version>/` folder is sealed: never write into it again. Fixes and changes go into a new run and a new version.
+- `signed_off` may also hold (plan 4b clarification: spec Appendix H):
+  - `by: "auto"` for a sign-off the gates made on their own (`pipeline.auto_approve`);
+  - `via: {task_id?, conversation_id?, rule?}`;
+  - `takes: [n]`, the takes signed off, and `companions: [name]`, the chosen takes' other files; `selected` then lists the takes' primaries first, in take order;
+  - `auto_pick: {picked, reason: "vision_score" | "lowest_seed", candidates: [{file, gates: {<name>: "pass" | "fail"}, vision_score?, vision_reason?}]}`, why an automatic sign-off picked that file;
+  - `overrides_auto_pick: {version, picked}`, on your sign-off that replaced an automatic pick.
+
+**Marks and the status log** (plan 4b clarification: spec Appendix H). All optional:
+- `tags: [string]`: trimmed, 1–64 characters each, at most 64; compared case-insensitively, and a duplicate in another case is dropped on write.
+- `rating`: 0–5; absent is 0 (unrated).
+- `label`: `red`, `yellow`, `green`, `blue` or `purple`; absent is none.
+- `status_log: [{from, to, by, utc, via?, reason?}]`, newest last, at most 50 (the oldest drops). `by` is `user`, `assistant`, `claude-code`, `cli`, `auto` or `core`; `via` is `{task_id?, conversation_id?, rule?}`; `reason` is `{code, ref?, note?}`. Every status change appends one entry in the same manifest edit. `reason` is required when `to` is `blocked` (`{code: "blocked", note}`), filled when the suite sets `stale` (`{code: "input_changed", ref}`), and a restore as a new version writes `{code: "restored", ref: "<asset_id>@<version>"}`.
+- `status_before_deprecated`: the status to return to when the asset is no longer deprecated, beside `status_before_stale` and `status_before_blocked`.
+
+**Attribution** (plan 4b clarification: spec Appendix H)
+- `actor` is `{kind, task_id?, conversation_id?, session_id?}`, with `kind` one of `owner`, `tether`, `director`, `claude_code`, `cli` or `core`. Runs, takes (their files), `human_edits[]` entries and redirects (I9) record the `actor` that made them.
+- A `human_edits[]` entry with an agent's `actor` is an agent edit, not a hand edit. `relabelled: {utc}` records when you marked an older entry as an AI edit.
+
+**Trust** (plan 4b clarification: spec Appendix H)
+- `trust: {<asset-relative path>: {state, sources, marked_trusted?}}`: `state` is `trusted` or `untrusted`; `sources` is `[{kind, ref}]` with `kind` one of `import`, `collect`, `inbox` or `derived`; `marked_trusted` is `{utc}`.
+- Imported, collected and inbox files are recorded `untrusted` with their source. Sign-off, restore, copy and derived files carry the record with them. Only your own "Mark as trusted" in the app makes a file trusted.
+- A file with no entry was made by the suite and counts as trusted; so do files imported before plan 4b.
+
+**Schema version.** The fields plan 4b added are all optional, and an older reader keeps unknown fields in place, so `schema_version` stays 1 (plan 4b ruling P4b-R2; ARCH-076).
+
+**Reserved names** (CORE-178; plan 4b clarification: spec Appendix H). The manifest extension name `leases` and the field name `code_ref` are reserved; not read by the core.
 
 **Secrets**
 - Never store API keys, tokens or personal data in a manifest.
@@ -313,6 +375,38 @@ Jobs that run without a workspace write no line.
   balance_check: "GET /api/v1/key"
   last_verified: 2026-10-11
 ```
+
+`registry/collections.yaml` (plan 4b clarification: spec Appendix H): saved searches and collections, changed with targeted YAML edits.
+
+```yaml
+collections:
+  - id: 00000000-0000-0000-0000-000000000000   # the quick collection: listed even before its first save, never deleted
+    name: Quick collection
+    builtin: quick
+    refs: [ember-knight/chr_knight]
+  - id: 6f1c2a4e-8d3b-4f7a-9c21-5b0e7d9a1f34
+    name: Knights to redo
+    rule: {project: ember-knight, tags: [knight], rating_min: 3}
+```
+
+- An entry has exactly one of `rule` (a saved search: an `assets.query` filter set without `sort`, `limit`, `cursor` and `facets`) and `refs` (a collection: `<project>/<asset_id>` names).
+- `id` is a lowercase UUID; names are unique, compared case-insensitively.
+- A deleted entry goes to the trash on its own and can be restored.
+
+`registry/redirects.yaml` (plan 4b clarification: spec Appendix H): one entry per asset name that moved, changed with targeted YAML edits.
+
+```yaml
+redirects:
+  - from: ember-knight/chr_knight_old
+    to: ember-knight/chr_knight
+    moved_utc: 2026-11-20T10:15:02Z
+    by: user
+    actor: {kind: owner}
+```
+
+- Names are `<project>/<asset_id>`; `by` is as in `signed_off.by` (I5) and `actor` as in I5's attribution.
+- A ref resolves to the live asset folder at its name first; only a name with no live folder follows the newest entry whose `from` is that name, for at most 64 hops. A chain that returns to a name it has seen, or that ends with no live folder, is an error to report and repair, never resolved silently.
+- No redirect ever blocks a trash or a removal.
 
 ## I10. Usage log (`registry/usage.jsonl`) and spending caps
 
