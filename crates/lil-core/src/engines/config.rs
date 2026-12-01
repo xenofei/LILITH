@@ -370,7 +370,9 @@ fn refuse_abbreviated_folders(extra_args: &[String]) -> Result<(), ErrorBody> {
         Some((bad, flag)) => Err(ErrorBody::new(
             &codes::ENGINE_NOT_CONFIGURED,
             format!(
-                "[engines.comfyui] extra_args holds {bad:?}, an abbreviation of {flag}: the                  ComfyUI inbox finds the output folder only under the flag's full name. Write                  {flag} in full in extra_args."
+                "[engines.comfyui] extra_args holds {bad:?}, an abbreviation of {flag}: the \
+                 ComfyUI inbox finds the output folder only under the flag's full name. Write \
+                 {flag} in full in extra_args."
             ),
             "",
         )),
