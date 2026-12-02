@@ -66,6 +66,12 @@
 //! - The diagnostics ([`crate::diagnostics`], P4a-R24) are built with the telemetry and the
 //!   engines' slot before the dispatcher; they are its error sink (each error outcome is a
 //!   recent error) and a router observer (the apps' build ids for the bundle).
+//! - The ComfyUI inbox ([`crate::inbox`], CORE-179, P4b-R32) is built before the dispatcher,
+//!   with `suite.toml`'s `[engines.comfyui] watch_output` as read at start and the asset
+//!   services' `thumbs` slot; its tools are registered there. It learns the owned engine's
+//!   output folder through [`EnginesOutput`] over the engines' slot, is kicked when the engine
+//!   becomes ready or stops, and gives the thumbnail clean-up its entries' hashes. Its watch
+//!   and its daily retention pass end at the drain.
 
 use std::collections::HashMap;
 use std::io;
@@ -88,9 +94,10 @@ use crate::desktop::{
 };
 use crate::diagnostics::{Diagnostics, DiagnosticsSources, register_diagnostics_tools};
 use crate::docs::{Holds, TestHolds, register_doc_tools, register_test_hold};
-use crate::engines::Engines;
 use crate::engines::tools::{EnginesSlot, register_engine_test_tools, register_engine_tools};
+use crate::engines::{ComfyConfig, EngineClass, EngineState, Engines};
 use crate::events::EventBus;
+use crate::inbox::{EngineOutput, Inbox, InboxOptions, STABLE_WAIT, register_inbox_tools};
 use crate::interchange::thumbs::{ThumbOptions, ThumbService};
 use crate::interchange::{Interchange, Notifier, NotifierParts, register_interchange_tools};
 use crate::jobs::Estimator;
@@ -621,6 +628,21 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     // The engines need the jobs, which the dispatcher builds: their tools find them here.
     let engine_slot = EnginesSlot::default();
     register_engine_tools(&mut registry, &engine_slot);
+    // The ComfyUI inbox (CORE-179, P4b-R32): its tools here, before the dispatcher; it learns
+    // the owned engine's output folder from the engines' slot, filled below.
+    let inbox = Inbox::new(
+        hub.clone(),
+        events.clone(),
+        Arc::new(EnginesOutput(engine_slot.clone())),
+        asset_services.thumbs.clone(),
+        InboxOptions {
+            watch_output: watch_output(&cfg.env),
+            stable: cfg.inbox_stable.unwrap_or(STABLE_WAIT),
+        },
+    );
+    register_inbox_tools(&mut registry, &inbox);
+    // The thumbnail clean-up keeps the cache entries of the inbox's files (APP-038).
+    thumbs.add_live_source(Arc::new(|open| Box::pin(crate::inbox::live_hashes(open))));
     if cfg.test_tools {
         register_engine_test_tools(&mut registry);
     }
@@ -811,6 +833,24 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     );
     let _ = engine_slot.set(engines.clone());
     engines.startup().await;
+    // The inbox checks the output folder again when the engine becomes ready or stops.
+    let mut ready = engines.comfy().ready_rx();
+    let kicked = inbox.clone();
+    let until = lifecycle.drain_token();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = until.cancelled() => break,
+                changed = ready.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    kicked.kick();
+                }
+            }
+        }
+    });
+    inbox.spawn(lifecycle.drain_token());
     jobs.set_admission(GpuScheduler::new(telemetry.clone(), engines.clone()));
     // ComfyUI's models folder is measured with the workspace (CORE-061).
     let models = engines
@@ -1146,6 +1186,57 @@ async fn supervise(s: Supervised) -> ShutdownReport {
 /// `suite.toml` for a reader of `section` at start: `None` for no file, and for a file that
 /// can't be read or doesn't parse, which is logged (QA1 M11: a malformed file never turns a
 /// setting off silently; the engine supervisor logs its own `[engines.comfyui]` the same way).
+/// The owned engine's output folder for the inbox (P4b-R32): none until the engines exist,
+/// for an attached engine or none, and while the owned one isn't ready.
+struct EnginesOutput(EnginesSlot);
+
+impl EngineOutput for EnginesOutput {
+    fn owned_output(&self) -> Option<std::path::PathBuf> {
+        let engines = self.0.get()?;
+        let status = engines.comfy().status();
+        if status.class != EngineClass::Owned || status.state != EngineState::Ready {
+            return None;
+        }
+        let config = engines.comfy_config()?;
+        let root = config.root.as_ref()?;
+        Some(comfy_output_folder(root, &config.extra_args))
+    }
+}
+
+/// The folder an owned ComfyUI at `root` started with `extra_args` saves its outputs in: the
+/// last `--output-directory <dir>`, else `<dir>\output` of the last `--base-directory <dir>`,
+/// else `<root>\output`. Each flag is read in its `--flag value` and `--flag=value` forms (as
+/// ComfyUI's argparse takes them, the last one wins); a relative `<dir>` is under `root`.
+fn comfy_output_folder(root: &std::path::Path, extra_args: &[String]) -> std::path::PathBuf {
+    let last = |flag: &str| {
+        let mut found = None;
+        let mut args = extra_args.iter();
+        while let Some(arg) = args.next() {
+            if arg == flag {
+                found = args.next().cloned().or(found);
+            } else if let Some(value) = arg
+                .strip_prefix(flag)
+                .and_then(|rest| rest.strip_prefix('='))
+            {
+                found = Some(value.to_string());
+            }
+        }
+        found.map(|dir| root.join(dir))
+    };
+    last("--output-directory")
+        .or_else(|| last("--base-directory").map(|base| base.join("output")))
+        .unwrap_or_else(|| root.join("output"))
+}
+
+/// `suite.toml`'s `[engines.comfyui] watch_output` (default on), read at core start; a file
+/// that can't be read or parsed leaves it on (the engines report the error).
+fn watch_output(env: &Env) -> bool {
+    std::fs::read_to_string(env.suite_toml_to_read())
+        .ok()
+        .and_then(|text| ComfyConfig::from_suite_toml(&text).ok().flatten())
+        .is_none_or(|c| c.watch_output)
+}
+
 fn read_suite_toml(env: &Env, section: &str) -> Option<lil_schema::SuiteToml> {
     let path = env.suite_toml_to_read();
     let text = match std::fs::read_to_string(&path) {
@@ -1528,5 +1619,50 @@ mod tests {
             r"D:\docs\deep\a.lil",
             &partway
         ));
+    }
+
+    #[test] // spec: CORE-179
+    fn no_output_folder_until_the_engines_slot_is_filled() {
+        assert_eq!(EnginesOutput(EnginesSlot::default()).owned_output(), None);
+    }
+
+    #[test] // spec: CORE-179
+    fn the_output_folder_is_the_one_comfyui_saves_in() {
+        let root = std::path::Path::new(r"C:\comfy");
+        let args = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let folder = |a: &[&str]| comfy_output_folder(root, &args(a));
+        assert_eq!(folder(&[]), root.join("output"));
+        assert_eq!(folder(&["--lowvram"]), root.join("output"));
+        // `--output-directory` in both forms; a relative one is under the root.
+        assert_eq!(
+            folder(&["--output-directory", r"D:\renders"]),
+            std::path::Path::new(r"D:\renders")
+        );
+        assert_eq!(
+            folder(&[r"--output-directory=D:\renders"]),
+            std::path::Path::new(r"D:\renders")
+        );
+        assert_eq!(folder(&["--output-directory", "out"]), root.join("out"));
+        // `--base-directory` gives its `output`, in both forms.
+        assert_eq!(
+            folder(&["--base-directory", r"E:\base"]),
+            std::path::Path::new(r"E:\base\output")
+        );
+        assert_eq!(
+            folder(&[r"--base-directory=E:\base"]),
+            std::path::Path::new(r"E:\base\output")
+        );
+        // `--output-directory` wins over `--base-directory`, and the last of a flag wins.
+        assert_eq!(
+            folder(&["--output-directory=a", "--base-directory", "b"]),
+            root.join("a")
+        );
+        assert_eq!(
+            folder(&["--output-directory", "a", "--output-directory=c"]),
+            root.join("c")
+        );
+        // A flag with no value after it, or another flag's name, names nothing.
+        assert_eq!(folder(&["--output-directory"]), root.join("output"));
+        assert_eq!(folder(&["--output-directoryx=a"]), root.join("output"));
     }
 }

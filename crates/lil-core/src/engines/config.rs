@@ -44,6 +44,9 @@ pub struct ComfyConfig {
     /// owned start ([`ComfyConfig::launch_args`]); attaching, the inventory and the outside-jobs
     /// watch don't use the profile (plan 4a ruling, 2026-10-24).
     pub profile_invalid: Vec<(String, String)>,
+    /// Whether the ComfyUI inbox watches an owned engine's `<root>\output` (CORE-179, P4b-R14;
+    /// default `true`). Read at core start; the server passes it to the inbox.
+    pub watch_output: bool,
 }
 
 /// An owned ComfyUI's launch profile (ARCH-126; Appendix G "ComfyUI launch profile"): the VRAM
@@ -103,6 +106,7 @@ struct RawComfy {
     idle_free_after_s: Option<u64>,
     comfy_cli: Option<PathBuf>,
     pass_env: Option<Vec<String>>,
+    watch_output: Option<bool>,
     // The launch profile's keys are read from the TOML itself (`read_profile`): a bad one never
     // makes the table invalid, and a non-finite float isn't lost to JSON's `null`.
 }
@@ -205,6 +209,7 @@ impl ComfyConfig {
             pass_env_rejected,
             profile,
             profile_invalid,
+            watch_output: raw.watch_output.unwrap_or(true),
         }))
     }
 
@@ -247,10 +252,12 @@ impl ComfyConfig {
     /// Python's argparse would take for it, `--listen=…` included): ComfyUI takes the last one.
     /// `engine.not_configured` for `--port` in the same forms: the port is `port`, which the
     /// suite also talks to, so another one would only make the start time out; for the flags
-    /// that turn the asset catalogue on ([`refuse_enable_assets`]); and for a launch-profile key
+    /// that turn the asset catalogue on ([`refuse_enable_assets`]); for an abbreviated flag that
+    /// names the output folder ([`refuse_abbreviated_folders`]); and for a launch-profile key
     /// whose value isn't valid, named.
     pub fn launch_args(&self) -> Result<Vec<OsString>, ErrorBody> {
         refuse_enable_assets(&self.extra_args)?;
+        refuse_abbreviated_folders(&self.extra_args)?;
         if let Some((key, why)) = self.profile_invalid.first() {
             return Err(ErrorBody::new(
                 &codes::ENGINE_NOT_CONFIGURED,
@@ -329,6 +336,43 @@ pub fn refuse_enable_assets(extra_args: &[String]) -> Result<(), ErrorBody> {
                 "[engines.comfyui] extra_args holds {bad:?} ({flag}), which turns on ComfyUI's \
                  asset catalogue: the suite never does that (ARCH-065). Remove it from \
                  extra_args."
+            ),
+            "",
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The flags that name ComfyUI's output folder, each with its shortest unique prefix: the inbox
+/// reads them only under their full names, so an abbreviation would have ComfyUI save where the
+/// inbox doesn't look.
+const OUTPUT_FOLDER_FLAGS: [(&str, &str); 2] =
+    [("--output-directory", "--ou"), ("--base-directory", "--ba")];
+
+/// `engine.not_configured` naming the first `extra_args` entry whose name (before any `=`) is
+/// a strict prefix of `--output-directory` from `--ou` on, or of `--base-directory` from `--ba`
+/// on: argparse would take it for the flag, but the ComfyUI inbox reads only the full names.
+/// The full names are allowed.
+///
+/// # Errors
+/// That refusal.
+fn refuse_abbreviated_folders(extra_args: &[String]) -> Result<(), ErrorBody> {
+    let refused = extra_args.iter().find_map(|arg| {
+        let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        OUTPUT_FOLDER_FLAGS
+            .iter()
+            .find(|(flag, shortest)| {
+                name.len() >= shortest.len() && name.len() < flag.len() && flag.starts_with(name)
+            })
+            .map(|(flag, _)| (arg, *flag))
+    });
+    match refused {
+        Some((bad, flag)) => Err(ErrorBody::new(
+            &codes::ENGINE_NOT_CONFIGURED,
+            format!(
+                "[engines.comfyui] extra_args holds {bad:?}, an abbreviation of {flag}: the \
+                 ComfyUI inbox finds the output folder only under the flag's full name. Write \
+                 {flag} in full in extra_args."
             ),
             "",
         )),
@@ -430,6 +474,41 @@ mod tests {
         }
     }
 
+    #[test] // spec: CORE-179
+    fn abbreviated_output_folder_flags_are_refused_and_the_full_names_are_not() {
+        let args = |extra: &str| {
+            ComfyConfig::from_suite_toml(&format!(
+                "[engines.comfyui]\nextra_args = ['--lowvram', '{extra}']\n"
+            ))
+            .unwrap()
+            .unwrap()
+            .launch_args()
+        };
+        for bad in [
+            "--output-dir",
+            r"--output-dir=D:\renders",
+            "--ou",
+            "--base-dir",
+            "--ba",
+        ] {
+            let refused = args(bad).unwrap_err();
+            assert_eq!(refused.code, "engine.not_configured", "{bad}");
+            assert!(
+                refused.message.contains(&format!("{bad:?}")),
+                "{bad}: {refused:?}"
+            );
+        }
+        for fine in [
+            "--output-directory",
+            r"--output-directory=D:\renders",
+            "--base-directory",
+            "--o",
+        ] {
+            let args = args(fine).unwrap_or_else(|e| panic!("{fine}: {e:?}"));
+            assert!(args.iter().any(|a| a == fine), "{fine}: {args:?}");
+        }
+    }
+
     #[test] // spec: CORE-007
     fn the_table_gets_the_documented_defaults() {
         let cfg = ComfyConfig::from_suite_toml("[engines.comfyui]\nroot = 'C:\\comfy'\n")
@@ -449,8 +528,13 @@ mod tests {
                 pass_env_rejected: Vec::new(),
                 profile: LaunchProfile::default(),
                 profile_invalid: Vec::new(),
+                watch_output: true,
             }
         );
+        let off = ComfyConfig::from_suite_toml("[engines.comfyui]\nwatch_output = false\n")
+            .unwrap()
+            .unwrap();
+        assert!(!off.watch_output);
         assert_eq!(ComfyConfig::from_suite_toml("theme = 'dark'\n"), Ok(None));
         for bad in [
             "[engines.comfyui]\nport = 0\n",

@@ -316,6 +316,18 @@ const CONFIRM_FACTS: &str = "ALTER TABLE confirmations ADD COLUMN facts TEXT;
 ALTER TABLE confirmations ADD COLUMN facts_sha256 TEXT;
 ALTER TABLE confirmations ADD COLUMN files TEXT;";
 
+/// Workspace migration 10: the ComfyUI inbox's seen files (CORE-179; P4b-R35; Appendix H
+/// "ComfyUI inbox"). A file under an owned engine's `output` folder is new while its
+/// output-relative path (`key`, `/`-separated, as found) has no row; `size`, `mtime` (Unix
+/// milliseconds of its last write) and `file_id` (its 16-byte file id, when the volume has
+/// one) are what it was when it was seen.
+const INBOX_SEEN: &str = "CREATE TABLE inbox_seen (
+    key TEXT PRIMARY KEY,
+    size INTEGER NOT NULL,
+    mtime INTEGER NOT NULL,
+    file_id BLOB
+);";
+
 /// The suite `state.db` (`Env::local_dir()\state.db`).
 pub const SUITE_MIGRATIONS: &[&str] = &[
     IDEMPOTENCY_V1,
@@ -343,6 +355,7 @@ pub const WORKSPACE_MIGRATIONS: &[&str] = &[
     USAGE_PENDING,
     JOBS_V2,
     CONFIRM_FACTS,
+    INBOX_SEEN,
 ];
 
 #[cfg(test)]
@@ -432,7 +445,12 @@ mod tests {
             SUITE_MIGRATIONS[9], ENGINE_RECORDS,
             "appended, never inserted"
         );
-        assert_eq!(WORKSPACE_MIGRATIONS.len(), 9);
+        assert_eq!(WORKSPACE_MIGRATIONS.len(), 10);
+        assert_eq!(
+            WORKSPACE_MIGRATIONS[9], INBOX_SEEN,
+            "appended, never inserted"
+        );
+        assert_eq!(columns("inbox_seen"), ["key", "size", "mtime", "file_id"]);
         assert_eq!(SUITE_MIGRATIONS[8], JOBS_V2, "appended, never inserted");
         assert_eq!(WORKSPACE_MIGRATIONS[7], JOBS_V2, "appended, never inserted");
         assert_eq!(WORKSPACE_MIGRATIONS[5], HOLDS, "appended, never inserted");

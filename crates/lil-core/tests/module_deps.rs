@@ -14,6 +14,10 @@
 //! `server`, which builds every module and wires them together. `redact`, the redaction the
 //! diagnostics bundle and the toasts share, names no other module of the crate, so the
 //! notifier (`interchange`) redacts without naming `diagnostics` (PR #53).
+//! `inbox` (the ComfyUI inbox, CORE-179) is a leaf too (P4b-R32): only `server` names it, and it
+//! may use `tools`, `pipeline`, `index`, `store`, `state`, `workspace` and `events`, never
+//! `engines`, `jobs`, `config` or `interchange`; `server` reads `watch_output` and tells it the
+//! owned engine's output folder through `inbox::EngineOutput`, and registers its tools.
 //!
 //! Every module of the crate is scanned, the infrastructure ones too (`state`, `workspace`,
 //! `server`, `transport`, `rpc`, `config`, `events`, `identity`, `lifecycle`, `session`,
@@ -42,7 +46,7 @@ use std::path::{Path, PathBuf};
 
 /// Every module of the crate (`pub mod` in `src/lib.rs`): the CORE-014 modules and the
 /// infrastructure.
-const MODULES: [&str; 29] = [
+const MODULES: [&str; 30] = [
     "store",
     "index",
     "watch",
@@ -59,6 +63,7 @@ const MODULES: [&str; 29] = [
     "resources",
     "interchange",
     "docs",
+    "inbox",
     "state",
     "workspace",
     "server",
@@ -546,7 +551,7 @@ fn module_dependencies_are_acyclic_and_store_depends_on_no_consumer() {
     }
     // The holds and the handler registry are leaves of the module graph: the server wires them
     // to the tools, and no other module names them.
-    for leaf in ["interchange", "docs"] {
+    for leaf in ["interchange", "docs", "inbox"] {
         let users: Vec<&String> = graph
             .iter()
             .filter(|(m, uses)| m.as_str() != leaf && uses.contains(leaf))
@@ -554,6 +559,25 @@ fn module_dependencies_are_acyclic_and_store_depends_on_no_consumer() {
             .collect();
         assert_eq!(users, ["server"], "{users:?} use {leaf}");
     }
+    // The inbox (P4b-R32): the engines reach it only through `server` (`inbox::EngineOutput`),
+    // which also reads its setting, so it names no `engines`, `jobs`, `config` or
+    // `interchange` item; what it may use is listed.
+    forbidden("inbox", &["engines", "jobs", "config", "interchange"]);
+    let allowed = [
+        "tools",
+        "pipeline",
+        "index",
+        "store",
+        "state",
+        "workspace",
+        "events",
+    ];
+    let other: Vec<&String> = graph["inbox"]
+        .iter()
+        .filter(|m| !allowed.contains(&m.as_str()))
+        .collect();
+    assert!(other.is_empty(), "inbox uses {other:?}");
+    assert!(graph["inbox"].contains("tools"), "{graph:?}");
     // The directions that exist: tools → jobs → pipeline, tools → pipeline → index → store.
     assert!(graph["tools"].contains("jobs"), "{graph:?}");
     assert!(graph["jobs"].contains("pipeline"), "{graph:?}");

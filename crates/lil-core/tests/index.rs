@@ -513,7 +513,7 @@ async fn fresh_index_is_wal_and_versioned() {
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
     assert_eq!(version, lil_core::index::INDEX_SCHEMA_VERSION);
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     drop(db);
     drop(index);
 
@@ -576,7 +576,7 @@ async fn version_mismatch_or_failed_quick_check_rebuilds() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
 
     // A damaged page: quick_check fails (or SQLite refuses the file).
     {
@@ -2819,7 +2819,7 @@ async fn schema_1_index_is_rebuilt_as_2() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     for table in ["asset_tags", "take_marks"] {
         db.prepare(&format!("SELECT * FROM {table} LIMIT 0"))
             .unwrap_or_else(|e| panic!("{table}: {e}"));
@@ -2832,6 +2832,41 @@ async fn schema_1_index_is_rebuilt_as_2() {
         )
         .unwrap();
     assert_eq!(kind, "other");
+}
+
+#[tokio::test] // spec: ARCH-089, CORE-154
+async fn schema_3_index_is_migrated_to_4_in_place() {
+    let fx = fx();
+    indexed_once(&fx).await;
+    // An index.db of schema 3: user_version 3, without the two lookup indexes.
+    {
+        let db = Connection::open(&fx.db).unwrap();
+        db.execute_batch("DROP INDEX assets_by_uuid; DROP INDEX assets_by_place;")
+            .unwrap();
+        db.pragma_update(None, "user_version", 3).unwrap();
+    }
+    let index = fx.open(Arc::new(SystemProbe));
+    assert!(!index.needs_rebuild(), "a schema-3 index.db is kept");
+    assert!(
+        index.asset("p", "a").await.unwrap().is_some(),
+        "its rows stay"
+    );
+    drop(index);
+    let db = Connection::open(&fx.db).unwrap();
+    let version: i64 = db
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 4);
+    for name in ["assets_by_uuid", "assets_by_place"] {
+        let found: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                [name],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 1, "{name}");
+    }
 }
 
 #[tokio::test] // spec: CORE-152, CORE-023

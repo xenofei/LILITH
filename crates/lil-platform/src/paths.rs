@@ -95,21 +95,37 @@ pub fn relative_inside(root: &Path, path: &Path) -> Option<String> {
             }
         }
     };
+    let mut parts = parts_under(&root, &found)?;
+    parts.extend(tail.into_iter().rev());
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// [`relative_inside`] for a `root` and a `path` that are both canonical already (a handle's
+/// final path, and a folder canonicalised once and kept): compared the same way, with nothing
+/// on disk looked at again, so a link made at `root` since it was canonicalised moves nothing.
+pub fn relative_under(root: &Path, path: &Path) -> Option<String> {
+    let parts = parts_under(&strip_verbatim(root), &strip_verbatim(path))?;
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// The components of `found` below `root`, when `root` is its prefix as [`folder_key`] compares
+/// spellings; both are taken as they are.
+fn parts_under(root: &Path, found: &Path) -> Option<Vec<String>> {
     let head: Vec<std::path::Component<'_>> = root.components().collect();
     let all: Vec<std::path::Component<'_>> = found.components().collect();
     if all.len() < head.len() {
         return None;
     }
     let prefix: PathBuf = all[..head.len()].iter().collect();
-    if spelling_key(&prefix) != spelling_key(&root) {
+    if spelling_key(&prefix) != spelling_key(root) {
         return None;
     }
-    let mut parts: Vec<String> = all[head.len()..]
-        .iter()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    parts.extend(tail.into_iter().rev());
-    (!parts.is_empty()).then(|| parts.join("/"))
+    Some(
+        all[head.len()..]
+            .iter()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect(),
+    )
 }
 
 /// Removes a leading `\\?\` (and turns `\\?\UNC\server\share` into `\\server\share`). Keeps the

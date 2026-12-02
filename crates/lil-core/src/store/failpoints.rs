@@ -61,6 +61,23 @@ pub const NAMES: &[&str] = &[
     // After `collection.delete` put the deleted entry in the trash, before the YAML edit takes
     // it out of `registry/collections.yaml` (plan 4b, Task 9; CORE-155).
     "collections.after_payload",
+    // After the ComfyUI inbox committed a copy into `inbox/<import_id>/`, before its
+    // `inbox.json` and seen row are written (plan 4b, Task 18; CORE-179).
+    "inbox.after_copy",
+    // After the ComfyUI inbox's last look at a stable new file, before it opens and checks the
+    // source for its copy (plan 4b, Task 18; CORE-179).
+    "inbox.before_copy",
+    // After the ComfyUI inbox checked and hashed a source through its handle, before it stages
+    // the copy from that handle; and after the staging, before the source is checked again
+    // (plan 4b, Task 18; CORE-179).
+    "inbox.before_stage",
+    "inbox.after_stage",
+    // After the ComfyUI inbox wrote a new entry's `inbox.json`, before the file's seen row
+    // (plan 4b, Task 18; CORE-179).
+    "inbox.after_record",
+    // After a rescan's check of the ComfyUI inbox's output folder, before it lists the folder
+    // (plan 4b, Task 18; CORE-179).
+    "inbox.before_scan",
 ];
 
 /// The exit code of the `abort` action.

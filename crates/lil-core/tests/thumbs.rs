@@ -2079,6 +2079,37 @@ async fn clean_up_removes_hashes_the_index_no_longer_holds_and_keeps_inbox_ones(
     r.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")] // spec: APP-038, CORE-179
+async fn the_inbox_entries_hashes_keep_their_cache_entries() {
+    // The inbox's own live source: an entry's recorded hash keeps its cache entry, even with
+    // the entry's file gone.
+    let r = Rig::new(fast());
+    let inboxed = sha256_bytes(b"an inbox entry's file, since removed");
+    let record = serde_json::json!({
+        "import_id": "in_00000000000000b1", "source": "comfyui_output", "name": "a.png",
+        "original": "C:\\comfy\\output\\a.png", "untrusted": true, "sha256": inboxed,
+        "size": 36, "detected_utc": "2027-01-15T08:00:00Z", "media_kind": "image",
+        "metadata_state": "none", "state": "new", "state_utc": "2027-01-15T08:00:00Z",
+    });
+    r.put(
+        "inbox/in_00000000000000b1/inbox.json",
+        serde_json::to_string_pretty(&record).unwrap().as_bytes(),
+    );
+    let local = r.local();
+    let old = KEEP_UNTOUCHED + DAY;
+    let inbox = plant(&local, &r.clock, &inboxed, old);
+    let removed = plant(&local, &r.clock, &sha256_bytes(b"nothing holds this"), old);
+    r.thumbs.add_live_source(Arc::new(|open| {
+        Box::pin(lil_core::inbox::live_hashes(open))
+    }));
+    drop(r.open().await);
+
+    assert_eq!(r.thumbs.clean_up_pass().await, Some(1));
+    assert!(inbox.exists(), "the inbox entry holds its hash");
+    assert!(!removed.exists());
+    r.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 async fn clean_up_skips_while_the_index_rebuilds_and_keeps_unverified_rows_hashes() {
     let r = Rig::new(fast());

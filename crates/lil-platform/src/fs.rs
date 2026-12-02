@@ -457,18 +457,39 @@ fn open_attributes(path: &Path) -> io::Result<File> {
 /// The [`FileIdentity`] of `path` through an attribute-only open (see `open_attributes`):
 /// `GetFileInformationByHandleEx` with `FileIdInfo`, `FileBasicInfo` and `FileStandardInfo`.
 pub fn identity(path: &Path) -> io::Result<FileIdentity> {
+    identity_of(&open_attributes(path)?)
+}
+
+/// The [`FileIdentity`] of `path` and where it really is ([`final_path`], without `\\?\`), both
+/// through one attribute-only open (see `open_attributes`; no data access): they describe the
+/// same object, whatever is put at the path meanwhile.
+///
+/// # Errors
+/// `path` can't be opened for its attributes (`NotFound` when it doesn't exist), or Windows
+/// can't say where it is or what it is (never `NotFound`: it was opened).
+pub fn identity_and_place(path: &Path) -> io::Result<(FileIdentity, PathBuf)> {
     let file = open_attributes(path)?;
+    let opened = |e: io::Error| io::Error::other(format!("{}: {e}", path.display()));
+    let place = crate::paths::strip_verbatim(&final_path(&file).map_err(opened)?);
+    Ok((identity_of(&file).map_err(opened)?, place))
+}
+
+/// The [`FileIdentity`] of the open `file`, read as [`identity`] reads a path's.
+///
+/// # Errors
+/// When Windows can't say.
+pub fn identity_of(file: &File) -> io::Result<FileIdentity> {
     // SAFETY: each class is read into its documented structure.
-    let basic: FILE_BASIC_INFO = unsafe { info(&file, FileBasicInfo) }?;
+    let basic: FILE_BASIC_INFO = unsafe { info(file, FileBasicInfo) }?;
     // SAFETY: as above.
-    let standard: FILE_STANDARD_INFO = unsafe { info(&file, FileStandardInfo) }?;
+    let standard: FILE_STANDARD_INFO = unsafe { info(file, FileStandardInfo) }?;
     // SAFETY: as above.
-    let (volume_serial, file_id) = match unsafe { info::<FILE_ID_INFO>(&file, FileIdInfo) } {
+    let (volume_serial, file_id) = match unsafe { info::<FILE_ID_INFO>(file, FileIdInfo) } {
         Ok(id) => (id.VolumeSerialNumber, file_id_from(id.FileId.Identifier)),
         Err(_) => {
             let mut by_handle = BY_HANDLE_FILE_INFORMATION::default();
             // SAFETY: `by_handle` is a valid out-pointer; the handle is open.
-            unsafe { GetFileInformationByHandle(handle(&file), &mut by_handle) }
+            unsafe { GetFileInformationByHandle(handle(file), &mut by_handle) }
                 .map_err(|e| io_error(&e))?;
             (u64::from(by_handle.dwVolumeSerialNumber), None)
         }
@@ -514,6 +535,39 @@ pub fn final_path(file: &File) -> io::Result<PathBuf> {
     }
     buf.truncate(len);
     Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf)))
+}
+
+/// Where the open `file` lies relative to the folder `root`, `/`-separated, when it is inside
+/// it once every link on the way has been followed ([`final_path`], then
+/// [`relative_inside`](crate::paths::relative_inside)); `None` when it is outside (a junction
+/// on the way led out), or when Windows can't say where it is.
+pub fn file_inside(file: &File, root: &Path) -> Option<String> {
+    let real = crate::paths::strip_verbatim(&final_path(file).ok()?);
+    crate::paths::relative_inside(root, &real)
+}
+
+/// [`file_inside`] against a folder whose canonical path was kept (`canonical_root`, as
+/// [`std::fs::canonicalize`] gave it once): the handle's [`final_path`] is compared with it as
+/// it is ([`relative_under`](crate::paths::relative_under)), and the folder is never
+/// canonicalised again, so a link put at its path since then doesn't move the boundary.
+pub fn file_under(file: &File, canonical_root: &Path) -> Option<String> {
+    crate::paths::relative_under(canonical_root, &final_path(file).ok()?)
+}
+
+/// Opens the file `path` for reading without following a reparse point at its last component
+/// (`FILE_FLAG_OPEN_REPARSE_POINT`; a link there opens as the link itself), sharing read,
+/// write and delete, so the program that owns the file may go on writing, renaming or
+/// deleting it. A folder doesn't open. A link earlier on the way is followed by Windows:
+/// [`file_inside`] on the handle says where it really is.
+///
+/// # Errors
+/// The file can't be opened.
+pub fn open_read_no_follow(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(long_path(path))
 }
 
 /// The facts of a volume that decide whether file ids can be trusted (CORE-041, ARCH-089).
@@ -996,6 +1050,33 @@ mod tests {
             remote,
             cloud_sync_root,
         }
+    }
+
+    #[test] // spec: CORE-179, ARCH-060
+    fn file_under_refuses_a_file_outside_the_kept_root_even_through_a_link_at_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("output");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(out.join("sub")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(out.join("sub").join("a.png"), b"in").unwrap();
+        std::fs::write(elsewhere.join("secret.png"), b"out").unwrap();
+        // The root's canonical path, kept once.
+        let kept = crate::paths::strip_verbatim(&std::fs::canonicalize(&out).unwrap());
+        let inside = open_read_no_follow(&out.join("sub").join("a.png")).unwrap();
+        assert_eq!(file_under(&inside, &kept).as_deref(), Some("sub/a.png"));
+        drop(inside);
+        // The root swapped for a junction to a folder outside: a file opened through it.
+        std::fs::rename(&out, dir.path().join("output_old")).unwrap();
+        create_junction(&out, &elsewhere).unwrap();
+        let through = open_read_no_follow(&out.join("secret.png")).unwrap();
+        assert_eq!(file_under(&through, &kept), None, "outside the kept root");
+        // `file_inside` canonicalises the root again, through the new link: it calls it inside.
+        assert_eq!(
+            file_inside(&through, &out).as_deref(),
+            Some("secret.png"),
+            "the store's check follows the root as it is now"
+        );
     }
 
     #[test] // spec: CORE-041, ARCH-089

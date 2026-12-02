@@ -1196,8 +1196,7 @@ fn open_inside(abs: &Path, root: &Path, probe: &dyn Probe) -> Option<std::fs::Fi
     if !file.metadata().ok()?.is_file() {
         return None;
     }
-    let real = lil_platform::paths::strip_verbatim(&lil_platform::fs::final_path(&file).ok()?);
-    lil_platform::paths::relative_inside(root, &real)?;
+    lil_platform::fs::file_inside(&file, root)?;
     Some(file)
 }
 
