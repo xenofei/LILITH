@@ -236,9 +236,9 @@ projects/**/*.GZ filter=lfs diff=lfs merge=lfs -text
 /// `sh` script whose line 1 is `#!/bin/sh` (Git for Windows runs an extensionless hook only
 /// when it starts with `#!`) and whose line 2 is the marker [`PRE_COMMIT_MARKER`]. It judges
 /// the staged object's size, never the attributes, with one git process for all the staged
-/// paths (plan 4b audit, 2026-11-29): `git diff --cached --raw -z` lists each added or
-/// modified entry's mode, object and path; GNU `sed -z` turns them into `<object> <mode>
-/// <path>` records, leaving out submodules (gitlinks, mode `160000`, which have no blob here);
+/// paths (plan 4b audit, 2026-11-29): `git diff --cached --raw -z` lists each added,
+/// modified or type-changed entry's mode, object and path; GNU `sed -z` turns them into
+/// `<object> <mode> <path>` records, leaving out submodules (gitlinks, mode `160000`, which have no blob here);
 /// one `git cat-file -Z --batch-check` sizes them all; and one `sh` per `xargs -0 -r` batch
 /// judges the sizes, so a commit that only deletes judges nothing. Each step writes a file in
 /// the `.git` folder first, so any failing step stops the commit (POSIX `sh` has no

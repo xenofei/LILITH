@@ -1670,8 +1670,9 @@ impl Store {
     /// [`Store::edit_manifest`]: reads the manifest (an empty one when there is no file), runs
     /// `f` on its ordered map, and writes it with `Expect::Hash` of what was read. An outside
     /// change re-reads and re-applies, at most 3 times. A manifest that isn't a JSON object,
-    /// or isn't UTF-8, is `manifest.needs_repair` and is never written. For `who`, as
-    /// [`Store::write`].
+    /// or isn't UTF-8, is `manifest.needs_repair` and is never written. An edit of a missing
+    /// manifest that leaves it empty writes nothing, and returns an empty manifest and a
+    /// `Written` with an empty `sha256`. For `who`, as [`Store::write`].
     pub async fn edit_manifest(
         &self,
         rel: &WsPath,
