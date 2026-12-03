@@ -360,14 +360,15 @@ pub(crate) fn alias_shaped(name: &str) -> bool {
         && ext.is_none_or(|ext| ext.chars().count() <= 3 && !ext.contains(['.', ' ']))
 }
 
-/// A manifest `locks` entry as Win32 opens it: without its trailing `/`, each component as
-/// [`win32_name`] reads it (`PROMPT~1.` and `promptsfolder ` name `PROMPT~1` and
-/// `promptsfolder`), joined with `/` for [`WsPath::parse`].
+/// A manifest `locks` entry as Win32 opens it: `\` read as `/`, without empty and `.`
+/// components (so without a trailing `/`), each other component as [`win32_name`] reads it
+/// (`PROMPT~1.` and `promptsfolder ` name `PROMPT~1` and `promptsfolder`), joined with `/` for
+/// [`WsPath::parse`]. A `..` component is kept, so [`WsPath::parse`] refuses the entry.
 pub(crate) fn lock_entry_path(entry: &str) -> String {
     entry
-        .trim_end_matches('/')
-        .split('/')
-        .map(win32_name)
+        .split(['/', '\\'])
+        .filter(|c| !c.is_empty() && *c != ".")
+        .map(|c| if c == ".." { c } else { win32_name(c) })
         .collect::<Vec<_>>()
         .join("/")
 }
@@ -412,6 +413,16 @@ mod tests {
         assert_eq!(lock_entry_path("PROMPT~1./"), "PROMPT~1");
         assert_eq!(lock_entry_path("held_folder /x.txt."), "held_folder/x.txt");
         assert_eq!(lock_entry_path("prompts/crane.txt"), "prompts/crane.txt");
+        // `\` is a separator, and empty and `.` components name nothing (final review A,
+        // Task 21 M-4).
+        assert_eq!(lock_entry_path(r"prompts\crane.txt"), "prompts/crane.txt");
+        assert_eq!(
+            lock_entry_path("./prompts/./crane.txt"),
+            "prompts/crane.txt"
+        );
+        assert_eq!(lock_entry_path(r"prompts\\crane.txt\"), "prompts/crane.txt");
+        // `..` stays, so the entry is no workspace path and is skipped.
+        assert!(WsPath::parse(&lock_entry_path(r"..\prompts/crane.txt")).is_err());
     }
 
     #[test] // spec: CORE-040

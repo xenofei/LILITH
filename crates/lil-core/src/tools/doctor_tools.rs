@@ -1212,6 +1212,13 @@ async fn listed_checks(open: &OpenWorkspace) -> Vec<DoctorCheck> {
                     }
                     Err(e) => failed = Some(e.to_string()),
                 }
+                // `project.yaml` and the redirects, as `project.status` lists them.
+                match crate::projects::read_project(&open.store, &project).await {
+                    Ok(file) => needs_repair.extend(
+                        crate::projects::needs_repair_beside_the_index(open, &project, &file).await,
+                    ),
+                    Err(e) => failed = Some(e.to_string()),
+                }
             }
         }
     }

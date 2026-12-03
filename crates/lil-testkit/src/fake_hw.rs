@@ -1,6 +1,6 @@
 //! Fake hardware (QA-066): a script of readings that stands in for NVML, PDH and `sysinfo`.
 //!
-//! In process, [`FakeHwScript::sources`] gives the four sources a sampler takes. A spawned core
+//! In process, [`FakeHwScript::sources`] gives the five sources a sampler takes. A spawned core
 //! reads the same script from the file `LIL_TEST_FAKE_HW` names ([`FakeHwScript::write`]). The
 //! script format and its reader are `lil_platform::hw_fake`, which the core uses too; its
 //! module docs describe the JSON.

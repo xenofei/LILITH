@@ -280,14 +280,14 @@ raw="$gitdir/lilith-pre-commit.$$.raw.tmp"
 staged="$gitdir/lilith-pre-commit.$$.staged.tmp"
 sizes="$gitdir/lilith-pre-commit.$$.sizes.tmp"
 trap 'rm -f "$raw" "$staged" "$sizes"' EXIT
-# Each staged added or modified entry (a renamed file counts as added) with its mode, object
-# and path, NUL-separated. Every step writes a file first, so a failing one stops the commit
-# (sh has no pipefail).
-git diff --cached --raw -z --no-abbrev --no-renames --diff-filter=AM >"$raw" ||
+# Each staged added, modified or type-changed entry (a renamed file counts as added, a link
+# replaced by a file as type-changed) with its mode, object and path, NUL-separated. Every step
+# writes a file first, so a failing one stops the commit (sh has no pipefail).
+git diff --cached --raw -z --no-abbrev --no-renames --diff-filter=AMT >"$raw" ||
   stop "couldn't list the staged files (git diff --cached failed)"
 # One "<object> <mode> <path>" record per entry. A submodule (a gitlink, mode 160000) stages a
 # commit of another repository, not a blob, so it is left out.
-sed -z 'N;s/^:[0-7]* \([0-7]*\) [0-9a-f]* \([0-9a-f]*\) [AM]\x00/\2 \1 /;/^[0-9a-f]* 160000 /d' "$raw" >"$staged" ||
+sed -z 'N;s/^:[0-7]* \([0-7]*\) [0-9a-f]* \([0-9a-f]*\) [AMT]\x00/\2 \1 /;/^[0-9a-f]* 160000 /d' "$raw" >"$staged" ||
   stop "couldn't read the staged list (sed failed)"
 # One git process sizes them all: "<size> <mode> <path>", or "<object> missing".
 git cat-file -Z --batch-check='%(objectsize) %(rest)' <"$staged" >"$sizes" ||

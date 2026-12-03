@@ -2068,6 +2068,7 @@ struct AssetFx {
     dispatcher: Dispatcher,
     confirm: Arc<Confirm>,
     hub: Arc<WorkspaceHub>,
+    events: Arc<EventBus>,
     ws_ref: WorkspaceRef,
     ws: PathBuf,
     states: Arc<StateRegistry>,
@@ -2144,7 +2145,7 @@ impl AssetFx {
             reg,
             hooks,
             states.clone(),
-            events,
+            events.clone(),
             hub.clone(),
             ids,
             clock,
@@ -2154,6 +2155,7 @@ impl AssetFx {
             dispatcher,
             confirm,
             hub,
+            events,
             ws_ref,
             ws,
             states,
@@ -2908,6 +2910,60 @@ async fn refs_and_dependents_see_asset_trashed() {
     fx.shutdown().await;
 }
 
+/// Final review B (M1): a plain `trash.restore` of a whole asset (no `to`, or `to` its own id)
+/// publishes `restored` where `asset.trash` published `trashed`: on the asset's topic and on
+/// `project:<p>`.
+#[tokio::test] // spec: CORE-037, CORE-157
+async fn a_plain_restore_of_a_whole_asset_publishes_restored() {
+    let (fx, _fake) = AssetFx::faked(|_| {}).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    fx.events.attach(9, tx);
+    let asset = format!("asset:lil://{}/{P4}/{CRANE}", fx.ws_id());
+    let project = format!("project:{P4}");
+    fx.events
+        .subscribe(9, &[asset.clone(), project.clone()], &Default::default())
+        .await;
+    for to in [None, Some(CRANE)] {
+        let entry_id = fx.trash_ok(CRANE).await;
+        let args = match to {
+            None => json!({"entry_id": entry_id}),
+            Some(to) => json!({"entry_id": entry_id, "to": to}),
+        };
+        fx.ok("trash.restore", args).await;
+        let mut seen: Vec<(String, Value)> = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while seen.len() < 4 && tokio::time::Instant::now() < deadline {
+            while let Ok(line) = rx.try_recv() {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                let kind = v["params"]["data"]["kind"].as_str().unwrap_or_default();
+                if kind == "trashed" || kind == "restored" {
+                    let topic = v["params"]["topic"].as_str().unwrap().to_string();
+                    seen.push((topic, v["params"]["data"].clone()));
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+        let id = entry_id.as_str();
+        assert_eq!(
+            seen,
+            [
+                (asset.clone(), json!({"kind": "trashed", "entry_id": id})),
+                (
+                    project.clone(),
+                    json!({"kind": "trashed", "asset_id": CRANE, "entry_id": id})
+                ),
+                (asset.clone(), json!({"kind": "restored", "entry_id": id})),
+                (
+                    project.clone(),
+                    json!({"kind": "restored", "asset_id": CRANE, "entry_id": id})
+                ),
+            ],
+            "{to:?}"
+        );
+    }
+    fx.shutdown().await;
+}
+
 /// P4b-R39, CORE-037: `trash.restore {to}` of a whole asset restores it under the free id,
 /// renames its manifest and sets its `asset_id`, re-applies read-only, and appends one redirect
 /// from the old id (`by` the caller), so old refs reach it.
@@ -3212,6 +3268,33 @@ async fn a_held_handle_leaves_the_folder_whole() {
         "no entry left"
     );
     assert!(read_only(&ws.file(&format!("{ASSET}/v1.0.0/a.png"))));
+}
+
+/// Final review A (Task 21 L-2): a handle held inside a trashed asset folder past the retry
+/// budget makes its restore `store.busy` (the folder's move is refused with error 5), and the
+/// entry stays in the trash.
+#[tokio::test(start_paused = true)] // spec: CORE-037, ARCH-074, ARCH-058
+async fn a_held_handle_makes_the_restore_of_a_folder_busy() {
+    let ws = workspace();
+    let store = ws.store();
+    sealed_version(&ws, &store).await;
+    let record = store.trash(&p(ASSET), ASSET_TRASH_REASON).await.unwrap();
+    let holder = HandleHolder::hold(
+        &entry_dir(&ws, &record).join("payload/crane/v1.0.0/a.png"),
+        Share::ReadWrite,
+    );
+    let refused = store
+        .trash_restore_to(&record.entry_id, None, None, Writer::Other)
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, StoreError::Busy(_)), "{refused:?}");
+    holder.release();
+    assert!(!ws.exists(ASSET));
+    assert_eq!(
+        store.trash_list().await.unwrap().len(),
+        1,
+        "the entry stays"
+    );
 }
 
 /// CORE-157, ARCH-058: a whole asset's entry is purged after 30 days like any entry, its

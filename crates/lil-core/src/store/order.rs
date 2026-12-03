@@ -516,7 +516,9 @@ impl Store {
         Ok(())
     }
 
-    /// The orphan run folders and sealed versions of one asset folder.
+    /// The orphan run folders and sealed versions of one asset folder, against its manifest as
+    /// the index finds it ([`asset_manifests`]: a folder moved, copied or restored under
+    /// another name keeps its manifest's file name). A folder with no manifest records nothing.
     async fn asset_orphans(
         &self,
         asset_rel: &str,
@@ -524,7 +526,25 @@ impl Store {
         asset_dir: &Path,
         found: &mut BTreeSet<WsPath>,
     ) -> Result<(), StoreError> {
-        let manifest_rel = WsPath::from_disk(format!("{asset_rel}/{asset_id}.manifest.json"));
+        let names = {
+            let (probe, dir, id) = (
+                self.probe().clone(),
+                asset_dir.to_path_buf(),
+                asset_id.to_string(),
+            );
+            blocking(move || asset_manifests(probe.as_ref(), &dir, &[&id])).await
+        };
+        let name = match names {
+            Ok(names) => names
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| format!("{asset_id}.manifest.json")),
+            Err(e) => {
+                tracing::warn!(folder = %asset_rel, error = %e, "an asset folder can't be listed; its folders aren't checked for orphans");
+                return Ok(());
+            }
+        };
+        let manifest_rel = WsPath::from_disk(format!("{asset_rel}/{name}"));
         let view = match self.read(&manifest_rel).await {
             Ok(None) => ManifestView::default(),
             Ok(Some(bytes)) => {

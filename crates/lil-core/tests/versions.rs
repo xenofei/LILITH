@@ -578,6 +578,29 @@ async fn unsafe_entry_opens_source_files_inside_fs_retry() {
     ws.shutdown().await;
 }
 
+/// Final review A (Task 21 L-2): a `source/` file held with read sharing lets the seal's look
+/// open it, but its folder's move is refused with error 5 past the budget: `store.busy`, as a
+/// held file is, and the run's tree is as it was.
+#[tokio::test(start_paused = true)] // spec: CORE-026, CORE-028, ARCH-074
+async fn a_held_source_folder_makes_the_seal_busy() {
+    let ws = workspace();
+    let m = ws.run(
+        "r_1",
+        &[("a.png", "candidate", None), ("source/a.psd", "", None)],
+    );
+    let run = format!("{ASSET}/candidates/r_1");
+    let before = ws.tree(&run);
+    let store = ws.plain();
+    let holder = HandleHolder::hold(&ws.file(&format!("{run}/source/a.psd")), Share::Read);
+    let busy = seal(&store, request("r_1", "1.0.0", &["a.png"], m)).await;
+    assert!(matches!(&busy, Err(StoreError::Busy(_))), "{busy:?}");
+    holder.release();
+    assert_eq!(ws.tree(&run), before);
+    assert!(!ws.exists(&format!("{ASSET}/v1.0.0")));
+    assert!(ws.seal_folders().is_empty(), "{:?}", ws.seal_folders());
+    ws.shutdown().await;
+}
+
 /// Plan 2b carry (final review 148): a chosen file whose run record has no `sha256` (a pre-2b
 /// run) and no `expected` entry is hashed before the seal moves anything, from the hash the
 /// seal's plan takes. It is checked in the sealing folder like any other, so an outside save

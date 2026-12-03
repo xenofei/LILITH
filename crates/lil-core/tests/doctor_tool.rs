@@ -397,6 +397,79 @@ fn doctor_lists_orphans_and_needs_repair_without_fixing() {
     assert!(!file(&ws, &gone).exists());
 }
 
+/// The paths a `listed` check's detail names (`<n> <what>: <a>, <b> — <todo>`).
+fn listed_paths(detail: &str) -> Vec<&str> {
+    let list = detail.split_once(": ").map_or("", |(_, rest)| rest);
+    let list = list.split_once(" — ").map_or(list, |(paths, _)| paths);
+    list.split(", ").collect()
+}
+
+#[test] // spec: CORE-038, ARCH-125
+fn doctor_lists_what_project_status_lists_beside_the_index() {
+    // Final review A M-1: a redirect loop that no trash entry explains, a `project.yaml` that
+    // doesn't parse and a redirects file that can't be read are listed as `project.status`
+    // lists them.
+    let env = TestEnv::with_label("Ünïcödé space");
+    let ws = env.copy_fixture_workspace("listed-status");
+    env.register_workspace(&ws, true);
+    let entry = |from: &str, to: &str| {
+        format!(
+            "  - from: sketchbook/{from}\n    to: sketchbook/{to}\n    \
+             moved_utc: 2026-11-01T10:00:00Z\n    by: cli\n"
+        )
+    };
+    let redirects = file(&ws, "registry/redirects.yaml");
+    write_file(
+        &redirects,
+        format!(
+            "redirects:\n{}{}",
+            entry("ghost_a", "ghost_b"),
+            entry("ghost_b", "ghost_a")
+        )
+        .as_bytes(),
+    );
+    let yaml = "projects/sketchbook/project.yaml";
+    write_file(&file(&ws, yaml), b"- not a mapping\n");
+
+    let _core = core(&env);
+    let mut pipe = session(&env, &ws);
+    let status = pipe.tool_ok("project.status", json!({"project": "sketchbook"}), None);
+    let checks = doctor(&mut pipe, false);
+    let (state, detail) = check(&checks, "workspace.needs_repair");
+    assert_eq!(state, "problem", "{detail}");
+    for listed in [
+        "registry/redirects.yaml#sketchbook/ghost_a",
+        "registry/redirects.yaml#sketchbook/ghost_b",
+        yaml,
+    ] {
+        assert!(
+            status["needs_repair"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(listed)),
+            "{status}"
+        );
+        assert!(listed_paths(detail).contains(&listed), "{listed}: {detail}");
+    }
+
+    write_file(&redirects, b"redirects: [\n");
+    pipe.fence(&ws);
+    let status = pipe.tool_ok("project.status", json!({"project": "sketchbook"}), None);
+    assert!(
+        status["needs_repair"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("registry/redirects.yaml")),
+        "{status}"
+    );
+    let checks = doctor(&mut pipe, false);
+    let (_, detail) = check(&checks, "workspace.needs_repair");
+    assert!(
+        listed_paths(detail).contains(&"registry/redirects.yaml"),
+        "{detail}"
+    );
+}
+
 #[test] // spec: ARCH-079, CORE-038
 fn doctor_reports_a_missing_watcher() {
     let env = TestEnv::with_label("Ünïcödé space");

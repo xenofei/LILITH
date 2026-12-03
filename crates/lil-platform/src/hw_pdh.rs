@@ -488,9 +488,9 @@ mod tests {
 
     #[test] // spec: CORE-059, ARCH-071
     fn match_adapter_needs_one_adapter_with_the_same_name_and_vram() {
-        let card = "NVIDIA GeForce RTX 4080";
-        let twelve = adapter("NVIDIA GeForce RTX 4070", 12 * GIB, 1);
-        let sixteen = adapter("NVIDIA GeForce RTX 4080", 16 * GIB - 300 * MIB, 2);
+        let card = "Example GPU B";
+        let twelve = adapter("Example GPU A", 12 * GIB, 1);
+        let sixteen = adapter("Example GPU B", 16 * GIB - 512 * MIB, 2);
         // NVML device 0 is the 16 GB card even when DXGI lists the other first; DXGI's
         // dedicated memory is a little under NVML's total.
         assert_eq!(
@@ -499,11 +499,7 @@ mod tests {
         );
         // Name compared ignoring case and surrounding spaces.
         assert_eq!(
-            match_adapter(
-                " nvidia geforce rtx 4080 ",
-                16 * GIB,
-                std::slice::from_ref(&sixteen)
-            ),
+            match_adapter(" example gpu b ", 16 * GIB, std::slice::from_ref(&sixteen)),
             Some((2, 0))
         );
         // Same name, different memory: not this card.
@@ -514,7 +510,7 @@ mod tests {
         // No adapter of that name.
         assert_eq!(match_adapter(card, 16 * GIB, &[twelve]), None);
         // Two identical cards: ambiguous, so unknown.
-        let twin = adapter("NVIDIA GeForce RTX 4080", 16 * GIB - 300 * MIB, 3);
+        let twin = adapter("Example GPU B", 16 * GIB - 512 * MIB, 3);
         assert_eq!(match_adapter(card, 16 * GIB, &[sixteen, twin]), None);
         assert_eq!(match_adapter(card, 16 * GIB, &[]), None);
     }

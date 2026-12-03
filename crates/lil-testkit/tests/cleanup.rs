@@ -207,7 +207,16 @@ fn a_test_env_owns_its_registry_root_and_its_drop_removes_it() {
     let env = lil_testkit::TestEnv::new();
     let id = env.env.channel().to_string();
     let id = id.strip_prefix("test-").unwrap().to_string();
-    let listed = test_registry_roots().unwrap();
+    // The listing enumerates by index, so a key another test process deletes meanwhile can make
+    // it skip one: it is read again, at most 5 times in all, 50 ms apart, until ours is listed.
+    let mut listed = test_registry_roots().unwrap();
+    for _ in 1..5 {
+        if listed.iter().any(|r| r.id == id) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        listed = test_registry_roots().unwrap();
+    }
     let ours = listed
         .iter()
         .find(|r| r.id == id)

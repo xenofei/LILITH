@@ -173,21 +173,20 @@ pub struct MovedEntry {
 /// `params.invalid` for a slug that isn't valid; `project.unknown` without a `project.yaml`;
 /// `store.io` when the index or a read fails.
 pub async fn project_status(ws: &OpenWorkspace, project: &str) -> Result<ProjectStatus, ErrorBody> {
-    let yaml_rel = project_yaml_path(project)?;
-    let mut needs_repair = Vec::new();
-    let status = match read_project(&ws.store, project)
+    project_yaml_path(project)?;
+    let file = read_project(&ws.store, project)
         .await
-        .map_err(|e| e.to_error(""))?
-    {
+        .map_err(|e| e.to_error(""))?;
+    let status = match &file {
         ProjectFile::Missing => return Err(unknown_project(project)),
-        ProjectFile::Parsed(p) => p.status.unwrap_or_else(|| "active".to_string()),
+        ProjectFile::Parsed(p) => p.status.clone().unwrap_or_else(|| "active".to_string()),
         ProjectFile::Unreadable(why) => {
             tracing::warn!(project, why, "project.yaml doesn't parse");
-            needs_repair.push(yaml_rel.as_str().to_string());
             "unknown".to_string()
         }
     };
     ws.index.ready_result().await.map_err(|e| e.to_error(""))?;
+    let mut needs_repair = needs_repair_beside_the_index(ws, project, &file).await;
     let (assets_by_status, repair) = ws
         .index
         .status_counts(project)
@@ -205,20 +204,6 @@ pub async fn project_status(ws: &OpenWorkspace, project: &str) -> Result<Project
         match file.state {
             FileState::Missing => missing.push(path),
             _ => needs_repair.push(path),
-        }
-    }
-    // Redirects from the project's names that loop (Appendix H); a redirects file that can't
-    // be read needs repair itself, and nothing else of the status depends on it.
-    match Resolver::load(&ws.index, &ws.store).await {
-        Ok(resolver) => {
-            if resolver.file_error().is_some() {
-                needs_repair.push(REDIRECTS_YAML.to_string());
-            }
-            needs_repair.extend(resolver.broken_from(project).await);
-        }
-        Err(e) => {
-            tracing::warn!(project, error = %e.message, "registry/redirects.yaml can't be read");
-            needs_repair.push(REDIRECTS_YAML.to_string());
         }
     }
     needs_repair.sort();
@@ -244,6 +229,34 @@ pub async fn project_status(ws: &OpenWorkspace, project: &str) -> Result<Project
         moved,
         duplicates,
     })
+}
+
+/// What `project.status`'s `needs_repair` lists beside the index's asset rows and files: the
+/// project's `project.yaml` when `file` doesn't parse, the project's redirects that loop
+/// (Appendix H), and `registry/redirects.yaml` itself when it can't be read (nothing else of
+/// the status depends on it). `workspace.doctor` lists the same for each project.
+pub(crate) async fn needs_repair_beside_the_index(
+    ws: &OpenWorkspace,
+    project: &str,
+    file: &ProjectFile,
+) -> Vec<String> {
+    let mut needs_repair = Vec::new();
+    if let (ProjectFile::Unreadable(_), Ok(rel)) = (file, project_yaml_path(project)) {
+        needs_repair.push(rel.as_str().to_string());
+    }
+    match Resolver::load(&ws.index, &ws.store).await {
+        Ok(resolver) => {
+            if resolver.file_error().is_some() {
+                needs_repair.push(REDIRECTS_YAML.to_string());
+            }
+            needs_repair.extend(resolver.broken_from(project).await);
+        }
+        Err(e) => {
+            tracing::warn!(project, error = %e.message, "registry/redirects.yaml can't be read");
+            needs_repair.push(REDIRECTS_YAML.to_string());
+        }
+    }
+    needs_repair
 }
 
 /// `project.status`'s `moved` and `duplicates` (Appendix H "Moved and copied folders"), from
