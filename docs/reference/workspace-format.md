@@ -35,7 +35,7 @@ A workspace made before the rename to LILITH, with the `worldwright` plugin, has
 
 Library kinds: `style-kits`, `palettes`, `characters`, `props`, `materials`, `audio`, `rigs`, `motions`, `fonts`, `ui-kits`, `loras`, `recipes`.
 
-Keep the workspace under git, with LFS (or the configured VCS) for binaries. `.gitignore` covers `inbox/*`, `.lilith/staging/`, `.trash/` and `projects/*/assets/*/candidates/`. A project shared with others can be its own repository inside `projects/`.
+Keep the workspace under git, with LFS (or the configured VCS) for binaries. `.gitignore` covers `.lilith/`, `.trash/`, `inbox/*`, `projects/*/assets/*/candidates/` and `projects/*/assets/*/work/` (spec Appendix E). A project shared with others can be its own repository inside `projects/`.
 
 Outside the workspace, the user-level file `%APPDATA%\LILITH\suite.toml` holds the user's spending caps (I10). It belongs to the user; agents read it and never write it.
 
@@ -69,7 +69,7 @@ created: 2026-10-12
 defaults:                         # inherited by every project unless it overrides them
   vcs: git+lfs
   models: {}                      # default model per task, e.g. {concept: qwen-image-2512, video: seedance-2.5}
-hardware: {gpu: "RTX 4090 24GB", vram_gb: 24, ram_gb: 64, detected: 2026-10-12}
+hardware: {gpu: "Example GPU 24GB", vram_gb: 24, ram_gb: 64, detected: 2026-10-12}
 routing: {litellm_proxy: null}    # e.g. http://127.0.0.1:4000 when configured
 comfyui: {url: "http://127.0.0.1:8188"}
 tools: {}                         # local install locations (not secrets)
@@ -189,7 +189,7 @@ Keys that are left out inherit the workspace `defaults`; a project can override 
     {"step": "concept_escalation", "via": "openrouter", "model": "…", "provider": "…",
      "job_id": "j_20261010_0003", "cost": 0.04, "currency": "USD"}
   ],
-  "environment": {"gpu": "RTX 4090 24GB", "driver": "…", "cuda": "…", "torch": "2.x",
+  "environment": {"gpu": "Example GPU 24GB", "driver": "…", "cuda": "…", "torch": "2.x",
                   "comfyui": "v0.39.2", "custom_nodes": {"<id>": "<commit>"}},
   "partial_edits": [
     {"version": "1.4.0", "scope": "material:helmet.roughness", "mask": "masks/helmet_uv.png", "seed": 77}
