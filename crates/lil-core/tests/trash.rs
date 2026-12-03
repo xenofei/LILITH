@@ -2911,10 +2911,10 @@ async fn refs_and_dependents_see_asset_trashed() {
 }
 
 /// Final review B (M1): a plain `trash.restore` of a whole asset (no `to`, or `to` its own id)
-/// publishes `restored` where `asset.trash` published `trashed`: on the asset's topic and on
+/// publishes `untrashed` where `asset.trash` published `trashed`: on the asset's topic and on
 /// `project:<p>`.
 #[tokio::test] // spec: CORE-037, CORE-157
-async fn a_plain_restore_of_a_whole_asset_publishes_restored() {
+async fn a_plain_restore_of_a_whole_asset_publishes_untrashed() {
     let (fx, _fake) = AssetFx::faked(|_| {}).await;
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     fx.events.attach(9, tx);
@@ -2936,7 +2936,7 @@ async fn a_plain_restore_of_a_whole_asset_publishes_restored() {
             while let Ok(line) = rx.try_recv() {
                 let v: Value = serde_json::from_str(&line).unwrap();
                 let kind = v["params"]["data"]["kind"].as_str().unwrap_or_default();
-                if kind == "trashed" || kind == "restored" {
+                if kind == "trashed" || kind == "untrashed" {
                     let topic = v["params"]["topic"].as_str().unwrap().to_string();
                     seen.push((topic, v["params"]["data"].clone()));
                 }
@@ -2952,10 +2952,10 @@ async fn a_plain_restore_of_a_whole_asset_publishes_restored() {
                     project.clone(),
                     json!({"kind": "trashed", "asset_id": CRANE, "entry_id": id})
                 ),
-                (asset.clone(), json!({"kind": "restored", "entry_id": id})),
+                (asset.clone(), json!({"kind": "untrashed", "entry_id": id})),
                 (
                     project.clone(),
-                    json!({"kind": "restored", "asset_id": CRANE, "entry_id": id})
+                    json!({"kind": "untrashed", "asset_id": CRANE, "entry_id": id})
                 ),
             ],
             "{to:?}"

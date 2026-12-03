@@ -45,8 +45,8 @@
 //! - anything else: `to` is the new file or folder name.
 //!
 //! A `to` that is the entry's own name (its asset id, resource id or file name) is a plain
-//! restore. A plain restore of a whole asset publishes `{kind: "restored", entry_id}` on the
-//! asset's topic and `{kind: "restored", asset_id, entry_id}` on `project:<p>`, where
+//! restore. A plain restore of a whole asset publishes `{kind: "untrashed", entry_id}` on the
+//! asset's topic and `{kind: "untrashed", asset_id, entry_id}` on `project:<p>`, where
 //! `asset.trash` published `trashed`.
 //!
 //! **A deleted saved search or collection** (`reason: "collection.delete"`, CORE-155) isn't
@@ -310,15 +310,15 @@ fn entry_kind(scope: TrashScope, original: &str) -> EntryKind {
     EntryKind::Other
 }
 
-/// A plain restore of a whole asset publishes `restored` where `asset.trash` published
-/// `trashed`: `{kind: "restored", entry_id}` on the asset's topic and `{kind: "restored",
+/// A plain restore of a whole asset publishes `untrashed` where `asset.trash` published
+/// `trashed`: `{kind: "untrashed", entry_id}` on the asset's topic and `{kind: "untrashed",
 /// asset_id, entry_id}` on `project:<p>`.
-fn publish_restored(ctx: &CallCtx, ws_id: &str, kind: &EntryKind, entry_id: &str) {
+fn publish_untrashed(ctx: &CallCtx, ws_id: &str, kind: &EntryKind, entry_id: &str) {
     if let EntryKind::Asset(project, asset_id) = kind {
-        let event = json!({"kind": "restored", "entry_id": entry_id});
+        let event = json!({"kind": "untrashed", "entry_id": entry_id});
         ctx.events
             .publish(&asset_topic(ws_id, project, asset_id), event);
-        let event = json!({"kind": "restored", "asset_id": asset_id, "entry_id": entry_id});
+        let event = json!({"kind": "untrashed", "asset_id": asset_id, "entry_id": entry_id});
         ctx.events.publish(&format!("project:{project}"), event);
     }
 }
@@ -387,7 +387,7 @@ async fn restore_workspace(
             .trash_restore_to(&args.entry_id, None, None, who)
             .await?;
         if let Ok(kind) = &kind {
-            publish_restored(ctx, &open.ws.id, kind, &args.entry_id);
+            publish_untrashed(ctx, &open.ws.id, kind, &args.entry_id);
         }
         return Ok(path);
     };
@@ -398,7 +398,7 @@ async fn restore_workspace(
         let path = store
             .trash_restore_to(&args.entry_id, None, None, who)
             .await?;
-        publish_restored(ctx, &open.ws.id, &kind, &args.entry_id);
+        publish_untrashed(ctx, &open.ws.id, &kind, &args.entry_id);
         return Ok(path);
     }
     match kind {

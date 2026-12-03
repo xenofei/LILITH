@@ -1212,13 +1212,15 @@ async fn listed_checks(open: &OpenWorkspace) -> Vec<DoctorCheck> {
                     }
                     Err(e) => failed = Some(e.to_string()),
                 }
-                // `project.yaml` and the redirects, as `project.status` lists them.
-                match crate::projects::read_project(&open.store, &project).await {
-                    Ok(file) => needs_repair.extend(
-                        crate::projects::needs_repair_beside_the_index(open, &project, &file).await,
-                    ),
-                    Err(e) => failed = Some(e.to_string()),
-                }
+                // `project.yaml` and the redirects, as `project.status` lists them. A
+                // `project.yaml` that can't be read at all is listed too: one project's file
+                // doesn't blank the lists of the others.
+                let file = crate::projects::read_project(&open.store, &project)
+                    .await
+                    .unwrap_or_else(|e| crate::projects::ProjectFile::Unreadable(e.to_string()));
+                needs_repair.extend(
+                    crate::projects::needs_repair_beside_the_index(open, &project, &file).await,
+                );
             }
         }
     }
