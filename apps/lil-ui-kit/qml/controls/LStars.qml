@@ -1,7 +1,11 @@
 // A rating of 0 to 5 stars (APP-143, APP-156): role Slider, named "<label>, <n> of 5", one tab stop.
 // Right or Up adds a star, Left or Down takes one away, the digits 0 to 5 set the rating, and a
-// click on a star sets it to that star. `value` is the rating shown; a change the user makes sets
-// it and emits `rated(value)`, which the owner writes.
+// click on a star sets it to that star.
+//
+// Controlled: `value` is the rating the owner gives it, and the stars show only that. A change the
+// user makes emits `rated(value)` with the new rating and doesn't set `value`; the owner writes it
+// and its binding brings it back, so a binding of `value` is never replaced:
+//     LStars { value: asset.rating; onRated: rating => core.rate(asset.id, rating) }
 import QtQuick
 import QtQuick.Templates as T
 import Lilith.UiKit
@@ -27,19 +31,18 @@ T.Control {
         restoreMode: Binding.RestoreBindingOrValue
     }
 
-    // 0 to 5.
+    // 0 to 5: the owner's rating. The control never sets it.
     property int value: 0
     // What is rated, as a screen reader says it.
     property string label: "Rating"
 
     signal rated(int value)
 
+    // Asks the owner for the rating `n` (0 to 5): emits `rated` when that differs from `value`.
     function rate(n) {
         const v = Math.max(0, Math.min(5, n))
-        if (v === value)
-            return
-        value = v
-        rated(v)
+        if (v !== value)
+            rated(v)
     }
 
     implicitWidth: Math.max(implicitBackgroundWidth + leftInset + rightInset,

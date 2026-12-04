@@ -82,6 +82,15 @@ TestCase {
             property int removed: 0
             property int rated: 0
             property int labelled: 0
+            property int stopMoves: 0
+            // What the page, as an owner, holds and binds its controls to; their handlers set it
+            // while `take` is on.
+            property bool take: true
+            property real tileSize: 160
+            property int page: 0
+            property int rating: 2
+            property string colour: ""
+            property bool showSeed: true
             property int copied: 0
             property int revealed: 0
 
@@ -94,9 +103,21 @@ TestCase {
                 spacing: 6
 
                 LCheckBox { id: checkBox; requiresCore: true; text: "Show every take" }
-                LSlider { id: slider; requiresCore: true; label: "Thumbnail size"; stops: Theme.tileSizes; value: 160; width: 260 }
+                LSlider {
+                    id: slider
+                    requiresCore: true
+                    label: "Thumbnail size"
+                    stops: Theme.tileSizes
+                    stopValue: win.tileSize
+                    width: 260
+                    onStopMoved: size => {
+                        win.stopMoves++
+                        if (win.take)
+                            win.tileSize = size
+                    }
+                }
                 LComboBox { id: combo; requiresCore: true; label: "Sort by"; model: ["Name", "Date", "Rating"] }
-                LTabs { id: tabs; label: "Inspector"; titles: ["Info", "Versions", "Notes", "Links"] }
+                LTabs { id: tabs; label: "Inspector"; titles: ["Info", "Versions", "Notes", "Links"]; currentIndex: win.page }
                 LChip {
                     id: chip
                     requiresCore: true
@@ -104,11 +125,30 @@ TestCase {
                     onClicked: win.clicked++
                     onRemoveRequested: win.removed++
                 }
-                LStars { id: stars; requiresCore: true; value: 2; onRated: win.rated++ }
-                LLabelDots { id: dots; requiresCore: true; onLabelled: win.labelled++ }
+                LStars {
+                    id: stars
+                    requiresCore: true
+                    value: win.rating
+                    onRated: rating => {
+                        win.rated++
+                        if (win.take)
+                            win.rating = rating
+                    }
+                }
+                LLabelDots {
+                    id: dots
+                    requiresCore: true
+                    value: win.colour
+                    onLabelled: label => {
+                        win.labelled++
+                        if (win.take)
+                            win.colour = label
+                    }
+                }
                 LSection {
                     id: section
                     title: "Generation"
+                    expanded: win.showSeed
                     width: 300
                     LCheckBox { id: inSection; text: "Show the seed" }
                 }
@@ -178,26 +218,77 @@ TestCase {
         }
     }
 
+    // The x of the stop at `index` (of 4) on the page's slider.
+    function stopX(s, index) {
+        return s.leftPadding + s.handle.width / 2 + index / 4 * (s.availableWidth - s.handle.width)
+    }
+
     function test_slider_keyboard() { // spec: APP-156, APP-038
         const p = makePage()
-        compare(p.slider.from, 96)
-        compare(p.slider.to, 512)
-        focusOn(p.slider)
-        let moves = 0
-        p.slider.moved.connect(() => moves++)
+        const s = p.slider
+        compare(s.from, 0, "the template runs over the stops' indices")
+        compare(s.to, 4)
+        compare(s.shownStop, 160)
+        focusOn(s)
         const steps = [[Qt.Key_Right, 256], [Qt.Key_Right, 384], [Qt.Key_Left, 256], [Qt.Key_Up, 384],
                        [Qt.Key_Down, 256], [Qt.Key_End, 512], [Qt.Key_Right, 512], [Qt.Key_Home, 96],
                        [Qt.Key_Left, 96]]
         for (const [key, want] of steps) {
             keyClick(key)
-            compare(p.slider.value, want, "key " + key + " steps to the stop " + want)
+            compare(s.shownStop, want, "key " + key + " steps to the stop " + want)
+            compare(p.tileSize, want, "and the owner took it")
         }
-        compare(moves, 7, "a change from the keyboard is a move; none at an end")
-        // A click between two stops lands on the nearer one: 300 is nearer 256 than 384.
+        compare(p.stopMoves, 7, "a change of stop from the keyboard is one stopMoved; none at an end")
+        compare(LilShim.accessibleOf(s).name, "Thumbnail size, 96")
+        // A click between two stops lands on the nearer one.
+        mouseClick(s, stopX(s, 2.4), s.height / 2)
+        compare(s.shownStop, 256, "a click lands on the nearest stop")
+        compare(p.tileSize, 256)
+        compare(p.stopMoves, 8)
+    }
+
+    function test_slider_follows_its_owner_and_moves_once_per_stop() { // spec: APP-156
+        const p = makePage()
         const s = p.slider
-        const x = s.leftPadding + s.handle.width / 2 + (300 - 96) / (512 - 96) * (s.availableWidth - s.handle.width)
-        mouseClick(s, x, s.height / 2)
-        compare(s.value, 256, "a click lands on the nearest stop")
+        focusOn(s)
+        keyClick(Qt.Key_Right)
+        compare(p.tileSize, 256)
+        p.tileSize = 96
+        compare(s.shownStop, 96, "a bound value follows its owner after a key")
+        mouseClick(s, stopX(s, 3), s.height / 2)
+        compare(p.tileSize, 384)
+        p.tileSize = 160
+        compare(s.shownStop, 160, "and after a click")
+
+        // One signal per change of stop: none for a click on the shown stop, one for a drag across
+        // one stop.
+        const moves = p.stopMoves
+        mouseClick(s, stopX(s, 1), s.height / 2)
+        compare(p.stopMoves, moves, "a click on the shown stop changes nothing")
+        mouseDrag(s, stopX(s, 1), s.height / 2, stopX(s, 2) - stopX(s, 1), 0)
+        compare(p.stopMoves, moves + 1, "a drag across one stop is one stopMoved")
+        compare(p.tileSize, 256)
+    }
+
+    Component {
+        id: oneStop
+        Window {
+            visible: true
+            width: 300
+            height: 100
+            property alias slider: lone
+            LSlider { id: lone; label: "Size"; stops: [96]; width: 200 }
+        }
+    }
+
+    function test_slider_with_one_stop_is_continuous() { // spec: APP-156
+        const w = createTemporaryObject(oneStop, tc)
+        const s = w.slider
+        compare(s.to, 1, "fewer than two stops count as none")
+        compare(s.stepSize, 0)
+        verify(!isNaN(s.handle.x), "the handle has a place")
+        for (let i = 0; i < s.background.children.length; ++i)
+            verify(!isNaN(s.background.children[i].x), "no tick without stops")
     }
 
     function test_combo_box_keyboard() { // spec: APP-156
@@ -245,6 +336,15 @@ TestCase {
         compare(p.tabs.currentIndex, 0)
         keyClick(Qt.Key_Space)
         compare(p.tabs.currentIndex, 1, "Space shows the focused tab")
+    }
+
+    function test_tabs_follow_their_owner() { // spec: APP-156
+        const p = makePage()
+        focusOn(p.tabs.itemAt(0))
+        keyClick(Qt.Key_Right)
+        compare(p.tabs.currentIndex, 1)
+        p.page = 3
+        compare(p.tabs.currentIndex, 3, "a bound currentIndex follows its owner after an arrow key")
     }
 
     function test_chip_keyboard() { // spec: APP-156
@@ -353,6 +453,43 @@ TestCase {
         return dots.filter(d => d.Accessible.selected).map(d => d.modelData)
     }
 
+    function test_stars_follow_their_owner() { // spec: APP-143, APP-156
+        const p = makePage()
+        focusOn(p.stars)
+        keyClick(Qt.Key_Right)
+        compare(p.rating, 3)
+        compare(p.stars.value, 3)
+        p.rating = 0
+        compare(p.stars.value, 0, "a bound value follows its owner after a user change")
+
+        // A change the owner doesn't take isn't shown.
+        p.take = false
+        keyClick(Qt.Key_Right)
+        compare(p.rated, 2, "the change is asked for")
+        compare(p.stars.value, 0, "and the stars still show the owner's rating")
+        mouseClick(p.stars, p.stars.leftPadding + 3.5 * (Theme.fontSize + Theme.spacing), p.stars.height / 2)
+        compare(p.rated, 3)
+        compare(p.stars.value, 0)
+        compare(LilShim.accessibleOf(p.stars).name, "Rating, 0 of 5")
+    }
+
+    function test_label_dots_follow_their_owner() { // spec: APP-143, APP-156
+        const p = makePage()
+        focusOn(p.dots)
+        keyClick(Qt.Key_Right)
+        compare(p.colour, "red")
+        compare(p.dots.value, "red")
+        p.colour = "blue"
+        compare(p.dots.value, "blue", "a bound value follows its owner after a user change")
+
+        // A change the owner doesn't take isn't shown.
+        p.take = false
+        keyClick(Qt.Key_Right)
+        compare(p.labelled, 2, "the change is asked for")
+        compare(p.dots.value, "blue", "and the dots still show the owner's label")
+        compare(selectedDots(labelDots(p.dots)), ["blue"])
+    }
+
     function test_stars_click_shows_no_ring_and_tab_does() { // spec: APP-143, APP-156
         const p = makePage()
         focusOn(p.checkBox)
@@ -404,6 +541,18 @@ TestCase {
         verify(!p.section.expanded, "so does Space")
         keyClick(Qt.Key_Space)
         verify(p.section.expanded)
+    }
+
+    function test_section_follows_its_owner() { // spec: APP-156
+        const p = makePage()
+        focusOn(p.section.header)
+        keyClick(Qt.Key_Enter)
+        verify(!p.section.expanded, "Enter folds it")
+        verify(p.showSeed, "the owner's value is its own")
+        p.showSeed = false
+        p.showSeed = true
+        verify(p.section.expanded, "a bound expanded follows its owner after a fold")
+        verify(p.inSection.visible)
     }
 
     function splitHandle(split) {
@@ -575,9 +724,12 @@ TestCase {
 
         // A disabled writer ignores the keyboard.
         const rating = p.stars.value
+        const asked = p.rated
         p.stars.forceActiveFocus(Qt.TabFocusReason)
+        verify(!p.stars.activeFocus, "a disabled writer can't take the focus")
         keyClick(Qt.Key_5)
         compare(p.stars.value, rating, "no rating while the core is away")
+        compare(p.rated, asked)
 
         core.connection = "ready"
         for (const c of writers)
@@ -627,8 +779,8 @@ TestCase {
         }
     }
 
-    function test_kind_icon_glyphs_are_in_the_bundled_font() { // spec: APP-038, APP-012
-        compare(LilShim.resolvedFont(400).family, "Inter", "KindIcon's face resolves to the bundled Inter")
+    function test_glyphs_are_in_the_bundled_font() { // spec: APP-038, APP-012
+        compare(LilShim.resolvedFont(400).family, "Inter", "the controls' face resolves to the bundled Inter")
         const inInter = glyph => {
             const text = "Hamburgefonstiv " + glyph
             return inter.advanceWidth(text) === interOrFallback.advanceWidth(text)
@@ -639,6 +791,14 @@ TestCase {
             p.kindIcon.kind = kind
             for (const ch of p.kindIcon.glyph)
                 verify(inInter(ch), kind + ": U+" + ch.codePointAt(0).toString(16).toUpperCase() + " is in Inter")
+        }
+        // Every other glyph the new controls draw (their texts are plain text, and the rest is ASCII).
+        const drawn = {LCheckBox: "✓–", LMenuItem: "✓", LChip: "×", LStars: "★☆",
+                       LComboBox: "▼", LSection: "▼▶"}
+        compare(p.combo.indicator.text, "▼")
+        for (const control in drawn) {
+            for (const ch of drawn[control])
+                verify(inInter(ch), control + ": U+" + ch.codePointAt(0).toString(16).toUpperCase() + " is in Inter")
         }
     }
 

@@ -37,7 +37,8 @@ T.AbstractButton {
                              implicitContentHeight + topPadding + bottomPadding)
     padding: Theme.spacing / 4
     leftPadding: Theme.spacing
-    rightPadding: removable ? remove.width + Theme.spacing / 2 : Theme.spacing
+    // The text stops where the remove target starts, so a click on its end presses the chip.
+    rightPadding: removable ? removeArea.width : Theme.spacing
     focusPolicy: Qt.StrongFocus
     font.pixelSize: Theme.fontSize - 1
     font.family: Theme.fontFamily
@@ -100,6 +101,7 @@ T.AbstractButton {
     // (WCAG 2.5.8), past the glyph but inside the chip. A MouseArea, which takes the press from the
     // chip, where a TapHandler shares it and the chip clicks too.
     MouseArea {
+        id: removeArea
         objectName: "removeArea"
         visible: control.removable
         enabled: control.removable && control.enabled

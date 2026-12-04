@@ -2,6 +2,10 @@
 // T.SplitView.preferredWidth or preferredHeight, T.SplitView.fillWidth and the like) with the kit's
 // handle. A handle is a tab stop, role Grip, named `handleName`; on it the arrow keys move it by
 // `keyStep`, as a drag does.
+//
+// Uncontrolled, as the template is: the panes' sizes are the split's own. A drag sets a pane's
+// preferred size, and so do the keys (from script, which replaces a binding of it). Give a pane its
+// first size, and keep sizes with the template's saveState() and restoreState(), not a binding.
 import QtQuick
 import QtQuick.Templates as T
 import Lilith.UiKit

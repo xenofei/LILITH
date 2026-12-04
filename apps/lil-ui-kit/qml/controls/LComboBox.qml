@@ -86,10 +86,12 @@ T.ComboBox {
     indicator: Text {
         x: control.width - width - Theme.spacing
         y: control.topPadding + (control.availableHeight - height) / 2
-        text: "▾"
+        // A glyph the bundled Inter holds, drawn small.
+        text: "▼"
         textFormat: Text.PlainText
         color: control.enabled ? Theme.text : Theme.textMuted
-        font.pixelSize: Theme.fontSize
+        font.family: Theme.fontFamily
+        font.pixelSize: Theme.fontSize - Theme.spacing / 2
     }
 
     contentItem: Text {

@@ -1,7 +1,9 @@
 // A collapsible section (APP-156): a header (role Button, `title` as its name, expandable) over
 // its content. The header is in the tab chain; Enter, Return, Space or a click folds or unfolds
 // the section (`expanded`). Children go into its content, below the header, shown while it is
-// expanded.
+// expanded. A fold or unfold goes through a template's own toggle() (C++), so an owner's binding
+// (`expanded: panel.showSeed`) keeps following the owner after one; to keep a change, the owner
+// writes it in `onExpandedChanged`.
 import QtQuick
 import QtQuick.Templates as T
 import Lilith.UiKit
@@ -10,7 +12,7 @@ Item {
     id: root
 
     property string title
-    property bool expanded: true
+    property alias expanded: foldState.checked
     readonly property alias header: header
     default property alias content: body.data
 
@@ -35,7 +37,7 @@ Item {
         Accessible.expandable: true
         Accessible.expanded: root.expanded
 
-        onClicked: root.expanded = !root.expanded
+        onClicked: foldState.toggle()
         Keys.onReturnPressed: header.click()
         Keys.onEnterPressed: header.click()
 
@@ -43,14 +45,17 @@ Item {
             implicitWidth: chevron.width + Theme.spacing / 2 + heading.implicitWidth
             implicitHeight: Math.max(chevron.implicitHeight, heading.implicitHeight)
 
+            // Glyphs the bundled Inter holds, drawn small.
             Text {
                 id: chevron
                 width: Theme.fontSize
                 anchors.verticalCenter: parent.verticalCenter
-                text: root.expanded ? "▾" : "▸"
+                horizontalAlignment: Text.AlignHCenter
+                text: root.expanded ? "▼" : "▶"
                 textFormat: Text.PlainText
                 color: Theme.textMuted
-                font.pixelSize: Theme.fontSize
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontSize - Theme.spacing / 2
             }
 
             Text {
@@ -61,7 +66,7 @@ Item {
                 text: header.text
                 textFormat: Text.PlainText
                 font: header.font
-                color: Theme.text
+                color: header.enabled ? Theme.text : Theme.textMuted
                 elide: Text.ElideRight
             }
         }
@@ -69,9 +74,23 @@ Item {
         background: Rectangle {
             radius: Theme.radius
             color: header.down ? Theme.bg : header.hovered ? Theme.surfaceRaised : "transparent"
+            opacity: header.enabled ? 1 : 0.6
             border.color: Theme.focus
             border.width: header.visualFocus ? Theme.focusWidth : 0
         }
+    }
+
+    // Holds `expanded`: a checkable template whose toggle() writes it from C++, where an assignment
+    // from script would replace an owner's binding. Not the header itself, so that the header (an
+    // expandable button) carries no checked state that assistive tools could read; hidden, and out
+    // of the accessibility tree.
+    T.AbstractButton {
+        id: foldState
+        visible: false
+        checkable: true
+        checked: true
+        focusPolicy: Qt.NoFocus
+        Accessible.ignored: true
     }
 
     Item {

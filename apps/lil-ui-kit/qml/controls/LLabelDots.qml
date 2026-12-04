@@ -2,8 +2,12 @@
 // yellow, green, blue and purple, in Theme's label colours. A list for assistive tools: role List,
 // named `label`, one tab stop; each dot is a ListItem named by its colour ("None", "Red", ...), and
 // the chosen one is selected. Right or Down moves to the next of none and the five labels, Left or
-// Up to the previous, round the six; a click on a dot chooses it. `value` is "" (none) or a label's
-// name; a change the user makes sets it and emits `labelled(value)`, which the owner writes.
+// Up to the previous, round the six; a click on a dot chooses it.
+//
+// Controlled: `value` is "" (none) or a label's name, as the owner gives it, and the dots show only
+// that. A change the user makes emits `labelled(value)` with the new label and doesn't set `value`;
+// the owner writes it and its binding brings it back, so a binding of `value` is never replaced:
+//     LLabelDots { value: asset.label; onLabelled: label => core.setLabel(asset.id, label) }
 import QtQuick
 import QtQuick.Templates as T
 import Lilith.UiKit
@@ -31,7 +35,7 @@ T.Control {
 
     // The five labels, in order.
     readonly property var labels: ["red", "yellow", "green", "blue", "purple"]
-    // "" for none, else one of `labels`.
+    // "" for none, else one of `labels`: the owner's. The control never sets it.
     property string value: ""
     // What is labelled, as a screen reader says it.
     property string label: "Label"
@@ -46,14 +50,13 @@ T.Control {
              : name === "purple" ? Theme.labelPurple : "transparent"
     }
 
+    // Asks the owner for the label `name`: emits `labelled` when that differs from `value`.
     function choose(name) {
-        if (name === value)
-            return
-        value = name
-        labelled(name)
+        if (name !== value)
+            labelled(name)
     }
 
-    // One step through none and the five labels, round.
+    // Asks for the label one step from `value` through none and the five labels, round.
     function step(by) {
         const all = [""].concat(labels)
         const i = Math.max(0, all.indexOf(value))

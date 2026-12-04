@@ -291,6 +291,8 @@ foreach(lil_test_file IN LISTS lil_tests_found)
     get_filename_component(lil_test_name ${lil_test_file} NAME_WLE)
     # Named above: the file's name, or its stem as a whole word (the benches' foreach names stems).
     if(lil_tests_listed MATCHES "(^|[^A-Za-z0-9_])${lil_test_name}([^A-Za-z0-9_]|$)")
+        # Said, so a file left out because its stem is named above shows in the configure log.
+        message(STATUS "lil-ui-kit tests: ${lil_test_name} is left to the line above that names it")
         continue()
     endif()
     add_test(NAME ${lil_test_name} COMMAND tst_lil_ui_kit -input ${lil_test_file})

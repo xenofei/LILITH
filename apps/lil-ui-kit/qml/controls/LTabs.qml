@@ -2,7 +2,8 @@
 // title as its name) per entry of `titles`. Each tab is in the tab chain; on a tab, Left and Right
 // move to the previous or next tab and show it, Home and End to the first and the last, and Space,
 // Enter or Return show the focused tab. `currentIndex` (the template's) is the tab shown; the panel
-// shows that page itself.
+// shows that page itself. The tabs change it only through the template's own setter, so an owner's
+// binding of `currentIndex` (`currentIndex: panel.page`) keeps following the owner after a change.
 import QtQuick
 import QtQuick.Templates as T
 import Lilith.UiKit
@@ -18,7 +19,8 @@ T.TabBar {
     // Show the tab at `index` and give it the keyboard focus.
     function moveTo(index) {
         const i = Math.max(0, Math.min(count - 1, index))
-        currentIndex = i
+        // The template's setter, not an assignment, which would replace an owner's binding.
+        setCurrentIndex(i)
         const tab = itemAt(i)
         if (tab)
             tab.forceActiveFocus(Qt.TabFocusReason)

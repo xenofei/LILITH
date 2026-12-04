@@ -79,13 +79,25 @@ TestCase {
     Component {
         id: sliders
         Column {
+            id: sliderSheet
             spacing: 14
             property Item focusItem: focused
-            StateRow { caption: "First stop"; LSlider { label: "Size"; stops: Theme.tileSizes; value: 96 } }
-            StateRow { caption: "Focused"; LSlider { id: focused; label: "Size"; stops: Theme.tileSizes; value: 256 } }
-            StateRow { caption: "Last stop"; LSlider { label: "Size"; stops: Theme.tileSizes; value: 512 } }
+            StateRow { caption: "First stop"; LSlider { label: "Size"; stops: Theme.tileSizes; stopValue: 96 } }
+            // As an owner holds it: a bound value that its handler sets.
+            property real size: 256
+            StateRow {
+                caption: "Focused"
+                LSlider {
+                    id: focused
+                    label: "Size"
+                    stops: Theme.tileSizes
+                    stopValue: sliderSheet.size
+                    onStopMoved: size => sliderSheet.size = size
+                }
+            }
+            StateRow { caption: "Last stop"; LSlider { label: "Size"; stops: Theme.tileSizes; stopValue: 512 } }
             StateRow { caption: "No stops"; LSlider { label: "Zoom"; value: 0.3 } }
-            StateRow { caption: "Disabled"; enabled: false; LSlider { label: "Size"; stops: Theme.tileSizes; value: 160 } }
+            StateRow { caption: "Disabled"; enabled: false; LSlider { label: "Size"; stops: Theme.tileSizes; stopValue: 160 } }
         }
     }
 
@@ -136,10 +148,16 @@ TestCase {
     Component {
         id: starRows
         Column {
+            id: starSheet
             spacing: 10
             property Item focusItem: focused
             StateRow { caption: "None"; LStars { value: 0 } }
-            StateRow { caption: "Focused, 3"; LStars { id: focused; value: 3 } }
+            // As an owner holds it: a bound value that its handler sets.
+            property int rating: 3
+            StateRow {
+                caption: "Focused, 3"
+                LStars { id: focused; value: starSheet.rating; onRated: rating => starSheet.rating = rating }
+            }
             StateRow { caption: "Five"; LStars { value: 5 } }
             StateRow { caption: "Disabled, 2"; enabled: false; LStars { value: 2 } }
         }
@@ -148,6 +166,7 @@ TestCase {
     Component {
         id: dotRows
         Column {
+            id: dotSheet
             spacing: 10
             property Item focusItem: focused
             StateRow { caption: "None"; LLabelDots {} }
@@ -155,7 +174,12 @@ TestCase {
             StateRow { caption: "Yellow"; LLabelDots { value: "yellow" } }
             StateRow { caption: "Green"; LLabelDots { value: "green" } }
             StateRow { caption: "Blue"; LLabelDots { value: "blue" } }
-            StateRow { caption: "Focused, purple"; LLabelDots { id: focused; value: "purple" } }
+            // As an owner holds it: a bound value that its handler sets.
+            property string colour: "purple"
+            StateRow {
+                caption: "Focused, purple"
+                LLabelDots { id: focused; value: dotSheet.colour; onLabelled: label => dotSheet.colour = label }
+            }
             StateRow { caption: "Disabled, green"; enabled: false; LLabelDots { value: "green" } }
         }
     }
@@ -185,6 +209,15 @@ TestCase {
                     width: 300
                     expanded: false
                     LCheckBox { text: "Hidden while folded" }
+                }
+            }
+            StateRow {
+                caption: "Disabled"
+                enabled: false
+                LSection {
+                    title: "Metadata"
+                    width: 300
+                    Caption { text: "Shown, not foldable" }
                 }
             }
         }
@@ -350,7 +383,7 @@ TestCase {
     function test_grab_chips() { grab(chips, "controls2-chip.png", 240) } // spec: APP-156
     function test_grab_stars() { grab(starRows, "controls2-stars.png", 200) } // spec: APP-143
     function test_grab_label_dots() { grab(dotRows, "controls2-label-dots.png", 320) } // spec: APP-143
-    function test_grab_sections() { grab(sections, "controls2-section.png", 200) } // spec: APP-156
+    function test_grab_sections() { grab(sections, "controls2-section.png", 240) } // spec: APP-156
     function test_grab_kind_icons() { grab(kindIcons, "controls2-kind-icon.png", 220) } // spec: APP-038
 
     function test_grab_splits() { // spec: APP-156
