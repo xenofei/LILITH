@@ -1,8 +1,9 @@
 // A colour label (APP-143, APP-156): a dot for none and one for each of the five labels, red,
-// yellow, green, blue and purple, in Theme's label colours. Role SpinBox, named "<label>: <value>",
-// one tab stop. Right or Down moves to the next of none and the five labels, Left or Up to the
-// previous, round the six; a click on a dot chooses it. `value` is "" (none) or a label's name; a
-// change the user makes sets it and emits `labelled(value)`, which the owner writes.
+// yellow, green, blue and purple, in Theme's label colours. A list for assistive tools: role List,
+// named `label`, one tab stop; each dot is a ListItem named by its colour ("None", "Red", ...), and
+// the chosen one is selected. Right or Down moves to the next of none and the five labels, Left or
+// Up to the previous, round the six; a click on a dot chooses it. `value` is "" (none) or a label's
+// name; a change the user makes sets it and emits `labelled(value)`, which the owner writes.
 import QtQuick
 import QtQuick.Templates as T
 import Lilith.UiKit
@@ -66,8 +67,8 @@ T.Control {
     padding: Theme.focusWidth + Theme.spacing / 4
     focusPolicy: Qt.StrongFocus
 
-    Accessible.role: Accessible.SpinBox
-    Accessible.name: label + ": " + (value === "" ? "none" : value)
+    Accessible.role: Accessible.List
+    Accessible.name: label
     Accessible.focusable: true
 
     Keys.onPressed: event => {
@@ -86,6 +87,20 @@ T.Control {
         color: "transparent"
         border.color: Theme.focus
         border.width: control.visualFocus ? Theme.focusWidth : 0
+    }
+
+    // A click on a dot chooses it. One handler on the list, not one on each dot: a dot is a list
+    // item, not a control of its own (A11yWalk).
+    TapHandler {
+        enabled: control.enabled
+        onTapped: point => {
+            const at = control.contentItem.mapFromItem(control, point.position)
+            const dot = control.contentItem.childAt(at.x, at.y)
+            if (!dot || dot.modelData === undefined)
+                return
+            control.forceActiveFocus(Qt.MouseFocusReason)
+            control.choose(dot.modelData)
+        }
     }
 
     contentItem: Row {
@@ -107,6 +122,12 @@ T.Control {
                 border.color: chosen ? Theme.text : "transparent"
                 border.width: Theme.focusWidth
 
+                Accessible.role: Accessible.ListItem
+                Accessible.name: modelData === "" ? "None"
+                                 : modelData.charAt(0).toUpperCase() + modelData.slice(1)
+                Accessible.selectable: true
+                Accessible.selected: chosen
+
                 Rectangle {
                     anchors.centerIn: parent
                     width: parent.width - 2 * Theme.focusWidth - Theme.spacing / 4
@@ -124,14 +145,6 @@ T.Control {
                     height: 1
                     rotation: -45
                     color: Theme.textMuted
-                }
-
-                TapHandler {
-                    enabled: control.enabled
-                    onTapped: {
-                        control.forceActiveFocus(Qt.MouseFocusReason)
-                        control.choose(dot.modelData)
-                    }
                 }
             }
         }

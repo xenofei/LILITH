@@ -309,7 +309,35 @@ TestCase {
         keyClick(Qt.Key_Up)
         compare(p.dots.value, "purple", "Up goes back")
         compare(p.labelled, 9)
-        compare(LilShim.accessibleOf(p.dots).name, "Label: purple")
+        // A list for assistive tools: the dots are its items, and exactly the chosen one is selected.
+        const list = LilShim.accessibleOf(p.dots)
+        compare(list.role, Accessible.List)
+        compare(list.name, "Label")
+        const dots = labelDots(p.dots)
+        compare(dots.length, 6)
+        const red = LilShim.accessibleOf(dots[1])
+        compare(red.role, Accessible.ListItem)
+        compare(red.name, "Red")
+        compare(LilShim.accessibleOf(dots[0]).name, "None")
+        compare(selectedDots(dots), ["purple"], "the chosen dot is the selected one")
+        keyClick(Qt.Key_Right)
+        compare(selectedDots(dots), [""], "and moves with the keys")
+    }
+
+    // The dots of an LLabelDots, none first; and the values of those that are selected. The shim's
+    // accessibleOf has no selected state, so it is read from the attached Accessible.
+    function labelDots(dotsControl) {
+        const out = []
+        const row = dotsControl.contentItem
+        for (let i = 0; i < row.children.length; ++i) {
+            if (row.children[i].modelData !== undefined)
+                out.push(row.children[i])
+        }
+        return out
+    }
+
+    function selectedDots(dots) {
+        return dots.filter(d => d.Accessible.selected).map(d => d.modelData)
     }
 
     function test_stars_click_shows_no_ring_and_tab_does() { // spec: APP-143, APP-156
