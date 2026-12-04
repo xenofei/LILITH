@@ -32,7 +32,7 @@ Plan 4c, Task 0. Before the browse-and-review panels are built, measure the grid
 
 ## 3. Method
 
-This section was revised after the Step 1 commit to match what ran: the fetch distance, the `configfile` form, S0.3's memory method, the S0.5 self-test, and S0.5's safety checks from the task review. §4 is unchanged.
+This section was revised after the Step 1 commit to match what ran: the fetch distance, the `configfile` form, S0.3's memory method, the S0.5 self-test, S0.5's safety checks from the task review, and S0.5's timing and one `QDrag::exec` per drag after the first, incomplete drag run. §4 is unchanged.
 
 `spikes/browse-panels/` is a standalone CMake project outside the `dev` preset, as `spikes/app-shell/` is. It builds one program, `browse_panels_spike.exe`, from `. spikes/toolchain/env.ps1`:
 
@@ -173,9 +173,29 @@ The window was active. Keys were sent with `QTest::keyClick`. In every row the o
 
 ### S0.5 Drag
 
-**The drag: pending the hands-off run.**
+**The drag.** Run on 2026-12-04 under the hands-off pop-up with `pwsh -NoProfile -File spikes/browse-panels/run-spike.ps1 -NoBuild -Drag`, on the desktop's display: a 3440 × 1440 primary monitor at scale 1 (device pixel ratio 1). The spike's window was 914 × 434 px including its frame, at (113, 113), on top. Three drags, one per delay, each with one `QDrag::exec`. The driver held still for 2 × delay + 300 ms after the drag started (300, 400 and 1,300 ms), then finished the move and hovered 400 ms before the release. The checks before each press and the abort on a moved cursor were in force; neither triggered. The pop-up, the release and the cursor's return worked, and no process was left. Times are on the log bridge's clock (ms since the process started).
 
-The self-test is offscreen and has no drag: `retrieveData` is asked directly, on the GUI thread, once per delay.
+| Delay | `QDrag::exec` | result | longest late beat inside it | the three asks for the data (`retrieveData`): start, took | target entered, dropped | watchdog `gui_stall` |
+|---|---|---|---|---|---|---|
+| 0 ms | 1,339 ms (2,514.1 to 3,853.4) | copy | 32 ms | 2,532.4 (0.006 ms), 2,545.7 (0.005 ms), 3,852.1 (0.005 ms) | yes, yes | none |
+| 50 ms | 1,494 ms (5,093.4 to 6,587.5) | copy | 117 ms | 5,109.2 (50.8 ms), 5,160.6 (50.5 ms), 6,536.1 (50.4 ms) | yes, yes | 114 ms (the two start asks), 51 ms (the drop's ask) |
+| 500 ms | 2,858 ms (7,823.7 to 10,682.1) | copy | 1,015 ms | 7,839.9 (500.3 ms), 8,340.7 (500.7 ms), 10,180.3 (501.0 ms) | yes, yes | 1,004 ms (the two start asks), 486 ms (the drop's ask; see below) |
+
+- **When Qt asks for the data.** Every ask came on the GUI thread, inside `QDrag::exec`:
+  - twice as the drag starts, before the cursor reaches any target: the first ask 16 to 18 ms after `exec` begins, the second as soon as the first returns (13 ms later at 0 ms);
+  - once at the drop, when the drop target read the URLs (`drop.urls` took 0.8, 51.0 and 501.4 ms).
+  - Each ask blocked for the payload's full delay. Nothing was cached between asks, since the spike's payload makes the URL each time.
+- **One stall at 500 ms, not three.** The two start asks run back to back (7,839.9 to 8,841.4 ms) with no beat of the watchdog's 20 ms timer between them, so the watchdog saw one 1,004 ms stall.
+  - Its stack, taken while that stall passed 250 ms, runs from the spike's `retrieveData` through Qt Core, Qt's Windows platform plugin (`qwindows`), `combase` and `ole32` back to the shim's `exec`.
+  - The drop's ask was logged as a 486 ms `gui_stall` 2 ms after `exec` returned. That was after the analysis had read the log, because the run ends at the last drop, so it is in the log but not in the JSON's per-delay figures or the printed line.
+  - The watchdog writes at most one stack a minute (`kDumpEveryMs`), so the 486 ms stall has none.
+- **The 0 ms drag.** 1,339 ms inside `QDrag::exec` with no watchdog stall. The GUI thread's longest late beat was 32 ms (2 % of the drag), so Qt's timers kept running inside OLE's drag loop.
+- **The first run** (the same day, the same command) was incomplete: `drags run 2/3, drops received 1/3`, exit 1, safely ended.
+  - `QDrag::exec` ran twice per drive. OLE takes the button release, so the tile still counted itself pressed, and the next move started a second, empty drag. That moved the run on a delay too early, so the 50 ms drag never ran.
+  - At 500 ms nothing entered the drop target: the driver moved and released while the two start asks held the GUI thread for about 1 s.
+  - The harness was fixed (one `exec` per drag, the hold after the start) and run again. Its figures agree with the valid run: the two start asks, 500.9 and 500.8 ms, a 1,006 ms stall with the same stack, and a 0 ms drag of 1,031 ms with no stall.
+
+The offscreen self-test has no drag: `retrieveData` is asked directly, on the GUI thread, once per delay.
 
 | Delay | `retrieveData` took | GUI thread | heartbeat's late beat in it | watchdog `gui_stall` in it | `gui_stall_stack` |
 |---|---|---|---|---|---|
@@ -206,8 +226,11 @@ The payload is a `QVariantList` of one `QUrl`, offered for `text/uri-list`.
   - It receives none of them while the text field has the focus; the text field takes them as text.
   - A focused `LButton` takes `Space` (one click; the handler does not see it) and passes `P` and `1` on to the handler.
   - The other dock never sees the keys.
-- **S0.5 Drag: pending the hands-off run.**
-  - The self-test confirms that the watchdog sees time spent in `retrieveData` on the GUI thread: 500 ms is logged as a 480 ms `gui_stall` with a stack, and 0 and 50 ms are not logged.
+- **S0.5 Drag: the watchdog need not be paused for `QDrag::exec`; the asks for the data are what it logs.**
+  - §4's bar is to record whether the watchdog must be paused. For the drag itself, no: a drag whose data is ready (0 ms) spent 1,339 ms in `QDrag::exec` with no stall and a longest late beat of 32 ms.
+  - The asks for the data are what stall. Qt asks on the GUI thread, inside `exec`, twice as the drag starts and once at the drop, and each ask blocks for as long as the data takes.
+  - At 50 ms an ask, the shipped watchdog already logged stalls of 114 ms (the two start asks together) and 51 ms. At 500 ms it logged 1,004 ms with a stack and 486 ms.
+  - The self-test agrees: a direct 500 ms `retrieveData` is a 480 ms `gui_stall` with a stack, and 0 and 50 ms alone are not logged.
 
 ## 7. Decision
 
@@ -229,18 +252,27 @@ The payload is a `QVariantList` of one `QUrl`, offered for `text/uri-list`.
 - **P4c-R16, APP-143 (S0.4): `ScopeKeys` on the panel root works inside a KDDW dock as P4c-R16 says.**
   - A focused text field keeps its keys.
   - A focused `LButton` keeps `Space`. The panels treat `Space` on a focused button as the button's, not the panel's.
-- **P4c-R19 (S0.5): pending the hands-off run.** Whatever the drag shows, the payload's own work counts: work done in `retrieveData` on the GUI thread is a GUI stall to the watchdog.
+- **P4c-R19, APP-069 (S0.5), for Task 25: `QDrag::exec` alone needs no watchdog pause; the export must be ready before the drag starts.**
+  - A drag whose data is ready raises no stall, so the watchdog is not paused for `QDrag::exec`.
+  - Qt asks the payload for its data on the GUI thread, inside `exec`: at the start of the drag (twice here) and at the drop (once). Each ask blocks for as long as the data takes.
+  - With 50 ms an ask, the shipped watchdog already logged stalls of 114 and 51 ms.
+  - For a drag, P4c-R19's lazy copy "when a program asks for the file URL" therefore runs as the drag starts, on the GUI thread, before the cursor reaches any target. The same holds for a large file's background copy, which `retrieveData` waits for.
+  - **What the data supports:** Task 25 has the exported file ready before `QDrag::exec` starts, and `retrieveData` returns the URL it already has, so every ask costs what the 0 ms drag's did and nothing blocks.
+  - **The fallback:** if the data must be made lazily, Task 25 marks the drag for the watchdog. Each ask then blocks for the copy's length, and the start's two asks show as one stall, as at 50 and 500 ms here.
+  - **Still unknown:**
+    - A drop onto another program was not measured: the drop target here is in the same process (M7). When and how often another program (Explorer, a browser) asks, and whether its ask comes through OLE on the GUI thread the same way, are unknown.
+    - How many asks other targets make is unknown.
+    - Why Qt asks twice at the start is unknown. The stack shows the asks inside `ole32`'s drag through Qt's Windows plugin, but not whether they come from building the OLE data object or from the spike's own window being a drop target.
 
 ## 8. Follow-ups
 
-- **S0.5's drag. The script shows the hands-off pop-up itself (`tools/sandbox/hands-off.ps1`).**
-  - Command, from the repository root, with `QT_QPA_PLATFORM` unset: `pwsh -NoProfile -File spikes/browse-panels/run-spike.ps1 -NoBuild -Drag`. It prints at its start how long it needs (about 12 seconds after a 10 s warning; hard limit 60 s), then shows the pop-up and waits for it.
-  - It exits 0 when 3 drags ran, each with one `QDrag::exec`, and 3 drops were received; 1 otherwise; and 2 when `QT_QPA_PLATFORM` is set. Exit 1 also covers a pop-up that did not show (then no input is sent) and a run stopped by the driver's checks (`S0.5 RESULT: INCOMPLETE (...)`).
-  - `S0.5 RESULT: watchdog fired during QDrag::exec with no delay: NO` answers S0.5 "no, the watchdog need not be paused for the drag".
-  - YES there means the drag itself is logged as a GUI stall.
-  - `Qt timers blocked for most of QDrag::exec with no delay` says whether the GUI thread ran Qt's timers inside the 0 ms drag, with its longest late beat and the drag's length. At the other delays `retrieveData`'s own blocking would answer it.
-  - The per-delay `retrieveData` line is expected to repeat the self-test: 0 and 50 ms NO, 500 ms YES.
-  - This section, §6 and §7 are finished, and the README row is added, after that run.
+- **S0.5's drag, to run again.**
+  - The command is `pwsh -NoProfile -File spikes/browse-panels/run-spike.ps1 -NoBuild -Drag`, from the repository root with `QT_QPA_PLATFORM` unset. The script shows the hands-off pop-up itself (`tools/sandbox/hands-off.ps1`), needs about 12 seconds after a 10 s warning, and stops at 60 s at the latest.
+  - It exits 0 when 3 drags ran, each with one `QDrag::exec`, and 3 drops were received; 1 otherwise (including a pop-up that did not show, when no input is sent, or a run stopped by the driver's checks); and 2 when `QT_QPA_PLATFORM` is set.
+  - The analysis reads the log when the last drop ends, so the drop's own stall at the last delay appears only in the log.
+- **For Task 25 (§7):**
+  - measure a drop onto another program (Explorer at least): when and how often it asks, and on which thread;
+  - check that a `retrieveData` returning a ready URL keeps every ask near 0 ms.
 - **The software backend.**
   - Every figure here is offscreen, where Qt Quick renders on the GUI thread with the software backend. At 96 px most of a frame is that render (p50 10.41 ms of a 16.48 ms frame), so the 96 px stall figure is mostly the renderer.
   - On the desktop the threaded render loop and a GPU take that work off the GUI thread. The figures here are an upper bound for the same scene, not the desktop's.
