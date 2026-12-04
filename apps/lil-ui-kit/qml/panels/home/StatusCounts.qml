@@ -1,6 +1,11 @@
-// Home's assets by status (APP-111): the current project's `project.status` counts. In copy a
-// candidate is a take (APP-163). The core lists only the statuses that have assets, so one it leaves
-// out reads 0. It needs a workspace (APP-016).
+// Home's assets by status (APP-111): the current project's `project.status` counts, planned first.
+// In copy a candidate is a take (APP-163). The core lists only the statuses that have assets, so one
+// it leaves out reads 0. It needs a workspace (APP-016).
+//
+// Each bucket is a link (P4c-R36): it opens the Asset browser on that status, through the shell's
+// `openPanelOn("browser", "setFilter", {field: "status", value}, true)`, where `field` is the
+// `assets.query` argument and `value` the status as the core spells it. Without a shell (the panel
+// outside one) a link does nothing.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -10,13 +15,14 @@ LCard {
 
     required property var panel
 
-    readonly property var statuses: [{key: "candidate", word: "Takes waiting"}, {key: "in_review", word: "In review"},
-                                     {key: "stale", word: "Stale"}, {key: "blocked", word: "Blocked"}]
+    readonly property var statuses: [{key: "planned", word: "Planned"}, {key: "candidate", word: "Takes waiting"},
+                                     {key: "in_review", word: "In review"}, {key: "stale", word: "Stale"},
+                                     {key: "blocked", word: "Blocked"}]
     readonly property string countsText: {
         const counts = panel.byStatus
         if (!counts)
             return ""
-        return statuses.map(s => s.word + " " + MoneyText.count(String(counts[s.key] || 0))).join(" · ")
+        return statuses.map(s => bucketText(s, counts)).join(" · ")
     }
     readonly property string note: {
         if (!panel.connected)
@@ -33,8 +39,21 @@ LCard {
         const p = panel.projects.find(x => x.project === panel.statusProject)
         return (p && p.name) || panel.statusProject
     }
+    // The bucket links' row: `text` is their words in a line, `color` theirs.
     readonly property alias countsLabel: countsLabel
+    readonly property alias links: links
     readonly property alias noteText: noteText
+
+    // A bucket's words: its status and its count.
+    function bucketText(status, counts) {
+        return status.word + " " + MoneyText.count(String((counts && counts[status.key]) || 0))
+    }
+
+    // Opens the Asset browser on `status`.
+    function open(status) {
+        if (panel.shell)
+            panel.shell.openPanelOn("browser", "setFilter", {field: "status", value: status}, true)
+    }
 
     title: panel.statusProject !== "" ? "Assets in " + panel.shown(projectName) : "Assets by status"
     visible: panel.hasWorkspace
@@ -43,17 +62,37 @@ LCard {
         width: parent.width
         spacing: 4
 
-        Text {
+        Flow {
             id: countsLabel
+            readonly property string text: root.countsText
+            // Grey while the counts are being read again.
+            readonly property color color: root.panel.isStale("status") ? Theme.textMuted : Theme.text
             width: parent.width
             visible: text !== ""
-            text: root.countsText
-            textFormat: Text.PlainText
-            color: root.panel.isStale("status") ? Theme.textMuted : Theme.text
-            font.pixelSize: Theme.fontSize
-            wrapMode: Text.Wrap
-            Accessible.role: Accessible.StaticText
-            Accessible.name: text
+            spacing: Theme.spacing / 2
+
+            Repeater {
+                id: links
+                model: root.statuses
+                delegate: LChip {
+                    id: link
+                    required property var modelData
+                    removable: false
+                    text: root.bucketText(modelData, root.panel.byStatus)
+                    Accessible.role: Accessible.Link
+                    Accessible.name: text
+                    Accessible.description: "Opens the Asset browser on this status"
+                    contentItem: Text {
+                        text: link.text
+                        textFormat: Text.PlainText
+                        font: link.font
+                        color: countsLabel.color
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideRight
+                    }
+                    onClicked: root.open(modelData.key)
+                }
+            }
         }
 
         Text {

@@ -1,6 +1,7 @@
 // The Hardware panel (APP-127 to APP-129, APP-131, APP-132; P4a-R17): live values from the
 // telemetry snapshot, no CPU temperature, the 15-minute to 24-hour charts, the energy table by
-// period, the alerts strip, "who's using the GPU", the estimated and missing labels, its state
+// period, the alerts strip, "who's using the GPU", the GPU memory and per-engine load (and the
+// spill alert) with and without their counters, the estimated and missing labels, its state
 // kept through a float and re-dock (ARCH-116), and the accessibility walk. The core is FakeCore.
 import QtQuick
 import QtTest
@@ -1028,6 +1029,138 @@ TestCase {
         compare(panel.windowS, 24 * 3600)
         verifyShows(named(panel, "gpuCard"), "63 %", "the re-docked panel")
         compare(callsTo(fake, "telemetry.series").length, before, "nothing reloaded")
+    }
+
+    // The GPU with its PDH figures (telemetry::GpuView, Appendix H): a 16 GiB card nearly full, a
+    // spill into shared memory, and three engines, the busiest of them the headline.
+    function pdhGpu(over) {
+        return Object.assign(snapshot().gpu, {
+            memory: {dedicated_used_mib: 15565, shared_used_mib: 4300},
+            engines: [{engtype: "3D", util_permille: 640}, {engtype: "Copy", util_permille: 20},
+                      {engtype: "Compute 0", util_permille: 710}],
+            headline_util: {permille: 710, source: "engines"}
+        }, over || {})
+    }
+
+    function engineBars(root) {
+        const out = []
+        visitAll(root, item => { if (item.objectName === "engineBar" && item.visible) out.push(item) })
+        return out
+    }
+
+    function test_memory_with_and_without_counters() { // spec: APP-127
+        const t = makePanel()
+        answer(t.fake, "telemetry.snapshot", snapshot({gpu: pdhGpu()}))
+        const card = named(t.panel, "memoryCard")
+        verify(card, "the GPU memory card")
+        verify(card.visible, "shown with the counters read")
+        compare(valueRow(card, "Dedicated").value, "15.2 / 16 GiB", "the dedicated memory of the card's total")
+        compare(valueRow(card, "Shared").value, "4.2 GiB", "the shared memory in use")
+        const bar = named(card, "dedicatedBar")
+        compare(LilShim.accessibleOf(bar).role, Accessible.ProgressBar)
+        compare(LilShim.accessibleOf(bar).name, "Dedicated GPU memory: 15.2 / 16 GiB")
+        // NVML's figure stays on the GPU card.
+        verifyShows(named(t.panel, "gpuCard"), "9.5 / 16 GiB", "GPU")
+        compare(walk.report(t.panel), [])
+
+        // The counters can't be read: the card goes, nothing is guessed.
+        t.fake.emit("telemetry", "event", {kind: "sample", snapshot: snapshot({ts: "2026-10-28T12:00:01.000Z",
+            gpu: pdhGpu({memory: null})})})
+        verify(!card.visible, "hidden when the counters can't be read")
+        verify(!shows(t.panel, "Shared"), JSON.stringify(texts(t.panel)))
+        verifyShows(named(t.panel, "gpuCard"), "9.5 / 16 GiB", "GPU")
+        // Read again.
+        t.fake.emit("telemetry", "event", {kind: "sample", snapshot: snapshot({ts: "2026-10-28T12:00:02.000Z",
+            gpu: pdhGpu({memory: {dedicated_used_mib: 8192, shared_used_mib: 0}})})})
+        verify(card.visible)
+        compare(valueRow(card, "Dedicated").value, "8 / 16 GiB")
+        compare(valueRow(card, "Shared").value, "0 GiB", "a measured nothing is 0")
+        // No GPU at all: no card either.
+        t.fake.emit("telemetry", "event", {kind: "sample", snapshot: snapshot({ts: "2026-10-28T12:00:03.000Z",
+            gpu: undefined})})
+        verify(!card.visible, "no GPU, no memory card")
+    }
+
+    function test_engine_strip_and_headline_source() { // spec: APP-127
+        const t = makePanel()
+        answer(t.fake, "telemetry.snapshot", snapshot({gpu: pdhGpu()}))
+        const gpu = named(t.panel, "gpuCard")
+        // The headline is the busiest engine's, not NVML's 63 %, and says so.
+        compare(valueRow(gpu, "Load").value, "71 % (busiest engine)")
+        const strip = named(gpu, "engineStrip")
+        verify(strip && strip.visible, "the per-engine load strip")
+        const bars = engineBars(strip)
+        compare(bars.length, 3, "a bar per engine type, in the core's order")
+        compare(LilShim.accessibleOf(bars[0]).role, Accessible.ProgressBar)
+        compare(bars.map(b => LilShim.accessibleOf(b).name),
+                ["3D engine: 64 %", "Copy engine: 2 %", "Compute 0 engine: 71 %"])
+        verifyShows(strip, "Compute 0", "the strip")
+        verifyShows(strip, "64 %", "the strip")
+        compare(walk.report(t.panel), [])
+
+        // An engine type is the system's text: through shownText, as plain text.
+        const name = "<b>X</b>" + "q".repeat(60)
+        t.fake.emit("telemetry", "event", {kind: "sample", snapshot: snapshot({ts: "2026-10-28T12:00:01.000Z",
+            gpu: pdhGpu({engines: [{engtype: name, util_permille: 300}], headline_util: {permille: 300, source: "engines"}})})})
+        compare(engineBars(strip).length, 1)
+        verifyLiteral(strip, "<b>X</b>", "an engine type")
+        verify(!shows(strip, name), "the engine type is shown through shownText")
+        compare(valueRow(gpu, "Load").value, "30 % (busiest engine)")
+
+        // The counters can't be read: NVML's utilisation is the headline, and there is no strip.
+        t.fake.emit("telemetry", "event", {kind: "sample", snapshot: snapshot({ts: "2026-10-28T12:00:02.000Z",
+            gpu: pdhGpu({memory: null, engines: null, headline_util: {permille: 630, source: "nvml"}})})})
+        compare(valueRow(gpu, "Load").value, "63 % (NVML)")
+        verify(!strip.visible, "no strip without the engine counters")
+        compare(engineBars(t.panel).length, 0)
+    }
+
+    function test_spill_alert_raise_and_clear() { // spec: APP-132
+        const t = makePanel()
+        answer(t.fake, "telemetry.snapshot", snapshot({gpu: pdhGpu()}))
+        const strip = named(t.panel, "alertsStrip")
+        // A cleared alert is held a minute; shortened here.
+        strip.holdMs = 300
+        // The core's `gpu_spill` (telemetry::AlertView): its kind is `spill`.
+        const spill = above => ({id: "gpu_spill", kind: "spill", value: above, since: "2026-10-28T12:00:05.000Z",
+                                 job_id: "j_0123456789", pid: 4100, above_idle_mib: above, margin_mib: 512})
+        t.fake.emit("telemetry", "event", {kind: "alert", alert: spill(4988)})
+        tryVerify(() => strip.visible, 2000, "the alert shows the strip")
+        verifyShows(strip, "Spilling to system RAM", "the alert")
+        verifyShows(strip, "job j_0123456789", "the alert's job")
+        verifyShows(strip, "4,988 MiB above idle", "how far above idle")
+        compare(strip.activeKinds(), ["spill"])
+        compare(banners(strip).length, 1)
+        const a = LilShim.accessibleOf(banners(strip)[0])
+        compare(a.role, Accessible.AlertMessage)
+        verify(/^Spilling to system RAM: job j_0123456789, 4,988 MiB above idle/.test(a.name), a.name)
+        compare(walk.report(t.panel), [])
+
+        // Cleared by its event: held as cleared, then gone.
+        t.fake.emit("telemetry", "event", {kind: "alert_cleared", id: "gpu_spill"})
+        compare(strip.activeKinds(), [])
+        verifyShows(strip, "Cleared at", "the cleared alert says so while it is held")
+        tryVerify(() => !strip.visible, 3000, "the cleared alert goes after its hold")
+
+        // Raised by a sample's alerts, the state.
+        t.fake.emit("telemetry", "event", {kind: "sample", snapshot: snapshot({ts: "2026-10-28T12:00:06.000Z",
+            gpu: pdhGpu(), alerts: [spill(5120)]})})
+        tryVerify(() => strip.visible, 2000)
+        verifyShows(strip, "5,120 MiB above idle", "the alert from a sample")
+
+        // The counters can't be read: no spill alert, even one the core still lists.
+        t.fake.emit("telemetry", "event", {kind: "sample", snapshot: snapshot({ts: "2026-10-28T12:00:07.000Z",
+            gpu: pdhGpu({memory: null}), alerts: [spill(5120)]})})
+        verify(!shows(t.panel, "Spilling"), JSON.stringify(texts(t.panel)))
+        compare(strip.activeKinds(), [])
+        verify(!strip.visible, "no strip for a hidden alert")
+        t.fake.emit("telemetry", "event", {kind: "alert", alert: spill(5200)})
+        verify(!shows(t.panel, "Spilling"), "nor from an alert event")
+        // Read again: the next sample's alerts show it.
+        t.fake.emit("telemetry", "event", {kind: "sample", snapshot: snapshot({ts: "2026-10-28T12:00:08.000Z",
+            gpu: pdhGpu(), alerts: [spill(5200)]})})
+        tryVerify(() => strip.visible, 2000)
+        verifyShows(strip, "5,200 MiB above idle", "shown again with the counters")
     }
 
     function test_the_panel_passes_the_accessibility_walk() { // spec: APP-156

@@ -9,6 +9,11 @@
 // (`announceEveryMs`), so a screen reader isn't told every few seconds, and the panel below
 // doesn't jump. `announcements` counts what was announced (for the tests). Hidden while it holds
 // no alert.
+//
+// "Spilling to system RAM" (`gpu_spill`, kind `spill`; APP-132, Appendix H) names its job and how far
+// its engine's shared GPU memory is above idle. It isn't shown while the GPU's memory counters
+// can't be read (`spillShown` false, CORE-059): such an alert is dropped, and the next sample's
+// `alerts` show it again once they can.
 import QtQuick
 import Lilith.UiKit
 import "HardwareFormat.js" as Format
@@ -21,6 +26,8 @@ Column {
     property int holdMs: 60000
     property int announceEveryMs: 60000
     property int announcements: 0
+    // Whether a spill alert may show: the GPU's memory counters are read.
+    property bool spillShown: true
     readonly property int count: alertModel.count
 
     // Unix ms each kind was last announced at.
@@ -29,6 +36,15 @@ Column {
     // the clear overtook in the throttle) doesn't raise the kind again. Forgotten on a resync,
     // when the seqs start again.
     property var _clearedSeq: ({})
+
+    onSpillShownChanged: {
+        if (spillShown)
+            return
+        for (let i = alertModel.count - 1; i >= 0; --i) {
+            if (alertModel.get(i).alertKind === "spill")
+                alertModel.remove(i)
+        }
+    }
 
     function resetSeqs() {
         _clearedSeq = {}
@@ -70,8 +86,11 @@ Column {
     // A raised alert (the topic's `alert` event, or one in a sample).
     function upsert(alert) {
         const kind = String(alert.kind)
+        if (kind === "spill" && !spillShown)
+            return
         const fields = {alertId: String(alert.id), value: Number(alert.value), since: String(alert.since || ""),
-                        active: true, clearedMs: 0}
+                        active: true, clearedMs: 0, jobId: String(alert.job_id || ""),
+                        aboveIdleMib: Number(alert.above_idle_mib || 0)}
         for (let i = 0; i < alertModel.count; ++i) {
             if (alertModel.get(i).alertKind !== kind)
                 continue
@@ -116,7 +135,7 @@ Column {
         }
     }
 
-    function textOf(kind, value, sinceUtc, active, clearedMs) {
+    function textOf(kind, value, sinceUtc, active, clearedMs, jobId, aboveIdleMib) {
         const since = Format.localTime(sinceUtc)
         const at = since ? " (since " + since + ")" : ""
         let text
@@ -129,6 +148,10 @@ Column {
             break
         case "throttle_power_brake":
             text = "The GPU's power brake is on: it is running slowly" + at + "."
+            break
+        case "spill":
+            text = "Spilling to system RAM: job " + (core ? core.shownText(jobId, 40) : "") + ", "
+                   + Format.mib(aboveIdleMib) + " above idle" + at + "."
             break
         default:
             text = "Hardware alert: " + (core ? core.shownText(kind, 40) : "") + at + "."
@@ -172,10 +195,12 @@ Column {
             required property string since
             required property bool active
             required property real clearedMs
+            required property string jobId
+            required property real aboveIdleMib
             width: root.width
             closable: false
             kind: !active ? "ok" : alertKind === "temperature" ? "danger" : "warning"
-            text: root.textOf(alertKind, value, since, active, clearedMs)
+            text: root.textOf(alertKind, value, since, active, clearedMs, jobId, aboveIdleMib)
             // Shown without its own announcement: the strip announces (see the header).
             Component.onCompleted: show(undefined, false)
         }

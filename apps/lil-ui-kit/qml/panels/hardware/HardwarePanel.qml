@@ -21,6 +21,11 @@
 //   ends every chart's window: a chart that stopped shows it. The samples come at 1 Hz through
 //   Core's throttle (APP-027). Each chart keeps at most a point per pixel (ChartSeries, in
 //   Rust).
+// - **GPU memory and engines** (APP-127, APP-132; CORE-059, Appendix H): the GPU card's Load is
+//   `headline_util`, the busiest engine's or NVML's, and says which; under it the per-engine load
+//   strip (EngineLoadStrip); beside it the dedicated and shared memory (MemoryCard). While PDH's
+//   counters can't be read (`memory` or `engines` null) their part is hidden, and so is the
+//   "Spilling to system RAM" alert.
 // - **No CPU temperature** (APP-128): Windows doesn't give it without a driver.
 // - A figure that isn't measured says so: "estimated" (the whole system always, and a part
 //   whose basis in `system_parts` is estimated), "unknown" (the whole system too, when nothing
@@ -266,6 +271,15 @@ Rectangle {
         return Format.watts(s.system_power_mw) + " (estimated)"
     }
 
+    // The headline GPU load and its source; a snapshot without `headline_util` (an older shape)
+    // has NVML's.
+    function loadText(g) {
+        const h = g.headline_util
+        if (!h)
+            return Format.percent(g.util_pct) + " (NVML)"
+        return Format.percent(h.permille / 10) + (h.source === "engines" ? " (busiest engine)" : " (NVML)")
+    }
+
     function gpuPowerText(g) {
         if (g.power_mw <= 0 || basis("gpu") === "unknown")
             return "unknown"
@@ -385,6 +399,7 @@ Rectangle {
                 objectName: "alertsStrip"
                 width: parent.width
                 core: root.core
+                spillShown: !!root.gpu && !!root.gpu.memory
             }
 
             // The whole system: always an estimate.
@@ -453,7 +468,13 @@ Rectangle {
                         ValueRow {
                             visible: !!root.gpu
                             label: "Load"
-                            value: root.gpu ? Format.percent(root.gpu.util_pct) : ""
+                            value: root.gpu ? root.loadText(root.gpu) : ""
+                        }
+                        EngineLoadStrip {
+                            objectName: "engineStrip"
+                            width: parent.width
+                            core: root.core
+                            engines: root.gpu ? root.gpu.engines || null : null
                         }
                         ValueRow {
                             visible: !!root.gpu
@@ -492,6 +513,12 @@ Rectangle {
                             value: root.gpu ? Format.throttle(root.gpu.throttle) : ""
                         }
                     }
+                }
+
+                MemoryCard {
+                    objectName: "memoryCard"
+                    width: 300
+                    gpu: root.gpu
                 }
 
                 GpuUsers {
