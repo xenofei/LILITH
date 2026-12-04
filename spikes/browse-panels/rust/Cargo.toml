@@ -1,0 +1,21 @@
+[package]
+name = "browse_panels_bridge"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+# CMake (cxx_qt_import_crate / Corrosion) links this static library into the spike's program.
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+cxx = "1.0.176"
+cxx-qt = "=0.10.0"
+cxx-qt-lib = "=0.10.0"
+# The workspace's versions (the canned pages are made and parsed as the app would).
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+
+[build-dependencies]
+cxx-qt-build = "=0.10.0"

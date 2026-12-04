@@ -28,7 +28,7 @@ Plan 4c, Task 0. Before the browse-and-review panels are built, measure the grid
 | cxx-qt | 0.10.0 (cxx-qt-cmake commit `64e63f56`, as the root build) |
 | Crates | `serde` 1.0.229, `serde_json` 1.0.154 (the workspace's); `spikes/browse-panels/rust/Cargo.lock` committed |
 | PowerShell | 7.7.0 |
-| Spike code | `spikes/browse-panels/` (the commit is in §5) |
+| Spike code | `spikes/browse-panels/`, committed with these results (`spike 13: browse-panels results …`); S0.1 to S0.4 and S0.5's self-test ran on that code, unchanged after the runs |
 
 ## 3. Method
 
@@ -41,7 +41,7 @@ Plan 4c, Task 0. Before the browse-and-review panels are built, measure the grid
 - **Thumbnails:** 10,000 generated 256 px PNGs, one per asset, in a folder under the system temporary folder, made before any timed run (so "already in the cache" holds) and removed at the end.
 - **The measures** use the clock and the 4 ms precise heartbeat of the QML benches' `BenchProbe` (`apps/lil-ui-kit/tests/main.cpp`): the heartbeat's lateness is the GUI-thread stall figure that `gui_stall_p99_ms` bounds, and the frame interval is the time between `frameSwapped`.
 
-Each check runs in a process of its own under `QT_QPA_PLATFORM=offscreen:configfile=apps/lil-ui-kit/tests/offscreen-screen.json`, started by `run-spike.ps1` with a time limit, its process tree stopped at the end. Raw JSON goes to `spikes/browse-panels/results/` and is not committed (`spikes/README.md` rule 3).
+Each check runs in a process of its own under `QT_QPA_PLATFORM=offscreen:configfile=offscreen-screen.json` with `apps/lil-ui-kit/tests/` as its working folder (the QML benches' 1280 × 800 screen; a path with a drive letter breaks the platform argument), started by `run-spike.ps1` with a time limit, its process tree stopped at the end. Raw JSON goes to `spikes/browse-panels/results/` and is not committed (`spikes/README.md` rule 3).
 
 ```powershell
 pwsh -NoProfile -File spikes/browse-panels/run-spike.ps1                  # build, S0.1 to S0.4
@@ -50,10 +50,10 @@ pwsh -NoProfile -File spikes/browse-panels/run-spike.ps1 -Drag            # S0.5
 ```
 
 - **S0.1:** the model starts empty (no source). A run chooses the source: it takes the time, parses page 1 and resets the model; the run ends at the first `frameSwapped` after which every tile in view of the first page exists with its name and badges. Thumbnails are not waited for (they are recorded). One untimed run first (recorded apart), then 20 timed runs, the model emptied and a few frames left between runs. The Rust parse of one 200-row page is timed on its own, 100 times.
-- **S0.2:** 8 runs, one process each: tile size 96 and 256 × `reuseItems` on and off × `cacheBuffer` 0 and one screen (the grid's height). After 3 s of idle measure, the grid scrolls from the top through all 10,000 rows at a steady speed, every frame, so the list passes in about 60 s; the model fetches the next page (a Rust parse on the GUI thread) when the view is within two screens of its loaded end. Recorded per run: the heartbeat's lateness (n, p50, p95, p99, max), the frame interval, the watchdog's `gui_stall` count, delegates made and reused, the pages' parse times.
-- **S0.3:** with the settings S0.2 chose, at tile size 96 in a window large enough for 200 tiles in view: the time from choosing a page to every one of its 200 pictures shown (`Image.Ready` and the next frame), 20 runs on 20 different pages (so no picture is in Qt's pixmap cache). Then, at tile size 256, the process's working set and private bytes before and after scrolling through the whole list, and after a further 5 s. The backend question: whether a picture is shown with no backend setting (a pixel of the window's grab against the PNG's colour), and which graphics API the window reports.
+- **S0.2:** 8 runs, one process each: tile size 96 and 256 × `reuseItems` on and off × `cacheBuffer` 0 and one screen (the grid's height). After 3 s of idle measure, the grid scrolls from the top through all 10,000 rows at a steady speed, every frame, so the list passes in about 60 s; the model fetches the next page (a Rust parse on the GUI thread) when the view is within three screens of its loaded end. Recorded per run: the heartbeat's lateness (n, p50, p95, p99, max), the frame interval, the watchdog's `gui_stall` count, delegates made and reused, the pages' parse times.
+- **S0.3:** with the settings S0.2 chose, at tile size 96 in a window large enough for 200 tiles in view: the time from choosing a page to every one of its 200 pictures shown (`Image.Ready` and the next frame), 20 runs on 20 different pages (so no picture is in Qt's pixmap cache). Then, at tile sizes 256 and 96 in the 1280 × 800 window, the process's working set and private bytes before and after scrolling through the whole list (60 s, as S0.2), after a further 5 s, and after a garbage collection. The backend question: whether a picture is shown with no backend setting (a pixel of the window's grab against the PNG's colour), and which graphics API the window reports.
 - **S0.4:** a KDDockWidgets `DockingArea` with two docks; the first's panel root has a key handler (as P4c-R16's `ScopeKeys` would) and holds an `LTextField`, an `LButton` and the grid; the second dock's root records keys too. Keys are sent as real key events to the window (`QTest::keyClick`). With focus on the grid, on the panel root, on the text field and on the button, each of `P`, `Space` and `1` is sent; recorded: what the handler got, what the field got, whether the button was clicked, and whether the other dock got anything.
-- **S0.5:** a real window, so only under the hands-off pop-up (`tools/sandbox/hands-off.ps1`), never `lil-image.exe`. The program shows its own window only, with a tile and a drop target. It starts each drag itself: a thread moves the mouse onto the tile, presses, moves to the target and releases (`SendInput`); the tile's press-and-move calls `QDrag::exec` through the shim. The payload is offered lazily: a `QMimeData` whose `retrieveData` is asked for the file URL and waits a set delay first (0, 50 and 500 ms, one drag each). The app's watchdog runs throughout; the run records its `gui_stall` and `gui_stall_stack` events against the times of `QDrag::exec` and of each `retrieveData` call. A hard limit of 60 s stops the process tree.
+- **S0.5:** a real window, so only under the hands-off pop-up (`tools/sandbox/hands-off.ps1`), never `lil-image.exe`. The program shows its own window only, with a tile and a drop target. It starts each drag itself: a thread moves the mouse onto the tile, presses, moves to the target and releases (`SendInput`); the tile's press-and-move calls `QDrag::exec` through the shim. The payload is offered lazily: a `QMimeData` whose `retrieveData` is asked for the file URL and waits a set delay first (0, 50 and 500 ms, one drag each). The app's watchdog runs throughout; the run records its `gui_stall` and `gui_stall_stack` events against the times of `QDrag::exec` and of each `retrieveData` call. A hard limit of 60 s stops the process tree. An offscreen self-test (`-Only S0.5self`) runs the same analysis with no drag: `retrieveData` is asked directly with each delay, to check that the watchdog's events are matched to the right spans.
 
 ## 4. Pass criteria
 
@@ -72,8 +72,165 @@ P4c-R23's measure: from the moment a source with 10,000 assets is chosen to the 
 
 ## 5. Measurements
 
+S0.1 to S0.4 and S0.5's self-test ran on 2026-12-04 from a normal, non-elevated shell, with the desktop in light use and nothing else measured at the same time: `pwsh -NoProfile -File spikes/browse-panels/run-spike.ps1 -NoBuild -KeepThumbs -Only S0.1,S0.2` (9.6 min), then `pwsh -NoProfile -File spikes/browse-panels/run-spike.ps1 -NoBuild -Only S0.3,S0.4,S0.5self` (2.8 min, thumbnails removed at the end). In every run the platform was `offscreen`, the graphics API `software`, frames were rendered on the GUI thread, and none of `QT_QUICK_BACKEND`, `QSG_RHI_BACKEND` or `QSG_RENDER_LOOP` was set. Raw data: `spikes/browse-panels/results/` (raw output kept privately).
+
+Times are in ms. A series' percentile is the sample at index ⌊q·n⌋ of the sorted series (the probe's rule), so with 20 runs p95 and p99 are both the slowest run; for S0.1 and S0.3 the nearest-rank p95 (the 19th of 20) is given beside it.
+
+### S0.1 First page
+
+The window is 1280 × 800 and the grid fills it. At 96 px there are 11 columns, 66 tiles in view and 77 made (154 with `cacheBuffer` one screen in some runs). At 256 px there are 4 columns, 12 tiles in view and 15 made. Page 1 is 126,102 bytes of JSON.
+
+| Tile, `reuseItems`, `cacheBuffer` | n | p50 | p95 | p99 | max | p95 nearest rank | untimed first run | all pictures shown, p95 |
+|---|---|---|---|---|---|---|---|---|
+| 96 px, on, 0 | 20 | 35.11 | 52.37 | 52.37 | 52.37 | 42.00 | 40.0 | 98.5 |
+| 96 px, on, one screen | 20 | 49.06 | 52.90 | 52.90 | 52.90 | 52.72 | 42.2 | 160.5 |
+| **96 px, off, 0** | 20 | 47.22 | 50.62 | 50.62 | 50.62 | 50.16 | 63.3 | 90.0 |
+| 96 px, off, one screen | 20 | 72.38 | 87.05 | 87.05 | 87.05 | 86.43 | 66.8 | 99.6 |
+| 256 px, on, 0 | 20 | 8.26 | 10.43 | 10.43 | 10.43 | 10.35 | 11.4 | 21.1 |
+| 256 px, on, one screen | 20 | 10.09 | 16.30 | 16.30 | 16.30 | 10.76 | 10.8 | 22.6 |
+| **256 px, off, 0** | 20 | 9.83 | 10.32 | 10.32 | 10.32 | 10.21 | 17.9 | 22.1 |
+| 256 px, off, one screen | 20 | 16.89 | 18.56 | 18.56 | 18.56 | 18.23 | 16.7 | 25.2 |
+
+The settings S0.2 chose are in bold.
+
+- **Where the time goes:** most of a run is the model's reset. `endResetModel` makes the tiles in view synchronously. Choosing the source (parse, reset and tile creation) has a p50 of 35.1 ms at 96 px and 7.9 ms at 256 px with reuse off and `cacheBuffer` 0. The rest is the first frame.
+- **The parse of one 200-row page in Rust**, 100 times in each of the 8 processes: p50 0.23 to 0.24, p95 0.23 to 0.25, p99 and max 0.29 to 0.38. That is far under the Global Constraints' 4 ms.
+- **With 200 tiles in view** (S0.3's 2240 × 1340 window, 96 px, reuse off, `cacheBuffer` 0), the same measure is: n 20, p50 130.21, p95 161.42, p99 161.42, max 161.42. The nearest-rank p95 is 155.9 and the untimed first run 185.4. 440 tiles were made in the first run.
+
+### S0.2 Scroll
+
+Lateness is the 4 ms heartbeat's lateness, the figure `gui_stall_p99_ms` bounds. Its n is lower where the GUI thread is busy, since a late beat is one sample. "Watchdog" is the shim watchdog's `gui_stall` events during the scroll (a stall over 50 ms).
+
+| Tile, `reuseItems`, `cacheBuffer` | lateness n / p50 / p95 / p99 / max | frame interval p50 / p99 / max | render p50 / p99 | sync p99 | watchdog | delegates made / reused |
+|---|---|---|---|---|---|---|
+| 96 px, on, 0 | 4,798 / 12.93 / 19.08 / 21.80 / 27.73 | 19.11 / 27.84 / 33.44 | 15.69 / 22.53 | 1.16 | 0 | 18 / 9,908 |
+| 96 px, on, one screen | 3,761 / 14.86 / 31.08 / 35.27 / 46.57 | 25.91 / 41.04 / 50.60 | 20.30 / 34.18 | 2.58 | 50 | 86 / 9,772 |
+| **96 px, off, 0** | 8,294 / 0.00 / 11.29 / **12.67** / 16.07 | 16.48 / 21.75 / 25.30 | 10.41 / 13.52 | 1.05 | 0 | 9,925 / 0 |
+| 96 px, off, one screen | 5,761 / 9.61 / 18.03 / 20.60 / 28.50 | 19.97 / 26.76 / 34.37 | 12.95 / 18.61 | 2.18 | 0 | 9,858 / 0 |
+| 256 px, on, 0 | 15,003 / 0.00 / 0.58 / 1.07 / 2.73 | 11.12 / 16.83 / 18.47 | 1.20 / 2.41 | 0.51 | 0 | 9 / 9,977 |
+| 256 px, on, one screen | 14,995 / 0.00 / 1.09 / 1.72 / 6.54 | 11.85 / 16.93 / 18.96 | 1.61 / 2.97 | 0.74 | 0 | 19 / 9,956 |
+| **256 px, off, 0** | 14,999 / 0.00 / 0.53 / **1.17** / 2.92 | 16.02 / 17.80 / 18.50 | 1.10 / 1.64 | 0.56 | 0 | 9,986 / 0 |
+| 256 px, off, one screen | 15,001 / 0.00 / 1.03 / 1.86 / 5.60 | 7.08 / 13.56 / 16.59 | 0.52 / 1.63 | 0.56 | 0 | 9,975 / 0 |
+
+- **Every run:** 60.0 s of scroll, 167 assets a second, 48 fetches and all 10,000 rows loaded. The page parse on a fetch, on the GUI thread, had a p99 of 0.39 to 0.71 ms over 50 parses.
+- **Speed:** 2,019 px/s at 96 px and 12,237 px/s at 256 px.
+- **Idle:** in the 3 s before the scroll, the lateness p99 was 0.72 to 1.07 ms.
+- **Working set:** 57 to 78 MiB before the scroll and 75 to 108 MiB after it.
+- **The choice:** the pair whose worse p99 over the two sizes is lowest:
+
+| `reuseItems`, `cacheBuffer` | worse p99 over 96 and 256 px |
+|---|---|
+| on, 0 | 21.80 |
+| on, one screen | 35.27 |
+| **off, 0** | **12.67** |
+| off, one screen | 20.60 |
+
+Chosen: `reuseItems: false`, `cacheBuffer: 0`.
+
+### S0.3 Thumbnails
+
+**200 in view.** Window 2240 × 1340 (20 columns × 10 rows of 96 px tiles), with the settings above. Each run took a different page, so each run's 200 pictures came from disk once. Windows' file cache was warm; Qt's pixmap cache was cold. Every run showed all 200.
+
+| Series | n | p50 | p95 | p99 | max | p95 nearest rank |
+|---|---|---|---|---|---|---|
+| choose → all 200 pictures shown | 20 | 206.57 | 231.71 | 231.71 | 231.71 | 229.5 |
+| choose → first page shown (names and badges) | 20 | 130.21 | 161.42 | 161.42 | 161.42 | 155.9 |
+
+**Memory** (working set / private bytes, MiB), scrolling the whole list in 60 s at the chosen settings. "Before" is the first page with its pictures shown, 1 s later.
+
+| Tile | before | end of the scroll | last screen's pictures shown | 5 s later | after a garbage collection | peak working set |
+|---|---|---|---|---|---|---|
+| 256 px | 57.9 / 44.9 | 75.1 / 64.2 | 72.2 / 61.4 | 72.2 / 61.4 | 72.2 / 61.5 | 76.0 |
+| 96 px | 70.5 / 57.3 | 85.8 / 74.8 | 85.8 / 74.8 | 85.8 / 74.8 | 85.8 / 74.8 | 86.5 |
+
+During the 256 px memory run the heartbeat lateness was p99 1.35 and max 43.31; at 96 px it was p99 13.08 and max 19.41.
+
+**Backend.** No backend setting was made. The window reports the graphics API `software`. The pixel at the first tile's picture centre is `#34f034`, the PNG's own centre colour, and the `Image` is `Ready`.
+
+### S0.4 Keys
+
+The window was active. Keys were sent with `QTest::keyClick`. In every row the other dock got nothing.
+
+| Focus | Key | Panel root's handler got | Text field's text | Button clicks | Focus after |
+|---|---|---|---|---|---|
+| grid | P | P | | 0 | grid (its current tile) |
+| grid | Space | Space | | 0 | grid (its current tile) |
+| grid | 1 | 1 | | 0 | grid (its current tile) |
+| panel root | P | P | | 0 | panel root |
+| panel root | Space | Space | | 0 | panel root |
+| panel root | 1 | 1 | | 0 | panel root |
+| text field | P | nothing | `p` | 0 | text field |
+| text field | Space | nothing | (a space) | 0 | text field |
+| text field | 1 | nothing | `1` | 0 | text field |
+| button | P | P | | 0 | button |
+| button | Space | nothing | | 1 | button |
+| button | 1 | 1 | | 0 | button |
+
+### S0.5 Drag
+
+**The drag: pending the hands-off run.**
+
+The self-test is offscreen and has no drag: `retrieveData` is asked directly, on the GUI thread, once per delay.
+
+| Delay | `retrieveData` took | GUI thread | heartbeat's late beat in it | watchdog `gui_stall` in it | `gui_stall_stack` |
+|---|---|---|---|---|---|
+| 0 ms | 0.004 ms | yes | none over 10 ms | none | 0 |
+| 50 ms | 50.7 ms | yes | 49 ms | none (the watchdog logs above 50 ms late) | 0 |
+| 500 ms | 500.0 ms | yes | 499 ms | 480 ms | 1 |
+
+The payload is a `QVariantList` of one `QUrl`, offered for `text/uri-list`.
+
 ## 6. Verdict
+
+- **S0.1 First page: under the stop line at the chosen settings.**
+  - At the chosen settings (`reuseItems` off, `cacheBuffer` 0), p95 is 50.62 ms at 96 px and 10.32 ms at 256 px. The stop line is 70 ms; the app's share in P4c-R23 is 90 ms.
+  - One of the eight settings is above 70 ms: 96 px with reuse off and `cacheBuffer` one screen, at p95 87.05 ms. That setting is not chosen.
+  - With 200 tiles in view (a 2240 × 1340 window) the measure is p95 161.42 ms. The cost grows with the number of tiles in view, about 0.8 ms a tile on this backend.
+  - The parse of one 200-row page has p95 0.25 ms. That is under 4 ms, so the parse stays on the GUI thread.
+- **S0.2 Scroll: under the stop line.**
+  - With `reuseItems` off and `cacheBuffer` 0, p99 is 12.67 ms at 96 px and 1.17 ms at 256 px, under 16 ms. No watchdog stall.
+  - The other three pairs are above 16 ms at 96 px: reuse on with `cacheBuffer` 0 at 21.80, reuse on with one screen at 35.27 (50 watchdog stalls), reuse off with one screen at 20.60.
+- **S0.3 Thumbnails: yes, yes, no.**
+  - The pictures are shown quickly: all 200 at p95 231.71 ms from choosing the page.
+  - Memory is bounded after scrolling all 10,000. The working set rose 14.3 MiB at 256 px and 15.3 MiB at 96 px, then stayed level through 5 s and a garbage collection.
+  - The offscreen platform needs no backend setting for images: the software backend shows the PNG's pixels as they are.
+- **S0.4 Keys: yes.**
+  - A handler on the panel root inside a KDDW dock receives `P`, `Space` and `1` with the focus on the grid (its current tile) or on the panel root.
+  - It receives none of them while the text field has the focus; the text field takes them as text.
+  - A focused `LButton` takes `Space` (one click; the handler does not see it) and passes `P` and `1` on to the handler.
+  - The other dock never sees the keys.
+- **S0.5 Drag: pending the hands-off run.**
+  - The self-test confirms that the watchdog sees time spent in `retrieveData` on the GUI thread: 500 ms is logged as a 480 ms `gui_stall` with a stack, and 0 and 50 ms are not logged.
 
 ## 7. Decision
 
+- **APP-135, APP-038 (S0.2): the panels' `GridView` uses `reuseItems: false` and `cacheBuffer: 0`.**
+  - This is the only pair under `gui_stall_p99_ms` at both tile sizes.
+  - With reuse on, the frames' render time was higher: render p50 15.69 against 10.41 ms at 96 px. Why was not looked into.
+  - The cache buffer adds a screen of tiles to every frame's work.
+  - Tasks 10 and 11 set these two values; a later change re-measures with this spike.
+- **P4c-R23 (S0.1): the measure as written fits under the app's share.**
+  - In the 1280 × 800 offscreen window at the chosen settings, p95 is 50.62 ms at 96 px.
+  - Task 14 pins `asset_browser_first_page_10000_ms` from its own measurement. It should pin it at a stated window size and tile size, since 200 tiles in view take 161.42 ms.
+- **Global Constraints (S0.1): the JSON parse stays on the GUI thread.** A 200-row page parses in 0.25 ms at p95.
+- **APP-038, P4c-R14 (S0.3): thumbnails are `Image { asynchronous: true; sourceSize }` on `file:` URLs, with no backend setting.**
+- **P4c-R16, APP-143 (S0.4): `ScopeKeys` on the panel root works inside a KDDW dock as P4c-R16 says.**
+  - A focused text field keeps its keys.
+  - A focused `LButton` keeps `Space`. The panels treat `Space` on a focused button as the button's, not the panel's.
+- **P4c-R19 (S0.5): pending the hands-off run.** Whatever the drag shows, the payload's own work counts: work done in `retrieveData` on the GUI thread is a GUI stall to the watchdog.
+
 ## 8. Follow-ups
+
+- **S0.5's drag, under the hands-off pop-up (`tools/sandbox/hands-off.ps1`).**
+  - Command, from the repository root, with `QT_QPA_PLATFORM` unset: `pwsh -NoProfile -File spikes/browse-panels/run-spike.ps1 -NoBuild -Drag`. It prints at its start that it needs about 15 seconds (hard limit 60 s).
+  - It exits 0 when 3 drags ran and 3 drops were received, 1 otherwise, and 2 when `QT_QPA_PLATFORM` is set.
+  - `S0.5 RESULT: watchdog fired during QDrag::exec with no delay: NO` answers S0.5 "no, the watchdog need not be paused for the drag".
+  - YES there means the drag itself is logged as a GUI stall.
+  - `Qt timers blocked for most of QDrag::exec` says whether the GUI thread ran Qt's timers inside the drag.
+  - The per-delay `retrieveData` line is expected to repeat the self-test: 0 and 50 ms NO, 500 ms YES.
+  - This section, §6 and §7 are finished, and the README row is added, after that run.
+- **The software backend.**
+  - Every figure here is offscreen, where Qt Quick renders on the GUI thread with the software backend. At 96 px most of a frame is that render (p50 10.41 ms of a 16.48 ms frame), so the 96 px stall figure is mostly the renderer.
+  - On the desktop the threaded render loop and a GPU take that work off the GUI thread. The figures here are an upper bound for the same scene, not the desktop's.
+  - Not tried here (no setting beyond the brief's): `QSG_RENDER_LOOP=threaded` offscreen.
+- **Scroll speed.** The scroll keeps a constant speed so the whole list passes in 60 s. At 256 px that is 12,237 px/s, faster than a hand flick. Fewer tiles are in view at 256 px (12 against 66), which is why that size's stalls are small.
