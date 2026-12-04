@@ -287,12 +287,12 @@ file(GLOB lil_tests_found CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/tst_*.qml ${CMAKE_CURRENT_SOURCE_DIR}/grab_*.qml
     ${CMAKE_CURRENT_SOURCE_DIR}/bench_*.qml ${CMAKE_CURRENT_SOURCE_DIR}/../bench/tst_*.qml
     ${CMAKE_CURRENT_SOURCE_DIR}/../bench/grab_*.qml ${CMAKE_CURRENT_SOURCE_DIR}/../bench/bench_*.qml)
+set(lil_tests_left "")
 foreach(lil_test_file IN LISTS lil_tests_found)
     get_filename_component(lil_test_name ${lil_test_file} NAME_WLE)
     # Named above: the file's name, or its stem as a whole word (the benches' foreach names stems).
     if(lil_tests_listed MATCHES "(^|[^A-Za-z0-9_])${lil_test_name}([^A-Za-z0-9_]|$)")
-        # Said, so a file left out because its stem is named above shows in the configure log.
-        message(STATUS "lil-ui-kit tests: ${lil_test_name} is left to the line above that names it")
+        list(APPEND lil_tests_left ${lil_test_name})
         continue()
     endif()
     add_test(NAME ${lil_test_name} COMMAND tst_lil_ui_kit -input ${lil_test_file})
@@ -312,3 +312,6 @@ foreach(lil_test_file IN LISTS lil_tests_found)
         ENVIRONMENT "${lil_test_env}"
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${LIL_QT_BIN_DIR}")
 endforeach()
+# Said in one line, so a file left out because its stem is named above shows in the configure log.
+list(JOIN lil_tests_left " " lil_tests_left)
+message(STATUS "lil-ui-kit tests: left to the lines above that name them: ${lil_tests_left}")
