@@ -55,7 +55,7 @@ Each is cited where it applies. Format: what, why, cost if wrong.
 - **P4c-R3** A note is an agent's **own** when the note's `by.kind` equals the caller's actor kind; `session` isn't compared. A `ui:*` caller (you) may edit, remove, resolve and reopen any note. A refused edit or removal is `caller.not_allowed`. Why: sessions end, kinds don't (audit M3). Cost if wrong: one agent kind edits another session's note of the same kind.
 - **P4c-R4** Carry-forward and `in_version` (audit M5): an open note whose `target` is `{version: V}` is shown on every sealed version later than `V` until it is resolved; nothing is copied. When a note is resolved, the core sets `resolved.in_version` to the asset's `approved_version` if that is later than the note's version, and leaves it out otherwise (and always for a note on a candidate file). No tool argument sets it. Cost if wrong: `in_version` names the newest version where an older one fixed the note.
 - **P4c-R5** `notes[].by` holds an `Actor`, as CORE-180 says, although older manifest fields use `by` for a string and `actor` for the object (audit L1). Why: the rule is merged and names the field. Cost if wrong: one inconsistent field name.
-- **P4c-R6** `assets.query {notes}`: `"open"` = at least one counted open note; `"any"` = at least one counted note, open or resolved; `"none"` = no counted note. The facet is `facets.notes: [{value: "open", count}]`, counted over every filter but `notes` (audit L4). A note counts when its target is a sealed version or a file of an open run (OD-20). `AssetSummary` gains `open_notes: <count>` for the tile badge.
+- **P4c-R6** `assets.query {notes}`: `"open"` = at least one counted open note; `"any"` = at least one counted note, open or resolved; `"none"` = no counted note. The facet is `facets.notes: [{value: "open", count}]`, counted over every filter but `notes` (audit L4). A note counts when its target is a sealed version or a file of an open run (OD-20). `AssetSummary` gains `open_notes: <count>` for the tile badge. A saved search's `rule` takes `notes` with the same three values, so "Save search" keeps the filter.
 - **P4c-R7** `notes_changed` (audit L5): on the asset's topic `{kind: "notes_changed", id, change: "added" | "updated" | "removed", open_notes}`; on `project:<p>` the same plus `asset_id`. A sign-off that moves notes publishes one `notes_changed` with `change: "updated"` and no `id`. No `previous`: note text is content and can be 2,000 characters.
 - **P4c-R8** `A` and `Shift+A` work on takes and on sealed versions alike; the culling keys still don't apply to sealed versions (APP-141; audit L6). "Loupe" of a sealed version is the version's primary file in the same view.
 - **P4c-R9** Hovering a note pin shows the note's text and its author (audit L7).
@@ -72,14 +72,18 @@ Each is cited where it applies. Format: what, why, cost if wrong.
 - **P4c-R20** "Place / use as input" (APP-010's second dialog) moves to plan 5, where its first caller, the canvas, exists. This plan builds "Open from LILITH" (called from Home and the browser) and "Save to project" (called by the Inbox's Keep). Cost if wrong: one two-choice dialog arrives a plan later.
 - **P4c-R21** The Libraries panel in this plan is generic: resources by kind and scope, name, updated, the data as read-only formatted JSON, rename, delete (to the trash) and "Show in Explorer". Kind-specific editors come with the studios that own the kinds. Cost if wrong: palettes and presets are browsable but not editable until plan 5 or 6.
 - **P4c-R22** "Clear inactive" (APP-114) keeps a `cleared_before` time per workspace in the app's `jobs.json`; the Finished list hides jobs that finished before it. No record is deleted and no core call is made.
-- **P4c-R23** APP-138's measure: from the moment a source with 10,000 assets is chosen to the frame in which the first page's tiles (200 rows fetched, those in view created) are shown with their names and badges, with thumbnails already in the cache, on the offscreen platform, p95 of 20 runs under 200 ms. Task 0 measures it and Task 12 pins it as `asset_browser_first_page_10000_ms`. If Task 0's p95 is above 150 ms, the owner hears before Task 12.
+- **P4c-R23** APP-138's measure: from the moment a source with 10,000 assets is chosen to the frame in which the first page's tiles (200 rows fetched, those in view created) are shown with their names and badges, with thumbnails already in the cache, on the offscreen platform, p95 of 20 runs under 200 ms. Task 0 measures it and Task 12 pins it as `asset_browser_first_page_10000_ms`, checked by a bench in the `bench` label like plan 4a's budgets (the task's gate and the nightly run; not the pull-request tier, whose software renderer would make a timing gate flaky). If Task 0's p95 is above 150 ms, the owner hears before Task 12.
 - **P4c-R24** Rounds (APP-161, APP-163): Review groups takes by candidate run. The asset's open runs are numbered by `created`, oldest first, as Round 1, Round 2 and so on; takes keep their numbers within the run.
 - **P4c-R25** QA chips are drawn from the run's `qa` block when the manifest has one, generically (one chip per check: its id and verdict); with no `qa` block Review shows none. Nothing writes `qa` before plan 6a.
 - **P4c-R26** A sealed file opened from Explorer shows read-only in the Inspector (APP-019). "Edit → new working document" arrives with plan 5, which brings documents.
-- **P4c-R27** The Loupe's Speed / Quality setting (APP-038) is a Settings entry, default Quality: Speed scales the 512 tier, Quality asks for the fixed large sizes of P4c-R14.
+- **P4c-R27** The Loupe's Speed / Quality setting (APP-038) is a Settings entry kept in `browser.json` as `loupe: "quality" | "speed"`, default Quality: Speed scales the 512 tier, Quality asks for the fixed large sizes of P4c-R14.
 - **P4c-R28** A note's region in words, for "Copy open notes as instructions": a 3 × 3 grid over the picture names the cell holding the point or the rectangle's centre ("top left", "top", "top right", "left", "centre", "right", "bottom left", "bottom", "bottom right"), followed by the numbers as percentages.
 - **P4c-R29** An Inbox item selected in the browser shows in the Inspector as an Inbox item: name, size, detected time, the read metadata (tagged untrusted), and Keep and Dismiss. It has no marks, versions, notes or links.
 - **P4c-R30** Default places: Asset browser and Review in the centre area as tabs beside Home; Inspector in the right area as its front tab; Libraries closed. Keys: Ctrl+7 Asset browser, Ctrl+8 Inspector, Ctrl+9 Review, Ctrl+0 Libraries.
+- **P4c-R31** The panels show the core's default workspace, the one workspace a core serves (`app/thumbs.request` names none). When the default workspace changes, every model reloads and the thumbnail client forgets what it holds. Cost if wrong: showing a second workspace needs a `workspace` argument on `app/thumbs.request`, a protocol change.
+- **P4c-R32** Notes on the unchosen files of a **selected** run stay stored and readable, uncounted, for as long as the run's files stay: maintenance trashes only rejected runs today (CORE-032), so nothing removes them before the asset itself goes. Whatever later trashes a selected run's leftover files calls `drop_run_notes` in the same manifest edit. Why: CORE-180 keeps such notes readable until maintenance moves the take's files to the trash, and OD-20 says the same. Cost if wrong: a manifest that slowly gathers uncounted notes, which the 500 limit doesn't bound.
+- **P4c-R33** The UI kit's build lists go by folder. Task 8 replaces the per-task `qt_target_qml_sources` blocks with one list globbed from `apps/lil-ui-kit/qml/` (`CONFIGURE_DEPENDS`), and registers by its file name every `tst_*.qml`, `grab_*.qml` and `bench_*.qml` in `apps/lil-ui-kit/tests/` that has no registration of its own (labels `qml`, `grabs` and `bench`; the 1280 × 800 offscreen screen; `${LIL_BUDGET_ENV}` for a bench). Why: with per-task blocks every Qt task changes the same two files, so no two of their PRs could share a merge batch and every rebase would conflict. Cost if wrong: if a glob can't feed `qt_add_qml_module` here, Task 8 says so and each task appends its own block, as plan 4a's did.
+- **P4c-R34** Index 5 is reached by rebuilding: `open_existing` accepts only version 5, and the in-place 3 → 4 migration (`migrate_3_to_4`) goes with its test, since a migrated file would be rebuilt at once. Why: the two new columns can only be filled from the manifests. Cost if wrong: one index rebuild per workspace at the first start after the update.
 
 ## Number registry
 
@@ -111,10 +115,10 @@ Task 1 writes these into Appendix I. Everything else is the implementer's to nam
 - **Note tools** (`write`, module `workspace`): `note.add {project?, asset_id, target, region?, text}` → `{id, open_notes}`; `note.update {project?, asset_id, id, text?, region?: Region | null, state?}` → `{note, open_notes}` (`region: null` makes it a whole-file note); `note.remove {project?, asset_id, id}` → `{open_notes}`. A `target` that names no sealed version or no file of an open run is `params.invalid`. Errors: `note.unknown` (`data {id}`), `note.limit` (`data {limit: 500}`), `caller.not_allowed` (P4c-R3), `asset.unknown`.
 - **Notes in results:** `asset.get` gains `notes: [Note + {counted: bool, untrusted?: true}]`, every stored note, with `untrusted: true` on a note whose `by.kind` isn't `owner` (ARCH-060); `AssetSummary` gains `open_notes`; `assets.query` gains `notes` and `facets.notes` (P4c-R6).
 - **Events:** `notes_changed` (P4c-R7).
-- **Sign-off and maintenance:** signing off a candidate file rewrites its notes' `target` to `{version}`; the purge of a rejected run's files (CORE-032) removes that run's notes in the same manifest edit.
+- **Sign-off and maintenance:** signing off a candidate file rewrites its notes' `target` to `{version}`; the purge of a rejected run's files (CORE-032) removes that run's notes in the same manifest edit (a selected run's unchosen files: P4c-R32).
 - **`collection.save`** (CORE-155): result `{collection, replaced_entry_id?, warnings?}`; event `workspace {kind: "collection", id, previous?, replaced_entry_id?}`; trash reason `collection.save`; fail point `collections.after_replace_payload` (P4c-R13).
 - **`asset.import`:** `left_out: [{name, reason, untrusted: true}]`, in the result and in the all-left-out error's `data`.
-- **App state** (`<local dir>\apps\<app>\`): `layout.json` version 2 with `known` (P4c-R17); `browser.json` = `{version: 1, sources: {<source key>: {filters, sort, tile_px}}, last_source}`, where a source key is `project:<slug>`, `collection:<id>`, `all` or `inbox`; `jobs.json` = `{version: 1, cleared_before: {<workspace id>: utc}}` (P4c-R22); `exports\<sha256>\<name>` (P4c-R19).
+- **App state** (`<local dir>\apps\<app>\`): `layout.json` version 2 with `known` (P4c-R17); `browser.json` = `{version: 1, sources: {<source key>: {filters, sort, tile_px}}, last_source, loupe: "quality" | "speed"}` (P4c-R27), where a source key is `project:<slug>`, `collection:<id>`, `all` or `inbox`; `jobs.json` = `{version: 1, cleared_before: {<workspace id>: utc}}` (P4c-R22); `exports\<sha256>\<name>` (P4c-R19).
 - **Clipboard** (APP-068, ARCH-043): `application/x-lilith-ref` is UTF-8 JSON `{refs: [{ref, type, version, thumb?}]}`; the other formats follow the recipe in the roadmap's carry table.
 - **Shortcut map:** scope `BrowserReview` gains APP-143's keys plus `A` (`note.add`) and `Shift+A` (`notes.toggle_pins`); global gains P4c-R30's four panel keys.
 
@@ -129,7 +133,7 @@ Plans 4a's and 4b's Global Constraints bind this plan unchanged: the toolchain, 
   - The flake guard: every new test runs 10 times with no retry before its task's commit.
   - The real app (`lil-image.exe`) is started on this PC only inside a hands-off stretch (`tools/sandbox/hands-off.ps1`): it clears every `QT_*` variable and always shows a real window. No task step starts it otherwise. The desktop group (`desktop_*` tests marked `#[ignore = "desktop"]`) runs in the Windows Sandbox runner, `cargo run -q -p lil-cli -- dev desktop-tests` (about 8 minutes a run, P4a-R31).
   - A run expected to take more than about 5 minutes is announced with its command and expected time before it starts.
-- **Bridge code.** Logic lives in Qt-free modules of `crates/lil-qt/src/` with plain Rust tests; `src/qt/` holds only the cxx-qt wrappers. A new bridge file is added to `crates/lil-qt/build.rs`, and a new QML or JS file to a `qt_target_qml_sources` block in `apps/lil-ui-kit/CMakeLists.txt`. No feature but `qt` gates bridge code.
+- **Bridge code.** Logic lives in Qt-free modules of `crates/lil-qt/src/` with plain Rust tests; `src/qt/` holds only the cxx-qt wrappers. A new bridge file is added to `crates/lil-qt/build.rs`; after Task 8, a new QML, JS or test file needs no build-list change (P4c-R33). No feature but `qt` gates bridge code.
 - **Panels.** A panel is an entry appended to `shell/Panels.js` (never reordered or renamed), takes `required property var core` and `required property string title`, gates writes on `core.connection === "ready"` (`requiresCore`), shows loading, empty, error and stale states in words, and reloads on `snapshot` and `resync_required`. A control inside a popup sets `core` itself.
 - **Events.** A panel subscribes once per topic, through its bridge model or `CoreCall.subscribe` with an owner. No delegate subscribes to a topic.
 - **Stalls.** No GUI-thread stall over 16 ms at p99 (`gui_stall_p99_ms`) while the grid scrolls; JSON parsing of pages and events happens in Rust, off the GUI thread.
@@ -150,7 +154,7 @@ Inputs and conditions the spec implies and that are most likely to bite. Each ha
 
 ## Tasks
 
-Part A (Tasks 2–6) and Part B (Tasks 0, 7–11) can run in parallel; within Part C, each task names what it needs.
+Part A (Tasks 1–6) and Part B (Tasks 0, 7–11) can run in parallel from the start; within Part C, each task names what it needs. A task starts when the tasks it depends on are on `main`. Where two tasks would change the same lines of a file, the later one depends on the earlier: in Part A, Task 2, then 4, then 5, with Task 3 beside them, then 6.
 
 Command forms used in the Steps (each CMake or CTest command runs through `pwsh -NoProfile -File tools/dev-shell.ps1`, shortened below to `dev-shell`):
 - **Build:** `dev-shell cmake --build --preset dev`: 1–3 minutes after the first build, about 25 minutes from a clean tree (announce that one).
@@ -177,7 +181,7 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
 - S0.4 Keys: a key handler on a panel root inside a KDDW dock receives `P`, `Space` and `1` only when no text field in the panel has focus; record what a focused `LButton` does with `Space`.
 - S0.5 Drag: `QDrag::exec` from QML through the shim while the stall watchdog runs; record whether the watchdog must be paused.
 
-**Produces:** `docs/spikes/13-browse-panels.md` with the numbers, the chosen `GridView` settings, and a yes or no on each of S0.3–S0.5. Task 1 copies the settings and the P4c-R23 number into Appendix I. **Stop** and tell the owner if S0.1's p95 is above 150 ms, or S0.2's p99 is above 16 ms with every setting tried.
+**Produces:** `docs/spikes/13-browse-panels.md` with the numbers, the chosen `GridView` settings, and a yes or no on each of S0.3–S0.5. Tasks 7, 9 and 12 use the settings and the answers; Task 12 pins P4c-R23's number. **Stop** and tell the owner if S0.1's p95 is above 150 ms, or S0.2's p99 is above 16 ms with every setting tried.
 
 **Steps**
 - [ ] **Step 1: Write §1–4 of `docs/spikes/13-browse-panels.md`** (question, setup, method, pass criteria) with S0.1–S0.5 and the stop lines above copied verbatim, and commit before running anything: `spike 13: the browse-panels questions, setup and pass bars`.
@@ -187,23 +191,23 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
 
 ### Task 1: Spec — Appendix I
 
-**Depends on:** Task 0 (its numbers). Docs only: the spec, `docs/GLOSSARY.md`, the roadmap.
+**Depends on:** nothing. Docs only: the spec, `docs/GLOSSARY.md`, the roadmap.
 
 **Files:**
 - Modify:
-  - `docs/superpowers/specs/2026-10-12-lilith-design.md` (Appendix I after Appendix H's last bullet; §0.5's map line, which ends "· Appendix H Browse and review core (plan 4b clarification)"; `(plan 4c clarification: Appendix I)` at each rule that gains a detail; Appendix H's "Fail points added" bullet)
+  - `docs/superpowers/specs/2026-10-12-lilith-design.md` (Appendix I after Appendix H's last bullet; §0.5's map line, which ends "· Appendix H Browse and review core (plan 4b clarification)"; `(plan 4c clarification: Appendix I)` at each rule that gains a detail)
   - `docs/GLOSSARY.md`
   - `docs/superpowers/plans/2026-10-12-roadmap.md` (row 4c and row 5)
 
-**Scope.** Write **Appendix I, "Browse and review panels (plan 4c clarification)"**, from "Names that are contracts" and rulings P4c-R3 to P4c-R30, each under the rule it clarifies, in Appendix H's style (one bullet per topic, and `(plan 4c clarification: Appendix I)` at each rule that gains a detail). Add the fail point to Appendix H's list. Add the glossary terms this plan introduces (at least "Round" and "Source"; check each against the glossary's Avoid columns). Record P4c-R20 and P4c-R26 on roadmap rows 4c and 5. The rule count stays 1082; `lil dev spec-report` reports 0 dangling and 0 private ruling citations.
+**Scope.** Write **Appendix I, "Browse and review panels (plan 4c clarification)"**, from "Names that are contracts" and rulings P4c-R3 to P4c-R32 and P4c-R34, each under the rule it clarifies, in Appendix H's style (one bullet per topic, and `(plan 4c clarification: Appendix I)` at each rule that gains a detail). The new fail point is listed in Appendix I, under CORE-155 (P4c-R1); Appendix H isn't touched before Task 27. Add the glossary terms this plan introduces (at least "Round" and "Browser source"; check each against the glossary's Avoid columns). Record P4c-R20 and P4c-R26 on roadmap rows 4c and 5. The rule count stays 1082; `lil dev spec-report` reports 0 dangling and 0 private ruling citations.
 
 **Produces:** Appendix I, which Tasks 2–27 cite and the spec-test author reads.
 
 **Steps**
 - [ ] **Step 1: Re-check the number registry** on `main`: `EXPECTED_RULE_COUNT` (`crates/lil-cli/src/dev/spec_report.rs`), `codes::ALL` and the `TABLE.len()` count test (`crates/lil-protocol/src/codes.rs`), `INDEX_SCHEMA_VERSION` (`crates/lil-core/src/index/mod.rs`), `PROTOCOL` and `CAPABILITIES.len()` (`crates/lil-protocol/src/session.rs`), the fail-point count test (`crates/lil-testkit/src/failpoints.rs`), `LAYOUT_VERSION` (`crates/lil-qt/src/layout_file.rs`), the entries of `shell/Panels.js`, and the `[budgets]` rows of `test-params.toml`. Expected: 1082, 74, 4, 1.4 and 10, 30, 1, 8, 9. If any moved, stop and tell the controller.
-- [ ] **Step 2: Write `## Appendix I. Browse and review panels (plan 4c clarification)`** after Appendix H: a lead-in like Appendix H's ("…It adds no rule IDs…"), then one bullet per topic of "Names that are contracts", in order, with the rulings they rest on in plain words (no ruling ids), and Task 0's numbers (the `GridView` settings, the S0.1 p95). No line may start with `- **` followed by a rule id. The §0.5 map gains "· Appendix I Browse and review panels (plan 4c clarification)".
-- [ ] **Step 3: Mark the rules.** Append `(plan 4c clarification: Appendix I)` to CORE-155, CORE-177, CORE-180, ARCH-043, ARCH-060, APP-010, APP-019, APP-038, APP-068, APP-114, APP-138, APP-143, APP-161 and APP-165, each where the detail applies; add `collections.after_replace_payload` and where it sits to Appendix H's "Fail points added".
-- [ ] **Step 4: Glossary and roadmap.** Add the "Round" row and a "Source" row; "source" already names a run's `source/` folder, the trust record's `sources` and an Inbox entry's `source`, so the row says which one it is (the Asset browser's list of where assets come from) and the PR names the choice. Record P4c-R20 and P4c-R26 on roadmap rows 4c and 5.
+- [ ] **Step 2: Write `## Appendix I. Browse and review panels (plan 4c clarification)`** after Appendix H: a lead-in like Appendix H's ("…It adds no rule IDs…"), then one bullet per topic of "Names that are contracts", in order, with the rulings they rest on in plain words (no ruling ids). No line may start with `- **` followed by a rule id. The §0.5 map gains "· Appendix I Browse and review panels (plan 4c clarification)".
+- [ ] **Step 3: Mark the rules.** Append `(plan 4c clarification: Appendix I)` to CORE-155, CORE-177, CORE-180, ARCH-043, ARCH-060, APP-010, APP-019, APP-038, APP-068, APP-114, APP-138, APP-143, APP-161 and APP-165, each where the detail applies.
+- [ ] **Step 4: Glossary and roadmap.** Add the "Round" row and a "Browser source" row (a place the Asset browser lists assets from: a project, a collection, a saved search, every project or the Inbox; the panel's heading reads "Sources"). "Source" alone stays free for a run's `source/` folder, the trust record's `sources` and an Inbox entry's `source`. Record P4c-R20 and P4c-R26 on roadmap rows 4c and 5.
 - [ ] **Step 5: Check.** Run the report command (expected: 1082 rules, 0 dangling, 0 private ruling citations) and `git diff --check` (expected: clean).
 - [ ] **Step 6: Commit** `spec: Appendix I (browse and review panels)`, then the privacy scan.
 
@@ -266,7 +270,7 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
 
 ### Task 4: Core — `left_out` entries are tagged untrusted (ARCH-060)
 
-**Depends on:** Task 1. **Part A.** Changes one protected spec test (owner approval at merge).
+**Depends on:** Tasks 1 and 2 (Task 2 also changes `asset_tools.rs`). **Part A.** Changes one protected spec test (owner approval at merge).
 
 **Files:**
 - Modify:
@@ -290,7 +294,7 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
 
 ### Task 5: Core — region notes: manifest, tools, sign-off (CORE-180)
 
-**Depends on:** Task 1. **Part A.** Adversarial review.
+**Depends on:** Tasks 1, 2 and 4 (they also change `asset_tools.rs` and `signoff.rs`). **Part A.** Adversarial review.
 
 **Files:**
 - Create:
@@ -318,7 +322,7 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
 - Error codes `note.unknown` and `note.limit` in all three places of `crates/lil-protocol/src/codes.rs` (74 → 76), with Appendix D's classes.
 - `docs/reference/workspace-format.md`: a "Region notes" paragraph after "Trust".
 
-**Interfaces.** Produces the note tools, `asset.get.notes`, `notes_changed`, and `lil_schema::notes::{Note, Region, NoteTarget, counted, open_count}` for Task 6 and the bridge.
+**Interfaces.** Produces the note tools, `asset.get.notes`, `notes_changed`, and `lil_schema::notes::{Note, Region, NoteTarget, counted, open_count}` for Task 6 and Task 22's `notes_text`.
 
 **Tests.** Each tool's happy path and every error; region bounds; text trimming, and the 2,000 limit by characters, not bytes; the 501st counted note is refused while notes on a rejected run don't count; an agent can't edit or remove another kind's note but can resolve it; you can edit an agent's note; a note by an agent is tagged untrusted in `asset.get` and one by you isn't; sign-off moves the chosen files' notes and leaves the others; the snapshot has no `notes`; the purge drops a run's notes; a concurrent `asset.mark` and `note.add` both land. Spec tests in `crates/lil-spec-tests/tests/notes_4c.rs` (add-only), written from Appendix I and CORE-180 only.
 
@@ -333,12 +337,12 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
 
 ### Task 6: Core — region notes in the index and `assets.query`
 
-**Depends on:** Task 5. **Part A.**
+**Depends on:** Tasks 3 (it also changes `collections.rs`) and 5. **Part A.**
 
 **Files:**
 - Modify:
   - `crates/lil-core/src/index/mod.rs` (`INDEX_SCHEMA_VERSION` 4 → 5 and its doc)
-  - `crates/lil-core/src/index/schema.rs` (the two columns in `create`; `open_existing`, whose schema-3 branch sets `version = INDEX_SCHEMA_VERSION` after `migrate_3_to_4`: it must set 4, so a schema 3 file is rebuilt too; a column check for the new columns)
+  - `crates/lil-core/src/index/schema.rs` (the two columns in `create`; `open_existing` loses its schema-3 branch and `migrate_3_to_4` goes, so every older file is rebuilt, P4c-R34; a column check for the new columns)
   - `crates/lil-core/src/index/reconcile.rs` (the columns from `lil_schema::notes`)
   - `crates/lil-core/src/index/query.rs` (`AssetQuery.notes`, the cursor's query hash, `facets.notes`)
   - `crates/lil-core/src/pipeline/detail.rs` (`AssetSummary.open_notes`)
@@ -348,35 +352,35 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
   - `crates/lil-core/tests/index.rs` (`schema_3_index_is_migrated_to_4_in_place` becomes `schema_3_and_4_indexes_are_rebuilt`)
   - `crates/lil-core/tests/index_bench.rs` (`facet_queries` gains the notes facet)
 
-**Scope.** `INDEX_SCHEMA_VERSION` 5: `assets.open_notes INTEGER NOT NULL DEFAULT 0` and `assets.notes_any INTEGER NOT NULL DEFAULT 0`, filled by reconcile from `lil_schema::notes`; a version 4 file is rebuilt (no in-place migration: the columns can only be filled from manifests). `assets.query` gains `notes: "open" | "any" | "none"` (in the cursor's query hash), `facets.notes` (P4c-R6) and `AssetSummary.open_notes`. The facet query stays within `assets_query_facets_10000_ms`.
+**Scope.** `INDEX_SCHEMA_VERSION` 5: `assets.open_notes INTEGER NOT NULL DEFAULT 0` and `assets.notes_any INTEGER NOT NULL DEFAULT 0`, filled by reconcile from `lil_schema::notes`; a version 3 or 4 file is rebuilt (no in-place migration: the columns can only be filled from manifests; P4c-R34). `assets.query` gains `notes: "open" | "any" | "none"` (in the cursor's query hash), `facets.notes` (P4c-R6) and `AssetSummary.open_notes`. The facet query stays within `assets_query_facets_10000_ms`.
 
 **Tests.** The three filter values against a fixture with open, resolved, uncounted and no notes; the facet counted over the other filters; a version 4 index file is rebuilt and answers correctly; the existing facet budget test still passes with the new facet; `open_notes` follows `note.add`, `note.update {state}` and a sign-off without a rebuild.
 
 **Steps**
 - [ ] **Step 1: Write the failing tests** in `index.rs`: `notes_filter_open_any_none` (four assets: open, resolved only, only uncounted, none; `open` → 1, `any` → 2, `none` → 2); `notes_facet_counts_over_the_other_filters` (with `status` set, `facets.notes[0].count` follows it, and setting `notes` doesn't change it); `schema_3_and_4_indexes_are_rebuilt` (a file with `user_version` 3, then one with 4: each is rebuilt to 5 and answers `notes`); `open_notes_follows_the_note_tools_and_signoff` (`AssetSummary.open_notes` after `note.add`, `note.update {state: "resolved"}` and a sign-off, with no rebuild); `a_cursor_from_another_notes_value_is_refused`; and a saved search whose `rule` has `notes: "open"` lists the same assets. In `index_bench.rs`, `facet_queries` asks for the notes facet too.
 - [ ] **Step 2: Run them.** `cargo nextest run -p lil-core --retries 0 -E 'binary(/^index$/) & test(/notes|schema_3/)'`. Expected: FAIL.
-- [ ] **Step 3: Implement** as Files says: the version bump, both columns, `open_existing`'s branch setting 4 and checking `SELECT open_notes, notes_any FROM assets LIMIT 0`, reconcile, `pub notes: Option<NotesFilter>` on `AssetQuery` with `pub enum NotesFilter { Open, Any, None }`, the hash, the facet, the summary field and the rule's `notes`.
+- [ ] **Step 3: Implement** as Files says: the version bump, both columns, `open_existing` without its schema-3 branch (`migrate_3_to_4` removed) and checking `SELECT open_notes, notes_any FROM assets LIMIT 0`, reconcile, `pub notes: Option<NotesFilter>` on `AssetQuery` with `pub enum NotesFilter { Open, Any, None }`, the hash, the facet, the summary field and the rule's `notes`.
 - [ ] **Step 4: Run them**, then all of `binary(/^index$/)` and `binary(/^collections$/)`, then the benches: `cargo nextest run -p lil-core --retries 0 -E 'binary(/^index_bench$/) & test(/assets_query_with_facets_10000/)'` (about 3 minutes). Expected: PASS within `assets_query_facets_10000_ms`.
 - [ ] **Step 5: Gate** (about 6 minutes; announce): the Rust flake guard on the Step 2 filter; lint for `lil-core`; the report command.
 - [ ] **Step 6: Commit** `index: open notes, the notes filter and facet (index 5)`, then the privacy scan.
 
 ### Task 7: Shell — layout version 2, scoped keys, first-show start, the four panel entries
 
-**Depends on:** Task 0. **Part B.**
+**Depends on:** Tasks 0 and 8 (the build lists). **Part B.**
 
 **Files:**
 - Create:
   - `apps/lil-ui-kit/qml/shell/ScopeKeys.qml`
+  - `apps/lil-ui-kit/qml/core/Selection.qml`
+  - `apps/lil-ui-kit/qml/panels/browser/BrowserPanel.qml`, `apps/lil-ui-kit/qml/panels/inspector/InspectorPanel.qml`, `apps/lil-ui-kit/qml/panels/review/ReviewPanel.qml` and `apps/lil-ui-kit/qml/panels/libraries/LibrariesPanel.qml` (placeholders, each a `PlaceholderPanel`; Tasks 12, 16, 19 and 24 replace them, so no later task changes `Panels.js`)
   - `apps/lil-ui-kit/tests/tst_scope_keys.qml`
 - Modify:
   - `crates/lil-qt/src/layout_file.rs` (`LAYOUT_VERSION` 2, `LayoutFile.known`, `parse` of versions 1 and 2, `LayoutError::Version`'s text)
   - `crates/lil-qt/src/shortcuts.rs` (`PLAN_4C`, `ShortcutMap::plan_4c()`, the stale "(plan 4b)" in the module doc)
   - `crates/lil-qt/src/qt/layout.rs` (`shortcuts()` serves `ShortcutMap::plan_4c()`; its doc line)
-  - `apps/lil-ui-kit/qml/shell/ShellWindow.qml` (the shortcut `Instantiator`'s model keeps only `scope === "global"` bindings; `restoreLayout` docks unknown panels at their default area; `applyDefaultLayout` honours `front`; `layoutText` writes version 2 with `known`; `runAction` covers the four panel actions)
+  - `apps/lil-ui-kit/qml/shell/ShellWindow.qml` (the shortcut `Instantiator`'s model keeps only `scope === "global"` bindings; `restoreLayout` docks unknown panels at their default area; `applyDefaultLayout` honours `front`; `layoutText` writes version 2 with `known`; `runAction` covers the four panel actions; one shell-owned `Selection`, which `createDock` sets on content that declares `selection`, as it does `shell`)
   - `apps/lil-ui-kit/qml/shell/DockedPanel.qml` (`shown`)
   - `apps/lil-ui-kit/qml/shell/Panels.js` (four entries)
-  - `apps/lil-ui-kit/CMakeLists.txt` (`ScopeKeys.qml` in the shell block)
-  - `apps/lil-ui-kit/tests/CMakeLists.txt` (`tst_scope_keys`)
 - Test:
   - `crates/lil-qt/src/layout_file.rs`
   - `crates/lil-qt/src/shortcuts.rs` (unit tests)
@@ -387,23 +391,24 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
 - `crates/lil-qt/src/layout_file.rs`: version 2 with `known` (P4c-R17); `ShellWindow.restoreLayout` docks unknown panels at their default area after a restore.
 - `crates/lil-qt/src/shortcuts.rs`: `PLAN_4C` (P4c-R30's keys; APP-143's scope with `A` and `Shift+A`); the conflict test covers it. `apps/lil-ui-kit/qml/shell/ScopeKeys.qml`: given a scope and the bindings, it handles key presses and releases (for held `Space`) on the item it is attached to and emits the action; it ignores a key while the focus item is a text input (P4c-R16).
 - `DockedPanel` gives its content `shown` (true from the first time the dock is open); the four new entries wait for it (P4c-R18).
-- `shell/Panels.js`: append `browser`, `inspector`, `review`, `libraries` (P4c-R30) with `PlaceholderPanel` sources, and a `front` flag for the Inspector's tab.
+- `shell/Panels.js`: append `browser`, `inspector`, `review`, `libraries` (P4c-R30), each with its final `source` (a placeholder file this task creates at that path), and a `front` flag for the Inspector's tab.
+- `core/Selection.qml`: one shell-owned object (`refs`, `active`, `scope: "grid" | "active"`, `source`) that the browser writes and the Inspector and Review read.
 - Correct the stale "plan 4b" comment in `shortcuts.rs`.
 
-**Interfaces.** Produces `ScopeKeys { scope; bindings; signal action(string name); signal released(string name) }`; panel ids `browser`, `inspector`, `review`, `libraries`; actions `panel.browser`, `panel.inspector`, `panel.review`, `panel.libraries`; and the scope's action names: `view.grid`, `view.loupe`, `view.compare`, `view.survey`, `view.quick_look`, `flag.pick`, `flag.reject`, `flag.clear`, `flag.pick_next`, `flag.reject_next`, `rate.0` to `rate.5`, `label.red`, `label.yellow`, `label.green`, `label.blue`, `quick.toggle`, `note.add`, `notes.toggle_pins`.
+**Interfaces.** Produces `ScopeKeys { scope; bindings; signal action(string name); signal released(string name) }`; `Selection` (above), which Tasks 12–22 use; panel ids `browser`, `inspector`, `review`, `libraries`; actions `panel.browser`, `panel.inspector`, `panel.review`, `panel.libraries`; and the scope's action names: `view.grid`, `view.loupe`, `view.compare`, `view.survey`, `view.quick_look`, `flag.pick`, `flag.reject`, `flag.clear`, `flag.pick_next`, `flag.reject_next`, `rate.0` to `rate.5`, `label.red`, `label.yellow`, `label.green`, `label.blue`, `quick.toggle`, `note.add`, `notes.toggle_pins`.
 
 **Tests.** A version 1 layout restores and the four new panels appear at their defaults; a version 2 layout that closed the Inspector keeps it closed; a scope key fires in a panel, and not while an `LTextField` in it has focus; `Space` held and released gives each signal once; no scope key fires in another panel; plan 4a's shell tests pass unchanged.
 
 **Steps**
 - [ ] **Step 1: Write the failing Rust tests.** `layout_file.rs`: `a_version_1_file_reads_with_plan_4as_eight_ids`; `version_2_round_trips_known`; `version_3_is_refused` (the message names versions 1 and 2). `shortcuts.rs`: `plan_4c_has_no_conflicts`; `plan_4c_starts_with_plan_4a_in_order`; `the_browser_review_scope_has_app_143s_keys` (G, E, C, N, Space, P, X, U, Shift+P, Shift+X, 0–5, 6–9, B, A, Shift+A to the action names above); `ctrl_7_to_0_open_the_four_panels`.
-- [ ] **Step 2: Write the failing QML tests.** `tst_scope_keys.qml`: `test_scope_key_fires_in_its_panel`; `test_no_key_while_a_text_field_has_focus` (an `LTextField` gets "p" and a space as text); `test_held_space_gives_one_action_and_one_release` (auto-repeat presses ignored); `test_no_key_reaches_another_panel`. `tst_layout.qml`: `test_version_1_docks_the_new_panels_at_their_defaults` (browser and review in the centre, inspector the right area's front tab, libraries closed); `test_version_2_keeps_a_closed_inspector_closed`; `test_scope_bindings_are_not_application_shortcuts` (the `Instantiator`'s count equals the global bindings' count); `test_new_panels_wait_for_shown`.
+- [ ] **Step 2: Write the failing QML tests.** `tst_scope_keys.qml`: `test_scope_key_fires_in_its_panel`; `test_no_key_while_a_text_field_has_focus` (an `LTextField` gets "p" and a space as text); `test_held_space_gives_one_action_and_one_release` (auto-repeat presses ignored); `test_no_key_reaches_another_panel`. `tst_layout.qml`: `test_version_1_docks_the_new_panels_at_their_defaults` (browser and review in the centre, inspector the right area's front tab, libraries closed); `test_version_2_keeps_a_closed_inspector_closed`; `test_scope_bindings_are_not_application_shortcuts` (the `Instantiator`'s count equals the global bindings' count); `test_new_panels_wait_for_shown`; `test_one_selection_reaches_every_panel_that_declares_it`.
 - [ ] **Step 3: Run them.** `cargo nextest run -p lil_qt --retries 0 -E 'test(/^(layout_file|shortcuts)::/)'`; build; `dev-shell ctest --preset qml -R "^(tst_scope_keys|tst_layout)$"`. Expected: FAIL.
-- [ ] **Step 4: Implement.** `pub const LAYOUT_VERSION: u64 = 2`; `pub known: Vec<String>` on `LayoutFile`, filled with the eight ids for a version 1 file; `pub fn plan_4c() -> ShortcutMap`; `ScopeKeys.qml` as the Interfaces say, with `property string scope`, `property var bindings`; `DockedPanel`'s `property bool shown`, latched true on first open and passed to content that declares it; the four `Panels.js` entries; the `ShellWindow.qml` changes in Files.
+- [ ] **Step 4: Implement.** `pub const LAYOUT_VERSION: u64 = 2`; `pub known: Vec<String>` on `LayoutFile`, filled with the eight ids for a version 1 file; `pub fn plan_4c() -> ShortcutMap`; `ScopeKeys.qml` as the Interfaces say, with `property string scope`, `property var bindings`; `DockedPanel`'s `property bool shown`, latched true on first open and passed to content that declares it; the four `Panels.js` entries and their placeholder files; `core/Selection.qml` (a `QtObject` with `property var refs: []`, `property string active`, `property string scope: "grid"`, `property string source`, signal `changed()`); the `ShellWindow.qml` changes in Files.
 - [ ] **Step 5: Run them**, then plan 4a's shell tests: `dev-shell ctest --preset qml -R "^(tst_layout|tst_layout_full|tst_boot|tst_a11y|tst_scope_keys)$"`. Expected: PASS.
 - [ ] **Step 6: Gate** (about 6 minutes): the Rust flake guard on the Step 3 filter (`-p lil_qt`); the QML flake guard on `^(tst_scope_keys|tst_layout)$`; lint for `lil_qt`; the report command.
 - [ ] **Step 7: Commit** `shell: layout version 2, scoped keys, first-show start and the four panel entries`, then the privacy scan.
 
-### Task 8: UI kit — the controls the panels need
+### Task 8: UI kit — build lists by folder, and the controls the panels need
 
 **Depends on:** nothing. **Part B.**
 
@@ -426,25 +431,25 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
   - `apps/lil-ui-kit/tests/grab_controls2.qml`
 - Modify:
   - `apps/lil-ui-kit/qml/Theme.qml` (`tileSizes`, `tileGap`, the five label colours)
-  - `apps/lil-ui-kit/CMakeLists.txt` (a block for the thirteen files)
-  - `apps/lil-ui-kit/tests/CMakeLists.txt` (`tst_controls2`, `grab_controls2`)
+  - `apps/lil-ui-kit/CMakeLists.txt` (the per-task `qt_target_qml_sources` blocks become one globbed list, P4c-R33; the two singleton properties stay)
+  - `apps/lil-ui-kit/tests/CMakeLists.txt` (a closing block that registers by file name every `tst_*.qml`, `grab_*.qml` and `bench_*.qml` not registered above it; the header comment)
   - `apps/lil-ui-kit/tests/tst_theme.qml`
 
-**Scope.** On `QtQuick.Templates`, in the kit's style (`Theme` tokens, the focus ring, `requiresCore` where a control writes): `LCheckBox`, `LSlider` (with stops), `LComboBox`, `LMenu` and `LMenuItem` (also as a context menu), `LPopover` (anchored, closes on Esc, returns focus), `LTabs` (a tab bar inside a panel), `LChip` (removable), `LStars` (0–5, arrow keys and digits), `LLabelDots` (the five labels and none), `LSection` (a collapsible header), `LSplit` (a `SplitView` with the kit's handle), `KindIcon` (one glyph per media kind). `Theme` gains `tileSizes: [96, 160, 256, 384, 512]`, `tileGap` and the five label colours.
+**Scope.** The build lists (P4c-R33): one globbed QML list for the module, and a closing block in the tests' list, so that no later task of this plan changes either file; the existing registrations and their settings stay as they are (`tst_lazy_web.qml` keeps its one test, `lazy_web`). Then the controls, on `QtQuick.Templates`, in the kit's style (`Theme` tokens, the focus ring, `requiresCore` where a control writes): `LCheckBox`, `LSlider` (with stops), `LComboBox`, `LMenu` and `LMenuItem` (also as a context menu), `LPopover` (anchored, closes on Esc, returns focus), `LTabs` (a tab bar inside a panel), `LChip` (removable), `LStars` (0–5, arrow keys and digits), `LLabelDots` (the five labels and none), `LSection` (a collapsible header), `LSplit` (a `SplitView` with the kit's handle), `KindIcon` (one glyph per media kind). `Theme` gains `tileSizes: [96, 160, 256, 384, 512]`, `tileGap` and the five label colours.
 
-**Tests.** `tst_controls2.qml`: each control's keyboard use, its role and name (`A11yWalk`), `requiresCore` gating, a popup's focus return; `tst_theme` covers the label colours against `surface`; grab `grab_controls2`.
+**Tests.** The build lists: `ctest -N` for the `qml`, `grabs` and `bench` presets lists every earlier test once, plus the new ones; the module still loads every type (plan 4a's tests pass). `tst_controls2.qml`: each control's keyboard use, its role and name (`A11yWalk`), `requiresCore` gating, a popup's focus return; `tst_theme` covers the label colours against `surface`; grab `grab_controls2`.
 
 **Steps**
-- [ ] **Step 1: Write the failing tests.** `tst_controls2.qml`: one `test_<control>_keyboard` per control (Space toggles `LCheckBox`; arrows step `LSlider` to its stops; `LStars` takes arrows and digits 0–5; `LLabelDots` cycles the five labels and none; `LTabs` moves with arrows; `LChip` removes with Delete; `LSection` folds with Enter), `test_popover_returns_focus_on_escape`, `test_menu_as_context_menu`, `test_requires_core_disables_writers` (a `FakeCore` whose `connection` isn't `ready`), `test_kind_icon_has_a_glyph_for_every_media_kind` (the nine kinds of Appendix H), `test_a11y_walk_is_clean` (`A11yWalk.report() == []`). `tst_theme.qml`: `test_label_colours_contrast_with_surface`. `grab_controls2.qml`: every control in its states.
+- [ ] **Step 1: Write the failing tests.** First save the test names `dev-shell ctest --preset qml -N`, `--preset grabs -N` and `--preset bench -N` list now. Then `tst_controls2.qml`: one `test_<control>_keyboard` per control (Space toggles `LCheckBox`; arrows step `LSlider` to its stops; `LStars` takes arrows and digits 0–5; `LLabelDots` cycles the five labels and none; `LTabs` moves with arrows; `LChip` removes with Delete; `LSection` folds with Enter), `test_popover_returns_focus_on_escape`, `test_menu_as_context_menu`, `test_requires_core_disables_writers` (a `FakeCore` whose `connection` isn't `ready`), `test_kind_icon_has_a_glyph_for_every_media_kind` (the nine kinds of Appendix H), `test_a11y_walk_is_clean` (`A11yWalk.report() == []`). `tst_theme.qml`: `test_label_colours_contrast_with_surface`. `grab_controls2.qml`: every control in its states.
 - [ ] **Step 2: Run them.** Build; `dev-shell ctest --preset qml -R "^(tst_controls2|tst_theme)$"`. Expected: FAIL.
-- [ ] **Step 3: Implement** the thirteen controls and the `Theme` tokens (`readonly property var tileSizes: [96, 160, 256, 384, 512]`, `readonly property int tileGap`, `readonly property color labelRed`, `labelYellow`, `labelGreen`, `labelBlue`, `labelPurple`).
+- [ ] **Step 3: Implement** the build lists (the three `-N` listings then show every saved name once, plus `tst_controls2` and `grab_controls2`; if the glob can't feed `qt_add_qml_module`, stop and report, P4c-R33), then the thirteen controls and the `Theme` tokens (`readonly property var tileSizes: [96, 160, 256, 384, 512]`, `readonly property int tileGap`, `readonly property color labelRed`, `labelYellow`, `labelGreen`, `labelBlue`, `labelPurple`).
 - [ ] **Step 4: Run them**, then `dev-shell ctest --preset grabs -R "^grab_controls2$"` (the PNG in `build/dev/grabs/`) and plan 4a's `^(tst_controls|tst_a11y)$`. Expected: PASS.
 - [ ] **Step 5: Gate** (about 4 minutes): the QML flake guard on `^(tst_controls2|tst_theme)$`; the report command.
-- [ ] **Step 6: Commit** `ui kit: the controls the browse and review panels need`, then the privacy scan.
+- [ ] **Step 6: Commit** `ui kit: build lists by folder, and the controls the browse and review panels need`, then the privacy scan.
 
 ### Task 9: Bridge — `ThumbClient` and `ThumbImage`
 
-**Depends on:** Tasks 0 and 8 (`KindIcon`). **Part B.**
+**Depends on:** Tasks 0, 7 (it also changes `ShellWindow.qml`) and 8 (`KindIcon`). **Part B.**
 
 **Files:**
 - Create:
@@ -459,27 +464,25 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
   - `crates/lil-qt/src/qt/core_link.h` and `core_link.cpp` (binding the singleton to `core`, as `bind_list_model` does)
   - `apps/lil-ui-kit/qml/shell/ShellWindow.qml` (sets `Thumbs.core` at start)
   - `apps/lil-ui-kit/tests/FakeCore.qml` (a helper that answers `app/thumbs.request`)
-  - `apps/lil-ui-kit/CMakeLists.txt` (`ThumbImage.qml` in the core block)
-  - `apps/lil-ui-kit/tests/CMakeLists.txt` (`tst_thumb_image`)
 
-**Scope.** Qt-free `crates/lil-qt/src/thumbs.rs`: a request queue keyed by `(path, size)`, where size is a tier × scale or one of P4c-R14's large sizes; batches of at most 500 per frame; a map from sha256 to the waiting keys; an answer of `ready` gives the `file:` URL, `icon` the media kind, and `pending` waits for the `thumbs` event, falling back to the icon after 15 s with no event (Review Focus 5). Bridge `crates/lil-qt/src/qt/thumb_client.rs`: singleton `Thumbs` with `request(path, size)` (the known state at once) and signal `changed(path, size)`. QML `core/ThumbImage.qml`: `path` and `size`; it shows the PNG (`asynchronous`, `sourceSize`) or `KindIcon`, and a neutral placeholder while pending. The models of Tasks 10 and 11 fill a `thumb` role through the same Qt-free client instead of the signal.
+**Scope.** Qt-free `crates/lil-qt/src/thumbs.rs`: a request queue keyed by `(path, size)`, where size is a tier × scale or one of P4c-R14's large sizes; batches of at most 500 per frame; a map from sha256 to the waiting keys; an answer of `ready` gives the `file:` URL, `icon` the media kind, and `pending` waits for the `thumbs` event, falling back to the icon after 15 s with no event (Review Focus 5). Bridge `crates/lil-qt/src/qt/thumb_client.rs`: singleton `Thumbs` with `request(path, size)` (the known state at once) and signal `changed(path, size)`. QML `core/ThumbImage.qml`: `path` and `size`; it shows the PNG (`asynchronous`, `sourceSize`) or `KindIcon`, and a neutral placeholder while pending. The process holds one client: `crates/lil-qt/src/qt/thumb_client.rs` keeps it behind `fn shared() -> &'static Mutex<ThumbClient>`, and only the singleton calls the core. The models of Tasks 10 and 11 fill a `thumb` role from that client: each registers a listener (`ThumbClient::listen`) that queues the changed keys onto its own object through cxx-qt's `qt_thread()`. Setting `core`, or a change of the default workspace (P4c-R31), resets the client.
 
 **Interfaces.** Produces `ThumbClient` (Rust) with `want(key) -> ThumbState`, `on_answer`, `on_event`, `take_batch`; `ThumbState::{Ready {url, px}, Icon {media_kind}, Pending}`; QML `ThumbImage`.
 
 **Tests.** Rust: batching; de-duplication; one sha256 answering two paths with the same content; the 15 s fallback, with the time passed in as an argument (lil-qt's Qt-free modules take `now_ms`, as `AnswerGate` does; there is no fake clock); a `resync_required` on `thumbs` asks again for what is pending. QML with `FakeCore`: ready, pending then ready, icon, and a path whose answer never comes.
 
 **Steps**
-- [ ] **Step 1: Write the failing Rust tests** in `thumbs.rs`: `a_batch_holds_at_most_500`; `one_key_is_asked_once`; `one_sha256_answers_two_paths` (a `thumbs` `ready` event updates both keys); `pending_turns_to_icon_after_15_s` (`tick(now_ms + 15_000)`); `pending_with_a_null_sha256_waits_for_the_timeout`; `resync_asks_again_for_what_is_pending`; `tiers_and_large_sizes_map_to_request_arguments` (96–512 × scale use `tier` and `scale`; 1024, 2048, 4096 use `large_px`; any other size is refused).
+- [ ] **Step 1: Write the failing Rust tests** in `thumbs.rs`: `a_batch_holds_at_most_500`; `one_key_is_asked_once`; `one_sha256_answers_two_paths` (a `thumbs` `ready` event updates both keys); `pending_turns_to_icon_after_15_s` (`tick(now_ms + 15_000)`); `pending_with_a_null_sha256_waits_for_the_timeout`; `resync_asks_again_for_what_is_pending`; `listeners_hear_each_changed_key_once`; `reset_forgets_everything`; `tiers_and_large_sizes_map_to_request_arguments` (96–512 × scale use `tier` and `scale`; 1024, 2048, 4096 use `large_px`; any other size is refused).
 - [ ] **Step 2: Write the failing QML tests** in `tst_thumb_image.qml`: `test_ready_shows_the_png` (the `Image`'s `source` is the `file:` URL); `test_pending_then_ready`; `test_icon_shows_kind_icon`; `test_no_answer_falls_back_to_the_icon`; `test_a11y`.
 - [ ] **Step 3: Run them.** `cargo nextest run -p lil_qt --retries 0 -E 'test(/^thumbs::/)'`; build; `dev-shell ctest --preset qml -R "^tst_thumb_image$"`. Expected: FAIL.
-- [ ] **Step 4: Implement.** `pub struct ThumbKey { pub path: String, pub px: u32 }`; `pub enum ThumbState { Ready { url: String, px: u32 }, Icon { media_kind: String }, Pending }`; `impl ThumbClient { pub fn want(&mut self, key: ThumbKey, now_ms: u64) -> ThumbState; pub fn take_batch(&mut self) -> Vec<(Value /* request params */, Vec<ThumbKey>)>; pub fn on_answer(&mut self, result: &Value, now_ms: u64) -> Vec<ThumbKey>; pub fn on_event(&mut self, event: &Value) -> Vec<ThumbKey>; pub fn tick(&mut self, now_ms: u64) -> Vec<ThumbKey>; pub fn on_resync(&mut self) }` (each `Vec<ThumbKey>` lists the keys whose state changed). The singleton `Thumbs` (`QML_SINGLETON` in `Lilith.Core`) holds the one client for the process, with `core` set by the shell (and by `FakeCore` in tests), `request(path, size)`, `changed(path, size)`, the one `thumbs` subscription and a per-frame batch timer.
+- [ ] **Step 4: Implement.** `pub struct ThumbKey { pub path: String, pub px: u32 }`; `pub enum ThumbState { Ready { url: String, px: u32 }, Icon { media_kind: String }, Pending }`; `impl ThumbClient { pub fn want(&mut self, key: ThumbKey, now_ms: u64) -> ThumbState; pub fn take_batch(&mut self) -> Vec<(Value /* request params */, Vec<ThumbKey>)>; pub fn on_answer(&mut self, result: &Value, now_ms: u64) -> Vec<ThumbKey>; pub fn on_event(&mut self, event: &Value) -> Vec<ThumbKey>; pub fn tick(&mut self, now_ms: u64) -> Vec<ThumbKey>; pub fn on_resync(&mut self); pub fn listen(&mut self, f: Box<dyn Fn(&[ThumbKey]) + Send>) -> ListenerId; pub fn unlisten(&mut self, id: ListenerId); pub fn reset(&mut self) }` (each `Vec<ThumbKey>` lists the keys whose state changed). The singleton `Thumbs` (`QML_SINGLETON` in `Lilith.Core`) holds the one client for the process, with `core` set by the shell (and by `FakeCore` in tests), `request(path, size)`, `changed(path, size)`, the one `thumbs` subscription and a per-frame batch timer.
 - [ ] **Step 5: Run them.** Expected: PASS.
 - [ ] **Step 6: Gate** (about 4 minutes): the Rust flake guard on `test(/^thumbs::/)` (`-p lil_qt`); the QML flake guard on `^tst_thumb_image$`; lint for `lil_qt`; the report command.
 - [ ] **Step 7: Commit** `bridge: ThumbClient and ThumbImage`, then the privacy scan.
 
 ### Task 10: Bridge — `AssetListModel`
 
-**Depends on:** Tasks 6 and 9. **Part B.** Adversarial review.
+**Depends on:** Task 9. **Part B.** Adversarial review. `open_notes` is read from the summary when it is there, so the model doesn't wait for Task 6.
 
 **Files:**
 - Create:
@@ -493,7 +496,6 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
   - `crates/lil-qt/src/qt/core_link.h` and `core_link.cpp` (`bind_asset_list_model`, beside `bind_list_model`)
   - `apps/lil-ui-kit/tests/FakeCore.qml` (an `assets.query` page helper, as `jobsListAnswer`)
   - `apps/lil-ui-kit/tests/CoreShapes.js` (`AssetSummary` and `inbox.list` fixtures)
-  - `apps/lil-ui-kit/tests/CMakeLists.txt` (`tst_asset_list_model`)
 
 **Scope.** Qt-free `crates/lil-qt/src/asset_list.rs`: rows keyed by `ref` in the server's order; page append; in-place update; removal; a reload that keeps an anchor `ref`; the event policy of P4c-R15; a facet refresh at most once a second; the query built from a source (`project:<slug>`, `collection:<id>`, `all`, `inbox`) plus filters and sort, with `deprecated: "hide"` unless the filter says otherwise (P4b-R11). The Inbox source maps `inbox.list` rows to the same roles (`ref` = `import_id`, `untrusted`, no marks). Bridge `crates/lil-qt/src/qt/asset_list_model.rs`: a list model with properties `core`, `source`, `filtersJson`, `sortJson`, `loaded`, `error`, `total`, `facetsJson`, `stale`; invokables `reload()`, `get(row)`, `rowOf(ref)`, `visibleRange(first, last, px)` (asks `ThumbClient` for those rows); a role for every `AssetSummary` field the tile shows, plus `thumb`. It subscribes to `project:<p>` for the projects in view, to `workspace`, and to `inbox` for that source.
 
@@ -512,7 +514,7 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
 
 ### Task 11: Bridge — `AssetDetail`
 
-**Depends on:** Tasks 5 and 9. **Part B.**
+**Depends on:** Task 9. **Part B.** It reads notes from `asset.get`'s JSON by the shapes in "Names that are contracts", so it doesn't wait for Task 5.
 
 **Files:**
 - Create:
@@ -525,7 +527,6 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
   - `crates/lil-qt/build.rs` (`.file("src/qt/asset_detail.rs")`)
   - `crates/lil-qt/src/qt/core_link.h` and `core_link.cpp` (`bind_asset_detail`)
   - `apps/lil-ui-kit/tests/CoreShapes.js` (`asset.get` fixtures with runs, takes, notes and versions)
-  - `apps/lil-ui-kit/tests/CMakeLists.txt` (`tst_asset_detail`)
 
 **Scope.** Qt-free `crates/lil-qt/src/asset_detail.rs`: from an `asset.get` result, build the header fields, the version list, the rounds and takes (`lil_schema::takes_of`; rounds by P4c-R24), the notes for a given target with carried-forward ones marked (P4c-R4), the status-log timeline, uses and used-by, file states, `human_edits` and `trust`; and "gone" when the asset is trashed, moved or unknown (Review Focus 4). Bridge `crates/lil-qt/src/qt/asset_detail.rs`: `AssetDetail { core; ref }`, subscribed to that `asset:` topic (a snapshot is the `asset.get` result), with list models `versions`, `takes`, `notes`, `timeline`, `uses`, `usedBy` and `files`, and `version(v)` reading `asset.get_version` on demand. `takes` rows carry `thumb` through `ThumbClient`.
 
@@ -537,7 +538,7 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
 - [ ] **Step 1: Write the failing Rust tests** in `asset_detail.rs`: `takes_with_and_without_take_fields` (through `lil_schema::takes::takes_of`); `rounds_are_numbered_by_created_oldest_first`; `notes_carry_forward_until_resolved` (a note on 1.0.0 shows on 1.1.0 and 1.2.0 marked "from 1.0.0"; resolved in 1.2.0, it shows there resolved and not on 1.3.0); `notes_for_a_file_target`; `gone_for_trashed_moved_and_unknown` (`goneReason` `trashed`, `moved`, `unknown`); `a_snapshot_replaces_everything`; `the_timeline_is_the_status_logs_newest_50`.
 - [ ] **Step 2: Write the failing QML tests** in `tst_asset_detail.qml`: `test_model_roles`; `test_version_reads_on_demand` (`asset.get_version` called once); `test_untrashed_brings_a_gone_asset_back`; `test_notes_for_target`.
 - [ ] **Step 3: Run them.** `cargo nextest run -p lil_qt --retries 0 -E 'test(/^asset_detail::/)'`; build; `dev-shell ctest --preset qml -R "^tst_asset_detail$"`. Expected: FAIL.
-- [ ] **Step 4: Implement.** Qt-free `pub struct Detail` with `from_get(result: &Value) -> Detail`, `rounds(&self) -> Vec<Round>`, `notes_for(&self, target: &NoteTarget) -> Vec<ShownNote>`, `gone(&self) -> Option<GoneReason>`; bridge `AssetDetail` with the Interfaces' properties, the seven list models and `notesFor(targetJson)`.
+- [ ] **Step 4: Implement.** Qt-free `pub struct Detail` with `from_get(result: &Value) -> Detail`, `rounds(&self) -> Vec<Round>`, `notes_for(&self, target: &Target) -> Vec<ShownNote>` (`pub enum Target { Version(Version), File { run_id: String, file: String } }`, the module's own, parsed from the JSON), `gone(&self) -> Option<GoneReason>`; bridge `AssetDetail` with the Interfaces' properties, the seven list models and `notesFor(targetJson)`.
 - [ ] **Step 5: Run them.** Expected: PASS.
 - [ ] **Step 6: Gate** (about 4 minutes): the Rust flake guard on `test(/^asset_detail::/)` (`-p lil_qt`); the QML flake guard on `^tst_asset_detail$`; lint for `lil_qt`; the report command.
 - [ ] **Step 7: Commit** `bridge: AssetDetail`, then the privacy scan.
@@ -548,36 +549,31 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
 
 **Files:**
 - Create:
-  - `apps/lil-ui-kit/qml/panels/browser/BrowserPanel.qml`
+  - `apps/lil-ui-kit/qml/panels/browser/BrowserPanel.qml` (replaces Task 7's placeholder)
   - `apps/lil-ui-kit/qml/panels/browser/AssetTile.qml`
   - `apps/lil-ui-kit/qml/panels/browser/AssetGrid.qml`
   - `apps/lil-ui-kit/qml/panels/browser/BrowserToolbar.qml`
   - `apps/lil-ui-kit/qml/panels/browser/QuickLook.qml`
   - `apps/lil-ui-kit/qml/panels/browser/TakeStack.qml`
-  - `apps/lil-ui-kit/qml/core/Selection.qml`
   - `apps/lil-ui-kit/tests/tst_browser.qml`
   - `apps/lil-ui-kit/tests/grab_browser.qml`
   - `apps/lil-ui-kit/bench/bench_browser_first_page.qml`
 - Modify:
-  - `apps/lil-ui-kit/qml/shell/Panels.js` (the `browser` entry's `source`)
-  - `apps/lil-ui-kit/qml/shell/ShellWindow.qml` (one shell-owned `Selection`; `createDock` sets `content.selection` when the content declares it, as it does `shell`)
-  - `apps/lil-ui-kit/CMakeLists.txt` (a `panels/browser` block; `Selection.qml` in the core block; `ASSET_BROWSER_FIRST_PAGE_10000_MS` in the `foreach(needed …)` list)
-  - `apps/lil-ui-kit/tests/CMakeLists.txt` (`tst_browser`, `grab_browser`, and `bench_browser_first_page` with `LABELS qml` and `${LIL_BUDGET_ENV}`)
   - `apps/lil-ui-kit/bench/bench_gui_stalls.qml` (a grid flick)
   - `test-params.toml` (protected: `asset_browser_first_page_10000_ms = 200` in `[budgets]`)
 
-**Scope.** `panels/browser/AssetTile.qml` as OD-16 chose: the status badge top left, the version bottom left, counters top right for waiting rounds and open notes; marks for a working document, a linked outside file, stale, blocked and needs repair; rating and label under the picture; the status log's `by` in the tooltip; dimmed when deprecated; "untrusted" for an Inbox item. `AssetGrid.qml`: a `GridView` with Task 0's settings, one tab stop, arrow, Home, End and Page keys, Ctrl and Shift selection. `BrowserPanel.qml`: the toolbar (search, sort, the size slider over `Theme.tileSizes`, the view-key hint) over the current project as the only source; loading, empty ("Nothing here yet."), error and stale states; `Space` quick look; a tile expands in place into its latest round's takes (APP-147). The budget `asset_browser_first_page_10000_ms = 200` and the bench `bench_browser_first_page`, in the `qml` label so that it gates a PR (P4c-R23).
+**Scope.** `panels/browser/AssetTile.qml` as OD-16 chose: the status badge top left, the version bottom left, counters top right for waiting rounds and open notes; marks for a working document, a linked outside file, stale, blocked and needs repair; rating and label under the picture; the status log's `by` in the tooltip; dimmed when deprecated; "untrusted" for an Inbox item. `AssetGrid.qml`: a `GridView` with Task 0's settings, one tab stop, arrow, Home, End and Page keys, Ctrl and Shift selection. `BrowserPanel.qml`: the toolbar (search, sort, the size slider over `Theme.tileSizes`, the view-key hint) over the current project as the only source; loading, empty ("Nothing here yet."), error and stale states; `Space` quick look; a tile expands in place into its latest round's takes (APP-147). The budget `asset_browser_first_page_10000_ms = 200` and the bench `bench_browser_first_page`, in the `bench` label (P4c-R23).
 
-**Interfaces.** Produces `Selection` (one shared object: `refs`, `active`, `scope: "grid" | "active"`, `source`), which Tasks 16–22 read; `BrowserPanel.showAsset(ref, focus)` for open routing; `BrowserPanel.setFilter(field, value)` for the Inspector's filter links.
+**Interfaces.** Consumes Task 7's `Selection`, which this panel writes. Produces `BrowserPanel.showAsset(ref, focus)` for open routing; `BrowserPanel.setFilter(field, value)` for the Inspector's filter links.
 
 **Tests.** `tst_browser.qml`: one tile per state of the mockup, from fixtures; keyboard movement and selection; quick look; stack expansion; hostile names (Review Focus 3); `A11yWalk`. The first-page bench; `bench_gui_stalls` extended with a grid flick. Grab `grab_browser`.
 
 **Steps**
 - [ ] **Step 1: Write the failing tests.** `tst_browser.qml`: `test_tile_states` (one fixture per state: each badge, mark and counter present by `objectName`, dimmed when deprecated, "untrusted" on an Inbox row); `test_arrow_home_end_page_keys`; `test_ctrl_and_shift_selection` (`Selection.refs` and `active`); `test_space_quick_look_while_held`; `test_stack_expands_into_the_latest_rounds_takes`; `test_hostile_names_are_plain_text` (markup, a 2,000-character line, RTL override); `test_states_in_words` (loading, "Nothing here yet.", error, stale); `test_show_asset_and_set_filter`; `test_reads_wait_for_shown`; `test_a11y`. `bench_browser_first_page.qml`: 20 runs of P4c-R23's measure with canned pages of 10,000 assets; fails when p95 ≥ `LIL_BUDGET_ASSET_BROWSER_FIRST_PAGE_10000_MS`. `bench_gui_stalls.qml` gains a flick through the grid. `grab_browser.qml`: the grid at tile sizes 160 and 256, a selection and an expanded stack.
-- [ ] **Step 2: Run them.** Add the budget line to `test-params.toml`; build; `dev-shell ctest --preset qml -R "^(tst_browser|bench_browser_first_page)$"`. Expected: FAIL.
-- [ ] **Step 3: Implement** the six browser files and `core/Selection.qml` (a `QtObject` with `property var refs: []`, `property string active`, `property string scope: "grid"`, `property string source`, signal `changed()`), the shell's one instance and its injection, and `BrowserPanel`'s `function showAsset(ref, focus)` and `function setFilter(field, value)`.
-- [ ] **Step 4: Run them**, then `dev-shell ctest --preset grabs -R "^grab_browser$"` and `dev-shell ctest --preset bench -R "^bench_gui_stalls$"`. Expected: PASS; the grab in `build/dev/grabs/`.
-- [ ] **Step 5: Gate** (about 6 minutes; announce): the QML flake guard on `^(tst_browser|bench_browser_first_page)$`; the report command.
+- [ ] **Step 2: Run them.** Add the budget line to `test-params.toml`; build; `dev-shell ctest --preset qml -R "^tst_browser$"` and `dev-shell ctest --preset bench -R "^bench_browser_first_page$"`. Expected: FAIL.
+- [ ] **Step 3: Implement** the six browser files on Task 7's `Selection`, and `BrowserPanel`'s `function showAsset(ref, focus)` and `function setFilter(field, value)`.
+- [ ] **Step 4: Run them**, then `dev-shell ctest --preset grabs -R "^grab_browser$"` and `dev-shell ctest --preset bench -R "^(bench_gui_stalls|bench_browser_first_page)$"`. Expected: PASS; the grab in `build/dev/grabs/`.
+- [ ] **Step 5: Gate** (about 6 minutes; announce): the QML flake guard on `^tst_browser$`, and the bench 10 times (`dev-shell ctest --preset bench -R "^bench_browser_first_page$" --repeat until-fail:10`); the report command.
 - [ ] **Step 6: Commit** `browser: tile, grid, toolbar and the first-page budget`, then the privacy scan. The PR body names `test-params.toml` and the one budget line.
 
 ### Task 13: Asset browser II — sources and facets
@@ -597,8 +593,6 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
   - `apps/lil-ui-kit/qml/panels/browser/BrowserPanel.qml`
   - `crates/lil-qt/src/lib.rs`
   - `crates/lil-qt/src/qt/layout.rs` (`ShellState.browserState()` and `setBrowserState(json)`)
-  - `apps/lil-ui-kit/CMakeLists.txt`
-  - `apps/lil-ui-kit/tests/CMakeLists.txt`
 
 **Scope.** The left column: Sources (Projects; Collections, with the quick collection first; Saved searches; Inbox, with its count of new items) and the facet panel with live counts (Status, Type, Tags with "more", Rating, Label, Flag, "Has open notes", "Show deprecated"). Values in one facet combine with OR, facets with AND (APP-157). Filters, sort and tile size are kept per source in `browser.json` and restored. Create, rename and delete a collection or a saved search ("Save search" stores the current filters as a `rule`); a deleted or replaced one can be brought back from a "Recently deleted" line that calls `trash.restore`. Active filters show as removable chips over the grid.
 
@@ -623,8 +617,6 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
 - Modify:
   - `apps/lil-ui-kit/qml/panels/browser/BrowserPanel.qml` (a `ScopeKeys` on its root)
   - `apps/lil-ui-kit/qml/panels/browser/AssetGrid.qml`
-  - `apps/lil-ui-kit/CMakeLists.txt`
-  - `apps/lil-ui-kit/tests/CMakeLists.txt`
 
 **Scope.** The browser and Review scope in the grid, through `ScopeKeys`: P, X and U on an expanded stack's take (`asset.mark {take, flag, review_view: "grid"}`); 1–5, 0 and 6–9 on the selected assets; Shift+P and Shift+X move on; B adds to or removes from the quick collection; G, E, C and N switch view (E, C and N open Review on the active asset, Task 19). An edit in the grid applies to every selected asset, one call each, with one summary line when some fail. The context menu: Open in Review, Add to collection, Copy and Copy reference (Task 23 fills them in), Deprecate or its undo, Move to trash.
 
@@ -651,8 +643,6 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
 - Modify:
   - `apps/lil-ui-kit/qml/panels/browser/BrowserPanel.qml`
   - `apps/lil-ui-kit/qml/panels/browser/SourceList.qml`
-  - `apps/lil-ui-kit/CMakeLists.txt`
-  - `apps/lil-ui-kit/tests/CMakeLists.txt`
 
 **Scope.** The Inbox source over `inbox.list` (new items by default, with Kept and Dismissed filters), with the same grid and the keys that apply (X dismisses, P opens Keep); the watch line ("Watching <folder>", "Starting…", "Not watching: ComfyUI isn't set up"); a refused item says why (`too_large`, `link`, `path_invalid`, `instruction_surface`) and can only be dismissed. `dialogs/SaveToProjectDialog.qml` (APP-010): project (default `sketchbook`), asset name, and type (the types the index knows, plus `other`); Keep calls `inbox.keep`. Dismiss takes the selection (up to 500 a call).
 
@@ -672,7 +662,7 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
 
 **Files:**
 - Create:
-  - `apps/lil-ui-kit/qml/panels/inspector/InspectorPanel.qml`
+  - `apps/lil-ui-kit/qml/panels/inspector/InspectorPanel.qml` (replaces Task 7's placeholder)
   - `apps/lil-ui-kit/qml/panels/inspector/InspectorHeader.qml`
   - `apps/lil-ui-kit/qml/panels/inspector/InfoTab.qml`
   - `apps/lil-ui-kit/qml/panels/inspector/LinksTab.qml`
@@ -682,10 +672,6 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
   - `apps/lil-ui-kit/tests/tst_inspector.qml`
   - `apps/lil-ui-kit/tests/grab_inspector.qml`
   - `apps/lil-ui-kit/tests/grab_inspector_multi.qml`
-- Modify:
-  - `apps/lil-ui-kit/qml/shell/Panels.js` (the `inspector` entry's `source`)
-  - `apps/lil-ui-kit/CMakeLists.txt` (a `panels/inspector` block)
-  - `apps/lil-ui-kit/tests/CMakeLists.txt`
 
 **Scope.** `panels/inspector/InspectorPanel.qml` as OD-16 chose: a header (preview, name, id, type, status), the tabs Info, Versions, Notes and Links, and the actions below. Info: tags as chips with an add field, stars, label dots, the status log as a timeline (CORE-156), and fields with the preset switch Generation, File, QA, Usage; each value is a filter link that sets the browser's filter (APP-145). Links: Uses and Used by at depth 1, with stale and broken marks, each a link that selects that asset (APP-148); file states. With several selected: shared values show, differing ones show "‹mixed›", and the scope chip reads "Applies to N selected" or "Applies to the active item" (APP-145); edits follow it. An Inbox item shows as P4c-R29 says. A gone asset says so and disables every write (Review Focus 4).
 
@@ -712,8 +698,6 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
   - `apps/lil-ui-kit/tests/grab_inspector_versions.qml`
 - Modify:
   - `apps/lil-ui-kit/qml/panels/inspector/InspectorPanel.qml`
-  - `apps/lil-ui-kit/CMakeLists.txt`
-  - `apps/lil-ui-kit/tests/CMakeLists.txt`
 
 **Scope.** The Versions tab: each sealed version with its date, who signed it off and "restored from"; **Compare with…** (opens Compare on two versions, Task 21) and **Restore as new version** with the bump choice (`asset.restore_version`; the text says open takes stay open). Actions: Repair (by `repair.kind`: `asset.accept_move`, `asset.make_independent`, or the doctor's words for `invalid`), Move to trash (`asset.trash`; the confirmation shows dependents and versions from its `facts`), Deprecate and its undo, Trust these files (`app/asset.trust`), and "This was an AI edit" on a `human_edits` entry (`app/asset.ai_edit`; OD-10).
 
@@ -743,8 +727,6 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
   - `apps/lil-ui-kit/qml/panels/home/HomePanel.qml` ("Open from LILITH")
   - `apps/lil-ui-kit/qml/panels/browser/BrowserToolbar.qml`
   - `apps/lil-ui-kit/tests/tst_open_card.qml`
-  - `apps/lil-ui-kit/CMakeLists.txt`
-  - `apps/lil-ui-kit/tests/CMakeLists.txt`
   - `crates/lil-qt/tests/desktop_app.rs` (`desktop_open_routes_to_inspector`)
 
 **Scope.** Open requests (`lil:open/<ref>`, a raw `lil://` ref, a `.lilref` file, an agent's `ui.show`, a file opened from Explorer) go through `ref.resolve`, then select the asset in the browser and show it in the Inspector, replacing Home's Opened card (P4a-R21, APP-019). A sealed file reads "Read-only" (P4c-R26); a redirect says where from; `ref.hash_mismatch` shows "This file changed since the link was made" (SP-08); `asset.trashed` offers the trash entry; an `outside` path offers "Show in Explorer" only. LT-06: an `open/` target on a mapped or network drive is refused in the `.lilref` rule's words, by the same final-path-is-local check. `dialogs/OpenFromLilithDialog.qml` (APP-010): search, a type filter, a version or take choice, and "Loose file…" (the native dialog); it returns a ref or a path to its caller; Home and the browser's toolbar open it. Correct the stale comment in `OpenedCard.qml` and retire the card's routing.
@@ -765,7 +747,7 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
 
 **Files:**
 - Create:
-  - `apps/lil-ui-kit/qml/panels/review/ReviewPanel.qml`
+  - `apps/lil-ui-kit/qml/panels/review/ReviewPanel.qml` (replaces Task 7's placeholder)
   - `apps/lil-ui-kit/qml/panels/review/RoundGrid.qml`
   - `apps/lil-ui-kit/qml/panels/review/TakeCell.qml`
   - `apps/lil-ui-kit/qml/panels/review/QaChips.qml`
@@ -773,10 +755,6 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
   - `apps/lil-ui-kit/qml/panels/review/SignoffBar.qml`
   - `apps/lil-ui-kit/tests/tst_review.qml`
   - `apps/lil-ui-kit/tests/grab_review_grid.qml`
-- Modify:
-  - `apps/lil-ui-kit/qml/shell/Panels.js` (the `review` entry's `source`)
-  - `apps/lil-ui-kit/CMakeLists.txt` (a `panels/review` block)
-  - `apps/lil-ui-kit/tests/CMakeLists.txt`
 
 **Scope.** `panels/review/ReviewPanel.qml` on `AssetDetail`. The Grid view groups takes by round ("Round 2 · 4 takes", P4c-R24), each take with its number, flag, rating and QA chips (P4c-R25); the culling keys with `review_view: "grid"`. The automatic pick's banner gives its reason and the per-take gate results from `signed_off.auto_pick`, with **Override** (`asset.signoff {overrides}`; CORE-052). The bottom bar: the takes chosen (those flagged pick), the bump choice with the resulting version from `next_versions` (`proposed_bump` preselected), "Keep these rounds open" (`keep_runs`, shown as "pinned"), and **Sign off**. An asset with no open round says "Nothing to review. This asset has no open takes." Review follows the browser's active asset.
 
@@ -807,9 +785,7 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
   - `apps/lil-ui-kit/qml/panels/review/ReviewPanel.qml`
   - `apps/lil-ui-kit/qml/panels/browser/QuickLook.qml` (on `ZoomView`)
   - `apps/lil-ui-kit/qml/panels/settings/SettingsPanel.qml`
-  - `crates/lil-qt/src/browser_state.rs` (where the setting is kept)
-  - `apps/lil-ui-kit/CMakeLists.txt`
-  - `apps/lil-ui-kit/tests/CMakeLists.txt`
+  - `crates/lil-qt/src/browser_state.rs` (`loupe`, P4c-R27)
 
 **Scope.** `core/ZoomView.qml`: one picture from `ThumbClient` at P4c-R14's sizes; fit and 100%; wheel and pinch zoom about the pointer; drag to pan; keyboard zoom and pan; an exposed view (centre and scale as fractions) that another `ZoomView` can bind to; and an overlay slot in picture coordinates, for note pins. It steps up the large sizes as the zoom needs, and keeps showing the smaller render while a larger one loads. Loupe: one take large, the filmstrip of its round, the keys (`review_view: "loupe"`), left and right to move. The Settings entry of P4c-R27. An `icon` answer shows the kind's icon with "No preview for this kind of file" (Review Focus 5).
 
@@ -838,8 +814,6 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
   - `apps/lil-ui-kit/tests/grab_review_survey.qml`
 - Modify:
   - `apps/lil-ui-kit/qml/panels/review/ReviewPanel.qml` (`compareVersions`)
-  - `apps/lil-ui-kit/CMakeLists.txt`
-  - `apps/lil-ui-kit/tests/CMakeLists.txt`
 
 **Scope.** Compare (APP-141): two takes in two `ZoomView`s, side by side or stacked by a switch (OD-16); linked zoom and pan with an unlink toggle; Swap; "Next take" into the second slot; the culling keys on the active side (`review_view: "compare"`); sign-off from the bar. With two sealed versions (from the Inspector): "Next version" instead, no culling keys, no sign-off, and "Read-only" shown. Survey (APP-142): up to 9 takes; X rejects the active one and drops it from the view; sign-off from the bar (`review_view: "survey"`). With more than 9, Survey takes the first 9 and says so.
 
@@ -873,11 +847,8 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
   - `apps/lil-ui-kit/qml/panels/review/CompareView.qml`
   - `apps/lil-ui-kit/qml/panels/review/SurveyView.qml`
   - `apps/lil-ui-kit/qml/panels/inspector/InspectorPanel.qml`
-  - `apps/lil-ui-kit/qml/panels/browser/AssetTile.qml` and `FacetPanel.qml` (the badge and the facet)
-  - `apps/lil-ui-kit/CMakeLists.txt`
-  - `apps/lil-ui-kit/tests/CMakeLists.txt`
 
-**Scope.** `core/NotePins.qml` in `ZoomView`'s overlay: numbered circles, filled for open and hollow for resolved, in `accent` for yours and `warning` for an agent's; a rectangle as a thin outline with its number on the corner; hover shows the text and the author (P4c-R9); a click selects the note in the Inspector. `A` starts a note: click for a point or drag for a rectangle, type, Enter saves (`note.add`), Esc cancels. `Shift+A` hides and shows the note pins. Both work on sealed versions (P4c-R8). The Inspector's Notes tab: number, text, author, state, "from v1.3.0" on a carried-forward note, the Open, Resolved and All filter, and resolve, reopen, edit, delete and "Show on the picture", all from the keyboard. The tile's open-notes badge and the "Has open notes" facet (Task 6's fields). **Copy open notes as instructions**: a numbered list, each note's region in words and numbers (P4c-R28; a Rust function in `crates/lil-qt/src/notes_text.rs`), agents' notes marked "(note by <name>)" (OD-21), put on the clipboard as plain text.
+**Scope.** `core/NotePins.qml` in `ZoomView`'s overlay: numbered circles, filled for open and hollow for resolved, in `accent` for yours and `warning` for an agent's; a rectangle as a thin outline with its number on the corner; hover shows the text and the author (P4c-R9); a click selects the note in the Inspector. `A` starts a note: click for a point or drag for a rectangle, type, Enter saves (`note.add`), Esc cancels. `Shift+A` hides and shows the note pins. Both work on sealed versions (P4c-R8). The Inspector's Notes tab: number, text, author, state, "from v1.3.0" on a carried-forward note, the Open, Resolved and All filter, and resolve, reopen, edit, delete and "Show on the picture", all from the keyboard. The tile's open-notes badge and the "Has open notes" facet are Tasks 12's and 13's; this task checks that both follow `notes_changed`. **Copy open notes as instructions**: a numbered list, each note's region in words and numbers (P4c-R28; a Rust function in `crates/lil-qt/src/notes_text.rs`), agents' notes marked "(note by <name>)" (OD-21), put on the clipboard as plain text.
 
 **Tests.** Rust: the region words for points and rectangles in every cell and on cell borders; the copied text for a fixture with your notes, an agent's note and a carried-forward one. QML with `FakeCore`: add a point and a rectangle; cancel; the calls and their errors (`note.limit`, `caller.not_allowed`, `note.unknown`); the note pins follow zoom and pan; hide and show; the list's actions; `notes_changed` updates the pins, the list and the badge; typing a note fires no key (Review Focus 2); hostile text (Review Focus 3); `A11yWalk`; grabs `grab_notes_loupe` and `grab_inspector_notes`.
 
@@ -910,12 +881,11 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
   - `apps/lil-ui-kit/qml/panels/browser/AssetGrid.qml` (drag)
   - `apps/lil-ui-kit/qml/panels/inspector/InspectorActions.qml`
   - `apps/lil-ui-kit/qml/shell/ShellWindow.qml` (the export cache's clean-up at start)
-  - `apps/lil-ui-kit/tests/CMakeLists.txt`
   - `crates/lil-qt/tests/desktop_app.rs` (`desktop_copy_pastes_png`, `desktop_drag_copies_file`)
 
 **Scope.** Shim `ClipboardBridge` (C++): it builds the MIME data by the roadmap's recipe (the exact PNG bytes under the Windows "PNG" format, a bitmap, a file URL produced lazily, `application/x-lilith-ref`, no text), sets the clipboard, and runs a Copy-only drag (`QDrag::exec(Qt::CopyAction, Qt::CopyAction)`, deleting the `QDrag`), pausing the stall watchdog for the drag if Task 0's S0.5 says so. Rust `crates/lil-qt/src/exports.rs`: the ref payload, and the export cache of P4c-R19 (never a workspace path, not read-only, an eviction that spares what is on the clipboard or in a drag). **Copy** and drag work for a sealed version's primary file; a take, an asset with nothing sealed, and a cloud-only file say why not. **Copy reference** puts the ref on the clipboard as text. APP-032: the shim handles bytes only; every payload is built in Rust.
 
-**Tests.** Rust: the payload; cache naming, eviction and the in-use guard; the copy isn't read-only and isn't under the workspace. Offscreen: the MIME data's formats, and that no text format is offered. Desktop group, in the Sandbox runner: `desktop_copy_pastes_png` and `desktop_drag_copies_file` check the real clipboard formats, and that a drag to a folder copies and never moves.
+**Tests.** Rust: the payload; cache naming, eviction and the in-use guard; the copy isn't read-only and isn't under the workspace. Offscreen: the MIME data's formats, and that no text format is offered. Desktop group, in the Sandbox runner: `desktop_copy_pastes_png` and `desktop_drag_copies_file` check the real clipboard formats, and that a drag to a folder copies and never moves. If the Sandbox can't deliver a synthetic drag, `desktop_drag_copies_file` stays ignored with that reason, the offscreen test carries the Copy-only check (the drag is started with `Qt::CopyAction` alone), and the owner is asked before the protected host set (`crates/lil-cli/src/dev/desktop_tests.rs`) changes.
 
 **Steps**
 - [ ] **Step 1: Write the failing Rust tests** in `exports.rs`: `the_ref_payload_is_utf8_json_refs` (`{refs: [{ref, type, version, thumb?}]}`); `export_paths_are_exports_sha256_name`; `entries_older_than_7_days_are_evicted`; `an_entry_in_use_is_never_evicted`; `an_export_is_not_read_only_and_not_under_the_workspace`; `why_not_for_a_take_nothing_sealed_and_cloud_only`.
@@ -932,15 +902,11 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
 
 **Files:**
 - Create:
-  - `apps/lil-ui-kit/qml/panels/libraries/LibrariesPanel.qml`
+  - `apps/lil-ui-kit/qml/panels/libraries/LibrariesPanel.qml` (replaces Task 7's placeholder)
   - `apps/lil-ui-kit/qml/panels/libraries/ResourceList.qml`
   - `apps/lil-ui-kit/qml/panels/libraries/ResourceView.qml`
   - `apps/lil-ui-kit/tests/tst_libraries.qml`
   - `apps/lil-ui-kit/tests/grab_libraries.qml`
-- Modify:
-  - `apps/lil-ui-kit/qml/shell/Panels.js` (the `libraries` entry's `source`)
-  - `apps/lil-ui-kit/CMakeLists.txt` (a `panels/libraries` block)
-  - `apps/lil-ui-kit/tests/CMakeLists.txt`
 
 **Scope.** `panels/libraries/LibrariesPanel.qml` (P4c-R21): kinds on the left with counts; the kind's resources with scope (workspace or personal), name and updated time; the selected resource's `data` as read-only formatted text; Rename (`resource.save`), Delete (`resource.delete`, a destructive call with its confirmation) and "Show in Explorer". It follows the `resources` topic, and shows personal resources when no workspace is open.
 
@@ -970,8 +936,6 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
   - `apps/lil-ui-kit/qml/panels/jobs/JobRow.qml`
   - `crates/lil-qt/src/lib.rs`
   - `crates/lil-qt/src/qt/layout.rs` (`ShellState.clearedBefore(ws)` and `setClearedBefore(ws, utc)`)
-  - `apps/lil-ui-kit/CMakeLists.txt`
-  - `apps/lil-ui-kit/tests/CMakeLists.txt`
 
 **Scope.** In `JobsPanel`: filters for status, kind and who started it (`origin`), sent as `jobs.list` arguments and applied to events in QML; the Finished list through `status: "finished"` (JB-04); **Clear inactive** (P4c-R22), with "Show cleared"; a batch's jobs grouped under one header by `batch_id`, with its count and a cancel for the batch; "Reused from cache" for `all_cached`; and each Finished row's energy from `telemetry.jobs {job_ids}` for the rows in view, beyond the newest five (HW-03c, APP-131).
 
@@ -1002,8 +966,6 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
   - `apps/lil-ui-kit/qml/panels/home/HomePanel.qml`
   - `apps/lil-ui-kit/tests/tst_hardware.qml`
   - `apps/lil-ui-kit/tests/tst_home.qml`
-  - `apps/lil-ui-kit/CMakeLists.txt`
-  - `apps/lil-ui-kit/tests/CMakeLists.txt`
 
 **Scope.** Hardware (APP-127, APP-132): dedicated and shared GPU memory; the per-engine load strip with the headline's source ("busiest engine" or "NVML"); and the "Spilling to system RAM" alert with its job and how far above idle it is, hidden when the counters can't be read. Home (APP-111): the `planned` bucket in assets by status; each bucket opens the browser on that status filter.
 
@@ -1030,7 +992,6 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
   - `docs/superpowers/specs/2026-10-12-lilith-design.md` (Appendix H's "Changed after plan 4b" folded in; the two "never replaces" sentences)
   - `docs/superpowers/plans/2026-10-12-roadmap.md` (row 4c done; carries closed or moved)
   - `README.md` (the panel list)
-  - `apps/lil-ui-kit/tests/CMakeLists.txt` (`tst_copy_terms`)
 
 **Scope.** A copy pass over every panel for APP-163 and APP-164 (no "candidate" in anything a user reads; the window title rule) and the glossary's terms, with a test that scans the kit's QML strings for the avoided words. Fold Appendix H's "Changed after plan 4b" bullet into its own bullets and correct the two "never replaces" sentences (P4c-R11). Roadmap: row 4c done, and its carries closed or moved, with reasons. README's panel list. `tools/sandbox/browser-check.ps1`: under the hands-off pop-up, start the deployed app on a fixture workspace, open each new panel and save grabs. The grabs go to the owner on one page for a look (taste only). Full `lil dev spec-tests` once.
 
@@ -1058,8 +1019,8 @@ Command forms used in the Steps (each CMake or CTest command runs through `pwsh 
 - **Per-task gate**, run at the end of every task before its commit: the task's targeted Rust tests; the flake guard (10 runs, no retry) on its new tests; `cargo clippy -p <crate> --all-targets -- -D warnings` and `cargo fmt -p <crate> --check` for each crate touched; for GUI tasks `cmake --build --preset dev` and the task's `qml` and `grabs` tests; `cargo run -q -p lil-cli -- dev spec-report` (0 dangling); and `cargo run -q -p lil-cli -- dev privacy-scan --tree HEAD` after the commit. `lil dev spec-tests` runs once in each task that adds or changes a spec test, not otherwise.
 - **Commits.** Every commit message ends with the trailer `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. Commit and rebase with `TZ=UTC`; never set `TZ` for a test run.
 - **Worktrees.** One worktree and one branch per task (`p4c-task<N>`), from `main`; no stacked branches; no `git stash` (temporary commits instead); at most four task worktrees at once.
-- **Shared files.** These are touched by several tasks; a branch rebased on `main` recomputes them, never merges them by hand: `apps/lil-ui-kit/CMakeLists.txt`, `apps/lil-ui-kit/tests/CMakeLists.txt`, `apps/lil-ui-kit/tests/FakeCore.qml`, `apps/lil-ui-kit/tests/CoreShapes.js`, `apps/lil-ui-kit/qml/shell/Panels.js`, `apps/lil-ui-kit/qml/shell/ShellWindow.qml`, `crates/lil-qt/build.rs`, `crates/lil-qt/src/lib.rs`, `crates/lil-qt/src/qt/mod.rs`, `crates/lil-qt/src/qt/core_link.h` and `core_link.cpp`, `crates/lil-qt/src/qt/layout.rs`, `crates/lil-core/src/tools/asset_tools.rs`, `crates/lil-core/src/pipeline/signoff.rs`, `crates/lil-core/src/tools/tests.rs`.
+- **Shared files.** After Task 8 the build lists aren't among them (P4c-R33), and after Task 7 `Panels.js` isn't. These are still touched by several tasks; a branch rebased on `main` recomputes them, never merges them by hand: `apps/lil-ui-kit/tests/FakeCore.qml`, `apps/lil-ui-kit/tests/CoreShapes.js`, `apps/lil-ui-kit/qml/shell/ShellWindow.qml`, `crates/lil-qt/build.rs`, `crates/lil-qt/src/lib.rs`, `crates/lil-qt/src/qt/mod.rs`, `crates/lil-qt/src/qt/core_link.h` and `core_link.cpp`, `crates/lil-qt/src/qt/layout.rs`, `crates/lil-core/src/tools/asset_tools.rs`, `crates/lil-core/src/pipeline/signoff.rs`, `crates/lil-core/src/tools/tests.rs`.
 - **Review on every task:** a task review (spec compliance and code quality) by a fresh reviewer, an independent audit of the PR, and for GUI tasks a look at every grab. Adversarial review where marked (Tasks 3, 5, 10 and 23).
 - **Spec tests** (QA-017, QA-018): new files only, written from Appendix I and the rules, not from the code. The one changed value is Task 4's.
-- **Merges** are the owner's (`lil dev merge-flow`); a batch may hold several PRs when they share no file.
+- **Merges** are the owner's (`lil dev merge-flow`); a batch may hold several PRs when they share no file; two PRs that change one file go in different batches, the later one rebased after the first is on `main`. A task adds its own grab file instead of extending another task's, so parallel tasks don't meet in one.
 - **Hands-off stretches and the Sandbox:** Task 0's S0.5 and Task 27's sandbox check run only under `tools/sandbox/hands-off.ps1`, announced first. The desktop-group tests of Tasks 18 and 23 run in the Windows Sandbox runner (`lil dev desktop-tests`), announced first for their time.
