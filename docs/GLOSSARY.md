@@ -38,6 +38,7 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Version (sealed version) | An immutable `v<semver>/` folder of an asset, made by sign-off; in copy, "version" means only this. | revision, take, snapshot (a snapshot is an autosave) | CORE-026, ARCH-087, APP-163 |
 | Candidate | The spec's and the code's word for one output of a candidate run, waiting for review; user-facing copy calls it a take. | draft, proposal (a proposal belongs to a document) | CORE-023, APP-057 |
 | Take | One output of a run, its primary file plus any companions; Take 1, Take 2… | version, candidate (in copy) | APP-163, CORE-023 |
+| Round | One revision round of the asset loop: a new candidate run and its takes (for a document, a new proposal run); Round 1, Round 2… | iteration, batch (a batch groups jobs), version | APP-161, APP-163, Appendix J |
 | Candidate run | One generation for an asset, writing its outputs to `candidates/<run_id>/` and going through QA and repair. | job (the work that makes it), run (alone) | CORE-023, CORE-025 |
 | Sign-off | Choosing a candidate and sealing it as a new version; ungated for you, gated for agents by failed technical QA. | approve, accept, publish | CORE-026, CORE-051, CORE-132 |
 | Seal | The step of sign-off that moves the chosen files into a read-only version folder with a frozen manifest snapshot. | lock, freeze, commit | CORE-026 |
@@ -59,6 +60,7 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Saved search | A named `assets.query` filter set in `registry/collections.yaml`. | smart folder, view | CORE-155 |
 | Collection | A named, hand-picked list of assets in `registry/collections.yaml`. | album, folder | CORE-155 |
 | Quick collection | The built-in collection the B key adds to and removes from. | clipboard, basket | CORE-155, APP-143 |
+| Browser source | A place the Asset browser lists assets from: a project, a collection, a saved search, every project or the Inbox; the panel's heading reads "Sources". | source (alone: a run's `source/` folder, a trust record's `sources` and an Inbox entry's `source` are other things), location, folder | APP-157, CORE-179, Appendix J |
 | Status log | An asset's newest 50 status changes, with who made each. | history (alone: version history is another thing) | CORE-156 |
 | Trust record | Whether a file brought in from outside is still untrusted, and where it came from. | taint (alone), quarantine | ARCH-060 |
 | Pick log | The machine-local record of your picks, rejects and sign-offs in Review. | history, ratings log | CORE-176 |
