@@ -171,8 +171,9 @@ Window {
         later.restart()
     }
 
-    // A drag that has not ended within 12 s: released (only the driver's own press; Escape only into
-    // this window). The record is left to the ledger; the hard limit ends the run if nothing comes.
+    // A drag that has not ended within 12 s: cancelled, then released (QDrag::cancel(), Escape only
+    // into this window, then the button up only for the driver's own press). The record is left to
+    // the ledger; the hard limit ends the run if nothing comes.
     Timer {
         id: stuck
         interval: 12000

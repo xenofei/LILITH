@@ -16,8 +16,11 @@
   -Drag (S0.5) refuses to run when QT_QPA_PLATFORM is set and prints how long it needs. It shows the
   hands-off pop-up itself (tools/sandbox/hands-off.ps1: 10 s of warning, then a countdown) and
   sends no input at all if the pop-up is not on screen within 30 s. Then it shows only the spike's
-  own window, moves the mouse itself (no person needed) and stops at 60 s at the latest. After the
-  program ends it releases the left button if it reads down, and marks the pop-up done. Its JSON
+  own window, moves the mouse itself (no person needed) and stops at 60 s at the latest. The program
+  gets the pop-up's state file (it refuses to drag unless <file>.shown exists) and this script's
+  process id (it ends itself, releasing its own press, if this script is gone). Only if the program
+  had to be stopped from outside does the script release the left button if it reads down; then it
+  marks the pop-up done. Its JSON
   goes to results/run-<stamp>/s05-drag.json; it prints "S0.5 RESULT:" lines. Every run sets
   QML_DISABLE_DISK_CACHE=1, so no QML cache is written.
 
@@ -171,7 +174,7 @@ if ($Drag) {
     $dragDir = Join-Path $TempRoot 'drag'
     $stateFile = Join-Path $Raw 's05-hands-off'
     $popup = $null
-    $programStarted = $false
+    $code = $null
     try {
         $null = & $Exe --mode gen-thumbs --thumbs $dragDir --count 1
         $file = Join-Path $dragDir '00000.png'
@@ -184,9 +187,10 @@ if ($Drag) {
         }
         Start-Sleep -Seconds 10   # the pop-up's -WarnSec
         $out = Join-Path $Raw 's05-drag.json'
-        $programStarted = $true
         $code = Invoke-Spike 's05-drag' @('--mode', 'drag', '--file', $file, '--delays', '0,50,500', '--limit', '50',
+                                          '--state-file', $stateFile, '--parent-pid', "$PID",
                                           '--out', $out, '--log', (Join-Path $Raw 's05-drag.log')) 60 $false
+        if ($code -eq 6) { Write-Host 'S0.5 RESULT: INCOMPLETE (the program refused: the pop-up''s state file was not found; no input was sent)'; exit 1 }
         $j = Read-Json $out
         if ($code -ne 0 -or -not $j) {
             Write-Host "S0.5 RESULT: INCOMPLETE (exit code $code; see $Raw)"
@@ -214,8 +218,9 @@ if ($Drag) {
         Write-Host "S0.5 raw: $out"
         exit $(if ($a.drags_run -eq 3 -and $a.drops_received -eq 3 -and $oneExecEach) { 0 } else { 1 })
     } finally {
-        # Invoke-Spike has already stopped the program's process tree.
-        if ($programStarted) { try { Clear-LeftButton } catch { Write-Host "S0.5: the left-button check failed: $_" } }
+        # Invoke-Spike has already stopped the program's process tree. Only a program stopped from
+        # outside (-1) can have left its own press down; on every other path it released it itself.
+        if ($code -eq -1) { try { Clear-LeftButton } catch { Write-Host "S0.5: the left-button check failed: $_" } }
         if ($popup) { Set-Content -Path $stateFile -Value 'done' -ErrorAction SilentlyContinue }   # the pop-up shows Done
         if (-not $KeepThumbs) { Remove-Item -Recurse -Force $dragDir -ErrorAction SilentlyContinue }
     }
@@ -346,14 +351,43 @@ if (Want 'S0.5self') {
     $file = Join-Path $Thumbs '00000.png'
     if (-not (Test-Path $file)) { $null = & $Exe --mode gen-thumbs --thumbs (Join-Path $TempRoot 'drag') --count 1; $file = Join-Path $TempRoot 'drag\00000.png' }
     $out = Join-Path $Raw 's05-selftest.json'
+    # With this script as the live parent: the parent watch must not fire.
     $code = Invoke-Spike 's05-selftest' @('--mode', 'drag-selftest', '--file', $file, '--delays', '0,50,500', '--out', $out,
-                                          '--log', (Join-Path $Raw 's05-selftest.log')) 60 $true
+                                          '--parent-pid', "$PID", '--log', (Join-Path $Raw 's05-selftest.log')) 60 $true
     $j = Read-Json $out
-    $checks['S0.5self'] = [ordered]@{ exit = $code; answer = $j.answer; per_delay = $j.per_delay; ledger_check = $j.ledger_check }
+    # The drag harness's guards that can run without input, all offscreen (so even a broken guard
+    # sends nothing: the offscreen refusal and drive()'s own refusal stand behind them).
+    $harness = @()
+    $harness += [ordered]@{ name = 'parent watch: a live parent does not end the self-test'; ok = ($code -eq 0 -and $null -ne $j); got = "exit $code" }
+    $gone = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList '/c', 'exit 0' -NoNewWindow -PassThru -Wait
+    # A 6 s retrieveData keeps the self-test running past the watch's 3 s before it ends the process.
+    $t0 = Get-Date
+    $c = Invoke-Spike 's05-parentgone' @('--mode', 'drag-selftest', '--file', $file, '--delays', '6000', '--parent-pid', "$($gone.Id)",
+                                         '--out', (Join-Path $Raw 's05-parentgone.json'), '--log', (Join-Path $Raw 's05-parentgone.log')) 30 $true
+    $secs = ((Get-Date) - $t0).TotalSeconds
+    $err = (Get-Content (Join-Path $Raw 's05-parentgone.err.txt') -ErrorAction SilentlyContinue | Where-Object { $_ -like 'drag:*' }) -join ' '
+    $harness += [ordered]@{ name = 'parent watch: a parent that has exited ends the program (exit 5)'; ok = ($c -eq 5 -and $err -match "script's process is gone");
+                            got = ("exit {0} after {1:N1} s; '{2}'" -f $c, $secs, $err) }
+    $state = Join-Path $Raw 's05-selftest-state'
+    Remove-Item $state, "$state.shown" -ErrorAction SilentlyContinue
+    foreach ($case in @(
+            @{ name = 'drag refused without --state-file (exit 6)'; args = @(); want = 6; shown = $false },
+            @{ name = 'drag refused when <state-file>.shown is missing (exit 6)'; args = @('--state-file', $state); want = 6; shown = $false },
+            @{ name = 'with <state-file>.shown, drag still refused offscreen (exit 3)'; args = @('--state-file', $state); want = 3; shown = $true })) {
+        if ($case.shown) { Set-Content -Path "$state.shown" -Value 'shown' }
+        $c = Invoke-Spike 's05-refusal' (@('--mode', 'drag', '--file', $file) + $case.args) 30 $true
+        $o = Get-Content (Join-Path $Raw 's05-refusal.out.txt') -Raw -ErrorAction SilentlyContinue
+        $harness += [ordered]@{ name = $case.name; ok = ($c -eq $case.want); got = ("exit {0}; '{1}'" -f $c, "$o".Trim()) }
+    }
+    Remove-Item $state, "$state.shown" -ErrorAction SilentlyContinue
+    $checks['S0.5self'] = [ordered]@{ exit = $code; answer = $j.answer; per_delay = $j.per_delay; ledger_check = $j.ledger_check; harness = $harness }
     Write-Host ("  S0.5 self-test (no drag): watchdog fired during retrieveData: {0}" -f (($j.answer.watchdog_fires_during_retrieve | ForEach-Object { '{0} ms {1}' -f $_.delay_ms, $_.fired }) -join ', '))
     Write-Host ("  S0.5 self-test: per-drive bookkeeping (one exec, one record, one step per drive) {0}/{1} cases pass" -f `
         @($j.ledger_check.cases | Where-Object { $_.ok }).Count, @($j.ledger_check.cases).Count)
     foreach ($c in @($j.ledger_check.cases | Where-Object { -not $_.ok })) { Write-Host ("    FAILED: {0}: got {1}" -f $c.name, ($c.got | ConvertTo-Json -Compress -Depth 5)) }
+    Write-Host ("  S0.5 self-test: drag harness guards without input (parent watch, pop-up state file) {0}/{1} cases pass" -f `
+        @($harness | Where-Object { $_.ok }).Count, $harness.Count)
+    foreach ($c in $harness) { Write-Host ("    {0}: {1} ({2})" -f $(if ($c.ok) { 'ok' } else { 'FAILED' }), $c.name, $c.got) }
     Save-Checks
 }
 

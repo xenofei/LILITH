@@ -13,6 +13,9 @@
 //   --file <path>   drag and drag-selftest: the file whose URL the drag offers
 //   --delays <list> drag and drag-selftest: retrieveData's delays in ms (default 0,50,500)
 //   --limit <s>     drag: the hard limit, after which the process ends itself (default 50)
+//   --state-file <f> drag: the hands-off pop-up's state file; drag refuses unless <f>.shown exists
+//   --parent-pid <n> drag and drag-selftest: the script's process; when it is gone, the process
+//                    ends itself as at the hard limit (exit code 5)
 //
 // Every mode but gen-thumbs starts the app's stall watchdog (lilshim::startStallWatchdog, the
 // shim's own code) with the log bridge's sink kept in memory for the checks.
@@ -44,6 +47,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -139,6 +143,21 @@ int genThumbs(const QString &dir, int count)
     return 0;
 }
 
+// What the hard limit and the parent watch do, on their own thread (the GUI thread may be inside
+// DoDragDrop): the drive stopped and, only if the driver holds the button, the cancel path (Qt's
+// cancel, Escape only into the spike's window, the button up); the cursor back if a drive moved it;
+// then the process ended.
+[[noreturn]] void endFromOutside(const char *why, UINT code)
+{
+    std::fprintf(stderr, "drag: %s; ending in 3 s\n", why);
+    std::fflush(stderr);
+    DragDriver::emergencyRelease();
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    DragDriver::restoreSavedCursor();
+    TerminateProcess(GetCurrentProcess(), code);
+    std::abort();
+}
+
 } // namespace
 
 int main(int argc, char *argv[])
@@ -162,14 +181,23 @@ int main(int argc, char *argv[])
     const QCommandLineOption fileOpt(QStringLiteral("file"), QStringLiteral("Dragged file."), QStringLiteral("path"));
     const QCommandLineOption delaysOpt(QStringLiteral("delays"), QStringLiteral("retrieveData delays."), QStringLiteral("list"), QStringLiteral("0,50,500"));
     const QCommandLineOption limitOpt(QStringLiteral("limit"), QStringLiteral("Drag hard limit."), QStringLiteral("s"), QStringLiteral("50"));
+    const QCommandLineOption stateOpt(QStringLiteral("state-file"), QStringLiteral("The hands-off pop-up's state file."), QStringLiteral("file"));
+    const QCommandLineOption parentOpt(QStringLiteral("parent-pid"), QStringLiteral("The script's process id."), QStringLiteral("n"));
     parser.addOptions({modeOpt, outOpt, logOpt, thumbsOpt, countOpt, sizeOpt, reuseOpt, cacheOpt, runsOpt, secondsOpt,
-                       fileOpt, delaysOpt, limitOpt});
+                       fileOpt, delaysOpt, limitOpt, stateOpt, parentOpt});
     parser.process(app);
     const QString mode = parser.value(modeOpt);
 
     if (mode == QStringLiteral("gen-thumbs"))
         return genThumbs(parser.value(thumbsOpt), parser.value(countOpt).toInt());
 
+    // The drag only under the hands-off pop-up: the script passes the pop-up's state file, and the
+    // pop-up writes <file>.shown once it is on screen.
+    if (mode == QStringLiteral("drag")
+        && (!parser.isSet(stateOpt) || !QFile::exists(parser.value(stateOpt) + QStringLiteral(".shown")))) {
+        std::printf("drag: refused without the hands-off pop-up on screen (needs --state-file <f> and <f>.shown)\n");
+        return 6;
+    }
     if (mode == QStringLiteral("drag") && QGuiApplication::platformName() == QStringLiteral("offscreen")) {
         std::printf("drag: refused on the offscreen platform (S0.5 needs a real window; unset QT_QPA_PLATFORM)\n");
         return 3;
@@ -188,19 +216,25 @@ int main(int argc, char *argv[])
     lilshim::logEvent(QStringLiteral("start"), {{"mode", mode}, {"platform", QGuiApplication::platformName()},
                                                  {"qt_version", QString::fromLatin1(qVersion())}});
 
-    // S0.5's hard limit, on a thread of its own (the GUI thread may be inside DoDragDrop): the drive
-    // stopped and, only if the driver holds the button, the button released and the drag cancelled
-    // (Escape only into the spike's window); the cursor back if a drive moved it; then the process
-    // ended.
+    // S0.5's hard limit, on a thread of its own (endFromOutside).
     if (mode == QStringLiteral("drag")) {
         const int limitS = std::max(5, parser.value(limitOpt).toInt());
         std::thread([limitS] {
             std::this_thread::sleep_for(std::chrono::seconds(limitS));
-            DragDriver::emergencyRelease();
-            std::this_thread::sleep_for(std::chrono::seconds(3));
-            DragDriver::restoreSavedCursor();
-            std::fprintf(stderr, "drag: hard limit of %d s reached\n", limitS);
-            TerminateProcess(GetCurrentProcess(), 4);
+            endFromOutside(qPrintable(QStringLiteral("hard limit of %1 s reached").arg(limitS)), 4);
+        }).detach();
+    }
+
+    // The parent watch: when the script's process is gone (killed from outside, so its `finally`
+    // never ran and the pop-up has closed), the same as the hard limit, checked about every 250 ms.
+    // A process that cannot be opened counts as gone.
+    if ((mode == QStringLiteral("drag") || mode == QStringLiteral("drag-selftest")) && parser.isSet(parentOpt)) {
+        const DWORD pid = parser.value(parentOpt).toULong();
+        const HANDLE parent = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr;
+        std::thread([parent] {
+            while (parent && WaitForSingleObject(parent, 250) == WAIT_TIMEOUT) {
+            }
+            endFromOutside("the script's process is gone", 5);
         }).detach();
     }
 

@@ -1,7 +1,9 @@
 #include "DragDriver.h"
 
+#include <QDrag>
 #include <QGuiApplication>
 #include <QMetaObject>
+#include <QThread>
 #include <QWindow>
 
 #include <algorithm>
@@ -89,16 +91,28 @@ long distance(POINT a, POINT b)
     return std::max(std::abs(a.x - b.x), std::abs(a.y - b.y));
 }
 
-// Ends this driver's press. When the cursor is no longer where the drive put it (someone moved the
-// mouse), the drag is cancelled first with Escape into the spike's own window, so that nothing is
-// dropped under the cursor.
-void endPress(POINT expected)
+// Asks Qt to cancel a running drag (QDrag::cancel(), no input, no foreground needed): directly on
+// the GUI thread, queued to it from any other thread. Qt's OLE drop source returns
+// DRAGDROP_S_CANCEL at its next QueryContinueDrag, so a button-up after it drops nothing.
+void requestCancel()
 {
-    POINT c{};
-    if (s_pressed.load() && (!GetCursorPos(&c) || distance(c, expected) > 8)) {
-        escapeIfOurs();
+    if (!qApp)
+        return;
+    if (QThread::currentThread() == qApp->thread())
+        QDrag::cancel();
+    else
+        QMetaObject::invokeMethod(qApp, [] { QDrag::cancel(); }, Qt::QueuedConnection);
+}
+
+// The cancel path, in this order on every path: Qt's cancel, Escape if the spike's window has the
+// foreground, a pause (off the GUI thread) so both are seen before the button-up, then the
+// button-up for this driver's own press.
+void cancelThenRelease()
+{
+    requestCancel();
+    escapeIfOurs();
+    if (!qApp || QThread::currentThread() != qApp->thread())
         sleepMs(30);
-    }
     releaseOwn();
 }
 
@@ -108,10 +122,30 @@ bool rootIs(POINT p, HWND own)
     return under && GetAncestor(under, GA_ROOT) == own;
 }
 
-// Why the press may not happen, or an empty string.
+// Ends this driver's press (drive thread). A plain release, the drop, only when `drop` is asked,
+// the cursor is still within 8 px of where the drive put it and the root window under it is still
+// the spike's own; otherwise the cancel path, so nothing is dropped anywhere else.
+// True when it released for a drop.
+bool endPress(POINT expected, bool drop)
+{
+    if (!s_pressed.load())
+        return false;
+    POINT c{};
+    const bool inPlace = GetCursorPos(&c) && distance(c, expected) <= 8 && rootIs(expected, s_hwnd.load());
+    if (drop && inPlace && !s_stop.load()) {
+        releaseOwn();
+        return true;
+    }
+    cancelThenRelease();
+    return false;
+}
+
+// Why the press may not happen, or an empty string. Checked just before the press.
 const char *refusal(POINT a, POINT b, HWND own)
 {
     POINT c{};
+    if (leftDown())
+        return "refused: the left button is already down";
     if (!GetCursorPos(&c) || distance(c, a) > 2)
         return "refused: the cursor is not on the tile";
     if (!IsWindowVisible(own) || IsIconic(own))
@@ -134,7 +168,8 @@ void restoreSaved()
 DragDriver::~DragDriver()
 {
     join();
-    releaseOwn();
+    if (s_pressed.load())
+        cancelThenRelease();
 }
 
 void DragDriver::join()
@@ -198,9 +233,9 @@ bool DragDriver::drive(QObject *window, QPointF from, QPointF to, int hoverMs, i
         };
         const QString stopped = QStringLiteral("aborted: the hard limit was reached");
         const QString moved = QStringLiteral("aborted: the cursor left the injected path (someone moved the mouse?)");
-        // Ends the press after a failed hold: Escape first if the cursor was moved (endPress).
+        // Ends the press after a failed hold: always the cancel path (endPress without a drop).
         const auto abort = [&](Hold h, POINT at) {
-            endPress(at);
+            endPress(at, false);
             report(h == Hold::Stopped ? stopped : moved);
         };
         if (s_stop.load())
@@ -232,7 +267,10 @@ bool DragDriver::drive(QObject *window, QPointF from, QPointF to, int hoverMs, i
         }
         if (const Hold h = holdStill(b, hoverMs); h != Hold::Still)
             return abort(h, b);
-        endPress(b);
+        if (!endPress(b, true))
+            return report(s_stop.load() ? stopped
+                                        : QStringLiteral("aborted: at the release the cursor had moved or another window was "
+                                                         "under the drop target (cancelled)"));
         report(QStringLiteral("done"));
     });
     return true;
@@ -240,8 +278,7 @@ bool DragDriver::drive(QObject *window, QPointF from, QPointF to, int hoverMs, i
 
 void DragDriver::releaseNow()
 {
-    releaseOwn();
-    escapeIfOurs();
+    cancelThenRelease();
 }
 
 void DragDriver::restoreCursor()
@@ -275,10 +312,8 @@ QVariantMap DragDriver::windowInfo(QObject *window) const
 void DragDriver::emergencyRelease()
 {
     s_stop = true;
-    if (s_pressed.load()) {
-        releaseOwn();
-        escapeIfOurs();
-    }
+    if (s_pressed.load())
+        cancelThenRelease();
 }
 
 void DragDriver::restoreSavedCursor()
