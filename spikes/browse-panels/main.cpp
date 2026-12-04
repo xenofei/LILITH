@@ -188,14 +188,17 @@ int main(int argc, char *argv[])
     lilshim::logEvent(QStringLiteral("start"), {{"mode", mode}, {"platform", QGuiApplication::platformName()},
                                                  {"qt_version", QString::fromLatin1(qVersion())}});
 
-    // S0.5's hard limit, on a thread of its own (the GUI thread may be inside DoDragDrop): the mouse
-    // released and the drag cancelled, then the process ended.
+    // S0.5's hard limit, on a thread of its own (the GUI thread may be inside DoDragDrop): the drive
+    // stopped and, only if the driver holds the button, the button released and the drag cancelled
+    // (Escape only into the spike's window); the cursor back if a drive moved it; then the process
+    // ended.
     if (mode == QStringLiteral("drag")) {
         const int limitS = std::max(5, parser.value(limitOpt).toInt());
         std::thread([limitS] {
             std::this_thread::sleep_for(std::chrono::seconds(limitS));
             DragDriver::emergencyRelease();
             std::this_thread::sleep_for(std::chrono::seconds(3));
+            DragDriver::restoreSavedCursor();
             std::fprintf(stderr, "drag: hard limit of %d s reached\n", limitS);
             TerminateProcess(GetCurrentProcess(), 4);
         }).detach();

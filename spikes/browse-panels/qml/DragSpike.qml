@@ -1,10 +1,15 @@
 // S0.5 (P4c-R19): QDrag::exec from QML through the shim, while the app's stall watchdog runs.
 //
-// drag (a real window; only under the hands-off pop-up): one drag per delay in `delays`. Driver
-// plays the person's part with real input: onto the tile, press, move to the drop target, hover,
-// release. The tile's press-and-move calls SpikeDrag.exec (QDrag::exec), whose payload is a
-// LazyUrlMime: retrieveData makes the file URL after `delay` ms. The drop target reads the URLs.
-// drag-selftest (offscreen): the same analysis with no drag: retrieveData asked directly.
+// drag (a real window; only under the hands-off pop-up, which run-spike.ps1 shows itself): one drag
+// per delay in `delays`. Driver plays the person's part with real input: onto the tile, press,
+// move to the drop target, hover, release. It checks before each press that the cursor is on the
+// tile and that this window is the one under the tile and under the drop target, and stops if the
+// cursor leaves its path; a refusal or an abort ends the run early (`halted`, INCOMPLETE). The
+// tile's press-and-move calls SpikeDrag.exec (QDrag::exec), whose payload is a LazyUrlMime:
+// retrieveData makes the file URL after `delay` ms. The drop target, in this process, reads the
+// URLs (a drop onto another program is not covered).
+// drag-selftest (offscreen): the same analysis with no drag: retrieveData asked directly. It never
+// calls the driver, so it sends no input.
 //
 // The analysis: each watchdog event (gui_stall when a stall over 50 ms ends, gui_stall_stack while
 // one passes 250 ms) against each drag's QDrag::exec span and each retrieveData span, all on the
@@ -34,7 +39,11 @@ Window {
     property int currentDelay: 0
     property var drags: []
     property var notes: []
-    property var pending: null
+    // Why the run stopped early (the driver refused a press or aborted a drag); empty if it didn't.
+    property string halted: ""
+    property bool inExec: false
+    property bool execThisDrag: false
+    property bool ended: false
     function note(what, extra) {
         notes.push(Object.assign({what: what, at_ms: Probe.processMs(), delay_ms: currentDelay}, extra || {}))
     }
@@ -68,7 +77,10 @@ Window {
                     return
                 dragging = true
                 root.note("exec_called")
+                root.execThisDrag = true
+                root.inExec = true
                 const action = SpikeDrag.exec(tile, root.fileUrl, root.currentDelay)
+                root.inExec = false
                 dragging = false
                 root.dragEnded(action)
             }
@@ -119,30 +131,53 @@ Window {
         later.restart()
     }
 
-    // A drag that never started (or never ended) within 12 s: released and recorded.
+    // A drag that has not ended within 12 s: released (only the driver's own press; Escape only into
+    // this window). The record is left to QDrag::exec's return, or to the driver's outcome below;
+    // the hard limit ends the run if neither comes.
     Timer {
         id: stuck
         interval: 12000
         onTriggered: {
             Driver.releaseNow()
             root.note("stuck")
-            root.dragEnded("stuck")
+        }
+    }
+
+    // The driver's outcome of each drive. A refusal or an abort ends the whole run (INCOMPLETE); a
+    // drive that pressed but started no drag is recorded here; otherwise exec's return records it.
+    Connections {
+        target: Driver
+        function onFinished(result) {
+            root.note("drive_finished", {result: result})
+            if (result !== "done") {
+                root.halted = result
+                stuck.stop()
+                if (!root.inExec)
+                    root.finish()
+                return  // inside exec: dragEnded finishes once exec returns
+            }
+            if (!root.execThisDrag && !root.inExec) {
+                stuck.stop()
+                root.drags.push({delay_ms: root.currentDelay, action: "no drag started"})
+                ++root.index
+                root.after(1000, root.nextDrag)
+            }
         }
     }
 
     property int index: 0
     function nextDrag() {
-        if (index >= delays.length)
+        if (halted || index >= delays.length)
             return finish()
         currentDelay = delays[index]
+        execThisDrag = false
         const from = tile.mapToItem(root.contentItem, tile.width / 2, tile.height / 2)
         const to = target.mapToItem(root.contentItem, target.width / 2, target.height / 2)
         const started = Driver.drive(root, from, to, 400)
         note("drive", {started: started})
         if (!started) {
-            drags.push({delay_ms: currentDelay, action: "not started (a drive running or the button down)"})
-            ++index
-            return after(500, nextDrag)
+            halted = "not started (a drive running, the button already down, or the hard limit reached)"
+            return finish()
         }
         stuck.restart()
     }
@@ -150,6 +185,8 @@ Window {
         stuck.stop()
         drags.push({delay_ms: currentDelay, action: action})
         ++index
+        if (halted)
+            return finish()
         after(1000, nextDrag)
     }
 
@@ -168,6 +205,12 @@ Window {
     function overlaps(a0, a1, b0, b1) { return a0 < b1 && b0 < a1 }
 
     function finish() {
+        if (ended)
+            return
+        ended = true
+        later.stop()
+        stuck.stop()
+        const windowInfo = Driver.windowInfo(root)
         Driver.restoreCursor()
         const lines = Probe.logLines()
         const lateBeats = Probe.lateBeats()
@@ -205,6 +248,7 @@ Window {
             mode: selfTest ? "drag-selftest" : "drag",
             platform: Probe.platformName(),
             dpr: root.screen ? root.screen.devicePixelRatio : 0,
+            window: windowInfo,
             delays: delays,
             per_delay: per,
             drags: drags,
@@ -212,6 +256,7 @@ Window {
             stalls_all: stalls,
             stacks_all: stacks.length,
             answer: {
+                halted: halted,
                 drags_run: anyExec.length,
                 drops_received: per.filter(p => p.dropped).length,
                 watchdog_fires_during_exec_at_delay_0: per.length > 0 && per[0].execs.length > 0

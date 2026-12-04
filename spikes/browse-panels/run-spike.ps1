@@ -13,16 +13,20 @@
   lil-spike13\thumbs under the system temporary folder and are removed at the end unless
   -KeepThumbs. Raw output stays local (spikes/README.md rule 3).
 
-  -Drag (S0.5) refuses to run when QT_QPA_PLATFORM is set, prints how long it needs, shows only
-  the spike's own window, moves the mouse itself (no person needed) and stops at 60 s at the
-  latest. Its JSON goes to results/run-<stamp>/s05-drag.json; it prints "S0.5 RESULT:" lines.
+  -Drag (S0.5) refuses to run when QT_QPA_PLATFORM is set and prints how long it needs. It shows the
+  hands-off pop-up itself (tools/sandbox/hands-off.ps1: 10 s of warning, then a countdown) and
+  sends no input at all if the pop-up is not on screen within 30 s. Then it shows only the spike's
+  own window, moves the mouse itself (no person needed) and stops at 60 s at the latest. After the
+  program ends it releases the left button if it reads down, and marks the pop-up done. Its JSON
+  goes to results/run-<stamp>/s05-drag.json; it prints "S0.5 RESULT:" lines. Every run sets
+  QML_DISABLE_DISK_CACHE=1, so no QML cache is written.
 
 .PARAMETER Only
   Run only these: S0.1, S0.2, S0.3, S0.4, S0.5self (comma-separated). Default: all five.
 .PARAMETER NoBuild
   Use the program already built.
 .PARAMETER Drag
-  Run S0.5's drag (a real window; under tools/sandbox/hands-off.ps1 only).
+  Run S0.5's drag (a real window; the script shows tools/sandbox/hands-off.ps1's pop-up first).
 .PARAMETER Runs
   S0.1 and S0.3: timed runs (default 20).
 .PARAMETER ScrollSeconds
@@ -91,7 +95,9 @@ if (-not (Test-Path $Exe)) { Write-Host "NOT RUN: $Exe is missing (build first)"
 # offscreen. Returns the exit code (-1 when the limit was reached). The process tree is stopped in
 # `finally` whatever happens.
 function Invoke-Spike([string]$name, [string[]]$arguments, [int]$limitS, [bool]$offscreen) {
-    $saved = @{ QT_QPA_PLATFORM = $env:QT_QPA_PLATFORM; QT_QPA_FONTDIR = $env:QT_QPA_FONTDIR }
+    $saved = @{ QT_QPA_PLATFORM = $env:QT_QPA_PLATFORM; QT_QPA_FONTDIR = $env:QT_QPA_FONTDIR; QML_DISABLE_DISK_CACHE = $env:QML_DISABLE_DISK_CACHE }
+    # No QML disk cache, so nothing is written outside results/ and the temporary folder.
+    $env:QML_DISABLE_DISK_CACHE = '1'
     if ($offscreen) {
         $env:QT_QPA_PLATFORM = 'offscreen:configfile=offscreen-screen.json'
         $env:QT_QPA_FONTDIR = Join-Path $env:WINDIR 'Fonts'
@@ -111,6 +117,7 @@ function Invoke-Spike([string]$name, [string[]]$arguments, [int]$limitS, [bool]$
         if ($p -and -not $p.HasExited) { try { $p.Kill($true) } catch { } }
         $env:QT_QPA_PLATFORM = $saved.QT_QPA_PLATFORM
         $env:QT_QPA_FONTDIR = $saved.QT_QPA_FONTDIR
+        $env:QML_DISABLE_DISK_CACHE = $saved.QML_DISABLE_DISK_CACHE
     }
 }
 
@@ -121,34 +128,94 @@ function Read-Json([string]$path) {
 function Fmt($s) { if (-not $s) { return 'n/a' } ; '{0,5} {1,8:N2} {2,8:N2} {3,8:N2} {4,8:N2}' -f $s.n, $s.p50, $s.p95, $s.p99, $s.max }
 
 # ---- S0.5: the drag (a real window) -----------------------------------------------------------
+# The hands-off pop-up (tools/sandbox/hands-off.ps1), as `lil dev desktop-tests --host` starts it:
+# Windows PowerShell 5.1, no console window (CREATE_NO_WINDOW), and the form never takes the focus.
+# It closes when this script's process is gone, or at -CapSec.
+function Start-HandsOffPopup([string]$StateFile) {
+    foreach ($f in $StateFile, "$StateFile.shown", "$StateFile.error") { Remove-Item $f -ErrorAction SilentlyContinue }
+    $psi = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+    foreach ($a in @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Repo 'tools\sandbox\hands-off.ps1'),
+                     '-What', "runs spike 13's drag check", '-WarnSec', '10', '-RunSec', '20', '-CapSec', '90',
+                     '-StateFile', $StateFile, '-ParentPid', "$PID")) { $psi.ArgumentList.Add($a) }
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $null = $psi.Environment.Remove('PSModulePath')   # pwsh's module path would break 5.1's
+    [Diagnostics.Process]::Start($psi)
+}
+
+# True once the pop-up is on screen (its <StateFile>.shown), within $TimeoutSec.
+function Wait-HandsOffShown([string]$StateFile, $Popup, [int]$TimeoutSec = 30) {
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        if (Test-Path "$StateFile.shown") { return $true }
+        if ((Test-Path "$StateFile.error") -or $Popup.HasExited) { return $false }
+        Start-Sleep -Milliseconds 250
+    }
+    $false
+}
+
+# One left-button up, only if the button reads down: the run's own press, if the program was
+# stopped from outside in the middle of a drag (the pop-up keeps hands off the mouse).
+function Clear-LeftButton {
+    Add-Type -Namespace BrowseSpike -Name Mouse -MemberDefinition @'
+[DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
+[DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, System.UIntPtr extra);
+'@
+    if ([BrowseSpike.Mouse]::GetAsyncKeyState(0x01) -band 0x8000) {
+        [BrowseSpike.Mouse]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)   # MOUSEEVENTF_LEFTUP
+        Write-Host 'S0.5: the left button was still down after the program ended; released'
+    }
+}
+
 if ($Drag) {
     $dragDir = Join-Path $TempRoot 'drag'
-    $null = & $Exe --mode gen-thumbs --thumbs $dragDir --count 1
-    $file = Join-Path $dragDir '00000.png'
-    Write-Host 'S0.5 drag: needs about 15 seconds (hard limit 60 s). It shows one window of its own and moves the mouse itself: 3 drags, retrieveData delays 0, 50 and 500 ms.'
-    $out = Join-Path $Raw 's05-drag.json'
-    $code = Invoke-Spike 's05-drag' @('--mode', 'drag', '--file', $file, '--delays', '0,50,500', '--limit', '50',
-                                      '--out', $out, '--log', (Join-Path $Raw 's05-drag.log')) 60 $false
-    $j = Read-Json $out
-    if ($code -ne 0 -or -not $j) {
-        Write-Host "S0.5 RESULT: INCOMPLETE (exit code $code; see $Raw)"
-        exit 1
+    $stateFile = Join-Path $Raw 's05-hands-off'
+    $popup = $null
+    $programStarted = $false
+    try {
+        $null = & $Exe --mode gen-thumbs --thumbs $dragDir --count 1
+        $file = Join-Path $dragDir '00000.png'
+        Write-Host 'S0.5 drag: needs about 15 seconds after a 10 s hands-off warning (hard limit 60 s). It shows the hands-off pop-up, then one window of its own, and moves the mouse itself: 3 drags, retrieveData delays 0, 50 and 500 ms.'
+        $popup = Start-HandsOffPopup $stateFile
+        if (-not (Wait-HandsOffShown $stateFile $popup 30)) {
+            $why = if (Test-Path "$stateFile.error") { (Get-Content "$stateFile.error" -Raw).Trim() } elseif ($popup.HasExited) { "it exited ($($popup.ExitCode))" } else { 'not on screen within 30 s' }
+            Write-Host "S0.5 RESULT: INCOMPLETE (the hands-off pop-up did not show: $why; no input was sent)"
+            exit 1
+        }
+        Start-Sleep -Seconds 10   # the pop-up's -WarnSec
+        $out = Join-Path $Raw 's05-drag.json'
+        $programStarted = $true
+        $code = Invoke-Spike 's05-drag' @('--mode', 'drag', '--file', $file, '--delays', '0,50,500', '--limit', '50',
+                                          '--out', $out, '--log', (Join-Path $Raw 's05-drag.log')) 60 $false
+        $j = Read-Json $out
+        if ($code -ne 0 -or -not $j) {
+            Write-Host "S0.5 RESULT: INCOMPLETE (exit code $code; see $Raw)"
+            exit 1
+        }
+        if ($j.answer.halted) {
+            Write-Host "S0.5 RESULT: INCOMPLETE (the run stopped early: $($j.answer.halted); see $out)"
+            exit 1
+        }
+        foreach ($d in $j.per_delay) {
+            $ex = ($d.execs | ForEach-Object { '{0:N0} ms ({1})' -f $_.ms, $_.action }) -join ', '
+            $rt = ($d.retrievals | ForEach-Object { '{0:N1} ms{1}' -f $_.ms, $(if ($_.inside_exec) { ' inside exec' } else { '' }) }) -join ', '
+            Write-Host ("  delay {0,3} ms: QDrag::exec {1}; retrieveData {2}; dropped {3}; watchdog stalls in exec [{4}], in retrieveData [{5}]; longest late beat in exec {6:N0} ms" -f `
+                $d.delay_ms, $ex, $rt, $d.dropped, ($d.watchdog_stalls_in_exec -join ', '), ($d.watchdog_stalls_in_retrieve -join ', '), $d.max_late_beat_in_exec_ms)
+        }
+        $a = $j.answer
+        $yn = { param($v) if ($null -eq $v) { 'NO DATA' } elseif ($v) { 'YES' } else { 'NO' } }
+        Write-Host ("S0.5 RESULT: drags run {0}/3, drops received {1}/3" -f $a.drags_run, $a.drops_received)
+        Write-Host ("S0.5 RESULT: watchdog fired during QDrag::exec with no delay: {0}" -f (& $yn $a.watchdog_fires_during_exec_at_delay_0))
+        Write-Host ("S0.5 RESULT: Qt timers blocked for most of QDrag::exec: {0}" -f (& $yn $a.qt_timers_blocked_in_exec))
+        Write-Host ("S0.5 RESULT: watchdog fired during retrieveData: {0}" -f (($a.watchdog_fires_during_retrieve | ForEach-Object { '{0} ms {1}' -f $_.delay_ms, (& $yn $_.fired) }) -join ', '))
+        Write-Host "S0.5 raw: $out"
+        exit $(if ($a.drags_run -eq 3 -and $a.drops_received -eq 3) { 0 } else { 1 })
+    } finally {
+        # Invoke-Spike has already stopped the program's process tree.
+        if ($programStarted) { Clear-LeftButton }
+        if ($popup) { Set-Content -Path $stateFile -Value 'done' -ErrorAction SilentlyContinue }   # the pop-up shows Done
+        if (-not $KeepThumbs) { Remove-Item -Recurse -Force $dragDir -ErrorAction SilentlyContinue }
     }
-    foreach ($d in $j.per_delay) {
-        $ex = ($d.execs | ForEach-Object { '{0:N0} ms ({1})' -f $_.ms, $_.action }) -join ', '
-        $rt = ($d.retrievals | ForEach-Object { '{0:N1} ms{1}' -f $_.ms, $(if ($_.inside_exec) { ' inside exec' } else { '' }) }) -join ', '
-        Write-Host ("  delay {0,3} ms: QDrag::exec {1}; retrieveData {2}; dropped {3}; watchdog stalls in exec [{4}], in retrieveData [{5}]; longest late beat in exec {6:N0} ms" -f `
-            $d.delay_ms, $ex, $rt, $d.dropped, ($d.watchdog_stalls_in_exec -join ', '), ($d.watchdog_stalls_in_retrieve -join ', '), $d.max_late_beat_in_exec_ms)
-    }
-    $a = $j.answer
-    $yn = { param($v) if ($null -eq $v) { 'NO DATA' } elseif ($v) { 'YES' } else { 'NO' } }
-    Write-Host ("S0.5 RESULT: drags run {0}/3, drops received {1}/3" -f $a.drags_run, $a.drops_received)
-    Write-Host ("S0.5 RESULT: watchdog fired during QDrag::exec with no delay: {0}" -f (& $yn $a.watchdog_fires_during_exec_at_delay_0))
-    Write-Host ("S0.5 RESULT: Qt timers blocked for most of QDrag::exec: {0}" -f (& $yn $a.qt_timers_blocked_in_exec))
-    Write-Host ("S0.5 RESULT: watchdog fired during retrieveData: {0}" -f (($a.watchdog_fires_during_retrieve | ForEach-Object { '{0} ms {1}' -f $_.delay_ms, (& $yn $_.fired) }) -join ', '))
-    Write-Host "S0.5 raw: $out"
-    if (-not $KeepThumbs) { Remove-Item -Recurse -Force $dragDir -ErrorAction SilentlyContinue }
-    exit $(if ($a.drags_run -eq 3 -and $a.drops_received -eq 3) { 0 } else { 1 })
 }
 
 # ---- S0.1 to S0.4 (offscreen) -------------------------------------------------------------------
