@@ -148,18 +148,21 @@ namespace {
 enum class Hold { Still, Stopped, Moved };
 
 // Holds the cursor at `p` for `ms`, checking every 15 ms that the hard limit has not been reached
-// and that the cursor is still within 8 px of `p` (nobody moved the mouse).
+// and that the cursor is still within 8 px of `p` (nobody moved the mouse). It waits before each
+// look at the cursor, so an injected move to `p` has taken effect by the first one.
 Hold holdStill(POINT p, int ms)
 {
-    for (int waited = 0;; waited += 15) {
+    for (int waited = 0;;) {
         if (s_stop.load())
             return Hold::Stopped;
+        const int step = std::min(15, std::max(1, ms - waited));
+        sleepMs(step);
+        waited += step;
         POINT c{};
         if (!GetCursorPos(&c) || distance(c, p) > 8)
             return Hold::Moved;
         if (waited >= ms)
             return Hold::Still;
-        sleepMs(std::min(15, ms - waited));
     }
 }
 
