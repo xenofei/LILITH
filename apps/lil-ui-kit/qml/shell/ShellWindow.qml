@@ -13,12 +13,19 @@
 // KDDockWidgets restores, every window is clamped to a screen), or opens the Default layout when
 // there is none, or when the file doesn't parse or KDDockWidgets refuses it: then the file is set
 // aside and a banner says so. The layout is saved on close and every 60 s while it changes. With
-// no `stateDir` (the QML tests that don't give one) nothing is read or written.
+// no `stateDir` (the QML tests that don't give one) nothing is read or written. The file is version
+// 2 (P4c-R17): it records the panel ids it knew (`known`), and after a restore each panel the file
+// didn't know is docked at its default area (Panels.js) as the Default layout places it. A version 1
+// file knew plan 4a's eight.
 //
-// Keys (APP-011): the plan 4a shortcut map (ShellState.shortcuts), all global: one per panel,
-// F6 and Shift+F6 to the next and previous panel, and Ctrl+Shift+P, which emits
-// gpuPauseToggleRequested() for the top bar's pause control. Closing a panel announces
-// the key that opens it again (Accessible.announce, a UI Automation notification).
+// Keys (APP-011, APP-143): the shortcut map (ShellState.shortcuts). Its global keys are the
+// window's shortcuts: one per panel, F6 and Shift+F6 to the next and previous panel, and
+// Ctrl+Shift+P, which emits gpuPauseToggleRequested() for the top bar's pause control. A scope's
+// keys aren't: the panel with the focus dispatches them (ScopeKeys, P4c-R16). Closing a panel
+// announces the key that opens it again (Accessible.announce, a UI Automation notification).
+//
+// Selection (APP-145): one Selection the shell owns, handed to every panel that declares
+// `selection` (createDock), as `shell` is.
 //
 // Open requests (APP-014, APP-020, APP-065, P4a-R21; the block marked "Open requests" below):
 // a launch (handleLaunchJson, from main.cpp: this start's own, then each one a second launch
@@ -58,8 +65,10 @@ Window {
     // width, at the full height, and the bottom row's share of the height, under Home only.
     readonly property real defaultRightShare: 0.28
     readonly property real defaultBottomShare: 0.28
-    // The plan 4a shortcut map: [{keys, action, scope}].
+    // The shortcut map, every scope's: [{keys, action, scope}].
     readonly property var bindings: JSON.parse(ShellState.shortcuts())
+    // What is selected in the browse-and-review panels.
+    readonly property Selection selection: Selection {}
     property string _lastSaved
     // The layout as built and laid out: set once every shown dock has its size and the layout's
     // text has stopped changing, which is when `_lastSaved` is taken. No save before then. If
@@ -73,8 +82,10 @@ Window {
     // window's close), which aren't announced.
     property bool _settling: true
     // The Default layout waits for the docking area's real size (it is 0 x 0 until the window
-    // shows), or KDDockWidgets ignores the sizes asked for.
+    // shows), or KDDockWidgets ignores the sizes asked for; so do the panels a restored layout
+    // didn't know (their ids).
     property bool _defaultPending: false
+    property var _unknownPending: []
     property bool _sized: false
     // No saves: the layout file couldn't be read, or the window is closing.
     property bool _saveBlocked: false
@@ -260,7 +271,7 @@ Window {
 
     Instantiator {
         id: shortcuts
-        model: root.bindings
+        model: root.bindings.filter(b => b.scope === "global")
         delegate: Shortcut {
             required property var modelData
             sequence: modelData.keys
@@ -370,6 +381,8 @@ Window {
             content.eventLog = root.eventLog
         if (content && content.setup !== undefined)
             content.setup = root.setup
+        if (content && "selection" in content)
+            content.selection = root.selection
         dock.isOpenChanged.connect(() => root.panelOpenChanged(dock))
         return dock
     }
@@ -396,6 +409,8 @@ Window {
                 setAside = ShellState.setLayoutAside(stateDir)
         }
         _defaultPending = !restored
+        const known = restored ? saved.layout.known : []
+        _unknownPending = restored ? Panels.all.filter(p => p.area !== "" && known.indexOf(p.id) < 0).map(p => p.id) : []
         DockLayout.clamp(restored ? saved.layout.windows : [],
                          (geometry, screen, screens, margins) => JSON.parse(
                              ShellState.clamp(JSON.stringify(geometry), screen, JSON.stringify(screens),
@@ -425,12 +440,20 @@ Window {
             _settling = settling
             _defaultPending = false
         }
+        if (_unknownPending.length > 0) {
+            const settling = _settling
+            _settling = true
+            dockAtDefaults(_unknownPending)
+            _settling = settling
+            _unknownPending = []
+        }
         _settleStartMs = Date.now()
         settleCheck.start()
     }
 
-    // The Default layout (APP-004): Home in the centre; Jobs and Confirmations tabbed on the
-    // right, at the full height; Hardware, Usage & spend, Diagnostics and Settings tabbed at the
+    // The Default layout (APP-004, P4c-R30): Home, the Asset browser and Review tabbed in the
+    // centre, Home in front; Jobs, Confirmations and the Inspector tabbed on the right, at the full
+    // height, the Inspector in front; Hardware, Usage & spend, Diagnostics and Settings tabbed at the
     // bottom, under Home. Panels with no area stay closed.
     function applyDefaultLayout() {
         for (const id in docks) {
@@ -438,31 +461,62 @@ Window {
                 docks[id].forceClose()
         }
         const first = {}
+        const front = {}
         for (const panel of Panels.all) {
             const dock = docks[panel.id]
             if (panel.area === "")
                 continue
+            if (panel.front)
+                front[panel.area] = dock
             if (first[panel.area]) {
                 first[panel.area].addDockWidgetAsTab(dock)
                 continue
             }
             first[panel.area] = dock
-            const right = Math.round(dockingArea.width * defaultRightShare)
-            const bottom = Math.round(dockingArea.height * defaultBottomShare)
-            if (panel.area === "centre")
-                dockingArea.addDockWidget(dock, KDDW.KDDockWidgets.Location_OnLeft)
-            else if (panel.area === "right")
-                dockingArea.addDockWidget(dock, KDDW.KDDockWidgets.Location_OnRight, null, Qt.size(right, 0))
-            else
-                dockingArea.addDockWidget(dock, KDDW.KDDockWidgets.Location_OnBottom, first.centre, Qt.size(0, bottom))
+            dockAtArea(dock, panel.area, first.centre || null)
         }
         for (const area in first)
-            first[area].setAsCurrentTab()
+            (front[area] || first[area]).setAsCurrentTab()
     }
 
-    // The layout file's text now: {layout: 1, windows, kddw}.
+    // Docks `dock` as the first of `area` in the Default layout's place for it: the centre; the
+    // right, at the full height; or the bottom, under `centre` (a dock, or null for the whole width).
+    function dockAtArea(dock, area, centre) {
+        const right = Math.round(dockingArea.width * defaultRightShare)
+        const bottom = Math.round(dockingArea.height * defaultBottomShare)
+        if (area === "centre")
+            dockingArea.addDockWidget(dock, KDDW.KDDockWidgets.Location_OnLeft)
+        else if (area === "right")
+            dockingArea.addDockWidget(dock, KDDW.KDDockWidgets.Location_OnRight, null, Qt.size(right, 0))
+        else
+            dockingArea.addDockWidget(dock, KDDW.KDDockWidgets.Location_OnBottom, centre, Qt.size(0, bottom))
+    }
+
+    // The panels (ids) a restored layout didn't know, each docked at its default area (P4c-R17): a
+    // tab of an open, docked panel of that area, behind the tab in front unless the panel is its
+    // area's `front`; or, when the area has none, that area's first dock. One the restore opened
+    // stays where it is.
+    function dockAtDefaults(ids) {
+        const docked = area => Panels.all.map(p => docks[p.id])
+            .find(d => d && d.isOpen && !d.isFloating && Panels.byId(d.uniqueName).area === area)
+        for (const id of ids) {
+            const panel = Panels.byId(id)
+            const dock = docks[id]
+            if (!panel || !dock || dock.isOpen)
+                continue
+            const peer = docked(panel.area)
+            if (peer)
+                peer.addDockWidgetAsTab(dock, KDDW.KDDockWidgets.PreserveCurrentTab)
+            else
+                dockAtArea(dock, panel.area, docked("centre") || null)
+            if (panel.front)
+                dock.setAsCurrentTab()
+        }
+    }
+
+    // The layout file's text now: {layout: 2, known, windows, kddw}, `known` being every panel id.
     function layoutText() {
-        return JSON.stringify({layout: 1, windows: DockLayout.mainWindows(),
+        return JSON.stringify({layout: 2, known: Panels.all.map(p => p.id), windows: DockLayout.mainWindows(),
                                kddw: JSON.parse(DockLayout.serialize())})
     }
 

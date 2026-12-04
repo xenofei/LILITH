@@ -14,7 +14,9 @@
 //!   couldn't.
 //! - `clamp(windowJson, savedScreen, screensJson, marginsJson)`: `clamp_client` over JSON (the
 //!   window's client area and its frame margins).
-//! - `shortcuts()`: the plan 4a map as `[{"keys", "action", "scope"}]`.
+//! - `shortcuts()`: the plan 4c map ([`ShortcutMap::plan_4c`]) as `[{"keys", "action", "scope"}]`,
+//!   every scope's bindings: the shell makes the `global` ones shortcuts, and `ScopeKeys` takes a
+//!   panel's scope from it.
 //! - `lastSeen(dir, workspace)`: when Home was last seen in that workspace (RFC 3339), empty when
 //!   never or when what is kept doesn't read; `setLastSeen(dir, workspace, at)`: writes it through
 //!   `AppState`; empty, or why it couldn't (P4a-R16).
@@ -222,7 +224,7 @@ impl qobject::ShellState {
     }
 
     fn shortcuts(&self) -> QString {
-        qs(json!(ShortcutMap::plan_4a().bindings()))
+        qs(json!(ShortcutMap::plan_4c().bindings()))
     }
 
     fn last_seen(self: Pin<&mut Self>, dir: &QString, workspace: &QString) -> QString {

@@ -1,0 +1,96 @@
+// A panel's scoped keys (APP-143, P4c-R16): the bindings of one scope of the shortcut map, turned
+// into actions for the keys that reach this item. A panel makes it its root, or puts its content in
+// it, so a key comes here only through the focus chain: from a focused item inside it that didn't
+// take the key, or one that forwards its keys here (Keys.forwardTo). The shell makes only the global
+// keys application shortcuts, so a scope's key never fires in another panel.
+//
+//   scope           the scope it takes, as the map names it: "browser_review"
+//   bindings        the map, [{keys, action, scope}]: ShellState.shortcuts() parsed, or the shell's
+//                   `bindings`. Keys it can't read (anything but one character or Space, with Ctrl,
+//                   Shift, Alt or Meta) are left out.
+//   action(name)    a key of the scope was pressed
+//   released(name)  that key was released, as a held Space's quick look ends
+//
+// A key held down gives one action and one release: its auto-repeated presses and releases are
+// taken and ignored. While a text input has the focus (a focused TextInput or TextEdit that isn't
+// read-only: an LTextField, a TextArea) no key of the scope fires, even one the input forwards here,
+// so a "p" or a space typed into a field stays text. keyPressed and keyReleased are the handlers,
+// each true when it took the event.
+import QtQuick
+
+Item {
+    id: root
+
+    property string scope
+    property var bindings: []
+
+    signal action(string name)
+    signal released(string name)
+
+    // The scope's keys, read once per change of the map: [{key, modifiers, action}].
+    readonly property var _keys: (bindings || []).filter(b => b.scope === scope)
+        .map(b => Object.assign({action: b.action}, parseKeys(b.keys)))
+        .filter(k => k.key !== undefined)
+    // The actions whose key is down: action -> its key.
+    property var _down: ({})
+
+    readonly property int _modifierMask: Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier
+
+    Keys.onPressed: event => keyPressed(event)
+    Keys.onReleased: event => keyReleased(event)
+
+    // Qt's portable text, such as "Shift+P" or "Space", as {key, modifiers}; `key` undefined when it
+    // can't be read. A single character's key code is the character upper-cased (Qt.Key_P is "P").
+    function parseKeys(keys) {
+        const parts = String(keys).split("+")
+        const keyText = parts.pop()
+        const named = {ctrl: Qt.ControlModifier, shift: Qt.ShiftModifier, alt: Qt.AltModifier, meta: Qt.MetaModifier}
+        let modifiers = Qt.NoModifier
+        for (const part of parts) {
+            const modifier = named[part.toLowerCase()]
+            if (modifier === undefined)
+                return {}
+            modifiers |= modifier
+        }
+        if (keyText.length === 1)
+            return {key: keyText.toUpperCase().charCodeAt(0), modifiers: modifiers}
+        if (keyText.toLowerCase() === "space")
+            return {key: Qt.Key_Space, modifiers: modifiers}
+        return {}
+    }
+
+    function textInputHasFocus() {
+        const item = Window.activeFocusItem
+        return !!item && (item instanceof TextInput || item instanceof TextEdit) && !item.readOnly
+    }
+
+    function keyPressed(event) {
+        if (textInputHasFocus())
+            return false
+        const modifiers = event.modifiers & _modifierMask
+        const bound = _keys.find(k => k.key === event.key && k.modifiers === modifiers)
+        if (!bound)
+            return false
+        event.accepted = true
+        if (event.isAutoRepeat)
+            return true
+        _down[bound.action] = bound.key
+        action(bound.action)
+        return true
+    }
+
+    // The release of a key pressed here, whatever modifiers are still held.
+    function keyReleased(event) {
+        const names = Object.keys(_down).filter(name => _down[name] === event.key)
+        if (names.length === 0)
+            return false
+        event.accepted = true
+        if (event.isAutoRepeat)
+            return true
+        for (const name of names) {
+            delete _down[name]
+            released(name)
+        }
+        return true
+    }
+}

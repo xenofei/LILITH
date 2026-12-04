@@ -1,10 +1,12 @@
 //! The suite's one shortcut map (APP-011), scoped by the focused panel (APP-143).
 //!
 //! Plan 4a has only global keys: one per panel of the Default layout, Ctrl+Shift+P to pause or
-//! resume GPU work, and F6 / Shift+F6 to move between panels. The browser and Review scope
-//! (plan 4b) and the canvas scope (plan 5) are declared empty. The conflict check covers each
-//! scope together with the global keys: a scope may reuse another scope's key, never a global
-//! one.
+//! resume GPU work, and F6 / Shift+F6 to move between panels. Plan 4c adds Ctrl+7 to Ctrl+0 for its
+//! four panels and the browser and Review scope: APP-143's keys plus `A` and `Shift+A` for notes
+//! (APP-165, Appendix J). The shell makes only the global keys application shortcuts; a scope's
+//! keys are dispatched by the panel that has the focus (`ScopeKeys`, P4c-R16). The canvas scope
+//! (plan 5) is declared empty. The conflict check covers each scope together with the global keys:
+//! a scope may reuse another scope's key, never a global one.
 
 use serde::Serialize;
 
@@ -55,6 +57,38 @@ const PLAN_4A: [(&str, &str); 10] = [
     ("Shift+F6", "panel.previous"),
 ];
 
+/// Plan 4c's keys, after plan 4a's: the four panels' global keys (P4c-R30), then the browser and
+/// Review scope (APP-143, with `A` and `Shift+A` of APP-165).
+const PLAN_4C: [(&str, &str, Scope); 27] = [
+    ("Ctrl+7", "panel.browser", Scope::Global),
+    ("Ctrl+8", "panel.inspector", Scope::Global),
+    ("Ctrl+9", "panel.review", Scope::Global),
+    ("Ctrl+0", "panel.libraries", Scope::Global),
+    ("G", "view.grid", Scope::BrowserReview),
+    ("E", "view.loupe", Scope::BrowserReview),
+    ("C", "view.compare", Scope::BrowserReview),
+    ("N", "view.survey", Scope::BrowserReview),
+    ("Space", "view.quick_look", Scope::BrowserReview),
+    ("P", "flag.pick", Scope::BrowserReview),
+    ("X", "flag.reject", Scope::BrowserReview),
+    ("U", "flag.clear", Scope::BrowserReview),
+    ("Shift+P", "flag.pick_next", Scope::BrowserReview),
+    ("Shift+X", "flag.reject_next", Scope::BrowserReview),
+    ("0", "rate.0", Scope::BrowserReview),
+    ("1", "rate.1", Scope::BrowserReview),
+    ("2", "rate.2", Scope::BrowserReview),
+    ("3", "rate.3", Scope::BrowserReview),
+    ("4", "rate.4", Scope::BrowserReview),
+    ("5", "rate.5", Scope::BrowserReview),
+    ("6", "label.red", Scope::BrowserReview),
+    ("7", "label.yellow", Scope::BrowserReview),
+    ("8", "label.green", Scope::BrowserReview),
+    ("9", "label.blue", Scope::BrowserReview),
+    ("B", "quick.toggle", Scope::BrowserReview),
+    ("A", "note.add", Scope::BrowserReview),
+    ("Shift+A", "notes.toggle_pins", Scope::BrowserReview),
+];
+
 impl ShortcutMap {
     /// Plan 4a's map: the global keys alone.
     pub fn plan_4a() -> ShortcutMap {
@@ -64,6 +98,15 @@ impl ShortcutMap {
                 .map(|(keys, action)| Binding::new(keys, action, Scope::Global))
                 .collect(),
         }
+    }
+
+    /// Plan 4c's map: plan 4a's, then [`PLAN_4C`]'s keys.
+    pub fn plan_4c() -> ShortcutMap {
+        let mut map = ShortcutMap::plan_4a();
+        for (keys, action, scope) in PLAN_4C {
+            map.add(Binding::new(keys, action, scope));
+        }
+        map
     }
 
     /// Every binding, in order.
@@ -163,6 +206,82 @@ mod tests {
         map.add(a.clone());
         map.add(b.clone());
         assert_eq!(map.conflicts(), [(a, b)]);
+    }
+
+    #[test] // spec: APP-011, APP-143
+    fn plan_4c_has_no_conflicts() {
+        assert_eq!(ShortcutMap::plan_4c().conflicts(), []);
+    }
+
+    #[test] // spec: APP-011
+    fn plan_4c_starts_with_plan_4a_in_order() {
+        let a = ShortcutMap::plan_4a();
+        let c = ShortcutMap::plan_4c();
+        assert!(c.bindings().len() > a.bindings().len());
+        assert_eq!(&c.bindings()[..a.bindings().len()], a.bindings());
+    }
+
+    #[test] // spec: APP-143, APP-165
+    fn the_browser_review_scope_has_app_143s_keys() {
+        let map = ShortcutMap::plan_4c();
+        let scope: Vec<(&str, &str)> = map
+            .bindings()
+            .iter()
+            .filter(|b| b.scope == Scope::BrowserReview)
+            .map(|b| (b.keys.as_str(), b.action.as_str()))
+            .collect();
+        assert_eq!(
+            scope,
+            [
+                ("G", "view.grid"),
+                ("E", "view.loupe"),
+                ("C", "view.compare"),
+                ("N", "view.survey"),
+                ("Space", "view.quick_look"),
+                ("P", "flag.pick"),
+                ("X", "flag.reject"),
+                ("U", "flag.clear"),
+                ("Shift+P", "flag.pick_next"),
+                ("Shift+X", "flag.reject_next"),
+                ("0", "rate.0"),
+                ("1", "rate.1"),
+                ("2", "rate.2"),
+                ("3", "rate.3"),
+                ("4", "rate.4"),
+                ("5", "rate.5"),
+                ("6", "label.red"),
+                ("7", "label.yellow"),
+                ("8", "label.green"),
+                ("9", "label.blue"),
+                ("B", "quick.toggle"),
+                ("A", "note.add"),
+                ("Shift+A", "notes.toggle_pins"),
+            ]
+        );
+        assert!(
+            !map.bindings().iter().any(|b| b.scope == Scope::Canvas),
+            "the canvas scope stays empty until plan 5"
+        );
+    }
+
+    #[test] // spec: APP-011, APP-143
+    fn ctrl_7_to_0_open_the_four_panels() {
+        let map = ShortcutMap::plan_4c();
+        let global: Vec<(&str, &str)> = map
+            .bindings()
+            .iter()
+            .filter(|b| b.scope == Scope::Global)
+            .map(|b| (b.keys.as_str(), b.action.as_str()))
+            .collect();
+        assert_eq!(
+            global[ShortcutMap::plan_4a().bindings().len()..],
+            [
+                ("Ctrl+7", "panel.browser"),
+                ("Ctrl+8", "panel.inspector"),
+                ("Ctrl+9", "panel.review"),
+                ("Ctrl+0", "panel.libraries"),
+            ]
+        );
     }
 
     #[test] // spec: APP-011

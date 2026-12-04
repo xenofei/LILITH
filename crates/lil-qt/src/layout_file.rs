@@ -1,11 +1,14 @@
 //! The app's layout file and the window clamp (APP-002, APP-003, APP-004; P4a-R16).
 //!
 //! `<local dir>\apps\<app>\layout.json` holds the last state of the app's windows:
-//! `{"layout": 1, "windows": [{"name", "geometry": {"x", "y", "w", "h"}, "maximized",
-//! "screen": {"name", "scale"}}], "kddw": <KDDockWidgets' saved layout>}`. `windows` lists the
-//! main windows (each one's normal geometry, in Qt's device-independent pixels, and the screen
-//! it was on); `kddw` is the blob KDDockWidgets' `LayoutSaver` writes, kept as JSON. M1 has the
-//! Default layout and this last state, nothing else (APP-004).
+//! `{"layout": 2, "windows": [{"name", "geometry": {"x", "y", "w", "h"}, "maximized",
+//! "screen": {"name", "scale"}}], "kddw": <KDDockWidgets' saved layout>, "known": [<panel id>]}`.
+//! `windows` lists the main windows (each one's normal geometry, in Qt's device-independent pixels,
+//! and the screen it was on); `kddw` is the blob KDDockWidgets' `LayoutSaver` writes, kept as JSON;
+//! `known` is the panel ids of `shell/Panels.js` when the file was saved, so the shell docks a panel
+//! the file doesn't know at its default area (P4c-R17, Appendix J). A version 1 file (plan 4a's, with
+//! no `known`) is read with `known` = plan 4a's eight panel ids. M1 has the Default layout and this
+//! last state, nothing else (APP-004).
 //!
 //! A file that doesn't parse, or whose blob KDDockWidgets refuses, is renamed to
 //! `<name>.bad-<YYYYMMDDTHHMMSSZ>` ([`set_aside`]) and the app opens the Default layout. Every
@@ -18,8 +21,20 @@ use std::path::{Path, PathBuf};
 use lil_platform::fs::RetryClass;
 use serde::{Deserialize, Serialize};
 
-/// The `layout` version this build reads and writes.
-pub const LAYOUT_VERSION: u64 = 1;
+/// The `layout` version this build writes. It reads this one and version 1.
+pub const LAYOUT_VERSION: u64 = 2;
+
+/// The panel ids a version 1 file knew: plan 4a's eight (P4c-R17).
+pub const PLAN_4A_PANEL_IDS: [&str; 8] = [
+    "home",
+    "jobs",
+    "confirmations",
+    "hardware",
+    "usage",
+    "diagnostics",
+    "settings",
+    "backups",
+];
 
 /// A rectangle in Qt's device-independent pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +164,9 @@ pub struct LayoutFile {
     pub windows: Vec<SavedWindow>,
     /// KDDockWidgets' `LayoutSaver` blob, as JSON.
     pub kddw: serde_json::Value,
+    /// The panel ids the shell had when the file was saved ([`PLAN_4A_PANEL_IDS`] for a version 1
+    /// file, whatever it holds).
+    pub known: Vec<String>,
 }
 
 /// Why a layout file can't be used.
@@ -167,7 +185,7 @@ impl std::fmt::Display for LayoutError {
         match self {
             LayoutError::Io(e) => write!(f, "the layout file can't be read: {e}"),
             LayoutError::Parse(e) => write!(f, "the layout file doesn't parse: {e}"),
-            LayoutError::Version(v) => write!(f, "the layout file is version {v}, not 1"),
+            LayoutError::Version(v) => write!(f, "the layout file is version {v}, not 1 or 2"),
         }
     }
 }
@@ -186,12 +204,18 @@ impl LayoutFile {
         LayoutFile::parse(&text)
     }
 
-    /// Parses a layout file's text (see [`LayoutFile::load`]).
+    /// Parses a layout file's text (see [`LayoutFile::load`]): version 2 with its `known`, or
+    /// version 1 with `known` set to [`PLAN_4A_PANEL_IDS`].
     pub fn parse(text: &str) -> Result<LayoutFile, LayoutError> {
-        let value: serde_json::Value =
+        let mut value: serde_json::Value =
             serde_json::from_str(text).map_err(|e| LayoutError::Parse(e.to_string()))?;
         match value.get("layout").and_then(serde_json::Value::as_u64) {
             Some(LAYOUT_VERSION) => {}
+            Some(1) => {
+                if let Some(fields) = value.as_object_mut() {
+                    fields.insert("known".to_string(), serde_json::json!(PLAN_4A_PANEL_IDS));
+                }
+            }
             Some(other) => return Err(LayoutError::Version(other)),
             None => return Err(LayoutError::Parse("no `layout` version".to_string())),
         }
@@ -580,7 +604,53 @@ mod tests {
                 },
             }],
             kddw: serde_json::json!({"serializationVersion": 3, "mainWindows": []}),
+            known: ["home", "jobs", "browser"].map(String::from).to_vec(),
         }
+    }
+
+    #[test] // spec: APP-002
+    fn a_version_1_file_reads_with_plan_4as_eight_ids() {
+        let file = LayoutFile::parse(r#"{"layout": 1, "windows": [], "kddw": {}}"#).unwrap();
+        assert_eq!(file.layout, 1);
+        assert_eq!(file.known, PLAN_4A_PANEL_IDS);
+        // A version 1 file knew nothing else, whatever it says.
+        let file = LayoutFile::parse(
+            r#"{"layout": 1, "windows": [], "kddw": {}, "known": ["home", "inspector"]}"#,
+        )
+        .unwrap();
+        assert_eq!(file.known, PLAN_4A_PANEL_IDS);
+    }
+
+    #[test] // spec: APP-002
+    fn version_2_round_trips_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layout.json");
+        let mut file = sample();
+        file.known = PLAN_4A_PANEL_IDS
+            .iter()
+            .chain(&["browser", "inspector", "review", "libraries"])
+            .map(|id| (*id).to_string())
+            .collect();
+        file.save(&path).unwrap();
+        assert_eq!(LayoutFile::load(&path).unwrap(), file);
+        let text: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(text["layout"], 2);
+        assert_eq!(text["known"].as_array().unwrap().len(), 12);
+        assert_eq!(text["known"][11], "libraries");
+        // A version 2 file says what it knew: without `known` it doesn't parse.
+        assert!(matches!(
+            LayoutFile::parse(r#"{"layout": 2, "windows": [], "kddw": {}}"#),
+            Err(LayoutError::Parse(_))
+        ));
+    }
+
+    #[test] // spec: APP-002
+    fn version_3_is_refused() {
+        let e = LayoutFile::parse(r#"{"layout": 3, "windows": [], "kddw": {}, "known": []}"#)
+            .unwrap_err();
+        assert!(matches!(e, LayoutError::Version(3)), "{e:?}");
+        assert_eq!(e.to_string(), "the layout file is version 3, not 1 or 2");
     }
 
     #[test] // spec: APP-002
@@ -600,7 +670,7 @@ mod tests {
 
         let text: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(text["layout"], 1);
+        assert_eq!(text["layout"], 2);
         assert_eq!(text["windows"][0]["geometry"]["w"], 1280);
         assert_eq!(text["windows"][0]["screen"]["scale"], 1.25);
     }
@@ -610,7 +680,7 @@ mod tests {
         for bad in [
             "",
             "{not json",
-            r#"{"layout": 2, "windows": [], "kddw": {}}"#,
+            r#"{"layout": 3, "windows": [], "kddw": {}, "known": []}"#,
             r#"{"windows": [], "kddw": {}}"#,
             r#"{"layout": 1, "windows": [], "kddw": "blob"}"#,
             r#"{"layout": 1, "windows": [{"name": "m"}], "kddw": {}}"#,
