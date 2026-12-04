@@ -79,9 +79,7 @@ T.AbstractButton {
     }
 
     // The ×: a click on it removes, as Delete does; the chip is its accessible owner. A child of the
-    // chip, not of its background, which is stacked under the chip and never sees the press; and a
-    // MouseArea, which takes the press from the chip, where a TapHandler shares it and the chip
-    // clicks too.
+    // chip, not of its background, which is stacked under the chip and never sees the press.
     Text {
         id: remove
         visible: control.removable
@@ -96,11 +94,19 @@ T.AbstractButton {
         opacity: control.enabled ? 1 : 0.6
         font.pixelSize: Theme.fontSize + 1
         font.family: Theme.fontFamily
+    }
 
-        MouseArea {
-            anchors.fill: parent
-            enabled: control.removable && control.enabled
-            onClicked: control.removeRequested()
-        }
+    // Where a click on the × lands: the chip's height square at its right end, at least 24 x 24
+    // (WCAG 2.5.8), past the glyph but inside the chip. A MouseArea, which takes the press from the
+    // chip, where a TapHandler shares it and the chip clicks too.
+    MouseArea {
+        objectName: "removeArea"
+        visible: control.removable
+        enabled: control.removable && control.enabled
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        width: Math.max(height, remove.width + remove.anchors.rightMargin)
+        onClicked: control.removeRequested()
     }
 }

@@ -52,10 +52,20 @@ T.SplitView {
         objectName: "splitHandle"
         implicitWidth: control.orientation === Qt.Horizontal ? Theme.spacing / 2 + Theme.focusWidth : control.width
         implicitHeight: control.orientation === Qt.Horizontal ? control.height : Theme.spacing / 2 + Theme.focusWidth
-        // At rest it differs from both the window's and a panel's colour, so it shows between them.
-        color: activeFocus ? Theme.focus
-             : T.SplitHandle.pressed || T.SplitHandle.hovered ? Theme.textMuted : Theme.surfaceRaised
+        readonly property bool atRest: !activeFocus && !T.SplitHandle.pressed && !T.SplitHandle.hovered
+        color: activeFocus ? Theme.focus : atRest ? Theme.surfaceRaised : Theme.textMuted
         activeFocusOnTab: true
+
+        // At rest a line down its middle shows it against a pane of any ground colour (bg, surface
+        // or surfaceRaised, the last of which its fill matches).
+        Rectangle {
+            visible: grip.atRest
+            anchors.centerIn: parent
+            width: control.orientation === Qt.Horizontal ? Theme.focusWidth : parent.width
+            height: control.orientation === Qt.Horizontal ? parent.height : Theme.focusWidth
+            color: Theme.textMuted
+            opacity: 0.4
+        }
 
         Accessible.role: Accessible.Grip
         Accessible.name: control.handleName

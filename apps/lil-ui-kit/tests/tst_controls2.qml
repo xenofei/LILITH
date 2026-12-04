@@ -277,6 +277,19 @@ TestCase {
         mouseClick(p.chip, p.chip.leftPadding + 2, p.chip.height / 2)
         compare(p.clicked, 1, "a click on its text presses it")
         compare(p.removed, 1)
+
+        // The target is at least 24 x 24 px, past the glyph: a click near its far corner removes too.
+        let area = null
+        for (let i = 0; i < p.chip.children.length; ++i) {
+            if (p.chip.children[i].objectName === "removeArea")
+                area = p.chip.children[i]
+        }
+        verify(area, "the chip has a remove target")
+        verify(area.width >= 24 && area.height >= 24, "24 x 24 at least: " + area.width + " x " + area.height)
+        verify(area.x < cross.x && area.y <= 0, "it reaches past the glyph")
+        mouseClick(area, 1, 1)
+        compare(p.removed, 2, "a click at the target's edge asks to remove it")
+        compare(p.clicked, 1, "and doesn't press the chip")
     }
 
     function test_stars_keyboard() { // spec: APP-143, APP-156

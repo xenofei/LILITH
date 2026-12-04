@@ -11,8 +11,9 @@ Item {
     property string kind: "other"
     property real size: 2 * Theme.fontSize + Theme.spacing
 
-    // Monochrome glyphs that the bundled Inter holds, so no fallback font draws them, and none
-    // with a colour emoji form: a sun for an image, a box with its lid for an archive.
+    // Monochrome glyphs that the bundled Inter holds, so no fallback font draws them: a sun for an
+    // image, a box with its lid for an archive. Two have an emoji form too (☀ U+2600, ▶ U+25B6), with
+    // text as their default presentation; they show in their text form, from Inter.
     readonly property var _glyphs: ({
         image: "☀", video: "▶", audio: "♫", model_3d: "◆", document: "▢", text: "¶",
         archive: "⬒", font: "Aa", other: "○"
