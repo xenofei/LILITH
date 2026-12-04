@@ -539,7 +539,7 @@ This section describes the modules inside `lil-core`, the headless Rust core ser
 - **CORE-180** [M1] (contract) **Region notes** (owner decision 2026-11-30; plan 4c). The asset manifest gains `notes[]`. The note's exact shape, how ids are minted, `in_version`, the tools' results, whose note an agent may edit, which notes count (and so which the 500 limit counts), and the events are fixed in Appendix J (plan 4c clarification: Appendix J).
   - Each note has:
     - `id`: unique within the asset; never reused.
-    - `target`: either `{version}` (a sealed version) or `{run_id, file}` (a candidate file).
+    - `target`: either `{version}` (a sealed version) or `{run_id, file}` (a candidate file). A note on a sealed version may also name one of the version's files, `{version, file}` (Appendix J).
     - `region` (optional): `{kind: "point", x, y}` or `{kind: "rect", x, y, w, h}`. Coordinates are fractions of the picture's width and height, from 0 to 1, with the origin at the top left, so a note pin (APP-165) stays in place at any zoom and on any thumbnail. A note with no `region` is about the whole file.
     - `text`: 1 to 2,000 characters.
     - `state`: `open` or `resolved`.
