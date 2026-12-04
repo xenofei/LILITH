@@ -581,6 +581,12 @@ impl Store {
                 .await
                 .map_err(|e| match classify(&e) {
                     RetryClass::TargetExists => StoreError::VersionExists(req.version.to_string()),
+                    // A folder still refused with error 5 has a handle open inside it.
+                    _ if lil_platform::fs::classify_move(&e, true)
+                        == RetryClass::SharingViolation =>
+                    {
+                        StoreError::Busy(version_rel.clone())
+                    }
                     _ => StoreError::io(&version_rel, &e),
                 })
             }
@@ -740,7 +746,14 @@ impl Store {
                     fsops::move_new(&from, &to)
                 })
                 .await
-                .map_err(|e| StoreError::io(&rel, &e))?;
+                .map_err(|e| {
+                    // Still refused with error 5: a handle is open inside it, `store.busy`.
+                    if lil_platform::fs::classify_move(&e, true) == RetryClass::SharingViolation {
+                        StoreError::Busy(rel.clone())
+                    } else {
+                        StoreError::io(&rel, &e)
+                    }
+                })?;
                 done.push(Done::Moved {
                     sealing: item.to.clone(),
                     run: item.from.clone(),

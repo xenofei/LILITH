@@ -1294,6 +1294,36 @@ async fn invalid_manifest_is_needs_repair_and_untouched() {
     assert_eq!(ws.names("projects/p/assets/a"), ["a.manifest.json"]);
 }
 
+/// An edit of a manifest that isn't there (a folder just trashed), which leaves it empty,
+/// writes nothing and makes no folder; a first write of a new manifest still writes it (final
+/// review A M-2).
+#[tokio::test(start_paused = true)] // spec: ARCH-074, CORE-047
+async fn an_edit_that_leaves_a_missing_manifest_empty_writes_nothing() {
+    let ws = workspace();
+    let store = ws.plain();
+    let rel = "projects/p/assets/gone/gone.manifest.json";
+    let (manifest, _) = store
+        .edit_manifest(&p(rel), &|_| Ok(()), Writer::Other)
+        .await
+        .expect("nothing to write is no error");
+    assert_eq!(manifest.get("asset_id"), None);
+    assert!(!ws.file("projects/p").exists(), "no folder was made");
+
+    store
+        .edit_manifest(
+            &p(rel),
+            &|m: &mut Manifest| {
+                m.set("asset_id", serde_json::json!("gone"));
+                Ok(())
+            },
+            Writer::Other,
+        )
+        .await
+        .expect("a first write");
+    let written: serde_json::Value = serde_json::from_slice(&ws.read(rel)).unwrap();
+    assert_eq!(written, serde_json::json!({"asset_id": "gone"}));
+}
+
 #[tokio::test(start_paused = true)] // spec: ARCH-076, ARCH-074
 async fn yaml_edit_keeps_comments_and_is_hash_checked() {
     let ws = workspace();
@@ -2573,6 +2603,54 @@ async fn a_lock_with_a_trailing_dot_or_space_still_locks() {
         .await
         .unwrap();
     assert_eq!(ws.read(&sibling), b"other");
+}
+
+/// Final review A (Task 21 M-4): a `locks` entry written with `\` or with `.` components locks
+/// the file it names; one with a `..` component stays skipped.
+#[tokio::test(start_paused = true)] // spec: CORE-035
+async fn a_lock_with_backslashes_or_dot_components_still_locks() {
+    use serde_json::json;
+    const ASSET: &str = "projects/sketchbook/assets/crane";
+    for (entry, locks) in [
+        (r"prompts\crane.txt", true),
+        ("./prompts/crane.txt", true),
+        ("prompts/./crane.txt", true),
+        ("../crane/prompts/crane.txt", false),
+    ] {
+        let ws = workspace();
+        let store = ws.plain();
+        let mut m = Manifest::new(
+            "sketchbook",
+            "crane",
+            "image",
+            "00000000-0000-4000-8000-0000000000aa",
+        );
+        m.set("locks", json!([entry]));
+        write_file(
+            &ws.file(&format!("{ASSET}/crane.manifest.json")),
+            m.to_text().as_bytes(),
+        );
+        let file = format!("{ASSET}/prompts/crane.txt");
+        write_file(&ws.file(&file), b"a crane");
+        let written = store
+            .write(
+                &p(&file),
+                b"over".to_vec(),
+                Expect::Hash(sha256_bytes(b"a crane")),
+                Writer::Other,
+            )
+            .await;
+        if locks {
+            assert!(
+                matches!(&written, Err(StoreError::Locked(_))),
+                "{entry}: {written:?}"
+            );
+            assert_eq!(ws.read(&file), b"a crane", "{entry}");
+        } else {
+            assert!(written.is_ok(), "{entry}: {written:?}");
+            assert_eq!(ws.read(&file), b"over", "{entry}");
+        }
+    }
 }
 
 /// Moved here from the store's unit tests, which name no `state` type (CORE-010).

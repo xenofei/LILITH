@@ -2093,6 +2093,44 @@ fn the_hook_passes_a_submodule_added_or_bumped() {
     );
 }
 
+/// A type change (`T`: a link replaced by a large blob under the same name) is judged like an
+/// added file (final review B, Task 17b M-1).
+#[test] // spec: ARCH-086
+fn the_hook_refuses_a_large_blob_that_replaces_a_link() {
+    let env = TestEnv::new();
+    let ws = env.root().join("guarded");
+    init_repo(&env, &ws);
+    write_file(
+        &ws.join(".git").join("hooks").join("pre-commit"),
+        PRE_COMMIT_V1.as_bytes(),
+    );
+    git_ok(
+        &env,
+        &ws,
+        &["config", "--local", "lilith.maxPlainBlobMiB", "1"],
+    );
+    let stored = |path: &Path| {
+        let oid = git_run(&env, &ws, &["hash-object", "-w", "--no-filters", arg(path)]);
+        assert!(oid.status.success(), "{oid:?}");
+        String::from_utf8(oid.stdout).unwrap().trim().to_string()
+    };
+    // A link, staged as git stages one (its blob is the target's name).
+    let target = env.root().join("link.target");
+    write_file(&target, b"elsewhere.bin");
+    let link = format!("120000,{},link", stored(&target));
+    git_ok(&env, &ws, &["update-index", "--add", "--cacheinfo", &link]);
+    let (code, stderr) = commit(&env, &ws, "a link");
+    assert_eq!(code, Some(0), "{stderr}");
+
+    let big = env.root().join("big.blob");
+    zeros(&big, 2);
+    let blob = format!("100644,{},link", stored(&big));
+    git_ok(&env, &ws, &["update-index", "--cacheinfo", &blob]);
+    let (code, stderr) = commit(&env, &ws, "the link replaced by a large blob");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("link (2 MiB)"), "{stderr}");
+}
+
 /// A staged regular file whose blob the repository lacks can't be sized, and it isn't a
 /// submodule, so the hook refuses it (it fails closed) and names it.
 #[test] // spec: ARCH-086

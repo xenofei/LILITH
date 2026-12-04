@@ -2096,3 +2096,39 @@ async fn a_claimant_whose_manifest_breaks_still_counts() {
     }
     fx.shutdown().await;
 }
+
+/// The orphans of the open scan and `lil doctor` (`Store::orphans`) and of `project.status`.
+async fn both_orphans(fx: &Fx) -> (Vec<String>, Value) {
+    fx.open().await.index.ready().await;
+    let walked = fx
+        .open()
+        .await
+        .store
+        .orphans()
+        .await
+        .expect("the store's orphans")
+        .iter()
+        .map(|p| p.as_str().to_string())
+        .collect();
+    (walked, fx.status().await["orphans"].clone())
+}
+
+#[tokio::test] // spec: CORE-038, CORE-154 (final review A I-1)
+async fn a_renamed_folders_runs_and_versions_are_no_orphans() {
+    // The folder keeps its manifest's name (`chr_paper_crane.manifest.json`), which records its
+    // runs and its sealed `v1.0.0`: the store's walk finds that manifest as the index does.
+    let fx = Fx::with(crane_renamed);
+    let (walked, status) = both_orphans(&fx).await;
+    assert_eq!(walked, Vec::<String>::new());
+    assert_eq!(status, json!([]), "{status}");
+    fx.shutdown().await;
+}
+
+#[tokio::test] // spec: CORE-038, CORE-154 (final review A I-1)
+async fn a_copied_folders_runs_and_versions_are_no_orphans() {
+    let fx = Fx::with(crane_copied);
+    let (walked, status) = both_orphans(&fx).await;
+    assert_eq!(walked, Vec::<String>::new());
+    assert_eq!(status, json!([]), "{status}");
+    fx.shutdown().await;
+}

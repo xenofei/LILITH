@@ -1449,6 +1449,10 @@ impl Shared {
         let edit = |m: &mut Manifest| -> Result<(), StoreError> {
             pushed.store(false, Ordering::SeqCst);
             claimed.store(false, Ordering::SeqCst);
+            // A manifest gone since it was read (its asset trashed) gets no entry.
+            if m.get("asset_id").is_none() {
+                return Err(StoreError::NeedsRepair(manifest.clone()));
+            }
             let recorded = m
                 .view()
                 .human_edits

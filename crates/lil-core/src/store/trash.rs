@@ -1228,6 +1228,13 @@ impl Store {
             Err(e) if e.raw_os_error().is_some_and(|c| c == 80 || c == 183) => {
                 return Err(StoreError::RestoreConflict(rel));
             }
+            // A folder still refused with error 5 has a handle open inside it: `store.busy`.
+            Err(e)
+                if lil_platform::fs::classify_move(&e, payload_is_folder)
+                    == lil_platform::fs::RetryClass::SharingViolation =>
+            {
+                return Err(StoreError::Busy(rel));
+            }
             Err(e) => return Err(StoreError::io(&rel, &e)),
         }
         // The commit point: the entry leaves the trash right after the move, before the

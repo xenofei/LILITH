@@ -299,6 +299,45 @@ fn an_unreachable_core_reports_core_unreachable() {
     assert_eq!(other.json["error"]["code"], "core.unreachable");
 }
 
+/// The 2026-07-28 lifecycle that Claude Code negotiates with a server that supports it: no
+/// `initialize`, and every request carries the protocol version and the client's capabilities
+/// in its `_meta` (final review B, PR #107 L4). `tools/list` and a `tools/call` are answered.
+#[test] // spec: ARCH-012
+fn the_2026_07_28_lifecycle_answers_without_initialize() {
+    let env = TestEnv::new();
+    let _core = CoreFixture::start(&env);
+    let mut mcp = env.mcp_under_claude();
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    let listed = mcp.request("tools/list", json!({ "_meta": meta }));
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tools/list failed: {listed}"))
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"test_echo"), "{names:?}");
+    let called = mcp.request(
+        "tools/call",
+        json!({"name": "test_echo", "arguments": {"text": "inline"}, "_meta": meta}),
+    );
+    let result = called
+        .get("result")
+        .unwrap_or_else(|| panic!("tools/call failed at the protocol level: {called}"));
+    assert_ne!(result["isError"], true, "{called}");
+    let echoed = result["content"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no content: {called}"))
+        .iter()
+        .filter_map(|c| c["text"].as_str())
+        .find_map(|t| serde_json::from_str::<Value>(t).ok())
+        .unwrap_or_else(|| panic!("no JSON text: {called}"));
+    assert_eq!(echoed["status"], "ok", "{echoed}");
+    assert_eq!(echoed["structured"]["text"], "inline", "{echoed}");
+}
+
 #[test] // spec: ARCH-018
 fn server_starts_the_core_and_reconnects() {
     let env = TestEnv::new();

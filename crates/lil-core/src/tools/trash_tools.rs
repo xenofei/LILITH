@@ -45,7 +45,9 @@
 //! - anything else: `to` is the new file or folder name.
 //!
 //! A `to` that is the entry's own name (its asset id, resource id or file name) is a plain
-//! restore.
+//! restore. A plain restore of a whole asset publishes `{kind: "untrashed", entry_id}` on the
+//! asset's topic and `{kind: "untrashed", asset_id, entry_id}` on `project:<p>`, where
+//! `asset.trash` published `trashed`.
 //!
 //! **A deleted saved search or collection** (`reason: "collection.delete"`, CORE-155) isn't
 //! moved back: its entry merges into `registry/collections.yaml` by id, `trash.restore_conflict`
@@ -308,6 +310,19 @@ fn entry_kind(scope: TrashScope, original: &str) -> EntryKind {
     EntryKind::Other
 }
 
+/// A plain restore of a whole asset publishes `untrashed` where `asset.trash` published
+/// `trashed`: `{kind: "untrashed", entry_id}` on the asset's topic and `{kind: "untrashed",
+/// asset_id, entry_id}` on `project:<p>`.
+fn publish_untrashed(ctx: &CallCtx, ws_id: &str, kind: &EntryKind, entry_id: &str) {
+    if let EntryKind::Asset(project, asset_id) = kind {
+        let event = json!({"kind": "untrashed", "entry_id": entry_id});
+        ctx.events
+            .publish(&asset_topic(ws_id, project, asset_id), event);
+        let event = json!({"kind": "untrashed", "asset_id": asset_id, "entry_id": entry_id});
+        ctx.events.publish(&format!("project:{project}"), event);
+    }
+}
+
 /// The name `original` has now, the one a `to` replaces (a resource's: its id).
 fn current_name(kind: &EntryKind, original: &str) -> String {
     let name = original.rsplit('/').next().unwrap_or(original);
@@ -366,17 +381,25 @@ async fn restore_workspace(
         return restore_collection(ctx, &open, args, warnings).await;
     }
     let Some(to) = args.to.as_deref() else {
-        return Ok(store
+        let kind = (store.trash_entry(&args.entry_id).await)
+            .map(|record| entry_kind(TrashScope::Workspace, &record.original_path));
+        let path = store
             .trash_restore_to(&args.entry_id, None, None, who)
-            .await?);
+            .await?;
+        if let Ok(kind) = &kind {
+            publish_untrashed(ctx, &open.ws.id, kind, &args.entry_id);
+        }
+        return Ok(path);
     };
     let record = store.trash_entry(&args.entry_id).await?;
     let kind = entry_kind(TrashScope::Workspace, &record.original_path);
     // `to` naming the entry's own name is a plain restore (no redirect to itself).
     if to == current_name(&kind, &record.original_path) {
-        return Ok(store
+        let path = store
             .trash_restore_to(&args.entry_id, None, None, who)
-            .await?);
+            .await?;
+        publish_untrashed(ctx, &open.ws.id, &kind, &args.entry_id);
+        return Ok(path);
     }
     match kind {
         EntryKind::InsideAsset => Err(inside_asset(&record.original_path)),

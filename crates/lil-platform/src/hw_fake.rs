@@ -1,6 +1,6 @@
 //! Fake hardware (QA-066): a script of readings that stands in for NVML, PDH and `sysinfo`.
 //!
-//! The test kit's `FakeHwScript` builds the four sources a sampler takes from a script in
+//! The test kit's `FakeHwScript` builds the five sources a sampler takes from a script in
 //! process, and a spawned core on a test channel builds them from the file `LIL_TEST_FAKE_HW`
 //! names ([`sources_from_file`]). Both use this one reader, so they read a script the same way.
 //! Nothing here is used off a test channel.

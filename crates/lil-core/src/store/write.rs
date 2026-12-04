@@ -1670,8 +1670,9 @@ impl Store {
     /// [`Store::edit_manifest`]: reads the manifest (an empty one when there is no file), runs
     /// `f` on its ordered map, and writes it with `Expect::Hash` of what was read. An outside
     /// change re-reads and re-applies, at most 3 times. A manifest that isn't a JSON object,
-    /// or isn't UTF-8, is `manifest.needs_repair` and is never written. For `who`, as
-    /// [`Store::write`].
+    /// or isn't UTF-8, is `manifest.needs_repair` and is never written. An edit of a missing
+    /// manifest that leaves it empty writes nothing, and returns an empty manifest and a
+    /// `Written` with an empty `sha256`. For `who`, as [`Store::write`].
     pub async fn edit_manifest(
         &self,
         rel: &WsPath,
@@ -1812,13 +1813,19 @@ impl Store {
 
     /// [`Store::edit_manifest`] without telling the sink (for an operation that reports its
     /// changes itself, in the ARCH-075 order). `None` kind: nothing changed, nothing written.
+    /// A manifest that isn't there and that `f` leaves empty (an edit of an asset trashed
+    /// meanwhile) is `None` too: no file and no folder is made, and the `Written` has an empty
+    /// `sha256` and a zero identity.
     pub(crate) async fn edit_manifest_quiet(
         &self,
         rel: &WsPath,
         f: &(dyn Fn(&mut Manifest) -> Result<(), StoreError> + Send + Sync),
         who: Writer,
     ) -> Result<(Manifest, Written, Option<ChangeKind>), StoreError> {
-        self.edit_with(rel, who, &|current| {
+        let empty = Manifest::parse("{}").expect("an empty object parses").0;
+        let gone = std::sync::atomic::AtomicBool::new(false);
+        let edit: &EditFn<'_, Manifest> = &|current| {
+            gone.store(false, Ordering::SeqCst);
             let mut manifest = match current {
                 None => Manifest::parse("{}").expect("an empty object parses").0,
                 Some(bytes) => {
@@ -1834,9 +1841,30 @@ impl Store {
                 }
             };
             f(&mut manifest)?;
+            if current.is_none() && manifest == empty {
+                // Stops `edit_with` before its write; answered below.
+                gone.store(true, Ordering::SeqCst);
+                return Err(StoreError::NeedsRepair(rel.clone()));
+            }
             Ok((manifest.to_text().into_bytes(), manifest))
-        })
-        .await
+        };
+        let edited = self.edit_with(rel, who, edit).await;
+        if edited.is_err() && gone.load(Ordering::SeqCst) {
+            let nothing = Written {
+                path: rel.clone(),
+                sha256: String::new(),
+                identity: FileIdentity {
+                    volume_serial: 0,
+                    file_id: None,
+                    size: 0,
+                    last_write: 0,
+                    change_time: None,
+                    attributes: 0,
+                },
+            };
+            return Ok((empty, nothing, None));
+        }
+        edited
     }
 
     /// [`Store::edit_yaml`] without telling the sink.

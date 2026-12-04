@@ -236,9 +236,9 @@ projects/**/*.GZ filter=lfs diff=lfs merge=lfs -text
 /// `sh` script whose line 1 is `#!/bin/sh` (Git for Windows runs an extensionless hook only
 /// when it starts with `#!`) and whose line 2 is the marker [`PRE_COMMIT_MARKER`]. It judges
 /// the staged object's size, never the attributes, with one git process for all the staged
-/// paths (plan 4b audit, 2026-11-29): `git diff --cached --raw -z` lists each added or
-/// modified entry's mode, object and path; GNU `sed -z` turns them into `<object> <mode>
-/// <path>` records, leaving out submodules (gitlinks, mode `160000`, which have no blob here);
+/// paths (plan 4b audit, 2026-11-29): `git diff --cached --raw -z` lists each added,
+/// modified or type-changed entry's mode, object and path; GNU `sed -z` turns them into
+/// `<object> <mode> <path>` records, leaving out submodules (gitlinks, mode `160000`, which have no blob here);
 /// one `git cat-file -Z --batch-check` sizes them all; and one `sh` per `xargs -0 -r` batch
 /// judges the sizes, so a commit that only deletes judges nothing. Each step writes a file in
 /// the `.git` folder first, so any failing step stops the commit (POSIX `sh` has no
@@ -280,14 +280,14 @@ raw="$gitdir/lilith-pre-commit.$$.raw.tmp"
 staged="$gitdir/lilith-pre-commit.$$.staged.tmp"
 sizes="$gitdir/lilith-pre-commit.$$.sizes.tmp"
 trap 'rm -f "$raw" "$staged" "$sizes"' EXIT
-# Each staged added or modified entry (a renamed file counts as added) with its mode, object
-# and path, NUL-separated. Every step writes a file first, so a failing one stops the commit
-# (sh has no pipefail).
-git diff --cached --raw -z --no-abbrev --no-renames --diff-filter=AM >"$raw" ||
+# Each staged added, modified or type-changed entry (a renamed file counts as added, a link
+# replaced by a file as type-changed) with its mode, object and path, NUL-separated. Every step
+# writes a file first, so a failing one stops the commit (sh has no pipefail).
+git diff --cached --raw -z --no-abbrev --no-renames --diff-filter=AMT >"$raw" ||
   stop "couldn't list the staged files (git diff --cached failed)"
 # One "<object> <mode> <path>" record per entry. A submodule (a gitlink, mode 160000) stages a
 # commit of another repository, not a blob, so it is left out.
-sed -z 'N;s/^:[0-7]* \([0-7]*\) [0-9a-f]* \([0-9a-f]*\) [AM]\x00/\2 \1 /;/^[0-9a-f]* 160000 /d' "$raw" >"$staged" ||
+sed -z 'N;s/^:[0-7]* \([0-7]*\) [0-9a-f]* \([0-9a-f]*\) [AMT]\x00/\2 \1 /;/^[0-9a-f]* 160000 /d' "$raw" >"$staged" ||
   stop "couldn't read the staged list (sed failed)"
 # One git process sizes them all: "<size> <mode> <path>", or "<object> missing".
 git cat-file -Z --batch-check='%(objectsize) %(rest)' <"$staged" >"$sizes" ||
