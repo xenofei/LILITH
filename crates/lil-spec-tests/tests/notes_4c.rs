@@ -121,7 +121,8 @@ fn notes_changed(c: &mut impl Caller, asset_topic: &str) -> (Value, Value) {
         let left = deadline.saturating_duration_since(Instant::now());
         let event = c.next_event(left).unwrap_or_else(|| {
             panic!(
-                "no notes_changed on both topics within {DEADLINE:?}; got {on_asset:?} and                  {on_project:?}"
+                "no notes_changed on both topics within {DEADLINE:?}; got {on_asset:?} and \
+                 {on_project:?}"
             )
         });
         if event["kind"] != "event" || event["data"]["kind"] != "notes_changed" {
