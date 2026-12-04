@@ -89,6 +89,19 @@ long distance(POINT a, POINT b)
     return std::max(std::abs(a.x - b.x), std::abs(a.y - b.y));
 }
 
+// Ends this driver's press. When the cursor is no longer where the drive put it (someone moved the
+// mouse), the drag is cancelled first with Escape into the spike's own window, so that nothing is
+// dropped under the cursor.
+void endPress(POINT expected)
+{
+    POINT c{};
+    if (s_pressed.load() && (!GetCursorPos(&c) || distance(c, expected) > 8)) {
+        escapeIfOurs();
+        sleepMs(30);
+    }
+    releaseOwn();
+}
+
 bool rootIs(POINT p, HWND own)
 {
     const HWND under = WindowFromPoint(p);
@@ -180,12 +193,12 @@ bool DragDriver::drive(QObject *window, QPointF from, QPointF to, int hoverMs)
             sleepMs(15);
             POINT c{};
             if (!GetCursorPos(&c) || distance(c, p) > 8) {
-                releaseOwn();
+                endPress(p);
                 return report(QStringLiteral("aborted: the cursor left the injected path (someone moved the mouse?)"));
             }
         }
         sleepMs(hoverMs);
-        releaseOwn();
+        endPress(b);
         report(QStringLiteral("done"));
     });
     return true;

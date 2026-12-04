@@ -212,7 +212,7 @@ if ($Drag) {
         exit $(if ($a.drags_run -eq 3 -and $a.drops_received -eq 3) { 0 } else { 1 })
     } finally {
         # Invoke-Spike has already stopped the program's process tree.
-        if ($programStarted) { Clear-LeftButton }
+        if ($programStarted) { try { Clear-LeftButton } catch { Write-Host "S0.5: the left-button check failed: $_" } }
         if ($popup) { Set-Content -Path $stateFile -Value 'done' -ErrorAction SilentlyContinue }   # the pop-up shows Done
         if (-not $KeepThumbs) { Remove-Item -Recurse -Force $dragDir -ErrorAction SilentlyContinue }
     }
