@@ -62,6 +62,8 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Status log | An asset's newest 50 status changes, with who made each. | history (alone: version history is another thing) | CORE-156 |
 | Trust record | Whether a file brought in from outside is still untrusted, and where it came from. | taint (alone), quarantine | ARCH-060 |
 | Pick log | The machine-local record of your picks, rejects and sign-offs in Review. | history, ratings log | CORE-176 |
+| Region note | A short text about a point or a rectangle on a picture, or about the whole file; open or resolved. | comment, annotation | CORE-180, APP-165 |
+| Note pin | The numbered circle a region note shows on the picture. | pin (alone: a pinned candidate is another thing), marker | APP-165 |
 | Renderer | The core's drawer of thumbnails for one media kind, with an id and version. | decoder, previewer | APP-038 |
 
 ## Tools, callers and safety
