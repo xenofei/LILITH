@@ -1,0 +1,137 @@
+// A colour label (APP-143, APP-156): a dot for none and one for each of the five labels, red,
+// yellow, green, blue and purple, in Theme's label colours. Role SpinBox, named "<label>: <value>",
+// one tab stop. Right or Down moves to the next of none and the five labels, Left or Up to the
+// previous, round the six; a click on a dot chooses it. `value` is "" (none) or a label's name; a
+// change the user makes sets it and emits `labelled(value)`, which the owner writes.
+import QtQuick
+import Lilith.UiKit
+import "../core/CoreGate.js" as CoreGate
+
+Item {
+    id: control
+
+    // Disabled unless the core is ready, whatever `enabled` says: the rule and how its core is
+    // found are in CoreGate.js. Later panels mark their actions with this.
+    property bool requiresCore: false
+    property var core: null
+    // A binding of its own, not the default `true`. `enabled` reads the effective value, so a gate
+    // that takes over under a disabled parent would otherwise save `false` as this control's own,
+    // and restore it for good. It must read a property: one with no dependency doesn't survive.
+    enabled: control.requiresCore || true
+
+    Binding {
+        target: control
+        property: "enabled"
+        when: control.requiresCore && !CoreGate.ready(control)
+        value: false
+        restoreMode: Binding.RestoreBindingOrValue
+    }
+
+    // The five labels, in order.
+    readonly property var labels: ["red", "yellow", "green", "blue", "purple"]
+    // "" for none, else one of `labels`.
+    property string value: ""
+    // What is labelled, as a screen reader says it.
+    property string label: "Label"
+
+    signal labelled(string value)
+
+    function colourOf(name) {
+        return name === "red" ? Theme.labelRed
+             : name === "yellow" ? Theme.labelYellow
+             : name === "green" ? Theme.labelGreen
+             : name === "blue" ? Theme.labelBlue
+             : name === "purple" ? Theme.labelPurple : "transparent"
+    }
+
+    function choose(name) {
+        if (name === value)
+            return
+        value = name
+        labelled(name)
+    }
+
+    // One step through none and the five labels, round.
+    function step(by) {
+        const all = [""].concat(labels)
+        const i = Math.max(0, all.indexOf(value))
+        choose(all[(i + by + all.length) % all.length])
+    }
+
+    implicitWidth: row.implicitWidth + 2 * Theme.focusWidth + Theme.spacing / 2
+    implicitHeight: row.implicitHeight + 2 * Theme.focusWidth + Theme.spacing / 2
+    activeFocusOnTab: true
+
+    Accessible.role: Accessible.SpinBox
+    Accessible.name: label + ": " + (value === "" ? "none" : value)
+    Accessible.focusable: true
+
+    Keys.onPressed: event => {
+        if (event.key === Qt.Key_Right || event.key === Qt.Key_Down)
+            step(1)
+        else if (event.key === Qt.Key_Left || event.key === Qt.Key_Up)
+            step(-1)
+        else
+            return
+        event.accepted = true
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        radius: Theme.radius
+        color: "transparent"
+        border.color: Theme.focus
+        border.width: control.activeFocus ? Theme.focusWidth : 0
+    }
+
+    Row {
+        id: row
+        anchors.centerIn: parent
+        spacing: Theme.spacing / 2
+        opacity: control.enabled ? 1 : 0.6
+
+        Repeater {
+            model: [""].concat(control.labels)
+
+            // A dot, ringed when it is the chosen one; none is an empty ring crossed out.
+            Rectangle {
+                id: dot
+                required property string modelData
+                readonly property bool chosen: control.value === modelData
+                width: Theme.fontSize + Theme.spacing / 2
+                height: width
+                radius: width / 2
+                color: Theme.surface
+                border.color: chosen ? Theme.text : "transparent"
+                border.width: Theme.focusWidth
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: parent.width - 2 * Theme.focusWidth - Theme.spacing / 4
+                    height: width
+                    radius: width / 2
+                    color: control.colourOf(dot.modelData)
+                    border.color: Theme.textMuted
+                    border.width: dot.modelData === "" ? 1 : 0
+                }
+
+                Rectangle {
+                    visible: dot.modelData === ""
+                    anchors.centerIn: parent
+                    width: parent.width - 2 * Theme.focusWidth
+                    height: 1
+                    rotation: -45
+                    color: Theme.textMuted
+                }
+
+                TapHandler {
+                    enabled: control.enabled
+                    onTapped: {
+                        control.forceActiveFocus(Qt.MouseFocusReason)
+                        control.choose(dot.modelData)
+                    }
+                }
+            }
+        }
+    }
+}

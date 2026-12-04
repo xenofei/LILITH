@@ -1,6 +1,7 @@
 // The suite's theme (singleton): dark, built from design tokens (APP-012). A light theme comes
 // later. tst_theme checks the contrast: `text` and `textMuted` at least 4.5:1 on `bg`, `surface`
-// and `surfaceRaised`, `focus` at least 3:1 (WCAG 2.2).
+// and `surfaceRaised`, `focus` at least 3:1, and the five label colours at least 3:1 on `surface`
+// (WCAG 2.2).
 pragma Singleton
 import QtQuick
 
@@ -19,6 +20,12 @@ QtObject {
     readonly property color ok: "#9ece6a"
     // The keyboard focus ring.
     readonly property color focus: "#7dcfff"
+    // The five colour labels (APP-143), as LLabelDots draws them: at least 3:1 on `surface`.
+    readonly property color labelRed: "#e8615a"
+    readonly property color labelYellow: "#e5c04b"
+    readonly property color labelGreen: "#6cc070"
+    readonly property color labelBlue: "#5b9cf0"
+    readonly property color labelPurple: "#b083f0"
 
     // Deprecated aliases of `bg` and `surface`, kept until the tasks that still use them have
     // merged.
@@ -35,6 +42,10 @@ QtObject {
     readonly property int radius: 4
     readonly property int fontSize: 13
     readonly property int focusWidth: 2
+    // The thumbnail tiers in pixels, before the display scale (APP-038), and the gap between
+    // tiles in a grid.
+    readonly property var tileSizes: [96, 160, 256, 384, 512]
+    readonly property int tileGap: 8
 
     // The application palette built from the tokens (LilShim.applyPalette): what Qt and
     // KDDockWidgets colour from the system palette follows the theme.

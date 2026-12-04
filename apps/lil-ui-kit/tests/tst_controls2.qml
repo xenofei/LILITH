@@ -1,0 +1,525 @@
+// The controls the browse and review panels need (APP-156): each works from the keyboard, has a
+// role and a name and a place in the tab chain (A11yWalk), a writer is disabled while the core
+// isn't ready (APP-034), a popup gives the focus back when it closes, a menu opens as a context
+// menu, KindIcon has a glyph for every media kind (Appendix H), and every text they show is plain
+// text.
+import QtQuick
+import QtQuick.Templates as T
+import QtTest
+import Lilith.Shim
+import Lilith.UiKit
+
+TestCase {
+    id: tc
+    name: "Controls2"
+    when: windowShown
+    width: 640
+    height: 480
+
+    A11yWalk { id: walk }
+
+    Component {
+        id: fakeComponent
+        FakeCore {}
+    }
+
+    // Every control, in a visible window of its own, which takes the keyboard.
+    Component {
+        id: page
+        Window {
+            id: win
+            width: 900
+            height: 760
+            visible: true
+            color: Theme.surface
+            property var core: null
+            property alias column: column
+            property alias checkBox: checkBox
+            property alias slider: slider
+            property alias combo: combo
+            property alias tabs: tabs
+            property alias chip: chip
+            property alias stars: stars
+            property alias dots: dots
+            property alias section: section
+            property alias inSection: inSection
+            property alias split: split
+            property alias firstPane: firstPane
+            property alias kindIcon: kindIcon
+            property alias opener: opener
+            property alias tile: tile
+            property alias popover: popover
+            property alias inPopover: inPopover
+            property alias menu: menu
+            property alias copyItem: copyItem
+            property alias revealItem: revealItem
+            property int clicked: 0
+            property int removed: 0
+            property int rated: 0
+            property int labelled: 0
+            property int copied: 0
+            property int revealed: 0
+
+            Column {
+                id: column
+                // The controls' core (CoreGate.js), as a panel holds one.
+                property var core: win.core
+                x: 8
+                y: 8
+                spacing: 6
+
+                LCheckBox { id: checkBox; requiresCore: true; text: "Show every take" }
+                LSlider { id: slider; requiresCore: true; label: "Thumbnail size"; stops: Theme.tileSizes; value: 160; width: 260 }
+                LComboBox { id: combo; requiresCore: true; label: "Sort by"; model: ["Name", "Date", "Rating"] }
+                LTabs { id: tabs; label: "Inspector"; titles: ["Info", "Versions", "Notes", "Links"] }
+                LChip {
+                    id: chip
+                    requiresCore: true
+                    text: "portrait"
+                    onClicked: win.clicked++
+                    onRemoveRequested: win.removed++
+                }
+                LStars { id: stars; requiresCore: true; value: 2; onRated: win.rated++ }
+                LLabelDots { id: dots; requiresCore: true; onLabelled: win.labelled++ }
+                LSection {
+                    id: section
+                    title: "Generation"
+                    width: 300
+                    LCheckBox { id: inSection; text: "Show the seed" }
+                }
+                LSplit {
+                    id: split
+                    width: 400
+                    height: 60
+                    handleName: "Resize the folders"
+                    Rectangle { id: firstPane; T.SplitView.preferredWidth: 150; color: Theme.bg }
+                    Rectangle { T.SplitView.fillWidth: true; color: Theme.surfaceRaised }
+                }
+                KindIcon { id: kindIcon; kind: "image" }
+                LButton { id: opener; text: "Filters"; onClicked: popover.opened ? popover.close() : popover.open() }
+                // A tile that holds a context menu.
+                Rectangle {
+                    id: tile
+                    width: 96
+                    height: 40
+                    color: activeFocus ? Theme.focus : Theme.surfaceRaised
+                    activeFocusOnTab: true
+                    Accessible.role: Accessible.ListItem
+                    Accessible.name: "Paper crane"
+                }
+            }
+
+            LPopover {
+                id: popover
+                anchorItem: opener
+                title: "Filters"
+                core: win.core
+                Column {
+                    LCheckBox { id: inPopover; requiresCore: true; text: "Picks only" }
+                    LCheckBox { text: "Rejects hidden" }
+                }
+            }
+
+            LMenu {
+                id: menu
+                title: "Take"
+                core: win.core
+                contextTarget: tile
+                LMenuItem { id: copyItem; requiresCore: true; text: "Copy"; onTriggered: win.copied++ }
+                LMenuItem { id: revealItem; text: "Show in folder"; onTriggered: win.revealed++ }
+            }
+        }
+    }
+
+    function makePage(core) {
+        const p = createTemporaryObject(page, tc, {core: core || createTemporaryObject(fakeComponent, tc)})
+        p.requestActivate()
+        tryVerify(() => p.active, 5000, "the page window is active")
+        return p
+    }
+
+    function focusOn(item) {
+        item.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => item.activeFocus, 2000, "the focus is on " + item)
+    }
+
+    function test_check_box_keyboard() { // spec: APP-156
+        const p = makePage()
+        focusOn(p.checkBox)
+        for (const key of [Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter]) {
+            const was = p.checkBox.checked
+            keyClick(key)
+            compare(p.checkBox.checked, !was, "the check box flips with key " + key)
+        }
+    }
+
+    function test_slider_keyboard() { // spec: APP-156, APP-038
+        const p = makePage()
+        compare(p.slider.from, 96)
+        compare(p.slider.to, 512)
+        focusOn(p.slider)
+        let moves = 0
+        p.slider.moved.connect(() => moves++)
+        const steps = [[Qt.Key_Right, 256], [Qt.Key_Right, 384], [Qt.Key_Left, 256], [Qt.Key_Up, 384],
+                       [Qt.Key_Down, 256], [Qt.Key_End, 512], [Qt.Key_Right, 512], [Qt.Key_Home, 96],
+                       [Qt.Key_Left, 96]]
+        for (const [key, want] of steps) {
+            keyClick(key)
+            compare(p.slider.value, want, "key " + key + " steps to the stop " + want)
+        }
+        compare(moves, 7, "a change from the keyboard is a move; none at an end")
+        // A click between two stops lands on the nearer one: 300 is nearer 256 than 384.
+        const s = p.slider
+        const x = s.leftPadding + s.handle.width / 2 + (300 - 96) / (512 - 96) * (s.availableWidth - s.handle.width)
+        mouseClick(s, x, s.height / 2)
+        compare(s.value, 256, "a click lands on the nearest stop")
+    }
+
+    function test_combo_box_keyboard() { // spec: APP-156
+        const p = makePage()
+        focusOn(p.combo)
+        let activated = []
+        p.combo.activated.connect(i => activated.push(i))
+        keyClick(Qt.Key_Down)
+        compare(p.combo.currentIndex, 1, "Down chooses the next entry")
+        keyClick(Qt.Key_Up)
+        compare(p.combo.currentIndex, 0, "Up the previous one")
+        keyClick(Qt.Key_Space)
+        tryVerify(() => p.combo.popup.opened, 2000, "Space opens the list")
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => !p.combo.popup.visible, 2000, "Return chooses and closes the list")
+        compare(p.combo.currentIndex, 2)
+        compare(p.combo.displayText, "Rating")
+        tryVerify(() => p.combo.activeFocus, 2000, "the focus is back on the box")
+        keyClick(Qt.Key_Space)
+        tryVerify(() => p.combo.popup.opened, 2000)
+        keyClick(Qt.Key_Up)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !p.combo.popup.visible, 2000, "Escape closes the list")
+        compare(p.combo.currentIndex, 2, "without a choice")
+        tryVerify(() => p.combo.activeFocus, 2000, "and gives the focus back")
+        compare(activated, [1, 0, 2])
+    }
+
+    function test_tabs_keyboard() { // spec: APP-156
+        const p = makePage()
+        compare(p.tabs.count, 4)
+        focusOn(p.tabs.itemAt(0))
+        const steps = [[Qt.Key_Right, 1], [Qt.Key_Right, 2], [Qt.Key_Left, 1], [Qt.Key_End, 3],
+                       [Qt.Key_Right, 3], [Qt.Key_Home, 0], [Qt.Key_Left, 0]]
+        for (const [key, want] of steps) {
+            keyClick(key)
+            compare(p.tabs.currentIndex, want, "key " + key + " shows the tab " + want)
+            tryVerify(() => p.tabs.itemAt(want).activeFocus, 2000, "and focuses it")
+        }
+        // Tab moves on to the next tab, which Space shows.
+        keyClick(Qt.Key_Tab)
+        tryVerify(() => p.tabs.itemAt(1).activeFocus, 2000)
+        compare(p.tabs.currentIndex, 0)
+        keyClick(Qt.Key_Space)
+        compare(p.tabs.currentIndex, 1, "Space shows the focused tab")
+    }
+
+    function test_chip_keyboard() { // spec: APP-156
+        const p = makePage()
+        focusOn(p.chip)
+        keyClick(Qt.Key_Delete)
+        compare(p.removed, 1, "Delete asks to remove it")
+        keyClick(Qt.Key_Backspace)
+        compare(p.removed, 2, "so does Backspace")
+        for (const key of [Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter])
+            keyClick(key)
+        compare(p.clicked, 3, "Space, Return and Enter press it")
+        compare(p.removed, 2)
+        p.chip.removable = false
+        keyClick(Qt.Key_Delete)
+        compare(p.removed, 2, "a chip that isn't removable stays")
+    }
+
+    function test_stars_keyboard() { // spec: APP-143, APP-156
+        const p = makePage()
+        focusOn(p.stars)
+        const steps = [[Qt.Key_Right, 3], [Qt.Key_Up, 4], [Qt.Key_Right, 5], [Qt.Key_Right, 5],
+                       [Qt.Key_Left, 4], [Qt.Key_Down, 3], [Qt.Key_0, 0], [Qt.Key_Left, 0],
+                       [Qt.Key_5, 5], [Qt.Key_1, 1], [Qt.Key_2, 2], [Qt.Key_3, 3], [Qt.Key_4, 4],
+                       [Qt.Key_6, 4], [Qt.Key_9, 4]]
+        for (const [key, want] of steps) {
+            keyClick(key)
+            compare(p.stars.value, want, "key " + key + " rates " + want)
+        }
+        compare(p.rated, 11, "each change is a rating; none at an end, none for 6 to 9")
+        compare(LilShim.accessibleOf(p.stars).name, "Rating, 4 of 5")
+    }
+
+    function test_label_dots_keyboard() { // spec: APP-143, APP-156
+        const p = makePage()
+        focusOn(p.dots)
+        compare(p.dots.value, "")
+        for (const want of ["red", "yellow", "green", "blue", "purple", ""]) {
+            keyClick(Qt.Key_Right)
+            compare(p.dots.value, want, "Right moves on to " + (want || "none"))
+        }
+        keyClick(Qt.Key_Left)
+        compare(p.dots.value, "purple", "Left goes back round")
+        keyClick(Qt.Key_Down)
+        compare(p.dots.value, "", "Down moves on")
+        keyClick(Qt.Key_Up)
+        compare(p.dots.value, "purple", "Up goes back")
+        compare(p.labelled, 9)
+        compare(LilShim.accessibleOf(p.dots).name, "Label: purple")
+    }
+
+    function test_section_keyboard() { // spec: APP-156
+        const p = makePage()
+        focusOn(p.section.header)
+        verify(p.section.expanded)
+        verify(p.inSection.visible, "an expanded section shows its content")
+        keyClick(Qt.Key_Enter)
+        verify(!p.section.expanded, "Enter folds it")
+        verify(!p.inSection.visible, "and hides its content")
+        keyClick(Qt.Key_Return)
+        verify(p.section.expanded, "Return unfolds it")
+        keyClick(Qt.Key_Space)
+        verify(!p.section.expanded, "so does Space")
+        keyClick(Qt.Key_Space)
+        verify(p.section.expanded)
+    }
+
+    function splitHandle(split) {
+        for (let i = 0; i < split.children.length; ++i) {
+            const found = (function find(item) {
+                if (item.objectName === "splitHandle")
+                    return item
+                for (let j = 0; j < item.children.length; ++j) {
+                    const f = find(item.children[j])
+                    if (f)
+                        return f
+                }
+                return null
+            })(split.children[i])
+            if (found)
+                return found
+        }
+        return null
+    }
+
+    function test_split_keyboard() { // spec: APP-156
+        const p = makePage()
+        const handle = splitHandle(p.split)
+        verify(handle, "the split has a handle")
+        compare(p.firstPane.width, 150)
+        focusOn(handle)
+        keyClick(Qt.Key_Right)
+        tryCompare(p.firstPane, "width", 150 + p.split.keyStep)
+        keyClick(Qt.Key_Left)
+        keyClick(Qt.Key_Left)
+        tryCompare(p.firstPane, "width", 150 - p.split.keyStep)
+    }
+
+    function test_popover_returns_focus_on_escape() { // spec: APP-156
+        const p = makePage()
+        focusOn(p.opener)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => p.popover.opened, 2000, "the anchor's button opens it")
+        tryVerify(() => p.inPopover.activeFocus, 2000, "its first control takes the focus")
+        verify(p.popover.y >= p.opener.height, "below its anchor")
+        compare(LilShim.accessibleOf(p.popover.contentItem.parent).role, Accessible.Dialog)
+        compare(LilShim.accessibleOf(p.popover.contentItem.parent).name, "Filters", "the popover is named")
+        keyClick(Qt.Key_Tab)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !p.popover.visible, 2000, "Escape closes it")
+        tryVerify(() => p.opener.activeFocus, 2000, "and the focus is back on its anchor")
+        verify(p.opener.visualFocus, "with the ring, as the keyboard left it")
+
+        // Open again and closed by its anchor's own click.
+        keyClick(Qt.Key_Space)
+        tryVerify(() => p.popover.opened, 2000)
+        mouseClick(p.opener)
+        tryVerify(() => !p.popover.visible, 2000, "its anchor closes it")
+        tryVerify(() => p.opener.activeFocus, 2000)
+    }
+
+    function test_menu_as_context_menu() { // spec: APP-156
+        const p = makePage()
+        focusOn(p.tile)
+        // A right click on the tile opens its menu there.
+        mouseClick(p.tile, 20, 20, Qt.RightButton)
+        tryVerify(() => p.menu.opened, 2000, "a right click opens the context menu")
+        compare(LilShim.accessibleOf(p.menu.contentItem.parent).role, Accessible.PopupMenu)
+        compare(LilShim.accessibleOf(p.menu.contentItem.parent).name, "Take", "the menu is named")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !p.menu.visible, 2000, "Escape closes it")
+        tryVerify(() => p.tile.activeFocus, 2000, "and the focus is back on the tile")
+
+        // The Menu key opens it from the keyboard; Down and Return trigger an entry.
+        keyClick(Qt.Key_Menu)
+        tryVerify(() => p.menu.opened, 2000, "the Menu key opens it")
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => !p.menu.visible, 2000, "triggering an entry closes it")
+        compare(p.revealed, 1, "the second entry was triggered")
+        compare(p.copied, 0)
+        tryVerify(() => p.tile.activeFocus, 2000, "and the focus is back on the tile")
+        verify(p.tile.T.ContextMenu.menu === p.menu, "the tile holds the menu")
+
+        // So does Shift+F10; Return triggers the first entry.
+        keyClick(Qt.Key_F10, Qt.ShiftModifier)
+        tryVerify(() => p.menu.opened, 2000, "Shift+F10 opens it")
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => !p.menu.visible, 2000)
+        compare(p.copied, 1, "the first entry was triggered")
+        tryVerify(() => p.tile.activeFocus, 2000, "and the focus is back on the tile")
+
+        // Another target takes the menu over; the tile lets it go.
+        p.menu.contextTarget = p.opener
+        verify(p.tile.T.ContextMenu.menu === null, "the tile no longer opens it")
+        verify(p.opener.T.ContextMenu.menu === p.menu)
+        keyClick(Qt.Key_Menu)
+        wait(100)
+        verify(!p.menu.visible, "the Menu key on the tile no longer opens it")
+    }
+
+    function test_requires_core_disables_writers() { // spec: APP-034, APP-156
+        const core = createTemporaryObject(fakeComponent, tc)
+        const p = makePage(core)
+        const writers = [p.checkBox, p.slider, p.combo, p.chip, p.stars, p.dots, p.inPopover, p.copyItem]
+        for (const c of writers)
+            verify(c.enabled, "ready: " + c)
+        verify(p.revealItem.enabled && p.tabs.enabled, "unmarked controls")
+
+        core.connection = "reconnecting"
+        for (const c of writers)
+            verify(!c.enabled, "not ready: " + c)
+        verify(p.revealItem.enabled, "an unmarked entry doesn't care")
+
+        // A disabled writer ignores the keyboard.
+        const rating = p.stars.value
+        p.stars.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_5)
+        compare(p.stars.value, rating, "no rating while the core is away")
+
+        core.connection = "ready"
+        for (const c of writers)
+            verify(c.enabled, "back: " + c)
+    }
+
+    Component {
+        id: orphanPage
+        Window {
+            visible: true
+            property alias stars: orphanStars
+            property alias dots: orphanDots
+            property alias chip: orphanChip
+            Column {
+                LStars { id: orphanStars; requiresCore: true }
+                LLabelDots { id: orphanDots; requiresCore: true }
+                LChip { id: orphanChip; requiresCore: true; text: "x" }
+            }
+        }
+    }
+
+    function test_requires_core_with_no_core_to_ask_stays_disabled() { // spec: APP-034
+        const w = createTemporaryObject(orphanPage, tc)
+        for (const c of [w.stars, w.dots, w.chip])
+            verify(!c.enabled, "fails closed: " + c)
+    }
+
+    function test_kind_icon_has_a_glyph_for_every_media_kind() { // spec: APP-038
+        const p = makePage()
+        const icon = p.kindIcon
+        const kinds = ["image", "video", "audio", "model_3d", "document", "text", "archive", "font", "other"]
+        const glyphs = []
+        const names = []
+        for (const kind of kinds) {
+            icon.kind = kind
+            verify(icon.glyph !== "", kind + " has a glyph")
+            verify(glyphs.indexOf(icon.glyph) < 0, kind + "'s glyph is its own: " + icon.glyph)
+            glyphs.push(icon.glyph)
+            const a = LilShim.accessibleOf(icon)
+            compare(a.role, Accessible.Graphic, kind)
+            verify(a.name !== "" && names.indexOf(a.name) < 0, kind + " has a name of its own: " + a.name)
+            names.push(a.name)
+        }
+        for (const unknown of ["hologram", "toString", ""]) {
+            icon.kind = unknown
+            compare(icon.glyph, glyphs[kinds.indexOf("other")], "a kind it doesn't know shows other's glyph: " + unknown)
+        }
+    }
+
+    function test_a11y_walk_is_clean() { // spec: APP-156
+        const p = makePage()
+        compare(walk.report(p.column), [])
+        verify(walk.interactiveCount(p.column) >= 14, "the walk saw the controls: " + walk.interactiveCount(p.column))
+
+        // The open popover's controls too.
+        p.popover.open()
+        tryVerify(() => p.popover.opened, 2000)
+        compare(walk.report(p.popover.contentItem), [])
+        verify(walk.interactiveCount(p.popover.contentItem) >= 2)
+        p.popover.close()
+    }
+
+    // Markup that names, tags and other workspace text may hold: a bold tag and an image whose load
+    // the test runner's network access manager would count.
+    readonly property string markup: '<b>x</b><img src="http://127.0.0.1:9/probe.png" width="40" height="40">'
+
+    Component {
+        id: markupPage
+        Window {
+            visible: true
+            width: 600
+            height: 400
+            property alias checkBox: checkBox
+            property alias combo: combo
+            property alias tabs: tabs
+            property alias chip: chip
+            property alias section: section
+            property alias menu: menu
+            Column {
+                LCheckBox { id: checkBox; text: tc.markup }
+                LComboBox { id: combo; label: "Probe"; model: [tc.markup] }
+                LTabs { id: tabs; titles: [tc.markup] }
+                LChip { id: chip; text: tc.markup }
+                LSection { id: section; title: tc.markup; width: 400 }
+            }
+            LMenu {
+                id: menu
+                LMenuItem { text: tc.markup }
+            }
+        }
+    }
+
+    function textShowing(item, want) {
+        for (let i = 0; i < item.children.length; ++i) {
+            const c = item.children[i]
+            if (c.text === want && c.textFormat !== undefined && c.contentWidth !== undefined)
+                return c
+            const found = textShowing(c, want)
+            if (found)
+                return found
+        }
+        if (item.contentItem && item.contentItem.text === want)
+            return item.contentItem
+        return null
+    }
+
+    function test_markup_shows_as_written_and_loads_nothing() { // spec: APP-156, AI-222
+        const before = TestFiles.networkRequests()
+        const p = createTemporaryObject(markupPage, tc)
+        p.menu.open()
+        tryVerify(() => p.menu.opened, 2000)
+        const shown = {checkBox: p.checkBox, combo: p.combo, tab: p.tabs.itemAt(0), chip: p.chip,
+                       section: p.section, menuItem: p.menu.itemAt(0)}
+        for (const name in shown) {
+            const text = textShowing(shown[name], markup)
+            verify(text, name + " shows the markup's text")
+            compare(text.textFormat, Text.PlainText, name + " shows plain text")
+        }
+        wait(500)
+        compare(TestFiles.networkRequests(), before, "no control loaded the <img>")
+    }
+}

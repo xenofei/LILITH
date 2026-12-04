@@ -1,0 +1,71 @@
+// An entry of an LMenu (APP-156): role MenuItem (the template's), its text as its accessible name;
+// the menu moves to it with Up and Down, and Enter, Return or Space triggers it (`triggered()`, the
+// template's). A checkable entry shows a check mark. Its core is its menu's (LMenu's `core`).
+import QtQuick
+import QtQuick.Templates as T
+import Lilith.UiKit
+import "../core/CoreGate.js" as CoreGate
+
+T.MenuItem {
+    id: control
+
+    // Disabled unless the core is ready, whatever `enabled` says: the rule and how its core is
+    // found are in CoreGate.js. Later panels mark their actions with this.
+    property bool requiresCore: false
+    property var core: null
+    // A binding of its own, not the default `true`. `enabled` reads the effective value, so a gate
+    // that takes over under a disabled parent would otherwise save `false` as this control's own,
+    // and restore it for good. It must read a property: one with no dependency doesn't survive.
+    enabled: control.requiresCore || true
+
+    Binding {
+        target: control
+        property: "enabled"
+        when: control.requiresCore && !CoreGate.ready(control)
+        value: false
+        restoreMode: Binding.RestoreBindingOrValue
+    }
+
+    implicitWidth: Math.max(implicitBackgroundWidth + leftInset + rightInset,
+                            implicitContentWidth + leftPadding + rightPadding)
+    implicitHeight: Math.max(implicitBackgroundHeight + topInset + bottomInset,
+                             implicitContentHeight + topPadding + bottomPadding,
+                             implicitIndicatorHeight + topPadding + bottomPadding)
+    padding: Theme.spacing / 2
+    leftPadding: Theme.spacing
+    rightPadding: Theme.spacing
+    spacing: Theme.spacing
+    font.pixelSize: Theme.fontSize
+    font.family: Theme.fontFamily
+
+    Accessible.name: text
+
+    indicator: Text {
+        x: control.leftPadding
+        y: control.topPadding + (control.availableHeight - height) / 2
+        visible: control.checkable && control.checked
+        text: "✓"
+        textFormat: Text.PlainText
+        color: Theme.text
+        font: control.font
+    }
+
+    contentItem: Text {
+        leftPadding: control.checkable ? control.indicator.width + control.spacing : 0
+        text: control.text
+        textFormat: Text.PlainText
+        font: control.font
+        color: control.enabled ? Theme.text : Theme.textMuted
+        elide: Text.ElideRight
+        verticalAlignment: Text.AlignVCenter
+    }
+
+    background: Rectangle {
+        implicitWidth: 25 * Theme.spacing
+        implicitHeight: 2 * Theme.fontSize + Theme.focusWidth
+        radius: Theme.radius
+        color: control.down ? Theme.bg : control.highlighted ? Theme.surfaceRaised : "transparent"
+        border.color: Theme.focus
+        border.width: control.highlighted && control.visualFocus ? Theme.focusWidth : 0
+    }
+}
