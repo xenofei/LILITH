@@ -1059,8 +1059,10 @@ TestCase {
         const bar = named(card, "dedicatedBar")
         compare(LilShim.accessibleOf(bar).role, Accessible.ProgressBar)
         compare(LilShim.accessibleOf(bar).name, "Dedicated GPU memory: 15.2 / 16 GiB")
-        // NVML's figure stays on the GPU card.
-        verifyShows(named(t.panel, "gpuCard"), "9.5 / 16 GiB", "GPU")
+        // One memory display: the GPU card's NVML Memory row gives way to the card.
+        const gpu = named(t.panel, "gpuCard")
+        verify(!valueRow(gpu, "Memory").visible, "no NVML Memory row beside the GPU memory card")
+        verify(!shows(gpu, "9.5 / 16 GiB"), JSON.stringify(texts(gpu)))
         compare(walk.report(t.panel), [])
 
         // The counters can't be read: the card goes, nothing is guessed.
@@ -1068,11 +1070,15 @@ TestCase {
             gpu: pdhGpu({memory: null})})})
         verify(!card.visible, "hidden when the counters can't be read")
         verify(!shows(t.panel, "Shared"), JSON.stringify(texts(t.panel)))
-        verifyShows(named(t.panel, "gpuCard"), "9.5 / 16 GiB", "GPU")
+        // NVML's Memory row is the memory again, so the figure is never lost.
+        verify(valueRow(gpu, "Memory").visible, "the NVML Memory row without the counters")
+        compare(valueRow(gpu, "Memory").value, "9.5 / 16 GiB")
+        compare(walk.report(t.panel), [])
         // Read again.
         t.fake.emit("telemetry", "event", {kind: "sample", snapshot: snapshot({ts: "2026-10-28T12:00:02.000Z",
             gpu: pdhGpu({memory: {dedicated_used_mib: 8192, shared_used_mib: 0}})})})
         verify(card.visible)
+        verify(!valueRow(gpu, "Memory").visible)
         compare(valueRow(card, "Dedicated").value, "8 / 16 GiB")
         compare(valueRow(card, "Shared").value, "0 GiB", "a measured nothing is 0")
         // No GPU at all: no card either.
@@ -1113,6 +1119,8 @@ TestCase {
         compare(valueRow(gpu, "Load").value, "63 % (NVML)")
         verify(!strip.visible, "no strip without the engine counters")
         compare(engineBars(t.panel).length, 0)
+        // The state where the counters can't be read passes the walk too.
+        compare(walk.report(t.panel), [])
     }
 
     function test_spill_alert_raise_and_clear() { // spec: APP-132

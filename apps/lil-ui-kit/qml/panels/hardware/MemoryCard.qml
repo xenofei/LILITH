@@ -1,8 +1,9 @@
 // The Hardware panel's GPU memory (APP-127; CORE-059, Appendix H): the adapter's dedicated memory
 // in use, of the card's total, with a bar, and the shared memory in use (system RAM the GPU holds,
 // where a job spills to when the card is full), from PDH's `GPU Adapter Memory`
-// (`Snapshot.gpu.memory`). Hidden, with no figure guessed, while those counters can't be read
-// (`memory` null) and when there is no GPU.
+// (`Snapshot.gpu.memory`). While shown it is the panel's one memory display: the GPU card hides its
+// NVML Memory row. Hidden, with no figure guessed, while those counters can't be read (`memory`
+// null; the GPU card's NVML row is the memory then) and when there is no GPU.
 import QtQuick
 import Lilith.UiKit
 import "HardwareFormat.js" as Format
@@ -22,7 +23,7 @@ LCard {
         width: parent.width
         spacing: 2
 
-        Figure {
+        ValueRow {
             label: "Dedicated"
             value: root.dedicatedText
         }
@@ -46,35 +47,9 @@ LCard {
             }
         }
 
-        Figure {
+        ValueRow {
             label: "Shared"
             value: root.memory ? Format.gib(root.memory.shared_used_mib) : ""
-        }
-    }
-
-    // A label and its value, as the panel's other cards show them.
-    component Figure: Item {
-        property string label
-        property string value
-        width: parent ? parent.width : 0
-        height: valueText.implicitHeight
-
-        Text {
-            width: parent.width - valueText.implicitWidth - Theme.spacing
-            text: parent.label
-            color: Theme.textMuted
-            font.pixelSize: Theme.fontSize
-            elide: Text.ElideRight
-            textFormat: Text.PlainText
-        }
-        Text {
-            id: valueText
-            anchors.right: parent.right
-            text: parent.value
-            color: Theme.text
-            font.pixelSize: Theme.fontSize
-            font.bold: true
-            textFormat: Text.PlainText
         }
     }
 }

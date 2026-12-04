@@ -23,9 +23,10 @@
 //   Rust).
 // - **GPU memory and engines** (APP-127, APP-132; CORE-059, Appendix H): the GPU card's Load is
 //   `headline_util`, the busiest engine's or NVML's, and says which; under it the per-engine load
-//   strip (EngineLoadStrip); beside it the dedicated and shared memory (MemoryCard). While PDH's
-//   counters can't be read (`memory` or `engines` null) their part is hidden, and so is the
-//   "Spilling to system RAM" alert.
+//   strip (EngineLoadStrip); beside it the dedicated and shared memory (MemoryCard), which is then
+//   the one memory display (the GPU card's NVML Memory row is hidden). While PDH's counters can't
+//   be read (`memory` or `engines` null) their part and the "Spilling to system RAM" alert are
+//   hidden, and the GPU card shows NVML's Memory row again.
 // - **No CPU temperature** (APP-128): Windows doesn't give it without a driver.
 // - A figure that isn't measured says so: "estimated" (the whole system always, and a part
 //   whose basis in `system_parts` is estimated), "unknown" (the whole system too, when nothing
@@ -476,8 +477,10 @@ Rectangle {
                             core: root.core
                             engines: root.gpu ? root.gpu.engines || null : null
                         }
+                        // NVML's figure, the fallback: while PDH's `memory` is read, the GPU memory
+                        // card beside this one is the memory display.
                         ValueRow {
-                            visible: !!root.gpu
+                            visible: !!root.gpu && !root.gpu.memory
                             label: "Memory"
                             value: root.gpu ? Format.gibOf(root.gpu.vram_used_mib, root.gpu.vram_total_mib) : ""
                         }
@@ -752,31 +755,5 @@ Rectangle {
         color: "transparent"
         border.color: Theme.focus
         border.width: Theme.focusWidth
-    }
-
-    // A label and its value in a card.
-    component ValueRow: Item {
-        property string label
-        property string value
-        width: parent ? parent.width : 0
-        height: valueText.implicitHeight
-
-        Text {
-            width: parent.width - valueText.implicitWidth - Theme.spacing
-            text: parent.label
-            color: Theme.textMuted
-            font.pixelSize: Theme.fontSize
-            elide: Text.ElideRight
-            textFormat: Text.PlainText
-        }
-        Text {
-            id: valueText
-            anchors.right: parent.right
-            text: parent.value
-            color: Theme.text
-            font.pixelSize: Theme.fontSize
-            font.bold: true
-            textFormat: Text.PlainText
-        }
     }
 }

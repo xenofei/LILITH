@@ -804,6 +804,8 @@ TestCase {
         compare(panel.projectsCard.rows.count, 2)
         verify(Qt.colorEqual(panel.projectsCard.rows.itemAt(0).color, Theme.textMuted))
         verify(Qt.colorEqual(panel.statusCounts.countsLabel.color, Theme.textMuted))
+        // And what is drawn: a link's text.
+        verify(Qt.colorEqual(panel.statusCounts.links.itemAt(0).contentItem.color, Theme.textMuted))
         verify(Qt.colorEqual(panel.recentAssets.rows.itemAt(0).color, Theme.textMuted))
         tryVerify(() => !!panel.openJobs.view.itemAtIndex(0))
         verify(Qt.colorEqual(panel.openJobs.view.itemAtIndex(0).color, Theme.textMuted))
@@ -816,6 +818,7 @@ TestCase {
         }, 8000, "the retry reads again")
         verify(Qt.colorEqual(panel.projectsCard.rows.itemAt(0).color, Theme.text))
         verify(Qt.colorEqual(panel.statusCounts.countsLabel.color, Theme.text))
+        verify(Qt.colorEqual(panel.statusCounts.links.itemAt(0).contentItem.color, Theme.text))
         verify(!Qt.colorEqual(panel.awayCard.lineRepeater.itemAt(0).color, Theme.textMuted))
     }
 
