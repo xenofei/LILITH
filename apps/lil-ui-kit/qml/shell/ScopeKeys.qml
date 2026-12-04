@@ -5,6 +5,9 @@
 // keys application shortcuts, so a scope's key never fires in another panel. As the panel's root it
 // takes the focus its Loader is given: it is a FocusScope with `focus: true`, so an item inside with
 // `focus: true` still gets that focus, and with none the ScopeKeys holds it and its keys still fire.
+// Where it wraps content beside other items, its `focus: true` competes with theirs in the enclosing
+// focus scope (the one set last wins): set `focus: false` on it if another item should take the
+// panel's first focus.
 //
 //   scope           the scope it takes, as the map names it: "browser_review"
 //   bindings        the map, [{keys, action, scope}]: ShellState.shortcuts() parsed, or the shell's
