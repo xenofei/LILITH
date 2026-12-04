@@ -53,4 +53,20 @@ TestCase {
             verify(ring >= 3, "focus on " + back + " is " + ring.toFixed(2) + ":1")
         }
     }
+
+    // The five labels' dots are graphics a user tells apart on a panel: at least 3:1 against
+    // `surface` (WCAG 2.2, non-text contrast), opaque, and no two alike.
+    function test_label_colours_contrast_with_surface() { // spec: APP-143, APP-156
+        const names = ["labelRed", "labelYellow", "labelGreen", "labelBlue", "labelPurple"]
+        for (const name of names) {
+            verify(Theme[name] !== undefined, name)
+            verify(Theme[name].a === 1, name + " is opaque")
+            const ratio = contrast(Theme[name], Theme.surface)
+            verify(ratio >= 3, name + " on surface is " + ratio.toFixed(2) + ":1")
+        }
+        for (let i = 0; i < names.length; ++i) {
+            for (let j = i + 1; j < names.length; ++j)
+                verify(!Qt.colorEqual(Theme[names[i]], Theme[names[j]]), names[i] + " and " + names[j] + " differ")
+        }
+    }
 }

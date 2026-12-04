@@ -1,5 +1,6 @@
 # The Qt Quick Tests (QA-068): one executable, one CTest test per tst_*.qml (each in its own
-# process), label qml. Later tasks append their tests here.
+# process), label qml. A new tst_*.qml, grab_*.qml or bench_*.qml in tests/ or ../bench needs no
+# change here: the closing block at the end registers it by its file name (P4c-R33).
 # Network: the runner counts the QML engine's network requests (tst_controls).
 find_package(Qt6 REQUIRED COMPONENTS Network)
 qt_add_executable(tst_lil_ui_kit main.cpp)
@@ -269,3 +270,48 @@ set_tests_properties(tst_real_core PROPERTIES
     TIMEOUT 900
     ENVIRONMENT "LIL_QML_RUNNER=$<TARGET_FILE:tst_lil_ui_kit>;LIL_QML_REAL_CORE_TEST=${CMAKE_CURRENT_SOURCE_DIR}/tst_real_core.qml"
     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${LIL_QT_BIN_DIR}")
+
+# The closing block (P4c-R33): every tst_*.qml, grab_*.qml and bench_*.qml of tests/ and ../bench
+# whose file no line above names (told by its file name, outside comments, so a test named apart
+# from its file, as lazy_web, or run by cargo, as tst_real_core, keeps its registration) is a test
+# named after its file, on the 1280 x 800 offscreen screen: tst_ with label qml, as
+# lil_qml_test's; grab_ with label grabs, the fonts folder and the grab folder, as grab_shell's;
+# bench_ with label bench and the owner's budgets (LIL_BUDGET_ENV). It stays the last block of this
+# file, so it sees every line above; the folders are read again at each build (CONFIGURE_DEPENDS).
+# It takes out line comments only: bracket comments (#[[ ]]) aren't supported above it.
+file(READ ${CMAKE_CURRENT_LIST_FILE} lil_tests_listed)
+string(FIND "${lil_tests_listed}" "# The closing block (P4c-R33)" lil_tests_closing)
+string(SUBSTRING "${lil_tests_listed}" 0 ${lil_tests_closing} lil_tests_listed)
+string(REGEX REPLACE "#[^\n]*" "" lil_tests_listed "${lil_tests_listed}")
+file(GLOB lil_tests_found CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/tst_*.qml ${CMAKE_CURRENT_SOURCE_DIR}/grab_*.qml
+    ${CMAKE_CURRENT_SOURCE_DIR}/bench_*.qml ${CMAKE_CURRENT_SOURCE_DIR}/../bench/tst_*.qml
+    ${CMAKE_CURRENT_SOURCE_DIR}/../bench/grab_*.qml ${CMAKE_CURRENT_SOURCE_DIR}/../bench/bench_*.qml)
+set(lil_tests_left "")
+foreach(lil_test_file IN LISTS lil_tests_found)
+    get_filename_component(lil_test_name ${lil_test_file} NAME_WLE)
+    # Named above: the file's name, or its stem as a whole word (the benches' foreach names stems).
+    if(lil_tests_listed MATCHES "(^|[^A-Za-z0-9_])${lil_test_name}([^A-Za-z0-9_]|$)")
+        list(APPEND lil_tests_left ${lil_test_name})
+        continue()
+    endif()
+    add_test(NAME ${lil_test_name} COMMAND tst_lil_ui_kit -input ${lil_test_file})
+    set(lil_test_env "QT_FORCE_STDERR_LOGGING=1;QT_QPA_PLATFORM=offscreen:configfile=offscreen-screen.json")
+    if(lil_test_name MATCHES "^tst_")
+        set(lil_test_label qml)
+    elseif(lil_test_name MATCHES "^grab_")
+        set(lil_test_label grabs)
+        list(APPEND lil_test_env "QT_QPA_FONTDIR=${LIL_WINDOWS_FONTS}" "LIL_GRAB_DEFAULT_DIR=${CMAKE_BINARY_DIR}/grabs")
+    else()
+        set(lil_test_label bench)
+        list(APPEND lil_test_env ${LIL_BUDGET_ENV})
+    endif()
+    set_tests_properties(${lil_test_name} PROPERTIES
+        LABELS ${lil_test_label}
+        TIMEOUT 300
+        ENVIRONMENT "${lil_test_env}"
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${LIL_QT_BIN_DIR}")
+endforeach()
+# Said in one line, so a file left out because its stem is named above shows in the configure log.
+list(JOIN lil_tests_left " " lil_tests_left)
+message(STATUS "lil-ui-kit tests: left to the lines above that name them: ${lil_tests_left}")
