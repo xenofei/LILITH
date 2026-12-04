@@ -76,7 +76,7 @@ T.TabBar {
                 text: tab.text
                 textFormat: Text.PlainText
                 font: tab.font
-                color: tab.checked ? Theme.text : Theme.textMuted
+                color: tab.enabled && tab.checked ? Theme.text : Theme.textMuted
                 horizontalAlignment: Text.AlignHCenter
                 verticalAlignment: Text.AlignVCenter
                 elide: Text.ElideRight
@@ -86,6 +86,7 @@ T.TabBar {
                 implicitHeight: 2 * Theme.fontSize + Theme.focusWidth
                 radius: Theme.radius
                 color: tab.down ? Theme.bg : tab.checked ? Theme.surfaceRaised : "transparent"
+                opacity: tab.enabled ? 1 : 0.6
                 border.color: Theme.focus
                 border.width: tab.visualFocus ? Theme.focusWidth : 0
 

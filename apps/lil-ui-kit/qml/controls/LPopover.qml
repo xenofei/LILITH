@@ -9,19 +9,20 @@
 // `requiresCore` controls ask that core (CoreGate.js).
 import QtQuick
 import QtQuick.Templates as T
+import Lilith.Shim
 import Lilith.UiKit
+import "../core/PopupFocus.js" as PopupFocus
 
 T.Popup {
     id: control
 
-    property Item anchorItem: null
+    required property Item anchorItem
     property string title
     property var core: null
     default property alias content: body.data
 
-    // The item that had the focus when it opened, and whether it showed the focus ring.
-    property Item _returnTo: null
-    property bool _returnVisual: false
+    // The item that had the focus when it opened (PopupFocus.js).
+    property var _focus: null
 
     parent: anchorItem
     y: anchorItem ? anchorItem.height + Theme.spacing / 4 : 0
@@ -34,12 +35,7 @@ T.Popup {
     font.pixelSize: Theme.fontSize
     font.family: Theme.fontFamily
 
-    onAboutToShow: {
-        const window = anchorItem ? anchorItem.Window.window : null
-        _returnTo = window ? window.activeFocusItem : null
-        // A control focused by the mouse gets it back without the ring; anything else with it.
-        _returnVisual = !!_returnTo && _returnTo.visualFocus !== false
-    }
+    onAboutToShow: _focus = PopupFocus.remember(anchorItem ? anchorItem.Window.window : null)
     onOpened: {
         const first = body.nextItemInFocusChain(true)
         if (first && group.holds(first))
@@ -48,22 +44,18 @@ T.Popup {
             group.forceActiveFocus(Qt.PopupFocusReason)
     }
     // Back to that item, unless something in the popover sent the focus somewhere else.
-    onClosed: {
-        const back = _returnTo
-        _returnTo = null
-        if (!back || !back.visible)
-            return
-        const window = back.Window.window
-        const now = window ? window.activeFocusItem : null
-        if (now === back) {
-            // Qt gave it back already, without the ring the keyboard had left on it.
-            if (_returnVisual && back.visualFocus === false) {
-                back.focus = false
-                back.forceActiveFocus(Qt.TabFocusReason)
-            }
-        } else if (!now || now === window.contentItem || String(now).startsWith("QQuickRootItem")
-                   || String(now).startsWith("QQuickPopupItem") || group.holds(now)) {
-            back.forceActiveFocus(_returnVisual ? Qt.TabFocusReason : Qt.PopupFocusReason)
+    onAboutToHide: {
+        PopupFocus.giveBack(_focus, group.parent)
+        _focus = null
+    }
+
+    // A press in another of the app's windows (a floating dock) closes it, as one outside it here
+    // does.
+    Connections {
+        target: DockLayout
+        function onWindowPressed(window) {
+            if (control.visible && control.anchorItem && window !== control.anchorItem.Window.window)
+                control.close()
         }
     }
 

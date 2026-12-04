@@ -11,10 +11,11 @@ Item {
     property string kind: "other"
     property real size: 2 * Theme.fontSize + Theme.spacing
 
-    // Monochrome glyphs, none with a colour emoji form (a frame, U+26F6, for an image).
+    // Monochrome glyphs that the bundled Inter holds, so no fallback font draws them, and none
+    // with a colour emoji form: a sun for an image, a box with its lid for an archive.
     readonly property var _glyphs: ({
-        image: "⛶", video: "▶", audio: "♪", model_3d: "⬢", document: "▤", text: "¶",
-        archive: "▦", font: "Aa", other: "◇"
+        image: "☀", video: "▶", audio: "♫", model_3d: "◆", document: "▢", text: "¶",
+        archive: "⬒", font: "Aa", other: "○"
     })
     readonly property var _names: ({
         image: "Image", video: "Video", audio: "Audio", model_3d: "3D model", document: "Document",

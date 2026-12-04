@@ -1,8 +1,8 @@
 // The controls the browse and review panels need (APP-156): each works from the keyboard, has a
 // role and a name and a place in the tab chain (A11yWalk), a writer is disabled while the core
 // isn't ready (APP-034), a popup gives the focus back when it closes, a menu opens as a context
-// menu, KindIcon has a glyph for every media kind (Appendix H), and every text they show is plain
-// text.
+// menu, KindIcon has a glyph for every media kind (Appendix H) from the bundled font, and every
+// text they show is plain text.
 import QtQuick
 import QtQuick.Templates as T
 import QtTest
@@ -17,6 +17,31 @@ TestCase {
     height: 480
 
     A11yWalk { id: walk }
+
+    // The bundled face, as KindIcon draws with it, and the same with context font merging, which
+    // draws a text that Inter can't draw whole in one fallback face that can (the qml preset has
+    // the system's fonts folder). A text of letters and a glyph measures the same with both only
+    // when Inter holds the glyph.
+    FontMetrics {
+        id: inter
+        font.family: Theme.fontFamily
+        font.pixelSize: 40
+    }
+    FontMetrics {
+        id: interOrFallback
+        font.family: Theme.fontFamily
+        font.pixelSize: 40
+        font.contextFontMerging: true
+    }
+
+    Component {
+        id: otherWindow
+        Window {
+            width: 200
+            height: 100
+            visible: true
+        }
+    }
 
     Component {
         id: fakeComponent
@@ -238,6 +263,22 @@ TestCase {
         compare(p.removed, 2, "a chip that isn't removable stays")
     }
 
+    function test_chip_click_on_the_cross_only_removes() { // spec: APP-156
+        const p = makePage()
+        let cross = null
+        for (let i = 0; i < p.chip.children.length; ++i) {
+            if (p.chip.children[i].text === "×")
+                cross = p.chip.children[i]
+        }
+        verify(cross, "the chip shows a ×")
+        mouseClick(cross)
+        compare(p.removed, 1, "a click on the × asks to remove it")
+        compare(p.clicked, 0, "and doesn't press the chip")
+        mouseClick(p.chip, p.chip.leftPadding + 2, p.chip.height / 2)
+        compare(p.clicked, 1, "a click on its text presses it")
+        compare(p.removed, 1)
+    }
+
     function test_stars_keyboard() { // spec: APP-143, APP-156
         const p = makePage()
         focusOn(p.stars)
@@ -269,6 +310,43 @@ TestCase {
         compare(p.dots.value, "purple", "Up goes back")
         compare(p.labelled, 9)
         compare(LilShim.accessibleOf(p.dots).name, "Label: purple")
+    }
+
+    function test_stars_click_shows_no_ring_and_tab_does() { // spec: APP-143, APP-156
+        const p = makePage()
+        focusOn(p.checkBox)
+        const star = Theme.fontSize + Theme.spacing
+        mouseClick(p.stars, p.stars.leftPadding + 3.5 * star, p.stars.height / 2)
+        compare(p.stars.value, 4, "a click on the fourth star rates 4")
+        compare(p.rated, 1)
+        tryVerify(() => p.stars.activeFocus, 2000, "the click focuses it")
+        verify(!p.stars.visualFocus, "without the ring")
+        compare(p.stars.background.border.width, 0)
+
+        focusOn(p.chip)
+        keyClick(Qt.Key_Tab)
+        tryVerify(() => p.stars.activeFocus, 2000, "Tab reaches it")
+        verify(p.stars.visualFocus, "with the ring")
+        compare(p.stars.background.border.width, Theme.focusWidth)
+    }
+
+    function test_label_dots_click_shows_no_ring_and_tab_does() { // spec: APP-143, APP-156
+        const p = makePage()
+        focusOn(p.checkBox)
+        const dot = Theme.fontSize + Theme.spacing / 2
+        // None, red, yellow, green: the fourth dot.
+        mouseClick(p.dots, p.dots.leftPadding + 3 * (dot + Theme.spacing / 2) + dot / 2, p.dots.height / 2)
+        compare(p.dots.value, "green", "a click on a dot chooses it")
+        compare(p.labelled, 1)
+        tryVerify(() => p.dots.activeFocus, 2000, "the click focuses it")
+        verify(!p.dots.visualFocus, "without the ring")
+        compare(p.dots.background.border.width, 0)
+
+        focusOn(p.stars)
+        keyClick(Qt.Key_Tab)
+        tryVerify(() => p.dots.activeFocus, 2000, "Tab reaches it")
+        verify(p.dots.visualFocus, "with the ring")
+        compare(p.dots.background.border.width, Theme.focusWidth)
     }
 
     function test_section_keyboard() { // spec: APP-156
@@ -339,6 +417,64 @@ TestCase {
         mouseClick(p.opener)
         tryVerify(() => !p.popover.visible, 2000, "its anchor closes it")
         tryVerify(() => p.opener.activeFocus, 2000)
+    }
+
+    // A popover opened from a text field.
+    Component {
+        id: fieldPage
+        Window {
+            id: fieldWindow
+            width: 400
+            height: 300
+            visible: true
+            property alias field: field
+            property alias popover: fieldPopover
+            property int finished: 0
+            Column {
+                x: 8
+                y: 8
+                LButton { text: "Before" }
+                LTextField { id: field; label: "Search"; width: 200; onEditingFinished: fieldWindow.finished++ }
+            }
+            LPopover {
+                id: fieldPopover
+                anchorItem: field
+                title: "Suggestions"
+                LCheckBox { text: "Picks only" }
+            }
+        }
+    }
+
+    function test_popover_gives_a_text_field_the_focus_back_without_finishing_it() { // spec: APP-156
+        const w = createTemporaryObject(fieldPage, tc)
+        w.requestActivate()
+        tryVerify(() => w.active, 5000)
+        focusOn(w.field)
+        w.popover.open()
+        tryVerify(() => w.popover.opened, 2000)
+        tryVerify(() => !w.field.activeFocus, 2000, "the popover holds the focus")
+        const finished = w.finished
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !w.popover.visible, 2000, "Escape closes it")
+        tryVerify(() => w.field.activeFocus, 2000, "the field has the focus back")
+        wait(50)
+        compare(w.finished, finished, "and no editingFinished came of the round trip")
+    }
+
+    function test_a_press_in_another_window_closes_a_popover_or_a_menu() { // spec: APP-156
+        const p = makePage()
+        const other = createTemporaryObject(otherWindow, tc)
+        tryVerify(() => other.visible)
+        wait(50)
+        p.popover.open()
+        tryVerify(() => p.popover.opened, 2000)
+        mouseClick(other.contentItem, 20, 20)
+        tryVerify(() => !p.popover.visible, 2000, "a press in a floating dock closes the popover")
+
+        p.menu.popup(p.tile, 0, p.tile.height)
+        tryVerify(() => p.menu.opened, 2000)
+        mouseClick(other.contentItem, 20, 20)
+        tryVerify(() => !p.menu.visible, 2000, "and the menu")
     }
 
     function test_menu_as_context_menu() { // spec: APP-156
@@ -450,6 +586,21 @@ TestCase {
         }
     }
 
+    function test_kind_icon_glyphs_are_in_the_bundled_font() { // spec: APP-038, APP-012
+        compare(LilShim.resolvedFont(400).family, "Inter", "KindIcon's face resolves to the bundled Inter")
+        const inInter = glyph => {
+            const text = "Hamburgefonstiv " + glyph
+            return inter.advanceWidth(text) === interOrFallback.advanceWidth(text)
+        }
+        verify(!inInter("⛶"), "a glyph Inter lacks measures apart, so the check can fail")
+        const p = makePage()
+        for (const kind of ["image", "video", "audio", "model_3d", "document", "text", "archive", "font", "other"]) {
+            p.kindIcon.kind = kind
+            for (const ch of p.kindIcon.glyph)
+                verify(inInter(ch), kind + ": U+" + ch.codePointAt(0).toString(16).toUpperCase() + " is in Inter")
+        }
+    }
+
     function test_a11y_walk_is_clean() { // spec: APP-156
         const p = makePage()
         compare(walk.report(p.column), [])
@@ -461,6 +612,14 @@ TestCase {
         compare(walk.report(p.popover.contentItem), [])
         verify(walk.interactiveCount(p.popover.contentItem) >= 2)
         p.popover.close()
+        tryVerify(() => !p.popover.visible, 2000)
+
+        // And the open menu's entries.
+        p.menu.popup(p.tile, 0, p.tile.height)
+        tryVerify(() => p.menu.opened, 2000)
+        compare(walk.report(p.menu.contentItem), [])
+        compare(walk.interactiveCount(p.menu.contentItem), 2, "the walk saw both entries")
+        p.menu.close()
     }
 
     // Markup that names, tags and other workspace text may hold: a bold tag and an image whose load

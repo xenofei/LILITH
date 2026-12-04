@@ -278,17 +278,17 @@ set_tests_properties(tst_real_core PROPERTIES
 # lil_qml_test's; grab_ with label grabs, the fonts folder and the grab folder, as grab_shell's;
 # bench_ with label bench and the owner's budgets (LIL_BUDGET_ENV). It stays the last block of this
 # file, so it sees every line above; the folders are read again at each build (CONFIGURE_DEPENDS).
+# It takes out line comments only: bracket comments (#[[ ]]) aren't supported above it.
 file(READ ${CMAKE_CURRENT_LIST_FILE} lil_tests_listed)
 string(FIND "${lil_tests_listed}" "# The closing block (P4c-R33)" lil_tests_closing)
 string(SUBSTRING "${lil_tests_listed}" 0 ${lil_tests_closing} lil_tests_listed)
-string(REGEX REPLACE "#[^
-]*" "" lil_tests_listed "${lil_tests_listed}")
+string(REGEX REPLACE "#[^\n]*" "" lil_tests_listed "${lil_tests_listed}")
 file(GLOB lil_tests_found CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/tst_*.qml ${CMAKE_CURRENT_SOURCE_DIR}/grab_*.qml
     ${CMAKE_CURRENT_SOURCE_DIR}/bench_*.qml ${CMAKE_CURRENT_SOURCE_DIR}/../bench/tst_*.qml
     ${CMAKE_CURRENT_SOURCE_DIR}/../bench/grab_*.qml ${CMAKE_CURRENT_SOURCE_DIR}/../bench/bench_*.qml)
 foreach(lil_test_file IN LISTS lil_tests_found)
-    get_filename_component(lil_test_name ${lil_test_file} NAME_WE)
+    get_filename_component(lil_test_name ${lil_test_file} NAME_WLE)
     # Named above: the file's name, or its stem as a whole word (the benches' foreach names stems).
     if(lil_tests_listed MATCHES "(^|[^A-Za-z0-9_])${lil_test_name}([^A-Za-z0-9_]|$)")
         continue()

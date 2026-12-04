@@ -207,6 +207,15 @@ TestCase {
                 }
             }
             StateRow {
+                caption: "At rest"
+                LSplit {
+                    width: 420
+                    height: 100
+                    Rectangle { T.SplitView.preferredWidth: 140; color: Theme.surface; Caption { anchors.centerIn: parent; text: "Folders" } }
+                    Rectangle { T.SplitView.fillWidth: true; color: Theme.bg; Caption { anchors.centerIn: parent; text: "Grid" } }
+                }
+            }
+            StateRow {
                 caption: "Up and down"
                 LSplit {
                     orientation: Qt.Vertical
@@ -345,7 +354,7 @@ TestCase {
     function test_grab_kind_icons() { grab(kindIcons, "controls2-kind-icon.png", 220) } // spec: APP-038
 
     function test_grab_splits() { // spec: APP-156
-        const win = show(splits, 320)
+        const win = show(splits, 440)
         // Its handle takes the focus by Tab: the first tab stop of the sheet.
         const across = win.loader.item.across
         let handle = null

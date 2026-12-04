@@ -12,7 +12,9 @@
 // `requiresCore` items ask that core (CoreGate.js).
 import QtQuick
 import QtQuick.Templates as T
+import Lilith.Shim
 import Lilith.UiKit
+import "../core/PopupFocus.js" as PopupFocus
 
 T.Menu {
     id: control
@@ -20,9 +22,8 @@ T.Menu {
     property var core: null
     property Item contextTarget: null
 
-    // The item that had the focus when the menu opened, and whether it showed the focus ring.
-    property Item _returnTo: null
-    property bool _returnVisual: false
+    // The item that had the focus when the menu opened (PopupFocus.js).
+    property var _focus: null
     // The item whose right click opens it now.
     property Item _heldBy: null
 
@@ -45,29 +46,20 @@ T.Menu {
         }
     }
 
-    onAboutToShow: {
-        const window = parent ? parent.Window.window : null
-        _returnTo = window ? window.activeFocusItem : null
-        // A control focused by the mouse gets it back without the ring; anything else with it.
-        _returnVisual = !!_returnTo && _returnTo.visualFocus !== false
-    }
+    onAboutToShow: _focus = PopupFocus.remember(parent ? parent.Window.window : null)
     // Back to that item, unless a triggered action sent the focus somewhere else.
-    onClosed: {
-        const back = _returnTo
-        _returnTo = null
-        if (!back || !back.visible)
-            return
-        const window = back.Window.window
-        const now = window ? window.activeFocusItem : null
-        if (now === back) {
-            // Qt gave it back already, without the ring the keyboard had left on it.
-            if (_returnVisual && back.visualFocus === false) {
-                back.focus = false
-                back.forceActiveFocus(Qt.TabFocusReason)
-            }
-        } else if (!now || now === window.contentItem || String(now).startsWith("QQuickRootItem")
-                   || String(now).startsWith("QQuickPopupItem")) {
-            back.forceActiveFocus(_returnVisual ? Qt.TabFocusReason : Qt.PopupFocusReason)
+    onAboutToHide: {
+        PopupFocus.giveBack(_focus, contentItem.parent)
+        _focus = null
+    }
+
+    // A press in another of the app's windows (a floating dock) closes it, as one outside it here
+    // does.
+    Connections {
+        target: DockLayout
+        function onWindowPressed(window) {
+            if (control.visible && control.parent && window !== control.parent.Window.window)
+                control.close()
         }
     }
 

@@ -4,10 +4,11 @@
 // previous, round the six; a click on a dot chooses it. `value` is "" (none) or a label's name; a
 // change the user makes sets it and emits `labelled(value)`, which the owner writes.
 import QtQuick
+import QtQuick.Templates as T
 import Lilith.UiKit
 import "../core/CoreGate.js" as CoreGate
 
-Item {
+T.Control {
     id: control
 
     // Disabled unless the core is ready, whatever `enabled` says: the rule and how its core is
@@ -58,9 +59,12 @@ Item {
         choose(all[(i + by + all.length) % all.length])
     }
 
-    implicitWidth: row.implicitWidth + 2 * Theme.focusWidth + Theme.spacing / 2
-    implicitHeight: row.implicitHeight + 2 * Theme.focusWidth + Theme.spacing / 2
-    activeFocusOnTab: true
+    implicitWidth: Math.max(implicitBackgroundWidth + leftInset + rightInset,
+                            implicitContentWidth + leftPadding + rightPadding)
+    implicitHeight: Math.max(implicitBackgroundHeight + topInset + bottomInset,
+                             implicitContentHeight + topPadding + bottomPadding)
+    padding: Theme.focusWidth + Theme.spacing / 4
+    focusPolicy: Qt.StrongFocus
 
     Accessible.role: Accessible.SpinBox
     Accessible.name: label + ": " + (value === "" ? "none" : value)
@@ -76,17 +80,15 @@ Item {
         event.accepted = true
     }
 
-    Rectangle {
-        anchors.fill: parent
+    // The ring for the keyboard's focus only: a click focuses it without one.
+    background: Rectangle {
         radius: Theme.radius
         color: "transparent"
         border.color: Theme.focus
-        border.width: control.activeFocus ? Theme.focusWidth : 0
+        border.width: control.visualFocus ? Theme.focusWidth : 0
     }
 
-    Row {
-        id: row
-        anchors.centerIn: parent
+    contentItem: Row {
         spacing: Theme.spacing / 2
         opacity: control.enabled ? 1 : 0.6
 

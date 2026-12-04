@@ -52,9 +52,9 @@ T.SplitView {
         objectName: "splitHandle"
         implicitWidth: control.orientation === Qt.Horizontal ? Theme.spacing / 2 + Theme.focusWidth : control.width
         implicitHeight: control.orientation === Qt.Horizontal ? control.height : Theme.spacing / 2 + Theme.focusWidth
+        // At rest it differs from both the window's and a panel's colour, so it shows between them.
         color: activeFocus ? Theme.focus
-             : T.SplitHandle.pressed ? Theme.textMuted
-             : T.SplitHandle.hovered ? Theme.surfaceRaised : Theme.bg
+             : T.SplitHandle.pressed || T.SplitHandle.hovered ? Theme.textMuted : Theme.surfaceRaised
         activeFocusOnTab: true
 
         Accessible.role: Accessible.Grip

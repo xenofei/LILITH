@@ -76,28 +76,31 @@ T.AbstractButton {
         opacity: control.enabled ? 1 : 0.6
         border.color: control.visualFocus ? Theme.focus : Theme.textMuted
         border.width: control.visualFocus ? Theme.focusWidth : 1
+    }
 
-        // The ×: a click on it removes, as Delete does; the chip is its accessible owner.
-        Text {
-            id: remove
-            visible: control.removable
-            anchors.right: parent.right
-            anchors.rightMargin: Theme.spacing / 2
-            anchors.verticalCenter: parent.verticalCenter
-            width: Theme.fontSize + Theme.spacing / 2
-            horizontalAlignment: Text.AlignHCenter
-            text: "×"
-            textFormat: Text.PlainText
-            color: control.enabled ? Theme.text : Theme.textMuted
-            font.pixelSize: Theme.fontSize + 1
-            font.family: Theme.fontFamily
+    // The ×: a click on it removes, as Delete does; the chip is its accessible owner. A child of the
+    // chip, not of its background, which is stacked under the chip and never sees the press; and a
+    // MouseArea, which takes the press from the chip, where a TapHandler shares it and the chip
+    // clicks too.
+    Text {
+        id: remove
+        visible: control.removable
+        anchors.right: parent.right
+        anchors.rightMargin: Theme.spacing / 2
+        anchors.verticalCenter: parent.verticalCenter
+        width: Theme.fontSize + Theme.spacing / 2
+        horizontalAlignment: Text.AlignHCenter
+        text: "×"
+        textFormat: Text.PlainText
+        color: control.enabled ? Theme.text : Theme.textMuted
+        opacity: control.enabled ? 1 : 0.6
+        font.pixelSize: Theme.fontSize + 1
+        font.family: Theme.fontFamily
 
-            TapHandler {
-                enabled: control.removable && control.enabled
-                // Its own press: the chip under it doesn't click too.
-                gesturePolicy: TapHandler.ReleaseWithinBounds
-                onTapped: control.removeRequested()
-            }
+        MouseArea {
+            anchors.fill: parent
+            enabled: control.removable && control.enabled
+            onClicked: control.removeRequested()
         }
     }
 }

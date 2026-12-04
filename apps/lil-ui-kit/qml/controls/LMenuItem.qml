@@ -1,6 +1,8 @@
 // An entry of an LMenu (APP-156): role MenuItem (the template's), its text as its accessible name;
 // the menu moves to it with Up and Down, and Enter, Return or Space triggers it (`triggered()`, the
-// template's). A checkable entry shows a check mark. Its core is its menu's (LMenu's `core`).
+// template's). A checkable entry shows a check mark, and when any entry of its menu is checkable,
+// every entry leaves room for the mark, so their texts line up. Its core is its menu's (LMenu's
+// `core`).
 import QtQuick
 import QtQuick.Templates as T
 import Lilith.UiKit
@@ -38,6 +40,19 @@ T.MenuItem {
     font.pixelSize: Theme.fontSize
     font.family: Theme.fontFamily
 
+    // Whether any entry of its menu is checkable.
+    readonly property bool _markColumn: {
+        const m = control.menu
+        if (!m)
+            return control.checkable
+        for (let i = 0; i < m.count; ++i) {
+            const entry = m.itemAt(i)
+            if (entry && entry.checkable)
+                return true
+        }
+        return false
+    }
+
     Accessible.name: text
 
     indicator: Text {
@@ -51,7 +66,7 @@ T.MenuItem {
     }
 
     contentItem: Text {
-        leftPadding: control.checkable ? control.indicator.width + control.spacing : 0
+        leftPadding: control._markColumn ? control.indicator.width + control.spacing : 0
         text: control.text
         textFormat: Text.PlainText
         font: control.font
