@@ -595,6 +595,19 @@ TestCase {
         verify(shell.docks.libraries.content.shown, "and stays shown: its reads have started")
     }
 
+    // A window that starts minimised shows no panel: `shown` waits until the window is restored.
+    function test_shown_waits_for_a_restored_window() { // spec: APP-136
+        const shell = makeShell(TestFiles.newDir("minimised"))
+        shell.showMinimized()
+        tryVerify(() => shell.visibility === Window.Minimized, 5000, "the window is minimised")
+        tryVerify(() => shell.layoutSettled, 5000, "the docks are laid out")
+        wait(300)   // past the dock's settle
+        compare(shell.docks.inspector.content.shown, false, "the Inspector isn't shown in a minimised window")
+        shell.showNormal()
+        tryVerify(() => shell.visibility !== Window.Minimized, 5000, "the window is restored")
+        tryVerify(() => shell.docks.inspector.content.shown, 5000, "the Inspector is shown once it is")
+    }
+
     // A panel finds `stateDir` and `shown` already set in its Component.onCompleted, as it finds `core`;
     // one that declares neither is made with no warning. The panels are written for the test.
     function test_a_panel_has_stateDir_and_shown_when_it_completes() { // spec: APP-136

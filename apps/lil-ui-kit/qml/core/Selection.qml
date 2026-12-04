@@ -12,6 +12,9 @@
 // The Asset browser writes `refs`, `rows`, `active` and `source` together; Review writes `scope`:
 // "active" in Loupe, Compare and Survey, "grid" otherwise; the Inspector reads them all. A writer
 // emits selectionChanged() once it has written a whole change, so a reader can take it in one go.
+// A reader follows it with Connections { target: selection; function onSelectionChanged() { ... } }:
+// a panel's own `property Selection selection` has a notify signal of the same name, which fires
+// only when the object is assigned.
 import QtQuick
 
 QtObject {

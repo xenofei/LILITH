@@ -6,12 +6,16 @@
 // Two more go only to a panel whose entry asks for them and that declares them, so a panel is
 // never handed a property it doesn't have: `stateDir` (Panels.js `wantsStateDir`) and `shown`
 // (`wantsShown`), both set before the panel's Component.onCompleted runs, and `shown` again when it
-// turns true.
+// turns true. The early values ride on QQmlIncubator::setInitialState: QQuickLoader sets the parent
+// item inside it, so the Loader's onChildrenChanged below runs there. A panel must declare `stateDir`
+// and `shown` with a literal default or none, never a binding: a binding default is evaluated after
+// that hook and overwrites the value.
 //
 // `shown` is false until the panel is first on the screen, then true for good (P4c-R18): its content
-// visible (Item.visible, which is false for a tab behind another, for a closed dock and under a hidden
-// window) with a size, in a window that shows, for 50 ms, so a tab the layout passes through on its
-// way to its place doesn't count. A tab open behind Home at the shell's start isn't shown.
+// visible (Item.visible, which is false for a tab behind another and for a closed dock) with a size,
+// in a window that shows and isn't minimised, for 50 ms, so a tab the layout passes through on its
+// way to its place doesn't count. A tab open behind Home at the shell's start isn't shown, nor a
+// panel in a window that starts minimised until the window is restored.
 import QtQuick
 import com.kdab.dockwidgets 2.0 as KDDW
 import Lilith.UiKit
@@ -74,9 +78,11 @@ KDDW.DockWidget {
 
         // The panel item that has had its optional properties.
         property Item prepared: null
-        // Whether the panel is on the screen now: in front of its tabs, in a window that shows.
+        // Whether the panel is on the screen now: in front of its tabs, in a window that shows and
+        // isn't minimised.
         readonly property bool onScreen: root.isOpen && item !== null && item.visible && item.width > 0
                                          && item.height > 0 && Window.window !== null && Window.window.visible
+                                         && Window.window.visibility !== Window.Minimized
 
         onOnScreenChanged: {
             if (onScreen && !root.shown)

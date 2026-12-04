@@ -2,7 +2,9 @@
 // into actions for the keys that reach this item. A panel makes it its root, or puts its content in
 // it, so a key comes here only through the focus chain: from a focused item inside it that didn't
 // take the key, or one that forwards its keys here (Keys.forwardTo). The shell makes only the global
-// keys application shortcuts, so a scope's key never fires in another panel.
+// keys application shortcuts, so a scope's key never fires in another panel. As the panel's root it
+// takes the focus its Loader is given: it is a FocusScope with `focus: true`, so an item inside with
+// `focus: true` still gets that focus, and with none the ScopeKeys holds it and its keys still fire.
 //
 //   scope           the scope it takes, as the map names it: "browser_review"
 //   bindings        the map, [{keys, action, scope}]: ShellState.shortcuts() parsed, or the shell's
@@ -21,8 +23,9 @@
 // each true when it took the event.
 import QtQuick
 
-Item {
+FocusScope {
     id: root
+    focus: true
 
     property string scope
     property var bindings: []

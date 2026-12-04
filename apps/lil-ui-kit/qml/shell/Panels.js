@@ -12,7 +12,8 @@
 //           it there
 //   wantsStateDir  (optional) true: the panel takes the shell's `stateDir`, if it declares it
 //   wantsShown     (optional) true: the panel takes its dock's `shown` (true from the first time
-//                  the dock is open, P4c-R18), if it declares it. Plan 4a's panels don't ask:
+//                  the panel is on the screen (visible in front of its tabs, in a shown window),
+//                  then for good, P4c-R18), if it declares it. Plan 4a's panels don't ask:
 //                  Diagnostics and Settings keep a `shown` of their own
 // Entries are appended, never reordered, renamed or dropped: a saved layout names them.
 .pragma library

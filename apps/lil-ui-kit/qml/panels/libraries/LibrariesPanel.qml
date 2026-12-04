@@ -4,6 +4,7 @@ import QtQuick
 import Lilith.UiKit
 
 PlaceholderPanel {
-    // True from the first time its dock is open (P4c-R18): the panel's reads start then.
+    // True from the first time the panel is on the screen (visible in front of its tabs, in a shown
+    // window), then for good (P4c-R18): the panel's reads start then.
     property bool shown
 }

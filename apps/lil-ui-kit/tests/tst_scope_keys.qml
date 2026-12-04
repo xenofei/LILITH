@@ -37,6 +37,8 @@ TestCase {
             property alias field: field
             property alias area: area
             property alias readOnlyText: readOnlyText
+            property alias button: button
+            property int clicks: 0
             property var actionsA: []
             property var releasedA: []
             property var actionsB: []
@@ -79,6 +81,11 @@ TestCase {
                             readOnly: true
                             activeFocusOnPress: true
                             text: "Read only"
+                        }
+                        LButton {
+                            id: button
+                            text: "Apply"
+                            onClicked: win.clicks += 1
                         }
                     }
                 }
@@ -212,6 +219,81 @@ TestCase {
         compare(win.releasedA, ["view.quick_look"], "still held inside the panel")
         keyRelease(Qt.Key_Space)
         compare(win.releasedA, ["view.quick_look", "view.quick_look"], "released by its key-up")
+    }
+
+    // A focused button keeps Space, its own key (it clicks once, no quick look); the scope's other keys
+    // still reach the panel through it.
+    function test_a_focused_button_keeps_space() { // spec: APP-143
+        const win = makePage()
+        focusOn(win.button)
+        keyClick(Qt.Key_Space)
+        compare(win.clicks, 1, "Space clicks the button once")
+        compare(win.actionsA, [], "and gives no quick look")
+        keyClick(Qt.Key_P)
+        compare(win.actionsA, ["flag.pick"], "P still fires through the button")
+        compare(win.clicks, 1)
+    }
+
+    // A panel whose root is a ScopeKeys takes the focus its Loader is given (as DockedPanel's
+    // focusPanel() gives it): with nothing focusable inside, the ScopeKeys holds it and its keys still
+    // fire; an item inside with `focus: true` still gets it, and the keys come up from there.
+    Component {
+        id: loaderPage
+        Window {
+            id: lwin
+            width: 320
+            height: 200
+            visible: true
+            property alias loader: loader
+            property var actions: []
+            property bool innerTakesFocus: false
+            Loader {
+                id: loader
+                anchors.fill: parent
+                focus: true
+                sourceComponent: lwin.innerTakesFocus ? withInner : bare
+            }
+            Component {
+                id: bare
+                ScopeKeys {
+                    scope: "browser_review"
+                    bindings: tc.bindings
+                    onAction: name => lwin.actions = lwin.actions.concat([name])
+                }
+            }
+            Component {
+                id: withInner
+                ScopeKeys {
+                    scope: "browser_review"
+                    bindings: tc.bindings
+                    onAction: name => lwin.actions = lwin.actions.concat([name])
+                    Item {
+                        objectName: "inner"
+                        width: 40
+                        height: 40
+                        focus: true
+                    }
+                }
+            }
+        }
+    }
+
+    function test_a_scope_keys_root_takes_its_loaders_focus() { // spec: APP-143
+        for (const innerTakesFocus of [false, true]) {
+            const win = createTemporaryObject(loaderPage, tc, {innerTakesFocus: innerTakesFocus})
+            verify(win, "the page")
+            win.requestActivate()
+            tryVerify(() => win.active, 5000, "the page is the active window")
+            win.loader.forceActiveFocus(Qt.ShortcutFocusReason)
+            tryVerify(() => win.loader.activeFocus, 2000, "the Loader has the focus")
+            if (innerTakesFocus)
+                compare(win.activeFocusItem.objectName, "inner", "the item with focus: true holds it")
+            else
+                compare(win.activeFocusItem, win.loader.item, "the ScopeKeys holds it")
+            keyClick(Qt.Key_P)
+            compare(win.actions, ["flag.pick"], "P fires in the loaded panel")
+            win.destroy()
+        }
     }
 
     function test_no_key_reaches_another_panel() { // spec: APP-143
