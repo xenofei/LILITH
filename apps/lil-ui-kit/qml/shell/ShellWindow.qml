@@ -381,6 +381,8 @@ Window {
             content.eventLog = root.eventLog
         if (content && content.setup !== undefined)
             content.setup = root.setup
+        // After the panel's Component.onCompleted, unlike `stateDir` and `shown`; always before
+        // `shown` can turn true (the window isn't shown yet), so a panel reads it in onShownChanged.
         if (content && "selection" in content)
             content.selection = root.selection
         dock.isOpenChanged.connect(() => root.panelOpenChanged(dock))
@@ -493,12 +495,15 @@ Window {
     }
 
     // The panels (ids) a restored layout didn't know, each docked at its default area (P4c-R17): a
-    // tab of an open, docked panel of that area, behind the tab in front unless the panel is its
-    // area's `front`; or, when the area has none, that area's first dock. One the restore opened
-    // stays where it is.
+    // tab of an open panel of that area docked in the main window, behind the tab in front unless the
+    // panel is its area's `front`; or, when the area has none, that area's first dock. A peer is
+    // judged by its content's window, not `isFloating`, which is false for docks that share a
+    // floating window as tabs. The area is the peer's default one, not where it is now. One the
+    // restore opened stays where it is.
     function dockAtDefaults(ids) {
         const docked = area => Panels.all.map(p => docks[p.id])
-            .find(d => d && d.isOpen && !d.isFloating && Panels.byId(d.uniqueName).area === area)
+            .find(d => d && d.isOpen && d.content && d.content.Window.window === root
+                       && Panels.byId(d.uniqueName).area === area)
         for (const id of ids) {
             const panel = Panels.byId(id)
             const dock = docks[id]

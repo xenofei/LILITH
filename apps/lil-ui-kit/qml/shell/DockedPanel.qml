@@ -8,8 +8,10 @@
 // (`wantsShown`), both set before the panel's Component.onCompleted runs, and `shown` again when it
 // turns true. The early values ride on QQmlIncubator::setInitialState: QQuickLoader sets the parent
 // item inside it, so the Loader's onChildrenChanged below runs there. A panel must declare `stateDir`
-// and `shown` with a literal default or none, never a binding: a binding default is evaluated after
-// that hook and overwrites the value.
+// and `shown` (and `selection`) with a literal default or none, never a binding: a binding default is
+// evaluated after that hook and overwrites the value. Never `required` either: the hook's assignment
+// doesn't count as initialising a required property, so the panel fails to load. (`selection` is set
+// by ShellWindow.createDock, after the panel's Component.onCompleted, unlike these two.)
 //
 // `shown` is false until the panel is first on the screen, then true for good (P4c-R18): its content
 // visible (Item.visible, which is false for a tab behind another and for a closed dock) with a size,

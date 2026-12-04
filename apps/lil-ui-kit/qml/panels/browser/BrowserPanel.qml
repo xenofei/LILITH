@@ -1,5 +1,8 @@
 // The Asset browser panel's placeholder; Task 14 replaces this file with the panel. It declares what
-// the shell passes it (DockedPanel and ShellWindow.createDock), as the panel will.
+// the shell passes it (DockedPanel and ShellWindow.createDock), as the panel will: each with a
+// literal default or none, never a binding and never `required` (a required one isn't initialised,
+// and the panel fails to load). `selection` arrives after Component.onCompleted, before `shown` turns
+// true.
 import QtQuick
 import Lilith.UiKit
 

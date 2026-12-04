@@ -14,7 +14,8 @@
 // emits selectionChanged() once it has written a whole change, so a reader can take it in one go.
 // A reader follows it with Connections { target: selection; function onSelectionChanged() { ... } }:
 // a panel's own `property Selection selection` has a notify signal of the same name, which fires
-// only when the object is assigned.
+// only when the object is assigned. A panel gets it after its Component.onCompleted (unlike
+// `stateDir` and `shown`) and before its `shown` can turn true, so it reads it in onShownChanged.
 import QtQuick
 
 QtObject {

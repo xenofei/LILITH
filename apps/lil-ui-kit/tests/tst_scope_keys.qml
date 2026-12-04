@@ -38,6 +38,7 @@ TestCase {
             property alias area: area
             property alias readOnlyText: readOnlyText
             property alias button: button
+            property alias combo: combo
             property int clicks: 0
             property var actionsA: []
             property var releasedA: []
@@ -86,6 +87,11 @@ TestCase {
                             id: button
                             text: "Apply"
                             onClicked: win.clicks += 1
+                        }
+                        LComboBox {
+                            id: combo
+                            label: "Sort"
+                            model: ["alpha", "beta", "pear"]
                         }
                     }
                 }
@@ -232,6 +238,24 @@ TestCase {
         keyClick(Qt.Key_P)
         compare(win.actionsA, ["flag.pick"], "P still fires through the button")
         compare(win.clicks, 1)
+    }
+
+    // A focused combo box keeps the letters it searches by: none of the scope's keys fires, and the
+    // combo box still chooses by them.
+    function test_a_focused_combo_box_keeps_its_keys() { // spec: APP-143
+        const win = makePage()
+        focusOn(win.combo)
+        compare(win.combo.currentText, "alpha")
+        keyClick(Qt.Key_P)
+        compare(win.combo.currentText, "pear", "P chooses the entry that starts with p")
+        keyClick(Qt.Key_B)
+        compare(win.combo.currentText, "beta", "B the one with b")
+        compare(win.actionsA, [], "no scope key fires while the combo box has the focus")
+        compare(win.releasedA, [], "nor a release")
+        // The panel's own keys come back with the focus.
+        focusOn(win.tileA)
+        keyClick(Qt.Key_P)
+        compare(win.actionsA, ["flag.pick"])
     }
 
     // A panel whose root is a ScopeKeys takes the focus its Loader is given (as DockedPanel's

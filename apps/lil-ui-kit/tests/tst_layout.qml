@@ -117,7 +117,8 @@ TestCase {
         for (const id of ["browser", "review"])
             verify(shell.docks[id].tabHolder() === shell.docks.home.tabHolder(), id + " is a tab beside Home")
         verify(shell.docks.inspector.tabHolder() === shell.docks.jobs.tabHolder(), "the Inspector is a tab beside Jobs")
-        verify(origin(shell, "jobs").x > origin(shell, "home").x, "Jobs is right of Home")
+        // The right column's geometry is measured on its front tab, the Inspector (Jobs is behind it).
+        verify(origin(shell, "inspector").x > origin(shell, "home").x, "the Inspector's column is right of Home")
         verify(origin(shell, "hardware").y > origin(shell, "home").y, "Hardware is below Home")
         // The Default layout's proportions (the owner's choice: ShellWindow.defaultRightShare and
         // defaultBottomShare, 28 % each), with the bottom row under Home only.
@@ -133,9 +134,10 @@ TestCase {
                "the right column is " + (right * 100).toFixed(1) + " % of the width")
         verify(Math.abs(bottom - share) <= 0.04,
                "the bottom row is " + (bottom * 100).toFixed(1) + " % of the height")
-        const jobsTop = shell.docks.jobs.content.mapToItem(area, 0, 0).y
-        verify(jobsTop < 0.1 * area.height && jobsTop + shell.docks.jobs.content.height > 0.98 * area.height,
-               "Jobs spans the full height: from " + jobsTop + " for " + shell.docks.jobs.content.height
+        const inspector = shell.docks.inspector.content
+        const inspectorTop = inspector.mapToItem(area, 0, 0).y
+        verify(inspectorTop < 0.1 * area.height && inspectorTop + inspector.height > 0.98 * area.height,
+               "the Inspector's column spans the full height: from " + inspectorTop + " for " + inspector.height
                + " of " + area.height)
         verify(Math.abs(shell.docks.hardware.content.width - shell.docks.home.content.width) <= 2,
                "the bottom row is as wide as Home: " + shell.docks.hardware.content.width + " against "
@@ -442,8 +444,8 @@ TestCase {
 
     // A layout saved with the four new panels closed (and `alsoClosed`), written back as plan 4a's
     // version 1 file would hold it: `layout` 1, no `known`, and KDDockWidgets' lists without the four,
-    // which plan 4a never had.
-    function writeVersion1(dir, alsoClosed) {
+    // which plan 4a never had. `arrange(shell)`, if given, changes the layout before it is saved.
+    function writeVersion1(dir, alsoClosed, arrange) {
         const closed = newPanels.concat(alsoClosed || [])
         const shell = makeShell(dir)
         showShell(shell)
@@ -452,6 +454,8 @@ TestCase {
                 shell.docks[id].forceClose()
         }
         tryVerify(() => closed.every(id => !shell.docks[id].isOpen), 5000, "closed: " + closed)
+        if (arrange)
+            arrange(shell)
         compare(shell.saveLayout(), "", "the layout is saved")
         const file = JSON.parse(TestFiles.read(dir + "/layout.json"))
         dropShell(shell)
@@ -513,6 +517,41 @@ TestCase {
         verify(inspectorAt.x + inspector.width > 0.98 * area.width, "at the right edge")
         verify(inspectorAt.y < 0.1 * area.height && inspectorAt.y + inspector.height > 0.98 * area.height,
                "at the full height: from " + inspectorAt.y + " for " + inspector.height + " of " + area.height)
+    }
+
+    // A restore docks a new panel beside a peer in the main window only: Jobs and Confirmations
+    // floating together, as tabs of one window, don't take the Inspector, which goes to the Default
+    // layout's place for its area.
+    function test_a_new_panel_joins_no_floating_peer() { // spec: APP-002, APP-004
+        const dir = TestFiles.newDir("floatingpeers")
+        writeVersion1(dir, [], shell => {
+            const jobs = shell.docks.jobs
+            jobs.isFloating = true
+            tryVerify(() => jobs.content.Window.window && jobs.content.Window.window !== shell, 5000, "Jobs floats")
+            jobs.addDockWidgetAsTab(shell.docks.confirmations)
+            tryVerify(() => shell.docks.confirmations.tabHolder() === jobs.tabHolder(), 5000,
+                      "Confirmations is a tab of Jobs' floating window")
+            verify(!jobs.isFloating, "a dock sharing a floating window doesn't count as floating")
+        })
+        const shell = makeShell(dir)
+        compare(shell.layoutOpened, "restored")
+        showShell(shell)
+        const floating = shell.docks.jobs.content.Window.window
+        verify(floating && floating !== shell, "Jobs is restored in a floating window")
+        verify(shell.docks.confirmations.tabHolder() === shell.docks.jobs.tabHolder(), "with Confirmations")
+        verify(shell.docks.inspector.isOpen, "the Inspector is open")
+        tryVerify(() => shell.docks.inspector.content.Window.window === shell, 5000, "in the main window")
+        tryVerify(() => shown(shell, "inspector"), 5000, "the Inspector shows")
+        const inFloating = Object.keys(shell.docks)
+            .filter(id => shell.docks[id].isOpen && shell.docks[id].content.Window.window === floating)
+        compare(inFloating.sort(), ["confirmations", "jobs"], "the floating window holds exactly Jobs and Confirmations")
+        const area = shell.dockingArea
+        const home = shell.docks.home.content
+        const inspector = shell.docks.inspector.content
+        const homeEnd = home.mapToItem(area, home.width, 0).x
+        const inspectorAt = inspector.mapToItem(area, 0, 0)
+        verify(inspectorAt.x >= homeEnd, "right of Home: " + inspectorAt.x + " against " + homeEnd)
+        verify(inspectorAt.x + inspector.width > 0.98 * area.width, "at the right edge")
     }
 
     function test_version_2_keeps_a_closed_inspector_closed() { // spec: APP-002

@@ -20,11 +20,14 @@
 //                   more, so a panel needs no focus handling of its own to end a hold.
 //
 // A key held down gives one action and one release: its auto-repeated presses and releases are
-// taken and ignored. While a text input has the focus (a focused TextInput or TextEdit that isn't
-// read-only: an LTextField, a TextArea) no key of the scope fires, even one the input forwards here,
-// so a "p" or a space typed into a field stays text. keyPressed and keyReleased are the handlers,
-// each true when it took the event.
+// taken and ignored. While a text input or a combo box has the focus (a focused TextInput or
+// TextEdit that isn't read-only: an LTextField, a TextArea; or any ComboBox: an LComboBox, which
+// chooses by the letter typed without taking the key) no key of the scope fires, even one the
+// input forwards here, and the key isn't taken: a "p" or a space typed into a field stays text, and
+// a "p" in a combo box chooses its entry. keyPressed and keyReleased are the handlers, each true
+// when it took the event.
 import QtQuick
+import QtQuick.Templates as T
 
 FocusScope {
     id: root
@@ -91,13 +94,16 @@ FocusScope {
         return {}
     }
 
-    function textInputHasFocus() {
+    // Whether the focused item keeps the keys for itself: a text input that isn't read-only, or a
+    // combo box.
+    function focusKeepsKeys() {
         const item = Window.activeFocusItem
-        return !!item && (item instanceof TextInput || item instanceof TextEdit) && !item.readOnly
+        return !!item && ((item instanceof TextInput || item instanceof TextEdit) && !item.readOnly
+                          || item instanceof T.ComboBox)
     }
 
     function keyPressed(event) {
-        if (textInputHasFocus())
+        if (focusKeepsKeys())
             return false
         const modifiers = event.modifiers & _modifierMask
         const bound = _keys.find(k => k.key === event.key && k.modifiers === modifiers)
