@@ -143,7 +143,29 @@ void DragDriver::join()
         m_thread.join();
 }
 
-bool DragDriver::drive(QObject *window, QPointF from, QPointF to, int hoverMs)
+namespace {
+
+enum class Hold { Still, Stopped, Moved };
+
+// Holds the cursor at `p` for `ms`, checking every 15 ms that the hard limit has not been reached
+// and that the cursor is still within 8 px of `p` (nobody moved the mouse).
+Hold holdStill(POINT p, int ms)
+{
+    for (int waited = 0;; waited += 15) {
+        if (s_stop.load())
+            return Hold::Stopped;
+        POINT c{};
+        if (!GetCursorPos(&c) || distance(c, p) > 8)
+            return Hold::Moved;
+        if (waited >= ms)
+            return Hold::Still;
+        sleepMs(std::min(15, ms - waited));
+    }
+}
+
+} // namespace
+
+bool DragDriver::drive(QObject *window, QPointF from, QPointF to, int hoverMs, int startWaitMs)
 {
     auto *w = qobject_cast<QWindow *>(window);
     if (!w || QGuiApplication::platformName() == QStringLiteral("offscreen") || m_running.load() || s_stop.load()
@@ -166,38 +188,47 @@ bool DragDriver::drive(QObject *window, QPointF from, QPointF to, int hoverMs)
     }
     m_running = true;
     // The destructor joins this thread, so `this` outlives it; the queued call runs on the GUI thread.
-    m_thread = std::thread([this, a, b, hoverMs, hwnd] {
+    m_thread = std::thread([this, a, b, hoverMs, startWaitMs, hwnd] {
         const auto report = [this](const QString &result) {
             m_running = false;
             QMetaObject::invokeMethod(this, [this, result] { emit finished(result); }, Qt::QueuedConnection);
         };
+        const QString stopped = QStringLiteral("aborted: the hard limit was reached");
+        const QString moved = QStringLiteral("aborted: the cursor left the injected path (someone moved the mouse?)");
+        // Ends the press after a failed hold: Escape first if the cursor was moved (endPress).
+        const auto abort = [&](Hold h, POINT at) {
+            endPress(at);
+            report(h == Hold::Stopped ? stopped : moved);
+        };
         if (s_stop.load())
-            return report(QStringLiteral("aborted: the hard limit was reached"));
+            return report(stopped);
         moveTo(a);
         sleepMs(150);
         if (const char *why = refusal(a, b, hwnd); *why)
             return report(QString::fromLatin1(why));
         if (s_stop.load())
-            return report(QStringLiteral("aborted: the hard limit was reached"));
+            return report(stopped);
         press();
-        sleepMs(80);
+        if (const Hold h = holdStill(a, 80); h != Hold::Still)
+            return abort(h, a);
+        // The first steps start the drag (each is far more than the drag distance). Then hold still
+        // for `startWaitMs` while QDrag::exec starts: Qt asks the payload for its data there, on the
+        // GUI thread, and each ask blocks for the payload's delay; a move or a release during that
+        // block is lost to the drop target. Then the rest of the move, a hover, and the release.
         constexpr int steps = 40;
+        constexpr int startSteps = 3;
+        POINT last = a;
         for (int i = 1; i <= steps; ++i) {
             const double t = double(i) / steps;
-            const POINT p{LONG(std::lround(a.x + (b.x - a.x) * t)), LONG(std::lround(a.y + (b.y - a.y) * t))};
-            if (s_stop.load()) {
-                releaseOwn();
-                return report(QStringLiteral("aborted: the hard limit was reached"));
-            }
-            moveTo(p);
-            sleepMs(15);
-            POINT c{};
-            if (!GetCursorPos(&c) || distance(c, p) > 8) {
-                endPress(p);
-                return report(QStringLiteral("aborted: the cursor left the injected path (someone moved the mouse?)"));
-            }
+            last = POINT{LONG(std::lround(a.x + (b.x - a.x) * t)), LONG(std::lround(a.y + (b.y - a.y) * t))};
+            if (s_stop.load())
+                return abort(Hold::Stopped, last);
+            moveTo(last);
+            if (const Hold h = holdStill(last, i == startSteps ? std::max(15, startWaitMs) : 15); h != Hold::Still)
+                return abort(h, last);
         }
-        sleepMs(hoverMs);
+        if (const Hold h = holdStill(b, hoverMs); h != Hold::Still)
+            return abort(h, b);
         endPress(b);
         report(QStringLiteral("done"));
     });

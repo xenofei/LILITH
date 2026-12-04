@@ -175,7 +175,7 @@ if ($Drag) {
     try {
         $null = & $Exe --mode gen-thumbs --thumbs $dragDir --count 1
         $file = Join-Path $dragDir '00000.png'
-        Write-Host 'S0.5 drag: needs about 15 seconds after a 10 s hands-off warning (hard limit 60 s). It shows the hands-off pop-up, then one window of its own, and moves the mouse itself: 3 drags, retrieveData delays 0, 50 and 500 ms.'
+        Write-Host 'S0.5 drag: needs about 12 seconds after a 10 s hands-off warning (hard limit 60 s). It shows the hands-off pop-up, then one window of its own, and moves the mouse itself: 3 drags, retrieveData delays 0, 50 and 500 ms.'
         $popup = Start-HandsOffPopup $stateFile
         if (-not (Wait-HandsOffShown $stateFile $popup 30)) {
             $why = if (Test-Path "$stateFile.error") { (Get-Content "$stateFile.error" -Raw).Trim() } elseif ($popup.HasExited) { "it exited ($($popup.ExitCode))" } else { 'not on screen within 30 s' }
@@ -197,19 +197,22 @@ if ($Drag) {
             exit 1
         }
         foreach ($d in $j.per_delay) {
-            $ex = ($d.execs | ForEach-Object { '{0:N0} ms ({1})' -f $_.ms, $_.action }) -join ', '
+            $ex = ($d.execs | ForEach-Object { '{0:N0} ms ({1}; longest late beat {2:N0} ms)' -f $_.ms, $_.action, $_.longest_late_beat_ms }) -join ', '
             $rt = ($d.retrievals | ForEach-Object { '{0:N1} ms{1}' -f $_.ms, $(if ($_.inside_exec) { ' inside exec' } else { '' }) }) -join ', '
-            Write-Host ("  delay {0,3} ms: QDrag::exec {1}; retrieveData {2}; dropped {3}; watchdog stalls in exec [{4}], in retrieveData [{5}]; longest late beat in exec {6:N0} ms" -f `
-                $d.delay_ms, $ex, $rt, $d.dropped, ($d.watchdog_stalls_in_exec -join ', '), ($d.watchdog_stalls_in_retrieve -join ', '), $d.max_late_beat_in_exec_ms)
+            Write-Host ("  delay {0,3} ms: QDrag::exec {1}; retrieveData {2}; entered {3}; dropped {4}; watchdog stalls in exec [{5}], in retrieveData [{6}]" -f `
+                $d.delay_ms, $ex, $rt, $d.entered, $d.dropped, ($d.watchdog_stalls_in_exec -join ', '), ($d.watchdog_stalls_in_retrieve -join ', '))
         }
         $a = $j.answer
+        $oneExecEach = @($a.execs_per_drag | Where-Object { $_.execs -ne 1 }).Count -eq 0
         $yn = { param($v) if ($null -eq $v) { 'NO DATA' } elseif ($v) { 'YES' } else { 'NO' } }
-        Write-Host ("S0.5 RESULT: drags run {0}/3, drops received {1}/3" -f $a.drags_run, $a.drops_received)
+        $zero = @($a.exec_at_delay_0)[0]
+        Write-Host ("S0.5 RESULT: drags run {0}/3, drops received {1}/3, one QDrag::exec per drag: {2}" -f $a.drags_run, $a.drops_received, (& $yn $oneExecEach))
         Write-Host ("S0.5 RESULT: watchdog fired during QDrag::exec with no delay: {0}" -f (& $yn $a.watchdog_fires_during_exec_at_delay_0))
-        Write-Host ("S0.5 RESULT: Qt timers blocked for most of QDrag::exec: {0}" -f (& $yn $a.qt_timers_blocked_in_exec))
+        Write-Host ("S0.5 RESULT: Qt timers blocked for most of QDrag::exec with no delay: {0}{1}" -f (& $yn $a.qt_timers_blocked_in_exec_at_delay_0),
+            $(if ($zero) { ' (longest late beat {0:N0} ms in a {1:N0} ms QDrag::exec)' -f $zero.longest_late_beat_ms, $zero.ms } else { '' }))
         Write-Host ("S0.5 RESULT: watchdog fired during retrieveData: {0}" -f (($a.watchdog_fires_during_retrieve | ForEach-Object { '{0} ms {1}' -f $_.delay_ms, (& $yn $_.fired) }) -join ', '))
         Write-Host "S0.5 raw: $out"
-        exit $(if ($a.drags_run -eq 3 -and $a.drops_received -eq 3) { 0 } else { 1 })
+        exit $(if ($a.drags_run -eq 3 -and $a.drops_received -eq 3 -and $oneExecEach) { 0 } else { 1 })
     } finally {
         # Invoke-Spike has already stopped the program's process tree.
         if ($programStarted) { try { Clear-LeftButton } catch { Write-Host "S0.5: the left-button check failed: $_" } }
@@ -346,8 +349,11 @@ if (Want 'S0.5self') {
     $code = Invoke-Spike 's05-selftest' @('--mode', 'drag-selftest', '--file', $file, '--delays', '0,50,500', '--out', $out,
                                           '--log', (Join-Path $Raw 's05-selftest.log')) 60 $true
     $j = Read-Json $out
-    $checks['S0.5self'] = [ordered]@{ exit = $code; answer = $j.answer; per_delay = $j.per_delay }
+    $checks['S0.5self'] = [ordered]@{ exit = $code; answer = $j.answer; per_delay = $j.per_delay; ledger_check = $j.ledger_check }
     Write-Host ("  S0.5 self-test (no drag): watchdog fired during retrieveData: {0}" -f (($j.answer.watchdog_fires_during_retrieve | ForEach-Object { '{0} ms {1}' -f $_.delay_ms, $_.fired }) -join ', '))
+    Write-Host ("  S0.5 self-test: per-drive bookkeeping (one exec, one record, one step per drive) {0}/{1} cases pass" -f `
+        @($j.ledger_check.cases | Where-Object { $_.ok }).Count, @($j.ledger_check.cases).Count)
+    foreach ($c in @($j.ledger_check.cases | Where-Object { -not $_.ok })) { Write-Host ("    FAILED: {0}: got {1}" -f $c.name, ($c.got | ConvertTo-Json -Compress -Depth 5)) }
     Save-Checks
 }
 
