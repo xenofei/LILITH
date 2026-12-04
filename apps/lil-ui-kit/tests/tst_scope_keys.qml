@@ -190,6 +190,30 @@ TestCase {
         compare(win.releasedA, ["view.quick_look", "view.quick_look"])
     }
 
+    // A hold the panel can't see end, because the keyboard went elsewhere, ends there: one release,
+    // and the key-up that follows is no one's. (The other way a hold ends, the window going inactive,
+    // can't be driven here: the offscreen platform reports every window active, whatever is asked.)
+    function test_a_hold_ends_when_the_focus_leaves() { // spec: APP-143
+        const win = makePage()
+        // The focus moves to another panel while Space is held.
+        focusOn(win.tileA)
+        keyPress(Qt.Key_Space)
+        compare(win.actionsA, ["view.quick_look"])
+        focusOn(win.tileB)
+        compare(win.releasedA, ["view.quick_look"], "the hold ends as the focus leaves")
+        keyRelease(Qt.Key_Space)
+        compare(win.releasedA, ["view.quick_look"], "the key-up gives nothing more")
+        compare(win.actionsB, [], "nor anything in the panel that has the focus")
+        compare(win.releasedB, [])
+        // A focus move within the panel keeps the hold.
+        focusOn(win.tileA)
+        keyPress(Qt.Key_Space)
+        focusOn(win.readOnlyText)
+        compare(win.releasedA, ["view.quick_look"], "still held inside the panel")
+        keyRelease(Qt.Key_Space)
+        compare(win.releasedA, ["view.quick_look", "view.quick_look"], "released by its key-up")
+    }
+
     function test_no_key_reaches_another_panel() { // spec: APP-143
         const win = makePage()
         focusOn(win.tileA)

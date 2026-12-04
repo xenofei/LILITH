@@ -7,6 +7,11 @@
 // never handed a property it doesn't have: `stateDir` (Panels.js `wantsStateDir`) and `shown`
 // (`wantsShown`), both set before the panel's Component.onCompleted runs, and `shown` again when it
 // turns true.
+//
+// `shown` is false until the panel is first on the screen, then true for good (P4c-R18): its content
+// visible (Item.visible, which is false for a tab behind another, for a closed dock and under a hidden
+// window) with a size, in a window that shows, for 50 ms, so a tab the layout passes through on its
+// way to its place doesn't count. A tab open behind Home at the shell's start isn't shown.
 import QtQuick
 import com.kdab.dockwidgets 2.0 as KDDW
 import Lilith.UiKit
@@ -20,22 +25,18 @@ KDDW.DockWidget {
     required property var core
     // The shell's state folder, for a panel that asks for it (Panels.js `wantsStateDir`).
     property string stateDir
-    // False until the dock first opens, then true for good: plan 4c's panels start their reads then,
-    // not at the shell's start (P4c-R18).
+    // False until the panel is first on the screen, then true for good: plan 4c's panels start their
+    // reads then, not at the shell's start (P4c-R18).
     property bool shown: false
 
-    // The panel's own item, once loaded.
-    readonly property Item content: loader.item
+    // The panel's own item, once loaded. (The loader is gone first as the dock is deleted.)
+    readonly property Item content: loader ? loader.item : null
     // Whether the keyboard focus is in the panel.
-    readonly property bool panelHasFocus: loader.activeFocus
+    readonly property bool panelHasFocus: loader ? loader.activeFocus : false
 
     uniqueName: panel.id
     title: panel.title
 
-    onIsOpenChanged: {
-        if (isOpen)
-            shown = true
-    }
     onShownChanged: {
         if (loader.item && loader.takes(loader.item, "shown"))
             loader.item.shown = shown
@@ -73,6 +74,23 @@ KDDW.DockWidget {
 
         // The panel item that has had its optional properties.
         property Item prepared: null
+        // Whether the panel is on the screen now: in front of its tabs, in a window that shows.
+        readonly property bool onScreen: root.isOpen && item !== null && item.visible && item.width > 0
+                                         && item.height > 0 && Window.window !== null && Window.window.visible
+
+        onOnScreenChanged: {
+            if (onScreen && !root.shown)
+                settle.restart()
+        }
+
+        Timer {
+            id: settle
+            interval: 50
+            onTriggered: {
+                if (loader.onScreen)
+                    root.shown = true
+            }
+        }
 
         // Whether `item` takes the optional property `name`: its entry asks and it declares it.
         function takes(item, name) {

@@ -45,6 +45,15 @@ TestCase {
         waitDocksGone()
     }
 
+    // Docks a test made by hand, deleted after it whether it passed or not.
+    property var madeDocks: []
+
+    function cleanup() {
+        for (const dock of madeDocks)
+            dock.deleteDockWidgetLater()
+        madeDocks = []
+    }
+
     // No main window and no dock of an earlier shell is left in KDDockWidgets.
     function waitDocksGone() {
         tryVerify(() => {
@@ -542,7 +551,7 @@ TestCase {
         const dir = TestFiles.newDir("shown")
         const shell = makeShell(dir)
         for (const id of newPanels)
-            compare(shell.docks[id].content.shown, false, id + " isn't shown before its dock opens")
+            compare(shell.docks[id].content.shown, false, id + " isn't shown before the window is")
         // Each takes the state folder when its entry asks for it and the panel declares it; plan 4a's
         // Jobs and Settings ask, and declare none yet.
         for (const id of ["home", "browser", "review"])
@@ -550,9 +559,28 @@ TestCase {
         for (const id of ["jobs", "settings", "inspector", "libraries"])
             verify(!("stateDir" in shell.docks[id].content), id + " declares no stateDir")
         showShell(shell)
-        for (const id of ["browser", "inspector", "review"])
-            tryVerify(() => shell.docks[id].content.shown, 5000, id + " is shown once its dock is open")
+        // The Default layout: the Inspector is its area's front tab; the Asset browser and Review are
+        // open tabs behind Home, and Libraries is closed. Only the Inspector is shown.
+        tryVerify(() => shell.docks.inspector.content.shown, 5000, "the Inspector, in front, is shown")
+        tryVerify(() => shown(shell, "home"), 5000, "Home is in front")
+        wait(300)   // past the dock's settle
+        for (const id of ["browser", "review"]) {
+            verify(shell.docks[id].isOpen, id + " is open")
+            verify(!shell.docks[id].content.visible, id + " is a tab behind Home")
+            compare(shell.docks[id].content.shown, false, id + ", behind a tab, isn't shown")
+        }
         compare(shell.docks.libraries.content.shown, false, "Libraries, closed, isn't")
+        // The Asset browser's tab brought to the front: shown, once, and for good.
+        const browser = shell.docks.browser.content
+        const spy = createTemporaryObject(spyComponent, tc, {target: browser, signalName: "shownChanged"})
+        shell.docks.browser.setAsCurrentTab()
+        tryVerify(() => browser.shown, 5000, "the Asset browser in front is shown")
+        shell.docks.home.setAsCurrentTab()
+        tryVerify(() => shown(shell, "home") && !browser.visible, 5000, "Home is in front again")
+        wait(300)
+        verify(browser.shown, "the Asset browser stays shown behind Home")
+        compare(spy.count, 1, "shown was set once")
+        compare(shell.docks.review.content.shown, false, "Review still isn't")
         // Plan 4a's panels keep their own `shown`: Diagnostics and Settings, behind Hardware, aren't.
         tryVerify(() => !shell.docks.diagnostics.content.shown && !shell.docks.settings.content.shown, 5000,
                   "Diagnostics and Settings behind a tab")
@@ -561,10 +589,48 @@ TestCase {
         keySequence("Ctrl+0")
         tryVerify(() => shell.docks.libraries.isOpen && shell.docks.libraries.content.visible, 5000,
                   "Ctrl+0 opens Libraries")
-        verify(shell.docks.libraries.content.shown, "Libraries is shown")
+        tryVerify(() => shell.docks.libraries.content.shown, 5000, "Libraries is shown")
         shell.docks.libraries.forceClose()
         tryVerify(() => !shell.docks.libraries.isOpen, 5000, "Libraries closes")
         verify(shell.docks.libraries.content.shown, "and stays shown: its reads have started")
+    }
+
+    // A panel finds `stateDir` and `shown` already set in its Component.onCompleted, as it finds `core`;
+    // one that declares neither is made with no warning. The panels are written for the test.
+    function test_a_panel_has_stateDir_and_shown_when_it_completes() { // spec: APP-136
+        failOnWarning(/non-existent property/)
+        const dir = TestFiles.newDir("probe")
+        verify(TestFiles.write(dir + "/ProbePanel.qml", [
+            "import QtQuick",
+            "Item {",
+            "    required property var core",
+            "    required property string title",
+            "    property string stateDir",
+            "    property bool shown",
+            "    property var atCompletion: null",
+            "    Component.onCompleted: atCompletion = {stateDir: stateDir, shown: shown, title: title}",
+            "}"].join("\n")))
+        verify(TestFiles.write(dir + "/BarePanel.qml", [
+            "import QtQuick",
+            "Item {",
+            "    required property var core",
+            "    required property string title",
+            "}"].join("\n")))
+        const entry = (id, file) => ({id: id, title: "Probe", source: "file:///" + dir + "/" + file, area: "",
+                                      action: "", wantsStateDir: true, wantsShown: true})
+        const probe = dockedComponent.createObject(tc, {panel: entry("probe-declares", "ProbePanel.qml"), core: fake,
+                                                        stateDir: "D:/state", shown: true})
+        const bare = dockedComponent.createObject(tc, {panel: entry("probe-bare", "BarePanel.qml"), core: fake,
+                                                       stateDir: "D:/state", shown: true})
+        madeDocks = [probe, bare].filter(dock => dock)
+        verify(probe && probe.content, "the probe panel")
+        compare(probe.content.atCompletion, {stateDir: "D:/state", shown: true, title: "Probe"})
+        verify(bare && bare.content, "a panel that declares neither")
+    }
+
+    Component {
+        id: dockedComponent
+        DockedPanel {}
     }
 
     function test_one_selection_reaches_every_panel_that_declares_it() { // spec: APP-145

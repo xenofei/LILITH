@@ -9,7 +9,10 @@
 //                   `bindings`. Keys it can't read (anything but one character or Space, with Ctrl,
 //                   Shift, Alt or Meta) are left out.
 //   action(name)    a key of the scope was pressed
-//   released(name)  that key was released, as a held Space's quick look ends
+//   released(name)  that key was released, as a held Space's quick look ends; or the hold ended
+//                   because the keyboard left: the active focus went outside this item, or the
+//                   window stopped being the active one. Then the key-up that follows gives nothing
+//                   more, so a panel needs no focus handling of its own to end a hold.
 //
 // A key held down gives one action and one release: its auto-repeated presses and releases are
 // taken and ignored. While a text input has the focus (a focused TextInput or TextEdit that isn't
@@ -38,6 +41,29 @@ Item {
 
     Keys.onPressed: event => keyPressed(event)
     Keys.onReleased: event => keyReleased(event)
+    Window.onActiveFocusItemChanged: endHoldsIfLeft()
+    Window.onActiveChanged: endHoldsIfLeft()
+
+    // Whether the keyboard is still here: the window is active and its focus item is this or inside it.
+    function hasKeyboard() {
+        if (!Window.active)
+            return false
+        for (let item = Window.activeFocusItem; item; item = item.parent) {
+            if (item === root)
+                return true
+        }
+        return false
+    }
+
+    // Ends every hold, with one release each, when the keyboard has left.
+    function endHoldsIfLeft() {
+        const names = Object.keys(_down)
+        if (names.length === 0 || hasKeyboard())
+            return
+        _down = {}
+        for (const name of names)
+            released(name)
+    }
 
     // Qt's portable text, such as "Shift+P" or "Space", as {key, modifiers}; `key` undefined when it
     // can't be read. A single character's key code is the character upper-cased (Qt.Key_P is "P").
