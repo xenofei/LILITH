@@ -10,6 +10,7 @@ mod p4b;
 mod support;
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use p4b::*;
 use serde_json::{Value, json};
@@ -68,8 +69,10 @@ impl Listener {
 
     /// Every `event` on the listened topics, in the order they arrive, up to the topics' current
     /// seqs. After those, while the newest seqs differ from the ones just reached, it reads on,
-    /// so a pair published while the seqs were read is never cut in two.
+    /// so a pair published while the seqs were read is never cut in two. The whole wait is
+    /// bounded by [`DEADLINE`].
     fn drain(&mut self, s: &Served) -> Vec<Value> {
+        let deadline = Instant::now() + DEADLINE;
         let topics: Vec<&str> = self.topics.iter().map(String::as_str).collect();
         let mut seen = Vec::new();
         loop {
@@ -84,10 +87,10 @@ impl Listener {
                 .iter()
                 .any(|(t, seq)| self.last.get(t).copied().unwrap_or(0) < *seq)
             {
-                let event = self
-                    .pipe
-                    .next_event(DEADLINE)
-                    .unwrap_or_else(|| panic!("no event up to {target:?}; got {seen:?}"));
+                let left = deadline.saturating_duration_since(Instant::now());
+                let event = self.pipe.next_event(left).unwrap_or_else(|| {
+                    panic!("no event up to {target:?} within {DEADLINE:?}; got {seen:?}")
+                });
                 let Some(topic) = event["topic"].as_str() else {
                     continue;
                 };
@@ -175,10 +178,12 @@ fn every_asset_event_is_followed_by_asset_changed() {
     signoff(&mut s.pipe, KITE, &run, &["kite_two.png"]);
     steps.push(("sign-off", listener.drain(&s)));
 
+    // Every event on the asset's topic with a string `kind` is announced (one without isn't).
+    let mut announced: Vec<Vec<String>> = Vec::new();
     for (step, events) in &steps {
         let on_asset = events
             .iter()
-            .filter(|e| e["topic"] == topic.as_str())
+            .filter(|e| e["topic"] == topic.as_str() && e["data"]["kind"].is_string())
             .count();
         assert!(
             on_asset > 0,
@@ -186,15 +191,15 @@ fn every_asset_event_is_followed_by_asset_changed() {
         );
         let kinds = assert_each_announced(events, &topic);
         assert_eq!(kinds.len(), on_asset, "{step}: {events:#?}");
+        announced.push(kinds);
     }
-    let kinds_of = |i: usize| assert_each_announced(&steps[i].1, &topic);
     assert!(
-        kinds_of(1).iter().any(|k| k == "mark"),
-        "the mark is announced as mark"
+        announced[1].iter().any(|k| k == "mark"),
+        "the mark is announced as mark: {announced:?}"
     );
     assert!(
-        kinds_of(3).iter().any(|k| k == "version_sealed"),
-        "the sign-off is announced as version_sealed"
+        announced[3].iter().any(|k| k == "version_sealed"),
+        "the sign-off is announced as version_sealed: {announced:?}"
     );
 }
 

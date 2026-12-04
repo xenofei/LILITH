@@ -11,6 +11,8 @@
 mod p4b;
 mod support;
 
+use std::time::Instant;
+
 use lil_testkit::{McpStdio, TestApp};
 use p4b::*;
 use serde_json::{Value, json};
@@ -70,6 +72,13 @@ fn notes(c: &mut impl Caller, asset_id: &str) -> Vec<Value> {
         .clone()
 }
 
+/// The manifest's `notes` list.
+fn stored_notes(manifest: &Value) -> &Vec<Value> {
+    manifest["notes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no notes list in the manifest: {manifest}"))
+}
+
 /// The note `id` in `asset.get`.
 fn note(c: &mut impl Caller, asset_id: &str, id: &str) -> Value {
     let all = notes(c, asset_id);
@@ -103,12 +112,17 @@ fn asset_topic(s: &Served, asset_id: &str) -> String {
 const PROJECT_TOPIC: &str = "project:sketchbook";
 
 /// The next `notes_changed` on each of the asset's topic and the project's topic (in either
-/// order), read from a connection following both; other events are skipped.
+/// order), read from a connection following both; other events are skipped. The whole wait is
+/// bounded by [`DEADLINE`].
 fn notes_changed(c: &mut impl Caller, asset_topic: &str) -> (Value, Value) {
+    let deadline = Instant::now() + DEADLINE;
     let (mut on_asset, mut on_project) = (None, None);
     while on_asset.is_none() || on_project.is_none() {
-        let event = c.next_event(DEADLINE).unwrap_or_else(|| {
-            panic!("no notes_changed on both topics; got {on_asset:?} and {on_project:?}")
+        let left = deadline.saturating_duration_since(Instant::now());
+        let event = c.next_event(left).unwrap_or_else(|| {
+            panic!(
+                "no notes_changed on both topics within {DEADLINE:?}; got {on_asset:?} and                  {on_project:?}"
+            )
         });
         if event["kind"] != "event" || event["data"]["kind"] != "notes_changed" {
             continue;
@@ -259,9 +273,7 @@ fn add_update_remove_round_trip() {
 
     // The live manifest holds the note and the highest number ever minted.
     let manifest = s.manifest(CRANE);
-    let stored = manifest["notes"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no notes list in the manifest: {manifest}"));
+    let stored = stored_notes(&manifest);
     assert_eq!(stored.len(), 1, "{manifest}");
     assert_eq!(stored[0]["id"], "n_00000001", "{manifest}");
     assert_eq!(stored[0]["target"], v1(), "{manifest}");
@@ -376,7 +388,15 @@ fn an_agent_resolves_any_note_but_edits_only_its_own() {
     let mut app = yours(&s);
     let mut mcp = agent(&s);
 
-    let mine = add(&mut app, CRANE, v1(), "Yours");
+    // Your note has a region, so that each refused call below is a real change to its text,
+    // its region or its existence.
+    let mine = id_of(&note_ok(
+        &mut app,
+        "note.add",
+        CRANE,
+        json!({"target": v1(), "region": {"kind": "point", "x": 0.25, "y": 0.25},
+               "text": "Yours"}),
+    ));
     let theirs = id_of(&agent_ok(
         &mut mcp,
         "note_add",
@@ -404,6 +424,11 @@ fn an_agent_resolves_any_note_but_edits_only_its_own() {
     assert_eq!(error_code(&refused), "caller.not_allowed", "{refused}");
     let kept = note(&mut s.pipe, CRANE, &mine);
     assert_eq!(kept["text"], "Yours", "{kept}");
+    assert_eq!(
+        kept["region"],
+        json!({"kind": "point", "x": 0.25, "y": 0.25}),
+        "{kept}"
+    );
 
     // It may resolve and reopen any note.
     let resolved = agent_ok(
@@ -547,9 +572,7 @@ fn signoff_moves_the_chosen_files_notes_to_the_version() {
     assert_eq!(left_out["state"], "open", "{left_out}");
 
     let manifest = s.manifest(KITE);
-    let stored = manifest["notes"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no notes list in the manifest: {manifest}"));
+    let stored = stored_notes(&manifest);
     let target_of = |id: &str| {
         stored
             .iter()
@@ -593,9 +616,7 @@ fn the_snapshot_holds_no_notes() {
 
     // The live manifest holds the note, now on the version.
     let manifest = s.manifest(KITE);
-    let stored = manifest["notes"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no notes list in the manifest: {manifest}"));
+    let stored = stored_notes(&manifest);
     assert!(
         stored
             .iter()

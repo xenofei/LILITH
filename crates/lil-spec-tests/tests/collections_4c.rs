@@ -104,9 +104,9 @@ fn save(s: &mut Served, args: Value) -> Value {
     write_ok(&mut s.pipe, "collection.save", args)
 }
 
-/// `trash.restore` of `entry_id`, checked to succeed: the `{path, warnings?}` answer and the
-/// `collection` event it publishes on `workspace`.
-fn restore(s: &mut Served, entry_id: &str) -> (Value, Value) {
+/// `trash.restore` of `entry_id`, checked to succeed with a `path`: the `collection` event it
+/// publishes on `workspace`.
+fn restore(s: &mut Served, entry_id: &str) -> Value {
     let mut listener = listen(s);
     let restored = write_ok(
         &mut s.pipe,
@@ -114,8 +114,7 @@ fn restore(s: &mut Served, entry_id: &str) -> (Value, Value) {
         json!({ "entry_id": entry_id }),
     );
     assert!(restored["path"].is_string(), "{restored}");
-    let event = wait_for_kind(&mut listener, "workspace", "collection");
-    (restored, event)
+    wait_for_kind(&mut listener, "workspace", "collection")
 }
 
 #[test] // spec: CORE-155
@@ -160,7 +159,7 @@ fn restoring_it_swaps_the_lists() {
 
     // The restore puts the old list back under the same id, and the list it pushes out goes to
     // the trash the same way.
-    let (_, event) = restore(&mut s, &first);
+    let event = restore(&mut s, &first);
     assert_eq!(event["id"], coll.as_str(), "{event}");
     let second = replaced_of(&event);
     assert_replaced_list_in_trash(&mut s.pipe, &second);
@@ -169,7 +168,7 @@ fn restoring_it_swaps_the_lists() {
     assert_eq!(refs_of(&entry), [CRANE_REF], "{entry}");
 
     // A second restore swaps again.
-    let (_, event) = restore(&mut s, &second);
+    let event = restore(&mut s, &second);
     assert_eq!(event["id"], coll.as_str(), "{event}");
     let third = replaced_of(&event);
     assert_replaced_list_in_trash(&mut s.pipe, &third);
@@ -229,7 +228,7 @@ fn the_quick_collection_swaps_too() {
     assert_eq!(refs_of(&quick), [LAMP_REF], "{quick}");
     assert_eq!(quick["builtin"], "quick", "{quick}");
 
-    let (_, event) = restore(&mut s, &first);
+    let event = restore(&mut s, &first);
     assert_eq!(event["id"], QUICK, "{event}");
     let second = replaced_of(&event);
     assert_replaced_list_in_trash(&mut s.pipe, &second);
@@ -262,7 +261,7 @@ fn a_replaced_rule_goes_to_the_trash() {
     );
 
     // Restored, the old rule is back under the same id and the new one is in the trash.
-    let (_, event) = restore(&mut s, &entry_id);
+    let event = restore(&mut s, &entry_id);
     assert_replaced_list_in_trash(&mut s.pipe, &replaced_of(&event));
     let entry = listed(&mut s.pipe, &search);
     assert_eq!(entry["name"], "Props", "{entry}");
