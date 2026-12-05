@@ -206,12 +206,13 @@ TestCase {
         return r
     }
 
-    // The batch headers a list shows (a batch of one has none: the list keeps its section item).
+    // The batch headers a list shows (a batch of one has none: the list keeps its section item; a
+    // section item the view keeps aside is hidden).
     function headers(view) {
         const out = []
         const kids = view.contentItem.children
         for (let i = 0; i < kids.length; ++i) {
-            if (kids[i].section !== undefined && kids[i].shown === true)
+            if (kids[i].section !== undefined && kids[i].visible && kids[i].shown === true)
                 out.push(kids[i])
         }
         return out
@@ -425,9 +426,11 @@ TestCase {
         compare(shown[0].section, "b_7")
         compare(shown[0].text, "Batch of 2 jobs")
         // A third job of the batch comes late, then the read that follows it.
-        const late = queued("j3", 1, Object.assign({index: 2, created: iso(1000), updated: iso()}, batch))
+        // Its place in the event is past j9's, so no two jobs share one.
+        const late = queued("j3", 2, Object.assign({index: 2, created: iso(1000), updated: iso()}, batch))
         t.core.emit("jobs", "event", {kind: "job", job: late})
-        live(t.core, [job("j1", batch), queued("j2", 0, Object.assign({index: 1}, batch)), late, queued("j9", 2)])
+        live(t.core, [job("j1", batch), queued("j2", 0, Object.assign({index: 1}, batch)),
+                      Object.assign({}, late, {queue_position: 1}), queued("j9", 2)])
         tryCompare(t.panel.liveView, "count", 4)
         tryVerify(() => (shown = headers(t.panel.liveView)).length === 1 && shown[0].text === "Batch of 3 jobs", 2000,
                   shown.map(h => h.section + ": " + h.text).join("; "))
@@ -943,15 +946,6 @@ TestCase {
     // has a header of its own or is a batch of one.
     function test_the_end_of_a_shown_batch_is_marked() { // spec: APP-114
         const batch = {batch_id: "b_7"}
-        const sections = view => {
-            const out = {}
-            const kids = view.contentItem.children
-            for (let i = 0; i < kids.length; ++i) {
-                if (kids[i].section !== undefined)
-                    out[kids[i].section] = kids[i]
-            }
-            return out
-        }
         // A batch of two, then two batches of one.
         const t = load({jobs: [job("j1", batch), queued("j2", 0, Object.assign({index: 1}, batch)), queued("j9", 1),
                                queued("k5", 2)]})
@@ -976,6 +970,78 @@ TestCase {
         tryVerifyLazy(() => sections(w)["b_9"] !== undefined && sections(w)["b_9"].afterBatch === true, 2000,
                       () => Object.keys(sections(w)).join())
         verify(sections(w)["b_9"].shown)
+        // The Finished list: a batch of two, then a job of no batch, then two batches of one.
+        answered = {}
+        const ended = {batch_id: "b_8"}
+        const f = load({jobs: [done("e1", 1, ended), done("e2", 2, Object.assign({index: 1}, ended)),
+                               done("n1", 3, {batch_id: null}), done("o1", 4), done("p1", 5)]})
+        const h = f.panel.historyView
+        tryCompare(h, "count", 5)
+        tryVerifyLazy(() => ["b_8", "", "b_o1", "b_p1"].every(b => sections(h)[b] !== undefined), 2000,
+                      () => Object.keys(sections(h)).join())
+        tryVerifyLazy(() => sections(h)[""].afterBatch === true, 2000,
+                      () => "after the finished batch: " + sections(h)[""].afterBatch)
+        verify(sections(h)["b_8"].shown)
+        verify(sections(h)[""].height >= 1, "room for the rule")
+        verify(sections(h)["b_o1"].afterBatch === false, "none after a job of no batch")
+        verify(sections(h)["b_p1"].afterBatch === false, "none after a batch of one")
+        compare(sections(h)["b_p1"].height, 0)
+    }
+
+    // The rule after a batch in the live list holds while the list scrolls: the batch's size comes
+    // from the model, not from its rows the view has made. It goes when the batch really shrinks.
+    function test_the_batch_rule_holds_while_scrolling() { // spec: APP-114
+        const batch = {batch_id: "b_6"}
+        const jobs = []
+        for (let i = 0; i < 6; ++i)
+            jobs.push(queued("q" + i, i, Object.assign({index: i}, batch)))
+        jobs.push(queued("s1", 6))
+        for (let i = 0; i < 12; ++i)
+            jobs.push(queued("t" + i, 7 + i))
+        const t = load({jobs: jobs})
+        const v = t.panel.liveView
+        tryCompare(v, "count", 19)
+        tryVerifyLazy(() => v.contentHeight > v.height + 200, 2000,
+                      () => "the list scrolls: " + v.contentHeight + " in " + v.height)
+        // The section after the batch, while its row is in view.
+        const inView = () => {
+            const row = v.itemAtIndex(6)
+            const s = sections(v)["b_s1"]
+            return row && s && row.y + row.height > v.contentY && row.y < v.contentY + v.height ? s : null
+        }
+        let seen = 0, height = -1
+        for (let y = v.originY; y <= v.originY + v.contentHeight - v.height; y += 10) {
+            v.contentY = y
+            wait(10)
+            const s = inView()
+            if (!s)
+                continue
+            ++seen
+            verify(s.afterBatch, "the rule at contentY " + (y - v.originY))
+            if (height < 0)
+                height = s.height
+            compare(s.height, height, "its height at contentY " + (y - v.originY))
+        }
+        verify(seen > 10, "the section was in view while scrolling: " + seen)
+        // Five of the batch end: a batch of one is left, and the rule goes.
+        for (let i = 1; i < 6; ++i)
+            t.core.emit("jobs", "event", {kind: "job", job: done("q" + i, 0, Object.assign({index: i, updated: iso()}, batch))})
+        tryCompare(v, "count", 14)
+        v.contentY = v.originY
+        tryVerifyLazy(() => sections(v)["b_s1"] !== undefined && sections(v)["b_s1"].afterBatch === false, 2000,
+                      () => "after a batch of one: " + (sections(v)["b_s1"] && sections(v)["b_s1"].afterBatch))
+    }
+
+    // The list's section items by section, as the view has made them (a shown one before one the
+    // view keeps hidden).
+    function sections(view) {
+        const out = {}
+        const kids = view.contentItem.children
+        for (let i = 0; i < kids.length; ++i) {
+            if (kids[i].section !== undefined && (kids[i].visible || out[kids[i].section] === undefined))
+                out[kids[i].section] = kids[i]
+        }
+        return out
     }
 
     // "Clear inactive" keeps the time to the whole second, rounded down: the core's `finished` is in
