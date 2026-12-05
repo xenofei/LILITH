@@ -1,18 +1,19 @@
 //! `Thumbs`, the QML singleton of module `Lilith.Core` that every panel's pictures come through
 //! (APP-038; Appendix J "Thumbnails in the panels"): the process's one
-//! [`ThumbClient`](crate::thumbs::ThumbClient), behind [`shared`], and the only part that calls
-//! the core for thumbnails.
+//! [`ThumbClient`](crate::thumbs::ThumbClient), private to this module, and the only part that
+//! calls the core for thumbnails.
 //!
 //! - **Properties:** `core` (the `Core` singleton, set by the shell at start, or a test's
 //!   FakeCore; setting it forgets every thumbnail) and `fallbackMs` (how long a thumbnail stays
-//!   pending before it shows its icon, [`FALLBACK_MS`] by default; only the QML tests change it).
+//!   pending before it shows its icon, [`FALLBACK_MS`] by default). `fallbackMs` is a test seam:
+//!   product QML never sets it, only `tst_thumb_image` does.
 //! - **`request(path, tier, scalePct)`** and **`requestLarge(path, px)`** answer the known state
 //!   at once, as a map `{state, url, px, mediaKind}`: `state` is `ready` (`url` is the PNG's
 //!   `file:` URL, `px` its size), `icon` (`mediaKind` names the icon) or `pending`; `mediaKind`
 //!   is always set (by the path's extension until the core names it). A thumbnail not known yet is
 //!   asked for in the next frame's batch. QML never passes a bare pixel size: 768 is 384 at 200 %,
 //!   and no large size. A refused size (another tier, a scale outside 100 to 400, another large
-//!   size) answers the icon.
+//!   size) answers the icon. A model's `thumb` role holds the same map ([`want_variant`]).
 //! - **`changed(path)`**: a thumbnail of `path` changed; ask again.
 //! - **`reset()`**: forgets every thumbnail (the shell calls it when the core's default
 //!   workspace changes, P4c-R31); a batch still out is dropped, so its late answer changes
@@ -23,10 +24,12 @@
 //! while `core.connection` is `ready`; a new connection and a `resync_required` ask again for
 //! what is pending. A timer wakes it at the next fallback.
 //!
-//! **The models** (Tasks 12 and 13) use the same client from Rust: [`want`] (never
-//! `ThumbClient::want` directly, which would not wake the batch), and [`listen`] with a listener
-//! that queues the changed keys onto the model through its `qt_thread()`, and [`unlisten`] when
-//! the model is destroyed. Listeners are called on the GUI thread with the client's mutex released.
+//! **The models** (Tasks 12 and 13) reach the same client only through this module's functions,
+//! each of which wakes the batch when it queues a key: [`want`] (the state) or [`want_variant`]
+//! (the state as the `thumb` role's value, which a grid's `ThumbImage` takes as its `thumb`), and
+//! [`listen`] with a listener that queues the changed keys onto the model through its
+//! `qt_thread()`, and [`unlisten`] when the model is destroyed. Listeners are called on the GUI
+//! thread with the client's mutex released.
 
 use core::pin::Pin;
 use std::collections::HashSet;
@@ -135,14 +138,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The process's one thumbnail client.
-pub fn shared() -> &'static Mutex<ThumbClient> {
+/// The process's one thumbnail client. Private: a caller outside that wanted a key through it
+/// would never wake the batch.
+fn shared() -> &'static Mutex<ThumbClient> {
     static CLIENT: OnceLock<Mutex<ThumbClient>> = OnceLock::new();
     CLIENT.get_or_init(|| Mutex::new(ThumbClient::new()))
 }
 
 /// The client's clock: ms since the first call, monotonic.
-pub fn now_ms() -> u64 {
+fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -161,6 +165,13 @@ pub fn want(key: ThumbKey) -> ThumbState {
         let _ = thread.queue(Thumbs::reschedule);
     }
     state
+}
+
+/// [`want`]`(key)` as QML reads it: the map `Thumbs.request` returns (module docs), for a
+/// model's `thumb` role and `ThumbImage.thumb`.
+pub fn want_variant(key: ThumbKey) -> QVariant {
+    let path = key.path.clone();
+    state_variant(&path, &want(key))
 }
 
 /// Adds a listener to the client (module docs).

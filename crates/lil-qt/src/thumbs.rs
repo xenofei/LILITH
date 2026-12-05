@@ -18,6 +18,11 @@
 //!   another size answers none. An `icon` event carries no size: it answers its hash's waiting
 //!   keys at every size. A `pending` answer with a null hash can't be matched to an event and
 //!   waits for the fallback.
+//! - **Early events**: the core may publish a job's event before the request answers `pending`
+//!   (a stale hash), and the app hears answers and events on separate queues. So while a key is
+//!   out (asked, not answered), every event is also held, `ready` by `(sha256, px)` and `icon` by
+//!   `sha256`, at most [`EARLY_MAX`], oldest dropped first; a `pending` answer that one matches
+//!   is settled at once. They are forgotten on a reset and once no key is out.
 //! - **The fallback** ([`ThumbClient::tick`]): a key still pending [`FALLBACK_MS`] after it was
 //!   wanted, or after its `pending` answer, shows its media kind's icon (Review Focus 5). Times
 //!   are the caller's `now_ms` on any monotonic clock.
@@ -26,11 +31,11 @@
 //! - **Reset** ([`ThumbClient::reset`]): a new core or a new default workspace (P4c-R31) forgets
 //!   every key; the listeners stay.
 //! - **Listeners** ([`ThumbClient::listen`]): each method that changes states returns the keys
-//!   whose state changed, each once; [`notify`] hands them to the listeners after the client's
-//!   mutex is released, so a listener may call the client, and a listener unlistened during a
-//!   notification isn't called after that.
+//!   whose state changed (each once: a key leaves a phase once); [`notify`] hands them to the
+//!   listeners after the client's mutex is released, so a listener may call the client, and a
+//!   listener unlistened during a notification isn't called after that.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -49,9 +54,11 @@ pub const LARGE_PX: [u32; 3] = [1024, 2048, 4096];
 pub const BATCH_MAX: usize = 500;
 /// How long a key stays pending before it shows its icon.
 pub const FALLBACK_MS: u64 = 15_000;
+/// The most `thumbs` events held for keys still out (module docs), oldest dropped first.
+pub const EARLY_MAX: usize = 1024;
 
 /// A thumbnail's size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ThumbSize {
     /// A tier at a screen scale in percent.
     Tier { tier: u16, scale_pct: u16 },
@@ -89,7 +96,7 @@ impl ThumbSize {
 }
 
 /// One thumbnail: a workspace-relative path at a size.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ThumbKey {
     pub path: String,
     pub size: ThumbSize,
@@ -138,10 +145,6 @@ struct Entry {
 }
 
 impl Entry {
-    fn pending(&self) -> bool {
-        !matches!(self.phase, Phase::Done(_))
-    }
-
     fn state(&self) -> ThumbState {
         match &self.phase {
             Phase::Done(state) => state.clone(),
@@ -150,20 +153,8 @@ impl Entry {
     }
 }
 
-/// The keys whose state changed, each once, in the order they changed.
-#[derive(Default)]
-struct Changed {
-    keys: Vec<ThumbKey>,
-    seen: HashSet<ThumbKey>,
-}
-
-impl Changed {
-    fn push(&mut self, key: ThumbKey) {
-        if self.seen.insert(key.clone()) {
-            self.keys.push(key);
-        }
-    }
-}
+/// An event held for a key still out: its hash, and its px (`None` for an `icon` event).
+type EarlyAt = (String, Option<u32>);
 
 /// The thumbnail client (module docs).
 pub struct ThumbClient {
@@ -172,6 +163,14 @@ pub struct ThumbClient {
     queue: VecDeque<ThumbKey>,
     /// The keys answered `pending`, by the hash and px their event will carry.
     waiting: HashMap<(String, u32), Vec<ThumbKey>>,
+    /// The pending keys by deadline: the next fallback without a scan of every key.
+    deadlines: BTreeSet<(u64, ThumbKey)>,
+    /// How many keys are out (asked, not answered).
+    out: usize,
+    /// The events heard while a key was out (module docs), and the order they came in; `None`
+    /// is an `icon` event without a media kind.
+    early: HashMap<EarlyAt, Option<ThumbState>>,
+    early_order: VecDeque<EarlyAt>,
     /// Every size wanted since the last reset: an answer's `px` is matched against these.
     sizes: Vec<ThumbSize>,
     listeners: Vec<(ListenerId, Held)>,
@@ -191,6 +190,10 @@ impl ThumbClient {
             entries: HashMap::new(),
             queue: VecDeque::new(),
             waiting: HashMap::new(),
+            deadlines: BTreeSet::new(),
+            out: 0,
+            early: HashMap::new(),
+            early_order: VecDeque::new(),
             sizes: Vec::new(),
             listeners: Vec::new(),
             next_listener: 0,
@@ -217,11 +220,13 @@ impl ThumbClient {
         if !self.sizes.contains(&key.size) {
             self.sizes.push(key.size);
         }
+        let deadline_ms = now_ms.saturating_add(self.fallback_ms);
+        self.deadlines.insert((deadline_ms, key.clone()));
         self.entries.insert(
             key.clone(),
             Entry {
                 phase: Phase::Queued,
-                deadline_ms: now_ms.saturating_add(self.fallback_ms),
+                deadline_ms,
                 media_kind,
             },
         );
@@ -236,11 +241,47 @@ impl ThumbClient {
 
     /// The earliest time a pending key falls back to its icon, if one is pending.
     pub fn next_deadline(&self) -> Option<u64> {
-        self.entries
-            .values()
-            .filter(|e| e.pending())
-            .map(|e| e.deadline_ms)
-            .min()
+        self.deadlines.first().map(|(at, _)| *at)
+    }
+
+    /// Moves `key` to `phase`, keeping the count of keys out and the deadlines in step.
+    fn set_phase(&mut self, key: &ThumbKey, phase: Phase) {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        if matches!(entry.phase, Phase::Asked) {
+            self.out -= 1;
+        }
+        if matches!(phase, Phase::Asked) {
+            self.out += 1;
+        }
+        if matches!(phase, Phase::Done(_)) {
+            self.deadlines.remove(&(entry.deadline_ms, key.clone()));
+        }
+        entry.phase = phase;
+    }
+
+    /// Holds an event heard while a key is out (module docs).
+    fn hold_early(&mut self, at: EarlyAt, state: Option<ThumbState>) {
+        if self.out == 0 {
+            return;
+        }
+        if self.early.insert(at.clone(), state).is_none() {
+            self.early_order.push_back(at);
+            if self.early_order.len() > EARLY_MAX
+                && let Some(oldest) = self.early_order.pop_front()
+            {
+                self.early.remove(&oldest);
+            }
+        }
+    }
+
+    /// Forgets the events held once no key is out.
+    fn drop_early_if_none_out(&mut self) {
+        if self.out == 0 {
+            self.early.clear();
+            self.early_order.clear();
+        }
     }
 
     /// The queued keys as `app/thumbs.request` params, one size a request, at most
@@ -248,13 +289,13 @@ impl ThumbClient {
     pub fn take_batch(&mut self) -> Vec<(Value, Vec<ThumbKey>)> {
         let mut by_size: Vec<(ThumbSize, Vec<ThumbKey>)> = Vec::new();
         while let Some(key) = self.queue.pop_front() {
-            let Some(entry) = self.entries.get_mut(&key) else {
+            let Some(entry) = self.entries.get(&key) else {
                 continue;
             };
             if !matches!(entry.phase, Phase::Queued) {
                 continue;
             }
-            entry.phase = Phase::Asked;
+            self.set_phase(&key, Phase::Asked);
             match by_size.iter_mut().find(|(size, _)| *size == key.size) {
                 Some((_, keys)) => keys.push(key),
                 None => by_size.push((key.size, vec![key])),
@@ -277,9 +318,9 @@ impl ThumbClient {
     /// An `app/thumbs.request` result (`{thumbs: [ThumbView]}`): each item answers the keys
     /// asked of its path at its `px`. Returns the keys whose state changed.
     pub fn on_answer(&mut self, result: &Value, now_ms: u64) -> Vec<ThumbKey> {
-        let mut changed = Changed::default();
+        let mut changed = Vec::new();
         let Some(items) = result.get("thumbs").and_then(Value::as_array) else {
-            return changed.keys;
+            return changed;
         };
         for item in items {
             let (Some(path), Some(px)) = (
@@ -313,43 +354,56 @@ impl ThumbClient {
                 if let Some(kind) = media_kind {
                     entry.media_kind = kind.to_string();
                 }
-                match (state, file) {
-                    ("ready", Some(file)) => {
-                        entry.phase = Phase::Done(ThumbState::Ready {
-                            url: file_url(file),
-                            px,
-                        });
-                        changed.push(key);
-                    }
-                    ("pending", _) => {
-                        entry.phase = Phase::Waiting(sha.map(str::to_string));
-                        entry.deadline_ms = now_ms.saturating_add(self.fallback_ms);
-                        if let Some(sha) = sha {
-                            self.waiting
-                                .entry((sha.to_string(), px))
-                                .or_default()
-                                .push(key);
-                        }
-                    }
-                    _ => {
-                        entry.phase = Phase::Done(ThumbState::Icon {
-                            media_kind: entry.media_kind.clone(),
-                        });
-                        changed.push(key);
-                    }
+                let own_kind = entry.media_kind.clone();
+                let settled = match (state, file) {
+                    ("ready", Some(file)) => Some(ThumbState::Ready {
+                        url: file_url(file),
+                        px,
+                    }),
+                    // Its event may have come first.
+                    ("pending", _) => sha.and_then(|sha| {
+                        let early = self
+                            .early
+                            .get(&(sha.to_string(), Some(px)))
+                            .or_else(|| self.early.get(&(sha.to_string(), None)))?;
+                        Some(early.clone().unwrap_or(ThumbState::Icon {
+                            media_kind: own_kind.clone(),
+                        }))
+                    }),
+                    _ => Some(ThumbState::Icon {
+                        media_kind: own_kind,
+                    }),
+                };
+                if let Some(settled) = settled {
+                    self.set_phase(&key, Phase::Done(settled));
+                    changed.push(key);
+                    continue;
+                }
+                self.set_phase(&key, Phase::Waiting(sha.map(str::to_string)));
+                if let Some(entry) = self.entries.get_mut(&key) {
+                    self.deadlines.remove(&(entry.deadline_ms, key.clone()));
+                    entry.deadline_ms = now_ms.saturating_add(self.fallback_ms);
+                    self.deadlines.insert((entry.deadline_ms, key.clone()));
+                }
+                if let Some(sha) = sha {
+                    self.waiting
+                        .entry((sha.to_string(), px))
+                        .or_default()
+                        .push(key);
                 }
             }
         }
-        changed.keys
+        self.drop_early_if_none_out();
+        changed
     }
 
     /// A `thumbs` event's data: `{kind: "ready", sha256, renderer, px, file}` answers the keys
     /// waiting for that hash at that px, `{kind: "icon", sha256, media_kind}` those waiting for
     /// that hash at any px. Returns the keys whose state changed.
     pub fn on_event(&mut self, event: &Value) -> Vec<ThumbKey> {
-        let mut changed = Changed::default();
+        let mut changed = Vec::new();
         let Some(sha) = event.get("sha256").and_then(Value::as_str) else {
-            return changed.keys;
+            return changed;
         };
         let (answered, state): (Vec<(String, u32)>, Option<ThumbState>) =
             match event.get("kind").and_then(Value::as_str) {
@@ -361,13 +415,12 @@ impl ThumbClient {
                             .and_then(|px| u32::try_from(px).ok()),
                         event.get("file").and_then(Value::as_str),
                     ) else {
-                        return changed.keys;
+                        return changed;
                     };
                     let url = file_url(file);
-                    (
-                        vec![(sha.to_string(), px)],
-                        Some(ThumbState::Ready { url, px }),
-                    )
+                    let state = ThumbState::Ready { url, px };
+                    self.hold_early((sha.to_string(), Some(px)), Some(state.clone()));
+                    (vec![(sha.to_string(), px)], Some(state))
                 }
                 Some("icon") => {
                     let sizes = self
@@ -381,37 +434,40 @@ impl ThumbClient {
                             media_kind: kind.to_string(),
                         }
                     });
+                    self.hold_early((sha.to_string(), None), state.clone());
                     (sizes, state)
                 }
-                _ => return changed.keys,
+                _ => return changed,
             };
         for at in answered {
             for key in self.waiting.remove(&at).unwrap_or_default() {
-                let Some(entry) = self.entries.get_mut(&key) else {
+                let Some(entry) = self.entries.get(&key) else {
                     continue;
                 };
                 if !matches!(&entry.phase, Phase::Waiting(Some(s)) if *s == at.0) {
                     continue;
                 }
-                entry.phase = Phase::Done(state.clone().unwrap_or_else(|| ThumbState::Icon {
+                let settled = state.clone().unwrap_or_else(|| ThumbState::Icon {
                     media_kind: entry.media_kind.clone(),
-                }));
+                });
+                self.set_phase(&key, Phase::Done(settled));
                 changed.push(key);
             }
         }
-        changed.keys
+        changed
     }
 
     /// The keys still pending at their deadline show their icon. Returns them.
     pub fn tick(&mut self, now_ms: u64) -> Vec<ThumbKey> {
-        let due: Vec<ThumbKey> = self
-            .entries
-            .iter()
-            .filter(|(_, e)| e.pending() && e.deadline_ms <= now_ms)
-            .map(|(key, _)| key.clone())
-            .collect();
+        let mut due = Vec::new();
+        while let Some((at, _)) = self.deadlines.first()
+            && *at <= now_ms
+            && let Some((_, key)) = self.deadlines.pop_first()
+        {
+            due.push(key);
+        }
         for key in &due {
-            let Some(entry) = self.entries.get_mut(key) else {
+            let Some(entry) = self.entries.get(key) else {
                 continue;
             };
             if let Phase::Waiting(Some(sha)) = &entry.phase {
@@ -423,10 +479,12 @@ impl ThumbClient {
                     }
                 }
             }
-            entry.phase = Phase::Done(ThumbState::Icon {
+            let icon = ThumbState::Icon {
                 media_kind: entry.media_kind.clone(),
-            });
+            };
+            self.set_phase(key, Phase::Done(icon));
         }
+        self.drop_early_if_none_out();
         due
     }
 
@@ -440,6 +498,8 @@ impl ThumbClient {
                 self.queue.push_back(key.clone());
             }
         }
+        self.out = 0;
+        self.drop_early_if_none_out();
     }
 
     /// Forgets every key, asked or answered (a new core, a new default workspace): an answer or
@@ -450,6 +510,9 @@ impl ThumbClient {
         self.queue.clear();
         self.waiting.clear();
         self.sizes.clear();
+        self.deadlines.clear();
+        self.out = 0;
+        self.drop_early_if_none_out();
         self.entries.drain().map(|(key, _)| key).collect()
     }
 
@@ -756,6 +819,160 @@ mod tests {
         assert_eq!(client.tick(FALLBACK_MS), [key]);
     }
 
+    fn ready_event(sha: &str, px: u32, file: &str) -> Value {
+        json!({"kind": "ready", "sha256": sha, "renderer": "image@1", "px": px, "file": file})
+    }
+
+    #[test] // spec: APP-038
+    fn a_ready_event_before_its_pending_answer_answers_it() {
+        // The core publishes a job's event before the request answers `pending` (a stale hash),
+        // and the app hears the two on separate queues.
+        let mut client = ThumbClient::new();
+        let key = tier("p/a.png", 256);
+        asked(&mut client, std::slice::from_ref(&key));
+        assert!(
+            client
+                .on_event(&ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png"))
+                .is_empty()
+        );
+        let changed = client.on_answer(
+            &answer(vec![view("p/a.png", 256, "pending", Some(SHA_A), None)]),
+            10,
+        );
+        assert_eq!(changed, std::slice::from_ref(&key));
+        assert_eq!(
+            client.want(key, 20),
+            ThumbState::Ready {
+                url: "file:///C:/cache/thumbs/aa.png".into(),
+                px: 256
+            }
+        );
+        assert_eq!(client.next_deadline(), None);
+    }
+
+    #[test] // spec: APP-038
+    fn an_icon_event_before_its_pending_answer_answers_it() {
+        let mut client = ThumbClient::new();
+        let key = tier("p/clip.mp4", 160);
+        asked(&mut client, std::slice::from_ref(&key));
+        let event = json!({"kind": "icon", "sha256": SHA_A, "media_kind": "video"});
+        assert!(client.on_event(&event).is_empty());
+        let changed = client.on_answer(
+            &answer(vec![view("p/clip.mp4", 160, "pending", Some(SHA_A), None)]),
+            10,
+        );
+        assert_eq!(changed, std::slice::from_ref(&key));
+        assert_eq!(
+            client.want(key, 20),
+            ThumbState::Icon {
+                media_kind: "video".into()
+            }
+        );
+    }
+
+    #[test] // spec: APP-038
+    fn an_early_event_of_another_size_or_hash_does_not_answer() {
+        let mut client = ThumbClient::new();
+        let key = tier("p/a.png", 256);
+        asked(&mut client, std::slice::from_ref(&key));
+        client.on_event(&ready_event(SHA_A, 512, "C:/cache/thumbs/aa-512.png"));
+        client.on_event(&ready_event(SHA_B, 256, "C:/cache/thumbs/bb.png"));
+        let changed = client.on_answer(
+            &answer(vec![view("p/a.png", 256, "pending", Some(SHA_A), None)]),
+            10,
+        );
+        assert!(changed.is_empty(), "{changed:?}");
+        assert_eq!(client.want(key.clone(), 20), ThumbState::Pending);
+        assert_eq!(
+            client.on_event(&ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png")),
+            [key]
+        );
+    }
+
+    #[test] // spec: APP-038
+    fn an_event_that_answers_one_path_still_answers_another_out() {
+        // Two paths of one content in two batches: the first waits, the second is still out
+        // when the event comes.
+        let mut client = ThumbClient::new();
+        let (a, b) = (tier("p/a.png", 256), tier("q/copy of a.png", 256));
+        asked(&mut client, std::slice::from_ref(&a));
+        client.on_answer(
+            &answer(vec![view("p/a.png", 256, "pending", Some(SHA_A), None)]),
+            10,
+        );
+        asked(&mut client, std::slice::from_ref(&b));
+        let event = ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png");
+        assert_eq!(client.on_event(&event), std::slice::from_ref(&a));
+        let changed = client.on_answer(
+            &answer(vec![view(
+                "q/copy of a.png",
+                256,
+                "pending",
+                Some(SHA_A),
+                None,
+            )]),
+            20,
+        );
+        assert_eq!(changed, [b]);
+    }
+
+    #[test] // spec: APP-038
+    fn the_early_events_held_are_capped() {
+        let mut client = ThumbClient::new();
+        let (oldest, newest) = (tier("p/a.png", 256), tier("p/b.png", 256));
+        asked(&mut client, &[oldest.clone(), newest.clone()]);
+        let sha = |i: usize| format!("{i:064x}");
+        for i in 0..=EARLY_MAX {
+            client.on_event(&ready_event(&sha(i), 256, &format!("C:/cache/{i}.png")));
+        }
+        let changed = client.on_answer(
+            &answer(vec![
+                view("p/a.png", 256, "pending", Some(&sha(0)), None),
+                view("p/b.png", 256, "pending", Some(&sha(EARLY_MAX)), None),
+            ]),
+            10,
+        );
+        assert_eq!(
+            changed,
+            std::slice::from_ref(&newest),
+            "the oldest was dropped"
+        );
+        assert_eq!(client.want(oldest, 20), ThumbState::Pending);
+    }
+
+    #[test] // spec: APP-038
+    fn the_early_events_are_forgotten_on_reset_and_once_nothing_is_out() {
+        let event = ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png");
+        let pending = |path: &str| answer(vec![view(path, 256, "pending", Some(SHA_A), None)]);
+        let key = tier("p/a.png", 256);
+
+        // A reset.
+        let mut client = ThumbClient::new();
+        asked(&mut client, std::slice::from_ref(&key));
+        client.on_event(&event);
+        client.reset();
+        asked(&mut client, std::slice::from_ref(&key));
+        assert!(client.on_answer(&pending("p/a.png"), 10).is_empty());
+
+        // The last key out answered.
+        let mut client = ThumbClient::new();
+        let other = tier("p/b.png", 256);
+        asked(&mut client, std::slice::from_ref(&other));
+        client.on_event(&event);
+        client.on_answer(
+            &answer(vec![view("p/b.png", 256, "icon", Some(SHA_B), None)]),
+            10,
+        );
+        asked(&mut client, std::slice::from_ref(&key));
+        assert!(client.on_answer(&pending("p/a.png"), 20).is_empty());
+
+        // Heard while nothing was out.
+        let mut client = ThumbClient::new();
+        client.on_event(&event);
+        asked(&mut client, std::slice::from_ref(&key));
+        assert!(client.on_answer(&pending("p/a.png"), 10).is_empty());
+    }
+
     #[test] // spec: APP-038
     fn resync_asks_again_for_what_is_pending() {
         let mut client = ThumbClient::new();
@@ -807,7 +1024,7 @@ mod tests {
     }
 
     #[test] // spec: APP-038
-    fn listeners_hear_each_changed_key_once() {
+    fn a_pending_answer_tells_nobody_and_its_event_tells_each_key() {
         let shared = Mutex::new(ThumbClient::new());
         let heard: Arc<Mutex<Vec<Vec<ThumbKey>>>> = Arc::default();
         let sink = heard.clone();
@@ -816,7 +1033,8 @@ mod tests {
         }));
         let (a, b) = (tier("p/a.png", 256), tier("q/b.png", 256));
         asked(&mut lock(&shared), &[a.clone(), b.clone()]);
-        // Two items of one path in one answer (a duplicated request) change it once.
+        // A second item of one path in one answer (a duplicated request) finds its key no
+        // longer asked, so it waits once.
         let changed = lock(&shared).on_answer(
             &answer(vec![
                 view("p/a.png", 256, "pending", Some(SHA_A), None),

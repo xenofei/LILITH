@@ -10,10 +10,16 @@
 // or with `largePx` (1024, 2048 or 4096) instead of the tier. `thumbState` says what it shows:
 // "ready", "icon" or "pending".
 //
+// In a grid, the model asks instead: a delegate sets `thumb` to the model's `thumb` role (the map
+// Thumbs.request returns, {state, url, px, mediaKind}), and the item then shows that, asks Thumbs
+// for nothing and doesn't follow Thumbs.changed, so an answer for many tiles isn't handled by
+// every tile. Left undefined (a single picture: the Inspector, the Loupe), it asks for itself.
+//
 // Role Graphic, named after the file and what it shows ("Thumbnail of crane.png"). It is not a tab
 // stop of its own: the tile or the viewer holding it has the focus.
 //
 //   ThumbImage { path: model.path; tier: 256; width: 128; height: 128 }
+//   ThumbImage { path: model.path; thumb: model.thumb; width: 128; height: 128 }
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -25,13 +31,16 @@ Item {
     property int tier: 0
     property int scalePct: Math.max(100, Math.min(400, Math.round(Screen.devicePixelRatio * 100)))
     property int largePx: 0
+    // The state a model holds for it, or undefined to ask Thumbs (above).
+    property var thumb
 
     readonly property string thumbState: _thumb.state
     property alias image: image
     property alias icon: kindIcon
 
-    // Thumbs' answer: {state, url, px, mediaKind}.
-    property var _thumb: ({state: "pending", url: "", px: 0, mediaKind: "other"})
+    // What it shows: `thumb`, or Thumbs' answer, {state, url, px, mediaKind}.
+    readonly property var _thumb: thumb !== undefined ? thumb : _asked
+    property var _asked: ({state: "pending", url: "", px: 0, mediaKind: "other"})
     property bool _complete: false
     // The file's name, as shown (P4a-R8): it is workspace text.
     readonly property string _name: Core.shownText(path.substring(path.lastIndexOf("/") + 1), 200)
@@ -45,9 +54,9 @@ Item {
                    : "Thumbnail of " + _name
 
     function _refresh() {
-        if (!_complete)
+        if (!_complete || thumb !== undefined)
             return
-        _thumb = path === "" ? {state: "pending", url: "", px: 0, mediaKind: "other"}
+        _asked = path === "" ? {state: "pending", url: "", px: 0, mediaKind: "other"}
                : largePx > 0 ? Thumbs.requestLarge(path, largePx)
                : Thumbs.request(path, tier, scalePct)
     }
@@ -56,6 +65,7 @@ Item {
     onTierChanged: _refresh()
     onScalePctChanged: _refresh()
     onLargePxChanged: _refresh()
+    onThumbChanged: _refresh()
     Component.onCompleted: {
         _complete = true
         _refresh()
@@ -63,6 +73,7 @@ Item {
 
     Connections {
         target: Thumbs
+        enabled: root.thumb === undefined
         function onChanged(changedPath) {
             if (changedPath === root.path)
                 root._refresh()

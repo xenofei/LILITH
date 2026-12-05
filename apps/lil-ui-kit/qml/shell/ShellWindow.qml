@@ -121,9 +121,12 @@ Window {
     }
 
     // Thumbnails (Task 11): the core serves its default workspace, so another one forgets every
-    // thumbnail held (P4c-R31). Thumbs.core is set at start.
+    // thumbnail held (P4c-R31): a new session workspace, or the `workspace` topic's
+    // `default_changed` (thumbnails are served from the new default before any new hello).
+    // Thumbs.core is set at start.
     readonly property string _thumbsWorkspace: core && core.workspace ? String(core.workspace.id) : ""
     on_ThumbsWorkspaceChanged: Thumbs.reset()
+    property var _thumbsDefault: null
 
     // --- Open requests (Task 19) ---
     // The shim the window is activated through: LilShim, or a test's fake.
@@ -353,6 +356,11 @@ Window {
             _openRequests = CoreCall.subscribe(core, "open_requests:image", root, onOpenRequest)
         if (core)
             _eventLogSubscriptions = eventLogTopics.map(topic => CoreCall.subscribe(core, topic, root))
+        if (core)
+            _thumbsDefault = CoreCall.subscribe(core, "workspace", root, (kind, seq, data) => {
+                if (kind === "event" && data && data.kind === "default_changed")
+                    Thumbs.reset()
+            })
     }
 
     // KDDockWidgets keeps a dock (and its unique name) after its QML item goes, so the shell
@@ -364,6 +372,8 @@ Window {
             _openRequests.unsubscribe()
         for (const subscription of _eventLogSubscriptions)
             subscription.unsubscribe()
+        if (_thumbsDefault)
+            _thumbsDefault.unsubscribe()
         if (Thumbs.core === core)
             Thumbs.core = null
         for (const id in docks) {

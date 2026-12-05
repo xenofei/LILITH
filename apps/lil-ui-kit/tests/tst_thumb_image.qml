@@ -2,8 +2,10 @@
 // picture is the PNG the core's thumbnail service names, asked for with `app/thumbs.request` in a
 // frame's batch and, when the answer was pending, announced on the `thumbs` topic at its size; a
 // file with no picture shows its media kind's icon, and one whose answer never comes falls back
-// to the icon. FakeCore answers the requests (answerThumbs); the PNG is one of the spec tests'
-// fixtures, so the image really loads.
+// to the icon. An event heard before its `pending` answer still answers it; a ThumbImage fed its
+// `thumb` (a grid's tile) asks for nothing; the shell forgets every thumbnail on a new workspace.
+// FakeCore answers the requests (answerThumbs); the PNG is one of the spec tests' fixtures, so the
+// image really loads.
 import QtQuick
 import QtTest
 import Lilith.Core
@@ -44,6 +46,11 @@ TestCase {
             width: 128
             height: 128
         }
+    }
+
+    Component {
+        id: shellComponent
+        ShellWindow { core: FakeCore {} }
     }
 
     function cleanup() {
@@ -126,6 +133,93 @@ TestCase {
         compare(thumb.image.source.toString(), pngUrl.toString())
         compare(thumb.image.sourceSize.width, 240)
         tryCompare(thumb.image, "status", Image.Ready)
+    }
+
+    function test_an_event_before_its_pending_answer_answers_it() { // spec: APP-038
+        const core = fakeCore()
+        const thumb = createTemporaryObject(thumbComponent, win.contentItem, {path: cranePath, tier: 256, scalePct: 100})
+        tryVerify(() => requests(core).length === 1)
+        // The core published the job's event before the request answered `pending` (a stale hash).
+        core.emit("thumbs", "event", {kind: "ready", sha256: sha, renderer: "image@1", px: 256, file: pngFile})
+        compare(thumb.thumbState, "pending")
+        core.answerThumbs({[cranePath]: {state: "pending", sha256: sha}})
+        compare(thumb.thumbState, "ready")
+        compare(thumb.image.source.toString(), pngUrl.toString())
+        tryCompare(thumb.image, "status", Image.Ready)
+    }
+
+    // ThumbImage's Connections to Thumbs.
+    function thumbsLink(thumb) {
+        for (let i = 0; i < thumb.resources.length; ++i) {
+            if (thumb.resources[i].target === Thumbs)
+                return thumb.resources[i]
+        }
+        return null
+    }
+
+    function test_a_fed_thumb_shows_its_thumb_and_asks_for_nothing() { // spec: APP-038
+        // A grid's tile: the model's `thumb` role says what to show.
+        const core = fakeCore()
+        const fed = createTemporaryObject(thumbComponent, win.contentItem,
+                                          {path: cranePath, tier: 256, scalePct: 100,
+                                           thumb: {state: "pending", url: "", px: 0, mediaKind: "image"}})
+        compare(fed.thumbState, "pending")
+        verify(!fed.image.visible)
+        verify(!fed.icon.visible)
+        verify(!thumbsLink(fed).enabled, "it doesn't follow Thumbs.changed")
+        wait(100)
+        compare(requests(core).length, 0, "it asks Thumbs for nothing")
+
+        // A single picture of the same path asks, and is answered; the tile shows its own state.
+        const single = createTemporaryObject(thumbComponent, win.contentItem, {path: cranePath, tier: 256, scalePct: 100})
+        verify(thumbsLink(single).enabled)
+        tryVerify(() => requests(core).length === 1)
+        core.answerThumbs({[cranePath]: {state: "ready", sha256: sha, file: pngFile}})
+        compare(single.thumbState, "ready")
+        compare(fed.thumbState, "pending")
+
+        fed.thumb = {state: "ready", url: pngUrl.toString(), px: 256, mediaKind: "image"}
+        compare(fed.thumbState, "ready")
+        compare(fed.image.source.toString(), pngUrl.toString())
+        compare(fed.image.sourceSize.width, 256)
+        tryCompare(fed.image, "status", Image.Ready)
+        verify(fed.image.visible)
+        verify(!fed.icon.visible)
+
+        fed.thumb = {state: "icon", url: "", px: 0, mediaKind: "video"}
+        compare(fed.thumbState, "icon")
+        verify(fed.icon.visible)
+        compare(fed.icon.kind, "video")
+        verify(!fed.image.visible)
+        wait(100)
+        compare(requests(core).length, 1, "still nothing asked for the tile")
+
+        // Unfed, it asks for itself again.
+        fed.thumb = undefined
+        verify(thumbsLink(fed).enabled)
+        compare(fed.thumbState, "ready")
+    }
+
+    function test_a_new_workspace_forgets_every_thumbnail() { // spec: APP-038
+        // P4c-R31, in the shell: a new session workspace, and a new default workspace.
+        const shell = createTemporaryObject(shellComponent, tc)
+        const core = shell.core
+        verify(Thumbs.core === core, "the shell sets Thumbs.core")
+        const thumb = createTemporaryObject(thumbComponent, win.contentItem, {path: cranePath, tier: 256, scalePct: 100})
+        tryVerify(() => requests(core).length === 1)
+        core.answerThumbs({[cranePath]: {state: "ready", sha256: sha, file: pngFile}})
+        compare(thumb.thumbState, "ready")
+
+        core.workspace = {id: "ws2", path: "D:/art/quay"}
+        compare(thumb.thumbState, "pending")
+        tryVerify(() => requests(core).length === 2)
+        core.answerThumbs({[cranePath]: {state: "ready", sha256: sha, file: pngFile}})
+        compare(thumb.thumbState, "ready")
+
+        // Another client moved the default: the core serves it from now on.
+        core.emit("workspace", "event", {kind: "default_changed", id: "ws3", path: "D:/art/harbour"})
+        compare(thumb.thumbState, "pending")
+        tryVerify(() => requests(core).length === 3)
     }
 
     function test_icon_shows_kind_icon() { // spec: APP-038
