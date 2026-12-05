@@ -26,8 +26,9 @@
 //! - the other open runs for that version (targeting it or an older one, or nothing) become
 //!   `rejected`, with `rejected_at_version`, so their 90 days start at this sign-off; those in
 //!   `keep_runs` stay open with `pinned: true` instead (CORE-032). A restore's sign-off
-//!   ([`OtherRuns::Leave`], CORE-177) leaves them exactly as they are, open and unpinned;
-//!   `keep_runs` still pins;
+//!   ([`OtherRuns::Leave`], CORE-177) leaves them exactly as they are: it neither rejects nor
+//!   pins them (a run an earlier sign-off's `keep_runs` pinned stays pinned); `keep_runs` still
+//!   pins;
 //! - `hashes["v<version>/<file>"] = "sha256:<hex>"` for each chosen file;
 //! - trust records go with the files to the version (ARCH-060; P4b-R28): each file the seal
 //!   takes (the chosen ones and, through `from`, the run's `derived` files made from them, as

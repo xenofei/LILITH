@@ -6355,12 +6355,24 @@ async fn restore_leaves_two_open_runs_open() {
     assert_eq!(r["version"], "1.2.0", "{r}");
     let events = events_through(&mut rx, "restored").await;
     assert_each_announced(&events, &topic);
+    // `asset.get` shows both open, and the index counts both as waiting.
+    let detail = fx
+        .ok(
+            "asset.get",
+            json!({"project": "sketchbook", "asset_id": KITE}),
+        )
+        .await;
+    for run in [&newer, &older] {
+        assert_eq!(run_of(&detail, run)["status"], "open", "{run}: {detail}");
+    }
+    assert_eq!(detail["runs_waiting"], 2, "{detail}");
     let m = fx.manifest(KITE);
     assert_eq!(m["approved_version"], "1.2.0", "{m}");
     assert_eq!(open_runs(&m), [newer.clone(), older.clone()], "{m}");
     assert_left_as_they_were(&[&newer, &older], &before, &m, &events);
 
-    // The older one signs off later by the usual rule: the version after the restored one.
+    // The older one signs off later by the usual rule: the version after the restored one. That
+    // plain sign-off rejects the other open run as usual.
     let signed = fx
         .signoff(KITE, &older, &["kite_four.png"], json!({}))
         .await;
@@ -6368,6 +6380,9 @@ async fn restore_leaves_two_open_runs_open() {
     let m = fx.manifest(KITE);
     assert_eq!(run_of(&m, &older)["status"], "selected", "{m}");
     assert_eq!(m["approved_version"], "1.3.0", "{m}");
+    let rejected = run_of(&m, &newer);
+    assert_eq!(rejected["status"], "rejected", "{rejected}");
+    assert_eq!(rejected["rejected_at_version"], "1.3.0", "{rejected}");
     fx.shutdown().await;
 }
 

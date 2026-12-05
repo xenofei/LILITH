@@ -276,8 +276,9 @@ const SIGNOFF_DESCRIPTION: &str = "Sign off files of an open candidate run, name
 const RESTORE_DESCRIPTION: &str = "Restore an older sealed version as the asset's next \
     version: its files, companions and source/ are copied (the old version is not changed) \
     into a new candidate run and signed off through the normal sign-off, as a new version that \
-    records restored_from. bump (major, minor, patch) defaults to minor. The result's ref \
-    carries the new version's content hash.";
+    records restored_from. Unlike asset.signoff, a restore neither rejects nor pins the \
+    asset's other open runs: they stay open. bump (major, minor, patch) defaults to minor. The \
+    result's ref carries the new version's content hash.";
 
 const MARK_DESCRIPTION: &str = "Set an asset's marks: tags (replaces them) or add_tags and \
     remove_tags (compared without regard to case), rating (0-5, 0 unrated) and label (red, \
