@@ -109,9 +109,12 @@ Item {
     // focus leaves it: to the dock's Loader (a focus scope) in the shell, to the window's root item in
     // a bare test window. When the answer comes, the panel's `busy = false` enables the field again
     // before this runs and the field takes its focus back, in both settings, so renameHasFocus() is
-    // what decides.
+    // what decides. One case more: the window has no keyboard focus item at all (the user is in
+    // another application) and the rename still holds the focus within the panel; Rename takes it
+    // then, so the keyboard doesn't come back on the hidden field.
     function endRename() {
-        const back = renameHasFocus()
+        const kept = nameField.focus || saveNameButton.focus || cancelNameButton.focus
+        const back = renameHasFocus() || (kept && !root.Window.activeFocusItem)
         _editing = false
         if (back)
             renameButton.forceActiveFocus(Qt.TabFocusReason)

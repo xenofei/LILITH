@@ -835,6 +835,31 @@ TestCase {
         compare(panel.selected.id, "sand")
     }
 
+    // The save answers while the window has no keyboard focus item (the user is in another
+    // application): when the keyboard comes back it is on Rename, not on the hidden name field.
+    function test_save_answered_while_the_window_has_no_focus() { // spec: APP-078, APP-156
+        const core = makeCore()
+        const host = shownWith(core, [swatchWs])
+        const panel = host.panel
+        selectRow(core, host, 0)
+        press(panel.view.renameButton)
+        tryVerify(() => panel.view.nameField.activeFocus, 5000)
+        keyClick(Qt.Key_End)
+        keyClick(Qt.Key_2)
+        keyClick(Qt.Key_Return)
+        answer(core, "resource.get", getAnswer(swatchWs, seaData))
+        const save = nextCall(core, "resource.save")
+        // What an inactive window looks like to the panel: no active focus item.
+        host.contentItem.focus = false
+        verify(!host.activeFocusItem, "no item has the keyboard")
+        answered[save.id] = true
+        verify(core.respond(save.id, saveAnswer(swatchWs, "Sea glass2", seaData)))
+        tryVerify(() => !panel.busy && !panel.view.editing, 5000, "the rename ends")
+        host.contentItem.focus = true
+        tryVerify(() => panel.view.renameButton.activeFocus, 5000, "the keyboard comes back on Rename")
+        verify(!panel.view.nameField.activeFocus, "not on the hidden field")
+    }
+
     function test_switch_drops_the_old_workspace_rows() { // spec: APP-078
         const core = makeCore()
         const host = shownWith(core, [swatchWs, swatchSand, swatchMine])
