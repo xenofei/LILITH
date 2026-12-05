@@ -228,6 +228,21 @@ TestCase {
         return findItem(root, i => i.visible && typeof i.click === "function" && i.text === text)
     }
 
+    // The live list's header of batch `id` (a BatchHeader that shows), or null.
+    function batchHeader(panel, id) {
+        const kids = panel.liveView.contentItem.children
+        for (let i = 0; i < kids.length; ++i) {
+            if (kids[i].section === id && kids[i].shown === true)
+                return kids[i]
+        }
+        return null
+    }
+
+    // A row's own batch cancel, whatever its count says: none under a header.
+    function rowBatchCancel(r) {
+        return findItem(r, i => i.visible && typeof i.click === "function" && String(i.text).indexOf("Cancel batch") === 0)
+    }
+
     // The row of `id`, with its controls in.
     function row(panel, id) {
         let r = null
@@ -319,9 +334,17 @@ TestCase {
                                queued("j4", 1)],
                         queue: [queued("j2", 0, Object.assign({index: 1}, batch)), queued("j4", 1)]})
         verify(!t.panel.showJob("kept", false), "kept, for its event")
-        verify(!button(row(t.panel, "j4"), "Cancel batch"), "a batch of one has no batch cancel")
-        button(row(t.panel, "j2"), "Cancel batch (2)").click()
+        verify(!rowBatchCancel(row(t.panel, "j4")), "a batch of one has no batch cancel")
+        verify(!batchHeader(t.panel, "b_j4"), "nor a header")
+        // The batch is cancelled from its header; its rows have no cancel of their own.
+        let header = null
+        tryVerify(() => (header = batchHeader(t.panel, "b_9")) !== null, 2000, "the batch's header")
+        compare(header.text, "Batch of 2 jobs")
+        for (const id of ["j1", "j2"])
+            verify(!rowBatchCancel(row(t.panel, id)), id + " under the header has no batch cancel")
+        button(header, "Cancel batch").click()
         compare(answer(t.core, c => c.name === "job.cancel", ok({jobs: []})).args, {batch_id: "b_9"})
+        compare(callsOf(t.core, c => c.name === "job.cancel").length, 1, "one cancel")
         button(row(t.panel, "j4"), "Cancel").click()
         compare(answer(t.core, c => c.name === "job.cancel", ok({job: queued("j4", 1)})).args, {job_id: "j4"})
         button(t.panel, "Cancel all from this app").click()
@@ -1241,7 +1264,11 @@ TestCase {
         for (let i = 0; i < 12; ++i)
             members.push(queued("m" + (100 + i), i, Object.assign({index: i}, batch)))
         const t = load({queue: members})
-        verify(button(row(t.panel, "m100"), "Cancel batch (12)"), "the count it knows")
+        let header = null
+        tryVerify(() => (header = batchHeader(t.panel, "b_9")) !== null, 2000, "the batch's header")
+        compare(header.text, "Batch of 12 jobs", "the count it knows")
+        verify(button(header, "Cancel batch"), "the header's cancel")
+        verify(!rowBatchCancel(row(t.panel, "m100")), "no row cancel under the header")
         const cancelAll = button(t.panel, "Cancel all from this app")
         cancelAll.click()
         answer(t.core, c => c.name === "job.cancel",

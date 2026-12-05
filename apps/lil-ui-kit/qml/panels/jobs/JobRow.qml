@@ -23,7 +23,8 @@
 //   and its fix (`retry_job`: the Retry button, labelled by the fix, with the cost and time chip
 //   from the job's own estimate; `show_job`: "Show the job", which selects it; any other: its
 //   label, which does nothing), or cancelled, with Retry.
-// - Jobs of a batch with more than one live job get "Cancel batch (<the live jobs>)".
+// - A batch with more than one live job is cancelled from its header (BatchHeader, the owner's
+//   choice): its rows have no batch cancel of their own. A batch of one has no header and none.
 // - **Energy** (HW-03c, APP-131): an ended row shows its job's whole-system energy once the panel
 //   has it from `telemetry.jobs` (an estimate, and says so; "energy not measured" when nothing
 //   could be), and nothing for a job with no energy kept.
@@ -399,13 +400,6 @@ Rectangle {
                     text: "Cancel"
                     enabled: root.panel.writable
                     onClicked: root.panel.cancelJob(root.jobId)
-                }
-                LButton {
-                    visible: root.active && (root.model.batch_size || 0) >= 2
-                    requiresCore: true
-                    text: "Cancel batch (" + root.model.batch_size + ")"
-                    enabled: root.panel.writable
-                    onClicked: root.panel.cancelBatch(root.model.batch_id)
                 }
                 LButton {
                     visible: root.retryable

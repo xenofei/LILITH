@@ -1,6 +1,8 @@
-// grab_jobs_filters: the shell's Default layout with the Jobs panel's filters, a live batch under
-// its header, finished jobs with their energy (one reused from cache), and the list after "Clear
-// inactive" with "Show cleared", offscreen, saved as <grab dir>/jobs-filters-<state>.png
+// grab_jobs_filters: the shell's Default layout with the Jobs panel's bar ("Finished", "Filter",
+// "Clear inactive"), a live batch under its header, finished jobs with their energy (one reused
+// from cache), the list after "Clear inactive" with the filter area open for "Show cleared", and
+// two filters on with the area open and closed (its summary line), offscreen, saved as
+// <grab dir>/jobs-filters-<state>.png
 // (LIL_GRAB_DIR, else CMake's build/<preset>/grabs) for the reviewer, on FakeCore's scripted
 // answers. Each grab must have the window's size and not be one flat colour.
 import QtQuick
@@ -191,7 +193,37 @@ TestCase {
             answerAll(t.core, jobs)
             return t.panel.historyView.count === 1 && t.panel.liveView.count === 3
         }, 3000, "the ended job moves to the Finished list")
+        // The filter area open, for "Show cleared".
+        mouseClick(t.panel.filters.filterButton)
         tryVerify(() => t.panel.filters.showCleared.visible)
         grab(t, "cleared", jobs)
+    }
+
+    // Two filters on: the kind and who started it.
+    function filtered(t, jobs) {
+        t.panel.kindFilter = "comfy.prompt"
+        t.panel.originFilter = "panel"
+        tryVerify(() => {
+            answerAll(t.core, jobs)
+            return t.panel.model.loaded && t.panel.historyView.count === 2
+        }, 3000, "the filtered list")
+        compare(t.panel.filters.filterButton.text, "Filter (2)")
+    }
+
+    function test_grab_jobs_filters_open() { // spec: APP-114
+        const jobs = scene()
+        const t = open(jobs)
+        filtered(t, jobs)
+        mouseClick(t.panel.filters.filterButton)
+        verify(t.panel.filters.area.visible)
+        grab(t, "open", jobs)
+    }
+
+    function test_grab_jobs_filters_summary() { // spec: APP-114
+        const jobs = scene()
+        const t = open(jobs)
+        filtered(t, jobs)
+        verify(t.panel.filters.summary.visible)
+        grab(t, "summary", jobs)
     }
 }

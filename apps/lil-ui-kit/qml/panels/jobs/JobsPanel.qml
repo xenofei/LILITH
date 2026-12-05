@@ -26,16 +26,19 @@
 //   read of every status (`jobs.list {limit: 100}`) that each whole load makes (start, snapshot,
 //   resync; not a filter change), and stays there until an event ends it or a fresh read no longer
 //   finds it (P4a-R40). A live read stopped at its page cap says how many queued jobs it shows.
-// - **Filters** (JobFilters, APP-114): the Finished list's status, kind and who started it go to
-//   `jobs.list` as `status`, `kind` and `origin`, and the same test keeps the `jobs` events that
-//   don't match out of the list (the model takes every event). The live list isn't filtered: its
-//   places and ETAs are the whole queue's. "Clear inactive" (P4c-R22) keeps a time per workspace
-//   in the app's `jobs.json` (`ShellState.setClearedBefore`, through `stateDir`) and hides the
-//   finished jobs that ended before it (to the whole second, as the core's `finished`); no record is
-//   deleted and no core call is made. "Show cleared" shows them again for as long as the panel is
-//   open. The loads after it (start, a workspace's, "Show cleared" turned off) send `since`.
+// - **Filters** (JobFilters, APP-114): one line above the Finished list ("Finished", "Filter",
+//   "Clear inactive"); "Filter" opens the filter area. The Finished list's status, kind and who
+//   started it go to `jobs.list` as `status`, `kind` and `origin`, and the same test keeps the
+//   `jobs` events that don't match out of the list (the model takes every event). The live list
+//   isn't filtered: its places and ETAs are the whole queue's. "Clear inactive" (P4c-R22) keeps a
+//   time per workspace in the app's `jobs.json` (`ShellState.setClearedBefore`, through
+//   `stateDir`) and hides the finished jobs that ended before it (to the whole second, as the
+//   core's `finished`); no record is deleted and no core call is made. "Show cleared" shows them
+//   again for as long as the panel is open. The loads after it (start, a workspace's, "Show
+//   cleared" turned off) send `since`.
 // - **Batches** (APP-114): each list's rows of one `batch_id` that stand together go under one
-//   BatchHeader (a section) with their count, and in the live list a cancel for the batch.
+//   BatchHeader (a section) with their count, and in the live list the batch's cancel (the rows
+//   under it have none of their own).
 // - **Energy** (HW-03c, APP-131): each Finished row in view shows its job's energy from
 //   `telemetry.jobs {job_ids}`, not only the Hardware panel's newest five. One call once what is in
 //   view has settled (100 ms without a change), for the rows in view not asked for yet: each job is
@@ -1410,12 +1413,13 @@ Rectangle {
             }
         }
 
+        // The "Finished" line with "Filter" and "Clear inactive", and the filter area it opens.
         JobFilters {
             id: filterBar
             panel: root
             anchors {
                 left: parent.left; right: parent.right; top: liveList.bottom
-                topMargin: Theme.spacing; leftMargin: Theme.spacing; rightMargin: Theme.spacing
+                topMargin: Theme.spacing
             }
         }
 
@@ -1448,15 +1452,17 @@ Rectangle {
             Accessible.role: Accessible.List
             Accessible.name: "Finished"
 
+            // What the list knows while it shows no row (the bar above says "Finished").
             header: Text {
                 width: historyList.width
+                visible: historyList.count === 0
+                height: historyList.count === 0 ? implicitHeight : 0
                 leftPadding: Theme.spacing
                 bottomPadding: 4
                 textFormat: Text.PlainText
                 text: root.historyHeader
                 color: Theme.textMuted
                 font.pixelSize: Theme.fontSize
-                font.bold: historyList.count > 0
             }
 
             // Older finished jobs than the list has loaded (JB-04): it says so, and loads more.

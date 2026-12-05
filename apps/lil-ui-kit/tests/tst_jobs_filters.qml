@@ -221,6 +221,15 @@ TestCase {
         return out.sort()
     }
 
+    // Opens the filter area with its button, as a person would.
+    function openFilters(panel) {
+        const f = panel.filters
+        if (!f.open)
+            mouseClick(f.filterButton)
+        verify(f.open && f.area.visible, "the filter area is open")
+        return f
+    }
+
     // Chooses the next entry of a filter's box from the keyboard, as a person would.
     function next(box) {
         box.forceActiveFocus()
@@ -246,7 +255,7 @@ TestCase {
         const kinds = [done("d1", 1), done("d2", 2, {kind: "comfy.inventory", origin: {surface: "mcp"}}),
                        done("d3", 3, {status: "failed"})]
         const t = load({jobs: kinds})
-        const f = t.panel.filters
+        const f = openFilters(t.panel)
         // Status: Done, then Failed.
         next(f.statusBox)
         compare(t.panel.statusFilter, "succeeded")
@@ -341,7 +350,7 @@ TestCase {
         const old = [done("d1", 1), done("d2", 2), done("d3", 3, {status: "failed"})]
         const t = load({jobs: old, stateDir: dir})
         tryCompare(t.panel.historyView, "count", 3)
-        const f = t.panel.filters
+        const f = openFilters(t.panel)
         verify(!f.showCleared.visible, "nothing cleared yet")
         const calls = t.core.calls.length
         f.clearButton.click()
@@ -383,6 +392,8 @@ TestCase {
         compare(again.panel.clearedBefore, kept.cleared_before.ws1)
         tryCompare(again.panel.historyView, "count", 1)
         tryVerify(() => historyIds(again.panel).join() === "d4", 2000, "d4 alone: " + historyIds(again.panel).join())
+        verify(!again.panel.filters.open, "a new panel's filter area is closed")
+        openFilters(again.panel)
         verify(again.panel.filters.showCleared.visible && !again.panel.showCleared)
         again.panel.filters.showCleared.forceActiveFocus()
         keyClick(Qt.Key_Space)
@@ -430,6 +441,10 @@ TestCase {
         cancel.click()
         const call = answer(t.core, c => c.name === "job.cancel", ok({jobs: []}), "the cancel")
         compare(call.args, {batch_id: "b_7"})
+        for (const id of ["j1", "j2"])
+            verify(!findItem(row(t.panel, id), i => i.visible && typeof i.click === "function"
+                                                && String(i.text).indexOf("Cancel batch") === 0),
+                   id + " under the header has no batch cancel of its own")
         wait(100)
         compare(t.core.calls.filter(c => c.name === "job.cancel").length, 1, "one cancel for one click")
         // Not while the core isn't ready.
@@ -615,7 +630,7 @@ TestCase {
         tryCompare(t.panel.historyView.headerItem, "text", "No finished jobs since you cleared the list.")
         verify(!t.panel.moreFinished, "nothing older to load")
         // "Show cleared" reads them all; off again, from the cleared time.
-        const f = t.panel.filters
+        const f = openFilters(t.panel)
         f.showCleared.forceActiveFocus()
         keyClick(Qt.Key_Space)
         tryVerify(() => openCalls(t.core, isPage).length > 0, 3000, "the reload")
@@ -653,6 +668,155 @@ TestCase {
         tryVerify(() => historyIds(t.panel).join() === "s1", 2000, "s1 shows: " + historyIds(t.panel).join())
     }
 
+    // The filter area starts closed: no height, not drawn, out of the Tab order and the
+    // accessibility tree. Its button opens and closes it with the mouse, Space and Enter, and once
+    // open, Tab goes from it to the first drop-down.
+    function test_the_filter_area_opens_and_closes() { // spec: APP-114, APP-156
+        const t = load({jobs: [done("d1", 1)]})
+        const f = t.panel.filters
+        verify(!f.open, "closed at start")
+        compare(f.area.height, 0)
+        verify(!f.area.visible)
+        for (const box of [f.statusBox, f.kindBox, f.originBox])
+            verify(!box.visible, box.label + " isn't there")
+        verify(!f.summary.visible, "no filter on: no summary line")
+        compare(f.filterButton.text, "Filter")
+        compare(f.height, f.lineHeight, "one line")
+        compare(walk.report(t.panel), [])
+        // Tab skips the closed area.
+        f.filterButton.forceActiveFocus()
+        keyClick(Qt.Key_Tab)
+        verify(f.clearButton.activeFocus, "Tab goes from Filter to Clear inactive")
+        // Space opens it; Tab reaches the first drop-down next.
+        f.filterButton.forceActiveFocus()
+        keyClick(Qt.Key_Space)
+        verify(f.open && f.area.visible && f.area.height > 0)
+        verify(f.filterButton.Accessible.checked)
+        keyClick(Qt.Key_Tab)
+        verify(f.statusBox.activeFocus, "Tab goes to the first drop-down")
+        // Enter closes it, and opens it again; the mouse too.
+        f.filterButton.forceActiveFocus()
+        keyClick(Qt.Key_Return)
+        verify(!f.open && !f.area.visible && f.area.height === 0)
+        keyClick(Qt.Key_Enter)
+        verify(f.open)
+        mouseClick(f.filterButton)
+        verify(!f.open)
+        mouseClick(f.filterButton)
+        verify(f.open)
+        compare(walk.report(t.panel), [])
+    }
+
+    // Filters work and keep their values while the area is closed, and the area's state holds
+    // through a data reload.
+    function test_filters_hold_while_closed_and_through_a_reload() { // spec: APP-114
+        const store = [done("d1", 1), done("f1", 2, {status: "failed"})]
+        const t = load({jobs: store})
+        const f = openFilters(t.panel)
+        next(f.statusBox)
+        next(f.statusBox)
+        compare(t.panel.statusFilter, "failed")
+        answerPage(t.core, c => c.args.status === "failed", store)
+        tryVerify(() => historyIds(t.panel).join() === "f1", 2000, historyIds(t.panel).join())
+        mouseClick(f.filterButton)
+        verify(!f.open)
+        compare(f.statusBox.currentIndex, 2, "the value holds")
+        compare(t.panel.statusFilter, "failed")
+        // An event that doesn't match stays out while closed; a kind set while closed applies.
+        t.core.emit("jobs", "event", {kind: "job", job: done("d2", 0, {updated: iso()})})
+        wait(100)
+        compare(historyIds(t.panel), ["f1"])
+        t.panel.kindFilter = "comfy.prompt"
+        answerPage(t.core, c => c.args.kind === "comfy.prompt", store)
+        tryVerify(() => t.panel.model.loaded)
+        // A data reload (a snapshot): closed stays closed, open stays open.
+        t.core.emit("jobs", "snapshot", {})
+        answerPage(t.core, () => true, store)
+        tryVerify(() => t.panel.model.loaded)
+        verify(!f.open)
+        mouseClick(f.filterButton)
+        compare(f.kindBox.currentText, "ComfyUI prompt", "set while closed, shown when open")
+        t.core.emit("jobs", "snapshot", {})
+        answerPage(t.core, () => true, store)
+        tryVerify(() => t.panel.model.loaded)
+        verify(f.open, "open stays open")
+    }
+
+    // With a filter on, the button counts them, and while the area is closed one line says which,
+    // in the drop-downs' own words.
+    function test_the_filter_count_and_summary() { // spec: APP-114
+        const t = load({jobs: [done("d1", 1)]})
+        const f = t.panel.filters
+        const says = (label, line) => {
+            compare(f.filterButton.text, label)
+            if (line === "") {
+                verify(!f.summary.visible, "no summary line")
+                compare(f.height, f.lineHeight)
+            } else {
+                verify(f.summary.visible, "a summary line")
+                compare(f.summary.text, line)
+                compare(f.summary.textFormat, Text.PlainText)
+                verify(f.height > f.lineHeight)
+            }
+        }
+        says("Filter", "")
+        t.panel.statusFilter = "failed"
+        says("Filter (1)", "Failed")
+        t.panel.kindFilter = "comfy.prompt"
+        says("Filter (2)", "Failed · ComfyUI prompt")
+        t.panel.originFilter = "mcp"
+        says("Filter (3)", "Failed · ComfyUI prompt · Started by Claude Code")
+        // Open, the drop-downs say it: no summary line.
+        mouseClick(f.filterButton)
+        verify(!f.summary.visible)
+        compare(f.filterButton.text, "Filter (3)")
+        mouseClick(f.filterButton)
+        // "Show cleared" on counts; a cleared time alone doesn't.
+        t.panel.clearInactive()
+        says("Filter (3)", "Failed · ComfyUI prompt · Started by Claude Code")
+        t.panel.setShowCleared(true)
+        says("Filter (4)", "Failed · ComfyUI prompt · Started by Claude Code · Cleared jobs shown")
+        t.panel.setShowCleared(false)
+        t.panel.statusFilter = ""
+        t.panel.kindFilter = ""
+        t.panel.originFilter = ""
+        says("Filter", "")
+    }
+
+    // In a narrow panel the heading elides first: the two buttons keep their room, side by side,
+    // inside the panel, and the summary line elides too.
+    function test_the_bar_fits_a_narrow_panel() { // spec: APP-114, APP-156
+        const t = load({jobs: [done("d1", 1)]})
+        const f = t.panel.filters
+        t.panel.statusFilter = "failed"
+        t.panel.kindFilter = "comfy.prompt"
+        t.panel.originFilter = "mcp"
+        compare(f.filterButton.text, "Filter (3)")
+        verify(!f.heading.truncated, "room for the heading at the column's width")
+        t.window.width = 240
+        tryVerify(() => f.heading.truncated, 2000, "the heading elides")
+        verify(f.heading.width > 0)
+        verify(f.heading.x + f.heading.width <= f.filterButton.x, "the heading ends before Filter")
+        verify(f.filterButton.x + f.filterButton.width <= f.clearButton.x, "Filter ends before Clear inactive")
+        verify(f.clearButton.x + f.clearButton.width <= f.width, "Clear inactive inside the panel")
+        compare(f.filterButton.text, "Filter (3)")
+        verify(f.summary.visible && f.summary.truncated, "the summary line elides")
+        verify(f.summary.x + f.summary.width <= f.width)
+    }
+
+    // A kind the core names that this build doesn't is shown as text in the summary line.
+    function test_a_hostile_kind_in_the_summary_is_plain_text() { // spec: APP-114, APP-156
+        const hostile = "<b>bold</b><img src=x>\u202Eevil"
+        const t = load({jobs: [done("h1", 1, {kind: hostile})]})
+        tryVerify(() => t.panel.kinds.indexOf(hostile) >= 0, 2000, "the kind joins the filter")
+        t.panel.kindFilter = hostile
+        const f = t.panel.filters
+        verify(f.summary.visible)
+        compare(f.summary.textFormat, Text.PlainText)
+        compare(f.summary.text, t.panel.kindChoice(hostile))
+        compare(t.panel.kindChoice(hostile), t.panel.shown(hostile), "through Core.shownText")
+    }
+
     function test_a11y() { // spec: APP-156
         const batch = {batch_id: "b_7"}
         const t = load({jobs: [job("j1", batch), queued("j2", 0, Object.assign({index: 1}, batch)),
@@ -663,6 +827,15 @@ TestCase {
         t.panel.showCleared = true
         tryCompare(t.panel.historyView, "count", 2)
         const f = t.panel.filters
+        // Closed: the bar's line only.
+        compare(walk.report(t.panel), [])
+        compare(LilShim.accessibleOf(f.heading).role, Accessible.Heading)
+        compare(LilShim.accessibleOf(f.heading).name, "Finished")
+        compare(LilShim.accessibleOf(f.filterButton).role, Accessible.Button)
+        compare(LilShim.accessibleOf(f.filterButton).name, "Filter finished jobs")
+        verify(!f.filterButton.Accessible.checked)
+        openFilters(t.panel)
+        verify(f.filterButton.Accessible.checkable && f.filterButton.Accessible.checked)
         for (const [box, name] of [[f.statusBox, "Status of finished jobs"], [f.kindBox, "Kind of job"],
                                    [f.originBox, "Who started it"]]) {
             const a = LilShim.accessibleOf(box)
