@@ -2555,6 +2555,23 @@ mod tests {
         assert_eq!(ids(&list), ["a0", "a1"], "untrashed: listed after the swap");
     }
 
+    /// The rows after one left out at the swap are found at the rows they have then.
+    #[test]
+    fn rows_after_one_left_out_at_the_swap_keep_their_place() {
+        let mut list = AssetList::new(Source::Project("p".into()), json!({}), Value::Null);
+        let ask = list.start(0, None);
+        land(&mut list, &ask, &page(named("a", 0..4), None, 4));
+        let ask = list.start(5000, None);
+        list.apply_event("workspace", &changed("p", "a1", "trashed"));
+        land(&mut list, &ask, &page(named("a", 0..4), None, 4));
+        flush(&mut list);
+        assert_eq!(ids(&list), ["a0", "a2", "a3"]);
+        for (row, id) in ["a0", "a2", "a3"].into_iter().enumerate() {
+            assert_eq!(list.row_of(&format!("{WS}/p/{id}")), Some(row), "{id}");
+        }
+        assert_eq!(list.row_of(&format!("{WS}/p/a1")), None);
+    }
+
     #[test]
     fn reloads_read_no_more_rows_than_were_shown() {
         let mut list = held(Source::Project("p".into()), 200);
