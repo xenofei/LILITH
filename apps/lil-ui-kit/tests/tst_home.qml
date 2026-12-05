@@ -5,6 +5,7 @@
 import QtQuick
 import QtTest
 import Lilith.Core
+import Lilith.Shim
 import Lilith.UiKit
 import "CoreShapes.js" as Shapes
 
@@ -263,7 +264,7 @@ TestCase {
         const panel = makeHome(core)
         settle(core, panel, scene())
         compare(rowTexts(panel.projectsCard.rows), ["sketchbook · 12 assets", "lantern · 3 assets"])
-        compare(panel.statusCounts.countsLabel.text, "Takes waiting 4 · In review 2 · Stale 1 · Blocked 0")
+        compare(panel.statusCounts.countsLabel.text, "Planned 0 · Takes waiting 4 · In review 2 · Stale 1 · Blocked 0")
         compare(panel.statusCounts.title, "Assets in sketchbook")
         compare(callsOf(core, "project.status")[0].args, {}, "naming one would move the session's project and the hint")
         compare(panel.projectsCard.workspaceText, "Workspace: harbor")
@@ -277,11 +278,65 @@ TestCase {
         compare(panel.projectsCard.note, "")
     }
 
+    function test_planned_bucket_count() { // spec: APP-111
+        const core = makeCore()
+        const panel = makeHome(core)
+        settle(core, panel, scene({status: Shapes.projectStatus("sketchbook", {planned: 1234, candidate: 4, approved: 5})}))
+        const links = panel.statusCounts.links
+        compare(links.count, 5, "a link per bucket")
+        compare(rowTexts(links), ["Planned 1,234", "Takes waiting 4", "In review 0", "Stale 0", "Blocked 0"])
+        compare(panel.statusCounts.countsLabel.text, "Planned 1,234 · Takes waiting 4 · In review 0 · Stale 0 · Blocked 0")
+        const planned = LilShim.accessibleOf(links.itemAt(0))
+        compare(planned.role, Accessible.Link)
+        compare(planned.name, "Planned 1,234", "the name reads the status and its count")
+        // None planned reads 0: the core lists only the statuses that have assets.
+        core.emit("jobs", "resync_required", {})
+        settle(core, panel, scene())
+        compare(links.itemAt(0).text, "Planned 0")
+        compare(LilShim.accessibleOf(links.itemAt(0)).name, "Planned 0")
+    }
+
+    function test_bucket_opens_the_browser_on_its_status() { // spec: APP-111, APP-145, APP-156
+        const core = makeCore()
+        const panel = makeHome(core)
+        settle(core, panel, scene({status: Shapes.projectStatus("sketchbook", {planned: 3, candidate: 4, blocked: 1})}))
+        // The shell, as a stub that records the call: the test needs no browser dock.
+        const opened = []
+        panel.shell = {openPanelOn: (id, method, arg, focus) => opened.push([id, method, arg, focus])}
+        const links = panel.statusCounts.links
+        // A real click: once the cards have been laid out, the links below the projects.
+        tryVerify(() => links.itemAt(0).mapToItem(null, 0, 0).y
+                        > panel.projectsCard.mapToItem(null, 0, panel.projectsCard.height).y)
+        wait(50)
+        mouseClick(links.itemAt(0))
+        compare(opened, [["browser", "setFilter", {field: "status", value: "planned"}, true]])
+        // Each bucket its status, as the core spells it.
+        for (let i = 1; i < links.count; ++i)
+            mouseClick(links.itemAt(i))
+        compare(opened.map(o => o[2].value), ["planned", "candidate", "in_review", "stale", "blocked"])
+        // From the keyboard: a tab stop, opened with Space, Return and Enter.
+        const review = links.itemAt(2)
+        review.forceActiveFocus(Qt.TabFocusReason)
+        verify(review.activeFocus, "the link takes the keyboard focus")
+        opened.length = 0
+        keyClick(Qt.Key_Space)
+        keyClick(Qt.Key_Return)
+        keyClick(Qt.Key_Enter)
+        const inReview = ["browser", "setFilter", {field: "status", value: "in_review"}, true]
+        compare(opened, [inReview, inReview, inReview])
+        compare(walk.report(panel), [])
+        // Without a shell (a panel outside it) a link does nothing, and raises no error.
+        panel.shell = null
+        failOnWarning(/Error/)
+        mouseClick(links.itemAt(1))
+        compare(opened.length, 3)
+    }
+
     function test_status_copy_says_takes() { // spec: APP-163
         const core = makeCore()
         const panel = makeHome(core)
         settle(core, panel, scene({status: Shapes.projectStatus("sketchbook", {candidate: 1234})}))
-        compare(panel.statusCounts.countsLabel.text, "Takes waiting 1,234 · In review 0 · Stale 0 · Blocked 0")
+        compare(panel.statusCounts.countsLabel.text, "Planned 0 · Takes waiting 1,234 · In review 0 · Stale 0 · Blocked 0")
         for (const t of ownTexts(panel))
             verify(!/candidate/i.test(t.text), "copy says takes: " + t.text)
     }
@@ -749,6 +804,8 @@ TestCase {
         compare(panel.projectsCard.rows.count, 2)
         verify(Qt.colorEqual(panel.projectsCard.rows.itemAt(0).color, Theme.textMuted))
         verify(Qt.colorEqual(panel.statusCounts.countsLabel.color, Theme.textMuted))
+        // And what is drawn: a link's text.
+        verify(Qt.colorEqual(panel.statusCounts.links.itemAt(0).contentItem.color, Theme.textMuted))
         verify(Qt.colorEqual(panel.recentAssets.rows.itemAt(0).color, Theme.textMuted))
         tryVerify(() => !!panel.openJobs.view.itemAtIndex(0))
         verify(Qt.colorEqual(panel.openJobs.view.itemAtIndex(0).color, Theme.textMuted))
@@ -761,6 +818,7 @@ TestCase {
         }, 8000, "the retry reads again")
         verify(Qt.colorEqual(panel.projectsCard.rows.itemAt(0).color, Theme.text))
         verify(Qt.colorEqual(panel.statusCounts.countsLabel.color, Theme.text))
+        verify(Qt.colorEqual(panel.statusCounts.links.itemAt(0).contentItem.color, Theme.text))
         verify(!Qt.colorEqual(panel.awayCard.lineRepeater.itemAt(0).color, Theme.textMuted))
     }
 
@@ -921,7 +979,7 @@ TestCase {
         compare(callsOf(core, "projects.list").length, others, "only the counts depend on it")
         settle(core, panel, scene({status: Shapes.projectStatus("lantern", {stale: 3})}))
         compare(panel.statusCounts.title, "Assets in lantern")
-        compare(panel.statusCounts.countsLabel.text, "Takes waiting 0 · In review 0 · Stale 3 · Blocked 0")
+        compare(panel.statusCounts.countsLabel.text, "Planned 0 · Takes waiting 0 · In review 0 · Stale 3 · Blocked 0")
     }
 
     function test_nothing_is_read_while_home_is_off_screen() { // spec: APP-111

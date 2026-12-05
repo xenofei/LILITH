@@ -21,6 +21,12 @@
 //   ends every chart's window: a chart that stopped shows it. The samples come at 1 Hz through
 //   Core's throttle (APP-027). Each chart keeps at most a point per pixel (ChartSeries, in
 //   Rust).
+// - **GPU memory and engines** (APP-127, APP-132; CORE-059, Appendix H): the GPU card's Load is
+//   `headline_util`, the busiest engine's or NVML's, and says which; under it the per-engine load
+//   strip (EngineLoadStrip); beside it the dedicated and shared memory (MemoryCard), which is then
+//   the one memory display (the GPU card's NVML Memory row is hidden). While PDH's counters can't
+//   be read (`memory` or `engines` null) their part and the "Spilling to system RAM" alert are
+//   hidden, and the GPU card shows NVML's Memory row again.
 // - **No CPU temperature** (APP-128): Windows doesn't give it without a driver.
 // - A figure that isn't measured says so: "estimated" (the whole system always, and a part
 //   whose basis in `system_parts` is estimated), "unknown" (the whole system too, when nothing
@@ -266,6 +272,15 @@ Rectangle {
         return Format.watts(s.system_power_mw) + " (estimated)"
     }
 
+    // The headline GPU load and its source; a snapshot without `headline_util` (an older shape)
+    // has NVML's.
+    function loadText(g) {
+        const h = g.headline_util
+        if (!h)
+            return Format.percent(g.util_pct) + " (NVML)"
+        return Format.percent(h.permille / 10) + (h.source === "engines" ? " (busiest engine)" : " (NVML)")
+    }
+
     function gpuPowerText(g) {
         if (g.power_mw <= 0 || basis("gpu") === "unknown")
             return "unknown"
@@ -385,6 +400,7 @@ Rectangle {
                 objectName: "alertsStrip"
                 width: parent.width
                 core: root.core
+                spillShown: !!root.gpu && !!root.gpu.memory
             }
 
             // The whole system: always an estimate.
@@ -453,10 +469,18 @@ Rectangle {
                         ValueRow {
                             visible: !!root.gpu
                             label: "Load"
-                            value: root.gpu ? Format.percent(root.gpu.util_pct) : ""
+                            value: root.gpu ? root.loadText(root.gpu) : ""
                         }
+                        EngineLoadStrip {
+                            objectName: "engineStrip"
+                            width: parent.width
+                            core: root.core
+                            engines: root.gpu ? root.gpu.engines || null : null
+                        }
+                        // NVML's figure, the fallback: while PDH's `memory` is read, the GPU memory
+                        // card beside this one is the memory display.
                         ValueRow {
-                            visible: !!root.gpu
+                            visible: !!root.gpu && !root.gpu.memory
                             label: "Memory"
                             value: root.gpu ? Format.gibOf(root.gpu.vram_used_mib, root.gpu.vram_total_mib) : ""
                         }
@@ -492,6 +516,12 @@ Rectangle {
                             value: root.gpu ? Format.throttle(root.gpu.throttle) : ""
                         }
                     }
+                }
+
+                MemoryCard {
+                    objectName: "memoryCard"
+                    width: 300
+                    gpu: root.gpu
                 }
 
                 GpuUsers {
@@ -725,31 +755,5 @@ Rectangle {
         color: "transparent"
         border.color: Theme.focus
         border.width: Theme.focusWidth
-    }
-
-    // A label and its value in a card.
-    component ValueRow: Item {
-        property string label
-        property string value
-        width: parent ? parent.width : 0
-        height: valueText.implicitHeight
-
-        Text {
-            width: parent.width - valueText.implicitWidth - Theme.spacing
-            text: parent.label
-            color: Theme.textMuted
-            font.pixelSize: Theme.fontSize
-            elide: Text.ElideRight
-            textFormat: Text.PlainText
-        }
-        Text {
-            id: valueText
-            anchors.right: parent.right
-            text: parent.value
-            color: Theme.text
-            font.pixelSize: Theme.fontSize
-            font.bold: true
-            textFormat: Text.PlainText
-        }
     }
 }

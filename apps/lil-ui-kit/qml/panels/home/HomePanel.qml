@@ -1,5 +1,6 @@
 // Home (minimal; APP-111, APP-016, P4a-R16, P4a-R21, P4a-R41): the Opened card, "While you were
-// away", the workspace and its projects, the assets by status, the open jobs and the recent assets.
+// away", the workspace and its projects, the assets by status (each a link to the Asset browser on
+// that status), the open jobs and the recent assets.
 //
 // Reads. There are four kinds, each with at most one read out, so a slow one holds up no other: the
 // jobs, the confirmations, the cards (`projects.list` and `assets.query`) and the counts
@@ -75,6 +76,8 @@ Rectangle {
     required property string title
     // The app's state folder (ShellWindow's `stateDir`, through Panels.js); empty: no last seen.
     property string stateDir
+    // The shell (openPanelOn), or null: the status buckets open the Asset browser through it.
+    property var shell: null
 
     readonly property alias openedCard: openedCard
     readonly property alias awayCard: awayCard
