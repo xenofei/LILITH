@@ -5,12 +5,17 @@
 //!
 //! - **Keys** ([`ThumbKey`]): a workspace-relative path at a size ([`ThumbSize`]): a tier (96,
 //!   160, 256, 384 or 512 px) at a screen scale of 100 to 400 %, or one of the three large sizes
-//!   (1024, 2048 and 4096 px). Two sizes of one path are two keys. Any other size is refused:
-//!   [`ThumbClient::want`] answers the path's media kind icon and asks for nothing.
-//! - **Batches**: a key wanted for the first time is queued, and answers `Pending`; wanting it
-//!   again answers what is known, so a key is asked for once. [`ThumbClient::take_batch`] turns
-//!   the queue into `app/thumbs.request` params, one size a request (`{items, tier, scale}` or
-//!   `{items, large_px}`), at most [`BATCH_MAX`] items each.
+//!   (1024, 2048 and 4096 px). Two sizes of one path are two keys. Any other size, and any path
+//!   the core would refuse ([`check_rel_path`]: one bad path fails its whole request), is
+//!   refused: [`ThumbClient::want`] answers the path's media kind icon and asks for nothing.
+//! - **Batches** ([`Batch`]): a key wanted for the first time is queued, and answers `Pending`;
+//!   wanting it again answers what is known, so a key is asked for once.
+//!   [`ThumbClient::take_batch`] turns the queue into `app/thumbs.request` params, one size a
+//!   request (`{items, tier, scale}` or `{items, large_px}`), at most [`BATCH_MAX`] items each,
+//!   each with a serial that its answer ([`ThumbClient::on_answer`]) or failure
+//!   ([`ThumbClient::on_failed`]) names: it only touches the keys still out in that batch, so
+//!   the answer to a batch sent before a resync, a reset or a forget changes nothing. A failed
+//!   batch shows its keys' icons; they are asked again on a resync.
 //! - **Answers** ([`ThumbClient::on_answer`], matched to the keys asked by path and `px`):
 //!   `ready` gives the PNG's `file:` URL ([`file_url`]), `icon` the media kind, and `pending`
 //!   waits for the `thumbs` topic's event ([`ThumbClient::on_event`]). The waiting keys are kept
@@ -24,21 +29,27 @@
 //!   `sha256`, at most [`EARLY_MAX`], oldest dropped first; a `pending` answer that one matches
 //!   is settled at once. They are forgotten on a reset and once no key is out.
 //! - **The fallback** ([`ThumbClient::tick`]): a key still pending [`FALLBACK_MS`] after it was
-//!   wanted, or after its `pending` answer, shows its media kind's icon (Review Focus 5). Times
-//!   are the caller's `now_ms` on any monotonic clock.
+//!   sent, or after its `pending` answer, shows its media kind's icon (Review Focus 5). The icon
+//!   is provisional: the key still waits, and a later answer or event settles it. A key queued
+//!   and not sent (no connection) has no deadline. Times are the caller's `now_ms` on any
+//!   monotonic clock.
 //! - **Resync** ([`ThumbClient::on_resync`]): a `resync_required` (or a new connection) may have
-//!   lost answers and events, so every key asked and not answered is queued again.
+//!   lost answers and events, so every key asked and not settled, showing its fallback icon or
+//!   not, is queued again.
+//! - **Forget** ([`ThumbClient::forget`]): every size of one path is forgotten, so the next want
+//!   asks again (a model calls it when a row's file hash changes).
 //! - **Reset** ([`ThumbClient::reset`]): a new core or a new default workspace (P4c-R31) forgets
 //!   every key; the listeners stay.
 //! - **Listeners** ([`ThumbClient::listen`]): each method that changes states returns the keys
-//!   whose state changed (each once: a key leaves a phase once); [`notify`] hands them to the
-//!   listeners after the client's mutex is released, so a listener may call the client, and a
-//!   listener unlistened during a notification isn't called after that.
+//!   whose state changed (each once a call); [`notify`] hands them to the listeners after the
+//!   client's mutex is released, so a listener may call the client, and a listener unlistened
+//!   during a notification isn't called after that.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use lil_schema::check_rel_path;
 use lil_schema::display::media_kind_of;
 use serde_json::{Value, json};
 
@@ -138,8 +149,14 @@ enum Phase {
 #[derive(Debug, Clone)]
 struct Entry {
     phase: Phase,
-    /// When a pending key falls back to its icon.
-    deadline_ms: u64,
+    /// When an asked or waiting key falls back to its icon: [`FALLBACK_MS`] after it was sent,
+    /// or after its `pending` answer. None while queued, and once it fell back.
+    deadline_ms: Option<u64>,
+    /// The batch that asked for it last: an answer to another changes nothing.
+    batch: u64,
+    /// It fell back to its icon, or its batch failed: it shows the icon, provisionally, until
+    /// an answer or an event settles it.
+    fell_back: bool,
     /// The answer's, or else the path's by its extension.
     media_kind: String,
 }
@@ -148,6 +165,9 @@ impl Entry {
     fn state(&self) -> ThumbState {
         match &self.phase {
             Phase::Done(state) => state.clone(),
+            _ if self.fell_back => ThumbState::Icon {
+                media_kind: self.media_kind.clone(),
+            },
             _ => ThumbState::Pending,
         }
     }
@@ -155,6 +175,15 @@ impl Entry {
 
 /// An event held for a key still out: its hash, and its px (`None` for an `icon` event).
 type EarlyAt = (String, Option<u32>);
+
+/// One `app/thumbs.request` to send: its params and the keys it asks for. Its answer goes to
+/// [`ThumbClient::on_answer`], its failure to [`ThumbClient::on_failed`], with its `serial`.
+#[derive(Debug, Clone)]
+pub struct Batch {
+    pub serial: u64,
+    pub params: Value,
+    pub keys: Vec<ThumbKey>,
+}
 
 /// The thumbnail client (module docs).
 pub struct ThumbClient {
@@ -175,6 +204,7 @@ pub struct ThumbClient {
     sizes: Vec<ThumbSize>,
     listeners: Vec<(ListenerId, Held)>,
     next_listener: u64,
+    next_batch: u64,
     fallback_ms: u64,
 }
 
@@ -197,6 +227,7 @@ impl ThumbClient {
             sizes: Vec::new(),
             listeners: Vec::new(),
             next_listener: 0,
+            next_batch: 0,
             fallback_ms: FALLBACK_MS,
         }
     }
@@ -207,26 +238,27 @@ impl ThumbClient {
         self.fallback_ms = ms;
     }
 
-    /// What `key` shows now. A key not known yet is queued and answers `Pending`; a refused size
-    /// answers the path's icon and is not kept.
-    pub fn want(&mut self, key: ThumbKey, now_ms: u64) -> ThumbState {
+    /// What `key` shows now. A key not known yet is queued and answers `Pending` (its fallback
+    /// counts from when it is sent); a refused size, or a path the core would refuse
+    /// (`check_rel_path`), answers the path's icon and is never sent or kept.
+    pub fn want(&mut self, key: ThumbKey) -> ThumbState {
         if let Some(entry) = self.entries.get(&key) {
             return entry.state();
         }
         let media_kind = media_kind_of(&key.path).as_str().to_string();
-        if key.size.request_args().is_none() {
+        if key.size.request_args().is_none() || check_rel_path(&key.path).is_err() {
             return ThumbState::Icon { media_kind };
         }
         if !self.sizes.contains(&key.size) {
             self.sizes.push(key.size);
         }
-        let deadline_ms = now_ms.saturating_add(self.fallback_ms);
-        self.deadlines.insert((deadline_ms, key.clone()));
         self.entries.insert(
             key.clone(),
             Entry {
                 phase: Phase::Queued,
-                deadline_ms,
+                deadline_ms: None,
+                batch: 0,
+                fell_back: false,
                 media_kind,
             },
         );
@@ -255,10 +287,25 @@ impl ThumbClient {
         if matches!(phase, Phase::Asked) {
             self.out += 1;
         }
-        if matches!(phase, Phase::Done(_)) {
-            self.deadlines.remove(&(entry.deadline_ms, key.clone()));
-        }
+        let done = matches!(phase, Phase::Done(_));
         entry.phase = phase;
+        if done {
+            self.set_deadline(key, None);
+        }
+    }
+
+    /// Sets `key`'s fallback deadline, keeping the deadlines in step.
+    fn set_deadline(&mut self, key: &ThumbKey, at: Option<u64>) {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        if let Some(old) = entry.deadline_ms {
+            self.deadlines.remove(&(old, key.clone()));
+        }
+        entry.deadline_ms = at;
+        if let Some(at) = at {
+            self.deadlines.insert((at, key.clone()));
+        }
     }
 
     /// Holds an event heard while a key is out (module docs).
@@ -284,9 +331,10 @@ impl ThumbClient {
         }
     }
 
-    /// The queued keys as `app/thumbs.request` params, one size a request, at most
-    /// [`BATCH_MAX`] items each, with the keys each asks for; they are asked from now on.
-    pub fn take_batch(&mut self) -> Vec<(Value, Vec<ThumbKey>)> {
+    /// The queued keys as `app/thumbs.request` batches, one size a request, at most
+    /// [`BATCH_MAX`] items each; they are asked from `now_ms` on, so their fallback counts from
+    /// then (a key that fell back keeps its icon and doesn't fall back again).
+    pub fn take_batch(&mut self, now_ms: u64) -> Vec<Batch> {
         let mut by_size: Vec<(ThumbSize, Vec<ThumbKey>)> = Vec::new();
         while let Some(key) = self.queue.pop_front() {
             let Some(entry) = self.entries.get(&key) else {
@@ -309,15 +357,91 @@ impl ThumbClient {
             for chunk in keys.chunks(BATCH_MAX) {
                 let mut params = args.clone();
                 params["items"] = chunk.iter().map(|k| json!({"path": k.path})).collect();
-                batches.push((params, chunk.to_vec()));
+                self.next_batch += 1;
+                let serial = self.next_batch;
+                for key in chunk {
+                    let Some(entry) = self.entries.get_mut(key) else {
+                        continue;
+                    };
+                    entry.batch = serial;
+                    if !entry.fell_back {
+                        let at = now_ms.saturating_add(self.fallback_ms);
+                        self.set_deadline(key, Some(at));
+                    }
+                }
+                batches.push(Batch {
+                    serial,
+                    params,
+                    keys: chunk.to_vec(),
+                });
             }
         }
         batches
     }
 
-    /// An `app/thumbs.request` result (`{thumbs: [ThumbView]}`): each item answers the keys
-    /// asked of its path at its `px`. Returns the keys whose state changed.
-    pub fn on_answer(&mut self, result: &Value, now_ms: u64) -> Vec<ThumbKey> {
+    /// The batch `serial` failed (an error, or no answer the client can use): its keys show
+    /// their icon, provisionally, and wait for a resync or a new connection to be asked again,
+    /// never in a loop. Returns the keys whose state changed.
+    pub fn on_failed(&mut self, serial: u64) -> Vec<ThumbKey> {
+        let keys: Vec<ThumbKey> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| matches!(e.phase, Phase::Asked) && e.batch == serial)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut changed = Vec::new();
+        for key in keys {
+            self.set_phase(&key, Phase::Waiting(None));
+            self.set_deadline(&key, None);
+            if let Some(entry) = self.entries.get_mut(&key)
+                && !std::mem::replace(&mut entry.fell_back, true)
+            {
+                changed.push(key);
+            }
+        }
+        self.drop_early_if_none_out();
+        changed
+    }
+
+    /// Forgets every size of `path` (its file changed in place): the next `want` asks the core
+    /// again, and an answer or event still on its way for the old keys changes nothing. Returns
+    /// the keys forgotten.
+    pub fn forget(&mut self, path: &str) -> Vec<ThumbKey> {
+        let keys: Vec<ThumbKey> = self
+            .sizes
+            .iter()
+            .map(|&size| ThumbKey {
+                path: path.to_string(),
+                size,
+            })
+            .filter(|key| self.entries.contains_key(key))
+            .collect();
+        for key in &keys {
+            self.set_deadline(key, None);
+            let Some(entry) = self.entries.remove(key) else {
+                continue;
+            };
+            match entry.phase {
+                Phase::Asked => self.out -= 1,
+                Phase::Waiting(Some(sha)) => {
+                    let at = (sha, key.size.px());
+                    if let Some(waiting) = self.waiting.get_mut(&at) {
+                        waiting.retain(|k| k != key);
+                        if waiting.is_empty() {
+                            self.waiting.remove(&at);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.drop_early_if_none_out();
+        keys
+    }
+
+    /// The result (`{thumbs: [ThumbView]}`) of the batch `serial`: each item answers the keys
+    /// that batch asked of its path at its `px`. Returns the keys whose state changed.
+    pub fn on_answer(&mut self, serial: u64, result: &Value, now_ms: u64) -> Vec<ThumbKey> {
         let mut changed = Vec::new();
         let Some(items) = result.get("thumbs").and_then(Value::as_array) else {
             return changed;
@@ -348,7 +472,7 @@ impl ThumbClient {
                 let Some(entry) = self.entries.get_mut(&key) else {
                     continue;
                 };
-                if !matches!(entry.phase, Phase::Asked) {
+                if !matches!(entry.phase, Phase::Asked) || entry.batch != serial {
                     continue;
                 }
                 if let Some(kind) = media_kind {
@@ -380,10 +504,10 @@ impl ThumbClient {
                     continue;
                 }
                 self.set_phase(&key, Phase::Waiting(sha.map(str::to_string)));
-                if let Some(entry) = self.entries.get_mut(&key) {
-                    self.deadlines.remove(&(entry.deadline_ms, key.clone()));
-                    entry.deadline_ms = now_ms.saturating_add(self.fallback_ms);
-                    self.deadlines.insert((entry.deadline_ms, key.clone()));
+                // A key that fell back keeps its icon; the others get 15 s more for the event.
+                if self.entries.get(&key).is_some_and(|e| !e.fell_back) {
+                    let at = now_ms.saturating_add(self.fallback_ms);
+                    self.set_deadline(&key, Some(at));
                 }
                 if let Some(sha) = sha {
                     self.waiting
@@ -457,44 +581,33 @@ impl ThumbClient {
         changed
     }
 
-    /// The keys still pending at their deadline show their icon. Returns them.
+    /// The keys still pending at their deadline show their icon, provisionally (review H-1): they
+    /// stay asked or waiting, so a late answer or event still settles them. Returns them.
     pub fn tick(&mut self, now_ms: u64) -> Vec<ThumbKey> {
         let mut due = Vec::new();
         while let Some((at, _)) = self.deadlines.first()
             && *at <= now_ms
             && let Some((_, key)) = self.deadlines.pop_first()
         {
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.deadline_ms = None;
+                entry.fell_back = true;
+            }
             due.push(key);
         }
-        for key in &due {
-            let Some(entry) = self.entries.get(key) else {
-                continue;
-            };
-            if let Phase::Waiting(Some(sha)) = &entry.phase {
-                let at = (sha.clone(), key.size.px());
-                if let Some(keys) = self.waiting.get_mut(&at) {
-                    keys.retain(|k| k != key);
-                    if keys.is_empty() {
-                        self.waiting.remove(&at);
-                    }
-                }
-            }
-            let icon = ThumbState::Icon {
-                media_kind: entry.media_kind.clone(),
-            };
-            self.set_phase(key, Phase::Done(icon));
-        }
-        self.drop_early_if_none_out();
         due
     }
 
-    /// A `resync_required` (or a new connection): every key asked and not answered, or
-    /// waiting for its event, is queued again. Their deadlines stay.
+    /// A `resync_required`, a snapshot or a new connection: every key asked and not answered,
+    /// waiting for its event, or showing its icon by fallback is queued again (one that fell back
+    /// keeps its icon meanwhile); the others' fallback counts again from their send.
     pub fn on_resync(&mut self) {
         self.waiting.clear();
+        self.deadlines.clear();
         for (key, entry) in &mut self.entries {
             if matches!(entry.phase, Phase::Asked | Phase::Waiting(_)) {
                 entry.phase = Phase::Queued;
+                entry.deadline_ms = None;
                 self.queue.push_back(key.clone());
             }
         }
@@ -605,32 +718,33 @@ mod tests {
     }
 
     /// Wants `keys` and asks for them: one batch.
-    fn asked(client: &mut ThumbClient, keys: &[ThumbKey]) {
+    fn asked(client: &mut ThumbClient, keys: &[ThumbKey]) -> u64 {
         for key in keys {
-            assert_eq!(client.want(key.clone(), 0), ThumbState::Pending);
+            assert_eq!(client.want(key.clone()), ThumbState::Pending);
         }
-        let batches = client.take_batch();
+        let batches = client.take_batch(0);
         assert_eq!(batches.len(), 1);
+        batches[0].serial
     }
 
     #[test] // spec: APP-038
     fn a_batch_holds_at_most_500() {
         let mut client = ThumbClient::new();
         for i in 0..1203 {
-            client.want(tier(&format!("p/a{i}.png"), 256), 0);
+            client.want(tier(&format!("p/a{i}.png"), 256));
         }
-        let batches = client.take_batch();
-        let sizes: Vec<usize> = batches.iter().map(|(_, keys)| keys.len()).collect();
+        let batches = client.take_batch(0);
+        let sizes: Vec<usize> = batches.iter().map(|b| b.keys.len()).collect();
         assert_eq!(sizes, [500, 500, 203]);
-        for (params, keys) in &batches {
-            let items = params["items"].as_array().unwrap();
-            assert_eq!(items.len(), keys.len());
+        for batch in &batches {
+            let items = batch.params["items"].as_array().unwrap();
+            assert_eq!(items.len(), batch.keys.len());
             assert!(items.len() <= BATCH_MAX);
-            assert_eq!(items[0]["path"], json!(keys[0].path));
-            assert_eq!(params["tier"], json!(256));
-            assert_eq!(params["scale"], json!(1.0));
+            assert_eq!(items[0]["path"], json!(batch.keys[0].path));
+            assert_eq!(batch.params["tier"], json!(256));
+            assert_eq!(batch.params["scale"], json!(1.0));
         }
-        assert!(client.take_batch().is_empty(), "each key is taken once");
+        assert!(client.take_batch(0).is_empty(), "each key is taken once");
         assert!(!client.has_queued());
     }
 
@@ -638,24 +752,25 @@ mod tests {
     fn one_key_is_asked_once() {
         let mut client = ThumbClient::new();
         let key = tier("p/a.png", 256);
-        assert_eq!(client.want(key.clone(), 0), ThumbState::Pending);
-        assert_eq!(client.want(key.clone(), 5), ThumbState::Pending);
-        let batches = client.take_batch();
+        assert_eq!(client.want(key.clone()), ThumbState::Pending);
+        assert_eq!(client.want(key.clone()), ThumbState::Pending);
+        let batches = client.take_batch(0);
         assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].1, std::slice::from_ref(&key));
+        assert_eq!(batches[0].keys, std::slice::from_ref(&key));
         // Wanted again while asked: nothing more to ask.
-        assert_eq!(client.want(key, 10), ThumbState::Pending);
-        assert!(client.take_batch().is_empty());
+        assert_eq!(client.want(key), ThumbState::Pending);
+        assert!(client.take_batch(0).is_empty());
     }
 
     #[test] // spec: APP-038
     fn a_ready_answer_gives_the_file_url_and_an_icon_answer_the_media_kind() {
         let mut client = ThumbClient::new();
         let (png, clip) = (tier("p/a.png", 160), tier("p/clip.mp4", 160));
-        asked(&mut client, &[png.clone(), clip.clone()]);
+        let s = asked(&mut client, &[png.clone(), clip.clone()]);
         let mut icon = view("p/clip.mp4", 160, "icon", Some(SHA_B), None);
         icon["media_kind"] = json!("video");
         let changed = client.on_answer(
+            s,
             &answer(vec![
                 view(
                     "p/a.png",
@@ -670,14 +785,14 @@ mod tests {
         );
         assert_eq!(changed, [png.clone(), clip.clone()]);
         assert_eq!(
-            client.want(png, 20),
+            client.want(png),
             ThumbState::Ready {
                 url: "file:///C:/cache/thumbs/aa.png".into(),
                 px: 160
             }
         );
         assert_eq!(
-            client.want(clip, 20),
+            client.want(clip),
             ThumbState::Icon {
                 media_kind: "video".into()
             }
@@ -688,8 +803,9 @@ mod tests {
     fn one_sha256_answers_two_paths() {
         let mut client = ThumbClient::new();
         let (a, b) = (tier("p/a.png", 256), tier("q/copy of a.png", 256));
-        asked(&mut client, &[a.clone(), b.clone()]);
+        let s = asked(&mut client, &[a.clone(), b.clone()]);
         let changed = client.on_answer(
+            s,
             &answer(vec![
                 view("p/a.png", 256, "pending", Some(SHA_A), None),
                 view("q/copy of a.png", 256, "pending", Some(SHA_A), None),
@@ -704,8 +820,8 @@ mod tests {
             url: "file:///C:/cache/thumbs/aa.png".into(),
             px: 256,
         };
-        assert_eq!(client.want(a, 20), ready);
-        assert_eq!(client.want(b, 20), ready);
+        assert_eq!(client.want(a), ready);
+        assert_eq!(client.want(b), ready);
         assert!(client.on_event(&event).is_empty(), "answered once");
     }
 
@@ -713,8 +829,9 @@ mod tests {
     fn a_ready_event_of_another_size_does_not_answer() {
         let mut client = ThumbClient::new();
         let key = tier("p/a.png", 256);
-        asked(&mut client, std::slice::from_ref(&key));
+        let s = asked(&mut client, std::slice::from_ref(&key));
         client.on_answer(
+            s,
             &answer(vec![view("p/a.png", 256, "pending", Some(SHA_A), None)]),
             10,
         );
@@ -724,7 +841,7 @@ mod tests {
         let another_hash = json!({"kind": "ready", "sha256": SHA_B, "renderer": "image@1",
                                   "px": 256, "file": "C:/cache/thumbs/bb.png"});
         assert!(client.on_event(&another_hash).is_empty());
-        assert_eq!(client.want(key.clone(), 20), ThumbState::Pending);
+        assert_eq!(client.want(key.clone()), ThumbState::Pending);
         let own = json!({"kind": "ready", "sha256": SHA_A, "renderer": "image@1", "px": 256,
                          "file": "C:/cache/thumbs/aa.png"});
         assert_eq!(client.on_event(&own), [key]);
@@ -740,14 +857,17 @@ mod tests {
                 size: ThumbSize::Large(1024),
             },
         );
-        client.want(small.clone(), 0);
-        client.want(large.clone(), 0);
-        assert_eq!(client.take_batch().len(), 2, "one request a size");
+        client.want(small.clone());
+        client.want(large.clone());
+        let batches = client.take_batch(0);
+        assert_eq!(batches.len(), 2, "one request a size");
         client.on_answer(
+            batches[0].serial,
             &answer(vec![view("p/a.png", 96, "pending", Some(SHA_A), None)]),
             10,
         );
         client.on_answer(
+            batches[1].serial,
             &answer(vec![view("p/a.png", 1024, "pending", Some(SHA_A), None)]),
             10,
         );
@@ -762,22 +882,23 @@ mod tests {
         let mut client = ThumbClient::new();
         let (answered, unanswered) = (tier("p/a.png", 256), tier("p/b.webp", 256));
         let now_ms = 1_000;
-        client.want(answered.clone(), now_ms);
-        client.want(unanswered.clone(), now_ms);
-        client.take_batch();
+        client.want(answered.clone());
+        client.want(unanswered.clone());
+        let s = client.take_batch(now_ms)[0].serial;
         client.on_answer(
+            s,
             &answer(vec![view("p/a.png", 256, "pending", Some(SHA_A), None)]),
             now_ms + 2_000,
         );
         assert!(client.tick(now_ms + 14_999).is_empty());
         assert_eq!(client.next_deadline(), Some(now_ms + 15_000));
-        // No answer at all: 15 s after it was wanted.
+        // No answer at all: 15 s after it was sent.
         assert_eq!(
             client.tick(now_ms + 15_000),
             std::slice::from_ref(&unanswered)
         );
         assert_eq!(
-            client.want(unanswered, now_ms + 15_000),
+            client.want(unanswered),
             ThumbState::Icon {
                 media_kind: "image".into()
             }
@@ -790,23 +911,28 @@ mod tests {
         );
         assert_eq!(client.next_deadline(), None);
         assert_eq!(
-            client.want(answered.clone(), now_ms + 17_000),
+            client.want(answered.clone()),
             ThumbState::Icon {
                 media_kind: "image".into()
             }
         );
-        // Its event, late, changes nothing.
+        // The icon is provisional (H-1): its event, late, still answers it.
         let late = json!({"kind": "ready", "sha256": SHA_A, "renderer": "image@1", "px": 256,
                           "file": "C:/cache/thumbs/aa.png"});
-        assert!(client.on_event(&late).is_empty());
+        assert_eq!(client.on_event(&late), std::slice::from_ref(&answered));
+        assert!(matches!(
+            client.want(answered),
+            ThumbState::Ready { px: 256, .. }
+        ));
     }
 
     #[test] // spec: APP-038
     fn pending_with_a_null_sha256_waits_for_the_timeout() {
         let mut client = ThumbClient::new();
         let key = tier("p/a.png", 256);
-        asked(&mut client, std::slice::from_ref(&key));
+        let s = asked(&mut client, std::slice::from_ref(&key));
         client.on_answer(
+            s,
             &answer(vec![view("p/a.png", 256, "pending", None, None)]),
             0,
         );
@@ -815,7 +941,7 @@ mod tests {
         let ready = json!({"kind": "ready", "sha256": SHA_A, "renderer": "image@1", "px": 256,
                            "file": "C:/cache/thumbs/aa.png"});
         assert!(client.on_event(&ready).is_empty());
-        assert_eq!(client.want(key.clone(), 1), ThumbState::Pending);
+        assert_eq!(client.want(key.clone()), ThumbState::Pending);
         assert_eq!(client.tick(FALLBACK_MS), [key]);
     }
 
@@ -829,19 +955,20 @@ mod tests {
         // and the app hears the two on separate queues.
         let mut client = ThumbClient::new();
         let key = tier("p/a.png", 256);
-        asked(&mut client, std::slice::from_ref(&key));
+        let s = asked(&mut client, std::slice::from_ref(&key));
         assert!(
             client
                 .on_event(&ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png"))
                 .is_empty()
         );
         let changed = client.on_answer(
+            s,
             &answer(vec![view("p/a.png", 256, "pending", Some(SHA_A), None)]),
             10,
         );
         assert_eq!(changed, std::slice::from_ref(&key));
         assert_eq!(
-            client.want(key, 20),
+            client.want(key),
             ThumbState::Ready {
                 url: "file:///C:/cache/thumbs/aa.png".into(),
                 px: 256
@@ -854,16 +981,17 @@ mod tests {
     fn an_icon_event_before_its_pending_answer_answers_it() {
         let mut client = ThumbClient::new();
         let key = tier("p/clip.mp4", 160);
-        asked(&mut client, std::slice::from_ref(&key));
+        let s = asked(&mut client, std::slice::from_ref(&key));
         let event = json!({"kind": "icon", "sha256": SHA_A, "media_kind": "video"});
         assert!(client.on_event(&event).is_empty());
         let changed = client.on_answer(
+            s,
             &answer(vec![view("p/clip.mp4", 160, "pending", Some(SHA_A), None)]),
             10,
         );
         assert_eq!(changed, std::slice::from_ref(&key));
         assert_eq!(
-            client.want(key, 20),
+            client.want(key),
             ThumbState::Icon {
                 media_kind: "video".into()
             }
@@ -874,15 +1002,16 @@ mod tests {
     fn an_early_event_of_another_size_or_hash_does_not_answer() {
         let mut client = ThumbClient::new();
         let key = tier("p/a.png", 256);
-        asked(&mut client, std::slice::from_ref(&key));
+        let s = asked(&mut client, std::slice::from_ref(&key));
         client.on_event(&ready_event(SHA_A, 512, "C:/cache/thumbs/aa-512.png"));
         client.on_event(&ready_event(SHA_B, 256, "C:/cache/thumbs/bb.png"));
         let changed = client.on_answer(
+            s,
             &answer(vec![view("p/a.png", 256, "pending", Some(SHA_A), None)]),
             10,
         );
         assert!(changed.is_empty(), "{changed:?}");
-        assert_eq!(client.want(key.clone(), 20), ThumbState::Pending);
+        assert_eq!(client.want(key.clone()), ThumbState::Pending);
         assert_eq!(
             client.on_event(&ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png")),
             [key]
@@ -895,15 +1024,17 @@ mod tests {
         // when the event comes.
         let mut client = ThumbClient::new();
         let (a, b) = (tier("p/a.png", 256), tier("q/copy of a.png", 256));
-        asked(&mut client, std::slice::from_ref(&a));
+        let s = asked(&mut client, std::slice::from_ref(&a));
         client.on_answer(
+            s,
             &answer(vec![view("p/a.png", 256, "pending", Some(SHA_A), None)]),
             10,
         );
-        asked(&mut client, std::slice::from_ref(&b));
+        let s = asked(&mut client, std::slice::from_ref(&b));
         let event = ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png");
         assert_eq!(client.on_event(&event), std::slice::from_ref(&a));
         let changed = client.on_answer(
+            s,
             &answer(vec![view(
                 "q/copy of a.png",
                 256,
@@ -920,12 +1051,13 @@ mod tests {
     fn the_early_events_held_are_capped() {
         let mut client = ThumbClient::new();
         let (oldest, newest) = (tier("p/a.png", 256), tier("p/b.png", 256));
-        asked(&mut client, &[oldest.clone(), newest.clone()]);
+        let s = asked(&mut client, &[oldest.clone(), newest.clone()]);
         let sha = |i: usize| format!("{i:064x}");
         for i in 0..=EARLY_MAX {
             client.on_event(&ready_event(&sha(i), 256, &format!("C:/cache/{i}.png")));
         }
         let changed = client.on_answer(
+            s,
             &answer(vec![
                 view("p/a.png", 256, "pending", Some(&sha(0)), None),
                 view("p/b.png", 256, "pending", Some(&sha(EARLY_MAX)), None),
@@ -937,7 +1069,7 @@ mod tests {
             std::slice::from_ref(&newest),
             "the oldest was dropped"
         );
-        assert_eq!(client.want(oldest, 20), ThumbState::Pending);
+        assert_eq!(client.want(oldest), ThumbState::Pending);
     }
 
     #[test] // spec: APP-038
@@ -951,26 +1083,27 @@ mod tests {
         asked(&mut client, std::slice::from_ref(&key));
         client.on_event(&event);
         client.reset();
-        asked(&mut client, std::slice::from_ref(&key));
-        assert!(client.on_answer(&pending("p/a.png"), 10).is_empty());
+        let s = asked(&mut client, std::slice::from_ref(&key));
+        assert!(client.on_answer(s, &pending("p/a.png"), 10).is_empty());
 
         // The last key out answered.
         let mut client = ThumbClient::new();
         let other = tier("p/b.png", 256);
-        asked(&mut client, std::slice::from_ref(&other));
+        let s = asked(&mut client, std::slice::from_ref(&other));
         client.on_event(&event);
         client.on_answer(
+            s,
             &answer(vec![view("p/b.png", 256, "icon", Some(SHA_B), None)]),
             10,
         );
-        asked(&mut client, std::slice::from_ref(&key));
-        assert!(client.on_answer(&pending("p/a.png"), 20).is_empty());
+        let s = asked(&mut client, std::slice::from_ref(&key));
+        assert!(client.on_answer(s, &pending("p/a.png"), 20).is_empty());
 
         // Heard while nothing was out.
         let mut client = ThumbClient::new();
         client.on_event(&event);
-        asked(&mut client, std::slice::from_ref(&key));
-        assert!(client.on_answer(&pending("p/a.png"), 10).is_empty());
+        let s = asked(&mut client, std::slice::from_ref(&key));
+        assert!(client.on_answer(s, &pending("p/a.png"), 10).is_empty());
     }
 
     #[test] // spec: APP-038
@@ -982,11 +1115,12 @@ mod tests {
             tier("p/c.png", 256),
             tier("p/d.png", 256),
         );
-        asked(
+        let s = asked(
             &mut client,
             &[waiting.clone(), asked_only.clone(), ready.clone()],
         );
         client.on_answer(
+            s,
             &answer(vec![
                 view("p/a.png", 256, "pending", Some(SHA_A), None),
                 view(
@@ -999,11 +1133,11 @@ mod tests {
             ]),
             10,
         );
-        client.want(queued.clone(), 20);
+        client.want(queued.clone());
         client.on_resync();
-        let batches = client.take_batch();
+        let batches = client.take_batch(0);
         assert_eq!(batches.len(), 1);
-        let mut again = batches[0].1.clone();
+        let mut again = batches[0].keys.clone();
         again.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(again, [waiting.clone(), asked_only, queued]);
         // The event of the first ask no longer matches: the key waits for its new answer.
@@ -1011,6 +1145,7 @@ mod tests {
                            "file": "C:/cache/thumbs/aa.png"});
         assert!(client.on_event(&event).is_empty());
         let changed = client.on_answer(
+            batches[0].serial,
             &answer(vec![view(
                 "p/a.png",
                 256,
@@ -1031,7 +1166,9 @@ mod tests {
         let (key, later) = (tier("p/a.png", 256), tier("p/b.png", 256));
         asked(&mut client, std::slice::from_ref(&key));
         client.on_resync();
-        assert_eq!(client.take_batch().len(), 1);
+        let batches = client.take_batch(0);
+        assert_eq!(batches.len(), 1);
+        let s = batches[0].serial;
         let ready = view(
             "p/a.png",
             256,
@@ -1039,14 +1176,294 @@ mod tests {
             Some(SHA_B),
             Some("C:/cache/thumbs/bb.png"),
         );
-        assert_eq!(client.on_answer(&answer(vec![ready]), 10), [key]);
+        assert_eq!(client.on_answer(s, &answer(vec![ready]), 10), [key]);
         client.on_event(&ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png"));
-        asked(&mut client, std::slice::from_ref(&later));
+        let s = asked(&mut client, std::slice::from_ref(&later));
         let changed = client.on_answer(
+            s,
             &answer(vec![view("p/b.png", 256, "pending", Some(SHA_A), None)]),
             20,
         );
         assert!(changed.is_empty(), "{changed:?}");
+    }
+
+    fn heard_by(shared: &Mutex<ThumbClient>) -> Arc<Mutex<Vec<ThumbKey>>> {
+        let heard: Arc<Mutex<Vec<ThumbKey>>> = Arc::default();
+        let sink = heard.clone();
+        lock(shared).listen(Box::new(move |keys: &[ThumbKey]| {
+            sink.lock().unwrap().extend_from_slice(keys);
+        }));
+        heard
+    }
+
+    #[test] // spec: APP-038
+    fn a_ready_event_after_the_fallback_ends_ready_and_notifies() {
+        // H-1: the core's queue of jobs is long, and the render ends after the fallback.
+        let shared = Mutex::new(ThumbClient::new());
+        let heard = heard_by(&shared);
+        let key = tier("p/a.png", 256);
+        {
+            let mut client = lock(&shared);
+            let s = asked(&mut client, std::slice::from_ref(&key));
+            client.on_answer(
+                s,
+                &answer(vec![view("p/a.png", 256, "pending", Some(SHA_A), None)]),
+                0,
+            );
+            assert_eq!(client.tick(FALLBACK_MS), std::slice::from_ref(&key));
+            assert!(matches!(client.want(key.clone()), ThumbState::Icon { .. }));
+        }
+        let changed = lock(&shared).on_event(&ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png"));
+        assert_eq!(changed, std::slice::from_ref(&key));
+        notify(&shared, &changed);
+        assert_eq!(*heard.lock().unwrap(), std::slice::from_ref(&key));
+        assert!(matches!(
+            lock(&shared).want(key),
+            ThumbState::Ready { px: 256, .. }
+        ));
+    }
+
+    #[test] // spec: APP-038
+    fn a_late_answer_after_the_fallback_still_answers() {
+        let mut client = ThumbClient::new();
+        let key = tier("p/a.png", 256);
+        let s = asked(&mut client, std::slice::from_ref(&key));
+        assert_eq!(client.tick(FALLBACK_MS), std::slice::from_ref(&key));
+        let changed = client.on_answer(
+            s,
+            &answer(vec![view(
+                "p/a.png",
+                256,
+                "ready",
+                Some(SHA_A),
+                Some("C:/cache/thumbs/aa.png"),
+            )]),
+            FALLBACK_MS + 1,
+        );
+        assert_eq!(changed, std::slice::from_ref(&key));
+        assert!(matches!(client.want(key), ThumbState::Ready { .. }));
+    }
+
+    #[test] // spec: APP-038
+    fn a_resync_after_the_fallback_asks_again() {
+        let mut client = ThumbClient::new();
+        let (waited, unanswered) = (tier("p/a.png", 256), tier("p/b.png", 256));
+        let s = asked(&mut client, &[waited.clone(), unanswered.clone()]);
+        client.on_answer(
+            s,
+            &answer(vec![view("p/a.png", 256, "pending", Some(SHA_A), None)]),
+            0,
+        );
+        assert_eq!(client.tick(FALLBACK_MS).len(), 2);
+        client.on_resync();
+        let batches = client.take_batch(FALLBACK_MS + 1);
+        assert_eq!(batches.len(), 1);
+        let mut again = batches[0].keys.clone();
+        again.sort();
+        assert_eq!(again, [waited.clone(), unanswered.clone()]);
+        // Asked again, it keeps its icon, and doesn't fall back twice.
+        assert!(matches!(
+            client.want(waited.clone()),
+            ThumbState::Icon { .. }
+        ));
+        assert_eq!(client.next_deadline(), None);
+        let changed = client.on_answer(
+            batches[0].serial,
+            &answer(vec![view(
+                "p/a.png",
+                256,
+                "ready",
+                Some(SHA_A),
+                Some("C:/cache/thumbs/aa.png"),
+            )]),
+            FALLBACK_MS + 3,
+        );
+        assert_eq!(changed, [waited]);
+    }
+
+    #[test] // spec: APP-038
+    fn a_key_queued_for_20_s_without_a_connection_stays_pending() {
+        let mut client = ThumbClient::new();
+        let key = tier("p/a.png", 256);
+        assert_eq!(client.want(key.clone()), ThumbState::Pending);
+        // Nothing is sent while the connection is down.
+        assert!(client.tick(20_000).is_empty());
+        assert_eq!(client.next_deadline(), None);
+        assert_eq!(client.want(key.clone()), ThumbState::Pending);
+        // Back: it is sent.
+        let batches = client.take_batch(20_000);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].keys, [key]);
+    }
+
+    #[test] // spec: APP-038
+    fn the_fallback_counts_from_the_send() {
+        let mut client = ThumbClient::new();
+        let key = tier("p/a.png", 256);
+        client.want(key.clone());
+        client.take_batch(20_000);
+        assert_eq!(client.next_deadline(), Some(20_000 + FALLBACK_MS));
+        assert!(client.tick(20_000 + FALLBACK_MS - 1).is_empty());
+        assert_eq!(client.tick(20_000 + FALLBACK_MS), [key]);
+    }
+
+    #[test] // spec: APP-038
+    fn a_path_the_core_refuses_is_never_sent() {
+        // The core refuses a whole request if one path fails `check_rel_path` (M-1).
+        let mut client = ThumbClient::new();
+        let (good, other) = (tier("p/a.png", 256), tier("p/b.png", 256));
+        let long = format!("p/{}.png", "a".repeat(200));
+        let refused = [
+            long.as_str(),
+            "p/CON.png",
+            "p/../b.png",
+            "p/a?.png",
+            "/p/a.png",
+            r"p\a.png",
+            "",
+        ];
+        client.want(good.clone());
+        for path in refused {
+            let key = tier(path, 256);
+            assert!(
+                matches!(client.want(key.clone()), ThumbState::Icon { .. }),
+                "{path:?}"
+            );
+            assert!(matches!(client.want(key), ThumbState::Icon { .. }));
+        }
+        client.want(other.clone());
+        let batches = client.take_batch(0);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].keys, [good, other]);
+        assert_eq!(
+            batches[0].params["items"],
+            json!([{"path": "p/a.png"}, {"path": "p/b.png"}])
+        );
+    }
+
+    #[test] // spec: APP-038
+    fn a_failed_batch_shows_the_icon_until_asked_again() {
+        let mut client = ThumbClient::new();
+        let (a, b) = (tier("p/a.png", 256), tier("p/b.png", 256));
+        let s = asked(&mut client, &[a.clone(), b.clone()]);
+        assert!(client.on_failed(s + 1).is_empty(), "another batch");
+        let mut changed = client.on_failed(s);
+        changed.sort();
+        assert_eq!(changed, [a.clone(), b.clone()]);
+        assert!(matches!(client.want(a.clone()), ThumbState::Icon { .. }));
+        // Not asked again in a loop, and no fallback left to run.
+        assert!(client.take_batch(2).is_empty());
+        assert_eq!(client.next_deadline(), None);
+        // A resync or a new connection asks again.
+        client.on_resync();
+        let batches = client.take_batch(3);
+        assert_eq!(batches.len(), 1);
+        let changed = client.on_answer(
+            batches[0].serial,
+            &answer(vec![view(
+                "p/a.png",
+                256,
+                "ready",
+                Some(SHA_A),
+                Some("C:/cache/thumbs/aa.png"),
+            )]),
+            4,
+        );
+        assert_eq!(changed, [a]);
+    }
+
+    #[test] // spec: APP-038
+    fn forget_asks_again_for_every_size_of_its_path() {
+        // M-2: the file was rewritten in place.
+        let shared = Mutex::new(ThumbClient::new());
+        let heard = heard_by(&shared);
+        let (small, big, other) = (
+            tier("p/a.png", 96),
+            tier("p/a.png", 256),
+            tier("p/b.png", 256),
+        );
+        let mut client = lock(&shared);
+        client.want(small.clone());
+        client.want(big.clone());
+        client.want(other.clone());
+        let batches = client.take_batch(0);
+        for batch in &batches {
+            let px = batch.keys[0].size.px();
+            let views = batch
+                .keys
+                .iter()
+                .map(|k| view(&k.path, px, "ready", Some(SHA_A), Some("C:/cache/old.png")))
+                .collect();
+            client.on_answer(batch.serial, &answer(views), 1);
+        }
+        let mut forgotten = client.forget("p/a.png");
+        forgotten.sort();
+        assert_eq!(forgotten, [small.clone(), big.clone()]);
+        drop(client);
+        notify(&shared, &forgotten);
+        assert_eq!(
+            heard.lock().unwrap().len(),
+            2,
+            "every forgotten key is told"
+        );
+
+        let mut client = lock(&shared);
+        assert_eq!(client.want(big.clone()), ThumbState::Pending);
+        assert!(matches!(client.want(other), ThumbState::Ready { .. }));
+        let batches = client.take_batch(3);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].keys, [big]);
+    }
+
+    #[test] // spec: APP-038
+    fn a_late_answer_for_a_forgotten_key_changes_nothing() {
+        let mut client = ThumbClient::new();
+        let (a, b) = (tier("p/a.png", 256), tier("p/b.png", 256));
+        let old = asked(&mut client, &[a.clone(), b.clone()]);
+        client.on_answer(
+            old,
+            &answer(vec![view("p/b.png", 256, "pending", Some(SHA_B), None)]),
+            1,
+        );
+        assert_eq!(client.forget("p/a.png"), std::slice::from_ref(&a));
+        assert_eq!(client.forget("p/b.png"), std::slice::from_ref(&b));
+        client.want(a.clone());
+        let fresh = client.take_batch(2)[0].serial;
+        // The old batch's answer is of the old bytes: it changes nothing.
+        let stale = answer(vec![view(
+            "p/a.png",
+            256,
+            "ready",
+            Some(SHA_A),
+            Some("C:/cache/old.png"),
+        )]);
+        assert!(client.on_answer(old, &stale, 3).is_empty());
+        assert_eq!(client.want(a.clone()), ThumbState::Pending);
+        // Nor does the event the forgotten waiting key waited for.
+        assert!(
+            client
+                .on_event(&ready_event(SHA_B, 256, "C:/cache/old-b.png"))
+                .is_empty()
+        );
+        let changed = client.on_answer(
+            fresh,
+            &answer(vec![view(
+                "p/a.png",
+                256,
+                "ready",
+                Some(SHA_B),
+                Some("C:/cache/new.png"),
+            )]),
+            4,
+        );
+        assert_eq!(changed, std::slice::from_ref(&a));
+        assert_eq!(
+            client.want(a),
+            ThumbState::Ready {
+                url: "file:///C:/cache/new.png".into(),
+                px: 256
+            }
+        );
     }
 
     #[test] // spec: APP-038
@@ -1058,10 +1475,11 @@ mod tests {
             sink.lock().unwrap().push(keys.to_vec());
         }));
         let (a, b) = (tier("p/a.png", 256), tier("q/b.png", 256));
-        asked(&mut lock(&shared), &[a.clone(), b.clone()]);
+        let s = asked(&mut lock(&shared), &[a.clone(), b.clone()]);
         // A second item of one path in one answer (a duplicated request) finds its key no
         // longer asked, so it waits once.
         let changed = lock(&shared).on_answer(
+            s,
             &answer(vec![
                 view("p/a.png", 256, "pending", Some(SHA_A), None),
                 view("q/b.png", 256, "pending", Some(SHA_A), None),
@@ -1089,13 +1507,14 @@ mod tests {
         lock(&shared).listen(Box::new(move |keys: &[ThumbKey]| {
             for key in keys {
                 // The mutex is free: this would deadlock if it were held.
-                let state = lock(&client).want(key.clone(), 50);
+                let state = lock(&client).want(key.clone());
                 sink.lock().unwrap().push(state);
             }
         }));
         let key = tier("p/a.png", 256);
-        asked(&mut lock(&shared), std::slice::from_ref(&key));
+        let s = asked(&mut lock(&shared), std::slice::from_ref(&key));
         let changed = lock(&shared).on_answer(
+            s,
             &answer(vec![view("p/a.png", 256, "icon", Some(SHA_A), None)]),
             10,
         );
@@ -1145,10 +1564,12 @@ mod tests {
             tier("p/c.png", 256),
             tier("p/d.png", 256),
         );
+        let old;
         {
             let mut client = lock(&shared);
-            asked(&mut client, &[ready.clone(), waiting.clone()]);
+            let s = asked(&mut client, &[ready.clone(), waiting.clone()]);
             client.on_answer(
+                s,
                 &answer(vec![
                     view(
                         "p/a.png",
@@ -1161,9 +1582,11 @@ mod tests {
                 ]),
                 10,
             );
-            client.want(out.clone(), 20);
-            assert_eq!(client.take_batch().len(), 1, "a batch is out");
-            client.want(queued.clone(), 30);
+            client.want(out.clone());
+            let batches = client.take_batch(0);
+            assert_eq!(batches.len(), 1, "a batch is out");
+            old = batches[0].serial;
+            client.want(queued.clone());
         }
         let mut forgotten = lock(&shared).reset();
         forgotten.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1173,7 +1596,7 @@ mod tests {
         );
         let mut client = lock(&shared);
         assert!(!client.has_queued());
-        assert!(client.take_batch().is_empty());
+        assert!(client.take_batch(0).is_empty());
         assert_eq!(client.next_deadline(), None);
         assert!(client.tick(u64::MAX).is_empty());
         // The late answer of the batch that was out, and the event of the old pending key,
@@ -1185,17 +1608,20 @@ mod tests {
             Some(SHA_A),
             Some("C:/old/aa.png"),
         )]);
-        assert!(client.on_answer(&late, 40).is_empty());
+        assert!(client.on_answer(old, &late, 40).is_empty());
         let event = json!({"kind": "ready", "sha256": SHA_B, "renderer": "image@1", "px": 256,
                            "file": "C:/old/bb.png"});
         assert!(client.on_event(&event).is_empty());
         // Wanted again, a key is queued anew, and the old batch's late answer still changes
-        // nothing: it isn't asked yet (once it is, the singleton drops the old request's id).
-        assert_eq!(client.want(out.clone(), 50), ThumbState::Pending);
-        assert!(client.on_answer(&late, 60).is_empty());
-        assert_eq!(client.take_batch().len(), 1);
+        // nothing, before it is asked again and after: it answers another batch.
+        assert_eq!(client.want(out.clone()), ThumbState::Pending);
+        assert!(client.on_answer(old, &late, 60).is_empty());
+        let batches = client.take_batch(60);
+        assert_eq!(batches.len(), 1);
+        assert!(client.on_answer(old, &late, 65).is_empty());
         // The listeners stay.
         let changed = client.on_answer(
+            batches[0].serial,
             &answer(vec![view("p/c.png", 256, "icon", Some(SHA_A), None)]),
             70,
         );
@@ -1208,13 +1634,14 @@ mod tests {
     fn two_sizes_of_one_path_are_two_keys() {
         let mut client = ThumbClient::new();
         let (small, big) = (tier("p/a.png", 96), tier("p/a.png", 512));
-        client.want(small.clone(), 0);
-        client.want(big.clone(), 0);
-        let batches = client.take_batch();
+        client.want(small.clone());
+        client.want(big.clone());
+        let batches = client.take_batch(0);
         assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].0["tier"], json!(96));
-        assert_eq!(batches[1].0["tier"], json!(512));
+        assert_eq!(batches[0].params["tier"], json!(96));
+        assert_eq!(batches[1].params["tier"], json!(512));
         let changed = client.on_answer(
+            batches[1].serial,
             &answer(vec![view(
                 "p/a.png",
                 512,
@@ -1225,9 +1652,9 @@ mod tests {
             10,
         );
         assert_eq!(changed, std::slice::from_ref(&big));
-        assert_eq!(client.want(small, 20), ThumbState::Pending);
+        assert_eq!(client.want(small), ThumbState::Pending);
         assert!(matches!(
-            client.want(big, 20),
+            client.want(big),
             ThumbState::Ready { px: 512, .. }
         ));
     }
@@ -1314,7 +1741,7 @@ mod tests {
                 size,
             };
             assert_eq!(
-                client.want(key, 0),
+                client.want(key),
                 ThumbState::Icon {
                     media_kind: "video".into()
                 },

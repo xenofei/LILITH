@@ -262,9 +262,110 @@ TestCase {
         tryCompare(thumb, "thumbState", "icon", 5000)
         verify(thumb.icon.visible)
         compare(thumb.icon.kind, "image", "the kind by the file's extension")
-        // Its answer, late, changes nothing.
+        // The icon is provisional: its answer, late, still shows the picture.
         core.answerThumbs({"projects/p/assets/a/v1.0.0/never.webp": {state: "ready", sha256: sha, file: pngFile}})
-        compare(thumb.thumbState, "icon")
+        compare(thumb.thumbState, "ready")
+    }
+
+    function test_the_fallback_icon_is_provisional() { // spec: APP-038
+        Thumbs.fallbackMs = 300
+        const core = fakeCore()
+        const thumb = createTemporaryObject(thumbComponent, win.contentItem, {path: cranePath, tier: 256, scalePct: 100})
+        tryVerify(() => requests(core).length === 1)
+        core.answerThumbs({[cranePath]: {state: "pending", sha256: sha}})
+        tryCompare(thumb, "thumbState", "icon", 5000)
+        // The render ends after the fallback (a long queue of jobs in the core).
+        core.emit("thumbs", "event", {kind: "ready", sha256: sha, renderer: "image@1", px: 256, file: pngFile})
+        compare(thumb.thumbState, "ready")
+        tryCompare(thumb.image, "status", Image.Ready)
+
+        // A thumbnail never answered falls back too, and a resync asks for it again; it keeps its
+        // icon meanwhile.
+        const path = "projects/p/assets/a/v1.0.0/never.webp"
+        const other = createTemporaryObject(thumbComponent, win.contentItem, {path: path, tier: 256, scalePct: 100})
+        tryVerify(() => requests(core).length === 2)
+        tryCompare(other, "thumbState", "icon", 5000)
+        core.emit("thumbs", "resync_required", null)
+        tryVerify(() => requests(core).length === 3)
+        compare(requests(core)[2].args.items, [{path: path}])
+        compare(other.thumbState, "icon")
+    }
+
+    function test_a_key_queued_while_disconnected_waits_for_the_connection() { // spec: APP-038
+        Thumbs.fallbackMs = 300
+        const core = fakeCore()
+        core.connection = "connecting"
+        const thumb = createTemporaryObject(thumbComponent, win.contentItem, {path: cranePath, tier: 256, scalePct: 100})
+        wait(600)
+        compare(requests(core).length, 0)
+        compare(thumb.thumbState, "pending", "never asked, so it doesn't fall back")
+        core.connection = "ready"
+        tryVerify(() => requests(core).length === 1)
+        compare(thumb.thumbState, "pending")
+        // The fallback counts from the send.
+        tryCompare(thumb, "thumbState", "icon", 5000)
+    }
+
+    function test_a_resync_asks_again_for_what_is_pending() { // spec: APP-038
+        const core = fakeCore()
+        const thumb = createTemporaryObject(thumbComponent, win.contentItem, {path: cranePath, tier: 256, scalePct: 100})
+        tryVerify(() => requests(core).length === 1)
+        core.answerThumbs({[cranePath]: {state: "pending", sha256: sha}})
+        core.emit("thumbs", "resync_required", null)
+        tryVerify(() => requests(core).length === 2)
+        compare(requests(core)[1].args.items, [{path: cranePath}])
+        core.emit("thumbs", "snapshot", {})
+        tryVerify(() => requests(core).length === 3)
+        // A reconnect asks again too.
+        core.connection = "connecting"
+        core.connection = "ready"
+        tryVerify(() => requests(core).length === 4)
+        compare(thumb.thumbState, "pending")
+        core.answerThumbs({[cranePath]: {state: "ready", sha256: sha, file: pngFile}})
+        compare(thumb.thumbState, "ready")
+    }
+
+    function test_a_live_thumb_image_asks_again_when_its_key_changes() { // spec: APP-038
+        const core = fakeCore()
+        const thumb = createTemporaryObject(thumbComponent, win.contentItem, {path: cranePath, tier: 256, scalePct: 100})
+        tryVerify(() => requests(core).length === 1)
+        core.answerThumbs({[cranePath]: {state: "ready", sha256: sha, file: pngFile}})
+        compare(thumb.thumbState, "ready")
+
+        thumb.tier = 160
+        compare(thumb.thumbState, "pending")
+        tryVerify(() => requests(core).length === 2)
+        compare(requests(core)[1].args.tier, 160)
+        core.answerThumbs({[cranePath]: {state: "ready", sha256: sha, file: pngFile}})
+        compare(thumb.image.sourceSize.width, 160)
+
+        thumb.scalePct = 200
+        tryVerify(() => requests(core).length === 3)
+        compare(requests(core)[2].args.scale, 2)
+
+        thumb.largePx = 1024
+        tryVerify(() => requests(core).length === 4)
+        compare(requests(core)[3].args.large_px, 1024)
+
+        const other = "projects/sketchbook/assets/chr_paper_crane/v1.0.0/crane_a.png"
+        thumb.path = other
+        tryVerify(() => requests(core).length === 5)
+        compare(requests(core)[4].args.items, [{path: other}])
+        compare(thumb.thumbState, "pending")
+    }
+
+    function test_forget_asks_again() { // spec: APP-038
+        // The file was rewritten in place: its owner forgets the thumbnails of its path.
+        const core = fakeCore()
+        const thumb = createTemporaryObject(thumbComponent, win.contentItem, {path: cranePath, tier: 256, scalePct: 100})
+        tryVerify(() => requests(core).length === 1)
+        core.answerThumbs({[cranePath]: {state: "ready", sha256: sha, file: pngFile}})
+        compare(thumb.thumbState, "ready")
+        Thumbs.forget(cranePath)
+        compare(thumb.thumbState, "pending")
+        tryVerify(() => requests(core).length === 2)
+        core.answerThumbs({[cranePath]: {state: "ready", sha256: "d".repeat(64), file: pngFile}})
+        compare(thumb.thumbState, "ready")
     }
 
     function test_a11y() { // spec: APP-156

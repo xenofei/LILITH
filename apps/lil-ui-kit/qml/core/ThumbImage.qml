@@ -2,8 +2,9 @@
 // service made for `path`, through the Thumbs singleton (Lilith.Core). It decodes no workspace or
 // inbox file itself (P4c-R14): it shows the cached PNG through its `file:` URL, loaded off the GUI
 // thread at the size it was rendered at (`asynchronous`, `sourceSize`), the media kind's icon
-// (KindIcon) when the file has no picture or none came in time, and a neutral placeholder while the
-// core makes it. It asks again whenever Thumbs says the path's thumbnail changed.
+// (KindIcon) when the file has no picture or none came in time (until it comes), and a neutral
+// placeholder while the core makes it. It asks again whenever Thumbs says the path's thumbnail
+// changed, Thumbs.forget(path) included.
 //
 // `path` is workspace-relative; with `tier` (96, 160, 256, 384 or 512, the tier nearest above the
 // size shown) and `scalePct` (the screen's scale in percent, 100 to 400; the screen's by default),

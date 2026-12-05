@@ -13,26 +13,31 @@
 //!   is always set (by the path's extension until the core names it). A thumbnail not known yet is
 //!   asked for in the next frame's batch. QML never passes a bare pixel size: 768 is 384 at 200 %,
 //!   and no large size. A refused size (another tier, a scale outside 100 to 400, another large
-//!   size) answers the icon. A model's `thumb` role holds the same map ([`want_variant`]).
+//!   size) answers the icon, and so does a path the core would refuse. A model's `thumb` role
+//!   holds the same map ([`want_variant`]).
 //! - **`changed(path)`**: a thumbnail of `path` changed; ask again.
+//! - **`forget(path)`**: forgets every size of `path` (its file changed in place), so the next
+//!   request asks the core again; `changed(path)` follows.
 //! - **`reset()`**: forgets every thumbnail (the shell calls it when the core's default
 //!   workspace changes, P4c-R31); a batch still out is dropped, so its late answer changes
 //!   nothing.
 //!
 //! It follows the `thumbs` topic once, for as long as it has a core. Each batch is one
 //! `app/thumbs.request` per size, sent [`BATCH_MS`] after the first thumbnail queued (one frame),
-//! while `core.connection` is `ready`; a new connection and a `resync_required` ask again for
-//! what is pending. A timer wakes it at the next fallback.
+//! while `core.connection` is `ready`; a new connection, a snapshot and a `resync_required` ask
+//! again for what is pending or shows its icon by fallback. A timer wakes it at the next
+//! fallback. A batch that fails (or can't be sent) shows its thumbnails' icons until one of
+//! those asks again.
 //!
 //! **The models** (Tasks 12 and 13) reach the same client only through this module's functions,
 //! each of which wakes the batch when it queues a key: [`want`] (the state) or [`want_variant`]
 //! (the state as the `thumb` role's value, which a grid's `ThumbImage` takes as its `thumb`), and
 //! [`listen`] with a listener that queues the changed keys onto the model through its
-//! `qt_thread()`, and [`unlisten`] when the model is destroyed. Listeners are called on the GUI
-//! thread with the client's mutex released.
+//! `qt_thread()`, and [`unlisten`] when the model is destroyed; [`forget`] when a row's file
+//! hash changes. Listeners are called on the GUI thread with the client's mutex released.
 
 use core::pin::Pin;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -85,6 +90,10 @@ pub mod qobject {
         /// Forgets every thumbnail.
         #[qinvokable]
         fn reset(self: Pin<&mut Thumbs>);
+
+        /// Forgets every size of `path`, so it is asked for again.
+        #[qinvokable]
+        fn forget(self: Pin<&mut Thumbs>, path: &QString);
 
         /// A thumbnail of `path` changed.
         #[qsignal]
@@ -157,7 +166,7 @@ static NEWEST: Mutex<Option<cxx_qt::CxxQtThread<Thumbs>>> = Mutex::new(None);
 /// What `key` shows now, for a model; a key not known yet is asked for in the next frame's batch
 /// (module docs).
 pub fn want(key: ThumbKey) -> ThumbState {
-    let state = lock(shared()).want(key, now_ms());
+    let state = lock(shared()).want(key);
     if state == ThumbState::Pending
         && let Some(thread) = lock(&NEWEST).clone()
     {
@@ -184,12 +193,36 @@ pub fn unlisten(id: ListenerId) {
     lock(shared()).unlisten(id);
 }
 
+/// Forgets every size of `path`, for a model whose row's file hash changed: the next [`want`]
+/// asks the core again. The listeners hear the keys forgotten, and QML `Thumbs.changed(path)`,
+/// on the GUI thread.
+pub fn forget(path: &str) {
+    let keys = lock(shared()).forget(path);
+    if keys.is_empty() {
+        return;
+    }
+    let thread = lock(&NEWEST).clone();
+    let told = thread.is_some_and(|thread| {
+        let keys = keys.clone();
+        thread
+            .queue(move |mut thumbs: Pin<&mut Thumbs>| {
+                thumbs.as_mut().reschedule();
+                thumbs.tell(keys);
+            })
+            .is_ok()
+    });
+    if !told {
+        notify(shared(), &keys);
+    }
+}
+
 /// `Thumbs`'s Rust side.
 pub struct ThumbsRust {
     core: QVariant,
     fallback_ms: i32,
-    /// The batches asked for, by request id: an answer to any other id is ignored.
-    asked: HashSet<String>,
+    /// The batches asked for: request id to the client's batch serial. An answer to any other
+    /// id is ignored.
+    asked: HashMap<String, u64>,
     /// Whether `thumbs` is followed through `link`.
     followed: bool,
     /// When the timer is due ([`now_ms`]), and its generation: a timer of another is stale.
@@ -203,7 +236,7 @@ impl Default for ThumbsRust {
         Self {
             core: QVariant::default(),
             fallback_ms: i32::try_from(FALLBACK_MS).unwrap_or(i32::MAX),
-            asked: HashSet::new(),
+            asked: HashMap::new(),
             followed: false,
             timer_at: None,
             timer_generation: 0,
@@ -214,7 +247,7 @@ impl Default for ThumbsRust {
 
 impl Drop for ThumbsRust {
     fn drop(&mut self) {
-        for id in self.asked.drain() {
+        for (id, _) in self.asked.drain() {
             core_cancel(&self.link, &QString::from(id.as_str()));
         }
         if self.followed {
@@ -268,7 +301,13 @@ impl qobject::Thumbs {
 
     /// Gives up the batches asked for and the topic followed.
     fn leave(mut self: Pin<&mut Self>) {
-        let asked: Vec<String> = self.as_mut().rust_mut().asked.drain().collect();
+        let asked: Vec<String> = self
+            .as_mut()
+            .rust_mut()
+            .asked
+            .drain()
+            .map(|(id, _)| id)
+            .collect();
         for id in asked {
             core_cancel(&self.link, &QString::from(id.as_str()));
         }
@@ -278,11 +317,23 @@ impl qobject::Thumbs {
     }
 
     pub fn reset(mut self: Pin<&mut Self>) {
-        let asked: Vec<String> = self.as_mut().rust_mut().asked.drain().collect();
+        let asked: Vec<String> = self
+            .as_mut()
+            .rust_mut()
+            .asked
+            .drain()
+            .map(|(id, _)| id)
+            .collect();
         for id in asked {
             core_cancel(&self.link, &QString::from(id.as_str()));
         }
         let forgotten = lock(shared()).reset();
+        self.tell(forgotten);
+    }
+
+    pub fn forget(mut self: Pin<&mut Self>, path: &QString) {
+        let forgotten = lock(shared()).forget(&path.to_string());
+        self.as_mut().reschedule();
         self.tell(forgotten);
     }
 
@@ -304,7 +355,7 @@ impl qobject::Thumbs {
             path: path.clone(),
             size,
         };
-        let state = lock(shared()).want(key, now_ms());
+        let state = lock(shared()).want(key);
         if state == ThumbState::Pending {
             self.reschedule();
         }
@@ -354,62 +405,80 @@ impl qobject::Thumbs {
             return;
         }
         self.as_mut().rust_mut().timer_at = None;
-        self.as_mut().send();
-        let due = lock(shared()).tick(now_ms());
-        self.as_mut().reschedule();
-        self.tell(due);
-    }
-
-    /// Sends the queued thumbnails, one request a batch.
-    fn send(mut self: Pin<&mut Self>) {
-        if !self.sendable() {
-            return;
-        }
-        let batches = lock(shared()).take_batch();
-        let method = QString::from(METHOD);
-        for (params, keys) in batches {
-            let id =
-                qobject::core_app_call(&self.link, &method, &QString::from(params.to_string()));
-            if id.is_empty() {
-                // Nothing sent: the keys wait for a new connection or their fallback.
-                tracing::warn!(items = keys.len(), "a thumbnail batch could not be sent");
-                continue;
-            }
-            self.as_mut().rust_mut().asked.insert(id.to_string());
-        }
-    }
-
-    /// Whether `id` is a batch asked for: it is then no longer asked.
-    fn answered(mut self: Pin<&mut Self>, id: &QString) -> bool {
-        self.as_mut().rust_mut().asked.remove(&id.to_string())
-    }
-
-    pub fn core_call_finished(mut self: Pin<&mut Self>, id: &QString, result_json: &QString) {
-        if !self.as_mut().answered(id) {
-            return;
-        }
-        let result: Value = serde_json::from_str(&result_json.to_string()).unwrap_or_default();
-        let changed = lock(shared()).on_answer(&result, now_ms());
+        // The fallbacks due first: a batch sent now counts its own from now (review N-4).
+        let mut changed = lock(shared()).tick(now_ms());
+        changed.extend(self.as_mut().send());
         self.as_mut().reschedule();
         self.tell(changed);
     }
 
-    /// A failed batch: its thumbnails stay pending, asked again on a new connection or a
-    /// `resync_required`, or shown as their icon at their fallback.
+    /// Sends the queued thumbnails, one request a batch. Returns the keys of the batches that
+    /// couldn't be sent: they show their icon until a new connection or a resync.
+    fn send(mut self: Pin<&mut Self>) -> Vec<ThumbKey> {
+        if !self.sendable() {
+            return Vec::new();
+        }
+        let batches = lock(shared()).take_batch(now_ms());
+        let method = QString::from(METHOD);
+        let mut failed = Vec::new();
+        for batch in batches {
+            let params = QString::from(batch.params.to_string());
+            let id = qobject::core_app_call(&self.link, &method, &params);
+            if id.is_empty() {
+                tracing::warn!(
+                    items = batch.keys.len(),
+                    "a thumbnail batch could not be sent"
+                );
+                failed.extend(lock(shared()).on_failed(batch.serial));
+                continue;
+            }
+            self.as_mut()
+                .rust_mut()
+                .asked
+                .insert(id.to_string(), batch.serial);
+        }
+        failed
+    }
+
+    /// The batch `id` was asked for as, if it was: it is then no longer asked.
+    fn answered(mut self: Pin<&mut Self>, id: &QString) -> Option<u64> {
+        self.as_mut().rust_mut().asked.remove(&id.to_string())
+    }
+
+    pub fn core_call_finished(mut self: Pin<&mut Self>, id: &QString, result_json: &QString) {
+        let Some(serial) = self.as_mut().answered(id) else {
+            return;
+        };
+        let result: Value = serde_json::from_str(&result_json.to_string()).unwrap_or_default();
+        let changed = lock(shared()).on_answer(serial, &result, now_ms());
+        self.as_mut().reschedule();
+        self.tell(changed);
+    }
+
+    /// A failed batch: its thumbnails show their icon, asked again on a new connection, a
+    /// snapshot or a `resync_required` (never in a loop).
     pub fn core_call_failed(mut self: Pin<&mut Self>, id: &QString, error_json: &QString) {
-        if self.as_mut().answered(id) {
+        if let Some(serial) = self.as_mut().answered(id) {
             tracing::warn!(error = %error_json, "a thumbnail batch failed");
+            self.failed(serial);
         }
     }
 
     /// `app/thumbs.request` never waits on a confirmation: as a failure.
     pub fn core_call_pending(mut self: Pin<&mut Self>, id: &QString, pending_json: &QString) {
-        if self.as_mut().answered(id) {
+        if let Some(serial) = self.as_mut().answered(id) {
             tracing::warn!(pending = %pending_json, "a thumbnail batch asked for a confirmation");
+            self.failed(serial);
         }
     }
 
-    /// Connected again: what is pending is asked again.
+    fn failed(mut self: Pin<&mut Self>, serial: u64) {
+        let changed = lock(shared()).on_failed(serial);
+        self.as_mut().reschedule();
+        self.tell(changed);
+    }
+
+    /// Connected again: what is pending, or shows its icon by fallback, is asked again.
     pub fn core_connection_changed(self: Pin<&mut Self>) {
         if self.sendable() {
             lock(shared()).on_resync();
