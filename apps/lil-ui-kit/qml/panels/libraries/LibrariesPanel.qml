@@ -256,8 +256,8 @@ Rectangle {
                 if (resourceView.hasRoundedNumbers(current.data)) {
                     root.busy = false
                     panelBanner.kind = "danger"
-                    panelBanner.show(root.shownName(row) + " wasn't renamed: this resource holds numbers too large to "
-                                     + "rename here without changing them.")
+                    panelBanner.show(root.shownName(row) + " wasn't renamed: this resource holds numbers too large for "
+                                     + "LILITH to rename it here safely.")
                     return
                 }
                 CoreCall.call(root.core, "resource.save",
@@ -290,7 +290,9 @@ Rectangle {
     // Only the dialog's "Move to the trash" calls this.
     function deleteNow() {
         const row = _deleting
-        const sameWorkspace = _deletingTurn === _workspaceTurn
+        const turn = _deletingTurn
+        // Untested: a switch closes the dialog first, so no path reaches this with another turn.
+        const sameWorkspace = turn === _workspaceTurn
         deleteDialog.close()
         if (!row || !sameWorkspace)
             return
@@ -300,7 +302,9 @@ Rectangle {
             owner: root,
             ok: r => {
                 root.busy = false
-                root.afterDelete(row)
+                // Answered after a switch: the list and the keyboard belong to the new workspace now.
+                if (turn === root._workspaceTurn)
+                    root.afterDelete(row)
                 panelBanner.kind = "ok"
                 panelBanner.show(root.shownName(row) + " was moved to the trash. It stays there for 30 days.")
                 listRead.request()
@@ -323,10 +327,24 @@ Rectangle {
             return
         const left = kindRows
         select(left.length > 0 ? left[Math.min(Math.max(at, 0), left.length - 1)] : null)
+        focusList()
+    }
+
+    // The keyboard to the resource list, or to the kinds list when that isn't shown.
+    function focusList() {
         if (resourceList.visible)
             resourceList.forceActiveFocus(Qt.TabFocusReason)
         else
             kindList.forceActiveFocus(Qt.TabFocusReason)
+    }
+
+    // Whether the keyboard focus is in the panel or in its delete question.
+    function holdsFocus() {
+        for (let item = root.Window.activeFocusItem; item; item = item.parent) {
+            if (item === root || item === deleteDialog.contentItem)
+                return true
+        }
+        return false
     }
 
     // Whether a part of a path the core gave is a plain name: not empty, no separator or drive colon,
@@ -421,7 +439,10 @@ Rectangle {
         }
         function onWorkspaceChanged() {
             root._workspaceTurn++
-            // What was open for the old workspace ends, sending nothing.
+            // What was open for the old workspace ends, sending nothing. If the keyboard was in it, it
+            // goes to the list rather than staying on something hidden.
+            const ended = deleteDialog.visible || resourceView.editing
+            const refocus = ended && root.holdsFocus()
             if (deleteDialog.visible)
                 deleteDialog.close()
             resourceView.cancelRename()
@@ -430,6 +451,8 @@ Rectangle {
             root.select(null)
             root.reloading = true
             listRead.request()
+            if (refocus)
+                root.focusList()
         }
     }
 

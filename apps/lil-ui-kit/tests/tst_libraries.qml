@@ -42,6 +42,8 @@ TestCase {
             required property var shim
             property string personalRoot: "C:/lil-test/roaming/LILITH-test/resources"
             readonly property alias panel: libraries
+            // Somewhere for the keyboard outside the panel.
+            readonly property alias outside: outsideItem
             width: 1280
             height: 800
             visible: true
@@ -54,6 +56,12 @@ TestCase {
                 title: "Libraries"
                 shim: host.shim
                 personalRoot: host.personalRoot
+            }
+
+            Item {
+                id: outsideItem
+                width: 1
+                height: 1
             }
         }
     }
@@ -505,8 +513,8 @@ TestCase {
         keyClick(Qt.Key_Return)
         answer(core, "resource.get", getAnswer(swatchWs, {nodes: {"3": {inputs: {seed: -1152921504606846977}}}}))
         tryVerify(() => panel.banner.visible, 5000)
-        compare(panel.banner.text, "\u201cSea glass\u201d wasn't renamed: this resource holds numbers too large to "
-                                   + "rename here without changing them.")
+        compare(panel.banner.text, "\u201cSea glass\u201d wasn't renamed: this resource holds numbers too large for "
+                                   + "LILITH to rename it here safely.")
         wait(200)
         compare(calls(core, "resource.save").length, 0, "nothing is saved")
         verify(panel.view.editing, "the name stays")
@@ -554,6 +562,7 @@ TestCase {
         tryVerify(() => !panel.deleteDialog.visible, 5000, "the question is closed")
         compare(calls(core, "resource.delete").length, 0, "nothing was sent")
         compare(panel.selected, null)
+        verify(listHasFocus(panel), "the keyboard goes to the list")
         answer(core, "resource.list", listAnswer([swatchWs]))
         tryVerify(() => panel.fresh, 5000)
         // A rename under way: its read comes back after the switch, and nothing is saved.
@@ -571,6 +580,80 @@ TestCase {
         wait(200)
         compare(calls(core, "resource.save").length, 0, "nothing is saved")
         verify(!panel.busy)
+    }
+
+    function listHasFocus(panel) {
+        return panel.resourceList.visible ? panel.resourceList.activeFocus : panel.kindList.activeFocus
+    }
+
+    function test_workspace_switch_moves_the_keyboard_on() { // spec: APP-078, APP-156
+        const core = makeCore()
+        const host = shownWith(core, [swatchWs])
+        const panel = host.panel
+        // The name field had the keyboard: it goes to the list, not to the hidden field.
+        selectRow(core, host, 0)
+        press(panel.view.renameButton)
+        tryVerify(() => panel.view.nameField.activeFocus, 5000)
+        core.workspace = {id: "ws2", path: "D:/art/other"}
+        verify(!panel.view.editing, "the rename ends")
+        verify(listHasFocus(panel), "the keyboard goes to the list")
+        answer(core, "resource.list", listAnswer([swatchWs]))
+        tryVerify(() => panel.fresh, 5000)
+        // The keyboard was outside the panel: the switch leaves it there.
+        selectRow(core, host, 0)
+        press(panel.view.renameButton)
+        tryVerify(() => panel.view.nameField.activeFocus, 5000)
+        host.outside.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => host.outside.activeFocus, 5000)
+        verify(panel.view.editing)
+        core.workspace = harbor
+        verify(!panel.view.editing, "the rename ends")
+        verify(host.outside.activeFocus, "the panel doesn't take the keyboard")
+    }
+
+    function test_delete_answered_after_a_switch() { // spec: APP-078, APP-082
+        const core = makeCore()
+        const host = shownWith(core, [swatchWs, swatchSand])
+        const panel = host.panel
+        selectRow(core, host, 0)
+        press(panel.view.deleteButton)
+        tryVerify(() => panel.deleteDialog.opened, 5000)
+        press(panel.confirmDeleteButton)
+        const del = nextCall(core, "resource.delete")
+        // The switch comes before the answer; the new workspace has a resource with the same key.
+        core.workspace = {id: "ws2", path: "D:/art/other"}
+        answer(core, "resource.list", listAnswer([swatchWs, swatchSand]))
+        tryVerify(() => panel.fresh, 5000)
+        selectRow(core, host, 0)
+        host.outside.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => host.outside.activeFocus, 5000)
+        answered[del.id] = true
+        verify(core.respond(del.id, deleteAnswer(swatchWs)))
+        tryVerify(() => panel.banner.visible, 5000)
+        compare(panel.banner.text, "\u201cSea glass\u201d was moved to the trash. It stays there for 30 days.")
+        compare(panel.kindRows.map(r => r.id), ["sea", "sand"], "the new workspace's list stays")
+        compare(panel.selected && panel.selected.id, "sea", "its selection stays")
+        verify(host.outside.activeFocus, "the keyboard stays where it is")
+    }
+
+    // A path is trusted only from plain parts: each of these, as the kind or the id, is refused even
+    // with the path that matches it.
+    function test_trusted_path_needs_plain_parts_data() {
+        const odd = [["a backslash", "sea\\glass"], ["a colon", "C:"], ["a dot", "."], ["two dots", ".."],
+                     ["nothing", ""]]
+        const rows = []
+        for (const [what, part] of odd) {
+            rows.push({tag: "an id with " + what, kind: "swatch", id: part})
+            rows.push({tag: "a kind with " + what, kind: part, id: "sea"})
+        }
+        return rows
+    }
+
+    function test_trusted_path_needs_plain_parts(data) { // spec: APP-078
+        const panel = makeHost(makeCore()).panel
+        compare(panel.trustedPath(swatchWs, "swatch/sea.json"), "swatch/sea.json", "a plain row is trusted")
+        const r = row(data.kind, data.id, "Odd", "workspace")
+        compare(panel.trustedPath(r, data.kind + "/" + data.id + ".json"), "", "refused")
     }
 
     function test_writes_need_the_core() { // spec: APP-034, APP-078
