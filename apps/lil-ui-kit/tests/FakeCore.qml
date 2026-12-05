@@ -173,11 +173,18 @@ QtObject {
         const structured = {assets: listed.slice(at, at + size), next_cursor: more ? "c" + (at + size) : null,
                             total: listed.length}
         if (args.facets) {
+            // Each value as the assets hold it: a null stays null.
             const counts = key => {
-                const n = {}
-                for (const a of listed)
-                    n[a[key]] = (n[a[key]] || 0) + 1
-                return Object.keys(n).map(v => ({value: v, count: n[v]}))
+                const n = []
+                for (const a of listed) {
+                    const v = a[key] === undefined ? null : a[key]
+                    const c = n.find(e => e.value === v)
+                    if (c)
+                        c.count += 1
+                    else
+                        n.push({value: v, count: 1})
+                }
+                return n
             }
             structured.facets = {status: counts("status"), type: counts("type"), tags: [], rating: [], label: [], flag: []}
             structured.tags_more = false
