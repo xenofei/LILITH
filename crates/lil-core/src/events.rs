@@ -52,10 +52,13 @@
 //!   event's `kind`, whatever kind it is (a later plan's too). The announcement carries nothing
 //!   else: a reader re-reads. It is published in the same hold of the bus lock, right after the
 //!   asset's event, so a client that follows both topics gets the asset's event first and the
-//!   announcement next, with nothing between them. There are two exceptions. While the
+//!   announcement next, with nothing between them. There are three exceptions. While the
 //!   client's subscription to the asset's topic still waits for its snapshot, the
-//!   announcement comes at once and the asset's event only after the snapshot. And when the
-//!   queue overflows between the two, `resync_required` events come between them. An event
+//!   announcement comes at once and the asset's event only after the snapshot. When the
+//!   queue overflows between the two, `resync_required` events come between them. And a
+//!   client that reconnects with cursors gets each topic's history as one block, in the order
+//!   its call lists the topics, so the announcements can come before the asset events they
+//!   announce; each event still arrives once, and in order on its own topic. An event
 //!   whose data has no string `kind` (`test.publish` can put anything on a topic), an event on
 //!   any other topic, an `asset:` topic that isn't `lil://<workspace id>/<project>/<asset_id>`,
 //!   a snapshot and a `resync_required` are not announced.

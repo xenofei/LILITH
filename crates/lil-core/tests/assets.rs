@@ -6006,8 +6006,11 @@ async fn mark_status_and_signoff_reach_workspace() {
     fx.shutdown().await;
 }
 
-/// Review M-2: a first write that fails publishes nothing, and the next import of that asset,
-/// which is its first manifest write, publishes `created` first.
+/// Review M-2: an import whose commit fails before its manifest edit runs (at
+/// `store.after_output`) publishes nothing, and the next import of that asset, which is its
+/// first manifest write, publishes `created` first. The edit never runs here, so this can't
+/// tell when `created` is published; a failure after the edit ran is
+/// `a_failed_first_manifest_write_announces_no_created_and_the_next_import_does`.
 #[tokio::test] // spec: ARCH-044, ARCH-032
 async fn a_failed_import_announces_nothing_and_the_next_one_announces_created() {
     let fp = lil_core::store::FailPoints::none();
@@ -6048,7 +6051,10 @@ async fn a_failed_import_announces_nothing_and_the_next_one_announces_created() 
 }
 
 /// Review M-2: a copy import and a link import of the same new asset, run at once, give it
-/// exactly one `created`, before its other events; for several assets.
+/// exactly one `created`, before its other events; for several assets. This doesn't force the
+/// two manifest writes to race (in practice neither re-applies its edit), so it can't catch a
+/// flag that a re-applied edit fails to clear; the `…_loses_the_first_manifest_write_…` tests
+/// do.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)] // spec: ARCH-044, ARCH-032
 async fn concurrent_copy_and_link_imports_create_each_asset_once() {
     const ASSETS: usize = 8;
@@ -6151,5 +6157,139 @@ async fn concurrent_copy_and_link_imports_create_each_asset_once() {
     let Ok(fx) = Arc::try_unwrap(fx) else {
         panic!("the fixture is still shared");
     };
+    fx.shutdown().await;
+}
+
+/// Hooks `store.replace` to run `fire` once: the first time the kite's manifest temp file is in
+/// its folder while the manifest itself is missing, that is, just before the move that would
+/// make the kite's first manifest.
+fn on_first_manifest_move(
+    fx: &Fx,
+    fp: &lil_core::store::FailPoints,
+    fire: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
+) {
+    let dir = fx.ws.join(KITE_DIR);
+    let manifest = manifest_file(&fx.ws, KITE);
+    let temp = format!(".{KITE}.manifest.json");
+    let armed = std::sync::atomic::AtomicBool::new(true);
+    fp.on(
+        "store.replace",
+        Box::new(move || {
+            let temp_there = || {
+                std::fs::read_dir(&dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().starts_with(&temp))
+            };
+            if armed.load(Ordering::SeqCst)
+                && !manifest.exists()
+                && temp_there()
+                && armed.swap(false, Ordering::SeqCst)
+            {
+                return fire();
+            }
+            Ok(())
+        }),
+    );
+}
+
+/// The `creation_uuid` of the kite manifest [`another_writer_first`] writes.
+const OTHER_WRITER_UUID: &str = "00000000-0000-4000-8000-0000000000c2";
+
+/// [`on_first_manifest_move`] that plays another writer that gets in first: it writes a new
+/// kite manifest, so the import's move finds the manifest there and gets a hash conflict,
+/// and the store applies the edit again on that manifest.
+fn another_writer_first(fx: &Fx, fp: &lil_core::store::FailPoints) {
+    let manifest = manifest_file(&fx.ws, KITE);
+    on_first_manifest_move(fx, fp, move || {
+        let text = Manifest::new("sketchbook", KITE, "image", OTHER_WRITER_UUID).to_text();
+        write_file(&manifest, text.as_bytes());
+        Ok(())
+    });
+}
+
+/// Asserts that the kite's manifest is the other writer's, with the losing edit applied on it.
+fn assert_edit_applied_on_the_winner(fx: &Fx) {
+    let manifest = read_json(&manifest_file(&fx.ws, KITE));
+    assert_eq!(manifest["creation_uuid"], OTHER_WRITER_UUID, "{manifest:#}");
+}
+
+/// Audit M-1: a copy import whose first manifest write loses to another writer (the hook writes
+/// the manifest just before the copy's write moves its temp file in) gets a hash conflict, has
+/// its edit applied again on the winner's manifest, and announces no `created`: the winner is
+/// an outside write here, so the kite gets none. This fails if the Record stage's `created`
+/// flag survives the edit being applied again.
+#[tokio::test] // spec: ARCH-044, ARCH-032
+async fn a_copy_import_that_loses_the_first_manifest_write_announces_no_created() {
+    let fp = lil_core::store::FailPoints::none();
+    let fx = Fx::build_with(|_| {}, |_| Arc::new(SystemProbe), fp.clone());
+    let (mut rx, topic) = kite_and_workspace(&fx).await;
+    another_writer_first(&fx, &fp);
+    fx.import(KITE, &[("kite.png", b"kite one")]).await;
+    assert_edit_applied_on_the_winner(&fx);
+    let events = events_through(&mut rx, "candidate_run").await;
+    let kinds = assert_each_announced(&events, &topic);
+    assert!(!kinds.iter().any(|k| k == "created"), "{kinds:?}");
+    assert!(kinds.iter().any(|k| k == "candidate_run"), "{kinds:?}");
+    fx.shutdown().await;
+}
+
+/// Audit M-1: a link import whose first manifest write loses to another writer (the hook writes
+/// the manifest just before the link's write moves its temp file in) gets a hash conflict, has
+/// its edit applied again on the winner's manifest, and announces no `created`. This fails if
+/// `link_external`'s flag survives the edit being applied again.
+#[tokio::test] // spec: ARCH-044, ARCH-032
+async fn a_link_import_that_loses_the_first_manifest_write_announces_no_created() {
+    let fp = lil_core::store::FailPoints::none();
+    let fx = Fx::build_with(|_| {}, |_| Arc::new(SystemProbe), fp.clone());
+    let (mut rx, topic) = kite_and_workspace(&fx).await;
+    another_writer_first(&fx, &fp);
+    let source = fx.outside("kite_ext.png", b"external kite");
+    fx.ok(
+        "asset.import",
+        json!({"project": "sketchbook", "asset_id": KITE, "type": "image",
+               "files": [source.to_string_lossy()], "mode": "link_external"}),
+    )
+    .await;
+    assert_edit_applied_on_the_winner(&fx);
+    let events = events_through(&mut rx, "manifest").await;
+    let kinds = assert_each_announced(&events, &topic);
+    assert!(!kinds.iter().any(|k| k == "created"), "{kinds:?}");
+    fx.shutdown().await;
+}
+
+/// Audit M-1: a copy import whose first manifest write fails after its edit ran (the edit made
+/// the manifest in memory) announces no `created`, and the next import, whose write is the
+/// first to land, announces it first. This fails if the Record stage publishes `created`
+/// before it knows the commit succeeded.
+#[tokio::test] // spec: ARCH-044, ARCH-032
+async fn a_failed_first_manifest_write_announces_no_created_and_the_next_import_does() {
+    let fp = lil_core::store::FailPoints::none();
+    let fx = Fx::build_with(|_| {}, |_| Arc::new(SystemProbe), fp.clone());
+    let (mut rx, topic) = kite_and_workspace(&fx).await;
+    on_first_manifest_move(&fx, &fp, || {
+        Err(std::io::Error::other("the first manifest write fails"))
+    });
+    let source = fx.outside("kite.png", b"kite one");
+    fx.err(
+        "asset.import",
+        json!({"project": "sketchbook", "asset_id": KITE, "type": "image",
+               "files": [source.to_string_lossy()], "mode": "copy"}),
+    )
+    .await;
+    assert!(
+        !manifest_file(&fx.ws, KITE).exists(),
+        "the failed import wrote no manifest"
+    );
+    // `events_through` collects from the subscription's start, so this covers the failed
+    // import too.
+    fx.import(KITE, &[("kite_two.png", b"kite two")]).await;
+    let events = events_through(&mut rx, "candidate_run").await;
+    assert_eq!(kinds_on(&events, &topic), ["created", "candidate_run"]);
+    assert_eq!(
+        assert_each_announced(&events, &topic),
+        ["created", "candidate_run"]
+    );
     fx.shutdown().await;
 }

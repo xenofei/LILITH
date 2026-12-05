@@ -22,9 +22,11 @@
 //!    read or parsed leaves the asset's own name only, with a warning.
 //! 3. Events: `asset:<ref>` `{kind: "created"}` first when the commit's manifest edit was the
 //!    asset's first manifest write (it found no `asset_id` and left one: a copy-mode
-//!    `asset.import`, and so `inbox.keep`, of a new asset; once per asset, as only one write
-//!    can find the manifest missing), then `{kind: "candidate_run", run_id}` or
-//!    `{kind: "version_sealed", version}`, `project:<slug>` `{kind: "progress"}`, and
+//!    `asset.import`, and so `inbox.keep`, of a new asset). It comes once per asset: two
+//!    writers can both find the manifest missing, but only one write lands, and the other gets
+//!    a hash conflict and applies its edit again on the winner's manifest, which clears its
+//!    flag. Then `{kind: "candidate_run", run_id}` or `{kind: "version_sealed", version}`,
+//!    `project:<slug>` `{kind: "progress"}`, and
 //!    `{kind: "status", status: "stale"}` on the topic of each asset marked stale. Each event
 //!    on an asset's topic is announced on `workspace` by the bus (`events` module docs).
 //!
