@@ -1750,6 +1750,30 @@ TestCase {
         tryCompare(t.panel.historyView, "count", 1)
     }
 
+    // The read of every status answers late, with the job's state from before the event that ended
+    // it: the job stays ended, in the Finished list once and not in the live list.
+    function test_a_late_read_of_every_status_brings_no_ended_job_back() { // spec: APP-114
+        const odd = job("odd", {status: "paused_by_director", substatus: "waiting_quota", created: iso(1000)})
+        const t = load({jobs: [], all: [odd, queued("q0", 0)], queue: [queued("q0", 0)]})
+        tryVerify(() => liveOrder(t.panel).indexOf("odd") >= 0, 2000, JSON.stringify(liveOrder(t.panel)))
+        // A reload: its read of every status is still out when the event that ends the job comes.
+        t.core.emit("jobs", "snapshot", {})
+        answer(t.core, isPage, ok({jobs: [], next_cursor: null, lanes: [lane()]}), "the reload")
+        tryVerify(() => openCalls(t.core, isUnfiltered).length > 0, 3000, "the read of every status")
+        t.core.emit("jobs", "event", {kind: "job", job: job("odd", {status: "cancelled", substatus: null,
+                                                                    finished: iso(), updated: iso()})})
+        tryCompare(t.panel.historyView, "count", 1)
+        tryVerify(() => liveOrder(t.panel).indexOf("odd") < 0, 2000, "the event ends it")
+        answerUnfiltered(t.core, [odd, queued("q0", 0)])
+        answerLive(t.core, [], [queued("q0", 0)])
+        tryVerify(() => t.panel.live.loaded && liveOrder(t.panel).indexOf("q0") >= 0, 2000,
+                  JSON.stringify(liveOrder(t.panel)))
+        wait(200)
+        compare(liveOrder(t.panel), ["q0"], "not live")
+        compare(t.panel.historyView.count, 1, "finished, once")
+        compare(t.panel.historyView.itemAtIndex(0).jobId, "odd")
+    }
+
     function test_a_resync_drops_an_unknown_status_the_core_no_longer_lists() { // spec: APP-114
         const odd = job("odd", {status: "paused_by_director", substatus: "waiting_quota", created: iso(1000)})
         // The Finished page holds no job of that status; the read of every status does.

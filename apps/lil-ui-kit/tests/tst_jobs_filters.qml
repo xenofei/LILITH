@@ -477,6 +477,25 @@ TestCase {
         return out.sort()
     }
 
+    // Answers the energy calls as they come until every row in view has been asked for (the
+    // timer's call comes when it comes), and checks none was asked twice.
+    function catchUpEnergy(core, view, asked) {
+        const twice = []
+        tryVerify(() => {
+            for (const c of openCalls(core, isEnergy)) {
+                for (const id of c.args.job_ids) {
+                    if (asked[id])
+                        twice.push(id)
+                    asked[id] = true
+                }
+                answered[c.id] = true
+                core.respond(c.id, ok({jobs: c.args.job_ids.map(id => energyRow(id, 3600000))}))
+            }
+            return inView(view).every(id => asked[id])
+        }, 3000, "every row in view asked for: " + inView(view).filter(id => !asked[id]).join())
+        compare(twice, [], "asked twice")
+    }
+
     function test_energy_asked_once_per_visible_row() { // spec: APP-131, APP-114
         const many = []
         for (let i = 0; i < 60; ++i)
@@ -498,17 +517,7 @@ TestCase {
             asked[id] = true
         for (const y of [view.height / 2, view.height, 0, view.height, view.height * 1.5, 0, view.height / 2]) {
             view.contentY = view.originY + Math.min(y, view.contentHeight - view.height)
-            wait(250)
-            for (const c of openCalls(t.core, isEnergy)) {
-                for (const id of c.args.job_ids) {
-                    verify(!asked[id], id + " asked twice")
-                    asked[id] = true
-                }
-                answered[c.id] = true
-                t.core.respond(c.id, ok({jobs: c.args.job_ids.map(id => energyRow(id, 3600000))}))
-            }
-            for (const id of inView(view))
-                verify(asked[id], id + " is in view and was asked for")
+            catchUpEnergy(t.core, view, asked)
         }
         const asks = energyAsks(t.core)
         compare(t.panel.energyCalls, asks.length)
@@ -523,7 +532,7 @@ TestCase {
     }
 
     // Scrolling in small steps, as a wheel or a drag does: the energy is asked for once the view
-    // settles, not for each row as it comes into view.
+    // settles, or once a second while it keeps moving, not for each row as it comes into view.
     function test_energy_waits_for_the_view_to_settle() { // spec: APP-131, APP-114
         const many = []
         for (let i = 0; i < 60; ++i)
@@ -537,23 +546,43 @@ TestCase {
             asked[id] = true
         const before = energyAsks(t.core).length
         const top = view.contentY
+        const started = Date.now()
         for (let dy = 8; dy <= 1192; dy += 8) {
             view.contentY = top + Math.min(dy, view.contentHeight - view.height)
             wait(16)
         }
-        wait(300)
-        const calls = t.core.calls.filter(isEnergy).slice(before)
-        verify(calls.length >= 1 && calls.length <= 2, "one or two calls for the scroll: " + calls.length)
-        for (const c of calls) {
-            for (const id of c.args.job_ids) {
-                verify(!asked[id], id + " asked twice")
-                asked[id] = true
-            }
-            answered[c.id] = true
-            t.core.respond(c.id, ok({jobs: []}))
+        const took = Date.now() - started
+        // Once every row in view has been asked for, nothing new is in view: no call can follow.
+        catchUpEnergy(t.core, view, asked)
+        const calls = energyAsks(t.core).length - before
+        // At most one call per started second of the scroll, plus the one after it: 4 for a
+        // scroll of about 2.4 s.
+        const most = Math.ceil(took / 1000) + 1
+        verify(calls >= 1 && calls <= most, calls + " calls for a scroll of " + took + " ms (at most " + most + ")")
+    }
+
+    // A slow, continuous scroll: the energy doesn't wait for it to stop.
+    function test_energy_comes_during_a_slow_scroll() { // spec: APP-131, APP-114
+        const many = []
+        for (let i = 0; i < 60; ++i)
+            many.push(done("d" + (1000 + i), i))
+        const t = load({jobs: many})
+        const view = t.panel.historyView
+        tryCompare(view, "count", 60)
+        const first = answer(t.core, isEnergy, ok({jobs: []}), "the energy")
+        const asked = {}
+        for (const id of first.args.job_ids)
+            asked[id] = true
+        const before = energyAsks(t.core).length
+        const top = view.contentY
+        const started = Date.now()
+        for (let dy = 4; Date.now() - started < 3000; dy += 4) {
+            view.contentY = top + Math.min(dy, view.contentHeight - view.height)
+            wait(50)
         }
-        for (const id of inView(view))
-            verify(asked[id], id + " is in view and was asked for")
+        const during = energyAsks(t.core).length - before
+        verify(during >= 2, during + " calls during a 3 s scroll")
+        catchUpEnergy(t.core, view, asked)
     }
 
     // A row the filter hasn't recorded yet (its origin and finish time) waits out of the list while an
@@ -679,6 +708,60 @@ TestCase {
         tryCompare(t.panel.historyView.headerItem, "text", "No finished jobs since you cleared the list.")
     }
 
+    // After a clear made in this session, the Finished list was read without `since`: a reload (a
+    // snapshot, a resync) reads its first page as before, then once more from the cleared time,
+    // instead of walking the cleared pages; "Load more" isn't offered, and asked for anyway it reads
+    // from the cleared time too. Two reads after a reload, one after "Load more", whatever the
+    // number of cleared jobs.
+    function test_a_reload_after_a_clear_in_the_session_reads_since_the_clear() { // spec: APP-114
+        const old = []
+        for (let i = 0; i < 2500; ++i)
+            old.push(done("o" + (10000 + i), 1 + i))
+        for (const [how, reads] of [["snapshot", 2], ["resync_required", 2], ["load more", 1]]) {
+            answered = {}  // a new core numbers its calls from the start
+            const t = load({jobs: old})
+            tryCompare(t.panel.historyView, "count", 100)
+            verify(t.panel.moreFinished, how + ": older ones to load before the clear")
+            mouseClick(t.panel.filters.clearButton)
+            tryCompare(t.panel.historyView, "count", 0)
+            // Right after the clear: every older job is cleared, so nothing more to load.
+            verify(!t.panel.moreFinished, how + ": no Load more right after the clear")
+            tryCompare(t.panel.historyView.footerItem, "height", 0)
+            verify(!button(t.panel.historyView.footerItem, "Load more"))
+            const before = t.core.calls.length
+            if (how === "load more")
+                t.panel.loadMoreFinished()
+            else
+                t.core.emit("jobs", how, how === "snapshot" ? {} : null)
+            const settled = () => t.panel.model.loaded && !t.panel._historySearching
+                                  && openCalls(t.core, isPage).length === 0
+            const pages = []
+            for (let n = 0; n < 25; ++n) {
+                tryVerify(() => openCalls(t.core, isPage).length > 0 || (pages.length > 0 && settled()), 3000,
+                          how + ": a page or the end")
+                if (openCalls(t.core, isPage).length === 0)
+                    break
+                pages.push(answerPage(t.core, () => true, old).args)
+                for (const c of openCalls(t.core, isUnfiltered)) {
+                    answered[c.id] = true
+                    t.core.respond(c.id, t.core.jobsListAnswer(c.args, old, [lane()]))
+                }
+            }
+            wait(200)
+            compare(openCalls(t.core, isPage).length, 0, how + ": no page after")
+            const since = new Date(Date.parse(t.panel.clearedBefore) - 1000).toISOString().replace(/\.\d+Z$/, "Z")
+            compare(pages.length, reads, how + ": " + JSON.stringify(pages))
+            compare(pages[pages.length - 1].since, since, how + ": the last read is from the cleared time")
+            verify(pages.every(p => p.cursor === undefined), how + ": no page past the first")
+            compare(t.panel.historyView.count, 0)
+            tryCompare(t.panel.historyView.headerItem, "text", "No finished jobs since you cleared the list.")
+            verify(!t.panel.moreFinished, how + ": nothing more to load after it")
+            compare(t.panel.historyView.footerItem.height, 0)
+            windows.pop().destroy()
+            wait(50)
+        }
+    }
+
     // "Clear inactive" keeps the time to the whole second, rounded down: the core's `finished` is in
     // whole seconds, so a job that ends in the second of the click still shows.
     function test_the_cleared_time_is_a_whole_second() { // spec: APP-114
@@ -778,6 +861,10 @@ TestCase {
         const f = t.panel.filters
         const says = (label, line) => {
             compare(f.filterButton.text, label)
+            // The button's name says how many are on, as its label does.
+            const on = (/\((\d+)\)/.exec(label) || [])[1]
+            compare(LilShim.accessibleOf(f.filterButton).name,
+                    on ? "Filter finished jobs, " + on + " on" : "Filter finished jobs")
             if (line === "") {
                 verify(!f.summary.visible, "no summary line")
                 compare(f.height, f.lineHeight)
@@ -861,7 +948,8 @@ TestCase {
         compare(LilShim.accessibleOf(f.heading).role, Accessible.Heading)
         compare(LilShim.accessibleOf(f.heading).name, "Finished")
         compare(LilShim.accessibleOf(f.filterButton).role, Accessible.Button)
-        compare(LilShim.accessibleOf(f.filterButton).name, "Filter finished jobs")
+        // "Show cleared" is on: one filter.
+        compare(LilShim.accessibleOf(f.filterButton).name, "Filter finished jobs, 1 on")
         verify(!f.filterButton.Accessible.checked)
         openFilters(t.panel)
         verify(f.filterButton.Accessible.checkable && f.filterButton.Accessible.checked)

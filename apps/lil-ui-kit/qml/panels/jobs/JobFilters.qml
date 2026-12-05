@@ -103,9 +103,10 @@ Item {
         primary: checked
         text: root.onTexts.length > 0 ? "Filter (" + root.onTexts.length + ")" : "Filter"
         // A toggle button: a button, checkable, its checked state exposed (Qt would call a
-        // checkable button a check box).
+        // checkable button a check box). Its name says how many filters are on, as its label does.
         Accessible.role: Accessible.Button
-        Accessible.name: "Filter finished jobs"
+        Accessible.name: root.onTexts.length > 0 ? "Filter finished jobs, " + root.onTexts.length + " on"
+                                                  : "Filter finished jobs"
         Accessible.checkable: true
         Accessible.checked: checked
     }

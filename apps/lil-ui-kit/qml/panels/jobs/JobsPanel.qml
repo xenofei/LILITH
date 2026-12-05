@@ -20,7 +20,9 @@
 //   a screenful the panel asks for more pages, at most 20 per load, and its header says what it
 //   knows: looking, none yet, or none in the newest jobs it looked through; its footer says when
 //   there are older finished jobs than it has loaded, with "Load more". After "Clear inactive",
-//   while "Show cleared" is off, a load reads only from the cleared time on (`since`). A job of a
+//   while "Show cleared" is off, a load reads only from the cleared time on (`since`); after a
+//   clear made in this session, a read that would walk on or load more is made again from it, and
+//   the footer offers nothing more (every older job is cleared). A job of a
 //   status this build doesn't know, not finished, is on no Finished page: it is shown with the live
 //   ones, by its name, when an event brings it or when it is among the newest 100 jobs of the one
 //   read of every status (`jobs.list {limit: 100}`) that each whole load makes (start, snapshot,
@@ -41,8 +43,8 @@
 //   under it have none of their own).
 // - **Energy** (HW-03c, APP-131): each Finished row in view shows its job's energy from
 //   `telemetry.jobs {job_ids}`, not only the Hardware panel's newest five. One call once what is in
-//   view has settled (100 ms without a change), for the rows in view not asked for yet: each job is
-//   asked once.
+//   view has settled (100 ms without a change), or once a second has passed while it keeps
+//   changing (a slow scroll), for the rows in view not asked for yet: each job is asked once.
 //
 // Each row is a JobRow. The lanes come from the read and from the `{kind: "queue", state}` events
 // on `jobs`, applied as full states, at most one header update per frame; a read's lanes don't undo
@@ -110,6 +112,11 @@ Rectangle {
     // happens anyway takes the current cleared time, set in the same turn as what makes it (a load,
     // "Show cleared", a filter change), so the model's one reload per turn carries it.
     property string _historySince: ""
+    // The `since` the Finished list was read with is not the cleared time's (a clear made in this
+    // session, before any read that took it): every page it would load more of is cleared, so the
+    // walk and "Load more" read it again with `since` instead (refreshSince).
+    readonly property bool _sinceStale: clearedBefore !== "" && !showCleared
+                                        && _historySince !== sinceOf(clearedBefore)
     // `jobs.list`'s arguments for the Finished list.
     readonly property string historyArgs: {
         const args = {status: statusFilter === "" ? "finished" : statusFilter}
@@ -469,13 +476,16 @@ Rectangle {
         const idRole = 0x0100 + jobsModel.roleNames.indexOf("job_id")
         const originRole = 0x0100 + jobsModel.roleNames.indexOf("origin")
         const finishedRole = 0x0100 + jobsModel.roleNames.indexOf("finished")
+        const updatedRole = 0x0100 + jobsModel.roleNames.indexOf("updated")
         for (let i = first; i <= last; ++i) {
             const at = jobsModel.index(i, 0)
             const origin = jobsModel.data(at, originRole)
             const finished = jobsModel.data(at, finishedRole)
+            const updated = jobsModel.data(at, updatedRole)
             _rowOf[String(jobsModel.data(at, idRole))] = {
                 surface: origin && typeof origin.surface === "string" ? origin.surface : "",
-                finished: typeof finished === "string" ? finished : undefined
+                finished: typeof finished === "string" ? finished : undefined,
+                updated: typeof updated === "string" ? updated : undefined
             }
         }
         if ((originFilter !== "" || !isNaN(_clearedMs)) && last >= first)
@@ -504,6 +514,8 @@ Rectangle {
         const at = new Date(Math.floor(Date.now() / 1000) * 1000).toISOString().replace(/\.\d+Z$/, "Z")
         clearedBefore = at
         showCleared = false
+        // Every job older than the list's is cleared too: no "Load more".
+        updateMoreFinished()
         const ws = workspaceId()
         if (stateDir === "" || ws === "")
             return
@@ -531,6 +543,7 @@ Rectangle {
     // The Finished read's `since` from the current cleared time and "Show cleared".
     function refreshSince() {
         _historySince = !showCleared && clearedBefore !== "" ? sinceOf(clearedBefore) : ""
+        updateMoreFinished()
     }
 
     // The core's `since` is strict (`updated` later than it, in whole seconds) and a finished job's
@@ -613,21 +626,35 @@ Rectangle {
         energy = next
     }
 
-    // A debounce: the call waits until what is in view has settled.
+    // A debounce: the call waits until what is in view has settled (100 ms without a change), or,
+    // while it keeps changing (a slow scroll), until a second has passed since the first change not
+    // asked for yet.
     function viewChanged() {
         energyFrame.restart()
+        if (!energyMaxWait.running)
+            energyMaxWait.start()
+    }
+
+    function flushEnergy() {
+        energyFrame.stop()
+        energyMaxWait.stop()
+        askEnergy()
     }
 
     function loadMoreFinished() {
         const top = jobsModel.index(-1, 0)
         if (!jobsModel.loaded || _historyAsked || !jobsModel.canFetchMore(top))
             return
+        if (_sinceStale) {
+            refreshSince()
+            return
+        }
         _historyAsked = true
         jobsModel.fetchMore(top)
     }
 
     function updateMoreFinished() {
-        moreFinished = jobsModel.loaded && jobsModel.canFetchMore(jobsModel.index(-1, 0))
+        moreFinished = jobsModel.loaded && jobsModel.canFetchMore(jobsModel.index(-1, 0)) && !_sinceStale
     }
 
     // --- Calls. ---
@@ -1124,9 +1151,16 @@ Rectangle {
             error: () => {}})
     }
 
+    // A seed the Finished model holds as ended, and not older than the seed, has ended since the
+    // read (an event came first): it stays out of the live list. The live model itself keeps a
+    // newer state it holds (its `updated` guard).
     function seedUnknown(jobs) {
         let changed = false
         for (const j of jobs) {
+            const held = _rowOf[j.job_id]
+            if (held && held.finished !== undefined
+                    && !(Date.parse(j.updated) > Date.parse(held.updated)))
+                continue
             if (live.applyJob(JSON.stringify(j), Date.now()) > 0)
                 changed = true
         }
@@ -1152,6 +1186,12 @@ Rectangle {
             updateMoreFinished()
             if (seeking)
                 wantedJobNotListed()
+            return
+        }
+        // A clear made in this session, read without `since`: what is left is cleared. One read
+        // from the cleared time replaces the walk.
+        if (_sinceStale) {
+            refreshSince()
             return
         }
         if (_historyPages >= historyFillPages) {
@@ -1187,8 +1227,8 @@ Rectangle {
 
     // A filter, the cleared time or "Show cleared" changed: the rows held are judged again (a
     // filter's reload replaces them only once its first page is in), once the bindings that
-    // follow from it have settled.
-    // A filter change reloads the Finished list: it reads from the cleared time as it is now.
+    // follow from it have settled. A filter change reloads the Finished list: it reads from the
+    // cleared time as it is now.
     onStatusFilterChanged: { refreshSince(); Qt.callLater(refilter) }
     onKindFilterChanged: { refreshSince(); Qt.callLater(refilter) }
     onOriginFilterChanged: { refreshSince(); Qt.callLater(refilter) }
@@ -1207,11 +1247,16 @@ Rectangle {
         function onLayoutChanged() { root.recountFinished() }
     }
 
-    // What is in view settles before its energy is asked for.
+    // What is in view settles before its energy is asked for (viewChanged).
     Timer {
         id: energyFrame
         interval: 100
-        onTriggered: root.askEnergy()
+        onTriggered: root.flushEnergy()
+    }
+    Timer {
+        id: energyMaxWait
+        interval: 1000
+        onTriggered: root.flushEnergy()
     }
 
     // The clock: only the live rows' times.
