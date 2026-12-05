@@ -152,6 +152,7 @@ pub fn bad_answer(tool: &str) -> Value {
         "code": "core.bug",
         "category": "bug",
         "message": format!("The core's answer to {tool} couldn't be read."),
+        "trace_id": lil_client::mint_id("tr"),
         "retry": "never",
     })
 }
@@ -541,10 +542,14 @@ struct Load {
     stalled: bool,
     /// It stops after this many pages.
     max_pages: usize,
+    /// It stops at the anchor only once it has read this many pages (the rows in view).
+    min_pages: usize,
     /// The asset key it walks to.
     anchor: Option<String>,
     total: u64,
     facets: Option<Value>,
+    /// The assets trashed since it started: left out at the swap, whatever its pages say.
+    gone: HashSet<String>,
 }
 
 impl Load {
@@ -553,10 +558,11 @@ impl Load {
             && (self.done
                 || self.stalled
                 || self.pages >= self.max_pages
-                || self
-                    .anchor
-                    .as_ref()
-                    .is_some_and(|a| self.by_key.contains_key(a)))
+                || (self.pages >= self.min_pages
+                    && self
+                        .anchor
+                        .as_ref()
+                        .is_some_and(|a| self.by_key.contains_key(a))))
     }
 }
 
@@ -621,6 +627,8 @@ pub struct AssetList {
     gap: usize,
     /// The first row whose `by_key` entry the batch left stale.
     index_from: Option<usize>,
+    /// One past the last row in view, once the view has said.
+    view_end: Option<usize>,
     forgets: Vec<String>,
 }
 
@@ -678,6 +686,7 @@ impl AssetList {
             gap_at: 0,
             gap: 0,
             index_from: None,
+            view_end: None,
             forgets: Vec::new(),
         }
     }
@@ -715,6 +724,12 @@ impl AssetList {
             return self.by_key.get(r).copied();
         }
         self.by_key.get(&key_of_ref(r)?).copied()
+    }
+
+    /// One past the last row in view (`visibleRange`); none when no view has said. A reload stops
+    /// at its anchor only once it holds the rows up to there (as far as the rows shown reach).
+    pub fn set_view_end(&mut self, end: Option<usize>) {
+        self.view_end = end;
     }
 
     /// `assets.query`'s `total`, less the rows removed since (the Inbox: the rows listed).
@@ -845,7 +860,10 @@ impl AssetList {
             .filter(|a| !a.is_empty())
             .and_then(|a| self.key_of(a));
         let anchor_shown = anchor.as_ref().is_some_and(|k| self.by_key.contains_key(k));
-        let max_pages = self.len().div_ceil(PAGE_LIMIT as usize).max(1) + usize::from(anchor_shown);
+        let (held, page) = (self.len(), PAGE_LIMIT as usize);
+        let max_pages = held.div_ceil(page).max(1) + usize::from(anchor_shown);
+        // The rows in view stay listed, as far as the rows shown reach.
+        let min_pages = self.view_end.map_or(0, |end| end.min(held).div_ceil(page));
         self.load = Some(Load {
             serial0: self.serial + 1,
             rows: Vec::new(),
@@ -855,9 +873,11 @@ impl AssetList {
             done: false,
             stalled: false,
             max_pages,
+            min_pages,
             anchor,
             total: 0,
             facets: None,
+            gone: HashSet::new(),
         });
         self.failed = None;
         self.reload_wanted = false;
@@ -1134,6 +1154,16 @@ impl AssetList {
         self.forgets.extend(changed);
         self.rows = load.rows;
         self.by_key = load.by_key;
+        // An asset trashed since the load started may be in a page computed before.
+        if !load.gone.is_empty() {
+            self.rows.retain(|r| !load.gone.contains(&r.key));
+            self.by_key = self
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.key.clone(), i))
+                .collect();
+        }
         self.committed = true;
         self.cursor = load.cursor;
         self.done = load.done;
@@ -1274,6 +1304,20 @@ impl AssetList {
                             self.since_overflow = true;
                         }
                     }
+                    if self.source.covers(project)
+                        && let Some(load) = self.load.as_mut()
+                    {
+                        match change {
+                            "trashed" if load.gone.len() < SINCE_ASK_MAX => {
+                                load.gone.insert(key.clone());
+                            }
+                            "trashed" => self.since_overflow = true,
+                            "untrashed" => {
+                                load.gone.remove(&key);
+                            }
+                            _ => {}
+                        }
+                    }
                     let listed = self.by_key.contains_key(&key) && !self.doomed.contains(&key);
                     match change {
                         "trashed" if listed => {
@@ -1395,6 +1439,9 @@ impl AssetList {
         );
         if gone {
             self.rereads_out.remove(r);
+            if let Some(load) = self.load.as_mut() {
+                load.gone.insert(r.to_string());
+            }
             return self.by_key.contains_key(r) && self.doomed.insert(r.to_string());
         }
         self.reread_done(r);
@@ -1578,6 +1625,38 @@ mod tests {
         );
         assert_eq!(list.len(), n);
         list
+    }
+
+    /// A reload of `list` at `now` with `anchor`, its pages answered from `server` (cursors are
+    /// offsets) until it swaps in; the pages it read.
+    fn reload_over(
+        list: &mut AssetList,
+        now: u64,
+        anchor: Option<&str>,
+        server: &[Value],
+    ) -> usize {
+        let mut ask = list.start(now, anchor);
+        for pages in 1.. {
+            let at: usize = ask
+                .args
+                .get("cursor")
+                .and_then(Value::as_str)
+                .unwrap_or("0")
+                .parse()
+                .expect("cursor");
+            let end = (at + PAGE_LIMIT as usize).min(server.len());
+            let next = (end < server.len()).then(|| end.to_string());
+            let answer = page(
+                server[at..end].to_vec(),
+                next.as_deref(),
+                server.len() as u64,
+            );
+            if land(list, &ask, &answer).reset {
+                return pages;
+            }
+            ask = list.load_more().expect("the next page");
+        }
+        unreachable!()
     }
 
     fn changed(project: &str, id: &str, change: &str) -> Value {
@@ -2072,6 +2151,74 @@ mod tests {
 
     /// M-2: a reload reads as many pages as held the rows shown, whatever the anchor: six reloads
     /// for an anchor that is gone keep the same number of rows.
+    /// N-1: a reload stops at the anchor only once it holds the rows up to the end of the view,
+    /// and reads no more pages than held the rows shown.
+    #[test]
+    fn a_reload_keeps_the_rows_in_view() {
+        let server = named("r", 0..2200);
+        let anchor = format!("{WS}/p/r50");
+        // The view ends at row 2,000 of 2,200; the anchor is at row 50.
+        let mut list = held(Source::Project("p".into()), 2200);
+        list.set_view_end(Some(2001));
+        let pages = reload_over(&mut list, 5000, Some(&anchor), &server);
+        assert!(list.len() >= 2001, "{} rows after the swap", list.len());
+        assert_eq!(pages, 11, "no more pages than the rows shown needed");
+        assert_eq!(list.row_of(&anchor), Some(50));
+        // A view past the rows shown: no more than they needed.
+        list.set_view_end(Some(9000));
+        assert_eq!(reload_over(&mut list, 10_000, Some(&anchor), &server), 11);
+        // A view above the anchor: the anchor still stops it, past the view.
+        list.set_view_end(Some(500));
+        let anchor = format!("{WS}/p/r300");
+        assert_eq!(reload_over(&mut list, 15_000, Some(&anchor), &server), 3);
+        // The anchor beyond the view, pushed down a page by new assets: one page more, as before.
+        let mut pushed = named("n", 0..100);
+        pushed.extend(server.iter().cloned());
+        let mut list = held(Source::Project("p".into()), 2200);
+        list.set_view_end(Some(500));
+        let anchor = format!("{WS}/p/r2150");
+        assert_eq!(reload_over(&mut list, 20_000, Some(&anchor), &pushed), 12);
+        assert_eq!(list.row_of(&anchor), Some(2250));
+        // No view told: the anchor's page, as before.
+        let mut list = held(Source::Project("p".into()), 2200);
+        let anchor = format!("{WS}/p/r50");
+        assert_eq!(reload_over(&mut list, 5000, Some(&anchor), &server), 1);
+        assert_eq!(list.len(), 200);
+    }
+
+    /// N-2: an asset trashed while a load reads its pages stays out at the swap, even when the
+    /// page that lists it was computed before.
+    #[test]
+    fn an_asset_trashed_during_a_load_stays_out_at_the_swap() {
+        let mut list = three_pages();
+        let ask = list.start(5000, None);
+        list.apply_event("workspace", &changed("p", "a1", "trashed"));
+        land(&mut list, &ask, &page(named("a", 0..2), None, 2));
+        flush(&mut list);
+        assert_eq!(
+            ids(&list),
+            ["a0"],
+            "a1 was trashed after its page was computed"
+        );
+        // A re-read that answers asset.trashed during the load: the same.
+        let mut list = three_pages();
+        list.apply_event("workspace", &changed("p", "a0", "status"));
+        assert_eq!(list.take_rereads(), ["p/a0"]);
+        let ask = list.start(5000, None);
+        assert!(list.reread_failed("p/a0", &json!({"code": "asset.trashed"})));
+        land(&mut list, &ask, &page(named("a", 0..2), None, 2));
+        flush(&mut list);
+        assert_eq!(ids(&list), ["a1"]);
+        // Trashed and untrashed again before the swap: it stays.
+        let mut list = three_pages();
+        let ask = list.start(5000, None);
+        list.apply_event("workspace", &changed("p", "a1", "trashed"));
+        list.apply_event("workspace", &changed("p", "a1", "untrashed"));
+        land(&mut list, &ask, &page(named("a", 0..2), None, 2));
+        flush(&mut list);
+        assert_eq!(ids(&list), ["a0", "a1"], "untrashed: listed after the swap");
+    }
+
     #[test]
     fn reloads_read_no_more_rows_than_were_shown() {
         let mut list = held(Source::Project("p".into()), 200);
@@ -2204,6 +2351,11 @@ mod tests {
         assert!(change.reset && !change.failed);
         assert_eq!(ids(&list), ["a", "b"]);
         assert_eq!(bad_answer("assets.query")["code"], json!("core.bug"));
+        let trace = bad_answer("assets.query")["trace_id"].clone();
+        assert!(
+            trace.as_str().is_some_and(|t| t.starts_with("tr_")),
+            "a trace id, minted: {trace}"
+        );
     }
 
     #[test]
@@ -2660,6 +2812,26 @@ mod tests {
         assert_eq!(list.apply_resync("inbox"), Action::Reload);
         assert!(!list.facets_due(10_000));
         assert_eq!(list.row_of("in_fedcba9876543210"), Some(1));
+    }
+
+    /// N-4: a refused entry has no copy, so no display path, even with a hash.
+    #[test]
+    fn a_refused_inbox_entry_has_no_display_path() {
+        let entry = json!({"import_id": "in_0123456789abcdef", "name": "big.mov",
+                           "sha256": "c".repeat(64), "size": 2, "media_kind": "video",
+                           "state": "new", "refused": "too_large"});
+        let row = Row::from_inbox(&entry).expect("row");
+        assert_eq!(row.display_path, "");
+        assert_eq!(
+            row.thumb(
+                Some(ThumbSize::Tier {
+                    tier: 256,
+                    scale_pct: 100
+                }),
+                true
+            ),
+            ThumbWant::Fixed(thumb_value("icon", "video"))
+        );
     }
 
     /// M20: `asset_changed` isn't the Inbox's: not even `moved` reloads it.

@@ -64,6 +64,50 @@ TestCase {
         SignalSpy {}
     }
 
+    // The recipe for keeping a view's place across a reload (one model reset): save `contentY`
+    // when the reset is about to happen, and put it back once it has, with `Qt.callLater`. Set
+    // in `onModelReset` itself (even after `forceLayout()`), the view's own handling of the reset
+    // puts it back to 0.
+    Component {
+        id: listViewComponent
+        ListView {
+            id: listView
+            width: 200
+            height: 400
+            property real savedY: 0
+            delegate: Item {
+                width: 200
+                height: 20
+            }
+            Connections {
+                target: listView.model
+                function onModelAboutToBeReset() { listView.savedY = listView.contentY }
+                function onModelReset() { Qt.callLater(() => listView.contentY = listView.savedY) }
+            }
+        }
+    }
+
+    Component {
+        id: gridViewComponent
+        GridView {
+            id: gridView
+            width: 200
+            height: 400
+            cellWidth: 50
+            cellHeight: 20
+            property real savedY: 0
+            delegate: Item {
+                width: 50
+                height: 20
+            }
+            Connections {
+                target: gridView.model
+                function onModelAboutToBeReset() { gridView.savedY = gridView.contentY }
+                function onModelReset() { Qt.callLater(() => gridView.contentY = gridView.savedY) }
+            }
+        }
+    }
+
     function cleanup() {
         Thumbs.core = null
     }
@@ -526,6 +570,49 @@ TestCase {
         compare(seen.filter(r => r < 0), [], "the selection is listed at every signal")
         wait(1200)
         compare(core.calls.length, 5, "no page more is asked")
+    }
+
+    // Review N-1: a reload keeps the rows up to the end of the view, and the view, restoring its
+    // `contentY` around the reset, stays where it was. The selection (row 50) is far above it.
+    function test_a_reload_keeps_the_view_in_place_data() {
+        return [{tag: "ListView", component: listViewComponent},
+                {tag: "GridView", component: gridViewComponent}]
+    }
+
+    function test_a_reload_keeps_the_view_in_place(data) {
+        const all = assets(3000)
+        const s = loaded(all)
+        const core = s.core, model = s.model
+        while (model.canFetchMore(model.index(-1, 0))) {
+            model.fetchMore(model.index(-1, 0))
+            answerPage(core, pages(core)[pages(core).length - 1], all)
+        }
+        compare(model.rowCount(), 3000)
+        model.anchorRef = model.get(50).ref
+        const view = createTemporaryObject(data.component, tc, {model: model})
+        view.positionViewAtIndex(2000, ListView.Beginning)
+        const y = view.contentY
+        const first = view.indexAt(1, y + 1)
+        const last = view.indexAt(view.width - 1, y + view.height - 1)
+        verify(first >= 1990 && first <= 2000, "scrolled to about row 2,000: " + first)
+        verify(last > first)
+        // The panel tells the model what is in view.
+        model.visibleRange(first, last, 0, 100)
+        const reset = spy(model, "modelReset")
+        model.reload()
+        let answered = 0
+        while (reset.count === 0) {
+            answerPage(core, pages(core)[pages(core).length - 1], all)
+            verify(++answered <= 15, "no more pages than the rows shown")
+        }
+        verify(model.rowCount() > last, model.rowCount() + " rows, the view ends at " + last)
+        compare(answered, Math.ceil((last + 1) / 200), "the pages that hold the rows in view")
+        compare(model.rowOf(model.anchorRef), 50)
+        // The view goes to the top in the reset; the restore, queued, puts it back.
+        tryCompare(view, "contentY", y, 1000, "the view goes back where it was")
+        wait(50)
+        compare(view.contentY, y, "and stays there")
+        compare(view.indexAt(1, view.contentY + 1), first)
     }
 
     // Review M-4: rows entering the visible range are told once, in the next frame, however often

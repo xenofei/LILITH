@@ -290,6 +290,9 @@ pub struct AssetListModelRust {
     /// The rows in view and their thumbnail size (none until `visibleRange` names a tier).
     range: Range<usize>,
     size: Option<ThumbSize>,
+    /// One past the last row in view, once `visibleRange` has told it: a reload keeps the rows up
+    /// to there.
+    view_end: Option<usize>,
     /// Display paths whose thumbnail changed since the last frame.
     thumb_dirty: HashSet<String>,
     /// Rows that came into view (or all in view, at a new size) since the last frame.
@@ -321,6 +324,7 @@ impl Default for AssetListModelRust {
             timer_at: None,
             timer_generation: 0,
             range: 0..0,
+            view_end: None,
             size: None,
             thumb_dirty: HashSet::new(),
             thumb_rows: BTreeSet::new(),
@@ -421,7 +425,12 @@ impl qobject::AssetListModel {
         let sort: Value = serde_json::from_str(&self.sort_json.to_string()).unwrap_or_default();
         // SAFETY: the reset is begun and ended around the change, on the GUI thread.
         unsafe { self.as_mut().begin_reset_model() };
-        self.as_mut().rust_mut().list = source.map(|s| AssetList::new(s, filters, sort));
+        let view_end = self.view_end;
+        self.as_mut().rust_mut().list = source.map(|s| {
+            let mut list = AssetList::new(s, filters, sort);
+            list.set_view_end(view_end);
+            list
+        });
         unsafe { self.as_mut().end_reset_model() };
         {
             let mut rust = self.as_mut().rust_mut();
@@ -955,6 +964,10 @@ impl qobject::AssetListModel {
             let mut rust = self.as_mut().rust_mut();
             rust.range = range.clone();
             rust.size = size;
+            rust.view_end = Some(range.end);
+            if let Some(list) = rust.list.as_mut() {
+                list.set_view_end(Some(range.end));
+            }
             rust.thumb_rows
                 .extend(range.filter(|i| resized || !old.contains(i)));
         }
