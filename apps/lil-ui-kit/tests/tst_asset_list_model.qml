@@ -64,6 +64,10 @@ TestCase {
         SignalSpy {}
     }
 
+    function cleanup() {
+        Thumbs.core = null
+    }
+
     function spy(target, signalName) {
         return createTemporaryObject(spyComponent, tc, {target: target, signalName: signalName})
     }
@@ -79,6 +83,16 @@ TestCase {
     // The open call `i` answered as the core would over `all`.
     function answer(core, i, all) {
         core.respond(core.calls[i].id, core.assetsQueryAnswer(core.calls[i].args, all))
+    }
+
+    // The pages asked of `core` (`assets.query` but the facets' reads, which ask `limit: 1`).
+    function pages(core) {
+        return core.calls.filter(c => c.name === "assets.query" && c.args.limit !== 1)
+    }
+
+    // The page `p` (from pages()) answered as the core would over `all`.
+    function answerPage(core, p, all) {
+        core.respond(p.id, core.assetsQueryAnswer(p.args, all))
     }
 
     function changed(project, id, change) {
@@ -117,7 +131,7 @@ TestCase {
 
         const full = Shapes.assetSummary("p", "hero", {
             type: "image", status: "approved", approved_version: "1.2.0", runs_waiting: 3, working_doc: true,
-            external: true, needs_repair: true, repair: {kind: "missing_file"}, tags: ["cat", "night"],
+            external: true, needs_repair: true, repair: {kind: "moved"}, tags: ["cat", "night"],
             rating: 4, label: "red", last_change: {to: "approved", by: "agent", utc: "2026-12-01T00:00:00Z"},
             display: {path: "projects/p/assets/hero/hero.mp4", sha256: "c".repeat(64), media_kind: "video"}})
         const old = Shapes.assetSummary("p", "old", {status: "deprecated", display: null})
@@ -143,7 +157,7 @@ TestCase {
         verify(t.working_doc)
         verify(t.external)
         verify(t.needs_repair)
-        compare(t.repair_kind, "missing_file")
+        compare(t.repair_kind, "moved")
         compare(t.tags, ["cat", "night"])
         compare(t.rating, 4)
         compare(t.label, "red")
@@ -178,7 +192,7 @@ TestCase {
         // In the visible rows, the thumbnail is asked for: the client's value, a map.
         const thumbs = spy(model, "dataChanged")
         model.visibleRange(0, 1, 1, 100)
-        verify(thumbs.count >= 1)
+        tryVerify(() => thumbs.count >= 1)
         compare(typeof t.thumb.state, "string")
         compare(t.thumb.mediaKind, "video")
 
@@ -277,7 +291,7 @@ TestCase {
 
         // Trashed: the row goes at once, alone, and nothing is asked.
         core.emit("workspace", "event", changed("p", "a1", "trashed"))
-        compare(removed.count, 1)
+        tryVerify(() => removed.count === 1, 1000, "removed in the next frame")
         compare(removed.signalArguments[0][1], 1)
         compare(removed.signalArguments[0][2], 1)
         compare(model.rowCount(), 3)
@@ -307,7 +321,7 @@ TestCase {
         core.emit("workspace", "event", changed("p", "a3", "status"))
         tryVerify(() => core.calls.length === 3)
         core.respond(core.calls[2].id, Shapes.refusal("asset.trashed", "a3 is in the trash"))
-        compare(model.rowCount(), 2)
+        tryVerify(() => model.rowCount() === 2, 1000)
         compare(model.rowOf("lil://0123456789abcdef/p/a3"), -1)
         compare(removed.count, 2)
         compare(reset.count, 0, "never a reset for one row")
@@ -348,6 +362,44 @@ TestCase {
         compare(model.rowCount(), 250)
         verify(!model.error)
         verify(!model.stale)
+
+        // An answer that doesn't parse is a failed page: the rows stay, `error` says so, and the
+        // retry asks it again.
+        model.reload()
+        compare(core.calls.length, 5)
+        core.respond(core.calls[4].id, Shapes.tool({assets: "x", next_cursor: null, total: 1}))
+        compare(model.rowCount(), 250, "the rows stay")
+        compare(model.error.code, "core.bug")
+        verify(model.stale)
+        verify(model.loaded, "the rows are still the loaded ones")
+        tryVerify(() => core.calls.length === 6, 3000)
+        compare(core.calls[5].args.cursor, undefined)
+        answer(core, 5, all)
+        verify(!model.error)
+    }
+
+    // Review M-5: a page that failed while the core was away is asked again at once on `ready`,
+    // and the backoff starts over.
+    function test_a_failed_page_is_asked_again_at_once_when_ready() {
+        const all = assets(250)
+        const s = loaded(all)
+        const core = s.core, model = s.model
+        core.connection = "reconnecting"
+        model.fetchMore(model.index(-1, 0))
+        core.respond(core.calls[1].id, Shapes.refusal("core.unreachable", "away"))
+        compare(model.error.code, "core.unreachable")
+        // A second failure: the next wait would be 2 s.
+        tryVerify(() => core.calls.length === 3, 3000)
+        core.respond(core.calls[2].id, Shapes.refusal("core.unreachable", "away"))
+        core.connection = "ready"
+        compare(core.calls.length, 4, "asked again at once")
+        compare(core.calls[3].args.cursor, "c200")
+        core.respond(core.calls[3].id, Shapes.refusal("store.io", "busy"))
+        // The backoff started over: the next try comes after about a second, not four.
+        tryVerify(() => core.calls.length === 5, 1800)
+        answer(core, 4, all)
+        compare(model.rowCount(), 250)
+        verify(!model.error)
     }
 
     function test_stale_after_disconnect() {
@@ -367,6 +419,7 @@ TestCase {
         tryVerify(() => core.calls.length === 2, 3000)
         compare(core.calls[1].args.cursor, undefined, "from the first page")
         verify(model.stale)
+        verify(model.loaded, "a reload that keeps the rows leaves `loaded` true")
         answer(core, 1, assets(3))
         verify(!model.stale)
         // Another topic's resync is not the model's.
@@ -374,6 +427,52 @@ TestCase {
         verify(!model.stale)
     }
 
+    // Review M-1: a load asked before the resync doesn't clear `stale`; the one after it does.
+    function test_stale_is_cleared_only_by_a_load_asked_after_the_mark() {
+        const s = loaded(assets(3))
+        const core = s.core, model = s.model
+        model.reload()
+        compare(pages(core).length, 2)
+        const before = pages(core)[1]
+        core.emit("workspace", "resync_required", null)
+        verify(model.stale)
+        answerPage(core, before, assets(3))
+        verify(model.stale, "its answer may be from before the resync")
+        tryVerify(() => pages(core).length === 3, 3000)
+        answerPage(core, pages(core)[2], assets(3))
+        verify(!model.stale)
+    }
+
+    // Review I-1: a seal changes an asset's ref; the selection and rowOf follow the asset.
+    function test_a_seal_keeps_the_selection() {
+        const all = assets(4)
+        const s = loaded(all)
+        const core = s.core, model = s.model
+        const old = model.get(2).ref
+        model.anchorRef = old
+        core.emit("workspace", "event", changed("p", "a2", "version_sealed"))
+        tryVerify(() => core.calls.length === 2)
+        compare(core.calls[1].name, "asset.get")
+        const sealed = Shapes.assetSummary("p", "a2", {ref: old + "@1.0.0", status: "approved",
+                                                       approved_version: "1.0.0", updated: "2026-12-02T00:00:00Z"})
+        core.respond(core.calls[1].id, Shapes.tool(Shapes.assetDetail(sealed)))
+        compare(model.get(2).ref, sealed.ref)
+        compare(model.rowOf(old), 2, "the old ref still finds its asset")
+        compare(model.rowOf(sealed.ref), 2)
+        compare(model.rowOf("lil://0123456789abcdef/p/a2@2.0.0"), 2, "whatever version it names")
+        compare(model.rowOf("not a ref"), -1)
+        compare(model.rowOf("p/a2"), -1, "an asset key isn't a ref")
+        // The same after a resync's reload.
+        all[2] = sealed
+        core.emit("workspace", "resync_required", null)
+        tryVerify(() => pages(core).length === 2, 3000)
+        answerPage(core, pages(core)[1], all)
+        compare(model.rowOf(old), 2)
+        compare(model.get(model.rowOf(old)).ref, sealed.ref)
+    }
+
+    // Review I-2: a reload that keeps the rows walks to the selection aside and swaps it in at
+    // once: the selection is listed at every signal the model emits.
     function test_resync_keeps_selection_by_ref() {
         const all = assets(450)
         const s = loaded(all)
@@ -383,6 +482,16 @@ TestCase {
         compare(model.rowCount(), 400)
         const selected = model.get(220).ref
         model.anchorRef = selected
+
+        const seen = []
+        const look = () => seen.push(model.rowOf(selected))
+        const signals = [model.modelAboutToBeReset, model.modelReset, model.rowsAboutToBeInserted,
+                         model.rowsInserted, model.rowsAboutToBeRemoved, model.rowsRemoved,
+                         model.dataChanged, model.layoutChanged, model.loadedChanged, model.staleChanged,
+                         model.totalChanged]
+        for (const sig of signals)
+            sig.connect(look)
+        const reset = spy(model, "modelReset")
 
         // A page out when the resync comes is given up: its late answer changes nothing.
         model.fetchMore(model.index(-1, 0))
@@ -397,17 +506,94 @@ TestCase {
         // The reload comes once (at most once a second), from the first page.
         tryVerify(() => core.calls.length === 4, 3000)
         compare(core.calls[3].args, {project: "p", deprecated: "hide", limit: 200, facets: true})
+        verify(model.loaded)
         answer(core, 3, all)
-        compare(model.rowCount(), 200)
-        // It goes on until the selected ref is listed again.
+        compare(model.rowCount(), 400, "the rows shown stay while the reload walks to the selection")
+        compare(reset.count, 0)
+        // It goes on until the selected ref is listed again, then swaps the rows in at once.
         compare(core.calls.length, 5)
         compare(core.calls[4].args.cursor, "c200")
         answer(core, 4, all)
+        compare(reset.count, 1, "one reset for the reload")
         compare(model.rowCount(), 400)
         compare(model.rowOf(selected), 220)
         verify(!model.stale)
+        verify(model.loaded)
         verifyOnce(model)
+        for (const sig of signals)
+            sig.disconnect(look)
+        verify(seen.length > 0)
+        compare(seen.filter(r => r < 0), [], "the selection is listed at every signal")
         wait(1200)
         compare(core.calls.length, 5, "no page more is asked")
+    }
+
+    // Review M-4: rows entering the visible range are told once, in the next frame, however often
+    // the range moves meanwhile.
+    function test_visible_range_signals_each_row_once_a_frame() {
+        const s = loaded(assets(20))
+        const model = s.model
+        const changes = spy(model, "dataChanged")
+        model.visibleRange(0, 4, 256, 100)
+        model.visibleRange(2, 6, 256, 100)
+        model.visibleRange(0, 4, 256, 100)
+        tryVerify(() => changes.count > 0)
+        wait(50)
+        const told = {}
+        for (const args of changes.signalArguments) {
+            for (let r = args[0].row; r <= args[1].row; ++r)
+                told[r] = (told[r] || 0) + 1
+        }
+        compare(Object.keys(told).map(Number).sort((a, b) => a - b), [0, 1, 2, 3, 4, 5, 6])
+        for (const r in told)
+            compare(told[r], 1, "row " + r + " told once")
+    }
+
+    // Review M-13 (QM1): rows outside the visible range ask the thumbnail client for nothing.
+    function test_rows_outside_the_visible_range_ask_no_thumbnail() {
+        const thumbsCore = createTemporaryObject(fakeComponent, tc)
+        Thumbs.core = thumbsCore
+        const s = loaded(assets(10))
+        s.model.visibleRange(2, 3, 256, 100)
+        // A view of every row reads every row's thumb.
+        const view = createTemporaryObject(viewComponent, tc, {model: s.model})
+        compare(view.count, 10)
+        const asked = () => {
+            const paths = []
+            for (const c of thumbsCore.calls) {
+                if (c.kind === "appCall" && c.name === "app/thumbs.request")
+                    for (const item of c.args.items)
+                        paths.push(item.path)
+            }
+            return paths.sort()
+        }
+        tryVerify(() => asked().length > 0, 2000)
+        wait(100)
+        compare(asked(), ["projects/p/assets/a2/a2.png", "projects/p/assets/a3/a3.png"])
+        Thumbs.core = null
+    }
+
+    // Review M-13 (QM2): a new `core` leaves the old one's topic and requests.
+    function test_changing_core_leaves_the_old_core() {
+        const all = assets(250)
+        const s = loaded(all)
+        const a = s.core, model = s.model
+        compare(a.subscriberCount("workspace"), 1)
+        model.fetchMore(model.index(-1, 0))
+        const open = a.calls[1].id
+        const b = createTemporaryObject(fakeComponent, tc)
+        model.core = b
+        compare(a.subscriberCount("workspace"), 0, "the old core's topic is left")
+        verify(a.cancelled.indexOf(open) >= 0, "its page out is cancelled")
+        tryVerify(() => b.calls.length === 1)
+        compare(b.subscriberCount("workspace"), 1)
+        answer(b, 0, assets(3))
+        compare(model.rowCount(), 3)
+        a.emit("workspace", "event", changed("p", "a0", "trashed"))
+        wait(50)
+        compare(model.rowCount(), 3, "the old core's events are not the model's")
+        model.core = null
+        compare(b.subscriberCount("workspace"), 0)
+        compare(a.subscriberCount("workspace"), 0)
     }
 }

@@ -6,42 +6,55 @@
 //!   source key: `project:<slug>`, `collection:<id>`, `all` or `inbox`; anything else lists
 //!   nothing), `filtersJson` (an object of `assets.query` filters, or `{state}` for the Inbox),
 //!   `sortJson` (`{field, dir}`, or empty), `anchorRef` (the `ref` a reload keeps listed: the
-//!   selection), and, read-only, `loaded` (the current load's first page is in), `error` (the last
-//!   failed page's error body as a map; none, which QML reads as `undefined`, once a page is in),
-//!   `total` (`assets.query`'s `total`; for the Inbox, the rows listed), `facetsJson` (the last
-//!   facets, with `tags_more` beside them, as JSON text; empty before any and for the Inbox) and
-//!   `stale` (rows are shown that may be out of date: the core isn't connected, a `snapshot` or
-//!   `resync_required` came and its reload isn't in, or the last page failed).
+//!   selection, kept across a seal: see `rowOf`), and, read-only, `loaded` (rows of the current
+//!   source, filters and sort are listed: false from a change of those, or the first load, until
+//!   its first page is in; a reload that keeps the rows leaves it true), `error` (the last failed
+//!   page's error body as a map, `core.bug` for an answer that couldn't be read; none, which QML
+//!   reads as `undefined`, once a page is in), `total` (`assets.query`'s `total`; for the Inbox,
+//!   the rows listed), `facetsJson` (the last facets, with `tags_more` beside them, as JSON text,
+//!   written when they change; empty before any and for the Inbox) and `stale` (rows are shown
+//!   that may be out of date: the core isn't connected, a `snapshot` or `resync_required` came
+//!   and no load started after it is in, or the last page failed).
 //! - **Invokables:** `reload()`, `get(row)` (every role but `thumb`, as a map; null past the end),
-//!   `rowOf(ref)` (-1 when not listed) and `visibleRange(first, last, tier, scalePct)` (the rows
-//!   in view and the thumbnail tier and scale their tiles use; rows outside it ask for no
-//!   thumbnail).
-//! - **Roles:** [`ROLES`]: every one a string, a number, a bool or (`tags`) a list; `thumb` is
-//!   the thumbnail value of `Thumbs.request` (`thumb_client::want_variant`), a map, never null.
+//!   `rowOf(ref)` (the row of the asset `ref` names, whatever version it names, so a ref from
+//!   before a seal still finds it; an Inbox row by its `import_id`; -1 when not listed or not a
+//!   ref) and `visibleRange(first, last, tier, scalePct)` (the rows in view and the thumbnail
+//!   tier and scale their tiles use; rows outside it ask for no thumbnail; rows that come into
+//!   view, or all of them when the size changes, are told their `thumb` changed in the next
+//!   frame).
+//! - **Roles:** [`ROLES`]: every one a string, a number, a bool or (`tags`) a list of strings;
+//!   `thumb` is the thumbnail value of `Thumbs.request` (`thumb_client::want_variant`), a map,
+//!   never null.
 //! - Changing `core`, `source`, `filtersJson` or `sortJson` lists anew, on the next turn of the
-//!   event loop (once for several changes): the rows go at once and the first page is asked.
-//!   `reload()` asks the first page again at once, keeping the rows until it lands.
+//!   event loop (once for several changes): the rows go at once, a load under way is dropped, and
+//!   the first page is asked. A reload (`reload()`, events, a resync) keeps the rows: its pages
+//!   are read aside and swapped in as one reset (`crate::asset_list`, "Loads"); `reload()` during
+//!   a load under way is remembered and starts after it.
 //! - **Events.** It follows `workspace`, and `inbox` for the Inbox source, through `core`, before
 //!   its first page is asked; never a `project:` topic (P4c-R15). One timer, at most once a frame,
-//!   sends the re-reads (`asset.get`), the reload and the facets' read when they are due, asks a
-//!   failed page again (after 1 s, doubling up to 30 s), and tells the views which rows' `thumb`
-//!   changed (`dataChanged` of `thumb` only, once a row a frame at most).
+//!   removes the rows trashed (in runs), sends the re-reads (`asset.get`), the reload and the
+//!   facets' read when they are due, asks a failed page again (after 1 s, doubling up to 30 s,
+//!   whatever the error), and tells the views which rows' `thumb` changed (`dataChanged` of
+//!   `thumb` only, once a row a frame at most).
 //! - **Thumbnails.** It listens to the thumbnail client: the keys it hears are queued onto the
 //!   model's thread, and each shown row whose display file is among them is told changed in the
 //!   next frame; its `thumb` is then asked for again. A row whose display file changed in place
 //!   is forgotten in the client (`thumb_client::forget`). It stops listening when it is destroyed.
-//! - While `core.connection` isn't `ready` and the current load isn't in, becoming `ready` asks it
-//!   again at once (as `JsonListModel` does); a loaded model never reloads on `ready`.
+//! - Becoming `ready` asks a failed page again at once, the wait starting over; otherwise, while
+//!   nothing is loaded, it asks the first page again (as `JsonListModel` does). A loaded model
+//!   never reloads on `ready`.
 //! - When the model goes, its requests out are cancelled and its topics left.
 
 use core::pin::Pin;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::OnceLock;
 use std::time::Instant;
 
 use cxx_qt::{CxxQtType, Threading};
-use cxx_qt_lib::{QByteArray, QModelIndex, QString, QVariant};
+use cxx_qt_lib::{
+    QByteArray, QMap, QMapPair_QString_QVariant, QModelIndex, QString, QStringList, QVariant,
+};
 use serde_json::Value;
 
 use super::core_object::qobject::json_variant;
@@ -51,7 +64,7 @@ use super::json_list_model::qobject::{
 };
 use super::thumb_client;
 use crate::asset_list::{
-    Action, Ask, AssetList, Field, GET_TOOL, ROLES, Source, THUMB_ROLE, ThumbWant,
+    Ask, AssetList, Field, GET_TOOL, ROLES, Source, THUMB_ROLE, ThumbWant, bad_answer,
 };
 use crate::thumbs::{ListenerId, ThumbKey, ThumbSize};
 
@@ -218,6 +231,21 @@ fn row_index(index: &QModelIndex) -> Option<usize> {
         .flatten()
 }
 
+/// A flat JSON object (strings, numbers, bools) as a `QVariantMap`, without a JSON round trip.
+fn flat_map(value: &Value) -> QVariant {
+    let mut map = QMap::<QMapPair_QString_QVariant>::default();
+    for (key, v) in value.as_object().into_iter().flatten() {
+        let v = match v {
+            Value::String(t) => QVariant::from(&QString::from(t.as_str())),
+            Value::Bool(b) => QVariant::from(b),
+            Value::Number(n) => QVariant::from(&n.as_f64().unwrap_or(0.0)),
+            _ => QVariant::default(),
+        };
+        map.insert(QString::from(key.as_str()), v);
+    }
+    QVariant::from(&map)
+}
+
 /// The model's clock: ms since the first call, monotonic.
 fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -250,8 +278,8 @@ pub struct AssetListModelRust {
     /// The topics followed through `core`.
     followed: Vec<&'static str>,
     query_queued: bool,
-    /// A `snapshot` or `resync_required` came, and the reload it asked for isn't in.
-    marked: bool,
+    /// The facets' version `facetsJson` was written from (none: write it).
+    facets_seen: Option<u64>,
     /// The wait before the next retry (0: none failed since the last page came in), and when it
     /// is due.
     retry_ms: u64,
@@ -264,6 +292,8 @@ pub struct AssetListModelRust {
     size: Option<ThumbSize>,
     /// Display paths whose thumbnail changed since the last frame.
     thumb_dirty: HashSet<String>,
+    /// Rows that came into view (or all in view, at a new size) since the last frame.
+    thumb_rows: BTreeSet<usize>,
     listener: Option<ListenerId>,
     link: cxx::UniquePtr<qobject::CoreLink>,
 }
@@ -285,7 +315,7 @@ impl Default for AssetListModelRust {
             asked: HashMap::new(),
             followed: Vec::new(),
             query_queued: false,
-            marked: false,
+            facets_seen: None,
             retry_ms: 0,
             retry_at: None,
             timer_at: None,
@@ -293,6 +323,7 @@ impl Default for AssetListModelRust {
             range: 0..0,
             size: None,
             thumb_dirty: HashSet::new(),
+            thumb_rows: BTreeSet::new(),
             listener: None,
             link: new_core_link(),
         }
@@ -394,10 +425,11 @@ impl qobject::AssetListModel {
         unsafe { self.as_mut().end_reset_model() };
         {
             let mut rust = self.as_mut().rust_mut();
-            rust.marked = false;
+            rust.facets_seen = None;
             rust.retry_ms = 0;
             rust.retry_at = None;
             rust.thumb_dirty.clear();
+            rust.thumb_rows.clear();
         }
         self.as_mut().set_error_to(QVariant::default());
         self.as_mut().sync_list_props();
@@ -426,7 +458,7 @@ impl qobject::AssetListModel {
         self.as_mut().rust_mut().followed = wanted;
     }
 
-    /// Asks the first page now, keeping the rows until it lands.
+    /// Starts a load now, keeping the rows until it swaps in.
     fn start_load(mut self: Pin<&mut Self>) {
         if !core_bound(&self.link) {
             return;
@@ -440,17 +472,24 @@ impl qobject::AssetListModel {
         else {
             return;
         };
-        self.as_mut().set_loaded_to(false);
         self.send_page(ask);
     }
 
     pub fn reload(mut self: Pin<&mut Self>) {
-        {
-            let mut rust = self.as_mut().rust_mut();
-            rust.retry_ms = 0;
-            rust.retry_at = None;
+        // A load under way that hasn't failed goes on; the reload starts after it.
+        let going = self
+            .as_mut()
+            .list_mut()
+            .filter(|list| list.loading() && !list.has_failed())
+            .map(AssetList::want_reload);
+        if going.is_none() {
+            {
+                let mut rust = self.as_mut().rust_mut();
+                rust.retry_ms = 0;
+                rust.retry_at = None;
+            }
+            self.as_mut().start_load();
         }
-        self.as_mut().start_load();
         self.after_change();
     }
 
@@ -501,20 +540,28 @@ impl qobject::AssetListModel {
         self.error_changed();
     }
 
-    /// `total` and `facetsJson` from the list.
+    /// `loaded`, `total` and `facetsJson` from the list (the facets only when they changed).
     fn sync_list_props(mut self: Pin<&mut Self>) {
-        let (total, facets) = match &self.list {
-            Some(list) => (
-                i32::try_from(list.total()).unwrap_or(i32::MAX),
-                list.facets()
-                    .map_or_else(QString::default, |f| QString::from(f.to_string())),
-            ),
-            None => (0, QString::default()),
-        };
+        let loaded = self.list.as_ref().is_some_and(AssetList::committed);
+        self.as_mut().set_loaded_to(loaded);
+        let total = self
+            .list
+            .as_ref()
+            .map_or(0, |list| i32::try_from(list.total()).unwrap_or(i32::MAX));
         if self.total != total {
             self.as_mut().rust_mut().total = total;
             self.as_mut().total_changed();
         }
+        let version = self.list.as_ref().map(AssetList::facets_version);
+        if self.facets_seen.is_some() && self.facets_seen == version {
+            return;
+        }
+        let facets = self
+            .list
+            .as_ref()
+            .and_then(AssetList::facets)
+            .map_or_else(QString::default, |f| QString::from(f.to_string()));
+        self.as_mut().rust_mut().facets_seen = version;
         if self.facets_json != facets {
             self.as_mut().rust_mut().facets_json = facets;
             self.facets_json_changed();
@@ -534,7 +581,7 @@ impl qobject::AssetListModel {
         self.as_mut().sync_list_props();
         let stale = self.list.as_ref().is_some_and(AssetList::committed)
             && (core_connection(&self.link) != QString::from("ready")
-                || self.marked
+                || self.list.as_ref().is_some_and(AssetList::marked)
                 || !self.error.is_null());
         if self.stale != stale {
             self.as_mut().rust_mut().stale = stale;
@@ -573,7 +620,7 @@ impl qobject::AssetListModel {
         if let Some(t) = self.retry_at {
             at(t);
         }
-        if !self.thumb_dirty.is_empty() {
+        if !self.thumb_dirty.is_empty() || !self.thumb_rows.is_empty() {
             at(now + FRAME_MS);
         }
         if let Some(due) = due {
@@ -587,6 +634,9 @@ impl qobject::AssetListModel {
         }
         self.as_mut().rust_mut().timer_at = None;
         let now = now_ms();
+        // The thumbnails first: their rows are counted as they stand before the removals.
+        self.as_mut().flush_thumbs();
+        self.as_mut().flush_removals();
         if self.retry_at.is_some_and(|t| now >= t) {
             self.as_mut().rust_mut().retry_at = None;
             if let Some(ask) = self.as_mut().list_mut().and_then(AssetList::retry) {
@@ -600,7 +650,6 @@ impl qobject::AssetListModel {
             .filter(|list| list.reload_due(now))
             .map(|list| list.start(now, Some(anchor.as_str())));
         if let Some(ask) = reload {
-            self.as_mut().set_loaded_to(false);
             self.as_mut().send_page(ask);
         }
         let rereads = self
@@ -636,8 +685,36 @@ impl qobject::AssetListModel {
             let serial = ask.serial;
             self.as_mut().send(ask, Req::Facets(serial));
         }
-        self.as_mut().flush_thumbs();
         self.after_change();
+    }
+
+    /// Removes the rows trashed since the last frame, one run of neighbours at a time.
+    fn flush_removals(mut self: Pin<&mut Self>) {
+        let runs = self
+            .as_mut()
+            .list_mut()
+            .filter(|list| list.has_removals())
+            .map(AssetList::take_removal_runs);
+        let Some(runs) = runs else {
+            return;
+        };
+        for (first, last) in runs {
+            // SAFETY: each removal is begun and ended around the change, on the GUI thread.
+            unsafe {
+                self.as_mut().begin_remove_rows(
+                    &QModelIndex::default(),
+                    to_i32(first),
+                    to_i32(last),
+                );
+            }
+            if let Some(list) = self.as_mut().list_mut() {
+                list.remove_run(first, last);
+            }
+            unsafe { self.as_mut().end_remove_rows() };
+        }
+        if let Some(list) = self.as_mut().list_mut() {
+            list.end_removals();
+        }
     }
 
     /// A page failed, or couldn't be had: `error` is set, and it is asked again later.
@@ -650,8 +727,12 @@ impl qobject::AssetListModel {
         {
             return;
         }
-        self.as_mut()
-            .set_error_to(json_variant(&error_json.to_string()));
+        self.page_error(json_variant(&error_json.to_string()));
+    }
+
+    /// The page out failed with `error`: it is asked again later, each wait twice the last.
+    fn page_error(mut self: Pin<&mut Self>, error: QVariant) {
+        self.as_mut().set_error_to(error);
         let ms = match self.retry_ms {
             0 => RETRY_FIRST_MS,
             ms => ms.saturating_mul(2).min(RETRY_MAX_MS),
@@ -666,7 +747,10 @@ impl qobject::AssetListModel {
             return;
         };
         let mut result: Value = serde_json::from_str(&result_json.to_string()).unwrap_or_default();
-        let structured = result["structured"].take();
+        let structured = result
+            .get_mut("structured")
+            .map(Value::take)
+            .unwrap_or_default();
         match req {
             Req::Page(serial) => self.as_mut().page_in(serial, &structured),
             Req::Facets(serial) => {
@@ -698,15 +782,20 @@ impl qobject::AssetListModel {
             return; // superseded
         }
         let change = list.add_page(serial, structured);
+        if change.failed {
+            let tool = list.tool();
+            tracing::warn!(tool, "an asset list page's answer couldn't be read");
+            self.page_error(json_variant(&bad_answer(tool).to_string()));
+            return;
+        }
         if change.reset {
             // SAFETY: each change is begun and ended around it, on the GUI thread.
             unsafe { self.as_mut().begin_reset_model() };
             if let Some(list) = self.as_mut().list_mut() {
                 list.commit();
             }
+            self.as_mut().rust_mut().thumb_rows.clear();
             unsafe { self.as_mut().end_reset_model() };
-            self.as_mut().rust_mut().marked = false;
-            self.as_mut().set_loaded_to(true);
         } else {
             for i in &change.updated {
                 let index = self.index(to_i32(*i), 0, &QModelIndex::default());
@@ -740,12 +829,8 @@ impl qobject::AssetListModel {
             rust.retry_at = None;
         }
         self.as_mut().set_error_to(QVariant::default());
-        // A reload goes on until its anchor is listed.
-        let more = self
-            .as_mut()
-            .list_mut()
-            .filter(|list| list.wants_more())
-            .and_then(AssetList::ask_more);
+        // A load goes on until it is finished (`crate::asset_list`, "Loads").
+        let more = self.as_mut().list_mut().and_then(AssetList::load_more);
         if let Some(ask) = more {
             self.send_page(ask);
         }
@@ -784,35 +869,32 @@ impl qobject::AssetListModel {
             Req::Reread(key) => {
                 let error: Value =
                     serde_json::from_str(&error_json.to_string()).unwrap_or_default();
-                let gone = self
-                    .as_mut()
-                    .list_mut()
-                    .and_then(|list| list.reread_failed(&key, &error));
-                if let Some(i) = gone {
-                    self.remove_row(i);
+                // A row gone is removed in the next frame.
+                if let Some(list) = self.as_mut().list_mut() {
+                    list.reread_failed(&key, &error);
                 }
             }
         }
     }
 
-    fn remove_row(mut self: Pin<&mut Self>, i: usize) {
-        if self.list.as_ref().is_none_or(|list| i >= list.len()) {
-            return;
-        }
-        // SAFETY: the removal is begun and ended around the change, on the GUI thread.
-        unsafe {
-            self.as_mut()
-                .begin_remove_rows(&QModelIndex::default(), to_i32(i), to_i32(i));
-        }
-        if let Some(list) = self.as_mut().list_mut() {
-            list.remove(i);
-        }
-        unsafe { self.as_mut().end_remove_rows() };
-    }
-
     pub fn core_connection_changed(mut self: Pin<&mut Self>) {
-        if !self.loaded && core_connection(&self.link) == QString::from("ready") {
-            self.as_mut().start_load();
+        if core_connection(&self.link) == QString::from("ready") {
+            let failed = self.list.as_ref().is_some_and(AssetList::has_failed);
+            let again = if failed {
+                {
+                    let mut rust = self.as_mut().rust_mut();
+                    rust.retry_ms = 0;
+                    rust.retry_at = None;
+                }
+                self.as_mut().list_mut().and_then(AssetList::retry)
+            } else {
+                None
+            };
+            match again {
+                Some(ask) => self.as_mut().send_page(ask),
+                None if !self.loaded => self.as_mut().start_load(),
+                None => {}
+            }
         }
         self.after_change();
     }
@@ -828,27 +910,20 @@ impl qobject::AssetListModel {
         if !self.followed.iter().any(|t| *t == topic) {
             return;
         }
-        let action = match kind.to_string().as_str() {
+        // What an event asks (a re-read, a removal, a reload) is done by the timer.
+        match kind.to_string().as_str() {
             "event" => {
                 let data: Value = serde_json::from_str(&data_json.to_string()).unwrap_or_default();
-                self.as_mut()
-                    .list_mut()
-                    .map_or(Action::None, |list| list.apply_event(&topic, &data))
+                if let Some(list) = self.as_mut().list_mut() {
+                    list.apply_event(&topic, &data);
+                }
             }
             "snapshot" | "resync_required" => {
-                let action = self
-                    .as_mut()
-                    .list_mut()
-                    .map_or(Action::None, |list| list.apply_resync(&topic));
-                if action == Action::Reload {
-                    self.as_mut().rust_mut().marked = true;
+                if let Some(list) = self.as_mut().list_mut() {
+                    list.apply_resync(&topic);
                 }
-                action
             }
-            _ => Action::None,
-        };
-        if let Action::Remove(i) = action {
-            self.as_mut().remove_row(i);
+            _ => {}
         }
         self.after_change();
     }
@@ -872,15 +947,19 @@ impl qobject::AssetListModel {
         if range == self.range && size == self.size {
             return;
         }
+        // The rows that came into view, or all in view at a new size, read their `thumb` again
+        // (it asks now), in the next frame.
+        let resized = size != self.size;
+        let old = self.range.clone();
         {
             let mut rust = self.as_mut().rust_mut();
             rust.range = range.clone();
             rust.size = size;
+            rust.thumb_rows
+                .extend(range.filter(|i| resized || !old.contains(i)));
         }
-        // The rows in view read their `thumb` again (it asks now).
-        let end = range.end.min(self.list.as_ref().map_or(0, AssetList::len));
-        if range.start < end {
-            self.thumb_changed_rows(range.start, end - 1);
+        if !self.thumb_rows.is_empty() {
+            self.schedule(FRAME_MS);
         }
     }
 
@@ -914,15 +993,19 @@ impl qobject::AssetListModel {
 
     /// Tells the views which shown rows' `thumb` changed since the last frame, once each.
     fn flush_thumbs(mut self: Pin<&mut Self>) {
-        if self.thumb_dirty.is_empty() {
+        if self.thumb_dirty.is_empty() && self.thumb_rows.is_empty() {
             return;
         }
         let paths = std::mem::take(&mut self.as_mut().rust_mut().thumb_dirty);
-        let rows = self
-            .list
-            .as_ref()
-            .map(|list| list.rows_showing(&paths, self.range.clone()))
-            .unwrap_or_default();
+        let mut rows = std::mem::take(&mut self.as_mut().rust_mut().thumb_rows);
+        let len = self.list.as_ref().map_or(0, AssetList::len);
+        let range = self.range.start..self.range.end.min(len);
+        rows.retain(|&i| i < len);
+        if !paths.is_empty()
+            && let Some(list) = self.list.as_ref()
+        {
+            rows.extend(list.rows_showing(&paths, range));
+        }
         // One signal per run of neighbouring rows.
         let mut run: Option<(usize, usize)> = None;
         for i in rows {
@@ -969,7 +1052,7 @@ impl qobject::AssetListModel {
         if role == THUMB_ROLE {
             return match row.thumb(self.size, self.range.contains(&i)) {
                 ThumbWant::Ask(key) => thumb_client::want_variant(key),
-                ThumbWant::Fixed(value) => json_variant(&value.to_string()),
+                ThumbWant::Fixed(value) => flat_map(&value),
             };
         }
         match row.field(role) {
@@ -978,7 +1061,11 @@ impl qobject::AssetListModel {
             #[allow(clippy::cast_precision_loss)]
             Some(Field::Number(n)) => QVariant::from(&(n as f64)),
             Some(Field::Bool(b)) => QVariant::from(&b),
-            Some(Field::List(l)) => json_variant(&serde_json::to_string(l).unwrap_or_default()),
+            Some(Field::List(l)) => QVariant::from(
+                &l.iter()
+                    .map(|t| QString::from(t.as_str()))
+                    .collect::<QStringList>(),
+            ),
             None => QVariant::default(),
         }
     }

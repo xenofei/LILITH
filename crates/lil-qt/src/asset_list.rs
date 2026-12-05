@@ -10,43 +10,61 @@
 //!   are taken from them, never from the filters. The Inbox passes only a string `state`.
 //! - **Rows** ([`Row`]) are parsed once, from `assets.query`'s `AssetSummary`, `asset.get`'s
 //!   detail (the summary flattened into it) or an `inbox.list` entry. A row is keyed by its asset
-//!   (`<project>/<asset_id>`; an Inbox row by its `import_id`), so one asset is one row whatever
-//!   its `ref` (which names the approved version, and changes when one is sealed). `ref` finds a
-//!   row too ([`AssetList::row_of`]). An Inbox row has `ref` = `import_id`, `asset_id` = the
-//!   entry's name, `untrusted: true` and no marks.
-//! - **Loads.** [`AssetList::start`] asks the first page; the rows held stay until it lands and
-//!   replaces them ([`Change::reset`]). Later pages are appended (a row already listed is updated
-//!   in place, never added twice). One page is out at a time; an answer to any other request (an
-//!   older page, a page of a load that was superseded) is dropped. A reload keeps an **anchor**
-//!   (the selection's `ref`): after the first page it asks the next ones until the anchor is
-//!   listed, the last page is in, or it holds a page more than it held before.
+//!   (`<project>/<asset_id>`, kept on the row; an Inbox row by its `import_id`), so one asset is
+//!   one row whatever its `ref` (which names the approved version, and changes when one is
+//!   sealed). [`AssetList::row_of`] finds a row by a ref the same way: by the asset the ref
+//!   names, whatever version (an Inbox row by its `import_id`); a ref that doesn't parse finds
+//!   none. An Inbox row has `ref` = `import_id`, `asset_id` = the entry's name,
+//!   `untrusted: true` and no marks.
+//! - **Loads** ([`AssetList::start`]) read their pages aside, from the first, while the rows
+//!   shown stay as they are, and swap them in as one reset ([`Change::reset`]) once the anchor
+//!   (the selection's `ref`, by its asset) is listed, the last page is in, a page with a cursor
+//!   added no row, or it has read as many pages as hold the rows shown when it started (rounded
+//!   up to a page, at least one page; one page more when the anchor was among them, so a
+//!   selection that new assets pushed down is still reached). A first load (nothing shown) swaps
+//!   after its first page. Pages the view asks for after that ([`AssetList::ask_more`]) are appended (a row
+//!   already listed is updated in place, never added twice). One page is out at a time; an answer
+//!   to any other request (an older page, a page of a load that was superseded) is dropped. An
+//!   answer that doesn't parse (no list, a list or cursor of the wrong type) is a failed page
+//!   ([`Change::failed`]): the rows stay; a row in a page that doesn't parse is skipped.
 //! - **Events** (P4c-R15), [`AssetList::apply_event`]: on `workspace`, `asset_changed` of a
 //!   listed asset re-reads it through `asset.get`, in place, even when it no longer matches the
-//!   filter (a tile never vanishes while you cull); `trashed` removes it; `moved` reloads
-//!   whatever the project; `created` and `untrashed` reload when the source covers the project
-//!   (a project source its own, every other asset source all); any other change to an asset
-//!   that isn't listed is ignored. The shown collection's `collection` event, `rescan`,
-//!   `git_resumed`, `default_changed` (P4c-R31) and a `snapshot` or `resync_required` of a topic
-//!   followed ([`AssetList::apply_resync`]) reload. For the Inbox, `inbox`'s `new`, `kept` and
-//!   `dismissed` reload (`inbox.list` has no read of one entry), and `asset_changed` and
-//!   `collection` are not its rows.
-//! - **Re-reads** are once a frame at most: [`AssetList::take_rereads`] hands out each asset
-//!   queued since the last frame once, and an asset whose re-read is out is not asked twice; an
-//!   event for it meanwhile asks once more after the answer. A re-read answer older than the row
-//!   (by `updated`) is dropped. `asset.unknown` or `asset.trashed` removes the row
-//!   ([`AssetList::reread_failed`]); any other failure leaves it as it is.
-//! - **Events between a page request and its answer**: an asset named by an event while a page
-//!   is out may be in that page in its state from before the event, so each such asset that the
-//!   page lists is re-read once it lands (at most [`SINCE_ASK_MAX`] of them; past that, the list
-//!   reloads instead).
-//! - **Reloads** wanted by events happen at most once a second ([`RELOAD_MIN_MS`]): never while
-//!   a load's first page is out (one more follows it), so a storm of events, a slow core or a
-//!   `resync_required` loop gives at most one load a second and every load lands. While a reload
-//!   is wanted, the page out (if it isn't a first page) is dropped and no page is appended, so an
-//!   asset seen under its old name is never joined by its new one ([`AssetList::can_fetch_more`]).
+//!   filter (a tile never vanishes while you cull); `trashed` removes it (in the next frame,
+//!   with the others of that frame: [`AssetList::take_removal_runs`]); `moved` reloads whatever
+//!   the project; `created` and `untrashed` reload when the source covers the project (a project
+//!   source its own, every other asset source all); any other change to an asset that isn't
+//!   listed is ignored. The shown collection's `collection` event, `rescan`, `git_resumed`,
+//!   `default_changed` (P4c-R31) and a `snapshot` or `resync_required` of a topic followed
+//!   ([`AssetList::apply_resync`]) reload. For the Inbox, `inbox`'s `new`, `kept` and `dismissed`
+//!   reload (`inbox.list` has no read of one entry), and `asset_changed` and `collection` are not
+//!   its rows.
+//! - **Re-reads** are once a frame at most, at most [`REREAD_MAX_OUT`] out at once (the rest wait
+//!   their turn): [`AssetList::take_rereads`] hands out each asset queued once, and an asset
+//!   whose re-read is out is not asked twice; an event for it meanwhile asks once more after the
+//!   answer. When more than [`REREAD_RELOAD_OVER`] listed assets wait, they are dropped and one
+//!   reload takes their place; while a reload is wanted no re-read is queued (the reload reads
+//!   every listed asset anew). A re-read answer older than the row (by `updated`) is dropped.
+//!   `asset.unknown` or `asset.trashed` removes the row ([`AssetList::reread_failed`]); any other
+//!   failure leaves it as it is.
+//! - **Events during a load or a page**: an asset the source can hold (under a project source,
+//!   one of its project) named by an event while a load reads its pages or a page is out may be
+//!   in those pages in its state from before the event, so each such asset listed once they land
+//!   is re-read (at most [`SINCE_ASK_MAX`] of them; past that, the list reloads instead).
+//! - **Reloads** wanted by events start at most once a second ([`RELOAD_MIN_MS`]) and never while
+//!   a load reads its pages (the next starts after its swap): a storm of events, a slow core or a
+//!   `resync_required` loop gives at most one load a second, every load lands, and the rows
+//!   shown keep the selection throughout. While a reload is wanted, a page appended out is
+//!   dropped and no page is appended, so an asset seen under its old name is never joined by its
+//!   new one ([`AssetList::can_fetch_more`]).
+//! - **The stale mark**: a `snapshot` or `resync_required` marks the list
+//!   ([`AssetList::marked`]) until a load started after it swaps in.
+//! - **Removals** are gathered and applied once a frame, in runs of neighbouring rows, each row
+//!   moved once and the index adjusted once for the whole frame (no rebuild, no allocation per
+//!   row).
 //! - **Facets** come with each load's first page (`facets: true`); after a re-read or a removal
 //!   they are read again ([`AssetList::facets_due`]) at most once a second ([`FACETS_MIN_MS`]),
-//!   with `limit: 1`; that answer's `total` is taken too.
+//!   with `limit: 1`; that answer's `total` is taken too. [`AssetList::facets_version`] changes
+//!   when they do.
 //! - **Thumbnails**: [`Row::thumb`] says what the `thumb` role holds for a size: a row with no
 //!   display file (or an Inbox entry that was refused, so has no copy) shows its kind's icon and
 //!   asks nothing; a row outside the visible range shows pending and asks nothing. A row whose
@@ -56,8 +74,10 @@
 //! Known limit: a page answer and an event reach the app on separate paths. A page computed after
 //! an asset moved, landing before that asset's `moved` event, can list its new name beside the
 //! old one until the event arrives (it then reloads); no answer carries the seq it stands for.
+//! The same holds for the pages of one load that straddle the move: the load isn't dropped for
+//! the event, so both names can show from its swap until the reload that follows it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 use lil_schema::display::media_kind_of;
@@ -71,8 +91,15 @@ pub const PAGE_LIMIT: u32 = 200;
 pub const RELOAD_MIN_MS: u64 = 1000;
 /// The least time between two reads of the facets.
 pub const FACETS_MIN_MS: u64 = 1000;
-/// How many assets named by events while a page is out are re-read when it lands.
+/// How many assets named by events while a load or a page is out are re-read when it lands.
 pub const SINCE_ASK_MAX: usize = 1024;
+/// At most this many `asset.get` re-reads are out at once; the rest wait their turn.
+pub const REREAD_MAX_OUT: usize = 8;
+/// More listed assets than this waiting for a re-read are dropped, and one reload is wanted.
+pub const REREAD_RELOAD_OVER: usize = 100;
+/// This many appended pages in a row that add no row (each with a cursor) end the paging until
+/// the next load.
+pub const EMPTY_PAGES_MAX: u32 = 2;
 /// The tools asked.
 pub const QUERY_TOOL: &str = "assets.query";
 pub const INBOX_TOOL: &str = "inbox.list";
@@ -118,6 +145,17 @@ pub const ROLES: [&str; 28] = [
 /// The index of `thumb` in [`ROLES`].
 pub const THUMB_ROLE: usize = 19;
 
+/// The error a page reports when the core's answer to `tool` can't be read (a protocol fault:
+/// `core.bug`, as the client reports one).
+pub fn bad_answer(tool: &str) -> Value {
+    json!({
+        "code": "core.bug",
+        "category": "bug",
+        "message": format!("The core's answer to {tool} couldn't be read."),
+        "retry": "never",
+    })
+}
+
 /// A browser source (Appendix J "App state": a source key).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
@@ -155,8 +193,8 @@ impl Source {
         }
     }
 
-    /// Whether a new asset of `project` may belong to the source: a project source covers its
-    /// own project, every other asset source every project, the Inbox none.
+    /// Whether an asset of `project` may belong to the source: a project source covers its own
+    /// project, every other asset source every project, the Inbox none.
     pub fn covers(&self, project: &str) -> bool {
         match self {
             Source::Project(p) => p == project,
@@ -193,6 +231,8 @@ pub struct InboxFields {
 /// One row, parsed (module docs). Text fields are empty where the core says `null`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Row {
+    /// The row's identity: `<project>/<asset_id>`, or an Inbox row's `import_id`.
+    pub key: String,
     pub r#ref: String,
     pub project: String,
     pub asset_id: String,
@@ -206,6 +246,7 @@ pub struct Row {
     /// `repair.kind`.
     pub repair_kind: String,
     pub tags: Vec<String>,
+    /// As the core gives it (0 to 5); not clamped here.
     pub rating: u64,
     pub label: String,
     /// The summary's `open_notes`; 0 while the core doesn't give it.
@@ -257,6 +298,7 @@ impl Row {
         let status = text(v, "status");
         let display = v.get("display").unwrap_or(&Value::Null);
         Some(Row {
+            key: format!("{project}/{asset_id}"),
             r#ref,
             project,
             asset_id,
@@ -319,6 +361,7 @@ impl Row {
             _ => String::new(),
         };
         Some(Row {
+            key: import_id.clone(),
             r#ref: import_id,
             asset_id: name.clone(),
             display_path,
@@ -339,12 +382,8 @@ impl Row {
     }
 
     /// The row's identity: `<project>/<asset_id>`, or an Inbox row's `import_id`.
-    pub fn key(&self) -> String {
-        if self.inbox.is_some() {
-            self.r#ref.clone()
-        } else {
-            format!("{}/{}", self.project, self.asset_id)
-        }
+    pub fn key(&self) -> &str {
+        &self.key
     }
 
     /// The value of role `role` ([`ROLES`]); `None` for `thumb` and past the end.
@@ -432,8 +471,7 @@ pub enum ThumbWant {
     Fixed(Value),
 }
 
-/// A thumbnail value that asks nothing, in `Thumbs.request`'s shape: `{state, url: "", px: 0,
-/// mediaKind}`.
+/// The thumbnail value `{state, url, px, mediaKind}` of a state that asks nothing.
 pub fn thumb_value(state: &str, media_kind: &str) -> Value {
     json!({"state": state, "url": "", "px": 0, "mediaKind": media_kind})
 }
@@ -449,46 +487,92 @@ pub struct Ask {
 /// What a page does to the rows ([`AssetList::add_page`]); [`AssetList::commit`] applies it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Change {
-    /// The page replaces every row: wrap `commit` in a model reset.
+    /// The load's pages replace every row: wrap `commit` in a model reset.
     pub reset: bool,
     /// `commit` appends rows `first..=last`: wrap it in a row insert.
     pub insert: Option<(usize, usize)>,
     /// Rows already listed that the page updated in place, already applied.
     pub updated: Vec<usize>,
+    /// The page was the one out but its answer couldn't be read: it failed ([`bad_answer`]), the
+    /// rows stay, and [`AssetList::retry`] asks it again.
+    pub failed: bool,
 }
 
 /// What an event asks of the model ([`AssetList::apply_event`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     None,
-    /// The asset with this key is queued for a re-read in the next frame.
+    /// The asset with this key is queued for a re-read.
     Reread(String),
-    /// Remove this row: wrap [`AssetList::remove`] in a row removal.
-    Remove(usize),
+    /// The asset with this key is removed in the next frame ([`AssetList::take_removal_runs`]).
+    Remove(String),
     /// A reload is wanted ([`AssetList::reload_due`]).
     Reload,
+}
+
+/// What a page out is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageKind {
+    /// A page of the load under way, read aside.
+    Load,
+    /// A page the view asked for, appended.
+    Append,
 }
 
 /// The page out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Out {
     serial: u64,
-    first: bool,
+    kind: PageKind,
+}
+
+/// A load under way: its pages, read aside (module docs, "Loads").
+#[derive(Debug)]
+struct Load {
+    /// The serial of its first page: a stale mark made before it isn't cleared by it.
+    serial0: u64,
+    rows: Vec<Row>,
+    by_key: HashMap<String, usize>,
+    cursor: Option<String>,
+    pages: usize,
+    /// The last page is in.
+    done: bool,
+    /// A page with a cursor added no row.
+    stalled: bool,
+    /// It stops after this many pages.
+    max_pages: usize,
+    /// The asset key it walks to.
+    anchor: Option<String>,
+    total: u64,
+    facets: Option<Value>,
+}
+
+impl Load {
+    fn finished(&self) -> bool {
+        self.pages > 0
+            && (self.done
+                || self.stalled
+                || self.pages >= self.max_pages
+                || self
+                    .anchor
+                    .as_ref()
+                    .is_some_and(|a| self.by_key.contains_key(a)))
+    }
 }
 
 /// A page parsed and not yet applied.
 #[derive(Debug)]
 enum Staged {
-    Reset(Vec<Row>),
+    Reset(Box<Load>),
     Append(Vec<Row>),
 }
 
-/// The anchor a load keeps listed (module docs, "Loads").
-#[derive(Debug, Clone)]
-struct Anchor {
-    key: String,
-    /// Stop once this many rows are listed.
-    bound: usize,
+/// A page's answer, read.
+struct Parsed {
+    rows: Vec<Row>,
+    next: Option<String>,
+    total: Option<u64>,
+    facets: Option<Value>,
 }
 
 /// One browser source's rows (module docs).
@@ -498,35 +582,45 @@ pub struct AssetList {
     filters: Value,
     sort: Value,
     rows: Vec<Row>,
+    /// Each listed key's row (stale from `index_from` during a removal batch).
     by_key: HashMap<String, usize>,
-    by_ref: HashMap<String, usize>,
     serial: u64,
     out: Option<Out>,
-    /// The page that failed, waiting for [`AssetList::retry`]: whether it was a first page.
-    failed: Option<bool>,
-    /// A load's first page isn't in yet.
-    loading: bool,
-    /// A first page has landed since the list was made.
+    /// The page that failed, waiting for [`AssetList::retry`].
+    failed: Option<PageKind>,
+    load: Option<Load>,
+    /// A load has swapped in since the list was made.
     committed: bool,
     cursor: Option<String>,
     done: bool,
+    /// Appended pages in a row that added no row.
+    empty_pages: u32,
     staged: Option<Staged>,
-    anchor: Option<Anchor>,
     reload_wanted: bool,
     last_load_ms: Option<u64>,
+    /// The serial when a `snapshot` or `resync_required` came, until a later load swaps in.
+    stale_mark: Option<u64>,
     total: u64,
     facets: Option<Value>,
+    facets_version: u64,
     facets_dirty: bool,
     facets_out: Option<u64>,
     last_facets_ms: Option<u64>,
-    /// Assets named by events while a page is out, and whether more came than it holds.
+    /// Assets named by events while a load or a page is out, and whether more came than it holds.
     since_ask: HashSet<String>,
     since_overflow: bool,
-    /// Re-reads queued for the next frame, in order, and the set of them.
-    rereads: Vec<String>,
+    /// Re-reads waiting, in order, and the set of them.
+    rereads: VecDeque<String>,
     queued: HashSet<String>,
     /// Re-reads out, and whether an event asked once more meanwhile.
     rereads_out: HashMap<String, bool>,
+    /// Keys to remove in the next frame.
+    doomed: HashSet<String>,
+    /// A removal batch: logical rows from `gap_at` on are `gap` places further in `rows`.
+    gap_at: usize,
+    gap: usize,
+    /// The first row whose `by_key` entry the batch left stale.
+    index_from: Option<usize>,
     forgets: Vec<String>,
 }
 
@@ -557,28 +651,33 @@ impl AssetList {
             sort,
             rows: Vec::new(),
             by_key: HashMap::new(),
-            by_ref: HashMap::new(),
             serial: 0,
             out: None,
             failed: None,
-            loading: false,
+            load: None,
             committed: false,
             cursor: None,
             done: false,
+            empty_pages: 0,
             staged: None,
-            anchor: None,
             reload_wanted: false,
             last_load_ms: None,
+            stale_mark: None,
             total: 0,
             facets: None,
+            facets_version: 0,
             facets_dirty: false,
             facets_out: None,
             last_facets_ms: None,
             since_ask: HashSet::new(),
             since_overflow: false,
-            rereads: Vec::new(),
+            rereads: VecDeque::new(),
             queued: HashSet::new(),
             rereads_out: HashMap::new(),
+            doomed: HashSet::new(),
+            gap_at: 0,
+            gap: 0,
+            index_from: None,
             forgets: Vec::new(),
         }
     }
@@ -587,28 +686,38 @@ impl AssetList {
         &self.source
     }
 
+    /// The rows shown (outside a removal batch).
     pub fn rows(&self) -> &[Row] {
         &self.rows
     }
 
     pub fn len(&self) -> usize {
-        self.rows.len()
+        self.rows.len() - self.gap
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.len() == 0
     }
 
+    /// Row `i` as shown, during a removal batch too.
     pub fn row(&self, i: usize) -> Option<&Row> {
-        self.rows.get(i)
+        if i >= self.len() {
+            return None;
+        }
+        let at = if i < self.gap_at { i } else { i + self.gap };
+        self.rows.get(at)
     }
 
-    /// The row whose `ref` is `r`.
+    /// The row of the asset ref `r` names, whatever version it names (an Inbox row: the one whose
+    /// `import_id` is `r`); none for a ref that doesn't parse.
     pub fn row_of(&self, r: &str) -> Option<usize> {
-        self.by_ref.get(r).copied()
+        if self.source == Source::Inbox {
+            return self.by_key.get(r).copied();
+        }
+        self.by_key.get(&key_of_ref(r)?).copied()
     }
 
-    /// `assets.query`'s `total` (the Inbox: the rows listed).
+    /// `assets.query`'s `total`, less the rows removed since (the Inbox: the rows listed).
     pub fn total(&self) -> u64 {
         self.total
     }
@@ -618,19 +727,52 @@ impl AssetList {
         self.facets.as_ref()
     }
 
-    /// A load's first page isn't in yet.
-    pub fn loading(&self) -> bool {
-        self.loading
+    /// Changes each time the facets do.
+    pub fn facets_version(&self) -> u64 {
+        self.facets_version
     }
 
-    /// A first page has landed.
+    /// A load is reading its pages.
+    pub fn loading(&self) -> bool {
+        self.load.is_some()
+    }
+
+    /// A load has swapped in.
     pub fn committed(&self) -> bool {
         self.committed
+    }
+
+    /// A `snapshot` or `resync_required` came and no load started after it has swapped in.
+    pub fn marked(&self) -> bool {
+        self.stale_mark.is_some()
     }
 
     /// The serial of the page out, if one is.
     pub fn page_out(&self) -> Option<u64> {
         self.out.map(|o| o.serial)
+    }
+
+    /// A page failed and waits for [`AssetList::retry`].
+    pub fn has_failed(&self) -> bool {
+        self.failed.is_some()
+    }
+
+    /// The tool a page asks: `inbox.list` for the Inbox, `assets.query` for the rest.
+    pub fn tool(&self) -> &'static str {
+        if self.source == Source::Inbox {
+            INBOX_TOOL
+        } else {
+            QUERY_TOOL
+        }
+    }
+
+    /// The asset key `r` (a ref, or an Inbox row's `import_id`) names.
+    fn key_of(&self, r: &str) -> Option<String> {
+        if self.source == Source::Inbox {
+            Some(r.to_string())
+        } else {
+            key_of_ref(r)
+        }
     }
 
     /// The tool and arguments of the page after `cursor` (the first without one), without
@@ -667,61 +809,56 @@ impl AssetList {
         if let Some(c) = cursor {
             args.insert("cursor".into(), json!(c));
         }
-        let tool = if self.source == Source::Inbox {
-            INBOX_TOOL
-        } else {
-            QUERY_TOOL
-        };
-        (tool.to_string(), Value::Object(args))
+        (self.tool().to_string(), Value::Object(args))
     }
 
-    fn ask(&mut self, first: bool) -> Ask {
+    fn ask(&mut self, kind: PageKind) -> Ask {
         self.serial += 1;
         self.out = Some(Out {
             serial: self.serial,
-            first,
+            kind,
         });
-        let cursor = if first { None } else { self.cursor.clone() };
+        let (first, cursor) = match (kind, &self.load) {
+            (PageKind::Load, Some(load)) => (load.pages == 0, load.cursor.clone()),
+            _ => (false, self.cursor.clone()),
+        };
         let (_, mut args) = self.page_request(cursor.as_deref());
-        if first && self.source != Source::Inbox {
-            args["facets"] = json!(true);
+        // A load's first page brings the facets.
+        if first
+            && self.source != Source::Inbox
+            && let Some(map) = args.as_object_mut()
+        {
+            map.insert("facets".into(), json!(true));
         }
         Ask {
             serial: self.serial,
-            tool: if self.source == Source::Inbox {
-                INBOX_TOOL
-            } else {
-                QUERY_TOOL
-            },
+            tool: self.tool(),
             args,
         }
     }
 
-    /// Starts a load at `now_ms`: its first page, which supersedes any page out. The rows held
-    /// stay until it lands. `anchor` is the `ref` the load keeps listed (module docs).
+    /// Starts a load at `now_ms`: its first page, which supersedes any page out and any load under
+    /// way. The rows shown stay until it swaps in. `anchor` is the `ref` it walks to (module
+    /// docs, "Loads").
     pub fn start(&mut self, now_ms: u64, anchor: Option<&str>) -> Ask {
-        self.anchor = anchor.filter(|a| !a.is_empty()).and_then(|a| {
-            let held = self.rows.len();
-            let page = PAGE_LIMIT as usize;
-            match self.by_ref.get(a) {
-                Some(&i) => Some(Anchor {
-                    key: self.rows[i].key(),
-                    bound: held.max(i + 1) + page,
-                }),
-                None => {
-                    let key = if self.source == Source::Inbox {
-                        Some(a.to_string())
-                    } else {
-                        key_of_ref(a)
-                    };
-                    key.map(|key| Anchor {
-                        key,
-                        bound: held + page,
-                    })
-                }
-            }
+        let anchor = anchor
+            .filter(|a| !a.is_empty())
+            .and_then(|a| self.key_of(a));
+        let anchor_shown = anchor.as_ref().is_some_and(|k| self.by_key.contains_key(k));
+        let max_pages = self.len().div_ceil(PAGE_LIMIT as usize).max(1) + usize::from(anchor_shown);
+        self.load = Some(Load {
+            serial0: self.serial + 1,
+            rows: Vec::new(),
+            by_key: HashMap::new(),
+            cursor: None,
+            pages: 0,
+            done: false,
+            stalled: false,
+            max_pages,
+            anchor,
+            total: 0,
+            facets: None,
         });
-        self.loading = true;
         self.failed = None;
         self.reload_wanted = false;
         self.last_load_ms = Some(now_ms);
@@ -732,14 +869,16 @@ impl AssetList {
         self.facets_out = None;
         self.facets_dirty = false;
         self.last_facets_ms = Some(now_ms);
-        self.ask(true)
+        self.ask(PageKind::Load)
     }
 
-    /// Whether a reload wanted by events may start at `now_ms`: one is wanted, no load's first
-    /// page is out, and the last load started at least [`RELOAD_MIN_MS`] ago. The caller then
-    /// calls [`AssetList::start`].
+    /// Whether a reload wanted by events may start at `now_ms`: one is wanted, no load is under
+    /// way, and the last load started at least [`RELOAD_MIN_MS`] ago. The caller then calls
+    /// [`AssetList::start`].
     pub fn reload_due(&self, now_ms: u64) -> bool {
-        self.reload_wanted && !self.loading && reload_ok(self.last_load_ms, now_ms, RELOAD_MIN_MS)
+        self.reload_wanted
+            && self.load.is_none()
+            && reload_ok(self.last_load_ms, now_ms, RELOAD_MIN_MS)
     }
 
     /// Whether a reload is wanted and not yet started.
@@ -747,20 +886,25 @@ impl AssetList {
         self.reload_wanted
     }
 
-    fn want_reload(&mut self) -> Action {
+    /// Wants a reload: it starts once [`AssetList::reload_due`] says so, after the load under way
+    /// if one is.
+    pub fn want_reload(&mut self) -> Action {
         self.reload_wanted = true;
         // A page of the old state is of no use now, and could join an asset's new name to its
-        // old one (module docs, "Reloads").
-        if self.out.is_some_and(|o| !o.first) {
+        // old one (module docs, "Reloads"). A load under way goes on.
+        if self.out.is_some_and(|o| o.kind == PageKind::Append) {
             self.out = None;
         }
+        // The reload reads every listed asset anew.
+        self.rereads.clear();
+        self.queued.clear();
         Action::Reload
     }
 
     /// Whether the user may ask the next page now.
     pub fn can_fetch_more(&self) -> bool {
         self.committed
-            && !self.loading
+            && self.load.is_none()
             && self.out.is_none()
             && self.failed.is_none()
             && !self.reload_wanted
@@ -768,52 +912,67 @@ impl AssetList {
             && self.cursor.is_some()
     }
 
-    /// The next page, if [`AssetList::can_fetch_more`].
+    /// The next page to append, if [`AssetList::can_fetch_more`].
     pub fn ask_more(&mut self) -> Option<Ask> {
-        self.can_fetch_more().then(|| self.ask(false))
+        self.can_fetch_more().then(|| self.ask(PageKind::Append))
     }
 
-    /// Whether the load still looks for its anchor: the caller then asks [`AssetList::ask_more`].
-    pub fn wants_more(&self) -> bool {
-        self.anchor.is_some() && self.can_fetch_more()
+    /// The load's next page, once its last one landed and it hasn't swapped in.
+    pub fn load_more(&mut self) -> Option<Ask> {
+        let going = self.load.is_some() && self.out.is_none() && self.failed.is_none();
+        going.then(|| self.ask(PageKind::Load))
     }
 
-    /// The page `serial` failed: `Some(first)` when it was the page out. It is asked again by
-    /// [`AssetList::retry`].
+    /// The page `serial` failed: `Some(of a load)` when it was the page out. It is asked again
+    /// by [`AssetList::retry`].
     pub fn page_failed(&mut self, serial: u64) -> Option<bool> {
         let out = self.out.filter(|o| o.serial == serial)?;
         self.out = None;
-        self.failed = Some(out.first);
-        Some(out.first)
+        self.failed = Some(out.kind);
+        Some(out.kind == PageKind::Load)
     }
 
     /// Asks again the page that failed.
     pub fn retry(&mut self) -> Option<Ask> {
         match self.failed.take()? {
-            true => Some(self.ask(true)),
-            false if !self.reload_wanted && !self.done && self.cursor.is_some() => {
-                Some(self.ask(false))
+            PageKind::Load if self.load.is_some() => Some(self.ask(PageKind::Load)),
+            PageKind::Append
+                if self.load.is_none()
+                    && !self.reload_wanted
+                    && !self.done
+                    && self.cursor.is_some() =>
+            {
+                Some(self.ask(PageKind::Append))
             }
-            false => None,
+            _ => None,
         }
     }
 
-    /// The answer (`structured`) to page `serial`. An answer to anything but the page out changes
-    /// nothing. Rows already listed are updated in place now; the rest waits for
-    /// [`AssetList::commit`].
-    pub fn add_page(&mut self, serial: u64, result: &Value) -> Change {
-        let Some(out) = self.out.filter(|o| o.serial == serial) else {
-            return Change::default();
-        };
-        self.out = None;
-        self.failed = None;
+    /// A page's answer, or `None` when it doesn't parse (module docs, "Loads").
+    fn parse(&self, result: &Value) -> Option<Parsed> {
         let inbox = self.source == Source::Inbox;
-        let list = result
-            .get(if inbox { "entries" } else { "assets" })
-            .and_then(Value::as_array);
-        let parsed: Vec<Row> = list
-            .into_iter()
-            .flatten()
+        let answer = result.as_object()?;
+        let list = answer
+            .get(if inbox { "entries" } else { "assets" })?
+            .as_array()?;
+        let next = match answer.get("next_cursor") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(c)) => Some(c.clone()),
+            Some(_) => return None,
+        };
+        let total = match answer.get("total") {
+            None | Some(Value::Null) => None,
+            Some(t) => Some(t.as_u64()?),
+        };
+        let facets = answer.get("facets").filter(|f| f.is_object()).map(|f| {
+            let mut f = f.clone();
+            if let Some(map) = f.as_object_mut() {
+                map.insert("tags_more".into(), json!(flag(result, "tags_more")));
+            }
+            f
+        });
+        let rows = list
+            .iter()
             .filter_map(|v| {
                 if inbox {
                     Row::from_inbox(v)
@@ -822,42 +981,82 @@ impl AssetList {
                 }
             })
             .collect();
-        self.cursor = result
-            .get("next_cursor")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        self.done = self.cursor.is_none();
-        if !inbox {
-            self.total = number(result, "total");
-            if out.first {
-                self.facets = result.get("facets").filter(|f| f.is_object()).map(|f| {
-                    let mut f = f.clone();
-                    f["tags_more"] = json!(flag(result, "tags_more"));
-                    f
-                });
-            }
-        }
-        let mut seen = HashSet::new();
-        if out.first {
-            let rows: Vec<Row> = parsed
-                .into_iter()
-                .filter(|r| seen.insert(r.key()))
-                .collect();
-            self.loading = false;
-            self.staged = Some(Staged::Reset(rows));
+        Some(Parsed {
+            rows,
+            next,
+            total,
+            facets,
+        })
+    }
+
+    /// The answer (`structured`) to page `serial`. An answer to anything but the page out changes
+    /// nothing. A load's page is read aside, and the load swaps in through
+    /// [`AssetList::commit`] once it is finished; an appended page's rows already listed are
+    /// updated in place now, and the rest wait for `commit`.
+    pub fn add_page(&mut self, serial: u64, result: &Value) -> Change {
+        let Some(out) = self.out.filter(|o| o.serial == serial) else {
+            return Change::default();
+        };
+        self.out = None;
+        let Some(page) = self.parse(result) else {
+            self.failed = Some(out.kind);
             return Change {
-                reset: true,
+                failed: true,
                 ..Change::default()
             };
+        };
+        self.failed = None;
+        match out.kind {
+            PageKind::Load => self.add_load_page(page),
+            PageKind::Append => self.add_appended_page(page),
+        }
+    }
+
+    fn add_load_page(&mut self, page: Parsed) -> Change {
+        let Some(load) = self.load.as_mut() else {
+            return Change::default();
+        };
+        if load.pages == 0 {
+            load.facets = page.facets;
+        }
+        if let Some(total) = page.total {
+            load.total = total;
+        }
+        load.pages += 1;
+        let before = load.rows.len();
+        for row in page.rows {
+            if !load.by_key.contains_key(&row.key) {
+                load.by_key.insert(row.key.clone(), load.rows.len());
+                load.rows.push(row);
+            }
+        }
+        load.done = page.next.is_none();
+        load.stalled = !load.done && load.rows.len() == before;
+        load.cursor = page.next;
+        if !load.finished() {
+            return Change::default();
+        }
+        self.staged = self.load.take().map(|load| Staged::Reset(Box::new(load)));
+        Change {
+            reset: true,
+            ..Change::default()
+        }
+    }
+
+    fn add_appended_page(&mut self, page: Parsed) -> Change {
+        if self.source != Source::Inbox
+            && let Some(total) = page.total
+        {
+            self.total = total;
         }
         let mut change = Change::default();
         let mut fresh = Vec::new();
-        for row in parsed {
-            let key = row.key();
-            if !seen.insert(key.clone()) {
+        let mut seen = HashSet::new();
+        for row in page.rows {
+            if !seen.insert(row.key.clone()) {
                 continue;
             }
-            match self.by_key.get(&key).copied() {
+            match self.by_key.get(&row.key).copied() {
                 Some(i) => {
                     if self.replace(i, row) {
                         change.updated.push(i);
@@ -866,45 +1065,34 @@ impl AssetList {
                 None => fresh.push(row),
             }
         }
+        if fresh.is_empty() && page.next.is_some() {
+            self.empty_pages += 1;
+            if self.empty_pages >= EMPTY_PAGES_MAX {
+                self.done = true;
+            }
+        } else {
+            self.empty_pages = 0;
+        }
+        if page.next.is_none() {
+            self.done = true;
+        }
+        self.cursor = page.next;
         if !fresh.is_empty() {
-            let first = self.rows.len();
+            let first = self.len();
             change.insert = Some((first, first + fresh.len() - 1));
         }
         self.staged = Some(Staged::Append(fresh));
         change
     }
 
-    /// Applies the page [`AssetList::add_page`] staged, then re-reads what events named while it
-    /// was out and settles the anchor. Call it after every `add_page`.
+    /// Applies what [`AssetList::add_page`] staged (a load's swap, or an appended page), then,
+    /// once nothing is out, re-reads what events named meanwhile. Call it after every `add_page`.
     pub fn commit(&mut self) {
         match self.staged.take() {
-            Some(Staged::Reset(rows)) => {
-                let old: HashMap<&str, &str> = self
-                    .rows
-                    .iter()
-                    .filter(|r| !r.display_sha256.is_empty())
-                    .map(|r| (r.display_path.as_str(), r.display_sha256.as_str()))
-                    .collect();
-                for r in &rows {
-                    if old
-                        .get(r.display_path.as_str())
-                        .is_some_and(|sha| !r.display_sha256.is_empty() && *sha != r.display_sha256)
-                    {
-                        self.forgets.push(r.display_path.clone());
-                    }
-                }
-                self.rows = rows;
-                self.reindex();
-                self.committed = true;
-                if self.source == Source::Inbox {
-                    self.total = self.rows.len() as u64;
-                }
-            }
+            Some(Staged::Reset(load)) => self.swap_in(*load),
             Some(Staged::Append(rows)) => {
                 for row in rows {
-                    let at = self.rows.len();
-                    self.by_key.insert(row.key(), at);
-                    self.by_ref.insert(row.r#ref.clone(), at);
+                    self.by_key.insert(row.key.clone(), self.rows.len());
                     self.rows.push(row);
                 }
                 if self.source == Source::Inbox {
@@ -913,7 +1101,7 @@ impl AssetList {
             }
             None => {}
         }
-        if self.out.is_none() {
+        if self.out.is_none() && self.load.is_none() {
             let named = std::mem::take(&mut self.since_ask);
             for key in named {
                 if self.by_key.contains_key(&key) {
@@ -924,22 +1112,45 @@ impl AssetList {
                 self.want_reload();
             }
         }
-        if let Some(anchor) = &self.anchor
-            && (self.by_key.contains_key(&anchor.key)
-                || self.done
-                || self.rows.len() >= anchor.bound
-                || self.reload_wanted)
-        {
-            self.anchor = None;
-        }
     }
 
-    fn reindex(&mut self) {
-        self.by_key.clear();
-        self.by_ref.clear();
-        for (i, r) in self.rows.iter().enumerate() {
-            self.by_key.insert(r.key(), i);
-            self.by_ref.insert(r.r#ref.clone(), i);
+    /// A finished load replaces the rows shown.
+    fn swap_in(&mut self, load: Load) {
+        let old: HashMap<&str, &str> = self
+            .rows
+            .iter()
+            .filter(|r| !r.display_sha256.is_empty())
+            .map(|r| (r.display_path.as_str(), r.display_sha256.as_str()))
+            .collect();
+        let changed: Vec<String> = load
+            .rows
+            .iter()
+            .filter(|r| {
+                old.get(r.display_path.as_str())
+                    .is_some_and(|sha| !r.display_sha256.is_empty() && *sha != r.display_sha256)
+            })
+            .map(|r| r.display_path.clone())
+            .collect();
+        self.forgets.extend(changed);
+        self.rows = load.rows;
+        self.by_key = load.by_key;
+        self.committed = true;
+        self.cursor = load.cursor;
+        self.done = load.done;
+        self.empty_pages = u32::from(load.stalled);
+        self.total = if self.source == Source::Inbox {
+            self.rows.len() as u64
+        } else {
+            load.total
+        };
+        if let Some(facets) = load.facets {
+            self.facets = Some(facets);
+            self.facets_version += 1;
+        }
+        // The rows those named are gone; events during the load are re-read (`since_ask`).
+        self.doomed.clear();
+        if self.stale_mark.is_some_and(|mark| load.serial0 > mark) {
+            self.stale_mark = None;
         }
     }
 
@@ -957,32 +1168,88 @@ impl AssetList {
         {
             self.forgets.push(row.display_path.clone());
         }
-        if old.r#ref != row.r#ref {
-            self.by_ref.remove(&old.r#ref);
-            self.by_ref.insert(row.r#ref.clone(), i);
-        }
         self.rows[i] = row;
         true
     }
 
-    /// Removes row `i`; wrap it in a row removal.
-    pub fn remove(&mut self, i: usize) {
-        if i >= self.rows.len() {
+    /// Whether rows wait to be removed in the next frame.
+    pub fn has_removals(&self) -> bool {
+        !self.doomed.is_empty()
+    }
+
+    /// The rows waiting to be removed, as runs `(first, last)` of neighbouring rows, ascending,
+    /// each in the rows as they stand once the runs before it are removed: call
+    /// [`AssetList::remove_run`] for each in order (each wrapped in a row removal), then
+    /// [`AssetList::end_removals`].
+    pub fn take_removal_runs(&mut self) -> Vec<(usize, usize)> {
+        let by_key = &self.by_key;
+        let mut at: Vec<usize> = self
+            .doomed
+            .drain()
+            .filter_map(|k| by_key.get(&k).copied())
+            .collect();
+        at.sort_unstable();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for i in at {
+            match runs.last_mut() {
+                Some((_, last)) if *last + 1 == i => *last = i,
+                _ => runs.push((i, i)),
+            }
+        }
+        let mut removed = 0;
+        for run in &mut runs {
+            let n = run.1 - run.0 + 1;
+            run.0 -= removed;
+            run.1 -= removed;
+            removed += n;
+        }
+        runs
+    }
+
+    /// Removes rows `first..=last` of a removal batch ([`AssetList::take_removal_runs`]): the rows
+    /// before them are moved once, into place.
+    pub fn remove_run(&mut self, first: usize, last: usize) {
+        if first > last || last >= self.len() || first < self.gap_at {
             return;
         }
-        self.rows.remove(i);
-        self.reindex();
-        self.total = self.total.saturating_sub(1);
+        let write = self.gap_at;
+        let read = write + self.gap;
+        if self.gap > 0 {
+            for k in 0..first - write {
+                self.rows.swap(write + k, read + k);
+            }
+        }
+        let start = read + (first - write);
+        let n = last - first + 1;
+        for p in start..start + n {
+            self.by_key.remove(&self.rows[p].key);
+        }
+        self.gap_at = first;
+        self.gap += n;
+        self.index_from = Some(self.index_from.map_or(first, |f| f.min(first)));
+        self.total = self.total.saturating_sub(n as u64);
         self.facets_dirty = true;
     }
 
-    fn queue_reread(&mut self, key: String) -> Action {
-        if let Some(again) = self.rereads_out.get_mut(&key) {
-            *again = true;
-        } else if self.queued.insert(key.clone()) {
-            self.rereads.push(key.clone());
+    /// Ends a removal batch: the rest of the rows move once, and the index is set right from the
+    /// first row removed on.
+    pub fn end_removals(&mut self) {
+        if self.gap > 0 {
+            let (write, read, n) = (self.gap_at, self.gap_at + self.gap, self.rows.len());
+            for k in 0..n - read {
+                self.rows.swap(write + k, read + k);
+            }
+            self.rows.truncate(n - self.gap);
         }
-        Action::Reread(key)
+        self.gap = 0;
+        self.gap_at = 0;
+        if let Some(from) = self.index_from.take() {
+            for i in from..self.rows.len() {
+                if let Some(at) = self.by_key.get_mut(&self.rows[i].key) {
+                    *at = i;
+                }
+            }
+        }
     }
 
     /// An event of `topic` (its `data`), by P4c-R15 (module docs, "Events").
@@ -1000,24 +1267,26 @@ impl AssetList {
                         return Action::None;
                     };
                     let key = format!("{project}/{asset_id}");
-                    if self.out.is_some() {
-                        if self.since_ask.len() < SINCE_ASK_MAX {
+                    if (self.out.is_some() || self.load.is_some()) && self.source.covers(project) {
+                        if self.since_ask.contains(&key) || self.since_ask.len() < SINCE_ASK_MAX {
                             self.since_ask.insert(key.clone());
                         } else {
                             self.since_overflow = true;
                         }
                     }
-                    let listed = self.by_key.get(&key).copied();
+                    let listed = self.by_key.contains_key(&key) && !self.doomed.contains(&key);
                     match change {
-                        "trashed" => listed.map_or(Action::None, Action::Remove),
+                        "trashed" if listed => {
+                            self.doomed.insert(key.clone());
+                            Action::Remove(key)
+                        }
+                        "trashed" => Action::None,
                         "moved" => self.want_reload(),
                         "created" | "untrashed" if self.source.covers(project) => {
                             self.want_reload()
                         }
-                        _ => match listed {
-                            Some(_) => self.queue_reread(key),
-                            None => Action::None,
-                        },
+                        _ if listed => self.queue_reread(key),
+                        _ => Action::None,
                     }
                 }
                 "collection" => match (&self.source, event.get("id").and_then(Value::as_str)) {
@@ -1035,32 +1304,56 @@ impl AssetList {
         }
     }
 
-    /// A `snapshot` or `resync_required` of `topic`: a topic the source follows reloads.
+    /// A `snapshot` or `resync_required` of `topic`: a topic the source follows marks the list
+    /// stale and reloads.
     pub fn apply_resync(&mut self, topic: &str) -> Action {
         if self.source.topics().contains(&topic) {
+            self.stale_mark = Some(self.serial);
             self.want_reload()
         } else {
             Action::None
         }
     }
 
-    /// The assets to re-read this frame, each once (module docs, "Re-reads"); they count as out
-    /// until [`AssetList::apply_reread`] or [`AssetList::reread_failed`].
+    fn queue_reread(&mut self, key: String) -> Action {
+        if self.reload_wanted {
+            return Action::None;
+        }
+        if let Some(again) = self.rereads_out.get_mut(&key) {
+            *again = true;
+            return Action::Reread(key);
+        }
+        if self.queued.insert(key.clone()) {
+            self.rereads.push_back(key.clone());
+            if self.rereads.len() > REREAD_RELOAD_OVER {
+                return self.want_reload();
+            }
+        }
+        Action::Reread(key)
+    }
+
+    /// The assets to re-read now, each once, at most [`REREAD_MAX_OUT`] out at once (module docs,
+    /// "Re-reads"); they count as out until [`AssetList::apply_reread`] or
+    /// [`AssetList::reread_failed`].
     pub fn take_rereads(&mut self) -> Vec<String> {
-        self.queued.clear();
-        let keys: Vec<String> = std::mem::take(&mut self.rereads)
-            .into_iter()
-            .filter(|k| self.by_key.contains_key(k))
-            .collect();
-        for k in &keys {
-            self.rereads_out.insert(k.clone(), false);
+        let room = REREAD_MAX_OUT.saturating_sub(self.rereads_out.len());
+        let mut keys = Vec::new();
+        while keys.len() < room {
+            let Some(key) = self.rereads.pop_front() else {
+                break;
+            };
+            self.queued.remove(&key);
+            if self.by_key.contains_key(&key) && !self.doomed.contains(&key) {
+                self.rereads_out.insert(key.clone(), false);
+                keys.push(key);
+            }
         }
         keys
     }
 
-    /// Whether re-reads are queued for the next frame.
+    /// Whether re-reads wait and may be sent now.
     pub fn has_rereads(&self) -> bool {
-        !self.rereads.is_empty()
+        !self.rereads.is_empty() && self.rereads_out.len() < REREAD_MAX_OUT
     }
 
     /// `asset.get`'s arguments for the asset `key`.
@@ -1078,31 +1371,34 @@ impl AssetList {
     }
 
     /// `asset.get`'s answer (`structured`) for the asset `r`: the row updated in place, unless it
-    /// isn't listed any more or the answer is older than it.
+    /// isn't listed any more, is to be removed, or the answer is older than it.
     pub fn apply_reread(&mut self, r: &str, asset: &Value) -> Option<usize> {
         self.reread_done(r);
         let row = Row::from_summary(asset)?;
+        if row.key != r || self.doomed.contains(r) {
+            return None;
+        }
         let i = *self.by_key.get(r)?;
-        if row.key() != r || !self.replace(i, row) {
+        if !self.replace(i, row) {
             return None;
         }
         self.facets_dirty = true;
         Some(i)
     }
 
-    /// `asset.get` for the asset `r` failed with `error` (an `ErrorBody`): the row to remove for
-    /// `asset.unknown` or `asset.trashed` (wrap [`AssetList::remove`] in a row removal).
-    pub fn reread_failed(&mut self, r: &str, error: &Value) -> Option<usize> {
+    /// `asset.get` for the asset `r` failed with `error` (an `ErrorBody`): whether its row is now
+    /// to be removed (`asset.unknown` or `asset.trashed`), in the next frame.
+    pub fn reread_failed(&mut self, r: &str, error: &Value) -> bool {
         let gone = matches!(
             error.get("code").and_then(Value::as_str),
             Some("asset.unknown" | "asset.trashed")
         );
         if gone {
             self.rereads_out.remove(r);
-            return self.by_key.get(r).copied();
+            return self.by_key.contains_key(r) && self.doomed.insert(r.to_string());
         }
         self.reread_done(r);
-        None
+        false
     }
 
     /// The display paths whose files changed in place, for `thumb_client::forget`.
@@ -1116,7 +1412,7 @@ impl AssetList {
         let due = self.source != Source::Inbox
             && self.facets_dirty
             && self.facets_out.is_none()
-            && !self.loading
+            && self.load.is_none()
             && self.committed
             && reload_ok(self.last_facets_ms, now_ms, FACETS_MIN_MS);
         if due {
@@ -1131,8 +1427,10 @@ impl AssetList {
         self.facets_out = Some(self.serial);
         self.facets_dirty = false;
         let (_, mut args) = self.page_request(None);
-        args["facets"] = json!(true);
-        args["limit"] = json!(1);
+        if let Some(map) = args.as_object_mut() {
+            map.insert("facets".into(), json!(true));
+            map.insert("limit".into(), json!(1));
+        }
         Ask {
             serial: self.serial,
             tool: QUERY_TOOL,
@@ -1148,10 +1446,15 @@ impl AssetList {
         self.facets_out = None;
         if let Some(f) = result.get("facets").filter(|f| f.is_object()) {
             let mut f = f.clone();
-            f["tags_more"] = json!(flag(result, "tags_more"));
+            if let Some(map) = f.as_object_mut() {
+                map.insert("tags_more".into(), json!(flag(result, "tags_more")));
+            }
             self.facets = Some(f);
+            self.facets_version += 1;
         }
-        self.total = number(result, "total");
+        if let Some(total) = result.get("total").and_then(Value::as_u64) {
+            self.total = total;
+        }
         true
     }
 
@@ -1162,15 +1465,15 @@ impl AssetList {
         }
     }
 
-    /// When something is next due after `now_ms`, if anything: a frame later for queued re-reads,
-    /// the reload's and the facets' times.
+    /// When something is next due after `now_ms`, if anything: a frame later for removals and
+    /// re-reads waiting, the reload's and the facets' times.
     pub fn next_due(&self, now_ms: u64, frame_ms: u64) -> Option<u64> {
         let mut due: Option<u64> = None;
         let mut at = |t: u64| due = Some(due.map_or(t, |d| d.min(t)));
-        if self.has_rereads() {
+        if self.has_rereads() || self.has_removals() {
             at(now_ms + frame_ms);
         }
-        if self.reload_wanted && !self.loading {
+        if self.reload_wanted && self.load.is_none() {
             at(self
                 .last_load_ms
                 .map_or(now_ms, |t| t + RELOAD_MIN_MS)
@@ -1179,7 +1482,7 @@ impl AssetList {
         if self.source != Source::Inbox
             && self.facets_dirty
             && self.facets_out.is_none()
-            && !self.loading
+            && self.load.is_none()
             && self.committed
         {
             at(self
@@ -1241,6 +1544,16 @@ mod tests {
             .collect()
     }
 
+    /// The frame's removals, as the bridge applies them; the runs removed.
+    fn flush(list: &mut AssetList) -> Vec<(usize, usize)> {
+        let runs = list.take_removal_runs();
+        for &(first, last) in &runs {
+            list.remove_run(first, last);
+        }
+        list.end_removals();
+        runs
+    }
+
     /// `project:p`, loaded with three pages of two rows: a0 a1 | b0 b1 | c0 c1.
     fn three_pages() -> AssetList {
         let mut list = AssetList::new(Source::Project("p".into()), json!({}), Value::Null);
@@ -1251,6 +1564,19 @@ mod tests {
         let ask = list.ask_more().expect("page 3");
         land(&mut list, &ask, &page(named("c", 0..2), None, 6));
         assert_eq!(list.len(), 6);
+        list
+    }
+
+    /// `source`, loaded with `n` rows `r0…` of project `p` in one page, a cursor after them.
+    fn held(source: Source, n: usize) -> AssetList {
+        let mut list = AssetList::new(source, json!({}), Value::Null);
+        let ask = list.start(0, None);
+        land(
+            &mut list,
+            &ask,
+            &page(named("r", 0..n), Some("more"), n as u64 + 1),
+        );
+        assert_eq!(list.len(), n);
         list
     }
 
@@ -1337,6 +1663,25 @@ mod tests {
         assert_eq!(list.row_of(&format!("{WS}/q/aa")), Some(1));
     }
 
+    /// M-12: what the core guarantees isn't clamped here: a rating past 5 shows as given.
+    #[test]
+    fn a_rating_passes_through_as_the_core_gives_it() {
+        let mut asset = summary("p", "a");
+        asset["rating"] = json!(99);
+        assert_eq!(Row::from_summary(&asset).expect("row").rating, 99);
+    }
+
+    /// M19: an asset a load's page lists twice is one row.
+    #[test]
+    fn a_first_page_that_lists_an_asset_twice_gives_one_row() {
+        let mut list = AssetList::new(Source::All, json!({}), Value::Null);
+        let ask = list.start(0, None);
+        let rows = vec![summary("p", "a"), summary("p", "b"), summary("p", "a")];
+        assert!(land(&mut list, &ask, &page(rows, None, 2)).reset);
+        assert_eq!(ids(&list), ["a", "b"], "one row an asset");
+        assert_eq!(list.row_of(&format!("{WS}/p/b")), Some(1));
+    }
+
     #[test]
     fn a_listed_assets_changes_are_reread_in_place_even_when_no_longer_matching() {
         for change in [
@@ -1371,8 +1716,53 @@ mod tests {
             assert!(row.deprecated);
             assert_eq!(row.open_notes, 2);
             assert_eq!(list.row_of(&format!("{WS}/p/b1@1.0.0")), Some(3));
-            assert_eq!(list.row_of(&format!("{WS}/p/b1")), None);
+            // The ref from before the seal still finds its asset.
+            assert_eq!(list.row_of(&format!("{WS}/p/b1")), Some(3));
             assert_eq!(list.len(), 6);
+        }
+    }
+
+    /// I-1: a seal changes the row's `ref`; the selection, held as the old ref, still finds it,
+    /// after a re-read and after a reload. A ref that doesn't parse finds nothing.
+    #[test]
+    fn a_seal_keeps_the_row_found_by_the_old_ref() {
+        let old = format!("{WS}/p/b1");
+        let new = format!("{WS}/p/b1@1.0.0");
+        let mut sealed = summary("p", "b1");
+        sealed["ref"] = json!(new);
+        sealed["approved_version"] = json!("1.0.0");
+        sealed["updated"] = json!("2026-12-02T00:00:00Z");
+        // By a re-read.
+        let mut list = three_pages();
+        list.apply_event("workspace", &changed("p", "b1", "version_sealed"));
+        assert_eq!(list.take_rereads(), ["p/b1"]);
+        assert_eq!(list.apply_reread("p/b1", &sealed), Some(3));
+        assert_eq!(
+            list.row_of(&old),
+            Some(3),
+            "the old ref finds the asset's row"
+        );
+        assert_eq!(list.row(3).expect("row").r#ref, new);
+        assert_eq!(list.row_of(&format!("{WS}/p/b1@0.9.0#notes")), Some(3));
+        // By a resync's reload, anchored on the old ref.
+        let mut list = three_pages();
+        list.apply_resync("workspace");
+        let ask = list.start(1000, Some(&old));
+        let mut rows = named("a", 0..2);
+        rows.extend([summary("p", "b0"), sealed.clone(), summary("p", "c0")]);
+        assert!(land(&mut list, &ask, &page(rows, Some("k"), 6)).reset);
+        assert_eq!(list.row_of(&old), Some(3));
+        assert_eq!(list.row(3).expect("row").r#ref, new);
+        // Not a ref: nothing.
+        for bad in [
+            "p/b1",
+            "b1",
+            "",
+            "lil://ws/p",
+            "lil://ws/p/b1/x",
+            "lil://ws//b1",
+        ] {
+            assert_eq!(list.row_of(bad), None, "{bad}");
         }
     }
 
@@ -1381,15 +1771,67 @@ mod tests {
         let mut list = three_pages();
         assert_eq!(
             list.apply_event("workspace", &changed("p", "b0", "trashed")),
-            Action::Remove(2)
+            Action::Remove("p/b0".into())
         );
-        list.remove(2);
+        assert!(list.has_removals());
+        assert_eq!(list.len(), 6, "in the next frame");
+        assert_eq!(flush(&mut list), [(2, 2)]);
         assert_eq!(ids(&list), ["a0", "a1", "b1", "c0", "c1"]);
         assert_eq!(list.row_of(&format!("{WS}/p/c1")), Some(4));
+        assert_eq!(list.total(), 5);
         assert_eq!(
             list.apply_event("workspace", &changed("p", "zz", "trashed")),
             Action::None
         );
+    }
+
+    /// I-3: one frame's removals move each row once and set the index once, in runs.
+    #[test]
+    fn a_frames_removals_go_in_runs_and_keep_the_order_and_the_index() {
+        let mut list = three_pages();
+        for id in ["a1", "b0", "c1", "a0"] {
+            list.apply_event("workspace", &changed("p", id, "trashed"));
+        }
+        // a0 a1 b0 are neighbours: one run; c1, three rows on, is another (at 5 - 3).
+        assert_eq!(flush(&mut list), [(0, 2), (2, 2)]);
+        assert_eq!(ids(&list), ["b1", "c0"]);
+        assert_eq!(list.row_of(&format!("{WS}/p/c0")), Some(1));
+        assert_eq!(list.row_of(&format!("{WS}/p/a0")), None);
+        assert!(!list.has_removals());
+
+        let n = 50_000;
+        let mut list = held(Source::Project("p".into()), n);
+        let started = std::time::Instant::now();
+        for i in (0..n).step_by(50) {
+            list.apply_event("workspace", &changed("p", &format!("r{i}"), "trashed"));
+        }
+        let runs = list.take_removal_runs();
+        assert_eq!(runs.len(), 1000);
+        for (k, &(first, last)) in runs.iter().enumerate() {
+            // During the batch, rows read as they stand once the runs before are removed.
+            assert_eq!(
+                list.row(first).expect("row").asset_id,
+                format!("r{}", first + k)
+            );
+            list.remove_run(first, last);
+        }
+        list.end_removals();
+        eprintln!(
+            "AFTER: 1000 trashed of {n} rows took {:?}",
+            started.elapsed()
+        );
+        let want: Vec<String> = (0..n)
+            .filter(|i| i % 50 != 0)
+            .map(|i| format!("r{i}"))
+            .collect();
+        assert_eq!(ids(&list), want, "the rows and their order");
+        for (i, id) in want.iter().enumerate() {
+            assert_eq!(list.row_of(&format!("{WS}/p/{id}")), Some(i), "{id}");
+        }
+        for i in (0..n).step_by(50) {
+            assert_eq!(list.row_of(&format!("{WS}/p/r{i}")), None);
+        }
+        assert_eq!(list.total(), (n as u64 + 1) - 1000);
     }
 
     #[test]
@@ -1398,24 +1840,32 @@ mod tests {
             let mut list = three_pages();
             list.apply_event("workspace", &changed("p", "c0", "status"));
             assert_eq!(list.take_rereads(), ["p/c0"]);
-            assert_eq!(
-                list.reread_failed("p/c0", &json!({"code": code})),
-                Some(4),
-                "{code}"
-            );
-            list.remove(4);
+            assert!(list.reread_failed("p/c0", &json!({"code": code})), "{code}");
+            assert_eq!(flush(&mut list), [(4, 4)]);
             assert_eq!(list.len(), 5);
         }
         // Any other failure leaves the row, and asks nothing more.
         let mut list = three_pages();
         list.apply_event("workspace", &changed("p", "c0", "status"));
         list.take_rereads();
-        assert_eq!(
-            list.reread_failed("p/c0", &json!({"code": "store.io"})),
-            None
-        );
+        assert!(!list.reread_failed("p/c0", &json!({"code": "store.io"})));
         assert!(!list.has_rereads());
+        assert!(!list.has_removals());
         assert_eq!(list.len(), 6);
+    }
+
+    /// M23: a row to be removed, or removed, is not re-read.
+    #[test]
+    fn rows_removed_or_to_be_removed_are_not_reread() {
+        let mut list = three_pages();
+        list.apply_event("workspace", &changed("p", "a0", "status"));
+        list.apply_event("workspace", &changed("p", "b0", "status"));
+        list.apply_event("workspace", &changed("p", "a0", "trashed"));
+        assert_eq!(list.take_rereads(), ["p/b0"], "a0 is to be removed");
+        list.apply_event("workspace", &changed("p", "c0", "status"));
+        list.apply_event("workspace", &changed("p", "c0", "trashed"));
+        flush(&mut list);
+        assert!(list.take_rereads().is_empty(), "c0 is removed");
     }
 
     #[test]
@@ -1442,6 +1892,43 @@ mod tests {
         }
         assert!(!list.reload_wanted());
         assert!(list.take_rereads().is_empty());
+    }
+
+    /// M-3: events of assets the source can't hold, during a page, aren't kept to re-read: a
+    /// project source isn't sent reloading by another project's storm.
+    #[test]
+    fn events_of_another_project_during_a_page_are_not_kept() {
+        for (source, reloads) in [
+            (Source::Project("p".into()), false),
+            (Source::All, true),
+            (Source::Collection("c_1".into()), true),
+        ] {
+            let mut list = held(source.clone(), 2);
+            let more = list.ask_more().expect("page 2");
+            for i in 0..=SINCE_ASK_MAX {
+                list.apply_event("workspace", &changed("q", &format!("x{i}"), "status"));
+            }
+            land(&mut list, &more, &page(named("b", 0..2), None, 4));
+            assert_eq!(list.reload_wanted(), reloads, "{source:?}");
+        }
+    }
+
+    /// M22: more assets named during a page than are kept: a reload instead.
+    #[test]
+    fn too_many_assets_named_during_a_page_reload_instead() {
+        let mut list = held(Source::Project("p".into()), 2);
+        let more = list.ask_more().expect("page 2");
+        for i in 0..SINCE_ASK_MAX {
+            list.apply_event("workspace", &changed("p", &format!("x{i}"), "status"));
+        }
+        land(&mut list, &more, &page(named("b", 0..2), Some("k"), 4));
+        assert!(!list.reload_wanted(), "as many as are kept");
+        let more = list.ask_more().expect("page 3");
+        for i in 0..=SINCE_ASK_MAX {
+            list.apply_event("workspace", &changed("p", &format!("x{i}"), "status"));
+        }
+        land(&mut list, &more, &page(named("c", 0..2), None, 4));
+        assert!(list.reload_wanted(), "one more than are kept");
     }
 
     #[test]
@@ -1522,55 +2009,201 @@ mod tests {
         assert!(list.reload_due(1000));
         // The selection is b1, on the old list's second page.
         let ask = list.start(1000, Some(&format!("{WS}/p/b1")));
-        assert_eq!(list.len(), 6, "the rows stay until the first page lands");
+        assert_eq!(
+            list.len(),
+            6,
+            "the rows stay while the load reads its pages"
+        );
         // The rebuilt index lists one more asset before it.
         let mut first = named("a", 0..2);
         first.insert(0, summary("p", "a0new"));
         let change = land(&mut list, &ask, &page(first, Some("c1"), 7));
-        assert!(change.reset);
-        assert!(list.wants_more(), "b1 isn't listed yet");
-        let ask = list.ask_more().expect("page 2");
+        assert_eq!(change, Change::default(), "b1 isn't read yet");
+        assert_eq!(ids(&list), ["a0", "a1", "b0", "b1", "c0", "c1"]);
+        assert_eq!(list.row_of(&format!("{WS}/p/b1")), Some(3));
+        let ask = list.load_more().expect("page 2");
         // Page 2 overlaps page 1 by one row: it isn't added twice.
-        land(
+        let change = land(
             &mut list,
             &ask,
-            &page(vec![summary("p", "a1"), summary("p", "b0")], Some("c2"), 7),
+            &page(
+                vec![summary("p", "a1"), summary("p", "b0"), summary("p", "b1")],
+                Some("c2"),
+                7,
+            ),
         );
-        assert!(list.wants_more());
-        let ask = list.ask_more().expect("page 3");
-        land(
-            &mut list,
-            &ask,
-            &page(vec![summary("p", "b1"), summary("p", "c0")], Some("c3"), 7),
-        );
-        assert!(!list.wants_more(), "the anchor is listed");
+        assert!(change.reset, "the anchor is read: one reset");
+        assert!(list.load_more().is_none());
+        assert_eq!(ids(&list), ["a0new", "a0", "a1", "b0", "b1"]);
         assert_eq!(list.row_of(&format!("{WS}/p/b1")), Some(4));
-        let keys: HashSet<String> = list.rows().iter().map(Row::key).collect();
+        let keys: HashSet<&str> = list.rows().iter().map(Row::key).collect();
         assert_eq!(keys.len(), list.len(), "one row an asset");
     }
 
     #[test]
     fn reload_keeps_the_anchor_ref() {
         let mut list = three_pages();
-        // An anchor not listed any more stops at a page more than was held.
+        // An anchor not listed any more stops at the pages that held the rows shown: one.
         let ask = list.start(0, Some(&format!("{WS}/p/gone")));
-        land(&mut list, &ask, &page(named("a", 0..200), Some("k1"), 1000));
-        assert!(list.wants_more());
-        let ask = list.ask_more().expect("page 2");
-        land(&mut list, &ask, &page(named("b", 0..200), Some("k2"), 1000));
-        assert!(!list.wants_more(), "206 held: the bound is reached");
+        assert!(land(&mut list, &ask, &page(named("a", 0..200), Some("k1"), 1000)).reset);
+        assert!(list.load_more().is_none());
         // An anchor found on the first page asks nothing more.
         let ask = list.start(0, Some(&format!("{WS}/p/a1")));
-        land(&mut list, &ask, &page(named("a", 0..200), Some("k1"), 1000));
-        assert!(!list.wants_more());
+        assert!(land(&mut list, &ask, &page(named("a", 0..200), Some("k1"), 1000)).reset);
         assert_eq!(list.row_of(&format!("{WS}/p/a1")), Some(1));
-        // The anchor is found by its asset, whatever version its ref names now.
-        let ask = list.start(0, Some(&format!("{WS}/p/b7@1.0.0")));
-        land(&mut list, &ask, &page(named("a", 0..200), Some("k1"), 1000));
-        assert!(list.wants_more());
+        // An anchor shown, pushed down by new assets, is read one page past the rows shown; it is
+        // found by its asset, whatever version its ref names now.
+        let ask = list.start(0, Some(&format!("{WS}/p/a150@1.0.0")));
+        assert_eq!(
+            land(&mut list, &ask, &page(named("b", 0..200), Some("k1"), 1000)),
+            Change::default()
+        );
+        let ask = list.load_more().expect("page 2");
+        assert!(
+            land(
+                &mut list,
+                &ask,
+                &page(named("a", 140..160), Some("k2"), 1000)
+            )
+            .reset
+        );
+        assert_eq!(list.row_of(&format!("{WS}/p/a150@2.0.0")), Some(210));
+    }
+
+    /// M-2: a reload reads as many pages as held the rows shown, whatever the anchor: six reloads
+    /// for an anchor that is gone keep the same number of rows.
+    #[test]
+    fn reloads_read_no_more_rows_than_were_shown() {
+        let mut list = held(Source::Project("p".into()), 200);
+        let anchor = format!("{WS}/p/gone");
+        let mut shown = Vec::new();
+        for n in 0..6 {
+            let mut ask = list.start(10_000 * n, Some(&anchor));
+            loop {
+                let cursor = ask
+                    .args
+                    .get("cursor")
+                    .and_then(Value::as_str)
+                    .unwrap_or("0");
+                let at: usize = cursor.parse().expect("cursor");
+                let rows = named("r", at..at + 200);
+                let next = (at + 200).to_string();
+                if land(&mut list, &ask, &page(rows, Some(&next), 100_000)).reset {
+                    break;
+                }
+                ask = list.load_more().expect("the next page");
+            }
+            shown.push(list.len());
+        }
+        assert_eq!(shown, [200; 6]);
+        // An anchor shown, then gone: one page more, once.
+        let mut list = held(Source::Project("p".into()), 200);
+        let anchor = format!("{WS}/p/r10");
+        let mut shown = Vec::new();
+        for n in 0..6 {
+            let mut ask = list.start(10_000 * n, Some(&anchor));
+            loop {
+                let cursor = ask
+                    .args
+                    .get("cursor")
+                    .and_then(Value::as_str)
+                    .unwrap_or("0");
+                let at: usize = cursor.parse().expect("cursor");
+                let rows = named("s", at..at + 200);
+                let next = (at + 200).to_string();
+                if land(&mut list, &ask, &page(rows, Some(&next), 100_000)).reset {
+                    break;
+                }
+                ask = list.load_more().expect("the next page");
+            }
+            shown.push(list.len());
+        }
+        assert_eq!(shown, [400; 6]);
+    }
+
+    /// M-10: a page with a cursor that adds no row ends a load; for appended pages, a second
+    /// in a row ends the paging until the next load.
+    #[test]
+    fn pages_that_add_no_row_end_the_paging() {
+        let mut list = held(Source::Project("p".into()), 1000);
+        let ask = list.start(5000, Some(&format!("{WS}/p/gone")));
+        assert!(land(&mut list, &ask, &page(vec![], Some("k1"), 1000)).reset);
+        assert!(list.load_more().is_none(), "one empty page ends the load");
+        assert!(list.is_empty());
+        // The view may ask once more; a second empty page in a row ends it.
+        let ask = list.ask_more().expect("one more page");
+        assert_eq!(ask.args["cursor"], json!("k1"));
+        land(&mut list, &ask, &page(vec![], Some("k2"), 1000));
+        assert!(!list.can_fetch_more(), "two empty pages in a row");
+        // Appended pages: one empty page is skipped, a page with rows starts the count again.
+        let mut list = held(Source::Project("p".into()), 2);
         let ask = list.ask_more().expect("page 2");
-        land(&mut list, &ask, &page(named("b", 0..10), Some("k2"), 1000));
-        assert!(!list.wants_more());
+        land(&mut list, &ask, &page(named("r", 0..2), Some("k2"), 10));
+        let ask = list.ask_more().expect("page 3");
+        land(&mut list, &ask, &page(named("b", 0..2), Some("k3"), 10));
+        let ask = list.ask_more().expect("page 4");
+        land(&mut list, &ask, &page(vec![], Some("k4"), 10));
+        let ask = list.ask_more().expect("page 5");
+        land(&mut list, &ask, &page(vec![], Some("k5"), 10));
+        assert!(list.ask_more().is_none());
+        assert_eq!(list.len(), 4);
+    }
+
+    /// M-7: an answer that doesn't parse is a failed page; a row that doesn't parse is skipped.
+    #[test]
+    fn a_page_that_does_not_parse_fails_and_a_bad_row_is_skipped() {
+        for bad in [
+            json!({"assets": "x", "next_cursor": null, "total": 1}),
+            json!({"next_cursor": null, "total": 1}),
+            json!({"assets": [], "next_cursor": 5}),
+            json!({"assets": [], "next_cursor": null, "total": "many"}),
+            json!(["not", "an", "object"]),
+            Value::Null,
+        ] {
+            // An appended page.
+            let mut list = held(Source::Project("p".into()), 3);
+            let more = list.ask_more().expect("page 2");
+            let change = land(&mut list, &more, &bad);
+            assert!(change.failed, "{bad}");
+            assert_eq!(list.len(), 3, "the rows stay: {bad}");
+            assert!(list.has_failed());
+            assert!(!list.can_fetch_more());
+            let again = list.retry().expect("asked again");
+            assert_eq!(again.args["cursor"], json!("more"));
+            // A load's page.
+            let mut list = held(Source::Project("p".into()), 3);
+            let ask = list.start(5000, None);
+            let change = land(&mut list, &ask, &bad);
+            assert_eq!(
+                change,
+                Change {
+                    failed: true,
+                    ..Change::default()
+                },
+                "{bad}"
+            );
+            assert_eq!(list.len(), 3, "the rows stay: {bad}");
+            assert!(list.loading());
+            let again = list.retry().expect("the first page again");
+            assert_eq!(again.args["facets"], json!(true));
+        }
+        // The Inbox's list is `entries`.
+        let mut list = AssetList::new(Source::Inbox, json!({}), Value::Null);
+        let ask = list.start(0, None);
+        assert!(land(&mut list, &ask, &page(vec![], None, 0)).failed);
+        // A row that doesn't parse is skipped; the page lands.
+        let mut list = AssetList::new(Source::All, json!({}), Value::Null);
+        let ask = list.start(0, None);
+        let rows = vec![
+            summary("p", "a"),
+            json!({"ref": 5, "project": "p", "asset_id": "x"}),
+            json!("a row"),
+            summary("p", "b"),
+        ];
+        let change = land(&mut list, &ask, &page(rows, None, 2));
+        assert!(change.reset && !change.failed);
+        assert_eq!(ids(&list), ["a", "b"]);
+        assert_eq!(bad_answer("assets.query")["code"], json!("core.bug"));
     }
 
     #[test]
@@ -1599,6 +2232,67 @@ mod tests {
         old["rating"] = json!(5);
         assert_eq!(list.apply_reread("p/b0", &old), None);
         assert_eq!(list.rows()[2].rating, 0);
+    }
+
+    /// I-4: at most REREAD_MAX_OUT re-reads out; the rest wait their turn.
+    #[test]
+    fn at_most_eight_rereads_are_out_at_once() {
+        let mut list = held(Source::Project("p".into()), 50);
+        for i in 0..20 {
+            list.apply_event("workspace", &changed("p", &format!("r{i}"), "status"));
+        }
+        let out = list.take_rereads();
+        assert_eq!(out.len(), REREAD_MAX_OUT);
+        assert_eq!(out[0], "p/r0", "in the order asked");
+        assert!(!list.has_rereads(), "the rest wait");
+        assert!(list.take_rereads().is_empty());
+        list.apply_reread("p/r0", &summary("p", "r0"));
+        assert!(list.reread_failed("p/r1", &json!({"code": "asset.unknown"})));
+        assert!(!list.reread_failed("p/r2", &json!({"code": "store.io"})));
+        assert_eq!(list.take_rereads(), ["p/r8", "p/r9", "p/r10"]);
+        assert!(!list.reload_wanted());
+    }
+
+    /// I-4: more than REREAD_RELOAD_OVER listed assets waiting: one reload instead; and a storm
+    /// of 5,000 events gives at most eight re-reads out and one reload.
+    #[test]
+    fn too_many_rereads_waiting_reload_instead() {
+        let mut list = held(Source::Project("p".into()), 300);
+        for i in 0..REREAD_RELOAD_OVER {
+            assert_eq!(
+                list.apply_event("workspace", &changed("p", &format!("r{i}"), "status")),
+                Action::Reread(format!("p/r{i}"))
+            );
+        }
+        assert!(!list.reload_wanted(), "as many as may wait");
+        assert_eq!(
+            list.apply_event("workspace", &changed("p", "r200", "status")),
+            Action::Reload
+        );
+        assert!(
+            list.take_rereads().is_empty(),
+            "the waiting ones are dropped"
+        );
+        assert_eq!(
+            list.apply_event("workspace", &changed("p", "r201", "status")),
+            Action::None,
+            "none queued while the reload is wanted"
+        );
+
+        let mut list = held(Source::Project("p".into()), 5000);
+        let (mut out, mut reloads) = (0, 0);
+        for i in 0..5000 {
+            let action = list.apply_event("workspace", &changed("p", &format!("r{i}"), "mark"));
+            reloads += usize::from(action == Action::Reload);
+            if i % 10 == 9 {
+                out += list.take_rereads().len();
+            }
+        }
+        assert!(out <= REREAD_MAX_OUT, "{out} re-reads out");
+        assert_eq!(reloads, 1);
+        assert!(list.reload_due(1000));
+        list.start(1000, None);
+        assert!(!list.reload_wanted());
     }
 
     #[test]
@@ -1657,19 +2351,19 @@ mod tests {
         got.sort();
         // The trashed one is re-read too: its answer (asset.trashed) removes it.
         assert_eq!(got, ["p/b0", "p/b1"]);
-        assert_eq!(
-            list.reread_failed("p/b1", &json!({"code": "asset.trashed"})),
-            Some(3)
-        );
-        // The same during a reload's first page.
+        assert!(list.reread_failed("p/b1", &json!({"code": "asset.trashed"})));
+        assert_eq!(flush(&mut list), [(3, 3)]);
+        // The same during a reload's pages.
         let reload = list.start(5000, None);
         list.apply_event("workspace", &changed("p", "a0", "mark"));
         land(&mut list, &reload, &page(named("a", 0..2), None, 2));
         assert_eq!(list.take_rereads(), ["p/a0"]);
     }
 
+    /// M-11: an appended page asked before an asset moved, landing after the `moved` event, is
+    /// dropped, and no page is appended until the reload.
     #[test]
-    fn a_moved_asset_never_shows_twice() {
+    fn a_page_out_when_an_asset_moves_is_dropped_until_the_reload() {
         // `old` moved to `q/new`; the page out was asked before the event.
         let mut list = AssetList::new(Source::All, json!({}), Value::Null);
         let ask = list.start(0, None);
@@ -1699,7 +2393,41 @@ mod tests {
             &page(vec![summary("p", "x"), summary("q", "new")], None, 2),
         );
         assert_eq!(ids(&list), ["x", "new"]);
-        assert!(!list.wants_more(), "the last page is in");
+        assert!(list.load_more().is_none(), "the last page is in");
+    }
+
+    /// M-11, the known window (module docs): a page computed after a move that lands before the
+    /// `moved` event shows the asset under both names until the event, then one reload.
+    #[test]
+    fn a_page_computed_after_a_move_shows_both_names_until_the_event() {
+        let mut list = AssetList::new(Source::All, json!({}), Value::Null);
+        let ask = list.start(0, None);
+        land(
+            &mut list,
+            &ask,
+            &page(vec![summary("p", "old"), summary("p", "x")], Some("c1"), 3),
+        );
+        let more = list.ask_more().expect("page 2");
+        // `old` moves to `q/new`; the page is computed after it and lands before the event.
+        land(&mut list, &more, &page(vec![summary("q", "new")], None, 2));
+        assert_eq!(
+            ids(&list),
+            ["old", "x", "new"],
+            "both names, until the event"
+        );
+        assert_eq!(
+            list.apply_event("workspace", &changed("q", "new", "moved")),
+            Action::Reload
+        );
+        assert!(list.reload_due(1000));
+        let reload = list.start(1000, None);
+        land(
+            &mut list,
+            &reload,
+            &page(vec![summary("p", "x"), summary("q", "new")], None, 2),
+        );
+        assert_eq!(ids(&list), ["x", "new"]);
+        assert!(!list.reload_wanted(), "one reload");
     }
 
     #[test]
@@ -1724,6 +2452,90 @@ mod tests {
         assert_eq!(list.next_due(6100, 16), None);
     }
 
+    /// I-2: a `created` every 100 ms for 20 s, 5,000 rows shown, the selection at row 4,000:
+    /// after every tick the selection is listed and at least 4,001 rows are, each reload resets
+    /// once, and reloads start at most once a second.
+    #[test]
+    fn a_steady_flow_of_events_keeps_the_selection_listed() {
+        fn answer(server: &[String], ask: &Ask) -> Value {
+            let at: usize = ask
+                .args
+                .get("cursor")
+                .and_then(Value::as_str)
+                .unwrap_or("0")
+                .parse()
+                .expect("cursor");
+            let end = (at + PAGE_LIMIT as usize).min(server.len());
+            let rows = server[at..end].iter().map(|id| summary("p", id)).collect();
+            let next = (end < server.len()).then(|| end.to_string());
+            page(rows, next.as_deref(), server.len() as u64)
+        }
+        let mut server: Vec<String> = (0..5000).map(|i| format!("a{i:05}")).collect();
+        let mut list = AssetList::new(Source::Project("p".into()), json!({}), Value::Null);
+        let mut ask = list.start(0, None);
+        loop {
+            land(&mut list, &ask, &answer(&server, &ask));
+            match list.ask_more() {
+                Some(next) => ask = next,
+                None => break,
+            }
+        }
+        assert_eq!(list.len(), 5000);
+        let anchor = list.row(4000).expect("row 4000").r#ref.clone();
+        let mut pending: Option<(u64, Ask)> = None;
+        let (mut starts, mut resets): (Vec<u64>, Vec<u32>) = (Vec::new(), Vec::new());
+        let mut t = 10_000;
+        while t <= 30_000 {
+            if t % 100 == 0 {
+                let id = format!("n{t}");
+                server.push(id.clone());
+                list.apply_event("workspace", &changed("p", &id, "created"));
+            }
+            if let Some((_, ask)) = pending.take_if(|(due, _)| *due <= t) {
+                if land(&mut list, &ask, &answer(&server, &ask)).reset {
+                    *resets.last_mut().expect("a reload") += 1;
+                }
+                pending = list.load_more().map(|a| (t + 50, a));
+            }
+            if pending.is_none() && list.reload_due(t) {
+                if let Some(last) = starts.last() {
+                    assert!(t >= last + RELOAD_MIN_MS, "reloads {last} and {t}");
+                }
+                starts.push(t);
+                resets.push(0);
+                pending = Some((t + 50, list.start(t, Some(&anchor))));
+            }
+            assert!(
+                list.row_of(&anchor).is_some(),
+                "the selection is listed at {t}"
+            );
+            assert!(list.len() > 4000, "{} rows at {t}", list.len());
+            t += 10;
+        }
+        assert!(starts.len() >= 10, "{} reloads", starts.len());
+        assert!(resets.iter().all(|&r| r <= 1), "{resets:?}");
+        assert!(
+            resets[..resets.len() - 1].iter().all(|&r| r == 1),
+            "{resets:?}"
+        );
+    }
+
+    /// M-1: a snapshot or resync_required marks the list until a load started after it lands.
+    #[test]
+    fn the_stale_mark_is_cleared_only_by_a_load_started_after_it() {
+        let mut list = three_pages();
+        assert!(!list.marked());
+        let before = list.start(1000, None);
+        list.apply_resync("workspace");
+        assert!(list.marked());
+        land(&mut list, &before, &page(named("a", 0..2), None, 2));
+        assert!(list.marked(), "its answer may be from before the resync");
+        assert!(list.reload_due(2000));
+        let after = list.start(2000, None);
+        land(&mut list, &after, &page(named("a", 0..2), None, 2));
+        assert!(!list.marked());
+    }
+
     #[test]
     fn facets_are_reread_at_most_once_a_second() {
         let mut list = three_pages();
@@ -1737,11 +2549,13 @@ mod tests {
         assert_eq!(ask.args["limit"], json!(1));
         // More changes: due again only a second after the last read.
         list.apply_event("workspace", &changed("p", "a1", "trashed"));
-        list.remove(1);
+        flush(&mut list);
         assert!(!list.facets_due(5100), "the last read is out");
+        let version = list.facets_version();
         let mut answer = page(vec![], None, 4);
         answer["facets"]["status"] = json!([{"value": "draft", "count": 4}]);
         assert!(list.add_facets(ask.serial, &answer));
+        assert_eq!(list.facets_version(), version + 1);
         assert_eq!(list.total(), 4);
         assert_eq!(
             list.facets().expect("facets")["status"][0]["count"],
@@ -1846,6 +2660,26 @@ mod tests {
         assert_eq!(list.apply_resync("inbox"), Action::Reload);
         assert!(!list.facets_due(10_000));
         assert_eq!(list.row_of("in_fedcba9876543210"), Some(1));
+    }
+
+    /// M20: `asset_changed` isn't the Inbox's: not even `moved` reloads it.
+    #[test]
+    fn the_inbox_takes_no_asset_changed() {
+        let mut list = AssetList::new(Source::Inbox, json!({}), Value::Null);
+        let ask = list.start(0, None);
+        land(
+            &mut list,
+            &ask,
+            &json!({"entries": [], "next_cursor": null}),
+        );
+        for change in ["moved", "created", "status", "trashed"] {
+            assert_eq!(
+                list.apply_event("workspace", &changed("p", "a", change)),
+                Action::None,
+                "{change}"
+            );
+        }
+        assert!(!list.reload_wanted());
     }
 
     #[test]
