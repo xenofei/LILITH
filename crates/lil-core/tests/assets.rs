@@ -6598,3 +6598,73 @@ async fn a_retried_restore_never_seals_below_the_approved_version() {
     assert_eq!(open_runs(&m), std::slice::from_ref(&leftover), "{m}");
     fx.shutdown().await;
 }
+
+/// A leftover is adopted when the asset has no approved version yet: the fixture's legacy
+/// `prop_signal_lamp` (a sealed `v1.0.0/`, no `approved_version`). A restore of 1.0.0 whose
+/// Record stage fails leaves its run open with a sealed, unrecorded `v1.1.0/`; the retry adopts
+/// that run and signs it off as 1.1.0 instead of making a new run as 1.2.0.
+#[tokio::test] // spec: CORE-177, CORE-033, CORE-038
+async fn a_leftover_is_adopted_when_nothing_is_approved_yet() {
+    const LAMP: &str = "prop_signal_lamp";
+    let lamp = json!({"project": "sketchbook", "asset_id": LAMP, "version": "1.0.0"});
+    let fp = lil_core::store::FailPoints::none();
+    let fx = Fx::build_with(|_| {}, |_| Arc::new(SystemProbe), fp.clone());
+    assert!(fx.manifest(LAMP)["approved_version"].is_null());
+    // After the first seal, a stray `v1.1.0/` key in `hashes`: the Record stage's edit refuses
+    // it, and the restore's run is left open with its sealed `v1.1.0/`.
+    let manifest = manifest_file(&fx.ws, LAMP);
+    let armed = std::sync::atomic::AtomicBool::new(true);
+    fp.on(
+        "store.after_seal",
+        Box::new(move || {
+            if armed.swap(false, Ordering::SeqCst) {
+                let mut m = read_json(&manifest);
+                m["hashes"]["v1.1.0/stray.png"] = json!(format!("sha256:{}", "0".repeat(64)));
+                write_file(
+                    &manifest,
+                    serde_json::to_string_pretty(&m).unwrap().as_bytes(),
+                );
+            }
+            Ok(())
+        }),
+    );
+    let e = fx.err("asset.restore_version", lamp.clone()).await;
+    assert_eq!(e.code, "store.hash_conflict", "{e:?}");
+    edit_manifest(&fx.ws, LAMP, |m| {
+        m["hashes"]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("v1.1.0/stray.png");
+    });
+    let m = fx.manifest(LAMP);
+    assert!(m["approved_version"].is_null(), "{m}");
+    let leftover = the_restored_run(&m);
+    assert_eq!(run_of(&m, &leftover)["status"], "open", "{m}");
+    assert_eq!(run_of(&m, &leftover)["target_version"], "1.1.0", "{m}");
+
+    let r = fx.ok("asset.restore_version", lamp).await;
+    assert_eq!(r["version"], "1.1.0", "{r}");
+    let m = fx.manifest(LAMP);
+    assert_eq!(m["approved_version"], "1.1.0", "{m}");
+    assert_eq!(
+        the_restored_run(&m),
+        leftover,
+        "one restored run, the leftover: {m}"
+    );
+    let run = run_of(&m, &leftover);
+    assert_eq!(run["status"], "selected", "{run}");
+    assert_eq!(run["signed_off"]["version"], "1.1.0", "{run}");
+    fx.shutdown().await;
+}
+
+/// The id of the one run of `m` restored from 1.0.0.
+fn the_restored_run(m: &Value) -> String {
+    let restored: Vec<&Value> = m["candidate_runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["restored_from"] == "1.0.0")
+        .collect();
+    assert_eq!(restored.len(), 1, "{m}");
+    restored[0]["run_id"].as_str().unwrap().to_string()
+}
