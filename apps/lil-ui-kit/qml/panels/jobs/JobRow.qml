@@ -24,12 +24,16 @@
 //   from the job's own estimate; `show_job`: "Show the job", which selects it; any other: its
 //   label, which does nothing), or cancelled, with Retry.
 // - Jobs of a batch with more than one live job get "Cancel batch (<the live jobs>)".
+// - **Energy** (HW-03c, APP-131): an ended row shows its job's whole-system energy once the panel
+//   has it from `telemetry.jobs` (an estimate, and says so; "energy not measured" when nothing
+//   could be), and nothing for a job with no energy kept.
 // Everything from outside goes through the panel's `shown` (P4a-R8), and every Text is plain.
-// Role ListItem, named "<what>, <status>" without the figures that tick (those are its
-// description); a tap selects it.
+// Role ListItem, named "<what>, <status>" without the figures that tick or the energy (those are
+// its description); a tap selects it.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
+import "../hardware/HardwareFormat.js" as Format
 
 Rectangle {
     id: root
@@ -139,7 +143,21 @@ Rectangle {
     // The figures that tick (worked out in Rust: LiveJobsModel's `elapsed_text` and `eta_text`).
     readonly property string timeText: [model.elapsed_text || "", model.eta_text || ""]
                                        .filter(p => p !== "").join(" · ")
-    readonly property string statusText: [stateText, timeText].filter(p => p !== "").join(" · ")
+    // The batch (BatchHeader counts the live list's by `batchSize`, LiveJobsModel's).
+    readonly property string batchId: model.batch_id || ""
+    readonly property int batchSize: model.batch_size || 0
+    // The job's `telemetry.jobs` row once the panel has it (null: none kept).
+    readonly property var energyRow: ended && panel.energy[jobId] !== undefined ? panel.energy[jobId] : null
+    readonly property string energyText: {
+        const e = energyRow
+        if (!e)
+            return ""
+        const measured = e.measured || {}
+        if (!(e.system_mj > 0) && !measured.gpu && !measured.cpu)
+            return "energy not measured"
+        return Format.energy(e.system_mj || 0) + " (estimated)"
+    }
+    readonly property string statusText: [stateText, timeText, energyText].filter(p => p !== "").join(" · ")
 
     // When the job first ran (its first `running` step), else its `started`; ms.
     function firstRun() {
@@ -279,7 +297,7 @@ Rectangle {
     Accessible.role: Accessible.ListItem
     // The ticking figures stay out of the name, so a focused row isn't read out every second.
     Accessible.name: titleText + ", " + stateText
-    Accessible.description: timeText
+    Accessible.description: [timeText, energyText].filter(p => p !== "").join(" · ")
 
     TapHandler {
         onTapped: {

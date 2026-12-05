@@ -138,7 +138,7 @@ TestCase {
     }
 
     function isPage(c) {
-        return c.name === "jobs.list" && c.args.order === undefined && c.args.status === undefined
+        return c.name === "jobs.list" && c.args.order === undefined && c.args.status === "finished"
     }
     function isQueueRead(c) { return c.name === "jobs.list" && c.args.order === "queue" }
     function isRunningRead(c) { return c.name === "jobs.list" && c.args.status === "running" }
@@ -1646,7 +1646,7 @@ TestCase {
                             ok({jobs: [failed, job("d1", {status: "succeeded", substatus: null,
                                                           finished: iso(450000)})],
                                 next_cursor: null, lanes: [lane()]}), "the next page")
-        compare(next.args, {limit: 100, cursor: "h1"})
+        compare(next.args, {status: "finished", limit: 100, cursor: "h1"})
         tryCompare(w.panel.historyView, "count", 2)
         verify(button(row(w.panel, "f1"), "Retry"), "the failed job's Retry is reachable")
         wait(300)

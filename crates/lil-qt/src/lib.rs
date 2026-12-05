@@ -63,6 +63,7 @@ pub mod confirm_text;
 pub mod counts;
 pub mod csv;
 pub mod format;
+pub mod jobs_state;
 pub mod layout_file;
 pub mod live_jobs;
 pub mod money;

@@ -134,7 +134,17 @@ QtObject {
                 laneRank(a) - laneRank(b) || Number(placeless(a)) - Number(placeless(b))
                 || (a.queue_position || 0) - (b.queue_position || 0))
         } else {
-            listed = sorted.filter(j => !args.status || j.status === args.status)
+            // `status` (a name, a list, or "finished"; the substatuses `interrupted` and
+            // `interrupted_unknown` match too), `origin` (a surface or a list) and `kind`, all
+            // together, as JobFilter reads them.
+            const finished = ["succeeded", "failed", "cancelled", "interrupted", "interrupted_unknown"]
+            const names = [].concat(args.status === undefined ? [] : args.status)
+                            .reduce((all, n) => all.concat(n === "finished" ? finished : [n]), [])
+            const origins = [].concat(args.origin === undefined ? [] : args.origin)
+            listed = sorted.filter(j => (args.status === undefined || names.indexOf(j.status) >= 0
+                                         || (!!j.substatus && names.indexOf(j.substatus) >= 0))
+                                        && (args.origin === undefined || origins.indexOf((j.origin || {}).surface) >= 0)
+                                        && (args.kind === undefined || j.kind === args.kind))
                            .sort((a, b) => String(b.created).localeCompare(String(a.created)))
         }
         const at = args.cursor ? Number(args.cursor.slice(1)) : 0

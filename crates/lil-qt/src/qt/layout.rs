@@ -35,6 +35,9 @@
 //! - `personalResourcesDir()`: the personal resources folder, `<data dir>\resources` (APP-078), as
 //!   the core finds it from the same process environment ([`lil_platform::Env::from_process`]), so a
 //!   test channel's folder is the core's too; empty when this process can't tell its LILITH folders.
+//! - `clearedBefore(dir, workspace)`: the Jobs panel's "Clear inactive" time in that workspace
+//!   (RFC 3339), empty when none ([`crate::jobs_state::cleared_before`]);
+//!   `setClearedBefore(dir, workspace, utc)`: writes it to `jobs.json`; empty, or why it couldn't.
 
 use core::pin::Pin;
 use std::path::{Path, PathBuf};
@@ -120,6 +123,17 @@ pub mod qobject {
 
         #[qinvokable]
         fn personal_resources_dir(self: &ShellState) -> QString;
+
+        #[qinvokable]
+        fn cleared_before(self: &ShellState, dir: &QString, workspace: &QString) -> QString;
+
+        #[qinvokable]
+        fn set_cleared_before(
+            self: &ShellState,
+            dir: &QString,
+            workspace: &QString,
+            utc: &QString,
+        ) -> QString;
     }
 
     #[namespace = "lil_qt"]
@@ -315,6 +329,33 @@ impl qobject::ShellState {
 
     fn personal_resources_dir(&self) -> QString {
         QString::from(&personal_resources_dir())
+    }
+
+    fn cleared_before(&self, dir: &QString, workspace: &QString) -> QString {
+        let dir = dir.to_string();
+        if dir.is_empty() {
+            return QString::default();
+        }
+        crate::jobs_state::cleared_before(Path::new(&dir), &workspace.to_string())
+            .map_or_else(QString::default, |utc| QString::from(&utc))
+    }
+
+    fn set_cleared_before(&self, dir: &QString, workspace: &QString, utc: &QString) -> QString {
+        let dir = dir.to_string();
+        if dir.is_empty() {
+            return QString::from("no state folder");
+        }
+        match crate::jobs_state::set_cleared_before(
+            Path::new(&dir),
+            &workspace.to_string(),
+            &utc.to_string(),
+        ) {
+            Ok(()) => QString::default(),
+            Err(e) => {
+                tracing::warn!(error = %e, "the jobs' cleared time wasn't saved");
+                QString::from(&e.to_string())
+            }
+        }
     }
 }
 
