@@ -200,6 +200,22 @@ TestCase {
         compare(fed.thumbState, "ready")
     }
 
+    function test_a_null_thumb_asks_for_itself() { // spec: APP-038
+        // A JSON-backed role gives null for a missing field: the item is then unfed.
+        failOnWarning(/TypeError|ThumbImage/)
+        const core = fakeCore()
+        const thumb = createTemporaryObject(thumbComponent, win.contentItem,
+                                            {path: cranePath, tier: 256, scalePct: 100, thumb: null})
+        compare(thumb.thumbState, "pending")
+        verify(!thumb.image.visible)
+        verify(!thumb.icon.visible)
+        verify(thumbsLink(thumb).enabled)
+        tryVerify(() => requests(core).length === 1)
+        core.answerThumbs({[cranePath]: {state: "ready", sha256: sha, file: pngFile}})
+        compare(thumb.thumbState, "ready")
+        tryCompare(thumb.image, "status", Image.Ready)
+    }
+
     function test_a_new_workspace_forgets_every_thumbnail() { // spec: APP-038
         // P4c-R31, in the shell: a new session workspace, and a new default workspace.
         const shell = createTemporaryObject(shellComponent, tc)

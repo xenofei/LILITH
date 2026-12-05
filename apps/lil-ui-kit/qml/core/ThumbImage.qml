@@ -31,7 +31,8 @@ Item {
     property int tier: 0
     property int scalePct: Math.max(100, Math.min(400, Math.round(Screen.devicePixelRatio * 100)))
     property int largePx: 0
-    // The state a model holds for it, or undefined to ask Thumbs (above).
+    // The state a model holds for it, or undefined (or null, a JSON role's missing field) to ask
+    // Thumbs (above).
     property var thumb
 
     readonly property string thumbState: _thumb.state
@@ -39,7 +40,7 @@ Item {
     property alias icon: kindIcon
 
     // What it shows: `thumb`, or Thumbs' answer, {state, url, px, mediaKind}.
-    readonly property var _thumb: thumb !== undefined ? thumb : _asked
+    readonly property var _thumb: thumb != null ? thumb : _asked
     property var _asked: ({state: "pending", url: "", px: 0, mediaKind: "other"})
     property bool _complete: false
     // The file's name, as shown (P4a-R8): it is workspace text.
@@ -54,7 +55,7 @@ Item {
                    : "Thumbnail of " + _name
 
     function _refresh() {
-        if (!_complete || thumb !== undefined)
+        if (!_complete || thumb != null)
             return
         _asked = path === "" ? {state: "pending", url: "", px: 0, mediaKind: "other"}
                : largePx > 0 ? Thumbs.requestLarge(path, largePx)
@@ -73,7 +74,7 @@ Item {
 
     Connections {
         target: Thumbs
-        enabled: root.thumb === undefined
+        enabled: root.thumb == null
         function onChanged(changedPath) {
             if (changedPath === root.path)
                 root._refresh()

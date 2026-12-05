@@ -1024,6 +1024,32 @@ mod tests {
     }
 
     #[test] // spec: APP-038
+    fn a_resync_leaves_no_key_out() {
+        // A key asked, queued again by a resync, asked and answered: nothing is out after
+        // that, so an event heard then isn't held for a later `pending` answer.
+        let mut client = ThumbClient::new();
+        let (key, later) = (tier("p/a.png", 256), tier("p/b.png", 256));
+        asked(&mut client, std::slice::from_ref(&key));
+        client.on_resync();
+        assert_eq!(client.take_batch().len(), 1);
+        let ready = view(
+            "p/a.png",
+            256,
+            "ready",
+            Some(SHA_B),
+            Some("C:/cache/thumbs/bb.png"),
+        );
+        assert_eq!(client.on_answer(&answer(vec![ready]), 10), [key]);
+        client.on_event(&ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png"));
+        asked(&mut client, std::slice::from_ref(&later));
+        let changed = client.on_answer(
+            &answer(vec![view("p/b.png", 256, "pending", Some(SHA_A), None)]),
+            20,
+        );
+        assert!(changed.is_empty(), "{changed:?}");
+    }
+
+    #[test] // spec: APP-038
     fn a_pending_answer_tells_nobody_and_its_event_tells_each_key() {
         let shared = Mutex::new(ThumbClient::new());
         let heard: Arc<Mutex<Vec<Vec<ThumbKey>>>> = Arc::default();
