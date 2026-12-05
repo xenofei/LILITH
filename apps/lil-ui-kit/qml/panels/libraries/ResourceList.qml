@@ -92,6 +92,12 @@ ListView {
         readonly property string nameText: Words.shown(root.core, modelData.name, 200)
         readonly property string scopeText: root.scopeWord(modelData.scope)
         readonly property string updatedText: Words.when(root.core, modelData.updated)
+        // The row shows the day only, so nothing is cut at the panel's usual width; its name and the
+        // detail have the full time.
+        readonly property string updatedDay: {
+            const date = new Date(modelData.updated)
+            return isNaN(date.getTime()) ? updatedText : Qt.formatDateTime(date, "yyyy-MM-dd")
+        }
 
         width: ListView.view.width
         height: rowColumn.implicitHeight + Theme.spacing
@@ -123,7 +129,7 @@ ListView {
 
             Text {
                 width: parent.width
-                text: row.scopeText + " · updated " + row.updatedText
+                text: row.scopeText + " · updated " + row.updatedDay
                 textFormat: Text.PlainText
                 color: Theme.textMuted
                 font.pixelSize: Theme.fontSize - 1

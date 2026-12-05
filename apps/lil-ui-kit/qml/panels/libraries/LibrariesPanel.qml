@@ -18,8 +18,13 @@
 // - Delete asks first, in a modal dialog of its own (the core asks only about agents' calls), then
 //   calls `resource.delete`: the file goes to the trash, which keeps it for 30 days.
 // - "Show in Explorer" selects the file: the scope's folder (the workspace's `library\resources\`, or
-//   the personal folder, `personalRoot`) and the path the core returned for it (`<kind>/<id>.json`).
-//   When Explorer can't, the panel says so.
+//   the personal folder, `personalRoot`) and the path the core returned for it, used only when it is
+//   exactly `<kind>/<id>.json` for a kind and id that hold no separator and aren't `.` or `..` (the
+//   core builds it from the file's own content). When Explorer can't, the panel says so.
+// - A rename sends `data` back as JavaScript has read it, so it refuses, in words, data holding an
+//   integer past 2^53, which would come back changed; the data view says such numbers are rounded.
+// - A change of workspace closes Delete's question and ends a rename, sending nothing, and a delete
+//   or a rename under way sends nothing to a workspace other than the one it began in.
 // Writes need the core (`requiresCore`). Names, kinds, ids and data are untrusted: they go through
 // Core.shownText and are drawn as plain text.
 pragma ComponentBehavior: Bound
@@ -74,6 +79,9 @@ Rectangle {
     property var _detailCall: null
     // The row the delete dialog asks about.
     property var _deleting: null
+    // Counts the changes of workspace: what began before one sends nothing after it.
+    property int _workspaceTurn: 0
+    property int _deletingTurn: 0
     property bool _popupCounted: false
 
     // The kinds on the left: the known ones, then any other the core listed, each with its count.
@@ -120,6 +128,7 @@ Rectangle {
     readonly property alias resourceList: resourceList
     readonly property alias view: resourceView
     readonly property alias deleteDialog: deleteDialog
+    readonly property alias deleteQuestion: deleteQuestion
     readonly property alias confirmDeleteButton: confirmDeleteButton
     readonly property alias cancelDeleteButton: cancelDeleteButton
     readonly property alias reader: listRead
@@ -162,7 +171,7 @@ Rectangle {
     function errorWords(error) {
         if (error && error.code === "resource.ambiguous_scope") {
             const data = error.data || {}
-            return "There is a resource with the id " + Words.shown(core, data.id || "", 80)
+            return "there is a resource with the id " + Words.shown(core, data.id || "", 80)
                    + " in the workspace and in your personal resources, and the core couldn't tell which one was meant."
                    + " Nothing was changed. Read the list again and choose the one you mean."
         }
@@ -235,10 +244,22 @@ Rectangle {
             panelBanner.kind = "danger"
             panelBanner.show(root.shownName(row) + " wasn't renamed: " + root.errorWords(e))
         }
+        const turn = _workspaceTurn
         CoreCall.call(core, "resource.get", target(row), {
             owner: root,
             ok: r => {
                 const current = r.structured.resource
+                if (turn !== root._workspaceTurn) {
+                    root.busy = false
+                    return
+                }
+                if (resourceView.hasRoundedNumbers(current.data)) {
+                    root.busy = false
+                    panelBanner.kind = "danger"
+                    panelBanner.show(root.shownName(row) + " wasn't renamed: this resource holds numbers too large to "
+                                     + "rename here without changing them.")
+                    return
+                }
                 CoreCall.call(root.core, "resource.save",
                               {kind: row.kind, id: row.id, name: name, data: current.data, scope: row.scope}, {
                     owner: root,
@@ -262,14 +283,16 @@ Rectangle {
         if (!selected || busy)
             return
         _deleting = selected
+        _deletingTurn = _workspaceTurn
         deleteDialog.open()
     }
 
     // Only the dialog's "Move to the trash" calls this.
     function deleteNow() {
         const row = _deleting
+        const sameWorkspace = _deletingTurn === _workspaceTurn
         deleteDialog.close()
-        if (!row)
+        if (!row || !sameWorkspace)
             return
         busy = true
         panelBanner.close()
@@ -277,8 +300,7 @@ Rectangle {
             owner: root,
             ok: r => {
                 root.busy = false
-                if (root.key(row) === root.key(root.selected))
-                    root.select(null)
+                root.afterDelete(row)
                 panelBanner.kind = "ok"
                 panelBanner.show(root.shownName(row) + " was moved to the trash. It stays there for 30 days.")
                 listRead.request()
@@ -289,6 +311,35 @@ Rectangle {
                 panelBanner.show(root.shownName(row) + " wasn't deleted: " + root.errorWords(e))
             }
         })
+    }
+
+    // The deleted row goes from the list at once, and the keyboard goes on from where it was: to the
+    // next row of the kind (or the last), else the list, else the kinds list.
+    function afterDelete(row) {
+        const rows = kindRows
+        const at = rows.findIndex(r => key(r) === key(row))
+        resources = resources.filter(r => key(r) !== key(row))
+        if (key(row) !== key(selected))
+            return
+        const left = kindRows
+        select(left.length > 0 ? left[Math.min(Math.max(at, 0), left.length - 1)] : null)
+        if (resourceList.visible)
+            resourceList.forceActiveFocus(Qt.TabFocusReason)
+        else
+            kindList.forceActiveFocus(Qt.TabFocusReason)
+    }
+
+    // Whether a part of a path the core gave is a plain name: not empty, no separator or drive colon,
+    // not `.` or `..`.
+    function plainPart(part) {
+        return typeof part === "string" && part !== "" && part !== "." && part !== ".." && !/[\\/:]/.test(part)
+    }
+
+    // The core's path for `row` when it is the one it must be, `<kind>/<id>.json`; "" otherwise.
+    function trustedPath(row, relative) {
+        if (!plainPart(row.kind) || !plainPart(row.id))
+            return ""
+        return relative === row.kind + "/" + row.id + ".json" ? relative : ""
     }
 
     // The file's full path: its scope's folder and the path the core returned for it; "" when the
@@ -306,9 +357,13 @@ Rectangle {
         const row = selected
         if (!row || !detail)
             return
-        const path = filePath(row, detail.path)
+        const relative = trustedPath(row, detail.path)
+        const path = relative === "" ? "" : filePath(row, relative)
         panelBanner.kind = "warning"
-        if (path === "") {
+        if (relative === "") {
+            panelBanner.show("Explorer can't show " + shownName(row) + ": the core gave a place for its file that "
+                             + "isn't its own, so LILITH doesn't open it.")
+        } else if (path === "") {
             panelBanner.show("Explorer can't show " + shownName(row) + ": LILITH can't tell where the folder of "
                              + scopeWord(row.scope) + " is.")
         } else if (!shim.showInExplorer(path)) {
@@ -365,6 +420,11 @@ Rectangle {
             }
         }
         function onWorkspaceChanged() {
+            root._workspaceTurn++
+            // What was open for the old workspace ends, sending nothing.
+            if (deleteDialog.visible)
+                deleteDialog.close()
+            resourceView.cancelRename()
             if (!root.shown)
                 return
             root.select(null)
@@ -586,6 +646,7 @@ Rectangle {
             detail: root.detail
             problem: root.detailError ? "This resource couldn't be read: " + root.errorWords(root.detailError) : ""
             kindLabel: root.selectedKindLabel
+            hasRows: root.kindRows.length > 0
             renaming: root.busy
             onRenameAsked: name => root.rename(name)
             onDeleteAsked: root.askDelete()
@@ -638,6 +699,7 @@ Rectangle {
             Accessible.name: "Delete a resource"
 
             Text {
+                id: deleteQuestion
                 width: parent.width
                 text: root._deleting ? "Move " + root.shownName(root._deleting) + " to the trash?" : ""
                 textFormat: Text.PlainText

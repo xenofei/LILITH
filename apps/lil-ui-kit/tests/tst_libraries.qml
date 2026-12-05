@@ -235,12 +235,16 @@ TestCase {
         tryVerify(() => panel.resourceList.count === 1, 5000)
         compare(rowNames(panel)[0].indexOf("Dusk, Personal"), 0, rowNames(panel)[0])
         compare(panel.selected, null)
+        verify(panel.view.noneLine.visible, "a resource to choose: the detail says so")
+        compare(panel.resourceList.itemAtIndex(0).children[0].children[1].text, "Personal · updated "
+                + Qt.formatDateTime(new Date(palette.updated), "yyyy-MM-dd"), "the row shows the day")
         // A kind with none says so.
         keyClick(Qt.Key_Down)
         tryVerify(() => panel.selectedKind === "prompt_preset", 5000)
         compare(panel.resourceList.count, 0)
         tryVerify(() => panel.resourceList.headerItem && panel.resourceList.headerItem.line.visible, 5000)
         compare(panel.resourceList.headerItem.line.text, "Prompt presets: none yet in the workspace or your personal resources.")
+        verify(!panel.view.noneLine.visible, "nothing to choose: the list's words are enough")
     }
 
     function test_data_is_read_only_formatted_text() { // spec: APP-078
@@ -266,6 +270,7 @@ TestCase {
         const said = []
         panel.announced.connect(t => said.push(t))
         selectRow(core, host, 0)
+        verify(!panel.view.roundedLine.visible, "ordinary numbers are shown as they are")
         verify(panel.view.renameButton.enabled)
         mouseClick(panel.view.renameButton)
         tryVerify(() => panel.view.nameField.activeFocus, 5000, "the name field has the focus")
@@ -345,7 +350,21 @@ TestCase {
         compare(calls(core, "resource.delete").length, 1, "one call")
         tryVerify(() => panel.banner.visible, 5000)
         compare(panel.banner.text, "\u201cSea glass (mine)\u201d was moved to the trash. It stays there for 30 days.")
+        // The keyboard goes on from the row that went: the next one (here the one left), in the list.
+        tryVerify(() => panel.resourceList.activeFocus, 5000, "the list has the focus")
+        compare(panel.resourceList.count, 1, "the row is gone at once")
+        compare(panel.selected.scope, "workspace", "the row left is selected")
+        answer(core, "resource.get", getAnswer(swatchWs, seaData))
+        tryVerify(() => panel.detail !== null, 5000)
+        // The last one of the kind: the list keeps the focus, with nothing selected.
+        press(panel.view.deleteButton)
+        tryVerify(() => dialog.opened, 5000)
+        keyClick(Qt.Key_Tab)
+        keyClick(Qt.Key_Space)
+        answer(core, "resource.delete", deleteAnswer(swatchWs))
+        tryVerify(() => panel.resourceList.count === 0, 5000)
         compare(panel.selected, null, "nothing is selected")
+        tryVerify(() => panel.resourceList.activeFocus, 5000, "the list keeps the focus")
     }
 
     function test_ambiguous_scope_text() { // spec: APP-078
@@ -358,7 +377,7 @@ TestCase {
         panel.resourceList.forceActiveFocus(Qt.TabFocusReason)
         keyClick(Qt.Key_Down)
         answer(core, "resource.get", ambiguous)
-        const words = "There is a resource with the id sea in the workspace and in your personal resources, and the core "
+        const words = "there is a resource with the id sea in the workspace and in your personal resources, and the core "
                       + "couldn't tell which one was meant. Nothing was changed. Read the list again and choose the one you mean."
         tryVerify(() => panel.view.problemLine.visible, 5000)
         compare(panel.view.problemLine.text, "This resource couldn't be read: " + words)
@@ -444,6 +463,145 @@ TestCase {
         }
         visit(panel)
         compare(rich, [])
+
+        // Delete's question, and the banners that carry the name, show it as text.
+        const quoted = "\u201c" + core.shownText(name, 120) + "\u201d"
+        press(panel.view.deleteButton)
+        tryVerify(() => panel.deleteDialog.opened, 5000)
+        compare(panel.deleteQuestion.text, "Move " + quoted + " to the trash?")
+        compare(panel.deleteQuestion.textFormat, Text.PlainText)
+        keyClick(Qt.Key_Tab)
+        keyClick(Qt.Key_Space)
+        answer(core, "resource.delete", failure("store.io", "the file is held by another program"))
+        tryVerify(() => panel.banner.visible, 5000)
+        compare(panel.banner.text, quoted + " wasn't deleted: the file is held by another program")
+        press(panel.view.renameButton)
+        tryVerify(() => panel.view.nameField.activeFocus, 5000)
+        keyClick(Qt.Key_End)
+        keyClick(Qt.Key_2)
+        keyClick(Qt.Key_Return)
+        answer(core, "resource.get", getAnswer(hostile, data))
+        answer(core, "resource.save", failure("params.invalid", "a resource name has at most 200 characters and no control characters"))
+        tryVerify(() => panel.banner.text.indexOf("wasn't renamed") >= 0, 5000)
+        compare(panel.banner.text, quoted + " wasn't renamed: a resource name has at most 200 characters and no control characters")
+        verify(panel.banner.text.indexOf("\u202e") < 0, "no bare bidi mark in a banner")
+    }
+
+    function test_rename_refuses_rounded_numbers() { // spec: APP-078, CORE-110
+        const core = makeCore()
+        const host = shownWith(core, [swatchWs])
+        const panel = host.panel
+        // A seed past 2^53, deep in the data: JSON parsing has rounded it already.
+        const big = {nodes: {"3": {inputs: {seed: 18446744073709551615, steps: 30}}}, scale: 1.5}
+        selectRow(core, host, 0, big)
+        tryVerify(() => panel.view.roundedLine.visible, 5000, "the view says so")
+        compare(panel.view.roundedLine.text, "Some numbers here are too large to show exactly.")
+        verify(panel.view.roundedLine.y + panel.view.roundedLine.height <= panel.view.dataView.mapToItem(panel.view, 0, 0).y,
+               "above the text")
+        press(panel.view.renameButton)
+        tryVerify(() => panel.view.nameField.activeFocus, 5000)
+        keyClick(Qt.Key_End)
+        keyClick(Qt.Key_2)
+        keyClick(Qt.Key_Return)
+        answer(core, "resource.get", getAnswer(swatchWs, {nodes: {"3": {inputs: {seed: -1152921504606846977}}}}))
+        tryVerify(() => panel.banner.visible, 5000)
+        compare(panel.banner.text, "\u201cSea glass\u201d wasn't renamed: this resource holds numbers too large to "
+                                   + "rename here without changing them.")
+        wait(200)
+        compare(calls(core, "resource.save").length, 0, "nothing is saved")
+        verify(panel.view.editing, "the name stays")
+        compare(panel.view.nameField.text, "Sea glass2")
+    }
+
+    function test_explorer_trusts_no_path() { // spec: APP-078
+        const core = makeCore()
+        const odd = row("swatch", "sea/../x", "Odd", "workspace")
+        const host = shownWith(core, [swatchWs, odd])
+        const panel = host.panel
+        // A path that climbs out of the folder.
+        panel.resourceList.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Down)
+        answer(core, "resource.get", Shapes.tool({resource: resource(swatchWs, seaData),
+                                                  path: "../../../../Windows/evil.json", scope: "workspace"}))
+        tryVerify(() => panel.detail !== null, 5000)
+        press(panel.view.explorerButton)
+        tryVerify(() => panel.banner.visible, 5000)
+        compare(panel.banner.text, "Explorer can't show \u201cSea glass\u201d: the core gave a place for its file that "
+                                   + "isn't its own, so LILITH doesn't open it.")
+        compare(panel.shim.paths, [], "nothing reaches the shim")
+        // A row whose id holds a separator, even with the path that matches it.
+        panel.banner.close()
+        panel.resourceList.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Down)
+        answer(core, "resource.get", getAnswer(odd, seaData))
+        tryVerify(() => panel.detail !== null && panel.selected.id === odd.id, 5000)
+        press(panel.view.explorerButton)
+        tryVerify(() => panel.banner.visible, 5000)
+        compare(panel.banner.text, "Explorer can't show \u201cOdd\u201d: the core gave a place for its file that "
+                                   + "isn't its own, so LILITH doesn't open it.")
+        compare(panel.shim.paths, [], "nothing reaches the shim")
+    }
+
+    function test_workspace_switch_ends_what_is_open() { // spec: APP-078, APP-082
+        const core = makeCore()
+        const host = shownWith(core, [swatchWs])
+        const panel = host.panel
+        selectRow(core, host, 0)
+        // Delete's question open: the switch closes it, and nothing is sent.
+        press(panel.view.deleteButton)
+        tryVerify(() => panel.deleteDialog.opened, 5000)
+        core.workspace = {id: "ws2", path: "D:/art/other"}
+        tryVerify(() => !panel.deleteDialog.visible, 5000, "the question is closed")
+        compare(calls(core, "resource.delete").length, 0, "nothing was sent")
+        compare(panel.selected, null)
+        answer(core, "resource.list", listAnswer([swatchWs]))
+        tryVerify(() => panel.fresh, 5000)
+        // A rename under way: its read comes back after the switch, and nothing is saved.
+        selectRow(core, host, 0)
+        press(panel.view.renameButton)
+        tryVerify(() => panel.view.nameField.activeFocus, 5000)
+        keyClick(Qt.Key_End)
+        keyClick(Qt.Key_2)
+        keyClick(Qt.Key_Return)
+        const get = nextCall(core, "resource.get")
+        core.workspace = harbor
+        verify(!panel.view.editing, "the rename ends")
+        answered[get.id] = true
+        core.respond(get.id, getAnswer(swatchWs, seaData))
+        wait(200)
+        compare(calls(core, "resource.save").length, 0, "nothing is saved")
+        verify(!panel.busy)
+    }
+
+    function test_writes_need_the_core() { // spec: APP-034, APP-078
+        const core = makeCore()
+        const host = shownWith(core, [swatchWs])
+        const panel = host.panel
+        selectRow(core, host, 0)
+        verify(panel.view.renameButton.enabled && panel.view.deleteButton.enabled)
+        core.applyState({connection: "connecting"})
+        tryVerify(() => !panel.view.renameButton.enabled && !panel.view.deleteButton.enabled, 5000,
+                  "Rename and Delete wait for the core")
+        verify(panel.view.explorerButton.enabled, "Show in Explorer needs no core")
+        core.applyState({connection: "ready"})
+        answer(core, "resource.get", getAnswer(swatchWs, seaData))
+        tryVerify(() => panel.view.renameButton.enabled, 5000)
+        press(panel.view.renameButton)
+        tryVerify(() => panel.view.nameField.activeFocus, 5000)
+        panel.view.nameField.text = "Sea glass 2"
+        verify(panel.view.saveNameButton.enabled)
+        core.applyState({connection: "connecting"})
+        tryVerify(() => !panel.view.saveNameButton.enabled, 5000, "Save name waits for the core")
+        core.applyState({connection: "ready"})
+        press(panel.view.cancelNameButton)
+        tryVerify(() => !panel.view.editing, 5000)
+        press(panel.view.deleteButton)
+        tryVerify(() => panel.deleteDialog.opened, 5000)
+        verify(panel.confirmDeleteButton.enabled)
+        core.applyState({connection: "connecting"})
+        tryVerify(() => !panel.confirmDeleteButton.enabled, 5000, "Move to the trash waits for the core")
+        keyClick(Qt.Key_Escape)
+        compare(calls(core, "resource.delete").length, 0)
     }
 
     function test_show_in_explorer_paths() { // spec: APP-078

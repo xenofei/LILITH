@@ -22,6 +22,8 @@ Item {
     property string kindLabel
     // A rename is out: the name field and its buttons wait.
     property bool renaming: false
+    // The kind has a resource to choose.
+    property bool hasRows: false
 
     // The longest a data line is shown, and the most lines.
     readonly property int lineChars: 2000
@@ -32,6 +34,8 @@ Item {
                                                     : Words.shown(core, row.scope, 40)
     // The data as it is shown.
     readonly property string dataText: detail ? formatted(detail.resource.data) : ""
+    // The data holds an integer JavaScript can't hold exactly: it is shown rounded.
+    readonly property bool roundedNumbers: !!detail && hasRoundedNumbers(detail.resource.data)
 
     readonly property alias renameButton: renameButton
     readonly property alias deleteButton: deleteButton
@@ -41,6 +45,8 @@ Item {
     readonly property alias cancelNameButton: cancelNameButton
     readonly property alias dataView: dataView
     readonly property alias problemLine: problemLine
+    readonly property alias roundedLine: roundedLine
+    readonly property alias noneLine: noneLine
     readonly property alias editing: renameRow.visible
 
     signal renameAsked(string name)
@@ -57,6 +63,23 @@ Item {
         return shown.join("\n")
     }
 
+    // Whether `data` holds, at any depth, an integer past 2^53: JSON parsing has rounded it, so it
+    // can't be shown or sent back as it is.
+    function hasRoundedNumbers(data) {
+        const stack = [data]
+        while (stack.length > 0) {
+            const v = stack.pop()
+            if (typeof v === "number") {
+                if (Number.isInteger(v) && !Number.isSafeInteger(v))
+                    return true
+            } else if (v !== null && typeof v === "object") {
+                for (const k in v)
+                    stack.push(v[k])
+            }
+        }
+        return false
+    }
+
     function startRename() {
         nameField.text = detail ? detail.resource.name : row.name
         _editing = true
@@ -67,6 +90,11 @@ Item {
     function endRename() {
         _editing = false
         renameButton.forceActiveFocus(Qt.TabFocusReason)
+    }
+
+    // A change of workspace: the rename ends, nothing is sent, and the keyboard stays where it is.
+    function cancelRename() {
+        _editing = false
     }
 
     function submitName() {
@@ -86,7 +114,8 @@ Item {
         id: noneLine
         anchors.left: parent.left
         anchors.right: parent.right
-        visible: !root.row
+        // When the kind has none, the list says so, and this says nothing more.
+        visible: !root.row && root.hasRows
         text: "Choose a resource to see its data."
         textFormat: Text.PlainText
         color: Theme.textMuted
@@ -200,6 +229,13 @@ Item {
         }
 
         LineText {
+            id: roundedLine
+            visible: root.roundedNumbers
+            tone: "warning"
+            text: "Some numbers here are too large to show exactly."
+        }
+
+        LineText {
             visible: !!root.row && !root.detail && root.problem === ""
             tone: "muted"
             text: "Reading the resource…"
@@ -221,8 +257,14 @@ Item {
         contentHeight: dataView.contentHeight + 2 * Theme.spacing
         boundsBehavior: Flickable.StopAtBounds
 
-        QQC.ScrollBar.vertical: QQC.ScrollBar {}
-        QQC.ScrollBar.horizontal: QQC.ScrollBar {}
+        // Shown whenever a line or the lines don't fit, so a cut line can be seen to go on (the JSON
+        // isn't wrapped).
+        QQC.ScrollBar.vertical: QQC.ScrollBar {
+            policy: dataFlick.contentHeight > dataFlick.height ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
+        }
+        QQC.ScrollBar.horizontal: QQC.ScrollBar {
+            policy: dataFlick.contentWidth > dataFlick.width ? QQC.ScrollBar.AlwaysOn : QQC.ScrollBar.AlwaysOff
+        }
 
         function ensureVisible(r) {
             if (contentX >= r.x)

@@ -134,9 +134,17 @@ TestCase {
         return fakeComponent.createObject(tc, {workspace: workspace})
     }
 
+    // The panel's window, active, so the keyboard focus shows its ring as it does on screen.
+    function makeHost(core) {
+        const host = createTemporaryObject(panelComponent, tc, {core: core})
+        host.requestActivate()
+        tryVerify(() => host.active, 5000, "the window is active")
+        return host
+    }
+
     // The panel shown, its list in, and the first row selected with its data.
     function selected(core, listRows) {
-        const host = createTemporaryObject(panelComponent, tc, {core: core})
+        const host = makeHost(core)
         host.panel.shown = true
         answer(core, "resource.list", Shapes.tool({resources: listRows}))
         tryVerify(() => host.panel.fresh, 5000)
@@ -168,7 +176,7 @@ TestCase {
 
     function test_grab_read_failed() { // spec: APP-078
         const core = makeCore({id: "ws1", path: "D:/art/harbor"})
-        const host = createTemporaryObject(panelComponent, tc, {core: core})
+        const host = makeHost(core)
         host.panel.shown = true
         answer(core, "resource.list", Shapes.refusal("store.io", "The resources folder can't be read now."))
         tryVerify(() => host.panel.readAgainButton.visible, 5000)
@@ -177,7 +185,7 @@ TestCase {
 
     function test_grab_kind_with_none() { // spec: APP-078
         const core = makeCore({id: "ws1", path: "D:/art/harbor"})
-        const host = createTemporaryObject(panelComponent, tc, {core: core})
+        const host = makeHost(core)
         host.panel.shown = true
         answer(core, "resource.list", Shapes.tool({resources: rows}))
         tryVerify(() => host.panel.fresh, 5000)
@@ -190,6 +198,14 @@ TestCase {
         const host = selected(core, rows)
         host.panel.askDelete()
         tryVerify(() => host.panel.deleteDialog.opened, 5000)
+        // Cancel holds the keyboard. Offscreen, the window hands it the focus after onOpened with
+        // Qt.ActiveWindowFocusReason, which shows no ring, so the keyboard goes to "Move to the trash"
+        // and back, as Tab and Shift+Tab do on screen.
+        tryVerify(() => host.panel.cancelDeleteButton.activeFocus, 5000, "Cancel holds the keyboard")
+        keyClick(Qt.Key_Tab)
+        tryVerify(() => host.panel.confirmDeleteButton.activeFocus, 5000, "Tab moves on")
+        keyClick(Qt.Key_Backtab, Qt.ShiftModifier)
+        tryVerify(() => host.panel.cancelDeleteButton.visualFocus, 5000, "Cancel shows its focus ring")
         save(host, "delete")
     }
 
