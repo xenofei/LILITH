@@ -109,15 +109,10 @@ Item {
     // focus leaves it: to the dock's Loader (a focus scope) in the shell, to the window's root item in
     // a bare test window. When the answer comes, the panel's `busy = false` enables the field again
     // before this runs and the field takes its focus back, in both settings, so renameHasFocus() is
-    // what decides. The "nowhere" branch is only a fallback for a field that didn't take it back: in
-    // the dock it can't act (the Loader holds the keyboard, so it is never nowhere), and in the test
-    // window it isn't what acts either (the tests pass without it).
+    // what decides.
     function endRename() {
-        const window = root.Window.window
-        const nowhere = !window || !window.activeFocusItem || window.activeFocusItem === window.contentItem
-        const back = renameHasFocus() || (_sentFromRename && nowhere)
+        const back = renameHasFocus()
         _editing = false
-        _sentFromRename = false
         if (back)
             renameButton.forceActiveFocus(Qt.TabFocusReason)
     }
@@ -125,22 +120,18 @@ Item {
     // A change of workspace: the rename ends, nothing is sent, and the keyboard stays where it is.
     function cancelRename() {
         _editing = false
-        _sentFromRename = false
     }
 
     // Only while a rename is open: a hidden field sends nothing.
     function submitName() {
         if (!_editing || !saveNameButton.enabled)
             return
-        _sentFromRename = renameHasFocus()
         renameAsked(nameField.text.trim())
     }
 
     property bool _editing: false
     // The resource the rename is for (key(row)).
     property string _editingKey
-    // The name was sent from the field or its buttons.
-    property bool _sentFromRename: false
 
     // A rename ends when its resource goes (another selected, or none), not when the list is read
     // again and the row comes back as a new object for the same resource: what was typed stays.
