@@ -96,7 +96,11 @@ TestCase {
         const core = createTemporaryObject(fakeComponent, tc)
         const shell = createTemporaryObject(shellComponent, tc, {core: core})
         shell.visible = true
-        tryVerify(() => shell.docks.jobs.content && shell.docks.jobs.content.width > 0, 5000)
+        tryVerify(() => shell.layoutSettled, 5000, "the docks are laid out")
+        // The Inspector is the right area's front tab (P4c-R30): Jobs is brought in front of it.
+        shell.docks.jobs.setAsCurrentTab()
+        tryVerify(() => shell.docks.jobs.content && shell.docks.jobs.content.visible
+                        && shell.docks.jobs.content.width > 0, 5000)
         const panel = shell.docks.jobs.content
         tryVerify(() => {
             answerAll(core, jobs, lanes, outside)

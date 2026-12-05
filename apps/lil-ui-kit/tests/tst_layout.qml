@@ -1,11 +1,15 @@
 // The shell's windows and layout (APP-001 to APP-004, ARCH-116, P4a-R25): the restore order, the
 // fall-back to the Default layout, a maximized round trip (KDDockWidgets #757), floating and
-// re-docking, the window title and the shortcut map's keys. Each test that keeps a layout gives
-// the shell its own temporary folder (TestFiles), never the app's real state folder.
+// re-docking, the window title and the shortcut map's keys. Plan 4c's part (P4c-R16 to P4c-R18,
+// P4c-R30): layout version 2 and its `known`, the four new panels at their default places, only
+// the global keys as application shortcuts, the new panels' `shown`, and the one Selection. Each
+// test that keeps a layout gives the shell its own temporary folder (TestFiles), never the app's
+// real state folder.
 import QtQuick
 import QtTest
 import Lilith.Shim
 import Lilith.UiKit
+import "../qml/shell/Panels.js" as Panels
 
 TestCase {
     id: tc
@@ -32,12 +36,22 @@ TestCase {
     }
 
     readonly property var defaultPanels: ["home", "jobs", "confirmations", "hardware", "usage",
-                                          "diagnostics", "settings"]
+                                          "diagnostics", "settings", "browser", "inspector", "review"]
+    readonly property var newPanels: ["browser", "inspector", "review", "libraries"]
 
     // The shell of the test before deletes its docks later (KDDockWidgets' names are
     // process-wide): wait until they are gone.
     function init() {
         waitDocksGone()
+    }
+
+    // Docks a test made by hand, deleted after it whether it passed or not.
+    property var madeDocks: []
+
+    function cleanup() {
+        for (const dock of madeDocks)
+            dock.deleteDockWidgetLater()
+        madeDocks = []
     }
 
     // No main window and no dock of an earlier shell is left in KDDockWidgets.
@@ -93,12 +107,18 @@ TestCase {
             verify(!shell.docks[id].isFloating, id + " is docked")
         }
         verify(!shell.docks.backups.isOpen, "Backups stays closed")
-        // In front of each tab group: Home, Jobs and Hardware.
-        for (const id of ["home", "jobs", "hardware"])
+        verify(!shell.docks.libraries.isOpen, "Libraries stays closed")
+        // In front of each tab group: Home, the Inspector and Hardware.
+        for (const id of ["home", "inspector", "hardware"])
             tryVerify(() => shown(shell, id), 5000, id + " is shown")
-        for (const id of ["confirmations", "usage", "diagnostics", "settings"])
+        for (const id of ["jobs", "confirmations", "usage", "diagnostics", "settings", "browser", "review"])
             verify(!shell.docks[id].content.visible, id + " is a tab behind")
-        verify(origin(shell, "jobs").x > origin(shell, "home").x, "Jobs is right of Home")
+        // The Asset browser and Review are tabs beside Home, the Inspector beside Jobs.
+        for (const id of ["browser", "review"])
+            verify(shell.docks[id].tabHolder() === shell.docks.home.tabHolder(), id + " is a tab beside Home")
+        verify(shell.docks.inspector.tabHolder() === shell.docks.jobs.tabHolder(), "the Inspector is a tab beside Jobs")
+        // The right column's geometry is measured on its front tab, the Inspector (Jobs is behind it).
+        verify(origin(shell, "inspector").x > origin(shell, "home").x, "the Inspector's column is right of Home")
         verify(origin(shell, "hardware").y > origin(shell, "home").y, "Hardware is below Home")
         // The Default layout's proportions (the owner's choice: ShellWindow.defaultRightShare and
         // defaultBottomShare, 28 % each), with the bottom row under Home only.
@@ -114,9 +134,10 @@ TestCase {
                "the right column is " + (right * 100).toFixed(1) + " % of the width")
         verify(Math.abs(bottom - share) <= 0.04,
                "the bottom row is " + (bottom * 100).toFixed(1) + " % of the height")
-        const jobsTop = shell.docks.jobs.content.mapToItem(area, 0, 0).y
-        verify(jobsTop < 0.1 * area.height && jobsTop + shell.docks.jobs.content.height > 0.98 * area.height,
-               "Jobs spans the full height: from " + jobsTop + " for " + shell.docks.jobs.content.height
+        const inspector = shell.docks.inspector.content
+        const inspectorTop = inspector.mapToItem(area, 0, 0).y
+        verify(inspectorTop < 0.1 * area.height && inspectorTop + inspector.height > 0.98 * area.height,
+               "the Inspector's column spans the full height: from " + inspectorTop + " for " + inspector.height
                + " of " + area.height)
         verify(Math.abs(shell.docks.hardware.content.width - shell.docks.home.content.width) <= 2,
                "the bottom row is as wide as Home: " + shell.docks.hardware.content.width + " against "
@@ -130,9 +151,11 @@ TestCase {
         shell.docks.confirmations.setAsCurrentTab()
         tryVerify(() => shown(shell, "confirmations"))
         if (closeAll) {
-            for (const id of defaultPanels)
-                shell.docks[id].forceClose()
-            tryVerify(() => defaultPanels.every(id => !shell.docks[id].isOpen))
+            for (const id in shell.docks) {
+                if (shell.docks[id].isOpen)
+                    shell.docks[id].forceClose()
+            }
+            tryVerify(() => Object.keys(shell.docks).every(id => !shell.docks[id].isOpen))
         }
         compare(shell.saveLayout(), "", "the layout is saved")
         const text = TestFiles.read(dir + "/layout.json")
@@ -247,7 +270,7 @@ TestCase {
                                                          mainWindows: []}})
         // One that names only panels this build doesn't know.
         let unknown = JSON.stringify(good.kddw)
-        for (const id of defaultPanels.concat(["backups"]))
+        for (const id of Panels.all.map(p => p.id))
             unknown = unknown.split('"' + id + '"').join('"gone-' + id + '"')
         const unknownOnly = Object.assign({}, good, {kddw: JSON.parse(unknown)})
         for (const [what, text] of [["damaged", '{"layout": 1, "windows": [{"name": '],
@@ -417,5 +440,286 @@ TestCase {
         pauseSpy.target = shell
         keySequence("Ctrl+Shift+P")
         compare(pauseSpy.count, 1, "Ctrl+Shift+P asks to pause or resume GPU work")
+    }
+
+    // A layout saved with the four new panels closed (and `alsoClosed`), written back as plan 4a's
+    // version 1 file would hold it: `layout` 1, no `known`, and KDDockWidgets' lists without the four,
+    // which plan 4a never had. `arrange(shell)`, if given, changes the layout before it is saved.
+    function writeVersion1(dir, alsoClosed, arrange) {
+        const closed = newPanels.concat(alsoClosed || [])
+        const shell = makeShell(dir)
+        showShell(shell)
+        for (const id of closed) {
+            if (shell.docks[id].isOpen)
+                shell.docks[id].forceClose()
+        }
+        tryVerify(() => closed.every(id => !shell.docks[id].isOpen), 5000, "closed: " + closed)
+        if (arrange)
+            arrange(shell)
+        compare(shell.saveLayout(), "", "the layout is saved")
+        const file = JSON.parse(TestFiles.read(dir + "/layout.json"))
+        dropShell(shell)
+        const isNew = x => newPanels.indexOf(typeof x === "string" ? x : (x ? x.uniqueName : "")) >= 0
+        for (const key of ["allDockWidgets", "closedDockWidgets"]) {
+            if (Array.isArray(file.kddw[key]))
+                file.kddw[key] = file.kddw[key].filter(x => !isNew(x))
+        }
+        const blob = JSON.stringify(file.kddw)
+        for (const id of newPanels)
+            verify(blob.indexOf('"' + id + '"') < 0, "the version 1 blob doesn't name " + id + ": " + blob)
+        verify(TestFiles.write(dir + "/layout.json", JSON.stringify({layout: 1, windows: file.windows, kddw: file.kddw})))
+    }
+
+    function test_version_1_docks_the_new_panels_at_their_defaults() { // spec: APP-002, APP-004
+        const dir = TestFiles.newDir("version1")
+        writeVersion1(dir)
+        const shell = makeShell(dir)
+        compare(shell.layoutOpened, "restored", "a version 1 file is a layout like any other")
+        showShell(shell)
+        for (const id of ["browser", "inspector", "review"]) {
+            verify(shell.docks[id].isOpen, id + " is open")
+            verify(!shell.docks[id].isFloating, id + " is docked")
+        }
+        verify(!shell.docks.libraries.isOpen, "Libraries stays closed")
+        for (const id of ["browser", "review"]) {
+            verify(shell.docks[id].tabHolder() === shell.docks.home.tabHolder(), id + " is a tab beside Home")
+            verify(!shell.docks[id].content.visible, id + " is a tab behind Home")
+        }
+        tryVerify(() => shown(shell, "home"), 5000, "Home stays in front")
+        verify(shell.docks.inspector.tabHolder() === shell.docks.jobs.tabHolder(), "the Inspector is a tab beside Jobs")
+        tryVerify(() => shown(shell, "inspector"), 5000, "the Inspector is the right area's front tab")
+        verify(!shell.docks.jobs.content.visible, "Jobs is behind it")
+        // Saved again, the file is version 2 and knows every panel.
+        shell.docks.usage.setAsCurrentTab()
+        tryVerify(() => shown(shell, "usage"), 5000, "a change")
+        compare(shell.saveLayout(), "", "the save")
+        const saved = JSON.parse(TestFiles.read(dir + "/layout.json"))
+        compare(saved.layout, 2)
+        compare(saved.known, Panels.all.map(p => p.id))
+    }
+
+    function test_a_new_panel_in_an_empty_area_is_its_first_dock() { // spec: APP-002, APP-004
+        const dir = TestFiles.newDir("emptyarea")
+        writeVersion1(dir, ["jobs", "confirmations"])
+        const shell = makeShell(dir)
+        compare(shell.layoutOpened, "restored")
+        showShell(shell)
+        verify(!shell.docks.jobs.isOpen && !shell.docks.confirmations.isOpen, "Jobs and Confirmations stay closed")
+        verify(shell.docks.inspector.isOpen && !shell.docks.inspector.isFloating, "the Inspector is docked")
+        tryVerify(() => shown(shell, "inspector"), 5000, "the Inspector shows")
+        verify(shell.docks.inspector.tabHolder() !== shell.docks.home.tabHolder(), "in a place of its own")
+        const area = shell.dockingArea
+        const home = shell.docks.home.content
+        const inspector = shell.docks.inspector.content
+        const homeEnd = home.mapToItem(area, home.width, 0).x
+        const inspectorAt = inspector.mapToItem(area, 0, 0)
+        verify(inspectorAt.x >= homeEnd, "right of Home: " + inspectorAt.x + " against " + homeEnd)
+        verify(inspectorAt.x + inspector.width > 0.98 * area.width, "at the right edge")
+        verify(inspectorAt.y < 0.1 * area.height && inspectorAt.y + inspector.height > 0.98 * area.height,
+               "at the full height: from " + inspectorAt.y + " for " + inspector.height + " of " + area.height)
+    }
+
+    // A restore docks a new panel beside a peer in the main window only: Jobs and Confirmations
+    // floating together, as tabs of one window, don't take the Inspector, which goes to the Default
+    // layout's place for its area.
+    function test_a_new_panel_joins_no_floating_peer() { // spec: APP-002, APP-004
+        const dir = TestFiles.newDir("floatingpeers")
+        writeVersion1(dir, [], shell => {
+            const jobs = shell.docks.jobs
+            jobs.isFloating = true
+            tryVerify(() => jobs.content.Window.window && jobs.content.Window.window !== shell, 5000, "Jobs floats")
+            jobs.addDockWidgetAsTab(shell.docks.confirmations)
+            tryVerify(() => shell.docks.confirmations.tabHolder() === jobs.tabHolder(), 5000,
+                      "Confirmations is a tab of Jobs' floating window")
+            verify(!jobs.isFloating, "a dock sharing a floating window doesn't count as floating")
+        })
+        const shell = makeShell(dir)
+        compare(shell.layoutOpened, "restored")
+        showShell(shell)
+        const floating = shell.docks.jobs.content.Window.window
+        verify(floating && floating !== shell, "Jobs is restored in a floating window")
+        verify(shell.docks.confirmations.tabHolder() === shell.docks.jobs.tabHolder(), "with Confirmations")
+        verify(shell.docks.inspector.isOpen, "the Inspector is open")
+        tryVerify(() => shell.docks.inspector.content.Window.window === shell, 5000, "in the main window")
+        tryVerify(() => shown(shell, "inspector"), 5000, "the Inspector shows")
+        const inFloating = Object.keys(shell.docks)
+            .filter(id => shell.docks[id].isOpen && shell.docks[id].content.Window.window === floating)
+        compare(inFloating.sort(), ["confirmations", "jobs"], "the floating window holds exactly Jobs and Confirmations")
+        const area = shell.dockingArea
+        const home = shell.docks.home.content
+        const inspector = shell.docks.inspector.content
+        const homeEnd = home.mapToItem(area, home.width, 0).x
+        const inspectorAt = inspector.mapToItem(area, 0, 0)
+        verify(inspectorAt.x >= homeEnd, "right of Home: " + inspectorAt.x + " against " + homeEnd)
+        verify(inspectorAt.x + inspector.width > 0.98 * area.width, "at the right edge")
+    }
+
+    function test_version_2_keeps_a_closed_inspector_closed() { // spec: APP-002
+        const dir = TestFiles.newDir("version2")
+        let shell = makeShell(dir)
+        showShell(shell)
+        shell.docks.inspector.forceClose()
+        tryVerify(() => !shell.docks.inspector.isOpen, 5000, "the Inspector closes")
+        compare(shell.saveLayout(), "", "the layout is saved")
+        const saved = JSON.parse(TestFiles.read(dir + "/layout.json"))
+        compare(saved.layout, 2)
+        compare(saved.known, Panels.all.map(p => p.id), "it knows every panel")
+        dropShell(shell)
+        shell = makeShell(dir)
+        compare(shell.layoutOpened, "restored")
+        showShell(shell)
+        verify(!shell.docks.inspector.isOpen, "the Inspector stays closed")
+        for (const id of ["browser", "review", "jobs", "confirmations"])
+            verify(shell.docks[id].isOpen, id + " stays open")
+    }
+
+    function test_scope_bindings_are_not_application_shortcuts() { // spec: APP-143
+        const shell = makeShell("")
+        const global = shell.bindings.filter(b => b.scope === "global")
+        verify(shell.bindings.some(b => b.scope === "browser_review" && b.keys === "P"), "the map has the scope's keys")
+        compare(shell.shortcuts.count, global.length, "one application shortcut for each global key, no more")
+        for (let i = 0; i < shell.shortcuts.count; ++i)
+            compare(shell.shortcuts.objectAt(i).sequence, global[i].keys)
+        for (const [keys, action] of [["Ctrl+7", "panel.browser"], ["Ctrl+8", "panel.inspector"],
+                                      ["Ctrl+9", "panel.review"], ["Ctrl+0", "panel.libraries"]])
+            verify(global.some(b => b.keys === keys && b.action === action), keys + " opens " + action)
+    }
+
+    function test_new_panels_wait_for_shown() { // spec: APP-136
+        failOnWarning(/non-existent property/)
+        const dir = TestFiles.newDir("shown")
+        const shell = makeShell(dir)
+        for (const id of newPanels)
+            compare(shell.docks[id].content.shown, false, id + " isn't shown before the window is")
+        // Each takes the state folder when its entry asks for it and the panel declares it; plan 4a's
+        // Jobs and Settings ask, and declare none yet.
+        for (const id of ["home", "browser", "review"])
+            compare(shell.docks[id].content.stateDir, dir, id + "'s stateDir")
+        for (const id of ["jobs", "settings", "inspector", "libraries"])
+            verify(!("stateDir" in shell.docks[id].content), id + " declares no stateDir")
+        showShell(shell)
+        // The Default layout: the Inspector is its area's front tab; the Asset browser and Review are
+        // open tabs behind Home, and Libraries is closed. Only the Inspector is shown.
+        tryVerify(() => shell.docks.inspector.content.shown, 5000, "the Inspector, in front, is shown")
+        tryVerify(() => shown(shell, "home"), 5000, "Home is in front")
+        wait(300)   // past the dock's settle
+        for (const id of ["browser", "review"]) {
+            verify(shell.docks[id].isOpen, id + " is open")
+            verify(!shell.docks[id].content.visible, id + " is a tab behind Home")
+            compare(shell.docks[id].content.shown, false, id + ", behind a tab, isn't shown")
+        }
+        compare(shell.docks.libraries.content.shown, false, "Libraries, closed, isn't")
+        // The Asset browser's tab brought to the front: shown, once, and for good.
+        const browser = shell.docks.browser.content
+        const spy = createTemporaryObject(spyComponent, tc, {target: browser, signalName: "shownChanged"})
+        shell.docks.browser.setAsCurrentTab()
+        tryVerify(() => browser.shown, 5000, "the Asset browser in front is shown")
+        shell.docks.home.setAsCurrentTab()
+        tryVerify(() => shown(shell, "home") && !browser.visible, 5000, "Home is in front again")
+        wait(300)
+        verify(browser.shown, "the Asset browser stays shown behind Home")
+        compare(spy.count, 1, "shown was set once")
+        compare(shell.docks.review.content.shown, false, "Review still isn't")
+        // Plan 4a's panels keep their own `shown`: Diagnostics and Settings, behind Hardware, aren't.
+        tryVerify(() => !shell.docks.diagnostics.content.shown && !shell.docks.settings.content.shown, 5000,
+                  "Diagnostics and Settings behind a tab")
+        shell.requestActivate()
+        tryVerify(() => shell.active, 5000, "the shell is the active window")
+        keySequence("Ctrl+0")
+        tryVerify(() => shell.docks.libraries.isOpen && shell.docks.libraries.content.visible, 5000,
+                  "Ctrl+0 opens Libraries")
+        tryVerify(() => shell.docks.libraries.content.shown, 5000, "Libraries is shown")
+        shell.docks.libraries.forceClose()
+        tryVerify(() => !shell.docks.libraries.isOpen, 5000, "Libraries closes")
+        verify(shell.docks.libraries.content.shown, "and stays shown: its reads have started")
+    }
+
+    // A window that starts minimised shows no panel: `shown` waits until the window is restored.
+    function test_shown_waits_for_a_restored_window() { // spec: APP-136
+        const shell = makeShell(TestFiles.newDir("minimised"))
+        shell.showMinimized()
+        tryVerify(() => shell.visibility === Window.Minimized, 5000, "the window is minimised")
+        tryVerify(() => shell.layoutSettled, 5000, "the docks are laid out")
+        wait(300)   // past the dock's settle
+        compare(shell.docks.inspector.content.shown, false, "the Inspector isn't shown in a minimised window")
+        shell.showNormal()
+        tryVerify(() => shell.visibility !== Window.Minimized, 5000, "the window is restored")
+        tryVerify(() => shell.docks.inspector.content.shown, 5000, "the Inspector is shown once it is")
+    }
+
+    // A panel finds `stateDir` and `shown` already set in its Component.onCompleted, as it finds `core`;
+    // one that declares neither is made with no warning. The panels are written for the test.
+    function test_a_panel_has_stateDir_and_shown_when_it_completes() { // spec: APP-136
+        failOnWarning(/non-existent property/)
+        const dir = TestFiles.newDir("probe")
+        verify(TestFiles.write(dir + "/ProbePanel.qml", [
+            "import QtQuick",
+            "Item {",
+            "    required property var core",
+            "    required property string title",
+            "    property string stateDir",
+            "    property bool shown",
+            "    property var atCompletion: null",
+            "    Component.onCompleted: atCompletion = {stateDir: stateDir, shown: shown, title: title}",
+            "}"].join("\n")))
+        verify(TestFiles.write(dir + "/BarePanel.qml", [
+            "import QtQuick",
+            "Item {",
+            "    required property var core",
+            "    required property string title",
+            "}"].join("\n")))
+        const entry = (id, file) => ({id: id, title: "Probe", source: "file:///" + dir + "/" + file, area: "",
+                                      action: "", wantsStateDir: true, wantsShown: true})
+        const probe = dockedComponent.createObject(tc, {panel: entry("probe-declares", "ProbePanel.qml"), core: fake,
+                                                        stateDir: "D:/state", shown: true})
+        const bare = dockedComponent.createObject(tc, {panel: entry("probe-bare", "BarePanel.qml"), core: fake,
+                                                       stateDir: "D:/state", shown: true})
+        madeDocks = [probe, bare].filter(dock => dock)
+        verify(probe && probe.content, "the probe panel")
+        compare(probe.content.atCompletion, {stateDir: "D:/state", shown: true, title: "Probe"})
+        verify(bare && bare.content, "a panel that declares neither")
+    }
+
+    Component {
+        id: dockedComponent
+        DockedPanel {}
+    }
+
+    function test_one_selection_reaches_every_panel_that_declares_it() { // spec: APP-145
+        failOnWarning(/non-existent property/)
+        const shell = makeShell("")
+        const selection = shell.selection
+        verify(selection, "the shell's Selection")
+        compare(selection.refs, [])
+        compare(selection.rows, [])
+        compare(selection.active, "")
+        compare(selection.scope, "grid")
+        compare(selection.source, "")
+        const declaring = Panels.all.filter(p => "selection" in shell.docks[p.id].content).map(p => p.id)
+        for (const id of ["browser", "inspector", "review"])
+            verify(declaring.indexOf(id) >= 0, id + " declares selection: " + declaring)
+        for (const id of declaring)
+            verify(shell.docks[id].content.selection === selection, id + " has the shell's Selection")
+        // The browser writes; the Inspector and Review read the same object, and Review writes the scope.
+        const spy = createTemporaryObject(spyComponent, tc, {target: selection, signalName: "selectionChanged"})
+        const fromBrowser = shell.docks.browser.content.selection
+        fromBrowser.refs = ["ref-a", "ref-b"]
+        fromBrowser.rows = [{name: "a"}, {name: "b"}]
+        fromBrowser.active = "ref-b"
+        fromBrowser.source = "project:sketchbook"
+        fromBrowser.selectionChanged()
+        compare(spy.count, 1)
+        const inInspector = shell.docks.inspector.content.selection
+        compare(inInspector.refs, ["ref-a", "ref-b"])
+        compare(inInspector.rows.map(r => r.name), ["a", "b"])
+        compare(inInspector.active, "ref-b")
+        compare(inInspector.source, "project:sketchbook")
+        shell.docks.review.content.selection.scope = "active"
+        compare(inInspector.scope, "active")
+    }
+
+    Component {
+        id: spyComponent
+        SignalSpy {}
     }
 }

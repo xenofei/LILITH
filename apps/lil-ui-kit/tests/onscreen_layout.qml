@@ -22,10 +22,13 @@ TestCase {
         ShellWindow { core: fake }
     }
 
+    // Each area's size, by the tab in front there: Home, the right area's (the Inspector or Jobs, which
+    // the rounds swap) and Hardware.
     function sizes(shell) {
+        const right = shell.docks.jobs.content.visible ? "jobs" : "inspector"
         const out = {}
-        for (const id of ["home", "jobs", "hardware"])
-            out[id] = {w: shell.docks[id].content.width, h: shell.docks[id].content.height}
+        for (const [key, id] of [["home", "home"], ["right", right], ["hardware", "hardware"]])
+            out[key] = {w: shell.docks[id].content.width, h: shell.docks[id].content.height}
         return out
     }
 
@@ -62,7 +65,9 @@ TestCase {
                        "round " + round + ": " + id + " was " + JSON.stringify(before[id])
                        + ", is " + JSON.stringify(now[id]))
             }
-            shell.docks.jobs.setAsCurrentTab()   // a change, so the close saves again
+            // A change, so the close saves again: the right area's other tab to the front.
+            const other = shell.docks.jobs.content.visible ? shell.docks.inspector : shell.docks.jobs
+            other.setAsCurrentTab()
             shell.close()
             shell.destroy()
             wait(200)
