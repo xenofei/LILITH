@@ -121,8 +121,9 @@ struct SaveResult {
     /// another); `trash.restore` of it swaps the two back. Absent when it replaced none.
     #[serde(skip_serializing_if = "Option::is_none")]
     replaced_entry_id: Option<String>,
-    /// As `collections.list`'s, an error the store reported after the save was made, and why the saved entry's ref states couldn't be read (the save
-    /// itself was made); absent when none.
+    /// As `collections.list`'s, an error the store reported after the save was made, and why
+    /// the saved entry's ref states couldn't be read (the save itself was made); absent when
+    /// none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
 }

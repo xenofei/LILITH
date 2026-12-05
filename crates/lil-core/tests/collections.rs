@@ -1905,3 +1905,179 @@ async fn restore_without_a_live_entry_appends_it() {
     assert_eq!(*event, json!({"kind": "collection", "id": a}));
     fx.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Fix round 1 (review I-1): the store's write failing after the trash copy.
+// ---------------------------------------------------------------------------------------------
+
+/// Arms `point` to fail once, from the moment the trash copy of a replaced list is made (the
+/// hook on `collections.after_replace_payload`), so the copy's own write is never hit.
+fn fail_store_after_copy(fx: &Fx, point: &'static str) -> Arc<AtomicBool> {
+    let armed = Arc::new(AtomicBool::new(false));
+    let fired = Arc::new(AtomicBool::new(false));
+    {
+        let armed = armed.clone();
+        fx.failpoints.on(
+            FAIL_REPLACE,
+            Box::new(move || {
+                armed.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+    }
+    {
+        let fired = fired.clone();
+        fx.failpoints.on(
+            point,
+            Box::new(move || {
+                if armed.swap(false, Ordering::SeqCst) {
+                    fired.store(true, Ordering::SeqCst);
+                    return Err(std::io::Error::other(format!("fail point {point}")));
+                }
+                Ok(())
+            }),
+        );
+    }
+    fired
+}
+
+/// How many times `marker` is held: by the live entries of the file and by the trash entries'
+/// payloads, together.
+async fn held_times(fx: &Fx, marker: &str) -> usize {
+    let live = fx
+        .list()
+        .await
+        .iter()
+        .filter(|e| e.to_string().contains(marker))
+        .count();
+    let trashed = trash_ids(fx)
+        .await
+        .iter()
+        .filter(|id| payload_text(fx, id).contains(marker))
+        .count();
+    live + trashed
+}
+
+/// Review I-1: the store fails before it replaces the file (`store.write_temp`) during a
+/// replacing save: the save errors, the old list stays live, and the copy made for it leaves the
+/// trash again.
+#[tokio::test] // spec: CORE-155, ARCH-058
+async fn a_replace_whose_store_fails_before_its_replace_drops_its_copy() {
+    let fx = Fx::new(|_| {}).await;
+    let id = fx
+        .save_id(json!({"name": "Cranes", "refs": [CRANE_REF]}))
+        .await;
+    let fired = fail_store_after_copy(&fx, "store.write_temp");
+    let e = fx
+        .err("collection.save", json!({"id": id, "refs": [LAMP_REF]}))
+        .await;
+    assert!(fired.load(Ordering::SeqCst), "the store's write failed");
+    assert_eq!(e.code, "store.io", "{e:?}");
+    assert_eq!(refs_of(&fx.listed(&id).await.unwrap()), [CRANE_REF]);
+    assert!(fx.trash_entries().await.is_empty(), "no orphan copy");
+    fx.shutdown().await;
+}
+
+/// Review I-1: the store fails after its replace (`store.after_replace`) during a replacing save:
+/// the save was made, so it answers with its `replaced_entry_id` and a warning; the new list is
+/// live and the old one is in the trash once, also after `Store::recover()`.
+#[tokio::test] // spec: CORE-155, ARCH-058, QA-055
+async fn a_replace_whose_store_fails_after_its_replace_keeps_its_copy() {
+    let fx = Fx::new(|_| {}).await;
+    let id = fx
+        .save_id(json!({"name": "Cranes", "refs": [CRANE_REF]}))
+        .await;
+    let fired = fail_store_after_copy(&fx, "store.after_replace");
+    let out = fx
+        .call("collection.save", json!({"id": id, "refs": [LAMP_REF]}))
+        .await;
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "the store failed after its replace"
+    );
+    let saved = ok_of(&out, "a save whose store failed after the replace");
+    let entry_id = replaced_of(&saved);
+    assert!(
+        saved["warnings"].as_array().is_some_and(|w| !w.is_empty()),
+        "{saved}"
+    );
+    assert_eq!(trash_ids(&fx).await, std::slice::from_ref(&entry_id));
+    assert!(payload_text(&fx, &entry_id).contains(CRANE_REF));
+    fx.open().await.store.recover().await.expect("recovery");
+    assert_eq!(refs_of(&fx.listed(&id).await.unwrap()), [LAMP_REF]);
+    assert_eq!(held_times(&fx, CRANE_REF).await, 1, "the old list once");
+    assert_eq!(held_times(&fx, LAMP_REF).await, 1, "the new list once");
+    fx.shutdown().await;
+}
+
+/// Review I-1: the store fails before it replaces the file during a restore's swap: the restore
+/// errors, the live list stays, the copy made for it leaves the trash again, and the entry to
+/// restore is still there.
+#[tokio::test] // spec: CORE-155, CORE-037, ARCH-058
+async fn a_swap_whose_store_fails_before_its_replace_drops_its_copy() {
+    let fx = Fx::new(|_| {}).await;
+    let id = fx
+        .save_id(json!({"name": "Cranes", "refs": [CRANE_REF]}))
+        .await;
+    let first = replaced_of(
+        &fx.ok("collection.save", json!({"id": id, "refs": [LAMP_REF]}))
+            .await,
+    );
+    let fired = fail_store_after_copy(&fx, "store.write_temp");
+    let e = fx.err("trash.restore", json!({"entry_id": first})).await;
+    assert!(fired.load(Ordering::SeqCst), "the store's write failed");
+    assert_eq!(e.code, "store.io", "{e:?}");
+    assert_eq!(refs_of(&fx.listed(&id).await.unwrap()), [LAMP_REF]);
+    assert_eq!(
+        trash_ids(&fx).await,
+        std::slice::from_ref(&first),
+        "no orphan copy"
+    );
+    fx.shutdown().await;
+}
+
+/// Review I-1: the store fails after its replace during a restore's swap: the swap was made, so
+/// it answers with a warning; the restored list is live, the one it pushed out is in the trash
+/// once (the entry it names), and the restored entry left the trash, also after
+/// `Store::recover()`.
+#[tokio::test] // spec: CORE-155, CORE-037, ARCH-058, QA-055
+async fn a_swap_whose_store_fails_after_its_replace_keeps_its_copy() {
+    let fx = Fx::new(|_| {}).await;
+    let id = fx
+        .save_id(json!({"name": "Cranes", "refs": [CRANE_REF]}))
+        .await;
+    let first = replaced_of(
+        &fx.ok("collection.save", json!({"id": id, "refs": [LAMP_REF]}))
+            .await,
+    );
+    let fired = fail_store_after_copy(&fx, "store.after_replace");
+    let mut rx = follow(&fx).await;
+    let out = fx.call("trash.restore", json!({"entry_id": first})).await;
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "the store failed after its replace"
+    );
+    let restored = ok_of(&out, "a swap whose store failed after the replace");
+    assert!(
+        restored["warnings"]
+            .as_array()
+            .is_some_and(|w| !w.is_empty()),
+        "{restored}"
+    );
+    let copy = replaced_of(&collection_events(&mut rx, 1).await[0]);
+    assert_eq!(trash_ids(&fx).await, std::slice::from_ref(&copy));
+    assert!(payload_text(&fx, &copy).contains(LAMP_REF));
+    fx.open().await.store.recover().await.expect("recovery");
+    assert_eq!(refs_of(&fx.listed(&id).await.unwrap()), [CRANE_REF]);
+    assert_eq!(
+        held_times(&fx, CRANE_REF).await,
+        1,
+        "the restored list once"
+    );
+    assert_eq!(
+        held_times(&fx, LAMP_REF).await,
+        1,
+        "the pushed-out list once"
+    );
+    fx.shutdown().await;
+}
