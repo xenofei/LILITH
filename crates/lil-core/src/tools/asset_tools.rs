@@ -104,14 +104,16 @@
 //!   carries `{code: "restored", ref: "<asset_id>@<version>"}`, the trust records go on to the
 //!   new version's paths as every sign-off carries them, and once the Record stage has recorded
 //!   the sign-off (`RecordSlot::after`; never when it fails)
-//!   `{kind: "restored", version, restored_from}` goes out on the asset's topic. As with any
-//!   sign-off without `keep_runs`, the other open runs for the new version are rejected. An
-//!   unknown version is `asset.unknown`. A restore writes no pick-log line. A restore whose
-//!   Record stage failed leaves its run open with a sealed, unrecorded `v<target>/`: a retry of
-//!   the same restore adopts that run and signs it off as its target (the seal adopts the
-//!   folder, ruling Q31) instead of making a new run, keeping the `restored` reason and event.
-//!   The run can also be finished with `asset.signoff`, but that sign-off is a plain one: no
-//!   `restored` reason in the status log and no `restored` event.
+//!   `{kind: "restored", version, restored_from}` goes out on the asset's topic. Unlike a plain
+//!   sign-off, a restore leaves the asset's other open runs exactly as they are, neither
+//!   rejected nor pinned (`OtherRuns::Leave`, in the dry run and the sign-off alike); a run
+//!   left open signs off later by the usual rule. An unknown version is `asset.unknown`. A
+//!   restore writes no pick-log line. A restore whose Record stage failed leaves its run open
+//!   with a sealed, unrecorded `v<target>/`: a retry of the same restore adopts that run and
+//!   signs it off as its target (the seal adopts the folder, ruling Q31) instead of making a
+//!   new run, keeping the `restored` reason and event. The run can also be finished with
+//!   `asset.signoff`, but that sign-off is a plain one: no `restored` reason in the status log
+//!   and no `restored` event.
 //! - **`asset.request_signoff`** moves the status to `in_review` (CORE-053) with a manifest
 //!   edit; an asset already `in_review` is left as it is, and an `approved`, `exported` or
 //!   `released` asset with an open (kept) run takes `CandidateRun` first (ruling Q23). It is not a Record branch, so it
@@ -229,7 +231,7 @@ use super::services::{AssetServices, InUse};
 use super::stages::ConfirmInput;
 use super::workspace_tools::WORKSPACE_MODULE;
 use crate::pipeline::record::trust_key;
-use crate::pipeline::signoff::{file_named, top_level_file};
+use crate::pipeline::signoff::{OtherRuns, file_named, top_level_file};
 use crate::pipeline::{
     Chosen, HandOff, RecordBranch, RecordPlan, RecordSlot, SignedOffBy, SignoffRecord, actor_of,
     add_restored_run, apply_record, asset_topic, chosen_files, merge_warnings, plan_signoff_with,
@@ -1655,6 +1657,7 @@ async fn signoff(
         overrides,
         restored_from: None,
         at: None,
+        ..Default::default()
     };
     signoff_locked(ctx, services, a, guard, chosen, call, record).await
 }
@@ -2240,6 +2243,7 @@ async fn restore_version(
             overrides: None,
             restored_from: Some(from),
             at: Some(target),
+            other_runs: OtherRuns::Leave,
         };
         let call = SignoffCall {
             run_id,
@@ -2281,6 +2285,7 @@ async fn restore_version(
         overrides: None,
         restored_from: Some(from),
         at: Some(version),
+        other_runs: OtherRuns::Leave,
     };
     // The sign-off as a dry run: status, version and empty-choice refusals, nothing written.
     let mut planned = m.clone();

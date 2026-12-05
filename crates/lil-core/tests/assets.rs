@@ -4139,17 +4139,18 @@ async fn restore_holds_the_version_lock() {
     go_tx.send(()).unwrap();
     let restored = restore.await.unwrap();
     assert_eq!(restored["version"], "1.2.0", "{restored}");
-    // The sign-off ran after the restore was recorded: the restore's sign-off rejected the
-    // open run, as every sign-off rejects the other open runs for its version.
-    match signoff.await.unwrap() {
-        Outcome::Error { error } => assert_eq!(error.code, "asset.unknown", "{error:?}"),
-        other => panic!("the sign-off should find its run rejected: {other:?}"),
-    }
+    // The sign-off ran after the restore was recorded. The restore left the waiting run open
+    // (CORE-177), so it signs off as the version after the restored one.
+    let signed = match signoff.await.unwrap() {
+        Outcome::Ok(out) => out.structured,
+        other => panic!("the waiting sign-off should succeed: {other:?}"),
+    };
+    assert_eq!(signed["version"], "1.3.0", "{signed}");
     let m = fx.manifest(KITE);
-    assert_eq!(run_of(&m, &waiting)["rejected_at_version"], "1.2.0", "{m}");
-    assert_eq!(m["approved_version"], "1.2.0", "{m}");
+    assert_eq!(run_of(&m, &waiting)["status"], "selected", "{m}");
+    assert_eq!(m["approved_version"], "1.3.0", "{m}");
     let at_seal = at_seal.lock().unwrap().clone();
-    assert_eq!(at_seal, [true], "the restore seals under the lock");
+    assert_eq!(at_seal, [true, true], "both seals run under the lock");
     drop(lock);
     let Ok(fx) = Arc::try_unwrap(fx) else {
         panic!("the fixture is still shared");
@@ -6291,5 +6292,180 @@ async fn a_failed_first_manifest_write_announces_no_created_and_the_next_import_
         assert_each_announced(&events, &topic),
         ["created", "candidate_run"]
     );
+    fx.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plan 4c: a restore leaves the other open runs open (CORE-177; Appendix J "Restore as new
+// version").
+// ---------------------------------------------------------------------------------------------
+
+/// Two open runs of the kite beside [`kite_versions`]' 1.0.0 and 1.1.0, as `(newer, older)`:
+/// `newer` (`kite_three.png`) targets 1.2.0, the version a restore makes next; `older`
+/// (`kite_four.png`) targets 1.1.0, older than that.
+async fn two_open_runs(fx: &Fx) -> (String, String) {
+    let newer = fx.import_run(KITE, "kite_three.png", b"kite three").await;
+    let older = fx.import_run(KITE, "kite_four.png", b"kite four").await;
+    edit_manifest(&fx.ws, KITE, |m| {
+        run_mut(m, &older)["target_version"] = json!("1.1.0");
+    });
+    let m = fx.manifest(KITE);
+    assert_eq!(run_of(&m, &newer)["target_version"], "1.2.0", "{m}");
+    (newer, older)
+}
+
+/// Asserts that each of `runs` is in `after` exactly as it was in `before`, open and neither
+/// rejected nor pinned, and that no event in `events` names it.
+fn assert_left_as_they_were(
+    runs: &[&String],
+    before: &Value,
+    after: &Value,
+    events: &[(String, Value)],
+) {
+    for run in runs {
+        let entry = run_of(after, run);
+        assert_eq!(entry["status"], "open", "{entry}");
+        assert!(entry.get("rejected_at_version").is_none(), "{entry}");
+        assert!(entry.get("pinned").is_none_or(|p| p == false), "{entry}");
+        assert_eq!(
+            entry.to_string(),
+            run_of(before, run).to_string(),
+            "{run} is rewritten: {after}"
+        );
+        let (named, folder) = (format!("\"{run}\""), format!("candidates/{run}/"));
+        for (topic, data) in events {
+            let text = data.to_string();
+            assert!(
+                !text.contains(&named) && !text.contains(&folder),
+                "an event names {run}: {topic} {data}"
+            );
+        }
+    }
+}
+
+#[tokio::test] // spec: CORE-177, CORE-032
+async fn restore_leaves_two_open_runs_open() {
+    let fx = Fx::new();
+    kite_versions(&fx).await;
+    let (newer, older) = two_open_runs(&fx).await;
+    let before = fx.manifest(KITE);
+    let (mut rx, topic) = kite_and_workspace(&fx).await;
+
+    let r = fx.ok("asset.restore_version", restore_args("1.0.0")).await;
+    assert_eq!(r["version"], "1.2.0", "{r}");
+    let events = events_through(&mut rx, "restored").await;
+    assert_each_announced(&events, &topic);
+    let m = fx.manifest(KITE);
+    assert_eq!(m["approved_version"], "1.2.0", "{m}");
+    assert_eq!(open_runs(&m), [newer.clone(), older.clone()], "{m}");
+    assert_left_as_they_were(&[&newer, &older], &before, &m, &events);
+
+    // The older one signs off later by the usual rule: the version after the restored one.
+    let signed = fx
+        .signoff(KITE, &older, &["kite_four.png"], json!({}))
+        .await;
+    assert_eq!(signed["version"], "1.3.0", "{signed}");
+    let m = fx.manifest(KITE);
+    assert_eq!(run_of(&m, &older)["status"], "selected", "{m}");
+    assert_eq!(m["approved_version"], "1.3.0", "{m}");
+    fx.shutdown().await;
+}
+
+/// The leftover path: a retry that finishes a restore whose Record stage failed (it adopts the
+/// run the first attempt left) leaves the other open runs as they are too.
+#[tokio::test] // spec: CORE-177, CORE-038
+async fn a_retried_restore_leaves_other_open_runs_open() {
+    let fp = lil_core::store::FailPoints::none();
+    let fx = Fx::build_with(|_| {}, |_| Arc::new(SystemProbe), fp.clone());
+    kite_versions(&fx).await;
+    let (newer, older) = two_open_runs(&fx).await;
+    let before = fx.manifest(KITE);
+    // After the first seal, a stray `v1.2.0/` key in `hashes`: the Record stage's edit refuses
+    // it, and the restore's run is left open with its sealed `v1.2.0/`.
+    let manifest = manifest_file(&fx.ws, KITE);
+    let armed = std::sync::atomic::AtomicBool::new(true);
+    fp.on(
+        "store.after_seal",
+        Box::new(move || {
+            if armed.swap(false, Ordering::SeqCst) {
+                let mut m = read_json(&manifest);
+                m["hashes"]["v1.2.0/stray.png"] = json!(format!("sha256:{}", "0".repeat(64)));
+                write_file(
+                    &manifest,
+                    serde_json::to_string_pretty(&m).unwrap().as_bytes(),
+                );
+            }
+            Ok(())
+        }),
+    );
+    let e = fx.err("asset.restore_version", restore_args("1.0.0")).await;
+    assert_eq!(e.code, "store.hash_conflict", "{e:?}");
+    edit_manifest(&fx.ws, KITE, |m| {
+        m["hashes"]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("v1.2.0/stray.png");
+    });
+    let leftover = open_runs(&fx.manifest(KITE));
+    assert_eq!(
+        leftover.len(),
+        3,
+        "the first attempt left its run open: {leftover:?}"
+    );
+
+    let (mut rx, topic) = kite_and_workspace(&fx).await;
+    let r = fx.ok("asset.restore_version", restore_args("1.0.0")).await;
+    assert_eq!(r["version"], "1.2.0", "{r}");
+    let events = events_through(&mut rx, "restored").await;
+    assert_each_announced(&events, &topic);
+    let m = fx.manifest(KITE);
+    // The retry adopted the leftover run: one restored run, signed off as 1.2.0.
+    let restored: Vec<&Value> = m["candidate_runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["restored_from"] == "1.0.0")
+        .collect();
+    assert_eq!(restored.len(), 1, "{m}");
+    assert_eq!(restored[0]["signed_off"]["version"], "1.2.0", "{m}");
+    assert_eq!(open_runs(&m), [newer.clone(), older.clone()], "{m}");
+    assert_left_as_they_were(&[&newer, &older], &before, &m, &events);
+    fx.shutdown().await;
+}
+
+/// A plain `asset.signoff` after a restore still rejects the other open runs for its version
+/// and pins those in `keep_runs`.
+#[tokio::test] // spec: CORE-032, CORE-177
+async fn a_plain_signoff_still_rejects_and_pins_keep_runs() {
+    let fx = Fx::new();
+    kite_versions(&fx).await;
+    let (newer, older) = two_open_runs(&fx).await;
+    let kept = fx.import_run(KITE, "kite_five.png", b"kite five").await;
+    fx.ok("asset.restore_version", restore_args("1.0.0")).await;
+    let m = fx.manifest(KITE);
+    assert_eq!(
+        open_runs(&m),
+        [newer.clone(), older.clone(), kept.clone()],
+        "{m}"
+    );
+
+    let signed = fx
+        .signoff(
+            KITE,
+            &older,
+            &["kite_four.png"],
+            json!({"keep_runs": [kept]}),
+        )
+        .await;
+    assert_eq!(signed["version"], "1.3.0", "{signed}");
+    let m = fx.manifest(KITE);
+    assert_eq!(run_of(&m, &older)["status"], "selected", "{m}");
+    let rejected = run_of(&m, &newer);
+    assert_eq!(rejected["status"], "rejected", "{rejected}");
+    assert_eq!(rejected["rejected_at_version"], "1.3.0", "{rejected}");
+    let pinned = run_of(&m, &kept);
+    assert_eq!(pinned["status"], "open", "{pinned}");
+    assert_eq!(pinned["pinned"], true, "{pinned}");
+    assert!(pinned.get("rejected_at_version").is_none(), "{pinned}");
     fx.shutdown().await;
 }
