@@ -78,6 +78,10 @@ pub const NAMES: &[&str] = &[
     // After a rescan's check of the ComfyUI inbox's output folder, before it lists the folder
     // (plan 4b, Task 18; CORE-179).
     "inbox.before_scan",
+    // After `collection.save` put the entry whose `refs` or `rule` it replaces in the trash,
+    // before the YAML edit; and the same in `trash.restore`'s swap of such an entry (plan 4c,
+    // Task 5; CORE-155).
+    "collections.after_replace_payload",
 ];
 
 /// The exit code of the `abort` action.

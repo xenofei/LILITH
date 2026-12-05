@@ -36,15 +36,17 @@
 //!   project, so it never changes the session's active project.
 //!
 //! An omitted `project` is the call's resolved project (`CallCtx::project`). Changes are
-//! published on the topic `project:<slug>` as `{kind: "status"}` and `{kind: "progress"}`.
+//! published on the topic `project:<slug>` as `{kind: "status"}` and `{kind: "progress"}`;
+//! `project.set_status` also publishes `{kind: "status", status: "stale"}` on the topic of each
+//! asset its staleness check marked, before the project's `status` (Appendix J "Events").
 
 use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use lil_protocol::codes::{CORE_BUG, PARAMS_INVALID, PROJECT_EXISTS, STORE_IO};
 use lil_protocol::{EffectClass, ErrorBody, ToolDescriptor};
-use lil_schema::YamlEdit;
 use lil_schema::workspace_yaml::{PROGRESS_TEMPLATE, new_project_yaml};
+use lil_schema::{SCHEME, Status, YamlEdit};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -52,6 +54,7 @@ use serde_json::json;
 use super::registry::{CallCtx, Registry, typed_tool};
 use super::stages::Settings;
 use super::workspace_tools::WORKSPACE_MODULE;
+use crate::pipeline::asset_topic;
 use crate::projects::{
     PROJECT_STATUSES, ProjectFile, ProjectStatus, add_done_entry, apply_staleness, plan_staleness,
     progress_path, project_status, project_yaml_path, read_project, unknown_project,
@@ -348,6 +351,18 @@ async fn set_status(
         Some(plan) => apply_staleness(open, plan).await.map_err(error)?,
         None => Vec::new(),
     };
+    // Each asset the check changed, as the sign-off's hand-off announces its own.
+    for r in &stale {
+        match asset_id_of(r) {
+            Some(asset_id) => {
+                ctx.events.publish(
+                    &asset_topic(&open.ws.id, &slug, asset_id),
+                    json!({"kind": "status", "status": Status::Stale.as_str()}),
+                );
+            }
+            None => tracing::warn!(r = %r, "a ref the staleness check gave names no asset"),
+        }
+    }
     ctx.events.publish(
         &format!("project:{slug}"),
         json!({"kind": "status", "status": status}),
@@ -369,6 +384,13 @@ async fn set_status(
         },
         summary,
     ))
+}
+
+/// The asset id of a ref the staleness check gives (`lil://<ws>/<project>/<asset_id>`, with
+/// `@<version>` and `#sha256=…` when the asset has an approved version).
+fn asset_id_of(r: &str) -> Option<&str> {
+    let tail = r.strip_prefix(SCHEME)?.splitn(3, '/').nth(2)?;
+    tail.split(['@', '#']).next().filter(|id| !id.is_empty())
 }
 
 async fn status(ctx: &CallCtx, args: ProjectArg) -> Result<(ProjectStatus, String), ErrorBody> {

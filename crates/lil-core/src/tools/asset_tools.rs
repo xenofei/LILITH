@@ -44,7 +44,9 @@
 //! - **`asset.import`, `link_external`**: each file is hashed where it is and recorded in
 //!   `external: [{path, sha256}]` with a manifest edit; nothing is copied and no run is
 //!   started; a `planned` asset goes `in_progress`. `ref` is the asset's ref without a
-//!   version; `handoff.refs` is empty.
+//!   version; `handoff.refs` is empty. The edit that makes the asset's manifest publishes
+//!   `{kind: "created"}` on its topic, before its `{kind: "manifest"}`; a copy import's
+//!   `created` comes from the Record stage (`pipeline::apply_record`).
 //! - **`asset.collect`** re-hashes each external file (a difference is `ref.hash_mismatch`),
 //!   copies them in as a candidate run like `copy`, and removes `external` (the other keys
 //!   keep their order). An agent's or a script's collect of a file named like Claude Code's
@@ -102,14 +104,25 @@
 //!   carries `{code: "restored", ref: "<asset_id>@<version>"}`, the trust records go on to the
 //!   new version's paths as every sign-off carries them, and once the Record stage has recorded
 //!   the sign-off (`RecordSlot::after`; never when it fails)
-//!   `{kind: "restored", version, restored_from}` goes out on the asset's topic. As with any
-//!   sign-off without `keep_runs`, the other open runs for the new version are rejected. An
-//!   unknown version is `asset.unknown`. A restore writes no pick-log line. A restore whose
-//!   Record stage failed leaves its run open with a sealed, unrecorded `v<target>/`: a retry of
-//!   the same restore adopts that run and signs it off as its target (the seal adopts the
-//!   folder, ruling Q31) instead of making a new run, keeping the `restored` reason and event.
-//!   The run can also be finished with `asset.signoff`, but that sign-off is a plain one: no
-//!   `restored` reason in the status log and no `restored` event.
+//!   `{kind: "restored", version, restored_from}` goes out on the asset's topic. Unlike a plain
+//!   sign-off, a restore leaves the asset's other open runs exactly as they are, neither
+//!   rejected nor pinned (`OtherRuns::Leave`, in the dry run and the sign-off alike); a run
+//!   left open signs off later by the usual rule. An unknown version is `asset.unknown`. A
+//!   restore writes no pick-log line. A restore whose Record stage failed leaves its run open
+//!   with a sealed, unrecorded `v<target>/`: a retry of the same restore adopts that run and
+//!   signs it off as its target (the seal adopts the folder, ruling Q31) instead of making a
+//!   new run, keeping the `restored` reason and event. It adopts the run only while its target
+//!   is above the approved version; once a later sign-off has passed it, the retry makes a new
+//!   run as any restore does, and the leftover run stays open with its unrecorded folder (an
+//!   orphan). The run can also be finished with `asset.signoff`, but only when the version that
+//!   sign-off plans is the run's target: no `bump`, and the asset's `version` not above the
+//!   approved version unless it is that target (an open run started before the failed restore
+//!   leaves it at that run's own target). Otherwise the sign-off fails as for a passed leftover;
+//!   a retry of the restore always works. That sign-off is a plain one: no `restored` reason in
+//!   the status log and no `restored` event, and, like any plain sign-off, it rejects the other
+//!   open runs for its version (pinning those in `keep_runs`). A leftover that a later sign-off has
+//!   passed can no longer be signed off (its files are in the unrecorded folder); it goes away
+//!   when a plain sign-off of another run rejects it.
 //! - **`asset.request_signoff`** moves the status to `in_review` (CORE-053) with a manifest
 //!   edit; an asset already `in_review` is left as it is, and an `approved`, `exported` or
 //!   `released` asset with an open (kept) run takes `CandidateRun` first (ruling Q23). It is not a Record branch, so it
@@ -199,6 +212,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lil_protocol::app::{ConfirmFacts, TouchAccess};
@@ -226,7 +240,7 @@ use super::services::{AssetServices, InUse};
 use super::stages::ConfirmInput;
 use super::workspace_tools::WORKSPACE_MODULE;
 use crate::pipeline::record::trust_key;
-use crate::pipeline::signoff::{file_named, top_level_file};
+use crate::pipeline::signoff::{OtherRuns, file_named, top_level_file};
 use crate::pipeline::{
     Chosen, HandOff, RecordBranch, RecordPlan, RecordSlot, SignedOffBy, SignoffRecord, actor_of,
     add_restored_run, apply_record, asset_topic, chosen_files, merge_warnings, plan_signoff_with,
@@ -271,8 +285,9 @@ const SIGNOFF_DESCRIPTION: &str = "Sign off files of an open candidate run, name
 const RESTORE_DESCRIPTION: &str = "Restore an older sealed version as the asset's next \
     version: its files, companions and source/ are copied (the old version is not changed) \
     into a new candidate run and signed off through the normal sign-off, as a new version that \
-    records restored_from. bump (major, minor, patch) defaults to minor. The result's ref \
-    carries the new version's content hash.";
+    records restored_from. Unlike asset.signoff, a restore neither rejects nor pins the \
+    asset's other open runs: they stay open. bump (major, minor, patch) defaults to minor. The \
+    result's ref carries the new version's content hash.";
 
 const MARK_DESCRIPTION: &str = "Set an asset's marks: tags (replaces them) or add_tags and \
     remove_tags (compared without regard to case), rating (0-5, 0 unrated) and label (red, \
@@ -338,11 +353,13 @@ struct ImportArgs {
     include_instruction_files: Option<bool>,
 }
 
-/// A file `asset.import` left out, and why (`instruction_surface`; CORE-040).
+/// A file `asset.import` left out, and why (`instruction_surface`; CORE-040). Its name came
+/// from the files dropped in, so it is untrusted data, always tagged (ARCH-060).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 struct LeftOut {
     name: String,
     reason: String,
+    untrusted: bool,
 }
 
 /// An imported or collected file: its name, which is untrusted data (ARCH-060).
@@ -1191,6 +1208,7 @@ fn instruction_files(
         kept.left_out.push(LeftOut {
             name,
             reason: "instruction_surface".to_string(),
+            untrusted: true,
         });
     }
     if kept.files.is_empty() {
@@ -1375,12 +1393,18 @@ async fn link_external(
     let by = status_by(&ctx.session.caller);
     let utc = lil_schema::time::rfc3339(store.now_utc());
     let rel = a.manifest.clone();
+    // Whether the edit, as last applied, made the manifest: the store may apply it again on a
+    // manifest another writer made in between, which clears it.
+    let created = AtomicBool::new(false);
+    let made = &created;
     let edit = move |m: &mut Manifest| {
+        made.store(false, Ordering::SeqCst);
         if damaged(m) {
             return Err(StoreError::NeedsRepair(rel.clone()));
         }
         if m.get("asset_id").is_none() {
             *m = Manifest::new(&project, &asset_id, &asset_type, &uuid);
+            made.store(true, Ordering::SeqCst);
         }
         let mut list = match m.get("external") {
             None | Some(Value::Null) => Vec::new(),
@@ -1413,6 +1437,9 @@ async fn link_external(
         .edit_manifest(&a.manifest, &edit, who)
         .await
         .map_err(error)?;
+    if created.load(Ordering::SeqCst) {
+        ctx.events.publish(&a.topic(), json!({"kind": "created"}));
+    }
     ctx.events.publish(&a.topic(), json!({"kind": "manifest"}));
     let names: Vec<String> = files.iter().map(|(_, n)| n.clone()).collect();
     let summary = format!(
@@ -1643,6 +1670,7 @@ async fn signoff(
         overrides,
         restored_from: None,
         at: None,
+        ..Default::default()
     };
     signoff_locked(ctx, services, a, guard, chosen, call, record).await
 }
@@ -2082,7 +2110,9 @@ async fn stage_restore(
 
 /// The open run a failed restore of `from` left (CORE-177): `restored_from` is `from`, and
 /// its `target_version` has a sealed folder that nothing records (not the approved version,
-/// no run's sign-off, no override). Its id and that version.
+/// no run's sign-off, no override) and is above the approved version, so adopting it never
+/// moves the approved version back (a leftover at or below it is left as it is, and the
+/// restore makes a new run). Its id and that version.
 fn leftover_restore(
     m: &Manifest,
     from: Version,
@@ -2106,7 +2136,10 @@ fn leftover_restore(
         .filter(|r| r.restored_from == Some(from))
         .find_map(|r| {
             let target = r.target_version?;
-            (versions.iter().any(|v| v.version == target) && !recorded(target))
+            let above = view
+                .approved_version
+                .is_none_or(|approved| target > approved);
+            (above && versions.iter().any(|v| v.version == target) && !recorded(target))
                 .then(|| (r.run_id.clone(), target))
         })
 }
@@ -2228,6 +2261,7 @@ async fn restore_version(
             overrides: None,
             restored_from: Some(from),
             at: Some(target),
+            other_runs: OtherRuns::Leave,
         };
         let call = SignoffCall {
             run_id,
@@ -2269,6 +2303,7 @@ async fn restore_version(
         overrides: None,
         restored_from: Some(from),
         at: Some(version),
+        other_runs: OtherRuns::Leave,
     };
     // The sign-off as a dry run: status, version and empty-choice refusals, nothing written.
     let mut planned = m.clone();

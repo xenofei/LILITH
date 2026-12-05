@@ -18,6 +18,7 @@
 
 class JsonListModel;
 class EventLogModel;
+class Thumbs;
 
 namespace lil_qt {
 
@@ -45,11 +46,14 @@ std::unique_ptr<CoreLink> newCoreLink();
 
 bool bindListModel(const CoreLink &link, const JsonListModel &model, const QVariant &core);
 bool bindLogModel(const CoreLink &link, const EventLogModel &model, const QVariant &core);
+bool bindThumbs(const CoreLink &link, const Thumbs &thumbs, const QVariant &core);
 // Whether the link has a core that is still there.
 bool coreBound(const CoreLink &link);
 
 // core.call(tool, argsJson): the request id, or empty without a core.
 QString coreCall(const CoreLink &link, const QString &tool, const QString &argsJson);
+// core.appCall(method, paramsJson): the request id, or empty without a core.
+QString coreAppCall(const CoreLink &link, const QString &method, const QString &paramsJson);
 // core.cancel(id), core.subscribe(topic), core.unsubscribe(topic): nothing without a core.
 void coreCancel(const CoreLink &link, const QString &id);
 void coreSubscribe(const CoreLink &link, const QString &topic);
@@ -59,5 +63,7 @@ QString coreConnection(const CoreLink &link);
 
 // Calls model.coreRetryDue(generation) in `ms` ms on the GUI thread, unless the model is gone.
 void retryLater(const JsonListModel &model, std::uint32_t ms, std::uint64_t generation);
+// Calls thumbs.coreTimerDue(generation) in `ms` ms on the GUI thread, unless it is gone.
+void thumbsLater(const Thumbs &thumbs, std::uint32_t ms, std::uint64_t generation);
 
 } // namespace lil_qt

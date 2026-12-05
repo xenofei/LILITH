@@ -25,7 +25,10 @@
 //!   the status-log entry carries the same `by` and `via`;
 //! - the other open runs for that version (targeting it or an older one, or nothing) become
 //!   `rejected`, with `rejected_at_version`, so their 90 days start at this sign-off; those in
-//!   `keep_runs` stay open with `pinned: true` instead (CORE-032);
+//!   `keep_runs` stay open with `pinned: true` instead (CORE-032). A sign-off with
+//!   [`OtherRuns::Leave`] (a restore's, CORE-177) leaves them exactly as they are: it neither
+//!   rejects nor pins them (a run an earlier sign-off's `keep_runs` pinned stays pinned). With
+//!   `Leave`, `keep_runs` still pins, though a restore passes none;
 //! - `hashes["v<version>/<file>"] = "sha256:<hex>"` for each chosen file;
 //! - trust records go with the files to the version (ARCH-060; P4b-R28): each file the seal
 //!   takes (the chosen ones and, through `from`, the run's `derived` files made from them, as
@@ -203,6 +206,18 @@ pub struct SignoffRecord {
     /// the approved version, or on the highest version folder when none is approved; or the
     /// target of the run a failed restore left. Any bump is then ignored.
     pub at: Option<Version>,
+    /// What the sign-off does with the other open runs for its version (P4c-R12).
+    pub other_runs: OtherRuns,
+}
+
+/// What a sign-off does with the other open runs for its version (P4c-R12): a plain sign-off
+/// rejects them (CORE-032); a restore's leaves them as they are (CORE-177). Either way the runs
+/// in `keep_runs` are pinned.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OtherRuns {
+    #[default]
+    Reject,
+    Leave,
 }
 
 fn fail(spec: &CodeSpec, message: String) -> ErrorBody {
@@ -378,7 +393,9 @@ fn overridden(
 ///   `signed_off.overrides_auto_pick` gets `{version, picked}`;
 /// - `record.restored_from` (CORE-177): the status-log entry gets the reason
 ///   `{code: "restored", ref: "<asset_id>@<version>"}`. The trust records of the run's files
-///   go to the new version's paths as every sign-off carries them (module docs).
+///   go to the new version's paths as every sign-off carries them (module docs);
+/// - `record.other_runs` (P4c-R12): [`OtherRuns::Leave`] leaves the other open runs as they
+///   are instead of rejecting them; those in `keep_runs` are pinned either way.
 ///
 /// # Errors
 /// As [`plan_signoff`]; `params.invalid` for an `overrides` that names no automatic sign-off,
@@ -603,7 +620,7 @@ pub fn plan_signoff_with(
         }
         if keep(&id) {
             r.insert("pinned".into(), Value::Bool(true));
-        } else {
+        } else if record.other_runs == OtherRuns::Reject {
             r.insert("status".into(), Value::from("rejected"));
             r.insert(
                 "rejected_at_version".into(),
@@ -1062,6 +1079,51 @@ mod tests {
         assert!(runs[2].pinned);
     }
 
+    #[test] // spec: CORE-032
+    fn reject_is_the_default() {
+        assert_eq!(SignoffRecord::default().other_runs, OtherRuns::Reject);
+    }
+
+    #[test] // spec: CORE-177, CORE-032
+    fn leave_keeps_other_open_runs_as_they_are() {
+        let m = manifest();
+        let before = m.as_map()["candidate_runs"].clone();
+        let leave = SignoffRecord {
+            other_runs: OtherRuns::Leave,
+            ..Default::default()
+        };
+        let cli = SignedOffBy::caller(&CallerKind::Cli);
+        let plan = |keep_runs: &[String]| {
+            plan_signoff_with(
+                &m,
+                "r_1",
+                &files(&["a.png"]),
+                None,
+                keep_runs,
+                &cli,
+                &leave,
+                0,
+            )
+            .unwrap()
+        };
+        // Without `keep_runs`: r_2 and r_3 byte for byte as they were (no `rejected`, no
+        // `rejected_at_version`, no `pinned`).
+        let (signed, v) = plan(&[]);
+        assert_eq!(v, Version::new(1, 0, 0));
+        let runs = &signed.as_map()["candidate_runs"];
+        assert_eq!(runs[0]["status"], "selected", "{runs}");
+        for i in [1, 2] {
+            assert_eq!(runs[i].to_string(), before[i].to_string(), "{runs}");
+        }
+        // With `keep_runs`: the kept run is still pinned, and the other left as it was.
+        let (signed, _) = plan(&["r_3".to_string()]);
+        let runs = &signed.as_map()["candidate_runs"];
+        assert_eq!(runs[1].to_string(), before[1].to_string(), "{runs}");
+        let mut pinned = before[2].clone();
+        pinned["pinned"] = Value::Bool(true);
+        assert_eq!(runs[2].to_string(), pinned.to_string(), "{runs}");
+    }
+
     #[test] // spec: CORE-027
     fn the_confirmed_bump_wins() {
         let mut m = manifest();
@@ -1334,6 +1396,7 @@ mod tests {
             overrides: Some(Version::new(1, 0, 0)),
             restored_from: None,
             at: None,
+            ..Default::default()
         };
         let plan = |chosen: &[&str], run: &str, record: &SignoffRecord| {
             plan_signoff_with(&auto, run, &files(chosen), None, &[], &cli, record, 0)
@@ -1382,6 +1445,7 @@ mod tests {
             overrides: Some(Version::new(2, 0, 0)),
             restored_from: None,
             at: None,
+            ..Default::default()
         };
         assert_eq!(
             plan(&["b.png"], "r_1", &not_auto).unwrap_err().code,
@@ -1432,6 +1496,7 @@ mod tests {
             overrides: None,
             restored_from: Some(Version::new(1, 0, 0)),
             at: None,
+            ..Default::default()
         };
         let (signed, v) = plan_signoff_with(
             &m,

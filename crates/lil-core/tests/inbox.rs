@@ -742,6 +742,23 @@ fn keep_imports_with_the_recipe_and_untrusted_files() {
     assert_eq!(kept["entries"].as_array().unwrap().len(), 1, "{kept}");
 }
 
+/// `inbox.keep` imports one file and leaves none out, so its result has no `left_out` key at all
+/// (not an empty list), now that `asset.import`'s `left_out` entries are tagged (ARCH-060).
+#[test] // spec: CORE-179, ARCH-060
+fn inbox_keep_result_has_no_left_out() {
+    let rig = Rig::new(true);
+    let (_core, mut pipe) = rig.start();
+    rig.write_output("ComfyUI_00001_.png", &comfy_png(40));
+    let id = id_of(&until_listed(&mut pipe, "ComfyUI_00001_.png"));
+    let imported = write_ok(
+        &mut pipe,
+        "inbox.keep",
+        json!({"import_id": id, "project": PROJECT, "asset_id": "prop_inboxed", "type": "image"}),
+    );
+    assert!(imported["run_id"].is_string(), "{imported}");
+    assert!(imported.get("left_out").is_none(), "{imported}");
+}
+
 #[test] // spec: CORE-179
 fn dismiss_only_marks() {
     let rig = Rig::new(true);
