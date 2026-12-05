@@ -10,6 +10,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use lil_client::ClientConfig;
 use lil_protocol::CallerKind;
 
+pub mod asset_list_model;
 pub mod boot;
 pub mod bundle_export;
 pub mod confirm_input;

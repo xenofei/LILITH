@@ -24,6 +24,8 @@ const codes = {
     "caller.not_allowed": ["declined", "never"],
     "params.invalid": ["user_fixable", "after_resolve"],
     "core.bug": ["bug", "never"],
+    "asset.unknown": ["user_fixable", "after_resolve"],
+    "asset.trashed": ["user_fixable", "after_resolve"],
 }
 
 function errorBody(code, message) {
@@ -167,6 +169,44 @@ function asset(project, id, status, updated) {
 
 function assetsPage(rows) {
     return tool({assets: rows, next_cursor: null, total: rows.length})
+}
+
+// pipeline/detail.rs AssetSummary with every field, as `assets.query` lists it and `asset.get`
+// flattens it into its detail (`open_notes` is left out until the core gives it): `display` is
+// {path (workspace-relative), sha256, media_kind}, `last_change` the newest status-log entry
+// {to, by (lil_schema StatusBy), utc}, `repair` {kind, from?, to?, other?}.
+function assetSummary(project, id, over) {
+    return Object.assign({ref: "lil://0123456789abcdef/" + project + "/" + id, project: project, asset_id: id,
+                          type: "image", status: "draft", version: null, approved_version: null,
+                          updated: "2026-12-01T00:00:00Z", needs_repair: false, tags: [], rating: 0, label: null,
+                          runs_waiting: 0, external: false, working_doc: false,
+                          display: {path: "projects/" + project + "/assets/" + id + "/" + id + ".png",
+                                    sha256: "a".repeat(64), media_kind: "image"},
+                          last_change: {to: "draft", by: "user", utc: "2026-12-01T00:00:00Z"}, repair: null},
+                         over || {})
+}
+
+// `asset.get`'s structured result (pipeline/detail.rs AssetDetail): the summary flattened, with
+// `external` the manifest's list.
+function assetDetail(summary, over) {
+    return Object.assign({}, summary, {versions: [], next_versions: {major: "1.0.0", minor: "1.0.0", patch: "1.0.0"},
+                                       proposed_bump: "minor", candidate_runs: [], human_edits: [],
+                                       external: summary.external ? [{path: "x"}] : [], status_log: [], trust: {},
+                                       files: [], uses: [], used_by: []}, over || {})
+}
+
+// inbox/entry.rs InboxEntry, as `inbox.list` lists it: a copied entry (with `sha256`), or with
+// `over` a refused one (`sha256: null, refused`).
+function inboxEntry(importId, name, over) {
+    return Object.assign({import_id: importId, source: "comfyui_output", name: name, original: "C:/ComfyUI/output/" + name,
+                          untrusted: true, sha256: "b".repeat(64), size: 1234, detected_utc: "2026-12-01T00:00:00Z",
+                          media_kind: "image", metadata: {prompt: "a cat", seed: 7, untrusted: true},
+                          metadata_state: "read", state: "new", state_utc: "2026-12-01T00:00:00Z"}, over || {})
+}
+
+// `inbox.list`'s structured result (inbox/tools.rs).
+function inboxPage(entries, cursor) {
+    return tool({entries: entries, next_cursor: cursor || null, watch: {state: "on"}})
 }
 
 // lil_protocol::app::ConfirmationView, and `app/confirmations.list`'s answer.

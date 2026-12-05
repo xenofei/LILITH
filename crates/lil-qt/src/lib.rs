@@ -48,6 +48,9 @@
 //!
 //! The panels' thumbnails: [`thumbs`] (the process's one thumbnail client, APP-038), served to
 //! QML by the bridge's `Thumbs` singleton.
+//!
+//! The Asset browser's list: [`asset_list`] (a browser source's rows, kept live from events,
+//! APP-157), served to QML by the bridge's `AssetListModel`.
 
 #[cfg(feature = "qt")]
 extern crate cxx_qt_lib;
@@ -58,6 +61,7 @@ pub mod qt;
 pub mod answer_gate;
 pub mod app_state;
 pub mod args;
+pub mod asset_list;
 pub mod away;
 pub mod confirm_text;
 pub mod counts;

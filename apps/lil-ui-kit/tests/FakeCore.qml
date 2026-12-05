@@ -11,6 +11,8 @@
 //   jobsListAnswer(args, jobs, lanes)
 //                           `jobs.list`'s answer, as the real core gives it, over the live `jobs`
 //   answerThumbs(views)     answers the open `app/thumbs.request` calls, as the real core does
+//   assetsQueryAnswer(args, assets)
+//                           `assets.query`'s answer, paged as the real core pages it, over `assets`
 // As Core does, a tool call's pending confirmation keeps the request open (unless the caller
 // cancels it), and an answer to it on the `confirmations` topic resends the call once with its
 // retry token (recorded in `resends`, answered again with respond(id, ...)) or settles it with
@@ -153,6 +155,34 @@ QtObject {
         return {status: "ok", artifacts: [], summary_text: "",
                 structured: {jobs: listed.slice(at, at + size), next_cursor: more ? "c" + (at + size) : null,
                              lanes: lanes || []}}
+    }
+
+    // `assets.query`'s wire outcome for `args` over `assets` (pipeline/detail.rs AssetSummary, in the
+    // order the core sorts them), as the real core answers it (asset_read_tools.rs): `project`
+    // filters, and `deprecated` is `show` unless it is `hide` or `only`; `collection` and the other
+    // filters are the test's to apply to `assets`. Pages of `args.limit` (default 200), with a cursor
+    // of its own; `total` counts every match; `facets: true` adds `facets` (status and type counted
+    // over the matches, the rest empty) and `tags_more`.
+    function assetsQueryAnswer(args, assets) {
+        const deprecated = args.deprecated || "show"
+        const listed = assets.filter(a => (!args.project || a.project === args.project)
+                                          && (deprecated === "show" || (deprecated === "only") === (a.status === "deprecated")))
+        const at = args.cursor ? Number(args.cursor.slice(1)) : 0
+        const size = args.limit || 200
+        const more = at + size < listed.length
+        const structured = {assets: listed.slice(at, at + size), next_cursor: more ? "c" + (at + size) : null,
+                            total: listed.length}
+        if (args.facets) {
+            const counts = key => {
+                const n = {}
+                for (const a of listed)
+                    n[a[key]] = (n[a[key]] || 0) + 1
+                return Object.keys(n).map(v => ({value: v, count: n[v]}))
+            }
+            structured.facets = {status: counts("status"), type: counts("type"), tags: [], rating: [], label: [], flag: []}
+            structured.tags_more = false
+        }
+        return {status: "ok", artifacts: [], summary_text: "", structured: structured}
     }
 
     // Answers every open `app/thumbs.request` whose items `views` all names, as the real core

@@ -19,6 +19,7 @@
 class JsonListModel;
 class EventLogModel;
 class Thumbs;
+class AssetListModel;
 
 namespace lil_qt {
 
@@ -45,6 +46,7 @@ private:
 std::unique_ptr<CoreLink> newCoreLink();
 
 bool bindListModel(const CoreLink &link, const JsonListModel &model, const QVariant &core);
+bool bindAssetListModel(const CoreLink &link, const AssetListModel &model, const QVariant &core);
 bool bindLogModel(const CoreLink &link, const EventLogModel &model, const QVariant &core);
 bool bindThumbs(const CoreLink &link, const Thumbs &thumbs, const QVariant &core);
 // Whether the link has a core that is still there.
@@ -63,6 +65,8 @@ QString coreConnection(const CoreLink &link);
 
 // Calls model.coreRetryDue(generation) in `ms` ms on the GUI thread, unless the model is gone.
 void retryLater(const JsonListModel &model, std::uint32_t ms, std::uint64_t generation);
+// Calls model.coreTimerDue(generation) in `ms` ms on the GUI thread, unless the model is gone.
+void assetListLater(const AssetListModel &model, std::uint32_t ms, std::uint64_t generation);
 // Calls thumbs.coreTimerDue(generation) in `ms` ms on the GUI thread, unless it is gone.
 void thumbsLater(const Thumbs &thumbs, std::uint32_t ms, std::uint64_t generation);
 

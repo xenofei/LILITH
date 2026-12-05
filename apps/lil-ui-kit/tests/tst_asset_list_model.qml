@@ -1,0 +1,413 @@
+// AssetListModel (APP-157): a browser source's rows from `assets.query` (or `inbox.list`), paged
+// through the cursor, kept live from `workspace` events by P4c-R15: a trashed asset goes at once,
+// a changed one is read again with `asset.get`, a reload (rate-limited) keeps the selected ref
+// listed, and `stale` says when the rows shown may be out of date.
+import QtQuick
+import QtQml.Models
+import QtTest
+import Lilith.Core
+import "CoreShapes.js" as Shapes
+
+TestCase {
+    id: tc
+    name: "AssetListModel"
+
+    Component {
+        id: fakeComponent
+        FakeCore {}
+    }
+
+    Component {
+        id: modelComponent
+        AssetListModel {}
+    }
+
+    // Every role a grid tile or an Inbox row reads, by name.
+    Component {
+        id: viewComponent
+        Instantiator {
+            delegate: QtObject {
+                required property string ref
+                required property string project
+                required property string asset_id
+                required property string type
+                required property string status
+                required property string approved_version
+                required property real runs_waiting
+                required property bool working_doc
+                required property bool external
+                required property bool needs_repair
+                required property string repair_kind
+                required property var tags
+                required property real rating
+                required property string label
+                required property real open_notes
+                required property bool deprecated
+                required property string last_change_by
+                required property string display_path
+                required property string media_kind
+                required property var thumb
+                required property bool untrusted
+                required property string name
+                required property real size
+                required property string detected_utc
+                required property string inbox_state
+                required property string refused
+                required property string kept_as
+                required property string metadata
+            }
+        }
+    }
+
+    Component {
+        id: spyComponent
+        SignalSpy {}
+    }
+
+    function spy(target, signalName) {
+        return createTemporaryObject(spyComponent, tc, {target: target, signalName: signalName})
+    }
+
+    // `n` assets of project `p`, a0 first, in the order the core lists them.
+    function assets(n) {
+        const list = []
+        for (let i = 0; i < n; ++i)
+            list.push(Shapes.assetSummary("p", "a" + i))
+        return list
+    }
+
+    // The open call `i` answered as the core would over `all`.
+    function answer(core, i, all) {
+        core.respond(core.calls[i].id, core.assetsQueryAnswer(core.calls[i].args, all))
+    }
+
+    function changed(project, id, change) {
+        return {kind: "asset_changed", project: project, asset_id: id, change: change}
+    }
+
+    // The fake and a model of `project:p` on it, its first page in.
+    function loaded(all) {
+        const core = createTemporaryObject(fakeComponent, tc)
+        const model = createTemporaryObject(modelComponent, tc, {core: core, source: "project:p"})
+        tryVerify(() => core.calls.length === 1)
+        answer(core, 0, all)
+        verify(model.loaded)
+        return {core: core, model: model}
+    }
+
+    // Each ref listed once.
+    function verifyOnce(model) {
+        const seen = {}
+        for (let i = 0; i < model.rowCount(); ++i) {
+            const r = model.get(i).ref
+            verify(!(r in seen), "listed twice: " + r)
+            seen[r] = true
+        }
+    }
+
+    function test_roles() {
+        const core = createTemporaryObject(fakeComponent, tc)
+        const model = createTemporaryObject(modelComponent, tc, {core: core, source: "project:p",
+                                                                filtersJson: JSON.stringify({status: "approved"})})
+        tryVerify(() => core.calls.length === 1)
+        compare(core.subscribed, ["workspace"], "the workspace topic, never a project: one (P4c-R15)")
+        compare(core.calls[0].name, "assets.query")
+        compare(core.calls[0].args, {status: "approved", project: "p", deprecated: "hide", limit: 200, facets: true})
+        verify(!model.loaded)
+
+        const full = Shapes.assetSummary("p", "hero", {
+            type: "image", status: "approved", approved_version: "1.2.0", runs_waiting: 3, working_doc: true,
+            external: true, needs_repair: true, repair: {kind: "missing_file"}, tags: ["cat", "night"],
+            rating: 4, label: "red", last_change: {to: "approved", by: "agent", utc: "2026-12-01T00:00:00Z"},
+            display: {path: "projects/p/assets/hero/hero.mp4", sha256: "c".repeat(64), media_kind: "video"}})
+        const old = Shapes.assetSummary("p", "old", {status: "deprecated", display: null})
+        core.respond(core.calls[0].id, core.assetsQueryAnswer({project: "p", facets: true}, [full, old]))
+        verify(model.loaded)
+        verify(!model.stale)
+        compare(model.rowCount(), 2)
+        compare(model.total, 2)
+        const facets = JSON.parse(model.facetsJson)
+        compare(facets.status, [{value: "approved", count: 1}, {value: "deprecated", count: 1}])
+        compare(facets.tags_more, false)
+
+        const view = createTemporaryObject(viewComponent, tc, {model: model})
+        compare(view.count, 2)
+        const t = view.objectAt(0)
+        compare(t.ref, "lil://0123456789abcdef/p/hero")
+        compare(t.project, "p")
+        compare(t.asset_id, "hero")
+        compare(t.type, "image")
+        compare(t.status, "approved")
+        compare(t.approved_version, "1.2.0")
+        compare(t.runs_waiting, 3)
+        verify(t.working_doc)
+        verify(t.external)
+        verify(t.needs_repair)
+        compare(t.repair_kind, "missing_file")
+        compare(t.tags, ["cat", "night"])
+        compare(t.rating, 4)
+        compare(t.label, "red")
+        compare(t.open_notes, 0, "0 until the core gives it")
+        verify(!t.deprecated)
+        compare(t.last_change_by, "agent")
+        compare(t.display_path, "projects/p/assets/hero/hero.mp4")
+        compare(t.media_kind, "video")
+        verify(!t.untrusted)
+        compare(t.name, "")
+        compare(t.size, 0)
+        compare(t.inbox_state, "")
+        // Outside the visible rows no thumbnail is asked: a placeholder of the file's kind.
+        compare(t.thumb, {state: "pending", url: "", px: 0, mediaKind: "video"})
+        // A row without a display file shows an icon, never a thumbnail.
+        const o = view.objectAt(1)
+        verify(o.deprecated)
+        compare(o.display_path, "")
+        compare(o.thumb.state, "icon")
+        compare(o.approved_version, "", "null reads as empty")
+        compare(o.label, "")
+
+        // get() holds the same, but `thumb`; rowOf finds a ref.
+        const row = model.get(0)
+        compare(row.asset_id, "hero")
+        compare(row.tags, ["cat", "night"])
+        verify(!("thumb" in row))
+        verify(model.get(2) === null || model.get(2) === undefined, "null past the end")
+        compare(model.rowOf("lil://0123456789abcdef/p/old"), 1)
+        compare(model.rowOf("lil://0123456789abcdef/p/none"), -1)
+
+        // In the visible rows, the thumbnail is asked for: the client's value, a map.
+        const thumbs = spy(model, "dataChanged")
+        model.visibleRange(0, 1, 1, 100)
+        verify(thumbs.count >= 1)
+        compare(typeof t.thumb.state, "string")
+        compare(t.thumb.mediaKind, "video")
+
+        // The Inbox: `inbox.list`, its own topic as well, and the same roles.
+        const inbox = createTemporaryObject(modelComponent, tc, {core: core, source: "inbox",
+                                                                filtersJson: JSON.stringify({state: "new", tags: ["x"]})})
+        tryVerify(() => core.calls.length === 2)
+        compare(core.calls[1].name, "inbox.list")
+        compare(core.calls[1].args, {state: "new", limit: 200})
+        compare(core.subscriberCount("inbox"), 1)
+        compare(core.subscriberCount("workspace"), 2)
+        core.respond(core.calls[1].id, Shapes.inboxPage([
+            Shapes.inboxEntry("imp_1", "cat.png"),
+            Shapes.inboxEntry("imp_2", "huge.png", {sha256: null, refused: "too_large", media_kind: "image"})]))
+        verify(inbox.loaded)
+        compare(inbox.total, 2, "the Inbox's total is the rows listed")
+        compare(inbox.facetsJson, "")
+        const iv = createTemporaryObject(viewComponent, tc, {model: inbox})
+        compare(iv.count, 2)
+        const e = iv.objectAt(0)
+        compare(e.ref, "imp_1")
+        compare(e.asset_id, "cat.png")
+        compare(e.name, "cat.png")
+        compare(e.project, "")
+        compare(e.size, 1234)
+        compare(e.detected_utc, "2026-12-01T00:00:00Z")
+        compare(e.inbox_state, "new")
+        compare(e.refused, "")
+        compare(e.kept_as, "")
+        compare(JSON.parse(e.metadata).prompt, "a cat")
+        verify(e.untrusted)
+        compare(e.display_path, "inbox/imp_1/cat.png")
+        compare(e.media_kind, "image")
+        const r = iv.objectAt(1)
+        compare(r.refused, "too_large")
+        compare(r.display_path, "", "a refused file was never copied")
+        compare(r.thumb.state, "icon")
+
+        // An unknown source lists nothing and asks nothing.
+        const none = createTemporaryObject(modelComponent, tc, {core: core, source: "elsewhere"})
+        wait(50)
+        compare(core.calls.length, 2)
+        compare(none.rowCount(), 0)
+        verify(!none.canFetchMore(none.index(-1, 0)))
+    }
+
+    function test_fetch_more() {
+        const all = assets(250)
+        const core = createTemporaryObject(fakeComponent, tc)
+        const model = createTemporaryObject(modelComponent, tc, {core: core, source: "project:p"})
+        tryVerify(() => core.calls.length === 1)
+        verify(!model.canFetchMore(model.index(-1, 0)), "one page at a time")
+        answer(core, 0, all)
+        compare(model.rowCount(), 200)
+        compare(model.total, 250)
+        compare(model.get(0).asset_id, "a0")
+        compare(model.get(199).asset_id, "a199")
+
+        const inserted = spy(model, "rowsInserted")
+        const reset = spy(model, "modelReset")
+        verify(model.canFetchMore(model.index(-1, 0)))
+        model.fetchMore(model.index(-1, 0))
+        compare(core.calls.length, 2)
+        compare(core.calls[1].args, {project: "p", deprecated: "hide", limit: 200, cursor: "c200"},
+                "the next page carries no facets")
+        model.fetchMore(model.index(-1, 0))
+        compare(core.calls.length, 2, "never two pages at once")
+        verify(!model.canFetchMore(model.index(-1, 0)))
+
+        answer(core, 1, all)
+        compare(model.rowCount(), 250)
+        compare(inserted.count, 1)
+        compare(inserted.signalArguments[0][1], 200)
+        compare(inserted.signalArguments[0][2], 249)
+        compare(reset.count, 0, "an append is no reset")
+        compare(model.get(249).asset_id, "a249")
+        verify(!model.canFetchMore(model.index(-1, 0)), "next_cursor null: the last page")
+        verifyOnce(model)
+
+        // Gone with a page asked for: the request is cancelled, the topic left.
+        model.reload()
+        compare(core.calls.length, 3)
+        compare(model.rowCount(), 250, "the rows stay until the reload lands")
+        const open = core.calls[2].id
+        model.destroy()
+        tryVerify(() => core.cancelled.indexOf(open) >= 0)
+        compare(core.subscriberCount("workspace"), 0)
+    }
+
+    function test_trashed_removes_the_row() {
+        const s = loaded(assets(4))
+        const core = s.core, model = s.model
+        const removed = spy(model, "rowsRemoved")
+        const reset = spy(model, "modelReset")
+        const changedRows = spy(model, "dataChanged")
+
+        // Trashed: the row goes at once, alone, and nothing is asked.
+        core.emit("workspace", "event", changed("p", "a1", "trashed"))
+        compare(removed.count, 1)
+        compare(removed.signalArguments[0][1], 1)
+        compare(removed.signalArguments[0][2], 1)
+        compare(model.rowCount(), 3)
+        compare(model.rowOf("lil://0123456789abcdef/p/a1"), -1)
+        compare(model.total, 3)
+        // Another project's asset of the same name, or one not listed, removes nothing.
+        core.emit("workspace", "event", changed("q", "a2", "trashed"))
+        core.emit("workspace", "event", changed("p", "zz", "trashed"))
+        compare(model.rowCount(), 3)
+
+        // A changed asset is read again, once for two events in a frame, and updated in place.
+        core.emit("workspace", "event", changed("p", "a0", "status"))
+        core.emit("workspace", "event", changed("p", "a0", "tags"))
+        tryVerify(() => core.calls.length === 2)
+        wait(50)
+        compare(core.calls.length, 2, "one re-read")
+        compare(core.calls[1].name, "asset.get")
+        compare(core.calls[1].args, {project: "p", asset_id: "a0"})
+        core.respond(core.calls[1].id, Shapes.tool(Shapes.assetDetail(
+            Shapes.assetSummary("p", "a0", {rating: 5, updated: "2026-12-02T00:00:00Z"}))))
+        compare(model.get(0).rating, 5)
+        compare(changedRows.count, 1)
+        compare(changedRows.signalArguments[0][0].row, 0)
+        compare(changedRows.signalArguments[0][1].row, 0, "one row")
+
+        // A re-read that finds the asset trashed removes its row too.
+        core.emit("workspace", "event", changed("p", "a3", "status"))
+        tryVerify(() => core.calls.length === 3)
+        core.respond(core.calls[2].id, Shapes.refusal("asset.trashed", "a3 is in the trash"))
+        compare(model.rowCount(), 2)
+        compare(model.rowOf("lil://0123456789abcdef/p/a3"), -1)
+        compare(removed.count, 2)
+        compare(reset.count, 0, "never a reset for one row")
+        verifyOnce(model)
+    }
+
+    function test_error_state() {
+        const all = assets(250)
+        const core = createTemporaryObject(fakeComponent, tc)
+        const model = createTemporaryObject(modelComponent, tc, {core: core, source: "project:p"})
+        tryVerify(() => core.calls.length === 1)
+        verify(!model.error)
+        core.respond(core.calls[0].id, Shapes.refusal("core.unreachable", "no core"))
+        compare(model.error.code, "core.unreachable")
+        verify(!model.loaded)
+        verify(!model.stale, "nothing shown, so nothing stale")
+        compare(model.rowCount(), 0)
+        // Asked again after about a second, with the same arguments.
+        wait(500)
+        compare(core.calls.length, 1, "not at once")
+        tryVerify(() => core.calls.length === 2, 3000)
+        compare(core.calls[1].args, core.calls[0].args)
+        answer(core, 1, all)
+        verify(model.loaded)
+        verify(!model.error)
+        compare(model.rowCount(), 200)
+
+        // A later page that fails: the rows stay, shown as stale, and it is asked again.
+        model.fetchMore(model.index(-1, 0))
+        core.respond(core.calls[2].id, Shapes.refusal("core.unreachable", "no core"))
+        compare(model.error.code, "core.unreachable")
+        verify(model.stale)
+        compare(model.rowCount(), 200)
+        verify(!model.canFetchMore(model.index(-1, 0)), "the retry asks it, not the view")
+        tryVerify(() => core.calls.length === 4, 3000)
+        compare(core.calls[3].args.cursor, "c200")
+        answer(core, 3, all)
+        compare(model.rowCount(), 250)
+        verify(!model.error)
+        verify(!model.stale)
+    }
+
+    function test_stale_after_disconnect() {
+        const s = loaded(assets(3))
+        const core = s.core, model = s.model
+        verify(!model.stale)
+        core.connection = "reconnecting"
+        verify(model.stale, "the rows may be out of date while the core is away")
+        compare(model.rowCount(), 3, "they stay shown")
+        core.connection = "ready"
+        verify(!model.stale)
+        compare(core.calls.length, 1, "a loaded model doesn't reload on ready")
+
+        // A resync: stale until its reload is in.
+        core.emit("workspace", "resync_required", null)
+        verify(model.stale)
+        tryVerify(() => core.calls.length === 2, 3000)
+        compare(core.calls[1].args.cursor, undefined, "from the first page")
+        verify(model.stale)
+        answer(core, 1, assets(3))
+        verify(!model.stale)
+        // Another topic's resync is not the model's.
+        core.emit("inbox", "resync_required", null)
+        verify(!model.stale)
+    }
+
+    function test_resync_keeps_selection_by_ref() {
+        const all = assets(450)
+        const s = loaded(all)
+        const core = s.core, model = s.model
+        model.fetchMore(model.index(-1, 0))
+        answer(core, 1, all)
+        compare(model.rowCount(), 400)
+        const selected = model.get(220).ref
+        model.anchorRef = selected
+
+        // A page out when the resync comes is given up: its late answer changes nothing.
+        model.fetchMore(model.index(-1, 0))
+        compare(core.calls.length, 3)
+        const late = core.calls[2].id
+        core.emit("workspace", "resync_required", null)
+        verify(model.stale)
+        verify(!model.canFetchMore(model.index(-1, 0)))
+        core.respond(late, core.assetsQueryAnswer(core.calls[2].args, all))
+        compare(model.rowCount(), 400, "the old page is nobody's")
+
+        // The reload comes once (at most once a second), from the first page.
+        tryVerify(() => core.calls.length === 4, 3000)
+        compare(core.calls[3].args, {project: "p", deprecated: "hide", limit: 200, facets: true})
+        answer(core, 3, all)
+        compare(model.rowCount(), 200)
+        // It goes on until the selected ref is listed again.
+        compare(core.calls.length, 5)
+        compare(core.calls[4].args.cursor, "c200")
+        answer(core, 4, all)
+        compare(model.rowCount(), 400)
+        compare(model.rowOf(selected), 220)
+        verify(!model.stale)
+        verifyOnce(model)
+        wait(1200)
+        compare(core.calls.length, 5, "no page more is asked")
+    }
+}

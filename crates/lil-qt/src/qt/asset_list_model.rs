@@ -1,0 +1,1014 @@
+//! `AssetListModel` (module `Lilith.Core`): the list model behind the Asset browser's grid and
+//! the Inbox source (APP-157; Appendix J "Asset browser"). Its rows and every rule of how they
+//! follow events are [`crate::asset_list`]'s; this is the Qt wrapper.
+//!
+//! - **Properties:** `core` (the `Core` singleton, or any object with its API), `source` (a
+//!   source key: `project:<slug>`, `collection:<id>`, `all` or `inbox`; anything else lists
+//!   nothing), `filtersJson` (an object of `assets.query` filters, or `{state}` for the Inbox),
+//!   `sortJson` (`{field, dir}`, or empty), `anchorRef` (the `ref` a reload keeps listed: the
+//!   selection), and, read-only, `loaded` (the current load's first page is in), `error` (the last
+//!   failed page's error body as a map; none, which QML reads as `undefined`, once a page is in),
+//!   `total` (`assets.query`'s `total`; for the Inbox, the rows listed), `facetsJson` (the last
+//!   facets, with `tags_more` beside them, as JSON text; empty before any and for the Inbox) and
+//!   `stale` (rows are shown that may be out of date: the core isn't connected, a `snapshot` or
+//!   `resync_required` came and its reload isn't in, or the last page failed).
+//! - **Invokables:** `reload()`, `get(row)` (every role but `thumb`, as a map; null past the end),
+//!   `rowOf(ref)` (-1 when not listed) and `visibleRange(first, last, tier, scalePct)` (the rows
+//!   in view and the thumbnail tier and scale their tiles use; rows outside it ask for no
+//!   thumbnail).
+//! - **Roles:** [`ROLES`]: every one a string, a number, a bool or (`tags`) a list; `thumb` is
+//!   the thumbnail value of `Thumbs.request` (`thumb_client::want_variant`), a map, never null.
+//! - Changing `core`, `source`, `filtersJson` or `sortJson` lists anew, on the next turn of the
+//!   event loop (once for several changes): the rows go at once and the first page is asked.
+//!   `reload()` asks the first page again at once, keeping the rows until it lands.
+//! - **Events.** It follows `workspace`, and `inbox` for the Inbox source, through `core`, before
+//!   its first page is asked; never a `project:` topic (P4c-R15). One timer, at most once a frame,
+//!   sends the re-reads (`asset.get`), the reload and the facets' read when they are due, asks a
+//!   failed page again (after 1 s, doubling up to 30 s), and tells the views which rows' `thumb`
+//!   changed (`dataChanged` of `thumb` only, once a row a frame at most).
+//! - **Thumbnails.** It listens to the thumbnail client: the keys it hears are queued onto the
+//!   model's thread, and each shown row whose display file is among them is told changed in the
+//!   next frame; its `thumb` is then asked for again. A row whose display file changed in place
+//!   is forgotten in the client (`thumb_client::forget`). It stops listening when it is destroyed.
+//! - While `core.connection` isn't `ready` and the current load isn't in, becoming `ready` asks it
+//!   again at once (as `JsonListModel` does); a loaded model never reloads on `ready`.
+//! - When the model goes, its requests out are cancelled and its topics left.
+
+use core::pin::Pin;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use cxx_qt::{CxxQtType, Threading};
+use cxx_qt_lib::{QByteArray, QModelIndex, QString, QVariant};
+use serde_json::Value;
+
+use super::core_object::qobject::json_variant;
+use super::json_list_model::qobject::{
+    core_bound, core_call, core_cancel, core_connection, core_subscribe, core_unsubscribe,
+    new_core_link,
+};
+use super::thumb_client;
+use crate::asset_list::{
+    Action, Ask, AssetList, Field, GET_TOOL, ROLES, Source, THUMB_ROLE, ThumbWant,
+};
+use crate::thumbs::{ListenerId, ThumbKey, ThumbSize};
+
+/// One frame: how long events, re-reads and thumbnail changes gather before they are acted on.
+pub const FRAME_MS: u64 = 16;
+/// The first wait before a failed page is asked again, and the longest.
+pub const RETRY_FIRST_MS: u64 = 1000;
+pub const RETRY_MAX_MS: u64 = 30_000;
+/// `Qt::UserRole`: the first role.
+const USER_ROLE: i32 = 0x0100;
+
+#[cxx_qt::bridge]
+pub mod qobject {
+    unsafe extern "C++" {
+        include!(<QtCore/QAbstractListModel>);
+        type QAbstractListModel;
+
+        include!("cxx-qt-lib/qstring.h");
+        type QString = cxx_qt_lib::QString;
+        include!("cxx-qt-lib/qvariant.h");
+        type QVariant = cxx_qt_lib::QVariant;
+        include!("cxx-qt-lib/qmodelindex.h");
+        type QModelIndex = cxx_qt_lib::QModelIndex;
+        include!("cxx-qt-lib/qhash.h");
+        type QHash_i32_QByteArray = cxx_qt_lib::QHash<cxx_qt_lib::QHashPair_i32_QByteArray>;
+        include!("cxx-qt-lib/qlist.h");
+        type QList_i32 = cxx_qt_lib::QList<i32>;
+    }
+
+    #[auto_cxx_name]
+    unsafe extern "RustQt" {
+        #[qobject]
+        #[base = QAbstractListModel]
+        #[qml_element]
+        #[qproperty(QVariant, core)]
+        #[qproperty(QString, source)]
+        #[qproperty(QString, filters_json)]
+        #[qproperty(QString, sort_json)]
+        #[qproperty(QString, anchor_ref)]
+        #[qproperty(bool, loaded, READ, NOTIFY)]
+        #[qproperty(QVariant, error, READ, NOTIFY)]
+        #[qproperty(i32, total, READ, NOTIFY)]
+        #[qproperty(QString, facets_json, READ, NOTIFY)]
+        #[qproperty(bool, stale, READ, NOTIFY)]
+        type AssetListModel = super::AssetListModelRust;
+
+        /// Asks the first page again (module docs).
+        #[qinvokable]
+        fn reload(self: Pin<&mut AssetListModel>);
+
+        /// Row `row` as a map; null past the end.
+        #[qinvokable]
+        fn get(self: &AssetListModel, row: i32) -> QVariant;
+
+        /// The row whose `ref` is `r`; -1 when none is.
+        #[qinvokable]
+        fn row_of(self: &AssetListModel, r: &QString) -> i32;
+
+        /// The rows in view, `first` to `last`, and their tiles' thumbnail tier and scale.
+        #[qinvokable]
+        fn visible_range(
+            self: Pin<&mut AssetListModel>,
+            first: i32,
+            last: i32,
+            tier: i32,
+            scale_pct: i32,
+        );
+
+        /// `core`'s signals (`src/qt/core_link.h`), not for QML.
+        #[qinvokable]
+        fn core_call_finished(self: Pin<&mut AssetListModel>, id: &QString, result_json: &QString);
+        #[qinvokable]
+        fn core_call_failed(self: Pin<&mut AssetListModel>, id: &QString, error_json: &QString);
+        #[qinvokable]
+        fn core_call_pending(self: Pin<&mut AssetListModel>, id: &QString, pending_json: &QString);
+        #[qinvokable]
+        fn core_connection_changed(self: Pin<&mut AssetListModel>);
+        #[qinvokable]
+        fn core_event_received(
+            self: Pin<&mut AssetListModel>,
+            topic: &QString,
+            kind: &QString,
+            seq: f64,
+            data_json: &QString,
+        );
+        /// The frame timer (`src/qt/core_link.h`), not for QML.
+        #[qinvokable]
+        fn core_timer_due(self: Pin<&mut AssetListModel>, generation: u64);
+
+        #[cxx_override]
+        fn data(self: &AssetListModel, index: &QModelIndex, role: i32) -> QVariant;
+        #[cxx_override]
+        fn row_count(self: &AssetListModel, parent: &QModelIndex) -> i32;
+        #[cxx_override]
+        #[cxx_name = "roleNames"]
+        fn role_hash(self: &AssetListModel) -> QHash_i32_QByteArray;
+        #[cxx_override]
+        fn can_fetch_more(self: &AssetListModel, parent: &QModelIndex) -> bool;
+        #[cxx_override]
+        fn fetch_more(self: Pin<&mut AssetListModel>, parent: &QModelIndex);
+
+        #[inherit]
+        unsafe fn begin_reset_model(self: Pin<&mut AssetListModel>);
+        #[inherit]
+        unsafe fn end_reset_model(self: Pin<&mut AssetListModel>);
+        #[inherit]
+        unsafe fn begin_insert_rows(
+            self: Pin<&mut AssetListModel>,
+            parent: &QModelIndex,
+            first: i32,
+            last: i32,
+        );
+        #[inherit]
+        unsafe fn end_insert_rows(self: Pin<&mut AssetListModel>);
+        #[inherit]
+        unsafe fn begin_remove_rows(
+            self: Pin<&mut AssetListModel>,
+            parent: &QModelIndex,
+            first: i32,
+            last: i32,
+        );
+        #[inherit]
+        unsafe fn end_remove_rows(self: Pin<&mut AssetListModel>);
+        #[inherit]
+        fn index(self: &AssetListModel, row: i32, column: i32, parent: &QModelIndex)
+        -> QModelIndex;
+        #[inherit]
+        #[qsignal]
+        fn data_changed(
+            self: Pin<&mut AssetListModel>,
+            top_left: &QModelIndex,
+            bottom_right: &QModelIndex,
+            roles: &QList_i32,
+        );
+    }
+
+    impl cxx_qt::Threading for AssetListModel {}
+    impl cxx_qt::Initialize for AssetListModel {}
+
+    #[namespace = "lil_qt"]
+    unsafe extern "C++" {
+        include!("lil_qt/src/qt/core_link.h");
+        // The list models' link (`json_list_model`), whose helpers are called from there: a
+        // second declaration would define their shims twice.
+        type CoreLink = crate::qt::json_list_model::qobject::CoreLink;
+
+        #[cxx_name = "bindAssetListModel"]
+        fn bind_asset_list_model(link: &CoreLink, model: &AssetListModel, core: &QVariant) -> bool;
+        /// Calls `model.coreTimerDue(generation)` in `ms` ms, unless the model is gone by then.
+        #[cxx_name = "assetListLater"]
+        fn asset_list_later(model: &AssetListModel, ms: u32, generation: u64);
+    }
+}
+
+pub use qobject::AssetListModel;
+
+fn to_i32(n: usize) -> i32 {
+    i32::try_from(n).unwrap_or(i32::MAX)
+}
+
+fn row_index(index: &QModelIndex) -> Option<usize> {
+    (!index.parent().is_valid())
+        .then(|| usize::try_from(index.row()).ok())
+        .flatten()
+}
+
+/// The model's clock: ms since the first call, monotonic.
+fn now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// What a request out was for.
+enum Req {
+    Page(u64),
+    Facets(u64),
+    Reread(String),
+}
+
+/// `AssetListModel`'s Rust side (module docs).
+pub struct AssetListModelRust {
+    core: QVariant,
+    source: QString,
+    filters_json: QString,
+    sort_json: QString,
+    anchor_ref: QString,
+    loaded: bool,
+    error: QVariant,
+    total: i32,
+    facets_json: QString,
+    stale: bool,
+    /// The rows; none without a source.
+    list: Option<AssetList>,
+    /// The requests out, by request id.
+    asked: HashMap<String, Req>,
+    /// The topics followed through `core`.
+    followed: Vec<&'static str>,
+    query_queued: bool,
+    /// A `snapshot` or `resync_required` came, and the reload it asked for isn't in.
+    marked: bool,
+    /// The wait before the next retry (0: none failed since the last page came in), and when it
+    /// is due.
+    retry_ms: u64,
+    retry_at: Option<u64>,
+    /// When the timer is due, and its generation: a timer of another is stale.
+    timer_at: Option<u64>,
+    timer_generation: u64,
+    /// The rows in view and their thumbnail size (none until `visibleRange` names a tier).
+    range: Range<usize>,
+    size: Option<ThumbSize>,
+    /// Display paths whose thumbnail changed since the last frame.
+    thumb_dirty: HashSet<String>,
+    listener: Option<ListenerId>,
+    link: cxx::UniquePtr<qobject::CoreLink>,
+}
+
+impl Default for AssetListModelRust {
+    fn default() -> Self {
+        Self {
+            core: QVariant::default(),
+            source: QString::default(),
+            filters_json: QString::default(),
+            sort_json: QString::default(),
+            anchor_ref: QString::default(),
+            loaded: false,
+            error: QVariant::default(),
+            total: 0,
+            facets_json: QString::default(),
+            stale: false,
+            list: None,
+            asked: HashMap::new(),
+            followed: Vec::new(),
+            query_queued: false,
+            marked: false,
+            retry_ms: 0,
+            retry_at: None,
+            timer_at: None,
+            timer_generation: 0,
+            range: 0..0,
+            size: None,
+            thumb_dirty: HashSet::new(),
+            listener: None,
+            link: new_core_link(),
+        }
+    }
+}
+
+impl Drop for AssetListModelRust {
+    fn drop(&mut self) {
+        if let Some(id) = self.listener.take() {
+            thumb_client::unlisten(id);
+        }
+        for (id, _) in self.asked.drain() {
+            core_cancel(&self.link, &QString::from(id.as_str()));
+        }
+        for topic in self.followed.drain(..) {
+            core_unsubscribe(&self.link, &QString::from(topic));
+        }
+    }
+}
+
+impl cxx_qt::Initialize for AssetListModel {
+    fn initialize(mut self: Pin<&mut Self>) {
+        let thread = self.qt_thread();
+        let id = thumb_client::listen(Box::new(move |keys: &[ThumbKey]| {
+            let keys = keys.to_vec();
+            // Only queued: the listener runs with the client unlocked, maybe inside another
+            // object's call. A model that is gone hears nothing (the queue fails).
+            let _ = thread.queue(move |model| model.thumbs_changed(keys));
+        }));
+        self.as_mut().rust_mut().listener = Some(id);
+        self.as_mut()
+            .on_core_changed(AssetListModel::rebind)
+            .release();
+        self.as_mut()
+            .on_source_changed(AssetListModel::queue_query)
+            .release();
+        self.as_mut()
+            .on_filters_json_changed(AssetListModel::queue_query)
+            .release();
+        self.as_mut()
+            .on_sort_json_changed(AssetListModel::queue_query)
+            .release();
+    }
+}
+
+impl qobject::AssetListModel {
+    fn list_mut(self: Pin<&mut Self>) -> Option<&mut AssetList> {
+        // SAFETY of the projection: `list` is plain Rust data, never pinned.
+        self.rust_mut().get_mut().list.as_mut()
+    }
+
+    /// A new `core`: the old one's requests and topics are given up, and the model lists anew.
+    fn rebind(mut self: Pin<&mut Self>) {
+        self.as_mut().cancel_all();
+        let followed = std::mem::take(&mut self.as_mut().rust_mut().followed);
+        for topic in followed {
+            core_unsubscribe(&self.link, &QString::from(topic));
+        }
+        qobject::bind_asset_list_model(&self.link, &self, &self.core);
+        self.queue_query();
+    }
+
+    fn cancel_all(mut self: Pin<&mut Self>) {
+        let ids: Vec<String> = self
+            .as_mut()
+            .rust_mut()
+            .asked
+            .drain()
+            .map(|(id, _)| id)
+            .collect();
+        for id in ids {
+            core_cancel(&self.link, &QString::from(id.as_str()));
+        }
+    }
+
+    fn queue_query(mut self: Pin<&mut Self>) {
+        if self.query_queued {
+            return;
+        }
+        self.as_mut().rust_mut().query_queued = true;
+        // A model that is gone lists nothing.
+        let _ = self.qt_thread().queue(|mut model| {
+            model.as_mut().rust_mut().query_queued = false;
+            model.restart();
+        });
+    }
+
+    /// Lists anew from the properties: the rows go at once, the topics are followed, and the
+    /// first page is asked.
+    fn restart(mut self: Pin<&mut Self>) {
+        self.as_mut().cancel_all();
+        let source = Source::parse(&self.source.to_string());
+        let filters: Value =
+            serde_json::from_str(&self.filters_json.to_string()).unwrap_or_default();
+        let sort: Value = serde_json::from_str(&self.sort_json.to_string()).unwrap_or_default();
+        // SAFETY: the reset is begun and ended around the change, on the GUI thread.
+        unsafe { self.as_mut().begin_reset_model() };
+        self.as_mut().rust_mut().list = source.map(|s| AssetList::new(s, filters, sort));
+        unsafe { self.as_mut().end_reset_model() };
+        {
+            let mut rust = self.as_mut().rust_mut();
+            rust.marked = false;
+            rust.retry_ms = 0;
+            rust.retry_at = None;
+            rust.thumb_dirty.clear();
+        }
+        self.as_mut().set_error_to(QVariant::default());
+        self.as_mut().sync_list_props();
+        self.as_mut().follow();
+        self.as_mut().start_load();
+        self.after_change();
+    }
+
+    /// Follows the source's topics, and leaves the rest.
+    fn follow(mut self: Pin<&mut Self>) {
+        let wanted: Vec<&'static str> = match &self.list {
+            Some(list) if core_bound(&self.link) => list.source().topics().to_vec(),
+            _ => Vec::new(),
+        };
+        let followed = std::mem::take(&mut self.as_mut().rust_mut().followed);
+        for topic in &followed {
+            if !wanted.contains(topic) {
+                core_unsubscribe(&self.link, &QString::from(*topic));
+            }
+        }
+        for topic in &wanted {
+            if !followed.contains(topic) {
+                core_subscribe(&self.link, &QString::from(*topic));
+            }
+        }
+        self.as_mut().rust_mut().followed = wanted;
+    }
+
+    /// Asks the first page now, keeping the rows until it lands.
+    fn start_load(mut self: Pin<&mut Self>) {
+        if !core_bound(&self.link) {
+            return;
+        }
+        let anchor = self.anchor_ref.to_string();
+        let now = now_ms();
+        let Some(ask) = self
+            .as_mut()
+            .list_mut()
+            .map(|list| list.start(now, Some(anchor.as_str())))
+        else {
+            return;
+        };
+        self.as_mut().set_loaded_to(false);
+        self.send_page(ask);
+    }
+
+    pub fn reload(mut self: Pin<&mut Self>) {
+        {
+            let mut rust = self.as_mut().rust_mut();
+            rust.retry_ms = 0;
+            rust.retry_at = None;
+        }
+        self.as_mut().start_load();
+        self.after_change();
+    }
+
+    /// Sends a page (or the facets' read, `facets`); a page that can't be sent fails at once.
+    fn send(mut self: Pin<&mut Self>, ask: Ask, req: Req) {
+        let id = core_call(
+            &self.link,
+            &QString::from(ask.tool),
+            &QString::from(ask.args.to_string()),
+        );
+        if id.is_empty() {
+            // No core: nothing is asked again until there is one (`rebind`, `ready`).
+            match req {
+                Req::Page(serial) => {
+                    if let Some(list) = self.as_mut().list_mut() {
+                        list.page_failed(serial);
+                    }
+                }
+                Req::Facets(serial) => {
+                    if let Some(list) = self.as_mut().list_mut() {
+                        list.facets_failed(serial);
+                    }
+                }
+                Req::Reread(_) => {}
+            }
+            return;
+        }
+        self.as_mut().rust_mut().asked.insert(id.to_string(), req);
+    }
+
+    fn send_page(self: Pin<&mut Self>, ask: Ask) {
+        let serial = ask.serial;
+        self.send(ask, Req::Page(serial));
+    }
+
+    fn set_loaded_to(mut self: Pin<&mut Self>, loaded: bool) {
+        if self.loaded != loaded {
+            self.as_mut().rust_mut().loaded = loaded;
+            self.loaded_changed();
+        }
+    }
+
+    fn set_error_to(mut self: Pin<&mut Self>, error: QVariant) {
+        if self.error.is_null() && error.is_null() {
+            return;
+        }
+        self.as_mut().rust_mut().error = error;
+        self.error_changed();
+    }
+
+    /// `total` and `facetsJson` from the list.
+    fn sync_list_props(mut self: Pin<&mut Self>) {
+        let (total, facets) = match &self.list {
+            Some(list) => (
+                i32::try_from(list.total()).unwrap_or(i32::MAX),
+                list.facets()
+                    .map_or_else(QString::default, |f| QString::from(f.to_string())),
+            ),
+            None => (0, QString::default()),
+        };
+        if self.total != total {
+            self.as_mut().rust_mut().total = total;
+            self.as_mut().total_changed();
+        }
+        if self.facets_json != facets {
+            self.as_mut().rust_mut().facets_json = facets;
+            self.facets_json_changed();
+        }
+    }
+
+    /// What every change ends with: forgotten files, `stale`, `total`, and the timer.
+    fn after_change(mut self: Pin<&mut Self>) {
+        let forgets = self
+            .as_mut()
+            .list_mut()
+            .map(AssetList::take_forgets)
+            .unwrap_or_default();
+        for path in forgets {
+            thumb_client::forget(&path);
+        }
+        self.as_mut().sync_list_props();
+        let stale = self.list.as_ref().is_some_and(AssetList::committed)
+            && (core_connection(&self.link) != QString::from("ready")
+                || self.marked
+                || !self.error.is_null());
+        if self.stale != stale {
+            self.as_mut().rust_mut().stale = stale;
+            self.as_mut().stale_changed();
+        }
+        self.reschedule();
+    }
+
+    /// Wakes the timer in `delay_ms` at the latest.
+    fn schedule(mut self: Pin<&mut Self>, delay_ms: u64) {
+        let at = now_ms().saturating_add(delay_ms);
+        if self.timer_at.is_some_and(|due| due <= at) {
+            return;
+        }
+        let generation = {
+            let mut rust = self.as_mut().rust_mut();
+            rust.timer_generation += 1;
+            rust.timer_at = Some(at);
+            rust.timer_generation
+        };
+        qobject::asset_list_later(
+            &self,
+            u32::try_from(delay_ms).unwrap_or(u32::MAX),
+            generation,
+        );
+    }
+
+    /// Sets the timer for what is due next.
+    fn reschedule(self: Pin<&mut Self>) {
+        let now = now_ms();
+        let mut due = self
+            .list
+            .as_ref()
+            .and_then(|list| list.next_due(now, FRAME_MS));
+        let mut at = |t: u64| due = Some(due.map_or(t, |d| d.min(t)));
+        if let Some(t) = self.retry_at {
+            at(t);
+        }
+        if !self.thumb_dirty.is_empty() {
+            at(now + FRAME_MS);
+        }
+        if let Some(due) = due {
+            self.schedule(due.saturating_sub(now));
+        }
+    }
+
+    pub fn core_timer_due(mut self: Pin<&mut Self>, generation: u64) {
+        if generation != self.timer_generation {
+            return;
+        }
+        self.as_mut().rust_mut().timer_at = None;
+        let now = now_ms();
+        if self.retry_at.is_some_and(|t| now >= t) {
+            self.as_mut().rust_mut().retry_at = None;
+            if let Some(ask) = self.as_mut().list_mut().and_then(AssetList::retry) {
+                self.as_mut().send_page(ask);
+            }
+        }
+        let anchor = self.anchor_ref.to_string();
+        let reload = self
+            .as_mut()
+            .list_mut()
+            .filter(|list| list.reload_due(now))
+            .map(|list| list.start(now, Some(anchor.as_str())));
+        if let Some(ask) = reload {
+            self.as_mut().set_loaded_to(false);
+            self.as_mut().send_page(ask);
+        }
+        let rereads = self
+            .as_mut()
+            .list_mut()
+            .map(AssetList::take_rereads)
+            .unwrap_or_default();
+        for key in rereads {
+            let Some(args) = self.list.as_ref().map(|list| list.reread_args(&key)) else {
+                break;
+            };
+            let id = core_call(
+                &self.link,
+                &QString::from(GET_TOOL),
+                &QString::from(args.to_string()),
+            );
+            if id.is_empty() {
+                if let Some(list) = self.as_mut().list_mut() {
+                    list.reread_failed(&key, &Value::Null);
+                }
+            } else {
+                self.as_mut()
+                    .rust_mut()
+                    .asked
+                    .insert(id.to_string(), Req::Reread(key));
+            }
+        }
+        let facets = self
+            .as_mut()
+            .list_mut()
+            .and_then(|list| list.facets_due(now).then(|| list.facets_ask()));
+        if let Some(ask) = facets {
+            let serial = ask.serial;
+            self.as_mut().send(ask, Req::Facets(serial));
+        }
+        self.as_mut().flush_thumbs();
+        self.after_change();
+    }
+
+    /// A page failed, or couldn't be had: `error` is set, and it is asked again later.
+    fn page_failed(mut self: Pin<&mut Self>, serial: u64, error_json: &QString) {
+        if self
+            .as_mut()
+            .list_mut()
+            .and_then(|list| list.page_failed(serial))
+            .is_none()
+        {
+            return;
+        }
+        self.as_mut()
+            .set_error_to(json_variant(&error_json.to_string()));
+        let ms = match self.retry_ms {
+            0 => RETRY_FIRST_MS,
+            ms => ms.saturating_mul(2).min(RETRY_MAX_MS),
+        };
+        let mut rust = self.as_mut().rust_mut();
+        rust.retry_ms = ms;
+        rust.retry_at = Some(now_ms() + ms);
+    }
+
+    pub fn core_call_finished(mut self: Pin<&mut Self>, id: &QString, result_json: &QString) {
+        let Some(req) = self.as_mut().rust_mut().asked.remove(&id.to_string()) else {
+            return;
+        };
+        let mut result: Value = serde_json::from_str(&result_json.to_string()).unwrap_or_default();
+        let structured = result["structured"].take();
+        match req {
+            Req::Page(serial) => self.as_mut().page_in(serial, &structured),
+            Req::Facets(serial) => {
+                if let Some(list) = self.as_mut().list_mut() {
+                    list.add_facets(serial, &structured);
+                }
+            }
+            Req::Reread(key) => {
+                let at = self
+                    .as_mut()
+                    .list_mut()
+                    .and_then(|list| list.apply_reread(&key, &structured));
+                if let Some(i) = at {
+                    let index = self.index(to_i32(i), 0, &QModelIndex::default());
+                    self.as_mut()
+                        .data_changed(&index, &index, &cxx_qt_lib::QList::default());
+                }
+            }
+        }
+        self.after_change();
+    }
+
+    /// The page `serial` came in with `structured`.
+    fn page_in(mut self: Pin<&mut Self>, serial: u64, structured: &Value) {
+        let Some(list) = self.as_mut().list_mut() else {
+            return;
+        };
+        if list.page_out() != Some(serial) {
+            return; // superseded
+        }
+        let change = list.add_page(serial, structured);
+        if change.reset {
+            // SAFETY: each change is begun and ended around it, on the GUI thread.
+            unsafe { self.as_mut().begin_reset_model() };
+            if let Some(list) = self.as_mut().list_mut() {
+                list.commit();
+            }
+            unsafe { self.as_mut().end_reset_model() };
+            self.as_mut().rust_mut().marked = false;
+            self.as_mut().set_loaded_to(true);
+        } else {
+            for i in &change.updated {
+                let index = self.index(to_i32(*i), 0, &QModelIndex::default());
+                self.as_mut()
+                    .data_changed(&index, &index, &cxx_qt_lib::QList::default());
+            }
+            match change.insert {
+                Some((first, last)) => {
+                    unsafe {
+                        self.as_mut().begin_insert_rows(
+                            &QModelIndex::default(),
+                            to_i32(first),
+                            to_i32(last),
+                        );
+                    }
+                    if let Some(list) = self.as_mut().list_mut() {
+                        list.commit();
+                    }
+                    unsafe { self.as_mut().end_insert_rows() };
+                }
+                None => {
+                    if let Some(list) = self.as_mut().list_mut() {
+                        list.commit();
+                    }
+                }
+            }
+        }
+        {
+            let mut rust = self.as_mut().rust_mut();
+            rust.retry_ms = 0;
+            rust.retry_at = None;
+        }
+        self.as_mut().set_error_to(QVariant::default());
+        // A reload goes on until its anchor is listed.
+        let more = self
+            .as_mut()
+            .list_mut()
+            .filter(|list| list.wants_more())
+            .and_then(AssetList::ask_more);
+        if let Some(ask) = more {
+            self.send_page(ask);
+        }
+    }
+
+    pub fn core_call_failed(mut self: Pin<&mut Self>, id: &QString, error_json: &QString) {
+        let Some(req) = self.as_mut().rust_mut().asked.remove(&id.to_string()) else {
+            return;
+        };
+        self.as_mut().failed(req, error_json);
+        self.after_change();
+    }
+
+    /// The model's calls never wait on a confirmation: as a failure.
+    pub fn core_call_pending(mut self: Pin<&mut Self>, id: &QString, pending_json: &QString) {
+        let Some(req) = self.as_mut().rust_mut().asked.remove(&id.to_string()) else {
+            return;
+        };
+        core_cancel(&self.link, id);
+        tracing::warn!(pending = %pending_json, "an asset list call asked for a confirmation");
+        self.as_mut().failed(req, pending_json);
+        self.after_change();
+    }
+
+    fn failed(mut self: Pin<&mut Self>, req: Req, error_json: &QString) {
+        match req {
+            Req::Page(serial) => {
+                tracing::warn!(error = %error_json, "an asset list page failed");
+                self.page_failed(serial, error_json);
+            }
+            Req::Facets(serial) => {
+                if let Some(list) = self.as_mut().list_mut() {
+                    list.facets_failed(serial);
+                }
+            }
+            Req::Reread(key) => {
+                let error: Value =
+                    serde_json::from_str(&error_json.to_string()).unwrap_or_default();
+                let gone = self
+                    .as_mut()
+                    .list_mut()
+                    .and_then(|list| list.reread_failed(&key, &error));
+                if let Some(i) = gone {
+                    self.remove_row(i);
+                }
+            }
+        }
+    }
+
+    fn remove_row(mut self: Pin<&mut Self>, i: usize) {
+        if self.list.as_ref().is_none_or(|list| i >= list.len()) {
+            return;
+        }
+        // SAFETY: the removal is begun and ended around the change, on the GUI thread.
+        unsafe {
+            self.as_mut()
+                .begin_remove_rows(&QModelIndex::default(), to_i32(i), to_i32(i));
+        }
+        if let Some(list) = self.as_mut().list_mut() {
+            list.remove(i);
+        }
+        unsafe { self.as_mut().end_remove_rows() };
+    }
+
+    pub fn core_connection_changed(mut self: Pin<&mut Self>) {
+        if !self.loaded && core_connection(&self.link) == QString::from("ready") {
+            self.as_mut().start_load();
+        }
+        self.after_change();
+    }
+
+    pub fn core_event_received(
+        mut self: Pin<&mut Self>,
+        topic: &QString,
+        kind: &QString,
+        _seq: f64,
+        data_json: &QString,
+    ) {
+        let topic = topic.to_string();
+        if !self.followed.iter().any(|t| *t == topic) {
+            return;
+        }
+        let action = match kind.to_string().as_str() {
+            "event" => {
+                let data: Value = serde_json::from_str(&data_json.to_string()).unwrap_or_default();
+                self.as_mut()
+                    .list_mut()
+                    .map_or(Action::None, |list| list.apply_event(&topic, &data))
+            }
+            "snapshot" | "resync_required" => {
+                let action = self
+                    .as_mut()
+                    .list_mut()
+                    .map_or(Action::None, |list| list.apply_resync(&topic));
+                if action == Action::Reload {
+                    self.as_mut().rust_mut().marked = true;
+                }
+                action
+            }
+            _ => Action::None,
+        };
+        if let Action::Remove(i) = action {
+            self.as_mut().remove_row(i);
+        }
+        self.after_change();
+    }
+
+    pub fn visible_range(
+        mut self: Pin<&mut Self>,
+        first: i32,
+        last: i32,
+        tier: i32,
+        scale_pct: i32,
+    ) {
+        let size = match (u16::try_from(tier), u16::try_from(scale_pct)) {
+            (Ok(tier), Ok(scale_pct)) if tier > 0 => Some(ThumbSize::Tier { tier, scale_pct }),
+            _ => None,
+        };
+        let first = usize::try_from(first).unwrap_or(0);
+        let range = match usize::try_from(last) {
+            Ok(last) if last >= first => first..last + 1,
+            _ => first..first,
+        };
+        if range == self.range && size == self.size {
+            return;
+        }
+        {
+            let mut rust = self.as_mut().rust_mut();
+            rust.range = range.clone();
+            rust.size = size;
+        }
+        // The rows in view read their `thumb` again (it asks now).
+        let end = range.end.min(self.list.as_ref().map_or(0, AssetList::len));
+        if range.start < end {
+            self.thumb_changed_rows(range.start, end - 1);
+        }
+    }
+
+    /// `dataChanged` of `thumb` alone for rows `first..=last`.
+    fn thumb_changed_rows(mut self: Pin<&mut Self>, first: usize, last: usize) {
+        let mut roles = cxx_qt_lib::QList::<i32>::default();
+        roles.append(USER_ROLE + to_i32(THUMB_ROLE));
+        let top = self.index(to_i32(first), 0, &QModelIndex::default());
+        let bottom = self.index(to_i32(last), 0, &QModelIndex::default());
+        self.as_mut().data_changed(&top, &bottom, &roles);
+    }
+
+    /// The thumbnail client changed `keys` (queued from its listener).
+    fn thumbs_changed(mut self: Pin<&mut Self>, keys: Vec<ThumbKey>) {
+        let Some(size) = self.size else {
+            return;
+        };
+        let dirty = {
+            let mut rust = self.as_mut().rust_mut();
+            for key in keys {
+                if key.size == size {
+                    rust.thumb_dirty.insert(key.path);
+                }
+            }
+            !rust.thumb_dirty.is_empty()
+        };
+        if dirty {
+            self.schedule(FRAME_MS);
+        }
+    }
+
+    /// Tells the views which shown rows' `thumb` changed since the last frame, once each.
+    fn flush_thumbs(mut self: Pin<&mut Self>) {
+        if self.thumb_dirty.is_empty() {
+            return;
+        }
+        let paths = std::mem::take(&mut self.as_mut().rust_mut().thumb_dirty);
+        let rows = self
+            .list
+            .as_ref()
+            .map(|list| list.rows_showing(&paths, self.range.clone()))
+            .unwrap_or_default();
+        // One signal per run of neighbouring rows.
+        let mut run: Option<(usize, usize)> = None;
+        for i in rows {
+            run = match run {
+                Some((a, b)) if b + 1 == i => Some((a, i)),
+                Some((a, b)) => {
+                    self.as_mut().thumb_changed_rows(a, b);
+                    Some((i, i))
+                }
+                None => Some((i, i)),
+            };
+        }
+        if let Some((a, b)) = run {
+            self.thumb_changed_rows(a, b);
+        }
+    }
+
+    pub fn get(&self, row: i32) -> QVariant {
+        usize::try_from(row)
+            .ok()
+            .and_then(|r| self.list.as_ref()?.row(r))
+            .map_or_else(QVariant::default, |r| {
+                json_variant(&r.to_json().to_string())
+            })
+    }
+
+    pub fn row_of(&self, r: &QString) -> i32 {
+        self.list
+            .as_ref()
+            .and_then(|list| list.row_of(&r.to_string()))
+            .map_or(-1, to_i32)
+    }
+
+    pub fn data(&self, index: &QModelIndex, role: i32) -> QVariant {
+        let Some(i) = row_index(index) else {
+            return QVariant::default();
+        };
+        let Some(row) = self.list.as_ref().and_then(|list| list.row(i)) else {
+            return QVariant::default();
+        };
+        let Ok(role) = usize::try_from(role - USER_ROLE) else {
+            return QVariant::default();
+        };
+        if role == THUMB_ROLE {
+            return match row.thumb(self.size, self.range.contains(&i)) {
+                ThumbWant::Ask(key) => thumb_client::want_variant(key),
+                ThumbWant::Fixed(value) => json_variant(&value.to_string()),
+            };
+        }
+        match row.field(role) {
+            Some(Field::Text(t)) => QVariant::from(&QString::from(t)),
+            // Every number QML reads is a double.
+            #[allow(clippy::cast_precision_loss)]
+            Some(Field::Number(n)) => QVariant::from(&(n as f64)),
+            Some(Field::Bool(b)) => QVariant::from(&b),
+            Some(Field::List(l)) => json_variant(&serde_json::to_string(l).unwrap_or_default()),
+            None => QVariant::default(),
+        }
+    }
+
+    pub fn row_count(&self, parent: &QModelIndex) -> i32 {
+        if parent.is_valid() {
+            0
+        } else {
+            to_i32(self.list.as_ref().map_or(0, AssetList::len))
+        }
+    }
+
+    pub fn role_hash(&self) -> cxx_qt_lib::QHash<cxx_qt_lib::QHashPair_i32_QByteArray> {
+        let mut hash = cxx_qt_lib::QHash::default();
+        for (i, name) in ROLES.iter().enumerate() {
+            hash.insert(USER_ROLE + to_i32(i), QByteArray::from(*name));
+        }
+        hash
+    }
+
+    pub fn can_fetch_more(&self, parent: &QModelIndex) -> bool {
+        !parent.is_valid() && self.list.as_ref().is_some_and(AssetList::can_fetch_more)
+    }
+
+    pub fn fetch_more(mut self: Pin<&mut Self>, parent: &QModelIndex) {
+        if parent.is_valid() {
+            return;
+        }
+        if let Some(ask) = self.as_mut().list_mut().and_then(AssetList::ask_more) {
+            self.send_page(ask);
+        }
+    }
+}

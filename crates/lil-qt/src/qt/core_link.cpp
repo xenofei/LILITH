@@ -1,6 +1,7 @@
 #include "lil_qt/src/qt/core_link.h"
 
 #include "lil_qt/src/qt/json_list_model.cxxqt.h"
+#include "lil_qt/src/qt/asset_list_model.cxxqt.h"
 #include "lil_qt/src/qt/thumb_client.cxxqt.h"
 
 #include <QtCore/QMetaMethod>
@@ -114,6 +115,11 @@ bool bindListModel(const CoreLink &link, const JsonListModel &model, const QVari
     return link.bind(&model, core);
 }
 
+bool bindAssetListModel(const CoreLink &link, const AssetListModel &model, const QVariant &core)
+{
+    return link.bind(&model, core);
+}
+
 bool bindLogModel(const CoreLink &link, const EventLogModel &model, const QVariant &core)
 {
     return link.bind(&model, core);
@@ -165,6 +171,13 @@ void retryLater(const JsonListModel &model, std::uint32_t ms, std::uint64_t gene
     auto *target = const_cast<JsonListModel *>(&model);
     // The model is the timer's context: once it is gone, the timer never fires.
     QTimer::singleShot(int(ms), target, [target, generation] { target->coreRetryDue(generation); });
+}
+
+void assetListLater(const AssetListModel &model, std::uint32_t ms, std::uint64_t generation)
+{
+    auto *target = const_cast<AssetListModel *>(&model);
+    // The model is the timer's context: once it is gone, the timer never fires.
+    QTimer::singleShot(int(ms), target, [target, generation] { target->coreTimerDue(generation); });
 }
 
 void thumbsLater(const Thumbs &thumbs, std::uint32_t ms, std::uint64_t generation)
