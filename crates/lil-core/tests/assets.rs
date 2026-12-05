@@ -5300,8 +5300,8 @@ async fn owner_import_leaves_instruction_files_out_unless_included() {
     assert_eq!(
         out["left_out"],
         json!([
-            {"name": "CLAUDE.md", "reason": "instruction_surface"},
-            {"name": ".mcp.json", "reason": "instruction_surface"},
+            {"name": "CLAUDE.md", "reason": "instruction_surface", "untrusted": true},
+            {"name": ".mcp.json", "reason": "instruction_surface", "untrusted": true},
         ]),
         "{out}"
     );
@@ -5519,8 +5519,8 @@ async fn owner_import_of_only_instruction_files_answers_what_was_left_out() {
         Some(json!({
             "reason": "instruction_surface",
             "left_out": [
-                {"name": "CLAUDE.md", "reason": "instruction_surface"},
-                {"name": ".mcp.json", "reason": "instruction_surface"},
+                {"name": "CLAUDE.md", "reason": "instruction_surface", "untrusted": true},
+                {"name": ".mcp.json", "reason": "instruction_surface", "untrusted": true},
             ],
         })),
         "{error:?}"
@@ -5543,6 +5543,59 @@ async fn owner_import_of_only_instruction_files_answers_what_was_left_out() {
         .map(|d| d.map(|e| e.unwrap().file_name()).collect())
         .unwrap_or_default();
     assert!(left.is_empty(), "staging holds {left:?}");
+    fx.shutdown().await;
+}
+
+/// The names in `left_out` come from the files dropped in, so each entry is tagged untrusted,
+/// as `files[]`'s are, for a copy and for a link alike.
+#[tokio::test] // spec: ARCH-060, CORE-040
+async fn left_out_entries_are_tagged_untrusted() {
+    let fx = Fx::new();
+    for (asset, mode) in [("prop_copied", "copy"), ("prop_linked", "link_external")] {
+        let out = match import_as(
+            &fx,
+            app(),
+            asset,
+            &[("kite.png", b"kite"), ("AGENTS.md", b"# rules\n")],
+            json!({"mode": mode}),
+        )
+        .await
+        {
+            Outcome::Ok(out) => out.structured,
+            other => panic!("{mode}: {other:?}"),
+        };
+        assert_eq!(
+            out["left_out"][0]["untrusted"],
+            json!(true),
+            "{mode}: {out}"
+        );
+        assert_eq!(out["left_out"][0]["name"], "AGENTS.md", "{mode}: {out}");
+    }
+    fx.shutdown().await;
+}
+
+/// The error of an import whose every file is left out tags the entries in its `data` too.
+#[tokio::test] // spec: ARCH-060, CORE-040
+async fn the_all_left_out_error_tags_its_entries() {
+    let fx = Fx::new();
+    let got = import_as(
+        &fx,
+        app(),
+        "prop_only_agents",
+        &[("AGENTS.md", b"# rules\n")],
+        json!({}),
+    )
+    .await;
+    let Outcome::Error { error } = got else {
+        panic!("{got:?}");
+    };
+    assert_eq!(error.code, "params.invalid", "{error:?}");
+    let data = error
+        .data
+        .as_ref()
+        .unwrap_or_else(|| panic!("no data: {error:?}"));
+    assert_eq!(data["left_out"][0]["untrusted"], json!(true), "{error:?}");
+    assert_eq!(data["left_out"][0]["name"], "AGENTS.md", "{error:?}");
     fx.shutdown().await;
 }
 

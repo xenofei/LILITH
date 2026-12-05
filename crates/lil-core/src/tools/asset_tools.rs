@@ -353,11 +353,13 @@ struct ImportArgs {
     include_instruction_files: Option<bool>,
 }
 
-/// A file `asset.import` left out, and why (`instruction_surface`; CORE-040).
+/// A file `asset.import` left out, and why (`instruction_surface`; CORE-040). Its name came
+/// from the files dropped in, so it is untrusted data, always tagged (ARCH-060).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 struct LeftOut {
     name: String,
     reason: String,
+    untrusted: bool,
 }
 
 /// An imported or collected file: its name, which is untrusted data (ARCH-060).
@@ -1206,6 +1208,7 @@ fn instruction_files(
         kept.left_out.push(LeftOut {
             name,
             reason: "instruction_surface".to_string(),
+            untrusted: true,
         });
     }
     if kept.files.is_empty() {
