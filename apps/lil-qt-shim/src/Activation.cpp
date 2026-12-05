@@ -68,7 +68,10 @@ bool isModuleLoaded(const QString &dll)
 QString explorerSelectArgument(const QString &path)
 {
     const QFileInfo info(path);
-    if (!info.isAbsolute() || !info.isFile() || info.suffix().compare(QLatin1String("zip"), Qt::CaseInsensitive) != 0)
+    const QString suffix = info.suffix();
+    const bool shown = suffix.compare(QLatin1String("zip"), Qt::CaseInsensitive) == 0
+                       || suffix.compare(QLatin1String("json"), Qt::CaseInsensitive) == 0;
+    if (!info.isAbsolute() || !info.isFile() || !shown)
         return {};
     return QStringLiteral("/select,\"%1\"").arg(QDir::toNativeSeparators(info.absoluteFilePath()));
 }
@@ -78,7 +81,7 @@ bool showInExplorer(const QString &path)
     // The path is never logged: it may name the owner's folders.
     const QString argument = explorerSelectArgument(path);
     if (argument.isEmpty()) {
-        qCWarning(lcActivation) << "showInExplorer was refused: not an existing .zip file";
+        qCWarning(lcActivation) << "showInExplorer was refused: not an existing .zip or .json file";
         return false;
     }
     wchar_t windows[MAX_PATH];

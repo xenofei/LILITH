@@ -32,6 +32,9 @@
 //! - `recordFirstStart(dir)`: from now on it isn't ([`crate::app_state::record_first_start`]): never
 //!   replaces a file. A record that can't be created is logged, and the next start offers again; one
 //!   created but cut short leaves a `state.json`, so it counts as a start that has happened.
+//! - `personalResourcesDir()`: the personal resources folder, `<data dir>\resources` (APP-078), as
+//!   the core finds it from the same process environment ([`lil_platform::Env::from_process`]), so a
+//!   test channel's folder is the core's too; empty when this process can't tell its LILITH folders.
 
 use core::pin::Pin;
 use std::path::{Path, PathBuf};
@@ -114,6 +117,9 @@ pub mod qobject {
 
         #[qinvokable]
         fn record_first_start(self: &ShellState, dir: &QString);
+
+        #[qinvokable]
+        fn personal_resources_dir(self: &ShellState) -> QString;
     }
 
     #[namespace = "lil_qt"]
@@ -304,6 +310,23 @@ impl qobject::ShellState {
         }
         if let Err(e) = crate::app_state::record_first_start(Path::new(&dir)) {
             tracing::warn!(kind = ?e.kind(), "the app's first start couldn't be recorded");
+        }
+    }
+
+    fn personal_resources_dir(&self) -> QString {
+        QString::from(&personal_resources_dir())
+    }
+}
+
+/// The personal resources folder: the core's `Personal` root, `<data dir>\resources`
+/// (lil-core's server and tool registry join `resources` to [`lil_platform::Env::data_dir`]);
+/// empty when this process can't tell its LILITH folders.
+fn personal_resources_dir() -> String {
+    match lil_platform::Env::from_process() {
+        Ok(env) => env.data_dir().join("resources").display().to_string(),
+        Err(e) => {
+            tracing::warn!(error = %e, "no LILITH folders: the personal resources can't be shown");
+            String::new()
         }
     }
 }
