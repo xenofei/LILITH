@@ -249,7 +249,7 @@ Keys that are left out inherit the workspace `defaults`; a project can override 
 - Steps:
   1. Move the chosen file or files from the run into a new `v<version>/` folder. Copy instead of moving when other files in the run were derived from them.
   2. Record their hashes under `hashes`.
-  3. Set `approved_version` to `version`, set `status: approved`, set the run's `status: selected`, `selected` (the chosen file names) and `signed_off: {"by": "user" | "assistant" | "claude-code" | "cli" | "auto", "date": "…", "version": "1.4.0"}`. Mark other open runs for that version `rejected` unless the user wants to keep them open.
+  3. Set `approved_version` to `version`, set `status: approved`, set the run's `status: selected`, `selected` (the chosen file names) and `signed_off: {"by": "user" | "assistant" | "claude-code" | "cli" | "auto", "date": "…", "version": "1.4.0"}`. Mark other open runs for that version `rejected` unless the user wants to keep them open. A restore as a new version is the exception: its sign-off leaves the other open runs as they are, neither rejected nor pinned (plan 4c clarification: spec Appendix J).
   4. Write `v<version>/manifest.snapshot.json`: a copy of the manifest as it stands after step 3.
 - From then on the `v<version>/` folder is sealed: never write into it again. Fixes and changes go into a new run and a new version.
 - `signed_off` may also hold (plan 4b clarification: spec Appendix H):

@@ -111,9 +111,12 @@
 //!   restore writes no pick-log line. A restore whose Record stage failed leaves its run open
 //!   with a sealed, unrecorded `v<target>/`: a retry of the same restore adopts that run and
 //!   signs it off as its target (the seal adopts the folder, ruling Q31) instead of making a
-//!   new run, keeping the `restored` reason and event. The run can also be finished with
-//!   `asset.signoff`, but that sign-off is a plain one: no `restored` reason in the status log
-//!   and no `restored` event.
+//!   new run, keeping the `restored` reason and event. It adopts the run only while its target
+//!   is above the approved version; once a later sign-off has passed it, the retry makes a new
+//!   run as any restore does, and the leftover run stays open with its unrecorded folder (an
+//!   orphan). The run can also be finished with `asset.signoff`, but that sign-off is a plain
+//!   one: no `restored` reason in the status log and no `restored` event, and, like any plain
+//!   sign-off, it rejects the other open runs for its version (pinning those in `keep_runs`).
 //! - **`asset.request_signoff`** moves the status to `in_review` (CORE-053) with a manifest
 //!   edit; an asset already `in_review` is left as it is, and an `approved`, `exported` or
 //!   `released` asset with an open (kept) run takes `CandidateRun` first (ruling Q23). It is not a Record branch, so it
@@ -2098,7 +2101,9 @@ async fn stage_restore(
 
 /// The open run a failed restore of `from` left (CORE-177): `restored_from` is `from`, and
 /// its `target_version` has a sealed folder that nothing records (not the approved version,
-/// no run's sign-off, no override). Its id and that version.
+/// no run's sign-off, no override) and is above the approved version, so adopting it never
+/// moves the approved version back (a leftover at or below it is left as it is, and the
+/// restore makes a new run). Its id and that version.
 fn leftover_restore(
     m: &Manifest,
     from: Version,
@@ -2122,7 +2127,10 @@ fn leftover_restore(
         .filter(|r| r.restored_from == Some(from))
         .find_map(|r| {
             let target = r.target_version?;
-            (versions.iter().any(|v| v.version == target) && !recorded(target))
+            let above = view
+                .approved_version
+                .is_none_or(|approved| target > approved);
+            (above && versions.iter().any(|v| v.version == target) && !recorded(target))
                 .then(|| (r.run_id.clone(), target))
         })
 }

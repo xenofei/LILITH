@@ -6484,3 +6484,117 @@ async fn a_plain_signoff_still_rejects_and_pins_keep_runs() {
     assert!(pinned.get("rejected_at_version").is_none(), "{pinned}");
     fx.shutdown().await;
 }
+
+/// A `major.minor.patch` value of a manifest, as numbers to compare.
+fn semver(v: &Value) -> (u64, u64, u64) {
+    let parts: Vec<u64> = v
+        .as_str()
+        .unwrap_or_else(|| panic!("not a version: {v}"))
+        .split('.')
+        .map(|p| p.parse().unwrap())
+        .collect();
+    (parts[0], parts[1], parts[2])
+}
+
+/// Audit M-1: a restore whose Record stage failed leaves its run open with a sealed, unrecorded
+/// `v1.2.0/`; a restore of 1.1.0 with `bump: major` then seals 2.0.0 and leaves that run open.
+/// The retry of the first restore must not adopt the leftover (its target is below the approved
+/// version): it makes a new run and seals the next version, so the versions only ever go up.
+#[tokio::test] // spec: CORE-177, CORE-027, CORE-038
+async fn a_retried_restore_never_seals_below_the_approved_version() {
+    let fp = lil_core::store::FailPoints::none();
+    let fx = Fx::build_with(|_| {}, |_| Arc::new(SystemProbe), fp.clone());
+    kite_versions(&fx).await;
+    let mut seen = vec![fx.manifest(KITE)];
+    // After the first seal, a stray `v1.2.0/` key in `hashes`: the Record stage's edit refuses
+    // it, and the restore's run is left open with its sealed `v1.2.0/`.
+    let manifest = manifest_file(&fx.ws, KITE);
+    let armed = std::sync::atomic::AtomicBool::new(true);
+    fp.on(
+        "store.after_seal",
+        Box::new(move || {
+            if armed.swap(false, Ordering::SeqCst) {
+                let mut m = read_json(&manifest);
+                m["hashes"]["v1.2.0/stray.png"] = json!(format!("sha256:{}", "0".repeat(64)));
+                write_file(
+                    &manifest,
+                    serde_json::to_string_pretty(&m).unwrap().as_bytes(),
+                );
+            }
+            Ok(())
+        }),
+    );
+    let e = fx.err("asset.restore_version", restore_args("1.0.0")).await;
+    assert_eq!(e.code, "store.hash_conflict", "{e:?}");
+    edit_manifest(&fx.ws, KITE, |m| {
+        m["hashes"]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("v1.2.0/stray.png");
+    });
+    let m = fx.manifest(KITE);
+    let leftover = open_runs(&m);
+    assert_eq!(leftover.len(), 1, "{m}");
+    let leftover = leftover[0].clone();
+    assert_eq!(run_of(&m, &leftover)["target_version"], "1.2.0", "{m}");
+    assert!(fx.path(&format!("{KITE_DIR}/v1.2.0")).is_dir());
+    seen.push(m);
+
+    // A restore of 1.1.0 as a major version: 2.0.0, and the leftover stays open.
+    let mut args = restore_args("1.1.0");
+    args["bump"] = json!("major");
+    let r = fx.ok("asset.restore_version", args).await;
+    assert_eq!(r["version"], "2.0.0", "{r}");
+    let m = fx.manifest(KITE);
+    assert_eq!(run_of(&m, &leftover)["status"], "open", "{m}");
+    seen.push(m);
+
+    // The retry of the first restore: a new run, sealed as the version after 2.0.0.
+    let r = fx.ok("asset.restore_version", restore_args("1.0.0")).await;
+    assert_eq!(r["version"], "2.1.0", "{r}");
+    assert_eq!(r["restored_from"], "1.0.0", "{r}");
+    let m = fx.manifest(KITE);
+    assert_eq!(m["approved_version"], "2.1.0", "{m}");
+    let sealed = signed_run(&m, "2.1.0");
+    assert_eq!(sealed["restored_from"], "1.0.0", "{m}");
+    assert_ne!(sealed["run_id"], leftover.as_str(), "{m}");
+    seen.push(m);
+    for pair in seen.windows(2) {
+        for field in ["approved_version", "version"] {
+            assert!(
+                semver(&pair[1][field]) >= semver(&pair[0][field]),
+                "{field} went down: {} -> {}",
+                pair[0][field],
+                pair[1][field]
+            );
+        }
+    }
+    // The leftover it didn't adopt is as the failed restore left it: open, still targeting
+    // 1.2.0, its entry unchanged. `asset.get` answers and shows it so, the index counts it as
+    // waiting, and its sealed `v1.2.0/`, which no manifest entry records, is an orphan (listed,
+    // never deleted), as any unrecorded seal is.
+    let detail = fx
+        .ok(
+            "asset.get",
+            json!({"project": "sketchbook", "asset_id": KITE}),
+        )
+        .await;
+    let run = run_of(&detail, &leftover);
+    assert_eq!(run["status"], "open", "{run}");
+    assert_eq!(run["target_version"], "1.2.0", "{run}");
+    assert_eq!(
+        run.to_string(),
+        run_of(&seen[1], &leftover).to_string(),
+        "{detail}"
+    );
+    assert_eq!(detail["runs_waiting"], 1, "{detail}");
+    let orphans = fx.open().await.store.orphans().await.unwrap();
+    let orphans: Vec<&str> = orphans.iter().map(WsPath::as_str).collect();
+    assert_eq!(orphans, [format!("{KITE_DIR}/v1.2.0")]);
+    // A later restore of 1.0.0 again doesn't adopt it either: another new run, the next version.
+    let r = fx.ok("asset.restore_version", restore_args("1.0.0")).await;
+    assert_eq!(r["version"], "2.2.0", "{r}");
+    let m = fx.manifest(KITE);
+    assert_eq!(open_runs(&m), std::slice::from_ref(&leftover), "{m}");
+    fx.shutdown().await;
+}
