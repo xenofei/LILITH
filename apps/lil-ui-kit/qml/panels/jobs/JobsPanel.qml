@@ -35,7 +35,7 @@
 //   `stateDir`) and hides the finished jobs that ended before it (to the whole second, as the
 //   core's `finished`); no record is deleted and no core call is made. "Show cleared" shows them
 //   again for as long as the panel is open. The loads after it (start, a workspace's, "Show
-//   cleared" turned off) send `since`.
+//   cleared" turned off, a filter change) send `since`.
 // - **Batches** (APP-114): each list's rows of one `batch_id` that stand together go under one
 //   BatchHeader (a section) with their count, and in the live list the batch's cancel (the rows
 //   under it have none of their own).
@@ -105,8 +105,10 @@ Rectangle {
     // by an older build counts from its second).
     readonly property real _clearedMs: clearedBefore === "" ? NaN : Math.floor(Date.parse(clearedBefore) / 1000) * 1000
     property bool showCleared: false
-    // The Finished read's `since` (empty: none), set at a load, never by "Clear inactive" itself
-    // (P4c-R22: no core call): `sinceOf(clearedBefore)` while "Show cleared" is off.
+    // The Finished read's `since` (empty: none): `sinceOf(clearedBefore)` while "Show cleared" is
+    // off. Never set by "Clear inactive" itself (P4c-R22: no core call, no reload): a read that
+    // happens anyway takes the current cleared time, set in the same turn as what makes it (a load,
+    // "Show cleared", a filter change), so the model's one reload per turn carries it.
     property string _historySince: ""
     // `jobs.list`'s arguments for the Finished list.
     readonly property string historyArgs: {
@@ -523,7 +525,12 @@ Rectangle {
     // "Show cleared" on reads the Finished list whole; off, from the cleared time on.
     function setShowCleared(on) {
         showCleared = on
-        _historySince = !on && clearedBefore !== "" ? sinceOf(clearedBefore) : ""
+        refreshSince()
+    }
+
+    // The Finished read's `since` from the current cleared time and "Show cleared".
+    function refreshSince() {
+        _historySince = !showCleared && clearedBefore !== "" ? sinceOf(clearedBefore) : ""
     }
 
     // The core's `since` is strict (`updated` later than it, in whole seconds) and a finished job's
@@ -1181,9 +1188,10 @@ Rectangle {
     // A filter, the cleared time or "Show cleared" changed: the rows held are judged again (a
     // filter's reload replaces them only once its first page is in), once the bindings that
     // follow from it have settled.
-    onStatusFilterChanged: Qt.callLater(refilter)
-    onKindFilterChanged: Qt.callLater(refilter)
-    onOriginFilterChanged: Qt.callLater(refilter)
+    // A filter change reloads the Finished list: it reads from the cleared time as it is now.
+    onStatusFilterChanged: { refreshSince(); Qt.callLater(refilter) }
+    onKindFilterChanged: { refreshSince(); Qt.callLater(refilter) }
+    onOriginFilterChanged: { refreshSince(); Qt.callLater(refilter) }
     onClearedBeforeChanged: Qt.callLater(refilter)
     onShowClearedChanged: Qt.callLater(refilter)
 

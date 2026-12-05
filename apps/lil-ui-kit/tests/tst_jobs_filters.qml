@@ -650,6 +650,35 @@ TestCase {
         tryCompare(t.panel.historyView.headerItem, "text", "No finished jobs since you cleared the list.")
     }
 
+    // "Clear inactive" calls nothing; the filter change after it reads the Finished list once, from
+    // the cleared time on, so the jobs it hid aren't walked through.
+    function test_a_filter_change_after_a_clear_reads_since_the_clear() { // spec: APP-114
+        const old = []
+        for (let i = 0; i < 2500; ++i)
+            old.push(done("o" + (10000 + i), 1 + i))
+        const t = load({jobs: old})
+        tryCompare(t.panel.historyView, "count", 100)
+        compare(t.panel.clearedBefore, "")
+        const before = t.core.calls.length
+        mouseClick(t.panel.filters.clearButton)
+        verify(t.panel.clearedBefore !== "", "cleared")
+        tryCompare(t.panel.historyView, "count", 0)
+        wait(300)
+        compare(t.core.calls.slice(before).filter(c => c.name === "jobs.list").length, 0,
+                "Clear inactive calls nothing")
+        const clearedMs = Date.parse(t.panel.clearedBefore)
+        const since = new Date(clearedMs - 1000).toISOString().replace(/\.\d+Z$/, "Z")
+        t.panel.kindFilter = "comfy.prompt"
+        const page = answerPage(t.core, () => true, old)
+        compare(JSON.stringify(page.args), JSON.stringify({status: "finished", since: since, kind: "comfy.prompt",
+                                                           limit: 100}))
+        tryVerify(() => t.panel.model.loaded)
+        wait(300)
+        compare(t.core.calls.slice(before).filter(isPage).length, 1, "one Finished read, no further page")
+        compare(t.panel.historyView.count, 0)
+        tryCompare(t.panel.historyView.headerItem, "text", "No finished jobs since you cleared the list.")
+    }
+
     // "Clear inactive" keeps the time to the whole second, rounded down: the core's `finished` is in
     // whole seconds, so a job that ends in the second of the click still shows.
     function test_the_cleared_time_is_a_whole_second() { // spec: APP-114
