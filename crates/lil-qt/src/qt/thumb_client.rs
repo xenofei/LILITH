@@ -195,7 +195,8 @@ pub fn unlisten(id: ListenerId) {
 
 /// Forgets every size of `path`, for a model whose row's file hash changed: the next [`want`]
 /// asks the core again. The listeners hear the keys forgotten, and QML `Thumbs.changed(path)`,
-/// on the GUI thread.
+/// on the GUI thread; while no `Thumbs` object exists, the listeners hear them on the caller's
+/// thread.
 pub fn forget(path: &str) {
     let keys = lock(shared()).forget(path);
     if keys.is_empty() {
