@@ -5,11 +5,13 @@
 //! - **Properties:** `core` (the `Core` singleton, or any object with its API), `source` (a
 //!   source key: `project:<slug>`, `collection:<id>`, `all` or `inbox`; anything else lists
 //!   nothing), `filtersJson` (an object of `assets.query` filters, or `{state}` for the Inbox),
-//!   `sortJson` (`{field, dir}`, or empty), `anchorRef` (the `ref` a reload keeps listed: the
+//!   `sortJson` (`{field, dir}`, or empty; either one non-empty and not a JSON object lists
+//!   nothing and asks nothing, with `error` a `params.invalid` body naming it), `anchorRef` (the `ref` a reload keeps listed: the
 //!   selection, kept across a seal: see `rowOf`), and, read-only, `loaded` (rows of the current
 //!   source, filters and sort are listed: false from a change of those, or the first load, until
 //!   its first page is in; a reload that keeps the rows leaves it true), `error` (the last failed
-//!   page's error body as a map, `core.bug` for an answer that couldn't be read; none, which QML
+//!   page's error body as a map, `core.bug` for an answer that couldn't be read, or the app's
+//!   `params.invalid` for `filtersJson` or `sortJson` that isn't an object; none, which QML
 //!   reads as `undefined`, once a page is in), `total` (`assets.query`'s `total`; for the Inbox,
 //!   the rows listed), `facetsJson` (the last facets, with `tags_more` beside them, as JSON text,
 //!   written when they change; empty before any and for the Inbox) and `stale` (rows are shown
@@ -18,10 +20,12 @@
 //! - **Invokables:** `reload()`, `get(row)` (every role but `thumb`, as a map; null past the end),
 //!   `rowOf(ref)` (the row of the asset `ref` names, whatever version it names, so a ref from
 //!   before a seal still finds it; an Inbox row by its `import_id`; -1 when not listed or not a
-//!   ref) and `visibleRange(first, last, tier, scalePct)` (the rows in view and the thumbnail
-//!   tier and scale their tiles use; rows outside it ask for no thumbnail; rows that come into
-//!   view, or all of them when the size changes, are told their `thumb` changed in the next
-//!   frame).
+//!   ref; inside a removal batch, in `rowsAboutToBeRemoved` and `rowsRemoved`, the row the asset
+//!   has as the rows stand then, the runs before already removed) and
+//!   `visibleRange(first, last, tier, scalePct)` (the rows in view and the thumbnail tier and
+//!   scale their tiles use, clamped to the rows held when it is called, so call it again when
+//!   rows come; rows outside it ask for no thumbnail; rows that come into view, or all of them
+//!   when the size changes, are told their `thumb` changed in the next frame).
 //! - **Roles:** [`ROLES`]: every one a string, a number, a bool or (`tags`) a list of strings;
 //!   `thumb` is the thumbnail value of `Thumbs.request` (`thumb_client::want_variant`), a map,
 //!   never null.
@@ -33,9 +37,11 @@
 //! - **Events.** It follows `workspace`, and `inbox` for the Inbox source, through `core`, before
 //!   its first page is asked; never a `project:` topic (P4c-R15). One timer, at most once a frame,
 //!   removes the rows trashed (in runs), sends the re-reads (`asset.get`), the reload and the
-//!   facets' read when they are due, asks a failed page again (after 1 s, doubling up to 30 s,
-//!   whatever the error), and tells the views which rows' `thumb` changed (`dataChanged` of
-//!   `thumb` only, once a row a frame at most).
+//!   facets' read when they are due, asks a failed page again (after 1 s, doubling up to 30 s;
+//!   not when the core's error says `retry: never`: that page waits for `reload()`, a change of
+//!   source, filters or sort, or `ready`; an answer that couldn't be read is asked again all the
+//!   same; `JsonListModel` asks again whatever the error), and tells the views which rows'
+//!   `thumb` changed (`dataChanged` of `thumb` only, once a row a frame at most).
 //! - **Thumbnails.** It listens to the thumbnail client: the keys it hears are queued onto the
 //!   model's thread, and each shown row whose display file is among them is told changed in the
 //!   next frame; its `thumb` is then asked for again. A row whose display file changed in place
@@ -43,6 +49,8 @@
 //! - Becoming `ready` asks a failed page again at once, the wait starting over; otherwise, while
 //!   nothing is loaded, it asks the first page again (as `JsonListModel` does). A loaded model
 //!   never reloads on `ready`.
+//! - The rows a load's swap replaced are dropped on a thread of their own from
+//!   [`DROP_ELSEWHERE_ROWS`] rows on, in place below that.
 //! - When the model goes, its requests out are cancelled and its topics left.
 
 use core::pin::Pin;
@@ -64,7 +72,8 @@ use super::json_list_model::qobject::{
 };
 use super::thumb_client;
 use crate::asset_list::{
-    Ask, AssetList, Field, GET_TOOL, ROLES, Source, THUMB_ROLE, ThumbWant, bad_answer,
+    Ask, AssetList, Field, GET_TOOL, ROLES, Retired, Source, THUMB_ROLE, ThumbWant, bad_answer,
+    bad_property, object_arg,
 };
 use crate::thumbs::{ListenerId, ThumbKey, ThumbSize};
 
@@ -73,6 +82,9 @@ pub const FRAME_MS: u64 = 16;
 /// The first wait before a failed page is asked again, and the longest.
 pub const RETRY_FIRST_MS: u64 = 1000;
 pub const RETRY_MAX_MS: u64 = 30_000;
+/// From this many rows on, the rows a load's swap replaced are dropped on a thread of their own,
+/// not the GUI thread; fewer are dropped in place.
+pub const DROP_ELSEWHERE_ROWS: usize = 2000;
 /// `Qt::UserRole`: the first role.
 const USER_ROLE: i32 = 0x0100;
 
@@ -420,17 +432,25 @@ impl qobject::AssetListModel {
     fn restart(mut self: Pin<&mut Self>) {
         self.as_mut().cancel_all();
         let source = Source::parse(&self.source.to_string());
-        let filters: Value =
-            serde_json::from_str(&self.filters_json.to_string()).unwrap_or_default();
-        let sort: Value = serde_json::from_str(&self.sort_json.to_string()).unwrap_or_default();
+        let filters = object_arg(&self.filters_json.to_string());
+        let sort = object_arg(&self.sort_json.to_string());
+        // Filters or a sort that aren't an object list nothing and ask nothing: the error says which.
+        let bad = match (&filters, &sort) {
+            (None, _) => Some(bad_property("filtersJson")),
+            (_, None) => Some(bad_property("sortJson")),
+            _ => None,
+        };
         // SAFETY: the reset is begun and ended around the change, on the GUI thread.
         unsafe { self.as_mut().begin_reset_model() };
         let view_end = self.view_end;
-        self.as_mut().rust_mut().list = source.map(|s| {
-            let mut list = AssetList::new(s, filters, sort);
-            list.set_view_end(view_end);
-            list
-        });
+        self.as_mut().rust_mut().list = match (source, filters, sort) {
+            (Some(s), Some(filters), Some(sort)) => {
+                let mut list = AssetList::new(s, filters, sort);
+                list.set_view_end(view_end);
+                Some(list)
+            }
+            _ => None,
+        };
         unsafe { self.as_mut().end_reset_model() };
         {
             let mut rust = self.as_mut().rust_mut();
@@ -440,7 +460,8 @@ impl qobject::AssetListModel {
             rust.thumb_dirty.clear();
             rust.thumb_rows.clear();
         }
-        self.as_mut().set_error_to(QVariant::default());
+        let error = bad.map_or_else(QVariant::default, |b| json_variant(&b.to_string()));
+        self.as_mut().set_error_to(error);
         self.as_mut().sync_list_props();
         self.as_mut().follow();
         self.as_mut().start_load();
@@ -726,7 +747,8 @@ impl qobject::AssetListModel {
         }
     }
 
-    /// A page failed, or couldn't be had: `error` is set, and it is asked again later.
+    /// A page failed, or couldn't be had: `error` is set, and it is asked again later, unless the
+    /// error's `retry` is `never`: then it waits for `reload()`, a change of the query, or `ready`.
     fn page_failed(mut self: Pin<&mut Self>, serial: u64, error_json: &QString) {
         if self
             .as_mut()
@@ -736,7 +758,15 @@ impl qobject::AssetListModel {
         {
             return;
         }
-        self.page_error(json_variant(&error_json.to_string()));
+        let text = error_json.to_string();
+        let never = serde_json::from_str::<Value>(&text)
+            .is_ok_and(|e| e.get("retry").and_then(Value::as_str) == Some("never"));
+        if never {
+            self.as_mut().set_error_to(json_variant(&text));
+            self.as_mut().rust_mut().retry_at = None;
+            return;
+        }
+        self.page_error(json_variant(&text));
     }
 
     /// The page out failed with `error`: it is asked again later, each wait twice the last.
@@ -801,7 +831,7 @@ impl qobject::AssetListModel {
             // SAFETY: each change is begun and ended around it, on the GUI thread.
             unsafe { self.as_mut().begin_reset_model() };
             if let Some(list) = self.as_mut().list_mut() {
-                list.commit();
+                retire(list.commit());
             }
             self.as_mut().rust_mut().thumb_rows.clear();
             unsafe { self.as_mut().end_reset_model() };
@@ -821,13 +851,13 @@ impl qobject::AssetListModel {
                         );
                     }
                     if let Some(list) = self.as_mut().list_mut() {
-                        list.commit();
+                        retire(list.commit());
                     }
                     unsafe { self.as_mut().end_insert_rows() };
                 }
                 None => {
                     if let Some(list) = self.as_mut().list_mut() {
-                        list.commit();
+                        retire(list.commit());
                     }
                 }
             }
@@ -948,9 +978,11 @@ impl qobject::AssetListModel {
             (Ok(tier), Ok(scale_pct)) if tier > 0 => Some(ThumbSize::Tier { tier, scale_pct }),
             _ => None,
         };
-        let first = usize::try_from(first).unwrap_or(0);
+        // Clamped to the rows held first: no row past the end is in view.
+        let len = self.list.as_ref().map_or(0, AssetList::len);
+        let first = usize::try_from(first).unwrap_or(0).min(len);
         let range = match usize::try_from(last) {
-            Ok(last) if last >= first => first..last + 1,
+            Ok(last) if last >= first && first < len => first..last.min(len - 1) + 1,
             _ => first..first,
         };
         if range == self.range && size == self.size {
@@ -1111,4 +1143,19 @@ impl qobject::AssetListModel {
             self.send_page(ask);
         }
     }
+}
+
+/// Drops the rows a load's swap replaced: many on a thread of their own, so the GUI thread
+/// doesn't free them; fewer in place.
+fn retire(retired: Option<Retired>) {
+    let Some(retired) = retired else {
+        return;
+    };
+    if retired.len() < DROP_ELSEWHERE_ROWS {
+        return;
+    }
+    // A thread that can't be had drops them here.
+    let _ = std::thread::Builder::new()
+        .name("asset-list-drop".into())
+        .spawn(move || drop(retired));
 }

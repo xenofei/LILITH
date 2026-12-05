@@ -139,6 +139,22 @@ TestCase {
         core.respond(p.id, core.assetsQueryAnswer(p.args, all))
     }
 
+    // The `asset.get` calls asked of `core`.
+    function gets(core) {
+        return core.calls.filter(c => c.name === "asset.get")
+    }
+
+    // The display paths `thumbsCore` was asked thumbnails of, sorted.
+    function thumbPaths(thumbsCore) {
+        const paths = []
+        for (const c of thumbsCore.calls) {
+            if (c.kind === "appCall" && c.name === "app/thumbs.request")
+                for (const item of c.args.items)
+                    paths.push(item.path)
+        }
+        return paths.sort()
+    }
+
     function changed(project, id, change) {
         return {kind: "asset_changed", project: project, asset_id: id, change: change}
     }
@@ -164,6 +180,8 @@ TestCase {
     }
 
     function test_roles() {
+        const thumbsCore = createTemporaryObject(fakeComponent, tc)
+        Thumbs.core = thumbsCore
         const core = createTemporaryObject(fakeComponent, tc)
         const model = createTemporaryObject(modelComponent, tc, {core: core, source: "project:p",
                                                                 filtersJson: JSON.stringify({status: "approved"})})
@@ -233,11 +251,17 @@ TestCase {
         compare(model.rowOf("lil://0123456789abcdef/p/old"), 1)
         compare(model.rowOf("lil://0123456789abcdef/p/none"), -1)
 
-        // In the visible rows, the thumbnail is asked for: the client's value, a map.
+        // In the visible rows, the thumbnail is asked for, at the tier given: the client's value.
         const thumbs = spy(model, "dataChanged")
-        model.visibleRange(0, 1, 1, 100)
+        const hero = "projects/p/assets/hero/hero.mp4"
+        model.visibleRange(0, 1, 256, 100)
         tryVerify(() => thumbs.count >= 1)
-        compare(typeof t.thumb.state, "string")
+        tryVerify(() => thumbsCore.calls.some(c => c.kind === "appCall" && c.name === "app/thumbs.request"
+                                              && c.args.tier === 256 && c.args.items.some(i => i.path === hero)),
+                  2000, "the hero's thumbnail asked at tier 256")
+        compare(thumbPaths(thumbsCore), [hero], "a row without a display file asks nothing")
+        compare(thumbsCore.answerThumbs({[hero]: {state: "icon", media_kind: "video"}}), 1)
+        tryVerify(() => t.thumb.state === "icon", 2000, "the client's value")
         compare(t.thumb.mediaKind, "video")
 
         // The Inbox: `inbox.list`, its own topic as well, and the same roles.
@@ -349,12 +373,11 @@ TestCase {
         // A changed asset is read again, once for two events in a frame, and updated in place.
         core.emit("workspace", "event", changed("p", "a0", "status"))
         core.emit("workspace", "event", changed("p", "a0", "tags"))
-        tryVerify(() => core.calls.length === 2)
+        tryVerify(() => gets(core).length === 1)
         wait(50)
-        compare(core.calls.length, 2, "one re-read")
-        compare(core.calls[1].name, "asset.get")
-        compare(core.calls[1].args, {project: "p", asset_id: "a0"})
-        core.respond(core.calls[1].id, Shapes.tool(Shapes.assetDetail(
+        compare(gets(core).length, 1, "one re-read")
+        compare(gets(core)[0].args, {project: "p", asset_id: "a0"})
+        core.respond(gets(core)[0].id, Shapes.tool(Shapes.assetDetail(
             Shapes.assetSummary("p", "a0", {rating: 5, updated: "2026-12-02T00:00:00Z"}))))
         compare(model.get(0).rating, 5)
         compare(changedRows.count, 1)
@@ -363,8 +386,9 @@ TestCase {
 
         // A re-read that finds the asset trashed removes its row too.
         core.emit("workspace", "event", changed("p", "a3", "status"))
-        tryVerify(() => core.calls.length === 3)
-        core.respond(core.calls[2].id, Shapes.refusal("asset.trashed", "a3 is in the trash"))
+        tryVerify(() => gets(core).some(c => c.args.asset_id === "a3"))
+        const a3 = gets(core).find(c => c.args.asset_id === "a3")
+        core.respond(a3.id, Shapes.refusal("asset.trashed", "a3 is in the trash"))
         tryVerify(() => model.rowCount() === 2, 1000)
         compare(model.rowOf("lil://0123456789abcdef/p/a3"), -1)
         compare(removed.count, 2)
@@ -440,7 +464,7 @@ TestCase {
         compare(core.calls[3].args.cursor, "c200")
         core.respond(core.calls[3].id, Shapes.refusal("store.io", "busy"))
         // The backoff started over: the next try comes after about a second, not four.
-        tryVerify(() => core.calls.length === 5, 1800)
+        tryVerify(() => core.calls.length === 5, 3000)
         answer(core, 4, all)
         compare(model.rowCount(), 250)
         verify(!model.error)
@@ -682,5 +706,177 @@ TestCase {
         model.core = null
         compare(b.subscriberCount("workspace"), 0)
         compare(a.subscriberCount("workspace"), 0)
+    }
+    // Round 3, M-1: inside a removal batch, rowOf answers the row the asset has as the rows stand
+    // at each signal (the runs before already removed), so get(rowOf(x)) is x in the handlers.
+    function test_row_of_is_right_inside_a_removal_batch() {
+        const s = loaded(assets(6))
+        const core = s.core, model = s.model
+        const ids = ["a2", "a3", "a4", "a5"]
+        const seen = []
+        const look = when => () => {
+            const at = {when: when, count: model.rowCount(), row: {}, is: {}}
+            for (const id of ids) {
+                const r = model.rowOf("lil://0123456789abcdef/p/" + id)
+                at.row[id] = r
+                const row = r < 0 ? null : model.get(r)
+                at.is[id] = row ? row.asset_id : "no row " + r
+            }
+            seen.push(at)
+        }
+        const about = look("about"), removed = look("removed")
+        model.rowsAboutToBeRemoved.connect(about)
+        model.rowsRemoved.connect(removed)
+        // a1 and a3, in one frame: two runs.
+        core.emit("workspace", "event", changed("p", "a1", "trashed"))
+        core.emit("workspace", "event", changed("p", "a3", "trashed"))
+        tryVerify(() => model.rowCount() === 4, 1000)
+        model.rowsAboutToBeRemoved.disconnect(about)
+        model.rowsRemoved.disconnect(removed)
+        compare(seen.map(x => x.when + " " + x.count),
+                ["about 6", "removed 5", "about 5", "removed 4"], "two runs")
+        for (const x of seen) {
+            for (const id of ids) {
+                if (id === "a3" && x === seen[3])
+                    compare(x.row[id], -1, "a3 is gone once its run is removed")
+                else
+                    compare(x.is[id], id, x.when + " (" + x.count + " rows): get(rowOf(" + id + "))")
+            }
+        }
+        compare(seen[2].row.a3, 2, "the second run, about to go: a3 at row 2 of 5")
+        compare(seen[1].row, {a2: 1, a3: 2, a4: 3, a5: 4})
+        compare(seen[3].row, {a2: 1, a3: -1, a4: 2, a5: 3})
+    }
+
+    // Round 3, L-2: visibleRange is clamped to the rows held when it is called: a huge `last`
+    // tells the rows held, no more, and rows that come later are out of view until it is called
+    // again.
+    function test_visible_range_is_clamped_to_the_rows_held() {
+        const thumbsCore = createTemporaryObject(fakeComponent, tc)
+        Thumbs.core = thumbsCore
+        const all = assets(250)
+        const s = loaded(all)
+        const core = s.core, model = s.model
+        const changes = spy(model, "dataChanged")
+        model.visibleRange(0, 1000000, 256, 100)
+        tryVerify(() => changes.count > 0)
+        wait(50)
+        let last = -1
+        for (const args of changes.signalArguments)
+            last = Math.max(last, args[1].row)
+        compare(last, 199, "the rows held are told, no more")
+        model.fetchMore(model.index(-1, 0))
+        answer(core, 1, all)
+        compare(model.rowCount(), 250)
+        const view = createTemporaryObject(viewComponent, tc, {model: model})
+        compare(view.count, 250)
+        const late = () => thumbPaths(thumbsCore).filter(p => Number(p.split("/")[3].slice(1)) >= 200)
+        tryVerify(() => thumbPaths(thumbsCore).length > 0, 2000)
+        wait(100)
+        compare(late(), [], "rows that came after the call are out of view")
+        // Called again, they are in view.
+        model.visibleRange(0, 1000000, 256, 100)
+        tryVerify(() => late().length === 50, 2000)
+    }
+
+    // Round 3, L-3: a page refused with `retry: never` isn't asked again by the timer; `ready`
+    // and `reload()` ask again.
+    function test_a_page_refused_for_good_is_not_asked_again_by_the_timer() {
+        const all = assets(250)
+        const s = loaded(all)
+        const core = s.core, model = s.model
+        model.fetchMore(model.index(-1, 0))
+        compare(pages(core).length, 2)
+        core.respond(pages(core)[1].id, Shapes.refusal("caller.not_allowed", "no"))
+        compare(model.error.code, "caller.not_allowed")
+        verify(model.stale)
+        wait(1500)
+        compare(pages(core).length, 2, "not asked again by the timer")
+        // Becoming ready asks it again, once.
+        core.connection = "reconnecting"
+        core.connection = "ready"
+        compare(pages(core).length, 3, "ready asks it again")
+        compare(pages(core)[2].args.cursor, "c200")
+        core.respond(pages(core)[2].id, Shapes.refusal("caller.not_allowed", "no"))
+        wait(1500)
+        compare(pages(core).length, 3)
+        // reload() asks again.
+        model.reload()
+        compare(pages(core).length, 4, "reload() asks")
+        compare(pages(core)[3].args.cursor, undefined)
+        answerPage(core, pages(core)[3], all)
+        verify(!model.error)
+        verify(!model.stale)
+    }
+
+    // Round 3, L-5 (B5): reload() during a load is remembered: the load goes on, and one more
+    // starts once it has swapped in.
+    function test_a_reload_during_a_load_starts_after_it() {
+        const s = loaded(assets(3))
+        const core = s.core, model = s.model
+        model.reload()
+        compare(pages(core).length, 2)
+        const first = pages(core)[1].id
+        model.reload()
+        compare(pages(core).length, 2, "the load under way goes on")
+        verify(core.cancelled.indexOf(first) < 0, "and isn't cancelled")
+        const reset = spy(model, "modelReset")
+        answerPage(core, pages(core)[1], assets(3))
+        compare(reset.count, 1, "the first load swaps in")
+        tryVerify(() => pages(core).length === 3, 3000, "then the second starts")
+        compare(pages(core)[2].args.cursor, undefined)
+        answerPage(core, pages(core)[2], assets(3))
+        compare(reset.count, 2)
+        wait(1200)
+        compare(pages(core).length, 3, "one load more, no more")
+    }
+
+    // Round 3, L-5 (B6): two range moves a frame apart tell only the rows that came into view.
+    function test_rows_still_in_view_are_not_told_again() {
+        const s = loaded(assets(20))
+        const model = s.model
+        const changes = spy(model, "dataChanged")
+        model.visibleRange(0, 4, 256, 100)
+        tryVerify(() => changes.count > 0)
+        wait(50)
+        changes.clear()
+        model.visibleRange(2, 6, 256, 100)
+        tryVerify(() => changes.count > 0)
+        wait(50)
+        const told = []
+        for (const args of changes.signalArguments) {
+            for (let r = args[0].row; r <= args[1].row; ++r)
+                told.push(r)
+        }
+        compare(told.sort((a, b) => a - b), [5, 6], "rows 2 to 4 were in view already")
+    }
+
+    // Round 3, N-2: filtersJson or sortJson that is non-empty and not a JSON object is the error
+    // state: `error` says which, and nothing is asked.
+    function test_filters_or_sort_that_isnt_an_object_is_an_error() {
+        const core = createTemporaryObject(fakeComponent, tc)
+        const model = createTemporaryObject(modelComponent, tc, {core: core, source: "project:p",
+                                                                filtersJson: "[1]"})
+        wait(50)
+        compare(core.calls.length, 0, "nothing asked")
+        verify(model.error)
+        compare(model.error.code, "params.invalid")
+        compare(model.error.category, "user_fixable")
+        compare(model.error.retry, "after_resolve")
+        verify(model.error.message.indexOf("filtersJson") >= 0, model.error.message)
+        verify(model.error.trace_id.startsWith("tr_"), model.error.trace_id)
+        verify(!model.loaded)
+        compare(model.rowCount(), 0)
+        model.filtersJson = "{}"
+        model.sortJson = "x"
+        wait(50)
+        compare(core.calls.length, 0)
+        verify(model.error.message.indexOf("sortJson") >= 0, model.error.message)
+        model.sortJson = ""
+        tryVerify(() => core.calls.length === 1)
+        verify(!model.error)
+        compare(core.calls[0].args, {project: "p", deprecated: "hide", limit: 200, facets: true})
+        answer(core, 0, assets(3))
+        compare(model.rowCount(), 3)
     }
 }

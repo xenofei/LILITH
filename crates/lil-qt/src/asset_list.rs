@@ -77,6 +77,9 @@
 //! The same holds for the pages of one load that straddle the move: the load isn't dropped for
 //! the event, so both names can show from its swap until the reload that follows it.
 
+// Rows are held boxed on purpose: a removal or a swap moves pointers, not rows.
+#![allow(clippy::vec_box)]
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
@@ -148,13 +151,45 @@ pub const THUMB_ROLE: usize = 19;
 /// The error a page reports when the core's answer to `tool` can't be read (a protocol fault:
 /// `core.bug`, as the client reports one).
 pub fn bad_answer(tool: &str) -> Value {
+    app_error(
+        "core.bug",
+        "bug",
+        "never",
+        &format!("The core's answer to {tool} couldn't be read."),
+    )
+}
+
+/// The error a model reports when its property `name` (`filtersJson` or `sortJson`) holds
+/// something other than a JSON object: nothing is asked until it does.
+pub fn bad_property(name: &str) -> Value {
+    app_error(
+        "params.invalid",
+        "user_fixable",
+        "after_resolve",
+        &format!("{name} isn't a JSON object, so nothing was asked."),
+    )
+}
+
+/// An error body made in the app, in the shape of the core's (`ErrorBody`), with a fresh trace id.
+fn app_error(code: &str, category: &str, retry: &str, message: &str) -> Value {
     json!({
-        "code": "core.bug",
-        "category": "bug",
-        "message": format!("The core's answer to {tool} couldn't be read."),
+        "code": code,
+        "category": category,
+        "message": message,
         "trace_id": lil_client::mint_id("tr"),
-        "retry": "never",
+        "retry": retry,
     })
+}
+
+/// A `filtersJson` or `sortJson` text: `Some(Null)` when empty, `Some(object)` for a JSON object,
+/// and `None` for anything else (the error state: [`bad_property`]).
+pub fn object_arg(text: &str) -> Option<Value> {
+    if text.trim().is_empty() {
+        return Some(Value::Null);
+    }
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .filter(Value::is_object)
 }
 
 /// A browser source (Appendix J "App state": a source key).
@@ -499,6 +534,26 @@ pub struct Change {
     pub failed: bool,
 }
 
+/// The rows a swap replaced, and their index ([`AssetList::commit`]): dropping 50,000 rows takes
+/// milliseconds, so the bridge drops many on another thread.
+#[derive(Debug)]
+pub struct Retired {
+    rows: Vec<Box<Row>>,
+    /// Held only to be dropped with the rows.
+    _by_key: HashMap<String, usize>,
+}
+
+impl Retired {
+    /// How many rows it holds.
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
 /// What an event asks of the model ([`AssetList::apply_event`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -532,7 +587,7 @@ struct Out {
 struct Load {
     /// The serial of its first page: a stale mark made before it isn't cleared by it.
     serial0: u64,
-    rows: Vec<Row>,
+    rows: Vec<Box<Row>>,
     by_key: HashMap<String, usize>,
     cursor: Option<String>,
     pages: usize,
@@ -570,12 +625,12 @@ impl Load {
 #[derive(Debug)]
 enum Staged {
     Reset(Box<Load>),
-    Append(Vec<Row>),
+    Append(Vec<Box<Row>>),
 }
 
 /// A page's answer, read.
 struct Parsed {
-    rows: Vec<Row>,
+    rows: Vec<Box<Row>>,
     next: Option<String>,
     total: Option<u64>,
     facets: Option<Value>,
@@ -587,8 +642,9 @@ pub struct AssetList {
     source: Source,
     filters: Value,
     sort: Value,
-    rows: Vec<Row>,
-    /// Each listed key's row (stale from `index_from` during a removal batch).
+    /// Boxed: a removal or a swap moves pointers, not rows.
+    rows: Vec<Box<Row>>,
+    /// Each listed key's row (during a removal batch, its row before the batch).
     by_key: HashMap<String, usize>,
     serial: u64,
     out: Option<Out>,
@@ -627,6 +683,10 @@ pub struct AssetList {
     gap: usize,
     /// The first row whose `by_key` entry the batch left stale.
     index_from: Option<usize>,
+    /// A removal batch's rows, by their place before it, ascending, and how many of them the runs
+    /// applied so far removed: `row_of` subtracts those above a row.
+    batch_removed: Vec<usize>,
+    batch_applied: usize,
     /// One past the last row in view, once the view has said.
     view_end: Option<usize>,
     forgets: Vec<String>,
@@ -686,6 +746,8 @@ impl AssetList {
             gap_at: 0,
             gap: 0,
             index_from: None,
+            batch_removed: Vec::new(),
+            batch_applied: 0,
             view_end: None,
             forgets: Vec::new(),
         }
@@ -696,7 +758,7 @@ impl AssetList {
     }
 
     /// The rows shown (outside a removal batch).
-    pub fn rows(&self) -> &[Row] {
+    pub fn rows(&self) -> &[Box<Row>] {
         &self.rows
     }
 
@@ -714,16 +776,20 @@ impl AssetList {
             return None;
         }
         let at = if i < self.gap_at { i } else { i + self.gap };
-        self.rows.get(at)
+        self.rows.get(at).map(|r| &**r)
     }
 
     /// The row of the asset ref `r` names, whatever version it names (an Inbox row: the one whose
-    /// `import_id` is `r`); none for a ref that doesn't parse.
+    /// `import_id` is `r`); none for a ref that doesn't parse. Inside a removal batch, the row it
+    /// has now, between runs too.
     pub fn row_of(&self, r: &str) -> Option<usize> {
-        if self.source == Source::Inbox {
-            return self.by_key.get(r).copied();
-        }
-        self.by_key.get(&key_of_ref(r)?).copied()
+        let at = if self.source == Source::Inbox {
+            *self.by_key.get(r)?
+        } else {
+            *self.by_key.get(&key_of_ref(r)?)?
+        };
+        let removed = &self.batch_removed[..self.batch_applied];
+        Some(at - removed.partition_point(|&p| p < at))
     }
 
     /// One past the last row in view (`visibleRange`); none when no view has said. A reload stops
@@ -815,7 +881,9 @@ impl AssetList {
                 }
                 Source::All | Source::Inbox => {}
             }
-            args.entry("deprecated").or_insert_with(|| json!("hide"));
+            if args.get("deprecated").is_none_or(Value::is_null) {
+                args.insert("deprecated".into(), json!("hide"));
+            }
             if self.sort.is_object() {
                 args.insert("sort".into(), self.sort.clone());
             }
@@ -1000,6 +1068,7 @@ impl AssetList {
                     Row::from_summary(v)
                 }
             })
+            .map(Box::new)
             .collect();
         Some(Parsed {
             rows,
@@ -1107,9 +1176,11 @@ impl AssetList {
 
     /// Applies what [`AssetList::add_page`] staged (a load's swap, or an appended page), then,
     /// once nothing is out, re-reads what events named meanwhile. Call it after every `add_page`.
-    pub fn commit(&mut self) {
+    /// A swap hands back the rows it replaced, for the caller to drop where it likes.
+    pub fn commit(&mut self) -> Option<Retired> {
+        let mut retired = None;
         match self.staged.take() {
-            Some(Staged::Reset(load)) => self.swap_in(*load),
+            Some(Staged::Reset(load)) => retired = Some(self.swap_in(*load)),
             Some(Staged::Append(rows)) => {
                 for row in rows {
                     self.by_key.insert(row.key.clone(), self.rows.len());
@@ -1132,38 +1203,45 @@ impl AssetList {
                 self.want_reload();
             }
         }
+        retired
     }
 
-    /// A finished load replaces the rows shown.
-    fn swap_in(&mut self, load: Load) {
-        let old: HashMap<&str, &str> = self
-            .rows
-            .iter()
-            .filter(|r| !r.display_sha256.is_empty())
-            .map(|r| (r.display_path.as_str(), r.display_sha256.as_str()))
-            .collect();
-        let changed: Vec<String> = load
-            .rows
-            .iter()
-            .filter(|r| {
-                old.get(r.display_path.as_str())
-                    .is_some_and(|sha| !r.display_sha256.is_empty() && *sha != r.display_sha256)
-            })
-            .map(|r| r.display_path.clone())
-            .collect();
-        self.forgets.extend(changed);
-        self.rows = load.rows;
-        self.by_key = load.by_key;
+    /// A finished load replaces the rows shown, which it hands back.
+    fn swap_in(&mut self, mut load: Load) -> Retired {
+        // A display file that keeps its path and changes its hash, by the rows that share a key.
+        for r in &load.rows {
+            let Some(old) = self.by_key.get(&r.key).map(|&i| &self.rows[i]) else {
+                continue;
+            };
+            if old.display_path == r.display_path
+                && !old.display_sha256.is_empty()
+                && !r.display_sha256.is_empty()
+                && old.display_sha256 != r.display_sha256
+            {
+                self.forgets.push(r.display_path.clone());
+            }
+        }
         // An asset trashed since the load started may be in a page computed before.
         if !load.gone.is_empty() {
-            self.rows.retain(|r| !load.gone.contains(&r.key));
-            self.by_key = self
+            let first = load
                 .rows
                 .iter()
-                .enumerate()
-                .map(|(i, r)| (r.key.clone(), i))
-                .collect();
+                .position(|r| load.gone.contains(&r.key))
+                .unwrap_or(load.rows.len());
+            load.rows.retain(|r| !load.gone.contains(&r.key));
+            for key in &load.gone {
+                load.by_key.remove(key);
+            }
+            for (i, r) in load.rows.iter().enumerate().skip(first) {
+                if let Some(at) = load.by_key.get_mut(&r.key) {
+                    *at = i;
+                }
+            }
         }
+        let retired = Retired {
+            rows: std::mem::replace(&mut self.rows, load.rows),
+            _by_key: std::mem::replace(&mut self.by_key, load.by_key),
+        };
         self.committed = true;
         self.cursor = load.cursor;
         self.done = load.done;
@@ -1182,11 +1260,12 @@ impl AssetList {
         if self.stale_mark.is_some_and(|mark| load.serial0 > mark) {
             self.stale_mark = None;
         }
+        retired
     }
 
     /// Puts `row` at `i` unless it is older than the row there; whether it did. A display file
     /// that keeps its path and changes its hash is queued for [`AssetList::take_forgets`].
-    fn replace(&mut self, i: usize, row: Row) -> bool {
+    fn replace(&mut self, i: usize, row: Box<Row>) -> bool {
         let old = &self.rows[i];
         if !row.updated.is_empty() && !old.updated.is_empty() && row.updated < old.updated {
             return false;
@@ -1220,7 +1299,7 @@ impl AssetList {
             .collect();
         at.sort_unstable();
         let mut runs: Vec<(usize, usize)> = Vec::new();
-        for i in at {
+        for &i in &at {
             match runs.last_mut() {
                 Some((_, last)) if *last + 1 == i => *last = i,
                 _ => runs.push((i, i)),
@@ -1233,6 +1312,8 @@ impl AssetList {
             run.1 -= removed;
             removed += n;
         }
+        self.batch_removed = at;
+        self.batch_applied = 0;
         runs
     }
 
@@ -1256,6 +1337,7 @@ impl AssetList {
         }
         self.gap_at = first;
         self.gap += n;
+        self.batch_applied = (self.batch_applied + n).min(self.batch_removed.len());
         self.index_from = Some(self.index_from.map_or(first, |f| f.min(first)));
         self.total = self.total.saturating_sub(n as u64);
         self.facets_dirty = true;
@@ -1273,6 +1355,8 @@ impl AssetList {
         }
         self.gap = 0;
         self.gap_at = 0;
+        self.batch_removed.clear();
+        self.batch_applied = 0;
         if let Some(from) = self.index_from.take() {
             for i in from..self.rows.len() {
                 if let Some(at) = self.by_key.get_mut(&self.rows[i].key) {
@@ -1418,7 +1502,7 @@ impl AssetList {
     /// isn't listed any more, is to be removed, or the answer is older than it.
     pub fn apply_reread(&mut self, r: &str, asset: &Value) -> Option<usize> {
         self.reread_done(r);
-        let row = Row::from_summary(asset)?;
+        let row = Box::new(Row::from_summary(asset)?);
         if row.key != r || self.doomed.contains(r) {
             return None;
         }
@@ -1748,6 +1832,195 @@ mod tests {
         let mut asset = summary("p", "a");
         asset["rating"] = json!(99);
         assert_eq!(Row::from_summary(&asset).expect("row").rating, 99);
+    }
+
+    /// Round 3, M-1: inside a removal batch, `row_of` answers the row an asset has now, as `row`
+    /// shows it, between runs too.
+    #[test]
+    fn row_of_is_right_inside_a_removal_batch() {
+        let mut list = AssetList::new(Source::Project("p".into()), json!({}), Value::Null);
+        let ask = list.start(0, None);
+        land(&mut list, &ask, &page(named("a", 0..6), None, 6));
+        list.apply_event("workspace", &changed("p", "a1", "trashed"));
+        list.apply_event("workspace", &changed("p", "a3", "trashed"));
+        let at = |list: &AssetList, id: &str| list.row_of(&format!("{WS}/p/{id}"));
+        let check = |list: &AssetList, want: &[(&str, Option<usize>)]| {
+            for &(id, row) in want {
+                assert_eq!(at(list, id), row, "{id}");
+                if let Some(i) = row {
+                    assert_eq!(list.row(i).expect("row").asset_id, id, "row {i}");
+                }
+            }
+        };
+        let runs = list.take_removal_runs();
+        assert_eq!(runs, [(1, 1), (2, 2)]);
+        check(
+            &list,
+            &[
+                ("a0", Some(0)),
+                ("a2", Some(2)),
+                ("a3", Some(3)),
+                ("a4", Some(4)),
+            ],
+        );
+        list.remove_run(1, 1);
+        check(
+            &list,
+            &[
+                ("a0", Some(0)),
+                ("a1", None),
+                ("a2", Some(1)),
+                ("a3", Some(2)),
+                ("a4", Some(3)),
+                ("a5", Some(4)),
+            ],
+        );
+        list.remove_run(2, 2);
+        check(
+            &list,
+            &[
+                ("a0", Some(0)),
+                ("a2", Some(1)),
+                ("a3", None),
+                ("a4", Some(2)),
+                ("a5", Some(3)),
+            ],
+        );
+        list.end_removals();
+        check(
+            &list,
+            &[
+                ("a0", Some(0)),
+                ("a2", Some(1)),
+                ("a4", Some(2)),
+                ("a5", Some(3)),
+            ],
+        );
+        assert_eq!(list.len(), 4);
+    }
+
+    /// Round 3, L-1: `deprecated: null` in the filters counts as absent: `hide` is sent.
+    #[test]
+    fn a_null_deprecated_filter_is_hide() {
+        let (_, args) = AssetList::new(Source::All, json!({"deprecated": null}), Value::Null)
+            .page_request(None);
+        assert_eq!(args, json!({"deprecated": "hide", "limit": 200}));
+    }
+
+    /// Round 3, N-2: `filtersJson` and `sortJson` are empty or a JSON object; anything else is
+    /// the error state, with an error body made in the app.
+    #[test]
+    fn filters_and_sort_must_be_empty_or_an_object() {
+        assert_eq!(object_arg(""), Some(Value::Null));
+        assert_eq!(object_arg("  "), Some(Value::Null));
+        assert_eq!(
+            object_arg(r#"{"status": "draft"}"#),
+            Some(json!({"status": "draft"}))
+        );
+        for bad in ["[1]", "x", "null", "3", r#""text""#, "{"] {
+            assert_eq!(object_arg(bad), None, "{bad}");
+        }
+        let error = bad_property("filtersJson");
+        assert_eq!(error["code"], json!("params.invalid"));
+        assert_eq!(error["category"], json!("user_fixable"));
+        assert_eq!(error["retry"], json!("after_resolve"));
+        assert!(
+            error["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("filtersJson"))
+        );
+        assert!(
+            error["trace_id"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("tr_"))
+        );
+    }
+
+    /// Round 3, L-4: an asset changed during a load, whose re-read lands before the swap, is read
+    /// again after it: the load's page may hold it as it was before the event.
+    #[test]
+    fn an_asset_changed_during_a_load_is_reread_after_the_swap() {
+        let mut list = three_pages();
+        let ask = list.start(5000, None);
+        list.apply_event("workspace", &changed("p", "a0", "mark"));
+        assert_eq!(
+            list.take_rereads(),
+            ["p/a0"],
+            "re-read at once, in the rows shown"
+        );
+        let mut now = summary("p", "a0");
+        now["rating"] = json!(5);
+        now["updated"] = json!("2026-12-02T00:00:00Z");
+        assert_eq!(list.apply_reread("p/a0", &now), Some(0));
+        // The load's page was computed before the event: a0 as it was.
+        land(&mut list, &ask, &page(named("a", 0..2), None, 2));
+        assert_eq!(list.rows()[0].rating, 0, "the page's older state");
+        assert_eq!(list.take_rereads(), ["p/a0"], "read again after the swap");
+    }
+
+    /// Round 3, M-2: what the GUI thread spends at 5,000 and 50,000 rows (the median of 5): a
+    /// reload's last page with its swap, one removal at row 0, 1,000 spread removals in a frame.
+    /// The rows the swap hands back are dropped outside the timing (the bridge drops many on
+    /// another thread). Run by hand, in release:
+    /// `cargo nextest run -p lil_qt --release --run-ignored only -E 'test(/timing_probe/)' --no-capture`.
+    #[test]
+    #[ignore = "a timing probe, run by hand in release; it asserts no time"]
+    fn timing_probe() {
+        use std::time::{Duration, Instant};
+        fn median(mut v: Vec<Duration>) -> Duration {
+            v.sort();
+            v[v.len() / 2]
+        }
+        for n in [5000usize, 50_000] {
+            let server = named("r", 0..n);
+            let (mut swap, mut first, mut spread) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..5 {
+                let mut list = AssetList::new(Source::Project("p".into()), json!({}), Value::Null);
+                let ask = list.start(0, None);
+                land(&mut list, &ask, &page(server.clone(), None, n as u64));
+                let mut ask = list.start(10_000, None);
+                loop {
+                    let at: usize = ask
+                        .args
+                        .get("cursor")
+                        .and_then(Value::as_str)
+                        .unwrap_or("0")
+                        .parse()
+                        .expect("cursor");
+                    let end = (at + PAGE_LIMIT as usize).min(n);
+                    let next = (end < n).then(|| end.to_string());
+                    let answer = page(server[at..end].to_vec(), next.as_deref(), n as u64);
+                    let started = Instant::now();
+                    let change = list.add_page(ask.serial, &answer);
+                    let handed_back = list.commit();
+                    let took = started.elapsed();
+                    drop(handed_back);
+                    if change.reset {
+                        swap.push(took);
+                        break;
+                    }
+                    ask = list.load_more().expect("the next page");
+                }
+                assert_eq!(list.len(), n);
+                list.apply_event("workspace", &changed("p", "r0", "trashed"));
+                let started = Instant::now();
+                flush(&mut list);
+                first.push(started.elapsed());
+                for i in (1..n).step_by(n / 1000) {
+                    list.apply_event("workspace", &changed("p", &format!("r{i}"), "trashed"));
+                }
+                let started = Instant::now();
+                flush(&mut list);
+                spread.push(started.elapsed());
+                assert_eq!(list.len(), n - 1001);
+            }
+            eprintln!(
+                "TIMING {n} rows: reload's last page + swap {:?}; one removal at row 0 {:?}; 1,000 spread removals {:?}",
+                median(swap),
+                median(first),
+                median(spread)
+            );
+        }
     }
 
     /// M19: an asset a load's page lists twice is one row.
@@ -2115,7 +2388,7 @@ mod tests {
         assert!(list.load_more().is_none());
         assert_eq!(ids(&list), ["a0new", "a0", "a1", "b0", "b1"]);
         assert_eq!(list.row_of(&format!("{WS}/p/b1")), Some(4));
-        let keys: HashSet<&str> = list.rows().iter().map(Row::key).collect();
+        let keys: HashSet<&str> = list.rows().iter().map(|r| r.key()).collect();
         assert_eq!(keys.len(), list.len(), "one row an asset");
     }
 
