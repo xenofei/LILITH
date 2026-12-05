@@ -72,6 +72,15 @@ fn done_entries(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// No ComfyUI engine: the inbox watches nothing.
+struct NoEngine;
+
+impl lil_core::inbox::EngineOutput for NoEngine {
+    fn owned_output(&self) -> Option<PathBuf> {
+        None
+    }
+}
+
 /// An in-process core's dispatcher over a copy of the fixture workspace.
 struct Fx {
     dispatcher: Dispatcher,
@@ -151,7 +160,7 @@ impl Fx {
             lil_core::watch::WatchConfig::default(),
         );
         let gates = Arc::new(TestGates::new());
-        let reg = core_registry(
+        let mut reg = core_registry(
             true,
             &gates,
             &states,
@@ -161,6 +170,15 @@ impl Fx {
             Arc::default(),
             &lil_core::tools::AssetServices::unwired(),
         );
+        // `inbox.keep`, over an inbox with no engine (nothing is watched).
+        let inbox = lil_core::inbox::Inbox::new(
+            hub.clone(),
+            events.clone(),
+            Arc::new(NoEngine),
+            Arc::default(),
+            lil_core::inbox::InboxOptions::default(),
+        );
+        lil_core::inbox::register_inbox_tools(&mut reg, &inbox);
         let lifecycle =
             lil_core::Lifecycle::new(clock.clone(), lil_core::lifecycle::IDLE_EXIT_AFTER);
         let dispatcher = Dispatcher::new(
@@ -5786,5 +5804,204 @@ async fn workspace_create_refuses_a_short_name_spelling_removing_what_it_made() 
     );
     assert!(claude.is_dir(), "the folder that was there stays");
     assert_eq!(std::fs::read(fx.env.env.suite_toml()).unwrap(), registry);
+    fx.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plan 4c: `created`, and every asset event announced on `workspace` (ARCH-032, ARCH-044).
+// ---------------------------------------------------------------------------------------------
+
+/// A subscriber of the kite's topic and `workspace`, on connection 11; the kite's topic.
+async fn kite_and_workspace(fx: &Fx) -> (tokio::sync::mpsc::Receiver<String>, String) {
+    let (tx, rx) = tokio::sync::mpsc::channel(256);
+    fx.events.attach(11, tx);
+    let topic = format!("asset:lil://{}/sketchbook/{KITE}", fx.ws_id());
+    fx.events
+        .subscribe(
+            11,
+            &[topic.clone(), "workspace".to_string()],
+            &Default::default(),
+        )
+        .await;
+    (rx, topic)
+}
+
+/// The `asset_changed` announcement of a `change` of the kite.
+fn kite_changed(change: &str) -> Value {
+    json!({"kind": "asset_changed", "project": "sketchbook", "asset_id": KITE, "change": change})
+}
+
+/// `(topic, data)` of the events that reach `rx`, in order, through the announcement of a
+/// `last` change of the kite (30 s at most, a failure deadline only).
+async fn events_through(
+    rx: &mut tokio::sync::mpsc::Receiver<String>,
+    last: &str,
+) -> Vec<(String, Value)> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut seen = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        while let Ok(line) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            let topic = v["params"]["topic"].as_str().unwrap().to_string();
+            let data = v["params"]["data"].clone();
+            let done = topic == "workspace" && data == kite_changed(last);
+            seen.push((topic, data));
+            if done {
+                return seen;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no announcement of {last} within 30 s: {seen:#?}");
+}
+
+/// The kinds of the events on `topic` in `events`, in order.
+fn kinds_on(events: &[(String, Value)], topic: &str) -> Vec<String> {
+    events
+        .iter()
+        .filter(|(t, _)| t == topic)
+        .map(|(_, d)| d["kind"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// Asserts that each event on the kite's `topic` in `events` is followed at once by its
+/// announcement on `workspace`, and that the kite has no other announcement; returns the
+/// changes announced, in order.
+fn assert_each_announced(events: &[(String, Value)], topic: &str) -> Vec<String> {
+    let mut changes = Vec::new();
+    for (i, (t, data)) in events.iter().enumerate() {
+        if t == topic {
+            let kind = data["kind"]
+                .as_str()
+                .expect("the core's events have a kind");
+            assert_eq!(
+                events.get(i + 1),
+                Some(&("workspace".to_string(), kite_changed(kind))),
+                "{kind} is announced right after it: {events:#?}"
+            );
+            changes.push(kind.to_string());
+        }
+    }
+    let announced = events
+        .iter()
+        .filter(|(t, d)| t == "workspace" && d["kind"] == "asset_changed" && d["asset_id"] == KITE)
+        .count();
+    assert_eq!(announced, changes.len(), "{events:#?}");
+    changes
+}
+
+#[tokio::test] // spec: ARCH-044, ARCH-032
+async fn import_announces_created_once() {
+    let fx = Fx::new();
+    let (mut rx, topic) = kite_and_workspace(&fx).await;
+    fx.import(KITE, &[("kite.png", b"kite one")]).await;
+    let first = events_through(&mut rx, "candidate_run").await;
+    assert_eq!(kinds_on(&first, &topic), ["created", "candidate_run"]);
+    assert_eq!(first[0], (topic.clone(), json!({"kind": "created"})));
+    assert_eq!(
+        assert_each_announced(&first, &topic),
+        ["created", "candidate_run"]
+    );
+    // A second import into the same asset announces no `created`.
+    fx.import(KITE, &[("kite_two.png", b"kite two")]).await;
+    let second = events_through(&mut rx, "candidate_run").await;
+    assert_eq!(kinds_on(&second, &topic), ["candidate_run"]);
+    assert_eq!(assert_each_announced(&second, &topic), ["candidate_run"]);
+    fx.shutdown().await;
+}
+
+#[tokio::test] // spec: ARCH-044, ARCH-032
+async fn a_link_import_announces_created() {
+    let fx = Fx::new();
+    let (mut rx, topic) = kite_and_workspace(&fx).await;
+    let link = |name: &str, bytes: &[u8]| {
+        let source = fx.outside(name, bytes);
+        json!({"project": "sketchbook", "asset_id": KITE, "type": "image",
+               "files": [source.to_string_lossy()], "mode": "link_external"})
+    };
+    fx.ok("asset.import", link("kite_ext.png", b"external kite"))
+        .await;
+    let first = events_through(&mut rx, "manifest").await;
+    assert_eq!(kinds_on(&first, &topic), ["created", "manifest"]);
+    assert_eq!(
+        assert_each_announced(&first, &topic),
+        ["created", "manifest"]
+    );
+    // Neither a second link nor a copy import into it announces `created` again.
+    fx.ok(
+        "asset.import",
+        link("kite_ext_two.png", b"external kite two"),
+    )
+    .await;
+    let second = events_through(&mut rx, "manifest").await;
+    assert_eq!(kinds_on(&second, &topic), ["manifest"]);
+    assert_eq!(assert_each_announced(&second, &topic), ["manifest"]);
+    fx.import(KITE, &[("kite.png", b"kite one")]).await;
+    let third = events_through(&mut rx, "candidate_run").await;
+    assert_eq!(kinds_on(&third, &topic), ["candidate_run"]);
+    assert_eq!(assert_each_announced(&third, &topic), ["candidate_run"]);
+    fx.shutdown().await;
+}
+
+#[tokio::test] // spec: ARCH-044, ARCH-032, CORE-179
+async fn an_inbox_keep_announces_created() {
+    const IMPORT_ID: &str = "in_00000000000000c1";
+    let bytes: &[u8] = b"a kept comfyui output";
+    let fx = Fx::with(|ws| {
+        let dir = ws.join("inbox").join(IMPORT_ID);
+        write_file(&dir.join("ComfyUI_00001_.png"), bytes);
+        let record = json!({
+            "import_id": IMPORT_ID, "source": "comfyui_output", "name": "ComfyUI_00001_.png",
+            "original": "C:\\comfy\\output\\ComfyUI_00001_.png", "untrusted": true,
+            "sha256": sha256_bytes(bytes), "size": bytes.len(),
+            "detected_utc": "2026-11-01T09:00:00Z", "media_kind": "image",
+            "metadata_state": "none", "state": "new", "state_utc": "2026-11-01T09:00:00Z",
+        });
+        write_file(
+            &dir.join("inbox.json"),
+            serde_json::to_string_pretty(&record).unwrap().as_bytes(),
+        );
+    });
+    let (mut rx, topic) = kite_and_workspace(&fx).await;
+    let kept = fx
+        .ok(
+            "inbox.keep",
+            json!({"import_id": IMPORT_ID, "project": "sketchbook", "asset_id": KITE,
+                   "type": "image"}),
+        )
+        .await;
+    assert!(kept["run_id"].is_string(), "{kept}");
+    let events = events_through(&mut rx, "candidate_run").await;
+    assert_eq!(kinds_on(&events, &topic), ["created", "candidate_run"]);
+    assert_eq!(
+        assert_each_announced(&events, &topic),
+        ["created", "candidate_run"]
+    );
+    fx.shutdown().await;
+}
+
+#[tokio::test] // spec: ARCH-032
+async fn mark_status_and_signoff_reach_workspace() {
+    let fx = Fx::new();
+    let run = fx.import_run(KITE, "kite.png", b"kite one").await;
+    let (mut rx, topic) = kite_and_workspace(&fx).await;
+
+    fx.ok("asset.mark", mark_args(KITE, json!({"rating": 3})))
+        .await;
+    let marked = events_through(&mut rx, "mark").await;
+    assert_eq!(assert_each_announced(&marked, &topic), ["mark"]);
+
+    fx.ok(
+        "asset.request_signoff",
+        json!({"project": "sketchbook", "asset_id": KITE}),
+    )
+    .await;
+    let requested = events_through(&mut rx, "status").await;
+    assert_eq!(assert_each_announced(&requested, &topic), ["status"]);
+
+    fx.signoff(KITE, &run, &["kite.png"], json!({})).await;
+    let signed = events_through(&mut rx, "version_sealed").await;
+    let changes = assert_each_announced(&signed, &topic);
+    assert!(changes.iter().any(|c| c == "version_sealed"), "{changes:?}");
     fx.shutdown().await;
 }

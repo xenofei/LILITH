@@ -46,6 +46,21 @@
 //! - **Forwarder lifetime.** A forwarder ends when its client is dropped
 //!   ([`EventBus::drop_client`], from `Router::closed`), re-attached, or the bus is dropped,
 //!   and when the outbound channel closes.
+//! - **`asset_changed`** (ARCH-032; Appendix J "Events"). Every event [`EventBus::publish`]
+//!   puts on an asset's topic, `asset:lil://<workspace id>/<project>/<asset_id>`, is followed by
+//!   `{kind: "asset_changed", project, asset_id, change}` on `workspace`, where `change` is the
+//!   event's `kind`, whatever kind it is (a later plan's too). The announcement carries nothing
+//!   else: a reader re-reads. It is published in the same hold of the bus lock, right after the
+//!   asset's event, so a client that follows both topics gets the asset's event first and the
+//!   announcement next, with nothing between them. An event whose data has no string `kind`
+//!   (`test.publish` can put anything on a topic), an event on any other topic, an `asset:`
+//!   topic that isn't `lil://<workspace id>/<project>/<asset_id>`, a snapshot and a
+//!   `resync_required` are not announced.
+//! - **`created`** (ARCH-044; Appendix J "Events"). An asset's first manifest write publishes
+//!   `{kind: "created"}` on the asset's topic before any other event of that write, so a new
+//!   asset is announced on `workspace` like any other change (`change: "created"`). Its
+//!   publishers are the Record stage (`pipeline::apply_record`, for a copy-mode `asset.import`
+//!   and so `inbox.keep`) and a link-mode `asset.import` (`tools::asset_tools`).
 //!
 //! **Locks.** One `std` mutex guards the topics and the clients; each client's queue has its
 //! own, taken after the bus lock when both are needed. Nothing is awaited while either is
@@ -64,7 +79,8 @@ use lil_protocol::{
     CLIENT_QUEUE, EventKind, EventParams, HISTORY_MAX_EVENTS, HISTORY_SECS, TopicState,
     encode_notification, fits_line, method,
 };
-use serde_json::Value;
+use lil_schema::SCHEME;
+use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
@@ -295,67 +311,17 @@ impl EventBus {
     }
 
     /// Publishes `data` on `topic` (a valid topic name) and returns its new seq. Never waits:
-    /// a client whose queue is full gets `resync_required` instead (module docs).
+    /// a client whose queue is full gets `resync_required` instead (module docs). An event on
+    /// an asset's topic is followed by its `asset_changed` on `workspace`, under the same hold
+    /// of the bus lock ([`asset_changed`]).
     pub fn publish(&self, topic: &str, data: Value) -> u64 {
         debug_assert!(lil_protocol::is_valid_topic(topic), "{topic:?}");
+        let announcement = asset_changed(topic, &data);
         let now = self.clock.monotonic();
         let mut guard = self.lock();
-        let inner = &mut *guard;
-        let log = live(&mut inner.topics, &mut inner.forgotten, topic);
-        log.seq += 1;
-        let seq = log.seq;
-        let line = event_line(topic, seq, EventKind::Event, data);
-        log.history.push_back(Retained {
-            at: now,
-            seq,
-            line: line.clone(),
-        });
-        prune(&mut log.history, now, history_max(topic));
-        if now.saturating_sub(inner.swept) >= SWEEP_EVERY {
-            inner.swept = now;
-            for (name, other) in &mut inner.topics {
-                prune(&mut other.history, now, history_max(name));
-            }
-            // A per-job topic no client follows is forgotten once it is empty: a finished
-            // job's topics would otherwise stay for the core's lifetime (review fix M-4). Its
-            // seq stays as a tombstone (re-review fix I-1).
-            let (clients, forgotten) = (&inner.clients, &mut inner.forgotten);
-            inner.topics.retain(|name, t| {
-                let forget = t.history.is_empty()
-                    && (name.starts_with("job:") || name.starts_with("preview:"))
-                    && !clients.values().any(|c| c.topics.contains(name));
-                if forget {
-                    forgotten.keep(name.clone(), t.seq);
-                }
-                !forget
-            });
-        }
-
-        let item = Queued {
-            topic: Arc::from(topic),
-            line,
-        };
-        for (id, client) in &inner.clients {
-            if client.topics.contains(topic) && !client.snapshots.contains_key(topic) {
-                let overflowed = {
-                    let mut queue = client.pending.lock();
-                    enqueue(
-                        &mut queue,
-                        item.clone(),
-                        &client.topics,
-                        &inner.topics,
-                        &inner.forgotten,
-                    )
-                };
-                if overflowed {
-                    tracing::info!(
-                        client = id,
-                        topic,
-                        "a client's event queue overflowed; it gets resync_required"
-                    );
-                }
-                client.pending.wake.notify_one();
-            }
+        let seq = publish_locked(&mut guard, now, topic, data);
+        if let Some(announcement) = announcement {
+            publish_locked(&mut guard, now, WORKSPACE_TOPIC, announcement);
         }
         seq
     }
@@ -673,6 +639,96 @@ impl EventBus {
             })
             .collect()
     }
+}
+
+/// The topic `asset_changed` is announced on (module docs).
+const WORKSPACE_TOPIC: &str = "workspace";
+
+/// The `workspace` announcement of the event `data` on `topic` (module docs):
+/// `{kind: "asset_changed", project, asset_id, change}` when `topic` is
+/// `asset:lil://<workspace id>/<project>/<asset_id>` (three non-empty segments) and `data` has a
+/// string `kind`, which is `change`; `None` otherwise.
+fn asset_changed(topic: &str, data: &Value) -> Option<Value> {
+    let change = data.get("kind")?.as_str()?;
+    let rest = topic.strip_prefix("asset:")?.strip_prefix(SCHEME)?;
+    let mut parts = rest.split('/');
+    let (Some(ws), Some(project), Some(asset_id), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if ws.is_empty() || project.is_empty() || asset_id.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "kind": "asset_changed",
+        "project": project,
+        "asset_id": asset_id,
+        "change": change,
+    }))
+}
+
+/// [`EventBus::publish`]'s body, with the bus lock held by the caller (`inner` is its state):
+/// records `data` as `topic`'s next event, prunes, and queues it for each subscriber. Returns
+/// the new seq. It takes each client's queue lock after the bus lock, never the bus lock.
+fn publish_locked(inner: &mut Inner, now: Duration, topic: &str, data: Value) -> u64 {
+    let log = live(&mut inner.topics, &mut inner.forgotten, topic);
+    log.seq += 1;
+    let seq = log.seq;
+    let line = event_line(topic, seq, EventKind::Event, data);
+    log.history.push_back(Retained {
+        at: now,
+        seq,
+        line: line.clone(),
+    });
+    prune(&mut log.history, now, history_max(topic));
+    if now.saturating_sub(inner.swept) >= SWEEP_EVERY {
+        inner.swept = now;
+        for (name, other) in &mut inner.topics {
+            prune(&mut other.history, now, history_max(name));
+        }
+        // A per-job topic no client follows is forgotten once it is empty: a finished
+        // job's topics would otherwise stay for the core's lifetime (review fix M-4). Its
+        // seq stays as a tombstone (re-review fix I-1).
+        let (clients, forgotten) = (&inner.clients, &mut inner.forgotten);
+        inner.topics.retain(|name, t| {
+            let forget = t.history.is_empty()
+                && (name.starts_with("job:") || name.starts_with("preview:"))
+                && !clients.values().any(|c| c.topics.contains(name));
+            if forget {
+                forgotten.keep(name.clone(), t.seq);
+            }
+            !forget
+        });
+    }
+
+    let item = Queued {
+        topic: Arc::from(topic),
+        line,
+    };
+    for (id, client) in &inner.clients {
+        if client.topics.contains(topic) && !client.snapshots.contains_key(topic) {
+            let overflowed = {
+                let mut queue = client.pending.lock();
+                enqueue(
+                    &mut queue,
+                    item.clone(),
+                    &client.topics,
+                    &inner.topics,
+                    &inner.forgotten,
+                )
+            };
+            if overflowed {
+                tracing::info!(
+                    client = id,
+                    topic,
+                    "a client's event queue overflowed; it gets resync_required"
+                );
+            }
+            client.pending.wake.notify_one();
+        }
+    }
+    seq
 }
 
 /// Queues `item` unless the queue is full; a full queue is cleared and gets one
@@ -1503,5 +1559,200 @@ mod tests {
             bus.queued_events(3),
             [event("test:a", 1, EventKind::ResyncRequired, Value::Null)]
         );
+    }
+
+    /// An asset's topic, as the core names it.
+    const KITE_TOPIC: &str = "asset:lil://0123456789abcdef/sketchbook/prop_kite";
+
+    /// The `asset_changed` announcement of a `change` on [`KITE_TOPIC`].
+    fn kite_changed(change: &str) -> Value {
+        json!({"kind": "asset_changed", "project": "sketchbook", "asset_id": "prop_kite",
+               "change": change})
+    }
+
+    /// `(topic, kind, data)` of each event waiting in `client`'s queue; `seq` is left out (it
+    /// is per topic and says nothing about the order across topics).
+    fn queued_data(bus: &EventBus, client: ClientId) -> Vec<(String, EventKind, Value)> {
+        bus.queued_events(client)
+            .into_iter()
+            .map(|e| (e.topic, e.kind, e.data))
+            .collect()
+    }
+
+    #[tokio::test] // spec: ARCH-032, ARCH-044
+    async fn an_asset_event_is_followed_by_asset_changed_on_workspace() {
+        let (_clock, bus) = bus();
+        // One client follows both topics, one only `workspace`, one only the asset.
+        bus.subscribe(1, &names(&[KITE_TOPIC, "workspace"]), &cursors(&[]))
+            .await;
+        bus.subscribe(2, &names(&["workspace"]), &cursors(&[]))
+            .await;
+        bus.subscribe(3, &names(&[KITE_TOPIC]), &cursors(&[])).await;
+        // Each kind the core publishes on an asset's topic today, and one it doesn't yet.
+        let kinds = [
+            "created",
+            "candidate_run",
+            "version_sealed",
+            "restored",
+            "status",
+            "deprecated",
+            "manifest",
+            "mark",
+            "moved",
+            "trashed",
+            "untrashed",
+            "human_edit",
+            "missing",
+            "needs_repair",
+            "a_later_kind",
+        ];
+        let (mut both, mut workspace, mut asset) = (Vec::new(), Vec::new(), Vec::new());
+        for (n, kind) in kinds.iter().enumerate() {
+            let data = json!({"kind": kind, "detail": n});
+            let seq = bus.publish(KITE_TOPIC, data.clone());
+            assert_eq!(seq, n as u64 + 1, "publish returns the asset topic's seq");
+            let mirrored = (
+                "workspace".to_string(),
+                EventKind::Event,
+                kite_changed(kind),
+            );
+            let own = (KITE_TOPIC.to_string(), EventKind::Event, data);
+            // The asset's event, then its announcement, back to back.
+            both.extend([own.clone(), mirrored.clone()]);
+            workspace.push(mirrored);
+            asset.push(own);
+        }
+        assert_eq!(queued_data(&bus, 1), both);
+        assert_eq!(queued_data(&bus, 2), workspace);
+        assert_eq!(queued_data(&bus, 3), asset);
+        // Each announcement is an event of `workspace` itself, kept in its history.
+        assert_eq!(bus.retained("workspace"), kinds.len());
+    }
+
+    #[tokio::test] // spec: ARCH-032
+    async fn an_event_without_a_kind_is_not_mirrored() {
+        let (_clock, bus) = bus();
+        bus.subscribe(1, &names(&[KITE_TOPIC, "workspace"]), &cursors(&[]))
+            .await;
+        let without = [
+            json!(1),
+            json!("created"),
+            Value::Null,
+            json!(["created"]),
+            json!({"n": 1}),
+            json!({"kind": 5}),
+            json!({"kind": null}),
+            json!({"kind": {"name": "created"}}),
+        ];
+        for data in &without {
+            bus.publish(KITE_TOPIC, data.clone());
+        }
+        let expected: Vec<(String, EventKind, Value)> = without
+            .iter()
+            .map(|d| (KITE_TOPIC.to_string(), EventKind::Event, d.clone()))
+            .collect();
+        assert_eq!(queued_data(&bus, 1), expected);
+        assert!(!bus.knows("workspace"), "nothing was published on it");
+    }
+
+    #[tokio::test] // spec: ARCH-032
+    async fn a_thousand_asset_events_do_not_overflow_a_draining_subscriber() {
+        const EVENTS: usize = 1000;
+        let (_clock, bus) = bus();
+        let (tx, mut rx) = mpsc::channel(16);
+        bus.attach(1, tx);
+        bus.subscribe(1, &names(&[KITE_TOPIC, "workspace"]), &cursors(&[]))
+            .await;
+        // The subscriber reads everything its forwarder sends.
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::with_capacity(2 * EVENTS);
+            while got.len() < 2 * EVENTS {
+                match next_line(&mut rx).await {
+                    Some(line) => got.push(parse_line(&line)),
+                    None => break,
+                }
+            }
+            got
+        });
+        // With their announcements, more events than a queue holds: only a client that keeps
+        // up gets them all.
+        const _: () = assert!(2 * EVENTS > CLIENT_QUEUE);
+        for n in 0..EVENTS {
+            bus.publish(KITE_TOPIC, json!({"kind": "mark", "n": n}));
+            tokio::task::yield_now().await;
+        }
+        let got = tokio::time::timeout(DEADLINE, reader)
+            .await
+            .expect("the reader got every event")
+            .unwrap();
+        assert_eq!(got.len(), 2 * EVENTS);
+        assert!(
+            got.iter().all(|e| e.kind == EventKind::Event),
+            "nothing overflowed into resync_required"
+        );
+        for (n, pair) in got.chunks(2).enumerate() {
+            assert_eq!(
+                (&pair[0].topic, pair[0].seq, &pair[0].data),
+                (
+                    &KITE_TOPIC.to_string(),
+                    n as u64 + 1,
+                    &json!({"kind": "mark", "n": n})
+                )
+            );
+            assert_eq!(
+                (&pair[1].topic, pair[1].seq, &pair[1].data),
+                (
+                    &"workspace".to_string(),
+                    n as u64 + 1,
+                    &kite_changed("mark")
+                )
+            );
+        }
+    }
+
+    #[tokio::test] // spec: ARCH-032
+    async fn other_topics_are_not_mirrored() {
+        let (_clock, bus) = bus();
+        let topics = ["jobs", "project:sketchbook", "workspace", "thumbs"];
+        bus.subscribe(1, &names(&topics), &cursors(&[])).await;
+        for topic in topics {
+            bus.publish(topic, json!({"kind": "status", "asset_id": "prop_kite"}));
+        }
+        // `workspace` holds the one event published on it, and no announcement.
+        let expected: Vec<(String, EventKind, Value)> = topics
+            .iter()
+            .map(|t| {
+                (
+                    (*t).to_string(),
+                    EventKind::Event,
+                    json!({"kind": "status", "asset_id": "prop_kite"}),
+                )
+            })
+            .collect();
+        assert_eq!(queued_data(&bus, 1), expected);
+        assert_eq!(bus.retained("workspace"), 1);
+    }
+
+    #[tokio::test] // spec: ARCH-032
+    async fn a_topic_that_is_not_an_asset_ref_is_left_alone() {
+        let (_clock, bus) = bus();
+        bus.subscribe(1, &names(&["workspace"]), &cursors(&[]))
+            .await;
+        for topic in [
+            "asset:img/1.png",
+            "asset:prop_kite",
+            "asset:lil://0123456789abcdef/sketchbook",
+            "asset:lil://0123456789abcdef/sketchbook/prop_kite/v1.0.0",
+            "asset:lil://0123456789abcdef//prop_kite",
+            "asset:lil:///sketchbook/prop_kite",
+            "asset:lil://0123456789abcdef/sketchbook/",
+            "asset:ref://0123456789abcdef/sketchbook/prop_kite",
+            "assets:lil://0123456789abcdef/sketchbook/prop_kite",
+            "project:lil://0123456789abcdef/sketchbook/prop_kite",
+        ] {
+            bus.publish(topic, json!({"kind": "manifest"}));
+        }
+        assert_eq!(bus.queued(1), 0);
+        assert!(!bus.knows("workspace"));
     }
 }

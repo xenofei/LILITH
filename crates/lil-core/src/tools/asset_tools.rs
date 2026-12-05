@@ -44,7 +44,9 @@
 //! - **`asset.import`, `link_external`**: each file is hashed where it is and recorded in
 //!   `external: [{path, sha256}]` with a manifest edit; nothing is copied and no run is
 //!   started; a `planned` asset goes `in_progress`. `ref` is the asset's ref without a
-//!   version; `handoff.refs` is empty.
+//!   version; `handoff.refs` is empty. The edit that makes the asset's manifest publishes
+//!   `{kind: "created"}` on its topic, before its `{kind: "manifest"}`; a copy import's
+//!   `created` comes from the Record stage (`pipeline::apply_record`).
 //! - **`asset.collect`** re-hashes each external file (a difference is `ref.hash_mismatch`),
 //!   copies them in as a candidate run like `copy`, and removes `external` (the other keys
 //!   keep their order). An agent's or a script's collect of a file named like Claude Code's
@@ -199,6 +201,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lil_protocol::app::{ConfirmFacts, TouchAccess};
@@ -1375,12 +1378,18 @@ async fn link_external(
     let by = status_by(&ctx.session.caller);
     let utc = lil_schema::time::rfc3339(store.now_utc());
     let rel = a.manifest.clone();
+    // Whether the edit, as last applied, made the manifest: the store may apply it again on a
+    // manifest another writer made in between, which clears it.
+    let created = AtomicBool::new(false);
+    let made = &created;
     let edit = move |m: &mut Manifest| {
+        made.store(false, Ordering::SeqCst);
         if damaged(m) {
             return Err(StoreError::NeedsRepair(rel.clone()));
         }
         if m.get("asset_id").is_none() {
             *m = Manifest::new(&project, &asset_id, &asset_type, &uuid);
+            made.store(true, Ordering::SeqCst);
         }
         let mut list = match m.get("external") {
             None | Some(Value::Null) => Vec::new(),
@@ -1413,6 +1422,9 @@ async fn link_external(
         .edit_manifest(&a.manifest, &edit, who)
         .await
         .map_err(error)?;
+    if created.load(Ordering::SeqCst) {
+        ctx.events.publish(&a.topic(), json!({"kind": "created"}));
+    }
     ctx.events.publish(&a.topic(), json!({"kind": "manifest"}));
     let names: Vec<String> = files.iter().map(|(_, n)| n.clone()).collect();
     let summary = format!(

@@ -20,9 +20,13 @@
 //!    its dependents, and a pin of either name pins it. A dependent that can't be read or
 //!    edited is logged and skipped: the commit has happened. A redirects file that can't be
 //!    read or parsed leaves the asset's own name only, with a warning.
-//! 3. Events: `asset:<ref>` `{kind: "candidate_run", run_id}` or
+//! 3. Events: `asset:<ref>` `{kind: "created"}` first when the commit's manifest edit was the
+//!    asset's first manifest write (it found no `asset_id` and left one: a copy-mode
+//!    `asset.import`, and so `inbox.keep`, of a new asset; once per asset, as only one write
+//!    can find the manifest missing), then `{kind: "candidate_run", run_id}` or
 //!    `{kind: "version_sealed", version}`, `project:<slug>` `{kind: "progress"}`, and
-//!    `{kind: "status", status: "stale"}` on the topic of each asset marked stale.
+//!    `{kind: "status", status: "stale"}` on the topic of each asset marked stale. Each event
+//!    on an asset's topic is announced on `workspace` by the bus (`events` module docs).
 //!
 //! Only an error before the commit's manifest edit is the call's error. Once the manifest
 //! records the operation, everything after it (the jobs line, `progress.md`, the index, the
@@ -238,6 +242,21 @@ pub async fn apply_record(
             Ok(())
         });
     }
+    // Whether this commit's manifest edit is the asset's first manifest write (a copy-mode
+    // `asset.import` makes the manifest in its edit): set by the edit on the manifest it is
+    // applied to, so a retry of the edit on a manifest another writer made in between clears
+    // it, and read only once the commit has returned `Ok` (step 3).
+    let created = Arc::new(AtomicBool::new(false));
+    if let Some((_, edit)) = commit.manifest.as_mut() {
+        let (inner, flag) = (edit.clone(), created.clone());
+        *edit = Arc::new(move |m: &mut Manifest| {
+            flag.store(false, Ordering::SeqCst);
+            let new = m.get("asset_id").is_none();
+            inner(m)?;
+            flag.store(new && m.get("asset_id").is_some(), Ordering::SeqCst);
+            Ok(())
+        });
+    }
     let committed = match WsPath::parse(&format!("projects/{project}/progress.md")) {
         Ok(progress) => {
             let (date, entry, shown) = (
@@ -269,6 +288,9 @@ pub async fn apply_record(
     let mut warnings = early;
     warnings.extend(report.warnings);
     let topic = asset_topic(ws_id, &project, &asset_id);
+    if created.load(Ordering::SeqCst) {
+        events.publish(&topic, json!({"kind": "created"}));
+    }
     match &branch {
         RecordBranch::CandidateRun { run_id } => {
             events.publish(&topic, json!({"kind": "candidate_run", "run_id": run_id}));
