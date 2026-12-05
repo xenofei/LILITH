@@ -19,21 +19,27 @@
 //   `jobs.list {status: "finished"}` with the `jobs` topic (JB-04). While the list is shorter than
 //   a screenful the panel asks for more pages, at most 20 per load, and its header says what it
 //   knows: looking, none yet, or none in the newest jobs it looked through; its footer says when
-//   there are older finished jobs than it has loaded, with "Load more". A job of a status this
-//   build doesn't know is shown with the live ones, by its name, and stays there until an event
-//   ends it (P4a-R40). A live read stopped at its page cap says how many queued jobs it shows.
+//   there are older finished jobs than it has loaded, with "Load more". After "Clear inactive",
+//   while "Show cleared" is off, a load reads only from the cleared time on (`since`). A job of a
+//   status this build doesn't know, not finished, is on no Finished page: it is shown with the live
+//   ones, by its name, when an event brings it or when it is among the newest 100 jobs of the one
+//   read of every status (`jobs.list {limit: 100}`) that each whole load makes (start, snapshot,
+//   resync; not a filter change), and stays there until an event ends it or a fresh read no longer
+//   finds it (P4a-R40). A live read stopped at its page cap says how many queued jobs it shows.
 // - **Filters** (JobFilters, APP-114): the Finished list's status, kind and who started it go to
 //   `jobs.list` as `status`, `kind` and `origin`, and the same test keeps the `jobs` events that
 //   don't match out of the list (the model takes every event). The live list isn't filtered: its
 //   places and ETAs are the whole queue's. "Clear inactive" (P4c-R22) keeps a time per workspace
 //   in the app's `jobs.json` (`ShellState.setClearedBefore`, through `stateDir`) and hides the
-//   finished jobs that ended before it; no record is deleted and no core call is made. "Show
-//   cleared" shows them again for as long as the panel is open.
+//   finished jobs that ended before it (to the whole second, as the core's `finished`); no record is
+//   deleted and no core call is made. "Show cleared" shows them again for as long as the panel is
+//   open. The loads after it (start, a workspace's, "Show cleared" turned off) send `since`.
 // - **Batches** (APP-114): each list's rows of one `batch_id` that stand together go under one
 //   BatchHeader (a section) with their count, and in the live list a cancel for the batch.
 // - **Energy** (HW-03c, APP-131): each Finished row in view shows its job's energy from
-//   `telemetry.jobs {job_ids}`, not only the Hardware panel's newest five. One call per change of
-//   what is in view, for the rows in view not asked for yet: each job is asked once.
+//   `telemetry.jobs {job_ids}`, not only the Hardware panel's newest five. One call once what is in
+//   view has settled (100 ms without a change), for the rows in view not asked for yet: each job is
+//   asked once.
 //
 // Each row is a JobRow. The lanes come from the read and from the `{kind: "queue", state}` events
 // on `jobs`, applied as full states, at most one header update per frame; a read's lanes don't undo
@@ -92,11 +98,18 @@ Rectangle {
     property var kinds: ["comfy.prompt", "comfy.inventory", "comfy.install_node", "assistant_task"]
     // "Clear inactive": the workspace's time (RFC 3339, empty when none), and "Show cleared".
     property string clearedBefore: ""
-    readonly property real _clearedMs: clearedBefore === "" ? NaN : Date.parse(clearedBefore)
+    // To the whole second: the core's `finished` is in whole seconds (a time kept with milliseconds
+    // by an older build counts from its second).
+    readonly property real _clearedMs: clearedBefore === "" ? NaN : Math.floor(Date.parse(clearedBefore) / 1000) * 1000
     property bool showCleared: false
+    // The Finished read's `since` (empty: none), set at a load, never by "Clear inactive" itself
+    // (P4c-R22: no core call): `sinceOf(clearedBefore)` while "Show cleared" is off.
+    property string _historySince: ""
     // `jobs.list`'s arguments for the Finished list.
     readonly property string historyArgs: {
         const args = {status: statusFilter === "" ? "finished" : statusFilter}
+        if (_historySince !== "")
+            args.since = _historySince
         if (kindFilter !== "")
             args.kind = kindFilter
         if (originFilter !== "")
@@ -159,12 +172,12 @@ Rectangle {
             return "Finished"
         if (_historySearching)
             return "Looking for finished jobs…"
+        if (!isNaN(_clearedMs) && !showCleared)
+            return "No finished jobs since you cleared the list."
         if (_historyCutAt >= 0)
             return "No finished job in the newest " + grouped(_historyCutAt) + " jobs."
         if (statusFilter !== "" || kindFilter !== "" || originFilter !== "")
             return "No finished jobs match the filters."
-        if (!isNaN(_clearedMs) && !showCleared)
-            return "No finished jobs since you cleared the list."
         return "No finished jobs yet."
     }
     // The lanes (lane -> true) with a call of theirs out, and the jobs with a retry out.
@@ -483,7 +496,7 @@ Rectangle {
     // "Clear inactive" (P4c-R22): from now, the finished jobs that ended before this moment are
     // hidden, in this workspace, and kept so in `jobs.json`. Nothing is deleted, nothing is called.
     function clearInactive() {
-        const at = new Date().toISOString()
+        const at = new Date(Math.floor(Date.now() / 1000) * 1000).toISOString().replace(/\.\d+Z$/, "Z")
         clearedBefore = at
         showCleared = false
         const ws = workspaceId()
@@ -497,11 +510,25 @@ Rectangle {
         }
     }
 
-    // The workspace's "Clear inactive" time, from `jobs.json`.
+    // The workspace's "Clear inactive" time, from `jobs.json`; the Finished read takes it as `since`.
     function loadCleared() {
         const ws = workspaceId()
         clearedBefore = stateDir !== "" && ws !== "" ? ShellState.clearedBefore(stateDir, ws) : ""
-        showCleared = false
+        setShowCleared(false)
+    }
+
+    // "Show cleared" on reads the Finished list whole; off, from the cleared time on.
+    function setShowCleared(on) {
+        showCleared = on
+        _historySince = !on && clearedBefore !== "" ? sinceOf(clearedBefore) : ""
+    }
+
+    // The core's `since` is strict (`updated` later than it, in whole seconds) and a finished job's
+    // `updated` is at or after its `finished`: one second before the cleared second keeps every job
+    // that ended in it or later; the panel's own filter judges the rest.
+    function sinceOf(utc) {
+        const ms = Date.parse(utc)
+        return isNaN(ms) ? "" : new Date(Math.floor(ms / 1000) * 1000 - 1000).toISOString().replace(/\.\d+Z$/, "Z")
     }
 
     // The batch's live jobs, as the live rows made for it count them (LiveJobsModel's `batch_size`).
@@ -576,9 +603,9 @@ Rectangle {
         energy = next
     }
 
+    // A debounce: the call waits until what is in view has settled.
     function viewChanged() {
-        if (!energyFrame.running)
-            energyFrame.start()
+        energyFrame.restart()
     }
 
     function loadMoreFinished() {
@@ -754,6 +781,10 @@ Rectangle {
         _liveReading = true
         _newerLanes = {}
         live.beginRead(asFresh)
+        // A fresh read keeps only what it lists: the jobs of an unknown status the read of every
+        // status found go in again.
+        if (asFresh)
+            seedUnknown(_unknownSeeds)
         let open = 3
         let gone = false
         const done = () => {
@@ -885,8 +916,10 @@ Rectangle {
     function onJobsEvent(kind, data) {
         if (kind !== "event") {
             // A snapshot or a resync: the history reloads itself; the panel reads its own state
-            // afresh, and the reload hands back the unknown-status jobs the core still lists.
+            // afresh, and the read of every status hands back the unknown-status jobs among the
+            // newest 100 that the core still lists (an event brings any other).
             lanesCurrent = false
+            readUnknown()
             readLive(true)
             readEngines()
             readCaps()
@@ -939,6 +972,7 @@ Rectangle {
         })
         CoreCall.subscribe(core, "caps", root, () => root.requestCapsRead())
         CoreCall.subscribe(core, "usage", root, () => root.requestCapsRead())
+        readUnknown()
         readLive()
         readEngines()
         readCaps()
@@ -1035,11 +1069,11 @@ Rectangle {
             if (!loaded)
                 return
             root._rowOf = {}
-            root.seedUnknown(0, rowCount() - 1)
+            root.noteHistory(0, rowCount() - 1)
             Qt.callLater(root.fillHistory)
         }
         onRowsInserted: (parent, first, last) => {
-            root.seedUnknown(first, last)
+            root.noteHistory(first, last)
             Qt.callLater(root.fillHistory)
         }
         onDataChanged: (topLeft, bottomRight) => root.noteRows(topLeft.row, bottomRight.row)
@@ -1050,19 +1084,44 @@ Rectangle {
         }
     }
 
-    // A job of a status this build doesn't know shows with the live ones (P4a-R40). Each row's kind
-    // joins the kind filter's, and its origin's surface and finish time are kept (noteRows).
-    function seedUnknown(first, last) {
+    // Each history row's kind joins the kind filter's, and its origin's surface and finish time
+    // are kept (noteRows).
+    function noteHistory(first, last) {
         noteRows(first, last)
-        const role = 0x0100 + jobsModel.roleNames.indexOf("status")
         const kindRole = 0x0100 + jobsModel.roleNames.indexOf("kind")
-        const known = ["queued", "running", "succeeded", "failed", "cancelled"]
-        for (let i = first; i <= last; ++i) {
+        for (let i = first; i <= last; ++i)
             noteKind(jobsModel.data(jobsModel.index(i, 0), kindRole))
-            if (known.indexOf(jobsModel.data(jobsModel.index(i, 0), role)) < 0
-                    && live.applyJob(JSON.stringify(jobsModel.get(i)), Date.now()) > 0)
-                overviewChanged()
+    }
+
+    // The jobs of a status this build doesn't know, not finished, from the last read of every
+    // status: a fresh live read seeds them again.
+    property var _unknownSeeds: []
+
+    // Each whole load's read of every status (the newest 100 jobs), only for the jobs of a status
+    // this build doesn't know and not finished, which no Finished page holds: they show with the
+    // live ones (P4a-R40). It adds nothing to the Finished list.
+    function readUnknown() {
+        if (!core)
+            return
+        _unknownSeeds = []
+        CoreCall.call(core, "jobs.list", {limit: 100}, {owner: root,
+            ok: r => {
+                const known = ["queued", "running", "succeeded", "failed", "cancelled"]
+                root._unknownSeeds = (((r.structured || {}).jobs) || []).filter(j =>
+                    j && known.indexOf(j.status) < 0 && !j.finished)
+                root.seedUnknown(root._unknownSeeds)
+            },
+            error: () => {}})
+    }
+
+    function seedUnknown(jobs) {
+        let changed = false
+        for (const j of jobs) {
+            if (live.applyJob(JSON.stringify(j), Date.now()) > 0)
+                changed = true
         }
+        if (changed)
+            overviewChanged()
     }
 
     // The history is newest first, and its first pages can hold no job the list shows (every

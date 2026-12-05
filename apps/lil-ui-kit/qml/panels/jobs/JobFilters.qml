@@ -85,6 +85,6 @@ Flow {
         visible: root.panel.clearedBefore !== ""
         text: "Show cleared"
         checked: root.panel.showCleared
-        onToggled: root.panel.showCleared = checked
+        onToggled: root.panel.setShowCleared(checked)
     }
 }

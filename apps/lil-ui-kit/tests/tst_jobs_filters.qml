@@ -118,8 +118,10 @@ TestCase {
         return call
     }
 
-    function isPage(c) { return c.name === "jobs.list" && c.args.order === undefined && c.args.status !== "running"
-                                && c.args.status !== "queued" }
+    function isPage(c) { return c.name === "jobs.list" && c.args.order === undefined && c.args.status !== undefined
+                                && c.args.status !== "running" && c.args.status !== "queued" }
+    // The read of every status that each load makes for the jobs of a status this build doesn't know.
+    function isUnfiltered(c) { return c.name === "jobs.list" && c.args.order === undefined && c.args.status === undefined }
     function isEnergy(c) { return c.name === "telemetry.jobs" }
 
     // The panel, loaded over `jobs`: the core's answers to the Finished page and every read.
@@ -128,16 +130,31 @@ TestCase {
         const core = s.core || createTemporaryObject(fakeComponent, tc)
         const w = createTemporaryObject(panelWindow, tc, {core: core, stateDir: s.stateDir || ""})
         windows.push(w)
+        if (s.before)
+            s.before(w.panel)
         const jobs = s.jobs || []
         tryVerify(() => openCalls(core, isPage).length > 0, 3000, "the Finished page")
         const page = openCalls(core, isPage)[0]
         answered[page.id] = true
         core.respond(page.id, core.jobsListAnswer(page.args, jobs, [lane()]))
+        for (const c of openCalls(core, isUnfiltered)) {
+            answered[c.id] = true
+            core.respond(c.id, core.jobsListAnswer(c.args, jobs, [lane()]))
+        }
         live(core, jobs)
         answer(core, c => c.name === "engines.status", ok({engines: []}), "engines")
         answer(core, c => c.name === "caps.get", ok({display_currency: "USD", period: "2026-12", caps: []}), "caps")
         tryVerify(() => w.panel.model.loaded && w.panel.live.loaded)
         return {window: w, panel: w.panel, core: core}
+    }
+
+    // Answers the oldest open Finished page `pred` also matches over the store's `jobs`, as the core.
+    function answerPage(core, pred, jobs) {
+        tryVerify(() => openCalls(core, c => isPage(c) && pred(c)).length > 0, 3000, "a Finished page")
+        const call = openCalls(core, c => isPage(c) && pred(c))[0]
+        answered[call.id] = true
+        verify(core.respond(call.id, core.jobsListAnswer(call.args, jobs, [lane()])))
+        return call
     }
 
     // One live read over `jobs`, each listing's every page.
@@ -218,8 +235,8 @@ TestCase {
         const pages = t.core.calls.filter(isPage)
         compare(pages.length, 1)
         compare(pages[0].args, {status: "finished", limit: 100})
-        verify(!t.core.calls.some(c => c.name === "jobs.list" && c.args.status === undefined && c.args.order === undefined),
-               "no page of every status")
+        // The read of every status is one page of the newest 100, for the live list only.
+        compare(t.core.calls.filter(isUnfiltered).map(c => c.args), [{limit: 100}], "one read of every status")
         tryCompare(t.panel.historyView, "count", 4)
         compare(historyIds(t.panel), ["c1", "d1", "f1", "i1"])
         compare(t.panel.liveView.count, 2)
@@ -353,8 +370,10 @@ TestCase {
         tryVerify(() => t.panel.model.loaded)
         tryCompare(t.panel.historyView, "count", 4)
         verify(t.panel.showCleared && f.showCleared.checked, "Show cleared stays on")
+        // Off: the list reads from the cleared time on (`since`).
         f.showCleared.forceActiveFocus()
         keyClick(Qt.Key_Space)
+        answerPage(t.core, c => c.args.since !== undefined, old.concat([done("d4", 0, {finished: later, updated: later})]))
         tryCompare(t.panel.historyView, "count", 1)
         // A new panel, as at the next start: the time is read back from jobs.json.
         windows.pop().destroy()
@@ -367,6 +386,7 @@ TestCase {
         verify(again.panel.filters.showCleared.visible && !again.panel.showCleared)
         again.panel.filters.showCleared.forceActiveFocus()
         keyClick(Qt.Key_Space)
+        answerPage(t.core, c => c.args.since === undefined, old.concat([done("d4", 0, {finished: later, updated: later})]))
         tryCompare(again.panel.historyView, "count", 4)
         // Another workspace has a time of its own: none.
         t.core.workspace = {id: "ws2", path: "D:/art/other"}
@@ -410,6 +430,8 @@ TestCase {
         cancel.click()
         const call = answer(t.core, c => c.name === "job.cancel", ok({jobs: []}), "the cancel")
         compare(call.args, {batch_id: "b_7"})
+        wait(100)
+        compare(t.core.calls.filter(c => c.name === "job.cancel").length, 1, "one cancel for one click")
         // Not while the core isn't ready.
         t.core.connection = "reconnecting"
         verify(!cancel.enabled)
@@ -483,6 +505,152 @@ TestCase {
         view.positionViewAtIndex(Number(late.slice(1)) - 1000, ListView.Contain)
         tryVerify(() => row(t.panel, late).statusText.indexOf("1.0 Wh (estimated)") >= 0, 2000,
                   late + ": " + row(t.panel, late).statusText)
+    }
+
+    // Scrolling in small steps, as a wheel or a drag does: the energy is asked for once the view
+    // settles, not for each row as it comes into view.
+    function test_energy_waits_for_the_view_to_settle() { // spec: APP-131, APP-114
+        const many = []
+        for (let i = 0; i < 60; ++i)
+            many.push(done("d" + (1000 + i), i))
+        const t = load({jobs: many})
+        const view = t.panel.historyView
+        tryCompare(view, "count", 60)
+        const first = answer(t.core, isEnergy, ok({jobs: []}), "the energy")
+        const asked = {}
+        for (const id of first.args.job_ids)
+            asked[id] = true
+        const before = energyAsks(t.core).length
+        const top = view.contentY
+        for (let dy = 8; dy <= 1192; dy += 8) {
+            view.contentY = top + Math.min(dy, view.contentHeight - view.height)
+            wait(16)
+        }
+        wait(300)
+        const calls = t.core.calls.filter(isEnergy).slice(before)
+        verify(calls.length >= 1 && calls.length <= 2, "one or two calls for the scroll: " + calls.length)
+        for (const c of calls) {
+            for (const id of c.args.job_ids) {
+                verify(!asked[id], id + " asked twice")
+                asked[id] = true
+            }
+            answered[c.id] = true
+            t.core.respond(c.id, ok({jobs: []}))
+        }
+        for (const id of inView(view))
+            verify(asked[id], id + " is in view and was asked for")
+    }
+
+    // A row the filter hasn't recorded yet (its origin and finish time) waits out of the list while an
+    // origin filter or a cleared time needs them: one that doesn't match is never in it, not even for
+    // a frame; one that does comes in after the frame. An event's row is recorded as it comes; a
+    // reload's rows reach the list before they are recorded, so a reload is where one waits.
+    function test_a_row_not_recorded_yet_waits_out_of_the_list() { // spec: APP-114
+        const dir = TestFiles.newDir("waits")
+        const clearedMs = Math.floor((Date.now() - 600000) / 1000) * 1000
+        const at = ms => new Date(ms).toISOString().replace(/\.\d+Z$/, "Z")
+        verify(TestFiles.write(dir + "/jobs.json", JSON.stringify({version: 1, cleared_before: {ws1: at(clearedMs)}})))
+        // Ended the second before the clear, updated in its second: on a `since` page, and cleared.
+        const edge = id => done(id, 0, {finished: at(clearedMs - 1000), updated: at(clearedMs)})
+        const kept = done("k1", 0, {finished: at(clearedMs + 60000), updated: at(clearedMs + 60000)})
+        // Whatever the list holds at each change, in the frame of the change, from before the first
+        // page lands.
+        const seen = {}
+        let proxy = null
+        let idRole = 0
+        const look = () => {
+            for (let i = 0; i < proxy.rowCount(); ++i)
+                seen[String(proxy.data(proxy.index(i, 0), idRole))] = true
+        }
+        const watch = panel => {
+            proxy = panel.historyView.model
+            idRole = 0x0100 + panel.model.roleNames.indexOf("job_id")
+            proxy.rowsInserted.connect(look)
+            proxy.modelReset.connect(look)
+            proxy.layoutChanged.connect(look)
+        }
+        const t = load({jobs: [edge("x1"), kept], stateDir: dir, before: watch})
+        tryVerify(() => historyIds(t.panel).join() === "k1", 2000, "k1 alone: " + historyIds(t.panel).join())
+        // A reload (a snapshot) with the origin filter on, bringing a row it hasn't seen.
+        t.panel.originFilter = "panel"
+        answerPage(t.core, c => c.args.origin === "panel", [edge("x1"), kept])
+        tryVerify(() => historyIds(t.panel).join() === "k1", 2000, "k1 alone: " + historyIds(t.panel).join())
+        t.core.emit("jobs", "snapshot", {})
+        answerPage(t.core, c => c.args.origin === "panel", [edge("x1"), edge("x2"), kept])
+        tryVerify(() => t.panel.model.loaded)
+        wait(100)
+        compare(historyIds(t.panel), ["k1"])
+        // Events: one of another origin is never in it; one that matches comes in.
+        const now = new Date(Date.now()).toISOString()
+        t.core.emit("jobs", "event", {kind: "job", job: done("n1", 0, {origin: {surface: "mcp"}, updated: now})})
+        compare(t.panel.historyView.count, 1, "not in the list in the frame it came")
+        wait(100)
+        compare(t.panel.historyView.count, 1, "nor after it")
+        t.core.emit("jobs", "event", {kind: "job", job: done("m1", 0, {updated: now})})
+        tryVerify(() => historyIds(t.panel).join() === "k1,m1", 2000, "m1 comes in: " + historyIds(t.panel).join())
+        proxy.rowsInserted.disconnect(look)
+        proxy.modelReset.disconnect(look)
+        proxy.layoutChanged.disconnect(look)
+        verify(!seen.x1 && !seen.x2 && !seen.n1, "none of them was ever in the list: " + Object.keys(seen).join())
+    }
+
+    // After "Clear inactive", a load reads the Finished list from the cleared time on (`since`, one
+    // second before it: the core's is strict), so the jobs cleared before aren't walked through.
+    function test_a_load_after_a_clear_reads_since_the_clear() { // spec: APP-114
+        const dir = TestFiles.newDir("since")
+        const clearedMs = Math.floor((Date.now() - 3600000) / 1000) * 1000
+        const cleared = new Date(clearedMs).toISOString().replace(/\.\d+Z$/, "Z")
+        verify(TestFiles.write(dir + "/jobs.json", JSON.stringify({version: 1, cleared_before: {ws1: cleared}})))
+        const old = []
+        for (let i = 0; i < 2500; ++i)
+            old.push(done("o" + (10000 + i), 61 + i))
+        const t = load({jobs: old, stateDir: dir})
+        const since = new Date(clearedMs - 1000).toISOString().replace(/\.\d+Z$/, "Z")
+        compare(t.panel.clearedBefore, cleared)
+        wait(300)
+        const pages = t.core.calls.filter(isPage)
+        compare(pages.length, 1, "one Finished read")
+        compare(pages[0].args, {status: "finished", since: since, limit: 100})
+        compare(t.panel.historyView.count, 0)
+        tryCompare(t.panel.historyView.headerItem, "text", "No finished jobs since you cleared the list.")
+        verify(!t.panel.moreFinished, "nothing older to load")
+        // "Show cleared" reads them all; off again, from the cleared time.
+        const f = t.panel.filters
+        f.showCleared.forceActiveFocus()
+        keyClick(Qt.Key_Space)
+        tryVerify(() => openCalls(t.core, isPage).length > 0, 3000, "the reload")
+        let page = openCalls(t.core, isPage)[0]
+        compare(page.args, {status: "finished", limit: 100})
+        answered[page.id] = true
+        t.core.respond(page.id, t.core.jobsListAnswer(page.args, old, [lane()]))
+        tryCompare(t.panel.historyView, "count", 100)
+        keyClick(Qt.Key_Space)
+        verify(!t.panel.showCleared)
+        tryVerify(() => openCalls(t.core, isPage).length > 0, 3000, "the reload")
+        page = openCalls(t.core, isPage)[0]
+        compare(page.args, {status: "finished", since: since, limit: 100})
+        answered[page.id] = true
+        t.core.respond(page.id, t.core.jobsListAnswer(page.args, old, [lane()]))
+        tryCompare(t.panel.historyView, "count", 0)
+        tryCompare(t.panel.historyView.headerItem, "text", "No finished jobs since you cleared the list.")
+    }
+
+    // "Clear inactive" keeps the time to the whole second, rounded down: the core's `finished` is in
+    // whole seconds, so a job that ends in the second of the click still shows.
+    function test_the_cleared_time_is_a_whole_second() { // spec: APP-114
+        const dir = TestFiles.newDir("second")
+        const t = load({jobs: [done("d1", 5)], stateDir: dir})
+        tryCompare(t.panel.historyView, "count", 1)
+        const before = Date.now()
+        t.panel.filters.clearButton.click()
+        verify(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(t.panel.clearedBefore), t.panel.clearedBefore)
+        verify(Date.parse(t.panel.clearedBefore) <= before && Date.parse(t.panel.clearedBefore) > before - 1000,
+               t.panel.clearedBefore)
+        compare(JSON.parse(TestFiles.read(dir + "/jobs.json")).cleared_before.ws1, t.panel.clearedBefore)
+        // A job that ended in that second shows.
+        const sameSecond = t.panel.clearedBefore
+        t.core.emit("jobs", "event", {kind: "job", job: done("s1", 0, {finished: sameSecond, updated: sameSecond})})
+        tryVerify(() => historyIds(t.panel).join() === "s1", 2000, "s1 shows: " + historyIds(t.panel).join())
     }
 
     function test_a11y() { // spec: APP-156
