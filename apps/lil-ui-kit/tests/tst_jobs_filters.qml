@@ -192,6 +192,14 @@ TestCase {
         return findItem(root, i => i.visible && typeof i.click === "function" && i.text === text)
     }
 
+    // tryVerify with its message worked out when it fails, not before the wait.
+    function tryVerifyLazy(test, timeout, message) {
+        const end = Date.now() + timeout
+        while (!test() && Date.now() < end)
+            wait(10)
+        verify(test(), message())
+    }
+
     function row(panel, id) {
         let r = null
         tryVerify(() => (r = panel.rowFor(id)) !== null && r.controlsReady, 3000, "the row of " + id)
@@ -338,13 +346,15 @@ TestCase {
         wait(200)
         compare(t.panel.historyView.count, 0, "none of them shows: " + historyIds(t.panel))
         emit(done("m1", 0, {status: "failed", updated: now}))
-        tryVerify(() => historyIds(t.panel).join() === "m1", 2000, "m1 shows: " + historyIds(t.panel).join())
+        tryVerifyLazy(() => historyIds(t.panel).join() === "m1", 2000, () => "m1 shows: " + historyIds(t.panel).join())
         compare(t.panel.historyView.count, 1)
         // Taking the kind filter off shows the held one of another kind at once, before the reload.
         t.panel.kindFilter = ""
-        tryVerify(() => historyIds(t.panel).join() === "k1,m1", 2000, "k1 shows: " + historyIds(t.panel).join())
+        tryVerifyLazy(() => historyIds(t.panel).join() === "k1,m1", 2000, () => "k1 shows: " + historyIds(t.panel).join())
     }
 
+    // The reload it means is a reload of the panel's data (a snapshot); a new panel starts with "Show
+    // cleared" off, because the filter choices aren't saved.
     function test_clear_inactive_and_show_cleared_survive_reload() { // spec: APP-114
         const dir = TestFiles.newDir("jobs")
         const old = [done("d1", 1), done("d2", 2), done("d3", 3, {status: "failed"})]
@@ -391,7 +401,7 @@ TestCase {
                             jobs: old.concat([done("d4", 0, {finished: later})])})
         compare(again.panel.clearedBefore, kept.cleared_before.ws1)
         tryCompare(again.panel.historyView, "count", 1)
-        tryVerify(() => historyIds(again.panel).join() === "d4", 2000, "d4 alone: " + historyIds(again.panel).join())
+        tryVerifyLazy(() => historyIds(again.panel).join() === "d4", 2000, () => "d4 alone: " + historyIds(again.panel).join())
         verify(!again.panel.filters.open, "a new panel's filter area is closed")
         openFilters(again.panel)
         verify(again.panel.filters.showCleared.visible && !again.panel.showCleared)
@@ -575,13 +585,16 @@ TestCase {
             asked[id] = true
         const before = energyAsks(t.core).length
         const top = view.contentY
+        // Far enough to bring three new rows into view, 4 px every 50 ms: about 2.6 s or more.
+        const distance = 3 * view.contentHeight / view.count + 4
         const started = Date.now()
-        for (let dy = 4; Date.now() - started < 3000; dy += 4) {
+        for (let dy = 4; dy <= distance; dy += 4) {
             view.contentY = top + Math.min(dy, view.contentHeight - view.height)
             wait(50)
         }
         const during = energyAsks(t.core).length - before
-        verify(during >= 2, during + " calls during a 3 s scroll")
+        verify(during >= 2, during + " calls during a scroll of " + Math.round(distance) + " px in "
+               + (Date.now() - started) + " ms")
         catchUpEnergy(t.core, view, asked)
     }
 
@@ -614,11 +627,11 @@ TestCase {
             proxy.layoutChanged.connect(look)
         }
         const t = load({jobs: [edge("x1"), kept], stateDir: dir, before: watch})
-        tryVerify(() => historyIds(t.panel).join() === "k1", 2000, "k1 alone: " + historyIds(t.panel).join())
+        tryVerifyLazy(() => historyIds(t.panel).join() === "k1", 2000, () => "k1 alone: " + historyIds(t.panel).join())
         // A reload (a snapshot) with the origin filter on, bringing a row it hasn't seen.
         t.panel.originFilter = "panel"
         answerPage(t.core, c => c.args.origin === "panel", [edge("x1"), kept])
-        tryVerify(() => historyIds(t.panel).join() === "k1", 2000, "k1 alone: " + historyIds(t.panel).join())
+        tryVerifyLazy(() => historyIds(t.panel).join() === "k1", 2000, () => "k1 alone: " + historyIds(t.panel).join())
         t.core.emit("jobs", "snapshot", {})
         answerPage(t.core, c => c.args.origin === "panel", [edge("x1"), edge("x2"), kept])
         tryVerify(() => t.panel.model.loaded)
@@ -631,7 +644,7 @@ TestCase {
         wait(100)
         compare(t.panel.historyView.count, 1, "nor after it")
         t.core.emit("jobs", "event", {kind: "job", job: done("m1", 0, {updated: now})})
-        tryVerify(() => historyIds(t.panel).join() === "k1,m1", 2000, "m1 comes in: " + historyIds(t.panel).join())
+        tryVerifyLazy(() => historyIds(t.panel).join() === "k1,m1", 2000, () => "m1 comes in: " + historyIds(t.panel).join())
         proxy.rowsInserted.disconnect(look)
         proxy.modelReset.disconnect(look)
         proxy.layoutChanged.disconnect(look)
@@ -705,7 +718,8 @@ TestCase {
         wait(300)
         compare(t.core.calls.slice(before).filter(isPage).length, 1, "one Finished read, no further page")
         compare(t.panel.historyView.count, 0)
-        tryCompare(t.panel.historyView.headerItem, "text", "No finished jobs since you cleared the list.")
+        // A filter is on: it is named before the clear.
+        tryCompare(t.panel.historyView.headerItem, "text", "No finished jobs match the filters.")
     }
 
     // After a clear made in this session, the Finished list was read without `since`: a reload (a
@@ -762,22 +776,224 @@ TestCase {
         }
     }
 
+    // "Clear inactive" stays enabled with nothing shown: from the keyboard the focus stays on it, and
+    // it is the way out of a cleared time that lies in the future. It turns "Show cleared" off.
+    function test_clear_inactive_keeps_the_focus_and_replaces_a_later_time() { // spec: APP-114, APP-156
+        const t = load({jobs: [done("d1", 1), done("d2", 2)]})
+        tryCompare(t.panel.historyView, "count", 2)
+        const f = t.panel.filters
+        f.clearButton.forceActiveFocus()
+        verify(f.clearButton.activeFocus)
+        keyClick(Qt.Key_Space)
+        tryCompare(t.panel.historyView, "count", 0)
+        wait(50)
+        verify(f.clearButton.enabled, "still enabled")
+        verify(f.clearButton.activeFocus, "the focus stays: " + t.window.activeFocusItem)
+        // "Show cleared" on, then "Clear inactive": the list empties and the switch reads off.
+        openFilters(t.panel)
+        f.showCleared.forceActiveFocus()
+        keyClick(Qt.Key_Space)
+        verify(t.panel.showCleared)
+        tryCompare(t.panel.historyView, "count", 2)
+        wait(1000)  // the next second, so the new clear hides both again
+        mouseClick(f.clearButton)
+        verify(!t.panel.showCleared && !f.showCleared.checked, "Show cleared is off")
+        tryCompare(t.panel.historyView, "count", 0)
+
+        // A cleared time later than now (a clock set back, a file edited by hand) is replaced.
+        const dir = TestFiles.newDir("later")
+        const later = new Date(Math.floor(Date.now() / 1000) * 1000 + 3600000).toISOString().replace(/\.\d+Z$/, "Z")
+        verify(TestFiles.write(dir + "/jobs.json", JSON.stringify({version: 1, cleared_before: {ws1: later}})))
+        answered = {}
+        const u = load({jobs: [done("d1", 1)], stateDir: dir})
+        compare(u.panel.clearedBefore, later)
+        compare(u.panel.historyView.count, 0)
+        mouseClick(u.panel.filters.clearButton)
+        verify(Date.parse(u.panel.clearedBefore) <= Date.now(), u.panel.clearedBefore)
+        compare(JSON.parse(TestFiles.read(dir + "/jobs.json")).cleared_before.ws1, u.panel.clearedBefore)
+        // A job that ends now shows again.
+        const now = u.panel.clearedBefore
+        u.core.emit("jobs", "event", {kind: "job", job: done("n1", 0, {finished: now, updated: now})})
+        tryVerifyLazy(() => historyIds(u.panel).join() === "n1", 2000, () => "n1 shows: " + historyIds(u.panel).join())
+    }
+
+    // "Show cleared" hides while it has the focus (a workspace with nothing cleared): the focus
+    // goes to "Filter".
+    function test_the_focus_leaves_show_cleared_as_it_hides() { // spec: APP-156
+        const dir = TestFiles.newDir("hides")
+        verify(TestFiles.write(dir + "/jobs.json", JSON.stringify({version: 1,
+                                                                   cleared_before: {ws1: iso(3600000)}})))
+        const t = load({jobs: [done("d1", 1)], stateDir: dir})
+        const f = openFilters(t.panel)
+        verify(f.showCleared.visible)
+        f.showCleared.forceActiveFocus()
+        verify(f.showCleared.activeFocus)
+        t.core.workspace = {id: "ws9", path: "D:/art/other"}
+        tryCompare(t.panel, "clearedBefore", "")
+        verify(!f.showCleared.visible)
+        tryVerifyLazy(() => f.filterButton.activeFocus, 2000, () => "the focus is on " + t.window.activeFocusItem)
+    }
+
+    // A clear in force (shown, so the proxy holds every row) and 2,000 Finished rows held: a running
+    // job's events judge no row again, so the Finished list isn't filtered or counted again.
+    function test_a_running_jobs_events_dont_refilter_the_finished_list() { // spec: APP-114
+        const many = []
+        for (let i = 0; i < 2000; ++i)
+            many.push(done("d" + (10000 + i), i + 1))
+        const t = load({jobs: many})
+        tryCompare(t.panel.historyView, "count", 100)
+        for (let p = 1; p < 20; ++p) {
+            t.panel.loadMoreFinished()
+            answerPage(t.core, c => c.args.cursor === "c" + (p * 100), many)
+            tryCompare(t.panel.historyView, "count", (p + 1) * 100)
+        }
+        compare(t.panel.model.rowCount(), 2000)
+        t.panel.clearInactive()
+        tryCompare(t.panel.historyView, "count", 0)
+        t.panel.setShowCleared(true)
+        // Nothing to reload: the rows held come back.
+        tryCompare(t.panel.historyView, "count", 2000)
+        wait(100)
+        const proxy = t.panel.historyView.model
+        let layouts = 0
+        const count = () => layouts++
+        proxy.layoutChanged.connect(count)
+        let worst = 0
+        const started = Date.now()
+        for (let i = 0; i < 30; ++i) {
+            const at = Date.now()
+            t.core.emit("jobs", "event", {kind: "job", job: job("run1", {updated: new Date().toISOString(),
+                                                                         substatus: i % 2 ? "executing" : "ingesting"})})
+            wait(0)
+            worst = Math.max(worst, Date.now() - at)
+        }
+        wait(50)
+        proxy.layoutChanged.disconnect(count)
+        console.log("COST 30 events of a running job, 2,000 rows, a clear in force: " + (Date.now() - started)
+                    + " ms in all, worst turn " + worst + " ms")
+        compare(layouts, 0, "no refilter for a running job's events")
+        compare(t.panel.historyView.count, 2000)
+    }
+
+    // The empty Finished list says the filters hide the jobs when a filter is on, even with a clear in
+    // force; the clear's sentence only with no filter on.
+    function test_the_empty_list_names_the_filter_before_the_clear() { // spec: APP-114
+        const t = load({jobs: [done("d1", 5)]})
+        tryCompare(t.panel.historyView, "count", 1)
+        t.panel.clearInactive()
+        tryCompare(t.panel.historyView.headerItem, "text", "No finished jobs since you cleared the list.")
+        // A job succeeds after the clear.
+        const now = t.panel.clearedBefore
+        const s1 = done("s1", 0, {finished: now, updated: now})
+        t.core.emit("jobs", "event", {kind: "job", job: s1})
+        tryCompare(t.panel.historyView, "count", 1)
+        // Status "Failed": nothing shows, and the filter is why.
+        t.panel.statusFilter = "failed"
+        answerPage(t.core, c => c.args.status === "failed", [done("d1", 5), s1])
+        tryVerify(() => t.panel.model.loaded)
+        tryCompare(t.panel.historyView, "count", 0)
+        tryCompare(t.panel.historyView.headerItem, "text", "No finished jobs match the filters.")
+    }
+
+    // A job asked for by a link that isn't found while a clear is in force (and "Show cleared" off) or
+    // a filter is on: the banner says it may be cleared or filtered out. Nothing is changed.
+    function test_a_link_to_a_hidden_job_says_why() { // spec: APP-114
+        const dir = TestFiles.newDir("link")
+        verify(TestFiles.write(dir + "/jobs.json", JSON.stringify({version: 1,
+                                                                   cleared_before: {ws1: iso(600000)}})))
+        const store = [done("old1", 20), done("new1", 1)]
+        const t = load({jobs: store, stateDir: dir})
+        tryVerifyLazy(() => historyIds(t.panel).join() === "new1", 2000, () => historyIds(t.panel).join())
+        verify(!t.panel.showJob("old1", true))
+        tryVerifyLazy(() => t.panel.banner.visible && t.panel.banner.text.indexOf("old1") >= 0, 3000,
+                      () => "the banner: " + t.panel.banner.text)
+        compare(t.panel.banner.text, "Job old1 isn't in the list. It may be cleared or hidden by a filter.")
+        verify(!t.panel.showCleared, "Show cleared stays off")
+        // A filter on, no clear.
+        answered = {}
+        const u = load({jobs: store})
+        u.panel.statusFilter = "failed"
+        answerPage(u.core, c => c.args.status === "failed", store)
+        tryVerify(() => u.panel.model.loaded)
+        verify(!u.panel.showJob("new1", true))
+        tryVerifyLazy(() => u.panel.banner.visible && u.panel.banner.text.indexOf("new1") >= 0, 3000,
+                      () => "the banner: " + u.panel.banner.text)
+        compare(u.panel.banner.text, "Job new1 isn't in the list. It may be cleared or hidden by a filter.")
+        compare(u.panel.statusFilter, "failed", "the filter stays")
+    }
+
+    // A clear with no workspace open applies, but isn't kept, and says so.
+    function test_a_clear_with_no_workspace_says_it_isnt_kept() { // spec: APP-114
+        const dir = TestFiles.newDir("nows")
+        const core = createTemporaryObject(fakeComponent, tc, {workspace: null})
+        const t = load({core: core, jobs: [done("d1", 1)], stateDir: dir})
+        tryCompare(t.panel.historyView, "count", 1)
+        mouseClick(t.panel.filters.clearButton)
+        tryCompare(t.panel.historyView, "count", 0)
+        verify(t.panel.banner.visible, "a banner says so")
+        compare(t.panel.banner.text, "No workspace is open, so this clear isn't kept.")
+        compare(TestFiles.read(dir + "/jobs.json"), undefined, "nothing written")
+        // A workspace opens: its own time (none), and the jobs show again.
+        core.workspace = {id: "ws1", path: "D:/art/harbor"}
+        tryCompare(t.panel, "clearedBefore", "")
+        tryCompare(t.panel.historyView, "count", 1)
+    }
+
+    // After the rows of a batch that has a header, the next section starts with a rule, whether it
+    // has a header of its own or is a batch of one.
+    function test_the_end_of_a_shown_batch_is_marked() { // spec: APP-114
+        const batch = {batch_id: "b_7"}
+        const sections = view => {
+            const out = {}
+            const kids = view.contentItem.children
+            for (let i = 0; i < kids.length; ++i) {
+                if (kids[i].section !== undefined)
+                    out[kids[i].section] = kids[i]
+            }
+            return out
+        }
+        // A batch of two, then two batches of one.
+        const t = load({jobs: [job("j1", batch), queued("j2", 0, Object.assign({index: 1}, batch)), queued("j9", 1),
+                               queued("k5", 2)]})
+        tryCompare(t.panel.liveView, "count", 4)
+        const v = t.panel.liveView
+        tryVerifyLazy(() => ["b_7", "b_j9", "b_k5"].every(b => sections(v)[b] !== undefined), 2000,
+                      () => Object.keys(sections(v)).join())
+        tryVerifyLazy(() => sections(v)["b_j9"].afterBatch === true, 2000,
+                      () => "b_j9: " + sections(v)["b_j9"].afterBatch)
+        let s = sections(v)
+        verify(!s["b_j9"].shown, "a batch of one: no header of its own")
+        verify(s["b_j9"].height >= 1, "but room for the rule")
+        verify(s["b_7"].afterBatch === false, "the first section starts with none")
+        verify(s["b_k5"].afterBatch === false, "none after a batch of one")
+        compare(s["b_k5"].height, 0)
+        // A batch of two after a batch of two: its header has the rule above it.
+        answered = {}
+        const u = load({jobs: [job("j1", batch), queued("j2", 0, Object.assign({index: 1}, batch)),
+                               queued("k3", 1, {batch_id: "b_9"}), queued("k4", 2, {batch_id: "b_9", index: 1})]})
+        tryCompare(u.panel.liveView, "count", 4)
+        const w = u.panel.liveView
+        tryVerifyLazy(() => sections(w)["b_9"] !== undefined && sections(w)["b_9"].afterBatch === true, 2000,
+                      () => Object.keys(sections(w)).join())
+        verify(sections(w)["b_9"].shown)
+    }
+
     // "Clear inactive" keeps the time to the whole second, rounded down: the core's `finished` is in
     // whole seconds, so a job that ends in the second of the click still shows.
     function test_the_cleared_time_is_a_whole_second() { // spec: APP-114
         const dir = TestFiles.newDir("second")
         const t = load({jobs: [done("d1", 5)], stateDir: dir})
         tryCompare(t.panel.historyView, "count", 1)
-        const before = Date.now()
+        const before = Math.floor(Date.now() / 1000) * 1000
         t.panel.filters.clearButton.click()
         verify(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(t.panel.clearedBefore), t.panel.clearedBefore)
-        verify(Date.parse(t.panel.clearedBefore) <= before && Date.parse(t.panel.clearedBefore) > before - 1000,
+        verify(Date.parse(t.panel.clearedBefore) >= before && Date.parse(t.panel.clearedBefore) <= Date.now(),
                t.panel.clearedBefore)
         compare(JSON.parse(TestFiles.read(dir + "/jobs.json")).cleared_before.ws1, t.panel.clearedBefore)
         // A job that ended in that second shows.
         const sameSecond = t.panel.clearedBefore
         t.core.emit("jobs", "event", {kind: "job", job: done("s1", 0, {finished: sameSecond, updated: sameSecond})})
-        tryVerify(() => historyIds(t.panel).join() === "s1", 2000, "s1 shows: " + historyIds(t.panel).join())
+        tryVerifyLazy(() => historyIds(t.panel).join() === "s1", 2000, () => "s1 shows: " + historyIds(t.panel).join())
     }
 
     // The filter area starts closed: no height, not drawn, out of the Tab order and the

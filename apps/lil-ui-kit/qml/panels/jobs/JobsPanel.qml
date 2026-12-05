@@ -184,11 +184,13 @@ Rectangle {
             return "Finished"
         if (_historySearching)
             return "Looking for finished jobs…"
-        if (!isNaN(_clearedMs) && !showCleared)
+        // A filter on is said first: the clear's words only when no filter is on.
+        const filtered = statusFilter !== "" || kindFilter !== "" || originFilter !== ""
+        if (!filtered && !isNaN(_clearedMs) && !showCleared)
             return "No finished jobs since you cleared the list."
         if (_historyCutAt >= 0)
             return "No finished job in the newest " + grouped(_historyCutAt) + " jobs."
-        if (statusFilter !== "" || kindFilter !== "" || originFilter !== "")
+        if (filtered)
             return "No finished jobs match the filters."
         return "No finished jobs yet."
     }
@@ -441,8 +443,14 @@ Rectangle {
         _wantedFocus = false
         _saysNotListed = true
         banner.kind = "warning"
-        banner.show("Job " + id + (_historyCutAt >= 0 ? " isn't in the newest " + grouped(_historyCutAt) + " jobs."
-                                                      : " isn't in the list."))
+        // What hides jobs from the list is said; nothing is changed for the link.
+        const hidden = (!isNaN(_clearedMs) && !showCleared)
+                       || statusFilter !== "" || kindFilter !== "" || originFilter !== ""
+        if (hidden)
+            banner.show("Job " + id + " isn't in the list. It may be cleared or hidden by a filter.")
+        else
+            banner.show("Job " + id + (_historyCutAt >= 0 ? " isn't in the newest " + grouped(_historyCutAt) + " jobs."
+                                                          : " isn't in the list."))
     }
 
     // --- Filters, "Clear inactive", batches and energy. ---
@@ -472,23 +480,34 @@ Rectangle {
     // hears of it.
     property var _rowOf: ({})
 
-    function noteRows(first, last) {
-        const idRole = 0x0100 + jobsModel.roleNames.indexOf("job_id")
-        const originRole = 0x0100 + jobsModel.roleNames.indexOf("origin")
-        const finishedRole = 0x0100 + jobsModel.roleNames.indexOf("finished")
-        const updatedRole = 0x0100 + jobsModel.roleNames.indexOf("updated")
+    // `before` is what the proxy last judged the rows with (`_rowOf` itself unless a load has just
+    // started a new one): the list is filtered again only when a row's verdict changes with what is
+    // noted now, not on every event.
+    function noteRows(first, last, before) {
+        const prev = before || _rowOf
+        const role = name => 0x0100 + jobsModel.roleNames.indexOf(name)
+        const idRole = role("job_id"), originRole = role("origin"), finishedRole = role("finished")
+        const updatedRole = role("updated"), statusRole = role("status"), kindRole = role("kind")
+        let changed = false
         for (let i = first; i <= last; ++i) {
             const at = jobsModel.index(i, 0)
+            const id = String(jobsModel.data(at, idRole))
             const origin = jobsModel.data(at, originRole)
             const finished = jobsModel.data(at, finishedRole)
             const updated = jobsModel.data(at, updatedRole)
-            _rowOf[String(jobsModel.data(at, idRole))] = {
+            const entry = {
                 surface: origin && typeof origin.surface === "string" ? origin.surface : "",
                 finished: typeof finished === "string" ? finished : undefined,
                 updated: typeof updated === "string" ? updated : undefined
             }
+            if (!changed) {
+                const status = String(jobsModel.data(at, statusRole))
+                const kind = String(jobsModel.data(at, kindRole))
+                changed = finishedShown(status, kind, prev[id]) !== finishedShown(status, kind, entry)
+            }
+            _rowOf[id] = entry
         }
-        if ((originFilter !== "" || !isNaN(_clearedMs)) && last >= first)
+        if (changed)
             Qt.callLater(refilter)
     }
 
@@ -517,13 +536,14 @@ Rectangle {
         // Every job older than the list's is cleared too: no "Load more".
         updateMoreFinished()
         const ws = workspaceId()
-        if (stateDir === "" || ws === "")
-            return
-        const why = ShellState.setClearedBefore(stateDir, ws, at)
+        // With no workspace open the clear applies until one opens, and isn't kept.
+        const why = ws === "" ? "no workspace"
+                  : stateDir === "" ? "" : ShellState.setClearedBefore(stateDir, ws, at)
         if (why !== "") {
             _saysNotListed = false
             banner.kind = "warning"
-            banner.show("The cleared jobs will show again next time: " + shown(why, messageChars))
+            banner.show(ws === "" ? "No workspace is open, so this clear isn't kept."
+                                  : "The cleared jobs will show again next time: " + shown(why, messageChars))
         }
     }
 
@@ -555,6 +575,18 @@ Rectangle {
     }
 
     // The batch's live jobs, as the live rows made for it count them (LiveJobsModel's `batch_size`).
+    // The batch of a list's row `index` ("" for none): the live list's or the Finished one's.
+    function batchAt(inLive, index) {
+        if (index < 0)
+            return ""
+        if (inLive) {
+            const j = live.get(index)
+            return j && typeof j.batch_id === "string" ? j.batch_id : ""
+        }
+        const role = 0x0100 + jobsModel.roleNames.indexOf("batch_id")
+        return String(history.data(history.index(index, 0), role) || "")
+    }
+
     function liveBatchSize(batchId) {
         const kids = liveList.contentItem.children
         for (let i = 0; i < kids.length; ++i) {
@@ -1105,8 +1137,10 @@ Rectangle {
             root.updateMoreFinished()
             if (!loaded)
                 return
+            // The proxy judged the new rows with what was noted before them.
+            const before = root._rowOf
             root._rowOf = {}
-            root.noteHistory(0, rowCount() - 1)
+            root.noteHistory(0, rowCount() - 1, before)
             Qt.callLater(root.fillHistory)
         }
         onRowsInserted: (parent, first, last) => {
@@ -1123,8 +1157,8 @@ Rectangle {
 
     // Each history row's kind joins the kind filter's, and its origin's surface and finish time
     // are kept (noteRows).
-    function noteHistory(first, last) {
-        noteRows(first, last)
+    function noteHistory(first, last, before) {
+        noteRows(first, last, before)
         const kindRole = 0x0100 + jobsModel.roleNames.indexOf("kind")
         for (let i = first; i <= last; ++i)
             noteKind(jobsModel.data(jobsModel.index(i, 0), kindRole))

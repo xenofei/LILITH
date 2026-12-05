@@ -175,6 +175,11 @@ Item {
             text: "Show cleared"
             checked: root.panel.showCleared
             onToggled: root.panel.setShowCleared(checked)
+            // Hidden while it has the focus (a workspace with nothing cleared): "Filter" takes it.
+            onVisibleChanged: {
+                if (!visible && activeFocus)
+                    root.filterButton.forceActiveFocus()
+            }
         }
     }
 
@@ -184,8 +189,9 @@ Item {
             top: parent.top; topMargin: (root.lineHeight - height) / 2
             right: parent.right; rightMargin: Theme.spacing
         }
+        // Always there: a clear with nothing shown calls nothing, keeps the keyboard's place, and
+        // replaces a cleared time that lies in the future.
         text: "Clear inactive"
-        enabled: root.panel.historyView.count > 0
         onClicked: root.panel.clearInactive()
     }
 }

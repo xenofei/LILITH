@@ -186,9 +186,15 @@ mod tests {
     fn an_unreadable_file_is_not_written_over() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
+        // A folder in its place: no portable way makes a file that can't be read but can be
+        // replaced, so the error's words show the guard refused it, not the write.
         std::fs::create_dir_all(dir.join("jobs.json")).unwrap();
         assert_eq!(cleared_before(dir, "ws_a"), None);
-        assert!(set_cleared_before(dir, "ws_a", "2026-12-05T10:00:00Z").is_err());
+        let e = set_cleared_before(dir, "ws_a", "2026-12-05T10:00:00Z").unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "the jobs state couldn't be read, so it isn't written over"
+        );
         assert!(dir.join("jobs.json").is_dir(), "left as it was");
     }
 }
