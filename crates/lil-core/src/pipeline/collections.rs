@@ -45,7 +45,9 @@
 //! failure past the payload reuses it, by the rule `delete` uses (same reason), so one trash
 //! entry is left. When the entry changed in the file since it was read, the save is refused
 //! (`store.hash_conflict`); a save whose edit fails drops the payload it made, as `delete` does,
-//! unless the edit is found made (then it answers with a warning).
+//! only while the entry is still in the file (unchanged, or changed by an outside edit the edit
+//! refused): an edit found made answers with a warning, and an entry gone from the file keeps
+//! its payload in the trash.
 //!
 //! **Restore** ([`restore`]) merges the payload's entry back by `id`, appended after the
 //! entries there: refused with `trash.restore_conflict` when its `id` or its name (compared
@@ -632,7 +634,8 @@ pub async fn save(
             return Err(refusal(&refused, e));
         };
         // As `delete` (audit H-1): the file is read again before the copy is dropped, and it
-        // goes only while the old entry is still there unchanged (or the edit refused).
+        // goes only while the entry is still in the file: unchanged, or changed by an outside
+        // edit the edit refused. An entry gone from the file keeps its copy (task audit L-1).
         let was_refused = conflict.load(Ordering::SeqCst)
             || refused
                 .lock()
@@ -647,7 +650,7 @@ pub async fn save(
             Ok(now) => {
                 let live = now.into_iter().find(|c| c.id == id);
                 if was_refused || live.is_none() || live != new {
-                    if was_refused || live == replaced {
+                    if live.is_some() && (was_refused || live == replaced) {
                         drop_copy(store, copy).await;
                     }
                     return Err(refusal(&refused, e));
@@ -989,7 +992,8 @@ pub async fn restore(store: &Store, entry_id: &str) -> Result<Restored, ErrorBod
             return Err(refusal(&refused, e));
         };
         // As a save's: the file is read again before the copy is dropped, and it goes only while
-        // the pushed-out entry is still there unchanged (or the edit refused).
+        // an entry is still under the id: the pushed-out one unchanged, or one changed by an
+        // outside edit the edit refused. An entry gone from the file keeps its copy.
         let was_refused = conflict.load(Ordering::SeqCst)
             || refused
                 .lock()
@@ -999,7 +1003,7 @@ pub async fn restore(store: &Store, entry_id: &str) -> Result<Restored, ErrorBod
             Ok(now) => {
                 let now = now.into_iter().find(|c| c.id == back.id);
                 if was_refused || now.as_ref() != Some(&back) {
-                    if was_refused || now == live {
+                    if now.is_some() && (was_refused || now == live) {
                         drop_copy(store, copy).await;
                     }
                     return Err(refusal(&refused, e));

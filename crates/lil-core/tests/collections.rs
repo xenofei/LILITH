@@ -68,6 +68,11 @@ struct Fx {
 
 impl Fx {
     async fn new(setup: impl FnOnce(&Path)) -> Fx {
+        Fx::with_probe(setup, Arc::new(SystemProbe)).await
+    }
+
+    /// [`Fx::new`], the store seeing the disk through `probe`.
+    async fn with_probe(setup: impl FnOnce(&Path), probe: Arc<dyn Probe>) -> Fx {
         let env = TestEnv::new();
         let ws = env.copy_fixture_workspace("collections");
         setup(&ws);
@@ -83,7 +88,6 @@ impl Fx {
         let clock: Arc<dyn Clock> = FakeClock::new();
         let events = Arc::new(EventBus::new(clock.clone()));
         let ids: Arc<dyn lil_platform::IdSource> = Arc::new(SeqIds::new());
-        let probe: Arc<dyn Probe> = Arc::new(SystemProbe);
         let failpoints = FailPoints::none();
         let hub = WorkspaceHub::new(
             env.env.clone(),
@@ -2079,5 +2083,161 @@ async fn a_swap_whose_store_fails_after_its_replace_keeps_its_copy() {
         1,
         "the pushed-out list once"
     );
+    fx.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fix round 2 (audit L-1, L-2, N-1).
+// ---------------------------------------------------------------------------------------------
+
+/// Takes every entry out of the file at `collections.after_replace_payload`, once, as an outside
+/// edit would.
+fn remove_entries_after_copy(fx: &Fx) {
+    let (armed, ws) = (Arc::new(AtomicBool::new(true)), fx.ws.clone());
+    fx.failpoints.on(
+        FAIL_REPLACE,
+        Box::new(move || {
+            if armed.swap(false, Ordering::SeqCst) {
+                write_file(&ws_file(&ws, FILE), b"collections: []\n");
+            }
+            Ok(())
+        }),
+    );
+}
+
+/// Audit L-1: an outside edit removes the entry between a replacing save's trash copy and its
+/// edit. The save answers as before (`collection.unknown`), and the copy stays in the trash, so
+/// the list is held exactly once, as `collection.delete` keeps its payload in the same case.
+#[tokio::test] // spec: CORE-155, ARCH-058
+async fn a_replace_whose_entry_is_removed_meanwhile_keeps_its_copy() {
+    let fx = Fx::new(|_| {}).await;
+    let id = fx
+        .save_id(json!({"name": "Cranes", "refs": [CRANE_REF]}))
+        .await;
+    remove_entries_after_copy(&fx);
+    let e = fx
+        .err("collection.save", json!({"id": id, "refs": [LAMP_REF]}))
+        .await;
+    assert_eq!(e.code, "collection.unknown", "{e:?}");
+    assert!(fx.listed(&id).await.is_none());
+    assert_eq!(held_times(&fx, CRANE_REF).await, 1, "the old list once");
+    assert_eq!(replace_entries(&fx).await.len(), 1);
+    fx.shutdown().await;
+}
+
+/// Audit L-1: an outside edit removes the entry between a swap's trash copy of the live list and
+/// its edit. The restore answers as before (`store.hash_conflict`), the copy of the pushed-out
+/// list stays in the trash, and the entry to restore stays there too: each list held once.
+#[tokio::test] // spec: CORE-155, CORE-037, ARCH-058
+async fn a_swap_whose_entry_is_removed_meanwhile_keeps_its_copy() {
+    let fx = Fx::new(|_| {}).await;
+    let id = fx
+        .save_id(json!({"name": "Cranes", "refs": [CRANE_REF]}))
+        .await;
+    let first = replaced_of(
+        &fx.ok("collection.save", json!({"id": id, "refs": [LAMP_REF]}))
+            .await,
+    );
+    remove_entries_after_copy(&fx);
+    let e = fx.err("trash.restore", json!({"entry_id": first})).await;
+    assert_eq!(e.code, "store.hash_conflict", "{e:?}");
+    assert!(fx.listed(&id).await.is_none());
+    assert_eq!(
+        held_times(&fx, LAMP_REF).await,
+        1,
+        "the pushed-out list once"
+    );
+    assert_eq!(
+        held_times(&fx, CRANE_REF).await,
+        1,
+        "the list to restore once"
+    );
+    assert_eq!(replace_entries(&fx).await.len(), 2);
+    fx.shutdown().await;
+}
+
+/// A probe that fails the next read of `registry/collections.yaml` once, when armed.
+#[derive(Debug)]
+struct FailNextRead {
+    armed: AtomicBool,
+    fired: AtomicBool,
+}
+
+impl Probe for FailNextRead {
+    fn identity(&self, path: &Path) -> std::io::Result<lil_platform::fs::FileIdentity> {
+        SystemProbe.identity(path)
+    }
+
+    fn volume_info(&self, path: &Path) -> std::io::Result<lil_platform::fs::VolumeInfo> {
+        SystemProbe.volume_info(path)
+    }
+
+    fn open_read(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        if path.ends_with("collections.yaml") && self.armed.swap(false, Ordering::SeqCst) {
+            self.fired.store(true, Ordering::SeqCst);
+            return Err(std::io::Error::other("the read fails once"));
+        }
+        SystemProbe.open_read(path)
+    }
+}
+
+/// Audit L-2: when the save's first read under the lock fails, it decides on no replace and
+/// makes no copy; the edit then reads the entry and would replace its body, which it refuses
+/// (`store.hash_conflict`) rather than replace a list with no copy in the trash.
+#[tokio::test] // spec: CORE-155, ARCH-058
+async fn a_replace_without_its_copy_is_refused() {
+    let probe = Arc::new(FailNextRead {
+        armed: AtomicBool::new(false),
+        fired: AtomicBool::new(false),
+    });
+    let fx = Fx::with_probe(|_| {}, probe.clone()).await;
+    let id = fx
+        .save_id(json!({"name": "Cranes", "refs": [CRANE_REF]}))
+        .await;
+    probe.armed.store(true, Ordering::SeqCst);
+    let e = fx
+        .err("collection.save", json!({"id": id, "refs": [LAMP_REF]}))
+        .await;
+    assert!(probe.fired.load(Ordering::SeqCst), "the first read failed");
+    assert_eq!(e.code, "store.hash_conflict", "{e:?}");
+    assert_eq!(refs_of(&fx.listed(&id).await.unwrap()), [CRANE_REF]);
+    assert!(fx.trash_entries().await.is_empty());
+    // The next save, its reads working, replaces with its copy.
+    let saved = fx
+        .ok("collection.save", json!({"id": id, "refs": [LAMP_REF]}))
+        .await;
+    assert!(payload_text(&fx, &replaced_of(&saved)).contains(CRANE_REF));
+    fx.shutdown().await;
+}
+
+/// Audit N-1: restoring a replaced list identical to the live one (here a later save set the
+/// same list back) swaps nothing: the entry leaves the trash, no copy of the live list is made,
+/// and the event names no trash entry.
+#[tokio::test] // spec: CORE-155, CORE-037
+async fn restoring_a_list_identical_to_the_live_one_swaps_nothing() {
+    let fx = Fx::new(|_| {}).await;
+    let id = fx
+        .save_id(json!({"name": "Cranes", "refs": [CRANE_REF]}))
+        .await;
+    let first = replaced_of(
+        &fx.ok("collection.save", json!({"id": id, "refs": [LAMP_REF]}))
+            .await,
+    );
+    let second = replaced_of(
+        &fx.ok("collection.save", json!({"id": id, "refs": [CRANE_REF]}))
+            .await,
+    );
+    let before = fx.file().unwrap();
+    let mut rx = follow(&fx).await;
+    let restored = fx.ok("trash.restore", json!({"entry_id": first})).await;
+    assert_eq!(restored["path"], FILE, "{restored}");
+    assert_eq!(fx.file().unwrap(), before, "nothing swapped");
+    assert_eq!(
+        trash_ids(&fx).await,
+        std::slice::from_ref(&second),
+        "no copy"
+    );
+    let event = &collection_events(&mut rx, 1).await[0];
+    assert_eq!(*event, json!({"kind": "collection", "id": id}));
     fx.shutdown().await;
 }
