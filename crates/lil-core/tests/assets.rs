@@ -6005,3 +6005,151 @@ async fn mark_status_and_signoff_reach_workspace() {
     assert!(changes.iter().any(|c| c == "version_sealed"), "{changes:?}");
     fx.shutdown().await;
 }
+
+/// Review M-2: a first write that fails publishes nothing, and the next import of that asset,
+/// which is its first manifest write, publishes `created` first.
+#[tokio::test] // spec: ARCH-044, ARCH-032
+async fn a_failed_import_announces_nothing_and_the_next_one_announces_created() {
+    let fp = lil_core::store::FailPoints::none();
+    let fx = Fx::build_with(|_| {}, |_| Arc::new(SystemProbe), fp.clone());
+    let (mut rx, topic) = kite_and_workspace(&fx).await;
+    // The first commit fails after its outputs moved, before the manifest is written.
+    let armed = std::sync::atomic::AtomicBool::new(true);
+    fp.on(
+        "store.after_output",
+        Box::new(move || {
+            if armed.swap(false, Ordering::SeqCst) {
+                return Err(std::io::Error::other("a failure before the manifest"));
+            }
+            Ok(())
+        }),
+    );
+    let source = fx.outside("kite.png", b"kite one");
+    fx.err(
+        "asset.import",
+        json!({"project": "sketchbook", "asset_id": KITE, "type": "image",
+               "files": [source.to_string_lossy()], "mode": "copy"}),
+    )
+    .await;
+    assert!(
+        !manifest_file(&fx.ws, KITE).exists(),
+        "the failed import wrote no manifest"
+    );
+    // Everything from here on is the second import's: the failed one published nothing
+    // before it (`events_through` collects from the subscription's start).
+    fx.import(KITE, &[("kite_two.png", b"kite two")]).await;
+    let events = events_through(&mut rx, "candidate_run").await;
+    assert_eq!(kinds_on(&events, &topic), ["created", "candidate_run"]);
+    assert_eq!(
+        assert_each_announced(&events, &topic),
+        ["created", "candidate_run"]
+    );
+    fx.shutdown().await;
+}
+
+/// Review M-2: a copy import and a link import of the same new asset, run at once, give it
+/// exactly one `created`, before its other events; for several assets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)] // spec: ARCH-044, ARCH-032
+async fn concurrent_copy_and_link_imports_create_each_asset_once() {
+    const ASSETS: usize = 8;
+    let fx = Arc::new(Fx::new());
+    let ids: Vec<String> = (0..ASSETS).map(|n| format!("prop_race_{n}")).collect();
+    let topic = |id: &str| format!("asset:lil://{}/sketchbook/{id}", fx.ws_id());
+    let mut topics: Vec<String> = ids.iter().map(|id| topic(id)).collect();
+    topics.push("workspace".to_string());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
+    fx.events.attach(12, tx);
+    fx.events.subscribe(12, &topics, &Default::default()).await;
+
+    let mut calls = Vec::new();
+    for id in &ids {
+        let (copy_fx, copy_id) = (fx.clone(), id.clone());
+        calls.push(tokio::spawn(async move {
+            let name = format!("{copy_id}.png");
+            copy_fx
+                .import(&copy_id, &[(name.as_str(), &b"copied"[..])])
+                .await;
+        }));
+        let (link_fx, link_id) = (fx.clone(), id.clone());
+        calls.push(tokio::spawn(async move {
+            let source = link_fx.outside(&format!("{link_id}_ext.png"), b"linked");
+            link_fx
+                .ok(
+                    "asset.import",
+                    json!({"project": "sketchbook", "asset_id": link_id, "type": "image",
+                           "files": [source.to_string_lossy()], "mode": "link_external"}),
+                )
+                .await;
+        }));
+    }
+    for call in calls {
+        call.await.expect("both imports succeed");
+    }
+
+    // Every call has returned, so every event is queued: read until each asset's
+    // `candidate_run` and `manifest` are announced (30 s at most, a failure deadline only).
+    let announced = |events: &[(String, Value)], id: &str, change: &str| {
+        events.iter().any(|(t, d)| {
+            t == "workspace"
+                && d == &json!({"kind": "asset_changed", "project": "sketchbook",
+                                "asset_id": id, "change": change})
+        })
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut events: Vec<(String, Value)> = Vec::new();
+    while !ids
+        .iter()
+        .all(|id| announced(&events, id, "candidate_run") && announced(&events, id, "manifest"))
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "not every import was announced: {events:#?}"
+        );
+        while let Ok(line) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            let t = v["params"]["topic"].as_str().unwrap().to_string();
+            events.push((t, v["params"]["data"].clone()));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    for id in &ids {
+        let on = kinds_on(&events, &topic(id));
+        assert_eq!(
+            on.first().map(String::as_str),
+            Some("created"),
+            "{id}: {on:?}"
+        );
+        assert_eq!(
+            on.iter().filter(|k| *k == "created").count(),
+            1,
+            "{id}: {on:?}"
+        );
+        let mut sorted = on.clone();
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            ["candidate_run", "created", "manifest"],
+            "{id}: {on:?}"
+        );
+        // Each of them is announced right after itself.
+        for (i, (t, d)) in events.iter().enumerate() {
+            if *t == topic(id) {
+                let change = d["kind"].as_str().unwrap();
+                assert_eq!(
+                    events.get(i + 1),
+                    Some(&(
+                        "workspace".to_string(),
+                        json!({"kind": "asset_changed", "project": "sketchbook",
+                               "asset_id": id, "change": change})
+                    )),
+                    "{id}: {events:#?}"
+                );
+            }
+        }
+    }
+    let Ok(fx) = Arc::try_unwrap(fx) else {
+        panic!("the fixture is still shared");
+    };
+    fx.shutdown().await;
+}

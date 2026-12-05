@@ -52,10 +52,13 @@
 //!   event's `kind`, whatever kind it is (a later plan's too). The announcement carries nothing
 //!   else: a reader re-reads. It is published in the same hold of the bus lock, right after the
 //!   asset's event, so a client that follows both topics gets the asset's event first and the
-//!   announcement next, with nothing between them. An event whose data has no string `kind`
-//!   (`test.publish` can put anything on a topic), an event on any other topic, an `asset:`
-//!   topic that isn't `lil://<workspace id>/<project>/<asset_id>`, a snapshot and a
-//!   `resync_required` are not announced.
+//!   announcement next, with nothing between them. There are two exceptions. While the
+//!   client's subscription to the asset's topic still waits for its snapshot, the
+//!   announcement comes at once and the asset's event only after the snapshot. And when the
+//!   queue overflows between the two, `resync_required` events come between them. An event
+//!   whose data has no string `kind` (`test.publish` can put anything on a topic), an event on
+//!   any other topic, an `asset:` topic that isn't `lil://<workspace id>/<project>/<asset_id>`,
+//!   a snapshot and a `resync_required` are not announced.
 //! - **`created`** (ARCH-044; Appendix J "Events"). An asset's first manifest write publishes
 //!   `{kind: "created"}` on the asset's topic before any other event of that write, so a new
 //!   asset is announced on `workspace` like any other change (`change: "created"`). Its
@@ -1754,5 +1757,54 @@ mod tests {
         }
         assert_eq!(bus.queued(1), 0);
         assert!(!bus.knows("workspace"));
+    }
+
+    /// Review M-1: an asset's event and its announcement are queued under one hold of the bus
+    /// lock, so a publisher on another thread never gets between them.
+    #[tokio::test] // spec: ARCH-032
+    async fn concurrent_publishers_keep_each_pair_back_to_back() {
+        const THREADS: usize = 4;
+        const EACH: usize = 120;
+        // Every pair stays queued: no forwarder takes them, and the queue never overflows.
+        const _: () = assert!(2 * THREADS * EACH <= CLIENT_QUEUE);
+        let (_clock, bus) = bus();
+        let topic = |t: usize| format!("asset:lil://0123456789abcdef/sketchbook/prop_{t}");
+        let mut topics: Vec<String> = (0..THREADS).map(topic).collect();
+        topics.push("workspace".to_string());
+        bus.subscribe(1, &topics, &cursors(&[])).await;
+
+        let start = std::sync::Barrier::new(THREADS);
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let (bus, start, topic) = (&bus, &start, topic(t));
+                s.spawn(move || {
+                    start.wait();
+                    for n in 0..EACH {
+                        bus.publish(&topic, json!({"kind": "mark", "n": n}));
+                    }
+                });
+            }
+        });
+
+        let queued = bus.queued_events(1);
+        assert_eq!(queued.len(), 2 * THREADS * EACH);
+        for pair in queued.chunks(2) {
+            let (own, mirror) = (&pair[0], &pair[1]);
+            let asset_id = own
+                .topic
+                .rsplit('/')
+                .next()
+                .filter(|_| own.topic.starts_with("asset:"))
+                .unwrap_or_else(|| panic!("an asset's event first, not {own:?}"));
+            assert_eq!(
+                (mirror.topic.as_str(), &mirror.data),
+                (
+                    "workspace",
+                    &json!({"kind": "asset_changed", "project": "sketchbook",
+                            "asset_id": asset_id, "change": "mark"})
+                ),
+                "{own:?} is followed by its own announcement"
+            );
+        }
     }
 }
