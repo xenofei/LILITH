@@ -6052,7 +6052,7 @@ async fn a_failed_import_announces_nothing_and_the_next_one_announces_created() 
 
 /// Review M-2: a copy import and a link import of the same new asset, run at once, give it
 /// exactly one `created`, before its other events; for several assets. This doesn't force the
-/// two manifest writes to race (in practice neither re-applies its edit), so it can't catch a
+/// two manifest writes to race (in this test neither re-applies its edit), so it can't catch a
 /// flag that a re-applied edit fails to clear; the `…_loses_the_first_manifest_write_…` tests
 /// do.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)] // spec: ARCH-044, ARCH-032
