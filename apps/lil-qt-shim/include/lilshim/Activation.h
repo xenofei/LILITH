@@ -22,7 +22,8 @@ LILSHIM_EXPORT void activate(QWindow *w, bool takeFocus);
 LILSHIM_EXPORT bool isModuleLoaded(const QString &dll);
 
 // The command line that shows `path` selected in Explorer, or empty when `path` isn't an absolute
-// path of an existing file whose suffix is .zip or .json (any case): a diagnostics bundle, in the
+// path of an existing file whose suffix is .zip or .json (any case) and whose name holds no colon
+// (an alternate data stream is not a file): a diagnostics bundle, in the
 // core's folder or where you saved it, or a Library resource file (APP-078).
 LILSHIM_EXPORT QString explorerSelectArgument(const QString &path);
 
