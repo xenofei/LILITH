@@ -24,6 +24,7 @@ pub mod money_text;
 pub mod preview_feed;
 pub mod runtime;
 pub mod setup_bridge;
+pub mod thumb_client;
 
 #[cxx_qt::bridge]
 pub mod ffi {

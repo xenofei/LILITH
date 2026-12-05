@@ -45,6 +45,9 @@
 //!
 //! Home's Qt-free part: [`away`] (what "While you were away" lists, APP-111), served to QML with
 //! the app's state by `ShellState`.
+//!
+//! The panels' thumbnails: [`thumbs`] (the process's one thumbnail client, APP-038), served to
+//! QML by the bridge's `Thumbs` singleton.
 
 #[cfg(feature = "qt")]
 extern crate cxx_qt_lib;
@@ -73,6 +76,7 @@ pub mod setup;
 pub mod shortcuts;
 pub mod single_instance;
 pub mod throttle;
+pub mod thumbs;
 pub mod topics;
 
 pub use args::{

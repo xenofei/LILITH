@@ -120,6 +120,11 @@ Window {
         }
     }
 
+    // Thumbnails (Task 11): the core serves its default workspace, so another one forgets every
+    // thumbnail held (P4c-R31). Thumbs.core is set at start.
+    readonly property string _thumbsWorkspace: core && core.workspace ? String(core.workspace.id) : ""
+    on_ThumbsWorkspaceChanged: Thumbs.reset()
+
     // --- Open requests (Task 19) ---
     // The shim the window is activated through: LilShim, or a test's fake.
     property var shim: LilShim
@@ -337,6 +342,7 @@ Window {
 
     Component.onCompleted: {
         LilShim.applyPalette(Theme.palette)
+        Thumbs.core = core
         for (const panel of Panels.all)
             createDock(panel.id)
         openedCard = docks.home.content.openedCard
@@ -358,6 +364,8 @@ Window {
             _openRequests.unsubscribe()
         for (const subscription of _eventLogSubscriptions)
             subscription.unsubscribe()
+        if (Thumbs.core === core)
+            Thumbs.core = null
         for (const id in docks) {
             if (docks[id])
                 docks[id].deleteDockWidgetLater()

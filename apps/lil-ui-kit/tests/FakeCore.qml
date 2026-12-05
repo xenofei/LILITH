@@ -10,6 +10,7 @@
 //                           the same, through the bridge's event step (previews), as Core's are
 //   jobsListAnswer(args, jobs, lanes)
 //                           `jobs.list`'s answer, as the real core gives it, over the live `jobs`
+//   answerThumbs(views)     answers the open `app/thumbs.request` calls, as the real core does
 // As Core does, a tool call's pending confirmation keeps the request open (unless the caller
 // cancels it), and an answer to it on the `confirmations` topic resends the call once with its
 // retry token (recorded in `resends`, answered again with respond(id, ...)) or settles it with
@@ -142,6 +143,33 @@ QtObject {
         return {status: "ok", artifacts: [], summary_text: "",
                 structured: {jobs: listed.slice(at, at + size), next_cursor: more ? "c" + (at + size) : null,
                              lanes: lanes || []}}
+    }
+
+    // Answers every open `app/thumbs.request` whose items `views` all names, as the real core
+    // does (Appendix H "Thumbnails"): each item is views[path] ({state, sha256?, media_kind?,
+    // file?}) at the request's px, round(tier × scale) at most 2048, or large_px. Returns how
+    // many requests it answered.
+    function answerThumbs(views) {
+        let answered = 0
+        for (const c of calls) {
+            if (c.kind !== "appCall" || c.name !== "app/thumbs.request" || !(c.id in _open))
+                continue
+            const items = c.args.items || []
+            if (!items.every(i => i.path in views))
+                continue
+            const px = c.args.large_px || Math.min(2048, Math.round(c.args.tier * (c.args.scale || 1)))
+            const thumbs = items.map(i => {
+                const v = views[i.path]
+                const view = {path: i.path, sha256: v.sha256 || null, media_kind: v.media_kind || "image",
+                              renderer: v.state === "icon" ? "icon@1" : "image@1", state: v.state, px: px}
+                if (v.file)
+                    view.file = v.file
+                return view
+            })
+            respond(c.id, {status: "ok", thumbs: thumbs})
+            answered++
+        }
+        return answered
     }
 
     function respond(id, outcome) {

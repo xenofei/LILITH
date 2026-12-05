@@ -1,6 +1,7 @@
 #include "lil_qt/src/qt/core_link.h"
 
 #include "lil_qt/src/qt/json_list_model.cxxqt.h"
+#include "lil_qt/src/qt/thumb_client.cxxqt.h"
 
 #include <QtCore/QMetaMethod>
 #include <QtCore/QTimer>
@@ -118,6 +119,11 @@ bool bindLogModel(const CoreLink &link, const EventLogModel &model, const QVaria
     return link.bind(&model, core);
 }
 
+bool bindThumbs(const CoreLink &link, const Thumbs &thumbs, const QVariant &core)
+{
+    return link.bind(&thumbs, core);
+}
+
 bool coreBound(const CoreLink &link)
 {
     return link.core() != nullptr;
@@ -126,6 +132,11 @@ bool coreBound(const CoreLink &link)
 QString coreCall(const CoreLink &link, const QString &tool, const QString &argsJson)
 {
     return invoke(link.core(), "call", {tool, argsJson}).toString();
+}
+
+QString coreAppCall(const CoreLink &link, const QString &method, const QString &paramsJson)
+{
+    return invoke(link.core(), "appCall", {method, paramsJson}).toString();
 }
 
 void coreCancel(const CoreLink &link, const QString &id)
@@ -154,6 +165,13 @@ void retryLater(const JsonListModel &model, std::uint32_t ms, std::uint64_t gene
     auto *target = const_cast<JsonListModel *>(&model);
     // The model is the timer's context: once it is gone, the timer never fires.
     QTimer::singleShot(int(ms), target, [target, generation] { target->coreRetryDue(generation); });
+}
+
+void thumbsLater(const Thumbs &thumbs, std::uint32_t ms, std::uint64_t generation)
+{
+    auto *target = const_cast<Thumbs *>(&thumbs);
+    // The singleton is the timer's context: once it is gone, the timer never fires.
+    QTimer::singleShot(int(ms), target, [target, generation] { target->coreTimerDue(generation); });
 }
 
 } // namespace lil_qt
