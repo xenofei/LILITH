@@ -71,7 +71,8 @@ QString explorerSelectArgument(const QString &path)
     const QString suffix = info.suffix();
     const bool shown = suffix.compare(QLatin1String("zip"), Qt::CaseInsensitive) == 0
                        || suffix.compare(QLatin1String("json"), Qt::CaseInsensitive) == 0;
-    if (!info.isAbsolute() || !info.isFile() || !shown)
+    // A colon in the file name is an alternate data stream (`host.txt:stream.json`), not a file.
+    if (!info.isAbsolute() || !info.isFile() || !shown || info.fileName().contains(QLatin1Char(':')))
         return {};
     return QStringLiteral("/select,\"%1\"").arg(QDir::toNativeSeparators(info.absoluteFilePath()));
 }

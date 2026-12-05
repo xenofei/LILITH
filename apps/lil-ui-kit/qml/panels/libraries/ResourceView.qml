@@ -29,7 +29,13 @@ Item {
     readonly property int lineChars: 2000
     readonly property int maxLines: 5000
 
-    readonly property string nameText: row ? Words.shown(core, detail ? detail.resource.name : row.name, 200) : ""
+    // The name, or the id when the name is blank, so it never reads as nothing.
+    readonly property string nameText: {
+        if (!row)
+            return ""
+        const name = detail ? detail.resource.name : row.name
+        return Words.shown(core, typeof name === "string" && name.trim() !== "" ? name : row.id, 200)
+    }
     readonly property string scopeText: !row ? "" : row.scope === "workspace" ? "Workspace" : row.scope === "personal" ? "Personal"
                                                     : Words.shown(core, row.scope, 40)
     // The data as it is shown.
@@ -80,32 +86,63 @@ Item {
         return false
     }
 
+    // A row's key: its scope, kind and id.
+    function key(r) {
+        return r ? r.scope + "/" + r.kind + "/" + r.id : ""
+    }
+
     function startRename() {
         nameField.text = detail ? detail.resource.name : row.name
+        _editingKey = key(row)
         _editing = true
         nameField.selectAll()
         nameField.forceActiveFocus(Qt.TabFocusReason)
     }
 
+    // Whether the name field or its buttons have the keyboard.
+    function renameHasFocus() {
+        return nameField.activeFocus || saveNameButton.activeFocus || cancelNameButton.activeFocus
+    }
+
+    // The rename is over. The keyboard goes back to Rename only if it was in the rename: in the field
+    // or its buttons, or nowhere since the name was sent from there (the field waits disabled while
+    // the call is out). Anywhere else, it stays.
     function endRename() {
+        const window = root.Window.window
+        const nowhere = !window || !window.activeFocusItem || window.activeFocusItem === window.contentItem
+        const back = renameHasFocus() || (_sentFromRename && nowhere)
         _editing = false
-        renameButton.forceActiveFocus(Qt.TabFocusReason)
+        _sentFromRename = false
+        if (back)
+            renameButton.forceActiveFocus(Qt.TabFocusReason)
     }
 
     // A change of workspace: the rename ends, nothing is sent, and the keyboard stays where it is.
     function cancelRename() {
         _editing = false
+        _sentFromRename = false
     }
 
+    // Only while a rename is open: a hidden field sends nothing.
     function submitName() {
-        if (saveNameButton.enabled)
-            renameAsked(nameField.text.trim())
+        if (!_editing || !saveNameButton.enabled)
+            return
+        _sentFromRename = renameHasFocus()
+        renameAsked(nameField.text.trim())
     }
 
     property bool _editing: false
+    // The resource the rename is for (key(row)).
+    property string _editingKey
+    // The name was sent from the field or its buttons.
+    property bool _sentFromRename: false
 
-    // A new selection ends a rename that wasn't sent.
-    onRowChanged: _editing = false
+    // A rename ends when its resource goes (another selected, or none), not when the list is read
+    // again and the row comes back as a new object for the same resource: what was typed stays.
+    onRowChanged: {
+        if (_editing && key(row) !== _editingKey)
+            cancelRename()
+    }
 
     Accessible.role: Accessible.Pane
     Accessible.name: row ? "Resource " + nameText : "No resource chosen"

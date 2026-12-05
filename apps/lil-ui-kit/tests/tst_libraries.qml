@@ -721,8 +721,214 @@ TestCase {
         verify(TestFiles.write(dir + "/sea.txt", "x"))
         const argument = LilShim.explorerSelectArgument(dir + "/sea.json")
         verify(argument.startsWith('/select,"') && argument.endsWith('sea.json"'), argument)
-        for (const refused of [dir + "/missing.json", dir + "/sea.txt", "sea.json", dir])
+        // An alternate data stream whose stream name ends .json is not a .json file.
+        verify(TestFiles.write(dir + "/host.txt", "x"))
+        verify(TestFiles.write(dir + "/host.txt:stream.json", "{}"), "an alternate data stream")
+        for (const refused of [dir + "/missing.json", dir + "/sea.txt", "sea.json", dir, dir + "/host.txt:stream.json"])
             compare(LilShim.explorerSelectArgument(refused), "", refused)
+    }
+
+    function test_refresh_keeps_a_rename() { // spec: APP-078, ARCH-032
+        const core = makeCore()
+        const host = shownWith(core, [swatchWs, palette])
+        const panel = host.panel
+        selectRow(core, host, 0)
+        press(panel.view.renameButton)
+        tryVerify(() => panel.view.nameField.activeFocus, 5000)
+        keyClick(Qt.Key_End)
+        keyClick(Qt.Key_X)
+        // Another resource saved elsewhere: the list is read again, with new rows for the same ones.
+        core.emit("resources", "event", {kind: "saved", resource_kind: "palette", id: "dusk", scope: "personal",
+                                         updated: "2026-12-02T08:01:00Z"})
+        answer(core, "resource.list", listAnswer([Object.assign({}, swatchWs), Object.assign({}, palette)]))
+        tryVerify(() => panel.fresh, 5000)
+        wait(100)
+        verify(panel.view.editing, "the rename stays open")
+        compare(panel.view.nameField.text, "Sea glassx", "with what was typed")
+        verify(panel.view.nameField.activeFocus, "and the keyboard")
+        // The core away and back: the same.
+        core.applyState({connection: "connecting"})
+        core.applyState({connection: "ready"})
+        answer(core, "resource.list", listAnswer([Object.assign({}, swatchWs), Object.assign({}, palette)]))
+        answer(core, "resource.get", getAnswer(swatchWs, seaData))
+        tryVerify(() => panel.fresh && panel.detail !== null, 5000)
+        verify(panel.view.editing, "the rename stays open after a reconnect")
+        compare(panel.view.nameField.text, "Sea glassx")
+    }
+
+    function test_no_rename_open_sends_nothing() { // spec: APP-078
+        const core = makeCore()
+        const host = shownWith(core, [swatchWs])
+        const panel = host.panel
+        selectRow(core, host, 0)
+        press(panel.view.renameButton)
+        tryVerify(() => panel.view.nameField.activeFocus, 5000)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !panel.view.editing, 5000)
+        const reads = calls(core, "resource.get").length
+        panel.view.nameField.text = "Another name"
+        panel.view.submitName()
+        wait(200)
+        compare(calls(core, "resource.get").length, reads, "no rename is open: nothing is read")
+        compare(calls(core, "resource.save").length, 0, "nothing is saved")
+    }
+
+    function test_save_answered_after_a_switch() { // spec: APP-078, APP-082
+        const core = makeCore()
+        const host = shownWith(core, [swatchWs])
+        const panel = host.panel
+        const said = []
+        panel.announced.connect(t => said.push(t))
+        selectRow(core, host, 0)
+        press(panel.view.renameButton)
+        tryVerify(() => panel.view.nameField.activeFocus, 5000)
+        keyClick(Qt.Key_End)
+        keyClick(Qt.Key_2)
+        keyClick(Qt.Key_Return)
+        answer(core, "resource.get", getAnswer(swatchWs, seaData))
+        const save = nextCall(core, "resource.save")
+        // The switch before the answer; the new workspace has a resource with the same key.
+        core.workspace = {id: "ws2", path: "D:/art/other"}
+        const otherSea = row("swatch", "sea", "Other sea", "workspace")
+        answer(core, "resource.list", listAnswer([otherSea]))
+        tryVerify(() => panel.fresh, 5000)
+        selectRow(core, host, 0)
+        compare(panel.view.nameText, "Other sea")
+        host.outside.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => host.outside.activeFocus, 5000)
+        const lists = calls(core, "resource.list").length
+        answered[save.id] = true
+        verify(core.respond(save.id, saveAnswer(swatchWs, "Sea glass2", seaData)))
+        wait(1500)
+        compare(panel.view.nameText, "Other sea", "the new workspace's resource stays")
+        compare(said.filter(t => t.indexOf("Renamed") === 0), [], "nothing is said")
+        verify(host.outside.activeFocus, "the keyboard stays where it is")
+        compare(calls(core, "resource.list").length, lists, "no list read")
+        verify(!panel.busy)
+    }
+
+    function test_save_answered_after_moving_on() { // spec: APP-078, APP-156
+        const core = makeCore()
+        const host = shownWith(core, [swatchWs, swatchSand])
+        const panel = host.panel
+        selectRow(core, host, 0)
+        press(panel.view.renameButton)
+        tryVerify(() => panel.view.nameField.activeFocus, 5000)
+        keyClick(Qt.Key_End)
+        keyClick(Qt.Key_2)
+        keyClick(Qt.Key_Return)
+        answer(core, "resource.get", getAnswer(swatchWs, seaData))
+        const save = nextCall(core, "resource.save")
+        // The user goes on to the next row while the save is out.
+        panel.resourceList.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => panel.resourceList.activeFocus, 5000)
+        keyClick(Qt.Key_Down)
+        tryVerify(() => panel.selected && panel.selected.id === "sand", 5000)
+        answer(core, "resource.get", getAnswer(swatchSand, seaData))
+        answered[save.id] = true
+        verify(core.respond(save.id, saveAnswer(swatchWs, "Sea glass2", seaData)))
+        tryVerify(() => !panel.busy, 5000)
+        wait(200)
+        verify(panel.resourceList.activeFocus, "the keyboard stays on the list")
+        compare(panel.selected.id, "sand")
+    }
+
+    function test_switch_drops_the_old_workspace_rows() { // spec: APP-078
+        const core = makeCore()
+        const host = shownWith(core, [swatchWs, swatchSand, swatchMine])
+        const panel = host.panel
+        selectRow(core, host, 0)
+        core.workspace = {id: "ws2", path: "D:/art/other"}
+        // Before the new workspace's list answers: only personal rows, so nothing of the old one can
+        // be chosen or written.
+        compare(panel.kindRows.map(r => r.scope + "/" + r.id), ["personal/sea"])
+        compare(panel.resources.filter(r => r.scope === "workspace").length, 0)
+        compare(panel.resourceList.count, 1)
+        compare(panel.selected, null)
+        verify(!panel.view.deleteButton.enabled && !panel.view.renameButton.enabled)
+        compare(calls(core, "resource.delete").length + calls(core, "resource.save").length, 0)
+    }
+
+    function test_switch_takes_the_keyboard_off_what_goes() { // spec: APP-078, APP-156
+        const core = makeCore()
+        const host = shownWith(core, [swatchWs])
+        const panel = host.panel
+        selectRow(core, host, 0)
+        panel.view.renameButton.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => panel.view.renameButton.activeFocus, 5000)
+        core.workspace = {id: "ws2", path: "D:/art/other"}
+        verify(listHasFocus(panel), "the keyboard goes to the list")
+    }
+
+    function test_deleted_elsewhere_ends_what_is_open() { // spec: APP-078, APP-082, APP-156
+        const core = makeCore()
+        const host = shownWith(core, [swatchWs, swatchSand, palette])
+        const panel = host.panel
+        // The question open about it: it closes, sending nothing, and the keyboard goes to the list.
+        selectRow(core, host, 0)
+        press(panel.view.deleteButton)
+        tryVerify(() => panel.deleteDialog.opened, 5000)
+        core.emit("resources", "event", {kind: "deleted", resource_kind: "swatch", id: "sea", scope: "workspace",
+                                         entry_id: "te_8899aabbccddeeff"})
+        tryVerify(() => !panel.deleteDialog.visible, 5000, "the question closes")
+        compare(calls(core, "resource.delete").length, 0, "nothing was sent")
+        verify(listHasFocus(panel), "the keyboard goes to the list")
+        answer(core, "resource.list", listAnswer([swatchSand, palette]))
+        tryVerify(() => panel.fresh, 5000)
+        // A rename open: it ends, and the keyboard goes to the list.
+        selectRow(core, host, 0)
+        press(panel.view.renameButton)
+        tryVerify(() => panel.view.nameField.activeFocus, 5000)
+        core.emit("resources", "event", {kind: "deleted", resource_kind: "swatch", id: "sand", scope: "workspace",
+                                         entry_id: "te_8899aabbccddee00"})
+        verify(!panel.view.editing, "the rename ends")
+        verify(listHasFocus(panel), "the keyboard goes to the list")
+        answer(core, "resource.list", listAnswer([swatchWs, palette]))
+        tryVerify(() => panel.fresh, 5000)
+        // Gone in a read of the list, with the keyboard on Delete: to the list too.
+        selectRow(core, host, 0)
+        panel.view.deleteButton.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => panel.view.deleteButton.activeFocus, 5000)
+        core.emit("resources", "resync_required", null)
+        answer(core, "resource.list", listAnswer([palette]))
+        tryVerify(() => panel.selected === null, 5000)
+        verify(listHasFocus(panel), "the keyboard goes to the list")
+    }
+
+    function test_home_and_end() { // spec: APP-078, APP-156
+        const core = makeCore()
+        const host = shownWith(core, [swatchSand, swatchWs, swatchMine, palette])
+        const panel = host.panel
+        panel.resourceList.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => panel.resourceList.activeFocus, 5000)
+        keyClick(Qt.Key_End)
+        tryVerify(() => panel.resourceList.currentIndex === 2, 5000, "End: the last row")
+        compare(panel.selected.scope, "personal")
+        keyClick(Qt.Key_Home)
+        tryVerify(() => panel.resourceList.currentIndex === 0, 5000, "Home: the first row")
+        compare(panel.selected.id, "sand")
+        panel.kindList.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => panel.kindList.activeFocus, 5000)
+        keyClick(Qt.Key_End)
+        tryVerify(() => panel.selectedKind === "workflow", 5000, "End: the last kind")
+        keyClick(Qt.Key_Home)
+        tryVerify(() => panel.selectedKind === "swatch", 5000, "Home: the first kind")
+    }
+
+    function test_a_blank_name_reads_as_its_id() { // spec: APP-078, APP-156
+        const core = makeCore()
+        const blank = row("swatch", "blank", "  ", "workspace")
+        const host = shownWith(core, [blank])
+        const panel = host.panel
+        const item = panel.resourceList.itemAtIndex(0)
+        verify(item.Accessible.name.indexOf("blank, Workspace, updated ") === 0, item.Accessible.name)
+        selectRow(core, host, 0)
+        compare(panel.view.nameText, "blank")
+        press(panel.view.deleteButton)
+        tryVerify(() => panel.deleteDialog.opened, 5000)
+        compare(panel.deleteQuestion.text, "Move \u201cblank\u201d to the trash?")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !panel.deleteDialog.visible, 5000)
     }
 
     function test_a11y() { // spec: APP-156

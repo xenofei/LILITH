@@ -23,8 +23,12 @@
 //   core builds it from the file's own content). When Explorer can't, the panel says so.
 // - A rename sends `data` back as JavaScript has read it, so it refuses, in words, data holding an
 //   integer past 2^53, which would come back changed; the data view says such numbers are rounded.
-// - A change of workspace closes Delete's question and ends a rename, sending nothing, and a delete
-//   or a rename under way sends nothing to a workspace other than the one it began in.
+// - A change of workspace closes Delete's question and ends a rename, sending nothing, drops the old
+//   workspace's rows at once, and a delete or a rename under way sends and changes nothing for a
+//   workspace other than the one it began in.
+// - A new read of the list keeps an open rename while its resource is still there; a resource that
+//   goes (deleted elsewhere, or missing from the read) closes its question and ends its rename.
+// - A blank name is shown and read out as the id.
 // Writes need the core (`requiresCore`). Names, kinds, ids and data are untrusted: they go through
 // Core.shownText and are drawn as plain text.
 pragma ComponentBehavior: Bound
@@ -158,8 +162,10 @@ Rectangle {
         return {kind: row.kind, id: row.id, scope: row.scope}
     }
 
+    // The name in quotes, or the id when the name is blank, so it never reads as nothing.
     function shownName(row) {
-        return "“" + Words.shown(core, row.name, 120) + "”"
+        const name = typeof row.name === "string" && row.name.trim() !== "" ? row.name : row.id
+        return "“" + Words.shown(core, name, 120) + "”"
     }
 
     function scopeWord(scope) {
@@ -186,10 +192,22 @@ Rectangle {
         if (selected) {
             const still = resources.find(r => key(r) === key(selected)) || null
             if (!still)
-                select(null)
+                loseSelection()
             else
                 selected = still
         }
+    }
+
+    // The selected resource is gone (deleted elsewhere, or missing from a new read of the list): its
+    // question closes and its rename ends, sending nothing, and if the keyboard was in the panel it
+    // goes to the list rather than staying on something hidden.
+    function loseSelection() {
+        const refocus = holdsFocus()
+        if (deleteDialog.visible && key(_deleting) === key(selected))
+            deleteDialog.close()
+        select(null)
+        if (refocus)
+            focusList()
     }
 
     function chooseKind(kind) {
@@ -239,12 +257,15 @@ Rectangle {
             return
         busy = true
         panelBanner.close()
+        // A switch before either answer: it changes nothing after it.
+        const turn = _workspaceTurn
         const failed = e => {
             root.busy = false
+            if (turn !== root._workspaceTurn)
+                return
             panelBanner.kind = "danger"
             panelBanner.show(root.shownName(row) + " wasn't renamed: " + root.errorWords(e))
         }
-        const turn = _workspaceTurn
         CoreCall.call(core, "resource.get", target(row), {
             owner: root,
             ok: r => {
@@ -265,6 +286,9 @@ Rectangle {
                     owner: root,
                     ok: saved => {
                         root.busy = false
+                        // Answered after a switch: nothing here is about the new workspace.
+                        if (turn !== root._workspaceTurn)
+                            return
                         resourceView.endRename()
                         if (root.key(row) === root.key(root.selected))
                             root.detail = {resource: saved.structured.resource, path: saved.structured.path,
@@ -411,7 +435,7 @@ Rectangle {
             listRead.request()
             if (root.sameResource(root.selected, data.resource_kind, data.id, data.scope)) {
                 if (data.kind === "deleted")
-                    root.select(null)
+                    root.loseSelection()
                 else if (!root.busy)
                     root.readDetail()
             }
@@ -439,13 +463,15 @@ Rectangle {
         }
         function onWorkspaceChanged() {
             root._workspaceTurn++
-            // What was open for the old workspace ends, sending nothing. If the keyboard was in it, it
-            // goes to the list rather than staying on something hidden.
-            const ended = deleteDialog.visible || resourceView.editing
-            const refocus = ended && root.holdsFocus()
+            // What was open for the old workspace ends, sending nothing. If the keyboard was in the
+            // panel, it goes to the list rather than staying on something hidden.
+            const refocus = root.holdsFocus()
             if (deleteDialog.visible)
                 deleteDialog.close()
             resourceView.cancelRename()
+            // The old workspace's rows go at once, so none can be chosen, renamed or deleted before
+            // the new list answers; personal ones belong to no workspace and stay.
+            root.resources = root.resources.filter(r => r.scope !== "workspace")
             if (!root.shown)
                 return
             root.select(null)
@@ -559,6 +585,17 @@ Rectangle {
             onCurrentIndexChanged: {
                 if (!_placing && currentIndex >= 0 && currentIndex < root.kinds.length)
                     root.chooseKind(root.kinds[currentIndex].kind)
+            }
+
+            // Home and End: the first and the last kind.
+            Keys.onPressed: event => {
+                if (event.key === Qt.Key_Home && count > 0)
+                    currentIndex = 0
+                else if (event.key === Qt.Key_End && count > 0)
+                    currentIndex = count - 1
+                else
+                    return
+                event.accepted = true
             }
 
             delegate: Rectangle {

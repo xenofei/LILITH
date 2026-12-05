@@ -63,6 +63,17 @@ ListView {
             selected(rows[currentIndex])
     }
 
+    // Home and End: the first and the last row.
+    Keys.onPressed: event => {
+        if (event.key === Qt.Key_Home && count > 0)
+            currentIndex = 0
+        else if (event.key === Qt.Key_End && count > 0)
+            currentIndex = count - 1
+        else
+            return
+        event.accepted = true
+    }
+
     QQC.ScrollBar.vertical: QQC.ScrollBar {}
 
     header: Item {
@@ -89,7 +100,10 @@ ListView {
 
         required property var modelData
         required property int index
-        readonly property string nameText: Words.shown(root.core, modelData.name, 200)
+        // The name, or the id when the name is blank, so the row never reads as nothing.
+        readonly property string nameText: Words.shown(root.core, typeof modelData.name === "string"
+                                                                   && modelData.name.trim() !== "" ? modelData.name
+                                                                                                   : modelData.id, 200)
         readonly property string scopeText: root.scopeWord(modelData.scope)
         readonly property string updatedText: Words.when(root.core, modelData.updated)
         // The row shows the day only, so nothing is cut at the panel's usual width; its name and the
