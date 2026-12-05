@@ -104,9 +104,14 @@ Item {
         return nameField.activeFocus || saveNameButton.activeFocus || cancelNameButton.activeFocus
     }
 
-    // The rename is over. The keyboard goes back to Rename only if it was in the rename: in the field
-    // or its buttons, or nowhere since the name was sent from there (the field waits disabled while
-    // the call is out). Anywhere else, it stays.
+    // The rename is over. The keyboard goes back to Rename only if it was in the rename; anywhere else
+    // (the list, another panel) it stays. While the call is out the field is disabled and the active
+    // focus leaves it: to the dock's Loader (a focus scope) in the shell, to the window's root item in
+    // a bare test window. When the answer comes, the panel's `busy = false` enables the field again
+    // before this runs and the field takes its focus back, in both settings, so renameHasFocus() is
+    // what decides. The "nowhere" branch is only a fallback for a field that didn't take it back: in
+    // the dock it can't act (the Loader holds the keyboard, so it is never nowhere), and in the test
+    // window it isn't what acts either (the tests pass without it).
     function endRename() {
         const window = root.Window.window
         const nowhere = !window || !window.activeFocusItem || window.activeFocusItem === window.contentItem

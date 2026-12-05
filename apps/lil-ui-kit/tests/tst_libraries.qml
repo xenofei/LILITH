@@ -296,6 +296,7 @@ TestCase {
         const save = answer(core, "resource.save", saveAnswer(swatchWs, "Tidepool", newer))
         compare(save.args, {kind: "swatch", id: "sea", name: "Tidepool", data: newer, scope: "workspace"})
         tryVerify(() => !panel.view.editing, 5000, "the rename ends")
+        verify(panel.view.renameButton.activeFocus, "the keyboard goes back to Rename")
         compare(panel.view.nameText, "Tidepool")
         verify(said.indexOf("Renamed to \u201cTidepool\u201d.") >= 0, said.join(" | "))
         compare(calls(core, "resource.save").length, 1)
@@ -721,7 +722,8 @@ TestCase {
         verify(TestFiles.write(dir + "/sea.txt", "x"))
         const argument = LilShim.explorerSelectArgument(dir + "/sea.json")
         verify(argument.startsWith('/select,"') && argument.endsWith('sea.json"'), argument)
-        // An alternate data stream whose stream name ends .json is not a .json file.
+        // An alternate data stream whose stream name ends .json is not a .json file. (This needs a temp
+        // folder on a file system with streams, such as NTFS; FAT and exFAT have none.)
         verify(TestFiles.write(dir + "/host.txt", "x"))
         verify(TestFiles.write(dir + "/host.txt:stream.json", "{}"), "an alternate data stream")
         for (const refused of [dir + "/missing.json", dir + "/sea.txt", "sea.json", dir, dir + "/host.txt:stream.json"])
@@ -893,6 +895,64 @@ TestCase {
         answer(core, "resource.list", listAnswer([palette]))
         tryVerify(() => panel.selected === null, 5000)
         verify(listHasFocus(panel), "the keyboard goes to the list")
+    }
+
+    function test_a_read_out_at_a_switch_is_not_applied() { // spec: APP-078, APP-082
+        const core = makeCore()
+        const host = shownWith(core, [swatchWs, swatchMine])
+        const panel = host.panel
+        // A read of the list starts, and the workspace changes before it answers.
+        core.emit("resources", "event", {kind: "saved", resource_kind: "palette", id: "dusk", scope: "personal",
+                                         updated: "2026-12-02T08:01:00Z"})
+        const old = nextCall(core, "resource.list")
+        core.workspace = {id: "ws2", path: "D:/art/other"}
+        // It answers with the old workspace's rows: they don't come back, and the list isn't fresh.
+        answered[old.id] = true
+        verify(core.respond(old.id, listAnswer([swatchWs, swatchMine])))
+        wait(100)
+        compare(panel.kindRows.map(r => r.scope + "/" + r.id), ["personal/sea"], "the old read's rows stay out")
+        verify(!panel.fresh, "still reading for the new workspace")
+        panel.resourceList.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => panel.resourceList.activeFocus, 5000)
+        keyClick(Qt.Key_End)
+        tryVerify(() => panel.selected !== null, 5000)
+        compare(panel.selected.scope, "personal", "nothing of the old workspace can be chosen")
+        // The new workspace's read is the one applied.
+        const otherSea = row("swatch", "sea", "Other sea", "workspace")
+        answer(core, "resource.list", listAnswer([otherSea, swatchMine]))
+        tryVerify(() => panel.fresh, 5000)
+        compare(panel.kindRows.map(r => r.name), ["Other sea", "Sea glass (mine)"])
+    }
+
+    function test_keyboard_moves_only_off_what_goes() { // spec: APP-078, APP-156
+        const core = makeCore()
+        const host = shownWith(core, [swatchWs, swatchSand])
+        const panel = host.panel
+        // A switch with the keyboard on the kinds list: it stays there.
+        selectRow(core, host, 0)
+        panel.kindList.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => panel.kindList.activeFocus, 5000)
+        core.workspace = {id: "ws2", path: "D:/art/other"}
+        verify(panel.kindList.activeFocus, "a switch leaves the kinds list its keyboard")
+        answer(core, "resource.list", listAnswer([swatchWs, swatchSand]))
+        tryVerify(() => panel.fresh, 5000)
+        // The selected resource deleted elsewhere, the keyboard on the kinds list: it stays there.
+        selectRow(core, host, 0)
+        panel.kindList.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => panel.kindList.activeFocus, 5000)
+        core.emit("resources", "event", {kind: "deleted", resource_kind: "swatch", id: "sea", scope: "workspace",
+                                         entry_id: "te_8899aabbccddeeff"})
+        compare(panel.selected, null)
+        verify(panel.kindList.activeFocus, "a deleted resource leaves the kinds list its keyboard")
+        answer(core, "resource.list", listAnswer([swatchSand]))
+        tryVerify(() => panel.fresh, 5000)
+        // The keyboard on Rename, which goes with the resource: to the list.
+        selectRow(core, host, 0)
+        panel.view.renameButton.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => panel.view.renameButton.activeFocus, 5000)
+        core.emit("resources", "event", {kind: "deleted", resource_kind: "swatch", id: "sand", scope: "workspace",
+                                         entry_id: "te_8899aabbccddee00"})
+        verify(listHasFocus(panel), "off Rename, to the list")
     }
 
     function test_home_and_end() { // spec: APP-078, APP-156

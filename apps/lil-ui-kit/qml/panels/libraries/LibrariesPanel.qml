@@ -199,10 +199,10 @@ Rectangle {
     }
 
     // The selected resource is gone (deleted elsewhere, or missing from a new read of the list): its
-    // question closes and its rename ends, sending nothing, and if the keyboard was in the panel it
-    // goes to the list rather than staying on something hidden.
+    // question closes and its rename ends, sending nothing, and if the keyboard was on what goes with
+    // it, it goes to the list rather than staying on something hidden.
     function loseSelection() {
-        const refocus = holdsFocus()
+        const refocus = focusOnWhatGoes()
         if (deleteDialog.visible && key(_deleting) === key(selected))
             deleteDialog.close()
         select(null)
@@ -362,11 +362,15 @@ Rectangle {
             kindList.forceActiveFocus(Qt.TabFocusReason)
     }
 
-    // Whether the keyboard focus is in the panel or in its delete question.
-    function holdsFocus() {
+    // Whether the keyboard is on something that goes with the selected resource: the detail column
+    // (the rename field and its buttons, Rename, Delete, Show in Explorer, the data) or the delete
+    // question. The lists and "Read again" stay, and so does the keyboard on them.
+    function focusOnWhatGoes() {
         for (let item = root.Window.activeFocusItem; item; item = item.parent) {
-            if (item === root || item === deleteDialog.contentItem)
+            if (item === resourceView || item === deleteDialog.contentItem)
                 return true
+            if (item === root)
+                return false
         }
         return false
     }
@@ -442,6 +446,10 @@ Rectangle {
         }
         onReloading: root.reloading = true
         onAnswered: (structured, current) => {
+            // A read that began before a change of workspace (see onWorkspaceChanged) holds the old
+            // workspace's rows: not applied, and the read that follows it is.
+            if (!current)
+                return
             root.reloading = false
             root.applyList(structured)
         }
@@ -463,15 +471,19 @@ Rectangle {
         }
         function onWorkspaceChanged() {
             root._workspaceTurn++
-            // What was open for the old workspace ends, sending nothing. If the keyboard was in the
-            // panel, it goes to the list rather than staying on something hidden.
-            const refocus = root.holdsFocus()
+            // What was open for the old workspace ends, sending nothing. If the keyboard was on what
+            // goes with the selection, it goes to the list rather than staying on something hidden.
+            const refocus = root.focusOnWhatGoes()
             if (deleteDialog.visible)
                 deleteDialog.close()
             resourceView.cancelRename()
             // The old workspace's rows go at once, so none can be chosen, renamed or deleted before
             // the new list answers; personal ones belong to no workspace and stay.
             root.resources = root.resources.filter(r => r.scope !== "workspace")
+            // A list read still out began for the old workspace: its answer comes as not current, is
+            // not applied, and ToolRead reads again (ToolRead's own mark for a state changed under
+            // an open read). The detail read needs nothing: select(null) cancels it.
+            listRead.eventApplied()
             if (!root.shown)
                 return
             root.select(null)
