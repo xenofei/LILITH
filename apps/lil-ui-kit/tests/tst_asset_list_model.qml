@@ -748,35 +748,67 @@ TestCase {
         compare(seen[3].row, {a2: 1, a3: -1, a4: 2, a5: 3})
     }
 
-    // Round 3, L-2: visibleRange is clamped to the rows held when it is called: a huge `last`
-    // tells the rows held, no more, and rows that come later are out of view until it is called
-    // again.
-    function test_visible_range_is_clamped_to_the_rows_held() {
+    // Round 3, L-2 (round 4): a huge range is no hang: only the rows held are told and ask.
+    function test_a_huge_visible_range_asks_only_for_rows_held() {
         const thumbsCore = createTemporaryObject(fakeComponent, tc)
         Thumbs.core = thumbsCore
-        const all = assets(250)
-        const s = loaded(all)
-        const core = s.core, model = s.model
+        const s = loaded(assets(250))
+        const model = s.model
         const changes = spy(model, "dataChanged")
-        model.visibleRange(0, 1000000, 256, 100)
+        model.visibleRange(0, 2147483647, 256, 100)
         tryVerify(() => changes.count > 0)
         wait(50)
         let last = -1
         for (const args of changes.signalArguments)
             last = Math.max(last, args[1].row)
         compare(last, 199, "the rows held are told, no more")
+        const view = createTemporaryObject(viewComponent, tc, {model: model})
+        compare(view.count, 200)
+        tryVerify(() => thumbPaths(thumbsCore).length === 200, 2000)
+        compare(thumbPaths(thumbsCore), shownPaths(0, 199))
+    }
+
+    // The display paths of a`first`..a`last`, sorted as thumbPaths() sorts.
+    function shownPaths(first, last) {
+        const paths = []
+        for (let i = first; i <= last; ++i)
+            paths.push("projects/p/assets/a" + i + "/a" + i + ".png")
+        return paths.sort()
+    }
+
+    // Round 4: the range is kept as given: the rows of a first page that lands after the call ask
+    // their thumbnails, with no second call.
+    function test_rows_that_land_after_visible_range_ask_their_thumbnails() {
+        const thumbsCore = createTemporaryObject(fakeComponent, tc)
+        Thumbs.core = thumbsCore
+        const core = createTemporaryObject(fakeComponent, tc)
+        const model = createTemporaryObject(modelComponent, tc, {core: core, source: "project:p"})
+        model.visibleRange(0, 19, 256, 100)
+        const view = createTemporaryObject(viewComponent, tc, {model: model})
+        tryVerify(() => core.calls.length === 1)
+        answer(core, 0, assets(250))
+        compare(view.count, 200)
+        tryVerify(() => thumbPaths(thumbsCore).length === 20, 2000, "the rows in the range given ask")
+        wait(100)
+        compare(thumbPaths(thumbsCore), shownPaths(0, 19))
+    }
+
+    // Round 4: the same for rows appended by fetchMore inside the range given.
+    function test_a_row_appended_inside_the_range_asks_its_thumbnail() {
+        const thumbsCore = createTemporaryObject(fakeComponent, tc)
+        Thumbs.core = thumbsCore
+        const all = assets(250)
+        const s = loaded(all)
+        const core = s.core, model = s.model
+        model.visibleRange(195, 204, 256, 100)
+        const view = createTemporaryObject(viewComponent, tc, {model: model})
+        tryVerify(() => thumbPaths(thumbsCore).length === 5, 2000)
         model.fetchMore(model.index(-1, 0))
         answer(core, 1, all)
-        compare(model.rowCount(), 250)
-        const view = createTemporaryObject(viewComponent, tc, {model: model})
         compare(view.count, 250)
-        const late = () => thumbPaths(thumbsCore).filter(p => Number(p.split("/")[3].slice(1)) >= 200)
-        tryVerify(() => thumbPaths(thumbsCore).length > 0, 2000)
+        tryVerify(() => thumbPaths(thumbsCore).length === 10, 2000, "a200 to a204 ask theirs")
         wait(100)
-        compare(late(), [], "rows that came after the call are out of view")
-        // Called again, they are in view.
-        model.visibleRange(0, 1000000, 256, 100)
-        tryVerify(() => late().length === 50, 2000)
+        compare(thumbPaths(thumbsCore), shownPaths(195, 204))
     }
 
     // Round 3, L-3: a page refused with `retry: never` isn't asked again by the timer; `ready`

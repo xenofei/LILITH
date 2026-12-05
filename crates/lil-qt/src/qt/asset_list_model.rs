@@ -23,8 +23,8 @@
 //!   ref; inside a removal batch, in `rowsAboutToBeRemoved` and `rowsRemoved`, the row the asset
 //!   has as the rows stand then, the runs before already removed) and
 //!   `visibleRange(first, last, tier, scalePct)` (the rows in view and the thumbnail tier and
-//!   scale their tiles use, clamped to the rows held when it is called, so call it again when
-//!   rows come; rows outside it ask for no thumbnail; rows that come into view, or all of them
+//!   scale their tiles use, kept as given: rows that come later inside it ask theirs, and every
+//!   walk of it stops at the rows held; rows outside it ask for no thumbnail; rows that come into view, or all of them
 //!   when the size changes, are told their `thumb` changed in the next frame).
 //! - **Roles:** [`ROLES`]: every one a string, a number, a bool or (`tags`) a list of strings;
 //!   `thumb` is the thumbnail value of `Thumbs.request` (`thumb_client::want_variant`), a map,
@@ -49,8 +49,10 @@
 //! - Becoming `ready` asks a failed page again at once, the wait starting over; otherwise, while
 //!   nothing is loaded, it asks the first page again (as `JsonListModel` does). A loaded model
 //!   never reloads on `ready`.
-//! - The rows a load's swap replaced are dropped on a thread of their own from
-//!   [`DROP_ELSEWHERE_ROWS`] rows on, in place below that.
+//! - The rows a load's swap replaced, a load given up for a newer one, and the whole list a
+//!   change of `core`, `source`, `filtersJson` or `sortJson` replaces are dropped on a thread of
+//!   their own from [`DROP_ELSEWHERE_ROWS`] rows on, in place below that. The model's own
+//!   destruction drops its list in place.
 //! - When the model goes, its requests out are cancelled and its topics left.
 
 use core::pin::Pin;
@@ -82,8 +84,8 @@ pub const FRAME_MS: u64 = 16;
 /// The first wait before a failed page is asked again, and the longest.
 pub const RETRY_FIRST_MS: u64 = 1000;
 pub const RETRY_MAX_MS: u64 = 30_000;
-/// From this many rows on, the rows a load's swap replaced are dropped on a thread of their own,
-/// not the GUI thread; fewer are dropped in place.
+/// From this many rows on, rows let go of (a swap's, a load given up, a list replaced) are
+/// dropped on a thread of their own, not the GUI thread; fewer are dropped in place.
 pub const DROP_ELSEWHERE_ROWS: usize = 2000;
 /// `Qt::UserRole`: the first role.
 const USER_ROLE: i32 = 0x0100;
@@ -443,6 +445,7 @@ impl qobject::AssetListModel {
         // SAFETY: the reset is begun and ended around the change, on the GUI thread.
         unsafe { self.as_mut().begin_reset_model() };
         let view_end = self.view_end;
+        let old = self.as_mut().rust_mut().list.take();
         self.as_mut().rust_mut().list = match (source, filters, sort) {
             (Some(s), Some(filters), Some(sort)) => {
                 let mut list = AssetList::new(s, filters, sort);
@@ -452,6 +455,7 @@ impl qobject::AssetListModel {
             _ => None,
         };
         unsafe { self.as_mut().end_reset_model() };
+        retire(old.map(AssetList::into_retired));
         {
             let mut rust = self.as_mut().rust_mut();
             rust.facets_seen = None;
@@ -498,10 +502,12 @@ impl qobject::AssetListModel {
         let Some(ask) = self
             .as_mut()
             .list_mut()
-            .map(|list| list.start(now, Some(anchor.as_str())))
+            .map(|list| (list.start(now, Some(anchor.as_str())), list.take_dropped()))
         else {
             return;
         };
+        let (ask, dropped) = ask;
+        retire(dropped);
         self.send_page(ask);
     }
 
@@ -678,8 +684,9 @@ impl qobject::AssetListModel {
             .as_mut()
             .list_mut()
             .filter(|list| list.reload_due(now))
-            .map(|list| list.start(now, Some(anchor.as_str())));
-        if let Some(ask) = reload {
+            .map(|list| (list.start(now, Some(anchor.as_str())), list.take_dropped()));
+        if let Some((ask, dropped)) = reload {
+            retire(dropped);
             self.as_mut().send_page(ask);
         }
         let rereads = self
@@ -978,11 +985,11 @@ impl qobject::AssetListModel {
             (Ok(tier), Ok(scale_pct)) if tier > 0 => Some(ThumbSize::Tier { tier, scale_pct }),
             _ => None,
         };
-        // Clamped to the rows held first: no row past the end is in view.
-        let len = self.list.as_ref().map_or(0, AssetList::len);
-        let first = usize::try_from(first).unwrap_or(0).min(len);
+        // Kept as given, so rows that come later in it are in view; every walk of it is bounded
+        // by the rows held.
+        let first = usize::try_from(first).unwrap_or(0);
         let range = match usize::try_from(last) {
-            Ok(last) if last >= first && first < len => first..last.min(len - 1) + 1,
+            Ok(last) if last >= first => first..last.saturating_add(1),
             _ => first..first,
         };
         if range == self.range && size == self.size {
@@ -992,6 +999,8 @@ impl qobject::AssetListModel {
         // (it asks now), in the next frame.
         let resized = size != self.size;
         let old = self.range.clone();
+        let len = self.list.as_ref().map_or(0, AssetList::len);
+        let held = range.start.min(len)..range.end.min(len);
         {
             let mut rust = self.as_mut().rust_mut();
             rust.range = range.clone();
@@ -1001,7 +1010,7 @@ impl qobject::AssetListModel {
                 list.set_view_end(Some(range.end));
             }
             rust.thumb_rows
-                .extend(range.filter(|i| resized || !old.contains(i)));
+                .extend(held.filter(|i| resized || !old.contains(i)));
         }
         if !self.thumb_rows.is_empty() {
             self.schedule(FRAME_MS);
@@ -1145,8 +1154,8 @@ impl qobject::AssetListModel {
     }
 }
 
-/// Drops the rows a load's swap replaced: many on a thread of their own, so the GUI thread
-/// doesn't free them; fewer in place.
+/// Drops rows let go of (a swap's, a load given up, a whole list at `restart`): many on a thread
+/// of their own, so the GUI thread doesn't free them; fewer in place.
 fn retire(retired: Option<Retired>) {
     let Some(retired) = retired else {
         return;

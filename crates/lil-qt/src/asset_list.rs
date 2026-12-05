@@ -534,13 +534,14 @@ pub struct Change {
     pub failed: bool,
 }
 
-/// The rows a swap replaced, and their index ([`AssetList::commit`]): dropping 50,000 rows takes
-/// milliseconds, so the bridge drops many on another thread.
+/// Rows let go of, and their index: what a swap replaced ([`AssetList::commit`]), a load given
+/// up ([`AssetList::take_dropped`]) or a whole list ([`AssetList::into_retired`]). Dropping
+/// 50,000 rows takes milliseconds, so the bridge drops many on another thread.
 #[derive(Debug)]
 pub struct Retired {
     rows: Vec<Box<Row>>,
     /// Held only to be dropped with the rows.
-    _by_key: HashMap<String, usize>,
+    _maps: Vec<HashMap<String, usize>>,
 }
 
 impl Retired {
@@ -605,6 +606,9 @@ struct Load {
     facets: Option<Value>,
     /// The assets trashed since it started: left out at the swap, whatever its pages say.
     gone: HashSet<String>,
+    /// Display files that kept their path and changed their hash, found as its pages came in:
+    /// forgotten at the swap ([`AssetList::take_forgets`]).
+    forgets: Vec<String>,
 }
 
 impl Load {
@@ -658,6 +662,8 @@ pub struct AssetList {
     /// Appended pages in a row that added no row.
     empty_pages: u32,
     staged: Option<Staged>,
+    /// A load given up for a newer one, for [`AssetList::take_dropped`].
+    dropped: Option<Retired>,
     reload_wanted: bool,
     last_load_ms: Option<u64>,
     /// The serial when a `snapshot` or `resync_required` came, until a later load swaps in.
@@ -697,6 +703,14 @@ fn reload_ok(last: Option<u64>, now_ms: u64, min: u64) -> bool {
 }
 
 /// The asset key a ref names, `lil://<ws>/<project>/<asset_id>[@version][#…]`.
+/// A display file that kept its path and changed its hash, from `old` to `new`.
+fn changed_in_place(old: &Row, new: &Row) -> bool {
+    old.display_path == new.display_path
+        && !old.display_sha256.is_empty()
+        && !new.display_sha256.is_empty()
+        && old.display_sha256 != new.display_sha256
+}
+
 fn key_of_ref(r: &str) -> Option<String> {
     let rest = r.strip_prefix(lil_schema::SCHEME)?;
     let rest = rest.split(['@', '#']).next()?;
@@ -728,6 +742,7 @@ impl AssetList {
             done: false,
             empty_pages: 0,
             staged: None,
+            dropped: None,
             reload_wanted: false,
             last_load_ms: None,
             stale_mark: None,
@@ -932,6 +947,7 @@ impl AssetList {
         let max_pages = held.div_ceil(page).max(1) + usize::from(anchor_shown);
         // The rows in view stay listed, as far as the rows shown reach.
         let min_pages = self.view_end.map_or(0, |end| end.min(held).div_ceil(page));
+        let old = self.load.take();
         self.load = Some(Load {
             serial0: self.serial + 1,
             rows: Vec::new(),
@@ -946,7 +962,14 @@ impl AssetList {
             total: 0,
             facets: None,
             gone: HashSet::new(),
+            forgets: Vec::new(),
         });
+        if let Some(old) = old {
+            self.dropped = Some(Retired {
+                rows: old.rows,
+                _maps: vec![old.by_key],
+            });
+        }
         self.failed = None;
         self.reload_wanted = false;
         self.last_load_ms = Some(now_ms);
@@ -1115,6 +1138,15 @@ impl AssetList {
         let before = load.rows.len();
         for row in page.rows {
             if !load.by_key.contains_key(&row.key) {
+                // Compared with the row shown now, not at the swap: a row re-read between this
+                // page and the swap is compared with its hash of this moment. A path forgotten
+                // once too often is harmless, and a re-read that changes the hash forgets it
+                // itself (`replace`).
+                if let Some(&i) = self.by_key.get(&row.key)
+                    && changed_in_place(&self.rows[i], &row)
+                {
+                    load.forgets.push(row.display_path.clone());
+                }
                 load.by_key.insert(row.key.clone(), load.rows.len());
                 load.rows.push(row);
             }
@@ -1174,6 +1206,28 @@ impl AssetList {
         change
     }
 
+    /// The rows of a load that [`AssetList::start`] gave up for a newer one, for the caller to
+    /// drop where it likes. Call it after `start`.
+    pub fn take_dropped(&mut self) -> Option<Retired> {
+        self.dropped.take()
+    }
+
+    /// The list's rows, and those of a load under way, for the caller to drop where it likes; the
+    /// rest of the list is dropped here.
+    pub fn into_retired(mut self) -> Retired {
+        let mut rows = std::mem::take(&mut self.rows);
+        let mut maps = vec![std::mem::take(&mut self.by_key)];
+        if let Some(load) = self.load.take() {
+            rows.extend(load.rows);
+            maps.push(load.by_key);
+        }
+        if let Some(dropped) = self.dropped.take() {
+            rows.extend(dropped.rows);
+            maps.extend(dropped._maps);
+        }
+        Retired { rows, _maps: maps }
+    }
+
     /// Applies what [`AssetList::add_page`] staged (a load's swap, or an appended page), then,
     /// once nothing is out, re-reads what events named meanwhile. Call it after every `add_page`.
     /// A swap hands back the rows it replaced, for the caller to drop where it likes.
@@ -1208,19 +1262,8 @@ impl AssetList {
 
     /// A finished load replaces the rows shown, which it hands back.
     fn swap_in(&mut self, mut load: Load) -> Retired {
-        // A display file that keeps its path and changes its hash, by the rows that share a key.
-        for r in &load.rows {
-            let Some(old) = self.by_key.get(&r.key).map(|&i| &self.rows[i]) else {
-                continue;
-            };
-            if old.display_path == r.display_path
-                && !old.display_sha256.is_empty()
-                && !r.display_sha256.is_empty()
-                && old.display_sha256 != r.display_sha256
-            {
-                self.forgets.push(r.display_path.clone());
-            }
-        }
+        // The display files changed in place, found as the pages came in.
+        self.forgets.append(&mut load.forgets);
         // An asset trashed since the load started may be in a page computed before.
         if !load.gone.is_empty() {
             let first = load
@@ -1240,7 +1283,7 @@ impl AssetList {
         }
         let retired = Retired {
             rows: std::mem::replace(&mut self.rows, load.rows),
-            _by_key: std::mem::replace(&mut self.by_key, load.by_key),
+            _maps: vec![std::mem::replace(&mut self.by_key, load.by_key)],
         };
         self.committed = true;
         self.cursor = load.cursor;
@@ -1270,11 +1313,7 @@ impl AssetList {
         if !row.updated.is_empty() && !old.updated.is_empty() && row.updated < old.updated {
             return false;
         }
-        if old.display_path == row.display_path
-            && !old.display_sha256.is_empty()
-            && !row.display_sha256.is_empty()
-            && old.display_sha256 != row.display_sha256
-        {
+        if changed_in_place(old, &row) {
             self.forgets.push(row.display_path.clone());
         }
         self.rows[i] = row;
@@ -1974,6 +2013,7 @@ mod tests {
         for n in [5000usize, 50_000] {
             let server = named("r", 0..n);
             let (mut swap, mut first, mut spread) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut in_place, mut elsewhere) = (Vec::new(), Vec::new());
             for _ in 0..5 {
                 let mut list = AssetList::new(Source::Project("p".into()), json!({}), Value::Null);
                 let ask = list.start(0, None);
@@ -2013,12 +2053,35 @@ mod tests {
                 flush(&mut list);
                 spread.push(started.elapsed());
                 assert_eq!(list.len(), n - 1001);
+                // A change of sort: the old list goes and a new one is made, as `restart` does;
+                // dropped in place, or its rows handed to a thread of their own.
+                drop(list);
+                let (doomed, mut other) = (
+                    held(Source::Project("p".into()), n),
+                    held(Source::Project("p".into()), n),
+                );
+                let started = Instant::now();
+                drop(doomed);
+                let fresh = AssetList::new(Source::Project("p".into()), json!({}), Value::Null);
+                in_place.push(started.elapsed());
+                drop(fresh);
+                let started = Instant::now();
+                let retired = std::mem::replace(
+                    &mut other,
+                    AssetList::new(Source::Project("p".into()), json!({}), Value::Null),
+                )
+                .into_retired();
+                let dropper = std::thread::spawn(move || drop(retired));
+                elsewhere.push(started.elapsed());
+                dropper.join().expect("dropped");
             }
             eprintln!(
-                "TIMING {n} rows: reload's last page + swap {:?}; one removal at row 0 {:?}; 1,000 spread removals {:?}",
+                "TIMING {n} rows: reload's last page + swap {:?}; one removal at row 0 {:?}; 1,000 spread removals {:?}; a change of sort, dropped in place {:?}, handed to a thread {:?}",
                 median(swap),
                 median(first),
-                median(spread)
+                median(spread),
+                median(in_place),
+                median(elsewhere)
             );
         }
     }
@@ -3172,6 +3235,50 @@ mod tests {
 
     fn row_path(id: &str) -> String {
         format!("projects/p/assets/{id}/x.png")
+    }
+
+    /// Round 4: a reload finds a display file changed in place as its pages come in, and forgets
+    /// it at the swap; a load given up forgets nothing.
+    #[test]
+    fn a_hash_changed_in_the_first_of_two_pages_is_forgotten_at_the_swap() {
+        let mut list = held(Source::Project("p".into()), 300);
+        let mut first = named("r", 0..200);
+        first[5]["display"]["sha256"] = json!("e".repeat(64));
+        let ask = list.start(1000, None);
+        assert!(!land(&mut list, &ask, &page(first.clone(), Some("c200"), 300)).reset);
+        assert!(list.take_forgets().is_empty(), "not before the swap");
+        let ask = list.load_more().expect("the second page");
+        assert!(land(&mut list, &ask, &page(named("r", 200..300), None, 300)).reset);
+        assert_eq!(list.take_forgets(), [row_path("r5")]);
+        // A load given up for a newer one takes what it found with it.
+        let mut again = named("r", 0..200);
+        again[7]["display"]["sha256"] = json!("d".repeat(64));
+        let ask = list.start(3000, None);
+        land(&mut list, &ask, &page(again, Some("c200"), 300));
+        let ask = list.start(5000, None);
+        assert_eq!(list.take_dropped().map(|r| r.len()), Some(200));
+        // As shown now: r5 with the hash its first swap brought.
+        land(&mut list, &ask, &page(first, Some("c200"), 300));
+        let ask = list.load_more().expect("the second page");
+        assert!(land(&mut list, &ask, &page(named("r", 200..300), None, 300)).reset);
+        assert!(
+            list.take_forgets().is_empty(),
+            "r7's change went with its load"
+        );
+    }
+
+    /// Round 4: a whole list hands back its rows and those of a load under way.
+    #[test]
+    fn a_whole_list_hands_back_its_rows() {
+        let mut list = held(Source::Project("p".into()), 300);
+        let ask = list.start(1000, None);
+        land(
+            &mut list,
+            &ask,
+            &page(named("r", 0..200), Some("c200"), 300),
+        );
+        assert!(list.take_dropped().is_none(), "no load was given up");
+        assert_eq!(list.into_retired().len(), 500);
     }
 
     #[test]
