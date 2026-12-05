@@ -53,6 +53,14 @@
 //! moved back: its entry merges into `registry/collections.yaml` by id, `trash.restore_conflict`
 //! when its id or name is in use there (nothing is replaced), and `to` doesn't apply
 //! (`params.invalid`).
+//!
+//! **A list a save replaced** (`reason: "collection.save"`; plan 4c, CORE-155, Appendix J) is
+//! the one case where a restore replaces something: it swaps with the entry under its id, which
+//! goes to the trash the same way (reason `collection.save`), and the `workspace` event
+//! `{kind: "collection", id, previous?, replaced_entry_id?}` names that trash entry, so the swap
+//! can itself be undone. A name another entry uses is still `trash.restore_conflict`, `to` is
+//! `params.invalid`, and with no entry under its id any more it is appended as a deleted entry
+//! is.
 
 use std::sync::Arc;
 
@@ -80,7 +88,9 @@ const LIST_DESCRIPTION: &str = "List the entries in the trash, oldest first: eac
 
 const RESTORE_DESCRIPTION: &str = "Move a trash entry back to the path it came from. Nothing \
     is ever replaced: when that path is taken now, the call fails with trash.restore_conflict \
-    and the entry stays in the trash. to restores it under another name in the same folder \
+    and the entry stays in the trash. The one exception is a list a collection.save replaced \
+    (reason collection.save): it swaps back with the entry under its id, which goes to the \
+    trash in turn. to restores it under another name in the same folder \
     instead: for a whole asset a free asset id (its manifest takes that id and a redirect from \
     the old id keeps old refs working), for a resource a free resource id (written inside the \
     file too), otherwise a free file name. Restored files of a sealed version are made \
@@ -374,11 +384,13 @@ async fn restore_workspace(
         .clone();
     let store: &Store = &open.store;
     let who = Writer::of(&ctx.session.caller);
-    // A deleted saved search or collection merges back into its file by id (CORE-155).
+    // A deleted saved search or collection merges back into its file by id, and a replaced
+    // list swaps back (CORE-155).
     if let Ok(record) = store.trash_entry(&args.entry_id).await
-        && record.reason == collections::DELETE_REASON
+        && (record.reason == collections::DELETE_REASON
+            || record.reason == collections::SAVE_REASON)
     {
-        return restore_collection(ctx, &open, args, warnings).await;
+        return restore_collection(ctx, &open, args, &record.reason, warnings).await;
     }
     let Some(to) = args.to.as_deref() else {
         let kind = (store.trash_entry(&args.entry_id).await)
@@ -477,32 +489,46 @@ async fn restore_workspace(
     }
 }
 
-/// The restore of a deleted saved search or collection (`reason: "collection.delete"`;
-/// CORE-155): its entry merges back into `registry/collections.yaml` by id
-/// (`pipeline::collections::restore`; `trash.restore_conflict` when its id or name is in
-/// use). `to` doesn't apply (`params.invalid`). Published on `workspace` as
-/// `{kind: "collection", id}`. A trash entry that can't be removed after the merge is a
-/// warning, not an error (the merge is the commit).
+/// The restore of a deleted saved search or collection (`reason: "collection.delete"`) or of a
+/// list a save replaced (`reason: "collection.save"`; CORE-155): a deleted entry merges back
+/// into `registry/collections.yaml` by id, a replaced list swaps with the entry under its id
+/// (`pipeline::collections::restore`; `trash.restore_conflict` when its name is in use, or a
+/// deleted entry's id). `to` doesn't apply (`params.invalid`). Published on `workspace` as
+/// `{kind: "collection", id, previous?, replaced_entry_id?}` (`previous` and
+/// `replaced_entry_id`: the entry a swap pushed out and its trash entry). A trash entry that
+/// can't be removed after the edit is a warning, not an error (the edit is the commit).
 async fn restore_collection(
     ctx: &CallCtx,
     open: &OpenWorkspace,
     args: &RestoreArgs,
+    reason: &str,
     warnings: &mut Vec<String>,
 ) -> Result<WsPath, Refused> {
     if args.to.is_some() {
+        let what = if reason == collections::SAVE_REASON {
+            "a list a save replaced: it swaps back"
+        } else {
+            "a deleted saved search or collection: it merges back"
+        };
         return Err(params_invalid(format!(
-            "{} is a deleted saved search or collection: it merges back into {} by its id, so \
-             to doesn't apply; leave it out (rename the entry that holds its name first)",
+            "{} is {what} into {} by its id, so to doesn't apply; leave it out (rename the entry \
+             that holds its name first)",
             args.entry_id,
             collections::COLLECTIONS_YAML
         )));
     }
-    let (back, after) = collections::restore(&open.store, &args.entry_id)
+    let restored = collections::restore(&open.store, &args.entry_id)
         .await
         .map_err(|e| Refused::Body(Box::new(e)))?;
-    warnings.extend(after);
-    ctx.events
-        .publish("workspace", json!({"kind": "collection", "id": back.id}));
+    warnings.extend(restored.warnings);
+    let mut event = json!({"kind": "collection", "id": restored.collection.id});
+    if let Some(previous) = &restored.previous {
+        event["previous"] = previous.to_json();
+    }
+    if let Some(entry_id) = &restored.replaced_entry_id {
+        event["replaced_entry_id"] = json!(entry_id);
+    }
+    ctx.events.publish("workspace", event);
     Ok(collections::collections_path())
 }
 

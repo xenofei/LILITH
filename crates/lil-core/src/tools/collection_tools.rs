@@ -4,7 +4,7 @@
 //! | Tool | Effect | Arguments | `structured` result |
 //! |---|---|---|---|
 //! | `collections.list` | read | `{}` | `{collections: [{id, name, kind: "search" \| "collection", builtin?: "quick", rule?, refs?: [{ref, state: "ok" \| "redirected" \| "missing" \| "trashed", to?}]}]}` |
-//! | `collection.save` | write | `{id?, name?, rule? \| refs? \| add?/remove?}` | `{collection}` |
+//! | `collection.save` | write | `{id?, name?, rule? \| refs? \| add?/remove?}` | `{collection, replaced_entry_id?, warnings?}` |
 //! | `collection.delete` | destructive | `{id}` | `{entry_id}` |
 //!
 //! `collection.save` without `id` makes a new entry (a fresh UUID v4) and needs `name` and
@@ -20,9 +20,15 @@
 //! `registry/collections.yaml` (`write`). The deleted entry goes to the trash and comes back with
 //! `trash.restore` (`tools/trash_tools.rs`).
 //!
-//! Every change is published on the topic `workspace` as `{kind: "collection", id, previous?}`
-//! (`previous`: the entry before the change, `{id, name, kind, builtin?, rule? | refs?}`; absent
-//! for a new entry).
+//! **A replaced list** (plan 4c, CORE-155, Appendix J): a save that sets an entry's `refs` or
+//! `rule` to another one puts the stored entry in the trash first (reason `collection.save`),
+//! and the result's `replaced_entry_id` names that trash entry; `trash.restore` of it swaps the
+//! two lists back. `add`, `remove`, a change of name alone and a save that changes nothing make
+//! no trash entry.
+//!
+//! Every change is published on the topic `workspace` as `{kind: "collection", id, previous?,
+//! replaced_entry_id?}` (`previous`: the entry before the change, `{id, name, kind, builtin?,
+//! rule? | refs?}`; absent for a new entry; `replaced_entry_id` as in the result).
 
 use lil_protocol::codes::PARAMS_INVALID;
 use lil_protocol::{EffectClass, ErrorBody};
@@ -51,8 +57,9 @@ const LIST_DESCRIPTION: &str = "List the workspace's saved searches and collecti
 const SAVE_DESCRIPTION: &str = "Save a saved search or a collection. Without id: a new entry, \
     with name and exactly one of rule (assets.query filters without sort, limit, cursor and \
     facets) or refs (<project>/<asset_id> names). With id: change its name, or set its rule or \
-    refs, or add/remove refs of a collection. Names are unique whatever their case. The quick \
-    collection's id is 00000000-0000-0000-0000-000000000000.";
+    refs, or add/remove refs of a collection. Setting another rule or refs puts the old entry in \
+    the trash first (replaced_entry_id; trash.restore of it swaps them back). Names are unique \
+    whatever their case. The quick collection's id is 00000000-0000-0000-0000-000000000000.";
 
 const DELETE_DESCRIPTION: &str = "Delete a saved search or collection by id: it goes to the \
     trash as a one-entry file and comes back with trash.restore. The quick collection is never \
@@ -110,7 +117,11 @@ struct SaveArgs {
 #[derive(Debug, Serialize, JsonSchema)]
 struct SaveResult {
     collection: CollectionView,
-    /// As `collections.list`'s, and why the saved entry's ref states couldn't be read (the save
+    /// The trash entry that holds the list this save replaced (its `refs` or `rule` set to
+    /// another); `trash.restore` of it swaps the two back. Absent when it replaced none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replaced_entry_id: Option<String>,
+    /// As `collections.list`'s, an error the store reported after the save was made, and why the saved entry's ref states couldn't be read (the save
     /// itself was made); absent when none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
@@ -373,7 +384,14 @@ async fn save(ctx: &CallCtx, args: SaveArgs) -> Result<(SaveResult, String), Err
         None => (open.store.ids().uuid(), true),
     };
     let change = |current: Option<&Collection>| apply(&id, &plan, current);
-    let (saved, previous) = collections::save(&open.store, &id, create, &change)
+    // Setting `refs` or `rule` replaces the stored list (CORE-155); `add`/`remove` don't.
+    let sets_body = plan.rule.is_some() || plan.refs.is_some();
+    let collections::Saved {
+        collection: saved,
+        previous,
+        replaced_entry_id,
+        mut warnings,
+    } = collections::save(&open.store, &id, create, sets_body, &change)
         .await
         .map_err(|e| traced(ctx, e))?;
     if previous.as_ref() != Some(&saved) {
@@ -381,11 +399,13 @@ async fn save(ctx: &CallCtx, args: SaveArgs) -> Result<(SaveResult, String), Err
         if let Some(previous) = &previous {
             event["previous"] = previous.to_json();
         }
+        if let Some(entry_id) = &replaced_entry_id {
+            event["replaced_entry_id"] = json!(entry_id);
+        }
         ctx.events.publish("workspace", event);
     }
     // The save is made: its view never turns it into an error (audit M-2).
     let summary = format!("saved {} ({})", saved.name, saved.id);
-    let mut warnings = Vec::new();
     let collection = match Resolver::load(&open.index, &open.store).await {
         Ok(resolver) => match view(&resolver, saved.clone(), &mut warnings).await {
             Ok(view) => view,
@@ -408,6 +428,7 @@ async fn save(ctx: &CallCtx, args: SaveArgs) -> Result<(SaveResult, String), Err
     Ok((
         SaveResult {
             collection,
+            replaced_entry_id,
             warnings,
         },
         summary,

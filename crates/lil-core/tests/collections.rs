@@ -1414,3 +1414,494 @@ async fn an_entry_with_a_null_or_float_deletes_and_restores() {
     );
     fx.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Plan 4c, Task 5: a replaced list goes to the trash and swaps back (CORE-155, Appendix J).
+// ---------------------------------------------------------------------------------------------
+
+const FAIL_REPLACE: &str = "collections.after_replace_payload";
+
+/// Follows the `workspace` topic from now on.
+async fn follow(fx: &Fx) -> tokio::sync::mpsc::Receiver<String> {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    fx.events.attach(9, tx);
+    fx.events
+        .subscribe(9, &["workspace".to_string()], &Default::default())
+        .await;
+    rx
+}
+
+/// The next `n` `collection` events on `rx`.
+async fn collection_events(rx: &mut tokio::sync::mpsc::Receiver<String>, n: usize) -> Vec<Value> {
+    let mut seen = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while seen.len() < n && tokio::time::Instant::now() < deadline {
+        while let Ok(line) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["params"]["data"]["kind"] == "collection" {
+                seen.push(v["params"]["data"].clone());
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(seen.len(), n, "{seen:?}");
+    seen
+}
+
+/// The `replaced_entry_id` of a `collection.save` result or a `collection` event.
+fn replaced_of(v: &Value) -> String {
+    v["replaced_entry_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no replaced_entry_id: {v}"))
+        .to_string()
+}
+
+/// The `collection.save` trash entries, oldest first.
+async fn replace_entries(fx: &Fx) -> Vec<Value> {
+    fx.trash_entries()
+        .await
+        .into_iter()
+        .filter(|e| e["reason"] == "collection.save")
+        .collect()
+}
+
+/// The ids of the trash entries, oldest first.
+async fn trash_ids(fx: &Fx) -> Vec<String> {
+    fx.trash_entries()
+        .await
+        .iter()
+        .map(|e| e["entry_id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The payload of trash entry `entry_id`, as text.
+fn payload_text(fx: &Fx, entry_id: &str) -> String {
+    std::fs::read_to_string(fx.payload_of(entry_id)).unwrap()
+}
+
+/// CORE-155, Appendix J: setting another `refs` puts the stored list in the trash first (reason
+/// `collection.save`, a one-entry payload); the result and the event name that trash entry. A
+/// restore of it swaps the lists under the same id, in the entry's own place, and names the trash
+/// entry of the list it pushed out; a second restore swaps again. The file goes back to each
+/// earlier state byte for byte.
+#[tokio::test] // spec: CORE-155, CORE-037, ARCH-076
+async fn replacing_refs_trashes_the_old_list_and_restore_swaps_it_back() {
+    let fx = Fx::new(|_| {}).await;
+    let mut rx = follow(&fx).await;
+    let id = fx
+        .save_id(json!({"name": "Cranes", "refs": [CRANE_REF]}))
+        .await;
+    fx.save_id(json!({"name": "Images", "rule": {"type": "image"}}))
+        .await;
+    let with_a = fx.file().unwrap();
+
+    let saved = fx
+        .ok("collection.save", json!({"id": id, "refs": [LAMP_REF]}))
+        .await;
+    let first = replaced_of(&saved);
+    assert_eq!(saved["collection"]["id"], id.as_str(), "{saved}");
+    assert_eq!(refs_of(&saved["collection"]), [LAMP_REF]);
+    let with_b = fx.file().unwrap();
+    let entries = fx.trash_entries().await;
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["entry_id"], first.as_str());
+    assert_eq!(entries[0]["reason"], "collection.save");
+    assert_eq!(entries[0]["original_path"], FILE);
+    let held = payload_text(&fx, &first);
+    assert!(
+        held.starts_with("collections:\n  - id: ")
+            && held.contains(&id)
+            && held.contains("Cranes")
+            && held.contains(CRANE_REF)
+            && !held.contains(LAMP_REF),
+        "{held}"
+    );
+
+    // Restored: the old list is back under the same id, where it was, and the new one is in the
+    // trash.
+    let restored = fx.ok("trash.restore", json!({"entry_id": first})).await;
+    assert_eq!(restored["path"], FILE, "{restored}");
+    assert_eq!(
+        fx.file().unwrap(),
+        with_a,
+        "the file as it was before the replace"
+    );
+    let ids = trash_ids(&fx).await;
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    let second = ids[0].clone();
+    assert_ne!(second, first);
+    let held = payload_text(&fx, &second);
+    assert!(
+        held.contains(LAMP_REF) && !held.contains(CRANE_REF),
+        "{held}"
+    );
+    assert_eq!(replace_entries(&fx).await.len(), 1);
+
+    // Restored again: the new list is back.
+    fx.ok("trash.restore", json!({"entry_id": second})).await;
+    assert_eq!(
+        fx.file().unwrap(),
+        with_b,
+        "the file as it was after the replace"
+    );
+    let ids = trash_ids(&fx).await;
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    let third = ids[0].clone();
+    assert!(payload_text(&fx, &third).contains(CRANE_REF));
+    assert_eq!(fx.query_ids(json!({"collection": id})).await, [LAMP]);
+
+    let events = collection_events(&mut rx, 5).await;
+    assert_eq!(events[2]["id"], id.as_str(), "{events:?}");
+    assert_eq!(replaced_of(&events[2]), first);
+    assert_eq!(events[2]["previous"]["refs"], json!([CRANE_REF]));
+    assert_eq!(events[3]["id"], id.as_str(), "{events:?}");
+    assert_eq!(
+        replaced_of(&events[3]),
+        second,
+        "the event names the new entry"
+    );
+    assert_eq!(events[3]["previous"]["refs"], json!([LAMP_REF]));
+    assert_eq!(replaced_of(&events[4]), third);
+    assert_eq!(events[4]["previous"]["refs"], json!([CRANE_REF]));
+    fx.shutdown().await;
+}
+
+/// CORE-155: a saved search's `rule` set to another (or to `refs`) is a replace too; the restore
+/// brings the old rule back, and `assets.query` follows it.
+#[tokio::test] // spec: CORE-155, CORE-037
+async fn replacing_a_rule_trashes_the_old_rule() {
+    let fx = Fx::new(|_| {}).await;
+    let id = fx
+        .save_id(json!({"name": "Props", "rule": {"type": "prop_2d"}}))
+        .await;
+    assert_eq!(fx.query_ids(json!({"collection": id})).await, [LAMP]);
+    let saved = fx
+        .ok(
+            "collection.save",
+            json!({"id": id, "rule": {"type": "image"}}),
+        )
+        .await;
+    let first = replaced_of(&saved);
+    assert_eq!(saved["collection"]["rule"], json!({"type": "image"}));
+    assert_eq!(fx.query_ids(json!({"collection": id})).await, [CRANE]);
+    let held = payload_text(&fx, &first);
+    assert!(
+        held.contains("prop_2d") && !held.contains("image"),
+        "{held}"
+    );
+
+    // A rule set to refs replaces it as well.
+    let saved = fx
+        .ok("collection.save", json!({"id": id, "refs": [LAMP_REF]}))
+        .await;
+    let second = replaced_of(&saved);
+    assert!(payload_text(&fx, &second).contains("type: image"));
+    assert_eq!(replace_entries(&fx).await.len(), 2);
+
+    fx.ok("trash.restore", json!({"entry_id": first})).await;
+    let entry = fx.listed(&id).await.unwrap();
+    assert_eq!(entry["kind"], "search", "{entry}");
+    assert_eq!(entry["name"], "Props", "{entry}");
+    assert_eq!(entry["rule"], json!({"type": "prop_2d"}), "{entry}");
+    assert_eq!(fx.query_ids(json!({"collection": id})).await, [LAMP]);
+    // The trash holds the image rule and the refs, nothing is lost.
+    let entries = replace_entries(&fx).await;
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    let held: Vec<String> = entries
+        .iter()
+        .map(|e| payload_text(&fx, e["entry_id"].as_str().unwrap()))
+        .collect();
+    assert!(held.iter().any(|h| h.contains("type: image")), "{held:?}");
+    assert!(held.iter().any(|h| h.contains(LAMP_REF)), "{held:?}");
+    fx.shutdown().await;
+}
+
+/// P4b-R27, Appendix J: the quick collection's refs are replaced and swapped like any other
+/// entry's, keeping its id, name and `builtin`; before its first save it isn't stored, so setting
+/// its refs then replaces nothing.
+#[tokio::test] // spec: CORE-155, CORE-037
+async fn the_quick_collection_swaps_like_any_other() {
+    let fx = Fx::new(|_| {}).await;
+    let saved = fx
+        .ok("collection.save", json!({"id": QUICK, "refs": [CRANE_REF]}))
+        .await;
+    assert!(saved.get("replaced_entry_id").is_none(), "{saved}");
+    assert!(fx.trash_entries().await.is_empty());
+    let other = fx.save_id(json!({"name": "Other", "refs": []})).await;
+
+    let saved = fx
+        .ok("collection.save", json!({"id": QUICK, "refs": [LAMP_REF]}))
+        .await;
+    let first = replaced_of(&saved);
+    let held = payload_text(&fx, &first);
+    assert!(
+        held.contains(QUICK) && held.contains("builtin: quick") && held.contains(CRANE_REF),
+        "{held}"
+    );
+    let before = fx.file().unwrap();
+
+    fx.ok("trash.restore", json!({"entry_id": first})).await;
+    let list = fx.list().await;
+    assert_eq!(list[0]["id"], QUICK, "listed first: {list:?}");
+    assert_eq!(list[0]["name"], "Quick collection");
+    assert_eq!(list[0]["builtin"], "quick");
+    assert_eq!(refs_of(&list[0]), [CRANE_REF]);
+    assert_eq!(list[1]["id"], other.as_str());
+    let entries = replace_entries(&fx).await;
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let second = entries[0]["entry_id"].as_str().unwrap().to_string();
+    fx.ok("trash.restore", json!({"entry_id": second})).await;
+    assert_eq!(fx.file().unwrap(), before);
+    let e = fx.err("collection.delete", json!({"id": QUICK})).await;
+    assert_eq!(e.code, "params.invalid", "{e:?}");
+    fx.shutdown().await;
+}
+
+/// Appendix J: a name another entry took meanwhile is still `trash.restore_conflict` (case
+/// insensitively): nothing changes and nothing more goes to the trash; once that entry is
+/// renamed, the restore swaps.
+#[tokio::test] // spec: CORE-155, CORE-037
+async fn a_name_taken_meanwhile_is_still_a_restore_conflict() {
+    let fx = Fx::new(|_| {}).await;
+    let id = fx
+        .save_id(json!({"name": "Cranes", "refs": [CRANE_REF]}))
+        .await;
+    let first = replaced_of(
+        &fx.ok(
+            "collection.save",
+            json!({"id": id, "name": "Lamps", "refs": [LAMP_REF]}),
+        )
+        .await,
+    );
+    let other = fx.save_id(json!({"name": "CRANES", "refs": []})).await;
+    let before = fx.file().unwrap();
+    let e = fx.err("trash.restore", json!({"entry_id": first})).await;
+    assert_eq!(e.code, "trash.restore_conflict", "{e:?}");
+    assert!(e.message.contains("already called"), "{e:?}");
+    assert_eq!(fx.file().unwrap(), before, "nothing changed");
+    assert_eq!(
+        trash_ids(&fx).await,
+        std::slice::from_ref(&first),
+        "nothing more in the trash"
+    );
+
+    fx.save(json!({"id": other, "name": "Other"})).await;
+    fx.ok("trash.restore", json!({"entry_id": first})).await;
+    let entry = fx.listed(&id).await.unwrap();
+    assert_eq!(entry["name"], "Cranes", "{entry}");
+    assert_eq!(refs_of(&entry), [CRANE_REF]);
+    let entries = replace_entries(&fx).await;
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    let held = payload_text(&fx, entries[0]["entry_id"].as_str().unwrap());
+    assert!(held.contains("Lamps") && held.contains(LAMP_REF), "{held}");
+    fx.shutdown().await;
+}
+
+/// Appendix J: a failure at `collections.after_replace_payload` leaves the old list live and one
+/// copy in the trash; the retry reuses that copy, so one trash entry is left. A restore's swap
+/// failing there leaves the same, and its retry swaps with one copy too.
+#[tokio::test] // spec: CORE-155, ARCH-058
+async fn a_crash_after_the_replace_payload_leaves_the_old_list_live() {
+    let fx = Fx::new(|_| {}).await;
+    let id = fx
+        .save_id(json!({"name": "Cranes", "refs": [CRANE_REF]}))
+        .await;
+    let fail = Arc::new(AtomicBool::new(true));
+    let seen: Arc<Mutex<Vec<(usize, bool)>>> = Arc::default();
+    {
+        let (fail, seen, ws, id) = (fail.clone(), seen.clone(), fx.ws.clone(), id.clone());
+        fx.failpoints.on(
+            FAIL_REPLACE,
+            Box::new(move || {
+                let copies = walk(&ws.join(".trash"))
+                    .into_iter()
+                    .filter(|p| p.ends_with(format!("collection-{id}.yaml")))
+                    .count();
+                let crane_live = std::fs::read_to_string(ws_file(&ws, FILE))
+                    .unwrap()
+                    .contains(CRANE_REF);
+                seen.lock().unwrap().push((copies, crane_live));
+                if fail.swap(false, Ordering::SeqCst) {
+                    return Err(std::io::Error::other("fail point"));
+                }
+                Ok(())
+            }),
+        );
+    }
+    let e = fx
+        .err("collection.save", json!({"id": id, "refs": [LAMP_REF]}))
+        .await;
+    assert_eq!(e.code, "store.io", "{e:?}");
+    assert_eq!(refs_of(&fx.listed(&id).await.unwrap()), [CRANE_REF]);
+    let ids = trash_ids(&fx).await;
+    assert_eq!(ids.len(), 1, "{ids:?}");
+    let first = ids[0].clone();
+    assert!(payload_text(&fx, &first).contains(CRANE_REF));
+
+    let saved = fx
+        .ok("collection.save", json!({"id": id, "refs": [LAMP_REF]}))
+        .await;
+    assert_eq!(replaced_of(&saved), first, "the copy is reused");
+    assert_eq!(trash_ids(&fx).await, std::slice::from_ref(&first));
+    assert_eq!(refs_of(&fx.listed(&id).await.unwrap()), [LAMP_REF]);
+
+    // The restore's swap fails at the same point.
+    fail.store(true, Ordering::SeqCst);
+    let e = fx.err("trash.restore", json!({"entry_id": first})).await;
+    assert_eq!(e.code, "store.io", "{e:?}");
+    assert_eq!(refs_of(&fx.listed(&id).await.unwrap()), [LAMP_REF]);
+    let ids = trash_ids(&fx).await;
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    let copy = ids.iter().find(|i| **i != first).unwrap().clone();
+    assert!(payload_text(&fx, &copy).contains(LAMP_REF));
+    let mut rx = follow(&fx).await;
+    fx.ok("trash.restore", json!({"entry_id": first})).await;
+    assert_eq!(refs_of(&fx.listed(&id).await.unwrap()), [CRANE_REF]);
+    assert_eq!(
+        trash_ids(&fx).await,
+        std::slice::from_ref(&copy),
+        "one copy"
+    );
+    assert_eq!(replaced_of(&collection_events(&mut rx, 1).await[0]), copy);
+    // At the fail point: the old list live and its copy in the trash, each time.
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(1, true), (1, true), (2, false), (2, false)]
+    );
+    fx.shutdown().await;
+}
+
+/// The edit after the copy refuses an entry changed in the file since it was read (an outside
+/// edit, here at the fail point): `store.hash_conflict`, the file as the outside edit left it,
+/// and the copy out of the trash again; for a save and for a restore's swap.
+#[tokio::test] // spec: CORE-155, ARCH-058
+async fn a_replace_of_an_entry_changed_meanwhile_is_refused() {
+    let fx = Fx::new(|_| {}).await;
+    let id = fx
+        .save_id(json!({"name": "Before", "refs": [CRANE_REF]}))
+        .await;
+    let tamper = Arc::new(AtomicBool::new(true));
+    {
+        let (tamper, ws) = (tamper.clone(), fx.ws.clone());
+        fx.failpoints.on(
+            FAIL_REPLACE,
+            Box::new(move || {
+                if tamper.load(Ordering::SeqCst) {
+                    let path = ws_file(&ws, FILE);
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let text = text
+                        .replace("name: Before", "name: After")
+                        .replace("name: Lamps", "name: Changed");
+                    write_file(&path, text.as_bytes());
+                }
+                Ok(())
+            }),
+        );
+    }
+    let e = fx
+        .err("collection.save", json!({"id": id, "refs": [LAMP_REF]}))
+        .await;
+    assert_eq!(e.code, "store.hash_conflict", "{e:?}");
+    let entry = fx.listed(&id).await.unwrap();
+    assert_eq!(entry["name"], "After", "{entry}");
+    assert_eq!(refs_of(&entry), [CRANE_REF]);
+    assert!(fx.trash_entries().await.is_empty(), "the copy went again");
+
+    tamper.store(false, Ordering::SeqCst);
+    let first = replaced_of(
+        &fx.ok(
+            "collection.save",
+            json!({"id": id, "name": "Lamps", "refs": [LAMP_REF]}),
+        )
+        .await,
+    );
+    tamper.store(true, Ordering::SeqCst);
+    let e = fx.err("trash.restore", json!({"entry_id": first})).await;
+    assert_eq!(e.code, "store.hash_conflict", "{e:?}");
+    let entry = fx.listed(&id).await.unwrap();
+    assert_eq!(entry["name"], "Changed", "{entry}");
+    assert_eq!(refs_of(&entry), [LAMP_REF]);
+    assert_eq!(trash_ids(&fx).await, [first], "only the entry to restore");
+    fx.shutdown().await;
+}
+
+/// Appendix J: `add`, `remove`, a change of name alone and a save that changes nothing make no
+/// trash entry, nor does a replace refused (a name in use, an unknown id).
+#[tokio::test] // spec: CORE-155
+async fn add_remove_rename_and_noop_make_no_trash_entry() {
+    let fx = Fx::new(|_| {}).await;
+    let coll = fx
+        .save_id(json!({"name": "Cranes", "refs": [CRANE_REF]}))
+        .await;
+    let search = fx
+        .save_id(json!({"name": "Props", "rule": {"type": "prop_2d"}}))
+        .await;
+    for args in [
+        json!({"id": coll, "add": [LAMP_REF]}),
+        json!({"id": coll, "remove": [CRANE_REF]}),
+        json!({"id": coll, "name": "Lamps"}),
+        json!({"id": coll, "refs": [LAMP_REF]}),
+        json!({"id": coll, "name": "Lamps 2", "refs": [LAMP_REF]}),
+        json!({"id": QUICK, "add": [CRANE_REF]}),
+        json!({"id": QUICK, "remove": [CRANE_REF]}),
+        json!({"id": search, "name": "Flat props"}),
+        json!({"id": search, "rule": {"type": "prop_2d"}}),
+        json!({"id": search, "name": "Flat props 2", "rule": {"type": "prop_2d"}}),
+    ] {
+        let saved = fx.ok("collection.save", args.clone()).await;
+        assert!(saved.get("replaced_entry_id").is_none(), "{args}: {saved}");
+        assert!(fx.trash_entries().await.is_empty(), "{args}");
+    }
+    let e = fx
+        .err(
+            "collection.save",
+            json!({"id": coll, "name": "FLAT PROPS 2", "refs": [CRANE_REF]}),
+        )
+        .await;
+    assert_eq!(e.code, "collection.name_taken", "{e:?}");
+    let e = fx
+        .err(
+            "collection.save",
+            json!({"id": "11111111-2222-4333-8444-555555555555", "refs": [CRANE_REF]}),
+        )
+        .await;
+    assert_eq!(e.code, "collection.unknown", "{e:?}");
+    assert!(fx.trash_entries().await.is_empty());
+    let entry = fx.listed(&coll).await.unwrap();
+    assert_eq!(entry["name"], "Lamps 2", "{entry}");
+    assert_eq!(refs_of(&entry), [LAMP_REF]);
+    fx.shutdown().await;
+}
+
+/// Appendix J: a replaced list whose entry is gone (deleted since) is appended, as a deleted
+/// entry is; nothing is replaced, so its event names no trash entry.
+#[tokio::test] // spec: CORE-155, CORE-037
+async fn restore_without_a_live_entry_appends_it() {
+    let fx = Fx::new(|_| {}).await;
+    let a = fx
+        .save_id(json!({"name": "Cranes", "refs": [CRANE_REF]}))
+        .await;
+    let b = fx.save_id(json!({"name": "Other", "refs": []})).await;
+    let first = replaced_of(
+        &fx.ok("collection.save", json!({"id": a, "refs": [LAMP_REF]}))
+            .await,
+    );
+    fx.ok("collection.delete", json!({"id": a})).await;
+    let mut rx = follow(&fx).await;
+    let restored = fx.ok("trash.restore", json!({"entry_id": first})).await;
+    assert_eq!(restored["path"], FILE, "{restored}");
+    let ids: Vec<Value> = fx
+        .list()
+        .await
+        .into_iter()
+        .map(|e| e["id"].clone())
+        .collect();
+    assert_eq!(ids, [json!(QUICK), json!(b), json!(a)]);
+    assert_eq!(refs_of(&fx.listed(&a).await.unwrap()), [CRANE_REF]);
+    let entries = fx.trash_entries().await;
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["reason"], "collection.delete");
+    let event = &collection_events(&mut rx, 1).await[0];
+    assert_eq!(*event, json!({"kind": "collection", "id": a}));
+    fx.shutdown().await;
+}

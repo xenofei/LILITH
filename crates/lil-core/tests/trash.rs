@@ -4910,3 +4910,54 @@ async fn redirects_carry_the_actor() {
     );
     fx.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// Plan 4c, Task 5: a list a save replaced (CORE-155, Appendix J).
+// ---------------------------------------------------------------------------------------------
+
+/// Appendix J: a list a `collection.save` replaced swaps back by its id, so `to` doesn't apply to
+/// it (`params.invalid`), as for a deleted entry; nothing changes, and the plain restore swaps.
+#[tokio::test] // spec: CORE-155, CORE-037
+async fn to_is_refused_for_a_replaced_list() {
+    let (fx, _fake) = AssetFx::faked(|_| {}).await;
+    let (crane, lamp) = (format!("{P4}/{CRANE}"), format!("{P4}/{LAMP}"));
+    let saved = fx
+        .ok("collection.save", json!({"name": "Picks", "refs": [crane]}))
+        .await;
+    let id = saved["collection"]["id"].as_str().unwrap().to_string();
+    let replaced = fx
+        .ok("collection.save", json!({"id": id, "refs": [lamp]}))
+        .await;
+    let entry_id = replaced["replaced_entry_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no replaced_entry_id: {replaced}"))
+        .to_string();
+    let file = std::fs::read_to_string(ws_file(&fx.ws, "registry/collections.yaml")).unwrap();
+    let e = fx
+        .err(
+            "trash.restore",
+            json!({"entry_id": entry_id, "to": "other"}),
+        )
+        .await;
+    assert_eq!(e.code, "params.invalid", "{e:?}");
+    assert_eq!(
+        std::fs::read_to_string(ws_file(&fx.ws, "registry/collections.yaml")).unwrap(),
+        file,
+        "nothing changed"
+    );
+    let entries = fx.trash_entries().await;
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["reason"], "collection.save", "{entries:?}");
+    let restored = fx.ok("trash.restore", json!({"entry_id": entry_id})).await;
+    assert_eq!(restored["path"], "registry/collections.yaml", "{restored}");
+    let list = fx.ok("collections.list", json!({})).await;
+    let entry = list["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id.as_str())
+        .cloned()
+        .unwrap_or_else(|| panic!("{id} is not listed: {list}"));
+    assert_eq!(entry["refs"][0]["ref"], crane.as_str(), "{entry}");
+    fx.shutdown().await;
+}
