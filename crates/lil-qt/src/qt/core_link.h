@@ -20,6 +20,8 @@ class JsonListModel;
 class EventLogModel;
 class Thumbs;
 class AssetListModel;
+class AssetDetail;
+class DetailRows;
 
 namespace lil_qt {
 
@@ -49,6 +51,7 @@ bool bindListModel(const CoreLink &link, const JsonListModel &model, const QVari
 bool bindAssetListModel(const CoreLink &link, const AssetListModel &model, const QVariant &core);
 bool bindLogModel(const CoreLink &link, const EventLogModel &model, const QVariant &core);
 bool bindThumbs(const CoreLink &link, const Thumbs &thumbs, const QVariant &core);
+bool bindAssetDetail(const CoreLink &link, const AssetDetail &detail, const QVariant &core);
 // Whether the link has a core that is still there.
 bool coreBound(const CoreLink &link);
 
@@ -69,5 +72,9 @@ void retryLater(const JsonListModel &model, std::uint32_t ms, std::uint64_t gene
 void assetListLater(const AssetListModel &model, std::uint32_t ms, std::uint64_t generation);
 // Calls thumbs.coreTimerDue(generation) in `ms` ms on the GUI thread, unless it is gone.
 void thumbsLater(const Thumbs &thumbs, std::uint32_t ms, std::uint64_t generation);
+// Calls detail.coreTimerDue(generation) in `ms` ms on the GUI thread, unless it is gone.
+void assetDetailLater(const AssetDetail &detail, std::uint32_t ms, std::uint64_t generation);
+// A new list of the detail's, its Qt parent the detail.
+DetailRows *newDetailRows(AssetDetail &detail);
 
 } // namespace lil_qt

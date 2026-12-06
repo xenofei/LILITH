@@ -245,3 +245,58 @@ function setupReport(over) {
                           notification_path: {toasts: "ready", shortcut: "ok", handlers: "ok"},
                           reread_error: null}, over || {})
 }
+
+// `asset.get`'s structured result for one asset (pipeline/detail.rs AssetDetail: the summary
+// flattened, the manifest's lists as written), with `over` merged in. Its runs: 1.0.0's, with no
+// `take` fields; 1.1.0's, picked automatically and restored from 1.0.0; and an open one whose
+// take 1 is an EXR shown through its preview. `notes` is Appendix J's list (none here).
+function assetGetResult(project, id, over) {
+    const ws = "lil://0123456789abcdef/" + project + "/" + id
+    const a = "a".repeat(64), b = "b".repeat(64)
+    const run = (runId, status, created, target, files, extra) =>
+        Object.assign({run_id: runId, path: "candidates/" + runId + "/", status: status, created: created,
+                       target_version: target, files: files, selected: null, signed_off: null}, extra || {})
+    const file = (runId, name, extra) =>
+        Object.assign({path: "candidates/" + runId + "/" + name, role: "candidate", sha256: a}, extra || {})
+    return Object.assign({
+        ref: ws + "@1.1.0", project: project, asset_id: id, type: "image", status: "approved", version: "1.1.0",
+        approved_version: "1.1.0", updated: "2026-12-01T10:00:00Z", needs_repair: false, tags: [], rating: 3,
+        label: null, runs_waiting: 1, working_doc: false,
+        display: {path: "projects/" + project + "/assets/" + id + "/v1.1.0/b.png", sha256: b, media_kind: "image"},
+        last_change: {to: "approved", by: "user", utc: "2026-12-01T10:00:00Z"}, repair: null,
+        versions: [{version: "1.0.0", ref: ws + "@1.0.0#sha256=" + a, legacy: false},
+                   {version: "1.1.0", ref: ws + "@1.1.0#sha256=" + b, legacy: false}],
+        next_versions: {major: "2.0.0", minor: "1.2.0", patch: "1.1.1"}, proposed_bump: "minor",
+        candidate_runs: [
+            run("r_20261101_0900", "selected", "2026-11-01T09:00:00Z", "1.0.0", [file("r_20261101_0900", "a.png")],
+                {selected: ["a.png"], signed_off: {by: "user", date: "2026-11-01", version: "1.0.0"}}),
+            run("r_20261115_0900", "selected", "2026-11-15T09:00:00Z", "1.1.0",
+                [file("r_20261115_0900", "b.png", {sha256: b})],
+                {selected: ["b.png"], restored_from: "1.0.0",
+                 signed_off: {by: "auto", date: "2026-11-15", version: "1.1.0",
+                              auto_pick: {picked: "b.png", reason: "lowest_seed",
+                                          candidates: [{file: "b.png", gates: {}}]}}}),
+            run("r_20261201_0900", "open", "2026-12-01T09:00:00Z", "1.2.0", [
+                file("r_20261201_0900", "x.exr", {take: 1, primary: true, flag: "pick", rating: 4}),
+                file("r_20261201_0900", "x_prev.png", {role: "preview", take: 1, from: "x.exr", sha256: b}),
+                file("r_20261201_0900", "y.png", {take: 2, primary: true, sha256: b})],
+                {qa: {"y.png": {size: "pass", vision_score: 0.8}}})],
+        human_edits: [], external: [],
+        status_log: [{from: "planned", to: "draft", by: "core", utc: "2026-11-01T09:00:00Z"},
+                     {from: "draft", to: "approved", by: "user", utc: "2026-11-01T09:05:00Z"}],
+        trust: {},
+        files: [{path: "v1.0.0/a.png", state: "ok"}, {path: "v1.1.0/b.png", state: "ok"}],
+        uses: [{ref: project + "/img_sea@1.0.0", role: "reference", resolved: null,
+                error: errorBody("asset.trashed", "The asset is in the trash.")}],
+        used_by: [{ref: project + "/img_port", kind: "input"}]
+    }, over || {})
+}
+
+// `asset.get_version`'s structured result (asset_read_tools.rs VersionDetail).
+function versionDetail(project, id, version) {
+    return {version: version, ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version,
+            files: [{path: "projects/" + project + "/assets/" + id + "/v" + version + "/a.png", sha256: "a".repeat(64),
+                     media_kind: "image", primary: true}],
+            companions: [], recipe: {}, inputs: {}, signed_off: {by: "user", date: "2026-11-01", version: version},
+            trust: {}}
+}

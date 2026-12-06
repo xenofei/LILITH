@@ -3,6 +3,7 @@
 #include "lil_qt/src/qt/json_list_model.cxxqt.h"
 #include "lil_qt/src/qt/asset_list_model.cxxqt.h"
 #include "lil_qt/src/qt/thumb_client.cxxqt.h"
+#include "lil_qt/src/qt/asset_detail.cxxqt.h"
 
 #include <QtCore/QMetaMethod>
 #include <QtCore/QTimer>
@@ -130,6 +131,11 @@ bool bindThumbs(const CoreLink &link, const Thumbs &thumbs, const QVariant &core
     return link.bind(&thumbs, core);
 }
 
+bool bindAssetDetail(const CoreLink &link, const AssetDetail &detail, const QVariant &core)
+{
+    return link.bind(&detail, core);
+}
+
 bool coreBound(const CoreLink &link)
 {
     return link.core() != nullptr;
@@ -185,6 +191,18 @@ void thumbsLater(const Thumbs &thumbs, std::uint32_t ms, std::uint64_t generatio
     auto *target = const_cast<Thumbs *>(&thumbs);
     // The singleton is the timer's context: once it is gone, the timer never fires.
     QTimer::singleShot(int(ms), target, [target, generation] { target->coreTimerDue(generation); });
+}
+
+void assetDetailLater(const AssetDetail &detail, std::uint32_t ms, std::uint64_t generation)
+{
+    auto *target = const_cast<AssetDetail *>(&detail);
+    // The detail is the timer's context: once it is gone, the timer never fires.
+    QTimer::singleShot(int(ms), target, [target, generation] { target->coreTimerDue(generation); });
+}
+
+DetailRows *newDetailRows(AssetDetail &detail)
+{
+    return new DetailRows(&detail);
 }
 
 } // namespace lil_qt

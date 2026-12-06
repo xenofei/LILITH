@@ -51,6 +51,10 @@
 //!
 //! The Asset browser's list: [`asset_list`] (a browser source's rows, kept live from events,
 //! APP-157), served to QML by the bridge's `AssetListModel`.
+//!
+//! The Inspector's and Review's asset: [`asset_detail`] (one asset's versions, rounds and takes,
+//! notes, timeline, links and files, APP-145, APP-161), served to QML by the bridge's
+//! `AssetDetail`.
 
 #[cfg(feature = "qt")]
 extern crate cxx_qt_lib;
@@ -61,6 +65,7 @@ pub mod qt;
 pub mod answer_gate;
 pub mod app_state;
 pub mod args;
+pub mod asset_detail;
 pub mod asset_list;
 pub mod away;
 pub mod confirm_text;
