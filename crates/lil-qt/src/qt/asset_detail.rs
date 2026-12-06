@@ -16,17 +16,21 @@
 //! - **Invokables:** `notesFor(targetJson)` (the notes shown on a target, `{version, file?}` or
 //!   `{run_id, file}`, as a list of maps with the `notes` roles' keys; empty for a target that
 //!   doesn't parse) and `version(v)` (the sealed version's `asset.get_version` result as a map,
-//!   read on demand: null until it is in, which `versionRead(v)` says; a failed read is
-//!   `{error}`; kept until `assetRef` changes).
+//!   read on demand: null until it is in, which `versionRead(v)` says; kept until `assetRef`
+//!   names another asset. At most one read of a version is out at once, and none while `active`
+//!   is false. A failed read is `{error}`, told once: the next ask reads again).
 //! - **Following the asset.** While `active`, it follows the asset's topic and reads `asset.get`
 //!   once; a snapshot is a read. A change of `assetRef` waits [`REF_WAIT_MS`] before it does (so
-//!   moving through a grid costs one read); the old topic is left and its rows go at once.
+//!   moving through a grid costs one read); the old topic is left and its rows go at once. The
+//!   same asset under another ref (another `@version`, or none) changes nothing.
 //!   Turning `active` on follows and reads at once; turning it off leaves the topic, gives up
 //!   what is asked and keeps what is shown. Any event, and `resync_required`, re-reads, at most
 //!   once a frame and never two reads at once; `trashed`, and `moved` away from this name, make
 //!   it gone with no read (`untrashed` and every other event read again). An answer or event of
-//!   a previous `assetRef` changes nothing. A failed read sets `error` and keeps what is shown;
-//!   while nothing is loaded, `core.connection` becoming `ready` reads again.
+//!   a previous `assetRef`, or of anyone else's call, changes nothing (it isn't even parsed). A
+//!   failed read, or an answer that is no asset (an array, null, a string, `{}`), sets `error`
+//!   and keeps what is shown; while nothing is loaded, `core.connection` becoming `ready` reads
+//!   again.
 //! - **Rows.** Each read replaces the rows: a list whose rows stayed the same rows is told as
 //!   the rows that changed (`dataChanged`), any other as a reset.
 //! - **Thumbnails** (`takes`' `thumb`): `takes.visibleRange(first, last, tier, scalePct)` names
@@ -448,9 +452,11 @@ pub struct AssetDetailRust {
     ref_timer: Option<u64>,
     frame_timer: Option<u64>,
     timer_generation: u64,
-    /// `asset.get_version` asked for (request id to version), and what came back.
+    /// `asset.get_version` asked for (request id to version), what came back, and the failures
+    /// not told yet.
     versions_asked: HashMap<String, String>,
     version_cache: HashMap<String, Value>,
+    version_failed: HashMap<String, Value>,
     listener: Option<ListenerId>,
     link: cxx::UniquePtr<qobject::CoreLink>,
 }
@@ -486,6 +492,7 @@ impl Default for AssetDetailRust {
             timer_generation: 0,
             versions_asked: HashMap::new(),
             version_cache: HashMap::new(),
+            version_failed: HashMap::new(),
             listener: None,
             link: new_core_link(),
         }
@@ -619,13 +626,19 @@ impl qobject::AssetDetail {
 
     /// A new `assetRef`: the old asset's topic, requests and rows go at once; the new one is
     /// followed after [`REF_WAIT_MS`].
+    /// The same asset under another ref (another `@version`, or none) changes nothing: its
+    /// topic keeps it current.
     fn ref_changed(mut self: Pin<&mut Self>) {
+        let name = AssetName::parse(&self.asset_ref.to_string());
+        if name == self.name {
+            return;
+        }
         self.as_mut().leave();
         {
-            let name = AssetName::parse(&self.asset_ref.to_string());
             let mut rust = self.as_mut().rust_mut();
             rust.name = name;
             rust.version_cache.clear();
+            rust.version_failed.clear();
         }
         self.as_mut().show(Detail::default(), false);
         self.as_mut().set_error_to(QVariant::default());
@@ -811,8 +824,8 @@ impl qobject::AssetDetail {
     }
 
     /// A read's answer (or a snapshot): shown, unless it failed, which keeps what is shown.
-    fn apply(mut self: Pin<&mut Self>, result: &Value) {
-        let detail = Detail::from_get(result);
+    fn apply(mut self: Pin<&mut Self>, result: Value) {
+        let detail = Detail::from_value(result);
         if let Some(error) = detail.failed() {
             tracing::warn!(error = %error, "an asset read failed");
             let error = json_variant(&error.to_string());
@@ -824,54 +837,85 @@ impl qobject::AssetDetail {
     }
 
     /// The read asked for has its answer: shown, then the read an event asked for meanwhile.
-    fn read_answered(mut self: Pin<&mut Self>, result: &Value) {
+    fn read_answered(mut self: Pin<&mut Self>, result: Value) {
         self.as_mut().rust_mut().reading = None;
         self.as_mut().apply(result);
         self.schedule_frame();
     }
 
-    pub fn core_call_finished(mut self: Pin<&mut Self>, id: &QString, result_json: &QString) {
-        let id = id.to_string();
-        let mut result: Value = serde_json::from_str(&result_json.to_string()).unwrap_or_default();
-        let structured = result["structured"].take();
-        if self.reading.as_deref() == Some(id.as_str()) {
-            self.read_answered(&structured);
-        } else if let Some(version) = self.as_mut().rust_mut().versions_asked.remove(&id) {
-            self.as_mut()
-                .rust_mut()
-                .version_cache
-                .insert(version.clone(), structured);
-            self.version_read(QString::from(version.as_str()));
-        }
+    /// Whether `id` is one of this object's own calls. The core's signals carry every request
+    /// of the process: any other id is left alone, unparsed.
+    fn asked(&self, id: &str) -> bool {
+        self.reading.as_deref() == Some(id) || self.versions_asked.contains_key(id)
     }
 
-    pub fn core_call_failed(mut self: Pin<&mut Self>, id: &QString, error_json: &QString) {
+    pub fn core_call_finished(self: Pin<&mut Self>, id: &QString, result_json: &QString) {
         let id = id.to_string();
-        let error: Value = serde_json::from_str(&error_json.to_string()).unwrap_or_default();
-        let result = json!({ "error": error });
-        if self.reading.as_deref() == Some(id.as_str()) {
-            self.read_answered(&result);
-        } else if let Some(version) = self.as_mut().rust_mut().versions_asked.remove(&id) {
-            self.as_mut()
-                .rust_mut()
-                .version_cache
-                .insert(version.clone(), result);
-            self.version_read(QString::from(version.as_str()));
+        if !self.asked(&id) {
+            return;
         }
+        // A tool's answer is `{structured, ...}`; anything else holds no result.
+        let structured = match serde_json::from_str::<Value>(&result_json.to_string()) {
+            Ok(Value::Object(mut answer)) => answer.remove("structured").unwrap_or(Value::Null),
+            _ => Value::Null,
+        };
+        self.answered(&id, Ok(structured));
+    }
+
+    pub fn core_call_failed(self: Pin<&mut Self>, id: &QString, error_json: &QString) {
+        let id = id.to_string();
+        if !self.asked(&id) {
+            return;
+        }
+        let error: Value = serde_json::from_str(&error_json.to_string()).unwrap_or(Value::Null);
+        self.answered(&id, Err(error));
+    }
+
+    /// One of this object's calls has its answer: a result, or a failure's error body.
+    fn answered(mut self: Pin<&mut Self>, id: &str, answer: Result<Value, Value>) {
+        if self.reading.as_deref() == Some(id) {
+            let result = match answer {
+                Ok(result) => result,
+                Err(error) => json!({ "error": error }),
+            };
+            self.read_answered(result);
+            return;
+        }
+        let Some(version) = self.as_mut().rust_mut().versions_asked.remove(id) else {
+            return;
+        };
+        {
+            let mut rust = self.as_mut().rust_mut();
+            match answer {
+                Ok(result) if result.is_object() => {
+                    rust.version_cache.insert(version.clone(), result);
+                }
+                Ok(_) => {
+                    let error = json!({"code": "core.bug",
+                                       "message": "asset.get_version answered no version"});
+                    rust.version_failed
+                        .insert(version.clone(), json!({ "error": error }));
+                }
+                Err(error) => {
+                    rust.version_failed
+                        .insert(version.clone(), json!({ "error": error }));
+                }
+            }
+        }
+        self.version_read(QString::from(version.as_str()));
     }
 
     /// A read never waits on a confirmation: it is given up as failed.
     pub fn core_call_pending(self: Pin<&mut Self>, id: &QString, pending_json: &QString) {
-        let asked = self.reading.as_deref() == Some(id.to_string().as_str())
-            || self.versions_asked.contains_key(&id.to_string());
-        if asked {
-            core_cancel(&self.link, id);
-            let pending: Value =
-                serde_json::from_str(&pending_json.to_string()).unwrap_or_default();
-            let error = json!({"code": "core.bug", "message": "a read asked for a confirmation",
-                               "pending": pending});
-            self.core_call_failed(id, &QString::from(error.to_string()));
+        let id_text = id.to_string();
+        if !self.asked(&id_text) {
+            return;
         }
+        core_cancel(&self.link, id);
+        let pending: Value = serde_json::from_str(&pending_json.to_string()).unwrap_or_default();
+        let error = json!({"code": "core.bug", "message": "a read asked for a confirmation",
+                           "pending": pending});
+        self.answered(&id_text, Err(error));
     }
 
     /// While nothing is loaded, a connection that becomes ready reads again.
@@ -903,7 +947,7 @@ impl qobject::AssetDetail {
         };
         let data: Value = serde_json::from_str(&data_json.to_string()).unwrap_or_default();
         match kind.to_string().as_str() {
-            "snapshot" => self.apply(&data),
+            "snapshot" => self.apply(data),
             "resync_required" => self.want_reread(),
             "event" => match event_effect(&data, &name) {
                 EventEffect::Reread => self.want_reread(),
@@ -946,10 +990,15 @@ impl qobject::AssetDetail {
         if let Some(cached) = self.version_cache.get(&version) {
             return json_variant(&cached.to_string());
         }
+        // A failure is told once, then forgotten: the next ask reads again.
+        if let Some(failed) = self.as_mut().rust_mut().version_failed.remove(&version) {
+            return json_variant(&failed.to_string());
+        }
         let Some(name) = self.name.clone() else {
             return QVariant::default();
         };
-        if self.versions_asked.values().any(|v| v == &version) || !core_bound(&self.link) {
+        let asked = self.versions_asked.values().any(|v| v == &version);
+        if !self.active || asked || !core_bound(&self.link) {
             return QVariant::default();
         }
         let args = QString::from(name.version_args(&version).to_string());

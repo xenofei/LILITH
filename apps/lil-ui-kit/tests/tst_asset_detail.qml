@@ -33,6 +33,18 @@ TestCase {
         SignalSpy {}
     }
 
+    // dataChanged with its roles: a Connections handler sees all three arguments (SignalSpy and
+    // connect() see the two-argument form).
+    Component {
+        id: changesComponent
+        Connections {
+            property var seen: []
+            function onDataChanged(from, to, roles) {
+                seen = seen.concat([[from.row, to.row, Array.from(roles)]])
+            }
+        }
+    }
+
     Component {
         id: takesView
         Instantiator {
@@ -375,5 +387,217 @@ TestCase {
         // The client goes on for others: a path forgotten is asked again by its next reader.
         Thumbs.forget(base + "r_20261101_0900/a.png")
         wait(50)
+    }
+    // Answers that are not this object's, or not an asset's detail (fix round 1, I1).
+    function test_unrelated_and_non_object_answers() { // spec: APP-145
+        const [core, detail] = loaded()
+        // Another request's answer, of any shape, is left alone.
+        core.callFinished("rq_someone_else", "[1, 2]")
+        core.callFailed("rq_someone_else", "\"x\"")
+        verify(detail.loaded)
+        compare(detail.takes.rowCount(), 4)
+        verify(detail.error === undefined)
+
+        // Its own read answered with anything but a detail: a failed read, what is shown kept.
+        const answers = ["[1, 2]", "null", "\"x\"", "{}", JSON.stringify(Shapes.tool({})),
+                         JSON.stringify({structured: [1, 2]})]
+        for (let i = 0; i < answers.length; i++) {
+            core.emit(dockTopic, "event", {kind: "status"})
+            tryVerify(() => gets(core).length === i + 2)
+            core.callFinished(gets(core)[i + 1].id, answers[i])
+            compare(detail.error.code, "core.bug", answers[i])
+            verify(detail.loaded)
+            compare(detail.takes.rowCount(), 4)
+        }
+        // A snapshot or a failure that is no detail, the same.
+        core.emit(dockTopic, "snapshot", [1, 2])
+        compare(detail.error.code, "core.bug")
+        core.emit(dockTopic, "event", {kind: "status"})
+        tryVerify(() => gets(core).length === answers.length + 2)
+        core.callFailed(gets(core)[answers.length + 1].id, "[1, 2]")
+        compare(detail.error.code, "core.bug")
+        compare(detail.takes.rowCount(), 4)
+    }
+
+    // A thumbnail change tells the `thumb` role alone (I4).
+    function test_a_thumbnail_change_tells_thumb_only() { // spec: APP-038
+        const [core, detail] = loaded()
+        Thumbs.core = core
+        const watch = createTemporaryObject(changesComponent, tc, {target: detail.takes})
+        const thumbAsks = () => core.calls.filter(c => c.kind === "appCall" && c.name === "app/thumbs.request")
+        detail.takes.visibleRange(3, 3, 160, 100)
+        compare(detail.takes.get(3).thumb.state, "pending")
+        tryVerify(() => thumbAsks().length === 1)
+        watch.seen = []
+        core.answerThumbs({[base + "r_20261201_0900/y.png"]: {state: "icon", media_kind: "image"}})
+        tryVerify(() => watch.seen.length === 1)
+        compare(watch.seen, [[3, 3, [Qt.UserRole + 8]]])
+    }
+
+    // A take that keeps its path and changes its hash is forgotten in the client and asked
+    // again; an unchanged one is not (I4).
+    function test_a_changed_file_is_asked_again() { // spec: APP-038
+        const [core, detail] = loaded()
+        Thumbs.core = core
+        const yPath = base + "r_20261201_0900/y.png"
+        const thumbAsks = () => core.calls.filter(c => c.kind === "appCall" && c.name === "app/thumbs.request")
+        detail.takes.visibleRange(3, 3, 160, 100)
+        detail.takes.get(3)
+        tryVerify(() => thumbAsks().length === 1)
+        core.answerThumbs({[yPath]: {state: "icon", media_kind: "image"}})
+        compare(detail.takes.get(3).thumb.state, "icon")
+
+        // The same file again: nothing is forgotten, nothing asked.
+        core.emit(dockTopic, "event", {kind: "status"})
+        tryVerify(() => gets(core).length === 2)
+        core.respond(gets(core)[1].id, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_dock")))
+        wait(50)
+        compare(detail.takes.get(3).thumb.state, "icon")
+        compare(thumbAsks().length, 1)
+
+        // Rewritten in place: forgotten, and asked again when read.
+        const result = Shapes.assetGetResult("sketchbook", "img_dock")
+        result.candidate_runs[2].files[2].sha256 = "c".repeat(64)
+        core.emit(dockTopic, "event", {kind: "status"})
+        tryVerify(() => gets(core).length === 3)
+        core.respond(gets(core)[2].id, Shapes.tool(result))
+        tryVerify(() => detail.takes.get(3).thumb.state === "pending")
+        tryVerify(() => thumbAsks().length === 2)
+        compare(thumbAsks()[1].args.items, [{path: yPath}])
+    }
+
+    // `trashed` gives up the read that is out; its late answer changes nothing (I4).
+    function test_trashed_cancels_the_read_out() { // spec: APP-145
+        const [core, detail] = loaded()
+        core.emit(dockTopic, "event", {kind: "status"})
+        tryVerify(() => gets(core).length === 2)
+        const out = gets(core)[1].id
+        core.emit(dockTopic, "event", {kind: "trashed", entry_id: "t_0001"})
+        verify(core.cancelled.indexOf(out) >= 0, "the read out is cancelled")
+        verify(detail.gone)
+        core.callFinished(out, JSON.stringify({structured: Shapes.assetGetResult("sketchbook", "img_dock"),
+                                               artifacts: [], summary_text: ""}))
+        verify(detail.gone)
+        compare(detail.takes.rowCount(), 0)
+    }
+
+    // A connection that becomes ready reads again while nothing is loaded (I4).
+    function test_ready_reads_again() { // spec: APP-145
+        const [core, detail] = make({assetRef: dockRef})
+        tryVerify(() => gets(core).length === 1)
+        core.respond(gets(core)[0].id, Shapes.refusal("core.unreachable", "The core is not running."))
+        verify(!detail.loaded)
+        compare(detail.error.code, "core.unreachable")
+        core.applyState({connection: "connecting"})
+        compare(gets(core).length, 1)
+        core.applyState({connection: "ready"})
+        compare(gets(core).length, 2)
+        core.respond(gets(core)[1].id, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_dock")))
+        verify(detail.loaded)
+        verify(detail.error === undefined)
+        // Loaded: a reconnect reads nothing more (the topic's events keep it current).
+        core.applyState({connection: "connecting"})
+        core.applyState({connection: "ready"})
+        compare(gets(core).length, 2)
+    }
+
+    // Another asset: the rows go at once (I4); the same asset under another ref keeps
+    // everything (m2).
+    function test_another_asset_clears_at_once_the_same_one_keeps() { // spec: APP-145
+        const [core, detail] = loaded()
+        const calls = core.calls.length
+        for (const same of [dockRef + "@1.1.0", dockRef + "@1.0.0#sha256=" + "a".repeat(64), dockRef]) {
+            detail.assetRef = same
+            verify(detail.loaded, same)
+            compare(detail.takes.rowCount(), 4)
+            compare(core.subscribed, [dockTopic])
+        }
+        wait(150)
+        compare(core.calls.length, calls, "nothing read again")
+        compare(core.subscriberCount(dockTopic), 1)
+
+        detail.assetRef = ws + "sketchbook/img_two"
+        verify(!detail.loaded)
+        compare(detail.takes.rowCount(), 0)
+        compare(detail.versions.rowCount(), 0)
+        compare(core.subscribed, [])
+    }
+
+    // `version(v)` asks nothing while hidden; a failed read is told once, then asked again (m3).
+    function test_version_while_hidden_and_after_a_failure() { // spec: APP-141
+        const [core, detail] = loaded()
+        const asks = () => core.calls.filter(c => c.name === "asset.get_version")
+        detail.active = false
+        verify(!detail.version("1.0.0"))
+        compare(asks().length, 0, "no call while hidden")
+        detail.active = true
+        verify(!detail.version("1.0.0"))
+        compare(asks().length, 1)
+
+        // Failed: told once, as {error}, then forgotten; asked again only when asked again.
+        const read = spy(detail, "versionRead")
+        core.respond(asks()[0].id, Shapes.refusal("core.unreachable", "The core is not running."))
+        compare(read.count, 1)
+        compare(detail.version("1.0.0").error.code, "core.unreachable")
+        compare(asks().length, 1)
+        verify(!detail.version("1.0.0"))
+        verify(!detail.version("1.0.0"))
+        compare(asks().length, 2, "one read out per version")
+        // An answer that is no version is a failure too.
+        core.callFinished(asks()[1].id, "[1, 2]")
+        compare(detail.version("1.0.0").error.code, "core.bug")
+        verify(!detail.version("1.0.0"))
+        core.respond(asks()[2].id, Shapes.tool(Shapes.versionDetail("sketchbook", "img_dock", "1.0.0")))
+        compare(detail.version("1.0.0").version, "1.0.0")
+        compare(detail.version("1.0.0").version, "1.0.0")
+        compare(asks().length, 3)
+    }
+
+    // Every role of the `notes` model, for one note of each kind (m5), and a version's list
+    // with its files (I3).
+    function test_notes_model_roles() { // spec: APP-163, APP-165
+        const by = kind => ({kind: kind})
+        const [core, detail] = loaded({notes: [
+            {id: "n_00000001", target: {version: "1.1.0"}, text: "on the display file", state: "open",
+             by: by("owner"), utc: "2026-12-01T00:00:01Z", region: {kind: "point", x: 0.25, y: 0.5}},
+            {id: "n_00000002", target: {version: "1.1.0", file: "b_mask.png"}, text: "on another file",
+             state: "open", by: by("claude_code"), utc: "2026-12-01T00:00:02Z", counted: false, untrusted: true},
+            {id: "n_00000003", target: {version: "1.0.0", file: "a_cut.png"}, text: "carried forward",
+             state: "open", by: by("owner"), utc: "2026-12-01T00:00:03Z",
+             region: {kind: "rect", x: 0.1, y: 0.2, w: 0.3, h: 0.4}},
+            {id: "n_00000004", target: {run_id: "r_20261201_0900", file: "y.png"}, text: "on a take",
+             state: "resolved", by: by("director"), utc: "2026-12-01T00:00:04Z",
+             region: {kind: "point", x: 1e308, y: -5}},
+        ]})
+        const roles = r => ({id: r.id, text: r.text, state: r.state, by_kind: r.by_kind, untrusted: r.untrusted,
+                             counted: r.counted, region: r.region, from_version: r.from_version, file: r.file,
+                             version: r.version, run_id: r.run_id, utc: r.utc})
+        const model = rows(detail.notes)
+        compare(Object.keys(model[0]).sort(), ["by_kind", "counted", "file", "from_version", "id", "region",
+                                               "run_id", "state", "text", "untrusted", "utc", "version"])
+        compare(model.map(roles), [
+            {id: "n_00000001", text: "on the display file", state: "open", by_kind: "owner", untrusted: false,
+             counted: true, region: {kind: "point", x: 0.25, y: 0.5}, from_version: "", file: "",
+             version: "1.1.0", run_id: "", utc: "2026-12-01T00:00:01Z"},
+            {id: "n_00000002", text: "on another file", state: "open", by_kind: "claude_code", untrusted: true,
+             counted: false, region: undefined, from_version: "", file: "b_mask.png",
+             version: "1.1.0", run_id: "", utc: "2026-12-01T00:00:02Z"},
+            {id: "n_00000003", text: "carried forward", state: "open", by_kind: "owner", untrusted: false,
+             counted: true, region: {kind: "rect", x: 0.1, y: 0.2, w: 0.3, h: 0.4}, from_version: "",
+             file: "a_cut.png", version: "1.0.0", run_id: "", utc: "2026-12-01T00:00:03Z"},
+            // A region outside the picture is dropped (m4): a whole-file note.
+            {id: "n_00000004", text: "on a take", state: "resolved", by_kind: "director", untrusted: true,
+             counted: true, region: undefined, from_version: "", file: "y.png",
+             version: "", run_id: "r_20261201_0900", utc: "2026-12-01T00:00:04Z"},
+        ])
+
+        // On 1.1.0: every note shown there, on every file, carried ones marked.
+        const onVersion = detail.notesFor(JSON.stringify({version: "1.1.0"}))
+        compare(onVersion.map(n => [n.id, n.file, n.from_version]),
+                [["n_00000001", "", ""], ["n_00000002", "b_mask.png", ""], ["n_00000003", "a_cut.png", "1.0.0"]])
+        // A view of the display file pins the notes whose `file` is "".
+        compare(detail.notesFor(JSON.stringify({version: "1.1.0", file: "b.png"})).map(n => n.id), ["n_00000001"])
+        compare(detail.notesFor(JSON.stringify({version: "1.1.0", file: "A_CUT.PNG"})).map(n => n.id),
+                ["n_00000003"])
     }
 }
