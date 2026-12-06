@@ -42,17 +42,19 @@
 //!   the event: another path of the same old content waits under that hash rightly, and must get
 //!   its own answer, not the changed file's picture.
 //!   - While a key is out, such an event also leaves a mark "ask again" for the expected hash
-//!     (held as an early event, above). A `pending` answer under a marked hash is queued again
-//!     at once instead of waiting, unless an early event of its own hash settles it, which comes
-//!     first. A mark isn't used up by one key: every size of a path, and every path of that old
-//!     content, still out needs it, so a path that truly still holds the old content is asked
-//!     once more than needed.
+//!     (held as an early event, above). A mark covers only the keys that were out when it was
+//!     heard (asked in a batch sent before it): their `pending` answer under the marked hash is
+//!     queued again at once instead of waiting, unless an early event of its own hash settles
+//!     it, which comes first. A key asked after the mark was heard joins a job that hasn't
+//!     ended, and waits for that job's event as usual. A mark isn't used up by one key: every
+//!     size of a path, and every path of that old content, out when it was heard needs it, so
+//!     such a path that truly still holds the old content is asked once more than needed.
 //!   - The cap: one key is asked again for these reasons at most [`ASK_AGAIN_MAX`] times in one
 //!     wait (the service may keep answering under the old hash while its index hasn't learned the
 //!     new one). At the cap it waits under its hash as if the event had no `expected_sha256`:
 //!     its icon after its deadline, and a later answer or event still settles it. The count
-//!     starts again when the key is settled, when it is wanted anew after a release, and on a
-//!     resync or a reset.
+//!     starts again when the key is wanted anew after a release (a new entry), and on a resync
+//!     or a reset. A settled key is never asked again without one of these.
 //! - **Resync** ([`ThumbClient::on_resync`]): a `resync_required` (or a new connection) may have
 //!   lost answers and events, so every key asked and not settled, showing its fallback icon or
 //!   not, is queued again.
@@ -65,7 +67,7 @@
 //!   client's mutex is released, so a listener may call the client, and a listener unlistened
 //!   during a notification isn't called after that.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -233,8 +235,9 @@ pub struct ThumbClient {
     /// The events heard while a key was out (module docs), and the order they came in; `None`
     /// is an `icon` event without a media kind.
     early: HashMap<EarlyAt, Option<ThumbState>>,
-    /// The expected hashes of the events with `expected_sha256` heard while a key was out.
-    marks: HashSet<String>,
+    /// The expected hashes of the events with `expected_sha256` heard while a key was out, each
+    /// with the last batch serial handed out when it was heard (set again: the newer serial).
+    marks: HashMap<String, u64>,
     early_order: VecDeque<Early>,
     /// Every size wanted since the last reset: an answer's `px` is matched against these.
     sizes: Vec<ThumbSize>,
@@ -259,7 +262,7 @@ impl ThumbClient {
             deadlines: BTreeSet::new(),
             out: 0,
             early: HashMap::new(),
-            marks: HashSet::new(),
+            marks: HashMap::new(),
             early_order: VecDeque::new(),
             sizes: Vec::new(),
             listeners: Vec::new(),
@@ -326,9 +329,6 @@ impl ThumbClient {
             self.out += 1;
         }
         let done = matches!(phase, Phase::Done(_));
-        if done {
-            entry.asked_again = 0;
-        }
         entry.phase = phase;
         if done {
             self.set_deadline(key, None);
@@ -360,12 +360,17 @@ impl ThumbClient {
         }
     }
 
-    /// Holds a mark "ask again" for `sha`, heard while a key is out (module docs).
+    /// Holds a mark "ask again" for `sha`, heard while a key is out (module docs), with the
+    /// last batch serial handed out: it covers the keys of that batch and older ones.
     fn hold_mark(&mut self, sha: &str) {
         if self.out == 0 {
             return;
         }
-        if self.marks.insert(sha.to_string()) {
+        if self
+            .marks
+            .insert(sha.to_string(), self.next_batch)
+            .is_none()
+        {
             self.early_order.push_back(Early::Mark(sha.to_string()));
             self.trim_early();
         }
@@ -568,8 +573,12 @@ impl ThumbClient {
                     changed.push(key);
                     continue;
                 }
-                // An event heard while it was out named its hash as expected: asked again.
-                if sha.is_some_and(|sha| self.marks.contains(sha)) && self.requeue(&key) {
+                // An event heard while it was out named its hash as expected: asked again. Only
+                // a batch sent before the mark was heard (`next_batch` is the last serial handed
+                // out); a newer one joins a job that hasn't ended and waits for its event.
+                if sha.is_some_and(|sha| self.marks.get(sha).is_some_and(|&at| serial <= at))
+                    && self.requeue(&key)
+                {
                     continue;
                 }
                 self.set_phase(&key, Phase::Waiting(sha.map(str::to_string)));
@@ -1573,7 +1582,7 @@ mod tests {
     }
 
     #[test] // spec: APP-038
-    fn the_ask_again_count_starts_again_after_a_settle_and_after_a_resync() {
+    fn the_ask_again_count_starts_again_after_a_release_and_after_a_resync() {
         let mut client = ThumbClient::new();
         let key = tier("p/a.png", 256);
         client.want(key.clone());
@@ -1793,6 +1802,102 @@ mod tests {
                 url: "file:///C:/cache/thumbs/aa.png".into(),
                 px: 256
             }
+        );
+    }
+
+    #[test] // spec: APP-038
+    fn a_mark_applies_only_to_keys_out_when_it_was_heard() {
+        // Review M-1: another key stays out throughout, so the mark is held. K is asked again
+        // by the first job's event; its next request joins the next job, which hasn't ended,
+        // and is answered `pending` A again: that answer waits for the next job's event
+        // instead of spending K's asks.
+        let bb = "C:/cache/thumbs/bb.png";
+        let mut client = ThumbClient::new();
+        let (other, key) = (tier("p/other.png", 256), tier("p/a.png", 256));
+        asked(&mut client, std::slice::from_ref(&other));
+        let pending = |sha: &str| answer(vec![view("p/a.png", 256, "pending", Some(sha), None)]);
+        let s = asked(&mut client, std::slice::from_ref(&key));
+        assert!(client.on_answer(s, &pending(SHA_A), 10).is_empty());
+        // The first job's event: K, waiting, is asked again, and a mark for A is held.
+        assert!(
+            client
+                .on_event(&mismatch_event(SHA_B, 256, bb, SHA_A))
+                .is_empty()
+        );
+        let batches = client.take_batch(20);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].keys, std::slice::from_ref(&key));
+        // Its batch is newer than the mark: the `pending` A answer waits under A.
+        assert!(
+            client
+                .on_answer(batches[0].serial, &pending(SHA_A), 30)
+                .is_empty()
+        );
+        assert!(
+            client.take_batch(40).is_empty(),
+            "not queued by the old mark"
+        );
+        assert_eq!(client.entries[&key].asked_again, 1);
+        // The next job's event asks it again (its second ask), and B's event, held while the
+        // other key is out, settles its next answer.
+        assert!(
+            client
+                .on_event(&mismatch_event(SHA_B, 256, bb, SHA_A))
+                .is_empty()
+        );
+        let batches = client.take_batch(50);
+        assert_eq!(batches[0].keys, std::slice::from_ref(&key));
+        assert_eq!(client.entries[&key].asked_again, 2);
+        assert_eq!(
+            client.on_answer(batches[0].serial, &pending(SHA_B), 60),
+            std::slice::from_ref(&key)
+        );
+        assert_eq!(
+            client.want(key),
+            ThumbState::Ready {
+                url: file_url(bb),
+                px: 256
+            }
+        );
+        // The other key was never asked again: it is still out.
+        assert_eq!(client.want(other), ThumbState::Pending);
+    }
+
+    #[test] // spec: APP-038
+    fn a_path_wanted_after_a_mark_is_sent_once_and_waits() {
+        // A path that truly still holds the old content, wanted after the mark was heard.
+        let mut client = ThumbClient::new();
+        let (other, later) = (tier("p/other.png", 256), tier("q/old.png", 256));
+        asked(&mut client, std::slice::from_ref(&other));
+        client.on_event(&mismatch_event(SHA_B, 256, "C:/cache/thumbs/bb.png", SHA_A));
+        let s = asked(&mut client, std::slice::from_ref(&later));
+        let pending = answer(vec![view("q/old.png", 256, "pending", Some(SHA_A), None)]);
+        assert!(client.on_answer(s, &pending, 10).is_empty());
+        assert!(client.take_batch(20).is_empty(), "sent once");
+        assert_eq!(
+            client.on_event(&ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png")),
+            [later]
+        );
+    }
+
+    #[test] // spec: APP-038
+    fn a_mark_is_dropped_with_the_oldest_early_events() {
+        // Marks share EARLY_MAX with the early events: a mark followed by EARLY_MAX events is
+        // trimmed, so a `pending` answer under its hash waits.
+        let mut client = ThumbClient::new();
+        let key = tier("p/a.png", 256);
+        let s = asked(&mut client, std::slice::from_ref(&key));
+        client.on_event(&mismatch_event(SHA_B, 256, "C:/cache/thumbs/bb.png", SHA_A));
+        for i in 0..EARLY_MAX {
+            let sha = format!("{i:064x}");
+            client.on_event(&ready_event(&sha, 256, &format!("C:/cache/{i}.png")));
+        }
+        let pending = answer(vec![view("p/a.png", 256, "pending", Some(SHA_A), None)]);
+        assert!(client.on_answer(s, &pending, 10).is_empty());
+        assert!(client.take_batch(20).is_empty(), "the mark was dropped");
+        assert_eq!(
+            client.on_event(&ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png")),
+            [key]
         );
     }
 

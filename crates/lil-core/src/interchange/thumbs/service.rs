@@ -58,7 +58,8 @@
 //! not done by then answers `pending` with its hash (waiting on for step 1 if needed), and its
 //! result is published on topic `thumbs` as `{kind: "ready", sha256, renderer, px, file}` or
 //! `{kind: "icon", sha256, media_kind}` once it comes, with `expected_sha256` too when the
-//! bytes read had another hash than the one the `pending` answer carried (and only then).
+//! bytes read had another hash than the one the job's `pending` answers were given (and only
+//! then).
 //! `ensure` waits for its job.
 //!
 //! **Touches.** A hit sets the entry's last write to the core's clock (at most once a day per

@@ -1271,6 +1271,12 @@ type Changed = (
 /// file, whose bytes then become `new`: one decode permit, held by another file's first render
 /// (which hangs until [`Gated::release`]), keeps the item's job from reading meanwhile.
 async fn answered_then_changed(new: &[u8]) -> Changed {
+    answered_then_changed_at("changed_late.png", new).await
+}
+
+/// [`answered_then_changed`] for the work file `name`; one the index doesn't hold is answered
+/// with the hash step 1 read (its hash comes before the decode permit).
+async fn answered_then_changed_at(name: &str, new: &[u8]) -> Changed {
     let gated = Arc::new(Gated::default());
     let r = Rig::new(ThumbOptions {
         renderers: with_renderer(gated.clone()),
@@ -1279,7 +1285,7 @@ async fn answered_then_changed(new: &[u8]) -> Changed {
     });
     let old = picture_seeded(48, 48, 31);
     let old_sha = sha256_bytes(&old);
-    let (path, blocker) = (work("changed_late.png"), work("blocker.png"));
+    let (path, blocker) = (work(name), work("blocker.png"));
     r.put(&path, &old);
     r.put(&blocker, &picture_seeded(48, 48, 32));
     let open = r.open().await;
@@ -1296,7 +1302,7 @@ async fn answered_then_changed(new: &[u8]) -> Changed {
     assert_eq!(
         states[0].sha256.as_deref(),
         Some(old_sha.as_str()),
-        "the index's hash"
+        "the hash expected"
     );
     r.put(&path, new);
     (r, gated, open, rx, path, old_sha)
@@ -1323,7 +1329,29 @@ async fn a_mismatch_event_names_the_hash_that_was_expected() {
     r.shutdown().await;
 }
 
-/// Task 11b: the same for an `icon` outcome: the file's new bytes aren't an image.
+/// Review L-2: for a path the index doesn't hold, the waiters are given the hash step 1 read;
+/// the file changes between step 1 and the decode, so the event names that hash as expected.
+/// (`.git` is a folder the index never enters.)
+#[tokio::test(flavor = "multi_thread")] // spec: APP-038
+async fn a_mismatch_after_step_1_names_the_hash_step_1_read() {
+    let new = picture_seeded(48, 48, 36);
+    let new_sha = sha256_bytes(&new);
+    let (r, gated, open, mut rx, path, old_sha) =
+        answered_then_changed_at(".git/changed_late.png", &new).await;
+    assert_eq!(
+        open.index.files_of_path(&ws_path(&path)).await.unwrap(),
+        None,
+        "the index doesn't hold it"
+    );
+    gated.release();
+    let ready = next_event(&mut rx, "ready", &new_sha).await;
+    assert_eq!(ready["expected_sha256"], old_sha.as_str(), "{ready}");
+    drop(open);
+    r.shutdown().await;
+}
+
+/// Task 11b: as `a_mismatch_event_names_the_hash_that_was_expected`, for an `icon` outcome: the
+/// file's new bytes aren't an image.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 async fn a_mismatch_icon_event_names_the_hash_that_was_expected() {
     let mut exe = b"MZ\x90\0\x03\0\0\0\x04\0\0\0\xff\xff\0\0".to_vec();
