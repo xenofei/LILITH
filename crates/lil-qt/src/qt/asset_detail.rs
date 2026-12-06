@@ -16,9 +16,13 @@
 //! - **Invokables:** `notesFor(targetJson)` (the notes shown on a target, `{version, file?}` or
 //!   `{run_id, file}`, as a list of maps with the `notes` roles' keys; empty for a target that
 //!   doesn't parse) and `version(v)` (the sealed version's `asset.get_version` result as a map,
-//!   read on demand: null until it is in, which `versionRead(v)` says; kept until `assetRef`
-//!   names another asset. At most one read of a version is out at once, and none while `active`
-//!   is false. A failed read is `{error}`, told once: the next ask reads again).
+//!   read on demand: null until it is in, which `versionRead(v)` says. A failed read is
+//!   `{error}`. Either is kept, and asking again reads nothing, until a reset: a read of the
+//!   asset that lands (an event's re-read or a snapshot), `core.connection` becoming `ready`,
+//!   `active` turning on, or `assetRef` naming another asset. A reset other than `assetRef`
+//!   tells each version dropped with `versionRead(v)`, so a panel that still shows it asks
+//!   again; an `asset.get` out at a reset doesn't reset again when it lands. At most one read of
+//!   a version is out at once, and none while `active` is false).
 //! - **Following the asset.** While `active`, it follows the asset's topic and reads `asset.get`
 //!   once; a snapshot is a read. A change of `assetRef` waits [`REF_WAIT_MS`] before it does (so
 //!   moving through a grid costs one read); the old topic is left and its rows go at once. The
@@ -453,10 +457,12 @@ pub struct AssetDetailRust {
     frame_timer: Option<u64>,
     timer_generation: u64,
     /// `asset.get_version` asked for (request id to version), what came back, and the failures
-    /// not told yet.
+    /// kept (until a reset, [`AssetDetail::forget_versions`]).
     versions_asked: HashMap<String, String>,
     version_cache: HashMap<String, Value>,
     version_failed: HashMap<String, Value>,
+    /// The `asset.get` asked for at a reset: its answer doesn't reset again.
+    reset_read: Option<String>,
     listener: Option<ListenerId>,
     link: cxx::UniquePtr<qobject::CoreLink>,
 }
@@ -493,6 +499,7 @@ impl Default for AssetDetailRust {
             versions_asked: HashMap::new(),
             version_cache: HashMap::new(),
             version_failed: HashMap::new(),
+            reset_read: None,
             listener: None,
             link: new_core_link(),
         }
@@ -655,7 +662,8 @@ impl qobject::AssetDetail {
 
     fn active_set(mut self: Pin<&mut Self>) {
         if self.active {
-            self.start();
+            self.as_mut().start();
+            self.forget_versions();
         } else {
             self.as_mut().leave();
         }
@@ -824,7 +832,8 @@ impl qobject::AssetDetail {
     }
 
     /// A read's answer (or a snapshot): shown, unless it failed, which keeps what is shown.
-    fn apply(mut self: Pin<&mut Self>, result: Value) {
+    /// A read that lands is a reset of the versions read (`reset`), unless it was asked at one.
+    fn apply(mut self: Pin<&mut Self>, result: Value, reset: bool) {
         let detail = Detail::from_value(result);
         if let Some(error) = detail.failed() {
             tracing::warn!(error = %error, "an asset read failed");
@@ -833,14 +842,40 @@ impl qobject::AssetDetail {
             return;
         }
         self.as_mut().set_error_to(QVariant::default());
-        self.show(detail, true);
+        self.as_mut().show(detail, true);
+        if reset {
+            self.forget_versions();
+        }
     }
 
     /// The read asked for has its answer: shown, then the read an event asked for meanwhile.
     fn read_answered(mut self: Pin<&mut Self>, result: Value) {
-        self.as_mut().rust_mut().reading = None;
-        self.as_mut().apply(result);
+        let at_reset = {
+            let mut rust = self.as_mut().rust_mut();
+            let id = rust.reading.take();
+            id.is_some() && rust.reset_read.take() == id
+        };
+        self.as_mut().apply(result, !at_reset);
         self.schedule_frame();
+    }
+
+    /// A reset (`assetRef` aside): the versions read and the failures kept are dropped, and
+    /// `versionRead(v)` tells each version dropped once, so a panel that still shows it asks
+    /// again; a version read still out is left to answer. An `asset.get` that is out now (one
+    /// [`AssetDetail::start`] just asked) was asked at this reset, so it doesn't reset again.
+    fn forget_versions(mut self: Pin<&mut Self>) {
+        let dropped = {
+            let mut rust = self.as_mut().rust_mut();
+            rust.reset_read = rust.reading.clone();
+            let mut dropped: Vec<String> = rust.version_cache.drain().map(|(v, _)| v).collect();
+            dropped.extend(rust.version_failed.drain().map(|(v, _)| v));
+            dropped.sort();
+            dropped.dedup();
+            dropped
+        };
+        for version in dropped {
+            self.as_mut().version_read(QString::from(version.as_str()));
+        }
     }
 
     /// Whether `id` is one of this object's own calls. The core's signals carry every request
@@ -918,17 +953,17 @@ impl qobject::AssetDetail {
         self.answered(&id_text, Err(error));
     }
 
-    /// While nothing is loaded, a connection that becomes ready reads again.
-    pub fn core_connection_changed(self: Pin<&mut Self>) {
+    /// A connection that becomes ready reads again while nothing is loaded, and is a reset of
+    /// the versions read.
+    pub fn core_connection_changed(mut self: Pin<&mut Self>) {
         let ready = core_connection(&self.link) == QString::from("ready");
-        if ready
-            && self.active
-            && !self.loaded
-            && self.reading.is_none()
-            && self.ref_timer.is_none()
-        {
-            self.start();
+        if !ready {
+            return;
         }
+        if self.active && !self.loaded && self.reading.is_none() && self.ref_timer.is_none() {
+            self.as_mut().start();
+        }
+        self.forget_versions();
     }
 
     pub fn core_event_received(
@@ -947,7 +982,7 @@ impl qobject::AssetDetail {
         };
         let data: Value = serde_json::from_str(&data_json.to_string()).unwrap_or_default();
         match kind.to_string().as_str() {
-            "snapshot" => self.apply(data),
+            "snapshot" => self.apply(data, true),
             "resync_required" => self.want_reread(),
             "event" => match event_effect(&data, &name) {
                 EventEffect::Reread => self.want_reread(),
@@ -990,8 +1025,8 @@ impl qobject::AssetDetail {
         if let Some(cached) = self.version_cache.get(&version) {
             return json_variant(&cached.to_string());
         }
-        // A failure is told once, then forgotten: the next ask reads again.
-        if let Some(failed) = self.as_mut().rust_mut().version_failed.remove(&version) {
+        // A failure is kept until a reset: asking again reads nothing.
+        if let Some(failed) = self.version_failed.get(&version) {
             return json_variant(&failed.to_string());
         }
         let Some(name) = self.name.clone() else {

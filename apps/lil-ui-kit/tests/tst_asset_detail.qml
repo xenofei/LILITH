@@ -45,6 +45,22 @@ TestCase {
         }
     }
 
+    // A panel that asks `version(v)` again, `times` times, each time `versionRead(v)` comes
+    // (for every version, or `only` that one).
+    Component {
+        id: versionAsker
+        Connections {
+            property int times: 1
+            property string only: ""
+            function onVersionRead(version) {
+                if (only !== "" && version !== only)
+                    return
+                for (let i = 0; i < times; i++)
+                    target.version(version)
+            }
+        }
+    }
+
     Component {
         id: takesView
         Instantiator {
@@ -523,7 +539,8 @@ TestCase {
         compare(core.subscribed, [])
     }
 
-    // `version(v)` asks nothing while hidden; a failed read is told once, then asked again (m3).
+    // `version(v)` asks nothing while hidden; a failed read is kept, as {error}, until a reset
+    // (m3, N1).
     function test_version_while_hidden_and_after_a_failure() { // spec: APP-141
         const [core, detail] = loaded()
         const asks = () => core.calls.filter(c => c.name === "asset.get_version")
@@ -534,23 +551,133 @@ TestCase {
         verify(!detail.version("1.0.0"))
         compare(asks().length, 1)
 
-        // Failed: told once, as {error}, then forgotten; asked again only when asked again.
+        // Failed: kept, as {error}, however often it is asked for.
         const read = spy(detail, "versionRead")
         core.respond(asks()[0].id, Shapes.refusal("core.unreachable", "The core is not running."))
         compare(read.count, 1)
-        compare(detail.version("1.0.0").error.code, "core.unreachable")
-        compare(asks().length, 1)
+        for (let i = 0; i < 3; i++)
+            compare(detail.version("1.0.0").error.code, "core.unreachable")
+        compare(asks().length, 1, "a failure is kept: no read again")
+        // A reset (the connection ready again) drops it: the next ask reads.
+        core.applyState({connection: "connecting"})
+        core.applyState({connection: "ready"})
+        compare(read.count, 2, "the dropped failure is told")
         verify(!detail.version("1.0.0"))
         verify(!detail.version("1.0.0"))
         compare(asks().length, 2, "one read out per version")
-        // An answer that is no version is a failure too.
+        // An answer that is no version is a failure too, and kept.
         core.callFinished(asks()[1].id, "[1, 2]")
         compare(detail.version("1.0.0").error.code, "core.bug")
-        verify(!detail.version("1.0.0"))
-        core.respond(asks()[2].id, Shapes.tool(Shapes.versionDetail("sketchbook", "img_dock", "1.0.0")))
-        compare(detail.version("1.0.0").version, "1.0.0")
-        compare(detail.version("1.0.0").version, "1.0.0")
+        compare(detail.version("1.0.0").error.code, "core.bug")
+        compare(asks().length, 2)
+    }
+
+    // The reviewer's loop (N1): panels that ask again on every `versionRead`, against a version
+    // the core always refuses. Exactly one read, then exactly one more after each reset.
+    function test_a_refused_version_is_read_once_until_a_reset() { // spec: APP-141
+        const [core, detail] = loaded()
+        const asks = () => core.calls.filter(c => c.name === "asset.get_version")
+        const refused = new Set()
+        const refuseAll = () => {
+            for (const c of asks()) {
+                if (!refused.has(c.id)) {
+                    refused.add(c.id)
+                    core.respond(c.id, Shapes.refusal("params.invalid", "No such version."))
+                }
+            }
+        }
+        createTemporaryObject(versionAsker, tc, {target: detail})
+        createTemporaryObject(versionAsker, tc, {target: detail})
+        createTemporaryObject(versionAsker, tc, {target: detail, times: 2})
+        const settle = n => {
+            for (let i = 0; i < 4; i++)
+                refuseAll()
+            compare(asks().length, n)
+            compare(detail.version("9.9.9").error.code, "params.invalid")
+            compare(asks().length, n)
+        }
+
+        verify(!detail.version("9.9.9"))
+        compare(asks().length, 1)
+        settle(1)
+
+        // 1. A re-read lands (not the event itself).
+        core.emit(dockTopic, "event", {kind: "status"})
+        tryVerify(() => gets(core).length === 2)
+        compare(asks().length, 1, "not at the event")
+        core.respond(gets(core)[1].id, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_dock")))
+        compare(asks().length, 2)
+        settle(2)
+        // ... or a snapshot.
+        core.emit(dockTopic, "snapshot", Shapes.assetGetResult("sketchbook", "img_dock"))
         compare(asks().length, 3)
+        settle(3)
+
+        // 2. The connection becomes ready again.
+        core.applyState({connection: "connecting"})
+        compare(asks().length, 3)
+        core.applyState({connection: "ready"})
+        compare(asks().length, 4)
+        settle(4)
+
+        // 3. `active` turns on: one read, and the asset read it starts doesn't reset again.
+        detail.active = false
+        compare(detail.version("9.9.9").error.code, "params.invalid")
+        detail.active = true
+        compare(asks().length, 5)
+        refuseAll()
+        tryVerify(() => gets(core).length === 3)
+        core.respond(gets(core)[2].id, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_dock")))
+        settle(5)
+
+        // 4. `assetRef` names another asset: its version is read when asked.
+        detail.assetRef = ws + "sketchbook/img_two"
+        compare(asks().length, 5)
+        verify(!detail.version("9.9.9"))
+        compare(asks().length, 6)
+        compare(asks()[5].args.asset_id, "img_two")
+        settle(6)
+    }
+
+    // The versions read follow the asset (N6): a re-read that lands drops them and tells each,
+    // so a panel that still shows one reads it again, and one nobody asks for costs nothing.
+    function test_versions_follow_the_asset() { // spec: APP-141
+        const [core, detail] = loaded()
+        const asks = () => core.calls.filter(c => c.name === "asset.get_version")
+        const read = spy(detail, "versionRead")
+        createTemporaryObject(versionAsker, tc, {target: detail, only: "1.1.0"})
+        verify(!detail.version("1.0.0"))
+        verify(!detail.version("1.1.0"))
+        compare(asks().length, 2)
+        core.respond(asks()[0].id, Shapes.tool(Shapes.versionDetail("sketchbook", "img_dock", "1.0.0")))
+        core.respond(asks()[1].id, Shapes.tool(Shapes.versionDetail("sketchbook", "img_dock", "1.1.0")))
+        compare(read.count, 2)
+        compare(asks().length, 2, "cached")
+        compare(detail.version("1.1.0").trust, {})
+
+        // "Mark as trusted": the asset's event, then its re-read.
+        core.emit(dockTopic, "event", {kind: "trust"})
+        tryVerify(() => gets(core).length === 2)
+        compare(read.count, 2, "nothing dropped at the event itself")
+        compare(detail.version("1.0.0").version, "1.0.0")
+        compare(asks().length, 2)
+        core.respond(gets(core)[1].id, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_dock")))
+        compare(read.count, 4, "each dropped version told once")
+        compare(read.signalArguments.slice(2).map(a => a[0]).sort(), ["1.0.0", "1.1.0"])
+        compare(asks().length, 3, "read again: the version still asked for, alone")
+        compare(asks()[2].args.version, "1.1.0")
+        const trusted = Shapes.versionDetail("sketchbook", "img_dock", "1.1.0")
+        trusted.trust = {"a.png": {by: "user"}}
+        core.respond(asks()[2].id, Shapes.tool(trusted))
+        compare(detail.version("1.1.0").trust, {"a.png": {by: "user"}})
+
+        // Another event: 1.0.0, which nobody asked for again, is neither told nor read.
+        core.emit(dockTopic, "event", {kind: "status"})
+        tryVerify(() => gets(core).length === 3)
+        core.respond(gets(core)[2].id, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_dock")))
+        compare(read.signalArguments.slice(5).map(a => a[0]), ["1.1.0"])
+        compare(asks().length, 4)
+        compare(asks()[3].args.version, "1.1.0")
     }
 
     // Every role of the `notes` model, for one note of each kind (m5), and a version's list
@@ -595,9 +722,15 @@ TestCase {
         const onVersion = detail.notesFor(JSON.stringify({version: "1.1.0"}))
         compare(onVersion.map(n => [n.id, n.file, n.from_version]),
                 [["n_00000001", "", ""], ["n_00000002", "b_mask.png", ""], ["n_00000003", "a_cut.png", "1.0.0"]])
-        // A view of the display file pins the notes whose `file` is "".
+        // A view of the display file, named or "" (N3), pins the notes whose `file` is "".
         compare(detail.notesFor(JSON.stringify({version: "1.1.0", file: "b.png"})).map(n => n.id), ["n_00000001"])
-        compare(detail.notesFor(JSON.stringify({version: "1.1.0", file: "A_CUT.PNG"})).map(n => n.id),
+        compare(detail.notesFor(JSON.stringify({version: "1.1.0", file: ""})).map(n => n.id), ["n_00000001"])
+        compare(detail.notesFor(JSON.stringify({version: "1.1.0", file: "B_MASK.PNG"})).map(n => n.id),
+                ["n_00000002"])
+        // 1.0.0's note on a_cut.png names 1.0.0's file: listed above, pinned on no file of 1.1.0
+        // (N2); on 1.0.0 it is pinned on its file.
+        compare(detail.notesFor(JSON.stringify({version: "1.1.0", file: "A_CUT.PNG"})), [])
+        compare(detail.notesFor(JSON.stringify({version: "1.0.0", file: "A_CUT.PNG"})).map(n => n.id),
                 ["n_00000003"])
     }
 }

@@ -20,9 +20,12 @@
 //! - **Notes** (P4c-R4): [`Detail::notes_for`] lists the notes shown on a target. On a version
 //!   V: the notes placed on V, and the notes placed on an earlier version W that are open, or
 //!   resolved with `resolved.in_version` at or after V, marked `from_version: W`; each with its
-//!   `file`, `""` for V's display file (the first `selected` name) and otherwise the file's path
-//!   in the version folder. `{version: V}` lists the notes on every file of V; `{version: V,
-//!   file: F}` only those on F (F naming the display file means `file: ""`). On a candidate
+//!   `file`, `""` for its version's display file (the first `selected` name) and otherwise the
+//!   file's path in its version's folder. `{version: V}` is the list: every note shown on V.
+//!   `{version: V, file: F}` is the notes whose pin belongs on V's file F: for V's display file
+//!   (named, or `""`), V's own display-file notes and the carried display-file notes, by role;
+//!   for another F, V's own notes on F. A carried note on another file names its own version's
+//!   file, so it is pinned on no file of V (Appendix J, "A later version"). On a candidate
 //!   file: that run's notes on that file. File names compare without regard to case (full
 //!   Unicode lowercasing, as the core's takes do). `counted` and `untrusted` are the core's;
 //!   when it gives none (a core before region notes), a note counts when it is on a version or
@@ -37,7 +40,7 @@
 //! The bridge reads [`AssetName`] for the topic and the calls' arguments.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use lil_schema::display::{media_kind_of, renderable};
 use lil_schema::takes::{Take, file_takes, takes_of};
@@ -491,23 +494,52 @@ impl TakeRow {
 /// recorded hash): the bridge forgets them in the thumbnail client.
 pub fn changed_thumbs(old: &[TakeRow], new: &[TakeRow]) -> Vec<String> {
     // The first old row of each path, as a scan would find it.
-    let mut before: HashMap<&str, Option<&String>> = HashMap::new();
+    let mut before: HashMap<PathKey, Option<&String>> = HashMap::with_capacity(old.len());
     for o in old {
         before
-            .entry(o.thumb_path.as_str())
+            .entry(PathKey(&o.thumb_path))
             .or_insert(o.thumb_sha256.as_ref());
     }
+    let mut seen: HashSet<PathKey> = HashSet::with_capacity(new.len());
     let mut paths: Vec<String> = Vec::new();
     for n in new {
         let (Some(sha), false) = (&n.thumb_sha256, n.thumb_path.is_empty()) else {
             continue;
         };
-        let was = before.get(n.thumb_path.as_str()).copied().flatten();
-        if was.is_some_and(|b| b != sha) && !paths.contains(&n.thumb_path) {
+        let was = before.get(&PathKey(&n.thumb_path)).copied().flatten();
+        if was.is_some_and(|b| b != sha) && seen.insert(PathKey(&n.thumb_path)) {
             paths.push(n.thumb_path.clone());
         }
     }
     paths
+}
+
+/// A thumbnail path as a map or set key. Hashing or comparing one is counted under test, so
+/// `take_rows_does_linear_work` can see that [`changed_thumbs`] does linear work.
+#[derive(Clone, Copy)]
+struct PathKey<'a>(&'a str);
+
+impl PartialEq for PathKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        PATH_KEYS.with(|n| n.set(n.get() + 1));
+        self.0 == other.0
+    }
+}
+
+impl Eq for PathKey<'_> {}
+
+impl std::hash::Hash for PathKey<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        #[cfg(test)]
+        PATH_KEYS.with(|n| n.set(n.get() + 1));
+        self.0.hash(state);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PATH_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A list's rows: each row's role values, and its key (what a row is, for [`diff`]).
@@ -1129,14 +1161,24 @@ impl Detail {
     /// - `{version: V}`: every note shown on V, on any of its files: the notes placed on V and
     ///   those carried forward from an earlier version (`from_version` set), each with its
     ///   `file` (none for its version's display file).
-    /// - `{version: V, file: F}`: only those whose `file` is F (without regard to case); an F
-    ///   that names V's display file asks for the display-file notes (`file` none).
+    /// - `{version: V, file: F}`: the notes whose pin belongs on V's file F (Appendix J, "A
+    ///   later version"). F naming V's display file, or `""`: V's own display-file notes and
+    ///   the carried display-file notes, by role, whatever the earlier version's display file
+    ///   was called. Any other F: V's own notes on F (without regard to case). A carried note
+    ///   on another file names its own version's file, so it is pinned on no file of V.
     /// - `{run_id, file}`: that run's notes on that file.
     pub fn notes_for(&self, target: &Target) -> Vec<ShownNote> {
         match target {
             Target::Version { version, file } => {
-                // `None`: every file; `Some(None)`: the display file; `Some(Some(f))`: f.
-                let wanted = file.as_deref().map(|f| self.version_file(version, Some(f)));
+                // `None`: every file (the list); `Some(None)`: the display file, named or "";
+                // `Some(Some(f))`: the other file f.
+                let wanted = file.as_deref().map(|f| {
+                    if f.is_empty() {
+                        None
+                    } else {
+                        self.version_file(version, Some(f))
+                    }
+                });
                 self.notes
                     .iter()
                     .filter_map(|n| {
@@ -1147,23 +1189,24 @@ impl Detail {
                         else {
                             return None;
                         };
-                        let on_wanted = match (&wanted, on) {
-                            (None, _) | (Some(None), None) => true,
-                            (Some(Some(a)), Some(b)) => same_name(a, b),
-                            _ => false,
-                        };
-                        if !on_wanted {
-                            return None;
-                        }
-                        match placed.cmp(version) {
-                            Ordering::Equal => Some(n.shown(None)),
+                        let carried = match placed.cmp(version) {
+                            Ordering::Equal => false,
                             Ordering::Less
                                 if !n.resolved() || n.in_version.is_some_and(|i| i >= *version) =>
                             {
-                                Some(n.shown(Some(placed)))
+                                true
                             }
-                            _ => None,
-                        }
+                            _ => return None,
+                        };
+                        // A display-file note is pinned on the display file of every version
+                        // it is shown on (by role); a note on another file names its own
+                        // version's file, so it is pinned there alone.
+                        let pinned_here = match (&wanted, on) {
+                            (None, _) | (Some(None), None) => true,
+                            (Some(Some(a)), Some(b)) => !carried && same_name(a, b),
+                            _ => false,
+                        };
+                        pinned_here.then(|| n.shown(carried.then_some(placed)))
                     })
                     .collect()
             }
@@ -1464,14 +1507,20 @@ mod tests {
             shown(&d, "1.1.0"),
             [("open".to_string(), Some("1.0.0".to_string()))]
         );
+        // It names 1.0.0's file, so on 1.1.0 it is pinned on no file (fix round 2, N2).
         let target = Target::Version {
             version: "1.1.0".parse().unwrap(),
             file: Some("A_CUT.png".into()),
         };
-        let carried = d.notes_for(&target);
-        assert_eq!(carried.len(), 1);
-        assert_eq!(carried[0].from_version.as_deref(), Some("1.0.0"));
-        assert_eq!(carried[0].file.as_deref(), Some("a_cut.png"));
+        assert!(d.notes_for(&target).is_empty());
+        let target = Target::Version {
+            version: "1.0.0".parse().unwrap(),
+            file: Some("A_CUT.png".into()),
+        };
+        let own = d.notes_for(&target);
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].from_version, None);
+        assert_eq!(own[0].file.as_deref(), Some("a_cut.png"));
         // A target that names the version's display file is the version itself.
         let open = note("n_00000003", json!({"version": "1.0.0"}), "open", json!({}));
         let d = Detail::from_get(&get(json!({"notes": [open]})));
@@ -1861,19 +1910,25 @@ mod tests {
                 row("n_00000004", "", None, true),
             ]
         );
-        // One file: only the notes on it, compared without regard to case.
+        // One file: only the notes pinned on it, compared without regard to case. 1.0.0's note
+        // on `a_cut.png` names 1.0.0's file: listed above, pinned on no file of 1.1.0 (N2).
         assert_eq!(
-            shown(json!({"version": "1.1.0", "file": "A_CUT.png"})),
-            [row("n_00000002", "a_cut.png", Some("1.0.0"), true)]
+            shown(json!({"version": "1.1.0", "file": "B_MASK.png"})),
+            [row("n_00000003", "b_mask.png", None, false)]
         );
-        // The display file, by its name: the display-file notes (the pins on the picture).
-        assert_eq!(
-            shown(json!({"version": "1.1.0", "file": "b.png"})),
-            [
-                row("n_00000001", "", Some("1.0.0"), true),
-                row("n_00000004", "", None, true),
-            ]
-        );
+        assert!(shown(json!({"version": "1.1.0", "file": "A_CUT.png"})).is_empty());
+        // The display file, by its name or as "" (N3): its own display-file notes and the
+        // carried ones (the pins on the picture).
+        for display in ["b.png", ""] {
+            assert_eq!(
+                shown(json!({"version": "1.1.0", "file": display})),
+                [
+                    row("n_00000001", "", Some("1.0.0"), true),
+                    row("n_00000004", "", None, true),
+                ],
+                "{display:?}"
+            );
+        }
         assert_eq!(
             shown(json!({"version": "1.0.0"})),
             [
@@ -1945,6 +2000,111 @@ mod tests {
         let takes = Detail::from_get(&result).take_rows();
         let y = takes.iter().find(|t| t.file == "y.png").unwrap();
         assert_eq!(y.qa, json!({"size": "pass"}));
+        // The other way: a lower-case entry for an upper-case file (N5).
+        let mut result = get(json!({}));
+        result["candidate_runs"][1]["files"][2]["path"] = json!("candidates/r_20261201_0900/Y.PNG");
+        let takes = Detail::from_get(&result).take_rows();
+        let y = takes.iter().find(|t| t.file == "Y.PNG").unwrap();
+        assert_eq!(y.qa, json!({"size": "pass", "vision_score": 0.8}));
+    }
+
+    #[test] // spec: CORE-180, APP-165
+    fn carried_notes_pin_on_the_display_file_only() {
+        // 1.0.0 shows a.png and also holds a_cut.png; 1.1.0 shows a_cut.png and also holds a.png.
+        let mut result = get(json!({}));
+        let files = |run: &str, names: &[&str]| -> Value {
+            names
+                .iter()
+                .map(|n| json!({"path": format!("candidates/{run}/{n}"), "role": "candidate", "sha256": SHA_A}))
+                .collect()
+        };
+        result["candidate_runs"][0]["files"] = files("r_20261101_0900", &["a.png", "a_cut.png"]);
+        result["candidate_runs"][0]["selected"] = json!(["a.png", "a_cut.png"]);
+        result["candidate_runs"][2]["files"] = files("r_20261115_0900", &["a_cut.png", "a.png"]);
+        result["candidate_runs"][2]["selected"] = json!(["a_cut.png", "a.png"]);
+        let rect = json!({"kind": "rect", "x": 0.1, "y": 0.2, "w": 0.3, "h": 0.4});
+        result["notes"] = json!([
+            note(
+                "n_00000001",
+                json!({"version": "1.0.0"}),
+                "open",
+                json!({"region": rect})
+            ),
+            note(
+                "n_00000002",
+                json!({"version": "1.0.0", "file": "a_cut.png"}),
+                "open",
+                json!({})
+            ),
+            note(
+                "n_00000003",
+                json!({"version": "1.1.0", "file": "a.png"}),
+                "open",
+                json!({})
+            ),
+        ]);
+        let d = Detail::from_get(&result);
+        let on = |v: &str, file: Option<&str>| -> Vec<(String, String, Option<String>)> {
+            let target = Target::Version {
+                version: v.parse().unwrap(),
+                file: file.map(str::to_string),
+            };
+            d.notes_for(&target)
+                .into_iter()
+                .map(|n| (n.id, n.file.unwrap_or_default(), n.from_version))
+                .collect()
+        };
+        let row = |id: &str, file: &str, from: Option<&str>| {
+            (id.to_string(), file.to_string(), from.map(str::to_string))
+        };
+        // On 1.1.0's display file, by name or as "": 1.0.0's display note, by its role, with
+        // its region; never 1.0.0's note on the file that happens to share the name.
+        for display in ["a_cut.png", ""] {
+            assert_eq!(
+                on("1.1.0", Some(display)),
+                [row("n_00000001", "", Some("1.0.0"))],
+                "{display:?}"
+            );
+            let target = Target::Version {
+                version: "1.1.0".parse().unwrap(),
+                file: Some(display.to_string()),
+            };
+            assert_eq!(
+                d.notes_for(&target)[0].region,
+                Some(Region::Rect {
+                    x: 0.1,
+                    y: 0.2,
+                    w: 0.3,
+                    h: 0.4
+                })
+            );
+        }
+        // 1.1.0's a.png: its own note only, not 1.0.0's display note written on 1.0.0's a.png.
+        assert_eq!(
+            on("1.1.0", Some("a.png")),
+            [row("n_00000003", "a.png", None)]
+        );
+        // The list on 1.1.0 has both carried notes, each naming 1.0.0.
+        assert_eq!(
+            on("1.1.0", None),
+            [
+                row("n_00000001", "", Some("1.0.0")),
+                row("n_00000002", "a_cut.png", Some("1.0.0")),
+                row("n_00000003", "a.png", None),
+            ]
+        );
+        // On 1.0.0 itself the file note is pinned on its file, the display note on a.png.
+        assert_eq!(
+            on("1.0.0", Some("a_cut.png")),
+            [row("n_00000002", "a_cut.png", None)]
+        );
+        for display in ["a.png", ""] {
+            assert_eq!(
+                on("1.0.0", Some(display)),
+                [row("n_00000001", "", None)],
+                "{display:?}"
+            );
+        }
     }
 
     #[test] // spec: APP-161, APP-145
@@ -2007,5 +2167,23 @@ mod tests {
         assert_eq!(rows.len(), takes);
         assert!(rows.iter().all(|r| r.qa == json!({"size": "pass"})));
         assert!(work <= 2 * takes, "{work} lowercasings for {takes} takes");
+        // Every take's file rewritten in place: each path is found and kept once, by hash,
+        // so a few hashes and comparisons per take; a list scan per take would be 300 × 300 / 2.
+        let changed: Vec<TakeRow> = rows
+            .iter()
+            .cloned()
+            .map(|mut r| {
+                r.thumb_sha256 = Some(SHA_B.to_string());
+                r
+            })
+            .collect();
+        PATH_KEYS.with(|n| n.set(0));
+        let paths = changed_thumbs(&rows, &changed);
+        let work = PATH_KEYS.with(std::cell::Cell::get);
+        assert_eq!(paths.len(), takes);
+        assert!(
+            (takes..=6 * takes).contains(&work),
+            "{work} path hashes and comparisons for {takes} changed thumbnails"
+        );
     }
 }
