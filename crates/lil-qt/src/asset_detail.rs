@@ -1126,12 +1126,10 @@ impl Detail {
             .and_then(Value::as_bool)
             .unwrap_or_else(|| match &target {
                 Target::Version { .. } => true,
-                // Only a run whose `status` is "open", as the core's own tests have it (N3).
-                Target::File { run_id, .. } => self.runs.iter().any(|r| {
-                    &r.run_id == run_id
-                        && r.status.as_deref() == Some("open")
-                        && r.trashed_utc.is_none()
-                }),
+                // A note on a run counts while the run is open, by [`run_open`]'s rule.
+                Target::File { run_id, .. } => {
+                    self.runs.iter().any(|r| &r.run_id == run_id && run_open(r))
+                }
             });
         let untrusted = n
             .get("untrusted")
@@ -1247,7 +1245,11 @@ fn read_runs(project: &str, asset_id: &str, raw: Vec<Value>) -> Vec<CandidateRun
     manifest.view().candidate_runs
 }
 
-/// A run is open while its status is `open` (or none) and it isn't trashed.
+/// A run is open while its status is `open` (or none) and it isn't trashed: the takes' and
+/// rounds' `open` role, and whether a note on the run counts when the core gives no `counted`.
+/// The rule is the core sign-off's (`lil-core` `pipeline/signoff.rs`), which the notes' own
+/// `counted` (`lil_schema::notes`, the one that sends it) follows too; `pipeline/detail.rs` and
+/// `lil_schema::display` require `"open"` (fix round 4).
 fn run_open(run: &CandidateRun) -> bool {
     matches!(run.status.as_deref(), None | Some("open")) && run.trashed_utc.is_none()
 }
@@ -2177,15 +2179,18 @@ mod tests {
 
     #[test] // spec: CORE-180, APP-163
     fn a_note_on_a_run_counts_only_while_the_run_is_open() {
-        // When the core gives no `counted`: a run counts as open only with `status: "open"`, as
-        // the core's own tests have it; a run with no `status` is not open (fix round 3, N3).
-        let on_run = |status: Option<&str>, extra: Value| -> bool {
+        // When the core gives no `counted`: the run is open by `run_open`'s rule, `status`
+        // absent or "open", and not trashed (fix round 4, reversing round 3's N3).
+        let on_run = |status: Option<&str>, trashed: bool, extra: Value| -> bool {
             let mut result = get(json!({}));
             let run = result["candidate_runs"][1].as_object_mut().unwrap();
             match status {
                 Some(s) => run.insert("status".into(), json!(s)),
                 None => run.remove("status"),
             };
+            if trashed {
+                run.insert("trashed_utc".into(), json!("2026-12-02T00:00:00Z"));
+            }
             result["notes"] = json!([note(
                 "n_00000001",
                 json!({"run_id": "r_20261201_0900", "file": "y.png"}),
@@ -2198,12 +2203,13 @@ mod tests {
             };
             Detail::from_get(&result).notes_for(&target)[0].counted
         };
-        assert!(on_run(Some("open"), json!({})));
-        assert!(!on_run(None, json!({})), "no status: not open");
-        assert!(!on_run(Some("selected"), json!({})));
+        assert!(on_run(Some("open"), false, json!({})));
+        assert!(on_run(None, false, json!({})), "no status: open");
+        assert!(!on_run(Some("selected"), false, json!({})));
+        assert!(!on_run(None, true, json!({})), "a trashed run is not open");
         // The core's own `counted` is kept either way.
-        assert!(on_run(None, json!({"counted": true})));
-        assert!(!on_run(Some("open"), json!({"counted": false})));
+        assert!(!on_run(None, false, json!({"counted": false})));
+        assert!(on_run(Some("selected"), false, json!({"counted": true})));
     }
 
     #[test] // spec: APP-161, APP-163

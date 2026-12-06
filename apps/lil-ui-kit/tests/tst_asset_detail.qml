@@ -61,6 +61,19 @@ TestCase {
         }
     }
 
+    // A panel that reads more than one thing (fix round 4): `seen` holds what `look()` returned
+    // at each `updated()`.
+    Component {
+        id: updatedProbe
+        Connections {
+            property var look: () => null
+            property var seen: []
+            function onUpdated() {
+                seen = seen.concat([look()])
+            }
+        }
+    }
+
     // A panel that asks `version(v)` again, `times` times, each time `versionRead(v)` comes
     // (for every version, or `only` that one).
     Component {
@@ -881,6 +894,110 @@ TestCase {
         compare(detail.takes.get(3).flag, "reject")
         verify(detail.loaded)
         compare(gets(core).length, 1, "no read")
+    }
+
+    // `updated()` comes once a read, after everything is that read: a read that changes several
+    // lists, one that changes only a note's text, a snapshot, and a failed read (fix round 4).
+    function test_updated_once_everything_is_the_new_read() { // spec: APP-145, APP-165
+        const [core, detail] = loaded()
+        const lists = [detail.versions, detail.takes, detail.timeline, detail.uses, detail.usedBy,
+                       detail.files, detail.notes]
+        const look = () => ({
+            status: detail.summary.status,
+            note: detail.notesFor(JSON.stringify({version: "1.0.0"})).map(n => n.text),
+            counts: lists.map(l => l.rowCount()),
+            error: detail.error === undefined ? "" : detail.error.code
+        })
+        const before = look()
+        const probe = createTemporaryObject(updatedProbe, tc, {target: detail, look: look})
+        const result = text => Shapes.assetGetResult("sketchbook", "img_dock", {
+            status: "draft",
+            versions: [{version: "1.0.0", ref: dockRef + "@1.0.0", legacy: false}],
+            status_log: [{from: "planned", to: "draft", by: "core", utc: "2026-11-01T09:00:00Z"}],
+            uses: [], used_by: [], files: [{path: "v1.0.0/a.png", state: "ok"}],
+            notes: [{id: "n_00000001", target: {version: "1.0.0"}, text: text, state: "open",
+                     by: {kind: "owner"}, utc: "2026-12-01T00:00:01Z"}]
+        })
+        let n = 1
+        const reread = (answer) => {
+            core.emit(dockTopic, "event", {kind: "notes_changed"})
+            tryVerify(() => gets(core).length === n + 1)
+            core.respond(gets(core)[n].id, answer)
+            n++
+        }
+
+        // Several lists change.
+        reread(Shapes.tool(result("a")))
+        const counts = [1, 4, 1, 0, 0, 1, 1]
+        verify(before.counts.filter((c, i) => c !== counts[i]).length >= 3, "several lists change")
+        compare(probe.seen, [{status: "draft", note: ["a"], counts: counts, error: ""}])
+
+        // Only a note's text.
+        reread(Shapes.tool(result("b")))
+        compare(probe.seen.length, 2)
+        compare(probe.seen[1], {status: "draft", note: ["b"], counts: counts, error: ""})
+
+        // A snapshot.
+        const snap = result("c")
+        snap.status = "review"
+        core.emit(dockTopic, "snapshot", snap)
+        compare(probe.seen.length, 3)
+        compare(probe.seen[2], {status: "review", note: ["c"], counts: counts, error: ""})
+
+        // A failed read: `error` is set, what is shown kept.
+        reread(Shapes.refusal("store.io", "The file is busy."))
+        compare(probe.seen.length, 4)
+        compare(probe.seen[3], {status: "review", note: ["c"], counts: counts, error: "store.io"})
+    }
+
+    // A handler that changes `assetRef` from a list's `modelReset`: one `updated()`, for the asset
+    // it ended on; none for the read it overtook (fix round 4).
+    function test_a_nested_asset_change_says_updated_once() { // spec: APP-145
+        const [core, detail] = loaded()
+        const probe = createTemporaryObject(updatedProbe, tc, {
+            target: detail,
+            look: () => [detail.assetRef.split("/").pop(), detail.loaded,
+                         detail.summary ? detail.summary.asset_id : undefined, detail.versions.rowCount()]
+        })
+        let fired = false
+        createTemporaryObject(listProbe, tc, {
+            target: detail.versions,
+            look: kind => {
+                if (!fired) {
+                    fired = true
+                    detail.assetRef = ws + "sketchbook/img_two"
+                }
+                return kind
+            }
+        })
+        core.emit(dockTopic, "snapshot", Shapes.assetGetResult("sketchbook", "img_dock", {versions: []}))
+        verify(fired)
+        compare(probe.seen, [["img_two", false, undefined, 0]])
+        tryVerify(() => gets(core).length === 2)
+        core.respond(gets(core)[1].id, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_two")))
+        compare(probe.seen.length, 2)
+        compare(probe.seen[1].slice(0, 3), ["img_two", true, "img_two"])
+    }
+
+    // A new `core`: the versions read of the old one, and its failures, are dropped and told once
+    // each, and asked of the new one (fix round 4).
+    function test_a_new_core_drops_the_versions_read() { // spec: APP-141
+        const [core, detail] = loaded()
+        const asks = c => c.calls.filter(x => x.name === "asset.get_version")
+        verify(!detail.version("1.0.0"))
+        verify(!detail.version("1.1.0"))
+        core.respond(asks(core)[0].id, Shapes.tool(Shapes.versionDetail("sketchbook", "img_dock", "1.0.0")))
+        core.respond(asks(core)[1].id, Shapes.refusal("store.io", "The file is busy."))
+        compare(detail.version("1.0.0").version, "1.0.0")
+        compare(detail.version("1.1.0").error.code, "store.io")
+        const read = spy(detail, "versionRead")
+        const other = createTemporaryObject(fakeComponent, tc)
+        detail.core = other
+        compare(read.signalArguments.map(a => a[0]).sort(), ["1.0.0", "1.1.0"])
+        verify(!detail.version("1.0.0"))
+        verify(!detail.version("1.1.0"))
+        compare(asks(other).map(x => x.args.version).sort(), ["1.0.0", "1.1.0"])
+        compare(asks(core).length, 2, "nothing more of the old core")
     }
 
     // Every role of the `notes` model, for one note of each kind (m5), and a version's list
