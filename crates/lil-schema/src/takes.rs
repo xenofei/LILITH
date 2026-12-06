@@ -75,8 +75,8 @@ pub(crate) fn group(files: &[CandidateFile]) -> (Vec<Take>, Vec<String>) {
     (takes.into_iter().map(|(t, _)| t).collect(), warnings)
 }
 
-/// As [`group`], with the index in `files` of each take's primary file.
-pub(crate) fn grouped(files: &[CandidateFile]) -> (Vec<(Take, usize)>, Vec<String>) {
+/// As [`takes_of`], with the index in `files` of each take's primary file.
+pub fn grouped(files: &[CandidateFile]) -> (Vec<(Take, usize)>, Vec<String>) {
     let mut warnings = Vec::new();
     let name = |i: usize| file_name(&files[i].path).to_string();
     let take = |n: u32, p: usize, companions: &[usize]| {
