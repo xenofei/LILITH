@@ -74,6 +74,39 @@ TestCase {
         }
     }
 
+    // The object's own signals in order (fix round 5): each property's change, `updated()` and
+    // `versionRead(v)`.
+    Component {
+        id: signalLog
+        Connections {
+            property var log: []
+            function add(name) {
+                log = log.concat([name])
+            }
+            function onSummaryChanged() { add("summaryChanged") }
+            function onNextVersionsChanged() { add("nextVersionsChanged") }
+            function onProposedBumpChanged() { add("proposedBumpChanged") }
+            function onAutoPickChanged() { add("autoPickChanged") }
+            function onGoneReasonChanged() { add("goneReasonChanged") }
+            function onGoneChanged() { add("goneChanged") }
+            function onLoadedChanged() { add("loadedChanged") }
+            function onErrorChanged() { add("errorChanged") }
+            function onUpdated() { add("updated") }
+            function onVersionRead(version) { add("versionRead:" + version) }
+        }
+    }
+
+    // `hook(v)` at each `versionRead(v)` (fix round 5).
+    Component {
+        id: versionHook
+        Connections {
+            property var hook: version => {}
+            function onVersionRead(version) {
+                hook(version)
+            }
+        }
+    }
+
     // A panel that asks `version(v)` again, `times` times, each time `versionRead(v)` comes
     // (for every version, or `only` that one).
     Component {
@@ -881,7 +914,9 @@ TestCase {
                      by: {kind: "owner"}, utc: "2026-12-01T00:00:01Z"}]
         })
         result.candidate_runs[2].files[2].flag = "reject"
+        const summaryChanged = spy(detail, "summaryChanged")
         core.emit(dockTopic, "snapshot", result)
+        compare(summaryChanged.count, 1, "a binding to summary is told")
         compare(detail.summary.status, "draft")
         compare(detail.proposedBump, "patch")
         compare(detail.nextVersions.patch, "1.1.2")
@@ -959,6 +994,7 @@ TestCase {
             look: () => [detail.assetRef.split("/").pop(), detail.loaded,
                          detail.summary ? detail.summary.asset_id : undefined, detail.versions.rowCount()]
         })
+        const signals = createTemporaryObject(signalLog, tc, {target: detail})
         let fired = false
         createTemporaryObject(listProbe, tc, {
             target: detail.versions,
@@ -973,6 +1009,10 @@ TestCase {
         core.emit(dockTopic, "snapshot", Shapes.assetGetResult("sketchbook", "img_dock", {versions: []}))
         verify(fired)
         compare(probe.seen, [["img_two", false, undefined, 0]])
+        // Each property that changed is told once, the overtaken read's and the clearing's
+        // merged (fix round 5, C6).
+        compare(signals.log, ["summaryChanged", "nextVersionsChanged", "proposedBumpChanged", "autoPickChanged",
+                              "loadedChanged", "updated"])
         tryVerify(() => gets(core).length === 2)
         core.respond(gets(core)[1].id, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_two")))
         compare(probe.seen.length, 2)
@@ -998,6 +1038,171 @@ TestCase {
         verify(!detail.version("1.1.0"))
         compare(asks(other).map(x => x.args.version).sort(), ["1.0.0", "1.1.0"])
         compare(asks(core).length, 2, "nothing more of the old core")
+    }
+
+    // A versions cache of `versions` on `detail`, read from `core`.
+    function cacheVersions(core, detail, versions) {
+        const asks = () => core.calls.filter(c => c.name === "asset.get_version")
+        for (const v of versions) {
+            verify(!detail.version(v))
+            core.respond(asks()[asks().length - 1].id, Shapes.tool(Shapes.versionDetail("sketchbook", "img_dock", v)))
+            compare(detail.version(v).version, v)
+        }
+    }
+
+    // A snapshot whose takes x.exr and y.png both change (rows 2 and 3).
+    function twoTakesChanged() {
+        const result = Shapes.assetGetResult("sketchbook", "img_dock")
+        result.candidate_runs[2].files[0].flag = "reject"
+        result.candidate_runs[2].files[2].flag = "reject"
+        return result
+    }
+
+    // A `core` change from inside a show's signals: `versionRead` waits until the show has said
+    // `updated()`, and the version is told once (fix round 5, L5).
+    function test_a_core_change_inside_a_show_tells_after_updated() { // spec: APP-141
+        const [core, detail] = loaded()
+        cacheVersions(core, detail, ["1.0.0"])
+        const signals = createTemporaryObject(signalLog, tc, {target: detail})
+        createTemporaryObject(versionAsker, tc, {target: detail})
+        const other = createTemporaryObject(fakeComponent, tc)
+        let fired = false
+        createTemporaryObject(listProbe, tc, {
+            target: detail.takes,
+            look: kind => {
+                if (!fired) {
+                    fired = true
+                    detail.core = other
+                }
+                return kind
+            }
+        })
+        core.emit(dockTopic, "snapshot", twoTakesChanged())
+        verify(fired)
+        compare(signals.log, ["updated", "versionRead:1.0.0"])
+        verify(!detail.version("1.0.0"))
+        compare(other.calls.filter(c => c.name === "asset.get_version").length, 1, "asked of the new core")
+    }
+
+    // The same with `active` turned off and on from the handler (L5).
+    function test_active_off_and_on_inside_a_show_tells_after_updated() { // spec: APP-141
+        const [core, detail] = loaded()
+        cacheVersions(core, detail, ["1.0.0"])
+        const signals = createTemporaryObject(signalLog, tc, {target: detail})
+        let fired = false
+        createTemporaryObject(listProbe, tc, {
+            target: detail.takes,
+            look: kind => {
+                if (!fired) {
+                    fired = true
+                    detail.active = false
+                    detail.active = true
+                }
+                return kind
+            }
+        })
+        core.emit(dockTopic, "snapshot", twoTakesChanged())
+        verify(fired)
+        compare(signals.log, ["updated", "versionRead:1.0.0"])
+    }
+
+    // A `versionRead` handler that changes `assetRef` ends the telling: the old asset's other
+    // versions are not told on the new asset, and none of the new asset is asked for them (L6).
+    function test_a_version_handler_that_changes_the_asset_ends_the_telling() { // spec: APP-141
+        const [core, detail] = loaded()
+        cacheVersions(core, detail, ["1.0.0", "1.1.0"])
+        const told = []
+        createTemporaryObject(versionHook, tc, {
+            target: detail,
+            hook: v => {
+                told.push([v, detail.assetRef.split("/").pop()])
+                if (told.length === 1)
+                    detail.assetRef = ws + "sketchbook/img_two"
+                else
+                    detail.version(v)
+            }
+        })
+        core.emit(dockTopic, "snapshot", Shapes.assetGetResult("sketchbook", "img_dock"))
+        compare(told, [["1.0.0", "img_dock"]])
+        compare(core.calls.filter(c => c.name === "asset.get_version" && c.args.asset_id === "img_two").length, 0)
+    }
+
+    // `versionRead` comes after `updated()` when a read lands (C13).
+    function test_version_read_comes_after_updated() { // spec: APP-141, APP-145
+        const [core, detail] = loaded()
+        cacheVersions(core, detail, ["1.0.0"])
+        const signals = createTemporaryObject(signalLog, tc, {target: detail})
+        core.emit(dockTopic, "event", {kind: "trust"})
+        tryVerify(() => gets(core).length === 2)
+        core.respond(gets(core)[1].id, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_dock")))
+        compare(signals.log, ["updated", "versionRead:1.0.0"])
+    }
+
+    // `reload()` with a core that isn't ready does nothing; the core becoming ready reads (C10).
+    function test_reload_waits_for_a_ready_core() { // spec: APP-145
+        const [core, detail] = make({assetRef: dockRef})
+        tryVerify(() => gets(core).length === 1)
+        core.respond(gets(core)[0].id, Shapes.refusal("store.io", "The file is busy."))
+        verify(!detail.loaded)
+        const updated = spy(detail, "updated")
+        core.connection = "connecting"
+        detail.reload()
+        compare(gets(core).length, 1, "no read")
+        compare(updated.count, 0)
+        core.connection = "ready"
+        compare(gets(core).length, 2, "the normal path reads")
+        core.respond(gets(core)[1].id, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_dock")))
+        verify(detail.loaded)
+        compare(updated.count, 1)
+    }
+
+    // `assetRef` changed from a `dataChanged` handler of a list with two changed rows: the outer
+    // replace tells no more rows, and what is shown is the new asset's (C12).
+    function test_an_asset_change_from_a_row_change_ends_the_rows_told() { // spec: APP-145
+        const [core, detail] = loaded()
+        const rowsSeen = []
+        createTemporaryObject(listProbe, tc, {
+            target: detail.takes,
+            look: kind => {
+                rowsSeen.push([kind, detail.assetRef.split("/").pop()])
+                if (rowsSeen.length === 1)
+                    detail.assetRef = ws + "sketchbook/img_two"
+                return kind
+            }
+        })
+        core.emit(dockTopic, "snapshot", twoTakesChanged())
+        compare(rowsSeen, [["dataChanged", "img_dock"], ["modelReset", "img_two"]])
+        compare(detail.takes.rowCount(), 0)
+        tryVerify(() => gets(core).length === 2)
+        core.respond(gets(core)[1].id, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_two")))
+        compare(detail.summary.asset_id, "img_two")
+        compare(detail.takes.get(2).flag, "pick", "img_two's own rows")
+    }
+
+    // The lists are replaced in the documented order, `notes` last (C1).
+    function test_the_lists_are_replaced_in_order() { // spec: APP-145
+        const [core, detail] = loaded()
+        const order = []
+        const names = ["versions", "takes", "timeline", "uses", "usedBy", "files", "notes"]
+        for (const name of names)
+            createTemporaryObject(listProbe, tc, {
+                target: detail[name],
+                look: kind => {
+                    if (order.indexOf(name) < 0)
+                        order.push(name)
+                    return kind
+                }
+            })
+        const result = Shapes.assetGetResult("sketchbook", "img_dock", {
+            versions: [{version: "1.0.0", ref: dockRef + "@1.0.0", legacy: false}],
+            status_log: [{from: "planned", to: "draft", by: "core", utc: "2026-11-01T09:00:00Z"}],
+            uses: [], used_by: [], files: [{path: "v1.0.0/a.png", state: "ok"}],
+            notes: [{id: "n_00000001", target: {version: "1.0.0"}, text: "t", state: "open",
+                     by: {kind: "owner"}, utc: "2026-12-01T00:00:01Z"}]
+        })
+        result.candidate_runs[2].files[2].flag = "reject"
+        core.emit(dockTopic, "snapshot", result)
+        compare(order, names)
     }
 
     // Every role of the `notes` model, for one note of each kind (m5), and a version's list

@@ -55,6 +55,10 @@
 //!   versions dropped. A handler that changes `assetRef` from inside any of these signals ends
 //!   that read there: no old lists are written over the new asset's, and the new asset's
 //!   clearing tells the property signals still pending and says `updated()` once.
+//!   `versionRead` never comes inside a show: versions dropped or given up by a handler while
+//!   one runs (a `core` change, `active` off and on) are told when the outermost show has
+//!   ended, after its `updated()`. A `versionRead` handler that changes `assetRef` ends the
+//!   telling: the old asset's remaining versions are not told on the new asset.
 //! - **Thumbnails** (`takes`' `thumb`): `takes.visibleRange(first, last, tier, scalePct)` names
 //!   the rows in view and their tiles' tier and scale, as `AssetListModel.visibleRange` does;
 //!   rows outside it ask for nothing. The object listens to the thumbnail client: each key it
@@ -511,6 +515,9 @@ pub struct AssetDetailRust {
     /// The properties changed and not told yet: a show overtaken by a nested one leaves its
     /// own here, and the nested one tells them.
     told: Told,
+    /// How many [`AssetDetail::show`]s are running (nested from handlers): while any is, no
+    /// `versionRead` is told; the outermost one tells what is untold when it ends.
+    showing: u32,
     listener: Option<ListenerId>,
     link: cxx::UniquePtr<qobject::CoreLink>,
 }
@@ -551,6 +558,7 @@ impl Default for AssetDetailRust {
             versions_untold: Vec::new(),
             show_generation: 0,
             told: Told::default(),
+            showing: 0,
             listener: None,
             link: new_core_link(),
         }
@@ -890,7 +898,17 @@ impl qobject::AssetDetail {
     /// is told, then `updated()`, then the versions dropped (`versionRead`). A show started
     /// from a handler of (b)'s or (c)'s signals (one that changes `assetRef`) ends this one
     /// there: its lists are the newer, and it tells what this one hadn't, and `updated()`.
+    /// Versions dropped or given up by a handler while a show runs (a `core` change, `active`
+    /// off and on) are told only when the outermost show has ended, after its `updated()`.
     fn show(mut self: Pin<&mut Self>, detail: Detail, loaded: bool, reset: bool) {
+        self.as_mut().rust_mut().showing += 1;
+        self.as_mut().show_now(detail, loaded, reset);
+        self.as_mut().rust_mut().showing -= 1;
+        self.tell_untold();
+    }
+
+    /// [`AssetDetail::show`]'s (a), (b) and (c), up to `updated()`.
+    fn show_now(mut self: Pin<&mut Self>, detail: Detail, loaded: bool, reset: bool) {
         let mut takes = Some(detail.take_rows());
         let lists: Vec<(List, Rows, Vec<TakeRow>)> = LISTS
             .into_iter()
@@ -990,10 +1008,7 @@ impl qobject::AssetDetail {
                 Prop::Error => self.as_mut().error_changed(),
             }
         }
-        self.as_mut().updated();
-        if self.show_generation == generation {
-            self.tell_untold();
-        }
+        self.updated();
     }
 
     /// A failed read: `error` is set and told, then `updated()`; what is shown is kept.
@@ -1058,9 +1073,9 @@ impl qobject::AssetDetail {
     }
 
     /// Tells the versions dropped or given up with `versionRead(v)` once each, while shown;
-    /// while hidden they wait until it is shown again.
+    /// while hidden they wait until it is shown again, and while a show runs, until it ends.
     fn tell_untold(mut self: Pin<&mut Self>) {
-        if !self.active {
+        if !self.active || self.showing > 0 {
             return;
         }
         let untold = std::mem::take(&mut self.as_mut().rust_mut().versions_untold);
@@ -1080,11 +1095,17 @@ impl qobject::AssetDetail {
             .collect()
     }
 
-    /// `versionRead(v)` once for each of `versions`, in order.
+    /// `versionRead(v)` once for each of `versions`, in order. A handler that changes the asset
+    /// shown (`assetRef`, whose clearing is a show) ends the telling: the rest are the old
+    /// asset's versions.
     fn tell_versions(mut self: Pin<&mut Self>, mut versions: Vec<String>) {
         versions.sort();
         versions.dedup();
+        let generation = self.show_generation;
         for version in versions {
+            if self.show_generation != generation {
+                break;
+            }
             self.as_mut().version_read(QString::from(version.as_str()));
         }
     }
