@@ -3,24 +3,32 @@
 //! and the Inspector"), Qt-free: everything the bridge's `AssetDetail` shows, built once per read
 //! from an `asset.get` result (or the `asset:` topic's snapshot, which is the same value).
 //!
-//! - **[`Detail::from_get`]** reads the result: the header ([`Detail::summary`]: the summary's
-//!   fields, `external`, `human_edits`, `trust` and `open_notes`), the versions, the runs, the
-//!   stored notes, the status log, the inputs, the dependents and the file states. A result
-//!   `{"error": body}` (a snapshot's error, or a failed call wrapped so) is gone for
-//!   `asset.unknown` and `asset.trashed` ([`GoneReason`]), and a failed read otherwise
-//!   ([`Detail::failed`]), which the bridge shows without dropping what it holds.
+//! - **[`Detail::from_value`]** (or [`Detail::from_get`], which copies) reads the result: the
+//!   header ([`Detail::summary`]: the summary's fields, `external`, `human_edits`, `trust` and
+//!   `open_notes`), the versions, the runs, the stored notes, the status log, the inputs, the
+//!   dependents and the file states. A result `{"error": body}` (a snapshot's error, or a failed
+//!   call wrapped so) is gone for `asset.unknown` and `asset.trashed` ([`GoneReason`]), and a
+//!   failed read otherwise ([`Detail::failed`]), which the bridge shows without dropping what it
+//!   holds. Anything else that isn't an object with a non-empty string `asset_id` (an array,
+//!   null, a string, `{}`) is a failed read with `core.bug`. The runs are read once, each run's
+//!   files indexed once and its `qa` names once, so a read is linear in its size.
 //! - **Rounds and takes** (P4c-R24): every run in the manifest is numbered by `created`, oldest
 //!   first (a run without `created` counts as oldest, manifest order breaking ties), as round 1,
 //!   2, ...; its takes are `lil_schema::takes::takes_of`'s. A trashed run keeps its number but
-//!   has no take rows: its files are gone.
+//!   has no take rows: its files are gone. A take's `qa` is the run's entry for its primary
+//!   file: the exact name first, else the first entry whose name matches without regard to case.
 //! - **Notes** (P4c-R4): [`Detail::notes_for`] lists the notes shown on a target. On a version
 //!   V: the notes placed on V, and the notes placed on an earlier version W that are open, or
-//!   resolved with `resolved.in_version` at or after V, marked `from_version: W`. A version
-//!   target's `file` that names V's display file is the version itself, as the core stores it.
-//!   On a candidate file: that run's notes on that file. File names compare without regard to
-//!   case (full Unicode lowercasing, as the core's takes do). `counted` and `untrusted` are the
-//!   core's; when it gives none (a core before region notes), a note counts when it is on a
-//!   version or on a file of an open run, and is untrusted when its `by.kind` isn't `owner`.
+//!   resolved with `resolved.in_version` at or after V, marked `from_version: W`; each with its
+//!   `file`, `""` for V's display file (the first `selected` name) and otherwise the file's path
+//!   in the version folder. `{version: V}` lists the notes on every file of V; `{version: V,
+//!   file: F}` only those on F (F naming the display file means `file: ""`). On a candidate
+//!   file: that run's notes on that file. File names compare without regard to case (full
+//!   Unicode lowercasing, as the core's takes do). `counted` and `untrusted` are the core's;
+//!   when it gives none (a core before region notes), a note counts when it is on a version or
+//!   on a file of an open run, and is untrusted when its `by.kind` isn't `owner`. A `region`
+//!   outside the picture (Appendix J: numbers from 0 to 1, `x + w ≤ 1` and `y + h ≤ 1`, within
+//!   [`REGION_SLACK`]) is dropped: the note stays, on the whole file.
 //! - **Rows** ([`Rows`]): each of the seven lists as its role values, with a key per row, so a
 //!   re-read that changes one row is told as that row ([`diff`]); a changed key set is a reset.
 //! - **Events** ([`event_effect`]): `trashed` makes the asset gone; `moved` makes it gone when it
@@ -29,6 +37,7 @@
 //! The bridge reads [`AssetName`] for the topic and the calls' arguments.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use lil_schema::display::{media_kind_of, renderable};
 use lil_schema::takes::{Take, file_takes, takes_of};
@@ -211,7 +220,11 @@ pub fn event_effect(data: &Value, name: &AssetName) -> EventEffect {
     }
 }
 
-/// A note's region (Appendix J): numbers from 0 to 1.
+/// How far past 1 a region's `x + w` or `y + h` may come from floating-point rounding alone
+/// (`0.7 + 0.3` and the like); anything further is outside the picture.
+pub const REGION_SLACK: f64 = 1e-9;
+
+/// A note's region (Appendix J): numbers from 0 to 1, with `x + w ≤ 1` and `y + h ≤ 1`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Region {
     Point { x: f64, y: f64 },
@@ -219,20 +232,26 @@ pub enum Region {
 }
 
 impl Region {
-    /// `{kind: "point", x, y}` or `{kind: "rect", x, y, w, h}`; `None` for anything else.
+    /// `{kind: "point", x, y}` or `{kind: "rect", x, y, w, h}` inside the picture, as Appendix
+    /// J bounds it: each number finite and from 0 to 1 (both included, so a zero size is one),
+    /// with `x + w ≤ 1` and `y + h ≤ 1` (to within [`REGION_SLACK`], for the sum's rounding).
+    /// `None` for anything else, which makes the note a whole-file note.
     pub fn parse(v: &Value) -> Option<Region> {
-        let n = |k: &str| v.get(k).and_then(Value::as_f64);
+        let n = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_f64)
+                .filter(|x| x.is_finite() && (0.0..=1.0).contains(x))
+        };
         match v.get("kind").and_then(Value::as_str)? {
             "point" => Some(Region::Point {
                 x: n("x")?,
                 y: n("y")?,
             }),
-            "rect" => Some(Region::Rect {
-                x: n("x")?,
-                y: n("y")?,
-                w: n("w")?,
-                h: n("h")?,
-            }),
+            "rect" => {
+                let (x, y, w, h) = (n("x")?, n("y")?, n("w")?, n("h")?);
+                (x + w <= 1.0 + REGION_SLACK && y + h <= 1.0 + REGION_SLACK)
+                    .then_some(Region::Rect { x, y, w, h })
+            }
             _ => None,
         }
     }
@@ -471,16 +490,20 @@ impl TakeRow {
 /// The thumbnail paths whose file changed in place between two reads (same path, another
 /// recorded hash): the bridge forgets them in the thumbnail client.
 pub fn changed_thumbs(old: &[TakeRow], new: &[TakeRow]) -> Vec<String> {
-    let mut paths = Vec::new();
+    // The first old row of each path, as a scan would find it.
+    let mut before: HashMap<&str, Option<&String>> = HashMap::new();
+    for o in old {
+        before
+            .entry(o.thumb_path.as_str())
+            .or_insert(o.thumb_sha256.as_ref());
+    }
+    let mut paths: Vec<String> = Vec::new();
     for n in new {
         let (Some(sha), false) = (&n.thumb_sha256, n.thumb_path.is_empty()) else {
             continue;
         };
-        let before = old
-            .iter()
-            .find(|o| o.thumb_path == n.thumb_path)
-            .and_then(|o| o.thumb_sha256.as_ref());
-        if before.is_some_and(|b| b != sha) && !paths.contains(&n.thumb_path) {
+        let was = before.get(n.thumb_path.as_str()).copied().flatten();
+        if was.is_some_and(|b| b != sha) && !paths.contains(&n.thumb_path) {
             paths.push(n.thumb_path.clone());
         }
     }
@@ -532,15 +555,57 @@ fn text(v: &Value, key: &str) -> String {
         .to_string()
 }
 
-fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
-    v.get(key)
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
-}
-
 /// Equal without regard to case, by full Unicode lowercasing.
 fn same_name(a: &str, b: &str) -> bool {
-    a == b || a.to_lowercase() == b.to_lowercase()
+    a == b || lowered(a) == lowered(b)
+}
+
+/// A name lowercased for a comparison without regard to case: every such comparison in this
+/// module goes through here, so a test can count them (`take_rows_does_linear_work`).
+fn lowered(name: &str) -> String {
+    #[cfg(test)]
+    LOWERED.with(|n| n.set(n.get() + 1));
+    name.to_lowercase()
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOWERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A run's `qa` map, looked up by a file name: the exact name, else the first name that is the
+/// same without regard to case (P4c-R25). Built once per read, so each take's lookup is one or
+/// two map lookups, whatever the map's size.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct QaIndex {
+    entries: Map<String, Value>,
+    /// Each lowercased name, to the first name in `entries` that lowercases to it.
+    lower: HashMap<String, String>,
+}
+
+impl QaIndex {
+    fn new(qa: Option<&Value>) -> QaIndex {
+        let entries = qa.and_then(Value::as_object).cloned().unwrap_or_default();
+        let mut lower = HashMap::new();
+        for name in entries.keys() {
+            lower.entry(lowered(name)).or_insert_with(|| name.clone());
+        }
+        QaIndex { entries, lower }
+    }
+
+    /// The entry for `name` when it is a map, else `{}`.
+    fn get(&self, name: &str) -> Value {
+        self.entries
+            .get(name)
+            .or_else(|| {
+                self.lower
+                    .get(&lowered(name))
+                    .and_then(|k| self.entries.get(k))
+            })
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}))
+    }
 }
 
 fn bare(path: &str) -> &str {
@@ -576,7 +641,11 @@ pub struct Detail {
     next_versions: Value,
     proposed_bump: String,
     runs: Vec<CandidateRun>,
-    raw_runs: Vec<Value>,
+    /// Each run's `qa`, by run id.
+    qa: HashMap<String, QaIndex>,
+    /// Each run's `signed_off.auto_pick` as written, with the version it signed, in the
+    /// manifest's order.
+    auto_picks: Vec<(String, Value)>,
     notes: Vec<StoredNote>,
     status_log: Vec<Value>,
     uses: Vec<Value>,
@@ -590,6 +659,12 @@ impl Detail {
     /// Reads an `asset.get` result, a snapshot of the asset's topic, or `{"error": body}`
     /// (module docs).
     pub fn from_get(result: &Value) -> Detail {
+        Detail::from_value(result.clone())
+    }
+
+    /// [`Detail::from_get`] of a result the caller owns (the bridge's parsed answer): its
+    /// lists are moved, not copied.
+    pub fn from_value(result: Value) -> Detail {
         if let Some(error) = result.get("error").filter(|e| e.is_object()) {
             return match error.get("code").and_then(Value::as_str) {
                 Some("asset.unknown") => Detail::gone_as(GoneReason::Unknown),
@@ -600,49 +675,99 @@ impl Detail {
                 },
             };
         }
-        let Some(obj) = result.as_object() else {
-            return Detail {
-                failed: Some(
-                    json!({"code": "core.bug", "message": "asset.get answered no object"}),
-                ),
-                ..Detail::default()
-            };
+        // Anything but an asset's detail (not a map, or a map with no `asset_id`) is a read
+        // that failed, never a panic: it came over the wire.
+        let has_asset = |o: &Map<String, Value>| {
+            o.get("asset_id")
+                .and_then(Value::as_str)
+                .is_some_and(|a| !a.is_empty())
         };
-        let project = text(result, "project");
-        let asset_id = text(result, "asset_id");
-        let raw_runs = list(result, "candidate_runs").to_vec();
-        let runs = read_runs(&project, &asset_id, &raw_runs);
-        let mut summary: Map<String, Value> = obj
-            .iter()
-            .filter(|(k, _)| !DETAIL_KEYS.contains(&k.as_str()))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let mut obj = match result {
+            Value::Object(o) if has_asset(&o) => o,
+            _ => {
+                return Detail {
+                    failed: Some(
+                        json!({"code": "core.bug", "message": "asset.get answered with no asset"}),
+                    ),
+                    ..Detail::default()
+                };
+            }
+        };
+        let mut take_list = |key: &str| match obj.remove(key) {
+            Some(Value::Array(items)) => items,
+            _ => Vec::new(),
+        };
+        let raw_runs = take_list("candidate_runs");
+        let versions = take_list("versions");
+        let status_log = take_list("status_log");
+        let uses = take_list("uses");
+        let used_by = take_list("used_by");
+        let files = take_list("files");
+        let raw_notes = take_list("notes");
+        let next_versions = obj.remove("next_versions").unwrap_or(Value::Null);
+        let proposed_bump = match obj.remove("proposed_bump") {
+            Some(Value::String(b)) => b,
+            _ => String::new(),
+        };
+        // What is left is the header.
+        let mut summary = obj;
+        for key in DETAIL_KEYS {
+            summary.remove(key);
+        }
+        let field = |k: &str| {
+            summary
+                .get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let (project, asset_id) = (field("project"), field("asset_id"));
+        let mut qa = HashMap::new();
+        let mut auto_picks = Vec::new();
+        for raw in &raw_runs {
+            if let Some(id) = raw.get("run_id").and_then(Value::as_str) {
+                qa.entry(id.to_string())
+                    .or_insert_with(|| QaIndex::new(raw.get("qa")));
+            }
+            let signed = raw.get("signed_off");
+            let version = signed
+                .and_then(|s| s.get("version"))
+                .and_then(Value::as_str);
+            let pick = signed.and_then(|s| s.get("auto_pick"));
+            if let (Some(version), Some(pick)) = (version, pick) {
+                auto_picks.push((version.to_string(), pick.clone()));
+            }
+        }
+        let runs = read_runs(&project, &asset_id, raw_runs);
         let mut detail = Detail {
             project,
             asset_id,
-            versions: list(result, "versions").to_vec(),
-            next_versions: result.get("next_versions").cloned().unwrap_or(Value::Null),
-            proposed_bump: text(result, "proposed_bump"),
+            versions,
+            next_versions,
+            proposed_bump,
             notes: Vec::new(),
-            status_log: list(result, "status_log").to_vec(),
-            uses: list(result, "uses").to_vec(),
-            used_by: list(result, "used_by").to_vec(),
-            files: list(result, "files").to_vec(),
+            status_log,
+            uses,
+            used_by,
+            files,
             runs,
-            raw_runs,
+            qa,
+            auto_picks,
             summary: Map::new(),
             gone: None,
             failed: None,
         };
-        detail.notes = list(result, "notes")
+        detail.notes = raw_notes
             .iter()
             .filter_map(|n| detail.read_note(n))
             .collect();
         if !summary.contains_key("open_notes") {
-            summary.insert(
-                "open_notes".into(),
-                Value::from(detail.open_counted_notes().len()),
-            );
+            let open = detail
+                .notes
+                .iter()
+                .filter(|n| n.state == "open" && n.counted)
+                .count();
+            summary.insert("open_notes".into(), Value::from(open));
         }
         detail.summary = summary;
         detail
@@ -691,12 +816,11 @@ impl Detail {
         let Some(approved) = self.summary.get("approved_version").and_then(Value::as_str) else {
             return Value::Null;
         };
-        let pick = self.raw_runs.iter().find_map(|r| {
-            let signed = r.get("signed_off")?;
-            (signed.get("version").and_then(Value::as_str) == Some(approved))
-                .then(|| signed.get("auto_pick").filter(|p| p.is_object()).cloned())
-                .flatten()
-        });
+        let pick = self
+            .auto_picks
+            .iter()
+            .find(|(v, p)| v == approved && p.is_object())
+            .map(|(_, p)| p.clone());
         match pick {
             Some(Value::Object(mut m)) => {
                 m.insert("version".into(), Value::from(approved));
@@ -708,6 +832,25 @@ impl Detail {
 
     /// The runs as rounds, by round number (P4c-R24).
     pub fn rounds(&self) -> Vec<Round> {
+        self.round_order()
+            .into_iter()
+            .zip(1u32..)
+            .map(|(i, n)| {
+                let run = &self.runs[i];
+                Round {
+                    n,
+                    run_id: run.run_id.clone(),
+                    open: run_open(run),
+                    trashed: run.trashed_utc.is_some(),
+                    created: run.created.clone(),
+                    takes: takes_of(run),
+                }
+            })
+            .collect()
+    }
+
+    /// The runs' indices in round order (P4c-R24).
+    fn round_order(&self) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.runs.len()).collect();
         // Stable: runs with the same `created` (or none) keep the manifest's order.
         order.sort_by(|&a, &b| {
@@ -720,66 +863,38 @@ impl Detail {
             }
         });
         order
-            .into_iter()
-            .zip(1u32..)
-            .map(|(i, n)| {
-                let run = &self.runs[i];
-                let trashed = run.trashed_utc.is_some();
-                Round {
-                    n,
-                    run_id: run.run_id.clone(),
-                    open: matches!(run.status.as_deref(), None | Some("open")) && !trashed,
-                    trashed,
-                    created: run.created.clone(),
-                    takes: takes_of(run),
-                }
-            })
-            .collect()
     }
 
-    /// Every take of every run that isn't trashed, by round, then take.
+    /// Every take of every run that isn't trashed, by round, then take: one pass over the
+    /// runs, each run's files indexed once.
     pub fn take_rows(&self) -> Vec<TakeRow> {
+        let no_qa = QaIndex::default();
         let mut out = Vec::new();
-        for round in self.rounds().into_iter().filter(|r| !r.trashed) {
-            let Some(run) = self.runs.iter().find(|r| r.run_id == round.run_id) else {
+        for (i, n) in self.round_order().into_iter().zip(1u32..) {
+            let run = &self.runs[i];
+            if run.trashed_utc.is_some() {
                 continue;
-            };
-            let numbers = file_takes(run);
-            let raw = self
-                .raw_runs
-                .iter()
-                .find(|r| r.get("run_id").and_then(Value::as_str) == Some(run.run_id.as_str()));
-            for take in &round.takes {
-                // The take's file of this name (two subfolders may hold one name).
-                let file_of = |name: &str| -> Option<&CandidateFile> {
-                    run.files
-                        .iter()
-                        .zip(&numbers)
-                        .find(|(f, n)| **n == Some(take.n) && bare(&f.path) == name)
-                        .map(|(f, _)| f)
-                };
+            }
+            let open = run_open(run);
+            let qa = self.qa.get(&run.run_id).unwrap_or(&no_qa);
+            // Each take's files by name (two subfolders may hold one name: the first wins).
+            let mut files: HashMap<(u32, &str), &CandidateFile> = HashMap::new();
+            for (f, take) in run.files.iter().zip(file_takes(run)) {
+                if let Some(take) = take {
+                    files.entry((take, bare(&f.path))).or_insert(f);
+                }
+            }
+            for take in takes_of(run) {
+                let file_of = |name: &str| files.get(&(take.n, name)).copied();
                 let primary = file_of(&take.primary);
                 let shown = match &take.preview {
                     Some(preview) if !renderable(&take.primary) => file_of(preview).or(primary),
                     _ => primary,
                 };
-                let qa = raw
-                    .and_then(|r| r.get("qa"))
-                    .and_then(Value::as_object)
-                    .and_then(|qa| {
-                        qa.get(&take.primary).or_else(|| {
-                            qa.iter()
-                                .find(|(k, _)| same_name(k, &take.primary))
-                                .map(|(_, v)| v)
-                        })
-                    })
-                    .filter(|v| v.is_object())
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
                 out.push(TakeRow {
                     run_id: run.run_id.clone(),
-                    round: round.n,
-                    open: round.open,
+                    round: n,
+                    open,
                     take: take.n,
                     file: primary
                         .map_or_else(|| take.primary.clone(), |f| in_run_folder(run, &f.path)),
@@ -789,7 +904,7 @@ impl Detail {
                         .map(|f| f.as_str().to_string())
                         .unwrap_or_default(),
                     rating: take.rating,
-                    qa,
+                    qa: qa.get(&take.primary),
                     thumb_path: shown.map_or_else(String::new, |f| self.workspace_path(&f.path)),
                     thumb_sha256: shown.and_then(|f| f.sha256.clone()),
                 });
@@ -956,7 +1071,15 @@ impl Detail {
     /// A stored note from `asset.get`'s `notes`; `None` without an id or a target.
     fn read_note(&self, n: &Value) -> Option<StoredNote> {
         let id = n.get("id").and_then(Value::as_str)?.to_string();
-        let target = Target::parse(n.get("target")?)?;
+        // A version target's file that names the version's display file is the version itself,
+        // as the core stores it: `file` none.
+        let target = match Target::parse(n.get("target")?)? {
+            Target::Version { version, file } => Target::Version {
+                file: self.version_file(&version, file.as_deref()),
+                version,
+            },
+            file => file,
+        };
         let by_kind = n
             .pointer("/by/kind")
             .and_then(Value::as_str)
@@ -967,11 +1090,9 @@ impl Detail {
             .and_then(Value::as_bool)
             .unwrap_or_else(|| match &target {
                 Target::Version { .. } => true,
-                Target::File { run_id, .. } => self.runs.iter().any(|r| {
-                    &r.run_id == run_id
-                        && matches!(r.status.as_deref(), None | Some("open"))
-                        && r.trashed_utc.is_none()
-                }),
+                Target::File { run_id, .. } => {
+                    self.runs.iter().any(|r| &r.run_id == run_id && run_open(r))
+                }
             });
         let untrusted = n
             .get("untrusted")
@@ -1003,11 +1124,19 @@ impl Detail {
         }
     }
 
-    /// The notes shown on `target` (module docs; P4c-R4).
+    /// The notes shown on `target` (module docs; P4c-R4), in the manifest's order.
+    ///
+    /// - `{version: V}`: every note shown on V, on any of its files: the notes placed on V and
+    ///   those carried forward from an earlier version (`from_version` set), each with its
+    ///   `file` (none for its version's display file).
+    /// - `{version: V, file: F}`: only those whose `file` is F (without regard to case); an F
+    ///   that names V's display file asks for the display-file notes (`file` none).
+    /// - `{run_id, file}`: that run's notes on that file.
     pub fn notes_for(&self, target: &Target) -> Vec<ShownNote> {
         match target {
             Target::Version { version, file } => {
-                let file = self.version_file(version, file.as_deref());
+                // `None`: every file; `Some(None)`: the display file; `Some(Some(f))`: f.
+                let wanted = file.as_deref().map(|f| self.version_file(version, Some(f)));
                 self.notes
                     .iter()
                     .filter_map(|n| {
@@ -1018,13 +1147,12 @@ impl Detail {
                         else {
                             return None;
                         };
-                        let on = self.version_file(placed, on.as_deref());
-                        let same_file = match (&file, &on) {
-                            (None, None) => true,
-                            (Some(a), Some(b)) => same_name(a, b),
+                        let on_wanted = match (&wanted, on) {
+                            (None, _) | (Some(None), None) => true,
+                            (Some(Some(a)), Some(b)) => same_name(a, b),
                             _ => false,
                         };
-                        if !same_file {
+                        if !on_wanted {
                             return None;
                         }
                         match placed.cmp(version) {
@@ -1061,18 +1189,17 @@ impl Detail {
     }
 }
 
-/// The runs' typed read, through the manifest reader the core uses.
-fn read_runs(project: &str, asset_id: &str, raw: &[Value]) -> Vec<CandidateRun> {
-    let text = json!({
-        "schema_version": 1,
-        "project": project,
-        "asset_id": asset_id,
-        "candidate_runs": raw,
-    })
-    .to_string();
-    Manifest::parse(&text)
-        .map(|(m, _)| m.view().candidate_runs)
-        .unwrap_or_default()
+/// The runs' typed read, through the manifest reader the core uses: one read of a manifest
+/// that holds only them (no text round trip).
+fn read_runs(project: &str, asset_id: &str, raw: Vec<Value>) -> Vec<CandidateRun> {
+    let mut manifest = Manifest::new(project, asset_id, "", "");
+    manifest.set("candidate_runs", Value::Array(raw));
+    manifest.view().candidate_runs
+}
+
+/// A run is open while its status is `open` (or none) and it isn't trashed.
+fn run_open(run: &CandidateRun) -> bool {
+    matches!(run.status.as_deref(), None | Some("open")) && run.trashed_utc.is_none()
 }
 
 #[cfg(test)]
@@ -1332,7 +1459,11 @@ mod tests {
             json!({}),
         );
         let d = Detail::from_get(&get(json!({"notes": [on_file]})));
-        assert!(shown(&d, "1.1.0").is_empty());
+        // Listed on the later version with its file (fix round 1, I3).
+        assert_eq!(
+            shown(&d, "1.1.0"),
+            [("open".to_string(), Some("1.0.0".to_string()))]
+        );
         let target = Target::Version {
             version: "1.1.0".parse().unwrap(),
             file: Some("A_CUT.png".into()),
@@ -1392,6 +1523,24 @@ mod tests {
             n.to_json()["region"],
             json!({"kind": "point", "x": 0.25, "y": 0.5})
         );
+        // The run matters: a note on another run's file of the same name isn't listed.
+        let other_run = note(
+            "n_00000009",
+            json!({"run_id": "r_20261115_0900", "file": "a.png"}),
+            "open",
+            json!({}),
+        );
+        let mut with_other = notes.as_array().unwrap().clone();
+        with_other.push(other_run);
+        let both = Detail::from_get(&get(json!({"notes": with_other})));
+        let ids: Vec<String> = both
+            .notes_for(
+                &Target::parse(&json!({"run_id": "r_20261101_0900", "file": "a.png"})).unwrap(),
+            )
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(ids, ["n_00000003"]);
         // A note on a closed run's file doesn't count (OD-20); one on a version does.
         let closed = Target::parse(&json!({"run_id": "r_20261101_0900", "file": "a.png"})).unwrap();
         let shown = d.notes_for(&closed);
@@ -1425,6 +1574,16 @@ mod tests {
         let n = &d.notes_for(&version("1.1.0"))[0];
         assert!(!n.counted && n.untrusted);
         assert_eq!(d.summary()["open_notes"], json!(0));
+        // The core's count is used when it gives one, even where the notes listed differ.
+        let notes = json!([note(
+            "n_00000001",
+            json!({"version": "1.1.0"}),
+            "open",
+            json!({})
+        )]);
+        let d = Detail::from_get(&get(json!({"notes": notes, "open_notes": 7})));
+        assert_eq!(d.open_counted_notes().len(), 1);
+        assert_eq!(d.summary()["open_notes"], json!(7));
     }
 
     #[test] // spec: APP-145, CORE-157
@@ -1443,6 +1602,18 @@ mod tests {
         assert_eq!(failed.gone(), None);
         assert_eq!(failed.failed().unwrap()["code"], json!("store.io"));
         assert_eq!(Detail::from_get(&get(json!({}))).gone(), None);
+        // Anything but an asset's detail is a failed read (fix round 1, I1).
+        for bad in [
+            json!([1, 2]),
+            Value::Null,
+            json!("x"),
+            json!({}),
+            json!({"error": "text"}),
+        ] {
+            let d = Detail::from_get(&bad);
+            assert_eq!(d.gone(), None, "{bad}");
+            assert_eq!(d.failed().unwrap()["code"], json!("core.bug"), "{bad}");
+        }
         // Events: trashed, and moved away from this name, are gone; anything else re-reads.
         let n = name();
         let effect = |data: Value| event_effect(&data, &n);
@@ -1633,5 +1804,208 @@ mod tests {
             d.file_rows().values[1],
             [json!("v1.1.0/b.png"), json!("cloud_only")]
         );
+    }
+    #[test] // spec: CORE-180, APP-165
+    fn notes_on_a_version_list_every_file() {
+        // 1.0.0's display file is a.png and 1.1.0's is b.png (their runs' first `selected`).
+        let notes = json!([
+            note("n_00000001", json!({"version": "1.0.0"}), "open", json!({})),
+            note(
+                "n_00000002",
+                json!({"version": "1.0.0", "file": "a_cut.png"}),
+                "open",
+                json!({})
+            ),
+            note(
+                "n_00000003",
+                json!({"version": "1.1.0", "file": "b_mask.png"}),
+                "open",
+                json!({"counted": false})
+            ),
+            note(
+                "n_00000004",
+                json!({"version": "1.1.0", "file": "B.PNG"}),
+                "open",
+                json!({})
+            ),
+            note(
+                "n_00000005",
+                json!({"run_id": "r_20261201_0900", "file": "y.png"}),
+                "open",
+                json!({})
+            ),
+        ]);
+        let d = Detail::from_get(&get(json!({"notes": notes})));
+        let shown = |t: Value| -> Vec<(String, String, Option<String>, bool)> {
+            d.notes_for(&Target::parse(&t).unwrap())
+                .into_iter()
+                .map(|n| (n.id, n.file.unwrap_or_default(), n.from_version, n.counted))
+                .collect()
+        };
+        let row = |id: &str, file: &str, from: Option<&str>, counted: bool| {
+            (
+                id.to_string(),
+                file.to_string(),
+                from.map(str::to_string),
+                counted,
+            )
+        };
+        // Every note shown on 1.1.0, in the manifest's order: its own and 1.0.0's carried ones,
+        // on every file; `file` is "" for the display file (a stored `B.PNG` included).
+        assert_eq!(
+            shown(json!({"version": "1.1.0"})),
+            [
+                row("n_00000001", "", Some("1.0.0"), true),
+                row("n_00000002", "a_cut.png", Some("1.0.0"), true),
+                row("n_00000003", "b_mask.png", None, false),
+                row("n_00000004", "", None, true),
+            ]
+        );
+        // One file: only the notes on it, compared without regard to case.
+        assert_eq!(
+            shown(json!({"version": "1.1.0", "file": "A_CUT.png"})),
+            [row("n_00000002", "a_cut.png", Some("1.0.0"), true)]
+        );
+        // The display file, by its name: the display-file notes (the pins on the picture).
+        assert_eq!(
+            shown(json!({"version": "1.1.0", "file": "b.png"})),
+            [
+                row("n_00000001", "", Some("1.0.0"), true),
+                row("n_00000004", "", None, true),
+            ]
+        );
+        assert_eq!(
+            shown(json!({"version": "1.0.0"})),
+            [
+                row("n_00000001", "", None, true),
+                row("n_00000002", "a_cut.png", None, true),
+            ]
+        );
+        // The `notes` model lists each note on its own target, by the same `file` rule.
+        let rows = d.note_rows();
+        let file = NOTE_ROLES.iter().position(|r| *r == "file").unwrap();
+        let files: Vec<&Value> = rows.values.iter().map(|r| &r[file]).collect();
+        assert_eq!(
+            files,
+            [
+                &json!(""),
+                &json!("a_cut.png"),
+                &json!("b_mask.png"),
+                &json!(""),
+                &json!("y.png")
+            ]
+        );
+    }
+
+    #[test] // spec: CORE-180, APP-165
+    fn a_region_outside_the_picture_is_dropped() {
+        let with = |region: Value| {
+            note(
+                "n_00000001",
+                json!({"version": "1.1.0"}),
+                "open",
+                json!({"region": region}),
+            )
+        };
+        let region_of = |region: Value| {
+            let d = Detail::from_get(&get(json!({"notes": [with(region)]})));
+            let shown = d.notes_for(&version("1.1.0"));
+            assert_eq!(shown.len(), 1, "the note is still listed");
+            shown[0].region
+        };
+        for bad in [
+            json!({"kind": "point", "x": 1e308, "y": -5}),
+            json!({"kind": "point", "x": 0.5, "y": 1.01}),
+            json!({"kind": "rect", "x": 0.6, "y": 0.1, "w": 0.5, "h": 0.2}),
+            json!({"kind": "rect", "x": 0.1, "y": 0.9, "w": 0.2, "h": 0.2}),
+            json!({"kind": "rect", "x": 0.1, "y": 0.1, "w": -0.1, "h": 0.2}),
+        ] {
+            assert_eq!(region_of(bad.clone()), None, "{bad}");
+        }
+        // The bounds themselves are inside: 0 and 1, a zero size, `x + w` exactly 1.
+        assert_eq!(
+            region_of(json!({"kind": "point", "x": 0, "y": 1})),
+            Some(Region::Point { x: 0.0, y: 1.0 })
+        );
+        assert_eq!(
+            region_of(json!({"kind": "rect", "x": 0.5, "y": 1, "w": 0.5, "h": 0})),
+            Some(Region::Rect {
+                x: 0.5,
+                y: 1.0,
+                w: 0.5,
+                h: 0.0
+            })
+        );
+    }
+
+    #[test] // spec: APP-161, APP-163
+    fn qa_names_compare_without_regard_to_case() {
+        let mut result = get(json!({}));
+        result["candidate_runs"][1]["qa"] = json!({"Y.PNG": {"size": "pass"}});
+        let takes = Detail::from_get(&result).take_rows();
+        let y = takes.iter().find(|t| t.file == "y.png").unwrap();
+        assert_eq!(y.qa, json!({"size": "pass"}));
+    }
+
+    #[test] // spec: APP-161, APP-145
+    fn the_display_file_is_the_first_selected_name() {
+        let mut result = get(json!({}));
+        let run = &mut result["candidate_runs"][2];
+        run["selected"] = json!(["b.png", "c.png"]);
+        run["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"path": "candidates/r_20261115_0900/c.png", "role": "candidate", "sha256": SHA_A}));
+        result["notes"] = json!([
+            note(
+                "n_00000001",
+                json!({"version": "1.1.0", "file": "c.png"}),
+                "open",
+                json!({})
+            ),
+            note(
+                "n_00000002",
+                json!({"version": "1.1.0", "file": "b.png"}),
+                "open",
+                json!({})
+            ),
+        ]);
+        let d = Detail::from_get(&result);
+        assert_eq!(
+            d.version_rows().values[0][7],
+            json!("projects/sketchbook/assets/img_dock/v1.1.0/b.png")
+        );
+        let files: Vec<String> = d
+            .notes_for(&version("1.1.0"))
+            .into_iter()
+            .map(|n| n.file.unwrap_or_default())
+            .collect();
+        assert_eq!(files, ["c.png", ""]);
+    }
+    #[test] // spec: APP-161, APP-163
+    fn take_rows_does_linear_work() {
+        // One open run of 300 takes, each with a `qa` entry under an upper-case name, so no
+        // lookup is exact. A comparison without regard to case lowercases through `lowered`:
+        // with each run's names indexed once, that is once per name and once per take; a scan
+        // of the map per take would be 300 × 300 × 2.
+        let takes = 300;
+        let files: Vec<Value> = (1..=takes)
+            .map(|t| {
+                json!({"path": format!("candidates/r_open/t{t}.png"), "role": "candidate",
+                            "take": t, "primary": true, "sha256": SHA_A})
+            })
+            .collect();
+        let qa: Map<String, Value> = (1..=takes)
+            .map(|t| (format!("T{t}.PNG"), json!({"size": "pass"})))
+            .collect();
+        let run = json!({"run_id": "r_open", "path": "candidates/r_open/", "status": "open",
+                         "created": "2026-12-01T00:00:00Z", "files": files, "qa": qa});
+        let result = get(json!({"candidate_runs": [run]}));
+        LOWERED.with(|n| n.set(0));
+        let rows = Detail::from_get(&result).take_rows();
+        let work = LOWERED.with(std::cell::Cell::get);
+        assert_eq!(rows.len(), takes);
+        assert!(rows.iter().all(|r| r.qa == json!({"size": "pass"})));
+        assert!(work <= 2 * takes, "{work} lowercasings for {takes} takes");
     }
 }
