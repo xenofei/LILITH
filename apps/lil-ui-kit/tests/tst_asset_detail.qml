@@ -45,6 +45,22 @@ TestCase {
         }
     }
 
+    // A list's handler (fix round 3, H1): `seen` holds what `look(kind)` returned at each
+    // `dataChanged` and `modelReset`.
+    Component {
+        id: listProbe
+        Connections {
+            property var look: kind => kind
+            property var seen: []
+            function onDataChanged() {
+                seen = seen.concat([look("dataChanged")])
+            }
+            function onModelReset() {
+                seen = seen.concat([look("modelReset")])
+            }
+        }
+    }
+
     // A panel that asks `version(v)` again, `times` times, each time `versionRead(v)` comes
     // (for every version, or `only` that one).
     Component {
@@ -254,7 +270,9 @@ TestCase {
         compare(detail.notesFor(JSON.stringify({file: "y.png"})), [])
     }
 
-    function test_an_event_rereads_asset_get_once_a_frame() { // spec: APP-145
+    // An event re-reads later, not at once; never two reads out; events during a read give one
+    // read after it (L4, B10). The frame's length itself (`FRAME_MS`) is a constant no test pins.
+    function test_events_reread_later_one_read_at_a_time() { // spec: APP-145
         const [core, detail] = loaded()
         const reset = spy(detail.takes, "modelReset")
         for (const kind of ["status", "mark", "notes_changed"])
@@ -289,14 +307,33 @@ TestCase {
         compare(gets(core).length, 3)
     }
 
+    // Each change restarts the 100 ms wait. The strict check needs the changes, and the check,
+    // within 100 ms of the change before: a try whose `wait(20)` overran (a stalled machine) is
+    // made again, at most three times (fix round 3, N1).
     function test_fast_ref_changes_subscribe_once() { // spec: APP-145
-        const [core, detail] = make()
-        for (const id of ["img_one", "img_two", "img_three"]) {
-            detail.assetRef = ws + "sketchbook/" + id
-            wait(20)
+        const tries = []
+        let core, detail
+        for (let attempt = 0; attempt < 3 && !core; attempt++) {
+            const [c, d] = make()
+            const times = []
+            for (const id of ["img_one", "img_two", "img_three"]) {
+                d.assetRef = ws + "sketchbook/" + id
+                times.push(Date.now())
+                wait(20)
+            }
+            const subscribed = c.subscribed.slice()
+            const calls = c.calls.length
+            times.push(Date.now())
+            const gaps = times.slice(1).map((t, i) => t - times[i])
+            tries.push(gaps)
+            if (gaps.every(g => g < 90)) {
+                compare(subscribed, [], "nothing is followed within 100 ms of a change")
+                compare(calls, 0)
+                core = c
+                detail = d
+            }
         }
-        compare(core.subscribed, [], "nothing is followed within 100 ms of a change")
-        compare(core.calls.length, 0)
+        verify(core, "every try overran: gaps " + JSON.stringify(tries))
         tryVerify(() => gets(core).length === 1)
         compare(core.subscribed, ["asset:" + ws + "sketchbook/img_three"])
         compare(core.subscriberCount("asset:" + ws + "sketchbook/img_three"), 1)
@@ -441,13 +478,16 @@ TestCase {
         Thumbs.core = core
         const watch = createTemporaryObject(changesComponent, tc, {target: detail.takes})
         const thumbAsks = () => core.calls.filter(c => c.kind === "appCall" && c.name === "app/thumbs.request")
-        detail.takes.visibleRange(3, 3, 160, 100)
+        // Rows 1 to 3 in view; only row 3 is read, so only its path is asked and answered (B8).
+        detail.takes.visibleRange(1, 3, 160, 100)
         compare(detail.takes.get(3).thumb.state, "pending")
         tryVerify(() => thumbAsks().length === 1)
+        compare(thumbAsks()[0].args.items, [{path: base + "r_20261201_0900/y.png"}])
         watch.seen = []
         core.answerThumbs({[base + "r_20261201_0900/y.png"]: {state: "icon", media_kind: "image"}})
         tryVerify(() => watch.seen.length === 1)
-        compare(watch.seen, [[3, 3, [Qt.UserRole + 8]]])
+        wait(50)
+        compare(watch.seen, [[3, 3, [Qt.UserRole + 8]]], "the rows in view that show it, alone")
     }
 
     // A take that keeps its path and changes its hash is forgotten in the client and asked
@@ -678,6 +718,169 @@ TestCase {
         compare(read.signalArguments.slice(5).map(a => a[0]), ["1.1.0"])
         compare(asks().length, 4)
         compare(asks()[3].args.version, "1.1.0")
+    }
+
+    // A list's handler reads the new read everywhere but in the lists replaced after its own
+    // (fix round 3, H1): `notesFor` from a `notes` change has the new text.
+    function test_a_list_handler_reads_the_new_detail() { // spec: APP-145, APP-165
+        const note = text => ({id: "n_00000001", target: {version: "1.1.0"}, text: text, state: "open",
+                               by: {kind: "owner"}, utc: "2026-12-01T00:00:01Z"})
+        const [core, detail] = loaded({notes: [note("old")]})
+        const probe = createTemporaryObject(listProbe, tc, {
+            target: detail.notes,
+            look: kind => [kind, detail.notesFor(JSON.stringify({version: "1.1.0"}))[0].text,
+                           detail.notes.get(0).text]
+        })
+        core.emit(dockTopic, "event", {kind: "notes_changed"})
+        tryVerify(() => gets(core).length === 2)
+        core.respond(gets(core)[1].id,
+                     Shapes.tool(Shapes.assetGetResult("sketchbook", "img_dock", {notes: [note("new")]})))
+        compare(probe.seen, [["dataChanged", "new", "new"]])
+    }
+
+    // Another asset: a `notes` reset sees the new asset's (empty) detail, no old notes (H1).
+    function test_a_reset_handler_sees_the_new_asset() { // spec: APP-145, APP-165
+        const [core, detail] = loaded({notes: [{id: "n_00000001", target: {version: "1.1.0"}, text: "t",
+                                                state: "open", by: {kind: "owner"}, utc: "2026-12-01T00:00:01Z"}]})
+        const probe = createTemporaryObject(listProbe, tc, {
+            target: detail.notes,
+            look: kind => [kind, detail.notes.rowCount(), detail.notesFor(JSON.stringify({version: "1.1.0"})).length,
+                           detail.summary ? detail.summary.asset_id : undefined, detail.loaded]
+        })
+        detail.assetRef = ws + "sketchbook/img_two"
+        compare(probe.seen, [["modelReset", 0, 0, undefined, false]])
+    }
+
+    // A handler that changes `assetRef` from inside a list's signal (N5): the outer read stops
+    // replacing lists, so it ends on the new asset.
+    function test_a_handler_that_changes_the_asset_ends_on_it() { // spec: APP-145
+        const [core, detail] = loaded()
+        let fired = false
+        createTemporaryObject(listProbe, tc, {
+            target: detail.versions,
+            look: kind => {
+                if (!fired) {
+                    fired = true
+                    detail.assetRef = ws + "sketchbook/img_two"
+                }
+                return kind
+            }
+        })
+        // A snapshot whose versions change: `versions` is reset first.
+        core.emit(dockTopic, "snapshot", Shapes.assetGetResult("sketchbook", "img_dock", {versions: []}))
+        verify(fired)
+        compare(detail.assetRef, ws + "sketchbook/img_two")
+        verify(!detail.loaded)
+        for (const list of [detail.versions, detail.takes, detail.notes, detail.timeline, detail.uses,
+                            detail.usedBy, detail.files])
+            compare(list.rowCount(), 0)
+        verify(!detail.summary || detail.summary.asset_id === undefined)
+        tryVerify(() => gets(core).length === 2)
+        compare(gets(core)[1].args.asset_id, "img_two")
+        core.respond(gets(core)[1].id, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_two")))
+        verify(detail.loaded)
+        compare(detail.summary.asset_id, "img_two")
+        compare(detail.takes.rowCount(), 4)
+    }
+
+    // A version read given up when the panel is hidden is told once when it is shown again; its
+    // late answer is ignored and the next ask reads again (fix round 3, M1).
+    function test_a_version_read_given_up_is_told_once() { // spec: APP-141
+        const [core, detail] = loaded()
+        const asks = () => core.calls.filter(c => c.name === "asset.get_version")
+        const read = spy(detail, "versionRead")
+        verify(!detail.version("1.0.0"))
+        const first = asks()[0].id
+        detail.active = false
+        verify(core.cancelled.indexOf(first) >= 0)
+        detail.active = true
+        compare(gets(core).length, 2)
+        core.respond(gets(core)[1].id, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_dock")))
+        compare(read.count, 1)
+        compare(read.signalArguments[0][0], "1.0.0")
+        core.callFinished(first, JSON.stringify(Shapes.tool(Shapes.versionDetail("sketchbook", "img_dock", "1.0.0"))))
+        compare(read.count, 1, "the late answer is ignored")
+        verify(!detail.version("1.0.0"))
+        compare(asks().length, 2, "asked again")
+    }
+
+    // A version read out when a re-read lands is given up and told once; its late answer, after,
+    // is not kept (M1).
+    function test_a_version_read_out_across_a_reread_is_told_once() { // spec: APP-141
+        const [core, detail] = loaded()
+        const asks = () => core.calls.filter(c => c.name === "asset.get_version")
+        const read = spy(detail, "versionRead")
+        verify(!detail.version("1.0.0"))
+        const first = asks()[0].id
+        core.emit(dockTopic, "event", {kind: "trust"})
+        tryVerify(() => gets(core).length === 2)
+        compare(read.count, 0, "not at the event")
+        core.respond(gets(core)[1].id, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_dock")))
+        compare(read.count, 1)
+        verify(core.cancelled.indexOf(first) >= 0)
+        core.callFinished(first, JSON.stringify(Shapes.tool(Shapes.versionDetail("sketchbook", "img_dock", "1.0.0"))))
+        compare(read.count, 1, "the late answer is ignored")
+        verify(!detail.version("1.0.0"), "not kept")
+        compare(asks().length, 2)
+        core.respond(asks()[1].id, Shapes.tool(Shapes.versionDetail("sketchbook", "img_dock", "1.0.0")))
+        compare(read.count, 2)
+        compare(detail.version("1.0.0").version, "1.0.0")
+    }
+
+    // `reload()`: a way to try again (fix round 3, L1).
+    function test_reload_reads_again() { // spec: APP-145
+        const [core, detail] = make({assetRef: dockRef})
+        tryVerify(() => gets(core).length === 1)
+        core.respond(gets(core)[0].id, Shapes.refusal("store.io", "The file is busy."))
+        verify(!detail.loaded)
+        compare(detail.error.code, "store.io")
+        detail.reload()
+        compare(gets(core).length, 2)
+        detail.reload()
+        compare(gets(core).length, 2, "a read out: no second one")
+        core.respond(gets(core)[1].id, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_dock")))
+        verify(detail.loaded)
+        verify(detail.error === undefined)
+        wait(50)
+        compare(gets(core).length, 2, "and none after it")
+        // Hidden, or with no asset: nothing.
+        detail.active = false
+        detail.reload()
+        compare(gets(core).length, 2)
+        detail.active = true
+        compare(gets(core).length, 3)
+        core.respond(gets(core)[2].id, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_dock")))
+        detail.assetRef = ""
+        detail.reload()
+        compare(gets(core).length, 3)
+    }
+
+    // A snapshot replaces every list and property, with no read (L4).
+    function test_a_snapshot_replaces_the_lists_and_properties() { // spec: APP-145
+        const [core, detail] = loaded()
+        const result = Shapes.assetGetResult("sketchbook", "img_dock", {
+            status: "draft", proposed_bump: "patch",
+            next_versions: {major: "2.0.0", minor: "1.2.0", patch: "1.1.2"},
+            versions: [{version: "1.0.0", ref: dockRef + "@1.0.0", legacy: false}],
+            status_log: [{from: "planned", to: "draft", by: "core", utc: "2026-11-01T09:00:00Z"}],
+            uses: [], used_by: [], files: [{path: "v1.0.0/a.png", state: "ok"}],
+            notes: [{id: "n_00000001", target: {version: "1.0.0"}, text: "t", state: "open",
+                     by: {kind: "owner"}, utc: "2026-12-01T00:00:01Z"}]
+        })
+        result.candidate_runs[2].files[2].flag = "reject"
+        core.emit(dockTopic, "snapshot", result)
+        compare(detail.summary.status, "draft")
+        compare(detail.proposedBump, "patch")
+        compare(detail.nextVersions.patch, "1.1.2")
+        compare(detail.versions.rowCount(), 1)
+        compare(detail.timeline.rowCount(), 1)
+        compare(detail.uses.rowCount(), 0)
+        compare(detail.usedBy.rowCount(), 0)
+        compare(detail.files.rowCount(), 1)
+        compare(detail.notes.rowCount(), 1)
+        compare(detail.takes.get(3).flag, "reject")
+        verify(detail.loaded)
+        compare(gets(core).length, 1, "no read")
     }
 
     // Every role of the `notes` model, for one note of each kind (m5), and a version's list

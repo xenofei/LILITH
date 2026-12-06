@@ -43,7 +43,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use lil_schema::display::{media_kind_of, renderable};
-use lil_schema::takes::{Take, file_takes, takes_of};
+use lil_schema::takes::{Take, file_takes, grouped, takes_of};
 use lil_schema::{CandidateFile, CandidateRun, Manifest, SCHEME, Version, is_asset_id, is_slug};
 use serde_json::{Map, Value, json};
 
@@ -884,7 +884,10 @@ impl Detail {
     /// The runs' indices in round order (P4c-R24).
     fn round_order(&self) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.runs.len()).collect();
-        // Stable: runs with the same `created` (or none) keep the manifest's order.
+        // Stable: runs with the same `created` (or none) keep the manifest's order. `created`
+        // compares as text: the core writes one fixed form, `YYYY-MM-DDTHH:MM:SSZ`
+        // (`lil_schema::time::rfc3339`), which sorts as text in time order; `lil_schema::time`
+        // has no parser, so a hand-written fraction or offset sorts by its text (L2).
         order.sort_by(|&a, &b| {
             let (a, b) = (&self.runs[a].created, &self.runs[b].created);
             match (a, b) {
@@ -909,16 +912,17 @@ impl Detail {
             }
             let open = run_open(run);
             let qa = self.qa.get(&run.run_id).unwrap_or(&no_qa);
-            // Each take's files by name (two subfolders may hold one name: the first wins).
+            // Each take's files by name, for its preview (two subfolders may hold one name: the
+            // first wins). The primary is the one the grouping chose, by its index (L3).
             let mut files: HashMap<(u32, &str), &CandidateFile> = HashMap::new();
             for (f, take) in run.files.iter().zip(file_takes(run)) {
                 if let Some(take) = take {
                     files.entry((take, bare(&f.path))).or_insert(f);
                 }
             }
-            for take in takes_of(run) {
+            for (take, p) in grouped(&run.files).0 {
                 let file_of = |name: &str| files.get(&(take.n, name)).copied();
-                let primary = file_of(&take.primary);
+                let primary = run.files.get(p);
                 let shown = match &take.preview {
                     Some(preview) if !renderable(&take.primary) => file_of(preview).or(primary),
                     _ => primary,
@@ -1122,9 +1126,12 @@ impl Detail {
             .and_then(Value::as_bool)
             .unwrap_or_else(|| match &target {
                 Target::Version { .. } => true,
-                Target::File { run_id, .. } => {
-                    self.runs.iter().any(|r| &r.run_id == run_id && run_open(r))
-                }
+                // Only a run whose `status` is "open", as the core's own tests have it (N3).
+                Target::File { run_id, .. } => self.runs.iter().any(|r| {
+                    &r.run_id == run_id
+                        && r.status.as_deref() == Some("open")
+                        && r.trashed_utc.is_none()
+                }),
             });
         let untrusted = n
             .get("untrusted")
@@ -1658,6 +1665,9 @@ mod tests {
             json!("x"),
             json!({}),
             json!({"error": "text"}),
+            // An empty `asset_id`, alone or in an otherwise whole detail (fix round 3, R13).
+            json!({"asset_id": ""}),
+            get(json!({"asset_id": ""})),
         ] {
             let d = Detail::from_get(&bad);
             assert_eq!(d.gone(), None, "{bad}");
@@ -2142,6 +2152,60 @@ mod tests {
             .collect();
         assert_eq!(files, ["c.png", ""]);
     }
+    #[test] // spec: APP-161, CORE-023
+    fn a_take_is_its_primary_not_a_same_named_companion() {
+        // Take 2's companion `sub/y.png` is listed before its primary `y.png` (fix round 3, L3).
+        let mut result = get(json!({}));
+        let files = result["candidate_runs"][1]["files"].as_array_mut().unwrap();
+        files.insert(
+            0,
+            json!({"path": "candidates/r_20261201_0900/sub/y.png", "role": "derived", "take": 2,
+                   "from": "y.png", "sha256": SHA_A}),
+        );
+        let takes = Detail::from_get(&result).take_rows();
+        let y = takes
+            .iter()
+            .find(|t| t.run_id == "r_20261201_0900" && t.take == 2)
+            .unwrap();
+        assert_eq!(y.file, "y.png");
+        assert_eq!(
+            y.thumb_path,
+            "projects/sketchbook/assets/img_dock/candidates/r_20261201_0900/y.png"
+        );
+        assert_eq!(y.thumb_sha256.as_deref(), Some(SHA_B));
+    }
+
+    #[test] // spec: CORE-180, APP-163
+    fn a_note_on_a_run_counts_only_while_the_run_is_open() {
+        // When the core gives no `counted`: a run counts as open only with `status: "open"`, as
+        // the core's own tests have it; a run with no `status` is not open (fix round 3, N3).
+        let on_run = |status: Option<&str>, extra: Value| -> bool {
+            let mut result = get(json!({}));
+            let run = result["candidate_runs"][1].as_object_mut().unwrap();
+            match status {
+                Some(s) => run.insert("status".into(), json!(s)),
+                None => run.remove("status"),
+            };
+            result["notes"] = json!([note(
+                "n_00000001",
+                json!({"run_id": "r_20261201_0900", "file": "y.png"}),
+                "open",
+                extra
+            )]);
+            let target = Target::File {
+                run_id: "r_20261201_0900".into(),
+                file: "y.png".into(),
+            };
+            Detail::from_get(&result).notes_for(&target)[0].counted
+        };
+        assert!(on_run(Some("open"), json!({})));
+        assert!(!on_run(None, json!({})), "no status: not open");
+        assert!(!on_run(Some("selected"), json!({})));
+        // The core's own `counted` is kept either way.
+        assert!(on_run(None, json!({"counted": true})));
+        assert!(!on_run(Some("open"), json!({"counted": false})));
+    }
+
     #[test] // spec: APP-161, APP-163
     fn take_rows_does_linear_work() {
         // One open run of 300 takes, each with a `qa` entry under an upper-case name, so no

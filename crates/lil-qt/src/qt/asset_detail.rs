@@ -15,14 +15,18 @@
 //!   [`crate::asset_detail`]'s `*_ROLES`).
 //! - **Invokables:** `notesFor(targetJson)` (the notes shown on a target, `{version, file?}` or
 //!   `{run_id, file}`, as a list of maps with the `notes` roles' keys; empty for a target that
-//!   doesn't parse) and `version(v)` (the sealed version's `asset.get_version` result as a map,
-//!   read on demand: null until it is in, which `versionRead(v)` says. A failed read is
-//!   `{error}`. Either is kept, and asking again reads nothing, until a reset: a read of the
-//!   asset that lands (an event's re-read or a snapshot), `core.connection` becoming `ready`,
-//!   `active` turning on, or `assetRef` naming another asset. A reset other than `assetRef`
-//!   tells each version dropped with `versionRead(v)`, so a panel that still shows it asks
-//!   again; an `asset.get` out at a reset doesn't reset again when it lands. At most one read of
-//!   a version is out at once, and none while `active` is false).
+//!   doesn't parse), `reload()` (reads the asset again now, while `active`, with a core that is
+//!   ready and an asset; a read out is left to answer, with no second one) and `version(v)` (the
+//!   sealed version's `asset.get_version` result as a map, read on demand: null until it is in,
+//!   which `versionRead(v)` says. A failed read is `{error}`. Either is kept, and asking again
+//!   reads nothing, until a reset: a read of the asset that lands (an event's re-read or a
+//!   snapshot), `core.connection` becoming `ready`, `active` turning on, or `assetRef` naming
+//!   another asset. Whenever a version is dropped or its read given up (at a reset, or when
+//!   `active` turns off or `core` changes), it is told once with `versionRead(v)`, so a panel
+//!   that still shows it asks again; a read given up is cancelled, and its late answer ignored.
+//!   While hidden, the telling waits until it is shown. `assetRef` naming another asset tells
+//!   nothing. An `asset.get` out at a reset doesn't reset again when it lands. At most one read
+//!   of a version is out at once, and none while `active` is false).
 //! - **Following the asset.** While `active`, it follows the asset's topic and reads `asset.get`
 //!   once; a snapshot is a read. A change of `assetRef` waits [`REF_WAIT_MS`] before it does (so
 //!   moving through a grid costs one read); the old topic is left and its rows go at once. The
@@ -37,6 +41,16 @@
 //!   again.
 //! - **Rows.** Each read replaces the rows: a list whose rows stayed the same rows is told as
 //!   the rows that changed (`dataChanged`), any other as a reset.
+//! - **What a handler may read, and when.** A read is shown in three steps: the new detail and
+//!   every property are stored first (no signal yet); then the lists are replaced, in the order
+//!   `versions`, `takes`, `timeline`, `uses`, `usedBy`, `files`, `notes`, each with its
+//!   signals; then the properties that changed are told. So inside any list's signal,
+//!   `notesFor`, `version`, `summary` and every other property already answer from the new
+//!   read; only the lists replaced after that list still hold their old rows. A handler that
+//!   reads more than one list reacts to `notes`' signal, the last list's (or to a property's
+//!   change, told after every list). A handler that changes `assetRef` from inside a list's
+//!   signal ends that read's replacing: the lists after it are not written over the new
+//!   asset's.
 //! - **Thumbnails** (`takes`' `thumb`): `takes.visibleRange(first, last, tier, scalePct)` names
 //!   the rows in view and their tiles' tier and scale, as `AssetListModel.visibleRange` does;
 //!   rows outside it ask for nothing. The object listens to the thumbnail client: each key it
@@ -168,6 +182,10 @@ pub mod qobject {
         #[qinvokable]
         fn version(self: Pin<&mut AssetDetail>, version: &QString) -> QVariant;
 
+        /// Reads the asset again now (module docs).
+        #[qinvokable]
+        fn reload(self: Pin<&mut AssetDetail>);
+
         /// `version(version)` has its answer.
         #[qsignal]
         fn version_read(self: Pin<&mut AssetDetail>, version: QString);
@@ -249,6 +267,9 @@ pub struct DetailRowsRust {
     /// The rows in view and their thumbnail size (none until `visibleRange` names a tier).
     range: Range<usize>,
     size: Option<ThumbSize>,
+    /// Counts the replacements: a handler that replaces the rows again, from inside one of
+    /// this replacement's signals, ends this one's signals.
+    generation: u64,
 }
 
 impl Default for DetailRowsRust {
@@ -260,6 +281,7 @@ impl Default for DetailRowsRust {
             thumbs: false,
             range: 0..0,
             size: None,
+            generation: 0,
         }
     }
 }
@@ -328,6 +350,11 @@ impl qobject::DetailRows {
                 thumb_client::forget(&path);
             }
         }
+        let generation = {
+            let mut rust = self.as_mut().rust_mut();
+            rust.generation += 1;
+            rust.generation
+        };
         match diff(&self.rows, &rows) {
             RowsChange::Same => {
                 self.as_mut().rust_mut().takes = takes;
@@ -339,6 +366,10 @@ impl qobject::DetailRows {
                     rust.takes = takes;
                 }
                 for i in changed {
+                    if self.generation != generation {
+                        // Replaced again from a handler: those rows were told by it.
+                        break;
+                    }
                     let index = self.index(to_i32(i), 0, &QModelIndex::default());
                     self.as_mut()
                         .data_changed(&index, &index, &cxx_qt_lib::QList::default());
@@ -463,6 +494,11 @@ pub struct AssetDetailRust {
     version_failed: HashMap<String, Value>,
     /// The `asset.get` asked for at a reset: its answer doesn't reset again.
     reset_read: Option<String>,
+    /// Versions given up or dropped while hidden, told when it is shown again.
+    versions_untold: Vec<String>,
+    /// Counts [`AssetDetail::show`]s: one started from a handler of another's signals ends the
+    /// other's list replacing.
+    show_generation: u64,
     listener: Option<ListenerId>,
     link: cxx::UniquePtr<qobject::CoreLink>,
 }
@@ -500,6 +536,8 @@ impl Default for AssetDetailRust {
             version_cache: HashMap::new(),
             version_failed: HashMap::new(),
             reset_read: None,
+            versions_untold: Vec::new(),
+            show_generation: 0,
             listener: None,
             link: new_core_link(),
         }
@@ -523,6 +561,19 @@ impl Drop for AssetDetailRust {
     }
 }
 
+/// The properties a [`AssetDetail::show`] changed, told after its lists.
+#[derive(Default)]
+struct Told {
+    summary: bool,
+    next_versions: bool,
+    proposed_bump: bool,
+    auto_pick: bool,
+    gone_reason: bool,
+    gone: bool,
+    loaded: bool,
+    error: bool,
+}
+
 /// One of the seven lists.
 #[derive(Clone, Copy)]
 enum List {
@@ -535,14 +586,16 @@ enum List {
     Files,
 }
 
+/// The lists, in the order a read replaces them: `notes` last (module docs, "What a handler
+/// may read").
 const LISTS: [List; 7] = [
     List::Versions,
     List::Takes,
-    List::Notes,
     List::Timeline,
     List::Uses,
     List::UsedBy,
     List::Files,
+    List::Notes,
 ];
 
 impl List {
@@ -619,16 +672,24 @@ impl qobject::AssetDetail {
             List::Files => self.files,
         };
         // SAFETY: a child of this object (its Qt parent), alive while this object is and used
-        // only on its thread; the borrow is this object's, so it is never taken twice.
+        // only on its thread. A QML handler of a signal emitted while it is held (a list's
+        // `dataChanged` or `modelReset`) can take it again, by setting `assetRef` or calling
+        // `visibleRange`: so nothing read from it is kept across an emit, and a replacement
+        // started inside another ends the outer one's signals (`generation`).
         unsafe { ptr.as_mut() }.map(|r| unsafe { Pin::new_unchecked(r) })
     }
 
     /// A new `core`: the old one's requests and topic are given up, and the asset is followed
     /// on the new one at once.
     fn rebind(mut self: Pin<&mut Self>) {
-        self.as_mut().leave();
+        self.as_mut().leave(true);
         qobject::bind_asset_detail(&self.link, &self, &self.core);
-        self.start();
+        self.as_mut().start();
+        // The version reads given up are told, so they are asked of the new core.
+        if self.active {
+            let untold = std::mem::take(&mut self.as_mut().rust_mut().versions_untold);
+            self.tell_versions(untold);
+        }
     }
 
     /// A new `assetRef`: the old asset's topic, requests and rows go at once; the new one is
@@ -640,15 +701,20 @@ impl qobject::AssetDetail {
         if name == self.name {
             return;
         }
-        self.as_mut().leave();
+        self.as_mut().leave(false);
+        let followed = name.clone();
         {
             let mut rust = self.as_mut().rust_mut();
             rust.name = name;
             rust.version_cache.clear();
             rust.version_failed.clear();
+            rust.versions_untold.clear();
         }
         self.as_mut().show(Detail::default(), false);
-        self.as_mut().set_error_to(QVariant::default());
+        if self.name != followed {
+            // A handler of the clearing's signals changed `assetRef` again: it is followed.
+            return;
+        }
         if self.active && self.name.is_some() {
             let generation = self.as_mut().next_generation();
             self.as_mut().rust_mut().ref_timer = Some(generation);
@@ -665,7 +731,7 @@ impl qobject::AssetDetail {
             self.as_mut().start();
             self.forget_versions();
         } else {
-            self.as_mut().leave();
+            self.as_mut().leave(true);
         }
     }
 
@@ -675,17 +741,21 @@ impl qobject::AssetDetail {
         rust.timer_generation
     }
 
-    /// Gives up the topic followed, the reads asked for and the timers.
-    fn leave(mut self: Pin<&mut Self>) {
-        let (reading, asked, followed) = {
+    /// Gives up the topic followed, the reads asked for and the timers. The versions whose
+    /// reads it gives up are told when it is shown again (`tell`; not for another asset).
+    fn leave(mut self: Pin<&mut Self>, tell: bool) {
+        let given_up = self.as_mut().give_up_version_reads();
+        let (reading, followed) = {
             let mut rust = self.as_mut().rust_mut();
             rust.want_read = false;
             rust.ref_timer = None;
             rust.frame_timer = None;
-            let asked: Vec<String> = rust.versions_asked.drain().map(|(id, _)| id).collect();
-            (rust.reading.take(), asked, rust.followed.take())
+            if tell {
+                rust.versions_untold.extend(given_up);
+            }
+            (rust.reading.take(), rust.followed.take())
         };
-        for id in reading.into_iter().chain(asked) {
+        if let Some(id) = reading {
             core_cancel(&self.link, &QString::from(id.as_str()));
         }
         if let Some(topic) = followed {
@@ -760,66 +830,111 @@ impl qobject::AssetDetail {
         }
     }
 
-    /// Shows `detail`: every list and property from it.
+    /// Shows `detail` (module docs, "What a handler may read"): (a) the detail and every
+    /// property are stored, their change signals held; (b) the lists are replaced in [`LISTS`]'
+    /// order; (c) each property that changed is told. A show started from a handler of (b)'s
+    /// signals (one that changes `assetRef`) ends this one's (b): its lists are the newer.
     fn show(mut self: Pin<&mut Self>, detail: Detail, loaded: bool) {
-        let takes = detail.take_rows();
-        let lists = [
-            detail.version_rows(),
-            Detail::take_rows_of(&takes),
-            detail.note_rows(),
-            detail.timeline_rows(),
-            detail.use_rows(),
-            detail.used_by_rows(),
-            detail.file_rows(),
-        ];
-        let mut takes = Some(takes);
-        for (list, rows) in LISTS.into_iter().zip(lists) {
-            let own = if matches!(list, List::Takes) {
-                takes.take().unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+        let mut takes = Some(detail.take_rows());
+        let lists: Vec<(List, Rows, Vec<TakeRow>)> = LISTS
+            .into_iter()
+            .map(|list| match list {
+                List::Versions => (list, detail.version_rows(), Vec::new()),
+                List::Takes => {
+                    let takes = takes.take().unwrap_or_default();
+                    (list, Detail::take_rows_of(&takes), takes)
+                }
+                List::Timeline => (list, detail.timeline_rows(), Vec::new()),
+                List::Uses => (list, detail.use_rows(), Vec::new()),
+                List::UsedBy => (list, detail.used_by_rows(), Vec::new()),
+                List::Files => (list, detail.file_rows(), Vec::new()),
+                List::Notes => (list, detail.note_rows(), Vec::new()),
+            })
+            .collect();
+
+        // (a) The detail and the properties, no signals yet.
+        let (told, generation) = {
+            let mut rust = self.as_mut().rust_mut();
+            let old = std::mem::replace(&mut rust.detail, detail);
+            let new = &rust.detail;
+            let summary = (old.summary() != new.summary()).then(|| new.summary());
+            let next = (old.next_versions() != new.next_versions()).then(|| new.next_versions());
+            let bump = (old.proposed_bump() != new.proposed_bump())
+                .then(|| new.proposed_bump().to_string());
+            let pick = (old.auto_pick() != new.auto_pick()).then(|| new.auto_pick());
+            let gone = new.gone();
+            let reason = QString::from(gone.map_or("", |g| g.as_str()));
+            let mut told = Told::default();
+            if let Some(summary) = summary {
+                rust.summary = json_variant(&summary.to_string());
+                told.summary = true;
+            }
+            if let Some(next) = next {
+                rust.next_versions = json_variant(&next.to_string());
+                told.next_versions = true;
+            }
+            if let Some(bump) = bump {
+                rust.proposed_bump = QString::from(bump.as_str());
+                told.proposed_bump = true;
+            }
+            if let Some(pick) = pick {
+                rust.auto_pick = json_variant(&pick.to_string());
+                told.auto_pick = true;
+            }
+            if rust.gone_reason != reason {
+                rust.gone_reason = reason;
+                told.gone_reason = true;
+            }
+            if rust.gone != gone.is_some() {
+                rust.gone = gone.is_some();
+                told.gone = true;
+            }
+            if rust.loaded != loaded {
+                rust.loaded = loaded;
+                told.loaded = true;
+            }
+            if !rust.error.is_null() {
+                rust.error = QVariant::default();
+                told.error = true;
+            }
+            rust.show_generation += 1;
+            (told, rust.show_generation)
+        };
+
+        // (b) The lists, `notes` last.
+        for (list, rows, own) in lists {
+            if self.show_generation != generation {
+                break;
+            }
             if let Some(model) = self.as_mut().rows(list) {
                 model.replace(rows, own);
             }
         }
-        let old = std::mem::replace(&mut self.as_mut().rust_mut().detail, detail);
-        let new = &self.detail;
-        let (summary, next, bump, pick) = (
-            (old.summary() != new.summary()).then(|| new.summary()),
-            (old.next_versions() != new.next_versions()).then(|| new.next_versions()),
-            (old.proposed_bump() != new.proposed_bump()).then(|| new.proposed_bump().to_string()),
-            (old.auto_pick() != new.auto_pick()).then(|| new.auto_pick()),
-        );
-        let gone = new.gone();
-        if let Some(summary) = summary {
-            self.as_mut().rust_mut().summary = json_variant(&summary.to_string());
+
+        // (c) The properties that changed.
+        if told.summary {
             self.as_mut().summary_changed();
         }
-        if let Some(next) = next {
-            self.as_mut().rust_mut().next_versions = json_variant(&next.to_string());
+        if told.next_versions {
             self.as_mut().next_versions_changed();
         }
-        if let Some(bump) = bump {
-            self.as_mut().rust_mut().proposed_bump = QString::from(bump.as_str());
+        if told.proposed_bump {
             self.as_mut().proposed_bump_changed();
         }
-        if let Some(pick) = pick {
-            self.as_mut().rust_mut().auto_pick = json_variant(&pick.to_string());
+        if told.auto_pick {
             self.as_mut().auto_pick_changed();
         }
-        let reason = QString::from(gone.map_or("", |g| g.as_str()));
-        if self.gone_reason != reason {
-            self.as_mut().rust_mut().gone_reason = reason;
+        if told.gone_reason {
             self.as_mut().gone_reason_changed();
         }
-        if self.gone != gone.is_some() {
-            self.as_mut().rust_mut().gone = gone.is_some();
+        if told.gone {
             self.as_mut().gone_changed();
         }
-        if self.loaded != loaded {
-            self.as_mut().rust_mut().loaded = loaded;
-            self.loaded_changed();
+        if told.loaded {
+            self.as_mut().loaded_changed();
+        }
+        if told.error {
+            self.as_mut().error_changed();
         }
     }
 
@@ -841,7 +956,6 @@ impl qobject::AssetDetail {
             self.set_error_to(error);
             return;
         }
-        self.as_mut().set_error_to(QVariant::default());
         self.as_mut().show(detail, true);
         if reset {
             self.forget_versions();
@@ -859,21 +973,49 @@ impl qobject::AssetDetail {
         self.schedule_frame();
     }
 
-    /// A reset (`assetRef` aside): the versions read and the failures kept are dropped, and
-    /// `versionRead(v)` tells each version dropped once, so a panel that still shows it asks
-    /// again; a version read still out is left to answer. An `asset.get` that is out now (one
-    /// [`AssetDetail::start`] just asked) was asked at this reset, so it doesn't reset again.
+    /// A reset (`assetRef` aside; module docs, "Invokables"): the versions read, the failures
+    /// kept and the version reads out are dropped (a read out is cancelled; its late answer is
+    /// not this object's any more), and each is told with `versionRead(v)` once, so a panel
+    /// that still shows it asks again. While hidden they are told when it is shown again. An
+    /// `asset.get` out now (one [`AssetDetail::start`] just asked) was asked at this reset, so
+    /// it doesn't reset again when it lands.
     fn forget_versions(mut self: Pin<&mut Self>) {
-        let dropped = {
+        let given_up = self.as_mut().give_up_version_reads();
+        let told = {
             let mut rust = self.as_mut().rust_mut();
             rust.reset_read = rust.reading.clone();
             let mut dropped: Vec<String> = rust.version_cache.drain().map(|(v, _)| v).collect();
             dropped.extend(rust.version_failed.drain().map(|(v, _)| v));
-            dropped.sort();
-            dropped.dedup();
-            dropped
+            dropped.extend(given_up);
+            if rust.active {
+                dropped.append(&mut rust.versions_untold);
+                dropped
+            } else {
+                rust.versions_untold.append(&mut dropped);
+                Vec::new()
+            }
         };
-        for version in dropped {
+        self.tell_versions(told);
+    }
+
+    /// Cancels every version read out; their versions.
+    fn give_up_version_reads(mut self: Pin<&mut Self>) -> Vec<String> {
+        let asked: Vec<(String, String)> =
+            self.as_mut().rust_mut().versions_asked.drain().collect();
+        asked
+            .into_iter()
+            .map(|(id, version)| {
+                core_cancel(&self.link, &QString::from(id.as_str()));
+                version
+            })
+            .collect()
+    }
+
+    /// `versionRead(v)` once for each of `versions`, in order.
+    fn tell_versions(mut self: Pin<&mut Self>, mut versions: Vec<String>) {
+        versions.sort();
+        versions.dedup();
+        for version in versions {
             self.as_mut().version_read(QString::from(version.as_str()));
         }
     }
@@ -996,7 +1138,6 @@ impl qobject::AssetDetail {
                     if let Some(id) = reading {
                         core_cancel(&self.link, &QString::from(id.as_str()));
                     }
-                    self.as_mut().set_error_to(QVariant::default());
                     self.show(Detail::gone_as(reason), true);
                 }
             },
@@ -1018,6 +1159,16 @@ impl qobject::AssetDetail {
             })
             .unwrap_or_default();
         json_variant(&Value::Array(shown).to_string())
+    }
+
+    /// Reads the asset again now, while shown, with a core that is ready, and an asset; a read
+    /// out is left to answer (no second one).
+    pub fn reload(self: Pin<&mut Self>) {
+        let ready = core_bound(&self.link) && core_connection(&self.link) == QString::from("ready");
+        if !self.active || self.name.is_none() || self.reading.is_some() || !ready {
+            return;
+        }
+        self.start();
     }
 
     pub fn version(mut self: Pin<&mut Self>, version: &QString) -> QVariant {
