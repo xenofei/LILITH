@@ -33,6 +33,12 @@
 //!   is provisional: the key still waits, and a later answer or event settles it. A key queued
 //!   and not sent (no connection) has no deadline. Times are the caller's `now_ms` on any
 //!   monotonic clock.
+//! - **Asked again on a mismatch**: when the file changed before its job read it, the event
+//!   also carries `expected_sha256`, the hash the `pending` answer carried. Every key waiting
+//!   under that hash, at every size, is queued again (as on a resync, for those keys only): it
+//!   keeps showing what it shows and gets no deadline until it is sent. It isn't settled from
+//!   the event: another path of the same old content waits under that hash rightly, and must get
+//!   its own answer, not the changed file's picture.
 //! - **Resync** ([`ThumbClient::on_resync`]): a `resync_required` (or a new connection) may have
 //!   lost answers and events, so every key asked and not settled, showing its fallback icon or
 //!   not, is queued again.
@@ -523,12 +529,16 @@ impl ThumbClient {
 
     /// A `thumbs` event's data: `{kind: "ready", sha256, renderer, px, file}` answers the keys
     /// waiting for that hash at that px, `{kind: "icon", sha256, media_kind}` those waiting for
-    /// that hash at any px. Returns the keys whose state changed.
+    /// that hash at any px. With `expected_sha256`, the keys waiting under that hash are asked
+    /// again (module docs). Returns the keys whose state changed.
     pub fn on_event(&mut self, event: &Value) -> Vec<ThumbKey> {
         let mut changed = Vec::new();
         let Some(sha) = event.get("sha256").and_then(Value::as_str) else {
             return changed;
         };
+        if let Some(expected) = event.get("expected_sha256").and_then(Value::as_str) {
+            self.ask_again(expected);
+        }
         let (answered, state): (Vec<(String, u32)>, Option<ThumbState>) =
             match event.get("kind").and_then(Value::as_str) {
                 Some("ready") => {
@@ -579,6 +589,30 @@ impl ThumbClient {
             }
         }
         changed
+    }
+
+    /// Queues again every key waiting under `sha`, at every size: it shows what it showed, and
+    /// its fallback counts again from its send (one that fell back keeps its icon).
+    fn ask_again(&mut self, sha: &str) {
+        let ats: Vec<(String, u32)> = self
+            .waiting
+            .keys()
+            .filter(|(s, _)| s == sha)
+            .cloned()
+            .collect();
+        for at in ats {
+            for key in self.waiting.remove(&at).unwrap_or_default() {
+                let Some(entry) = self.entries.get(&key) else {
+                    continue;
+                };
+                if !matches!(&entry.phase, Phase::Waiting(Some(s)) if *s == at.0) {
+                    continue;
+                }
+                self.set_phase(&key, Phase::Queued);
+                self.set_deadline(&key, None);
+                self.queue.push_back(key);
+            }
+        }
     }
 
     /// The keys still pending at their deadline show their icon, provisionally (review H-1): they
@@ -1194,6 +1228,209 @@ mod tests {
             sink.lock().unwrap().extend_from_slice(keys);
         }));
         heard
+    }
+
+    const SHA_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    /// A mismatch event (Task 11b): the bytes read had hash `sha`, the job's waiters were given
+    /// `expected`.
+    fn mismatch_event(sha: &str, px: u32, file: &str, expected: &str) -> Value {
+        let mut event = ready_event(sha, px, file);
+        event["expected_sha256"] = json!(expected);
+        event
+    }
+
+    /// Answers `keys` (one batch, one size) `pending` under `sha`.
+    fn waiting_under(client: &mut ThumbClient, keys: &[ThumbKey], sha: &str, now_ms: u64) {
+        let s = asked(client, keys);
+        let px = keys[0].size.px();
+        let views = keys
+            .iter()
+            .map(|k| view(&k.path, px, "pending", Some(sha), None))
+            .collect();
+        assert!(client.on_answer(s, &answer(views), now_ms).is_empty());
+    }
+
+    #[test] // spec: APP-038
+    fn a_mismatch_event_asks_again_for_keys_waiting_under_the_expected_hash() {
+        let shared = Mutex::new(ThumbClient::new());
+        let heard = heard_by(&shared);
+        let key = tier("p/a.png", 256);
+        let mut client = lock(&shared);
+        waiting_under(&mut client, std::slice::from_ref(&key), SHA_A, 10);
+        // The file changed before its job read it: the event names the hash read and the hash
+        // the key waits under.
+        let event = mismatch_event(SHA_B, 256, "C:/cache/thumbs/bb.png", SHA_A);
+        let changed = client.on_event(&event);
+        assert!(
+            changed.is_empty(),
+            "it still shows what it showed: {changed:?}"
+        );
+        assert_eq!(client.want(key.clone()), ThumbState::Pending);
+        assert_eq!(client.next_deadline(), None, "no deadline until it is sent");
+        let batches = client.take_batch(100);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].keys, std::slice::from_ref(&key));
+        assert_eq!(batches[0].params["items"], json!([{"path": "p/a.png"}]));
+        assert_eq!(client.next_deadline(), Some(100 + FALLBACK_MS));
+        // The old hash's event no longer answers it.
+        assert!(
+            client
+                .on_event(&ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png"))
+                .is_empty()
+        );
+        // Its new answer is `pending` under the hash read, and that hash's event settles it.
+        let pending = answer(vec![view("p/a.png", 256, "pending", Some(SHA_B), None)]);
+        assert!(
+            client
+                .on_answer(batches[0].serial, &pending, 110)
+                .is_empty()
+        );
+        let changed = client.on_event(&ready_event(SHA_B, 256, "C:/cache/thumbs/bb.png"));
+        assert_eq!(changed, std::slice::from_ref(&key));
+        drop(client);
+        notify(&shared, &changed);
+        assert_eq!(*heard.lock().unwrap(), std::slice::from_ref(&key));
+        assert_eq!(
+            lock(&shared).want(key),
+            ThumbState::Ready {
+                url: "file:///C:/cache/thumbs/bb.png".into(),
+                px: 256
+            }
+        );
+    }
+
+    #[test] // spec: APP-038
+    fn a_mismatch_event_asks_again_at_every_size() {
+        let mut client = ThumbClient::new();
+        let (small, big) = (tier("p/a.png", 96), tier("p/a.png", 256));
+        waiting_under(&mut client, std::slice::from_ref(&small), SHA_A, 10);
+        waiting_under(&mut client, std::slice::from_ref(&big), SHA_A, 10);
+        // A `ready` event of one size names the expected hash: every size waiting under it is
+        // asked again.
+        let event = mismatch_event(SHA_B, 256, "C:/cache/thumbs/bb.png", SHA_A);
+        assert!(client.on_event(&event).is_empty());
+        let mut again: Vec<ThumbKey> = client
+            .take_batch(20)
+            .into_iter()
+            .flat_map(|b| b.keys)
+            .collect();
+        again.sort();
+        assert_eq!(again, [small, big]);
+    }
+
+    #[test] // spec: APP-038
+    fn two_paths_of_one_old_content_each_get_their_own_answer() {
+        // P and Q held the same bytes; P changed. Both are asked again, and each gets its own
+        // file's picture.
+        let mut client = ThumbClient::new();
+        let (p, q) = (tier("p/p.png", 256), tier("q/q.png", 256));
+        waiting_under(&mut client, &[p.clone(), q.clone()], SHA_A, 10);
+        let (aa, bb) = ("C:/cache/thumbs/aa.png", "C:/cache/thumbs/bb.png");
+        assert!(
+            client
+                .on_event(&mismatch_event(SHA_B, 256, bb, SHA_A))
+                .is_empty()
+        );
+        assert_eq!(client.want(q.clone()), ThumbState::Pending, "Q isn't P's");
+        let batches = client.take_batch(20);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].keys, [p.clone(), q.clone()]);
+        let changed = client.on_answer(
+            batches[0].serial,
+            &answer(vec![
+                view("p/p.png", 256, "ready", Some(SHA_B), Some(bb)),
+                view("q/q.png", 256, "pending", Some(SHA_A), None),
+            ]),
+            30,
+        );
+        assert_eq!(changed, std::slice::from_ref(&p));
+        let (p_shows, q_shows) = (
+            ThumbState::Ready {
+                url: file_url(bb),
+                px: 256,
+            },
+            ThumbState::Ready {
+                url: file_url(aa),
+                px: 256,
+            },
+        );
+        assert_eq!(client.want(p.clone()), p_shows);
+        assert_eq!(client.want(q.clone()), ThumbState::Pending);
+        let changed = client.on_event(&ready_event(SHA_A, 256, aa));
+        assert_eq!(changed, std::slice::from_ref(&q));
+        assert_eq!(client.want(q), q_shows);
+        assert_eq!(client.want(p), p_shows);
+    }
+
+    #[test] // spec: APP-038
+    fn a_mismatch_event_does_not_touch_other_hashes() {
+        let mut client = ThumbClient::new();
+        let (a, c) = (tier("p/a.png", 256), tier("p/c.png", 256));
+        waiting_under(&mut client, std::slice::from_ref(&a), SHA_A, 10);
+        waiting_under(&mut client, std::slice::from_ref(&c), SHA_C, 10);
+        let event = mismatch_event(SHA_B, 256, "C:/cache/thumbs/bb.png", SHA_A);
+        assert!(client.on_event(&event).is_empty());
+        let batches = client.take_batch(20);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].keys, std::slice::from_ref(&a));
+        // `c` still waits under its own hash, with its own deadline.
+        assert_eq!(client.next_deadline(), Some(10 + FALLBACK_MS));
+        let changed = client.on_event(&ready_event(SHA_C, 256, "C:/cache/thumbs/cc.png"));
+        assert_eq!(changed, [c]);
+    }
+
+    #[test] // spec: APP-038
+    fn a_key_showing_its_fallback_icon_is_asked_again_once_and_keeps_its_icon() {
+        let mut client = ThumbClient::new();
+        let key = tier("p/a.png", 256);
+        waiting_under(&mut client, std::slice::from_ref(&key), SHA_A, 0);
+        assert_eq!(client.tick(FALLBACK_MS), std::slice::from_ref(&key));
+        let icon = ThumbState::Icon {
+            media_kind: "image".into(),
+        };
+        let event = mismatch_event(SHA_B, 256, "C:/cache/thumbs/bb.png", SHA_A);
+        assert!(client.on_event(&event).is_empty(), "its icon stays");
+        assert_eq!(client.want(key.clone()), icon);
+        let batches = client.take_batch(FALLBACK_MS + 1);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].keys, std::slice::from_ref(&key));
+        // It doesn't fall back twice.
+        assert_eq!(client.next_deadline(), None);
+        assert!(client.tick(u64::MAX).is_empty());
+        assert_eq!(client.want(key.clone()), icon);
+        let changed = client.on_answer(
+            batches[0].serial,
+            &answer(vec![view(
+                "p/a.png",
+                256,
+                "ready",
+                Some(SHA_B),
+                Some("C:/cache/thumbs/bb.png"),
+            )]),
+            FALLBACK_MS + 2,
+        );
+        assert_eq!(changed, std::slice::from_ref(&key));
+        assert!(matches!(client.want(key), ThumbState::Ready { .. }));
+    }
+
+    #[test] // spec: APP-038
+    fn an_event_without_expected_sha256_is_handled_as_before() {
+        // No field (or not a string): nothing is asked again, and the key waiting under the
+        // event's hash is settled.
+        let mut client = ThumbClient::new();
+        let (a, b) = (tier("p/a.png", 256), tier("p/b.png", 256));
+        waiting_under(&mut client, std::slice::from_ref(&a), SHA_A, 10);
+        waiting_under(&mut client, std::slice::from_ref(&b), SHA_B, 10);
+        let mut event = ready_event(SHA_B, 256, "C:/cache/thumbs/bb.png");
+        event["expected_sha256"] = Value::Null;
+        assert_eq!(client.on_event(&event), std::slice::from_ref(&b));
+        assert!(!client.has_queued());
+        assert!(client.take_batch(20).is_empty());
+        assert_eq!(
+            client.on_event(&ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png")),
+            [a]
+        );
     }
 
     #[test] // spec: APP-038

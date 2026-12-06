@@ -619,13 +619,14 @@ impl Renderer for Counting {
     }
 }
 
-/// `image@1`, but its first render hangs until [`Gated::release`].
+/// `image@1`, but its first render hangs until [`Gated::release`]; counts its renders.
 #[derive(Default)]
 struct Gated {
     first: AtomicBool,
     open: Mutex<bool>,
     opened: Condvar,
     hung_done: AtomicBool,
+    renders: AtomicUsize,
 }
 
 impl Gated {
@@ -646,6 +647,7 @@ impl Renderer for Gated {
         kind == MediaKind::Image
     }
     fn render(&self, bytes: &[u8], px: u32) -> Result<Vec<u8>, RenderError> {
+        self.renders.fetch_add(1, Ordering::SeqCst);
         if !self.first.swap(true, Ordering::SeqCst) {
             let mut open = self.open.lock().unwrap();
             while !*open {
@@ -1251,6 +1253,155 @@ async fn a_changed_file_is_filed_under_the_hash_it_was_read_with() {
     let ready = next_event(&mut rx, "ready", &new_sha).await;
     assert_eq!(ready["px"], 96, "{ready}");
     drop(_open);
+    r.shutdown().await;
+}
+
+/// What [`answered_then_changed`] leaves: the rig, its renderer, the open workspace, the
+/// `thumbs` events, the item's path and the hash its `pending` answer carried.
+type Changed = (
+    Rig,
+    Arc<Gated>,
+    Arc<OpenWorkspace>,
+    mpsc::Receiver<String>,
+    String,
+    String,
+);
+
+/// An indexed item answered `pending` at 96 px with the index's hash before its job read the
+/// file, whose bytes then become `new`: one decode permit, held by another file's first render
+/// (which hangs until [`Gated::release`]), keeps the item's job from reading meanwhile.
+async fn answered_then_changed(new: &[u8]) -> Changed {
+    let gated = Arc::new(Gated::default());
+    let r = Rig::new(ThumbOptions {
+        renderers: with_renderer(gated.clone()),
+        permits: 1,
+        ..fast()
+    });
+    let old = picture_seeded(48, 48, 31);
+    let old_sha = sha256_bytes(&old);
+    let (path, blocker) = (work("changed_late.png"), work("blocker.png"));
+    r.put(&path, &old);
+    r.put(&blocker, &picture_seeded(48, 48, 32));
+    let open = r.open().await;
+    let rx = listen(&r.events).await;
+    let held = r.thumbs.request(&[item(&blocker)], 96).await;
+    assert_eq!(held[0].state, "pending", "{:?}", held[0]);
+    let until = Instant::now() + DEADLINE;
+    while !gated.first.load(Ordering::SeqCst) {
+        assert!(Instant::now() < until, "the blocker's render never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let states = r.thumbs.request(&[item(&path)], 96).await;
+    assert_eq!(states[0].state, "pending", "{:?}", states[0]);
+    assert_eq!(
+        states[0].sha256.as_deref(),
+        Some(old_sha.as_str()),
+        "the index's hash"
+    );
+    r.put(&path, new);
+    (r, gated, open, rx, path, old_sha)
+}
+
+/// Task 11b: an item answered `pending` before its job read the file is waiting under the hash
+/// it was given; the file changed meanwhile, so the event, under the hash read, also names the
+/// hash that answer carried.
+#[tokio::test(flavor = "multi_thread")] // spec: APP-038
+async fn a_mismatch_event_names_the_hash_that_was_expected() {
+    let new = picture_seeded(48, 48, 33);
+    let new_sha = sha256_bytes(&new);
+    let (r, gated, open, mut rx, _path, old_sha) = answered_then_changed(&new).await;
+    gated.release();
+    let ready = next_event(&mut rx, "ready", &new_sha).await;
+    assert_eq!(ready["expected_sha256"], old_sha.as_str(), "{ready}");
+    assert_eq!(ready["px"], 96, "{ready}");
+    assert_eq!(
+        r.entries_of(&new_sha),
+        [entry_name(&new_sha, "image", 1, 96)]
+    );
+    assert!(r.entries_of(&old_sha).is_empty());
+    drop(open);
+    r.shutdown().await;
+}
+
+/// Task 11b: the same for an `icon` outcome: the file's new bytes aren't an image.
+#[tokio::test(flavor = "multi_thread")] // spec: APP-038
+async fn a_mismatch_icon_event_names_the_hash_that_was_expected() {
+    let mut exe = b"MZ\x90\0\x03\0\0\0\x04\0\0\0\xff\xff\0\0".to_vec();
+    exe.extend_from_slice(&[0u8; 200]);
+    let new_sha = sha256_bytes(&exe);
+    let (r, gated, open, mut rx, _path, old_sha) = answered_then_changed(&exe).await;
+    gated.release();
+    let icon = next_event(&mut rx, "icon", &new_sha).await;
+    assert_eq!(icon["expected_sha256"], old_sha.as_str(), "{icon}");
+    assert_eq!(icon["media_kind"], "image", "{icon}");
+    drop(open);
+    r.shutdown().await;
+}
+
+/// Task 11b: an ordinary `pending` → `ready` event carries no `expected_sha256` at all.
+#[tokio::test(flavor = "multi_thread")] // spec: APP-038
+async fn an_event_without_a_mismatch_has_no_expected_hash() {
+    let r = Rig::new(ThumbOptions {
+        slow: Some(Duration::from_millis(300)),
+        ..fast()
+    });
+    let bytes = picture(64, 32);
+    let sha = sha256_bytes(&bytes);
+    let path = work("plain.png");
+    r.put(&path, &bytes);
+    let open = r.open().await;
+    let mut rx = listen(&r.events).await;
+    let states = r.thumbs.request(&[item(&path)], 96).await;
+    assert_eq!(states[0].state, "pending", "{:?}", states[0]);
+    let ready = next_event(&mut rx, "ready", &sha).await;
+    assert!(ready.get("expected_sha256").is_none(), "{ready}");
+    drop(open);
+    r.shutdown().await;
+}
+
+/// Task 11b: what a client asking again after a mismatch event gets, without a new render.
+/// Before the index's re-check (the stale hash still expected), the job finds the cache entry
+/// of the hash read: `pending` under that hash, and a matching event. After the re-check,
+/// `ready` at once.
+#[tokio::test(flavor = "multi_thread")] // spec: APP-038
+async fn asking_again_after_a_mismatch_answers_the_new_hash() {
+    let new = picture_seeded(48, 48, 35);
+    let new_sha = sha256_bytes(&new);
+    let (r, gated, open, mut rx, path, old_sha) = answered_then_changed(&new).await;
+    gated.release();
+    let first = next_event(&mut rx, "ready", &new_sha).await;
+    assert_eq!(first["expected_sha256"], old_sha.as_str(), "{first}");
+    let renders = gated.renders.load(Ordering::SeqCst);
+
+    // Before the re-check: the old hash is still the one expected.
+    let state = r.thumbs.ensure(&ws_path(&path), Some(&old_sha), 96).await;
+    assert_eq!(state.state, "pending", "{state:?}");
+    assert_eq!(state.sha256.as_deref(), Some(new_sha.as_str()), "{state:?}");
+    let again = next_event(&mut rx, "ready", &new_sha).await;
+    assert_eq!(again["expected_sha256"], old_sha.as_str(), "{again}");
+    assert_eq!(again["file"], first["file"], "{again}");
+
+    // After the re-check: the index holds the hash read, and the entry is a hit.
+    let until = Instant::now() + DEADLINE;
+    loop {
+        let row = open.index.files_of_path(&ws_path(&path)).await.unwrap();
+        if row.and_then(|row| row.sha256).as_deref() == Some(new_sha.as_str()) {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "the index never re-checked the file"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let states = r.thumbs.request(&[item(&path)], 96).await;
+    assert_ready_at(&r.local(), &states[0], &new_sha, 96);
+    assert_eq!(
+        gated.renders.load(Ordering::SeqCst),
+        renders,
+        "no new render"
+    );
+    drop(open);
     r.shutdown().await;
 }
 
