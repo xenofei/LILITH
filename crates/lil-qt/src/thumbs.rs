@@ -27,7 +27,9 @@
 //!   (a stale hash), and the app hears answers and events on separate queues. So while a key is
 //!   out (asked, not answered), every event is also held, `ready` by `(sha256, px)` and `icon` by
 //!   `sha256`, at most [`EARLY_MAX`], oldest dropped first; a `pending` answer that one matches
-//!   is settled at once. They are forgotten on a reset and once no key is out.
+//!   is settled at once. They are forgotten on a reset and once no key is out. The "ask again"
+//!   marks (below) are held the same way and share the bound: events and marks together are at
+//!   most [`EARLY_MAX`], the oldest of either dropped first.
 //! - **The fallback** ([`ThumbClient::tick`]): a key still pending [`FALLBACK_MS`] after it was
 //!   sent, or after its `pending` answer, shows its media kind's icon (Review Focus 5). The icon
 //!   is provisional: the key still waits, and a later answer or event settles it. A key queued
@@ -39,6 +41,18 @@
 //!   keeps showing what it shows and gets no deadline until it is sent. It isn't settled from
 //!   the event: another path of the same old content waits under that hash rightly, and must get
 //!   its own answer, not the changed file's picture.
+//!   - While a key is out, such an event also leaves a mark "ask again" for the expected hash
+//!     (held as an early event, above). A `pending` answer under a marked hash is queued again
+//!     at once instead of waiting, unless an early event of its own hash settles it, which comes
+//!     first. A mark isn't used up by one key: every size of a path, and every path of that old
+//!     content, still out needs it, so a path that truly still holds the old content is asked
+//!     once more than needed.
+//!   - The cap: one key is asked again for these reasons at most [`ASK_AGAIN_MAX`] times in one
+//!     wait (the service may keep answering under the old hash while its index hasn't learned the
+//!     new one). At the cap it waits under its hash as if the event had no `expected_sha256`:
+//!     its icon after its deadline, and a later answer or event still settles it. The count
+//!     starts again when the key is settled, when it is wanted anew after a release, and on a
+//!     resync or a reset.
 //! - **Resync** ([`ThumbClient::on_resync`]): a `resync_required` (or a new connection) may have
 //!   lost answers and events, so every key asked and not settled, showing its fallback icon or
 //!   not, is queued again.
@@ -51,7 +65,7 @@
 //!   client's mutex is released, so a listener may call the client, and a listener unlistened
 //!   during a notification isn't called after that.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -71,6 +85,9 @@ pub const LARGE_PX: [u32; 3] = [1024, 2048, 4096];
 pub const BATCH_MAX: usize = 500;
 /// How long a key stays pending before it shows its icon.
 pub const FALLBACK_MS: u64 = 15_000;
+/// How many times one key is asked again in one wait because a `thumbs` event named the hash
+/// it waits under as `expected_sha256` (module docs, "Asked again on a mismatch").
+pub const ASK_AGAIN_MAX: usize = 3;
 /// The most `thumbs` events held for keys still out (module docs), oldest dropped first.
 pub const EARLY_MAX: usize = 1024;
 
@@ -165,6 +182,9 @@ struct Entry {
     fell_back: bool,
     /// The answer's, or else the path's by its extension.
     media_kind: String,
+    /// How many times it was asked again in this wait because of `expected_sha256`
+    /// ([`ASK_AGAIN_MAX`]).
+    asked_again: usize,
 }
 
 impl Entry {
@@ -181,6 +201,14 @@ impl Entry {
 
 /// An event held for a key still out: its hash, and its px (`None` for an `icon` event).
 type EarlyAt = (String, Option<u32>);
+
+/// One of the things held while a key is out, in the order they came: an early event, or a
+/// mark "ask again" for an expected hash (module docs).
+#[derive(Debug, Clone)]
+enum Early {
+    Event(EarlyAt),
+    Mark(String),
+}
 
 /// One `app/thumbs.request` to send: its params and the keys it asks for. Its answer goes to
 /// [`ThumbClient::on_answer`], its failure to [`ThumbClient::on_failed`], with its `serial`.
@@ -205,7 +233,9 @@ pub struct ThumbClient {
     /// The events heard while a key was out (module docs), and the order they came in; `None`
     /// is an `icon` event without a media kind.
     early: HashMap<EarlyAt, Option<ThumbState>>,
-    early_order: VecDeque<EarlyAt>,
+    /// The expected hashes of the events with `expected_sha256` heard while a key was out.
+    marks: HashSet<String>,
+    early_order: VecDeque<Early>,
     /// Every size wanted since the last reset: an answer's `px` is matched against these.
     sizes: Vec<ThumbSize>,
     listeners: Vec<(ListenerId, Held)>,
@@ -229,6 +259,7 @@ impl ThumbClient {
             deadlines: BTreeSet::new(),
             out: 0,
             early: HashMap::new(),
+            marks: HashSet::new(),
             early_order: VecDeque::new(),
             sizes: Vec::new(),
             listeners: Vec::new(),
@@ -266,6 +297,7 @@ impl ThumbClient {
                 batch: 0,
                 fell_back: false,
                 media_kind,
+                asked_again: 0,
             },
         );
         self.queue.push_back(key);
@@ -294,6 +326,9 @@ impl ThumbClient {
             self.out += 1;
         }
         let done = matches!(phase, Phase::Done(_));
+        if done {
+            entry.asked_again = 0;
+        }
         entry.phase = phase;
         if done {
             self.set_deadline(key, None);
@@ -320,11 +355,34 @@ impl ThumbClient {
             return;
         }
         if self.early.insert(at.clone(), state).is_none() {
-            self.early_order.push_back(at);
-            if self.early_order.len() > EARLY_MAX
-                && let Some(oldest) = self.early_order.pop_front()
-            {
-                self.early.remove(&oldest);
+            self.early_order.push_back(Early::Event(at));
+            self.trim_early();
+        }
+    }
+
+    /// Holds a mark "ask again" for `sha`, heard while a key is out (module docs).
+    fn hold_mark(&mut self, sha: &str) {
+        if self.out == 0 {
+            return;
+        }
+        if self.marks.insert(sha.to_string()) {
+            self.early_order.push_back(Early::Mark(sha.to_string()));
+            self.trim_early();
+        }
+    }
+
+    /// Drops the oldest event or mark held once there are more than [`EARLY_MAX`].
+    fn trim_early(&mut self) {
+        if self.early_order.len() > EARLY_MAX
+            && let Some(oldest) = self.early_order.pop_front()
+        {
+            match oldest {
+                Early::Event(at) => {
+                    self.early.remove(&at);
+                }
+                Early::Mark(sha) => {
+                    self.marks.remove(&sha);
+                }
             }
         }
     }
@@ -333,6 +391,7 @@ impl ThumbClient {
     fn drop_early_if_none_out(&mut self) {
         if self.out == 0 {
             self.early.clear();
+            self.marks.clear();
             self.early_order.clear();
         }
     }
@@ -509,6 +568,10 @@ impl ThumbClient {
                     changed.push(key);
                     continue;
                 }
+                // An event heard while it was out named its hash as expected: asked again.
+                if sha.is_some_and(|sha| self.marks.contains(sha)) && self.requeue(&key) {
+                    continue;
+                }
                 self.set_phase(&key, Phase::Waiting(sha.map(str::to_string)));
                 // A key that fell back keeps its icon; the others get 15 s more for the event.
                 if self.entries.get(&key).is_some_and(|e| !e.fell_back) {
@@ -538,6 +601,7 @@ impl ThumbClient {
         };
         if let Some(expected) = event.get("expected_sha256").and_then(Value::as_str) {
             self.ask_again(expected);
+            self.hold_mark(expected);
         }
         let (answered, state): (Vec<(String, u32)>, Option<ThumbState>) =
             match event.get("kind").and_then(Value::as_str) {
@@ -591,8 +655,8 @@ impl ThumbClient {
         changed
     }
 
-    /// Queues again every key waiting under `sha`, at every size: it shows what it showed, and
-    /// its fallback counts again from its send (one that fell back keeps its icon).
+    /// Queues again every key waiting under `sha`, at every size, within the cap (a key at the
+    /// cap keeps waiting).
     fn ask_again(&mut self, sha: &str) {
         let ats: Vec<(String, u32)> = self
             .waiting
@@ -601,6 +665,7 @@ impl ThumbClient {
             .cloned()
             .collect();
         for at in ats {
+            let mut kept = Vec::new();
             for key in self.waiting.remove(&at).unwrap_or_default() {
                 let Some(entry) = self.entries.get(&key) else {
                     continue;
@@ -608,11 +673,31 @@ impl ThumbClient {
                 if !matches!(&entry.phase, Phase::Waiting(Some(s)) if *s == at.0) {
                     continue;
                 }
-                self.set_phase(&key, Phase::Queued);
-                self.set_deadline(&key, None);
-                self.queue.push_back(key);
+                if !self.requeue(&key) {
+                    kept.push(key);
+                }
+            }
+            if !kept.is_empty() {
+                self.waiting.insert(at, kept);
             }
         }
+    }
+
+    /// Queues `key` to be asked again because of `expected_sha256`, unless it was already
+    /// [`ASK_AGAIN_MAX`] times in this wait: it shows what it showed, and its fallback counts
+    /// again from its send (one that fell back keeps its icon). Returns whether it was queued.
+    fn requeue(&mut self, key: &ThumbKey) -> bool {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return false;
+        };
+        if entry.asked_again >= ASK_AGAIN_MAX {
+            return false;
+        }
+        entry.asked_again += 1;
+        self.set_phase(key, Phase::Queued);
+        self.set_deadline(key, None);
+        self.queue.push_back(key.clone());
+        true
     }
 
     /// The keys still pending at their deadline show their icon, provisionally (review H-1): they
@@ -639,6 +724,7 @@ impl ThumbClient {
         self.waiting.clear();
         self.deadlines.clear();
         for (key, entry) in &mut self.entries {
+            entry.asked_again = 0;
             if matches!(entry.phase, Phase::Asked | Phase::Waiting(_)) {
                 entry.phase = Phase::Queued;
                 entry.deadline_ms = None;
@@ -1430,6 +1516,283 @@ mod tests {
         assert_eq!(
             client.on_event(&ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png")),
             [a]
+        );
+    }
+
+    /// Sends what is queued and answers it `pending` under A, then tells the client
+    /// `(B, expected A)`, again and again from `now_ms`; returns how many times `key` was sent
+    /// and the time of the last answer. Each batch must hold `key` alone.
+    fn mismatch_cycles(client: &mut ThumbClient, key: &ThumbKey, mut now_ms: u64) -> (usize, u64) {
+        let px = key.size.px();
+        let event = mismatch_event(SHA_B, px, "C:/cache/thumbs/bb.png", SHA_A);
+        let mut sends = 0;
+        loop {
+            let batches = client.take_batch(now_ms);
+            if batches.is_empty() {
+                return (sends, now_ms);
+            }
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].keys, std::slice::from_ref(key));
+            sends += 1;
+            assert!(sends <= 10, "asked again without end");
+            now_ms += 10;
+            let pending = answer(vec![view(&key.path, px, "pending", Some(SHA_A), None)]);
+            assert!(
+                client
+                    .on_answer(batches[0].serial, &pending, now_ms)
+                    .is_empty()
+            );
+            assert!(client.on_event(&event).is_empty());
+        }
+    }
+
+    #[test] // spec: APP-038
+    fn asking_again_is_capped_in_one_wait() {
+        // The service keeps answering `pending` under the old hash, and its job keeps naming
+        // that hash as expected (its index never learns the new one).
+        let mut client = ThumbClient::new();
+        let key = tier("p/a.png", 256);
+        client.want(key.clone());
+        let (sends, now) = mismatch_cycles(&mut client, &key, 0);
+        assert_eq!(sends, 1 + ASK_AGAIN_MAX);
+        // At the cap it waits under its hash, with its deadline.
+        assert_eq!(client.want(key.clone()), ThumbState::Pending);
+        assert_eq!(client.next_deadline(), Some(now + FALLBACK_MS));
+        assert_eq!(client.tick(now + FALLBACK_MS), std::slice::from_ref(&key));
+        assert!(matches!(client.want(key.clone()), ThumbState::Icon { .. }));
+        assert!(client.take_batch(now + FALLBACK_MS).is_empty());
+        let changed = client.on_event(&ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png"));
+        assert_eq!(changed, std::slice::from_ref(&key));
+        assert_eq!(
+            client.want(key),
+            ThumbState::Ready {
+                url: "file:///C:/cache/thumbs/aa.png".into(),
+                px: 256
+            }
+        );
+    }
+
+    #[test] // spec: APP-038
+    fn the_ask_again_count_starts_again_after_a_settle_and_after_a_resync() {
+        let mut client = ThumbClient::new();
+        let key = tier("p/a.png", 256);
+        client.want(key.clone());
+        assert_eq!(mismatch_cycles(&mut client, &key, 0).0, 1 + ASK_AGAIN_MAX);
+        // Settled, released and wanted anew: a new wait.
+        client.on_event(&ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png"));
+        assert!(matches!(client.want(key.clone()), ThumbState::Ready { .. }));
+        client.forget("p/a.png");
+        assert_eq!(client.want(key.clone()), ThumbState::Pending);
+        assert_eq!(mismatch_cycles(&mut client, &key, 100).0, 1 + ASK_AGAIN_MAX);
+        // At the cap again, a resync asks again, and the count starts again too.
+        client.on_resync();
+        assert_eq!(mismatch_cycles(&mut client, &key, 200).0, 1 + ASK_AGAIN_MAX);
+    }
+
+    #[test] // spec: APP-038
+    fn two_sizes_of_one_path_have_their_own_ask_again_count() {
+        let mut client = ThumbClient::new();
+        let (small, big) = (tier("p/a.png", 96), tier("p/a.png", 256));
+        let event = mismatch_event(SHA_B, 256, "C:/cache/thumbs/bb.png", SHA_A);
+        let pending =
+            |path: &str, px: u32| answer(vec![view(path, px, "pending", Some(SHA_A), None)]);
+        // The small one is asked again twice before the big one is wanted.
+        client.want(small.clone());
+        for _ in 0..2 {
+            let s = client.take_batch(0)[0].serial;
+            client.on_answer(s, &pending("p/a.png", 96), 1);
+            assert!(client.on_event(&event).is_empty());
+        }
+        let s = client.take_batch(0)[0].serial;
+        client.on_answer(s, &pending("p/a.png", 96), 1);
+        client.want(big.clone());
+        let s = client.take_batch(0)[0].serial;
+        client.on_answer(s, &pending("p/a.png", 256), 1);
+        // Both wait under A: the small one is asked a third time, the big one a first.
+        assert!(client.on_event(&event).is_empty());
+        let batches = client.take_batch(2);
+        let mut sent: Vec<ThumbKey> = batches.iter().flat_map(|b| b.keys.clone()).collect();
+        sent.sort();
+        assert_eq!(sent, [small.clone(), big.clone()]);
+        for batch in &batches {
+            let px = batch.keys[0].size.px();
+            client.on_answer(batch.serial, &pending("p/a.png", px), 3);
+        }
+        // The small one is at its cap; the big one is asked again.
+        assert!(client.on_event(&event).is_empty());
+        let batches = client.take_batch(4);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].keys, [big]);
+        assert_eq!(client.want(small), ThumbState::Pending);
+    }
+
+    #[test] // spec: APP-038
+    fn a_mismatch_event_heard_before_the_pending_answer_asks_again() {
+        let (aa, bb) = ("C:/cache/thumbs/aa.png", "C:/cache/thumbs/bb.png");
+        let key = tier("p/a.png", 256);
+        let pending = |sha: &str| answer(vec![view("p/a.png", 256, "pending", Some(sha), None)]);
+
+        // Alone: the key is queued again at once, with no wait under A.
+        let mut client = ThumbClient::new();
+        let s = asked(&mut client, std::slice::from_ref(&key));
+        assert!(
+            client
+                .on_event(&mismatch_event(SHA_B, 256, bb, SHA_A))
+                .is_empty()
+        );
+        assert!(client.on_answer(s, &pending(SHA_A), 10).is_empty());
+        assert_eq!(client.want(key.clone()), ThumbState::Pending);
+        assert_eq!(client.next_deadline(), None, "no deadline until it is sent");
+        assert!(client.on_event(&ready_event(SHA_A, 256, aa)).is_empty());
+        let batches = client.take_batch(20);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].keys, std::slice::from_ref(&key));
+        // Nothing was out when it was queued, so B's event wasn't held: B's next event settles it.
+        assert!(
+            client
+                .on_answer(batches[0].serial, &pending(SHA_B), 30)
+                .is_empty()
+        );
+        assert_eq!(
+            client.on_event(&ready_event(SHA_B, 256, bb)),
+            std::slice::from_ref(&key)
+        );
+
+        // With another key still out, B's event is still held: the next answer is settled by it.
+        let mut client = ThumbClient::new();
+        let other = tier("p/other.png", 256);
+        asked(&mut client, std::slice::from_ref(&other));
+        let s = asked(&mut client, std::slice::from_ref(&key));
+        assert!(
+            client
+                .on_event(&mismatch_event(SHA_B, 256, bb, SHA_A))
+                .is_empty()
+        );
+        assert!(client.on_answer(s, &pending(SHA_A), 10).is_empty());
+        let batches = client.take_batch(20);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].keys, std::slice::from_ref(&key));
+        assert_eq!(
+            client.on_answer(batches[0].serial, &pending(SHA_B), 30),
+            std::slice::from_ref(&key)
+        );
+        assert_eq!(
+            client.want(key),
+            ThumbState::Ready {
+                url: file_url(bb),
+                px: 256
+            }
+        );
+    }
+
+    #[test] // spec: APP-038
+    fn a_mark_heard_before_the_answers_asks_again_at_every_size() {
+        let mut client = ThumbClient::new();
+        let (small, big) = (tier("p/a.png", 96), tier("p/a.png", 256));
+        client.want(small.clone());
+        client.want(big.clone());
+        let batches = client.take_batch(0);
+        assert_eq!(batches.len(), 2);
+        // A `ready` event of one size, heard while both are out.
+        let event = mismatch_event(SHA_B, 256, "C:/cache/thumbs/bb.png", SHA_A);
+        assert!(client.on_event(&event).is_empty());
+        for batch in &batches {
+            let px = batch.keys[0].size.px();
+            let pending = answer(vec![view("p/a.png", px, "pending", Some(SHA_A), None)]);
+            assert!(client.on_answer(batch.serial, &pending, 10).is_empty());
+        }
+        let mut sent: Vec<ThumbKey> = client
+            .take_batch(20)
+            .into_iter()
+            .flat_map(|b| b.keys)
+            .collect();
+        sent.sort();
+        assert_eq!(sent, [small, big]);
+    }
+
+    #[test] // spec: APP-038
+    fn the_ask_again_mark_is_forgotten_once_no_key_is_out() {
+        let mut client = ThumbClient::new();
+        let (first, later) = (tier("p/a.png", 256), tier("q/a copy.png", 256));
+        let s = asked(&mut client, std::slice::from_ref(&first));
+        client.on_event(&mismatch_event(SHA_B, 256, "C:/cache/thumbs/bb.png", SHA_A));
+        let ready = view(
+            "p/a.png",
+            256,
+            "ready",
+            Some(SHA_B),
+            Some("C:/cache/thumbs/bb.png"),
+        );
+        assert_eq!(client.on_answer(s, &answer(vec![ready]), 10), [first]);
+        // Nothing is out now: a later `pending` answer under A waits under A.
+        let s = asked(&mut client, std::slice::from_ref(&later));
+        let pending = answer(vec![view(
+            "q/a copy.png",
+            256,
+            "pending",
+            Some(SHA_A),
+            None,
+        )]);
+        assert!(client.on_answer(s, &pending, 20).is_empty());
+        assert!(client.take_batch(30).is_empty());
+        assert_eq!(
+            client.on_event(&ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png")),
+            [later]
+        );
+    }
+
+    #[test] // spec: APP-038
+    fn asking_again_through_marks_alone_is_capped() {
+        // Each mismatch event is heard while the key is out, before its `pending` answer.
+        let mut client = ThumbClient::new();
+        let key = tier("p/a.png", 256);
+        let event = mismatch_event(SHA_B, 256, "C:/cache/thumbs/bb.png", SHA_A);
+        let pending = answer(vec![view("p/a.png", 256, "pending", Some(SHA_A), None)]);
+        client.want(key.clone());
+        let mut sends = 0;
+        loop {
+            let batches = client.take_batch(sends * 10);
+            if batches.is_empty() {
+                break;
+            }
+            sends += 1;
+            assert!(sends <= 10, "asked again without end");
+            assert!(client.on_event(&event).is_empty());
+            assert!(
+                client
+                    .on_answer(batches[0].serial, &pending, sends * 10 + 5)
+                    .is_empty()
+            );
+        }
+        assert_eq!(usize::try_from(sends).unwrap(), 1 + ASK_AGAIN_MAX);
+        // At the cap it waits under A, and A's event settles it.
+        assert_eq!(
+            client.on_event(&ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png")),
+            [key]
+        );
+    }
+
+    #[test] // spec: APP-038
+    fn an_early_event_of_its_own_hash_outranks_a_mark() {
+        // A's own picture was announced too while the key was out: the `pending` A answer is
+        // settled by it, as an early event always settles.
+        let mut client = ThumbClient::new();
+        let key = tier("p/a.png", 256);
+        let s = asked(&mut client, std::slice::from_ref(&key));
+        client.on_event(&mismatch_event(SHA_B, 256, "C:/cache/thumbs/bb.png", SHA_A));
+        client.on_event(&ready_event(SHA_A, 256, "C:/cache/thumbs/aa.png"));
+        let pending = answer(vec![view("p/a.png", 256, "pending", Some(SHA_A), None)]);
+        assert_eq!(
+            client.on_answer(s, &pending, 10),
+            std::slice::from_ref(&key)
+        );
+        assert!(client.take_batch(20).is_empty());
+        assert_eq!(
+            client.want(key),
+            ThumbState::Ready {
+                url: "file:///C:/cache/thumbs/aa.png".into(),
+                px: 256
+            }
         );
     }
 
