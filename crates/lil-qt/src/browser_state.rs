@@ -5,11 +5,15 @@
 //! Each browser source keeps its own filters, sort and thumbnail size; `last_source` is the one
 //! shown last; `loupe` is the Loupe's Speed / Quality setting, owned by the Settings entry (this
 //! module only keeps it). A source key is `project:<slug>`, `collection:<id>`, `all` or `inbox`
-//! ([`is_source_key`]); an entry under any other key, and a `last_source` that isn't one, are left
-//! out when the file is read. Top-level keys this build doesn't know are kept as they are when the
-//! file is written.
+//! ([`is_source_key`]).
 //!
-//! A file that doesn't parse, or has another version, is set aside as
+//! The file is read key by key: a `sources` entry under a key that isn't a source key, or that isn't
+//! the shape (`tile_px` not a size, `filters` not a map), is left out with one logged line, and so
+//! are a `last_source` that isn't a source key and a `loupe` that isn't text; the rest is read.
+//! Keys this build doesn't know, at the top and inside a source's entry, are kept as they are when
+//! the file is written.
+//!
+//! A file that doesn't parse, isn't an object, or has another version (or none), is set aside as
 //! `browser.json.bad-<YYYYMMDDTHHMMSSZ>` and the browser starts with nothing kept; one that can't be
 //! read (another program holds it, say) is left alone and never written over, as the app's
 //! `state.json` is ([`crate::app_state`]). Writes go through `replace_file`.
@@ -49,6 +53,9 @@ pub struct SourceState {
     pub sort: Value,
     #[serde(default = "default_tile_px")]
     pub tile_px: u32,
+    /// Keys this build doesn't know, kept as they are.
+    #[serde(flatten)]
+    pub other: Map<String, Value>,
 }
 
 impl Default for SourceState {
@@ -57,6 +64,7 @@ impl Default for SourceState {
             filters: Map::new(),
             sort: Value::Null,
             tile_px: DEFAULT_TILE_PX,
+            other: Map::new(),
         }
     }
 }
@@ -72,14 +80,13 @@ pub struct BrowserState {
     pub other: Map<String, Value>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// The file as written.
+#[derive(Debug, Serialize)]
 struct BrowserFile {
     version: u64,
-    #[serde(default)]
     sources: BTreeMap<String, SourceState>,
-    #[serde(default)]
     last_source: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     loupe: Option<String>,
     #[serde(flatten)]
     other: Map<String, Value>,
@@ -116,23 +123,69 @@ fn read(dir: &Path) -> Option<BrowserState> {
             return None;
         }
     };
-    match serde_json::from_str::<BrowserFile>(&text) {
-        Ok(file) if file.version == BROWSER_VERSION => Some(BrowserState {
-            sources: file
-                .sources
-                .into_iter()
-                .filter(|(key, _)| is_source_key(key))
-                .collect(),
-            last_source: file.last_source.filter(|key| is_source_key(key)),
-            loupe: file.loupe,
-            other: file.other,
-        }),
+    let file = match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(map))
+            if map.get("version").and_then(Value::as_u64) == Some(BROWSER_VERSION) =>
+        {
+            map
+        }
         Ok(_) | Err(_) => {
             if let Err(e) = set_aside(&path, &utc_now()) {
                 tracing::warn!(error = %e, "the browser state couldn't be set aside");
             }
-            Some(BrowserState::default())
+            return Some(BrowserState::default());
         }
+    };
+    Some(from_file(file))
+}
+
+/// The state in a file of this version, key by key: what isn't the shape is left out (logged).
+fn from_file(mut file: Map<String, Value>) -> BrowserState {
+    file.remove("version");
+    let sources = match file.remove("sources") {
+        None | Some(Value::Null) => BTreeMap::new(),
+        Some(Value::Object(entries)) => entries
+            .into_iter()
+            .filter_map(|(key, entry)| {
+                if !is_source_key(&key) {
+                    tracing::warn!(key = %key, "a browser state entry isn't a source key, so it is left out");
+                    return None;
+                }
+                match serde_json::from_value::<SourceState>(entry) {
+                    Ok(state) => Some((key, state)),
+                    Err(e) => {
+                        tracing::warn!(key = %key, error = %e, "a browser source's state isn't the shape, so it is left out");
+                        None
+                    }
+                }
+            })
+            .collect(),
+        Some(_) => {
+            tracing::warn!("the browser state's sources aren't a map, so they are left out");
+            BTreeMap::new()
+        }
+    };
+    let last_source = match file.remove("last_source") {
+        Some(Value::String(key)) if is_source_key(&key) => Some(key),
+        None | Some(Value::Null) => None,
+        Some(other) => {
+            tracing::warn!(last_source = %other, "the browser's last source isn't a source key, so it is left out");
+            None
+        }
+    };
+    let loupe = match file.remove("loupe") {
+        Some(Value::String(loupe)) => Some(loupe),
+        None | Some(Value::Null) => None,
+        Some(other) => {
+            tracing::warn!(loupe = %other, "the browser's loupe setting isn't text, so it is left out");
+            None
+        }
+    };
+    BrowserState {
+        sources,
+        last_source,
+        loupe,
+        other: file,
     }
 }
 
@@ -227,6 +280,7 @@ mod tests {
                         .clone(),
                 sort: json!({"field": "updated", "dir": "desc"}),
                 tile_px: 256,
+                other: Map::new(),
             },
         );
         state.sources.insert("inbox".into(), SourceState::default());
@@ -283,7 +337,8 @@ mod tests {
             ),
             (2, b"{nope".to_vec()),
             (3, vec![b'{', 0xFF, b'}']),
-            (4, br#"{"version": 1, "sources": {"all": {"tile_px": "big"}}}"#.to_vec()),
+            (4, br#"[{"version": 1}]"#.to_vec()),
+            (5, br#"{"sources": {"all": {"tile_px": 96}}}"#.to_vec()),
         ] {
             let root = tempfile::tempdir().unwrap();
             let dir = root.path();
@@ -311,6 +366,72 @@ mod tests {
             "the browser state couldn't be read, so it isn't written over"
         );
         assert!(dir.join(BROWSER_FILE).is_dir(), "left as it was");
+    }
+
+    #[test] // spec: APP-157
+    fn a_bad_entry_is_left_out_and_the_rest_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        std::fs::write(
+            dir.join(BROWSER_FILE),
+            json!({"version": 1, "loupe": "speed", "zoom_hint": 3, "last_source": "project:q",
+                   "sources": {
+                       "all": {"tile_px": "big"},
+                       "inbox": {"filters": [1, 2]},
+                       "project:p": {"tile_px": -5},
+                       "project:q": {"filters": {"tags": ["sea"]}, "tile_px": 96, "later": {"x": 1}}}})
+            .to_string(),
+        )
+        .unwrap();
+        let state = load(dir);
+        assert_eq!(names(dir), vec![BROWSER_FILE], "nothing set aside");
+        assert_eq!(state.sources.keys().collect::<Vec<_>>(), vec!["project:q"]);
+        let q = &state.sources["project:q"];
+        assert_eq!(q.tile_px, 96);
+        assert_eq!(
+            q.other,
+            json!({"later": {"x": 1}}).as_object().unwrap().clone()
+        );
+        assert_eq!(state.last_source.as_deref(), Some("project:q"));
+        assert_eq!(state.loupe.as_deref(), Some("speed"));
+        assert_eq!(
+            state.other,
+            json!({"zoom_hint": 3}).as_object().unwrap().clone()
+        );
+
+        // An entry's unknown keys go out to QML and come back in a write.
+        let out = state.to_json();
+        assert_eq!(out["sources"]["project:q"]["later"], json!({"x": 1}));
+        save_sources(
+            dir,
+            &json!({"sources": out["sources"], "last_source": "project:q"}),
+        )
+        .unwrap();
+        assert_eq!(
+            file(dir)["sources"]["project:q"]["later"],
+            json!({"x": 1}),
+            "kept on write"
+        );
+        assert_eq!(file(dir)["zoom_hint"], json!(3));
+
+        // A `loupe` or a `sources` that isn't the shape is left out; the rest is read.
+        std::fs::write(
+            dir.join(BROWSER_FILE),
+            json!({"version": 1, "loupe": 5, "sources": [1], "last_source": "all", "zoom_hint": 3})
+                .to_string(),
+        )
+        .unwrap();
+        let state = load(dir);
+        assert!(
+            !names(dir)
+                .iter()
+                .any(|n| n.starts_with("browser.json.bad-")),
+            "nothing set aside"
+        );
+        assert_eq!(state.loupe, None);
+        assert!(state.sources.is_empty());
+        assert_eq!(state.last_source.as_deref(), Some("all"));
+        assert_eq!(state.other["zoom_hint"], json!(3));
     }
 
     #[test] // spec: APP-157

@@ -17,13 +17,18 @@
 // Per source (browser.json, `ShellState.browserState`/`setBrowserState` in `stateDir`): the
 // filters (the search's `text` among them), the sort and the tile size are kept per source key and
 // restored when the source is chosen again; a source never seen starts with no filters (the Inbox:
-// `{state: "new"}`), the core's default sort and 160 px. (The first source after none keeps the
-// panel's values, its defaults when the panel is made.) The file is read when the panel is made
-// (a local file, not a core read), and written at most once per
-// `stateWriteMs` after a change, at once by `flushBrowserState()`, and when the panel goes; the
-// entries of sources the lists no longer hold are dropped then, and `loupe` and every key the
-// browser doesn't know are kept (ShellState). Nothing is written before first show, nor with no
-// `stateDir`.
+// `{state: "new"}`), the first sort and 160 px, and keeps no entry while it has those. (The first
+// source after none keeps the panel's values, its defaults when the panel is made.) When restored,
+// a filter is kept only in its shape: text or a list of texts, a number for `rating_min`, "open"
+// for `notes`, "show", "hide" or "only" for `deprecated`. The file is read when the panel is made
+// (a local file, not a core read), and written at most once per `stateWriteMs` after a change, at
+// once by `flushBrowserState()`, when the panel hides and when it goes, and never when what it
+// would write is what was last read or written. A source's entry is dropped only when this panel
+// sees the source deleted (its own Delete, or the `workspace` event of a collection the lists then
+// no longer hold): the file is shared by every workspace, so a source the lists don't hold keeps
+// its entry. Over `_sourcesKeptMax` (500) entries, those the lists don't hold go first, in key
+// order. `loupe` and every key the browser doesn't know, in an entry too, are kept (ShellState).
+// Nothing is written before first show, nor with no `stateDir`.
 //
 // Reads start when the panel is first shown (P4c-R18: `shown` latches then), never before: until
 // then its AssetListModel has no core, so nothing is asked and no topic is followed; its AssetDetail
@@ -149,6 +154,13 @@ ScopeKeys {
     property var _states: ({})
     // browser.json's `last_source`: the last source shown, kept while none is.
     property string _keptLast
+    // The sources this panel saw deleted: they keep no entry.
+    property var _deleted: ({})
+    // What browser.json held when last read or written ({sources, last_source}, as `_canon` gives
+    // it): a write of the same is skipped.
+    property string _written
+    // The most entries browser.json keeps.
+    readonly property int _sourcesKeptMax: 500
     // The panel has been shown: browser.json may be written.
     property bool _started: false
     // browser.json has been read.
@@ -377,6 +389,7 @@ ScopeKeys {
             _keepState()
         const fromNone = _source === ""
         _goneName = sourceList.nameOf(next)
+        delete _deleted[next]
         _source = next
         if (next !== "")
             _keptLast = next
@@ -390,9 +403,55 @@ ScopeKeys {
         return {filters: Object.assign({}, filters), sort: toolbar.sorts[sortIndex].sort, tile_px: tilePx}
     }
 
+    // A source never seen: its defaults.
+    function _defaultState(key) {
+        return {filters: key === "inbox" ? {state: "new"} : {}, sort: toolbar.sorts[0].sort, tile_px: 160}
+    }
+
+    // The source shown's state into its entry (the keys the browser doesn't know stay); none for a
+    // source seen deleted, nor for one never seen that has its defaults.
     function _keepState() {
-        if (_source !== "")
-            _states[_source] = _stateNow()
+        if (_source === "" || _deleted[_source])
+            return
+        const now = _stateNow()
+        const had = _states[_source]
+        if (!had && _canon(now) === _canon(_defaultState(_source)))
+            return
+        _states[_source] = Object.assign({}, had || {}, now)
+    }
+
+    // The source `key` was deleted (seen by the source list): its entry goes.
+    function _forgetSource(key) {
+        _deleted[key] = true
+        if (key in _states) {
+            delete _states[key]
+            _scheduleWrite()
+        }
+    }
+
+    // The filters of `f` in their shape (L-2): text or a list of texts, a number for `rating_min`,
+    // "open" for `notes`, "show", "hide" or "only" for `deprecated`; anything else is left out.
+    function _cleanFilters(f) {
+        const out = {}
+        for (const k in f) {
+            const v = f[k]
+            const ok = k === "rating_min" ? typeof v === "number" && isFinite(v)
+                     : k === "notes" ? v === "open"
+                     : k === "deprecated" ? ["show", "hide", "only"].indexOf(v) >= 0
+                     : typeof v === "string" || (Array.isArray(v) && v.every(x => typeof x === "string"))
+            if (ok)
+                out[k] = Array.isArray(v) ? v.slice() : v
+        }
+        return out
+    }
+
+    // `v` as JSON text with each object's keys in order: two states compare by their text.
+    function _canon(v) {
+        if (Array.isArray(v))
+            return "[" + v.map(_canon).join(",") + "]"
+        if (v !== null && typeof v === "object")
+            return "{" + Object.keys(v).sort().map(k => JSON.stringify(k) + ":" + _canon(v[k])).join(",") + "}"
+        return JSON.stringify(v === undefined ? null : v)
     }
 
     // `key`'s kept state into the panel; a source never seen takes its defaults, unless it comes
@@ -402,7 +461,7 @@ ScopeKeys {
         if (!kept && keep)
             return
         const f = kept && kept.filters && typeof kept.filters === "object" && !Array.isArray(kept.filters)
-                  ? Object.assign({}, kept.filters) : (key === "inbox" ? {state: "new"} : {})
+                  ? _cleanFilters(kept.filters) : (key === "inbox" ? {state: "new"} : {})
         if (key === "inbox" && f.state === undefined)
             f.state = "new"
         const sort = kept ? kept.sort : null
@@ -453,6 +512,7 @@ ScopeKeys {
             loupe = kept.loupe
         _states = kept.sources && typeof kept.sources === "object" ? kept.sources : {}
         const last = typeof kept.last_source === "string" ? kept.last_source : ""
+        _written = _canon({sources: _states, last_source: last !== "" ? last : null})
         if (_callerChose) {
             if (_keptLast === "")
                 _keptLast = last
@@ -474,7 +534,6 @@ ScopeKeys {
         const gone = sourceList.nameOf(_source) || _goneName
         const back = currentProject !== "" && "project:" + currentProject !== _source
                      && sourceList.exists("project:" + currentProject) !== false ? "project:" + currentProject : ""
-        delete _states[_source]
         _choose(back, true)
         sourceNotice = (gone !== "" ? "“" + gone + "” is" : "The source shown is") + " no longer there, so "
                        + (back !== "" ? "“" + (sourceList.nameOf(back) || Core.shownText(currentProject, 60)) + "” is shown."
@@ -491,22 +550,31 @@ ScopeKeys {
             writeWait.restart()
     }
 
-    // Writes browser.json now: every source's kept state (but those the lists no longer hold) and
-    // the last source shown.
+    // Writes browser.json now, unless it would hold what it held when last read or written: every
+    // source's kept state (at most `_sourcesKeptMax`: those the lists don't hold go first, in key
+    // order, then the others but the one shown) and the last source shown.
     function flushBrowserState() {
         writeWait.stop()
         if (!_started || stateDir === "")
             return
         _keepState()
-        const sources = {}
-        for (const key in _states) {
-            if (key !== "" && sourceList.exists(key) !== false)
-                sources[key] = _states[key]
+        const keys = Object.keys(_states)
+        if (keys.length > _sourcesKeptMax) {
+            const held = k => sourceList.exists(k) === true
+            const order = keys.filter(k => !held(k)).sort().concat(keys.filter(k => held(k) && k !== _source).sort())
+            for (const k of order.slice(0, keys.length - _sourcesKeptMax))
+                delete _states[k]
         }
         const last = _keptLast !== "" && sourceList.exists(_keptLast) !== false ? _keptLast : null
-        const why = ShellState.setBrowserState(stateDir, JSON.stringify({sources: sources, last_source: last}))
+        const update = {sources: _states, last_source: last}
+        const text = _canon(update)
+        if (text === _written)
+            return
+        const why = ShellState.setBrowserState(stateDir, JSON.stringify(update))
         if (why !== "")
             console.log("Asset browser: its state wasn't kept: " + why)
+        else
+            _written = text
     }
 
     Timer {
@@ -670,6 +738,7 @@ ScopeKeys {
                 chosen: root.source
                 filters: root.filters
                 onSourceChosen: key => root.chooseSource(key)
+                onSourceDeleted: key => root._forgetSource(key)
                 onReveal: item => root.revealInColumn(item)
                 onRowsChanged: {
                     const name = nameOf(root._source)

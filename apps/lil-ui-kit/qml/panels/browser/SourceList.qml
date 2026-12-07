@@ -14,7 +14,8 @@
 // counted, "500+" when there is a next page), when it is first `active` (the panel shown) and
 // again on the events that change them, never on a timer:
 // - `workspace` (subscribed once, with this list as owner): `collection` re-reads the collections
-//   (and a `replaced_entry_id` in it becomes the "Recently deleted" line); `rescan`,
+//   (and a `replaced_entry_id` in it becomes the "Recently deleted" line; when the read that
+//   follows no longer holds the collection, it was deleted: `sourceDeleted(key)`); `rescan`,
 //   `git_resumed` and `default_changed` re-read the projects and the collections (the core
 //   publishes no event of its own for a project created or removed); an `asset_changed` naming a
 //   project the list doesn't hold re-reads the projects, at most once a second;
@@ -92,6 +93,9 @@ Column {
 
     // A source was chosen (a click, Space or Return on its row).
     signal sourceChosen(string key)
+    // The source `key` was deleted: by this list's Delete, or elsewhere (a `collection` event, and
+    // the collections read after it no longer hold it).
+    signal sourceDeleted(string key)
     // The keyboard moved to `item` (a row): the column scrolls it into view.
     signal reveal(Item item)
 
@@ -144,6 +148,8 @@ Column {
     property var _calls: ({})
     property var _again: ({})
     property var _failed: ({})
+    // The collections a `collection` event named since the last read of the collections started.
+    property var _named: ({})
     // A list's read failed and hasn't been read since; the message its failure set.
     property bool readFailed: false
     property string _readMessage
@@ -169,9 +175,13 @@ Column {
         _again[w] = false
         const args = w === "inbox" ? {state: "new", limit: 500} : {}
         const asked = workspaceId()
+        // The collections events named before this read: those it no longer holds were deleted.
+        const named = w === "collections" ? Object.keys(_named) : []
+        if (w === "collections")
+            _named = {}
         _calls[w] = CoreCall.call(core, _tools[w], args, {
             owner: root,
-            ok: r => root._landed(w, asked, (r && r.structured) || {}),
+            ok: r => root._landed(w, asked, (r && r.structured) || {}, named),
             error: e => root._readFailed(w, e)
         })
     }
@@ -182,7 +192,7 @@ Column {
             _start(w)
     }
 
-    function _landed(w, asked, s) {
+    function _landed(w, asked, s, named) {
         _setFailed(w, false)
         if (asked === workspaceId()) {
             if (w === "projects") {
@@ -193,6 +203,10 @@ Column {
                 // The quick collection first, as the core lists it; the others in the file's order.
                 collections = all.filter(c => c.builtin === "quick").concat(all.filter(c => c.builtin !== "quick"))
                 collectionsRead = true
+                for (const id of named) {
+                    if (!all.some(c => c.id === id))
+                        sourceDeleted("collection:" + id)
+                }
             } else {
                 const entries = Array.isArray(s.entries) ? s.entries : []
                 inboxCount = entries.length
@@ -251,6 +265,8 @@ Column {
             return
         switch (data.kind) {
         case "collection":
+            if (typeof data.id === "string" && data.id !== "")
+                _named[data.id] = true
             reread("collections")
             if (typeof data.replaced_entry_id === "string" && data.replaced_entry_id !== "") {
                 const name = data.previous && typeof data.previous.name === "string" ? data.previous.name
@@ -290,6 +306,7 @@ Column {
         inboxMore = false
         projectsRead = false
         collectionsRead = false
+        _named = {}
         recentlyDeleted = null
         message = ""
         dialog.close()
@@ -404,6 +421,7 @@ Column {
                 const s = (r && r.structured) || {}
                 if (typeof s.entry_id === "string" && s.entry_id !== "")
                     root.recentlyDeleted = {entryId: s.entry_id, name: name, replaced: false}
+                root.sourceDeleted("collection:" + id)
                 // The button goes off once the source shown falls back: the keyboard to the list.
                 if (deleteButton.activeFocus)
                     view.forceActiveFocus(Qt.OtherFocusReason)

@@ -336,7 +336,7 @@ TestCase {
         compare(k.sources["project:p"].tile_px, 256)
         compare(k.sources["project:q"].filters, {tags: ["sea"]})
         compare(k.sources["project:q"].tile_px, 96)
-        verify(!("collection:gone" in k.sources), "a gone source's entry is dropped")
+        compare(k.sources["collection:gone"].tile_px, 96, "a source the lists don't hold keeps its entry")
         compare([k.loupe, k.zoom_hint], ["speed", 3], "the loupe and an unknown key are kept")
 
         // A panel shown again: the last source with its own state.
@@ -349,6 +349,130 @@ TestCase {
         again.stateWriteMs = 50
         again.tilePx = 384
         tryVerify(() => kept().sources["project:q"].tile_px === 384, 3000, "written after the wait")
+    }
+
+    // M-4: the file is shared by every workspace, so another workspace's sources (never in the
+    // lists) keep their state; an entry goes when this panel sees its source deleted.
+    function test_kept_state_survives_another_workspace_and_goes_with_a_delete() { // spec: APP-157, P4c-R15
+        const core = makeCore()
+        const dir = TestFiles.newDir("other-workspace")
+        verify(TestFiles.write(dir + "/browser.json", JSON.stringify({version: 1, last_source: "project:p", sources: {
+            ["collection:" + c1]: {filters: {tags: ["sea"]}, sort: null, tile_px: 256},
+            ["collection:" + s1]: {filters: {}, sort: null, tile_px: 384}}})))
+        const panel = makePanel(core, {stateDir: dir})
+        const all = plain("p", 3).concat(plain("q", 2))
+        ready(core, panel, all)
+        const kept = () => JSON.parse(TestFiles.read(dir + "/browser.json")).sources
+        panel.setFilters({status: ["approved"]})
+        panel.chooseSource("project:q")
+        panel.tilePx = 96
+        panel.chooseSource("project:p")
+        panel.flushBrowserState()
+        compare(Object.keys(kept()).sort(), ["collection:" + c1, "collection:" + s1, "project:p", "project:q"])
+        // Another workspace, its lists read, then a write: every entry stays.
+        core.workspace = {id: "ws2", path: "D:/art/reef"}
+        answerLists(core, {projects: [{project: "r", name: "Reef", status: "active", assets: 0}], collections: [Shapes.quickCollection()]})
+        tryVerify(() => panel.sources.projectsRead && panel.sources.collectionsRead, 2000, "the other workspace's lists")
+        verify(panel.source !== "project:p", "p isn't in this workspace")
+        panel.flushBrowserState()
+        compare(Object.keys(kept()).sort(), ["collection:" + c1, "collection:" + s1, "project:p", "project:q"],
+                "the other workspace's entries are kept")
+        compare(kept()["project:p"].filters, {status: ["approved"]})
+        // Back: a collection deleted elsewhere (its event, then the list without it) loses its entry.
+        core.workspace = {id: "ws1", path: "D:/art/harbor"}
+        answerLists(core)
+        tryVerify(() => panel.sources.collectionsRead, 2000)
+        core.emit("workspace", "event", Shapes.collectionEvent(s1, {id: s1, name: "Approved heroes", kind: "search", rule: {}}))
+        answerLists(core, {collections: [Shapes.quickCollection(), Shapes.collection(c1, "Moodboard")]})
+        panel.flushBrowserState()
+        verify(!(("collection:" + s1) in kept()), "a delete seen in an event drops the entry")
+        verify(("collection:" + c1) in kept())
+        // This panel's own delete, of the source shown.
+        clickRow(panel, sourceRow(panel, "collection:" + c1))
+        compare(panel.tilePx, 256)
+        clickRow(panel, panel.sources.deleteButton)
+        tryVerify(() => open(core, "collection.delete").length === 1, 2000)
+        answer(core, open(core, "collection.delete")[0], Shapes.collectionDeleted("tr_c1"))
+        answerLists(core, {collections: [Shapes.quickCollection()]})
+        tryVerify(() => panel.source === "project:p", 2000)
+        panel.flushBrowserState()
+        compare(Object.keys(kept()).sort(), ["project:p", "project:q"], "its own delete drops the entry")
+    }
+
+    // M-4: the file is bounded: over 500 entries, those the lists don't hold go first, in key order.
+    function test_kept_state_is_bounded() { // spec: APP-157, P4c-R15
+        const core = makeCore()
+        const dir = TestFiles.newDir("bounded")
+        const sources = {"project:p": {filters: {tags: ["sea"]}, sort: null, tile_px: 96}}
+        for (let i = 0; i < 502; ++i)
+            sources["project:x" + String(i).padStart(3, "0")] = {filters: {}, sort: null, tile_px: 256}
+        verify(TestFiles.write(dir + "/browser.json", JSON.stringify({version: 1, last_source: "project:p", sources: sources})))
+        const panel = makePanel(core, {stateDir: dir})
+        ready(core, panel, plain("p", 3))
+        panel.tilePx = 384
+        panel.flushBrowserState()
+        const kept = JSON.parse(TestFiles.read(dir + "/browser.json")).sources
+        compare(Object.keys(kept).length, 500)
+        verify(!("project:x000" in kept) && !("project:x001" in kept) && !("project:x002" in kept), "the first three by key")
+        verify("project:x003" in kept && "project:x501" in kept)
+        compare(kept["project:p"].tile_px, 384, "the source the lists hold stays")
+    }
+
+    // L-1, L-2, L-3: values that aren't the shape are left out when restored; an entry keeps the
+    // keys this build doesn't know; nothing is written when nothing changed.
+    function test_kept_state_is_checked_and_written_only_when_changed() { // spec: APP-157, P4c-R15
+        const core = makeCore()
+        const dir = TestFiles.newDir("checked")
+        const text = JSON.stringify({version: 1, last_source: "project:p", loupe: "speed", sources: {
+            "project:p": {filters: {tags: ["sea"]}, sort: {field: "updated", dir: "desc"}, tile_px: 256, later: {x: 1}},
+            "project:q": {filters: {status: {x: 1}, tags: ["sea", 3], rating_min: "4", notes: "yes", deprecated: "only",
+                                    text: "crane", type: ["image"], label: "red"}, sort: null, tile_px: 96},
+            "all": {filters: {rating_min: 3, notes: "open", deprecated: "maybe"}, sort: null, tile_px: 96}}})
+        verify(TestFiles.write(dir + "/browser.json", text))
+        const panel = makePanel(core, {stateDir: dir})
+        compare([JSON.stringify(panel.filters), panel.sortIndex, panel.tilePx], ['{"tags":["sea"]}', 2, 256])
+        ready(core, panel, plain("p", 3).concat(plain("q", 2)))
+        // Nothing changed: nothing written (the file stays as it was, compact).
+        panel.flushBrowserState()
+        compare(TestFiles.read(dir + "/browser.json"), text, "not written")
+        // Restored: only the values in their shape.
+        panel.chooseSource("project:q")
+        compare(panel.filters, {deprecated: "only", text: "crane", type: ["image"], label: "red"}, "only the right shapes")
+        panel.chooseSource("all")
+        compare(panel.filters, {rating_min: 3, notes: "open"})
+        panel.chooseSource("project:p")
+        panel.tilePx = 160
+        panel.flushBrowserState()
+        const k = JSON.parse(TestFiles.read(dir + "/browser.json"))
+        compare(k.sources["project:p"].tile_px, 160)
+        compare(k.sources["project:p"].later, {x: 1}, "an entry's unknown key is kept")
+        compare(k.sources["project:q"].filters, {deprecated: "only", text: "crane", type: ["image"], label: "red"})
+        compare(k.loupe, "speed")
+        // Nothing changed since the last write: nothing written.
+        verify(TestFiles.write(dir + "/browser.json", "{\"marker\": true}"))
+        panel.flushBrowserState()
+        compare(TestFiles.read(dir + "/browser.json"), "{\"marker\": true}", "not written again")
+    }
+
+    // The state is written when the panel hides and when it goes, a change not yet written.
+    function test_kept_state_is_written_on_hide_and_destruction() { // spec: APP-157, P4c-R15
+        const core = makeCore()
+        const dir = TestFiles.newDir("flushes")
+        const panel = makePanel(core, {stateDir: dir})
+        ready(core, panel, plain("p", 3))
+        const kept = () => {
+            const t = TestFiles.read(dir + "/browser.json")
+            return t ? JSON.parse(t).sources : {}
+        }
+        panel.tilePx = 256
+        verify(!kept()["project:p"], "not written yet")
+        panel.visible = false
+        compare(kept()["project:p"].tile_px, 256, "written on hide")
+        panel.visible = true
+        panel.tilePx = 384
+        verify(kept()["project:p"].tile_px === 256, "not written yet")
+        panel.Window.window.destroy()
+        tryVerify(() => kept()["project:p"].tile_px === 384, 2000, "written when it goes")
     }
 
     function test_save_search_stores_the_filters_as_rule() { // spec: APP-157, CORE-155
