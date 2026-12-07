@@ -872,7 +872,7 @@ impl Detail {
                 Round {
                     n,
                     run_id: run.run_id.clone(),
-                    open: run_open(run),
+                    open: run.is_open(),
                     trashed: run.trashed_utc.is_some(),
                     created: run.created.clone(),
                     takes: takes_of(run),
@@ -910,7 +910,7 @@ impl Detail {
             if run.trashed_utc.is_some() {
                 continue;
             }
-            let open = run_open(run);
+            let open = run.is_open();
             let qa = self.qa.get(&run.run_id).unwrap_or(&no_qa);
             // Each take's files by name, for its preview (two subfolders may hold one name: the
             // first wins). The primary is the one the grouping chose, by its index (L3).
@@ -1126,9 +1126,9 @@ impl Detail {
             .and_then(Value::as_bool)
             .unwrap_or_else(|| match &target {
                 Target::Version { .. } => true,
-                // A note on a run counts while the run is open, by [`run_open`]'s rule.
+                // A note on a run counts while the run is open ([`CandidateRun::is_open`]).
                 Target::File { run_id, .. } => {
-                    self.runs.iter().any(|r| &r.run_id == run_id && run_open(r))
+                    self.runs.iter().any(|r| &r.run_id == run_id && r.is_open())
                 }
             });
         let untrusted = n
@@ -1243,15 +1243,6 @@ fn read_runs(project: &str, asset_id: &str, raw: Vec<Value>) -> Vec<CandidateRun
     let mut manifest = Manifest::new(project, asset_id, "", "");
     manifest.set("candidate_runs", Value::Array(raw));
     manifest.view().candidate_runs
-}
-
-/// A run is open while its status is `open` (or none) and it isn't trashed: the takes' and
-/// rounds' `open` role, and whether a note on the run counts when the core gives no `counted`.
-/// The rule is the core sign-off's (`lil-core` `pipeline/signoff.rs`), which the notes' own
-/// `counted` (`lil_schema::notes`, the one that sends it) follows too; `pipeline/detail.rs` and
-/// `lil_schema::display` require `"open"` (fix round 4).
-fn run_open(run: &CandidateRun) -> bool {
-    matches!(run.status.as_deref(), None | Some("open")) && run.trashed_utc.is_none()
 }
 
 #[cfg(test)]
@@ -2179,8 +2170,8 @@ mod tests {
 
     #[test] // spec: CORE-180, APP-163
     fn a_note_on_a_run_counts_only_while_the_run_is_open() {
-        // When the core gives no `counted`: the run is open by `run_open`'s rule, `status`
-        // absent or "open", and not trashed (fix round 4, reversing round 3's N3).
+        // When the core gives no `counted`: the run is open by `CandidateRun::is_open`'s rule,
+        // `status` absent or "open", and not trashed (fix round 4, reversing round 3's N3).
         let on_run = |status: Option<&str>, trashed: bool, extra: Value| -> bool {
             let mut result = get(json!({}));
             let run = result["candidate_runs"][1].as_object_mut().unwrap();
@@ -2210,6 +2201,45 @@ mod tests {
         // The core's own `counted` is kept either way.
         assert!(!on_run(None, false, json!({"counted": false})));
         assert!(on_run(Some("selected"), false, json!({"counted": true})));
+    }
+
+    #[test] // spec: CORE-180
+    fn a_run_with_no_status_is_waiting_as_an_open_run_is() {
+        // The round's and the takes' `open`, by `CandidateRun::is_open`: a run with no
+        // `status` is waiting exactly as one with `status: "open"`; trashed, it isn't.
+        let waiting = |status: Option<&str>, trashed: bool| -> (bool, Vec<bool>) {
+            let mut result = get(json!({}));
+            let run = result["candidate_runs"][1].as_object_mut().unwrap();
+            match status {
+                Some(s) => run.insert("status".into(), json!(s)),
+                None => run.remove("status"),
+            };
+            if trashed {
+                run.insert("trashed_utc".into(), json!("2026-12-02T00:00:00Z"));
+            }
+            let detail = Detail::from_get(&result);
+            let round = detail
+                .rounds()
+                .into_iter()
+                .find(|r| r.run_id == "r_20261201_0900")
+                .unwrap();
+            let takes = detail
+                .take_rows()
+                .into_iter()
+                .filter(|t| t.run_id == "r_20261201_0900")
+                .map(|t| t.open)
+                .collect();
+            (round.open, takes)
+        };
+        let open = waiting(Some("open"), false);
+        assert!(open.0, "{open:?}");
+        assert!(!open.1.is_empty() && open.1.iter().all(|o| *o), "{open:?}");
+        assert_eq!(waiting(None, false), open, "no status: waiting as open");
+        assert_eq!(
+            waiting(None, true),
+            (false, Vec::new()),
+            "trashed: not waiting"
+        );
     }
 
     #[test] // spec: APP-161, APP-163
