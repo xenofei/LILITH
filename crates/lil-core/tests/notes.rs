@@ -2029,6 +2029,63 @@ async fn a_run_with_no_status_is_open_everywhere() {
     fx.shutdown().await;
 }
 
+/// Review m2: the three other sites of the open-run rule read a run with no `status` as open:
+/// a status-less run targeting the approved version's patch makes `asset.get`'s
+/// `proposed_bump` `patch`, its inputs are in `uses`, and a run started beside it keeps
+/// targeting that patch (no new work after the approval).
+#[tokio::test] // spec: CORE-180, CORE-177
+async fn a_run_with_no_status_proposes_its_patch_lists_its_inputs_and_keeps_its_target() {
+    let fx = Fx::new();
+    fx.import(KITE, &[("kite.png", b"kite one")]).await;
+    let input = format!("{P}/{CRANE}");
+    edit_manifest(&fx.ws, KITE, |m| {
+        m["approved_version"] = json!("1.0.0");
+        m["version"] = json!("1.0.1");
+        let run = m["candidate_runs"][0].as_object_mut().unwrap();
+        run.shift_remove("status");
+        run.insert("target_version".into(), json!("1.0.1"));
+        run.insert(
+            "inputs".into(),
+            json!([{"ref": input, "role": "reference"}]),
+        );
+    });
+    fx.open()
+        .await
+        .index
+        .reconcile(Scope::All)
+        .await
+        .expect("the reconcile");
+
+    let detail = fx
+        .ok(
+            CallerKind::Cli,
+            "asset.get",
+            json!({"project": P, "asset_id": KITE}),
+        )
+        .await;
+    assert_eq!(detail["proposed_bump"], "patch", "{detail}");
+    assert!(
+        detail["uses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["ref"] == input.as_str() && u["role"] == "reference"),
+        "{detail}"
+    );
+
+    let second = fx.import(KITE, &[("kite2.png", b"kite two")]).await;
+    let m = fx.manifest(KITE);
+    let run = m["candidate_runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["run_id"] == second.as_str())
+        .unwrap_or_else(|| panic!("no run {second}: {m}"));
+    assert_eq!(run["target_version"], "1.0.1", "{m}");
+    assert_eq!(m["version"], "1.0.1", "{m}");
+    fx.shutdown().await;
+}
+
 /// A derived file the run records but that is missing on disk isn't sealed, so its note stays
 /// on the run and stops counting once the run is closed; the derived file the seal takes along
 /// has its note moved to the version.
