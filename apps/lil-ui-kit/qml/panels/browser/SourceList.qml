@@ -4,11 +4,11 @@
 // Below the list, its own controls: "New collection", "Save search" (the current filters, stored
 // as a `rule`, with `project` from a project's source; only from a project or All, since a rule
 // can't hold a collection's refs or the Inbox: otherwise it is off, and its accessible description
-// and a tooltip say why), "Rename" and "Delete" (of the source shown, when it is a collection or a saved
-// search, never of the keyboard's row; their accessible names say which, "Delete saved search
-// Approved heroes"; the quick collection is neither renamed nor deleted here; after a delete the
-// keyboard goes to the list, on the row of the source shown), and a "Recently deleted" line that
-// brings back the latest deleted or replaced list with `trash.restore {entry_id}`.
+// and a tooltip say why), "Rename" and "Delete" (of the source shown, when it is a collection or a
+// saved search, never of the keyboard's row; their accessible names say which, "Delete saved
+// search Approved heroes"; the quick collection is neither renamed nor deleted here; after a delete
+// the keyboard goes to the list, on the row of the source shown), and a "Recently deleted" line
+// that brings back the latest deleted or replaced list with `trash.restore {entry_id}`.
 //
 // Reads: `projects.list`, `collections.list` and `inbox.list {state: "new", limit: 500}` (its rows
 // counted, "500+" when there is a next page), when it is first `active` (the panel shown) and
