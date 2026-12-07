@@ -22,17 +22,21 @@
 //!   (`asset.unknown` without one), checks the change on a copy so a refusal has its own code,
 //!   and makes it with one `Store::edit_manifest` (the index hears through the store's change
 //!   sink). It writes no jobs-log line, no `progress.md` entry and no pick-log line, and changes
-//!   no status.
+//!   no status. A `note.update` whose every given field equals the stored one (the text after
+//!   trimming, the region field by field, `region: null` on a note with none, the same state)
+//!   writes nothing and publishes nothing, and still answers `{note, open_notes}`.
 //! - Then, before the lock goes, `{kind: "notes_changed", id, change: "added" | "updated" |
 //!   "removed", open_notes}` is published on the asset's topic and, with `asset_id`, on
 //!   `project:<slug>` (P4c-R7); the bus announces it on `workspace` as `asset_changed`. No event
-//!   carries a note's text.
+//!   carries a note's text. An event's `open_notes` is the count as that change left it; events
+//!   of different calls on one asset can arrive out of the order of their writes, so a reader
+//!   that shows the count re-reads it rather than keeping the last event's number.
 //! - Errors: `params.invalid` (a target that is neither a sealed version nor a file of an open
 //!   run, or names a file it doesn't hold; a region out of bounds; text empty or over 2,000
-//!   characters after trimming; an update that changes nothing), `note.unknown` (`data {id}`),
-//!   `note.limit` (`data {limit: 500}`), `caller.not_allowed`, `asset.unknown`, and
-//!   `manifest.needs_repair` for a manifest whose older `notes` value can't move to
-//!   `notes_text`.
+//!   characters after trimming; an update naming none of text, region and state),
+//!   `note.unknown` (`data {id}`), `note.limit` (`data {limit: 500}`), `caller.not_allowed`,
+//!   `asset.unknown`, and `manifest.needs_repair` for a manifest whose older `notes` value can't
+//!   move to `notes_text`, or whose `notes_seq` or a stored id leaves no id past `n_ffffffff`.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -215,14 +219,21 @@ fn note_error(ctx: &CallCtx, e: NoteError) -> ErrorBody {
     }
 }
 
+/// A note change as [`edit_notes`] made it.
+struct Edited<T> {
+    /// What the change returned.
+    value: T,
+    /// The manifest after it.
+    after: Manifest,
+    /// Whether the manifest was written: false when the change left it as it was.
+    written: bool,
+    /// The asset's version lock, held until this goes.
+    guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
 /// One note change of `a` under its version lock (module docs): `change` checked on a copy,
-/// then made with one manifest edit. Returns what `change` returned and the manifest after it;
-/// the lock is held until the returned guard goes.
-async fn edit_notes<T, F>(
-    ctx: &CallCtx,
-    a: &Asset,
-    change: F,
-) -> Result<(T, Manifest, tokio::sync::OwnedMutexGuard<()>), ErrorBody>
+/// then made with one manifest edit, or none when the copy came out equal to the manifest.
+async fn edit_notes<T, F>(ctx: &CallCtx, a: &Asset, change: F) -> Result<Edited<T>, ErrorBody>
 where
     T: Send + 'static,
     F: Fn(&mut Manifest) -> Result<T, NoteError> + Send + Sync + 'static,
@@ -237,7 +248,16 @@ where
         return Err(unknown_asset(ctx, a));
     };
     // The refusals, with their own codes, on a copy; the edit makes the same change again.
-    change(&mut m.clone()).map_err(|e| note_error(ctx, e))?;
+    let mut copy = m.clone();
+    let value = change(&mut copy).map_err(|e| note_error(ctx, e))?;
+    if copy == m {
+        return Ok(Edited {
+            value,
+            after: m,
+            written: false,
+            guard,
+        });
+    }
     let done: Arc<Mutex<Option<Result<T, NoteError>>>> = Arc::default();
     let seen = done.clone();
     let rel = a.manifest.clone();
@@ -260,7 +280,12 @@ where
         .await;
     let out = done.lock().unwrap_or_else(PoisonError::into_inner).take();
     match (edited, out) {
-        (Ok((after, _)), Some(Ok(value))) => Ok((value, after, guard)),
+        (Ok((after, _)), Some(Ok(value))) => Ok(Edited {
+            value,
+            after,
+            written: true,
+            guard,
+        }),
         (_, Some(Err(refused))) => Err(note_error(ctx, refused)),
         (Err(e), _) => Err(error(e)),
         (Ok(_), None) => unreachable!("the manifest edit ran"),
@@ -288,8 +313,12 @@ async fn add(ctx: &CallCtx, args: AddArgs) -> Result<(AddResult, String), ErrorB
         by: actor_of(&ctx.session.caller),
         utc: lil_schema::time::rfc3339(a.store().now_utc()),
     };
-    let (note, after, guard) =
-        edit_notes(ctx, &a, move |m| notes::add_note(m, new.clone())).await?;
+    let Edited {
+        value: note,
+        after,
+        guard,
+        ..
+    } = edit_notes(ctx, &a, move |m| notes::add_note(m, new.clone())).await?;
     let open_notes = notes::open_count(&after);
     publish_changed(ctx, &a, &note.id, "added", open_notes);
     drop(guard);
@@ -314,12 +343,20 @@ async fn update(ctx: &CallCtx, args: UpdateArgs) -> Result<(UpdateResult, String
     };
     let id = args.id;
     let editing = id.clone();
-    let (_, after, guard) = edit_notes(ctx, &a, move |m| {
+    let Edited {
+        after,
+        written,
+        guard,
+        ..
+    } = edit_notes(ctx, &a, move |m| {
         notes::update_note(m, &editing, change.clone())
     })
     .await?;
     let open_notes = notes::open_count(&after);
-    publish_changed(ctx, &a, &id, "updated", open_notes);
+    // An update that changes nothing writes nothing and publishes nothing.
+    if written {
+        publish_changed(ctx, &a, &id, "updated", open_notes);
+    }
     drop(guard);
     let note = notes::shown_by_id(&after, &id)
         .ok_or_else(|| note_error(ctx, NoteError::Unknown { id: id.clone() }))?;
@@ -332,7 +369,7 @@ async fn remove(ctx: &CallCtx, args: RemoveArgs) -> Result<(RemoveResult, String
     let by = actor_of(&ctx.session.caller);
     let id = args.id;
     let removing = id.clone();
-    let (_, after, guard) =
+    let Edited { after, guard, .. } =
         edit_notes(ctx, &a, move |m| notes::remove_note(m, &removing, &by)).await?;
     let open_notes = notes::open_count(&after);
     publish_changed(ctx, &a, &id, "removed", open_notes);

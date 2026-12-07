@@ -2220,6 +2220,58 @@ async fn assets_query_filters_by_project_status_type_and_text() {
     hub.close_all().await;
 }
 
+/// Appendix J: the text search reads a string `notes_text` where it read
+/// a string `notes`; note text itself is not part of `assets.query`'s
+/// `text` search.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-180
+async fn text_search_reads_notes_text_but_not_note_text() {
+    let env = TestEnv::new();
+    let ws = env.make_workspace("query");
+    let manifests = [
+        (
+            "chr_paper_crane",
+            json!({"asset_id": "chr_paper_crane", "project": "alpha",
+                   "notes_text": "folded quillwort paper"}),
+        ),
+        (
+            "prop_lamp",
+            json!({"asset_id": "prop_lamp", "project": "alpha", "notes_seq": 1,
+                   "notes": [{"id": "n_00000001", "target": {"version": "1.0.0"},
+                              "text": "brighter zanthoxyl glow", "state": "open",
+                              "by": {"kind": "owner"}, "utc": "2026-12-01T00:00:00Z"}]}),
+        ),
+    ];
+    for (asset, m) in &manifests {
+        write_file(
+            &native(
+                &ws,
+                &format!("projects/alpha/assets/{asset}/{asset}.manifest.json"),
+            ),
+            serde_json::to_string_pretty(m).unwrap().as_bytes(),
+        );
+    }
+    let ws = workspace_ref(&ws);
+    let hub = hub(&env, Arc::new(SystemProbe));
+    let open = hub.open(&ws).await.unwrap();
+    let c = ctx(&open, &hub);
+    let q = |args: Value| {
+        let c = c.clone();
+        async move { ids(&call_ok(&c, "assets.query", args).await) }
+    };
+    assert_eq!(q(json!({})).await.len(), 2, "both assets are indexed");
+    assert_eq!(
+        q(json!({"text": "quillwort"})).await,
+        ["alpha/chr_paper_crane"],
+        "a string notes_text is searched"
+    );
+    assert!(
+        q(json!({"text": "zanthoxyl"})).await.is_empty(),
+        "a region note's text is not searched"
+    );
+    drop(open);
+    hub.close_all().await;
+}
+
 const STATUSES: [&str; 5] = [
     "planned",
     "in_progress",

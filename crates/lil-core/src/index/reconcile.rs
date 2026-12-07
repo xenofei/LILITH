@@ -953,7 +953,15 @@ fn parse_manifest(rel: &WsPath, bytes: &[u8], last_write: i64) -> Option<Parsed>
     expected.sort_by(|a, b| a.key.cmp(&b.key));
 
     let mut body = vec![asset_id.clone(), project.clone()];
-    for key in ["type", "status", "name", "title", "notes", "description"] {
+    for key in [
+        "type",
+        "status",
+        "name",
+        "title",
+        "notes",
+        "notes_text",
+        "description",
+    ] {
         if let Some(text) = string(map, key) {
             body.push(text);
         }

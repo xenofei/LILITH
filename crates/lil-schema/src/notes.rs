@@ -24,7 +24,8 @@
 //!   `y + h <= 1.0` compared as `f64`, with no slack ([`Region::check`]).
 //! - **Ids** (P4c-R40): the next id is `n_` and one more than the larger of `notes_seq` and the
 //!   highest stored id, as 8 lowercase hex digits; minting sets `notes_seq` to it. An id is never
-//!   reused.
+//!   reused. Only a stored id of exactly that shape feeds the next number; when the next number
+//!   would pass `0xffffffff` no id is minted ([`NoteError::NeedsRepair`]).
 //! - **Whose note** (P4c-R3): a caller owns a note when the note's `by.kind` is the caller's actor
 //!   kind (`session_id` isn't compared). An `owner` caller (your own `ui:*` calls) may change
 //!   anything; any caller may set `state`; only the owner kind may change `text` or `region`, or
@@ -55,6 +56,8 @@ pub const MAX_NOTE_CHARS: usize = 2000;
 const NOTES: &str = "notes";
 const NOTES_SEQ: &str = "notes_seq";
 const NOTES_TEXT: &str = "notes_text";
+/// The largest id number, the most 8 hex digits hold.
+const MAX_ID_NUMBER: u64 = 0xffff_ffff;
 
 /// A note's region: fractions of the picture's width and height, origin at the top left.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -314,8 +317,9 @@ pub enum NoteError {
     /// The caller may not change the text or region of, or remove, another kind's note
     /// (`caller.not_allowed`).
     NotAllowed(String),
-    /// The manifest holds an older `notes` value and a `notes_text` both, so the older value
-    /// has nowhere to go (`manifest.needs_repair`).
+    /// The manifest can't take the change as written: it holds an older `notes` value and a
+    /// `notes_text` both, so the older value has nowhere to go, or its `notes_seq` or a stored
+    /// id leaves no next id (`manifest.needs_repair`).
     NeedsRepair(String),
 }
 
@@ -611,10 +615,11 @@ fn resolve(
     }
 }
 
-/// The number in a stored id `n_<hex>`.
+/// The number in a stored id of the minted shape, `n_` and exactly 8 lowercase hex digits.
+/// Any other id has none: it stays stored and listed but doesn't feed the next id.
 fn id_number(id: &str) -> Option<u64> {
     let hex = id.strip_prefix("n_")?;
-    (!hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    (hex.len() == 8 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
         .then(|| u64::from_str_radix(hex, 16).ok())
         .flatten()
 }
@@ -664,7 +669,7 @@ fn not_allowed(note: &Note) -> NoteError {
 /// run (or names a file the version or run doesn't hold, or more than one), a region out of
 /// bounds, or text that is empty or over 2,000 characters after trimming; [`NoteError::Limit`]
 /// when the asset holds [`MAX_NOTES`] counted notes; [`NoteError::NeedsRepair`] for an older
-/// `notes` value beside a `notes_text`.
+/// `notes` value beside a `notes_text`, or when the next id would pass `n_ffffffff`.
 pub fn add_note(m: &mut Manifest, note: NewNote) -> Result<Note, NoteError> {
     let text = checked_text(&note.text)?;
     checked_region(note.region.as_ref())?;
@@ -693,7 +698,17 @@ pub fn add_note(m: &mut Manifest, note: NewNote) -> Result<Note, NoteError> {
         .filter_map(|n| id_number(&n.id))
         .max()
         .unwrap_or(0);
-    let number = seq.max(highest) + 1;
+    let Some(number) = seq
+        .max(highest)
+        .checked_add(1)
+        .filter(|n| *n <= MAX_ID_NUMBER)
+    else {
+        return Err(NoteError::NeedsRepair(
+            "The manifest's `notes_seq` or a stored note id is at the last id there is \
+             (n_ffffffff); no new note id can be minted."
+                .into(),
+        ));
+    };
     let mut fields = Map::new();
     fields.insert("id".into(), Value::from(format!("n_{number:08x}")));
     fields.insert("target".into(), target.to_value());
@@ -718,7 +733,9 @@ pub fn add_note(m: &mut Manifest, note: NewNote) -> Result<Note, NoteError> {
 
 /// Changes the note `id` of `m` (module docs) and returns it as stored. A `state` the note
 /// already has changes nothing of its state; resolving records `resolved: {by, utc,
-/// in_version?}` (P4c-R4), reopening removes `resolved`.
+/// in_version?}` (P4c-R4), reopening removes `resolved`. When every given field equals the
+/// stored one (the text after trimming, the region field by field, `region: None` on a note
+/// with none, the same state), `m` is left untouched.
 ///
 /// # Errors
 /// [`NoteError::Unknown`] for an id `m` doesn't hold; [`NoteError::NotAllowed`] for a change of
@@ -738,6 +755,14 @@ pub fn update_note(m: &mut Manifest, id: &str, change: NoteChange) -> Result<Not
     let text = change.text.as_deref().map(checked_text).transpose()?;
     if let Some(region) = &change.region {
         checked_region(region.as_ref())?;
+    }
+    // Every given field equal to the stored one (the text trimmed, the region field by field):
+    // nothing changes, and `m` is left as it is.
+    let unchanged = text.as_ref().is_none_or(|t| *t == note.text)
+        && change.region.as_ref().is_none_or(|r| *r == note.region)
+        && change.state.is_none_or(|s| s == note.state);
+    if unchanged {
+        return Ok(note);
     }
     let approved = m.view().approved_version;
     let Some(Value::Object(fields)) = list.get_mut(at) else {
@@ -997,6 +1022,8 @@ mod tests {
             point(f64::NAN, 0.5),
             rect(0.1, 0.1, f64::NAN, 0.1),
             point(f64::INFINITY, 0.0),
+            rect(0.5, 0.5, -0.1, 0.1),
+            rect(0.5, 0.5, 0.1, -0.1),
         ] {
             assert!(bad.check().is_err(), "{bad:?}");
         }
@@ -1081,6 +1108,58 @@ mod tests {
             add_note(&mut m, new(on_version(None), "x")).unwrap().id,
             "n_00000100"
         );
+    }
+
+    /// A stored note at `id`, on version 1.0.0.
+    fn stored_note(id: &str) -> Value {
+        json!({"id": id, "target": {"version": "1.0.0"}, "text": "old", "state": "open",
+               "by": {"kind": "owner"}, "utc": "2026-11-01T00:00:00Z"})
+    }
+
+    #[test] // spec: CORE-180
+    fn no_id_is_minted_past_n_ffffffff() {
+        // The last id there is can still be minted.
+        let mut m = manifest();
+        m.set("notes_seq", json!(0xffff_fffe_u64));
+        assert_eq!(
+            add_note(&mut m, new(on_version(None), "x")).unwrap().id,
+            "n_ffffffff"
+        );
+        // Past it: refused, with nothing changed and no overflow.
+        let seq_max = |seq: Value| {
+            let mut m = manifest();
+            m.set("notes_seq", seq);
+            m
+        };
+        let id_max = {
+            let mut m = manifest();
+            m.set("notes", json!([stored_note("n_ffffffff")]));
+            m
+        };
+        for mut m in [
+            seq_max(json!(u64::MAX)),
+            seq_max(json!(0xffff_ffff_u64)),
+            id_max,
+        ] {
+            let before = m.clone();
+            let r = add_note(&mut m, new(on_version(None), "x"));
+            assert!(matches!(r, Err(NoteError::NeedsRepair(_))), "{r:?}");
+            assert_eq!(m, before);
+        }
+        // An id not of the minted shape stays stored and listed but doesn't feed the next id.
+        let mut m = manifest();
+        let odd = ["n_ffffffffffffffff", "n_0000001F", "n_1f", "n_+0000001"];
+        m.set(
+            "notes",
+            Value::Array(odd.iter().map(|id| stored_note(id)).collect()),
+        );
+        assert_eq!(
+            add_note(&mut m, new(on_version(None), "x")).unwrap().id,
+            "n_00000001"
+        );
+        let ids: Vec<String> = notes(&m).into_iter().map(|n| n.id).collect();
+        assert_eq!(ids[..4], odd);
+        assert_eq!(listed(&m).len(), 5);
     }
 
     #[test] // spec: CORE-180
@@ -1285,6 +1364,15 @@ mod tests {
         let v = add_note(&mut m, new(on_version(None), "on 1.0.0"))
             .unwrap()
             .id;
+        // A note on another run's file of the same name as a chosen file.
+        let other = "n_00000099";
+        let mut list = list_of(&m);
+        list.push(
+            json!({"id": other, "target": {"run_id": REJECTED, "file": "e.png"},
+                         "text": "same name", "state": "open", "by": {"kind": "owner"},
+                         "utc": "2026-11-01T00:00:00Z"}),
+        );
+        put_list(&mut m, list);
 
         let files = vec!["e.png".to_string(), "g.png".to_string()];
         let moved =
@@ -1296,14 +1384,15 @@ mod tests {
         assert_eq!(target(&g), json!({"version": "1.1.0", "file": "g.png"}));
         assert_eq!(target(&f), json!({"run_id": OPEN, "file": "sub/f.png"}));
         assert_eq!(target(&v), json!({"version": "1.0.0"}));
+        assert_eq!(target(other), json!({"run_id": REJECTED, "file": "e.png"}));
         // The region and the rest stay.
         let moved = notes(&m).into_iter().find(|n| n.id == e).unwrap();
         assert_eq!(moved.region, Some(rect));
         assert_eq!(moved.text, "display");
-        // Nothing of another run moves.
+        // A run with no notes on those names moves nothing.
         let before = m.clone();
         assert_eq!(
-            move_notes_to_version(&mut m, REJECTED, &files, &Version::new(1, 2, 0)),
+            move_notes_to_version(&mut m, SELECTED, &files, &Version::new(1, 2, 0)),
             0
         );
         assert_eq!(m, before);

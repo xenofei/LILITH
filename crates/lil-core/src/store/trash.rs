@@ -1438,10 +1438,11 @@ impl Store {
     }
 
     /// Moves the due rejected runs of one asset to the trash, records their `trashed_utc` and
-    /// drops their region notes (in the same manifest edit), under the asset's version lock, taken only when a run is due (a first read without it
-    /// decides). A due run whose folder is already in the trash
-    /// (`in_trash` has an entry from that folder: the manifest edit failed, or the core
-    /// stopped, after the move) only gets its `trashed_utc`, the entry's `moved_utc`.
+    /// drops their region notes (in the same manifest edit), under the asset's version lock,
+    /// taken only when a run is due (a first read without it decides). A due run whose folder
+    /// is already in the trash (`in_trash` has an entry from that folder: the manifest edit
+    /// failed, or the core stopped, after the move) only gets its `trashed_utc`, the entry's
+    /// `moved_utc`.
     async fn trash_rejected_runs(
         &self,
         project: &str,

@@ -974,6 +974,112 @@ async fn note_update_returns_counted_and_the_untrusted_tag() {
     fx.shutdown().await;
 }
 
+/// A named hand edit of a manifest.
+type HandEdit = (&'static str, fn(&mut Value));
+
+#[tokio::test] // spec: CORE-180
+async fn no_note_id_is_minted_past_n_ffffffff() {
+    let cases: [HandEdit; 3] = [
+        ("notes_seq u64::MAX", |m| m["notes_seq"] = json!(u64::MAX)),
+        ("notes_seq 0xffffffff", |m| {
+            m["notes_seq"] = json!(0xffff_ffff_u64);
+        }),
+        ("a stored n_ffffffff", |m| {
+            m["notes"] = json!([written(0xffff_ffff, v1())]);
+        }),
+    ];
+    for (case, hostile) in cases {
+        let fx = Fx::with(|ws| edit_manifest(ws, CRANE, hostile), FailPoints::none());
+        let path = manifest_file(&fx.ws, CRANE);
+        let bytes = std::fs::read(&path).unwrap();
+        let refused = fx
+            .err(
+                you(),
+                "note.add",
+                with_asset(CRANE, json!({"target": v1(), "text": "One more"})),
+            )
+            .await;
+        assert_eq!(refused.code, "manifest.needs_repair", "{case}: {refused:?}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "{case}: the manifest changed"
+        );
+        fx.shutdown().await;
+    }
+}
+
+#[tokio::test] // spec: CORE-180, ARCH-032
+async fn an_update_that_changes_nothing_writes_and_publishes_nothing() {
+    let fx = Fx::new();
+    let point = json!({"kind": "point", "x": 0.25, "y": 0.5});
+    let pinned = fx
+        .add_as(
+            you(),
+            CRANE,
+            json!({"target": v1(), "region": point, "text": "Fix the wing"}),
+        )
+        .await["id"]
+        .clone();
+    fx.ok(
+        you(),
+        "note.update",
+        with_asset(CRANE, json!({"id": pinned, "state": "resolved"})),
+    )
+    .await;
+    let whole = fx.add(CRANE, v1(), "Whole picture").await;
+    let mut listener = fx.listen(9, CRANE).await;
+    let path = manifest_file(&fx.ws, CRANE);
+    let bytes = std::fs::read(&path).unwrap();
+
+    for (id, change) in [
+        (pinned.clone(), json!({"state": "resolved"})),
+        (pinned.clone(), json!({"text": "  Fix the wing \n"})),
+        (pinned.clone(), json!({"region": point})),
+        (
+            pinned.clone(),
+            json!({"text": "Fix the wing", "region": point, "state": "resolved"}),
+        ),
+        (json!(whole), json!({"region": null, "state": "open"})),
+    ] {
+        let mut args = change.clone();
+        args["id"] = id.clone();
+        let r = fx.ok(you(), "note.update", with_asset(CRANE, args)).await;
+        assert_eq!(
+            r.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["note", "open_notes"],
+            "{change}: {r}"
+        );
+        assert_eq!(r["note"]["id"], id, "{change}: {r}");
+        assert_eq!(r["open_notes"], 1, "{change}: {r}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "{change} wrote");
+    }
+    assert_eq!(
+        fx.err(
+            you(),
+            "note.remove",
+            with_asset(CRANE, json!({"id": "n_000000ff"}))
+        )
+        .await
+        .code,
+        "note.unknown"
+    );
+
+    // A real change as a fence: its events are the only ones.
+    let fence = fx.add(CRANE, v1(), "Fence").await;
+    let events = listener.through_on_project("notes_changed", 1).await;
+    let (on_asset, on_project) = listener.notes_changed(&events);
+    assert_eq!(on_asset.len(), 1, "{events:#?}");
+    assert_eq!(on_asset[0]["id"], fence, "{events:#?}");
+    assert_eq!(on_project.len(), 1, "{events:#?}");
+    let announced = events
+        .iter()
+        .filter(|(t, d)| t == "workspace" && d["kind"] == "asset_changed")
+        .count();
+    assert_eq!(announced, 1, "{events:#?}");
+    fx.shutdown().await;
+}
+
 #[tokio::test] // spec: CORE-180, CORE-152
 async fn a_concurrent_mark_and_note_add_both_land() {
     let fx = Fx::new();
@@ -1114,6 +1220,68 @@ async fn signoff_moves_the_chosen_files_notes() {
     let mut with_id = expected;
     with_id["asset_id"] = json!(KITE);
     assert_eq!(on_project, [with_id]);
+    fx.shutdown().await;
+}
+
+/// A sign-off from Review (a `ui:*` call with `review_view`) leaves two after-works, its
+/// `notes_changed` and its pick-log line; both happen.
+#[tokio::test] // spec: CORE-180, CORE-032
+async fn a_signoff_from_review_publishes_notes_changed_and_logs_the_pick() {
+    let fx = Fx::new();
+    let picks = fx.env.workspace_local_dir(&fx.ws).join("picks.jsonl");
+    // The open run has no `take` fields: by the legacy rule `crane_c.png` is take 1.
+    let on_take = fx
+        .add(
+            CRANE,
+            json!({"run_id": CRANE_OPEN, "file": "crane_c.png"}),
+            "On take 1",
+        )
+        .await;
+    let mut listener = fx.listen(9, CRANE).await;
+    fx.ok(
+        you(),
+        "asset.signoff",
+        json!({"project": P, "asset_id": CRANE, "run_id": CRANE_OPEN, "takes": [1],
+               "review_view": "loupe"}),
+    )
+    .await;
+    // The pick line, written after the notes' after-work.
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    let lines = loop {
+        let text = std::fs::read_to_string(&picks).unwrap_or_default();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        if !lines.is_empty() {
+            break lines;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no pick line within {DEADLINE:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["decision"], "signed_off", "{lines:?}");
+    assert_eq!(lines[0]["take"], 1, "{lines:?}");
+    assert_eq!(lines[0]["asset_id"], CRANE, "{lines:?}");
+    assert_eq!(
+        fx.note(CRANE, &on_take).await["target"],
+        json!({"version": "1.1.0"})
+    );
+
+    // A real change as a fence: through it, the sign-off's `notes_changed` came once on each.
+    let fence = fx.add(CRANE, v1(), "Fence").await;
+    let project = format!("project:{P}");
+    let events = listener
+        .through(|t, d| t == project && d["kind"] == "notes_changed" && d["id"] == fence)
+        .await;
+    let (on_asset, on_project) = listener.notes_changed(&events);
+    let signed = |e: &&Value| e["change"] == "updated";
+    assert_eq!(on_asset.iter().filter(signed).count(), 1, "{events:#?}");
+    assert_eq!(on_project.iter().filter(signed).count(), 1, "{events:#?}");
+    assert_eq!(on_asset.len(), 2, "{events:#?}");
     fx.shutdown().await;
 }
 
