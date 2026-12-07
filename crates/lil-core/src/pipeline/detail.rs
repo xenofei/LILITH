@@ -2,12 +2,12 @@
 //! CORE-027, CORE-033, CORE-047, ARCH-079).
 //!
 //! - `AssetSummary` is `{ref, project, asset_id, type, status, version, approved_version,
-//!   updated, needs_repair, tags, rating, label, runs_waiting, external, working_doc, display,
-//!   last_change, repair}`; `updated` is the RFC 3339 UTC last write of the manifest as last
+//!   updated, needs_repair, tags, rating, label, runs_waiting, open_notes, external, working_doc,
+//!   display, last_change, repair}`; `updated` is the RFC 3339 UTC last write of the manifest as last
 //!   indexed. `ref` names the approved version (`lil://<ws>/<project>/<asset_id>@<version>`),
 //!   or the asset without a version when none is approved. The marks and tile fields come from
 //!   the index (Appendix H "`assets.query`"; APP-147, P4b-R30): `runs_waiting` counts the open
-//!   runs, `display` is `{path, sha256, media_kind}` with a workspace-relative `path`,
+//!   runs, `open_notes` the counted open region notes (CORE-180, P4c-R6), `display` is `{path, sha256, media_kind}` with a workspace-relative `path`,
 //!   `last_change` is the newest status-log entry's `{to, by, utc}`, and `repair` is
 //!   `{kind, from?, to?, other?}`.
 //! - `AssetDetail` adds `versions` (from `Store::versions`, with `legacy`, each ref carrying
@@ -67,6 +67,8 @@ pub struct AssetSummary {
     pub label: Option<String>,
     /// Open runs.
     pub runs_waiting: u32,
+    /// The counted open region notes, for the tile badge (CORE-180, P4c-R6).
+    pub open_notes: u32,
     /// The asset has a link-external file. Left out of `asset.get`, whose `external` is the
     /// manifest's list (Appendix E), non-empty exactly when this is `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,6 +233,7 @@ pub fn asset_summary(ws_id: &str, row: &AssetRow) -> AssetSummary {
         rating: row.rating,
         label: row.label.clone(),
         runs_waiting: row.runs_waiting,
+        open_notes: row.open_notes,
         external: Some(row.external),
         working_doc: row.working_doc,
         display: row

@@ -7,9 +7,10 @@
 //!
 //! Tables: `files` (one row per file, keyed by the path's case-folded key, with its `kind`:
 //! `sealed`, `candidate`, `work` or `other`), `assets` (one row per asset folder, with its marks
-//! and tile fields, its `repair`, the manifest's own `project` and `asset_id`, and, keyed by its
+//! and tile fields, its `repair`, the manifest's own `project` and `asset_id`, keyed by its
 //! folder's case-folded path, the runs and versions it records, which `project.status`'s
-//! orphans are judged against), `asset_tags` (each asset's tags, their fold and their place in the
+//! orphans are judged against, and its counted open region notes and whether it has a counted
+//! note, CORE-180), `asset_tags` (each asset's tags, their fold and their place in the
 //! manifest's list), `take_marks` (the takes of
 //! every run not trashed, with their flag and rating), `edges` (manifest inputs), `assets_fts`
 //! (FTS5 over each asset's text), `conflicts` (the conflict copies, `*.lil-conflict-*`, which are
@@ -78,6 +79,8 @@ CREATE TABLE assets (
     folder_key TEXT,
     run_keys TEXT,
     versions TEXT,
+    open_notes INTEGER NOT NULL DEFAULT 0,
+    notes_any INTEGER NOT NULL DEFAULT 0,
     UNIQUE (project, asset_id)
 );
 CREATE INDEX assets_by_status ON assets(COALESCE(status, ''), project, asset_id);
@@ -222,20 +225,18 @@ pub(super) fn open_memory() -> Result<Connection, IndexError> {
 }
 
 /// An existing `index.db`, checked: `user_version` must be [`INDEX_SCHEMA_VERSION`],
-/// `quick_check` must say `ok`, and every table must be there. `Err` says why not.
+/// `quick_check` must say `ok`, and every table must be there. `Err` says why not. A file of an
+/// older version is never migrated in place: it is rebuilt, since its new columns can only be
+/// filled from the manifests (P4c-R34).
 fn open_existing(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| e.to_string())?;
-    let mut version: i64 = conn
+    let version: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if version == 3 {
-        migrate_3_to_4(&conn).map_err(|e| format!("migrating from schema 3: {e}"))?;
-        version = INDEX_SCHEMA_VERSION;
-    }
     if version != INDEX_SCHEMA_VERSION {
         return Err(format!(
             "user_version {version}, not {INDEX_SCHEMA_VERSION}"
@@ -263,23 +264,10 @@ fn open_existing(path: &Path) -> Result<Connection, String> {
         .map_err(|e| format!("assets' repair inputs: {e}"))?;
     conn.prepare("SELECT folder_key, run_keys, versions FROM assets LIMIT 0")
         .map_err(|e| format!("assets' recorded runs and versions: {e}"))?;
+    conn.prepare("SELECT open_notes, notes_any FROM assets LIMIT 0")
+        .map_err(|e| format!("assets' region notes: {e}"))?;
     configure(&conn, true).map_err(|e| e.to_string())?;
     Ok(conn)
-}
-
-/// Schema 3 to 4: the two indexes a store change's incremental repair refresh looks rows up by
-/// (CORE-154), in one transaction with the new `user_version`.
-fn migrate_3_to_4(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "BEGIN;
-         CREATE INDEX IF NOT EXISTS assets_by_uuid ON assets(lower(creation_uuid));
-         CREATE INDEX IF NOT EXISTS assets_by_place ON assets(
-             lower(COALESCE(manifest_project, project)),
-             lower(COALESCE(manifest_asset_id, asset_id))
-         );
-         PRAGMA user_version = 4;
-         COMMIT;",
-    )
 }
 
 /// `path` with `suffix` appended to its file name (`index.db-wal`).

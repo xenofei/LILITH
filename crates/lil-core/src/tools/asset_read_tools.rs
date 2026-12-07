@@ -5,19 +5,20 @@
 //!
 //! | Tool | Effect | Arguments | `structured` result |
 //! |---|---|---|---|
-//! | `assets.query` | read | `{project?, status?, type?, text?, tags?, rating_min?, label?, flag?, collection?, duplicates?, deprecated?, facets?, sort?, limit?, cursor?}` | `{assets: [AssetSummary], next_cursor: string\|null, total, facets?, tags_more?}` |
+//! | `assets.query` | read | `{project?, status?, type?, text?, tags?, rating_min?, label?, flag?, collection?, duplicates?, deprecated?, notes?, facets?, sort?, limit?, cursor?}` | `{assets: [AssetSummary], next_cursor: string\|null, total, facets?, tags_more?}` |
 //! | `asset.get` | read | `{project?, asset_id}` | `AssetDetail` |
 //! | `asset.get_version` | read | `{project?, asset_id, version}` | `{version, ref, files: [{path, sha256, media_kind, primary}], companions, recipe, inputs, signed_off, restored_from?, trust}` |
 //!
 //! `assets.query`'s `project` is a filter: omitted, it means every project (the session's
 //! active project never narrows it). `status` and `type` take a string or a list (any of);
 //! `label` takes `none` for an unlabelled asset; `deprecated` defaults to `show` (Appendix H
-//! "`assets.query`"; CORE-152, CORE-168, CORE-170, P4b-R10, P4b-R11). `collection` is a saved
+//! "`assets.query`"; CORE-152, CORE-168, CORE-170, P4b-R10, P4b-R11); `notes` is `open`, `any`
+//! or `none` over the counted region notes (CORE-180, P4c-R6). `collection` is a saved
 //! search's or collection's id (CORE-155): a search adds its rule's filters, a collection its
 //! refs, resolved through the redirects (`collection.unknown` for an id no entry has; the
 //! quick collection is known before its first save). [`rule_query`] validates a saved search's
 //! rule as this filter set. With `facets: true` the
-//! result has `facets: {status, type, tags, rating, label, flag}` and, beside it, `tags_more`
+//! result has `facets: {status, type, tags, rating, label, flag, notes}` and, beside it, `tags_more`
 //! (PR #89 audit, L3). `asset.get`'s omitted `project` is the call's resolved project
 //! (`CallCtx::project`: the session's active project, else the workspace's hint, else
 //! `sketchbook`).
@@ -44,8 +45,8 @@ use super::collection_tools::collection_filter;
 use super::registry::{CallCtx, Registry, typed_tool};
 use super::workspace_tools::WORKSPACE_MODULE;
 use crate::index::{
-    AssetQuery, Choice, DeprecatedFilter, FacetCount, Facets, SortDir, SortField, decode_cursor,
-    encode_cursor,
+    AssetQuery, Choice, DeprecatedFilter, FacetCount, Facets, NotesFilter, SortDir, SortField,
+    decode_cursor, encode_cursor,
 };
 use crate::pipeline::{AssetDetail, AssetSummary, asset_detail, asset_summary};
 use crate::store::{SNAPSHOT, StoreError, WsPath};
@@ -64,12 +65,16 @@ const QUERY_DESCRIPTION: &str = "List the workspace's assets, a page at a time. 
     (0-5), label (any of red, yellow, green, blue, purple, none), flag (pick or reject: assets \
     with a take so flagged in any run not trashed), collection (a saved search's or \
     collection's id from collections.list), duplicates (true: assets sharing a sealed or \
-    candidate file's bytes with another asset), deprecated (show, the default, hide or only). \
-    facets: true also counts status, type, tags (the 100 largest, with tags_more), rating, label \
-    and flag, each over every filter but its own. sort is {field: asset_id|updated|status|type, \
-    dir: asc|desc}, default asset_id asc; ties break on project, then asset_id. limit is 1-1000 \
-    (default 200). Pass the previous page's next_cursor as cursor, with the same filters, to get \
-    the next page; next_cursor is null on the last page. total counts every matching asset.";
+    candidate file's bytes with another asset), deprecated (show, the default, hide or only), \
+    notes (open: at least one counted open region note; any: at least one counted note, open or \
+    resolved; none: no counted note; a note counts when it is on a sealed version or on a file \
+    of an open run). facets: true also counts status, type, tags (the 100 largest, with \
+    tags_more), rating, label, flag and notes ([{value: \"open\", count}], or [] when no asset \
+    has a counted open note), each over every filter but its own. sort is {field: \
+    asset_id|updated|status|type, dir: asc|desc}, default asset_id asc; ties break on project, \
+    then asset_id. limit is 1-1000 (default 200). Pass the previous page's next_cursor as \
+    cursor, with the same filters, to get the next page; next_cursor is null on the last page. \
+    total counts every matching asset.";
 
 const GET_DESCRIPTION: &str = "Get one asset by project and asset_id: its summary, sealed \
     versions (with legacy and content-hash refs), the next version of each bump and the \
@@ -171,6 +176,14 @@ enum DeprecatedArg {
     Only,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum NotesArg {
+    Open,
+    Any,
+    None,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct QueryArgs {
@@ -200,6 +213,8 @@ struct QueryArgs {
     duplicates: Option<bool>,
     /// `show` (default), `hide` or `only`.
     deprecated: Option<DeprecatedArg>,
+    /// `open`, `any` or `none`: counted region notes.
+    notes: Option<NotesArg>,
     /// Count the facets too.
     facets: Option<bool>,
     sort: Option<SortArg>,
@@ -227,6 +242,8 @@ struct FacetsResult {
     rating: Vec<FacetEntry>,
     label: Vec<FacetEntry>,
     flag: Vec<FacetEntry>,
+    /// `[{value: "open", count}]`, or `[]` when no asset has a counted open note.
+    notes: Vec<FacetEntry>,
 }
 
 fn entries(counts: Vec<FacetCount>) -> Vec<FacetEntry> {
@@ -248,6 +265,7 @@ impl From<Facets> for FacetsResult {
             rating: entries(f.rating),
             label: entries(f.label),
             flag: entries(f.flag),
+            notes: entries(f.notes),
         }
     }
 }
@@ -315,7 +333,7 @@ fn invalid(ctx: &CallCtx, why: String) -> ErrorBody {
     ErrorBody::new(&PARAMS_INVALID, why, ctx.trace_id.clone())
 }
 
-/// The filters of `args` (`project` to `deprecated`, `collection` left out) as a query, checked
+/// The filters of `args` (`project` to `notes`, `collection` left out) as a query, checked
 /// as `assets.query` checks them: `rating_min` 0-5, at most [`MAX_LIST`] values per list.
 fn filters(args: &mut QueryArgs) -> Result<AssetQuery, String> {
     if let Some(r) = args.rating_min
@@ -363,6 +381,11 @@ fn filters(args: &mut QueryArgs) -> Result<AssetQuery, String> {
             DeprecatedArg::Show => DeprecatedFilter::Show,
             DeprecatedArg::Hide => DeprecatedFilter::Hide,
             DeprecatedArg::Only => DeprecatedFilter::Only,
+        }),
+        notes: args.notes.map(|n| match n {
+            NotesArg::Open => NotesFilter::Open,
+            NotesArg::Any => NotesFilter::Any,
+            NotesArg::None => NotesFilter::None,
         }),
         ..AssetQuery::default()
     })

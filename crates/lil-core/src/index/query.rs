@@ -1,6 +1,6 @@
 //! `assets.query`'s paging, filters and facets (APP-025, APP-138, CORE-152, CORE-168, CORE-170;
 //! Global Constraints "`assets.query` paging"; Appendix H "`assets.query`"; P4b-R10, P4b-R11,
-//! P4b-R40).
+//! P4b-R40; CORE-180, P4c-R6).
 //!
 //! One keyset `SELECT … ORDER BY <sort> <dir>, project, asset_id LIMIT n+1` and one `count(*)`
 //! with the same filters, in one read transaction. A missing `status` or `type` sorts and
@@ -12,11 +12,15 @@
 //! unlabelled asset; `flag` matches an asset with a take so flagged in any run not trashed
 //! (`take_marks` mirrors only those, P4b-R40); `duplicates` matches an asset holding a `sealed`
 //! or `candidate` file whose SHA-256 another asset's `sealed` or `candidate` file has
-//! (CORE-168); `deprecated` is `show` (no filter, the default), `hide` or `only` (P4b-R11).
+//! (CORE-168); `deprecated` is `show` (no filter, the default), `hide` or `only` (P4b-R11);
+//! `notes` is `open`, `any` or `none` over the asset's counted region notes, which the index
+//! keeps (`open_notes`, `notes_any`; P4c-R6).
 //!
-//! **Facets** (`facets: true`): the counts of `status`, `type`, `tags`, `rating`, `label` and
-//! `flag`, each over the set filtered by every filter but its own (P4b-R10), by count
-//! (largest first), then value; `tags` keeps the 100 largest and says whether more exist. They
+//! **Facets** (`facets: true`): the counts of `status`, `type`, `tags`, `rating`, `label`,
+//! `flag` and `notes`, each over the set filtered by every filter but its own (P4b-R10), by
+//! count (largest first), then value; `tags` keeps the 100 largest and says whether more exist;
+//! `notes` is `[{value: "open", count}]`, the assets with a counted open note, and `[]` when
+//! there are none, since no zero count is listed (as for `flag`). They
 //! are counted in the page's read transaction, so the page, `total` and the facets see one
 //! state of the index.
 //!
@@ -25,7 +29,7 @@
 //! `canonical_json({project, status, type, text, sort})`, each argument in the form it was given
 //! (a `status` or `type` string hashes as before plan 4b, a list as the list), plus each new
 //! filter key that is present (`tags`, `rating_min`, `label`, `flag`, `collection`,
-//! `duplicates`, `deprecated`), so a cursor made before those keys existed stays valid.
+//! `duplicates`, `deprecated`, `notes`), so a cursor made before those keys existed stays valid.
 //! `collection` hashes as its id when the query carries it (`collection_id`), so a change to
 //! the collection's members or rule between pages keeps the cursor valid. `limit`
 //! and `facets` aren't part of it: neither changes which assets match, so the page size may
@@ -134,6 +138,27 @@ impl DeprecatedFilter {
     }
 }
 
+/// `notes` (P4c-R6; Appendix J "Notes in results"), over the counted notes only: `open`, at
+/// least one counted open note; `any`, at least one counted note, open or resolved; `none`, no
+/// counted note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NotesFilter {
+    Open,
+    Any,
+    None,
+}
+
+impl NotesFilter {
+    /// `open`, `any` or `none`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NotesFilter::Open => "open",
+            NotesFilter::Any => "any",
+            NotesFilter::None => "none",
+        }
+    }
+}
+
 /// A collection's assets (Task 9 resolves a collection id into one of these).
 #[derive(Debug, Clone, PartialEq)]
 pub enum CollectionFilter {
@@ -171,6 +196,8 @@ pub struct AssetQuery {
     pub duplicates: Option<bool>,
     /// `None` is `show`.
     pub deprecated: Option<DeprecatedFilter>,
+    /// Counted region notes (P4c-R6).
+    pub notes: Option<NotesFilter>,
     pub sort: (SortField, SortDir),
     pub limit: usize,
     /// The position after which the page starts.
@@ -195,6 +222,7 @@ impl Default for AssetQuery {
             collection_id: None,
             duplicates: None,
             deprecated: None,
+            notes: None,
             sort: (SortField::AssetId, SortDir::Asc),
             limit: 200,
             after: None,
@@ -232,6 +260,8 @@ pub struct Facets {
     pub label: Vec<FacetCount>,
     /// `pick`, `reject`, and `null` for an asset with neither.
     pub flag: Vec<FacetCount>,
+    /// `[{value: "open", count}]`: the assets with a counted open note; `[]` for none.
+    pub notes: Vec<FacetCount>,
 }
 
 /// The most tags the `tags` facet lists.
@@ -295,6 +325,9 @@ fn filter_json(q: &AssetQuery) -> serde_json::Map<String, Value> {
     }
     if let Some(d) = q.deprecated {
         f.insert("deprecated".into(), json!(d.as_str()));
+    }
+    if let Some(n) = q.notes {
+        f.insert("notes".into(), json!(n.as_str()));
     }
     f
 }
@@ -384,7 +417,7 @@ pub(super) const ASSET_COLUMNS: &str = "a.project, a.asset_id, a.asset_type, a.s
     a.rating, a.label, a.runs_waiting, a.external, a.working_doc, a.display, a.last_change, \
     a.repair, (SELECT json_group_array(t.tag ORDER BY t.pos) FROM asset_tags t \
     WHERE t.project = a.project AND t.asset_id = a.asset_id), a.manifest_project, \
-    a.manifest_asset_id, a.manifest_parses";
+    a.manifest_asset_id, a.manifest_parses, a.open_notes, a.notes_any";
 
 /// A JSON column: `None` for NULL or text that isn't JSON.
 fn json_column(text: Option<String>) -> Option<Value> {
@@ -412,6 +445,8 @@ pub(super) fn asset_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetRow> {
         rating: u8::try_from(r.get::<_, i64>(10)?).unwrap_or(0),
         label: r.get(11)?,
         runs_waiting: u32::try_from(r.get::<_, i64>(12)?).unwrap_or(0),
+        open_notes: u32::try_from(r.get::<_, i64>(22)?).unwrap_or(0),
+        notes_any: r.get::<_, i64>(23)? != 0,
         external: r.get::<_, i64>(13)? != 0,
         working_doc: r.get::<_, i64>(14)? != 0,
         display: json_column(r.get(15)?),
@@ -468,6 +503,7 @@ enum Key {
     Rating,
     Label,
     Flag,
+    Notes,
     /// Every filter no facet is about.
     Other,
 }
@@ -662,6 +698,18 @@ fn conditions(q: &AssetQuery) -> Vec<Cond> {
         }
         Some(DeprecatedFilter::Only) => c.push(Cond::other("a.status = 'deprecated'")),
     }
+    if let Some(notes) = q.notes {
+        let sql = match notes {
+            NotesFilter::Open => "a.open_notes > 0",
+            NotesFilter::Any => "a.notes_any <> 0",
+            NotesFilter::None => "a.notes_any = 0",
+        };
+        c.push(Cond {
+            key: Key::Notes,
+            sql: sql.into(),
+            args: Vec::new(),
+        });
+    }
     c
 }
 
@@ -784,6 +832,24 @@ fn flag_facet(tx: &Transaction<'_>, conds: &[Cond]) -> rusqlite::Result<Vec<Face
     Ok(flags)
 }
 
+/// The notes facet: `[{value: "open", count}]`, the assets with a counted open note over every
+/// filter but `notes`; `[]` when there are none (no zero count is listed, as for `flag`).
+fn notes_facet(tx: &Transaction<'_>, conds: &[Cond]) -> rusqlite::Result<Vec<FacetCount>> {
+    let (w, args) = clause(conds, Some(Key::Notes));
+    let open: Option<i64> = tx
+        .prepare_cached(&format!("SELECT sum(a.open_notes > 0) FROM assets a{w}"))?
+        .query_row(params_from_iter(args.iter()), |r| r.get(0))?;
+    let open = count(open.unwrap_or(0));
+    Ok(if open > 0 {
+        vec![FacetCount {
+            value: json!(NotesFilter::Open.as_str()),
+            count: open,
+        }]
+    } else {
+        Vec::new()
+    })
+}
+
 /// `null` first, then strings in order.
 fn by_value(a: &Value, b: &Value) -> Ordering {
     match (a.as_str(), b.as_str()) {
@@ -794,7 +860,7 @@ fn by_value(a: &Value, b: &Value) -> Ordering {
     }
 }
 
-/// The six facets of `conds` (P4b-R10).
+/// The seven facets of `conds` (P4b-R10, P4c-R6).
 fn facets(tx: &Transaction<'_>, conds: &[Cond]) -> rusqlite::Result<Facets> {
     let (tags, tags_more) = tags_facet(tx, conds)?;
     Ok(Facets {
@@ -805,6 +871,7 @@ fn facets(tx: &Transaction<'_>, conds: &[Cond]) -> rusqlite::Result<Facets> {
         rating: grouped(tx, conds, Key::Rating, "a.rating")?,
         label: grouped(tx, conds, Key::Label, "a.label")?,
         flag: flag_facet(tx, conds)?,
+        notes: notes_facet(tx, conds)?,
     })
 }
 

@@ -11,7 +11,8 @@
 //! Schema 2 (plan 4b) adds the marks and tile fields of each asset, its tags (`asset_tags`), the
 //! takes of every run not trashed (`take_marks`), and each file's `kind` with an index on its
 //! SHA-256 (duplicates, CORE-168), and each asset's `repair` with the manifest's own `project`
-//! and `asset_id` it is computed from (CORE-154).
+//! and `asset_id` it is computed from (CORE-154). Schema 5 (plan 4c) adds each asset's counted
+//! open region notes and whether it has a counted note (CORE-180).
 //!
 //! One SQLite connection lives on its own thread (`lil-index-<id>`); callers send it jobs and
 //! await the answer, as `state` does. Walking and hashing run on blocking threads, never on
@@ -48,16 +49,18 @@ use crate::store::{ChangeSink, StoreEvent, WsPath, path_key};
 
 pub use query::{
     AssetPage, AssetQuery, Choice, CollectionFilter, DeprecatedFilter, FacetCount, Facets, Keyset,
-    SortDir, SortField, TAGS_FACET_MAX, decode_cursor, encode_cursor, query_hash,
+    NotesFilter, SortDir, SortField, TAGS_FACET_MAX, decode_cursor, encode_cursor, query_hash,
 };
 
 /// `PRAGMA user_version` of `index.db`: 2 since plan 4b (marks, tags, takes, file kinds, tile
 /// fields), 3 since its orphans come from the index (each asset's folder key and recorded runs
 /// and versions, and the conflict copies), 4 since a store change refreshes the repairs of the
-/// rows near it alone (the indexes on `lower(creation_uuid)` and on the place a manifest names;
-/// a schema-3 file is migrated in place). An index of another version is removed and rebuilt,
-/// so a core of either schema never writes into the other's file.
-pub const INDEX_SCHEMA_VERSION: i64 = 4;
+/// rows near it alone (the indexes on `lower(creation_uuid)` and on the place a manifest names),
+/// 5 since plan 4c (each asset's counted open region notes and whether it has a counted note,
+/// CORE-180). An index of another version is removed and rebuilt, never migrated in place (the
+/// note columns can only be filled from the manifests, P4c-R34), so a core of either schema
+/// never writes into the other's file.
+pub const INDEX_SCHEMA_VERSION: i64 = 5;
 
 /// Paths parked after an unstable or locked read, at most (beyond that, the next rescan picks
 /// them up).
@@ -326,6 +329,10 @@ pub struct AssetRow {
     pub label: Option<String>,
     /// Open runs (not trashed).
     pub runs_waiting: u32,
+    /// The counted open region notes (CORE-180, P4c-R6; [`lil_schema::notes::open_count`]).
+    pub open_notes: u32,
+    /// The asset has a counted region note, open or resolved.
+    pub notes_any: bool,
     /// The manifest lists a link-external file.
     pub external: bool,
     /// `has_working_doc`.

@@ -24,7 +24,8 @@
 //!
 //! **Manifests** (`projects/<p>/assets/<a>/<name>.manifest.json`) are parsed into `assets`
 //! (with the marks and the tile fields: `runs_waiting`, `external`, `working_doc`, `display`
-//! from [`lil_schema::display_file`], `last_change` from the newest status-log entry),
+//! from [`lil_schema::display_file`], `last_change` from the newest status-log entry, and the
+//! region notes' `open_notes` and `notes_any` from [`lil_schema::notes`], CORE-180),
 //! `asset_tags`, `take_marks` (the takes of every run not trashed, P4b-R40), `edges`,
 //! `assets_fts` and `expected`. The folder is authoritative: one that doesn't parse,
 //! or whose `asset_id` or `project` disagrees with its folder, is `needs_repair` and its asset
@@ -777,6 +778,10 @@ struct Fields {
     label: Option<&'static str>,
     /// Open runs, not trashed.
     runs_waiting: u32,
+    /// The counted open region notes ([`lil_schema::notes::open_count`]).
+    open_notes: u32,
+    /// A counted region note, open or resolved ([`lil_schema::notes::listed`]'s `counted`).
+    notes_any: bool,
     external: bool,
     working_doc: bool,
     /// JSON `{path, sha256, media_kind}`, `path` workspace-relative.
@@ -904,6 +909,12 @@ fn parse_manifest(rel: &WsPath, bytes: &[u8], last_write: i64) -> Option<Parsed>
             })
         })
         .collect();
+    // The notes module's own reading of which notes count (a run with no `status` is open
+    // there), each read building its lookup once, so this stays linear in the asset's notes.
+    let open_notes = lil_schema::notes::open_count(&manifest);
+    let notes_any = lil_schema::notes::listed(&manifest)
+        .iter()
+        .any(|n| n.get("counted") == Some(&Value::Bool(true)));
     let display = display_file(&manifest).map(|d| {
         serde_json::json!({
             "path": format!("{base}/{}", d.path),
@@ -990,6 +1001,8 @@ fn parse_manifest(rel: &WsPath, bytes: &[u8], last_write: i64) -> Option<Parsed>
             rating: marks.rating,
             label: marks.label.map(lil_schema::Label::as_str),
             runs_waiting: u32::try_from(runs_waiting).unwrap_or(u32::MAX),
+            open_notes: u32::try_from(open_notes).unwrap_or(u32::MAX),
+            notes_any,
             external: !view.external.is_empty(),
             working_doc: view.has_working_doc,
             display,
@@ -1125,9 +1138,10 @@ fn upsert_asset(tx: &Transaction<'_>, parsed: &Parsed) -> rusqlite::Result<()> {
             "INSERT INTO assets (project, asset_id, asset_type, status, version, approved_version,
                  manifest, creation_uuid, updated, needs_repair, rating, label, runs_waiting,
                  external, working_doc, display, last_change, manifest_project,
-                 manifest_asset_id, manifest_parses, folder_key, run_keys, versions)
+                 manifest_asset_id, manifest_parses, folder_key, run_keys, versions, open_notes,
+                 notes_any)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23)
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
              ON CONFLICT (project, asset_id) DO UPDATE SET
                  asset_type = excluded.asset_type, status = excluded.status,
                  version = excluded.version, approved_version = excluded.approved_version,
@@ -1140,7 +1154,8 @@ fn upsert_asset(tx: &Transaction<'_>, parsed: &Parsed) -> rusqlite::Result<()> {
                  manifest_asset_id = excluded.manifest_asset_id,
                  manifest_parses = excluded.manifest_parses, folder_key = excluded.folder_key,
                  run_keys = excluded.run_keys,
-                 versions = excluded.versions
+                 versions = excluded.versions, open_notes = excluded.open_notes,
+                 notes_any = excluded.notes_any
              RETURNING id",
         )?
         .query_row(
@@ -1168,6 +1183,8 @@ fn upsert_asset(tx: &Transaction<'_>, parsed: &Parsed) -> rusqlite::Result<()> {
                 folder_key(parsed),
                 fields.run_keys,
                 fields.versions,
+                i64::from(fields.open_notes),
+                i64::from(fields.notes_any),
             ],
             |r| r.get(0),
         )?;
@@ -1266,6 +1283,8 @@ fn repair_input(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetRow> {
         rating: 0,
         label: None,
         runs_waiting: 0,
+        open_notes: 0,
+        notes_any: false,
         external: false,
         working_doc: false,
         display: None,
