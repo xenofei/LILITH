@@ -11,6 +11,13 @@
 // - I3: `lil workspace use` elsewhere, then a lost connection (`lil core stop`; the session starts a
 //   new core): the hello names the old workspace and is refused. The banner says so in the core's words
 //   and offers "Use the default workspace", which gets the app back.
+// - The Asset browser's grid (plan 4c Task 14, APP-147, P4c-R15): in a project of its own, made
+//   through the core, an asset imported through the core (`asset.import`, a picture the test writes
+//   in its own temporary folder and removes) shows as a tile once the project is chosen in the top
+//   bar, and a status change made through a tool (`asset.request_signoff`) updates its badge with no
+//   reload (the list's rows are not reset). It logs the time from choosing the source to the first
+//   page shown, not gated (P4c-R23). It reads no workspace list and leaves the session's project as
+//   it found it.
 // Each test works from whichever workspace is current, so their order doesn't matter while both pass;
 // once one fails it can leave the app unavailable, and the other then fails too.
 import QtQuick
@@ -39,6 +46,34 @@ TestCase {
     }
 
     property var shell: null
+
+    // A small picture for the grid's import, grabbed and saved as a PNG.
+    Component {
+        id: pictureWindow
+        Window {
+            width: 64
+            height: 64
+            visible: true
+            Rectangle {
+                anchors.fill: parent
+                gradient: Gradient {
+                    GradientStop { position: 0; color: "#2f8f8a" }
+                    GradientStop { position: 1; color: "#e5c04b" }
+                }
+            }
+        }
+    }
+
+    // The browser's first frame showing a tile, and the source's choice: (frame time) => nothing.
+    property var onFrame: null
+    Connections {
+        id: frames
+        target: null
+        function onFrameSwapped() {
+            if (tc.onFrame)
+                tc.onFrame(BenchProbe.nowMs())
+        }
+    }
 
     function initTestCase() {
         verify(TestFiles.env("LIL_QML_REAL_CORE") !== "", "run by qml_real_core.rs, which sets LIL_QML_REAL_CORE")
@@ -152,5 +187,96 @@ TestCase {
         tryVerify(() => !banner.visible, 5000, "the banner goes: " + banner.text)
         verify(!Core.unavailable || !Core.unavailable.cause, "the cause is cleared: " + JSON.stringify(Core.unavailable))
         tryVerify(() => shell.topBar.movedReason === "", 15000, "nothing refused now: " + shell.topBar.movedReason)
+    }
+
+    // A tool or app call through CoreCall, as the panels make them; its answer, or the test fails.
+    function coreCall(name, args, app) {
+        let out = null
+        const h = {owner: tc, ok: r => { out = {ok: true, r: r} }, error: e => { out = {ok: false, e: e} },
+                   pending: p => { out = {ok: false, e: {pending: p}} }}
+        if (app)
+            CoreCall.appCall(Core, name, args, h)
+        else
+            CoreCall.call(Core, name, args, h)
+        tryVerify(() => out !== null, 30000, name + " answers")
+        verify(out.ok, name + " was refused: " + JSON.stringify(out.e))
+        return out.r
+    }
+
+    function test_the_grid_follows_the_real_core() { // spec: APP-147, APP-138, P4c-R15
+        connected()
+        const sw = shell.topBar.projectSwitcher
+        // The session's own project before (null when it has none), put back at the end.
+        const before = coreCall("app/set_context", {}, true)
+        const hadProject = before.project || null
+        const project = "grid_" + Date.now().toString(36)
+        coreCall("project.create", {project: project, name: "Grid check"})
+        // The picture, in a folder of the test's own.
+        const dir = TestFiles.newDir("grid-import")
+        const w = pictureWindow.createObject(tc)
+        waitForRendering(w.contentItem)
+        const png = dir + "/grid_probe.png"
+        verify(grabImage(w.contentItem).save(png), "the picture is written")
+        w.destroy()
+        const imported = coreCall("asset.import", {project: project, asset_id: "grid_probe", type: "image",
+                                                   files: [png], mode: "copy"})
+        verify(TestFiles.remove(png), "the picture is removed")
+        verify(imported.structured, "imported: " + JSON.stringify(imported))
+
+        // The browser in front, then the project chosen in the top bar: the source.
+        const dock = shell.docks.browser
+        dock.setAsCurrentTab()
+        tryVerify(() => dock.content && dock.content.visible && dock.content.shown, 10000, "the browser is in front")
+        const panel = dock.content
+        let chosenAt = -1
+        let shownAt = -1
+        let tile = null
+        const ref = () => panel.assets.rowOf("lil://" + Core.workspace.id + "/" + project + "/grid_probe")
+        const sourceWatch = () => {
+            if (panel.source === "project:" + project && chosenAt < 0)
+                chosenAt = BenchProbe.nowMs()
+        }
+        panel.sourceChanged.connect(sourceWatch)
+        frames.target = shell
+        onFrame = at => {
+            if (chosenAt < 0 || shownAt >= 0)
+                return
+            const row = ref()
+            const t = row >= 0 ? panel.grid.itemAtIndex(row) : null
+            if (t && t.shownReady) {
+                shownAt = at
+                tile = t
+            }
+        }
+        sw.choose(project)
+        tryVerify(() => shownAt >= 0, 30000, "the imported asset shows as a tile: " + panel.stateLine.text)
+        onFrame = null
+        frames.target = null
+        panel.sourceChanged.disconnect(sourceWatch)
+        console.log("real core: the browser's first page shown " + (shownAt - chosenAt).toFixed(1)
+                    + " ms after the source was chosen (not gated), " + panel.grid.count + " tile(s)")
+        compare(panel.grid.count, 1)
+        const statusBefore = tile.status
+        verify(statusBefore !== "in_review", "not in review yet: " + statusBefore)
+
+        // A status change through a tool: the badge follows, the rows are not reset.
+        let resets = 0
+        const counted = () => { ++resets }
+        panel.assets.modelReset.connect(counted)
+        coreCall("asset.request_signoff", {project: project, asset_id: "grid_probe"})
+        tryVerify(() => {
+            const row = ref()
+            const t = row >= 0 ? panel.grid.itemAtIndex(row) : null
+            return t && t.status === "in_review" && find(t, i => i.objectName === "statusBadge").text === "in review"
+        }, 15000, "the badge says in review")
+        panel.assets.modelReset.disconnect(counted)
+        compare(resets, 0, "updated in place, no reload")
+
+        // The session's project as it was.
+        const restored = coreCall("app/set_context", {project: hadProject}, true)
+        Core.noteProject(restored.project || "")
+        sw.readEffective()
+        compare(restored.project || null, hadProject)
+        shell.docks.home.setAsCurrentTab()
     }
 }

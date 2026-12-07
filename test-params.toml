@@ -55,3 +55,4 @@ cold_start_ms = 2000
 # deploy_runs_off_path (tools/deploy/check-deploy.ps1): the deploy folder's size in MiB, the folder
 # measured at plan 4a Task 29's head (371.9 MiB, every file of build/dev/deploy) plus 10 %, rounded up.
 deploy_folder_mib = 409.1
+asset_browser_first_page_10000_ms = 90

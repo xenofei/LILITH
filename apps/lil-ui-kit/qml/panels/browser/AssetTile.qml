@@ -1,0 +1,292 @@
+// One tile per asset (APP-147), as OD-16 chose: the picture with its badges on it, the status top
+// left, the approved version bottom left, the counters top right (rounds waiting for review, open
+// notes), the marks bottom right (a working document, a linked outside file, stale, blocked, needs
+// repair) beside the stack button of a tile with rounds waiting; the name under the picture, and
+// under it the rating and the label. A deprecated asset is dimmed; an Inbox item says "untrusted"
+// where an asset shows its status, and has no version.
+//
+// It is AssetGrid's delegate: its data are the AssetListModel roles it declares (required
+// properties, so only those are read), and the grid gives it its size, its selection and the
+// keyboard focus. It is light on purpose (the first-page budget, P4c-R23): one badge says the
+// status or "untrusted"; the counters and the marks are made only for what the row has (a Repeater
+// over the ones it shows), the version and the rating only when there is one (Loaders); and the
+// hover tooltip is the grid's, one for every tile.
+//
+// Every name and tag is plain text (Review Focus 3): the name goes through Core.shownText (control
+// and direction characters shown as markers, cut at 200 characters), elided on one line.
+//
+// Role Row (the grid is one tab stop, APP-156), named "<name>, <status>, version <v>"; the status
+// log's `by` is its description, as it is the tooltip's last line.
+import QtQuick
+import Lilith.Core
+import Lilith.UiKit
+
+Item {
+    id: tile
+
+    // A mark on the picture: one glyph in a small round plate, named for a screen reader.
+    component TileMark: Rectangle {
+        property string glyph
+        property string name
+        property color tone: Theme.text
+        width: 16
+        height: 16
+        radius: 8
+        color: Theme.bg
+        border.width: 1
+        border.color: tone
+        Accessible.role: Accessible.StaticText
+        Accessible.name: name
+        Text {
+            anchors.centerIn: parent
+            text: parent.glyph
+            textFormat: Text.PlainText
+            color: parent.tone
+            font.pixelSize: Theme.fontSize - 3
+            font.bold: true
+        }
+    }
+
+    required property int index
+    required property string ref
+    required property string asset_id
+    required property string name
+    required property string status
+    required property string approved_version
+    required property real runs_waiting
+    required property real open_notes
+    required property bool working_doc
+    required property bool external
+    required property bool needs_repair
+    required property real rating
+    required property string label
+    required property bool deprecated
+    required property bool untrusted
+    required property string last_change_by
+    required property string display_path
+    required property var thumb
+
+    // The grid this tile is in (GridView.view, kept for the bindings below).
+    readonly property var grid: GridView.view
+    // The picture's side in pixels: a thumbnail tier (Theme.tileSizes).
+    readonly property int tilePx: grid ? grid.tilePx : 96
+    readonly property bool selected: !!grid && grid.selectionRevision >= 0 && grid.isSelected(ref)
+    readonly property bool current: GridView.isCurrentItem
+    readonly property bool expanded: !!grid && grid.expandedRef !== "" && grid.expandedRef === ref
+
+    // What is shown, as shown.
+    readonly property string shownName: Core.shownText(name !== "" ? name : asset_id, 200)
+    readonly property string shownStatus: status.replace(/_/g, " ")
+    readonly property bool stale: status === "stale"
+    readonly property bool blocked: status === "blocked"
+    // The counters and the marks it shows: [{id (the item's objectName), text, name, kind or tone}].
+    readonly property var counters: {
+        const c = []
+        if (runs_waiting > 0)
+            c.push({id: "runsBadge", text: String(runs_waiting), kind: "warning",
+                    name: runs_waiting === 1 ? "1 round waiting" : runs_waiting + " rounds waiting"})
+        if (open_notes > 0)
+            c.push({id: "notesBadge", text: String(open_notes), kind: "info",
+                    name: open_notes === 1 ? "1 open note" : open_notes + " open notes"})
+        return c
+    }
+    readonly property var marks: {
+        const m = []
+        if (working_doc)
+            m.push({id: "markWorkingDoc", text: "¶", name: "has a working document", tone: Theme.text})
+        if (external)
+            m.push({id: "markExternal", text: "↗", name: "links an outside file", tone: Theme.text})
+        if (stale)
+            m.push({id: "markStale", text: "↻", name: "stale", tone: Theme.warning})
+        if (blocked)
+            m.push({id: "markBlocked", text: "⊘", name: "blocked", tone: Theme.danger})
+        if (needs_repair)
+            m.push({id: "markRepair", text: "!", name: "needs repair", tone: Theme.danger})
+        // Opens and closes the stack of the latest round's takes; the grid takes the click (and
+        // Return), so the grid stays one tab stop.
+        if (runs_waiting > 0)
+            m.push({id: "stackButton", text: expanded ? "▼" : "▶", name: expanded ? "Hide the takes" : "Show the takes",
+                    tone: Theme.accent})
+        return m
+    }
+    // The name and the badges are drawn (the first-page bench waits for this on every tile in view).
+    readonly property bool shownReady: nameText.text !== "" && statusBadge.visible
+
+    // The stack button's place in the tile, for the grid's clicks (null when it has none).
+    function stackButtonRect() {
+        let b = null
+        for (let i = 0; i < marksRow.children.length; ++i) {
+            if (marksRow.children[i].objectName === "stackButton")
+                b = marksRow.children[i]
+        }
+        if (!b || !b.visible)
+            return null
+        const p = b.mapToItem(tile, 0, 0)
+        return Qt.rect(p.x, p.y, b.width, b.height)
+    }
+
+    width: grid ? grid.cellWidth : tilePx + 2 * Theme.spacing
+    height: grid ? grid.cellHeight : tilePx + 60
+    opacity: deprecated ? 0.45 : 1
+
+    Accessible.role: Accessible.Row
+    Accessible.name: untrusted ? shownName + ", untrusted Inbox item"
+                               : shownName + ", " + shownStatus
+                                 + (approved_version !== "" ? ", version " + approved_version : "")
+                                 + (deprecated ? ", deprecated" : "")
+    Accessible.description: last_change_by !== "" ? "Status set by " + last_change_by : ""
+    Accessible.selected: selected
+
+    // A click selects (Ctrl adds or removes, Shift selects a range); on the stack button it opens or
+    // closes the stack. The grid does the work.
+    TapHandler {
+        onTapped: (eventPoint, button) => {
+            if (tile.grid)
+                tile.grid.tileTapped(tile.index, eventPoint.position, point.modifiers)
+        }
+    }
+
+    Rectangle {
+        id: frame
+        objectName: "picture"
+        x: Theme.spacing
+        y: Theme.spacing
+        width: tile.tilePx
+        height: tile.tilePx
+        radius: Theme.radius
+        color: Theme.surfaceRaised
+
+        ThumbImage {
+            anchors.fill: parent
+            path: tile.display_path
+            thumb: tile.thumb
+            tier: tile.tilePx
+        }
+
+        // The status, or "untrusted" on an Inbox item (which has none).
+        LBadge {
+            id: statusBadge
+            objectName: tile.untrusted ? "untrustedBadge" : "statusBadge"
+            x: 4
+            y: 4
+            width: Math.min(implicitWidth, frame.width - 8)
+            text: tile.untrusted ? "untrusted" : tile.shownStatus
+            kind: tile.untrusted ? "warning"
+                : tile.status === "approved" || tile.status === "exported" || tile.status === "released" ? "ok"
+                : tile.status === "blocked" ? "danger"
+                : tile.status === "stale" || tile.status === "in_review" ? "warning" : "info"
+        }
+
+        // The counters: rounds waiting for review and open notes.
+        Row {
+            anchors.top: parent.top
+            anchors.right: parent.right
+            anchors.margins: 4
+            spacing: 2
+            Repeater {
+                model: tile.counters
+                delegate: LBadge {
+                    required property var modelData
+                    objectName: modelData.id
+                    text: modelData.text
+                    name: modelData.name
+                    kind: modelData.kind
+                }
+            }
+        }
+
+        Loader {
+            x: 4
+            y: frame.height - height - 4
+            active: tile.approved_version !== "" && !tile.untrusted
+            sourceComponent: LBadge {
+                objectName: "versionBadge"
+                text: "v" + tile.approved_version
+                name: "version " + tile.approved_version
+                kind: "ok"
+            }
+        }
+
+        // The marks, and the stack button of a tile with rounds waiting.
+        Row {
+            id: marksRow
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.margins: 4
+            spacing: 2
+            Repeater {
+                model: tile.marks
+                delegate: TileMark {
+                    required property var modelData
+                    objectName: modelData.id
+                    glyph: modelData.text
+                    name: modelData.name
+                    tone: modelData.tone
+                }
+            }
+        }
+    }
+
+    // The selection and, on the current tile while the grid has the keyboard, the focus ring.
+    Rectangle {
+        objectName: "selectionRing"
+        x: frame.x - 3
+        y: frame.y - 3
+        width: frame.width + 6
+        height: frame.height + 6
+        radius: Theme.radius + 2
+        color: "transparent"
+        visible: tile.selected || (tile.current && !!tile.grid && tile.grid.activeFocus)
+        border.width: Theme.focusWidth
+        border.color: tile.current && !!tile.grid && tile.grid.activeFocus ? Theme.focus : Theme.accent
+    }
+
+    Text {
+        id: nameText
+        objectName: "nameText"
+        x: frame.x
+        y: frame.y + frame.height + 3
+        width: frame.width
+        text: tile.shownName
+        textFormat: Text.PlainText
+        elide: Text.ElideRight
+        maximumLineCount: 1
+        wrapMode: Text.NoWrap
+        color: Theme.text
+        font.pixelSize: Theme.fontSize
+    }
+
+    // The rating and the label, under the name.
+    Loader {
+        x: frame.x
+        y: nameText.y + nameText.height + 1
+        active: tile.rating > 0 || tile.label !== ""
+        sourceComponent: Row {
+            spacing: 4
+            Rectangle {
+                objectName: "labelDot"
+                anchors.verticalCenter: parent.verticalCenter
+                visible: tile.label !== ""
+                width: 9
+                height: 9
+                radius: 4.5
+                color: tile.label === "red" ? Theme.labelRed : tile.label === "yellow" ? Theme.labelYellow
+                     : tile.label === "green" ? Theme.labelGreen : tile.label === "blue" ? Theme.labelBlue
+                     : tile.label === "purple" ? Theme.labelPurple : Theme.textMuted
+                Accessible.role: Accessible.StaticText
+                Accessible.name: "label " + tile.label
+            }
+            Text {
+                objectName: "ratingStars"
+                visible: tile.rating > 0
+                readonly property int stars: Math.max(0, Math.min(5, Math.round(tile.rating)))
+                text: "★★★★★".slice(0, stars) + "☆☆☆☆☆".slice(stars)
+                textFormat: Text.PlainText
+                color: Theme.warning
+                font.pixelSize: Theme.fontSize - 2
+                Accessible.role: Accessible.StaticText
+                Accessible.name: "rated " + stars + " of 5"
+            }
+        }
+    }
+}

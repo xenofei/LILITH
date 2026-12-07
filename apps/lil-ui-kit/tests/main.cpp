@@ -279,6 +279,9 @@ public:
 
     Q_INVOKABLE bool mkpath(const QString &path) const { return QDir().mkpath(path); }
 
+    // Removes a file the test wrote (tst_real_core's imported picture); true when it is gone.
+    Q_INVOKABLE bool remove(const QString &path) const { return QFile::remove(path) || !QFile::exists(path); }
+
     // How many network requests the QML engine has made so far.
     Q_INVOKABLE int networkRequests() const { return s_networkRequests; }
 

@@ -69,6 +69,10 @@ function usageRow(period, fields) {
 
 // What the scene answers: every panel's first reads, `over` replacing a part.
 //   jobs, lanes        the live jobs and the lanes `jobs.list` answers over (FakeCore.jobsListAnswer)
+//   browserAssets      the Asset browser's assets: its `assets.query` reads (those naming
+//                      `deprecated`) are answered over them, paged as the core pages them
+//                      (FakeCore.assetsQueryAnswer); null answers every `assets.query` with `assets`
+//   thumbFile          a PNG: every `app/thumbs.request` is answered ready with it ("" leaves them open)
 //   pending, history   `app/confirmations.list` by state
 //   desktop            `desktop.get`'s DesktopSettings
 //   usageRows          (args) => rows for a `usage.summary` call
@@ -88,7 +92,9 @@ function scene(over) {
         desktop: Shapes.desktopSettings(),
         usageRows: () => [],
         snapshot: hardwareSnapshot(),
-        engines: [comfy()]
+        engines: [comfy()],
+        browserAssets: null,
+        thumbFile: ""
     }, over || {})
 }
 
@@ -111,7 +117,18 @@ function outcome(core, c, s) {
     case "project.status":
         return s.status
     case "assets.query":
+        if (s.browserAssets && c.args.deprecated !== undefined)
+            return core.assetsQueryAnswer(c.args, s.browserAssets)
         return Shapes.assetsPage(s.assets)
+    case "app/thumbs.request": {
+        if (!s.thumbFile)
+            return null
+        // As FakeCore.answerThumbs answers a ready thumbnail.
+        const px = c.args.large_px || Math.min(2048, Math.round(c.args.tier * (c.args.scale || 1)))
+        return {status: "ok", thumbs: (c.args.items || []).map(i => ({
+            path: i.path, sha256: i.sha256 || null, media_kind: "image", renderer: "image@1", state: "ready",
+            px: px, file: s.thumbFile}))}
+    }
     case "workspaces.list":
         return tool({workspaces: Shapes.workspaceRows()})
     case "usage.summary":

@@ -1,17 +1,360 @@
-// The Asset browser panel's placeholder; Task 14 replaces this file with the panel. It declares what
-// the shell passes it (DockedPanel and ShellWindow.createDock), as the panel will: each with a
-// literal default or none, never a binding and never `required` (a required one isn't initialised,
-// and the panel fails to load). `selection` arrives after Component.onCompleted, before `shown` turns
-// true.
+// The Asset browser (APP-147, APP-157, APP-138; Appendix J "Asset browser"), first half: the toolbar
+// (search, sort, the thumbnail size, the view keys) over a grid of the current project's assets,
+// the project being the only browser source until Task 15 adds the others. The current project is
+// the top bar's (the shell's project switcher: what a call naming no project uses), else
+// `core.project`.
+//
+// Reads start when the panel is first shown (P4c-R18: `shown` latches then), never before: until
+// then its AssetListModel has no core, so nothing is asked and no topic is followed; its AssetDetail
+// is active only while a stack is open or quick look shows, so a panel not in use holds no `asset:`
+// subscription. The list follows the core's events itself (P4c-R15).
+//
+// States, in words: loading ("Reading the assets…"), empty ("Nothing here yet.", or with filters
+// "Nothing here matches the filters."), a read that failed with nothing to show (the core's message,
+// and "Try again"), and stale rows (a line over the grid). With no workspace or no project it says
+// so.
+//
+// Keys: the panel's root is a ScopeKeys (P4c-R16, scope "browser_review"), so the browser and Review
+// scope's keys reach it only through the focus chain, never while the search field has the focus.
+// This task handles `view.quick_look` (Space held: QuickLook shows the active item, and closes on
+// `released`); Task 16 adds the others to `onAction`. The grid's own keys are AssetGrid's.
+//
+// Selection: the panel writes the shell's Selection (`refs` in the list's order, `rows`, `active`,
+// `source`, then `selectionChanged()`) whenever the grid's selection changes. Open requests reach it
+// through the shell's `openPanelOn` (`content[method](arg, focus)`):
+//   showAsset(ref, focus)     selects the asset and scrolls it into view when the source lists it;
+//                             otherwise sets Selection.active (the Inspector shows it) and leaves
+//                             the grid as it is. Before the list has loaded it waits for it.
+//   setFilter({field, value}, focus)
+//                             `field` is an assets.query argument: `project` (the current project
+//                             does nothing; another is ignored and logged until Task 15's sources),
+//                             or `status`, `type`, `tags`, `rating_min`, `label`, `flag`, which
+//                             replace that filter on the current source.
+// With `focus` the grid takes the keyboard.
+//
+// What the shell passes (DockedPanel, ShellWindow.createDock) is declared with a literal default or
+// none, never a binding, and only `core` and `title` are required (setSource's initial properties).
 import QtQuick
+import Lilith.Core
 import Lilith.UiKit
 
-PlaceholderPanel {
-    // The app's state folder (Panels.js wantsStateDir).
+ScopeKeys {
+    id: root
+
+    required property var core
+    required property string title
+    // The app's state folder (Panels.js wantsStateDir); browser.json is Task 15's.
     property string stateDir
-    // True from the first time the panel is on the screen (visible in front of its tabs, in a shown
-    // window), then for good (P4c-R18): the panel's reads start then.
+    // True from the first time the panel is on the screen, then for good (P4c-R18).
     property bool shown
-    // The shell's one Selection.
+    // The shell's one Selection, set after Component.onCompleted (null in a panel test without one).
     property Selection selection: null
+    // The shell (its project switcher), or null.
+    property var shell: null
+
+    // The thumbnail size of the source (browser.json's tile_px from Task 15): a tier.
+    property int tilePx: 160
+    // The source's filters (assets.query arguments; `text` is the search field's) and sort.
+    property var filters: ({})
+    property int sortIndex: 0
+    // "quality" or "speed": the Loupe and quick look setting (P4c-R27; browser.json from Task 15).
+    property string loupe: "quality"
+
+    readonly property alias toolbar: toolbar
+    readonly property alias grid: grid
+    readonly property alias quickLook: quickLook
+    readonly property Item takeStack: grid.takeStack
+    readonly property alias assets: assets
+    readonly property alias detail: detail
+    readonly property alias stateLine: stateLine
+    readonly property alias staleLine: staleLine
+
+    readonly property bool connected: !!core && core.connection === "ready"
+    readonly property bool hasWorkspace: !!core && !!core.workspace
+    readonly property string currentProject: {
+        const sw = shell && shell.topBar ? shell.topBar.projectSwitcher : null
+        if (sw && sw.current !== "")
+            return sw.current
+        return core && core.project ? String(core.project) : ""
+    }
+    // The browser source (Selection.source and AssetListModel.source): the current project.
+    readonly property string source: currentProject !== "" ? "project:" + currentProject : ""
+    readonly property var _searchless: {
+        const f = Object.assign({}, filters)
+        delete f.text
+        return f
+    }
+    // The ref quick look shows, or "".
+    property string quickLookRef
+    // A showAsset waiting for the list to load.
+    property string _pendingShow
+    property bool _pendingFocus: false
+
+    scope: "browser_review"
+    bindings: JSON.parse(ShellState.shortcuts())
+
+    Accessible.role: Accessible.Pane
+    Accessible.name: title
+
+    onAction: name => {
+        if (name === "view.quick_look")
+            showQuickLook()
+    }
+    onReleased: name => {
+        if (name === "view.quick_look")
+            quickLookRef = ""
+    }
+
+    // ---- open requests ------------------------------------------------------------------------
+
+    function showAsset(ref, focus) {
+        const asked = String(ref || "")
+        if (focus)
+            grid.forceActiveFocus()
+        if (source === "" || !assets.loaded || assets.source !== source) {
+            _pendingShow = asked
+            _pendingFocus = !!focus
+            if (source === "")
+                showUnlisted()
+            return
+        }
+        _pendingShow = ""
+        const row = assets.rowOf(asked)
+        if (row >= 0) {
+            grid.selectRow(row, "only")
+        } else {
+            _pendingShow = asked
+            showUnlisted()
+        }
+    }
+
+    // A showAsset whose asset the source doesn't list: the Inspector shows it, the grid stays.
+    function showUnlisted() {
+        const ref = _pendingShow
+        _pendingShow = ""
+        if (!selection || ref === "")
+            return
+        selection.active = ref
+        selection.selectionChanged()
+    }
+
+    function setFilter(arg, focus) {
+        const field = arg && arg.field !== undefined ? String(arg.field) : ""
+        const value = arg ? arg.value : undefined
+        if (field === "project") {
+            if (String(value) !== currentProject)
+                console.log("Asset browser: a filter on another project (" + Core.shownText(String(value), 60)
+                            + ") is ignored; the browser shows the current project only.")
+        } else if (["status", "type", "tags", "rating_min", "label", "flag"].indexOf(field) >= 0
+                   && value !== undefined && value !== null) {
+            const next = Object.assign({}, filters)
+            next[field] = field === "rating_min" ? Number(value)
+                        : field === "tags" || field === "label" || field === "flag" ? [String(value)]
+                        : String(value)
+            setFilters(next)
+        } else {
+            console.log("Asset browser: a filter on \"" + Core.shownText(field, 40) + "\" is ignored.")
+        }
+        if (focus)
+            grid.forceActiveFocus()
+    }
+
+    function setFilters(next) {
+        grid.startFresh()
+        filters = next
+    }
+
+    function removeFilter(field) {
+        const next = Object.assign({}, filters)
+        delete next[field]
+        setFilters(next)
+    }
+
+    // ---- quick look ---------------------------------------------------------------------------
+
+    function showQuickLook() {
+        const active = selection ? selection.active : ""
+        const ref = active !== "" && assets.rowOf(active) >= 0 ? active
+                  : grid.currentRef !== "" ? grid.currentRef : grid.selectedRefs()[0] || ""
+        if (ref === "" || assets.rowOf(ref) < 0)
+            return
+        quickLookRef = ref
+    }
+
+    // ---- the selection ------------------------------------------------------------------------
+
+    function writeSelection() {
+        if (!selection)
+            return
+        const refs = grid.selectedRefs()
+        selection.refs = refs
+        selection.rows = refs.map(r => assets.get(assets.rowOf(r)))
+        selection.active = grid.currentRef !== "" && grid.isSelected(grid.currentRef) ? grid.currentRef
+                         : refs.length > 0 ? refs[0] : ""
+        selection.source = source
+        selection.selectionChanged()
+    }
+
+    onSourceChanged: {
+        grid.startFresh()
+        quickLookRef = ""
+    }
+    onFiltersChanged: quickLookRef = ""
+
+    AssetListModel {
+        id: assets
+        // No core until first shown: nothing is read and no topic followed before (P4c-R18).
+        core: root.shown ? root.core : null
+        source: root.source
+        filtersJson: JSON.stringify(root.filters)
+        sortJson: JSON.stringify(toolbar.sorts[root.sortIndex].sort)
+        anchorRef: grid.currentRef
+        onLoadedChanged: {
+            if (loaded && root._pendingShow !== "")
+                root.showAsset(root._pendingShow, root._pendingFocus)
+        }
+    }
+
+    // The one AssetDetail of the panel (APP-147): the expanded stack's asset, else quick look's.
+    AssetDetail {
+        id: detail
+        core: root.shown ? root.core : null
+        assetRef: grid.expandedRef !== "" ? grid.expandedRef
+                : root.quickLookRef !== "" && root.source !== "inbox" ? root.quickLookRef : ""
+        active: assetRef !== ""
+    }
+
+    Rectangle {
+        anchors.fill: parent
+        color: Theme.surface
+    }
+
+    BrowserToolbar {
+        id: toolbar
+        objectName: "browserToolbar"
+        anchors.left: parent.left
+        anchors.right: parent.right
+        tilePx: root.tilePx
+        sortIndex: root.sortIndex
+        filters: root._searchless
+        onSearchEdited: searchWait.restart()
+        onSortChosen: sort => {
+            grid.startFresh()
+            root.sortIndex = Math.max(0, toolbar.sorts.findIndex(s => s.sort === sort))
+        }
+        onTileSizeChosen: px => root.tilePx = px
+        onFilterRemoved: field => root.removeFilter(field)
+    }
+
+    // The search waits for a pause in the typing.
+    Timer {
+        id: searchWait
+        interval: 300
+        onTriggered: {
+            const text = toolbar.searchField.text.trim()
+            if ((root.filters.text || "") === text)
+                return
+            const next = Object.assign({}, root.filters)
+            if (text === "")
+                delete next.text
+            else
+                next.text = text
+            root.setFilters(next)
+        }
+    }
+
+    // Rows are shown that may be out of date.
+    Rectangle {
+        id: staleLine
+        objectName: "staleLine"
+        anchors.top: toolbar.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        height: visible ? staleText.implicitHeight + Theme.spacing : 0
+        visible: assets.stale && grid.count > 0
+        color: Theme.surfaceRaised
+
+        Text {
+            id: staleText
+            anchors.verticalCenter: parent.verticalCenter
+            x: Theme.spacing
+            width: parent.width - 2 * Theme.spacing
+            text: !root.connected ? "Not connected to the core: these assets may be out of date."
+                : assets.error ? "The list couldn't be read again, so it may be out of date: "
+                                 + Core.shownText(String(assets.error.message || assets.error.code || ""), 200)
+                : "These assets may be out of date; they are being read again."
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            color: Theme.warning
+            font.pixelSize: Theme.fontSize
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
+        }
+    }
+
+    AssetGrid {
+        id: grid
+        objectName: "assetGrid"
+        anchors.top: staleLine.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.margins: Theme.spacing / 2
+        focus: true
+        model: assets
+        detail: detail
+        tilePx: root.tilePx
+        onSelectionEdited: root.writeSelection()
+    }
+
+    // Loading, empty, a failed read with nothing to show, no workspace or no project.
+    Column {
+        anchors.centerIn: grid
+        width: Math.min(grid.width - 2 * Theme.spacing, 420)
+        spacing: Theme.spacing
+        visible: stateLine.text !== ""
+
+        Text {
+            id: stateLine
+            objectName: "browserState"
+            width: parent.width
+            text: {
+                if (!root.core || (root.connected && !root.hasWorkspace))
+                    return "Open a workspace to browse its assets."
+                if (root.source === "")
+                    return "Choose a project in the top bar to see its assets."
+                if (!root.shown || grid.count > 0)
+                    return ""
+                if (assets.error)
+                    return "The assets couldn't be read: " + Core.shownText(String(assets.error.message || assets.error.code || ""), 300)
+                if (!assets.loaded)
+                    return root.connected ? "Reading the assets…" : "Waiting for the core…"
+                return Object.keys(root.filters).length > 0 ? "Nothing here matches the filters." : "Nothing here yet."
+            }
+            textFormat: Text.PlainText
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.Wrap
+            color: assets.error && grid.count === 0 ? Theme.danger : Theme.textMuted
+            font.pixelSize: Theme.fontSize + 1
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
+        }
+
+        LButton {
+            objectName: "browserTryAgain"
+            anchors.horizontalCenter: parent.horizontalCenter
+            visible: !!assets.error && grid.count === 0 && root.source !== ""
+            text: "Try again"
+            onClicked: assets.reload()
+        }
+    }
+
+    QuickLook {
+        id: quickLook
+        objectName: "quickLook"
+        anchors.fill: grid
+        detail: root.source !== "inbox" ? detail : null
+        loupe: root.loupe
+        row: root.quickLookRef !== "" && assets.rowOf(root.quickLookRef) >= 0 ? assets.get(assets.rowOf(root.quickLookRef)) : null
+    }
 }
