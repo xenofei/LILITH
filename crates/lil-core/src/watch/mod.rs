@@ -511,6 +511,19 @@ impl Watcher {
         report
     }
 
+    /// Re-checks the index's parked paths and decides what the re-check found, as after a
+    /// batch; the workspace's background tick calls it while any path is parked, so a hold
+    /// that ends is caught without another file event (audit M-1). Nothing while git works:
+    /// the post-git rescan reads everything.
+    pub async fn retry_parked(&self) {
+        let s = &self.shared;
+        let _apply = s.apply.lock().await;
+        if s.git_busy_now() {
+            return;
+        }
+        s.retry_parked().await;
+    }
+
     /// Decides what the files the index's verification found different are (CORE-010: the
     /// index reports, the watcher decides): their observed hash goes through `decide`.
     pub async fn mismatches(&self, found: Vec<Mismatch>) {
@@ -928,6 +941,18 @@ impl Shared {
                 }
             }
         }
+        self.retry_parked().await;
+        if let Some(actor) = actor {
+            for path in &paths {
+                self.claim(path, actor).await;
+            }
+        }
+    }
+
+    /// Re-checks the index's parked paths ([`Index::retry_parked`]) and decides what the
+    /// re-check found, as for a batch: after each batch, and from the workspace's background
+    /// tick while any path is parked ([`Watcher::retry_parked`]).
+    async fn retry_parked(self: &Arc<Self>) {
         match self.index.retry_parked().await {
             Ok(report) => {
                 let decided = self.decide_report(&report, &[]).await;
@@ -939,11 +964,6 @@ impl Shared {
                 lock(&self.parked_actors).retain(|key, _| still.contains(key));
             }
             Err(e) => tracing::warn!(error = %e, "parked paths couldn't be re-checked"),
-        }
-        if let Some(actor) = actor {
-            for path in &paths {
-                self.claim(path, actor).await;
-            }
         }
     }
 

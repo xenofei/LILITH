@@ -1009,6 +1009,34 @@ async fn a_manifest_the_index_cannot_reread_stays_parked() {
     assert_eq!(report.parked, [p(HELD)], "{report:?}");
 }
 
+/// Audit M-1: the workspace's background tick re-checks parked paths, so a manifest held at
+/// the write is parsed once the hold ends with no further file event, no watcher and no full
+/// reconcile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-079, CORE-180
+async fn the_background_tick_retries_a_parked_manifest() {
+    let fx = fx();
+    let (index, probe, _) = held_after_a_write(&fx).await;
+    probe.set(|b| {
+        b.locked.clear();
+    });
+    let shut = Arc::new(AtomicBool::new(false));
+    lil_core::workspace::spawn_index_ticks(&index, None, shut.clone(), fx.root.clone());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let row = index.asset("p", "held").await.unwrap().unwrap();
+        if row.open_notes == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the tick never re-read the parked manifest: {row:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(ids_of(&index, open_notes_query()).await, ["p/held"]);
+    shut.store(true, Ordering::SeqCst);
+}
+
 /// A manifest the store wrote that is read but doesn't parse is told apart from one that can't
 /// be read: it isn't parked, its files row takes the new bytes, and the asset keeps its last
 /// indexed values, marked as needing repair.
