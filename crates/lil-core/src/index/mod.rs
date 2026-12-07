@@ -59,7 +59,8 @@ pub use query::{
 /// 5 since plan 4c (each asset's counted open region notes and whether it has a counted note,
 /// CORE-180). An index of another version is removed and rebuilt, never migrated in place (the
 /// note columns can only be filled from the manifests, P4c-R34), so a core of either schema
-/// never writes into the other's file.
+/// never writes into the other's file. A change to what `lil_schema::notes` counts raises it too:
+/// the counts are stored, not derived at query time.
 pub const INDEX_SCHEMA_VERSION: i64 = 5;
 
 /// Paths parked after an unstable or locked read, at most (beyond that, the next rescan picks

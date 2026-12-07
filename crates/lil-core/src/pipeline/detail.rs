@@ -3,11 +3,12 @@
 //!
 //! - `AssetSummary` is `{ref, project, asset_id, type, status, version, approved_version,
 //!   updated, needs_repair, tags, rating, label, runs_waiting, open_notes, external, working_doc,
-//!   display, last_change, repair}`; `updated` is the RFC 3339 UTC last write of the manifest as last
-//!   indexed. `ref` names the approved version (`lil://<ws>/<project>/<asset_id>@<version>`),
+//!   display, last_change, repair}`; `updated` is the RFC 3339 UTC last write of the manifest as
+//!   last indexed. `ref` names the approved version (`lil://<ws>/<project>/<asset_id>@<version>`),
 //!   or the asset without a version when none is approved. The marks and tile fields come from
 //!   the index (Appendix H "`assets.query`"; APP-147, P4b-R30): `runs_waiting` counts the open
-//!   runs, `open_notes` the counted open region notes (CORE-180, P4c-R6), `display` is `{path, sha256, media_kind}` with a workspace-relative `path`,
+//!   runs, `open_notes` the counted open region notes (CORE-180, P4c-R6), `display` is
+//!   `{path, sha256, media_kind}` with a workspace-relative `path`,
 //!   `last_change` is the newest status-log entry's `{to, by, utc}`, and `repair` is
 //!   `{kind, from?, to?, other?}`.
 //! - `AssetDetail` adds `versions` (from `Store::versions`, with `legacy`, each ref carrying

@@ -421,6 +421,10 @@ pub fn counted(m: &Manifest, note: &Note) -> bool {
 }
 
 /// The counted open notes of `m`: `AssetSummary.open_notes` and the tools' `open_notes`.
+///
+/// The core's index stores this and [`any_counted`] per asset. A change to what counts (which
+/// notes are open, which places count) must raise `INDEX_SCHEMA_VERSION` in `lil-core`, or an
+/// index built before the change keeps the old counts for every manifest not written since.
 pub fn open_count(m: &Manifest) -> usize {
     let places = Places::of(&m.view());
     notes(m)

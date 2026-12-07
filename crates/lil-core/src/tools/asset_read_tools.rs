@@ -18,7 +18,8 @@
 //! refs, resolved through the redirects (`collection.unknown` for an id no entry has; the
 //! quick collection is known before its first save). [`rule_query`] validates a saved search's
 //! rule as this filter set. With `facets: true` the
-//! result has `facets: {status, type, tags, rating, label, flag, notes}` and, beside it, `tags_more`
+//! result has `facets: {status, type, tags, rating, label, flag, notes}` and, beside it,
+//! `tags_more`
 //! (PR #89 audit, L3). `asset.get`'s omitted `project` is the call's resolved project
 //! (`CallCtx::project`: the session's active project, else the workspace's hint, else
 //! `sketchbook`).
