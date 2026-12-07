@@ -46,6 +46,8 @@ QtObject {
     // tiles in a grid.
     readonly property var tileSizes: [96, 160, 256, 384, 512]
     readonly property int tileGap: 8
+    // The width of a panel's side column (the Asset browser's sources and facets).
+    readonly property int sideColumnWidth: 240
 
     // The application palette built from the tokens (LilShim.applyPalette): what Qt and
     // KDDockWidgets colour from the system palette follows the theme.

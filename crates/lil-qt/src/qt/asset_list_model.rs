@@ -29,9 +29,10 @@
 //! - **Roles:** [`ROLES`]: every one a string, a number, a bool or (`tags`) a list of strings;
 //!   `thumb` is the thumbnail value of `Thumbs.request` (`thumb_client::want_variant`), a map,
 //!   never null.
-//! - Changing `core`, `source`, `filtersJson` or `sortJson` lists anew, on the next turn of the
-//!   event loop (once for several changes): the rows go at once, a load under way is dropped, and
-//!   the first page is asked. A reload (`reload()`, events, a resync) keeps the rows: its pages
+//! - Changing `core`, `source`, `filtersJson` or `sortJson` lists anew: at the change the rows go
+//!   and every request out is dropped (an answer to one is never listed under the new
+//!   properties), and on the next turn of the event loop (once for several changes) the first
+//!   page is asked. A reload (`reload()`, events, a resync) keeps the rows: its pages
 //!   are read aside and swapped in as one reset (`crate::asset_list`, "Loads"); `reload()` during
 //!   a load under way is remembered and starts after it.
 //! - **Events.** It follows `workspace`, and `inbox` for the Inbox source, through `core`, before
@@ -418,6 +419,9 @@ impl qobject::AssetListModel {
     }
 
     fn queue_query(mut self: Pin<&mut Self>) {
+        // The old list goes at once, with what it asked: an answer to it that came before the
+        // restart would otherwise list its rows under the new source, filters or sort.
+        self.as_mut().drop_list();
         if self.query_queued {
             return;
         }
@@ -427,6 +431,21 @@ impl qobject::AssetListModel {
             model.as_mut().rust_mut().query_queued = false;
             model.restart();
         });
+    }
+
+    /// Drops the list and its requests out: no rows, nothing loaded, no facets.
+    fn drop_list(mut self: Pin<&mut Self>) {
+        self.as_mut().cancel_all();
+        if self.list.is_none() {
+            return;
+        }
+        // SAFETY: the reset is begun and ended around the change, on the GUI thread.
+        unsafe { self.as_mut().begin_reset_model() };
+        let old = self.as_mut().rust_mut().list.take();
+        unsafe { self.as_mut().end_reset_model() };
+        retire(old.map(AssetList::into_retired));
+        self.as_mut().rust_mut().facets_seen = None;
+        self.after_change();
     }
 
     /// Lists anew from the properties: the rows go at once, the topics are followed, and the

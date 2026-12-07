@@ -26,6 +26,10 @@ const codes = {
     "core.bug": ["bug", "never"],
     "asset.unknown": ["user_fixable", "after_resolve"],
     "asset.trashed": ["user_fixable", "after_resolve"],
+    "collection.unknown": ["user_fixable", "after_resolve"],
+    "collection.name_taken": ["data_conflict", "after_resolve"],
+    "trash.unknown": ["user_fixable", "after_resolve"],
+    "trash.restore_conflict": ["data_conflict", "after_resolve"],
 }
 
 function errorBody(code, message) {
@@ -207,6 +211,69 @@ function inboxEntry(importId, name, over) {
 // `inbox.list`'s structured result (inbox/tools.rs).
 function inboxPage(entries, cursor) {
     return tool({entries: entries, next_cursor: cursor || null, watch: {state: "on"}})
+}
+
+// `projects.list`'s structured result (tools/project_tools.rs, module docs' table: `{projects:
+// [{project, name, status, assets}]}`).
+function projectsList(rows) {
+    return tool({projects: rows})
+}
+
+// tools/collection_tools.rs CollectionView, as `collections.list` lists it: `{id, name, kind:
+// "search" | "collection", builtin?: "quick", rule? | refs?: [{ref, state, to?}]}`. The quick
+// collection is the nil UUID (pipeline/collections.rs QUICK_COLLECTION_ID), listed first.
+const quickId = "00000000-0000-0000-0000-000000000000"
+
+function quickCollection(refs) {
+    return {id: quickId, name: "Quick collection", kind: "collection", builtin: "quick", refs: refs || []}
+}
+
+function collection(id, name, refs) {
+    return {id: id, name: name, kind: "collection", refs: refs || []}
+}
+
+function savedSearch(id, name, rule) {
+    return {id: id, name: name, kind: "search", rule: rule || {}}
+}
+
+// `collections.list`'s structured result (collection_tools.rs ListResult).
+function collectionsList(rows) {
+    return tool({collections: rows})
+}
+
+// `collection.save`'s (collection_tools.rs SaveResult): `{collection, replaced_entry_id?}`.
+function collectionSaved(view, replacedEntryId) {
+    const s = {collection: view}
+    if (replacedEntryId)
+        s.replaced_entry_id = replacedEntryId
+    return tool(s)
+}
+
+// `collection.delete`'s (collection_tools.rs module docs' table: `{entry_id}`).
+function collectionDeleted(entryId) {
+    return tool({entry_id: entryId})
+}
+
+// `trash.restore`'s (tools/trash_tools.rs RestoreResult: `{path, warnings?}`); a collection's
+// restore answers registry/collections.yaml's path (restore_collection).
+function trashRestored() {
+    return tool({path: "registry/collections.yaml"})
+}
+
+// The `workspace` topic's collection event (collection_tools.rs, trash_tools.rs
+// restore_collection): `{kind: "collection", id, previous?, replaced_entry_id?}`.
+function collectionEvent(id, previous, replacedEntryId) {
+    const e = {kind: "collection", id: id}
+    if (previous)
+        e.previous = previous
+    if (replacedEntryId)
+        e.replaced_entry_id = replacedEntryId
+    return e
+}
+
+// The core's words for a name in use (pipeline/collections.rs name_taken).
+function nameTaken(name) {
+    return refusal("collection.name_taken", "A saved search or collection is already called " + name + ".")
 }
 
 // lil_protocol::app::ConfirmationView, and `app/confirmations.list`'s answer.

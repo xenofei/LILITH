@@ -1,0 +1,682 @@
+// The Asset browser's sources (APP-157, CORE-155, CORE-179; Appendix J "Asset browser"): under the
+// heading "Sources", the projects (with "All projects", every project, first), the collections
+// (the quick collection first), the saved searches, and the Inbox with its count of new items.
+// Below the list, its own controls: "New collection", "Save search" (the current filters, stored
+// as a `rule`), "Rename" and "Delete" (of the current row, a collection or a saved search; the
+// quick collection is neither renamed nor deleted here), and a "Recently deleted" line that
+// brings back the latest deleted or replaced list with `trash.restore {entry_id}`.
+//
+// Reads: `projects.list`, `collections.list` and `inbox.list {state: "new", limit: 500}` (its rows
+// counted, "500+" when there is a next page), when it is first `active` (the panel shown) and
+// again on the events that change them, never on a timer:
+// - `workspace` (subscribed once, with this list as owner): `collection` re-reads the collections
+//   (and a `replaced_entry_id` in it becomes the "Recently deleted" line); `rescan`,
+//   `git_resumed` and `default_changed` re-read the projects and the collections (the core
+//   publishes no event of its own for a project created or removed); an `asset_changed` naming a
+//   project the list doesn't hold re-reads the projects, at most once a second;
+// - `inbox` (subscribed once): any event re-reads the count;
+// - `snapshot` and `resync_required` on either, a change of workspace, and the core ready again
+//   after a read failed: everything is read again.
+// One read per list is out at a time; one wanted meanwhile follows it.
+//
+// The "Recently deleted" line holds the latest entry of this session only (nothing is kept on
+// disk): the trash entry a delete answered, or one a save replaced (`replaced_entry_id` in its
+// answer or in the `workspace` event). It goes when its restore succeeds or another entry takes
+// its place. Its restore's refusal is said on it.
+//
+// One tab stop for the list (role List, its rows ListItem): the arrow keys move, Space or Return
+// (or a click) chooses the row's source (`sourceChosen(key)`). It takes no letter key. Every name
+// is plain text, elided, on one line, whatever it holds.
+import QtQuick
+import Lilith.Core
+import Lilith.UiKit
+import "../../core/CoreCall.js" as CoreCall
+
+Column {
+    id: root
+
+    property var core: null
+    // Reads may start (the panel has been shown; P4c-R18).
+    property bool active: false
+    // The source shown (BrowserPanel.source).
+    property string chosen
+    // The source's filters, for "Save search".
+    property var filters: ({})
+
+    // `projects.list`'s rows, `collections.list`'s (the quick collection, the collections, the
+    // saved searches), and the Inbox's count of new items (-1 until read; `inboxMore`: more than
+    // that).
+    property var projects: []
+    property var collections: []
+    property int inboxCount: -1
+    property bool inboxMore: false
+    // Each list has been read once in this workspace.
+    property bool projectsRead: false
+    property bool collectionsRead: false
+    // The latest deleted or replaced list of this session: {entryId, name, replaced}, or null.
+    property var recentlyDeleted: null
+    // What went wrong with the last write or read, in words; "" when nothing.
+    property string message
+
+    readonly property alias view: view
+    readonly property alias dialog: dialog
+    readonly property alias newCollectionButton: newCollectionButton
+    readonly property alias saveSearchButton: saveSearchButton
+    readonly property alias renameButton: renameButton
+    readonly property alias deleteButton: deleteButton
+    readonly property alias restoreButton: restoreButton
+    readonly property alias recentLine: recentLine
+    // The current row (the keyboard's), or null.
+    readonly property var currentRow: view.currentIndex >= 0 && view.currentIndex < sourceModel.count
+                                      ? sourceModel.get(view.currentIndex) : null
+    readonly property bool currentEditable: !!currentRow && (currentRow.kind === "collection" || currentRow.kind === "search")
+    readonly property bool connected: !!core && core.connection === "ready"
+
+    // A source was chosen (a click, Space or Return on its row).
+    signal sourceChosen(string key)
+    // The keyboard moved to `item` (a row): the column scrolls it into view.
+    signal reveal(Item item)
+
+    // The rows: [{key, group, heading, kind, id, name, count}]; `heading` is the group's name on its
+    // first row, else "".
+    readonly property var rows: {
+        const out = []
+        const row = (key, group, kind, id, name, count) => out.push({key: key, group: group, kind: kind, id: id,
+                                                                     name: name, count: count || ""})
+        row("all", "Projects", "all", "", "All projects")
+        for (const p of projects) {
+            const name = typeof p.name === "string" && p.name.trim() !== "" ? p.name : p.project
+            row("project:" + p.project, "Projects", "project", p.project, shown(name, 200))
+        }
+        for (const c of collections.filter(c => c.kind !== "search"))
+            row("collection:" + c.id, "Collections", c.builtin === "quick" ? "quick" : "collection", c.id, shown(c.name, 200))
+        for (const c of collections.filter(c => c.kind === "search"))
+            row("collection:" + c.id, "Saved searches", "search", c.id, shown(c.name, 200))
+        row("inbox", "Inbox", "inbox", "", "Inbox",
+            inboxCount < 0 ? "" : inboxMore || inboxCount > 500 ? "500+" : String(inboxCount))
+        for (let i = 0; i < out.length; ++i)
+            out[i].heading = i === 0 || out[i - 1].group !== out[i].group ? out[i].group : ""
+        return out
+    }
+
+    function shown(text, max) {
+        return Core.shownText(String(text), max)
+    }
+
+    // Whether the source `key` exists: true, false, or undefined while its list isn't read.
+    function exists(key) {
+        if (key === "all" || key === "inbox")
+            return true
+        if (key.startsWith("project:"))
+            return projectsRead ? projects.some(p => "project:" + p.project === key) : undefined
+        if (key.startsWith("collection:"))
+            return collectionsRead ? collections.some(c => "collection:" + c.id === key) : undefined
+        return false
+    }
+
+    // The source's name as shown ("" when unknown).
+    function nameOf(key) {
+        const r = rows.find(r => r.key === key)
+        return r ? r.name : ""
+    }
+
+    // ---- reads --------------------------------------------------------------------------------
+
+    readonly property var _tools: ({projects: "projects.list", collections: "collections.list", inbox: "inbox.list"})
+    property var _calls: ({})
+    property var _again: ({})
+    property var _failed: ({})
+    property string _workspace
+
+    function workspaceId() {
+        return core && core.workspace ? String(core.workspace.id || "") : ""
+    }
+
+    // Reads `which` ("projects", "collections", "inbox" or "all") again.
+    function reread(which) {
+        if (!active || !core)
+            return
+        for (const w of which === "all" ? ["projects", "collections", "inbox"] : [which]) {
+            if (_calls[w])
+                _again[w] = true
+            else
+                _start(w)
+        }
+    }
+
+    function _start(w) {
+        _again[w] = false
+        const args = w === "inbox" ? {state: "new", limit: 500} : {}
+        const asked = workspaceId()
+        _calls[w] = CoreCall.call(core, _tools[w], args, {
+            owner: root,
+            ok: r => root._landed(w, asked, (r && r.structured) || {}),
+            error: e => root._readFailed(w, e)
+        })
+    }
+
+    function _done(w) {
+        _calls[w] = null
+        if (_again[w])
+            _start(w)
+    }
+
+    function _landed(w, asked, s) {
+        _failed[w] = false
+        if (asked === workspaceId()) {
+            if (w === "projects") {
+                projects = Array.isArray(s.projects) ? s.projects.filter(p => p && typeof p.project === "string" && p.project !== "") : []
+                projectsRead = true
+            } else if (w === "collections") {
+                const all = Array.isArray(s.collections) ? s.collections.filter(c => c && typeof c.id === "string" && c.id !== "") : []
+                // The quick collection first, as the core lists it; the others in the file's order.
+                collections = all.filter(c => c.builtin === "quick").concat(all.filter(c => c.builtin !== "quick"))
+                collectionsRead = true
+            } else {
+                const entries = Array.isArray(s.entries) ? s.entries : []
+                inboxCount = entries.length
+                inboxMore = !!s.next_cursor
+            }
+        }
+        _done(w)
+    }
+
+    function _readFailed(w, e) {
+        _failed[w] = true
+        message = "The " + (w === "inbox" ? "Inbox" : w) + " couldn't be read: " + shown(e && e.message ? e.message : "the core didn't answer.", 200)
+        _done(w)
+    }
+
+    // ---- events -------------------------------------------------------------------------------
+
+    property var _subs: []
+
+    function _follow() {
+        for (const s of _subs)
+            s.unsubscribe()
+        _subs = []
+        if (!active || !core)
+            return
+        _subs = [CoreCall.subscribe(core, "workspace", root, (kind, seq, data) => root._workspaceEvent(kind, data)),
+                 CoreCall.subscribe(core, "inbox", root, kind => {
+                     if (kind === "event" || kind === "snapshot" || kind === "resync_required")
+                         root.reread(kind === "event" ? "inbox" : "all")
+                 })]
+    }
+
+    function _workspaceEvent(kind, data) {
+        if (kind === "snapshot" || kind === "resync_required") {
+            reread("all")
+            return
+        }
+        if (kind !== "event" || !data)
+            return
+        switch (data.kind) {
+        case "collection":
+            reread("collections")
+            if (typeof data.replaced_entry_id === "string" && data.replaced_entry_id !== "") {
+                const name = data.previous && typeof data.previous.name === "string" ? data.previous.name
+                           : (collections.find(c => c.id === data.id) || {}).name || ""
+                recentlyDeleted = {entryId: data.replaced_entry_id, name: name, replaced: true}
+            }
+            break
+        case "rescan":
+        case "git_resumed":
+            reread("projects")
+            reread("collections")
+            break
+        case "default_changed":
+            _newWorkspace()
+            break
+        case "asset_changed":
+            if (projectsRead && typeof data.project === "string" && !projects.some(p => p.project === data.project)
+                    && !projectsAgain.running)
+                projectsAgain.start()
+            break
+        }
+    }
+
+    // A project the list doesn't hold: read again, at most once a second.
+    Timer {
+        id: projectsAgain
+        interval: 1000
+        onTriggered: root.reread("projects")
+    }
+
+    // Another workspace: nothing of the old one is offered, and everything is read again.
+    function _newWorkspace() {
+        _workspace = workspaceId()
+        projects = []
+        collections = []
+        inboxCount = -1
+        inboxMore = false
+        projectsRead = false
+        collectionsRead = false
+        recentlyDeleted = null
+        message = ""
+        dialog.close()
+        reread("all")
+    }
+
+    // The core the reads were started on (null: none started).
+    property var _startedOn: null
+
+    // Starts the reads and the events once per core, when active.
+    function _start_all() {
+        const on = active ? core : null
+        if (on === _startedOn)
+            return
+        _startedOn = on
+        _workspace = workspaceId()
+        _follow()
+        reread("all")
+    }
+
+    onActiveChanged: _start_all()
+    onCoreChanged: _start_all()
+    Component.onCompleted: {
+        place()
+        if (active)
+            _start_all()
+    }
+
+    Connections {
+        target: root.core
+        ignoreUnknownSignals: true
+        function onWorkspaceChanged() {
+            if (root.active && root.workspaceId() !== root._workspace)
+                root._newWorkspace()
+        }
+        function onConnectionChanged() {
+            if (!root.connected)
+                return
+            for (const w of ["projects", "collections", "inbox"]) {
+                if (root._failed[w])
+                    root.reread(w)
+            }
+        }
+    }
+
+    // ---- writes -------------------------------------------------------------------------------
+
+    // The refusal's words for the dialog: `collection.name_taken` in the spec's words.
+    function refusalText(e, name) {
+        if (e && e.code === "collection.name_taken")
+            return "A saved search or collection is already called " + shown(name, 80) + "."
+        return shown(e && e.message ? e.message : "the core didn't answer.", 200)
+    }
+
+    function newCollection() {
+        if (!connected)
+            return
+        message = ""
+        dialog.openFor("collection", "")
+    }
+
+    // "Save search": the current filters as a saved search's rule.
+    function saveSearch() {
+        if (!connected || chosen === "inbox" || chosen === "")
+            return
+        message = ""
+        dialog.openFor("search", "")
+    }
+
+    function renameCurrent() {
+        if (!connected || !currentEditable)
+            return
+        message = ""
+        const c = collections.find(c => c.id === currentRow.id)
+        dialog.openFor("rename", c ? c.name : "", c ? c.name : "")
+        dialog.renaming = currentRow.id
+    }
+
+    function _submitted(name) {
+        let args
+        if (dialog.mode === "rename")
+            args = {id: dialog.renaming, name: name}
+        else if (dialog.mode === "search")
+            args = {name: name, rule: Object.assign({}, filters)}
+        else
+            args = {name: name, refs: []}
+        CoreCall.call(core, "collection.save", args, {
+            owner: root,
+            ok: r => {
+                const s = (r && r.structured) || {}
+                dialog.close()
+                if (typeof s.replaced_entry_id === "string" && s.replaced_entry_id !== "")
+                    root.recentlyDeleted = {entryId: s.replaced_entry_id, name: s.collection ? s.collection.name : name, replaced: true}
+                root.reread("collections")
+            },
+            error: e => dialog.refuse(root.refusalText(e, name))
+        })
+    }
+
+    function deleteCurrent() {
+        if (!connected || !currentEditable)
+            return
+        const id = currentRow.id
+        const c = collections.find(c => c.id === id)
+        const name = c ? c.name : ""
+        message = ""
+        CoreCall.call(core, "collection.delete", {id: id}, {
+            owner: root,
+            ok: r => {
+                const s = (r && r.structured) || {}
+                if (typeof s.entry_id === "string" && s.entry_id !== "")
+                    root.recentlyDeleted = {entryId: s.entry_id, name: name, replaced: false}
+                root.reread("collections")
+            },
+            error: e => root.message = "“" + root.shown(name, 80) + "” wasn't deleted: " + root.refusalText(e, name)
+        })
+    }
+
+    function restoreRecent() {
+        const recent = recentlyDeleted
+        if (!connected || !recent)
+            return
+        message = ""
+        CoreCall.call(core, "trash.restore", {entry_id: recent.entryId}, {
+            owner: root,
+            ok: () => {
+                if (root.recentlyDeleted === recent)
+                    root.recentlyDeleted = null
+                root.reread("collections")
+            },
+            error: e => root.message = "“" + root.shown(recent.name, 80) + "” wasn't brought back: "
+                                       + root.shown(e && e.message ? e.message : "the core didn't answer.", 200)
+        })
+    }
+
+    // ---- the list -----------------------------------------------------------------------------
+
+    function place() {
+        const next = rows
+        let same = sourceModel.count === next.length
+        for (let i = 0; same && i < next.length; ++i)
+            same = sourceModel.get(i).key === next[i].key
+        if (same) {
+            for (let i = 0; i < next.length; ++i) {
+                const r = sourceModel.get(i)
+                if (r.name !== next[i].name)
+                    sourceModel.setProperty(i, "name", next[i].name)
+                if (r.count !== next[i].count)
+                    sourceModel.setProperty(i, "count", next[i].count)
+            }
+            return
+        }
+        const key = view.currentIndex >= 0 && view.currentIndex < sourceModel.count ? sourceModel.get(view.currentIndex).key : ""
+        sourceModel.clear()
+        for (const r of next)
+            sourceModel.append(r)
+        view.currentIndex = key === "" ? -1 : next.findIndex(r => r.key === key)
+    }
+
+    onRowsChanged: place()
+
+    function choose(index) {
+        if (index >= 0 && index < sourceModel.count)
+            sourceChosen(sourceModel.get(index).key)
+    }
+
+    spacing: Theme.spacing / 2
+
+    Text {
+        width: parent.width
+        text: "Sources"
+        textFormat: Text.PlainText
+        color: Theme.text
+        font.pixelSize: Theme.fontSize + 1
+        font.bold: true
+        Accessible.role: Accessible.Heading
+        Accessible.name: text
+    }
+
+    ListView {
+        id: view
+        objectName: "sourceList"
+        width: parent.width
+        height: contentHeight
+        interactive: false
+        activeFocusOnTab: true
+        keyNavigationEnabled: true
+        highlightMoveDuration: 0
+
+        Accessible.role: Accessible.List
+        Accessible.name: "Sources"
+
+        model: ListModel {
+            id: sourceModel
+        }
+
+        Keys.onSpacePressed: event => {
+            root.choose(currentIndex)
+            event.accepted = currentIndex >= 0
+        }
+        Keys.onReturnPressed: event => {
+            root.choose(currentIndex)
+            event.accepted = currentIndex >= 0
+        }
+        Keys.onEnterPressed: event => {
+            root.choose(currentIndex)
+            event.accepted = currentIndex >= 0
+        }
+        // With the keyboard, the chosen source's row first.
+        onActiveFocusChanged: {
+            if (activeFocus && currentIndex < 0 && count > 0) {
+                const at = root.rows.findIndex(r => r.key === root.chosen)
+                currentIndex = at >= 0 ? at : 0
+            }
+        }
+        onCurrentItemChanged: {
+            if (activeFocus && currentItem)
+                root.reveal(currentItem)
+        }
+
+        // Each group's heading is drawn on its first row (not a ListView section: a section item
+        // the view reuses after the rows are listed anew can keep an earlier group's name).
+        delegate: Item {
+            id: row
+
+            required property int index
+            required property string key
+            required property string kind
+            required property string heading
+            required property string name
+            required property string count
+            readonly property bool isChosen: key === root.chosen
+
+            objectName: "source_" + key
+            width: ListView.view.width
+            height: body.y + body.height
+
+            Accessible.role: Accessible.ListItem
+            Accessible.name: name + (kind === "quick" ? ", quick collection" : kind === "search" ? ", saved search"
+                                     : kind === "collection" ? ", collection" : "")
+                             + (kind === "inbox" && count !== "" ? ", " + count + " new" : "")
+                             + (isChosen ? ", shown" : "")
+            Accessible.selected: isChosen
+
+            Text {
+                id: headingText
+                width: parent.width
+                visible: row.heading !== ""
+                topPadding: Theme.spacing / 2
+                bottomPadding: Theme.spacing / 4
+                text: row.heading
+                textFormat: Text.PlainText
+                color: Theme.textMuted
+                font.pixelSize: Theme.fontSize - 1
+                font.bold: true
+                elide: Text.ElideRight
+                Accessible.role: Accessible.Heading
+                Accessible.name: text
+            }
+
+            Rectangle {
+                id: body
+                objectName: "rowBody"
+                y: headingText.visible ? headingText.implicitHeight : 0
+                width: parent.width
+                height: Math.max(nameText.implicitHeight, countText.implicitHeight) + Theme.spacing
+                radius: Theme.radius
+                color: row.isChosen ? Theme.surfaceRaised : mouse.containsMouse ? Qt.darker(Theme.surfaceRaised, 1.1) : "transparent"
+                border.width: row.ListView.isCurrentItem && view.activeFocus ? Theme.focusWidth : 0
+                border.color: Theme.focus
+
+                // The chosen source's mark.
+                Rectangle {
+                    visible: row.isChosen
+                    width: 3
+                    height: parent.height - Theme.spacing / 2
+                    anchors.verticalCenter: parent.verticalCenter
+                    radius: 1
+                    color: Theme.accent
+                }
+
+                Text {
+                    id: nameText
+                    objectName: "sourceName"
+                    x: Theme.spacing
+                    width: (countText.visible ? countText.x : parent.width) - x - Theme.spacing / 2
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: row.name
+                    textFormat: Text.PlainText
+                    elide: Text.ElideRight
+                    maximumLineCount: 1
+                    color: Theme.text
+                    font.pixelSize: Theme.fontSize
+                    font.bold: row.isChosen
+                    font.italic: row.kind === "all"
+                }
+
+                Text {
+                    id: countText
+                    objectName: "sourceCount"
+                    visible: row.count !== ""
+                    anchors.right: parent.right
+                    anchors.rightMargin: Theme.spacing / 2
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: row.count
+                    textFormat: Text.PlainText
+                    color: Theme.textMuted
+                    font.pixelSize: Theme.fontSize - 1
+                }
+
+                MouseArea {
+                    id: mouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    onClicked: {
+                        view.currentIndex = row.index
+                        view.forceActiveFocus(Qt.MouseFocusReason)
+                        root.choose(row.index)
+                    }
+                }
+            }
+        }
+    }
+
+    // The list's own controls.
+    Flow {
+        width: parent.width
+        spacing: Theme.spacing / 2
+
+        LButton {
+            id: newCollectionButton
+            objectName: "newCollection"
+            text: "New collection"
+            core: root.core
+            requiresCore: true
+            onClicked: root.newCollection()
+        }
+
+        LButton {
+            id: saveSearchButton
+            objectName: "saveSearch"
+            text: "Save search"
+            core: root.core
+            requiresCore: true
+            enabled: root.chosen !== "" && root.chosen !== "inbox"
+            onClicked: root.saveSearch()
+        }
+
+        LButton {
+            id: renameButton
+            objectName: "renameCollection"
+            text: "Rename"
+            core: root.core
+            requiresCore: true
+            enabled: root.currentEditable
+            onClicked: root.renameCurrent()
+        }
+
+        LButton {
+            id: deleteButton
+            objectName: "deleteCollection"
+            text: "Delete"
+            core: root.core
+            requiresCore: true
+            enabled: root.currentEditable
+            onClicked: root.deleteCurrent()
+        }
+    }
+
+    // "Recently deleted": the latest deleted or replaced list (its line), and its restore under it.
+    Column {
+        id: recentLine
+        objectName: "recentlyDeleted"
+        width: parent.width
+        visible: root.recentlyDeleted !== null
+        spacing: Theme.spacing / 4
+
+        Text {
+            id: recentText
+            objectName: "recentlyDeletedText"
+            width: parent.width
+            text: !root.recentlyDeleted ? ""
+                  : root.recentlyDeleted.replaced ? "Recently deleted: the earlier list of “" + root.shown(root.recentlyDeleted.name, 120) + "”"
+                  : "Recently deleted: “" + root.shown(root.recentlyDeleted.name, 120) + "”"
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            maximumLineCount: 1
+            color: Theme.textMuted
+            font.pixelSize: Theme.fontSize - 1
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
+        }
+
+        LButton {
+            id: restoreButton
+            objectName: "restoreRecent"
+            text: "Restore"
+            core: root.core
+            requiresCore: true
+            Accessible.name: "Restore " + recentText.text.replace(/^Recently deleted: /, "")
+            onClicked: root.restoreRecent()
+        }
+    }
+
+    Text {
+        objectName: "sourceMessage"
+        width: parent.width
+        visible: text !== ""
+        text: root.message
+        textFormat: Text.PlainText
+        elide: Text.ElideRight
+        maximumLineCount: 2
+        wrapMode: Text.Wrap
+        color: Theme.warning
+        font.pixelSize: Theme.fontSize - 1
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+    }
+
+    CollectionDialog {
+        id: dialog
+        // The entry a rename is of.
+        property string renaming
+        parent: root.Window.contentItem
+        core: root.core
+        onSubmitted: name => root._submitted(name)
+    }
+}

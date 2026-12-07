@@ -68,6 +68,7 @@ pub mod args;
 pub mod asset_detail;
 pub mod asset_list;
 pub mod away;
+pub mod browser_state;
 pub mod confirm_text;
 pub mod counts;
 pub mod csv;

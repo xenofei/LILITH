@@ -38,6 +38,11 @@
 //! - `clearedBefore(dir, workspace)`: the Jobs panel's "Clear inactive" time in that workspace
 //!   (RFC 3339), empty when none ([`crate::jobs_state::cleared_before`]);
 //!   `setClearedBefore(dir, workspace, utc)`: writes it to `jobs.json`; empty, or why it couldn't.
+//! - `browserState(dir)`: the Asset browser's `browser.json` as `{"sources", "last_source",
+//!   "loupe"}` ([`crate::browser_state::load`]); nothing kept with no `dir`.
+//!   `setBrowserState(dir, json)`: writes `{"sources", "last_source"}` to it, keeping `loupe` and
+//!   every key this build doesn't know ([`crate::browser_state::save_sources`]); empty, or why it
+//!   couldn't.
 
 use core::pin::Pin;
 use std::path::{Path, PathBuf};
@@ -134,6 +139,12 @@ pub mod qobject {
             workspace: &QString,
             utc: &QString,
         ) -> QString;
+
+        #[qinvokable]
+        fn browser_state(self: &ShellState, dir: &QString) -> QString;
+
+        #[qinvokable]
+        fn set_browser_state(self: &ShellState, dir: &QString, state_json: &QString) -> QString;
     }
 
     #[namespace = "lil_qt"]
@@ -353,6 +364,33 @@ impl qobject::ShellState {
             Ok(()) => QString::default(),
             Err(e) => {
                 tracing::warn!(error = %e, "the jobs' cleared time wasn't saved");
+                QString::from(&e.to_string())
+            }
+        }
+    }
+
+    fn browser_state(&self, dir: &QString) -> QString {
+        let dir = dir.to_string();
+        let state = if dir.is_empty() {
+            crate::browser_state::BrowserState::default()
+        } else {
+            crate::browser_state::load(Path::new(&dir))
+        };
+        qs(state.to_json())
+    }
+
+    fn set_browser_state(&self, dir: &QString, state_json: &QString) -> QString {
+        let dir = dir.to_string();
+        if dir.is_empty() {
+            return QString::from("no state folder");
+        }
+        let saved = serde_json::from_str::<serde_json::Value>(&state_json.to_string())
+            .map_err(std::io::Error::other)
+            .and_then(|update| crate::browser_state::save_sources(Path::new(&dir), &update));
+        match saved {
+            Ok(()) => QString::default(),
+            Err(e) => {
+                tracing::warn!(error = %e, "the browser's state wasn't saved");
                 QString::from(&e.to_string())
             }
         }

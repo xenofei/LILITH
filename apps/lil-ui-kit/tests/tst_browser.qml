@@ -369,8 +369,10 @@ TestCase {
 
         // An Inbox item: "untrusted", no status and no version.
         const inbox = createTemporaryObject(inboxHostComponent, tc, {core: core})
-        tryVerify(() => open(core, "inbox.list").length > 0, 3000, "the Inbox is read")
-        answer(core, open(core, "inbox.list")[0], Shapes.inboxPage([Shapes.inboxEntry("imp_1", "render.png")]))
+        // The grid's own page (the panel's source list counts the Inbox with a read of 500).
+        const inboxPages = () => open(core, "inbox.list").filter(c => c.args.limit !== 500)
+        tryVerify(() => inboxPages().length > 0, 3000, "the Inbox is read")
+        answer(core, inboxPages()[0], Shapes.inboxPage([Shapes.inboxEntry("imp_1", "render.png")]))
         let item = null
         tryVerify(() => (item = inbox.grid.itemAtIndex(0)) !== null, 3000, "the Inbox tile")
         verify(shownItem(item, "untrustedBadge"), "untrusted")
@@ -704,7 +706,7 @@ TestCase {
         verify(qlName.indexOf("‮") < 0 && qlName.indexOf("⟨U+202E⟩") > 0, "quick look: " + qlName)
         // A filter value as a chip.
         panel.setFilter({field: "tags", value: "<u>tag</u>"}, false)
-        const chip = find(panel.toolbar, "filterChip_tags")
+        const chip = find(panel.chips, "filterChip_tags_0")
         verify(chip && chip.text === "Tag: <u>tag</u>", chip ? chip.text : "no chip")
         wait(300)
         compare(TestFiles.networkRequests(), before, "nothing loaded the <img>")
@@ -795,16 +797,19 @@ TestCase {
         panel.setFilter({field: "status", value: "approved"}, false)
         tryVerify(() => queries()[queries().length - 1].args.status === "approved", 2000, "replaced")
         answerQueries(core, [])
-        // The current project does nothing; another is ignored.
-        const n = queries().length
-        panel.setFilter({field: "project", value: "p"}, false)
-        panel.setFilter({field: "project", value: "q"}, false)
-        wait(100)
-        compare(queries().length, n, "no read")
-        compare(panel.source, "project:p")
         // A chip removes its filter.
-        find(panel.toolbar, "filterChip_status").removeRequested()
+        const n = queries().length
+        find(panel.chips, "filterChip_status_0").removeRequested()
         tryVerify(() => queries().length > n && queries()[queries().length - 1].args.status === undefined, 2000, "removed")
+        answerQueries(core, [])
+        // The project shown does nothing; another is that project's source (P4c-R15).
+        const m = queries().length
+        panel.setFilter({field: "project", value: "p"}, false)
+        wait(100)
+        compare(queries().length, m, "no read")
+        panel.setFilter({field: "project", value: "q"}, false)
+        compare(panel.source, "project:q")
+        tryVerify(() => queries().length === m + 1 && queries()[m].args.project === "q", 2000, "q is read")
     }
 
     function test_reads_wait_for_shown() { // spec: APP-138, APP-147
@@ -834,7 +839,7 @@ TestCase {
         answerQueries(core, all)
         const firstRow = () => Math.floor(g.contentY / g.cellHeight) * g.columns
         // No selection, no anchor (as an import's reload has): the view keeps its place.
-        g.positionViewAtIndex(40 * g.columns, GridView.Beginning)
+        g.positionViewAtIndex(Math.ceil(280 / g.columns) * g.columns, GridView.Beginning)
         wait(100)
         const before = firstRow()
         verify(before >= 280, "scrolled: " + before)
@@ -905,7 +910,7 @@ TestCase {
         tryVerify(() => open(core, "asset.get").length === 1, 2000)
         answerGets(core, Shapes.tool(Shapes.assetGetResult("p", "hero")))
         tryVerify(() => panel.takeStack.round === 3, 2000)
-        verify(panel.takeStack.open && panel.takeStack.visible && find(panel.toolbar, "filterChip_status"), "the stack is open, with the chip")
+        verify(panel.takeStack.open && panel.takeStack.visible && find(panel.chips, "filterChip_status_0"), "the stack is open, with the chip")
         compare(LilShim.accessibleOf(find(panel.grid.itemAtIndex(1), "stackButton")).name, "Hide the takes")
         compare(walk.report(panel, stackButtons), [])
         // Quick look.
@@ -2160,5 +2165,53 @@ TestCase {
         verify(sizes[0] !== sizes[1], "two panel sizes, two large sizes: " + sizes)
         win.width = 1280
         win.height = 800
+    }
+
+    // ---- Task 15: the source's own rule -------------------------------------------------------
+
+    function test_all_projects_lists_and_pages_to_any_projects_asset() { // spec: APP-145, APP-157
+        const core = makeCore()
+        const all = plain(450).concat([Shapes.assetSummary("q", "far_away")])
+        const panel = makePanel(core)
+        loadPanel(core, panel, all.filter(a => a.project === "p"))
+        panel.chooseSource("all")
+        compare(panel.source, "all")
+        loadPanel(core, panel, all)
+        verify(open(core, "assets.query").every(c => c.args.project === undefined), "no project asked")
+        // Listed: selected.
+        panel.showAsset(ref(all[3].asset_id), false)
+        compare(panel.grid.currentIndex, 3)
+        // Another project's asset, not listed yet: a search pages forward to it.
+        const target = ws + "q/far_away"
+        panel.showAsset(target, false)
+        compare(panel.selection.active, target, "shown the unlisted way at once")
+        tryVerify(() => {
+            answerQueries(core, all)
+            return panel.assets.rowOf(target) >= 0 && panel.selection.refs[0] === target
+        }, 5000, "found and selected")
+        compare(panel.grid.currentIndex, panel.assets.rowOf(target))
+    }
+
+    function test_the_inbox_lists_no_asset() { // spec: APP-145, APP-157
+        const core = makeCore()
+        const panel = makePanel(core)
+        loadPanel(core, panel, plain(3))
+        panel.chooseSource("inbox")
+        compare(panel.source, "inbox")
+        // The grid's own pages (the source list counts the Inbox with a read of 500).
+        const pages = () => open(core, "inbox.list").filter(c => c.args.limit !== 500)
+        tryVerify(() => pages().length > 0, 2000, "the Inbox is read")
+        compare(pages()[0].args.state, "new")
+        answer(core, pages()[0], Shapes.inboxPage([Shapes.inboxEntry("imp_1", "render.png")]))
+        tryVerify(() => panel.grid.count === 1, 2000, "listed")
+        const asked = core.calls.filter(c => c.name === "inbox.list").length
+        const target = ref("a0001")
+        compare(panel._sourceMayList(target), false, "the Inbox lists no ref")
+        panel.showAsset(target, false)
+        compare(panel.selection.active, target, "the Inspector shows it")
+        compare(panel.selection.refs, [], "nothing selected in the grid")
+        wait(300)
+        compare(panel._seekRef, "", "no search")
+        compare(core.calls.filter(c => c.name === "inbox.list").length, asked, "no page asked for it")
     }
 }

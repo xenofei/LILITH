@@ -1,13 +1,10 @@
 // The Asset browser's toolbar (APP-157): the search field, the sort, the thumbnail size (a slider
 // over Theme.tileSizes, APP-038) and the view keys as a hint (G grid, E loupe, C compare, N survey;
-// APP-143). Below them, a chip for each filter set on the source (from the Inspector's filter links
-// or Home's buckets, through BrowserPanel.setFilter), each removable.
+// APP-143). The active filters' chips are FilterChips, under it.
 //
-// It holds no state of the panel's: the panel gives it `tilePx`, `sortIndex` and `filters`, and it
-// says what the user asked for (`searchEdited(text)` as typed, `sortChosen(sort)`,
-// `tileSizeChosen(px)`, `filterRemoved(field)`). Every filter value is shown as plain text.
+// It holds no state of the panel's: the panel gives it `tilePx` and `sortIndex`, and it says what
+// the user asked for (`searchEdited(text)` as typed, `sortChosen(sort)`, `tileSizeChosen(px)`).
 import QtQuick
-import Lilith.Core
 import Lilith.UiKit
 
 Rectangle {
@@ -15,8 +12,6 @@ Rectangle {
 
     property int tilePx: 160
     property int sortIndex: 0
-    // The source's filters but the search text: {field: value}.
-    property var filters: ({})
 
     // The sort choices, as `assets.query`'s `sort` (the core's default first).
     readonly property var sorts: [
@@ -27,24 +22,15 @@ Rectangle {
         {text: "Status", sort: {field: "status", dir: "asc"}},
         {text: "Type", sort: {field: "type", dir: "asc"}}
     ]
-    readonly property var fieldNames: ({status: "Status", type: "Type", tags: "Tag", rating_min: "Rating at least",
-                                        label: "Label", flag: "Flag", deprecated: "Deprecated"})
 
     readonly property alias searchField: search
     readonly property alias sortBox: sortBox
     readonly property alias sizeSlider: sizeSlider
     readonly property alias viewKeyHint: viewKeyHint
-    readonly property alias chipRow: chipRow
 
     signal searchEdited(string text)
     signal sortChosen(var sort)
     signal tileSizeChosen(int px)
-    signal filterRemoved(string field)
-
-    function chipText(field, value) {
-        const shown = Array.isArray(value) ? value.join(", ") : String(value)
-        return (fieldNames[field] || field) + ": " + Core.shownText(shown.replace(/_/g, " "), 60)
-    }
 
     implicitHeight: column.implicitHeight + 2 * Theme.spacing
     color: Theme.surface
@@ -114,24 +100,6 @@ Rectangle {
                 font.pixelSize: Theme.fontSize - 1
                 Accessible.role: Accessible.StaticText
                 Accessible.name: "View keys: G grid, E loupe, C compare, N survey"
-            }
-        }
-
-        Flow {
-            id: chipRow
-            objectName: "filterChips"
-            width: parent.width
-            spacing: Theme.spacing / 2
-            visible: Object.keys(root.filters).length > 0
-
-            Repeater {
-                model: Object.keys(root.filters)
-                delegate: LChip {
-                    required property string modelData
-                    objectName: "filterChip_" + modelData
-                    text: root.chipText(modelData, root.filters[modelData])
-                    onRemoveRequested: root.filterRemoved(modelData)
-                }
             }
         }
     }

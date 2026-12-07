@@ -1,8 +1,26 @@
-// The Asset browser (APP-147, APP-157, APP-138; Appendix J "Asset browser"), first half: the toolbar
-// (search, sort, the thumbnail size, the view keys) over a grid of the current project's assets,
-// the project being the only browser source until Task 15 adds the others. The current project is
-// the top bar's (the shell's project switcher: what a call naming no project uses), else
-// `core.project`.
+// The Asset browser (APP-147, APP-157, APP-138; Appendix J "Asset browser"): at the left one
+// scrollable strip, the sources (SourceList: projects, "All projects", collections, saved searches
+// and the Inbox) above the facets (FacetPanel); at the right the toolbar (search, sort, the
+// thumbnail size, the view keys), the chips of the active filters (FilterChips) and the grid of
+// the chosen source's assets.
+//
+// The source (P4c-R15, Appendix J): `project:<slug>`, `collection:<id>` (a collection or a saved
+// search), `all` or `inbox`, chosen in the source list. At first show it is browser.json's
+// `last_source` (when that source still exists, once the lists say so), else the session's project
+// (the top bar's switcher, else `core.project`), else none. While it shows the session's project it
+// follows the switcher. A source that stops existing while shown (a collection deleted, here or
+// elsewhere; a project gone) falls back the same way, and the line over the grid says so
+// (`sourceNotice`) until another source is chosen.
+//
+// Per source (browser.json, `ShellState.browserState`/`setBrowserState` in `stateDir`): the
+// filters (the search's `text` among them), the sort and the tile size are kept per source key and
+// restored when the source is chosen again; a source never seen starts with no filters (the Inbox:
+// `{state: "new"}`), the core's default sort and 160 px. (The first source after none keeps the
+// panel's values, its defaults at first show.) The file is written at most once per
+// `stateWriteMs` after a change, at once by `flushBrowserState()`, and when the panel goes; the
+// entries of sources the lists no longer hold are dropped then, and `loupe` and every key the
+// browser doesn't know are kept (ShellState). Nothing is written before first show, nor with no
+// `stateDir`.
 //
 // Reads start when the panel is first shown (P4c-R18: `shown` latches then), never before: until
 // then its AssetListModel has no core, so nothing is asked and no topic is followed; its AssetDetail
@@ -51,16 +69,22 @@
 //                               own restore of its place or pruning of the selection. While the
 //                               list isn't loaded it waits. Pages the view asks meanwhile count
 //                               as its pages; a scroll doesn't end it.
-//   setFilter({field, value}, focus)
-//                             `field` is an assets.query argument: `project` (the current project
-//                             does nothing; another is ignored and logged until Task 15's sources),
-//                             or `status`, `type`, `tags`, `rating_min`, `label`, `flag`, which
-//                             replace that filter on the current source.
+//                             Whether the source may list a ref is the source's own rule: a
+//                             project source its project's refs only, `all` and a collection any,
+//                             the Inbox none.
+//   setFilter({field, value, source?}, focus)
+//                             `field` is an assets.query argument: `project` chooses that
+//                             project's source; `status`, `type`, `tags`, `rating_min`, `label`,
+//                             `flag`, `notes` and `deprecated` replace that filter on the source.
+//                             A `status` link with no `source` (Home's buckets) is the session
+//                             project's: that source is chosen first when another is shown. With
+//                             `source` (a source key), that source is chosen first.
 // With `focus` the grid takes the keyboard.
 //
 // What the shell passes (DockedPanel, ShellWindow.createDock) is declared with a literal default or
 // none, never a binding, and only `core` and `title` are required (setSource's initial properties).
 import QtQuick
+import QtQuick.Controls.Basic as QQC
 import Lilith.Core
 import Lilith.UiKit
 
@@ -69,7 +93,7 @@ ScopeKeys {
 
     required property var core
     required property string title
-    // The app's state folder (Panels.js wantsStateDir); browser.json is Task 15's.
+    // The app's state folder (Panels.js wantsStateDir), where browser.json is kept.
     property string stateDir
     // True from the first time the panel is on the screen, then for good (P4c-R18).
     property bool shown
@@ -78,13 +102,16 @@ ScopeKeys {
     // The shell (its project switcher), or null.
     property var shell: null
 
-    // The thumbnail size of the source (browser.json's tile_px from Task 15): a tier.
+    // The thumbnail size of the source (browser.json's tile_px): a tier.
     property int tilePx: 160
     // The source's filters (assets.query arguments; `text` is the search field's) and sort.
     property var filters: ({})
     property int sortIndex: 0
-    // "quality" or "speed": the Loupe and quick look setting (P4c-R27; browser.json from Task 15).
+    // "quality" or "speed": the Loupe and quick look setting (P4c-R27), read from browser.json at
+    // first show (the Settings entry writes it).
     property string loupe: "quality"
+    // The wait before browser.json is written after a change (ms). A test may lower it.
+    property int stateWriteMs: 1000
 
     readonly property alias toolbar: toolbar
     readonly property alias grid: grid
@@ -94,6 +121,11 @@ ScopeKeys {
     readonly property alias detail: detail
     readonly property alias stateLine: stateLine
     readonly property alias staleLine: staleLine
+    readonly property alias sources: sourceList
+    readonly property alias facets: facetPanel
+    readonly property alias chips: chips
+    readonly property alias leftColumn: leftColumn
+    readonly property alias sourceNoticeLine: sourceNoticeLine
 
     readonly property bool connected: !!core && core.connection === "ready"
     readonly property bool hasWorkspace: !!core && !!core.workspace
@@ -103,13 +135,19 @@ ScopeKeys {
             return sw.current
         return core && core.project ? String(core.project) : ""
     }
-    // The browser source (Selection.source and AssetListModel.source): the current project.
-    readonly property string source: currentProject !== "" ? "project:" + currentProject : ""
-    readonly property var _searchless: {
-        const f = Object.assign({}, filters)
-        delete f.text
-        return f
-    }
+    // The browser source (Selection.source and AssetListModel.source): the chosen one.
+    readonly property string source: _source
+    // Why the source shown isn't the one chosen last (it stopped existing), or "".
+    property string sourceNotice
+    property string _source
+    // The session's project the source last followed.
+    property string _sessionSeen
+    // Each source's kept state, by key: {filters, sort, tile_px} (browser.json's `sources`).
+    property var _states: ({})
+    // browser.json's `last_source`: the last source shown, kept while none is.
+    property string _keptLast
+    // The panel has been shown: browser.json is read and may be written.
+    property bool _started: false
     // The ref quick look shows, or "".
     property string quickLookRef
     // A showAsset waiting for the list to load.
@@ -132,7 +170,22 @@ ScopeKeys {
     property int _seekIdle: 0
 
     scope: "browser_review"
-    Component.onCompleted: _lastSource = source
+    Component.onCompleted: {
+        _sessionSeen = currentProject
+        _source = currentProject !== "" ? "project:" + currentProject : ""
+        _lastSource = source
+        if (shown)
+            _firstShow()
+    }
+    Component.onDestruction: {
+        if (writeWait.running)
+            flushBrowserState()
+    }
+    onShownChanged: {
+        if (shown && !_started)
+            _firstShow()
+    }
+    onCurrentProjectChanged: _followSession()
     bindings: JSON.parse(ShellState.shortcuts())
 
     Accessible.role: Accessible.Pane
@@ -153,6 +206,8 @@ ScopeKeys {
             _endSeek()
             quickLookRef = ""
             grid.closeStack()
+            if (writeWait.running)
+                flushBrowserState()
         }
     }
 
@@ -189,16 +244,16 @@ ScopeKeys {
         }
     }
 
-    // Whether the source may list `ref`: for a project, a ref of that workspace and project (as
-    // its first row's is); never for the Inbox (its rows are imports, not refs); anything else
-    // may be in any other source.
+    // Whether the source may list `ref`, by the source's own rule: a project source only its
+    // project's refs (`lil://<workspace>/<project>/<asset_id>…`: that project, and the workspace
+    // of its first row), `all` and a collection any, the Inbox none (its rows are imports, not
+    // refs).
     function _sourceMayList(ref) {
-        if (source === "inbox")
-            return false
-        if (!source.startsWith("project:"))
-            return true
-        const prefix = /^lil:\/\/[^\/]+\/[^\/]+\//.exec(ref)
-        return !!prefix && grid.refAt(0).startsWith(prefix[0])
+        if (source.startsWith("project:")) {
+            const m = /^(lil:\/\/[^\/]+\/)([^\/]+)\//.exec(ref)
+            return !!m && "project:" + m[2] === source && grid.refAt(0).startsWith(m[0])
+        }
+        return source === "all" || source.startsWith("collection:")
     }
 
     // One step of the search: found, select it; otherwise ask the next page when none is out, wait
@@ -255,11 +310,16 @@ ScopeKeys {
         const field = arg && arg.field !== undefined ? String(arg.field) : ""
         const value = arg ? arg.value : undefined
         if (field === "project") {
-            if (String(value) !== currentProject)
-                console.log("Asset browser: a filter on another project (" + Core.shownText(String(value), 60)
-                            + ") is ignored; the browser shows the current project only.")
-        } else if (["status", "type", "tags", "rating_min", "label", "flag"].indexOf(field) >= 0
+            if (value !== undefined && value !== null && String(value) !== "")
+                chooseSource("project:" + String(value))
+        } else if (["status", "type", "tags", "rating_min", "label", "flag", "notes", "deprecated"].indexOf(field) >= 0
                    && value !== undefined && value !== null) {
+            // The source it is meant for: the one named, else for Home's status links the session
+            // project's.
+            if (arg.source !== undefined && arg.source !== null && String(arg.source) !== "")
+                chooseSource(String(arg.source))
+            else if (field === "status" && currentProject !== "")
+                chooseSource("project:" + currentProject)
             const next = Object.assign({}, filters)
             next[field] = field === "rating_min" ? Number(value)
                         : field === "tags" || field === "label" || field === "flag" ? [String(value)]
@@ -272,15 +332,160 @@ ScopeKeys {
             grid.forceActiveFocus()
     }
 
+    // `next` as plain JSON values: a list that came through a `var` signal argument is a sequence,
+    // which isn't an Array to the code that reads the filters.
     function setFilters(next) {
         grid.startFresh()
-        filters = next
+        filters = JSON.parse(JSON.stringify(next || {}))
     }
 
     function removeFilter(field) {
         const next = Object.assign({}, filters)
         delete next[field]
         setFilters(next)
+    }
+
+    // ---- sources ------------------------------------------------------------------------------
+
+    // Shows the source `key` (a source key, or "" for none): the source shown keeps its filters,
+    // sort and size, and `key`'s are restored (a source never seen: its defaults; the first source
+    // after none: the panel's values as they are).
+    function chooseSource(key) {
+        _choose(key, true)
+    }
+
+    // `keepOld`: the source shown keeps its state (not at first show, before it is restored).
+    function _choose(key, keepOld) {
+        const next = String(key || "")
+        sourceNotice = ""
+        if (next === _source)
+            return
+        if (keepOld)
+            _keepState()
+        const fromNone = _source === ""
+        _goneName = sourceList.nameOf(next)
+        _source = next
+        if (next !== "")
+            _keptLast = next
+        _restoreState(next, fromNone)
+        _scheduleWrite()
+    }
+
+    // The source's state as kept: {filters, sort, tile_px}.
+    function _stateNow() {
+        return {filters: Object.assign({}, filters), sort: toolbar.sorts[sortIndex].sort, tile_px: tilePx}
+    }
+
+    function _keepState() {
+        if (_source !== "")
+            _states[_source] = _stateNow()
+    }
+
+    // `key`'s kept state into the panel; a source never seen takes its defaults, unless it comes
+    // after none (`keep`).
+    function _restoreState(key, keep) {
+        const kept = _states[key]
+        if (!kept && keep)
+            return
+        const f = kept && kept.filters && typeof kept.filters === "object" && !Array.isArray(kept.filters)
+                  ? Object.assign({}, kept.filters) : (key === "inbox" ? {state: "new"} : {})
+        if (key === "inbox" && f.state === undefined)
+            f.state = "new"
+        const sort = kept ? kept.sort : null
+        const at = sort && typeof sort === "object"
+                   ? toolbar.sorts.findIndex(s => s.sort.field === sort.field && s.sort.dir === sort.dir) : 0
+        const px = kept ? Number(kept.tile_px) : 160
+        searchWait.stop()
+        toolbar.searchField.text = typeof f.text === "string" ? f.text : ""
+        grid.startFresh()
+        sortIndex = Math.max(0, at)
+        tilePx = Theme.tileSizes.indexOf(px) >= 0 ? px : 160
+        filters = f
+    }
+
+    // While the source shown is the session's project's (or there is none), it follows the
+    // switcher.
+    function _followSession() {
+        const old = _sessionSeen
+        _sessionSeen = currentProject
+        if (old === currentProject)
+            return
+        if (_source === "" || _source === "project:" + old)
+            chooseSource(currentProject !== "" ? "project:" + currentProject : "")
+    }
+
+    // The first show: browser.json is read, its last source chosen (and checked once the lists
+    // are read), and the source shown takes its kept state.
+    function _firstShow() {
+        _started = true
+        if (stateDir === "")
+            return
+        let kept = {}
+        try {
+            kept = JSON.parse(ShellState.browserState(stateDir)) || {}
+        } catch (e) {
+            kept = {}
+        }
+        if (kept.loupe === "quality" || kept.loupe === "speed")
+            loupe = kept.loupe
+        _states = kept.sources && typeof kept.sources === "object" ? kept.sources : {}
+        const last = typeof kept.last_source === "string" ? kept.last_source : ""
+        _keptLast = last !== "" ? last : _source
+        if (last !== "" && last !== _source) {
+            _choose(last, false)
+        } else if (_source !== "" && _states[_source]) {
+            _restoreState(_source, false)
+        }
+        _checkSource()
+    }
+
+    // A source shown that the lists no longer hold: back to the session's project, or none, and
+    // said so.
+    function _checkSource() {
+        if (_source === "" || sourceList.exists(_source) !== false)
+            return
+        const gone = sourceList.nameOf(_source) || _goneName
+        const back = currentProject !== "" && "project:" + currentProject !== _source
+                     && sourceList.exists("project:" + currentProject) !== false ? "project:" + currentProject : ""
+        delete _states[_source]
+        chooseSource(back)
+        sourceNotice = (gone !== "" ? "“" + gone + "” is" : "The source shown is") + " no longer there, so "
+                       + (back !== "" ? "“" + (sourceList.nameOf(back) || Core.shownText(currentProject, 60)) + "” is shown."
+                                      : "no source is shown.")
+    }
+
+    // The name of the source shown, as the lists last gave it (for the notice once it is gone).
+    property string _goneName
+
+    // ---- browser.json ---------------------------------------------------------------------------
+
+    function _scheduleWrite() {
+        if (_started && stateDir !== "")
+            writeWait.restart()
+    }
+
+    // Writes browser.json now: every source's kept state (but those the lists no longer hold) and
+    // the last source shown.
+    function flushBrowserState() {
+        writeWait.stop()
+        if (!_started || stateDir === "")
+            return
+        _keepState()
+        const sources = {}
+        for (const key in _states) {
+            if (key !== "" && sourceList.exists(key) !== false)
+                sources[key] = _states[key]
+        }
+        const last = _keptLast !== "" && sourceList.exists(_keptLast) !== false ? _keptLast : null
+        const why = ShellState.setBrowserState(stateDir, JSON.stringify({sources: sources, last_source: last}))
+        if (why !== "")
+            console.log("Asset browser: its state wasn't kept: " + why)
+    }
+
+    Timer {
+        id: writeWait
+        interval: root.stateWriteMs
+        onTriggered: root.flushBrowserState()
     }
 
     // ---- quick look ---------------------------------------------------------------------------
@@ -343,8 +548,13 @@ ScopeKeys {
     onFiltersChanged: {
         _endSeek()
         quickLookRef = ""
+        _scheduleWrite()
     }
-    onSortIndexChanged: _endSeek()
+    onSortIndexChanged: {
+        _endSeek()
+        _scheduleWrite()
+    }
+    onTilePxChanged: _scheduleWrite()
 
     AssetListModel {
         id: assets
@@ -403,14 +613,94 @@ ScopeKeys {
         color: Theme.surface
     }
 
+    // The left column: one scrollable strip, the sources above the facets.
+    Flickable {
+        id: leftColumn
+        objectName: "leftColumn"
+        anchors.left: parent.left
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        width: Theme.sideColumnWidth
+        contentWidth: width
+        contentHeight: leftStrip.implicitHeight + 2 * Theme.spacing
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+
+        QQC.ScrollBar.vertical: QQC.ScrollBar {}
+
+        Column {
+            id: leftStrip
+            x: Theme.spacing
+            y: Theme.spacing
+            width: leftColumn.width - 2 * Theme.spacing
+            spacing: Theme.spacing
+
+            SourceList {
+                id: sourceList
+                width: parent.width
+                core: root.shown ? root.core : null
+                active: root.shown
+                chosen: root.source
+                filters: root.filters
+                onSourceChosen: key => root.chooseSource(key)
+                onReveal: item => root.revealInColumn(item)
+                onRowsChanged: {
+                    const name = nameOf(root._source)
+                    if (name !== "")
+                        root._goneName = name
+                    root._checkSource()
+                }
+            }
+
+            Text {
+                width: parent.width
+                visible: facetPanel.visible
+                topPadding: Theme.spacing
+                text: "Filters"
+                textFormat: Text.PlainText
+                color: Theme.text
+                font.pixelSize: Theme.fontSize + 1
+                font.bold: true
+                Accessible.role: Accessible.Heading
+                Accessible.name: text
+            }
+
+            FacetPanel {
+                id: facetPanel
+                width: parent.width
+                height: contentHeight
+                // Not for the Inbox, whose items have no marks.
+                visible: root.source !== "" && root.source !== "inbox"
+                filters: root.filters
+                facetsJson: assets.facetsJson
+                source: root.source
+                onFiltersEdited: next => root.setFilters(next)
+                onCurrentItemChanged: {
+                    if (activeFocus && currentItem)
+                        root.revealInColumn(currentItem)
+                }
+            }
+        }
+    }
+
+    // Scrolls the left column so that `item` (a row inside it) is in view.
+    function revealInColumn(item) {
+        const p = item.mapToItem(leftStrip, 0, 0)
+        const top = p.y + leftStrip.y
+        const bottom = top + item.height
+        if (top < leftColumn.contentY)
+            leftColumn.contentY = Math.max(0, top - Theme.spacing)
+        else if (bottom > leftColumn.contentY + leftColumn.height)
+            leftColumn.contentY = Math.min(leftColumn.contentHeight - leftColumn.height, bottom - leftColumn.height + Theme.spacing)
+    }
+
     BrowserToolbar {
         id: toolbar
         objectName: "browserToolbar"
-        anchors.left: parent.left
+        anchors.left: leftColumn.right
         anchors.right: parent.right
         tilePx: root.tilePx
         sortIndex: root.sortIndex
-        filters: root._searchless
         onSearchEdited: searchWait.restart()
         onSortChosen: sort => {
             grid.startFresh()
@@ -418,7 +708,47 @@ ScopeKeys {
             root.sortIndex = Math.max(0, toolbar.sorts.findIndex(s => s.sort.field === sort.field && s.sort.dir === sort.dir))
         }
         onTileSizeChosen: px => root.tilePx = px
-        onFilterRemoved: field => root.removeFilter(field)
+    }
+
+    // The active filters, over the grid.
+    FilterChips {
+        id: chips
+        objectName: "filterChips"
+        anchors.top: toolbar.bottom
+        anchors.left: leftColumn.right
+        anchors.right: parent.right
+        anchors.leftMargin: Theme.spacing
+        anchors.rightMargin: Theme.spacing
+        filters: root.filters
+        onFiltersEdited: next => root.setFilters(next)
+    }
+
+    // The source chosen last is gone, and which is shown instead.
+    Rectangle {
+        id: sourceNoticeLine
+        objectName: "sourceNotice"
+        anchors.top: chips.bottom
+        anchors.topMargin: chips.visible ? Theme.spacing / 2 : 0
+        anchors.left: leftColumn.right
+        anchors.right: parent.right
+        height: visible ? noticeText.implicitHeight + Theme.spacing : 0
+        visible: root.sourceNotice !== ""
+        color: Theme.surfaceRaised
+
+        Text {
+            id: noticeText
+            anchors.verticalCenter: parent.verticalCenter
+            x: Theme.spacing
+            width: parent.width - 2 * Theme.spacing
+            text: root.sourceNotice
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            maximumLineCount: 1
+            color: Theme.warning
+            font.pixelSize: Theme.fontSize
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
+        }
     }
 
     // The search waits for a pause in the typing.
@@ -442,8 +772,8 @@ ScopeKeys {
     Rectangle {
         id: staleLine
         objectName: "staleLine"
-        anchors.top: toolbar.bottom
-        anchors.left: parent.left
+        anchors.top: sourceNoticeLine.bottom
+        anchors.left: leftColumn.right
         anchors.right: parent.right
         height: visible ? Math.max(staleText.implicitHeight, staleTryAgain.visible ? staleTryAgain.implicitHeight : 0)
                           + Theme.spacing : 0
@@ -484,7 +814,7 @@ ScopeKeys {
         id: grid
         objectName: "assetGrid"
         anchors.top: staleLine.bottom
-        anchors.left: parent.left
+        anchors.left: leftColumn.right
         anchors.right: parent.right
         anchors.bottom: parent.bottom
         anchors.margins: Theme.spacing / 2
@@ -526,7 +856,8 @@ ScopeKeys {
                     return "The assets couldn't be read: " + Core.shownText(String(assets.error.message || assets.error.code || ""), 300)
                 if (!assets.loaded)
                     return root.connected ? "Reading the assets…" : "Waiting for the core…"
-                return (Object.keys(root.filters).length > 0 ? "Nothing here matches the filters." : "Nothing here yet.")
+                // The Inbox's `state` is its own, not a filter the user chose.
+                return (Object.keys(root.filters).some(k => k !== "state") ? "Nothing here matches the filters." : "Nothing here yet.")
                        + (root.connected ? "" : " Not connected to the core, so this may be out of date.")
             }
             textFormat: Text.PlainText
