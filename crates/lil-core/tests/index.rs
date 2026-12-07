@@ -4525,6 +4525,100 @@ async fn open_notes_counts_a_note_on_a_run_with_no_status() {
     core.shutdown().await;
 }
 
+/// `open_notes` after a reopen and after a text-only update; and an asset whose only counted
+/// note is resolved, so `notes: "any"` and `notes: "open"` list different assets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-180
+async fn open_notes_follows_a_reopen_and_a_text_update() {
+    let core = Core::new(|_| {});
+    let (id, n) = core.add(json!({"version": "1.0.0"})).await;
+    assert_eq!(n, 1);
+    let resolved = core
+        .note("note.update", json!({"id": id, "state": "resolved"}))
+        .await;
+    assert_eq!(resolved["open_notes"], 0);
+    assert_eq!(core.crane().await["open_notes"], 0);
+    assert_eq!(core.listed("any").await, [json!(CRANE)]);
+    assert!(core.listed("open").await.is_empty());
+    assert_eq!(core.listed("none").await, [json!("prop_signal_lamp")]);
+
+    let reopened = core
+        .note("note.update", json!({"id": id, "state": "open"}))
+        .await;
+    assert_eq!(reopened["open_notes"], 1);
+    assert_eq!(core.crane().await["open_notes"], 1);
+    assert_eq!(core.listed("open").await, [json!(CRANE)]);
+
+    let edited = core
+        .note("note.update", json!({"id": id, "text": "Another text"}))
+        .await;
+    assert_eq!(edited["open_notes"], 1);
+    assert_eq!(core.crane().await["open_notes"], 1);
+    assert_eq!(core.listed("open").await, [json!(CRANE)]);
+    core.shutdown().await;
+}
+
+/// A trashed open run's notes stop counting in the index, and count again when the run is
+/// untrashed (OD-20), each through a reconcile of the edited manifest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-180
+async fn a_trashed_runs_notes_stop_counting_in_the_index_until_it_is_untrashed() {
+    let core = Core::new(|_| {});
+    let (_, n) = core
+        .add(json!({"run_id": CRANE_OPEN, "file": "crane_c.png"}))
+        .await;
+    assert_eq!(n, 1);
+    let open = core.hub.open(&core.ws_ref).await.unwrap();
+    let path = native(
+        &core.ws,
+        &format!("projects/{SKETCHBOOK}/assets/{CRANE}/{CRANE}.manifest.json"),
+    );
+    let set_trashed = |trashed: bool| {
+        let mut m = core.manifest();
+        let run = m["candidate_runs"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|r| r["run_id"] == CRANE_OPEN)
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        if trashed {
+            run.insert("trashed_utc".into(), json!("2026-12-01T00:00:00Z"));
+        } else {
+            run.shift_remove("trashed_utc");
+        }
+        write_file(&path, serde_json::to_string_pretty(&m).unwrap().as_bytes());
+    };
+
+    set_trashed(true);
+    open.index.reconcile(Scope::All).await.unwrap();
+    assert_eq!(core.crane().await["open_notes"], 0);
+    assert!(core.listed("any").await.is_empty());
+    set_trashed(false);
+    open.index.reconcile(Scope::All).await.unwrap();
+    assert_eq!(core.crane().await["open_notes"], 1);
+    assert_eq!(core.listed("open").await, [json!(CRANE)]);
+    drop(open);
+    core.shutdown().await;
+}
+
+/// `assets.query`'s `notes` takes only `"open"`, `"any"` and `"none"`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-180
+async fn a_bad_notes_value_is_params_invalid() {
+    let env = TestEnv::new();
+    let ws = notes_workspace(&env);
+    let hub = hub(&env, Arc::new(SystemProbe));
+    let open = hub.open(&ws).await.unwrap();
+    let c = ctx(&open, &hub);
+    for bad in [json!("OPEN"), json!(""), json!(5), json!(["open"])] {
+        let refused = call(&c, "assets.query", json!({"notes": bad}))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "params.invalid", "{bad}: {refused:?}");
+    }
+    drop(open);
+    hub.close_all().await;
+}
+
 // ---------------------------------------------------------------------------------------------
 // `orphans_of` and `missing` against the disk (CORE-038), over random sequences of changes.
 // ---------------------------------------------------------------------------------------------
