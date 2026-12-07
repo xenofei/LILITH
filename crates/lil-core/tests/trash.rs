@@ -3278,6 +3278,13 @@ async fn a_move_is_told_on_the_old_names_topic_too() {
             ],
             "{how}: {seen:#?}"
         );
+        // The old name's topic first (Appendix J): one connection follows both, so its
+        // events arrive in the order they were published.
+        let at = |t: &str| seen.iter().position(|(topic, d)| topic == t && *d == moved);
+        assert!(
+            at(&old) < at(&new),
+            "{how}: the old name's copy comes first: {seen:#?}"
+        );
         fx.shutdown().await;
     }
 }
