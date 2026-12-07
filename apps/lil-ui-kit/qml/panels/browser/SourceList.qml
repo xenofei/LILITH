@@ -2,8 +2,10 @@
 // heading "Sources", the projects (with "All projects", every project, first), the collections
 // (the quick collection first), the saved searches, and the Inbox with its count of new items.
 // Below the list, its own controls: "New collection", "Save search" (the current filters, stored
-// as a `rule`), "Rename" and "Delete" (of the current row, a collection or a saved search; the
-// quick collection is neither renamed nor deleted here), and a "Recently deleted" line that
+// as a `rule`), "Rename" and "Delete" (of the source shown, when it is a collection or a saved
+// search, never of the keyboard's row; their accessible names say which, "Delete saved search
+// Approved heroes"; the quick collection is neither renamed nor deleted here; after a delete the
+// keyboard goes to the list, on the row of the source shown), and a "Recently deleted" line that
 // brings back the latest deleted or replaced list with `trash.restore {entry_id}`.
 //
 // Reads: `projects.list`, `collections.list` and `inbox.list {state: "new", limit: 500}` (its rows
@@ -25,8 +27,9 @@
 // its place. Its restore's refusal is said on it.
 //
 // One tab stop for the list (role List, its rows ListItem): the arrow keys move, Space or Return
-// (or a click) chooses the row's source (`sourceChosen(key)`). It takes no letter key. Every name
-// is plain text, elided, on one line, whatever it holds.
+// (or a click) chooses the row's source (`sourceChosen(key)`). Whenever the source shown changes,
+// the current row moves to its row. It takes no letter key. Every name is plain text, elided, on
+// one line, whatever it holds.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -69,7 +72,13 @@ Column {
     // The current row (the keyboard's), or null.
     readonly property var currentRow: view.currentIndex >= 0 && view.currentIndex < sourceModel.count
                                       ? sourceModel.get(view.currentIndex) : null
-    readonly property bool currentEditable: !!currentRow && (currentRow.kind === "collection" || currentRow.kind === "search")
+    // The source shown's row, or null; it is what Rename and Delete act on, when it is a collection
+    // or a saved search.
+    readonly property var shownRow: rows.find(r => r.key === chosen) || null
+    readonly property bool shownEditable: !!shownRow && (shownRow.kind === "collection" || shownRow.kind === "search")
+    // "collection Moodboard", "saved search Approved heroes": the source Rename and Delete act on.
+    readonly property string shownTarget: shownEditable ? (shownRow.kind === "search" ? "saved search " : "collection ")
+                                                          + shownRow.name : ""
     readonly property bool connected: !!core && core.connection === "ready"
 
     // A source was chosen (a click, Space or Return on its row).
@@ -321,13 +330,14 @@ Column {
         dialog.openFor("search", "")
     }
 
-    function renameCurrent() {
-        if (!connected || !currentEditable)
+    function renameShown() {
+        if (!connected || !shownEditable)
             return
         message = ""
-        const c = collections.find(c => c.id === currentRow.id)
+        const id = shownRow.id
+        const c = collections.find(c => c.id === id)
         dialog.openFor("rename", c ? c.name : "", c ? c.name : "")
-        dialog.renaming = currentRow.id
+        dialog.renaming = id
     }
 
     function _submitted(name) {
@@ -351,10 +361,10 @@ Column {
         })
     }
 
-    function deleteCurrent() {
-        if (!connected || !currentEditable)
+    function deleteShown() {
+        if (!connected || !shownEditable)
             return
-        const id = currentRow.id
+        const id = shownRow.id
         const c = collections.find(c => c.id === id)
         const name = c ? c.name : ""
         message = ""
@@ -364,6 +374,9 @@ Column {
                 const s = (r && r.structured) || {}
                 if (typeof s.entry_id === "string" && s.entry_id !== "")
                     root.recentlyDeleted = {entryId: s.entry_id, name: name, replaced: false}
+                // The button goes off once the source shown falls back: the keyboard to the list.
+                if (deleteButton.activeFocus)
+                    view.forceActiveFocus(Qt.OtherFocusReason)
                 root.reread("collections")
             },
             error: e => root.message = "“" + root.shown(name, 80) + "” wasn't deleted: " + root.refusalText(e, name)
@@ -404,7 +417,7 @@ Column {
             }
             return
         }
-        const key = view.currentIndex >= 0 && view.currentIndex < sourceModel.count ? sourceModel.get(view.currentIndex).key : ""
+        const key = view.currentIndex >= 0 && view.currentIndex < sourceModel.count ? sourceModel.get(view.currentIndex).key : chosen
         sourceModel.clear()
         for (const r of next)
             sourceModel.append(r)
@@ -412,6 +425,8 @@ Column {
     }
 
     onRowsChanged: place()
+    // The current row follows the source shown.
+    onChosenChanged: view.currentIndex = rows.findIndex(r => r.key === chosen)
 
     function choose(index) {
         if (index >= 0 && index < sourceModel.count)
@@ -606,8 +621,9 @@ Column {
             text: "Rename"
             core: root.core
             requiresCore: true
-            enabled: root.currentEditable
-            onClicked: root.renameCurrent()
+            enabled: root.shownEditable
+            Accessible.name: root.shownEditable ? "Rename " + root.shownTarget : text
+            onClicked: root.renameShown()
         }
 
         LButton {
@@ -616,8 +632,9 @@ Column {
             text: "Delete"
             core: root.core
             requiresCore: true
-            enabled: root.currentEditable
-            onClicked: root.deleteCurrent()
+            enabled: root.shownEditable
+            Accessible.name: root.shownEditable ? "Delete " + root.shownTarget : text
+            onClicked: root.deleteShown()
         }
     }
 

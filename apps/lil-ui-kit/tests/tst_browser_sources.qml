@@ -430,10 +430,61 @@ TestCase {
         compare(panel.source, "collection:" + Shapes.quickId)
         compare(panel.sourceNotice, "", "the notice goes with another choice")
         verify(!sources.renameButton.enabled && !sources.deleteButton.enabled, "the quick collection")
-        sources.renameCurrent()
-        sources.deleteCurrent()
+        sources.renameShown()
+        sources.deleteShown()
         verify(!dialog.visible)
         compare(open(core, "collection.delete").length, 0)
+    }
+
+    // M-1: Rename and Delete act on the source shown, never on the keyboard's row, and say which.
+    function test_rename_and_delete_act_on_the_source_shown() { // spec: APP-156, APP-157, CORE-155
+        const core = makeCore()
+        const panel = makePanel(core)
+        ready(core, panel, plain("p", 3))
+        const sources = panel.sources
+        const view = sources.view
+        verify(!sources.renameButton.enabled && !sources.deleteButton.enabled, "a project is shown")
+        compare([sources.renameButton.text, sources.deleteButton.text], ["Rename", "Delete"])
+        // (1) The keyboard on "Approved heroes" without choosing it: nothing to delete.
+        view.forceActiveFocus(Qt.TabFocusReason)
+        compare(sources.currentRow.key, "project:p")
+        while (sources.currentRow.key !== "collection:" + s1)
+            keyClick(Qt.Key_Down)
+        compare(panel.source, "project:p")
+        verify(!sources.deleteButton.enabled, "Delete stays off while Pier is shown")
+        sources.deleteShown()
+        compare(open(core, "collection.delete").length, 0, "nothing deleted")
+        // Chosen: it is the one named and acted on, wherever the keyboard goes next.
+        keyClick(Qt.Key_Return)
+        compare(panel.source, "collection:" + s1)
+        verify(sources.renameButton.enabled && sources.deleteButton.enabled)
+        compare(sources.renameButton.Accessible.name, "Rename saved search Approved heroes")
+        compare(sources.deleteButton.Accessible.name, "Delete saved search Approved heroes")
+        keyClick(Qt.Key_Up)
+        compare(sources.currentRow.key, "collection:" + c1)
+        clickRow(panel, sources.deleteButton)
+        tryVerify(() => open(core, "collection.delete").length === 1, 2000)
+        compare(open(core, "collection.delete")[0].args, {id: s1}, "the source shown")
+        // After the delete, the keyboard is on the source list's row of the source shown.
+        answer(core, open(core, "collection.delete")[0], Shapes.collectionDeleted("tr_s1"))
+        verify(view.activeFocus, "the source list has the keyboard")
+        answerLists(core, {collections: [Shapes.quickCollection(), Shapes.collection(c1, "Moodboard")]})
+        tryVerify(() => panel.source === "project:p", 2000, "back to the session's project")
+        verify(view.activeFocus)
+        compare(sources.currentRow.key, "project:p", "on the row of the source now shown")
+        // (2) Moodboard chosen, then a switch from elsewhere: the current row follows the source.
+        clickRow(panel, sourceRow(panel, "collection:" + c1))
+        compare(sources.renameButton.Accessible.name, "Rename collection Moodboard")
+        compare(sources.deleteButton.Accessible.name, "Delete collection Moodboard")
+        panel.setFilter({field: "status", value: "approved", source: "project:p"}, false)
+        compare(panel.source, "project:p")
+        compare(sources.currentRow.key, "project:p", "the current row moves to the source shown")
+        verify(!sources.renameButton.enabled && !sources.deleteButton.enabled, "nothing to rename or delete")
+        compare([sources.renameButton.Accessible.name, sources.deleteButton.Accessible.name], ["Rename", "Delete"])
+        sources.deleteShown()
+        sources.renameShown()
+        compare(open(core, "collection.delete").length, 0, "Moodboard isn't deleted")
+        verify(!sources.dialog.visible)
     }
 
     function test_name_taken_text() { // spec: APP-157, CORE-155
