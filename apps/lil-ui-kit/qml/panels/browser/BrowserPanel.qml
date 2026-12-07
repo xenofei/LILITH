@@ -17,10 +17,15 @@
 // Per source (browser.json, `ShellState.browserState`/`setBrowserState` in `stateDir`): the
 // filters (the search's `text` among them), the sort and the tile size are kept per source key and
 // restored when the source is chosen again; a source never seen starts with no filters (the Inbox:
-// `{state: "new"}`), the first sort and 160 px, and keeps no entry while it has those. (The first
-// source after none keeps the panel's values, its defaults when the panel is made.) When restored,
-// a filter is kept only in its shape: text or a list of texts, a number for `rating_min`, "open"
-// for `notes`, "show", "hide" or "only" for `deprecated`. The file is read when the panel is made
+// `{state: "new"}`; a saved search whose rule says `deprecated: "show"` or `"only"`: that, seen
+// when the collections are read, and put on once they are if the filters weren't changed
+// meanwhile), the first sort and 160 px, and keeps no entry while it has those. (The first source
+// after none keeps the panel's values, its defaults when the panel is made, those the new source
+// takes.) A filter, restored or set by setFilter, is kept only in the shape assets.query takes it
+// (`QueryArgs`, `_filterValue`): `status` and `type` a text or a list of texts; `tags`, `label` and
+// `flag` a list of texts (one text becomes a list of one); `rating_min` a whole number 0 to 5;
+// `deprecated` show, hide or only; `notes` open, any or none; `text` a text, not on the Inbox (it
+// has no search); `state` only on the Inbox; no other key. The file is read when the panel is made
 // (a local file, not a core read), and written at most once per `stateWriteMs` after a change, at
 // once by `flushBrowserState()`, when the panel hides and when it goes, and never when what it
 // would write is what was last read or written. A source's entry is dropped only when this panel
@@ -37,8 +42,8 @@
 // The list follows the core's events itself (P4c-R15).
 //
 // States, in words: loading ("Reading the assets…"), empty ("Nothing here yet.", or with filters
-// "Nothing here matches the filters.", each saying it may be out of date while the core isn't
-// connected), a read that failed with nothing to show (the core's message, and "Try again"), and
+// "Nothing here matches the filters.", never on the Inbox; each saying it may be out of date while
+// the core isn't connected), a read that failed with nothing to show (the core's message, and "Try again"), and
 // stale rows (a line over the grid). With no workspace or no project it says so.
 //
 // Keys: the panel's root is a ScopeKeys (P4c-R16, scope "browser_review"), so the browser and Review
@@ -84,6 +89,8 @@
 //                             `field` is an assets.query argument: `project` chooses that
 //                             project's source; `status`, `type`, `tags`, `rating_min`, `label`,
 //                             `flag`, `notes` and `deprecated` replace that filter on the source.
+//                             A value not in its field's shape (above) changes nothing, and a
+//                             warning names the field.
 //                             With `source` (a source key; Home's buckets name their project's),
 //                             that source is chosen first (its kept state restored) and the
 //                             filter put on top; without, the source shown stays.
@@ -334,19 +341,27 @@ ScopeKeys {
     function setFilter(arg, focus) {
         const field = arg && arg.field !== undefined ? String(arg.field) : ""
         const value = arg ? arg.value : undefined
+        // The source it is meant for: the one named, else the one shown.
+        const named = arg && arg.source !== undefined && arg.source !== null && String(arg.source) !== ""
+                      ? String(arg.source) : ""
+        const isFilter = ["status", "type", "tags", "rating_min", "label", "flag", "notes", "deprecated"].indexOf(field) >= 0
+                         && value !== undefined && value !== null
+        // As plain JSON (a list through a `var` argument is a sequence), in its shape.
+        const json = isFilter ? JSON.stringify(value) : undefined
+        const v = json !== undefined ? _filterValue(field, JSON.parse(json), named || _source) : undefined
+        if (isFilter && v === undefined) {
+            console.warn("Asset browser: a value for the filter \"" + field + "\" isn't one it takes, so it is ignored.")
+            return
+        }
         _callerChose = true
         if (field === "project") {
             if (value !== undefined && value !== null && String(value) !== "")
                 chooseSource("project:" + String(value))
-        } else if (["status", "type", "tags", "rating_min", "label", "flag", "notes", "deprecated"].indexOf(field) >= 0
-                   && value !== undefined && value !== null) {
-            // The source it is meant for: the one named, else the one shown.
-            if (arg.source !== undefined && arg.source !== null && String(arg.source) !== "")
-                chooseSource(String(arg.source))
+        } else if (isFilter) {
+            if (named !== "")
+                chooseSource(named)
             const next = Object.assign({}, filters)
-            next[field] = field === "rating_min" ? Number(value)
-                        : field === "tags" || field === "label" || field === "flag" ? [String(value)]
-                        : String(value)
+            next[field] = v
             setFilters(next)
         } else {
             console.log("Asset browser: a filter on \"" + Core.shownText(field, 40) + "\" is ignored.")
@@ -403,10 +418,46 @@ ScopeKeys {
         return {filters: Object.assign({}, filters), sort: toolbar.sorts[sortIndex].sort, tile_px: tilePx}
     }
 
-    // A source never seen: its defaults.
+    // A source never seen: its defaults (a saved search's own `deprecated`, M-1, among them).
     function _defaultState(key) {
-        return {filters: key === "inbox" ? {state: "new"} : {}, sort: toolbar.sorts[0].sort, tile_px: 160}
+        const seed = _seedOf(key)
+        return {filters: key === "inbox" ? {state: "new"} : seed !== "" ? {deprecated: seed} : {},
+                sort: toolbar.sorts[0].sort, tile_px: 160}
     }
+
+    // The collections list's entry of the source `key`, or undefined (not a collection, or the
+    // list doesn't hold it, or isn't read yet).
+    function _collectionOf(key) {
+        return key.startsWith("collection:") ? sourceList.collections.find(c => "collection:" + c.id === key) : undefined
+    }
+
+    // A saved search's rule's `deprecated`, when it is "show" or "only" (the list's default being
+    // "hide", the query must say it); else "".
+    function _seedOf(key) {
+        const c = _collectionOf(key)
+        const d = c && c.rule && typeof c.rule === "object" ? c.rule.deprecated : undefined
+        return d === "show" || d === "only" ? d : ""
+    }
+
+    // M-1: the source shown has no kept state and its collection wasn't listed when it was
+    // restored: its rule's `deprecated` is put on when the list lands, if the filters are still
+    // those it was restored with (`_seedAt`, as `_canon` gives them).
+    function _lateSeed() {
+        if (_seedLate === "")
+            return
+        if (_seedLate !== _source) {
+            _seedLate = ""
+            return
+        }
+        if (!_collectionOf(_seedLate))
+            return
+        const seed = _seedOf(_seedLate)
+        _seedLate = ""
+        if (seed !== "" && filters.deprecated === undefined && _canon(filters) === _seedAt)
+            setFilters(Object.assign({}, filters, {deprecated: seed}))
+    }
+    property string _seedLate
+    property string _seedAt
 
     // The source shown's state into its entry (the keys the browser doesn't know stay); none for a
     // source seen deleted, nor for one never seen that has its defaults.
@@ -429,18 +480,43 @@ ScopeKeys {
         }
     }
 
-    // The filters of `f` in their shape (L-2): text or a list of texts, a number for `rating_min`,
-    // "open" for `notes`, "show", "hide" or "only" for `deprecated`; anything else is left out.
-    function _cleanFilters(f) {
+    // The filter `key`'s value `v` on the source `source`, in the shape assets.query takes it
+    // (`QueryArgs`, asset_read_tools.rs; L-1, L-5), or undefined: `status` and `type` a text or a
+    // list of texts; `tags`, `label` and `flag` a list of texts (one text becomes a list of one);
+    // `rating_min` a whole number 0 to 5; `deprecated` show, hide or only; `notes` open, any or
+    // none; `text` a text, but not on the Inbox (it has no search); `state` only on the Inbox; any
+    // other key none.
+    function _filterValue(key, v, source) {
+        const texts = x => Array.isArray(x) && x.every(t => typeof t === "string")
+        switch (key) {
+        case "status":
+        case "type":
+            return typeof v === "string" ? v : texts(v) ? v.slice() : undefined
+        case "tags":
+        case "label":
+        case "flag":
+            return typeof v === "string" ? [v] : texts(v) ? v.slice() : undefined
+        case "rating_min":
+            return Number.isInteger(v) && v >= 0 && v <= 5 ? v : undefined
+        case "deprecated":
+            return ["show", "hide", "only"].indexOf(v) >= 0 ? v : undefined
+        case "notes":
+            return ["open", "any", "none"].indexOf(v) >= 0 ? v : undefined
+        case "text":
+            return typeof v === "string" && source !== "inbox" ? v : undefined
+        case "state":
+            return typeof v === "string" && source === "inbox" ? v : undefined
+        }
+        return undefined
+    }
+
+    // The filters of `f` that `_filterValue` keeps on `source`; the others are left out.
+    function _cleanFilters(f, source) {
         const out = {}
         for (const k in f) {
-            const v = f[k]
-            const ok = k === "rating_min" ? typeof v === "number" && isFinite(v)
-                     : k === "notes" ? v === "open"
-                     : k === "deprecated" ? ["show", "hide", "only"].indexOf(v) >= 0
-                     : typeof v === "string" || (Array.isArray(v) && v.every(x => typeof x === "string"))
-            if (ok)
-                out[k] = Array.isArray(v) ? v.slice() : v
+            const v = _filterValue(k, f[k], source)
+            if (v !== undefined)
+                out[k] = v
         }
         return out
     }
@@ -455,13 +531,23 @@ ScopeKeys {
     }
 
     // `key`'s kept state into the panel; a source never seen takes its defaults, unless it comes
-    // after none (`keep`).
+    // after none (`keep`): then the panel's values stay, those `key` takes, over its defaults.
     function _restoreState(key, keep) {
         const kept = _states[key]
-        if (!kept && keep)
+        _seedLate = !kept && key.startsWith("collection:") && !_collectionOf(key) ? key : ""
+        if (!kept && keep) {
+            const now = Object.assign(_defaultState(key).filters, _cleanFilters(filters, key))
+            if (typeof now.text !== "string") {
+                searchWait.stop()
+                toolbar.searchField.text = ""
+            }
+            if (_canon(now) !== _canon(filters))
+                filters = now
+            _seedAt = _canon(filters)
             return
+        }
         const f = kept && kept.filters && typeof kept.filters === "object" && !Array.isArray(kept.filters)
-                  ? _cleanFilters(kept.filters) : (key === "inbox" ? {state: "new"} : {})
+                  ? _cleanFilters(kept.filters, key) : _defaultState(key).filters
         if (key === "inbox" && f.state === undefined)
             f.state = "new"
         const sort = kept ? kept.sort : null
@@ -474,6 +560,7 @@ ScopeKeys {
         sortIndex = Math.max(0, at)
         tilePx = Theme.tileSizes.indexOf(px) >= 0 ? px : 160
         filters = f
+        _seedAt = _canon(filters)
     }
 
     // While the source shown is the session's project's (or there is none), it follows the
@@ -748,6 +835,7 @@ ScopeKeys {
                     const name = nameOf(root._source)
                     if (name !== "")
                         root._goneName = name
+                    root._lateSeed()
                     root._checkSource()
                 }
             }
@@ -802,6 +890,9 @@ ScopeKeys {
         anchors.right: parent.right
         tilePx: root.tilePx
         sortIndex: root.sortIndex
+        // The Inbox lists its new items as the core gives them: no search, no sort (L-4).
+        searchOff: root.source === "inbox" ? "The Inbox can't be searched." : ""
+        sortOff: root.source === "inbox" ? "The Inbox can't be sorted." : ""
         onSearchEdited: searchWait.restart()
         onSortChosen: sort => {
             grid.startFresh()
@@ -957,8 +1048,9 @@ ScopeKeys {
                     return "The assets couldn't be read: " + Core.shownText(String(assets.error.message || assets.error.code || ""), 300)
                 if (!assets.loaded)
                     return root.connected ? "Reading the assets…" : "Waiting for the core…"
-                // The Inbox's `state` is its own, not a filter the user chose.
-                return (Object.keys(root.filters).some(k => k !== "state") ? "Nothing here matches the filters." : "Nothing here yet.")
+                // The Inbox's `state` is its own, not a filter the user chose; it has no other.
+                return (root.source !== "inbox" && Object.keys(root.filters).some(k => k !== "state")
+                        ? "Nothing here matches the filters." : "Nothing here yet.")
                        + (root.connected ? "" : " Not connected to the core, so this may be out of date.")
             }
             textFormat: Text.PlainText

@@ -521,7 +521,7 @@ TestCase {
         compare(TestFiles.read(dir + "/browser.json"), text, "not written")
         // Restored: only the values in their shape.
         panel.chooseSource("project:q")
-        compare(panel.filters, {deprecated: "only", text: "crane", type: ["image"], label: "red"}, "only the right shapes")
+        compare(panel.filters, {deprecated: "only", text: "crane", type: ["image"], label: ["red"]}, "only the right shapes")
         panel.chooseSource("all")
         compare(panel.filters, {rating_min: 3, notes: "open"})
         panel.chooseSource("project:p")
@@ -530,7 +530,7 @@ TestCase {
         const k = JSON.parse(TestFiles.read(dir + "/browser.json"))
         compare(k.sources["project:p"].tile_px, 160)
         compare(k.sources["project:p"].later, {x: 1}, "an entry's unknown key is kept")
-        compare(k.sources["project:q"].filters, {deprecated: "only", text: "crane", type: ["image"], label: "red"})
+        compare(k.sources["project:q"].filters, {deprecated: "only", text: "crane", type: ["image"], label: ["red"]})
         compare(k.loupe, "speed")
         // Nothing changed since the last write: nothing written.
         verify(TestFiles.write(dir + "/browser.json", "{\"marker\": true}"))
@@ -1335,6 +1335,72 @@ TestCase {
 
     // ---- fix round 3 ----------------------------------------------------------------------------
 
+    // M-1: a saved search keeps its own `deprecated`: chosen with no kept state, the filters start
+    // with it; once the source has kept state, that state rules.
+    function test_a_saved_search_keeps_its_deprecated_choice() { // spec: APP-157, CORE-155, P4c-R15
+        const core = makeCore()
+        const panel = makePanel(core)
+        const all = plain("p", 3)
+        ready(core, panel, all, facets1())
+        const sources = panel.sources
+        clickRow(panel, facetRow(panel, "deprecated|show"))
+        clickRow(panel, facetRow(panel, "status|approved"))
+        compare(panel.filters, {deprecated: "show", status: ["approved"]})
+        const dialog = sources.dialog
+        sources.saveSearch()
+        tryVerify(() => dialog.opened, 2000)
+        dialog.nameField.text = "Old ones"
+        mouseClick(dialog.actionButton)
+        const saves = () => open(core, "collection.save")
+        tryVerify(() => saves().length === 1, 2000, "saved")
+        const rule = saves()[0].args.rule
+        compare(rule, {deprecated: "show", status: ["approved"], project: "p"})
+        const s2 = "11111111-2222-4333-8444-888888888888"
+        answer(core, saves()[0], Shapes.collectionSaved(Shapes.savedSearch(s2, "Old ones", rule)))
+        tryVerify(() => open(core, "collections.list").length === 1, 2000)
+        answerLists(core, {collections: collectionRows().concat([Shapes.savedSearch(s2, "Old ones", rule)])})
+        const deprecatedQuery = want => tryVerify(() => {
+            answerQueries(core, all, facets1())
+            const q = lastQuery(core)
+            return q && q.collection === s2 && q.deprecated === want
+        }, 2000, "deprecated " + want + ": " + JSON.stringify(lastQuery(core)))
+        clickRow(panel, sourceRow(panel, "collection:" + s2))
+        compare(panel.source, "collection:" + s2)
+        deprecatedQuery("show")
+        tryVerify(() => facetRow(panel, "deprecated|show").checked, 2000, "Show deprecated is ticked")
+        // Unticked, it stays so when the saved search is chosen again.
+        clickRow(panel, facetRow(panel, "deprecated|show"))
+        deprecatedQuery("hide")
+        panel.chooseSource("project:p")
+        clickRow(panel, sourceRow(panel, "collection:" + s2))
+        deprecatedQuery("hide")
+        verify(!facetRow(panel, "deprecated|show").checked, "still unticked")
+        // A rule of `deprecated: "only"`.
+        const core2 = makeCore()
+        const panel2 = makePanel(core2)
+        ready(core2, panel2, all, null, {collections: [Shapes.quickCollection(),
+                                                       Shapes.savedSearch(s1, "Gone by", {deprecated: "only"})]})
+        panel2.chooseSource("collection:" + s1)
+        tryVerify(() => {
+            answerQueries(core2, all)
+            const q = lastQuery(core2)
+            return q && q.collection === s1 && q.deprecated === "only"
+        }, 2000, "only: " + JSON.stringify(lastQuery(core2)))
+        // browser.json's last source, with no kept state: the rule is seen when the list lands.
+        const core3 = makeCore()
+        const dir = TestFiles.newDir("seed-late")
+        verify(TestFiles.write(dir + "/browser.json", JSON.stringify({version: 1, sources: {}, last_source: "collection:" + s1})))
+        const panel3 = makePanel(core3, {stateDir: dir})
+        compare(panel3.source, "collection:" + s1)
+        ready(core3, panel3, all, null, {collections: [Shapes.quickCollection(),
+                                                       Shapes.savedSearch(s1, "Gone by", {deprecated: "show"})]})
+        tryVerify(() => {
+            answerQueries(core3, all)
+            const q = lastQuery(core3)
+            return q && q.collection === s1 && q.deprecated === "show"
+        }, 2000, "late: " + JSON.stringify(lastQuery(core3)))
+    }
+
     // M-3: the Inbox's answer is read in Rust (InboxCount), never parsed in QML: an answer that
     // isn't JSON at all is a failed read, where JSON.parse would have thrown.
     function test_the_inbox_count_is_read_outside_qml() { // spec: APP-157, CORE-179
@@ -1353,5 +1419,87 @@ TestCase {
         answerLists(core, {inbox: [Shapes.inboxEntry("imp_1", "a.png"), Shapes.inboxEntry("imp_2", "b.png")]})
         tryVerify(() => find(sourceRow(panel, "inbox"), "sourceCount").text === "2", 2000)
         verify(!sources.readFailed)
+    }
+
+    // L-1, L-5: a restored filter is kept only in the shape assets.query takes; a setFilter value
+    // that isn't changes nothing.
+    function test_filters_keep_only_what_the_query_takes() { // spec: APP-157, P4c-R15
+        const core = makeCore()
+        const dir = TestFiles.newDir("shapes")
+        verify(TestFiles.write(dir + "/browser.json", JSON.stringify({version: 1, last_source: "project:p", sources: {
+            "project:p": {filters: {label: "red", tags: "sea", rating_min: 9, state: "kept"}, sort: null, tile_px: 160}}})))
+        const panel = makePanel(core, {stateDir: dir})
+        compare(panel.filters, {label: ["red"], tags: ["sea"]})
+        const all = plain("p", 3)
+        ready(core, panel, all)
+        const q = lastQuery(core)
+        compare([q.label, q.tags, q.rating_min, q.state], [["red"], ["sea"], undefined, undefined], JSON.stringify(q))
+        // setFilter: a value out of its shape changes nothing, and says which field.
+        const before = JSON.stringify(panel.filters)
+        const queries = () => core.calls.filter(c => c.name === "assets.query").length
+        const asked = queries()
+        ignoreWarning(new RegExp("\"deprecated\""))
+        panel.setFilter({field: "deprecated", value: "yes"}, false)
+        ignoreWarning(new RegExp("\"rating_min\""))
+        panel.setFilter({field: "rating_min", value: "high", source: "all"}, false)
+        compare(JSON.stringify(panel.filters), before)
+        compare(panel.source, "project:p", "nor the source")
+        wait(50)
+        compare(queries(), asked, "nothing asked")
+        // A Save search can't send a rating of null.
+        panel.setFilter({field: "rating_min", value: 4}, false)
+        compare(panel.filters.rating_min, 4)
+    }
+
+    // L-4: the Inbox has no search and no sort: both are off, and say why; no search text is kept
+    // or carried for it; its empty line is the plain one.
+    function test_the_inbox_has_no_search_or_sort() { // spec: APP-156, APP-157, CORE-179
+        const core = makeCore({project: ""})
+        const panel = makePanel(core)
+        const toolbar = panel.toolbar
+        tryVerify(() => {
+            answerLists(core)
+            return panel.sources.projectsRead && panel.sources.collectionsRead
+        }, 2000)
+        compare(panel.source, "")
+        verify(toolbar.searchField.enabled && toolbar.sortBox.enabled)
+        compare([toolbar.searchField.Accessible.description, toolbar.sortBox.Accessible.description], ["", ""])
+        // From none, a search text isn't carried to the Inbox.
+        panel.setFilters({text: "boat"})
+        panel.chooseSource("inbox")
+        compare(panel.filters, {state: "new"})
+        compare(toolbar.searchField.text, "")
+        verify(!toolbar.searchField.enabled, "no search")
+        verify(!toolbar.sortBox.enabled, "no sort")
+        compare(toolbar.searchField.Accessible.description, "The Inbox can't be searched.")
+        compare(toolbar.sortBox.Accessible.description, "The Inbox can't be sorted.")
+        const pages = () => open(core, "inbox.list").filter(c => c.args.limit !== 500)
+        tryVerify(() => pages().length === 1, 2000, "the Inbox is listed")
+        verify(pages()[0].args.text === undefined, JSON.stringify(pages()[0].args))
+        answer(core, pages()[0], Shapes.inboxPage([], null))
+        tryVerify(() => panel.stateLine.text !== "" && panel.stateLine.text !== "Reading the assets…", 2000)
+        compare(panel.stateLine.text, "Nothing here yet.")
+        // The tooltips say why.
+        mouseMove(toolbar.searchField)
+        tryVerify(() => toolbar.searchTip.visible, 2000, "the search's tooltip")
+        compare(toolbar.searchTip.text, "The Inbox can't be searched.")
+        mouseMove(toolbar.sortBox)
+        tryVerify(() => toolbar.sortTip.visible, 2000, "the sort's tooltip")
+        compare(toolbar.sortTip.text, "The Inbox can't be sorted.")
+        panel.chooseSource("all")
+        verify(toolbar.searchField.enabled && toolbar.sortBox.enabled)
+        tryVerify(() => !toolbar.searchTip.visible && !toolbar.sortTip.visible, 2000, "no tooltips once on")
+        // A kept Inbox state with a text: not restored, nor written back.
+        const core2 = makeCore()
+        const dir = TestFiles.newDir("inbox-search")
+        verify(TestFiles.write(dir + "/browser.json", JSON.stringify({version: 1, sources: {
+            "inbox": {filters: {state: "new", text: "crane"}, sort: null, tile_px: 256}}})))
+        const panel2 = makePanel(core2, {stateDir: dir})
+        ready(core2, panel2, plain("p", 3))
+        panel2.chooseSource("inbox")
+        compare(panel2.filters, {state: "new"})
+        compare([panel2.toolbar.searchField.text, panel2.tilePx], ["", 256])
+        panel2.flushBrowserState()
+        compare(JSON.parse(TestFiles.read(dir + "/browser.json")).sources.inbox.filters, {state: "new"})
     }
 }

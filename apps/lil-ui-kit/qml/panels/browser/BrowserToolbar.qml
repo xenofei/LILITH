@@ -4,7 +4,11 @@
 //
 // It holds no state of the panel's: the panel gives it `tilePx` and `sortIndex`, and it says what
 // the user asked for (`searchEdited(text)` as typed, `sortChosen(sort)`, `tileSizeChosen(px)`).
+// The panel may turn the search or the sort off (`searchOff`, `sortOff`: why, "" while on; the
+// Inbox has neither): the control is disabled, and its accessible description and a tooltip say
+// why.
 import QtQuick
+import QtQuick.Controls.Basic as QQC
 import Lilith.UiKit
 
 Rectangle {
@@ -12,6 +16,9 @@ Rectangle {
 
     property int tilePx: 160
     property int sortIndex: 0
+    // Why the search, or the sort, is off; "" while it is on.
+    property string searchOff
+    property string sortOff
 
     // The sort choices, as `assets.query`'s `sort` (the core's default first).
     readonly property var sorts: [
@@ -25,6 +32,8 @@ Rectangle {
 
     readonly property alias searchField: search
     readonly property alias sortBox: sortBox
+    readonly property alias searchTip: searchTip
+    readonly property alias sortTip: sortTip
     readonly property alias sizeSlider: sizeSlider
     readonly property alias viewKeyHint: viewKeyHint
 
@@ -46,24 +55,65 @@ Rectangle {
             width: parent.width
             spacing: Theme.spacing
 
-            LTextField {
-                id: search
-                objectName: "searchField"
-                width: Math.max(140, Math.min(320, parent.width - sortBox.width - sizeRow.width - viewKeyHint.width - 3 * Theme.spacing))
-                label: "Search assets"
-                placeholderText: "Search"
-                onTextEdited: root.searchEdited(text)
+            // A disabled control gets no hover: its holder's says why it is off.
+            Item {
+                width: search.width
+                height: search.height
+
+                HoverHandler {
+                    id: searchHover
+                }
+
+                LTextField {
+                    id: search
+                    objectName: "searchField"
+                    width: Math.max(140, Math.min(320, column.width - sortBox.width - sizeRow.width - viewKeyHint.width - 3 * Theme.spacing))
+                    label: "Search assets"
+                    placeholderText: "Search"
+                    enabled: root.searchOff === ""
+                    Accessible.description: root.searchOff
+                    onTextEdited: root.searchEdited(text)
+                }
+
+                QQC.ToolTip {
+                    id: searchTip
+                    objectName: "searchTip"
+                    visible: searchHover.hovered && root.searchOff !== ""
+                    text: root.searchOff
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSize
+                }
             }
 
-            LComboBox {
-                id: sortBox
-                objectName: "sortBox"
-                width: 190
-                label: "Sort"
-                model: root.sorts
-                textRole: "text"
-                currentIndex: root.sortIndex
-                onActivated: index => root.sortChosen(root.sorts[index].sort)
+            Item {
+                width: sortBox.width
+                height: sortBox.height
+
+                HoverHandler {
+                    id: sortHover
+                }
+
+                LComboBox {
+                    id: sortBox
+                    objectName: "sortBox"
+                    width: 190
+                    label: "Sort"
+                    model: root.sorts
+                    textRole: "text"
+                    currentIndex: root.sortIndex
+                    enabled: root.sortOff === ""
+                    Accessible.description: root.sortOff
+                    onActivated: index => root.sortChosen(root.sorts[index].sort)
+                }
+
+                QQC.ToolTip {
+                    id: sortTip
+                    objectName: "sortTip"
+                    visible: sortHover.hovered && root.sortOff !== ""
+                    text: root.sortOff
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSize
+                }
             }
 
             Row {
