@@ -705,15 +705,23 @@ ScopeKeys {
     // E, C and N open Review on the current asset; G does nothing here. On the Inbox none of them
     // does anything.
     //
-    // The per-asset calls (marks, and the menu's deprecate and trash) go through one queue, in
-    // order, at most `editsAtOnce` unanswered at a time; an edit made meanwhile waits behind them.
-    // What waits is dropped, not sent, when the workspace changes or the core isn't ready, and the
-    // message line says how many. One key press (or menu choice) is one batch: when its last call
-    // is answered with failures, one line says how many of how many weren't changed and the first
-    // failure's words; a batch with none says nothing. A batch of ratings or labels writes the
-    // Selection once, when the list's rows show what the core answered (the Inspector reads them).
-    // A call that waits for a confirmation (`asset.trash` asks every caller, CORE-157) is shown in
-    // the shared dialog: the shell opens the Confirmations panel on it.
+    // The per-asset calls (marks, and the menu's deprecate) go through one queue, in order, at
+    // most `editsAtOnce` unanswered at a time; an edit made meanwhile waits behind them. One asset
+    // has one call out at a time: a later call for it waits for the earlier one's answer, and
+    // calls for other assets pass it. `asset.trash` asks a confirmation of every caller
+    // (CORE-157), so it has a lane of its own: one call out at a time, the next sent when it is
+    // answered (moved, denied, expired or failed); while one waits for its confirmation the queue
+    // goes on. The shared dialog shows the confirmation: the shell opens the Confirmations panel
+    // on it. What waits, in the queue and the lane, is dropped, not sent, when the workspace
+    // changes or the core isn't ready, and the message line says how many.
+    //
+    // One key press (or menu choice) is one batch: when its last call is answered with failures,
+    // one line says how many of how many weren't changed and the first failure's words (with the
+    // edits a drop took from it: "4 edits weren't sent and 8 weren't changed: ..."); a batch with
+    // none says nothing. A batch of ratings or labels writes the Selection once (the Inspector
+    // reads it), when the rows of the assets it changed are read again: an answered asset waits,
+    // by its ref, until the list re-reads its row, a later batch's answer on it for the same key
+    // comes, or the list is read afresh.
 
     // The most per-asset calls out unanswered at a time.
     readonly property int editsAtOnce: 8
@@ -725,8 +733,16 @@ ScopeKeys {
     property var _queue: []
     property int _out: 0
     property string _queueWorkspace
-    // Batches of marks answered whose rows don't show the answers yet.
-    property var _unshown: []
+    // The trash's lane: its calls waiting, and the one out (null when none is).
+    property var _trashQueue: []
+    property var _trashOut: null
+    // The calls out per ref (queue and lane).
+    property var _busy: ({})
+    // The answered assets waiting for their rows: {ref: [{batch, key}]}, and how many there are.
+    property var _waits: ({})
+    property int _waitCount: 0
+    // How many rows the wait has read (for the tests: a change of thumbnails reads none).
+    property int _waitRowReads: 0
 
     readonly property string _noTakeLine: "A flag goes on a take: press Return on a tile with a round waiting to see its takes."
 
@@ -856,128 +872,165 @@ ScopeKeys {
         })
     }
 
-    // Queues one call of `tool` per item ({ref, args}) as one batch; `mark` ({rating} or {label})
-    // when the Selection is to be written once the rows show the answers.
+    // Queues one call of `tool` per item ({ref, args}) as one batch, the trash's in its lane;
+    // `mark` ({rating} or {label}) when the Selection is to be written once the rows are re-read.
     function _send(tool, items, mark) {
         if (items.length === 0)
             return
-        const batch = {total: items.length, answered: 0, failed: 0, first: "", mark: mark, unshown: {}, dropped: false}
+        const batch = {total: items.length, answered: 0, unsent: 0, failed: 0, ok: 0, first: "",
+                       key: mark ? Object.keys(mark)[0] : "", waiting: 0, told: false, written: false}
+        const lane = tool === "asset.trash" ? _trashQueue : _queue
         for (const it of items)
-            _queue.push({tool: tool, args: it.args, ref: it.ref, batch: batch})
+            lane.push({tool: tool, args: it.args, ref: it.ref, batch: batch})
         _queueWorkspace = sourceList.workspaceId()
         _pump()
     }
 
     function _pump() {
-        if (_queue.length === 0)
+        if (_queue.length === 0 && _trashQueue.length === 0)
             return
         if (!connected) {
             _drop("the core isn't connected")
             return
         }
-        while (_out < editsAtOnce && _queue.length > 0) {
-            const e = _queue.shift()
+        // In order, but past an asset whose earlier call is out.
+        let i = 0
+        while (_out < editsAtOnce && i < _queue.length) {
+            const e = _queue[i]
+            if (_busy[e.ref]) {
+                ++i
+                continue
+            }
+            _queue.splice(i, 1)
             ++_out
-            CoreCall.call(core, e.tool, e.args, {
-                owner: root,
-                ok: r => root._answered(e, (r && r.structured) || {}, null),
-                error: err => root._answered(e, null, err || {}),
-                pending: p => root._confirm(p)
-            })
+            _call(e)
+        }
+        if (!_trashOut && _trashQueue.length > 0 && !_busy[_trashQueue[0].ref]) {
+            _trashOut = _trashQueue.shift()
+            _call(_trashOut)
         }
     }
 
-    // A call waits for a confirmation: the shared dialog shows it (the Confirmations panel, which
-    // shows several one after another).
+    function _call(e) {
+        _busy[e.ref] = (_busy[e.ref] || 0) + 1
+        CoreCall.call(core, e.tool, e.args, {
+            owner: root,
+            ok: r => root._answered(e, (r && r.structured) || {}, null),
+            error: err => root._answered(e, null, err || {}),
+            pending: p => root._confirm(p)
+        })
+    }
+
+    // A call waits for a confirmation: the shared dialog shows it (the Confirmations panel).
     function _confirm(p) {
         if (p && typeof p.confirmation_id === "string" && shell && typeof shell.openPanelOn === "function")
             shell.openPanelOn("confirmations", "showConfirmation", p.confirmation_id, true)
     }
 
     function _answered(e, s, err) {
-        --_out
+        if (--_busy[e.ref] <= 0)
+            delete _busy[e.ref]
+        if (e === _trashOut)
+            _trashOut = null
+        else
+            --_out
         const b = e.batch
         ++b.answered
         if (err) {
             if (++b.failed === 1)
                 b.first = Core.shownText(String(err.message || err.code || "the core didn't answer."), 200)
-        } else if (b.mark) {
-            const want = {}
-            for (const k in b.mark)
-                want[k] = s[k]
-            if (!_shows(e.ref, want))
-                b.unshown[e.ref] = want
+        } else {
+            ++b.ok
+            if (b.key !== "")
+                _waitFor(e.ref, b)
         }
-        if (b.answered === b.total && !b.dropped)
-            _ended(b)
+        _ended(b)
         _pump()
     }
 
+    // The batch's line once its last call is answered, and its Selection write once its last
+    // waiting asset is settled; each at most once.
     function _ended(b) {
-        if (b.failed > 0)
-            _say(b.failed + " of " + b.total + (b.failed === 1 ? " wasn't" : " weren't") + " changed: " + b.first)
-        if (!b.mark || b.failed === b.total)
+        if (b.answered + b.unsent < b.total)
             return
-        if (Object.keys(b.unshown).length === 0)
-            writeSelection()
-        else
-            _unshown = _unshown.concat([b])
-    }
-
-    // Whether `ref`'s row shows `want` ({rating} or {label}, as the core answered), or is gone.
-    function _shows(ref, want) {
-        const row = assets.rowOf(ref)
-        if (row < 0)
-            return true
-        const m = assets.get(row)
-        if ("rating" in want && Number(m.rating) !== Number(want.rating || 0))
-            return false
-        if ("label" in want && String(m.label || "") !== String(want.label || ""))
-            return false
-        return true
-    }
-
-    // The list changed: a batch whose rows all show its answers now writes the Selection, once.
-    function _rowsShown() {
-        if (_unshown.length === 0)
-            return
-        let done = false
-        const left = []
-        for (const b of _unshown) {
-            for (const ref in b.unshown) {
-                if (_shows(ref, b.unshown[ref]))
-                    delete b.unshown[ref]
+        if (!b.told) {
+            b.told = true
+            if (b.failed > 0) {
+                const changed = (b.failed === 1 ? " wasn't" : " weren't") + " changed: " + b.first
+                _say(b.unsent > 0 ? (b.unsent === 1 ? "1 edit wasn't sent" : b.unsent + " edits weren't sent")
+                                    + " and " + b.failed + changed
+                                  : b.failed + " of " + b.total + changed)
             }
-            if (Object.keys(b.unshown).length === 0)
-                done = true
-            else
-                left.push(b)
         }
-        _unshown = left
-        if (done)
-            writeSelection()
-    }
-
-    // What waits is dropped, not sent; the line says how many.
-    function _drop(why) {
-        const n = _queue.length
-        if (n === 0)
-            return
-        for (const e of _queue)
-            e.batch.dropped = true
-        _queue = []
-        const text = (n === 1 ? "1 edit wasn't sent: " : n + " edits weren't sent: ") + why + "."
-        // The source list clears its line at a change of workspace: this one comes after.
-        sayLater.text = text
-        sayLater.restart()
-        _say(text)
+        if (b.key !== "" && b.ok > 0 && b.waiting === 0 && !b.written) {
+            b.written = true
+            // After the list's other handlers (the grid reads the rows again on the same change).
+            writeLater.restart()
+        }
     }
 
     Timer {
-        id: sayLater
-        property string text
+        id: writeLater
         interval: 0
-        onTriggered: root._say(text)
+        onTriggered: root.writeSelection()
+    }
+
+    // `ref` answered in batch `b`: an earlier batch's wait on it for the same key is settled (this
+    // answer is later), and it waits for its row's re-read; not when it isn't listed.
+    function _waitFor(ref, b) {
+        if (_waits[ref])
+            _settle(ref, b.key)
+        if (assets.rowOf(ref) < 0)
+            return
+        if (!_waits[ref])
+            _waits[ref] = []
+        _waits[ref].push({batch: b, key: b.key})
+        ++b.waiting
+        ++_waitCount
+    }
+
+    // Settles `ref`'s waits for `key` (every key when undefined).
+    function _settle(ref, key) {
+        const list = _waits[ref]
+        if (!list)
+            return
+        const done = list.filter(w => key === undefined || w.key === key)
+        const left = list.filter(w => !(key === undefined || w.key === key))
+        if (left.length > 0)
+            _waits[ref] = left
+        else
+            delete _waits[ref]
+        _waitCount -= done.length
+        for (const w of done) {
+            --w.batch.waiting
+            _ended(w.batch)
+        }
+    }
+
+    // Rows `first` to `last` were re-read (or are going): their waits are settled.
+    function _rowsRead(first, last) {
+        for (let r = first; r <= last && _waitCount > 0; ++r) {
+            ++_waitRowReads
+            const ref = grid.refAt(r)
+            if (_waits[ref])
+                _settle(ref)
+        }
+    }
+
+    // What waits in the queue and the lane is dropped, not sent; the line says how many. A batch
+    // that lost calls says what failed too once its calls out are answered (`_ended`).
+    function _drop(why) {
+        const lost = _queue.concat(_trashQueue)
+        if (lost.length === 0)
+            return
+        _queue = []
+        _trashQueue = []
+        for (const e of lost)
+            ++e.batch.unsent
+        const n = lost.length
+        _say((n === 1 ? "1 edit wasn't sent: " : n + " edits weren't sent: ") + why + ".")
+        for (const e of lost)
+            _ended(e.batch)
     }
 
     Connections {
@@ -992,17 +1045,31 @@ ScopeKeys {
         function onWorkspaceChanged() {
             if (sourceList.workspaceId() !== root._menuWorkspace)
                 root._closeMenu()
-            if (root._queue.length > 0 && sourceList.workspaceId() !== root._queueWorkspace)
+            if (root._queue.length + root._trashQueue.length > 0 && sourceList.workspaceId() !== root._queueWorkspace)
                 root._drop("the workspace changed")
         }
     }
 
     Connections {
         target: assets
-        function onDataChanged() { root._rowsShown() }
-        function onRowsRemoved() { root._rowsShown() }
-        // Rows read afresh: the grid's own restore rewrites what it must.
-        function onModelReset() { root._unshown = [] }
+        // A row read again settles its waits; a change of thumbnails alone (its one role,
+        // AssetListModel's `thumb`) reads nothing. A re-read names no role.
+        function onDataChanged(topLeft, bottomRight, roles) {
+            if (root._waitCount === 0)
+                return
+            if (roles && roles.length > 0 && roles.every(r => r === grid._thumbRole))
+                return
+            root._rowsRead(topLeft.row, bottomRight.row)
+        }
+        function onRowsAboutToBeRemoved(parent, first, last) {
+            if (root._waitCount > 0)
+                root._rowsRead(first, last)
+        }
+        // Rows read afresh: every wait is settled.
+        function onModelReset() {
+            for (const ref of Object.keys(root._waits))
+                root._settle(ref)
+        }
     }
 
     // ---- the menu ----

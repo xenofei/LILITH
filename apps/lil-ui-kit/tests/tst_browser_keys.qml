@@ -149,15 +149,26 @@ TestCase {
             core.respond(c.id, Shapes.inboxPage([]))
     }
 
-    // The panel listing `all`; with `lists`, the source list's reads answered too.
+    // The panel listing `all` (page after page); with `lists`, the source list's reads answered too.
     function loadPanel(core, panel, all, lists) {
+        const top = panel.assets.index(-1, -1)
         tryVerify(() => {
             answerQueries(core, all)
             if (lists)
                 answerLists(core, lists === true ? undefined : lists)
+            if (panel.assets.loaded && panel.grid.count < all.length && panel.assets.canFetchMore(top))
+                panel.assets.fetchMore(top)
             return panel.assets.loaded && panel.grid.count === all.length
                    && (!lists || panel.sources.collectionsRead)
-        }, 5000, "the first page is listed")
+        }, 20000, "the first page is listed")
+    }
+
+    // Answers every open `asset.mark` with `answer`, as they go out.
+    function answerMarks(core, answer) {
+        for (let n = 0; n < 10000 && open(core, "asset.mark").length > 0; ++n) {
+            for (const c of open(core, "asset.mark"))
+                core.respond(c.id, answer)
+        }
     }
 
     function find(item, name) {
@@ -270,10 +281,13 @@ TestCase {
         keyClick(Qt.Key_P)
         compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "hero", run_id: "r_20261201_0900", take: 1,
                                                flag: "pick", review_view: "grid"})
+        // One call per asset at a time: each answered before the next key.
+        answerMarks(core, Shapes.markResult(0, null, {run_id: "r_20261201_0900", take: 1, flag: "pick", rating: 0}))
         keyClick(Qt.Key_Right)
         keyClick(Qt.Key_X)
         compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "hero", run_id: "r_20261201_0900", take: 2,
                                                flag: "reject", review_view: "grid"})
+        answerMarks(core, Shapes.markResult(0, null, {run_id: "r_20261201_0900", take: 2, flag: "reject", rating: 0}))
         keyClick(Qt.Key_U)
         compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "hero", run_id: "r_20261201_0900", take: 2,
                                                flag: null, review_view: "grid"})
@@ -348,10 +362,12 @@ TestCase {
         compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "hero", run_id: "r_20261201_0900", take: 1,
                                                flag: "pick", review_view: "grid"})
         compare(panel.takeStack.currentTake, 2, "on to the next take at once, before the answer")
+        answerMarks(core, Shapes.markResult(0))
         keyClick(Qt.Key_X, Qt.ShiftModifier)
+        compare(panel.takeStack.currentTake, 3, "at once")
+        answerMarks(core, Shapes.markResult(0))
         compare(lastArgs(core, "asset.mark").take, 2)
         compare(lastArgs(core, "asset.mark").flag, "reject")
-        compare(panel.takeStack.currentTake, 3)
         // On the last take it stays.
         keyClick(Qt.Key_P, Qt.ShiftModifier)
         compare(lastArgs(core, "asset.mark").take, 3)
@@ -525,6 +541,7 @@ TestCase {
         keyClick(Qt.Key_3)
         compare(callsOf(core, "asset.mark").length, 2, "from the grid they act")
         verify(panel.takeStack.open, "the stack stayed open throughout")
+        answerMarks(core, Shapes.markResult(3))
         keyClick(Qt.Key_P)
         compare(lastArgs(core, "asset.mark").flag, "pick")
     }
@@ -542,9 +559,11 @@ TestCase {
         keyClick(Qt.Key_P)
         compare(lastArgs(core, "asset.mark").flag, "pick")
         compare(lastArgs(core, "asset.mark").asset_id, "hero")
+        answerMarks(core, Shapes.markResult(0))
         keyClick(Qt.Key_2)
         compare(callsOf(core, "asset.mark").slice(1).map(c => c.args), [{project: "p", asset_id: "a0000", rating: 2},
                                                                       {project: "p", asset_id: "hero", rating: 2}])
+        answerMarks(core, Shapes.markResult(2))
         keyClick(Qt.Key_B)
         compare(lastArgs(core, "collection.save"), {id: Shapes.quickId, add: ["p/a0000", "p/hero"]})
         // The facet panel too.
@@ -612,10 +631,14 @@ TestCase {
         compare(open(core, "asset.mark").length, 8)
         core.connection = "connecting"
         compare(line(panel), "4 edits weren't sent: the core isn't connected.")
-        for (const c of open(core, "asset.mark"))
+        const out = open(core, "asset.mark")
+        for (const c of out.slice(0, 7))
             core.respond(c.id, Shapes.refusal("core.unreachable", "The core went away."))
+        compare(line(panel), "4 edits weren't sent: the core isn't connected.", "nothing more before its last call out")
+        core.respond(out[7].id, Shapes.refusal("core.unreachable", "The core went away."))
         compare(callsOf(core, "asset.mark").length, 32, "nothing more sent")
-        compare(line(panel), "4 edits weren't sent: the core isn't connected.", "the dropped batch makes no other line")
+        compare(line(panel), "4 edits weren't sent and 8 weren't changed: The core went away.",
+                "the dropped batch says what failed too")
 
         // While not connected, a key sends nothing.
         keyClick(Qt.Key_2)
@@ -627,7 +650,9 @@ TestCase {
         keyClick(Qt.Key_3)
         compare(open(core, "asset.mark").length, 8)
         core.workspace = {id: "ws2", path: "D:/art/quay"}
-        tryCompare(panel.sources, "message", "4 edits weren't sent: the workspace changed.")
+        compare(line(panel), "4 edits weren't sent: the workspace changed.", "said once, after the source list's clearing")
+        wait(20)
+        compare(line(panel), "4 edits weren't sent: the workspace changed.", "and it stays")
         for (const c of open(core, "asset.mark"))
             core.respond(c.id, Shapes.markResult(3))
         compare(callsOf(core, "asset.mark").length, 40)
@@ -656,6 +681,138 @@ TestCase {
                   "the Inspector's rows have the new rating")
         wait(50)
         compare(selectionSpy.count, 1, "one selectionChanged for the batch")
+        // A batch in which every call failed writes nothing.
+        keyClick(Qt.Key_2)
+        for (const c of open(core, "asset.mark"))
+            core.respond(c.id, Shapes.refusal("store.io", "The disk is full."))
+        wait(50)
+        compare(selectionSpy.count, 1, "no write for a batch that all failed")
+    }
+
+    // 4 then 5 on the same assets before any re-read lands: the later answer settles the earlier
+    // batch's wait, the re-reads settle the rest, nothing is left waiting, one write a batch at most.
+    function test_a_later_batch_settles_the_earlier_wait() { // spec: APP-145, APP-143
+        const core = makeCore()
+        const all = plain(3)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(2, "range")
+        selectionSpy.target = panel.selection
+        selectionSpy.clear()
+        keyClick(Qt.Key_4)
+        answerMarks(core, Shapes.markResult(4))
+        compare(panel._waitCount, 3, "the 4s wait for their rows")
+        keyClick(Qt.Key_5)
+        answerMarks(core, Shapes.markResult(5))
+        compare(panel._waitCount, 3, "the 5s' answers settled the 4s; the 5s wait")
+        tryCompare(selectionSpy, "count", 1, 2000, "the 4s' batch wrote once")
+        for (const a of all)
+            core.emit("workspace", "event", Shapes.assetChanged("p", a.asset_id, "mark"))
+        tryVerify(() => open(core, "asset.get").length === 3, 2000, "the list reads them again")
+        for (const c of open(core, "asset.get"))
+            core.respond(c.id, Shapes.tool(Shapes.assetDetail(Shapes.assetSummary("p", c.args.asset_id, {rating: 5}))))
+        tryCompare(panel, "_waitCount", 0, 2000, "nothing waits once the re-reads land")
+        tryVerify(() => panel.selection.rows.length === 3 && panel.selection.rows.every(r => r.rating === 5), 2000,
+                  "the Inspector's rows have 5")
+        wait(50)
+        verify(selectionSpy.count <= 2, "one write a batch at most: " + selectionSpy.count)
+    }
+
+    // The wait costs nothing per thumbnail change, reads only the rows a change names, and a reset
+    // settles it all.
+    function test_the_wait_reads_only_the_rows_named() { // spec: APP-145, P4c-R23
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(999, "range")
+        compare(panel.grid.selectedRefs().length, 1000)
+        keyClick(Qt.Key_4)
+        answerMarks(core, Shapes.markResult(4))
+        compare(panel._waitCount, 1000, "1,000 refs wait")
+        const m = panel.assets
+        const reads = panel._waitRowReads
+        m.dataChanged(m.index(0, 0), m.index(53, 0), [panel.grid._thumbRole])
+        compare(panel._waitRowReads, reads, "a thumbnail-only change reads no row")
+        compare(panel._waitCount, 1000)
+        m.dataChanged(m.index(5, 0), m.index(5, 0), [])
+        compare(panel._waitRowReads, reads + 1, "a row's re-read reads that row only")
+        compare(panel._waitCount, 999, "and settles its wait")
+        // A reset (the list asked afresh: another filter) settles every wait.
+        panel.filters = {deprecated: "show"}
+        answerQueries(core, all)
+        tryCompare(panel, "_waitCount", 0, 5000, "nothing waits after a reset")
+    }
+
+    // One call per asset at a time: a later key on the same asset waits for the earlier answer;
+    // calls for other assets pass it.
+    function test_one_call_per_asset_at_a_time() { // spec: APP-143, CORE-152
+        const core = makeCore()
+        const all = plain(21)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        keyClick(Qt.Key_4)
+        keyClick(Qt.Key_5)
+        compare(open(core, "asset.mark").map(c => c.args), [{project: "p", asset_id: "a0000", rating: 4}],
+                "the 5 waits for the 4's answer")
+        panel.grid.selectRow(1, "only")
+        panel.grid.selectRow(20, "range")
+        keyClick(Qt.Key_1)
+        const out = open(core, "asset.mark")
+        compare(out.length, 8, "the other assets pass it")
+        compare(out.slice(1).map(c => c.args.asset_id), ["a0001", "a0002", "a0003", "a0004", "a0005", "a0006", "a0007"])
+        core.respond(out[0].id, Shapes.markResult(4))
+        compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "a0000", rating: 5}, "then the 5 goes")
+        answerMarks(core, Shapes.markResult(1))
+        const sent = callsOf(core, "asset.mark")
+        compare(sent.length, 22, "every edit sent once")
+        compare(sent.filter(c => c.args.asset_id === "a0000").map(c => c.args.rating), [4, 5], "in the order pressed")
+    }
+
+    // The trash has a lane of its own: one call out at a time, the next when it is answered; the
+    // culling keys go out meanwhile; the lane is emptied when the connection goes.
+    function test_the_trash_has_a_lane_of_its_own() { // spec: CORE-157, APP-147, APP-143
+        const core = makeCore()
+        const all = plain(10)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, true)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(9, "range")
+        const menu = menuAtCurrent(panel)
+        menu.trashItem.triggered()
+        tryVerify(() => !menu.visible, 2000)
+        const first = open(core, "asset.trash")
+        compare(first.map(c => c.args), [{project: "p", asset_id: "a0000"}], "one out")
+        core.respond(first[0].id, Shapes.pendingConfirmation("cf_1", "ik_1"))
+        compare(panel.shell.opened, [{id: "confirmations", method: "showConfirmation", arg: "cf_1", focus: true}],
+                "one confirmation asked")
+
+        // A rating meanwhile goes out (the asset whose trash waits holds its own).
+        focusGrid(panel)
+        keyClick(Qt.Key_3)
+        compare(open(core, "asset.mark").map(c => c.args.asset_id), ["a0001", "a0002", "a0003", "a0004", "a0005",
+                                                                     "a0006", "a0007", "a0008"])
+        answerMarks(core, Shapes.markResult(3))
+        compare(callsOf(core, "asset.mark").length, 9, "all but the one whose trash waits")
+
+        // Answering the first sends the second.
+        core.emit("confirmations", "event", Shapes.confirmationEvent("answered", Shapes.confirmation("cf_1", "asset.trash", "2026-12-07T00:00:00Z", {state: "approved"})))
+        core.respond(first[0].id, Shapes.trashed("tr_1"))
+        compare(open(core, "asset.trash").map(c => c.args), [{project: "p", asset_id: "a0001"}], "then the second")
+        compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "a0000", rating: 3}, "and the held rating")
+
+        // The connection goes: the lane is emptied, and the line counts it.
+        core.connection = "connecting"
+        compare(line(panel), "8 edits weren't sent: the core isn't connected.")
+        core.respond(open(core, "asset.trash")[0].id, Shapes.refusal("core.unreachable", "The core went away."))
+        compare(callsOf(core, "asset.trash").length, 2, "nothing more sent")
     }
 
     function test_menu_opens_from_the_pointer_and_the_keyboard() { // spec: APP-156, APP-147
@@ -874,16 +1031,19 @@ TestCase {
         // shows (the Confirmations panel), one after another.
         menu = menuAtCurrent(panel)
         menu.trashItem.triggered()
-        const trash = open(core, "asset.trash")
-        compare(trash.map(c => c.args), [{project: "p", asset_id: "a0000"}, {project: "p", asset_id: "a0002"}])
+        let trash = open(core, "asset.trash")
+        compare(trash.map(c => c.args), [{project: "p", asset_id: "a0000"}], "one at a time")
         core.respond(trash[0].id, Shapes.pendingConfirmation("cf_1", "ik_1"))
-        core.respond(trash[1].id, Shapes.pendingConfirmation("cf_2", "ik_2"))
-        compare(panel.shell.opened.slice(1), [{id: "confirmations", method: "showConfirmation", arg: "cf_1", focus: true},
-                                              {id: "confirmations", method: "showConfirmation", arg: "cf_2", focus: true}])
-        // Approved: sent again once with its token, then trashed; denied: one line.
+        compare(panel.shell.opened.slice(1), [{id: "confirmations", method: "showConfirmation", arg: "cf_1", focus: true}])
+        // Approved: sent again once with its token, then trashed; then the next asks.
         core.emit("confirmations", "event", Shapes.confirmationEvent("answered", Shapes.confirmation("cf_1", "asset.trash", "2026-12-07T00:00:00Z", {state: "approved"})))
         compare(core.resends.length, 1)
         core.respond(trash[0].id, Shapes.trashed("tr_1"))
+        trash = open(core, "asset.trash")
+        compare(trash.map(c => c.args), [{project: "p", asset_id: "a0002"}])
+        core.respond(trash[0].id, Shapes.pendingConfirmation("cf_2", "ik_2"))
+        compare(panel.shell.opened.slice(2), [{id: "confirmations", method: "showConfirmation", arg: "cf_2", focus: true}])
+        // Denied: one line.
         core.emit("confirmations", "event", Shapes.confirmationEvent("answered", Shapes.confirmation("cf_2", "asset.trash", "2026-12-07T00:00:00Z", {state: "denied"})))
         compare(line(panel), "1 of 2 wasn't changed: The confirmation was denied.")
         compare(open(core, "asset.trash").length, 0)
