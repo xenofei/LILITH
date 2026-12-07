@@ -3851,7 +3851,8 @@ fn stored_note(n: u32, target: Value, state: &str) -> Value {
 /// Four assets of `p`, each with 1.0.0 sealed: `a_open` (two counted open notes and a resolved
 /// one), `b_resolved` (`approved`; one counted note, resolved), `c_uncounted` (open notes on a
 /// selected run's file and on a version it never sealed) and `d_none` (an older free-text
-/// `notes`). The others are `candidate`.
+/// `notes`). The others are `candidate`. `a_open`'s `notes_seq` isn't a whole number, which
+/// refuses only `note.add`: its notes are still read and counted.
 fn put_note_assets(fx: &Fx) {
     let v1 = || json!({"version": "1.0.0"});
     let sealed = |extra: Value| {
@@ -3869,7 +3870,7 @@ fn put_note_assets(fx: &Fx) {
             stored_note(1, v1(), "open"),
             stored_note(2, json!({"version": "1.0.0", "file": "b.png"}), "open"),
             stored_note(3, v1(), "resolved"),
-        ], "notes_seq": 3})),
+        ], "notes_seq": 2.5})),
     );
     put_manifest(
         fx,
