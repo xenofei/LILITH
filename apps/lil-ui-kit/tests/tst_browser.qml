@@ -1381,4 +1381,176 @@ TestCase {
         compare(sel.refs, [])
         verify(told > 0, "and told")
     }
+
+    // ---- showAsset pages forward to an asset not fetched yet (M4) ----------------------------
+    // The view itself asks one page after the first (so 400 rows are held after loadPanel); the
+    // searches go further than that.
+
+    // The cursors of the `assets.query` pages asked after a source's first page.
+    function cursorsAsked(core, project) {
+        return core.calls.filter(c => c.name === "assets.query" && c.args.limit !== 1 && !!c.args.cursor
+                                      && (!project || c.args.project === project))
+                         .map(c => c.args.cursor)
+    }
+
+    // The cursors of the pages from row `from` that reach row `to` (pages of 200).
+    function cursorsTo(from, to) {
+        const out = []
+        for (let at = from; at <= to; at += 200)
+            out.push("c" + at)
+        return out
+    }
+
+    // Answers the pages asked until `done()` holds and none is open.
+    function answerUntil(core, all, done, why) {
+        tryVerify(() => {
+            answerQueries(core, all)
+            return done() && open(core, "assets.query").length === 0
+        }, 5000, why)
+    }
+
+    // Whether row `row`'s tile is in the grid's view.
+    function rowInView(panel, row) {
+        const g = panel.grid
+        const t = g.itemAtIndex(row)
+        return !!t && t.y + t.height > g.contentY && t.y < g.contentY + g.height
+    }
+
+    function test_show_asset_pages_forward_to_an_asset_not_fetched_yet() { // spec: APP-145, APP-157
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const held = panel.grid.count
+        const before = cursorsAsked(core)
+        verify(held < 800, "row 850 isn't held yet")
+        const target = ref(all[850].asset_id)
+        panel.showAsset(target, true)
+        compare(panel.selection.active, target, "the Inspector shows it at once")
+        answerUntil(core, all, () => panel.grid.currentIndex === 850, "found once its page is in")
+        compare(panel.selection.refs, [target])
+        compare(panel.selection.active, target)
+        verify(panel.grid.isSelected(target), "selected")
+        tryVerify(() => rowInView(panel, 850), 2000, "in view")
+        verify(panel.grid.activeFocus, "with focus")
+        wait(150)
+        answerQueries(core, all)
+        compare(cursorsAsked(core), before.concat(cursorsTo(held, 850)), "the pages up to its page, each once")
+    }
+
+    function test_show_asset_reads_every_page_once_for_an_asset_not_listed() { // spec: APP-145, APP-157
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const held = panel.grid.count
+        const before = cursorsAsked(core)
+        panel.grid.setCurrent(5)
+        const y = panel.grid.contentY
+        const missing = ref("not_listed")
+        panel.showAsset(missing, false)
+        compare(panel.selection.active, missing)
+        answerUntil(core, all, () => panel.grid.count === 1000, "every page read")
+        wait(300)
+        answerQueries(core, all)
+        compare(cursorsAsked(core), before.concat(cursorsTo(held, 999)), "each page once")
+        compare(panel.grid.currentIndex, 5, "the current tile as it was")
+        compare(panel.grid.contentY, y, "the scroll as it was")
+        compare(panel.selection.active, missing, "the Inspector still shows it")
+        compare(panel._seekRef, "", "the search has ended")
+    }
+
+    function test_a_second_show_asset_wins() { // spec: APP-145
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const asked = cursorsAsked(core).length
+        const first = ref(all[850].asset_id)
+        const second = ref(all[650].asset_id)
+        panel.showAsset(first, false)
+        tryVerify(() => cursorsAsked(core).length === asked + 1, 2000, "the first search asks a page")
+        panel.showAsset(second, false)
+        compare(panel.selection.active, second)
+        answerUntil(core, all, () => panel.grid.currentIndex === 650, "the second is found")
+        compare(panel.selection.refs, [second])
+        // The rest of the source listed: the first is never selected.
+        loadAll(core, panel, all)
+        wait(150)
+        compare(panel.grid.currentIndex, 650)
+        compare(panel.selection.refs, [second], "the first search never selects")
+    }
+
+    function test_moving_the_current_tile_ends_the_search() { // spec: APP-145
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.setCurrent(0)
+        const asked = cursorsAsked(core).length
+        const target = ref(all[850].asset_id)
+        panel.showAsset(target, false)
+        tryVerify(() => cursorsAsked(core).length === asked + 1, 2000, "a page asked")
+        keyClick(Qt.Key_Right)
+        compare(panel.grid.currentIndex, 1, "the user moved on")
+        // The page already asked lands; no other is asked for the search.
+        answerQueries(core, all)
+        wait(300)
+        answerQueries(core, all)
+        compare(cursorsAsked(core).length, asked + 1, "nothing more asked")
+        loadAll(core, panel, all)
+        wait(150)
+        compare(panel.grid.currentIndex, 1, "no late jump")
+        verify(!panel.grid.isSelected(target), "nothing selected by the search")
+    }
+
+    function test_a_source_change_ends_the_search() { // spec: APP-145, APP-157
+        const core = makeCore()
+        const p = plain(1000)
+        const q = []
+        for (let i = 0; i < 1000; ++i)
+            q.push(Shapes.assetSummary("q", "a" + String(i).padStart(4, "0")))
+        const all = p.concat(q)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const asked = cursorsAsked(core).length
+        panel.showAsset(ref(p[850].asset_id), false)
+        tryVerify(() => cursorsAsked(core).length === asked + 1, 2000, "a page asked")
+        core.project = "q"
+        tryVerify(() => panel.source === "project:q", 2000, "the source changed")
+        tryVerify(() => {
+            answerQueries(core, all)
+            return panel.assets.loaded && panel.grid.count >= 200
+        }, 5000, "the new source's first page")
+        // A second of pages answered as they are asked: a search still going would read on.
+        for (let i = 0; i < 10; ++i) {
+            wait(100)
+            answerQueries(core, all)
+        }
+        verify(cursorsAsked(core, "q").length <= 1, "no more than the view's own page: "
+               + JSON.stringify(cursorsAsked(core, "q")))
+        verify(panel.grid.count < 1000, "the new source isn't read to its end")
+        compare(panel.selection.refs, [], "nothing selected in the new source")
+    }
+
+    function test_the_search_stops_at_its_page_cap() { // spec: APP-145
+        const core = makeCore()
+        const all = plain(1200)
+        const panel = makePanel(core)
+        verify(panel.showAssetPagesMax === 50, "SHOW_ASSET_PAGES_MAX")
+        panel.showAssetPagesMax = 2
+        loadPanel(core, panel, all)
+        const held = panel.grid.count
+        const before = cursorsAsked(core)
+        const far = ref(all[1100].asset_id)
+        panel.showAsset(far, false)
+        answerUntil(core, all, () => panel.grid.count === held + 400, "two pages read")
+        wait(300)
+        answerQueries(core, all)
+        compare(cursorsAsked(core), before.concat(cursorsTo(held, held + 200)), "no more than the cap")
+        compare(panel._seekRef, "", "the search has ended unfound")
+        compare(panel.selection.active, far, "shown the unlisted way")
+        verify(!panel.grid.isSelected(far))
+    }
 }

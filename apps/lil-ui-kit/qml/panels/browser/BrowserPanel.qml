@@ -26,9 +26,23 @@
 // changes. `rows` are the grid's kept maps (AssetGrid.selectedRows), read again only for rows the
 // model says changed. Open requests reach it
 // through the shell's `openPanelOn` (`content[method](arg, focus)`):
-//   showAsset(ref, focus)     selects the asset and scrolls it into view when the source lists it;
-//                             otherwise sets Selection.active (the Inspector shows it) and leaves
-//                             the grid as it is. Before the list has loaded it waits for it.
+//   showAsset(ref, focus)     one of three ways. Before the list has loaded it waits for it.
+//                             - Listed: selects the asset, makes it current and scrolls it into
+//                               view.
+//                             - Not listed, and nothing more to list (or the source is a project
+//                               and the ref names another): sets Selection.active (the Inspector
+//                               shows it) and leaves the grid as it is: the unlisted way.
+//                             - Not listed yet, the source having more: the unlisted way at once,
+//                               then a search pages forward (the model's fetchMore, one page at a
+//                               time) and, when a page brings the asset, selects it as listed.
+//                               It ends unfound, the unlisted way staying, when the source has no
+//                               more, a page fails, `showAssetPagesMax` pages have come in, or no
+//                               page comes in for SEEK_IDLE_TICKS_MAX ticks (a list that stopped
+//                               paging: Task 12's empty pages give no signal). It ends without
+//                               selecting on a newer showAsset, a change of source, filters or
+//                               sort, a model reset, the panel hiding, and the user moving the
+//                               current tile or changing the selection. It keeps the ref, never a
+//                               row; pages the view asks meanwhile count as its pages.
 //   setFilter({field, value}, focus)
 //                             `field` is an assets.query argument: `project` (the current project
 //                             does nothing; another is ignored and logged until Task 15's sources),
@@ -93,6 +107,16 @@ ScopeKeys {
     // A showAsset waiting for the list to load.
     property string _pendingShow
     property bool _pendingFocus: false
+    // SHOW_ASSET_PAGES_MAX: the most pages one showAsset search lets come in before it ends
+    // unfound (50 pages of 200 rows). A test may lower it.
+    property int showAssetPagesMax: 50
+    // The showAsset search under way: its ref ("" when none), the pages come in since it started,
+    // and the ticks since one came in while none could be asked.
+    property string _seekRef
+    property int _seekPages: 0
+    property int _seekIdle: 0
+    // SEEK_IDLE_TICKS_MAX: ticks of seekTimer (50 ms) with no page in and none to ask, about 5 s.
+    readonly property int _seekIdleTicksMax: 100
 
     scope: "browser_review"
     bindings: JSON.parse(ShellState.shortcuts())
@@ -110,6 +134,7 @@ ScopeKeys {
     }
     onVisibleChanged: {
         if (!visible) {
+            _endSeek()
             quickLookRef = ""
             grid.closeStack()
         }
@@ -119,6 +144,7 @@ ScopeKeys {
 
     function showAsset(ref, focus) {
         const asked = String(ref || "")
+        _endSeek()
         if (focus)
             grid.forceActiveFocus()
         if (source === "" || !assets.loaded || assets.source !== source) {
@@ -132,10 +158,53 @@ ScopeKeys {
         const row = assets.rowOf(asked)
         if (row >= 0) {
             grid.selectRow(row, "only")
-        } else {
-            _pendingShow = asked
-            showUnlisted()
+            return
         }
+        _pendingShow = asked
+        showUnlisted()
+        // More to list (a page may be out, the view's): a search pages forward for it.
+        const more = assets.canFetchMore(assets.index(-1, -1)) || assets.rowCount() < assets.total
+        if (more && asked !== "" && _sourceMayList(asked)) {
+            _seekRef = asked
+            _seekPages = 0
+            _seekIdle = 0
+            _seekStep()
+        }
+    }
+
+    // Whether the source may list `ref`: for a project, a ref of that workspace and project (as
+    // its first row's is); anything else may be in any other source.
+    function _sourceMayList(ref) {
+        if (!source.startsWith("project:"))
+            return true
+        const prefix = /^lil:\/\/[^\/]+\/[^\/]+\//.exec(ref)
+        return !!prefix && grid.refAt(0).startsWith(prefix[0])
+    }
+
+    // One step of the search: found, select it; otherwise ask the next page when none is out, or
+    // end it unfound.
+    function _seekStep() {
+        if (_seekRef === "")
+            return
+        const row = assets.rowOf(_seekRef)
+        if (row >= 0) {
+            _endSeek()
+            grid.selectRow(row, "only")
+            return
+        }
+        const top = assets.index(-1, -1)
+        if (assets.error || _seekPages >= showAssetPagesMax) {
+            _endSeek()
+        } else if (assets.canFetchMore(top)) {
+            _seekIdle = 0
+            assets.fetchMore(top)
+        } else if (assets.rowCount() >= assets.total || ++_seekIdle > _seekIdleTicksMax) {
+            _endSeek()
+        }
+    }
+
+    function _endSeek() {
+        _seekRef = ""
     }
 
     // A showAsset whose asset the source doesn't list: the Inspector shows it, the grid stays.
@@ -220,11 +289,16 @@ ScopeKeys {
     }
 
     onSourceChanged: {
+        _endSeek()
         grid.startFresh()
         quickLookRef = ""
         writeSelection()
     }
-    onFiltersChanged: quickLookRef = ""
+    onFiltersChanged: {
+        _endSeek()
+        quickLookRef = ""
+    }
+    onSortIndexChanged: _endSeek()
 
     AssetListModel {
         id: assets
@@ -238,6 +312,30 @@ ScopeKeys {
             if (loaded && root._pendingShow !== "")
                 root.showAsset(root._pendingShow, root._pendingFocus)
         }
+        // A page in: the search looks for its asset on the next turn (the view's own handling
+        // done). A reset may have dropped rows: the search ends.
+        onRowsInserted: {
+            if (root._seekRef === "")
+                return
+            ++root._seekPages
+            root._seekIdle = 0
+            seekNow.restart()
+        }
+        onModelReset: root._endSeek()
+    }
+
+    // The search's steps: the next turn after a page comes in, and every 50 ms while it lasts (a
+    // page that adds no row gives no signal, and canFetchMore none).
+    Timer {
+        id: seekNow
+        interval: 0
+        onTriggered: root._seekStep()
+    }
+    Timer {
+        interval: 50
+        repeat: true
+        running: root._seekRef !== ""
+        onTriggered: root._seekStep()
     }
 
     // The one AssetDetail of the panel (APP-147): the expanded stack's asset, else quick look's.
@@ -330,7 +428,12 @@ ScopeKeys {
         model: assets
         detail: detail
         tilePx: root.tilePx
-        onSelectionEdited: root.writeSelection()
+        onSelectionEdited: {
+            root._endSeek()
+            root.writeSelection()
+        }
+        // The user moving the current tile ends a showAsset search (its own selecting ends it first).
+        onCurrentIndexChanged: root._endSeek()
     }
 
     // Loading, empty, a failed read with nothing to show, no workspace or no project.
