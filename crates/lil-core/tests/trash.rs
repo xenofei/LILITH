@@ -3017,6 +3017,53 @@ async fn a_read_of_a_name_that_isnt_an_asset_name_answers_asset_unknown() {
     fx.shutdown().await;
 }
 
+/// Audit L-2: an old name whose redirect leads to a target that is missing (no folder, not in
+/// the trash) answers `ref.redirect_broken` with `data.chain` from `asset.get`, the `asset:`
+/// snapshot and `asset.get_version` alike.
+#[tokio::test] // spec: CORE-157, ARCH-125, CORE-177
+async fn a_read_of_a_name_whose_redirect_leads_nowhere_answers_redirect_broken() {
+    let (fx, _fake) = AssetFx::faked(|ws| {
+        write_file(
+            &ws_file(ws, "registry/redirects.yaml"),
+            format!(
+                "redirects:
+  - from: {P4}/chr_old_kite
+    to: {P4}/chr_never_there
+    moved_utc: 2026-11-01T10:00:00Z
+    by: cli
+"
+            )
+            .as_bytes(),
+        );
+    })
+    .await;
+    let chain = json!([
+        format!("{P4}/chr_old_kite"),
+        format!("{P4}/chr_never_there")
+    ]);
+    let e = fx.err("asset.get", trash_args("chr_old_kite")).await;
+    assert_eq!(e.code, "ref.redirect_broken", "{e:?}");
+    assert_eq!(e.data.as_ref().unwrap()["chain"], chain, "{e:?}");
+    let snapshots = AssetSnapshots::new(&fx.hub);
+    let snapshot = snapshots
+        .snapshot(&format!("asset:lil://{}/{P4}/chr_old_kite", fx.ws_id()))
+        .await;
+    assert_eq!(
+        snapshot["error"]["code"], "ref.redirect_broken",
+        "{snapshot}"
+    );
+    assert_eq!(snapshot["error"]["data"]["chain"], chain, "{snapshot}");
+    let e = fx
+        .err(
+            "asset.get_version",
+            json!({"project": P4, "asset_id": "chr_old_kite", "version": "1.0.0"}),
+        )
+        .await;
+    assert_eq!(e.code, "ref.redirect_broken", "{e:?}");
+    assert_eq!(e.data.as_ref().unwrap()["chain"], chain, "{e:?}");
+    fx.shutdown().await;
+}
+
 /// `asset.get_version` of an asset not found answers as `asset.get` does (item 1's lookup):
 /// `asset.trashed` with the trash entry's id for an asset in the trash, the version again once
 /// it is restored, and `asset.unknown` for a name never used.
