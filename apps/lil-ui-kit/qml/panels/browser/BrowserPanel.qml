@@ -18,14 +18,15 @@
 // filters (the search's `text` among them), the sort and the tile size are kept per source key and
 // restored when the source is chosen again; a source never seen starts with no filters (the Inbox:
 // `{state: "new"}`; a saved search whose rule says `deprecated: "show"` or `"only"`: that, seen
-// when the collections are read, and put on once they are if the filters weren't changed
-// meanwhile), the first sort and 160 px, and keeps no entry while it has those. (The first source
-// after none keeps the panel's values, its defaults when the panel is made, those the new source
-// takes.) A filter, restored or set by setFilter, is kept only in the shape assets.query takes it
-// (`QueryArgs`, `_filterValue`): `status` and `type` a text or a list of texts; `tags`, `label` and
-// `flag` a list of texts (one text becomes a list of one); `rating_min` a whole number 0 to 5;
-// `deprecated` show, hide or only; `notes` open, any or none; `text` a text, not on the Inbox (it
-// has no search); `state` only on the Inbox; no other key. The file is read when the panel is made
+// when the collections are read, and put on once they are unless a `deprecated` was chosen
+// meanwhile, whatever other filter was), the first sort and 160 px, and keeps no entry while it
+// has those. (The first source after none keeps the panel's values, its defaults when the panel is
+// made, those the new source takes.) A filter, restored or set by setFilter, is kept only in the
+// shape assets.query takes it (`QueryArgs`, `_filterValue`): `status` and `type` a text or a list
+// of texts; `tags`, `label` and `flag` a list of texts (one text becomes a list of one);
+// `rating_min` a whole number 0 to 5; `deprecated` show, hide or only; `notes` open, any or none;
+// `text` a text; `state` none. The Inbox takes only its own filter, `state` (a text): no other
+// key, so no facet filter, search or chip reaches it. The file is read when the panel is made
 // (a local file, not a core read), and written at most once per `stateWriteMs` after a change, at
 // once by `flushBrowserState()`, when the panel hides and when it goes, and never when what it
 // would write is what was last read or written. A source's entry is dropped only when this panel
@@ -42,8 +43,8 @@
 // The list follows the core's events itself (P4c-R15).
 //
 // States, in words: loading ("Reading the assets…"), empty ("Nothing here yet.", or with filters
-// "Nothing here matches the filters.", never on the Inbox; each saying it may be out of date while
-// the core isn't connected), a read that failed with nothing to show (the core's message, and "Try again"), and
+// "Nothing here matches the filters."; each saying it may be out of date while the core isn't
+// connected), a read that failed with nothing to show (the core's message, and "Try again"), and
 // stale rows (a line over the grid). With no workspace or no project it says so.
 //
 // Keys: the panel's root is a ScopeKeys (P4c-R16, scope "browser_review"), so the browser and Review
@@ -439,9 +440,9 @@ ScopeKeys {
         return d === "show" || d === "only" ? d : ""
     }
 
-    // M-1: the source shown has no kept state and its collection wasn't listed when it was
-    // restored: its rule's `deprecated` is put on when the list lands, if the filters are still
-    // those it was restored with (`_seedAt`, as `_canon` gives them).
+    // M-1, L-7: the source shown has no kept state and its collection wasn't listed when it was
+    // restored: its rule's `deprecated` is put on when the list lands, beside any filter changed
+    // meanwhile, unless a `deprecated` was chosen meanwhile.
     function _lateSeed() {
         if (_seedLate === "")
             return
@@ -453,11 +454,10 @@ ScopeKeys {
             return
         const seed = _seedOf(_seedLate)
         _seedLate = ""
-        if (seed !== "" && filters.deprecated === undefined && _canon(filters) === _seedAt)
+        if (seed !== "" && filters.deprecated === undefined)
             setFilters(Object.assign({}, filters, {deprecated: seed}))
     }
     property string _seedLate
-    property string _seedAt
 
     // The source shown's state into its entry (the keys the browser doesn't know stay); none for a
     // source seen deleted, nor for one never seen that has its defaults.
@@ -484,10 +484,11 @@ ScopeKeys {
     // (`QueryArgs`, asset_read_tools.rs; L-1, L-5), or undefined: `status` and `type` a text or a
     // list of texts; `tags`, `label` and `flag` a list of texts (one text becomes a list of one);
     // `rating_min` a whole number 0 to 5; `deprecated` show, hide or only; `notes` open, any or
-    // none; `text` a text, but not on the Inbox (it has no search); `state` only on the Inbox; any
-    // other key none.
+    // none; `text` a text; any other key none. The Inbox takes only `state`, a text (L-6).
     function _filterValue(key, v, source) {
         const texts = x => Array.isArray(x) && x.every(t => typeof t === "string")
+        if (source === "inbox")
+            return key === "state" && typeof v === "string" ? v : undefined
         switch (key) {
         case "status":
         case "type":
@@ -503,9 +504,7 @@ ScopeKeys {
         case "notes":
             return ["open", "any", "none"].indexOf(v) >= 0 ? v : undefined
         case "text":
-            return typeof v === "string" && source !== "inbox" ? v : undefined
-        case "state":
-            return typeof v === "string" && source === "inbox" ? v : undefined
+            return typeof v === "string" ? v : undefined
         }
         return undefined
     }
@@ -543,7 +542,6 @@ ScopeKeys {
             }
             if (_canon(now) !== _canon(filters))
                 filters = now
-            _seedAt = _canon(filters)
             return
         }
         const f = kept && kept.filters && typeof kept.filters === "object" && !Array.isArray(kept.filters)
@@ -560,7 +558,6 @@ ScopeKeys {
         sortIndex = Math.max(0, at)
         tilePx = Theme.tileSizes.indexOf(px) >= 0 ? px : 160
         filters = f
-        _seedAt = _canon(filters)
     }
 
     // While the source shown is the session's project's (or there is none), it follows the
@@ -1048,8 +1045,8 @@ ScopeKeys {
                     return "The assets couldn't be read: " + Core.shownText(String(assets.error.message || assets.error.code || ""), 300)
                 if (!assets.loaded)
                     return root.connected ? "Reading the assets…" : "Waiting for the core…"
-                // The Inbox's `state` is its own, not a filter the user chose; it has no other.
-                return (root.source !== "inbox" && Object.keys(root.filters).some(k => k !== "state")
+                // The Inbox's `state` is its own, not a filter the user chose (it takes no other).
+                return (Object.keys(root.filters).some(k => k !== "state")
                         ? "Nothing here matches the filters." : "Nothing here yet.")
                        + (root.connected ? "" : " Not connected to the core, so this may be out of date.")
             }

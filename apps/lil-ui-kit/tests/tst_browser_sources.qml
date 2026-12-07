@@ -1561,7 +1561,7 @@ TestCase {
         const core2 = makeCore()
         const dir = TestFiles.newDir("inbox-search")
         verify(TestFiles.write(dir + "/browser.json", JSON.stringify({version: 1, sources: {
-            "inbox": {filters: {state: "new", text: "crane"}, sort: null, tile_px: 256}}})))
+            "inbox": {filters: {state: "new", text: "crane", status: ["approved"], tags: ["sea"]}, sort: null, tile_px: 256}}})))
         const panel2 = makePanel(core2, {stateDir: dir})
         ready(core2, panel2, plain("p", 3))
         panel2.chooseSource("inbox")
@@ -1584,5 +1584,70 @@ TestCase {
         dialog.submit()
         compare(core.calls.filter(c => c.name === "collection.save").length, 1, "one save")
         verify(dialog.busy)
+    }
+
+    // ---- fix round 4 ----------------------------------------------------------------------------
+
+    // L-6: the Inbox takes only its own filter, `state`: a setFilter naming it warns and changes
+    // nothing, and facet filters set while no source is shown aren't carried to it.
+    function test_the_inbox_takes_only_its_state() { // spec: APP-157, CORE-179
+        const core = makeCore()
+        const panel = makePanel(core)
+        ready(core, panel, plain("p", 3))
+        panel.chooseSource("inbox")
+        compare(panel.filters, {state: "new"})
+        ignoreWarning(new RegExp("\"status\""))
+        panel.setFilter({field: "status", value: "approved", source: "inbox"}, false)
+        compare(panel.source, "inbox")
+        compare(panel.filters, {state: "new"}, "nothing put on the Inbox")
+        compare(panel.chips.chips.length, 0, "no chip")
+        // From none.
+        const core2 = makeCore({project: ""})
+        const panel2 = makePanel(core2)
+        tryVerify(() => {
+            answerLists(core2)
+            return panel2.sources.projectsRead && panel2.sources.collectionsRead
+        }, 2000)
+        compare(panel2.source, "")
+        panel2.setFilters({status: ["approved"], rating_min: 3})
+        panel2.chooseSource("inbox")
+        compare(panel2.filters, {state: "new"}, "no facet filter carried")
+        compare(panel2.chips.chips.length, 0, "no chip")
+    }
+
+    // L-7: a filter changed before the collections are read doesn't lose the saved search's
+    // `deprecated`: it is put on when the list lands, beside the change, and kept on leaving.
+    function test_a_late_seed_survives_a_filter_changed_before_it() { // spec: APP-157, CORE-155, P4c-R15
+        const core = makeCore()
+        const dir = TestFiles.newDir("seed-after-change")
+        verify(TestFiles.write(dir + "/browser.json", JSON.stringify({version: 1, sources: {}, last_source: "collection:" + s1})))
+        const panel = makePanel(core, {stateDir: dir})
+        compare(panel.source, "collection:" + s1)
+        const all = plain("p", 3)
+        // Everything but the collections answered; the first page lists with its facets.
+        tryVerify(() => {
+            for (const c of open(core, "projects.list"))
+                answer(core, c, Shapes.projectsList(projectRows()))
+            for (const c of open(core, "inbox.list").filter(c => c.args.limit === 500))
+                answer(core, c, Shapes.inboxPage([], null))
+            answerQueries(core, all, facets1())
+            return panel.sources.projectsRead && panel.assets.loaded
+        }, 5000, "listed, the collections not read")
+        verify(!panel.sources.collectionsRead)
+        clickRow(panel, facetRow(panel, "status|approved"))
+        compare(panel.filters, {status: ["approved"]})
+        for (const c of open(core, "collections.list"))
+            answer(core, c, Shapes.collectionsList([Shapes.quickCollection(), Shapes.savedSearch(s1, "Gone by", {deprecated: "show"})]))
+        verify(panel.sources.collectionsRead)
+        tryVerify(() => {
+            answerQueries(core, all, facets1())
+            const q = lastQuery(core)
+            return q && q.collection === s1 && q.deprecated === "show" && JSON.stringify(q.status) === '["approved"]'
+        }, 2000, "both: " + JSON.stringify(lastQuery(core)))
+        compare(panel.filters, {status: ["approved"], deprecated: "show"})
+        panel.chooseSource("project:p")
+        panel.flushBrowserState()
+        compare(JSON.parse(TestFiles.read(dir + "/browser.json")).sources["collection:" + s1].filters,
+                {status: ["approved"], deprecated: "show"}, "kept with both")
     }
 }
