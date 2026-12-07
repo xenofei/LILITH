@@ -780,7 +780,7 @@ struct Fields {
     runs_waiting: u32,
     /// The counted open region notes ([`lil_schema::notes::open_count`]).
     open_notes: u32,
-    /// A counted region note, open or resolved ([`lil_schema::notes::listed`]'s `counted`).
+    /// A counted region note, open or resolved ([`lil_schema::notes::any_counted`]).
     notes_any: bool,
     external: bool,
     working_doc: bool,
@@ -912,9 +912,7 @@ fn parse_manifest(rel: &WsPath, bytes: &[u8], last_write: i64) -> Option<Parsed>
     // The notes module's own reading of which notes count (a run with no `status` is open
     // there), each read building its lookup once, so this stays linear in the asset's notes.
     let open_notes = lil_schema::notes::open_count(&manifest);
-    let notes_any = lil_schema::notes::listed(&manifest)
-        .iter()
-        .any(|n| n.get("counted") == Some(&Value::Bool(true)));
+    let notes_any = lil_schema::notes::any_counted(&manifest);
     let display = display_file(&manifest).map(|d| {
         serde_json::json!({
             "path": format!("{base}/{}", d.path),

@@ -429,6 +429,13 @@ pub fn open_count(m: &Manifest) -> usize {
         .count()
 }
 
+/// Whether `m` has a counted note, open or resolved (`assets.query {notes: "any"}`): what
+/// [`listed`]'s `counted` says of any note, without building each note's shown form.
+pub fn any_counted(m: &Manifest) -> bool {
+    let places = Places::of(&m.view());
+    notes(m).iter().any(|n| places.counts(n))
+}
+
 /// Every readable note of `m` as `asset.get` lists it: the note as written, plus `counted`, and
 /// `untrusted: true` on a note by anyone but you ([`Note::untrusted`]; ARCH-060).
 pub fn listed(m: &Manifest) -> Vec<Value> {
@@ -1316,6 +1323,35 @@ mod tests {
             "a stored key isn't believed"
         );
         assert_eq!(shown[3]["untrusted"], true, "no `by` reads as untrusted");
+    }
+
+    #[test] // spec: CORE-180
+    fn any_counted_agrees_with_listed() {
+        let open = json!([{"id": "n_00000001", "target": {"version": "1.0.0"}}]);
+        let resolved_only = json!([
+            {"id": "n_00000001", "target": {"run_id": OPEN, "file": "e.png"}, "state": "resolved"}
+        ]);
+        let only_uncounted = json!([
+            {"id": "n_00000001", "target": {"run_id": REJECTED, "file": "d.png"}},
+            {"id": "n_00000002", "target": {"run_id": SELECTED, "file": "c.png"}},
+            {"id": "n_00000003", "target": {"version": "2.0.0"}},
+            {"id": "n_00000004", "target": "nowhere"}
+        ]);
+        for (what, notes, want) in [
+            ("open", Some(open), true),
+            ("resolved only", Some(resolved_only), true),
+            ("only uncounted", Some(only_uncounted), false),
+            ("none", None, false),
+            ("an older free-text notes", Some(json!("free text")), false),
+        ] {
+            let mut m = manifest();
+            if let Some(notes) = notes {
+                m.set("notes", notes);
+            }
+            let by_listed = listed(&m).iter().any(|n| n["counted"] == true);
+            assert_eq!(any_counted(&m), by_listed, "{what}");
+            assert_eq!(any_counted(&m), want, "{what}");
+        }
     }
 
     #[test] // spec: CORE-180
