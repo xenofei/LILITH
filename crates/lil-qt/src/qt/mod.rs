@@ -18,6 +18,7 @@ pub mod confirm_input;
 pub mod core_object;
 pub mod csv_export;
 pub mod hardware;
+pub mod inbox_count;
 pub mod job_text;
 pub mod json_list_model;
 pub mod layout;

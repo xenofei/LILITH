@@ -11,7 +11,8 @@
 // that brings back the latest deleted or replaced list with `trash.restore {entry_id}`.
 //
 // Reads: `projects.list`, `collections.list` and `inbox.list {state: "new", limit: 500}` (its rows
-// counted, "500+" when there is a next page), when it is first `active` (the panel shown) and
+// counted, "500+" when there is a next page; its answer, unparsed, is counted by InboxCount in
+// Rust, and one that isn't such an answer is a failed read), when it is first `active` (the panel shown) and
 // again on the events that change them, never on a timer:
 // - `workspace` (subscribed once, with this list as owner): `collection` re-reads the collections
 //   (and a `replaced_entry_id` in it becomes the "Recently deleted" line; when the read that
@@ -183,9 +184,12 @@ Column {
         const named = w === "collections" ? Object.keys(_named) : []
         if (w === "collections")
             _named = {}
+        // The Inbox's answer (up to 500 entries, only counted) is read in Rust, not parsed here.
         _calls[w] = CoreCall.call(core, _tools[w], args, {
             owner: root,
-            ok: r => root._landed(w, asked, (r && r.structured) || {}, named),
+            raw: w === "inbox",
+            ok: r => w === "inbox" ? root._landed(w, asked, InboxCount.read(r), named)
+                                   : root._landed(w, asked, (r && r.structured) || {}, named),
             error: e => root._readFailed(w, e, asked, named)
         })
     }
@@ -200,6 +204,11 @@ Column {
         // A collections answer with no list is a failed read: it says nothing of what was deleted.
         if (w === "collections" && asked === workspaceId() && !Array.isArray(s.collections)) {
             _readFailed(w, {message: "the core's answer held no list."}, asked, named)
+            return
+        }
+        // The Inbox's: InboxCount's {count, more}, undefined when the answer isn't one.
+        if (w === "inbox" && asked === workspaceId() && (!s || typeof s.count !== "number")) {
+            _readFailed(w, {message: "the core's answer couldn't be read."}, asked, named)
             return
         }
         _setFailed(w, false)
@@ -217,9 +226,8 @@ Column {
                         sourceDeleted("collection:" + id)
                 }
             } else {
-                const entries = Array.isArray(s.entries) ? s.entries : []
-                inboxCount = entries.length
-                inboxMore = !!s.next_cursor
+                inboxCount = s.count
+                inboxMore = s.more
             }
         }
         _done(w)

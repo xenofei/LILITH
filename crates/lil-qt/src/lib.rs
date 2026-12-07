@@ -50,7 +50,8 @@
 //! QML by the bridge's `Thumbs` singleton.
 //!
 //! The Asset browser's list: [`asset_list`] (a browser source's rows, kept live from events,
-//! APP-157), served to QML by the bridge's `AssetListModel`.
+//! APP-157), served to QML by the bridge's `AssetListModel`; [`inbox_count`] (the Inbox's count of
+//! new items, read from `inbox.list`'s answer), by its `InboxCount`.
 //!
 //! The Inspector's and Review's asset: [`asset_detail`] (one asset's versions, rounds and takes,
 //! notes, timeline, links and files, APP-145, APP-161), served to QML by the bridge's
@@ -73,6 +74,7 @@ pub mod confirm_text;
 pub mod counts;
 pub mod csv;
 pub mod format;
+pub mod inbox_count;
 pub mod jobs_state;
 pub mod layout_file;
 pub mod live_jobs;

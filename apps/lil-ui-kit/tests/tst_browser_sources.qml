@@ -1332,4 +1332,26 @@ TestCase {
         verify(!listedP(), "q's rows only")
         compare(named, [], "the Selection never named one of p's")
     }
+
+    // ---- fix round 3 ----------------------------------------------------------------------------
+
+    // M-3: the Inbox's answer is read in Rust (InboxCount), never parsed in QML: an answer that
+    // isn't JSON at all is a failed read, where JSON.parse would have thrown.
+    function test_the_inbox_count_is_read_outside_qml() { // spec: APP-157, CORE-179
+        const core = makeCore()
+        const panel = makePanel(core)
+        const sources = panel.sources
+        tryVerify(() => open(core, "inbox.list").length === 1, 2000)
+        const first = open(core, "inbox.list")[0]
+        core.callFinished(first.id, "not JSON")
+        core.respond(first.id, Shapes.tool({}))
+        tryVerify(() => sources.readFailed, 2000, "a failed read")
+        compare(find(sources, "sourceReadMessage").text, "The Inbox couldn't be read: the core's answer couldn't be read.")
+        compare(find(sourceRow(panel, "inbox"), "sourceCount").text, "")
+        clickRow(panel, sources.tryAgainButton)
+        tryVerify(() => open(core, "inbox.list").length === 1, 2000, "asked again")
+        answerLists(core, {inbox: [Shapes.inboxEntry("imp_1", "a.png"), Shapes.inboxEntry("imp_2", "b.png")]})
+        tryVerify(() => find(sourceRow(panel, "inbox"), "sourceCount").text === "2", 2000)
+        verify(!sources.readFailed)
+    }
 }
