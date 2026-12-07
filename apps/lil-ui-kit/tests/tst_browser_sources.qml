@@ -546,8 +546,12 @@ TestCase {
         panel.setFilter({field: "project", value: "q"}, false)
         compare(panel.source, "project:q")
         panel.setFilters({tags: ["sea"]})
-        // Home's status link: the session's project first, then its status.
-        panel.setFilter({field: "status", value: "approved"}, true)
+        // A filter naming no source: on the source shown, whatever the field.
+        panel.setFilter({field: "status", value: "draft"}, false)
+        compare(panel.source, "project:q", "the source shown stays")
+        compare(panel.filters, {tags: ["sea"], status: "draft"})
+        // Home's status link names its project's source: that source first, then its status.
+        panel.setFilter({field: "status", value: "approved", source: "project:p"}, true)
         compare(panel.source, "project:p")
         compare(panel.filters, {status: "approved"})
         verify(panel.grid.activeFocus, "with focus")
@@ -657,6 +661,60 @@ TestCase {
         ready(core2, panel2, plain("p", 3))
         compare(panel2.source, "all")
         compare(panel2.sourceNotice, "")
+        // A source chosen by key that the lists don't hold: checked at once.
+        panel2.setFilter({field: "project", value: "nope"}, false)
+        compare(panel2.source, "project:p", "back to the session's project")
+        compare(panel2.sourceNotice, "The source shown is no longer there, so “Pier” is shown.")
+    }
+
+    // H-1: a link that comes before the first show (the shell calls setFilter at once, and the
+    // panel is shown 50 ms later) wins over browser.json's last source; the chosen source's kept
+    // state is restored first and the link's filter put on top.
+    function test_a_link_before_the_first_show_wins() { // spec: APP-111, APP-157, P4c-R15, P4c-R18
+        const all = plain("p", 3)
+        const dir = TestFiles.newDir("link-first")
+        verify(TestFiles.write(dir + "/browser.json", JSON.stringify({version: 1, sources: {}, last_source: "all"})))
+        const core = makeCore()
+        const panel = makePanel(core, {stateDir: dir, shownAtStart: false})
+        panel.setFilter({field: "status", value: "approved", source: "project:p"}, false)
+        panel.shown = true
+        ready(core, panel, all)
+        compare(panel.source, "project:p", "the link's source, not the last one")
+        compare(panel.filters, {status: "approved"})
+        tryVerify(() => {
+            answerQueries(core, all)
+            const q = lastQuery(core)
+            return q && q.project === "p" && q.status === "approved"
+        }, 2000, "p's approved is read")
+        // The same source, with filters kept: those first, the link's on top.
+        const dir2 = TestFiles.newDir("link-kept")
+        verify(TestFiles.write(dir2 + "/browser.json", JSON.stringify({
+            version: 1, last_source: "project:p",
+            sources: {"project:p": {filters: {tags: ["sea"]}, sort: null, tile_px: 256}}})))
+        const core2 = makeCore()
+        const panel2 = makePanel(core2, {stateDir: dir2, shownAtStart: false})
+        panel2.setFilter({field: "status", value: "approved", source: "project:p"}, false)
+        panel2.shown = true
+        ready(core2, panel2, all)
+        compare(panel2.source, "project:p")
+        compare(panel2.filters, {tags: ["sea"], status: "approved"})
+        compare(panel2.tilePx, 256, "the rest of its kept state")
+    }
+
+    // H-1: a showAsset before the first show waits for the list of the source shown then.
+    function test_show_asset_before_the_first_show() { // spec: APP-147, APP-157, P4c-R18
+        const all = plain("p", 3).concat(plain("q", 2))
+        const dir = TestFiles.newDir("show-first")
+        verify(TestFiles.write(dir + "/browser.json", JSON.stringify({version: 1, sources: {}, last_source: "all"})))
+        const core = makeCore()
+        const panel = makePanel(core, {stateDir: dir, shownAtStart: false})
+        panel.showAsset(all[3].ref, false)
+        panel.shown = true
+        ready(core, panel, all)
+        compare(panel.source, "all")
+        tryVerify(() => panel.grid.selectedRefs().length === 1, 2000, "the asset is selected")
+        compare(panel.grid.selectedRefs(), [all[3].ref])
+        compare(panel.selection.active, all[3].ref)
     }
 
     function test_keys_reach_the_lists_and_move_in_them() { // spec: APP-156, APP-157

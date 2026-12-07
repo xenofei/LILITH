@@ -5,18 +5,21 @@
 // the chosen source's assets.
 //
 // The source (P4c-R15, Appendix J): `project:<slug>`, `collection:<id>` (a collection or a saved
-// search), `all` or `inbox`, chosen in the source list. At first show it is browser.json's
-// `last_source` (when that source still exists, once the lists say so), else the session's project
-// (the top bar's switcher, else `core.project`), else none. While it shows the session's project it
-// follows the switcher. A source that stops existing while shown (a collection deleted, here or
-// elsewhere; a project gone) falls back the same way, and the line over the grid says so
+// search), `all` or `inbox`, chosen in the source list. When the panel is made it is browser.json's
+// `last_source`, else the session's project (the top bar's switcher, else `core.project`), else
+// none; a caller's choice (`setFilter`, `showAsset`, `chooseSource`) before the first show replaces
+// it, and at first show the source is only checked against the lists, once they are read. While it
+// shows the session's project it follows the switcher. A source the lists don't hold (checked when
+// it is chosen and whenever they change: a collection deleted, here or elsewhere; a project gone)
+// falls back to the session's project, else none, and the line over the grid says so
 // (`sourceNotice`) until another source is chosen.
 //
 // Per source (browser.json, `ShellState.browserState`/`setBrowserState` in `stateDir`): the
 // filters (the search's `text` among them), the sort and the tile size are kept per source key and
 // restored when the source is chosen again; a source never seen starts with no filters (the Inbox:
 // `{state: "new"}`), the core's default sort and 160 px. (The first source after none keeps the
-// panel's values, its defaults at first show.) The file is written at most once per
+// panel's values, its defaults when the panel is made.) The file is read when the panel is made
+// (a local file, not a core read), and written at most once per
 // `stateWriteMs` after a change, at once by `flushBrowserState()`, and when the panel goes; the
 // entries of sources the lists no longer hold are dropped then, and `loupe` and every key the
 // browser doesn't know are kept (ShellState). Nothing is written before first show, nor with no
@@ -76,9 +79,9 @@
 //                             `field` is an assets.query argument: `project` chooses that
 //                             project's source; `status`, `type`, `tags`, `rating_min`, `label`,
 //                             `flag`, `notes` and `deprecated` replace that filter on the source.
-//                             A `status` link with no `source` (Home's buckets) is the session
-//                             project's: that source is chosen first when another is shown. With
-//                             `source` (a source key), that source is chosen first.
+//                             With `source` (a source key; Home's buckets name their project's),
+//                             that source is chosen first (its kept state restored) and the
+//                             filter put on top; without, the source shown stays.
 // With `focus` the grid takes the keyboard.
 //
 // What the shell passes (DockedPanel, ShellWindow.createDock) is declared with a literal default or
@@ -146,8 +149,15 @@ ScopeKeys {
     property var _states: ({})
     // browser.json's `last_source`: the last source shown, kept while none is.
     property string _keptLast
-    // The panel has been shown: browser.json is read and may be written.
+    // The panel has been shown: browser.json may be written.
     property bool _started: false
+    // browser.json has been read.
+    property bool _stateRead: false
+    // Component.onCompleted has run (`shown` may be set while the panel is made, before it).
+    property bool _made: false
+    // A caller chose the source or a filter (setFilter, showAsset, chooseSource): browser.json's
+    // `last_source` is no longer wanted.
+    property bool _callerChose: false
     // The ref quick look shows, or "".
     property string quickLookRef
     // A showAsset waiting for the list to load.
@@ -174,6 +184,8 @@ ScopeKeys {
         _sessionSeen = currentProject
         _source = currentProject !== "" ? "project:" + currentProject : ""
         _lastSource = source
+        _readState()
+        _made = true
         if (shown)
             _firstShow()
     }
@@ -182,7 +194,7 @@ ScopeKeys {
             flushBrowserState()
     }
     onShownChanged: {
-        if (shown && !_started)
+        if (shown && !_started && _made)
             _firstShow()
     }
     onCurrentProjectChanged: _followSession()
@@ -215,6 +227,7 @@ ScopeKeys {
 
     function showAsset(ref, focus) {
         const asked = String(ref || "")
+        _callerChose = true
         _endSeek()
         _unlistedRef = ""
         // The keyboard at the call only (a waiting call is replayed without it).
@@ -309,17 +322,15 @@ ScopeKeys {
     function setFilter(arg, focus) {
         const field = arg && arg.field !== undefined ? String(arg.field) : ""
         const value = arg ? arg.value : undefined
+        _callerChose = true
         if (field === "project") {
             if (value !== undefined && value !== null && String(value) !== "")
                 chooseSource("project:" + String(value))
         } else if (["status", "type", "tags", "rating_min", "label", "flag", "notes", "deprecated"].indexOf(field) >= 0
                    && value !== undefined && value !== null) {
-            // The source it is meant for: the one named, else for Home's status links the session
-            // project's.
+            // The source it is meant for: the one named, else the one shown.
             if (arg.source !== undefined && arg.source !== null && String(arg.source) !== "")
                 chooseSource(String(arg.source))
-            else if (field === "status" && currentProject !== "")
-                chooseSource("project:" + currentProject)
             const next = Object.assign({}, filters)
             next[field] = field === "rating_min" ? Number(value)
                         : field === "tags" || field === "label" || field === "flag" ? [String(value)]
@@ -351,10 +362,12 @@ ScopeKeys {
     // sort and size, and `key`'s are restored (a source never seen: its defaults; the first source
     // after none: the panel's values as they are).
     function chooseSource(key) {
+        _callerChose = true
         _choose(key, true)
     }
 
-    // `keepOld`: the source shown keeps its state (not at first show, before it is restored).
+    // `keepOld`: the source shown keeps its state (not when browser.json is read, before it is
+    // restored). The source is then checked against the lists.
     function _choose(key, keepOld) {
         const next = String(key || "")
         sourceNotice = ""
@@ -369,6 +382,7 @@ ScopeKeys {
             _keptLast = next
         _restoreState(next, fromNone)
         _scheduleWrite()
+        _checkSource()
     }
 
     // The source's state as kept: {filters, sort, tile_px}.
@@ -411,15 +425,24 @@ ScopeKeys {
         if (old === currentProject)
             return
         if (_source === "" || _source === "project:" + old)
-            chooseSource(currentProject !== "" ? "project:" + currentProject : "")
+            _choose(currentProject !== "" ? "project:" + currentProject : "", true)
     }
 
-    // The first show: browser.json is read, its last source chosen (and checked once the lists
-    // are read), and the source shown takes its kept state.
+    // The first show: the source is checked against the lists (once they are read). browser.json
+    // is read now only when there was no `stateDir` when the panel was made.
     function _firstShow() {
         _started = true
-        if (stateDir === "")
+        _readState()
+        _checkSource()
+        _scheduleWrite()
+    }
+
+    // browser.json read: the loupe setting, each source's kept state and, unless a caller chose
+    // already, the last source shown, with its state (else the source shown takes its own).
+    function _readState() {
+        if (_stateRead || stateDir === "")
             return
+        _stateRead = true
         let kept = {}
         try {
             kept = JSON.parse(ShellState.browserState(stateDir)) || {}
@@ -430,13 +453,17 @@ ScopeKeys {
             loupe = kept.loupe
         _states = kept.sources && typeof kept.sources === "object" ? kept.sources : {}
         const last = typeof kept.last_source === "string" ? kept.last_source : ""
+        if (_callerChose) {
+            if (_keptLast === "")
+                _keptLast = last
+            return
+        }
         _keptLast = last !== "" ? last : _source
         if (last !== "" && last !== _source) {
             _choose(last, false)
         } else if (_source !== "" && _states[_source]) {
             _restoreState(_source, false)
         }
-        _checkSource()
     }
 
     // A source shown that the lists no longer hold: back to the session's project, or none, and
@@ -448,7 +475,7 @@ ScopeKeys {
         const back = currentProject !== "" && "project:" + currentProject !== _source
                      && sourceList.exists("project:" + currentProject) !== false ? "project:" + currentProject : ""
         delete _states[_source]
-        chooseSource(back)
+        _choose(back, true)
         sourceNotice = (gone !== "" ? "“" + gone + "” is" : "The source shown is") + " no longer there, so "
                        + (back !== "" ? "“" + (sourceList.nameOf(back) || Core.shownText(currentProject, 60)) + "” is shown."
                                       : "no source is shown.")

@@ -309,7 +309,7 @@ TestCase {
                         > panel.projectsCard.mapToItem(null, 0, panel.projectsCard.height).y)
         wait(50)
         mouseClick(links.itemAt(0))
-        compare(opened, [["browser", "setFilter", {field: "status", value: "planned"}, true]])
+        compare(opened, [["browser", "setFilter", {field: "status", value: "planned", source: "project:sketchbook"}, true]])
         // Each bucket its status, as the core spells it.
         for (let i = 1; i < links.count; ++i)
             mouseClick(links.itemAt(i))
@@ -322,7 +322,7 @@ TestCase {
         keyClick(Qt.Key_Space)
         keyClick(Qt.Key_Return)
         keyClick(Qt.Key_Enter)
-        const inReview = ["browser", "setFilter", {field: "status", value: "in_review"}, true]
+        const inReview = ["browser", "setFilter", {field: "status", value: "in_review", source: "project:sketchbook"}, true]
         compare(opened, [inReview, inReview, inReview])
         compare(walk.report(panel), [])
         // Without a shell (a panel outside it) a link does nothing, and raises no error.
