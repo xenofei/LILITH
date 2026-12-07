@@ -1163,6 +1163,56 @@ async fn removed_recorded_files_are_missing_and_recover() {
     );
 }
 
+/// Audit L-3: a run with no `status` is open, so a file removed from it is still expected:
+/// `missing`, with its last SHA-256, not deleted from the index; a trashed one's is deleted.
+#[tokio::test] // spec: ARCH-079, CORE-038, CORE-180
+async fn a_removed_file_of_a_run_with_no_status_is_missing() {
+    let fx = fx();
+    let kept = b"status-less run file";
+    let gone = b"trashed run file";
+    let manifest = manifest_json(
+        "p",
+        "a",
+        json!({
+            "candidate_runs": [
+                {"run_id": "r_20270104_0800", "target_version": "1.0.0",
+                 "files": [{"path": "candidates/r_20270104_0800/c.png", "role": "candidate",
+                            "sha256": sha256_bytes(kept)}]},
+                {"run_id": "r_20270105_0800", "target_version": "1.0.0",
+                 "trashed_utc": "2027-01-06T08:00:00Z",
+                 "files": [{"path": "candidates/r_20270105_0800/t.png", "role": "candidate",
+                            "sha256": sha256_bytes(gone)}]},
+            ],
+        }),
+    );
+    let paths = [
+        format!("{ASSET}/a.manifest.json"),
+        format!("{ASSET}/candidates/r_20270104_0800/c.png"),
+        format!("{ASSET}/candidates/r_20270105_0800/t.png"),
+    ];
+    fx.write(&paths[0], &manifest);
+    fx.write(&paths[1], kept);
+    fx.write(&paths[2], gone);
+    let index = fx.open(Arc::new(SystemProbe));
+    index.reconcile(Scope::All).await.unwrap();
+    outside_remove(&fx.file(&paths[1]));
+    outside_remove(&fx.file(&paths[2]));
+
+    let report = index.reconcile(Scope::All).await.unwrap();
+    let missing: Vec<&str> = report.missing.iter().map(WsPath::as_str).collect();
+    assert_eq!(missing, [paths[1].as_str()], "{report:?}");
+    let removed: Vec<&str> = report.removed.iter().map(WsPath::as_str).collect();
+    assert_eq!(removed, [paths[2].as_str()], "{report:?}");
+    let row = index.files_of_path(&p(&paths[1])).await.unwrap().unwrap();
+    assert_eq!(row.state, FileState::Missing);
+    assert_eq!(
+        row.sha256,
+        Some(sha256_bytes(kept)),
+        "the last SHA-256 is kept"
+    );
+    assert!(index.files_of_path(&p(&paths[2])).await.unwrap().is_none());
+}
+
 /// An open run of the asset `<project>/<asset>` whose one file, `c.png`, has a recorded hash.
 fn open_run(project: &str, asset: &str, run_id: &str) -> Value {
     json!({"run_id": run_id, "status": "open", "path": format!("candidates/{run_id}/"),

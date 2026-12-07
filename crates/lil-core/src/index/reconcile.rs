@@ -39,8 +39,8 @@
 //! every manifest is looked at, and its results written, before any other file.
 //!
 //! **Removed files:** a file the suite still expects on disk (a manifest, a file in its
-//! manifest's `hashes`, a file of an `open` run without `trashed_utc`) keeps its row and last
-//! SHA-256 as `missing`; every other row of a removed file is deleted.
+//! manifest's `hashes`, a file of an open run: no status, or `open`, and not trashed) keeps its
+//! row and last SHA-256 as `missing`; every other row of a removed file is deleted.
 //!
 //! Rows are written compare-and-set: a reconcile's result for a file is dropped when the row
 //! changed after the reconcile read it (a store write in between wins).
