@@ -216,7 +216,8 @@ TestCase {
         const w = pictureWindow.createObject(tc)
         waitForRendering(w.contentItem)
         const png = dir + "/grid_probe.png"
-        verify(grabImage(w.contentItem).save(png), "the picture is written")
+        grabImage(w.contentItem).save(png) // throws when it can't write; returns nothing
+        verify(TestFiles.size(png) > 0, "the picture is written")
         w.destroy()
         const imported = coreCall("asset.import", {project: project, asset_id: "grid_probe", type: "image",
                                                    files: [png], mode: "copy"})
