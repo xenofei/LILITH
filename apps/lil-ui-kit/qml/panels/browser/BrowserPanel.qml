@@ -26,7 +26,11 @@
 // changes. `rows` are the grid's kept maps (AssetGrid.selectedRows), read again only for rows the
 // model says changed. Open requests reach it
 // through the shell's `openPanelOn` (`content[method](arg, focus)`):
-//   showAsset(ref, focus)     one of three ways. Before the list has loaded it waits for it.
+//   showAsset(ref, focus)     one of three ways. Before the list has loaded it waits for it
+//                             (with no source yet, the Inspector shows it meanwhile); the
+//                             keyboard is taken at the call, never when the list comes in. A
+//                             waiting call ends as a search does (below), except that a source
+//                             appearing where there was none is what it waits for.
 //                             - Listed: selects the asset, makes it current and scrolls it into
 //                               view.
 //                             - Not listed, and nothing more to list (or the source is a project
@@ -110,7 +114,11 @@ ScopeKeys {
     property string quickLookRef
     // A showAsset waiting for the list to load.
     property string _pendingShow
-    property bool _pendingFocus: false
+    // The asset shown the unlisted way: Selection.active names it until the user acts on the
+    // grid, the source changes or another showAsset comes (the grid's pruning doesn't replace it).
+    property string _unlistedRef
+    // The source before the last change ("" when there was none).
+    property string _lastSource
     // SHOW_ASSET_PAGES_MAX: the most pages one showAsset search lets come in before it ends
     // unfound (50 pages of 200 rows). A test may lower it.
     property int showAssetPagesMax: 50
@@ -124,6 +132,7 @@ ScopeKeys {
     property int _seekIdle: 0
 
     scope: "browser_review"
+    Component.onCompleted: _lastSource = source
     bindings: JSON.parse(ShellState.shortcuts())
 
     Accessible.role: Accessible.Pane
@@ -152,16 +161,17 @@ ScopeKeys {
     function showAsset(ref, focus) {
         const asked = String(ref || "")
         _endSeek()
+        _unlistedRef = ""
+        // The keyboard at the call only (a waiting call is replayed without it).
         if (focus)
             grid.forceActiveFocus()
         if (source === "" || !assets.loaded || assets.source !== source) {
             _pendingShow = asked
-            _pendingFocus = !!focus
+            // With no source yet, the Inspector shows it while it waits.
             if (source === "")
-                showUnlisted()
+                _showActive(asked)
             return
         }
-        _pendingShow = ""
         const row = assets.rowOf(asked)
         if (row >= 0) {
             grid.selectRow(row, "only")
@@ -199,6 +209,7 @@ ScopeKeys {
         const row = assets.rowOf(_seekRef)
         if (row >= 0) {
             _endSeek()
+            _unlistedRef = ""
             grid.selectRow(row, "only")
             return
         }
@@ -217,7 +228,9 @@ ScopeKeys {
         }
     }
 
+    // Ends a search, and a showAsset waiting for the list.
     function _endSeek() {
+        _pendingShow = ""
         _seekRef = ""
     }
 
@@ -225,8 +238,14 @@ ScopeKeys {
     function showUnlisted() {
         const ref = _pendingShow
         _pendingShow = ""
+        _showActive(ref)
+    }
+
+    // Selection.active set to `ref`, shown the unlisted way.
+    function _showActive(ref) {
         if (!selection || ref === "")
             return
+        _unlistedRef = ref
         selection.active = ref
         selection.source = source
         selection.selectionChanged()
@@ -266,6 +285,11 @@ ScopeKeys {
 
     // ---- quick look ---------------------------------------------------------------------------
 
+    function _dropGoneQuickLook() {
+        if (quickLookRef !== "" && assets.rowOf(quickLookRef) < 0)
+            quickLookRef = ""
+    }
+
     function showQuickLook() {
         const active = selection ? selection.active : ""
         const ref = active !== "" && assets.rowOf(active) >= 0 ? active
@@ -293,7 +317,8 @@ ScopeKeys {
         }
         selection.refs = refs
         selection.rows = rows
-        selection.active = grid.currentRef !== "" && grid.isSelected(grid.currentRef) ? grid.currentRef
+        selection.active = _unlistedRef !== "" ? _unlistedRef
+                         : grid.currentRef !== "" && grid.isSelected(grid.currentRef) ? grid.currentRef
                          : refs.length > 0 ? refs[0] : ""
         selection.source = source
         selection.selectionChanged()
@@ -302,9 +327,15 @@ ScopeKeys {
             showQuickLook()
     }
 
+    // A source change clears the selection at once (nothing of the old source is written under
+    // the new one's name). A showAsset waiting for a source to appear is kept.
     onSourceChanged: {
-        _endSeek()
+        if (_lastSource !== "")
+            _endSeek()
+        _lastSource = source
+        _unlistedRef = ""
         grid.startFresh()
+        grid.setSelection([])
         quickLookRef = ""
         writeSelection()
     }
@@ -324,10 +355,13 @@ ScopeKeys {
         anchorRef: grid.currentRef
         onLoadedChanged: {
             if (loaded && root._pendingShow !== "")
-                root.showAsset(root._pendingShow, root._pendingFocus)
+                root.showAsset(root._pendingShow, false)
         }
         // A page in: the search looks for its asset on the next turn (the view's own handling
         // done). A reset (a reload) doesn't end it: it keeps a ref, and seekTimer goes on.
+        // Quick look closes when its asset leaves the list.
+        onRowsRemoved: root._dropGoneQuickLook()
+        onModelReset: root._dropGoneQuickLook()
         onRowsInserted: {
             if (root._seekRef === "")
                 return
@@ -410,7 +444,8 @@ ScopeKeys {
         anchors.top: toolbar.bottom
         anchors.left: parent.left
         anchors.right: parent.right
-        height: visible ? staleText.implicitHeight + Theme.spacing : 0
+        height: visible ? Math.max(staleText.implicitHeight, staleTryAgain.visible ? staleTryAgain.implicitHeight : 0)
+                          + Theme.spacing : 0
         visible: assets.stale && grid.count > 0
         color: Theme.surfaceRaised
 
@@ -418,7 +453,7 @@ ScopeKeys {
             id: staleText
             anchors.verticalCenter: parent.verticalCenter
             x: Theme.spacing
-            width: parent.width - 2 * Theme.spacing
+            width: parent.width - 2 * Theme.spacing - (staleTryAgain.visible ? staleTryAgain.width + Theme.spacing : 0)
             text: !root.connected ? "Not connected to the core: these assets may be out of date."
                 : assets.error ? "The list couldn't be read again, so it may be out of date: "
                                  + Core.shownText(String(assets.error.message || assets.error.code || ""), 200)
@@ -429,6 +464,18 @@ ScopeKeys {
             font.pixelSize: Theme.fontSize
             Accessible.role: Accessible.StaticText
             Accessible.name: text
+        }
+
+        // A page failed with rows shown: the same "Try again" as with none.
+        LButton {
+            id: staleTryAgain
+            objectName: "staleTryAgain"
+            anchors.right: parent.right
+            anchors.rightMargin: Theme.spacing
+            anchors.verticalCenter: parent.verticalCenter
+            visible: !!assets.error
+            text: "Try again"
+            onClicked: assets.reload()
         }
     }
 
@@ -445,8 +492,12 @@ ScopeKeys {
         detail: detail
         tilePx: root.tilePx
         onSelectionEdited: root.writeSelection()
-        // The user acting on the grid ends a showAsset search (the grid's own changes don't).
-        onUserActed: root._endSeek()
+        // The user acting on the grid ends a showAsset search (the grid's own changes don't), and
+        // what they do replaces an asset shown the unlisted way.
+        onUserActed: {
+            root._endSeek()
+            root._unlistedRef = ""
+        }
     }
 
     // Loading, empty, a failed read with nothing to show, no workspace or no project.

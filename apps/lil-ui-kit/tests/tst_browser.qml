@@ -1806,4 +1806,280 @@ TestCase {
         verify(tip.width > 300, "a wide tooltip: " + tip.width)
         verify(tip.x >= 0 && tip.x + tip.width <= g.width + 0.5, "inside the grid: " + tip.x + " + " + tip.width + " of " + g.width)
     }
+
+    // ---- fix round 4 ---------------------------------------------------------------------------
+
+    function test_a_waiting_show_asset_takes_the_keyboard_at_the_call_only() { // spec: APP-145, APP-138
+        const core = makeCore()
+        const all = plain(30)
+        const panel = makePanel(core)
+        const target = ref(all[7].asset_id)
+        panel.showAsset(target, true)
+        verify(panel.grid.activeFocus, "the keyboard at the call")
+        // The user goes to the search field before the list is in.
+        panel.toolbar.searchField.forceActiveFocus()
+        verify(panel.toolbar.searchField.activeFocus)
+        loadPanel(core, panel, all)
+        tryVerify(() => panel.grid.currentIndex === 7, 2000, "shown once loaded")
+        compare(panel.selection.refs, [target])
+        verify(panel.toolbar.searchField.activeFocus, "the search field keeps the keyboard")
+        verify(!panel.grid.activeFocus)
+    }
+
+    function test_a_waiting_show_asset_ends_on_the_users_change_data() {
+        return [{tag: "filter", change: "filter"}, {tag: "sort", change: "sort"},
+                {tag: "hidden and shown", change: "hide"}, {tag: "another project", change: "project"}]
+    }
+
+    function test_a_waiting_show_asset_ends_on_the_users_change(data) { // spec: APP-145
+        const core = makeCore()
+        const p = plain(30)
+        const q = []
+        for (let i = 0; i < 30; ++i)
+            q.push(Shapes.assetSummary("q", "a" + String(i).padStart(4, "0")))
+        const all = p.concat(q)
+        const panel = makePanel(core)
+        const target = ref(p[7].asset_id)
+        panel.showAsset(target, false)
+        // Every value Selection.active takes from here: never the asset, not even for a moment.
+        const seen = []
+        panel.selection.activeChanged.connect(() => seen.push(panel.selection.active))
+        if (data.change === "filter") {
+            panel.setFilter({field: "status", value: "draft"}, false)
+        } else if (data.change === "sort") {
+            panel.toolbar.sortChosen(panel.toolbar.sorts[1].sort)
+        } else if (data.change === "hide") {
+            panel.visible = false
+        } else {
+            core.project = "q"
+            tryVerify(() => panel.source === "project:q", 2000)
+            // The list asks project q only (p's first page given up), as a core would answer.
+            tryVerify(() => {
+                const asked = open(core, "assets.query")
+                return asked.length > 0 && asked.every(c => c.args.project === "q")
+            }, 2000, "project q is asked")
+        }
+        loadPanel(core, panel, all, 30)
+        if (data.change === "hide")
+            panel.visible = true
+        wait(200)
+        answerQueries(core, all)
+        verify(!panel.grid.isSelected(target), "nothing selected")
+        verify(panel.selection.refs.indexOf(target) < 0, "not in Selection")
+        verify(panel.selection.active !== target, "Selection.active doesn't name it: " + panel.selection.active)
+        verify(seen.indexOf(target) < 0, "Selection.active never named it: " + JSON.stringify(seen))
+    }
+
+    function test_a_waiting_show_asset_is_shown_when_a_source_appears() { // spec: APP-145
+        const core = makeCore({project: ""})
+        const all = plain(30)
+        const panel = makePanel(core)
+        compare(panel.source, "")
+        const target = ref(all[7].asset_id)
+        panel.showAsset(target, false)
+        compare(panel.selection.active, target, "the Inspector shows it meanwhile")
+        core.project = "p"
+        loadPanel(core, panel, all)
+        tryVerify(() => panel.grid.currentIndex === 7, 2000, "shown once the source has loaded")
+        compare(panel.selection.refs, [target])
+    }
+
+    function test_a_trashed_current_tile_hands_current_to_the_next() { // spec: APP-145, APP-157
+        const core = makeCore()
+        const all = plain(12)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const g = panel.grid
+        focusGrid(panel)
+        g.setCurrent(5)
+        compare(g.currentRef, ref(all[5].asset_id))
+        core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: all[5].asset_id, change: "trashed"})
+        tryVerify(() => panel.assets.rowOf(ref(all[5].asset_id)) < 0, 2000, "trashed")
+        tryVerify(() => g.currentRef === g.refAt(g.currentIndex), 2000, "currentRef names the tile now current: "
+                  + g.currentRef + " / " + g.refAt(g.currentIndex))
+        compare(g.currentRef, ref(all[6].asset_id))
+        compare(panel.assets.anchorRef, ref(all[6].asset_id), "the reload's anchor follows it")
+        keyPress(Qt.Key_Space)
+        compare(panel.quickLookRef, ref(all[6].asset_id), "Space shows that asset")
+        keyRelease(Qt.Key_Space)
+        // A reload keeps it.
+        const rest = all.filter((a, i) => i !== 5)
+        const n = core.calls.length
+        wait(1100)
+        core.emit("workspace", "event", {kind: "rescan"})
+        answerUntil(core, rest, () => core.calls.slice(n).some(c => c.name === "assets.query"), "reloaded")
+        wait(200)
+        answerQueries(core, rest)
+        compare(g.currentRef, ref(all[6].asset_id))
+        compare(g.currentIndex, panel.assets.rowOf(ref(all[6].asset_id)))
+    }
+
+    function test_quick_look_closes_when_its_asset_leaves_the_list() { // spec: APP-143, APP-157
+        const core = makeCore()
+        const all = plain(12)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.setCurrent(3)
+        keyPress(Qt.Key_Space)
+        compare(panel.quickLookRef, ref(all[3].asset_id))
+        core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: all[3].asset_id, change: "trashed"})
+        tryVerify(() => !panel.quickLook.open, 2000, "quick look closes with its asset gone")
+        keyRelease(Qt.Key_Space)
+    }
+
+    function test_a_source_change_clears_the_selection_at_once() { // spec: APP-145, APP-157
+        const core = makeCore()
+        const all = plain(12)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        panel.grid.selectRow(2, "only")
+        compare(panel.selection.refs, [ref(all[2].asset_id)])
+        core.project = "q"
+        tryVerify(() => panel.source === "project:q", 2000)
+        compare(panel.selection.source, "project:q")
+        compare(panel.selection.refs, [], "no asset of the old source")
+        compare(panel.selection.active, "")
+        compare(panel.selection.rows, [])
+        // The new source's first page fails: still nothing of the old one.
+        tryVerify(() => open(core, "assets.query").some(c => c.args.project === "q"), 2000, "q is read")
+        for (const c of open(core, "assets.query"))
+            answer(core, c, Shapes.refusal("store.io", "The index is busy."))
+        tryVerify(() => !!panel.assets.error, 2000, "q's page failed")
+        wait(100)
+        compare(panel.selection.refs, [])
+        compare(panel.selection.active, "")
+    }
+
+    function test_long_status_and_version_badges_stay_inside_their_tile_data() {
+        return [{tag: "96 px", px: 96}, {tag: "160 px", px: 160}]
+    }
+
+    function test_long_status_and_version_badges_stay_inside_their_tile(data) { // spec: APP-147, APP-156
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "long", {status: "s".repeat(60), approved_version: "v".repeat(40),
+                                                       runs_waiting: 2, open_notes: 1, working_doc: true,
+                                                       external: true, needs_repair: true})]
+        const panel = makePanel(core)
+        panel.tilePx = data.px
+        loadPanel(core, panel, all)
+        const tile = tileOf(panel, "long")
+        tryVerify(() => tile.tilePx === data.px, 2000)
+        wait(50)
+        const xIn = item => item.mapToItem(tile, 0, 0).x
+        const frame = find(tile, "picture")
+        const frameRight = xIn(frame) + frame.width
+        const leftmost = names => Math.min.apply(null, names.map(n => find(tile, n)).filter(i => i && i.visible).map(xIn))
+        const status = find(tile, "statusBadge")
+        const version = find(tile, "versionBadge")
+        verify(status && version, "both badges")
+        const counters = leftmost(["runsBadge", "notesBadge"])
+        const marks = leftmost(["markWorkingDoc", "markExternal", "markRepair", "stackButton"])
+        verify(xIn(status) + status.width <= counters + 0.5,
+               "the status left of the counters: " + (xIn(status) + status.width) + " <= " + counters)
+        verify(xIn(version) + version.width <= marks + 0.5,
+               "the version left of the marks: " + (xIn(version) + version.width) + " <= " + marks)
+        verify(xIn(version) + version.width <= frameRight && xIn(status) + status.width <= frameRight, "inside the tile")
+        for (const b of [status, version]) {
+            const label = b.children[0]
+            verify(label.x >= -0.5 && label.x + label.width <= b.width + 0.5,
+                   b.objectName + "'s text drawn inside it: " + label.x + " + " + label.width + " of " + b.width)
+            verify(label.truncated, b.objectName + "'s text is cut")
+        }
+    }
+
+    function test_an_unlisted_asset_stays_active_when_the_grid_prunes() { // spec: APP-145
+        const core = makeCore()
+        const all = plain(12)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        panel.grid.selectRow(2, "only")
+        const other = ws + "q/elsewhere"
+        panel.showAsset(other, false)
+        compare(panel.selection.active, other)
+        core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: all[2].asset_id, change: "trashed"})
+        tryVerify(() => panel.selection.refs.length === 0, 2000, "the trashed asset leaves Selection.refs")
+        compare(panel.selection.active, other, "the unlisted asset stays shown")
+        // What the user does replaces it.
+        const t = tileOf(panel, all[4].asset_id)
+        mouseClick(t, t.width / 2, 20)
+        tryVerify(() => panel.selection.active === ref(all[4].asset_id), 2000, "a tap replaces it")
+    }
+
+    function test_a_failed_page_with_rows_shown_offers_try_again() { // spec: APP-157
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const m = panel.assets
+        verify(m.canFetchMore(m.index(-1, -1)))
+        m.fetchMore(m.index(-1, -1))
+        tryVerify(() => open(core, "assets.query").length === 1, 2000, "a page asked")
+        answer(core, open(core, "assets.query")[0], Shapes.refusal("caller.not_allowed", "Paging is off."))
+        tryVerify(() => panel.staleLine.visible, 2000, "the stale line")
+        const text = panel.staleLine.children.filter(c => c.text !== undefined && c.objectName !== "staleTryAgain")
+                                             .map(c => c.text).join(" ")
+        verify(text.indexOf("couldn't be read again") >= 0 && text.indexOf("Paging is off.") >= 0, "its error: " + text)
+        const again = find(panel.staleLine, "staleTryAgain")
+        verify(again && again.visible, "Try again beside it")
+        const firstPages = () => core.calls.filter(c => c.name === "assets.query" && c.args.limit !== 1 && !c.args.cursor).length
+        const before = firstPages()
+        mouseClick(again)
+        tryVerify(() => firstPages() === before + 1, 2000, "Try again reads the list again")
+    }
+
+    function test_the_stack_buttons_press_during_a_search_ends_it() { // spec: APP-145, APP-156
+        const core = makeCore()
+        const all = plain(1000)
+        all[3] = Shapes.assetSummary("p", "hero", {runs_waiting: 1})
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const target = ref(all[850].asset_id)
+        searchFor(core, panel, target)
+        verify(TestInput.accessiblePress(find(tileOf(panel, "hero"), "stackButton")), "pressed")
+        compare(panel.grid.expandedRef, ref("hero"))
+        noLateJump(core, panel, all, target, 3, "the stack button's press")
+        compare(panel.grid.expandedRef, ref("hero"), "the stack stays open")
+    }
+
+    function test_another_projects_asset_starts_no_search() { // spec: APP-145
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const asked = cursorsAsked(core).length
+        panel.showAsset(ws + "q/" + all[850].asset_id, false)
+        wait(300)
+        compare(cursorsAsked(core).length, asked, "no page asked for it")
+        compare(panel._seekRef, "")
+    }
+
+    function test_quick_look_asks_the_smallest_large_size_that_covers_the_panel() { // spec: APP-143, P4c-R14
+        const core = makeCore()
+        const all = plain(12)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const win = panel.Window.window
+        const sizes = []
+        for (const [w, h] of [[1280, 800], [900, 600]]) {
+            win.width = w
+            win.height = h
+            tryVerify(() => panel.width === w, 2000)
+            focusGrid(panel)
+            panel.grid.setCurrent(1)
+            keyPress(Qt.Key_Space)
+            verify(panel.quickLook.open)
+            const need = Math.max(panel.quickLook.width, panel.quickLook.height) * Screen.devicePixelRatio
+            const want = need <= 1024 ? 1024 : need <= 2048 ? 2048 : 4096
+            const pic = find(panel.quickLook, "quickLookPicture")
+            compare(pic.largePx, want, "at " + w + " x " + h)
+            tryVerify(() => core.calls.some(c => c.name === "app/thumbs.request" && c.args.large_px === want), 2000,
+                      "asked at " + want)
+            sizes.push(want)
+            keyRelease(Qt.Key_Space)
+        }
+        verify(sizes[0] !== sizes[1], "two panel sizes, two large sizes: " + sizes)
+        win.width = 1280
+        win.height = 800
+    }
 }

@@ -193,6 +193,12 @@ TestCase {
         save(host, core, all, "grid-160")
     }
 
+    function test_grab_grid_96() { // spec: APP-147, APP-038
+        const all = assets()
+        const [host, core] = makeHost(96, all)
+        save(host, core, all, "grid-96")
+    }
+
     function test_grab_grid_256() { // spec: APP-147, APP-038
         const all = assets()
         const [host, core] = makeHost(256, all)

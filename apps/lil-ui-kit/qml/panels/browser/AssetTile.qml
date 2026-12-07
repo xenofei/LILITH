@@ -166,7 +166,9 @@ Item {
             objectName: tile.untrusted ? "untrustedBadge" : "statusBadge"
             x: 4
             y: 4
-            width: Math.min(implicitWidth, frame.width - 8)
+            // Cut to the space left of the counters (of the tile with none).
+            width: Math.max(0, Math.min(implicitWidth, (countersRow.width > 0 ? countersRow.x - 2 : frame.width - 4) - x))
+            elide: Text.ElideRight
             text: tile.untrusted ? "untrusted" : tile.shownStatus
             kind: tile.untrusted ? "warning"
                 : tile.status === "approved" || tile.status === "exported" || tile.status === "released" ? "ok"
@@ -176,6 +178,7 @@ Item {
 
         // The counters: rounds waiting for review and open notes.
         Row {
+            id: countersRow
             anchors.top: parent.top
             anchors.right: parent.right
             anchors.margins: 4
@@ -198,6 +201,9 @@ Item {
             active: tile.approved_version !== "" && !tile.untrusted
             sourceComponent: LBadge {
                 objectName: "versionBadge"
+                // Cut to the space left of the marks (of the tile with none).
+                width: Math.max(0, Math.min(implicitWidth, (marksRow.width > 0 ? marksRow.x - 2 : frame.width - 4) - 4))
+                elide: Text.ElideRight
                 text: "v" + tile.shownVersion
                 name: "version " + tile.shownVersion
                 kind: "ok"
@@ -290,7 +296,7 @@ Item {
                      : tile.label === "green" ? Theme.labelGreen : tile.label === "blue" ? Theme.labelBlue
                      : tile.label === "purple" ? Theme.labelPurple : Theme.textMuted
                 Accessible.role: Accessible.StaticText
-                Accessible.name: "label " + tile.label
+                Accessible.name: "label " + Core.shownText(tile.label, 40)
             }
             Text {
                 objectName: "ratingStars"

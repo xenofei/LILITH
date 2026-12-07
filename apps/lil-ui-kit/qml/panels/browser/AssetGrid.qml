@@ -504,7 +504,16 @@ GridView {
         if (expandedRef !== "")
             placeStack()
         pruneSelection()
+        followCurrent()
         tellRange()
+    }
+
+    // After a removal or a reset: a current ref the list no longer holds follows the tile that is
+    // current now (none: ""), so it (and the model's anchor bound to it) never names a gone asset.
+    function followCurrent() {
+        if (!model || !model.loaded || currentRef === "" || rowOf(currentRef) >= 0)
+            return
+        currentRef = currentIndex >= 0 && currentIndex < count ? refAt(currentIndex) : ""
     }
 
     // Leaves out of the selection what the list no longer holds (a trashed asset, a reload without it).
@@ -590,6 +599,7 @@ GridView {
         interval: 0
         onTriggered: {
             grid.pruneSelection()
+            grid.followCurrent()
             if (grid.expandedRef !== "")
                 grid.placeStack()
         }

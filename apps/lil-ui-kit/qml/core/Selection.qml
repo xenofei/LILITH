@@ -2,7 +2,7 @@
 // (ShellWindow.selection) and hands to every panel that declares `selection`.
 //
 //   refs    the selected assets' refs, in the browser's order
-//   rows    the selected rows' data, as AssetListModel.get(row) gives it, in `refs` order
+//   rows    the selected rows' data, as AssetListModel.get(row) gave it at the last selection edit (a snapshot, in `refs` order: a reader that must follow an asset follows it itself, as AssetDetail does)
 //   active  the ref of the active item (the one Loupe, Compare or Survey shows), or empty
 //   scope   what an edit applies to (APP-145): "grid" (every selected item) or "active" (the active
 //           item only)
