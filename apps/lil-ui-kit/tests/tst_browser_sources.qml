@@ -285,15 +285,19 @@ TestCase {
         compare(facetRow(panel, "tags_more|fewer").text, "Fewer tags")
         clickRow(panel, facetRow(panel, "tags_more|fewer"))
         tryVerify(() => tagRows() === 10, 2000, "ten again")
-        // A chosen value the facets no longer name stays listed at 0, ticked; the counts follow.
+        // A chosen value the facets no longer name stays listed at 0, ticked, a rating too; the
+        // counts follow.
         clickRow(panel, facetRow(panel, "status|draft"))
-        const facets2 = Object.assign(facets1(), {status: [{value: "approved", count: 4}]})
+        clickRow(panel, facetRow(panel, "rating_min|5"))
+        const facets2 = Object.assign(facets1(), {status: [{value: "approved", count: 4}], rating: [{value: 4, count: 2}]})
         tryVerify(() => {
             answerQueries(core, all, facets2)
             return count("status|approved") === "4"
         }, 3000, "the new counts")
         compare(count("status|draft"), "0")
         verify(facetRow(panel, "status|draft").checked, "still ticked")
+        compare(count("rating_min|5"), "0", "a chosen rating at 0 stays listed")
+        verify(facetRow(panel, "rating_min|5").checked, "and ticked")
         // The Inbox has no facets.
         panel.chooseSource("inbox")
         verify(!panel.facets.visible, "no facets for the Inbox")
@@ -1451,6 +1455,70 @@ TestCase {
         compare(panel.filters.rating_min, 4)
     }
 
+    // The fallback's last step: a gone source whose session project the lists don't hold (or with
+    // no session project) shows none, and says so.
+    function test_a_gone_source_with_no_project_to_fall_back_to_shows_none() { // spec: APP-157, P4c-R15
+        for (const project of ["zz", ""]) {
+            const core = makeCore({project: project})
+            const panel = makePanel(core)
+            tryVerify(() => {
+                answerLists(core)
+                return panel.sources.projectsRead && panel.sources.collectionsRead
+            }, 2000, "the lists are read")
+            compare(panel.source, "", project + ": none to start with")
+            panel.chooseSource("collection:" + c1)
+            compare(panel.source, "collection:" + c1)
+            core.emit("workspace", "event", Shapes.collectionEvent(c1, {id: c1, name: "Moodboard", kind: "collection", refs: []}))
+            tryVerify(() => open(core, "collections.list").length === 1, 2000)
+            answerLists(core, {collections: [Shapes.quickCollection()]})
+            tryVerify(() => panel.source === "", 2000, project + ": no source")
+            compare(panel.sourceNotice, "“Moodboard” is no longer there, so no source is shown.", project)
+        }
+    }
+
+    // L-2: a restore that succeeds gives the keyboard, if on Restore, to the list.
+    function test_restore_gives_the_keyboard_back() { // spec: APP-156, APP-157
+        const core = makeCore()
+        const panel = makePanel(core)
+        ready(core, panel, plain("p", 3))
+        const sources = panel.sources
+        core.emit("workspace", "event", Shapes.collectionEvent(c1, {id: c1, name: "Moodboard", kind: "collection", refs: []}, "tr_1"))
+        tryVerify(() => sources.recentLine.visible, 2000)
+        answerLists(core)
+        sources.restoreButton.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => open(core, "trash.restore").length === 1, 2000)
+        answer(core, open(core, "trash.restore")[0], Shapes.trashRestored())
+        tryVerify(() => !sources.recentLine.visible, 2000)
+        verify(sources.view.activeFocus, "the source list has the keyboard")
+    }
+
+    // L-3: tags compare without case: one row, the facet's spelling and count, ticked; unticking
+    // removes the chosen value whatever its case.
+    function test_tags_compare_without_case() { // spec: APP-157, CORE-152
+        const core = makeCore()
+        const panel = makePanel(core)
+        const all = plain("p", 3)
+        const f = Object.assign(facets1(), {tags: [{value: "Sea", count: 3}]})
+        ready(core, panel, all, f)
+        panel.setFilters({tags: ["sea"]})
+        const tagRows = () => panel.facets.rows.filter(r => r.facet === "tags")
+        tryVerify(() => {
+            answerQueries(core, all, f)
+            return tagRows().length === 1
+        }, 2000, "one row: " + JSON.stringify(tagRows()))
+        const row = facetRow(panel, "tags|Sea")
+        compare([find(row, "facetText").text, find(row, "facetCount").text], ["Sea", "3"])
+        verify(row.checked, "ticked")
+        clickRow(panel, row)
+        verify(panel.filters.tags === undefined, JSON.stringify(panel.filters))
+        tryVerify(() => {
+            answerQueries(core, all, f)
+            const q = lastQuery(core)
+            return q && q.tags === undefined
+        }, 2000, "no tags sent")
+    }
+
     // L-4: the Inbox has no search and no sort: both are off, and say why; no search text is kept
     // or carried for it; its empty line is the plain one.
     function test_the_inbox_has_no_search_or_sort() { // spec: APP-156, APP-157, CORE-179
@@ -1501,5 +1569,20 @@ TestCase {
         compare([panel2.toolbar.searchField.text, panel2.tilePx], ["", 256])
         panel2.flushBrowserState()
         compare(JSON.parse(TestFiles.read(dir + "/browser.json")).sources.inbox.filters, {state: "new"})
+    }
+
+    // M28: the dialog's action, triggered again while its call is out, sends nothing more.
+    function test_the_dialog_sends_once_while_its_call_is_out() { // spec: APP-157, CORE-155
+        const core = makeCore()
+        const panel = makePanel(core)
+        ready(core, panel, plain("p", 3))
+        const dialog = panel.sources.dialog
+        panel.sources.newCollection()
+        tryVerify(() => dialog.opened, 2000)
+        dialog.nameField.text = "Boats"
+        dialog.submit()
+        dialog.submit()
+        compare(core.calls.filter(c => c.name === "collection.save").length, 1, "one save")
+        verify(dialog.busy)
     }
 }

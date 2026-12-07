@@ -15,8 +15,10 @@
 // `deprecated: "show"`, and its absence leaves the list's default (`hide`). A label row of no label
 // sends `none`; a status, type or flag of none (`null`) has no argument, so it isn't listed. Tags
 // show the ten largest counts and the chosen ones; "More tags" shows the rest the core listed (its
-// 100 largest), and "Fewer tags" hides them again. Types and statuses no studio declares show by
-// their id.
+// 100 largest), and "Fewer tags" hides them again. Tags compare without case, as the core matches
+// them: a chosen "sea" is the facet's "Sea", one row with the facet's spelling, and unticking it
+// removes the chosen value whatever its case. Types and statuses no studio declares show by their
+// id.
 //
 // One tab stop: a list (role List) whose rows (role ListItem, checkable) the arrow keys move
 // through; Space or Return toggles the current row. It takes no letter key. It holds no state of
@@ -86,15 +88,16 @@ ListView {
         // doesn't name, at 0.
         const listFacet = (group, field, entries, argOf, limit) => {
             const chosen = FacetText.values(filters[field]).map(String)
+            const has = (list, value) => list.some(v => sameValue(field, v, value))
             const seen = []
             let shownCount = 0
             let hidden = 0
             for (const e of entries) {
                 const value = argOf(e.value)
-                if (value === null || seen.indexOf(value) >= 0)
+                if (value === null || has(seen, value))
                     continue
                 seen.push(value)
-                const on = chosen.indexOf(value) >= 0
+                const on = has(chosen, value)
                 if (limit !== undefined && shownCount >= limit && !on) {
                     ++hidden
                     continue
@@ -103,8 +106,10 @@ ListView {
                 push(group, field, value, FacetText.valueText(field, value, root.shown), Number(e.count) || 0, on)
             }
             for (const value of chosen) {
-                if (seen.indexOf(value) < 0)
+                if (!has(seen, value)) {
+                    seen.push(value)
                     push(group, field, value, FacetText.valueText(field, value, root.shown), 0, true)
+                }
             }
             return hidden
         }
@@ -136,6 +141,11 @@ ListView {
 
     function shown(text, max) {
         return Core.shownText(text, max)
+    }
+
+    // Whether two values of `field` are the same: tags without case, the others as they are.
+    function sameValue(field, a, b) {
+        return field === "tags" ? String(a).toLowerCase() === String(b).toLowerCase() : String(a) === String(b)
     }
 
     // The rows into the model: values changed in place when the same rows are listed, else the
@@ -187,7 +197,7 @@ ListView {
             else
                 next[r.facet] = value
         } else {
-            const list = FacetText.values(next[r.facet]).filter(v => String(v) !== value)
+            const list = FacetText.values(next[r.facet]).filter(v => !sameValue(r.facet, v, value))
             if (!r.checked)
                 list.push(value)
             if (list.length === 0)

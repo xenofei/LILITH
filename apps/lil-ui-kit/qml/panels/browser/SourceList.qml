@@ -12,8 +12,8 @@
 //
 // Reads: `projects.list`, `collections.list` and `inbox.list {state: "new", limit: 500}` (its rows
 // counted, "500+" when there is a next page; its answer, unparsed, is counted by InboxCount in
-// Rust, and one that isn't such an answer is a failed read), when it is first `active` (the panel shown) and
-// again on the events that change them, never on a timer:
+// Rust, and one that isn't such an answer is a failed read), when it is first `active` (the panel
+// shown) and again on the events that change them, never on a timer:
 // - `workspace` (subscribed once, with this list as owner): `collection` re-reads the collections
 //   (and a `replaced_entry_id` in it becomes the "Recently deleted" line; when the read that
 //   follows no longer holds the collection, it was deleted: `sourceDeleted(key)`); `rescan`,
@@ -32,8 +32,8 @@
 //
 // The "Recently deleted" line holds the latest entry of this session only (nothing is kept on
 // disk): the trash entry a delete answered, or one a save replaced (`replaced_entry_id` in its
-// answer or in the `workspace` event). It goes when its restore succeeds or another entry takes
-// its place. Its restore's refusal is said on it.
+// answer or in the `workspace` event). It goes when its restore succeeds (the keyboard, if on
+// Restore, goes to the list) or another entry takes its place. Its restore's refusal is said on it.
 //
 // One tab stop for the list (role List, its rows ListItem): the arrow keys move, Space or Return
 // (or a click) chooses the row's source (`sourceChosen(key)`). Whenever the source shown changes,
@@ -472,6 +472,9 @@ Column {
         CoreCall.call(core, "trash.restore", {entry_id: recent.entryId}, {
             owner: root,
             ok: () => {
+                // The button goes with its line: the keyboard to the list.
+                if (restoreButton.activeFocus)
+                    view.forceActiveFocus(Qt.OtherFocusReason)
                 if (root.recentlyDeleted === recent)
                     root.recentlyDeleted = null
                 root.reread("collections")
