@@ -13,7 +13,9 @@
 // the project is chosen. FakeCore's calls are answered on the next turn of the event loop
 // (Qt.callLater; the code under test sees an answer only after its call has returned, as with Core),
 // and the first page's wait from its call to its answer is taken off the run's time. The facets read
-// is answered the same way and its cost counts. Each answer's JSON text is made once, before the
+// is answered the same way and its cost counts, and so are the source list's reads (5 projects, 10
+// collections of which 2 are saved searches, and 3 new Inbox entries; they land in the untimed run,
+// so the list is drawn as in the app). Each answer's JSON text is made once, before the
 // timed runs, and signalled as Core signals it (FakeCore's callFinished), so the fake's own work (its
 // filter over 10,000 assets, its facet counts, its JSON) is not the app's time. The run ends at the first `frameSwapped` after which
 // every tile in view exists with its name and badges drawn (AssetTile.shownReady). One untimed run
@@ -113,8 +115,40 @@ TestCase {
     // Each answer's JSON text, by the call's arguments.
     property var answerText: ({})
 
-    // Answers the open calls on the next turn: the pages over `all`, the thumbnails ready.
+    // The source list's reads, answered as Core signals them (the JSON text, made once).
+    readonly property var listText: {
+        const text = outcome => {
+            const out = Object.assign({}, outcome)
+            delete out.status
+            return JSON.stringify(out)
+        }
+        const projects = ["p", "q", "r", "s", "t"].map(slug => ({project: slug, name: "Project " + slug, status: "active",
+                                                                 assets: slug === "p" ? assetCount : 40}))
+        const id = i => "11111111-2222-4333-8444-" + String(i).padStart(12, "0")
+        const collections = [Shapes.quickCollection()]
+        for (let i = 1; i <= 7; ++i)
+            collections.push(Shapes.collection(id(i), "Collection " + i, ["p/asset_0000" + i]))
+        collections.push(Shapes.savedSearch(id(8), "Approved", {status: ["approved"], project: "p"}))
+        collections.push(Shapes.savedSearch(id(9), "Old ones", {deprecated: "show"}))
+        const entries = [1, 2, 3].map(i => Shapes.inboxEntry("imp_" + i, "render_" + i + ".png"))
+        return {"projects.list": text(Shapes.projectsList(projects)),
+                "collections.list": text(Shapes.collectionsList(collections)),
+                "inbox.list": text(Shapes.inboxPage(entries, null))}
+    }
+
+    // Answers the open calls on the next turn: the source list's reads, the pages over `all`, the
+    // thumbnails ready.
     function answerSoon(core, all) {
+        for (const c of core.calls) {
+            if (answered[c.id] || !(c.name in listText))
+                continue
+            answered[c.id] = true
+            const text = listText[c.name]
+            Qt.callLater(() => {
+                delete core._open[c.id]
+                core.callFinished(c.id, text)
+            })
+        }
         for (const c of core.calls) {
             if (answered[c.id] || c.name !== "assets.query")
                 continue
@@ -189,6 +223,8 @@ TestCase {
         frames.target = host
         tryVerify(() => host.panel.grid.width > 0, 5000, "laid out")
         const panel = host.panel
+        tryVerify(() => panel.sources.projectsRead && panel.sources.collectionsRead && panel.sources.inboxCount === 3, 5000,
+                  "the source list is read")
         if (rows) {
             host.height += rows * panel.grid.cellHeight - panel.grid.height
             tryVerify(() => Math.abs(panel.grid.height - rows * panel.grid.cellHeight) < 1, 5000, "the grid holds " + rows + " rows")
