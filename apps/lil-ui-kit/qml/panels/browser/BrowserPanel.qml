@@ -900,6 +900,13 @@ ScopeKeys {
         for (const it of items)
             lane.push({tool: tool, args: it.args, ref: it.ref, batch: batch})
         _queueWorkspace = sourceList.workspaceId()
+        // A key on an asset whose trash call is out (its confirmation asked or to come): its call
+        // is held behind it (one call per asset), and the line says so, once for the key press.
+        if (tool !== "asset.trash" && _trashOut) {
+            const held = items.filter(it => it.ref === _trashOut.ref).length
+            if (held > 0)
+                _say(held === 1 ? "Waits for the trash confirmation." : held + " of these wait for the trash confirmation.")
+        }
         _pump()
     }
 

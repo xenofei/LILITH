@@ -1025,6 +1025,55 @@ TestCase {
         compare(callsOf(core, "asset.trash").length, 2, "nothing more sent")
     }
 
+    // A key on an asset whose trash call is out is held, and says so once.
+    function test_a_key_held_behind_the_trash_says_so() { // spec: APP-143, CORE-157
+        const core = makeCore()
+        const all = plain(3)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, true)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        const menu = menuAtCurrent(panel)
+        menu.trashItem.triggered()
+        tryVerify(() => !menu.visible, 2000)
+        core.respond(open(core, "asset.trash")[0].id, Shapes.pendingConfirmation("cf_1", "ik_1"))
+        focusGrid(panel)
+        keyClick(Qt.Key_3)
+        compare(open(core, "asset.mark").length, 0, "held behind the trash")
+        compare(line(panel), "Waits for the trash confirmation.")
+
+        // With it among three selected: two go out, the line is for one.
+        panel.grid.selectRow(2, "range")
+        keyClick(Qt.Key_4)
+        compare(open(core, "asset.mark").map(c => c.args.asset_id), ["a0001", "a0002"])
+        compare(line(panel), "Waits for the trash confirmation.")
+    }
+
+    // One asset's mark and trash go in order, each after the other's answer. [R8]
+    function test_a_mark_and_a_trash_on_one_asset_go_in_order() { // spec: APP-143, CORE-157
+        const core = makeCore()
+        const all = plain(2)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, true)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        keyClick(Qt.Key_3)
+        const mark = open(core, "asset.mark")
+        compare(mark.length, 1)
+        const menu = menuAtCurrent(panel)
+        menu.trashItem.triggered()
+        tryVerify(() => !menu.visible, 2000)
+        compare(open(core, "asset.trash").length, 0, "the trash waits for the mark's answer")
+        core.respond(mark[0].id, Shapes.markResult(3))
+        compare(open(core, "asset.trash").map(c => c.args), [{project: "p", asset_id: "a0000"}], "then it goes")
+        core.respond(open(core, "asset.trash")[0].id, Shapes.pendingConfirmation("cf_1", "ik_1"))
+        focusGrid(panel)
+        keyClick(Qt.Key_4)
+        compare(open(core, "asset.mark").length, 0, "a mark waits for the trash's answer")
+        core.emit("confirmations", "event", Shapes.confirmationEvent("answered", Shapes.confirmation("cf_1", "asset.trash", "2026-12-07T00:00:00Z", {state: "denied"})))
+        compare(open(core, "asset.mark").map(c => c.args), [{project: "p", asset_id: "a0000", rating: 4}], "then it goes")
+    }
+
     function test_menu_opens_from_the_pointer_and_the_keyboard() { // spec: APP-156, APP-147
         const core = makeCore()
         const all = plain(4)
