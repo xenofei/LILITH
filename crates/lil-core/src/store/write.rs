@@ -37,13 +37,13 @@ use lil_platform::names::{
     LEGACY_WORKSPACE_DIR, TMP_MARKER, is_workspace_dir,
 };
 use lil_platform::{Clock, IdSource};
-use lil_protocol::ErrorBody;
 use lil_protocol::codes::{
     MANIFEST_NEEDS_REPAIR, PARAMS_INVALID, STATUS_INVALID_TRANSITION, STORE_BUSY, STORE_DISK_FULL,
     STORE_GIT_BUSY, STORE_HASH_CONFLICT, STORE_IO, STORE_LOCKED, STORE_PATH_INVALID,
     TRASH_RESTORE_CONFLICT, TRASH_UNKNOWN, VERSION_EXISTS, WORKSPACE_READ_ONLY,
     YAML_UNSUPPORTED_EDIT,
 };
+use lil_protocol::{Detail, ErrorBody};
 use lil_schema::paths::check_component;
 use lil_schema::{EditError, Manifest, YamlEdit, YamlEditError, sha256_hex};
 use serde_json::{Value, json};
@@ -212,8 +212,9 @@ impl StoreError {
 
     /// The Appendix D error: `store.hash_conflict` (with `data.backup`, the backup's
     /// workspace-relative path, when a put-back couldn't finish), `store.busy`,
-    /// `store.path_invalid` (with `data {path, reason: "instruction_surface"}` for an
-    /// instruction-file name), `store.disk_full`, `store.io`, `store.locked`, `store.git_busy`,
+    /// `store.path_invalid` (with `data {path, reason: "instruction_surface", untrusted: true}`
+    /// and the path as `detail`, untrusted, for an instruction-file name; ARCH-060),
+    /// `store.disk_full`, `store.io`, `store.locked`, `store.git_busy`,
     /// `store.hash_conflict` with `data {path, expected, found}` for a recorded file that
     /// changed, `workspace.read_only`, `manifest.needs_repair`, `yaml.unsupported_edit`,
     /// `version.exists`, `status.invalid_transition`, `trash.unknown` (with `data.entry_id`),
@@ -243,7 +244,7 @@ impl StoreError {
             ),
             StoreError::InstructionSurface { path, .. } => (
                 &STORE_PATH_INVALID,
-                Some(json!({ "path": path, "reason": "instruction_surface" })),
+                Some(json!({ "path": path, "reason": "instruction_surface", "untrusted": true })),
             ),
             StoreError::DiskFull(path) => {
                 (&STORE_DISK_FULL, Some(json!({ "path": path.as_str() })))
@@ -276,6 +277,12 @@ impl StoreError {
         };
         let mut body = ErrorBody::new(spec, self.to_string(), trace_id);
         body.data = data;
+        if let StoreError::InstructionSurface { path, .. } = self {
+            body.detail = Some(Detail {
+                text: path.clone(),
+                untrusted: true,
+            });
+        }
         body
     }
 }
@@ -321,10 +328,12 @@ impl std::fmt::Display for StoreError {
                 "`{path}` is held open by another program; close it and try again"
             ),
             StoreError::PathInvalid { path, why } => write!(f, "`{path}` can't be written: {why}"),
-            StoreError::InstructionSurface { path, component } => write!(
-                f,
-                "`{path}` can't be written: `{component}` is a name Claude Code loads as \
-                 instructions or settings, and only you can write it, from the app"
+            // The name is free text a file brought in: it goes in the error's `detail`, marked
+            // untrusted (ARCH-060), never in the message.
+            StoreError::InstructionSurface { .. } => f.write_str(
+                "this path can't be written: a name in it is one an agent loads as instructions \
+                 or settings, so only you can write it, from LILITH; its text is in `detail`, as \
+                 untrusted data",
             ),
             StoreError::DiskFull(path) => write!(f, "the disk is full; `{path}` was not changed"),
             StoreError::Io { path, why } => write!(f, "`{path}`: {why}"),
