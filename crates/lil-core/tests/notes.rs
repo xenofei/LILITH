@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use lil_core::confirm::{AgentConfirm, Confirm, McpConfirmation, NoNotificationPath, UiPresence};
 use lil_core::events::{EventBus, SnapshotProvider};
+use lil_core::index::Scope;
 use lil_core::session::Session;
 use lil_core::state::StateRegistry;
 use lil_core::store::FailPoints;
@@ -1971,5 +1972,59 @@ async fn a_note_survives_a_move_and_a_trash_and_untrash() {
     // Ids still never return.
     let next = fx.add(ORIGAMI, v1(), "After").await;
     assert_eq!(next, "n_00000003");
+    fx.shutdown().await;
+}
+
+/// A run with no `status` is read as open (I5): the index's `runs_waiting` and display file in
+/// `asset.get` and in `assets.query`, and the note tools, which counted its notes already.
+#[tokio::test] // spec: CORE-180
+async fn a_run_with_no_status_is_open_everywhere() {
+    let fx = Fx::new();
+    let run = fx.import(KITE, &[("kite.png", b"kite one")]).await;
+    edit_manifest(&fx.ws, KITE, |m| {
+        m["candidate_runs"][0]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("status");
+    });
+    fx.open()
+        .await
+        .index
+        .reconcile(Scope::All)
+        .await
+        .expect("the reconcile");
+    let display = format!("projects/{P}/assets/{KITE}/candidates/{run}/kite.png");
+
+    let detail = fx
+        .ok(
+            CallerKind::Cli,
+            "asset.get",
+            json!({"project": P, "asset_id": KITE}),
+        )
+        .await;
+    assert_eq!(detail["runs_waiting"], 1, "{detail}");
+    assert_eq!(detail["display"]["path"], display.as_str(), "{detail}");
+    let page = fx
+        .ok(CallerKind::Cli, "assets.query", json!({"project": P}))
+        .await;
+    let row = page["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["asset_id"] == KITE)
+        .unwrap_or_else(|| panic!("the kite isn't listed: {page}"));
+    assert_eq!(row["runs_waiting"], 1, "{row}");
+    assert_eq!(row["display"]["path"], display.as_str(), "{row}");
+
+    let added = fx
+        .add_as(
+            you(),
+            KITE,
+            json!({"target": {"run_id": run, "file": "kite.png"}, "text": "On the run"}),
+        )
+        .await;
+    assert_eq!(added["open_notes"], 1, "{added}");
+    let note = fx.note(KITE, added["id"].as_str().unwrap()).await;
+    assert_eq!(note["counted"], true, "{note}");
     fx.shutdown().await;
 }

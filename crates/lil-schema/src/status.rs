@@ -311,10 +311,7 @@ pub fn change_status(
     let before_blocked = stored("status_before_blocked");
     let before_deprecated = stored("status_before_deprecated");
     let mut from = view.status.unwrap_or(Status::Planned);
-    let open_run = view
-        .candidate_runs
-        .iter()
-        .any(|r| matches!(r.status.as_deref(), None | Some("open")) && r.trashed_utc.is_none());
+    let open_run = view.candidate_runs.iter().any(|r| r.is_open());
     if matches!(ev, StatusEvent::Signoff | StatusEvent::RequestSignoff) && open_run {
         from = reopened(from, before_stale, before_blocked)?;
     }

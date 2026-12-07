@@ -235,7 +235,7 @@ Keys that are left out inherit the workspace `defaults`; a project can override 
 - A run records: `run_id`, `path`, `created`, `target_version`, the `recipe` (or the recipe step it runs), `files[]` (each with `path`, `seed` where one applies, `role` and, for `derived`, `repair` and `preview` files, `from`), `qa` results, `usage` (the run's `job_ids`, `est_cost`, `cost`, `currency`) and `status`.
 - A run may also record (plan 4b clarification: spec Appendix H): `actor` (who made it, below); `inputs`, `[{ref, role, sections?}]`, the run's own inputs; and `restored_from`, the version a restore copied (`"1.3.2"`). A run in a project with a `style_bible` gets `{"ref": "style@<current>", "role": "style"}` in its `inputs`, unless it already has a `style@<n>` input.
 - File roles: `candidate` (straight from the generator), `derived` (made from another file in the run: cutouts, upscales, conversions, exports), `repair` (a fixed version of another file) and `preview` (an image that stands for its take's primary when that file has no thumbnail of its own).
-- Run status: `open` (still in play), `selected` (a file from it was signed off) or `rejected`.
+- Run status: `open` (still in play), `selected` (a file from it was signed off) or `rejected`. A run with no `status` is read as open.
 - Runs are never edited after sign-off, apart from their status and `trashed_utc`, which the suite sets when it moves a rejected run's folder to trash (plan 2b clarification: spec Appendix E).
 
 **Takes** (plan 4b clarification: spec Appendix H)

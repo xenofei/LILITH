@@ -2179,7 +2179,7 @@ fn leftover_restore(
     };
     view.candidate_runs
         .iter()
-        .filter(|r| matches!(r.status.as_deref(), None | Some("open")) && r.trashed_utc.is_none())
+        .filter(|r| r.is_open())
         .filter(|r| r.restored_from == Some(from))
         .find_map(|r| {
             let target = r.target_version?;
@@ -2802,7 +2802,7 @@ fn apply_mark(m: &mut Manifest, req: &MarkRequest) -> Result<Applied, ErrorBody>
                     "",
                 ));
             };
-            if !matches!(run.status.as_deref(), None | Some("open")) || run.trashed_utc.is_some() {
+            if !run.is_open() {
                 return Err(ErrorBody::new(
                     &STATUS_INVALID_TRANSITION,
                     "This run is closed: its marks don't change after sign-off.",

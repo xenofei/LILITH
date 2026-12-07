@@ -891,8 +891,7 @@ fn parse_manifest(rel: &WsPath, bytes: &[u8], last_write: i64) -> Option<Parsed>
     let runs_waiting = view
         .candidate_runs
         .iter()
-        .filter(live)
-        .filter(|run| run.status.as_deref() == Some("open"))
+        .filter(|run| run.is_open())
         .count();
     let takes: Vec<TakeMark> = view
         .candidate_runs
@@ -909,8 +908,8 @@ fn parse_manifest(rel: &WsPath, bytes: &[u8], last_write: i64) -> Option<Parsed>
             })
         })
         .collect();
-    // The notes module's own reading of which notes count (a run with no `status` is open
-    // there), each read building its lookup once, so this stays linear in the asset's notes.
+    // The notes module's own reading of which notes count, each read building its lookup
+    // once, so this stays linear in the asset's notes.
     let open_notes = lil_schema::notes::open_count(&manifest);
     let notes_any = lil_schema::notes::any_counted(&manifest);
     let display = display_file(&manifest).map(|d| {
@@ -939,7 +938,7 @@ fn parse_manifest(rel: &WsPath, bytes: &[u8], last_write: i64) -> Option<Parsed>
         );
     }
     for run in &view.candidate_runs {
-        let open = run.status.as_deref() == Some("open") && run.trashed_utc.is_none();
+        let open = run.is_open();
         for file in &run.files {
             let path = format!("{base}/{}", file.path);
             let key = path_key(&path);

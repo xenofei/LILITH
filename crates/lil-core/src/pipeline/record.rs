@@ -733,11 +733,10 @@ pub fn start_candidate_run(
     // New work after an approval sets `version` (written below, once nothing is refused).
     let (target, bumped) = match view.approved_version {
         Some(approved)
-            if !view.candidate_runs.iter().any(|r| {
-                r.status.as_deref() == Some("open")
-                    && r.trashed_utc.is_none()
-                    && r.target_version.is_some_and(|t| t > approved)
-            }) =>
+            if !view
+                .candidate_runs
+                .iter()
+                .any(|r| r.is_open() && r.target_version.is_some_and(|t| t > approved)) =>
         {
             let next = approved.bump(Bump::Minor);
             (next, true)

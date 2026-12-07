@@ -51,6 +51,7 @@ pub use lilref::{LilRef, parse_lilref, write_lilref};
 pub use manifest::{
     CandidateFile, CandidateRun, EditError, ExternalFile, HumanEdit, Input, Manifest, ManifestView,
     PinnedInput, RunInput, SchemaWarning, SignedOff, bare_sha256, hash_value, remove_key,
+    run_is_open,
 };
 pub use marks::{Flag, Label, Marks, fold_tag, normalise_tags};
 pub use money::{Currency, Money, Rate};

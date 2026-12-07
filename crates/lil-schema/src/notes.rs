@@ -372,11 +372,6 @@ struct Places {
     open_runs: Vec<String>,
 }
 
-/// Whether `run` is open: `open` (or no status) and not trashed.
-fn is_open(run: &CandidateRun) -> bool {
-    matches!(run.status.as_deref(), None | Some("open")) && run.trashed_utc.is_none()
-}
-
 /// The version a `hashes` key names: `v<version>/…`.
 fn hashed_version(key: &str) -> Option<Version> {
     let (folder, _) = key.split_once('/')?;
@@ -397,7 +392,7 @@ impl Places {
         let open_runs = view
             .candidate_runs
             .iter()
-            .filter(|r| is_open(r))
+            .filter(|r| r.is_open())
             .map(|r| r.run_id.to_lowercase())
             .collect();
         Places { sealed, open_runs }
@@ -592,7 +587,7 @@ fn resolve(
                     view.asset_id
                 )));
             };
-            if !is_open(run) {
+            if !run.is_open() {
                 return Err(NoteError::Invalid(format!(
                     "The run `{}` is not open: a note goes on a sealed version or a file of an \
                      open run.",

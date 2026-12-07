@@ -436,7 +436,7 @@ pub fn plan_signoff_with(
         ));
     };
     let run_id = run.run_id.clone();
-    let open = matches!(run.status.as_deref(), None | Some("open")) && run.trashed_utc.is_none();
+    let open = run.is_open();
     // P4b-R38: the run of the overridden automatic sign-off is admitted though closed.
     let admitted = overrides
         .as_ref()
@@ -630,8 +630,7 @@ pub fn plan_signoff_with(
             r.insert("signed_off".into(), signed_off.clone());
             continue;
         }
-        let open = matches!(r.get("status").and_then(Value::as_str), None | Some("open"))
-            && r.get("trashed_utc").is_none_or(Value::is_null);
+        let open = lil_schema::run_is_open(r);
         let target = r
             .get("target_version")
             .and_then(Value::as_str)

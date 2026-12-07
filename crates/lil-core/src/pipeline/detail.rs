@@ -357,12 +357,10 @@ pub async fn asset_detail(
         }
     };
     let patch = approved.map(|v| v.bump(Bump::Patch));
-    let open_run_is_patch = view.candidate_runs.iter().any(|run| {
-        run.status.as_deref() == Some("open")
-            && run.trashed_utc.is_none()
-            && run.target_version.is_some()
-            && run.target_version == patch
-    });
+    let open_run_is_patch = view
+        .candidate_runs
+        .iter()
+        .any(|run| run.is_open() && run.target_version.is_some() && run.target_version == patch);
     let proposed_bump = if open_run_is_patch {
         Bump::Patch
     } else {
@@ -387,7 +385,7 @@ pub async fn asset_detail(
     let run_inputs = view
         .candidate_runs
         .iter()
-        .filter(|run| run.status.as_deref() == Some("open") && run.trashed_utc.is_none())
+        .filter(|run| run.is_open())
         .flat_map(|run| run.inputs.iter().map(|i| (&i.r#ref, &i.role)));
     for (r#ref, role) in view
         .inputs
