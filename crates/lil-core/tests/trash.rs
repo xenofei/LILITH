@@ -3210,6 +3210,54 @@ async fn a_restore_under_another_name_tells_a_live_old_name_nothing() {
     fx.shutdown().await;
 }
 
+/// Audit M-2: the same with a copy of the asset itself (same creation UUID) put back at the
+/// old place after the trash: a live asset answers to the old name, so its topic is told
+/// nothing; the new name's topic gets its `moved`.
+#[tokio::test] // spec: ARCH-032, CORE-037
+async fn a_restore_beside_a_same_uuid_copy_tells_the_old_name_nothing() {
+    let (fx, _fake) = AssetFx::faked(|_| {}).await;
+    let aside = fx.env.root().join("aside").join(CRANE);
+    explorer_copy(&asset_path(&fx.ws, CRANE), &aside);
+    let entry_id = fx.trash_ok(CRANE).await;
+    explorer_copy(&aside, &asset_path(&fx.ws, CRANE));
+    fx.reconcile().await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    fx.events.attach(9, tx);
+    let old = format!("asset:lil://{}/{P4}/{CRANE}", fx.ws_id());
+    let new = format!("asset:lil://{}/{P4}/{ORIGAMI}", fx.ws_id());
+    fx.events
+        .subscribe(9, &[old.clone(), new.clone()], &Default::default())
+        .await;
+    fx.ok(
+        "trash.restore",
+        json!({"entry_id": entry_id, "to": ORIGAMI}),
+    )
+    .await;
+    fx.events.publish(&new, json!({"kind": "fence"}));
+    let mut seen: Vec<(String, Value)> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !seen.iter().any(|(_, d)| d["kind"] == "fence") {
+        assert!(tokio::time::Instant::now() < deadline, "{seen:#?}");
+        while let Ok(line) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            let topic = v["params"]["topic"].as_str().unwrap().to_string();
+            seen.push((topic, v["params"]["data"].clone()));
+        }
+        tokio::task::yield_now().await;
+    }
+    let on = |t: &str| -> Vec<Value> {
+        seen.iter()
+            .filter(|(topic, d)| topic == t && d["kind"] != "fence")
+            .map(|(_, d)| d.clone())
+            .collect()
+    };
+    assert_eq!(on(&old), Vec::<Value>::new(), "{seen:#?}");
+    let moved = json!({"kind": "moved", "from": format!("{P4}/{CRANE}"),
+                       "to": format!("{P4}/{ORIGAMI}")});
+    assert_eq!(on(&new), std::slice::from_ref(&moved), "{seen:#?}");
+    fx.shutdown().await;
+}
+
 /// P4b-R39, CORE-037: `trash.restore {to}` of a whole asset restores it under the free id,
 /// renames its manifest and sets its `asset_id`, re-applies read-only, and appends one redirect
 /// from the old id (`by` the caller), so old refs reach it.

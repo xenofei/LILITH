@@ -33,7 +33,7 @@
 //!   manifest to `<to>.manifest.json` and sets its `asset_id` to `to`. A crash after the move
 //!   leaves an asset the index lists as `moved`, which `asset.accept_move` finishes without a
 //!   second redirect. `{kind: "moved", from, to}` is published on the asset's topic at its old
-//!   name (not announced on `workspace`; not at all when another asset answers to the old
+//!   name (not announced on `workspace`; not at all while a live asset answers to the old
 //!   name), then at its new name, and on `project:<p>`. When `<p>/<to>` is some redirect's
 //!   `from`, the result's
 //!   `warnings` say old refs to that name will now reach this asset (ARCH-125, as for an import;
@@ -459,8 +459,12 @@ async fn restore_workspace(
             let (from, to_name) = (format!("{project}/{old_id}"), format!("{project}/{to}"));
             let event = json!({"kind": "moved", "from": from, "to": to_name});
             // The old name's topic first, unannounced (Appendix J), as `asset.accept_move`;
-            // not when another asset answers to the old name (`kept_by`): it didn't move.
-            if done.kept_by.is_none() {
+            // not while an asset answers to the old name: old refs reach another one
+            // (`kept_by`), or the index holds a live row there (a copy of this very asset put
+            // back, audit M-2), or the index can't say: that asset didn't move.
+            let old_is_free = done.kept_by.is_none()
+                && matches!(open.index.asset(&project, &old_id).await, Ok(None));
+            if old_is_free {
                 ctx.events.publish_unannounced(
                     &asset_topic(&open.ws.id, &project, &old_id),
                     event.clone(),
