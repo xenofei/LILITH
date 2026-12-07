@@ -332,6 +332,16 @@ impl EventBus {
         seq
     }
 
+    /// [`EventBus::publish`] without the `asset_changed` announcement, for a copy of an event
+    /// that another asset topic announces: `moved` on the old name's topic (Appendix J), so
+    /// `workspace` hears of the move once, for the new name.
+    pub fn publish_unannounced(&self, topic: &str, data: Value) -> u64 {
+        debug_assert!(lil_protocol::is_valid_topic(topic), "{topic:?}");
+        let now = self.clock.monotonic();
+        let mut guard = self.lock();
+        publish_locked(&mut guard, now, topic, data)
+    }
+
     /// Starts `client`'s forwarder, which sends its queued events into `outbound` as
     /// `lil/event` lines. A forwarder attached earlier for the client is stopped. Must be
     /// called inside a tokio runtime.

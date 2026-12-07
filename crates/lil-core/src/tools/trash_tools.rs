@@ -32,8 +32,8 @@
 //!   caller, and `actor` the caller's, as `asset.accept_move` writes one), renames the
 //!   manifest to `<to>.manifest.json` and sets its `asset_id` to `to`. A crash after the move
 //!   leaves an asset the index lists as `moved`, which `asset.accept_move` finishes without a
-//!   second redirect. `{kind: "moved", from, to}` is published on the asset's topic at its new
-//!   name and on `project:<p>`. When `<p>/<to>` is some redirect's `from`, the result's
+//!   second redirect. `{kind: "moved", from, to}` is published on the asset's topic at its old
+//!   name (not announced on `workspace`), then at its new name, and on `project:<p>`. When `<p>/<to>` is some redirect's `from`, the result's
 //!   `warnings` say old refs to that name will now reach this asset (ARCH-125, as for an import;
 //!   it never blocks);
 //! - a resource file (`<kind>/<id>.json`, under `library/resources/` in a workspace): `to` is
@@ -456,6 +456,9 @@ async fn restore_workspace(
             drop(guard);
             let (from, to_name) = (format!("{project}/{old_id}"), format!("{project}/{to}"));
             let event = json!({"kind": "moved", "from": from, "to": to_name});
+            // The old name's topic first, unannounced (Appendix J), as `asset.accept_move`.
+            ctx.events
+                .publish_unannounced(&asset_topic(&open.ws.id, &project, &old_id), event.clone());
             ctx.events
                 .publish(&asset_topic(&open.ws.id, &project, to), event.clone());
             ctx.events.publish(&format!("project:{project}"), event);

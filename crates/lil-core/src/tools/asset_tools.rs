@@ -180,7 +180,8 @@
 //!   holds the asset's version lock around its writes. `accept_move` records the redirect with
 //!   `by` and `actor` the caller's (`pipeline::status_by`, `pipeline::actor_of`), and
 //!   publishes `{kind: "moved", from, to}` (names `<project>/<asset_id>`) on the asset's topic
-//!   at its new name, on `project:<slug>`, and on the old project's topic when that differs.
+//!   at its old name (not announced on `workspace`, [`crate::events::EventBus::publish_unannounced`]), then at
+//!   its new name, on `project:<slug>`, and on the old project's topic when that differs.
 //!   `make_independent` publishes `{kind: "manifest"}` on the asset's topic. Neither runs by
 //!   itself: no reconcile, watch event or restart changes a moved or copied asset.
 //!
@@ -3016,6 +3017,12 @@ async fn accept_move(
     let warnings = takeover_warnings(&a).await;
     let (from, to) = (name_of(&done.from), name_of(&done.to));
     let event = json!({"kind": "moved", "from": from, "to": to});
+    // The old name's topic hears it first, unannounced: a panel following the old name learns
+    // where it went, and `workspace` hears of the move once, for the new name (Appendix J).
+    ctx.events.publish_unannounced(
+        &asset_topic(&a.open.ws.id, &done.from.0, &done.from.1),
+        event.clone(),
+    );
     ctx.events.publish(&a.topic(), event.clone());
     ctx.events
         .publish(&format!("project:{}", done.to.0), event.clone());

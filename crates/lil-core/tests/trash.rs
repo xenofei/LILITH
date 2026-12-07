@@ -3034,6 +3034,79 @@ async fn a_plain_restore_of_a_whole_asset_publishes_untrashed() {
     fx.shutdown().await;
 }
 
+/// Task 13's review m1: `moved {from, to}` is published on the old name's topic as well as on
+/// the new name's, once each, for an accepted rename and for a restore under another name; the
+/// `workspace` topic's events are as before: one `asset_changed` for the new name.
+#[tokio::test] // spec: CORE-154, CORE-037, ARCH-032
+async fn a_move_is_told_on_the_old_names_topic_too() {
+    for how in ["accept_move", "restore_to"] {
+        let (fx, _fake) = AssetFx::faked(|_| {}).await;
+        let entry_id = if how == "accept_move" {
+            outside_move(&asset_path(&fx.ws, CRANE), &asset_path(&fx.ws, ORIGAMI));
+            fx.reconcile().await;
+            None
+        } else {
+            Some(fx.trash_ok(CRANE).await)
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        fx.events.attach(9, tx);
+        let old = format!("asset:lil://{}/{P4}/{CRANE}", fx.ws_id());
+        let new = format!("asset:lil://{}/{P4}/{ORIGAMI}", fx.ws_id());
+        let workspace = "workspace".to_string();
+        fx.events
+            .subscribe(
+                9,
+                &[old.clone(), new.clone(), workspace.clone()],
+                &Default::default(),
+            )
+            .await;
+        match entry_id {
+            None => {
+                fx.ok("asset.accept_move", trash_args(ORIGAMI)).await;
+            }
+            Some(entry_id) => {
+                fx.ok(
+                    "trash.restore",
+                    json!({"entry_id": entry_id, "to": ORIGAMI}),
+                )
+                .await;
+            }
+        }
+        // A fence after the call: every event it published comes before it.
+        fx.events.publish("workspace", json!({"kind": "fence"}));
+        let mut seen: Vec<(String, Value)> = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !seen.iter().any(|(_, d)| d["kind"] == "fence") {
+            assert!(tokio::time::Instant::now() < deadline, "{how}: {seen:#?}");
+            while let Ok(line) = rx.try_recv() {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                let topic = v["params"]["topic"].as_str().unwrap().to_string();
+                seen.push((topic, v["params"]["data"].clone()));
+            }
+            tokio::task::yield_now().await;
+        }
+        let moved = json!({"kind": "moved", "from": format!("{P4}/{CRANE}"),
+                           "to": format!("{P4}/{ORIGAMI}")});
+        let on = |t: &str| -> Vec<Value> {
+            seen.iter()
+                .filter(|(topic, d)| topic == t && d["kind"] != "fence")
+                .map(|(_, d)| d.clone())
+                .collect()
+        };
+        assert_eq!(on(&old), std::slice::from_ref(&moved), "{how}: {seen:#?}");
+        assert_eq!(on(&new), std::slice::from_ref(&moved), "{how}: {seen:#?}");
+        assert_eq!(
+            on(&workspace),
+            [
+                json!({"kind": "asset_changed", "project": P4, "asset_id": ORIGAMI,
+                    "change": "moved"})
+            ],
+            "{how}: {seen:#?}"
+        );
+        fx.shutdown().await;
+    }
+}
+
 /// P4b-R39, CORE-037: `trash.restore {to}` of a whole asset restores it under the free id,
 /// renames its manifest and sets its `asset_id`, re-applies read-only, and appends one redirect
 /// from the old id (`by` the caller), so old refs reach it.
