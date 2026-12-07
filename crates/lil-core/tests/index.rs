@@ -23,8 +23,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use lil_core::events::EventBus;
 use lil_core::index::{
     AssetPage, AssetQuery, Choice, DeprecatedFilter, FacetCount, FileKind, FileState, Index,
-    NotesFilter, ReconcileOrder, Scope, SortDir, SortField, TAGS_FACET_MAX, decode_cursor,
-    encode_cursor, kind_of, query_hash,
+    NotesFilter, PARKED_RETRIES, ReconcileOrder, Scope, SortDir, SortField, TAGS_FACET_MAX,
+    decode_cursor, encode_cursor, kind_of, query_hash,
 };
 use lil_core::session::Session;
 use lil_core::state::{StateDb, StateRegistry, StateScope};
@@ -1019,6 +1019,8 @@ async fn the_background_tick_retries_a_parked_manifest() {
     probe.set(|b| {
         b.locked.clear();
     });
+    // The first tick re-check is due 1 s after parking (the index's clock is the fake one).
+    fx.clock.advance(Duration::from_secs(1));
     let shut = Arc::new(AtomicBool::new(false));
     lil_core::workspace::spawn_index_ticks(&index, None, shut.clone(), fx.root.clone());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1035,6 +1037,74 @@ async fn the_background_tick_retries_a_parked_manifest() {
     }
     assert_eq!(ids_of(&index, open_notes_query()).await, ["p/held"]);
     shut.store(true, Ordering::SeqCst);
+}
+
+/// The held manifest's `open_notes` in the index.
+async fn held_open_notes(index: &Index) -> u32 {
+    index.asset("p", "held").await.unwrap().unwrap().open_notes
+}
+
+/// Audit M-1 (ruling): the tick re-checks a parked path when due, 1, 2, 4, 8 and 16 s apart,
+/// and a batch's re-check costs nothing of that budget and doesn't move the due time. A
+/// manifest held through four tick re-checks (and many batch re-checks) and released before
+/// the fifth is read by the fifth.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-079, CORE-180
+async fn a_parked_manifest_held_through_four_tick_rechecks_is_read_by_the_fifth() {
+    let fx = fx();
+    let (index, probe, _) = held_after_a_write(&fx).await;
+    let parked = index.now();
+    // Due 1, 3, 7, 15 and 31 s after parking.
+    for at in [1, 3, 7, 15] {
+        let due = parked + Duration::from_secs(at);
+        let early = index
+            .retry_parked_due(due - Duration::from_millis(1))
+            .await
+            .unwrap();
+        assert!(early.parked.is_empty(), "not due yet at {at} s: {early:?}");
+        let report = index.retry_parked_due(due).await.unwrap();
+        assert_eq!(report.parked, [p(HELD)], "{at} s: {report:?}");
+        for _ in 0..PARKED_RETRIES {
+            let batch = index.retry_parked().await.unwrap();
+            assert_eq!(batch.parked, [p(HELD)], "{at} s: {batch:?}");
+        }
+        assert_eq!(held_open_notes(&index).await, 0);
+    }
+    probe.set(|b| {
+        b.locked.clear();
+    });
+    let report = index
+        .retry_parked_due(parked + Duration::from_secs(31))
+        .await
+        .unwrap();
+    assert!(report.parked.is_empty(), "{report:?}");
+    assert_eq!(held_open_notes(&index).await, 1);
+}
+
+/// Audit M-1 (ruling): a path still held at the fifth tick re-check leaves the list (no later
+/// tick or batch reads it), and a full reconcile then reads it by its changed identity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-079, CORE-180
+async fn a_parked_manifest_held_past_the_fifth_tick_recheck_is_left_for_the_rescan() {
+    let fx = fx();
+    let (index, probe, _) = held_after_a_write(&fx).await;
+    let parked = index.now();
+    for at in [1, 3, 7, 15, 31] {
+        let report = index
+            .retry_parked_due(parked + Duration::from_secs(at))
+            .await
+            .unwrap();
+        assert_eq!(report.parked, [p(HELD)], "{at} s: {report:?}");
+    }
+    probe.set(|b| {
+        b.locked.clear();
+    });
+    index
+        .retry_parked_due(parked + Duration::from_secs(3600))
+        .await
+        .unwrap();
+    index.retry_parked().await.unwrap();
+    assert_eq!(held_open_notes(&index).await, 0, "gone from the list");
+    index.reconcile(Scope::All).await.unwrap();
+    assert_eq!(held_open_notes(&index).await, 1);
 }
 
 /// A manifest the store wrote that is read but doesn't parse is told apart from one that can't

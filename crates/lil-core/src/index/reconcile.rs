@@ -21,6 +21,9 @@
 //! 4. Anything else is hashed through `probe.open_read`, and the identity is taken again: the
 //!    digest counts only when size, last write and ChangeTime are unchanged. An unstable read,
 //!    or a read that fails with error 32 or 33, parks the path: its row is kept as it was.
+//!    A watcher batch re-checks every parked path at no cost; the background tick re-checks
+//!    one when due, 1, 2, 4, 8 and 16 s apart ([`Index::retry_parked_due`]), and after those
+//!    five (about 31 s) drops it: the next full rescan finds it by its changed identity.
 //!
 //! **Manifests** (`projects/<p>/assets/<a>/<name>.manifest.json`) are parsed into `assets`
 //! (with the marks and the tile fields: `runs_waiting`, `external`, `working_doc`, `display`
@@ -66,7 +69,7 @@ use sha2::{Digest as _, Sha256};
 use super::{
     AssetRow, FileKind, FileRow, FileState, Index, IndexError, Mismatch, OnDisk, PARKED_MAX,
     ParkedPath, ReconcileOrder, ReconcileReport, Scope, asset_folder_on_disk, asset_of, kind_of,
-    lock, repair, sql,
+    lock, parked_gap, repair, sql,
 };
 use crate::store::{ChangeKind, StoreEvent, WsPath, lfs_pointer_oid, path_key};
 
@@ -1794,9 +1797,12 @@ async fn look(
                 report.parked.push(w.rel.clone());
                 let mut parked = lock(&index.parked);
                 if parked.contains_key(&w.key) || parked.len() < PARKED_MAX {
-                    parked.entry(w.key.clone()).or_insert(ParkedPath {
+                    // A path parked again keeps its count and due time: only the tick's
+                    // re-checks move them (`Index::retry_parked_due`).
+                    parked.entry(w.key.clone()).or_insert_with(|| ParkedPath {
                         path: w.rel.clone(),
                         retries: 0,
+                        due: index.clock.monotonic() + parked_gap(0),
                     });
                 } else {
                     tracing::warn!(path = %w.rel, "too many parked files; the next rescan looks at this one");

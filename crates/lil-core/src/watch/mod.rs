@@ -22,8 +22,9 @@
 //! 2. notes git activity, which pauses the store's writes (below);
 //! 3. while git works, defers every path to the post-git rescan; otherwise has the index
 //!    reconcile the paths (a folder with its whole subtree, manifests first), re-checks the
-//!    paths parked by unstable or locked reads, and decides every changed, missing or
-//!    needs-repair path;
+//!    paths parked by unstable or locked reads (at no cost to their budget: only the
+//!    workspace's background tick spends it, [`Watcher::retry_parked_due`]), and decides every
+//!    changed, missing or needs-repair path;
 //! 4. marks its fences handled ([`Watcher::fence`]).
 //!
 //! **The suite's own moves are never `missing`.** A removal under an asset whose version lock
@@ -64,9 +65,9 @@
 //!   the file is next decided. A later deferral of the same file without an actor (the
 //!   watcher's own batch) never replaces it, and another report's folder never counts for it.
 //! - Known limits (they count as human; your relabel, `app/asset.ai_edit`, is the way back):
-//!   - the index gives up on a read still unstable after its re-checks (`PARKED_RETRIES`):
-//!     its reporter is dropped right after that re-check, and the later decision of the file
-//!     records no actor;
+//!   - the index gives up on a read still unstable after the background tick's re-checks
+//!     (`PARKED_RETRIES`, about 31 s after it was parked): its reporter is dropped right after
+//!     that re-check, and the later decision of the file records no actor;
 //!   - the reporters of deferred and parked files, and the claim records below, live in memory
 //!     only: a core restart during a git pause, a held version lock or a parked read drops
 //!     them, and those changes are then recorded with no actor.
@@ -511,17 +512,17 @@ impl Watcher {
         report
     }
 
-    /// Re-checks the index's parked paths and decides what the re-check found, as after a
-    /// batch; the workspace's background tick calls it while any path is parked, so a hold
-    /// that ends is caught without another file event (audit M-1). Nothing while git works:
-    /// the post-git rescan reads everything.
-    pub async fn retry_parked(&self) {
+    /// The background tick's re-check of the index's parked paths due at `now` (the index
+    /// clock's time, [`Index::retry_parked_due`]), decided as after a batch: a hold that ends is
+    /// caught without another file event (audit M-1). Nothing while git works: the post-git
+    /// rescan reads everything.
+    pub async fn retry_parked_due(&self, now: Duration) {
         let s = &self.shared;
         let _apply = s.apply.lock().await;
         if s.git_busy_now() {
             return;
         }
-        s.retry_parked().await;
+        s.retry_parked(Some(now)).await;
     }
 
     /// Decides what the files the index's verification found different are (CORE-010: the
@@ -941,7 +942,7 @@ impl Shared {
                 }
             }
         }
-        self.retry_parked().await;
+        self.retry_parked(None).await;
         if let Some(actor) = actor {
             for path in &paths {
                 self.claim(path, actor).await;
@@ -949,11 +950,16 @@ impl Shared {
         }
     }
 
-    /// Re-checks the index's parked paths ([`Index::retry_parked`]) and decides what the
-    /// re-check found, as for a batch: after each batch, and from the workspace's background
-    /// tick while any path is parked ([`Watcher::retry_parked`]).
-    async fn retry_parked(self: &Arc<Self>) {
-        match self.index.retry_parked().await {
+    /// Re-checks the index's parked paths and decides what the re-check found, as for a
+    /// batch: all of them after each batch (`tick` `None`, [`Index::retry_parked`], which
+    /// costs nothing of their budget), or those due at the tick's time
+    /// ([`Index::retry_parked_due`], from [`Watcher::retry_parked_due`]).
+    async fn retry_parked(self: &Arc<Self>, tick: Option<Duration>) {
+        let rechecked = match tick {
+            Some(now) => self.index.retry_parked_due(now).await,
+            None => self.index.retry_parked().await,
+        };
+        match rechecked {
             Ok(report) => {
                 let decided = self.decide_report(&report, &[]).await;
                 self.apply_all(decided).await;

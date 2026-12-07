@@ -37,6 +37,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use lil_platform::fs::{FileIdentity, Probe};
 use lil_platform::{Clock, Env, SystemClock};
@@ -66,8 +67,10 @@ pub const INDEX_SCHEMA_VERSION: i64 = 5;
 /// Paths parked after an unstable or locked read, at most (beyond that, the next rescan picks
 /// them up).
 pub const PARKED_MAX: usize = 4096;
-/// A parked path still unstable after this many re-checks is logged and left for the next
-/// rescan.
+/// A parked path still unstable after this many re-checks of the background tick
+/// ([`Index::retry_parked_due`]) is logged and left for the next rescan. The tick re-checks a
+/// path 1, 2, 4, 8 and 16 s apart, the first 1 s after it was parked: about 31 s in all. A
+/// watcher batch's re-check ([`Index::retry_parked`]) doesn't count.
 pub const PARKED_RETRIES: u32 = 5;
 /// The jobs that may wait for the index actor.
 const QUEUE: usize = 1024;
@@ -478,11 +481,19 @@ impl Db {
 /// A file's (size, last write, ChangeTime) as `verify_pending` saw it.
 pub(super) type Seen = (u64, i64, Option<i64>);
 
-/// A parked path and how often it was re-checked.
+/// A parked path, how often the background tick re-checked it, and when (the index clock's
+/// monotonic time) its next tick re-check is due.
 #[derive(Debug, Clone)]
 struct ParkedPath {
     path: WsPath,
     retries: u32,
+    due: Duration,
+}
+
+/// The gap before a parked path's next tick re-check, after `retries` of them: 1, 2, 4, 8 and
+/// 16 s.
+fn parked_gap(retries: u32) -> Duration {
+    Duration::from_secs(1 << retries.min(PARKED_RETRIES))
 }
 
 /// Whether the index can answer reads.
@@ -760,14 +771,47 @@ impl Index {
         lock(&self.parked).keys().cloned().collect()
     }
 
-    /// Re-checks the parked paths. One still unstable after [`PARKED_RETRIES`] re-checks is
-    /// logged and dropped from the list; the next rescan picks it up.
+    /// The index clock's monotonic time, which the parked paths' due times are on: the
+    /// background tick passes it to [`Index::retry_parked_due`].
+    pub fn now(&self) -> Duration {
+        self.clock.monotonic()
+    }
+
+    /// Whether a parked path's tick re-check is due at `now`.
+    pub(crate) fn parked_due(&self, now: Duration) -> bool {
+        lock(&self.parked).values().any(|p| p.due <= now)
+    }
+
+    /// Re-checks every parked path, as after a watcher batch. It costs nothing of a path's
+    /// budget and doesn't move its next tick re-check: only the tick's re-checks
+    /// ([`Index::retry_parked_due`]) count, so a path leaves the list within about 31 s.
     ///
     /// # Errors
     /// [`IndexError`] when the database fails.
     pub async fn retry_parked(&self) -> Result<ReconcileReport, IndexError> {
         let paths: Vec<WsPath> = lock(&self.parked)
             .values()
+            .map(|p| p.path.clone())
+            .collect();
+        if paths.is_empty() {
+            return Ok(ReconcileReport::default());
+        }
+        self.reconcile_ordered(Scope::Paths(paths), ReconcileOrder::AsWalked)
+            .await
+    }
+
+    /// The background tick's re-check (audit M-1): the parked paths whose re-check is due at
+    /// `now` (the index clock's monotonic time, [`Index::now`]) are re-checked. One still
+    /// unstable is due again 2, 4, 8 or 16 s later (the first was 1 s after parking); after [`PARKED_RETRIES`]
+    /// of these it is logged and dropped from the list, and the next rescan finds it by its
+    /// changed identity.
+    ///
+    /// # Errors
+    /// [`IndexError`] when the database fails.
+    pub async fn retry_parked_due(&self, now: Duration) -> Result<ReconcileReport, IndexError> {
+        let paths: Vec<WsPath> = lock(&self.parked)
+            .values()
+            .filter(|p| p.due <= now)
             .map(|p| p.path.clone())
             .collect();
         if paths.is_empty() {
@@ -784,6 +828,8 @@ impl Index {
                 if entry.retries >= PARKED_RETRIES {
                     tracing::warn!(path = %path, "a file stayed unstable through every re-check; the next rescan looks at it again");
                     parked.remove(&key);
+                } else {
+                    entry.due = now + parked_gap(entry.retries);
                 }
             }
         }
