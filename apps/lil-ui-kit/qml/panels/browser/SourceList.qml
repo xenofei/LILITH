@@ -2,7 +2,9 @@
 // heading "Sources", the projects (with "All projects", every project, first), the collections
 // (the quick collection first), the saved searches, and the Inbox with its count of new items.
 // Below the list, its own controls: "New collection", "Save search" (the current filters, stored
-// as a `rule`), "Rename" and "Delete" (of the source shown, when it is a collection or a saved
+// as a `rule`, with `project` from a project's source; only from a project or All, since a rule
+// can't hold a collection's refs or the Inbox: otherwise it is off, and its accessible description
+// and a tooltip say why), "Rename" and "Delete" (of the source shown, when it is a collection or a saved
 // search, never of the keyboard's row; their accessible names say which, "Delete saved search
 // Approved heroes"; the quick collection is neither renamed nor deleted here; after a delete the
 // keyboard goes to the list, on the row of the source shown), and a "Recently deleted" line that
@@ -31,6 +33,7 @@
 // the current row moves to its row. It takes no letter key. Every name is plain text, elided, on
 // one line, whatever it holds.
 import QtQuick
+import QtQuick.Controls.Basic as QQC
 import Lilith.Core
 import Lilith.UiKit
 import "../../core/CoreCall.js" as CoreCall
@@ -65,6 +68,7 @@ Column {
     readonly property alias dialog: dialog
     readonly property alias newCollectionButton: newCollectionButton
     readonly property alias saveSearchButton: saveSearchButton
+    readonly property alias saveSearchTip: saveSearchTip
     readonly property alias renameButton: renameButton
     readonly property alias deleteButton: deleteButton
     readonly property alias restoreButton: restoreButton
@@ -80,6 +84,8 @@ Column {
     readonly property string shownTarget: shownEditable ? (shownRow.kind === "search" ? "saved search " : "collection ")
                                                           + shownRow.name : ""
     readonly property bool connected: !!core && core.connection === "ready"
+    // A search can be saved from the source shown: a project's (its slug goes in the rule) or All.
+    readonly property bool searchSavable: chosen === "all" || chosen.startsWith("project:")
 
     // A source was chosen (a click, Space or Return on its row).
     signal sourceChosen(string key)
@@ -324,7 +330,7 @@ Column {
 
     // "Save search": the current filters as a saved search's rule.
     function saveSearch() {
-        if (!connected || chosen === "inbox" || chosen === "")
+        if (!connected || !searchSavable)
             return
         message = ""
         dialog.openFor("search", "")
@@ -345,7 +351,8 @@ Column {
         if (dialog.mode === "rename")
             args = {id: dialog.renaming, name: name}
         else if (dialog.mode === "search")
-            args = {name: name, rule: Object.assign({}, filters)}
+            args = {name: name, rule: Object.assign({}, filters, chosen.startsWith("project:")
+                                                                  ? {project: chosen.slice("project:".length)} : {})}
         else
             args = {name: name, refs: []}
         CoreCall.call(core, "collection.save", args, {
@@ -605,14 +612,35 @@ Column {
             onClicked: root.newCollection()
         }
 
-        LButton {
-            id: saveSearchButton
-            objectName: "saveSearch"
-            text: "Save search"
-            core: root.core
-            requiresCore: true
-            enabled: root.chosen !== "" && root.chosen !== "inbox"
-            onClicked: root.saveSearch()
+        // A disabled button gets no hover: its holder's says why it is off.
+        Item {
+            width: saveSearchButton.width
+            height: saveSearchButton.height
+
+            HoverHandler {
+                id: saveSearchHover
+            }
+
+            LButton {
+                id: saveSearchButton
+                objectName: "saveSearch"
+                readonly property string why: root.searchSavable ? "" : "A search can be saved from a project or from All."
+                text: "Save search"
+                core: root.core
+                requiresCore: true
+                enabled: root.searchSavable
+                Accessible.description: why
+                onClicked: root.saveSearch()
+            }
+
+            QQC.ToolTip {
+                id: saveSearchTip
+                objectName: "saveSearchTip"
+                visible: saveSearchHover.hovered && saveSearchButton.why !== ""
+                text: saveSearchButton.why
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontSize
+            }
         }
 
         LButton {

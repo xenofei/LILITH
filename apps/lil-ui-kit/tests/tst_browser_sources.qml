@@ -355,6 +355,7 @@ TestCase {
         const core = makeCore()
         const panel = makePanel(core)
         ready(core, panel, plain("p", 3))
+        const button = panel.sources.saveSearchButton
         panel.setFilters({status: ["approved", "draft"], text: "hero", rating_min: 3})
         const dialog = panel.sources.dialog
         clickRow(panel, panel.sources.saveSearchButton)
@@ -366,13 +367,44 @@ TestCase {
         keyClick(Qt.Key_Return)
         const saves = () => open(core, "collection.save")
         tryVerify(() => saves().length === 1, 2000, "saved")
-        compare(saves()[0].args, {name: "Hi", rule: {status: ["approved", "draft"], text: "hero", rating_min: 3}})
+        compare(saves()[0].args, {name: "Hi", rule: {status: ["approved", "draft"], text: "hero", rating_min: 3, project: "p"}},
+                "the project's scope is in the rule")
         answer(core, saves()[0], Shapes.collectionSaved(Shapes.savedSearch(s1, "Hi", {status: ["approved", "draft"]})))
         tryVerify(() => !dialog.visible, 2000, "closed")
         tryVerify(() => open(core, "collections.list").length === 1, 2000, "the collections are read again")
-        // Not for the Inbox.
-        panel.chooseSource("inbox")
-        verify(!panel.sources.saveSearchButton.enabled, "no saved search of the Inbox")
+        answerLists(core)
+        // From All: the filters as they are.
+        panel.chooseSource("all")
+        panel.setFilters({tags: ["sea"]})
+        verify(button.enabled)
+        compare(button.Accessible.description, "")
+        panel.sources.saveSearch()
+        tryVerify(() => dialog.opened, 2000)
+        dialog.nameField.text = "Sea"
+        mouseClick(dialog.actionButton)
+        tryVerify(() => saves().length === 1, 2000)
+        compare(saves()[0].args, {name: "Sea", rule: {tags: ["sea"]}})
+        answer(core, saves()[0], Shapes.collectionSaved(Shapes.savedSearch(s1, "Sea", {tags: ["sea"]})))
+        tryVerify(() => !dialog.visible, 2000)
+        answerLists(core)
+        // Not from a collection, a saved search or the Inbox, and it says why.
+        const why = "A search can be saved from a project or from All."
+        for (const key of ["collection:" + Shapes.quickId, "collection:" + c1, "collection:" + s1, "inbox"]) {
+            panel.chooseSource(key)
+            verify(!button.enabled, key)
+            compare(button.Accessible.description, why, key)
+            panel.sources.saveSearch()
+            verify(!dialog.visible, key + ": no dialog")
+        }
+        const tip = panel.sources.saveSearchTip
+        verify(tip && !tip.visible)
+        clickRow(panel, button)
+        mouseMove(button)
+        tryVerify(() => tip.visible, 2000, "the tooltip says why")
+        compare(tip.text, why)
+        panel.chooseSource("project:q")
+        verify(button.enabled)
+        tryVerify(() => !tip.visible, 2000, "no tooltip while it can be saved")
     }
 
     function test_collection_create_rename_delete() { // spec: APP-157, CORE-155
