@@ -27,7 +27,7 @@ use lil_platform::fs::{Probe, SystemProbe};
 use lil_platform::{Clock, IdSource};
 use lil_protocol::app::{Answer, ConfirmationAnswerParams};
 use lil_protocol::{CallerKind, EffectClass, ErrorBody, Outcome, ToolCallParams, ToolOutput};
-use lil_testkit::files::write_file;
+use lil_testkit::files::{sha256_bytes, write_file};
 use lil_testkit::{FakeClock, SeqIds, TestEnv};
 use serde_json::{Value, json};
 
@@ -503,6 +503,14 @@ impl Listener {
         .await
     }
 
+    /// The events through the `notes_changed` of the note `fence` on `project:sketchbook`: a
+    /// real change made after the calls under test, so every event they published has come.
+    async fn through_fence(&mut self, fence: &str) -> Vec<(String, Value)> {
+        let project = format!("project:{P}");
+        self.through(|t, d| t == project && d["kind"] == "notes_changed" && d["id"] == fence)
+            .await
+    }
+
     /// The `notes_changed` events on the asset's topic and on the project's, in order.
     fn notes_changed(&self, events: &[(String, Value)]) -> (Vec<Value>, Vec<Value>) {
         let on = |t: &str| -> Vec<Value> {
@@ -707,6 +715,9 @@ async fn the_errors() {
     for extra in [
         json!({"region": {"kind": "rect", "x": 0.5, "y": 0.0, "w": 0.6, "h": 0.1}}),
         json!({"region": {"kind": "point", "x": 0.5, "y": -0.1}}),
+        // A point carries no extent.
+        json!({"region": {"kind": "point", "x": 0.5, "y": 0.5, "w": 0.1}}),
+        json!({"region": {"kind": "point", "x": 0.5, "y": 0.5, "h": 0.1}}),
         json!({"text": " \n "}),
         json!({"text": "x".repeat(2001)}),
     ] {
@@ -738,6 +749,120 @@ async fn the_errors() {
     let m = fx.manifest(CRANE);
     assert_eq!(m["notes"].as_array().unwrap().len(), 1, "{m}");
     assert_eq!(m["notes_seq"], 1, "{m}");
+    fx.shutdown().await;
+}
+
+const LAMP: &str = "prop_signal_lamp";
+
+/// The fixture, with the lamp (a legacy asset) holding 500 counted notes on its version 1.0.0.
+fn lamp_at_the_limit() -> Fx {
+    Fx::with(
+        |ws| {
+            edit_manifest(ws, LAMP, |m| {
+                let held: Vec<Value> = (1..=500).map(|n| written(n, v1())).collect();
+                m["notes"] = Value::from(held);
+            });
+        },
+        FailPoints::none(),
+    )
+}
+
+#[tokio::test] // spec: CORE-180, ARCH-032
+async fn a_refused_call_publishes_nothing() {
+    let fx = lamp_at_the_limit();
+    let id = fx.add(CRANE, v1(), "Here").await;
+    let mut listener = fx.listen(9, CRANE).await;
+    let refused = [
+        (
+            "note.update",
+            with_asset(CRANE, json!({"id": "n_000000ff", "state": "resolved"})),
+            "note.unknown",
+        ),
+        (
+            "note.remove",
+            with_asset(CRANE, json!({"id": "n_000000ff"})),
+            "note.unknown",
+        ),
+        (
+            "note.add",
+            with_asset(LAMP, json!({"target": v1(), "text": "One more"})),
+            "note.limit",
+        ),
+        (
+            "note.add",
+            with_asset(
+                CRANE,
+                json!({"target": {"version": "9.9.9"}, "text": "Nowhere"}),
+            ),
+            "params.invalid",
+        ),
+        (
+            "note.update",
+            with_asset(CRANE, json!({"id": id, "text": " "})),
+            "params.invalid",
+        ),
+    ];
+    for (tool, args, code) in refused {
+        let e = fx.err(you(), tool, args.clone()).await;
+        assert_eq!(e.code, code, "{tool} {args}: {e:?}");
+    }
+    let fence = fx.add(CRANE, v1(), "Fence").await;
+    let events = listener.through_fence(&fence).await;
+    let kinds: Vec<(&str, &Value)> = events
+        .iter()
+        .map(|(t, d)| (t.as_str(), &d["kind"]))
+        .collect();
+    // Only the fence's three: its event, the announcement, its project copy.
+    assert_eq!(events.len(), 3, "{kinds:?}");
+    for (_, data) in &events {
+        assert!(
+            data["id"] == fence.as_str() || data["kind"] == "asset_changed",
+            "{data}"
+        );
+    }
+    fx.shutdown().await;
+}
+
+#[tokio::test] // spec: CORE-180
+async fn update_and_remove_work_at_the_limit() {
+    let fx = lamp_at_the_limit();
+    let r = fx
+        .ok(
+            you(),
+            "note.update",
+            with_asset(
+                LAMP,
+                json!({"id": "n_00000001", "text": "Edited at the limit"}),
+            ),
+        )
+        .await;
+    assert_eq!(r["open_notes"], 500, "{r}");
+    let r = fx
+        .ok(
+            you(),
+            "note.update",
+            with_asset(LAMP, json!({"id": "n_00000002", "state": "resolved"})),
+        )
+        .await;
+    assert_eq!(r["open_notes"], 499, "{r}");
+    // Resolved notes still count toward the 500.
+    let e = fx
+        .err(
+            you(),
+            "note.add",
+            with_asset(LAMP, json!({"target": v1(), "text": "One more"})),
+        )
+        .await;
+    assert_eq!(e.code, "note.limit", "{e:?}");
+    let r = fx
+        .ok(
+            you(),
+            "note.remove",
+            with_asset(LAMP, json!({"id": "n_00000003"})),
+        )
+        .await;
+    assert_eq!(r, json!({"open_notes": 498}));
+    assert_eq!(fx.notes(LAMP).await.len(), 499);
     fx.shutdown().await;
 }
 
@@ -1198,7 +1323,9 @@ async fn signoff_moves_the_chosen_files_notes() {
     let mut listener = fx.listen(9, KITE).await;
     let signed = fx.signoff(KITE, &run, &["kite_a.png", "kite_b.png"]).await;
     assert_eq!(signed["version"], "1.0.0", "{signed}");
-    let events = listener.through_on_project("notes_changed", 1).await;
+    // Every event the sign-off published, through a fence after it.
+    let fence = fx.add(KITE, v1(), "Fence").await;
+    let events = listener.through_fence(&fence).await;
 
     let display = fx.note(KITE, &a).await;
     assert_eq!(display["target"], v1(), "{display}");
@@ -1215,11 +1342,17 @@ async fn signoff_moves_the_chosen_files_notes() {
     assert_eq!(left_out["counted"], false, "{left_out}");
 
     let (on_asset, on_project) = listener.notes_changed(&events);
+    let signed = |events: Vec<Value>| -> Vec<Value> {
+        events
+            .into_iter()
+            .filter(|e| e["change"] == "updated")
+            .collect()
+    };
     let expected = json!({"kind": "notes_changed", "change": "updated", "open_notes": 2});
-    assert_eq!(on_asset, std::slice::from_ref(&expected));
+    assert_eq!(signed(on_asset), std::slice::from_ref(&expected));
     let mut with_id = expected;
     with_id["asset_id"] = json!(KITE);
-    assert_eq!(on_project, [with_id]);
+    assert_eq!(signed(on_project), [with_id]);
     fx.shutdown().await;
 }
 
@@ -1299,14 +1432,30 @@ async fn a_signoff_that_only_changes_the_count_publishes_notes_changed() {
         .await;
     let mut listener = fx.listen(9, KITE).await;
     fx.signoff(KITE, &first, &["kite_a.png"]).await;
-    let events = listener.through_on_project("notes_changed", 1).await;
+    // Every event the sign-off published, through a fence after it.
+    let fence = fx.add(KITE, v1(), "Fence").await;
+    let events = listener.through_fence(&fence).await;
     // The other run was rejected: its note stays where it was but no longer counts.
     let note = fx.note(KITE, &id).await;
     assert_eq!(note["counted"], false, "{note}");
-    let (on_asset, _) = listener.notes_changed(&events);
+    let (on_asset, on_project) = listener.notes_changed(&events);
+    let signed = |events: &[Value]| -> Vec<Value> {
+        events
+            .iter()
+            .filter(|e| e["change"] == "updated")
+            .cloned()
+            .collect()
+    };
     assert_eq!(
-        on_asset,
+        signed(&on_asset),
         [json!({"kind": "notes_changed", "change": "updated", "open_notes": 0})]
+    );
+    assert_eq!(
+        signed(&on_project),
+        [
+            json!({"kind": "notes_changed", "change": "updated", "open_notes": 0,
+                "asset_id": KITE})
+        ]
     );
 
     // A sign-off that moves no note and leaves the count as it was publishes none.
@@ -1321,6 +1470,246 @@ async fn a_signoff_that_only_changes_the_count_publishes_notes_changed() {
     let events = listener.through_on_project("mark", 1).await;
     let (on_asset, on_project) = listener.notes_changed(&events);
     assert!(on_asset.is_empty() && on_project.is_empty(), "{events:#?}");
+    fx.shutdown().await;
+}
+
+/// The fixture with a third file in the crane's open run, `crane_d.png` (take 2 by the legacy
+/// rule; take 1 is `crane_c.png` with its derived `crane_c_cutout.png`), with fail points `fp`.
+fn crane_with_a_third_file(fp: Arc<FailPoints>) -> Fx {
+    Fx::with(
+        |ws| {
+            let bytes = b"crane d";
+            write_file(
+                &asset_dir(ws, CRANE)
+                    .join("candidates")
+                    .join(CRANE_OPEN)
+                    .join("crane_d.png"),
+                bytes,
+            );
+            edit_manifest(ws, CRANE, |m| {
+                let run = m["candidate_runs"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|r| r["run_id"] == CRANE_OPEN)
+                    .unwrap();
+                run["files"].as_array_mut().unwrap().push(json!({
+                    "path": format!("candidates/{CRANE_OPEN}/crane_d.png"), "seed": 14,
+                    "role": "candidate", "sha256": sha256_bytes(bytes)}));
+            });
+        },
+        fp,
+    )
+}
+
+/// A note on each of the crane open run's three files, then `asset.signoff` with `how` (its
+/// `files` or `takes`): the three notes' `(target, counted)`, and the sign-off's `updated`
+/// events on the asset's topic and on the project's.
+async fn notes_after_a_signoff(how: Value) -> (Vec<(Value, Value)>, Vec<Value>, Vec<Value>) {
+    let fx = crane_with_a_third_file(FailPoints::none());
+    let on = |file: &str| json!({"run_id": CRANE_OPEN, "file": file});
+    let ids = [
+        fx.add(CRANE, on("crane_c.png"), "On the primary").await,
+        fx.add(CRANE, on("crane_c_cutout.png"), "On its cutout")
+            .await,
+        fx.add(CRANE, on("crane_d.png"), "On another take").await,
+    ];
+    let mut listener = fx.listen(9, CRANE).await;
+    let mut args = json!({"project": P, "asset_id": CRANE, "run_id": CRANE_OPEN});
+    for (k, v) in how.as_object().unwrap() {
+        args[k] = v.clone();
+    }
+    let signed = fx.ok(CallerKind::Cli, "asset.signoff", args).await;
+    assert_eq!(signed["version"], "1.1.0", "{signed}");
+    let fence = fx.add(CRANE, v1(), "Fence").await;
+    let events = listener.through_fence(&fence).await;
+    let (on_asset, on_project) = listener.notes_changed(&events);
+    let updated = |events: Vec<Value>| -> Vec<Value> {
+        events
+            .into_iter()
+            .filter(|e| e["change"] == "updated")
+            .collect()
+    };
+    let mut notes = Vec::new();
+    for id in &ids {
+        let note = fx.note(CRANE, id).await;
+        notes.push((note["target"].clone(), note["counted"].clone()));
+    }
+    fx.shutdown().await;
+    (notes, updated(on_asset), updated(on_project))
+}
+
+/// A sign-off by `files` seals the chosen file's derived files too, and moves their notes.
+#[tokio::test] // spec: CORE-180, CORE-031
+async fn a_signoff_by_files_moves_the_notes_of_every_file_it_seals() {
+    let (notes, on_asset, on_project) =
+        notes_after_a_signoff(json!({"files": ["crane_c.png"]})).await;
+    assert_eq!(
+        notes,
+        [
+            (json!({"version": "1.1.0"}), json!(true)),
+            (
+                json!({"version": "1.1.0", "file": "crane_c_cutout.png"}),
+                json!(true)
+            ),
+            (
+                json!({"run_id": CRANE_OPEN, "file": "crane_d.png"}),
+                json!(false)
+            ),
+        ]
+    );
+    let expected = json!({"kind": "notes_changed", "change": "updated", "open_notes": 2});
+    assert_eq!(on_asset, std::slice::from_ref(&expected));
+    let mut with_id = expected;
+    with_id["asset_id"] = json!(CRANE);
+    assert_eq!(on_project, [with_id]);
+}
+
+#[tokio::test] // spec: CORE-180, CORE-031
+async fn a_signoff_by_files_and_by_takes_leave_the_same_notes() {
+    let by_files = notes_after_a_signoff(json!({"files": ["crane_c.png"]})).await;
+    let by_takes = notes_after_a_signoff(json!({"takes": [1]})).await;
+    assert_eq!(by_files, by_takes);
+}
+
+#[tokio::test] // spec: CORE-180
+async fn a_notes_seq_that_is_not_a_u64_refuses_only_note_add() {
+    for seq in [json!(3.0), json!("3"), json!(-1), Value::Null, json!(1e20)] {
+        let hostile = seq.clone();
+        let fx = Fx::with(
+            |ws| {
+                edit_manifest(ws, CRANE, |m| {
+                    m["notes"] = json!([written(1, v1()), written(2, v1())]);
+                    m["notes_seq"] = hostile;
+                });
+            },
+            FailPoints::none(),
+        );
+        let path = manifest_file(&fx.ws, CRANE);
+        let bytes = std::fs::read(&path).unwrap();
+        let e = fx
+            .err(
+                you(),
+                "note.add",
+                with_asset(CRANE, json!({"target": v1(), "text": "One more"})),
+            )
+            .await;
+        assert_eq!(e.code, "manifest.needs_repair", "{seq}: {e:?}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "{seq}: the manifest changed"
+        );
+        // Reads, updates and removals are not refused by it.
+        assert_eq!(fx.notes(CRANE).await.len(), 2, "{seq}");
+        fx.ok(
+            you(),
+            "note.update",
+            with_asset(CRANE, json!({"id": "n_00000001", "state": "resolved"})),
+        )
+        .await;
+        fx.ok(
+            you(),
+            "note.remove",
+            with_asset(CRANE, json!({"id": "n_00000002"})),
+        )
+        .await;
+        fx.shutdown().await;
+    }
+}
+
+/// `note.add` waits for the asset's version lock: a sign-off held between its seal and its
+/// Record stage's edit keeps it waiting, and once the sign-off is recorded the note lands on
+/// the version it sealed.
+#[tokio::test] // spec: CORE-180, CORE-031
+async fn note_add_waits_for_a_signoff_holding_the_version_lock() {
+    let fp = FailPoints::none();
+    let fx = Fx::with(|_| {}, fp.clone());
+    let on_new = json!({"target": {"version": "1.1.0"}, "text": "On the new version"});
+    let e = fx
+        .err(you(), "note.add", with_asset(CRANE, on_new.clone()))
+        .await;
+    assert_eq!(e.code, "params.invalid", "1.1.0 is not sealed yet: {e:?}");
+
+    let (reached_tx, mut reached_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let armed = AtomicBool::new(true);
+    fp.on(
+        "store.after_seal",
+        Box::new(move || {
+            if armed.swap(false, Ordering::SeqCst) {
+                let _ = reached_tx.send(());
+                // Held here, on a blocking thread, while the sign-off keeps the lock.
+                let _ = release_rx.lock().unwrap().recv_timeout(DEADLINE);
+            }
+            Ok(())
+        }),
+    );
+    let signoff = fx.signoff(CRANE, CRANE_OPEN, &["crane_c.png"]);
+    let probe = async {
+        reached_rx
+            .recv()
+            .await
+            .expect("the sign-off reaches its seal");
+        let add = fx.add_as(you(), CRANE, on_new.clone());
+        tokio::pin!(add);
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut add).await;
+        assert!(
+            early.is_err(),
+            "note.add answered while the sign-off held the version lock: {early:?}"
+        );
+        release_tx.send(()).unwrap();
+        add.await
+    };
+    let (signed, added) = tokio::join!(signoff, probe);
+    assert_eq!(signed["version"], "1.1.0", "{signed}");
+    let note = fx.note(CRANE, added["id"].as_str().unwrap()).await;
+    assert_eq!(note["target"], json!({"version": "1.1.0"}), "{note}");
+    assert_eq!(note["counted"], true, "{note}");
+    fx.shutdown().await;
+}
+
+/// A change the copy accepted but the manifest edit refuses (the manifest changed between the
+/// read and the write, and the edit re-applies the change): the call answers with that
+/// refusal's own code, writes nothing of its own and publishes nothing.
+#[tokio::test] // spec: CORE-180
+async fn a_refusal_met_only_by_the_reapplied_change_has_its_own_code() {
+    let fp = FailPoints::none();
+    let fx = Fx::with(|_| {}, fp.clone());
+    let id = fx.add(CRANE, v1(), "Here").await;
+    let mut listener = fx.listen(9, CRANE).await;
+    let manifest = manifest_file(&fx.ws, CRANE);
+    let armed = AtomicBool::new(true);
+    fp.on(
+        "store.write_temp",
+        Box::new(move || {
+            if armed.swap(false, Ordering::SeqCst) {
+                // An outside edit between the store's read and its write: the note goes.
+                let mut m = read_json(&manifest);
+                m["notes"] = json!([]);
+                write_file(
+                    &manifest,
+                    serde_json::to_string_pretty(&m).unwrap().as_bytes(),
+                );
+            }
+            Ok(())
+        }),
+    );
+    let e = fx
+        .err(
+            you(),
+            "note.update",
+            with_asset(CRANE, json!({"id": id, "text": "Changed"})),
+        )
+        .await;
+    assert_eq!(e.code, "note.unknown", "{e:?}");
+    assert_eq!(e.data, Some(json!({"id": id})), "{e:?}");
+    assert_eq!(fx.manifest(CRANE)["notes"], json!([]));
+    let fence = fx.add(CRANE, v1(), "Fence").await;
+    let events = listener.through_fence(&fence).await;
+    // Only the fence's three: its event, the announcement, its project copy.
+    assert_eq!(events.len(), 3, "{events:#?}");
     fx.shutdown().await;
 }
 

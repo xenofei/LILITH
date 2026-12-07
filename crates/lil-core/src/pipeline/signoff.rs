@@ -397,11 +397,13 @@ fn overridden(
 /// - `record.other_runs` (P4c-R12): [`OtherRuns::Leave`] leaves the other open runs as they
 ///   are instead of rejecting them; those in `keep_runs` are pinned either way.
 ///
-/// The region notes on the chosen files (CORE-180; Appendix J "Sign-off and maintenance") go to
-/// the version in the same manifest (`lil_schema::notes::move_notes_to_version`): `{version}` on
-/// its display file, the first chosen, `{version, file}` on the others. Every other note stays
-/// where it is; those on the files of a run this rejects, or on the files the run left out, no
-/// longer count.
+/// The region notes on every file the sign-off seals (CORE-180; Appendix J "Sign-off and
+/// maintenance") go to the version in the same manifest
+/// (`lil_schema::notes::move_notes_to_version`): `{version}` on its display file, the first
+/// chosen, `{version, file}` on the other chosen files and on the derived files the seal takes
+/// along with them ([`with_derived`]), so a sign-off by files and one by takes leave the same
+/// notes. Every other note stays where it is; those on the files of a run this rejects, or on
+/// the files the seal left in the run, no longer count.
 ///
 /// # Errors
 /// As [`plan_signoff`]; `params.invalid` for an `overrides` that names no automatic sign-off,
@@ -582,7 +584,20 @@ pub fn plan_signoff_with(
     out.set("hashes", Value::Object(hashes));
     out.set("version", Value::from(version.to_string()));
     out.set("approved_version", Value::from(version.to_string()));
-    let sealed: Vec<&CandidateFile> = chosen.iter().map(|(_, record)| *record).collect();
+    let sealed = with_derived(
+        &run.files,
+        chosen.iter().map(|(_, record)| *record).collect(),
+    );
+    // The chosen names first, then the derived files the seal takes along, by bare name.
+    let sealed_names: Vec<String> = chosen
+        .iter()
+        .map(|(n, _)| (*n).to_string())
+        .chain(
+            sealed[chosen.len()..]
+                .iter()
+                .map(|f| bare_name(&f.path).to_string()),
+        )
+        .collect();
     carry_to_version(&mut out, &run.run_id, &run.files, sealed, version);
 
     let names: Vec<Value> = chosen.iter().map(|(n, _)| Value::from(*n)).collect();
@@ -634,21 +649,17 @@ pub fn plan_signoff_with(
             );
         }
     }
-    let names: Vec<String> = chosen.iter().map(|(n, _)| (*n).to_string()).collect();
-    lil_schema::notes::move_notes_to_version(&mut out, &run_id, &names, &version);
+    lil_schema::notes::move_notes_to_version(&mut out, &run_id, &sealed_names, &version);
     Ok((out, version))
 }
 
-/// Trust records at the seal (module docs): `sealed` (the chosen records of run `run_id`,
-/// whose records are `files`) and, transitively, the `derived` records made from them, matched
-/// by name as the store's seal matches them ([`name_key`]); then the run's `source/` records.
-fn carry_to_version<'a>(
-    m: &mut Manifest,
-    run_id: &str,
+/// Every record a seal takes from a run whose records are `files`: `sealed` (the chosen records,
+/// first, in their order) and then, transitively, the `derived` records made from them, matched
+/// by name as the store's seal matches them ([`name_key`]).
+fn with_derived<'a>(
     files: &'a [CandidateFile],
     mut sealed: Vec<&'a CandidateFile>,
-    version: Version,
-) {
+) -> Vec<&'a CandidateFile> {
     let has = |list: &[&CandidateFile], name: &str| {
         let key = name_key(name);
         list.iter().any(|f| name_key(&f.path) == key)
@@ -660,10 +671,21 @@ fn carry_to_version<'a>(
             .filter(|f| f.from.as_deref().is_some_and(|from| has(&sealed, from)))
             .collect();
         if more.is_empty() {
-            break;
+            return sealed;
         }
         sealed.extend(more);
     }
+}
+
+/// Trust records at the seal (module docs): `sealed` (every record the seal takes from run
+/// `run_id`, whose records are `files`: [`with_derived`]); then the run's `source/` records.
+fn carry_to_version(
+    m: &mut Manifest,
+    run_id: &str,
+    files: &[CandidateFile],
+    sealed: Vec<&CandidateFile>,
+    version: Version,
+) {
     for file in sealed {
         inherit_from(m, files, file);
         if let Some(key) = trust_key(m, &file.path) {

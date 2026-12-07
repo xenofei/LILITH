@@ -36,7 +36,8 @@
 //!   characters after trimming; an update naming none of text, region and state),
 //!   `note.unknown` (`data {id}`), `note.limit` (`data {limit: 500}`), `caller.not_allowed`,
 //!   `asset.unknown`, and `manifest.needs_repair` for a manifest whose older `notes` value can't
-//!   move to `notes_text`, or whose `notes_seq` or a stored id leaves no id past `n_ffffffff`.
+//!   move to `notes_text`, whose `notes_seq` or a stored id leaves no id past `n_ffffffff`, or
+//!   whose `notes_seq` is there and not a whole number from 0 (`note.add` only).
 
 use std::sync::{Arc, Mutex, PoisonError};
 

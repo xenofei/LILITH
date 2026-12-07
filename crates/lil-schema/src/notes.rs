@@ -11,13 +11,18 @@
 //!   its path in the run folder with forward slashes). [`add_note`] resolves the target it is
 //!   given: a `file` that names a version's display file is stored as `{version}`; a run's file
 //!   is named by its bare name when exactly one file of the run has it, or by its path in the run
-//!   folder or from the asset folder. Names are compared without regard to case
-//!   (`str::to_lowercase`). A version "holds" the files its `hashes` record under
+//!   folder or from the asset folder. File names in a target are compared, inside this module,
+//!   after `str::to_lowercase` (and `\` read as `/`); the run's other tools compare names by the
+//!   store's path key, and the two folds differ only for characters outside ASCII whose folds
+//!   differ (one fold for both is carried to a later core task). Run ids are compared without
+//!   regard to ASCII case. A version "holds" the files its `hashes` record under
 //!   `v<version>/`; a version is sealed when a run was signed off as it, `hashes` record files
 //!   under it, or it is `approved_version`.
 //! - **Counted** ([`counted`], P4c-R6): a note on a sealed version, or on a file of an open run
 //!   (not `selected`, not `rejected`, not trashed), counts; a note on a closed run's file is
-//!   stored and readable but doesn't. The 500 limit ([`MAX_NOTES`]) counts counted notes only.
+//!   stored and readable but doesn't. The 500 limit ([`MAX_NOTES`]) counts counted notes only,
+//!   and only [`add_note`] checks it: an override sign-off can move uncounted notes back onto a
+//!   version and take the counted total past it.
 //! - **Text** is stored trimmed (`str::trim`) and is 1 to 2,000 characters after trimming,
 //!   counted in Unicode code points ([`MAX_NOTE_CHARS`]).
 //! - **Regions**: `x`, `y`, `w` and `h` are finite and each from 0 to 1, and `x + w <= 1.0` and
@@ -25,7 +30,12 @@
 //! - **Ids** (P4c-R40): the next id is `n_` and one more than the larger of `notes_seq` and the
 //!   highest stored id, as 8 lowercase hex digits; minting sets `notes_seq` to it. An id is never
 //!   reused. Only a stored id of exactly that shape feeds the next number; when the next number
-//!   would pass `0xffffffff` no id is minted ([`NoteError::NeedsRepair`]).
+//!   would pass `0xffffffff` no id is minted ([`NoteError::NeedsRepair`]). An absent
+//!   `notes_seq` is 0; a present one that is not a JSON `u64` (a float, a string, a negative,
+//!   `null`, `1e20`) mints no id either ([`NoteError::NeedsRepair`] from [`add_note`]); reads,
+//!   [`update_note`] and [`remove_note`] don't depend on it.
+//! - **Duplicate ids** (stored by hand): [`update_note`] and [`remove_note`] act on the first
+//!   note with the id; the others stay stored and listed.
 //! - **Whose note** (P4c-R3): a caller owns a note when the note's `by.kind` is the caller's actor
 //!   kind (`session_id` isn't compared). An `owner` caller (your own `ui:*` calls) may change
 //!   anything; any caller may set `state`; only the owner kind may change `text` or `region`, or
@@ -34,7 +44,8 @@
 //!   that is later than the note's version; never for a note on a candidate file.
 //! - **An older `notes`** that is there and is not a list (nor `null`) is no region notes; the
 //!   first note written moves it, unchanged, to `notes_text` in the same edit.
-//! - **Sign-off and maintenance**: [`move_notes_to_version`] rewrites the chosen files' notes to
+//! - **Sign-off and maintenance**: [`move_notes_to_version`] rewrites the notes of the files a
+//!   sign-off seals (the core passes the chosen files and the derived files sealed with them) to
 //!   the sealed version; [`drop_run_notes`] removes a run's notes when its files go to the trash;
 //!   [`without_notes`] is the copy a version's `manifest.snapshot.json` holds (P4c-R10).
 
@@ -692,7 +703,17 @@ pub fn add_note(m: &mut Manifest, note: NewNote) -> Result<Note, NoteError> {
                 .into(),
         ));
     }
-    let seq = m.get(NOTES_SEQ).and_then(Value::as_u64).unwrap_or(0);
+    // Absent: 0. Present, it is a JSON `u64` or no id is minted.
+    let seq = match m.get(NOTES_SEQ) {
+        None => 0,
+        Some(v) => v.as_u64().ok_or_else(|| {
+            NoteError::NeedsRepair(
+                "The manifest's `notes_seq` is not a whole number from 0; repair it before adding \
+                 a note."
+                    .into(),
+            )
+        })?,
+    };
     let highest = held
         .iter()
         .filter_map(|n| id_number(&n.id))
@@ -1114,6 +1135,35 @@ mod tests {
     fn stored_note(id: &str) -> Value {
         json!({"id": id, "target": {"version": "1.0.0"}, "text": "old", "state": "open",
                "by": {"kind": "owner"}, "utc": "2026-11-01T00:00:00Z"})
+    }
+
+    #[test] // spec: CORE-180
+    fn a_notes_seq_that_is_not_a_u64_mints_no_id() {
+        for seq in [json!(3.0), json!("3"), json!(-1), Value::Null, json!(1e20)] {
+            let mut m = manifest();
+            m.set(
+                "notes",
+                json!([stored_note("n_00000001"), stored_note("n_00000002")]),
+            );
+            m.set("notes_seq", seq.clone());
+            let before = m.clone();
+            let r = add_note(&mut m, new(on_version(None), "x"));
+            assert!(matches!(r, Err(NoteError::NeedsRepair(_))), "{seq}: {r:?}");
+            assert_eq!(m, before, "{seq}");
+            // Reads, updates and removals don't depend on it.
+            assert_eq!(listed(&m).len(), 2, "{seq}");
+            let mut c = change(you());
+            c.state = Some(NoteState::Resolved);
+            update_note(&mut m, "n_00000001", c).unwrap();
+            remove_note(&mut m, "n_00000002", &you()).unwrap();
+            assert_eq!(m.get("notes_seq"), Some(&seq), "{seq}");
+        }
+        // Absent: 0, as before.
+        let mut m = manifest();
+        assert_eq!(
+            add_note(&mut m, new(on_version(None), "x")).unwrap().id,
+            "n_00000001"
+        );
     }
 
     #[test] // spec: CORE-180

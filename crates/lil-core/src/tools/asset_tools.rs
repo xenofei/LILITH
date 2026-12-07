@@ -83,9 +83,10 @@
 //!   sign-off. After an override the automatic record lives in that version's snapshot
 //!   (`asset.get_version`).
 //! - **Region notes at sign-off** (CORE-180; Appendix J "Sign-off and maintenance"; P4c-R7,
-//!   P4c-R10): `plan_signoff_with` moves the chosen files' notes to the version in the same
-//!   manifest edit (all three sealing paths: a plain sign-off, a restore, and a retried restore
-//!   that adopts its leftover run, go through it). The seal's `manifest.snapshot.json` is the
+//!   P4c-R10): `plan_signoff_with` moves the notes of every file the seal takes (the chosen
+//!   files and the derived files sealed with them) to the version in the same manifest edit
+//!   (all three sealing paths: a plain sign-off, a restore, and a retried restore that adopts
+//!   its leftover run, go through it). The seal's `manifest.snapshot.json` is the
 //!   planned manifest without `notes` and `notes_seq` (`lil_schema::notes::without_notes`).
 //!   Once the sign-off is recorded, `{kind: "notes_changed", change: "updated", open_notes}`
 //!   (no `id`) goes out on the asset's topic and, with `asset_id`, on `project:<slug>` when the
