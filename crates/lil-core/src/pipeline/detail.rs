@@ -39,7 +39,7 @@ use lil_protocol::ErrorBody;
 use lil_protocol::codes::{
     ASSET_TRASHED, ASSET_UNKNOWN, MANIFEST_NEEDS_REPAIR, REF_REDIRECT_BROKEN,
 };
-use lil_schema::{AssetRef, Bump, Manifest, SCHEME, Version};
+use lil_schema::{AssetRef, Bump, Manifest, SCHEME, Version, is_asset_id, is_slug};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -257,20 +257,26 @@ pub fn asset_summary(ws_id: &str, row: &AssetRow) -> AssetSummary {
 /// `asset.trashed` (with `data.entry_id`) or `ref.redirect_broken`; otherwise `asset.unknown`,
 /// as before, for a name never used, one a redirect leads away from (a read never follows a
 /// redirect), one the index hasn't caught up with, or one that a redirects file that can't be
-/// read leaves unresolved, or a resolution that fails (a trash that can't be listed). Only this
-/// miss path loads the resolver. The trace id is empty.
+/// read leaves unresolved, or a resolution that fails (a trash that can't be listed). A name
+/// that isn't an asset's (a project that isn't a slug, an asset id that isn't one, such as a
+/// sub-folder's path or an upper-case id) is `asset.unknown` without asking the resolver
+/// (audit L-1). Only this miss path loads the resolver. The trace id is empty.
 pub(crate) async fn not_indexed(
     store: &Store,
     index: &Index,
     project: &str,
     asset_id: &str,
 ) -> ErrorBody {
-    let resolved = match Resolver::load(index, store).await {
-        Ok(resolver) => resolver.resolve_name(project, asset_id).await,
-        Err(e) => Err(e),
+    let resolved = if is_slug(project) && is_asset_id(asset_id) {
+        match Resolver::load(index, store).await {
+            Ok(resolver) => resolver.resolve_name(project, asset_id).await.err(),
+            Err(e) => Some(e),
+        }
+    } else {
+        None
     };
     match resolved {
-        Err(e) if e.code == ASSET_TRASHED.code || e.code == REF_REDIRECT_BROKEN.code => e,
+        Some(e) if e.code == ASSET_TRASHED.code || e.code == REF_REDIRECT_BROKEN.code => e,
         _ => ErrorBody::new(
             &ASSET_UNKNOWN,
             format!(

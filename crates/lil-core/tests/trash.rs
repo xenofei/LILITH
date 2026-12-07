@@ -2980,6 +2980,43 @@ async fn a_read_of_a_trashed_asset_answers_asset_trashed() {
     fx.shutdown().await;
 }
 
+/// Audit L-1: a read of a name that isn't a valid asset name answers `asset.unknown`, as
+/// before the trashed answer: a trashed sub-folder's path, an upper-case asset id and an
+/// upper-case project, from `asset.get` and from the `asset:` snapshot alike (a sub-folder's
+/// path is no `asset:` topic: its snapshot is `params.invalid`, as it was).
+#[tokio::test] // spec: CORE-157, ARCH-125
+async fn a_read_of_a_name_that_isnt_an_asset_name_answers_asset_unknown() {
+    let (fx, _fake) = AssetFx::faked(|_| {}).await;
+    let open = fx.open().await;
+    let prompts = WsPath::parse(&format!("projects/{P4}/assets/{LAMP}/prompts")).unwrap();
+    open.store.trash(&prompts, "test").await.unwrap();
+    fx.trash_ok(CRANE).await;
+    let snapshots = AssetSnapshots::new(&fx.hub);
+    let upper_crane = CRANE.to_uppercase();
+    let upper_project = P4.to_uppercase();
+    let sub_folder = format!("{LAMP}/prompts");
+    for (project, asset) in [
+        (P4, sub_folder.as_str()),
+        (P4, upper_crane.as_str()),
+        (upper_project.as_str(), CRANE),
+    ] {
+        let e = fx
+            .err("asset.get", json!({"project": project, "asset_id": asset}))
+            .await;
+        assert_eq!(e.code, "asset.unknown", "{project}/{asset}: {e:?}");
+        let topic = format!("asset:lil://{}/{project}/{asset}", fx.ws_id());
+        let snapshot = snapshots.snapshot(&topic).await;
+        // A sub-folder's path isn't an `asset:` topic at all: `params.invalid`, as before.
+        let want = if asset.contains('/') {
+            "params.invalid"
+        } else {
+            "asset.unknown"
+        };
+        assert_eq!(snapshot["error"]["code"], want, "{topic}: {snapshot}");
+    }
+    fx.shutdown().await;
+}
+
 /// `asset.get_version` of an asset not found answers as `asset.get` does (item 1's lookup):
 /// `asset.trashed` with the trash entry's id for an asset in the trash, the version again once
 /// it is restored, and `asset.unknown` for a name never used.
