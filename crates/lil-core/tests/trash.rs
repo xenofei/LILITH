@@ -1362,6 +1362,65 @@ async fn rejected_runs_go_to_trash_90_days_after_signoff_unless_pinned() {
     assert!(ws.exists(&format!("{ASSET}/candidates/r_20270110_0802/x.png")));
 }
 
+/// Audit L-4: a rejected, due run whose `trashed_utc` isn't a string (null, a number) reads as
+/// not trashed, so the maintenance trashes it: it then gets the string stamp, and a second pass
+/// changes nothing.
+#[tokio::test(start_paused = true)] // spec: CORE-032, CORE-180
+async fn a_rejected_run_with_a_non_string_trashed_utc_gets_the_stamp_once() {
+    let ws = workspace();
+    let store = ws.store();
+    let run = |id: &str, status: &str, extra: Value| {
+        let mut run = json!({
+            "run_id": id,
+            "path": format!("candidates/{id}/"),
+            "status": status,
+            "created": "2027-01-10T08:00:00Z",
+            "target_version": "1.0.0",
+            "files": [{"path": format!("candidates/{id}/x.png"), "role": "candidate"}],
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            run[k] = v.clone();
+        }
+        run
+    };
+    let manifest = json!({
+        "schema_version": 1,
+        "asset_id": "crane",
+        "project": "sketchbook",
+        "approved_version": "1.0.0",
+        "candidate_runs": [
+            run("r_20270110_0800", "selected", json!({
+                "selected": ["x.png"],
+                "signed_off": {"by": "user", "date": "2027-01-15", "version": "1.0.0"},
+            })),
+            run("r_20270110_0801", "rejected", json!({"trashed_utc": null})),
+            run("r_20270110_0802", "rejected", json!({"trashed_utc": 7})),
+        ],
+    });
+    let text = serde_json::to_string_pretty(&manifest).unwrap() + "\n";
+    write_file(&ws.file(MANIFEST), text.as_bytes());
+    for id in ["r_20270110_0801", "r_20270110_0802"] {
+        write_file(
+            &ws.file(&format!("{ASSET}/candidates/{id}/x.png")),
+            id.as_bytes(),
+        );
+    }
+
+    let first = store.maintenance(ws.after_days(91)).await.unwrap();
+    assert_eq!(first.runs_trashed.len(), 2, "{first:?}");
+    let after = ws.manifest();
+    for i in [1, 2] {
+        assert_eq!(
+            after["candidate_runs"][i]["trashed_utc"],
+            json!("2027-04-16T08:00:00Z"),
+            "{after}"
+        );
+    }
+    let second = store.maintenance(ws.after_days(1)).await.unwrap();
+    assert!(second.runs_trashed.is_empty(), "{second:?}");
+    assert_eq!(ws.manifest(), after, "a second pass changes nothing");
+}
+
 // ---------------------------------------------------------------------------------------------
 // CORE-110: the only hard deletes.
 // ---------------------------------------------------------------------------------------------

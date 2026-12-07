@@ -1526,7 +1526,9 @@ impl Store {
                 &|m: &mut Manifest| {
                     for entry in m.runs_mut() {
                         let this = entry.get("run_id").and_then(Value::as_str) == Some(id.as_str());
-                        if this && !entry.contains_key("trashed_utc") {
+                        // A non-string `trashed_utc` reads as not trashed (`is_open`'s rule):
+                        // the run takes the stamp, so it reads as trashed once moved.
+                        if this && entry.get("trashed_utc").and_then(Value::as_str).is_none() {
                             entry.insert("trashed_utc".to_string(), Value::from(stamp.as_str()));
                         }
                     }
