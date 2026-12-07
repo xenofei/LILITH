@@ -209,7 +209,7 @@ TestCase {
         // The session's own project before (null when it has none), put back at the end.
         const before = coreCall("app/set_context", {}, true)
         const hadProject = before.project || null
-        const project = "grid_" + Date.now().toString(36)
+        const project = "grid-" + Date.now().toString(36)
         coreCall("project.create", {project: project, name: "Grid check"})
         // The picture, in a folder of the test's own.
         const dir = TestFiles.newDir("grid-import")
