@@ -746,9 +746,26 @@ ScopeKeys {
 
     readonly property string _noTakeLine: "A flag goes on a take: press Return on a tile with a round waiting to see its takes."
 
-    // The message line (the source list's).
+    // The message line (the source list's). While `_sayAfter` is set, the line is said once the
+    // event being handled is over (`sayLater`), after all its other handlers; a line said at once
+    // replaces one still to come.
+    property bool _sayAfter: false
     function _say(text) {
+        if (_sayAfter) {
+            sayLater.text = text
+            sayLater.restart()
+            return
+        }
+        sayLater.stop()
         sourceList.message = text
+    }
+
+    // A Timer of the panel's, so nothing fires into a destroyed panel.
+    Timer {
+        id: sayLater
+        property string text
+        interval: 0
+        onTriggered: sourceList.message = text
     }
 
     function _cullKey(name) {
@@ -1018,8 +1035,10 @@ ScopeKeys {
     }
 
     // What waits in the queue and the lane is dropped, not sent; the line says how many. A batch
-    // that lost calls says what failed too once its calls out are answered (`_ended`).
-    function _drop(why) {
+    // that lost calls says what failed too once its calls out are answered (`_ended`). With
+    // `after`, the lines are said after the event's other handlers: on a workspace change the
+    // source list clears its line in its own handler, which may run before or after this one.
+    function _drop(why, after) {
         const lost = _queue.concat(_trashQueue)
         if (lost.length === 0)
             return
@@ -1028,9 +1047,11 @@ ScopeKeys {
         for (const e of lost)
             ++e.batch.unsent
         const n = lost.length
+        _sayAfter = !!after
         _say((n === 1 ? "1 edit wasn't sent: " : n + " edits weren't sent: ") + why + ".")
         for (const e of lost)
             _ended(e.batch)
+        _sayAfter = false
     }
 
     Connections {
@@ -1046,7 +1067,7 @@ ScopeKeys {
             if (sourceList.workspaceId() !== root._menuWorkspace)
                 root._closeMenu()
             if (root._queue.length + root._trashQueue.length > 0 && sourceList.workspaceId() !== root._queueWorkspace)
-                root._drop("the workspace changed")
+                root._drop("the workspace changed", true)
         }
     }
 

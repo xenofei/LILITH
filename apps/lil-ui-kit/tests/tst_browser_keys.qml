@@ -691,12 +691,31 @@ TestCase {
         keyClick(Qt.Key_3)
         compare(open(core, "asset.mark").length, 8)
         core.workspace = {id: "ws2", path: "D:/art/quay"}
-        compare(line(panel), "4 edits weren't sent: the workspace changed.", "said once, after the source list's clearing")
+        tryCompare(panel.sources, "message", "4 edits weren't sent: the workspace changed.", 1000,
+                   "said after the change's handlers")
         wait(20)
         compare(line(panel), "4 edits weren't sent: the workspace changed.", "and it stays")
         for (const c of open(core, "asset.mark"))
             core.respond(c.id, Shapes.markResult(3))
         compare(callsOf(core, "asset.mark").length, 40)
+
+        // After a hide and a show the source list's handler of the change runs after the panel's:
+        // the line is there all the same.
+        panel.shown = false
+        wait(10)
+        panel.shown = true
+        loadPanel(core, panel, all, true)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(11, "range")
+        keyClick(Qt.Key_4)
+        compare(open(core, "asset.mark").length, 8)
+        core.workspace = {id: "ws3", path: "D:/art/dock"}
+        tryCompare(panel.sources, "message", "4 edits weren't sent: the workspace changed.", 1000,
+                   "said after the change's handlers, in this order too")
+        wait(20)
+        compare(line(panel), "4 edits weren't sent: the workspace changed.", "and it stays")
+        compare(panel._queue.length, 0)
     }
 
     function test_a_batch_writes_the_selection_once() { // spec: APP-145, APP-143
