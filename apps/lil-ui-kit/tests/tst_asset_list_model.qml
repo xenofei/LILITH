@@ -307,6 +307,28 @@ TestCase {
         verify(!none.canFetchMore(none.index(-1, 0)))
     }
 
+    // An answer to a request the model no longer asks (its source changed, the request
+    // cancelled, the answer already on its way) is ignored.
+    function test_an_answer_no_longer_asked_is_ignored() { // spec: APP-145
+        const core = createTemporaryObject(fakeComponent, tc)
+        const model = createTemporaryObject(modelComponent, tc, {core: core, source: "project:p"})
+        tryVerify(() => pages(core).length === 1)
+        const old = pages(core)[0]
+        model.source = "project:q"
+        const out = core.assetsQueryAnswer(old.args, assets(3))
+        delete out.status
+        core.callFinished(old.id, JSON.stringify(out))
+        compare(model.rowCount(), 0, "p's rows aren't listed under q")
+        verify(!model.loaded)
+        wait(50)
+        compare(model.rowCount(), 0, "nor a moment later")
+        tryVerify(() => pages(core).some(c => c.args.project === "q"), 2000, "q's first page is asked")
+        const q = pages(core).filter(c => c.args.project === "q")[0]
+        core.respond(q.id, core.assetsQueryAnswer(q.args, [Shapes.assetSummary("q", "b0")]))
+        compare(model.rowCount(), 1)
+        compare(model.get(0).project, "q")
+    }
+
     function test_fetch_more() {
         const all = assets(250)
         const core = createTemporaryObject(fakeComponent, tc)

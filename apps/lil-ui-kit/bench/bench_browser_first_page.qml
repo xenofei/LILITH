@@ -245,9 +245,9 @@ TestCase {
         // Ungated: the default tile size.
         const at160 = measure(160, 1280, 800)
         line("160 px at 1280 x 800 (not gated)", at160)
-        // Ungated: 200 tiles in view (20 x 10 of 96 px).
+        // Ungated: 200 tiles in view (20 x 10 of 96 px), the left column beside them.
         const cellW = 96 + 2 * Theme.spacing
-        const big = measure(96, 20 * cellW + Theme.spacing, 800, 10)
+        const big = measure(96, Theme.sideColumnWidth + 20 * cellW + Theme.spacing, 800, 10)
         line("96 px with about 200 in view (not gated)", big)
         verify(gated.times.length === runs && gated.inView > 0, "measured")
         const p95 = percentile(gated.times, 0.95)

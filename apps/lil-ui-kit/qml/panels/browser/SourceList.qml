@@ -1,5 +1,5 @@
 // The Asset browser's sources (APP-157, CORE-155, CORE-179; Appendix J "Asset browser"): under the
-// heading "Sources", the projects (with "All projects", every project, first), the collections
+// heading "Sources", the projects (with "All", every project, first), the collections
 // (the quick collection first), the saved searches, and the Inbox with its count of new items.
 // Below the list, its own controls: "New collection", "Save search" (the current filters, stored
 // as a `rule`, with `project` from a project's source; only from a project or All, since a rule
@@ -19,7 +19,7 @@
 //   `git_resumed` and `default_changed` re-read the projects and the collections (the core
 //   publishes no event of its own for a project created or removed); an `asset_changed` naming a
 //   project the list doesn't hold re-reads the projects, at most once a second;
-// - `inbox` (subscribed once): any event re-reads the count;
+// - `inbox` (subscribed once): an event re-reads the count, at most once a second;
 // - `snapshot` and `resync_required` on either, a change of workspace, and the core ready again
 //   after a read failed: everything is read again.
 // A read that failed says so in the message line, with "Try again", which reads again the lists
@@ -105,7 +105,7 @@ Column {
         const out = []
         const row = (key, group, kind, id, name, count) => out.push({key: key, group: group, kind: kind, id: id,
                                                                      name: name, count: count || ""})
-        row("all", "Projects", "all", "", "All projects")
+        row("all", "Projects", "all", "", "All")
         for (const p of projects) {
             const name = typeof p.name === "string" && p.name.trim() !== "" ? p.name : p.project
             row("project:" + p.project, "Projects", "project", p.project, shown(name, 200))
@@ -251,8 +251,10 @@ Column {
             return
         _subs = [CoreCall.subscribe(core, "workspace", root, (kind, seq, data) => root._workspaceEvent(kind, data)),
                  CoreCall.subscribe(core, "inbox", root, kind => {
-                     if (kind === "event" || kind === "snapshot" || kind === "resync_required")
-                         root.reread(kind === "event" ? "inbox" : "all")
+                     if (kind === "event" && !inboxAgain.running)
+                         inboxAgain.start()
+                     else if (kind === "snapshot" || kind === "resync_required")
+                         root.reread("all")
                  })]
     }
 
@@ -288,6 +290,13 @@ Column {
                 projectsAgain.start()
             break
         }
+    }
+
+    // The Inbox's count: read again at most once a second (an import sends an event an item).
+    Timer {
+        id: inboxAgain
+        interval: 1000
+        onTriggered: root.reread("inbox")
     }
 
     // A project the list doesn't hold: read again, at most once a second.

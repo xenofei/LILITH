@@ -1,5 +1,5 @@
 // The Asset browser's left column (APP-157, CORE-155, CORE-152, CORE-170, CORE-179; P4c-R15;
-// Appendix J "Asset browser"): the sources (projects, "All projects", collections, saved searches,
+// Appendix J "Asset browser"): the sources (projects, "All", collections, saved searches,
 // the Inbox and its count), the facets with the core's counts, the filter chips, the collection
 // dialog and the "Recently deleted" line, and each source's filters, sort and size kept in
 // browser.json; the reads on the core's events; a source that stops existing; names shown as
@@ -103,6 +103,14 @@ TestCase {
 
     function answer(core, c, outcome) {
         return core.respond(c.id, outcome)
+    }
+
+    // An answer to the call `c` delivered whether or not it is still open (FakeCore's respond
+    // drops a cancelled call's): what a core whose answer was already on its way does.
+    function lateAnswer(core, c, outcome) {
+        const rest = Object.assign({}, outcome)
+        delete rest.status
+        core.callFinished(c.id, JSON.stringify(rest))
     }
 
     // The source list's reads answered: `lists` {projects, collections, inbox (entries), inboxMore}.
@@ -291,6 +299,34 @@ TestCase {
         verify(!panel.facets.visible, "no facets for the Inbox")
         panel.chooseSource("project:p")
         verify(panel.facets.visible)
+    }
+
+    // Facet counts are the source's and its filters' own: a change of source drops the old ones
+    // at once (M4), and so does a read that fails (L-4).
+    function test_counts_never_outlive_their_source_or_a_failed_read() { // spec: APP-157, CORE-152
+        const core = makeCore()
+        const panel = makePanel(core)
+        const all = plain("p", 8).concat(plain("q", 3))
+        ready(core, panel, all, facets1())
+        const count = key => find(facetRow(panel, key), "facetCount").text
+        tryVerify(() => count("status|approved") === "5", 2000)
+        panel.chooseSource("project:q")
+        verify(panel.facets.facets === null, "no count of p's under q")
+        wait(50)
+        verify(panel.facets.facets === null, "nor a moment later")
+        tryVerify(() => {
+            answerQueries(core, all, {status: [{value: "approved", count: 1}]})
+            return panel.facets.facets !== null && count("status|approved") === "1"
+        }, 2000, "q's own counts")
+        // The next read fails: the counts of the earlier filters go.
+        panel.setFilters({status: ["approved"]})
+        tryVerify(() => {
+            for (const c of open(core, "assets.query"))
+                answer(core, c, Shapes.refusal("params.invalid", "That filter isn't known."))
+            return !!panel.assets.error
+        }, 2000, "the read fails")
+        verify(panel.facets.facets === null, "no count of the earlier filters")
+        compare(count("status|approved"), "", "the chosen value stays listed, with no count")
     }
 
     function test_filters_sort_and_size_restore_per_source() { // spec: APP-157, P4c-R15
@@ -707,6 +743,24 @@ TestCase {
         clickRow(panel, sources.restoreButton)
         tryVerify(() => open(core, "trash.restore").length === 1, 2000)
         compare(open(core, "trash.restore")[0].args, {entry_id: "tr_3"})
+        answer(core, open(core, "trash.restore")[0], Shapes.trashRestored())
+        tryVerify(() => !sources.recentLine.visible, 2000)
+        // This panel's own save that replaced a list: its answer's replaced_entry_id.
+        answerLists(core)
+        panel.chooseSource("project:p")
+        const dialog = sources.dialog
+        sources.saveSearch()
+        tryVerify(() => dialog.opened, 2000)
+        dialog.nameField.text = "Approved heroes"
+        mouseClick(dialog.actionButton)
+        tryVerify(() => open(core, "collection.save").length === 1, 2000)
+        answer(core, open(core, "collection.save")[0],
+               Shapes.collectionSaved(Shapes.savedSearch(s1, "Approved heroes", {project: "p"}), "tr_4"))
+        tryVerify(() => sources.recentLine.visible, 2000, "its own replaced list")
+        compare(find(sources.recentLine, "recentlyDeletedText").text, "Recently deleted: the earlier list of “Approved heroes”")
+        clickRow(panel, sources.restoreButton)
+        tryVerify(() => open(core, "trash.restore").length === 1, 2000)
+        compare(open(core, "trash.restore")[0].args, {entry_id: "tr_4"})
     }
 
     function test_chips_remove_filters() { // spec: APP-157, APP-156
@@ -793,10 +847,17 @@ TestCase {
         compare(core.calls.filter(c => c.name === "inbox.list")[0].args, {state: "new", limit: 500})
         // An Inbox event reads the count again: past 500, "500+".
         // inbox/watch.rs: a new entry is `{kind: "new", import_id}`.
-        core.emit("inbox", "event", {kind: "new", import_id: "imp_new"})
+        // At most once a second, however many come.
+        const counted = () => core.calls.filter(c => c.name === "inbox.list" && c.args.limit === 500).length
+        const before = counted()
+        for (let i = 0; i < 3; ++i)
+            core.emit("inbox", "event", {kind: "new", import_id: "imp_new" + i})
+        compare(counted(), before, "not at each event")
         tryVerify(() => open(core, "inbox.list").length === 1, 2000, "read again")
         answerLists(core, {inbox: entries, inboxMore: true})
         tryVerify(() => find(inbox, "sourceCount").text === "500+", 2000)
+        wait(1200)
+        compare(counted(), before + 1, "once for the three")
         // Chosen: the Inbox's new items, no facets.
         clickRow(panel, inbox)
         compare(panel.source, "inbox")
@@ -850,6 +911,23 @@ TestCase {
         answerLists(core)
         compare(counts()[1], before[1] + 2, "then the one wanted")
         answerLists(core)
+    }
+
+    // A list asked in the workspace before the last change, answered after it, is dropped.
+    function test_a_list_of_the_previous_workspace_is_dropped() { // spec: APP-157, P4c-R15
+        const core = makeCore()
+        const panel = makePanel(core)
+        const sources = panel.sources
+        tryVerify(() => open(core, "projects.list").length === 1, 2000)
+        const old = open(core, "projects.list")[0]
+        core.workspace = {id: "ws2", path: "D:/art/reef"}
+        answer(core, old, Shapes.projectsList(projectRows()))
+        verify(!sources.projectsRead, "the old workspace's projects aren't taken")
+        compare(sources.projects, [])
+        tryVerify(() => open(core, "projects.list").length === 1, 2000, "this workspace's are asked")
+        answerLists(core, {projects: [{project: "r", name: "Reef", status: "active", assets: 0}]})
+        verify(sources.projectsRead)
+        compare(sources.projects.map(p => p.project), ["r"])
     }
 
     // M-3: a list whose read failed can be read again from its message.
@@ -992,7 +1070,7 @@ TestCase {
         const markup = "<b>bold</b><img src=\"http://127.0.0.1:9/x.png\">"
         const long = "y".repeat(2000)
         const rtl = "abc\u202Egnp.exe"
-        ready(core, panel, plain("p", 2), null, {
+        ready(core, panel, plain("p", 2), {tags: [{value: markup + long, count: 2}]}, {
             projects: [{project: "p", name: markup, status: "active", assets: 2}, {project: "q", name: long, status: "active", assets: 0}],
             collections: [Shapes.quickCollection(), Shapes.collection(c1, rtl), Shapes.savedSearch(s1, markup)]})
         for (const key of ["project:p", "project:q", "collection:" + c1, "collection:" + s1]) {
@@ -1005,8 +1083,29 @@ TestCase {
         verify(l.text.length <= 200 && l.truncated, "cut and elided: " + l.text.length)
         const r = find(sourceRow(panel, "collection:" + c1), "sourceName").text
         verify(r.indexOf("⟨U+202E⟩") > 0 && r.indexOf("\u202E") < 0, "shown, not obeyed: " + r)
-        // The dialog's refusal and the Recently deleted line.
+        // A tag in the facets, and its chip.
+        const tag = find(facetRow(panel, "tags|" + markup + long), "facetText")
+        compare(tag.textFormat, Text.PlainText)
+        verify(tag.text.indexOf(markup) === 0 && tag.lineCount === 1 && tag.truncated, tag.text.length)
+        panel.setFilters({tags: [markup + long]})
+        let chip = null
+        tryVerify(() => (chip = find(panel.chips, "filterChip_tags_0")) !== null, 2000)
+        compare(chip.contentItem.textFormat, Text.PlainText)
+        verify(chip.contentItem.text.indexOf("Tag: " + markup) === 0 && chip.contentItem.lineCount === 1, chip.contentItem.text.length)
+        panel.setFilters({})
+        // The Rename title.
         const dialog = panel.sources.dialog
+        panel.chooseSource("collection:" + s1)
+        clickRow(panel, panel.sources.renameButton)
+        tryVerify(() => dialog.opened, 2000)
+        const title = find(dialog.contentItem, "collectionDialogTitle")
+        compare(title.textFormat, Text.PlainText)
+        compare(title.text, "Rename “" + markup + "”", "markup shows as written")
+        compare(title.lineCount, 1)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !dialog.visible, 2000)
+        panel.chooseSource("project:p")
+        // The dialog's refusal and the Recently deleted line.
         clickRow(panel, panel.sources.newCollectionButton)
         tryVerify(() => dialog.opened, 2000)
         dialog.nameField.text = markup + long
@@ -1048,6 +1147,8 @@ TestCase {
         const p = sourceRow(panel, "project:p")
         compare(p.Accessible.role, Accessible.ListItem)
         compare(p.Accessible.name, "Pier, shown")
+        compare(find(sourceRow(panel, "all"), "sourceName").text, "All", "the spec's word")
+        compare(sourceRow(panel, "all").Accessible.name, "All")
         compare(sourceRow(panel, "collection:" + c1).Accessible.name, "Moodboard, collection")
         compare(sourceRow(panel, "collection:" + s1).Accessible.name, "Approved heroes, saved search")
         compare(sourceRow(panel, "collection:" + Shapes.quickId).Accessible.name, "Quick collection, quick collection")
@@ -1076,18 +1177,25 @@ TestCase {
         const q = plain("q", 2)
         tryVerify(() => open(core, "assets.query").length > 0, 2000, "p's first page is asked")
         answerLists(core)
+        // One of p's selected, then p read again: its page is out at the change.
+        answerQueries(core, p)
+        tryVerify(() => panel.assets.loaded && panel.assets.rowCount() === 5, 2000)
+        panel.grid.selectRow(1, "only")
+        compare(panel.selection.refs, [p[1].ref], "p's asset is selected")
+        panel.assets.reload()
         const old = open(core, "assets.query")
-        verify(old.every(c => c.args.project === "p"))
+        verify(old.length > 0 && old.every(c => c.args.project === "p"), "p's page is out")
         const named = []
         panel.selection.selectionChanged.connect(() => {
             for (const r of panel.selection.refs.concat([panel.selection.active]))
                 if (r.indexOf("/p/") >= 0)
                     named.push(r)
         })
-        // The change, then the old answer in the same turn.
+        // The change, then the old answer in the same turn (already on its way: delivered though
+        // its request is cancelled).
         panel.chooseSource("project:q")
         for (const c of old)
-            answer(core, c, core.assetsQueryAnswer(c.args, p))
+            lateAnswer(core, c, core.assetsQueryAnswer(c.args, p))
         const listedP = () => {
             for (let i = 0; i < panel.assets.rowCount(); ++i)
                 if (panel.assets.get(i).ref.indexOf("/p/") >= 0)

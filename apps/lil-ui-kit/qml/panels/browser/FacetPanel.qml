@@ -4,7 +4,8 @@
 // each list argument matches any of its values, and arguments combine with AND).
 //
 // Counts come from `facetsJson` (AssetListModel's, the core's `facets`) and nothing else (while a
-// change of filters is read, the last ones of the same source stay shown); a value that is
+// change of filters is read, the last ones of the same source stay shown; a change of source, or a
+// read that fails, drops them); a value that is
 // chosen stays listed with a count of 0 when the facets no longer name it, so it can be unticked.
 // One click (or Space or Return on the current row) toggles one value. Each facet sends its values
 // as the core takes several for its argument (`QueryArgs`): `status`, `type`, `tags`,
@@ -36,6 +37,8 @@ ListView {
     property string facetsJson
     // The source the facets are of: a change of it drops the facets kept.
     property string source
+    // The list's read failed (AssetListModel's `error`): the facets kept are dropped.
+    property bool failed: false
     // The last facets of this source: a change of filters lists anew, and until the new facets
     // come the rows keep the last ones (and the keyboard its row).
     property string _kept
@@ -44,6 +47,10 @@ ListView {
             _kept = facetsJson
     }
     onSourceChanged: _kept = ""
+    onFailedChanged: {
+        if (failed)
+            _kept = ""
+    }
     // The tags past the first ten are shown.
     property bool tagsExpanded: false
     // How many tags show before "More tags".
@@ -311,6 +318,7 @@ ListView {
 
             Text {
                 id: rowText
+                objectName: "facetText"
                 x: box.x + box.width + Theme.spacing / 2
                 width: countText.x - x - Theme.spacing / 2
                 anchors.verticalCenter: parent.verticalCenter

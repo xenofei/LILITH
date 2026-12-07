@@ -1,5 +1,5 @@
 // The Asset browser (APP-147, APP-157, APP-138; Appendix J "Asset browser"): at the left one
-// scrollable strip, the sources (SourceList: projects, "All projects", collections, saved searches
+// scrollable strip, the sources (SourceList: projects, "All", collections, saved searches
 // and the Inbox) above the facets (FacetPanel); at the right the toolbar (search, sort, the
 // thumbnail size, the view keys), the chips of the active filters (FilterChips) and the grid of
 // the chosen source's assets.
@@ -770,6 +770,7 @@ ScopeKeys {
                 filters: root.filters
                 facetsJson: assets.facetsJson
                 source: root.source
+                failed: !!assets.error
                 onFiltersEdited: next => root.setFilters(next)
                 onCurrentItemChanged: {
                     if (activeFocus && currentItem)

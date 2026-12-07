@@ -116,13 +116,22 @@ TestCase {
         return Shapes.tool(Object.assign(base, {candidate_runs: runs}))
     }
 
-    // Answers what is open: the pages over `all`, `asset.get` with the crane's detail, and every
-    // thumbnail ready with the fixture.
+    // Answers what is open: the source list's lists (the project shown among them), the pages over
+    // `all`, `asset.get` with the crane's detail, and every thumbnail ready with the fixture.
     function answerOpen(core, all) {
         for (const c of core.calls) {
             if (answered[c.id] || core.cancelled.indexOf(c.id) >= 0)
                 continue
-            if (c.name === "assets.query") {
+            if (c.name === "projects.list") {
+                answered[c.id] = true
+                core.respond(c.id, Shapes.projectsList([{project: "harbor", name: "Harbor", status: "active", assets: all.length}]))
+            } else if (c.name === "collections.list") {
+                answered[c.id] = true
+                core.respond(c.id, Shapes.collectionsList([Shapes.quickCollection()]))
+            } else if (c.name === "inbox.list") {
+                answered[c.id] = true
+                core.respond(c.id, Shapes.inboxPage([]))
+            } else if (c.name === "assets.query") {
                 answered[c.id] = true
                 core.respond(c.id, core.assetsQueryAnswer(c.args, all))
             } else if (c.name === "asset.get") {
