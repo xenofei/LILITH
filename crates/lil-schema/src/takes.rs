@@ -137,16 +137,21 @@ pub fn grouped(files: &[CandidateFile]) -> (Vec<(Take, usize)>, Vec<String>) {
         return (takes, warnings);
     }
 
+    // One pass over the files: each companion joins its take's list, in file order.
     let (primaries, owner) = legacy_owners(files);
+    let mut companions: Vec<Vec<usize>> = vec![Vec::new(); primaries.len()];
+    for (i, t) in owner.iter().enumerate() {
+        if let Some(t) = *t
+            && primaries[t] != i
+        {
+            companions[t].push(i);
+        }
+    }
     let takes = primaries
         .iter()
+        .zip(&companions)
         .enumerate()
-        .map(|(t, &p)| {
-            let companions: Vec<usize> = (0..files.len())
-                .filter(|&i| i != p && owner[i] == Some(t))
-                .collect();
-            take(t as u32 + 1, p, &companions)
-        })
+        .map(|(t, (&p, companions))| take(t as u32 + 1, p, companions))
         .collect();
     (takes, warnings)
 }
@@ -381,6 +386,117 @@ mod tests {
 
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// [`grouped`] as it was before its legacy path became one pass: the reference the
+    /// equality test compares against.
+    fn grouped_before(files: &[CandidateFile]) -> (Vec<(Take, usize)>, Vec<String>) {
+        let mut warnings = Vec::new();
+        let name = |i: usize| file_name(&files[i].path).to_string();
+        let take = |n: u32, p: usize, companions: &[usize]| {
+            let t = Take {
+                n,
+                primary: name(p),
+                companions: companions.iter().map(|&i| name(i)).collect(),
+                preview: companions
+                    .iter()
+                    .find(|&&i| files[i].role == "preview")
+                    .map(|&i| name(i)),
+                flag: files[p].flag,
+                rating: files[p].rating,
+            };
+            (t, p)
+        };
+
+        if files.iter().any(|f| f.take.is_some()) {
+            let mut by_n: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+            for (i, f) in files.iter().enumerate() {
+                match f.take {
+                    Some(n) => by_n.entry(n).or_default().push(i),
+                    None => warnings.push(format!(
+                        "`{}` has no `take` in a run whose other files have one: it is in no take",
+                        name(i)
+                    )),
+                }
+            }
+            let takes = by_n
+                .into_iter()
+                .map(|(n, members)| {
+                    let primaries: Vec<usize> = members
+                        .iter()
+                        .copied()
+                        .filter(|&i| files[i].primary)
+                        .collect();
+                    let p = match primaries.as_slice() {
+                        [] => {
+                            warnings.push(format!(
+                                "take {n} has no primary file: its first file, `{}`, is used",
+                                name(members[0])
+                            ));
+                            members[0]
+                        }
+                        [one] => *one,
+                        [first, ..] => {
+                            warnings.push(format!(
+                                "take {n} has more than one primary file: the first, `{}`, is used",
+                                name(*first)
+                            ));
+                            *first
+                        }
+                    };
+                    let companions: Vec<usize> = members.into_iter().filter(|&i| i != p).collect();
+                    take(n, p, &companions)
+                })
+                .collect();
+            return (takes, warnings);
+        }
+
+        let (primaries, owner) = legacy_owners(files);
+        let takes = primaries
+            .iter()
+            .enumerate()
+            .map(|(t, &p)| {
+                let companions: Vec<usize> = (0..files.len())
+                    .filter(|&i| i != p && owner[i] == Some(t))
+                    .collect();
+                take(t as u32 + 1, p, &companions)
+            })
+            .collect();
+        (takes, warnings)
+    }
+
+    /// The legacy path in one pass gives what the old per-primary scan gave, order included, on
+    /// a generated 2,000-file run with companions of companions, in any order.
+    #[test] // spec: CORE-152
+    fn the_legacy_grouping_is_the_old_one_on_a_large_run() {
+        let mut files = Vec::new();
+        for k in 0..400 {
+            let mut c = file(&format!("c{k}.png"), "candidate");
+            c.flag = (k % 3 == 0).then_some(Flag::Pick);
+            c.rating = (k % 6) as u8;
+            let mut cut = file(&format!("c{k}_cut.png"), "derived");
+            cut.from = Some(format!("C{k}.PNG"));
+            let mut prev = file(&format!("c{k}_prev.jpg"), "preview");
+            prev.from = Some(format!("c{k}_cut.png"));
+            let mut fix = file(&format!("c{k}_fix.png"), "repair");
+            fix.from = Some(format!("candidates/r_20261101_0900/c{k}_prev.jpg"));
+            let mut stray = file(&format!("s{k}.png"), "derived");
+            stray.from = (k % 2 == 0).then(|| format!("gone{k}.png"));
+            files.extend([fix, prev, c, cut, stray]);
+        }
+        // A fixed shuffle, so a companion is listed before or after what it comes from.
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        for i in (1..files.len()).rev() {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let j = usize::try_from(seed >> 33).unwrap() % (i + 1);
+            files.swap(i, j);
+        }
+        assert_eq!(files.len(), 2_000);
+        let (takes, warnings) = grouped(&files);
+        assert_eq!(takes.len(), 400);
+        assert_eq!((takes, warnings), grouped_before(&files));
     }
 
     #[test] // spec: CORE-023, CORE-152
