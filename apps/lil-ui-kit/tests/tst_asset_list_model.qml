@@ -329,6 +329,18 @@ TestCase {
         compare(model.get(0).project, "q")
     }
 
+    // N-3: a change of source drops the old list's error with its rows, before the restart.
+    function test_a_change_of_source_drops_the_error_at_once() { // spec: APP-145
+        const core = createTemporaryObject(fakeComponent, tc)
+        const model = createTemporaryObject(modelComponent, tc, {core: core, source: "project:p"})
+        tryVerify(() => pages(core).length === 1)
+        core.respond(pages(core)[0].id, Shapes.refusal("core.unreachable", "no core"))
+        compare(model.error.code, "core.unreachable")
+        model.source = "project:q"
+        verify(!model.error, "no error of p's under q")
+        tryVerify(() => pages(core).some(c => c.args.project === "q"), 2000, "q's first page is asked")
+    }
+
     function test_fetch_more() {
         const all = assets(250)
         const core = createTemporaryObject(fakeComponent, tc)

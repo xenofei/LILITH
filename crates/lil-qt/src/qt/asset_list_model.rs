@@ -433,9 +433,11 @@ impl qobject::AssetListModel {
         });
     }
 
-    /// Drops the list and its requests out: no rows, nothing loaded, no facets.
+    /// Drops the list and its requests out: no rows, nothing loaded, no facets, no error (the old
+    /// list's error isn't the new one's).
     fn drop_list(mut self: Pin<&mut Self>) {
         self.as_mut().cancel_all();
+        self.as_mut().set_error_to(QVariant::default());
         if self.list.is_none() {
             return;
         }
