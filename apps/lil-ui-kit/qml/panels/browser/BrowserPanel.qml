@@ -328,12 +328,13 @@ ScopeKeys {
     }
 
     // A source change clears the selection at once (nothing of the old source is written under
-    // the new one's name). A showAsset waiting for a source to appear is kept.
+    // the new one's name). A showAsset waiting for a source to appear is kept, and stays shown.
     onSourceChanged: {
+        const keep = _lastSource === "" ? _pendingShow : ""
         if (_lastSource !== "")
             _endSeek()
         _lastSource = source
-        _unlistedRef = ""
+        _unlistedRef = keep
         grid.startFresh()
         grid.setSelection([])
         quickLookRef = ""
@@ -493,10 +494,13 @@ ScopeKeys {
         tilePx: root.tilePx
         onSelectionEdited: root.writeSelection()
         // The user acting on the grid ends a showAsset search (the grid's own changes don't), and
-        // what they do replaces an asset shown the unlisted way.
+        // the act at once replaces an asset shown the unlisted way (nothing is written otherwise).
         onUserActed: {
             root._endSeek()
-            root._unlistedRef = ""
+            if (root._unlistedRef !== "") {
+                root._unlistedRef = ""
+                root.writeSelection()
+            }
         }
     }
 

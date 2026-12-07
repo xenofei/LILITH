@@ -1884,6 +1884,38 @@ TestCase {
         compare(panel.selection.refs, [target])
     }
 
+    function test_the_source_a_waiting_show_asset_waits_for_keeps_it_shown() { // spec: APP-145
+        const core = makeCore({project: ""})
+        const all = plain(30)
+        const panel = makePanel(core)
+        compare(panel.source, "")
+        const target = ref(all[7].asset_id)
+        panel.showAsset(target, true)
+        compare(panel.selection.active, target)
+        // Every value Selection.active takes from here, until the grid selects the asset.
+        const seen = []
+        panel.selection.activeChanged.connect(() => seen.push(panel.selection.active))
+        core.project = "p"
+        tryVerify(() => panel.source === "project:p", 2000)
+        compare(panel.selection.active, target, "still shown as the source appears")
+        tryVerify(() => open(core, "assets.query").some(c => c.args.project === "p"), 2000, "the first page is out")
+        compare(panel.selection.active, target, "still shown while the first page is out")
+        // The first page fails: still shown, and the call still waits.
+        for (const c of open(core, "assets.query"))
+            answer(core, c, Shapes.refusal("caller.not_allowed", "Not now."))
+        tryVerify(() => !!panel.assets.error, 2000, "the page failed")
+        wait(100)
+        compare(panel.selection.active, target, "still shown with the page failed")
+        compare(panel._pendingShow, target, "the call still waits")
+        verify(seen.every(v => v === target), "Selection.active never left it: " + JSON.stringify(seen))
+        // The page in, the asset listed: the grid selects it.
+        panel.assets.reload()
+        loadPanel(core, panel, all)
+        tryVerify(() => panel.grid.currentIndex === 7, 2000, "selected once listed")
+        compare(panel.selection.refs, [target])
+        compare(panel.selection.active, target)
+    }
+
     function test_a_trashed_current_tile_hands_current_to_the_next() { // spec: APP-145, APP-157
         const core = makeCore()
         const all = plain(12)
@@ -1926,6 +1958,53 @@ TestCase {
         core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: all[3].asset_id, change: "trashed"})
         tryVerify(() => !panel.quickLook.open, 2000, "quick look closes with its asset gone")
         keyRelease(Qt.Key_Space)
+    }
+
+    function test_quick_look_closes_when_a_reload_drops_its_asset() { // spec: APP-143, APP-157
+        const core = makeCore()
+        const all = plain(12)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.setCurrent(3)
+        keyPress(Qt.Key_Space)
+        compare(panel.quickLookRef, ref(all[3].asset_id))
+        // A rescan: the reload (a reset) answers without that row.
+        const rest = all.filter((a, i) => i !== 3)
+        const n = core.calls.length
+        wait(1100)
+        core.emit("workspace", "event", {kind: "rescan"})
+        answerUntil(core, rest, () => core.calls.slice(n).some(c => c.name === "assets.query"), "reloaded")
+        tryVerify(() => panel.assets.rowOf(ref(all[3].asset_id)) < 0, 2000, "the row is gone")
+        tryVerify(() => !panel.quickLook.open, 2000, "quick look closes with its asset gone")
+        compare(panel.quickLookRef, "")
+        keyRelease(Qt.Key_Space)
+    }
+
+    function test_the_users_act_replaces_the_unlisted_asset_at_once() { // spec: APP-145
+        const core = makeCore()
+        const all = plain(12)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const g = panel.grid
+        focusGrid(panel)
+        g.selectRow(2, "only")
+        const other = ws + "q/elsewhere"
+        panel.showAsset(other, false)
+        compare(panel.selection.active, other)
+        // Ctrl+Left moves the current tile only (no selection edit): the act alone replaces it.
+        keyClick(Qt.Key_Left, Qt.ControlModifier)
+        compare(g.currentIndex, 1)
+        compare(panel.selection.active, ref(all[2].asset_id), "the grid's own state at once: the first selected ref")
+        compare(panel.selection.refs, [ref(all[2].asset_id)])
+        // With no unlisted asset shown, an ordinary key writes Selection once (the edit's own write).
+        let writes = 0
+        const count = () => ++writes
+        panel.selection.selectionChanged.connect(count)
+        keyClick(Qt.Key_Right)
+        panel.selection.selectionChanged.disconnect(count)
+        compare(g.currentIndex, 2)
+        compare(writes, 1, "one Selection write for the key")
     }
 
     function test_a_source_change_clears_the_selection_at_once() { // spec: APP-145, APP-157
