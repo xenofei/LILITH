@@ -36,13 +36,17 @@
 //                               then a search pages forward (the model's fetchMore, one page at a
 //                               time) and, when a page brings the asset, selects it as listed.
 //                               It ends unfound, the unlisted way staying, when the source has no
-//                               more, a page fails, `showAssetPagesMax` pages have come in, or no
-//                               page comes in for SEEK_IDLE_TICKS_MAX ticks (a list that stopped
-//                               paging: Task 12's empty pages give no signal). It ends without
-//                               selecting on a newer showAsset, a change of source, filters or
-//                               sort, a model reset, the panel hiding, and the user moving the
-//                               current tile or changing the selection. It keeps the ref, never a
-//                               row; pages the view asks meanwhile count as its pages.
+//                               more, a page fails, `showAssetPagesMax` pages have come in, or
+//                               nothing could be asked and no page came in for
+//                               `showAssetIdleTicksMax` ticks (a list that stopped paging: Task
+//                               12's empty pages give no signal). It ends without selecting on a
+//                               newer showAsset, the panel hiding, a change of source, filters or
+//                               sort, quick look starting, and the user acting on the grid (its
+//                               `userActed`). It keeps the ref, never a row, so what the model
+//                               does doesn't end it: a reload (a reset), a removal, the grid's
+//                               own restore of its place or pruning of the selection. While the
+//                               list isn't loaded it waits. Pages the view asks meanwhile count
+//                               as its pages; a scroll doesn't end it.
 //   setFilter({field, value}, focus)
 //                             `field` is an assets.query argument: `project` (the current project
 //                             does nothing; another is ignored and logged until Task 15's sources),
@@ -110,13 +114,14 @@ ScopeKeys {
     // SHOW_ASSET_PAGES_MAX: the most pages one showAsset search lets come in before it ends
     // unfound (50 pages of 200 rows). A test may lower it.
     property int showAssetPagesMax: 50
+    // The ticks of seekTimer (50 ms each) a search waits with nothing to ask and no page coming
+    // in before it ends unfound: 600, about 30 s, so a slow page still lands. A test may lower it.
+    property int showAssetIdleTicksMax: 600
     // The showAsset search under way: its ref ("" when none), the pages come in since it started,
     // and the ticks since one came in while none could be asked.
     property string _seekRef
     property int _seekPages: 0
     property int _seekIdle: 0
-    // SEEK_IDLE_TICKS_MAX: ticks of seekTimer (50 ms) with no page in and none to ask, about 5 s.
-    readonly property int _seekIdleTicksMax: 100
 
     scope: "browser_review"
     bindings: JSON.parse(ShellState.shortcuts())
@@ -125,8 +130,10 @@ ScopeKeys {
     Accessible.name: title
 
     onAction: name => {
-        if (name === "view.quick_look")
+        if (name === "view.quick_look") {
+            _endSeek()
             showQuickLook()
+        }
     }
     onReleased: name => {
         if (name === "view.quick_look")
@@ -173,16 +180,19 @@ ScopeKeys {
     }
 
     // Whether the source may list `ref`: for a project, a ref of that workspace and project (as
-    // its first row's is); anything else may be in any other source.
+    // its first row's is); never for the Inbox (its rows are imports, not refs); anything else
+    // may be in any other source.
     function _sourceMayList(ref) {
+        if (source === "inbox")
+            return false
         if (!source.startsWith("project:"))
             return true
         const prefix = /^lil:\/\/[^\/]+\/[^\/]+\//.exec(ref)
         return !!prefix && grid.refAt(0).startsWith(prefix[0])
     }
 
-    // One step of the search: found, select it; otherwise ask the next page when none is out, or
-    // end it unfound.
+    // One step of the search: found, select it; otherwise ask the next page when none is out, wait
+    // (a page out, a reload), or end it unfound.
     function _seekStep() {
         if (_seekRef === "")
             return
@@ -195,10 +205,14 @@ ScopeKeys {
         const top = assets.index(-1, -1)
         if (assets.error || _seekPages >= showAssetPagesMax) {
             _endSeek()
+        } else if (!assets.loaded) {
+            // Listed anew (no rows, perhaps a total of 0): wait for the first page.
+            if (++_seekIdle > showAssetIdleTicksMax)
+                _endSeek()
         } else if (assets.canFetchMore(top)) {
             _seekIdle = 0
             assets.fetchMore(top)
-        } else if (assets.rowCount() >= assets.total || ++_seekIdle > _seekIdleTicksMax) {
+        } else if (assets.rowCount() >= assets.total || ++_seekIdle > showAssetIdleTicksMax) {
             _endSeek()
         }
     }
@@ -313,7 +327,7 @@ ScopeKeys {
                 root.showAsset(root._pendingShow, root._pendingFocus)
         }
         // A page in: the search looks for its asset on the next turn (the view's own handling
-        // done). A reset may have dropped rows: the search ends.
+        // done). A reset (a reload) doesn't end it: it keeps a ref, and seekTimer goes on.
         onRowsInserted: {
             if (root._seekRef === "")
                 return
@@ -321,17 +335,19 @@ ScopeKeys {
             root._seekIdle = 0
             seekNow.restart()
         }
-        onModelReset: root._endSeek()
     }
 
-    // The search's steps: the next turn after a page comes in, and every 50 ms while it lasts (a
-    // page that adds no row gives no signal, and canFetchMore none).
+    // The search's steps: the next turn after a page comes in (seekNow), and every 50 ms while it
+    // lasts (seekTimer: a page that adds no row gives no signal, nor does a reload's end, and
+    // canFetchMore none).
     Timer {
         id: seekNow
         interval: 0
         onTriggered: root._seekStep()
     }
     Timer {
+        id: seekTimer
+        objectName: "seekTimer"
         interval: 50
         repeat: true
         running: root._seekRef !== ""
@@ -428,12 +444,9 @@ ScopeKeys {
         model: assets
         detail: detail
         tilePx: root.tilePx
-        onSelectionEdited: {
-            root._endSeek()
-            root.writeSelection()
-        }
-        // The user moving the current tile ends a showAsset search (its own selecting ends it first).
-        onCurrentIndexChanged: root._endSeek()
+        onSelectionEdited: root.writeSelection()
+        // The user acting on the grid ends a showAsset search (the grid's own changes don't).
+        onUserActed: root._endSeek()
     }
 
     // Loading, empty, a failed read with nothing to show, no workspace or no project.

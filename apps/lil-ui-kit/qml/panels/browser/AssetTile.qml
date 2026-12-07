@@ -233,8 +233,10 @@ Item {
                     tone: Theme.accent
                     Accessible.role: Accessible.Button
                     Accessible.onPressAction: {
-                        if (tile.grid)
+                        if (tile.grid) {
+                            tile.grid.userActed()
                             tile.grid.toggleStack(tile.index)
+                        }
                     }
                 }
             }

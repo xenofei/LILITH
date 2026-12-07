@@ -890,6 +890,12 @@ TestCase {
         compare(a.role, Accessible.Button)
         compare(a.name, "Show the takes")
         verify(a.actions.some(n => n.replace(/\s/g, "") === "Press"), "pressable: " + JSON.stringify(a.actions))
+        verify(TestInput.accessiblePress(button), "pressed")
+        compare(panel.grid.expandedRef, ref("hero"), "the press opens the takes")
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "the takes are read")
+        answerGets(core, Shapes.tool(Shapes.assetGetResult("p", "hero")))
+        verify(TestInput.accessiblePress(find(panel.grid.itemAtIndex(1), "stackButton")), "pressed again")
+        compare(panel.grid.expandedRef, "", "and closes them")
         // With a filter chip, then the stack open (a filter starts the list afresh, closing it).
         panel.setFilter({field: "status", value: "draft"}, false)
         loadPanel(core, panel, all)
@@ -1433,6 +1439,7 @@ TestCase {
         verify(panel.grid.isSelected(target), "selected")
         tryVerify(() => rowInView(panel, 850), 2000, "in view")
         verify(panel.grid.activeFocus, "with focus")
+        compare(panel._seekRef, "", "found, the search has ended")
         wait(150)
         answerQueries(core, all)
         compare(cursorsAsked(core), before.concat(cursorsTo(held, 850)), "the pages up to its page, each once")
@@ -1552,5 +1559,251 @@ TestCase {
         compare(panel._seekRef, "", "the search has ended unfound")
         compare(panel.selection.active, far, "shown the unlisted way")
         verify(!panel.grid.isSelected(far))
+    }
+
+    // ---- what ends a showAsset search, and what doesn't (fix round 3) ------------------------
+
+    // showAsset(`r`) on a panel whose source lists more than it holds: the search asks a page.
+    function searchFor(core, panel, r) {
+        const asked = cursorsAsked(core).length
+        panel.showAsset(r, false)
+        tryVerify(() => cursorsAsked(core).length === asked + 1, 2000, "the search asks a page")
+    }
+
+    // The panel's 50 ms search tick.
+    function seekTimerOf(panel) {
+        for (let i = 0; i < panel.resources.length; ++i)
+            if (panel.resources[i].objectName === "seekTimer")
+                return panel.resources[i]
+        return null
+    }
+
+    // After the rest of the source is listed: the search selected nothing late.
+    function noLateJump(core, panel, all, target, current, why) {
+        loadAll(core, panel, all)
+        wait(200)
+        compare(panel.grid.currentIndex, current, why + ": the current tile is where it was")
+        verify(!panel.grid.isSelected(target), why + ": the search selected nothing")
+    }
+
+    function test_a_second_show_asset_of_another_projects_asset_ends_the_first() { // spec: APP-145
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const current = panel.grid.currentIndex
+        const target = ref(all[850].asset_id)
+        searchFor(core, panel, target)
+        const other = ws + "q/elsewhere"
+        panel.showAsset(other, false)
+        compare(panel.selection.active, other, "the Inspector shows the second")
+        noLateJump(core, panel, all, target, current, "another project's asset")
+        compare(panel.selection.active, other, "and still does")
+    }
+
+    function test_a_failed_page_ends_the_search() { // spec: APP-145
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const current = panel.grid.currentIndex
+        const target = ref(all[850].asset_id)
+        searchFor(core, panel, target)
+        answer(core, open(core, "assets.query")[0], Shapes.refusal("store.io", "The index is busy."))
+        tryVerify(() => !!panel.assets.error, 2000, "the page failed")
+        tryVerify(() => panel._seekRef === "", 2000, "the search ended")
+        // The model asks the page again by itself; the rest come in.
+        noLateJump(core, panel, all, target, current, "after a failed page")
+        compare(panel.selection.active, target, "the Inspector still shows it")
+    }
+
+    function test_pages_with_no_rows_end_the_search_at_the_idle_guard() { // spec: APP-145
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        panel.showAssetIdleTicksMax = 6
+        const held = panel.grid.count
+        const timer = seekTimerOf(panel)
+        verify(timer, "the search tick")
+        searchFor(core, panel, ref(all[850].asset_id))
+        verify(timer.running, "it ticks while the search lasts")
+        // Pages that add no row but carry a cursor: after two, the model stops paging.
+        const empty = c => ({status: "ok", artifacts: [], summary_text: "",
+                             structured: {assets: [], next_cursor: c.args.cursor, total: all.length}})
+        tryVerify(() => {
+            for (const c of open(core, "assets.query"))
+                answer(core, c, empty(c))
+            return panel._seekRef === ""
+        }, 2000, "the idle guard ends the search")
+        verify(!timer.running, "the tick has stopped")
+        compare(panel.grid.count, held)
+    }
+
+    function test_hiding_the_panel_ends_the_search() { // spec: APP-145, APP-147
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const current = panel.grid.currentIndex
+        const target = ref(all[850].asset_id)
+        searchFor(core, panel, target)
+        panel.visible = false
+        loadAll(core, panel, all)
+        wait(200)
+        panel.visible = true
+        noLateJump(core, panel, all, target, current, "hidden and shown again")
+    }
+
+    function test_ctrl_space_during_a_search_ends_it() { // spec: APP-145
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.setCurrent(4)
+        const target = ref(all[850].asset_id)
+        searchFor(core, panel, target)
+        keyClick(Qt.Key_Space, Qt.ControlModifier)
+        verify(panel.grid.isSelected(ref(all[4].asset_id)), "the user's toggle")
+        noLateJump(core, panel, all, target, 4, "Ctrl+Space")
+        verify(panel.grid.isSelected(ref(all[4].asset_id)), "the user's toggle stays")
+    }
+
+    function test_ctrl_right_during_a_search_ends_it() { // spec: APP-145
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.setCurrent(4)
+        const target = ref(all[850].asset_id)
+        searchFor(core, panel, target)
+        keyClick(Qt.Key_Right, Qt.ControlModifier)
+        compare(panel.grid.currentIndex, 5, "the user moved the current tile")
+        noLateJump(core, panel, all, target, 5, "Ctrl+Right")
+    }
+
+    function test_opening_a_stack_during_a_search_ends_it() { // spec: APP-145, APP-147
+        const core = makeCore()
+        const all = plain(1000)
+        all[3] = Shapes.assetSummary("p", "hero", {runs_waiting: 1})
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.setCurrent(3)
+        const target = ref(all[850].asset_id)
+        searchFor(core, panel, target)
+        keyClick(Qt.Key_Return)
+        compare(panel.grid.expandedRef, ref("hero"), "the stack opens")
+        noLateJump(core, panel, all, target, 3, "Return")
+        compare(panel.grid.expandedRef, ref("hero"), "the stack stays open on its tile")
+    }
+
+    function test_quick_look_during_a_search_ends_it() { // spec: APP-145, APP-143
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.setCurrent(2)
+        const target = ref(all[850].asset_id)
+        searchFor(core, panel, target)
+        keyPress(Qt.Key_Space)
+        compare(panel.quickLookRef, ref(all[2].asset_id), "quick look shows the current tile")
+        noLateJump(core, panel, all, target, 2, "quick look")
+        compare(panel.quickLookRef, ref(all[2].asset_id), "and still does")
+        keyRelease(Qt.Key_Space)
+    }
+
+    function test_a_filter_change_ends_the_search() { // spec: APP-145, APP-157
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const target = ref(all[850].asset_id)
+        searchFor(core, panel, target)
+        panel.setFilter({field: "status", value: "draft"}, false)
+        // The fake lists every asset under any status: the old search could find it there.
+        loadPanel(core, panel, all)
+        noLateJump(core, panel, all, target, panel.grid.currentIndex, "a filter change")
+    }
+
+    function test_a_sort_change_ends_the_search() { // spec: APP-145, APP-157
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const target = ref(all[850].asset_id)
+        searchFor(core, panel, target)
+        panel.toolbar.sortChosen(panel.toolbar.sorts[1].sort)
+        tryVerify(() => panel.sortIndex === 1, 2000, "sorted anew")
+        loadPanel(core, panel, all)
+        noLateJump(core, panel, all, target, panel.grid.currentIndex, "a sort change")
+    }
+
+    function test_a_reload_during_a_search_does_not_end_it() { // spec: APP-145, APP-157
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        wait(1100) // a reload comes at most once a second after the last one started
+        const target = ref(all[850].asset_id)
+        searchFor(core, panel, target)
+        core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: "new_one", change: "created"})
+        answerUntil(core, all, () => panel.grid.currentIndex === panel.assets.rowOf(target) && panel.grid.currentIndex >= 0,
+                    "found after the reload")
+        compare(panel.selection.refs, [target])
+        verify(panel.grid.isSelected(target), "selected")
+        tryVerify(() => rowInView(panel, panel.grid.currentIndex), 2000, "in view")
+    }
+
+    function test_a_trash_above_the_current_tile_does_not_end_the_search() { // spec: APP-145, APP-157
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        panel.grid.setCurrent(5)
+        const target = ref(all[850].asset_id)
+        searchFor(core, panel, target)
+        core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: all[1].asset_id, change: "trashed"})
+        tryVerify(() => panel.assets.rowOf(ref(all[1].asset_id)) < 0, 2000, "trashed")
+        const rest = all.filter((a, i) => i !== 1)
+        answerUntil(core, rest, () => panel.assets.rowOf(target) >= 0 && panel.grid.currentIndex === panel.assets.rowOf(target),
+                    "found after the trash")
+        compare(panel.selection.refs, [target])
+    }
+
+    function test_a_slow_page_is_waited_for() { // spec: APP-145
+        const core = makeCore()
+        const all = plain(1000)
+        const panel = makePanel(core)
+        verify(panel.showAssetIdleTicksMax === 600, "about 30 s by default")
+        // The guard scaled down 20 times (1.5 s); the page held 0.5 s, past the old 5 s guard
+        // scaled the same way (0.25 s).
+        panel.showAssetIdleTicksMax = 30
+        loadPanel(core, panel, all)
+        const target = ref(all[850].asset_id)
+        searchFor(core, panel, target)
+        wait(500)
+        verify(panel._seekRef === target, "still searching while the page is out")
+        answerUntil(core, all, () => panel.grid.currentIndex === 850, "found when the pages land")
+        compare(panel.selection.refs, [target])
+    }
+
+    function test_the_tooltip_stays_inside_the_grids_right_edge() { // spec: APP-147
+        const core = makeCore()
+        const all = []
+        for (let i = 0; i < 40; ++i)
+            all.push(Shapes.assetSummary("p", "a" + String(i).padStart(4, "0"),
+                                         {last_change: {to: "draft", by: "y".repeat(2000), utc: "2026-12-01T00:00:00Z"}}))
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const g = panel.grid
+        const tip = g.tooltip
+        g.hoveredIndex = g.columns - 1
+        tryVerify(() => tip.opened && tip.text.indexOf(all[g.columns - 1].asset_id) === 0, 3000, "the last column's tooltip")
+        verify(tip.width > 300, "a wide tooltip: " + tip.width)
+        verify(tip.x >= 0 && tip.x + tip.width <= g.width + 0.5, "inside the grid: " + tip.x + " + " + tip.width + " of " + g.width)
     }
 }

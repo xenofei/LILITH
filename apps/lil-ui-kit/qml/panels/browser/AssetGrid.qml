@@ -83,6 +83,10 @@ GridView {
     property bool _currentDuringReset: false
 
     signal selectionEdited()
+    // The user acted on the grid: a key it acts on, a tap on a tile, its stack button or the stack,
+    // or the stack button's accessible press. Emitted once per action, before the action's effect
+    // (the panel ends a showAsset search on it).
+    signal userActed()
 
     cellWidth: tilePx + 2 * Theme.spacing
     cellHeight: tilePx + 2 * Theme.spacing + 2 * Theme.fontSize + 10
@@ -336,6 +340,7 @@ GridView {
 
     // A tile's TapHandler: `pos` in the tile's coordinates.
     function tileTapped(row, pos, modifiers) {
+        userActed()
         forceActiveFocus(Qt.MouseFocusReason)
         const item = itemAtIndex(row)
         const button = item ? item.stackButtonRect() : null
@@ -380,28 +385,42 @@ GridView {
         const ctrl = (event.modifiers & Qt.ControlModifier) !== 0
         const shift = (event.modifiers & Qt.ShiftModifier) !== 0
         const enter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+        // userActed, once, before what the key does.
+        let told = false
+        const act = () => {
+            if (!told) {
+                told = true
+                userActed()
+            }
+        }
         if (expandedRef !== "") {
             if (event.key === Qt.Key_Left || event.key === Qt.Key_Right) {
+                act()
                 stack.move(event.key === Qt.Key_Left ? -1 : 1)
                 event.accepted = true
                 return
             }
             if (enter || event.key === Qt.Key_Escape) {
+                act()
                 closeStack()
                 event.accepted = true
                 return
             }
-            if (target(event.key, 0) >= 0)
+            if (target(event.key, 0) >= 0) {
+                act()
                 closeStack()
+            }
         }
         if (enter) {
             if (currentIndex >= 0 && hasOpenRound(currentIndex)) {
+                act()
                 openStack(currentIndex)
                 event.accepted = true
             }
             return
         }
         if (event.key === Qt.Key_Space && ctrl) {
+            act()
             if (currentIndex >= 0)
                 selectRow(currentIndex, "toggle")
             event.accepted = true
@@ -412,6 +431,7 @@ GridView {
         const to = target(event.key, Math.max(0, currentIndex))
         if (to < 0)
             return
+        act()
         event.accepted = true
         // With no current tile yet, a move starts at the first tile (End at the last).
         const row = currentIndex >= 0 ? to : event.key === Qt.Key_End ? count - 1 : 0
@@ -594,6 +614,7 @@ GridView {
         maxWidth: grid.width
         onWidthChanged: if (open) grid.placeStack()
         onTakeTapped: index => {
+            grid.userActed()
             grid.forceActiveFocus(Qt.MouseFocusReason)
             if (index >= 0)
                 stack.currentIndex = index
@@ -604,6 +625,7 @@ GridView {
         TapHandler {
             gesturePolicy: TapHandler.WithinBounds
             onTapped: (eventPoint, button) => {
+                grid.userActed()
                 grid.forceActiveFocus(Qt.MouseFocusReason)
                 const i = stack.indexAt(eventPoint.position.x, eventPoint.position.y)
                 if (i >= 0)
@@ -648,8 +670,7 @@ GridView {
         }
         readonly property Item tile: grid.hoveredIndex >= 0 ? grid.itemAtIndex(grid.hoveredIndex) : null
         visible: !!row && !!tile && grid.expandedRef === ""
-        readonly property var lines: text === "" ? [] : text.split("
-")
+        readonly property var lines: text === "" ? [] : text.split("\n")
         // Each line's width: the widest line's, at most what 360 px leaves.
         readonly property real lineWidth: Math.min(360 - leftPadding - rightPadding, tipMeasure.implicitWidth)
         implicitWidth: lineWidth + leftPadding + rightPadding
