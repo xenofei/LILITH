@@ -164,6 +164,19 @@ Column {
         return core && core.workspace ? String(core.workspace.id || "") : ""
     }
 
+    // The held entry with `view.id` becomes `view` (a `collection.save` answer's collection), at
+    // once, before the `collection` event's read; nothing else changes. One not held is ignored.
+    function replaceCollection(view) {
+        if (!view || typeof view.id !== "string")
+            return
+        const i = collections.findIndex(c => c.id === view.id)
+        if (i < 0)
+            return
+        const next = collections.slice()
+        next[i] = view
+        collections = next
+    }
+
     // Reads `which` ("projects", "collections", "inbox" or "all") again.
     function reread(which) {
         if (!active || !core)

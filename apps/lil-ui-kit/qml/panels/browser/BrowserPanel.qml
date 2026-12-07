@@ -700,8 +700,10 @@ ScopeKeys {
     // is never flagged (P4c-R8). With no take shown nothing is sent and the message line says
     // where a flag goes. 1 to 5 and 0 (`rating`, 0 clears) and 6 to 9 (`label`, set, not toggled)
     // mark every selected asset, asset-level, one call each. B adds the selection to the quick
-    // collection, or takes it out when all of it is in (one `collection.save`). E, C and N open
-    // Review on the current asset; G does nothing here. On the Inbox none of them does anything.
+    // collection, or takes it out when all of it is in (one `collection.save`; a moved asset is in
+    // it under where it is now, and the save's answer is held at once, before the event's read).
+    // E, C and N open Review on the current asset; G does nothing here. On the Inbox none of them
+    // does anything.
     //
     // The per-asset calls (marks, and the menu's deprecate and trash) go through one queue, in
     // order, at most `editsAtOnce` unanswered at a time; an edit made meanwhile waits behind them.
@@ -807,31 +809,48 @@ ScopeKeys {
             _say("The collections aren't read yet, so the quick collection wasn't changed.")
             return
         }
-        // Members by `ref`, whatever its state.
-        const members = {}
+        // The stored names by where each leads now: a `redirected` entry (a moved asset) under its
+        // `to`, any other under its `ref`, whatever its state.
+        const stored = {}
         for (const r of Array.isArray(quick.refs) ? quick.refs : []) {
-            if (r && typeof r.ref === "string")
-                members[r.ref] = true
+            if (!r || typeof r.ref !== "string")
+                continue
+            const live = r.state === "redirected" && typeof r.to === "string" ? r.to : r.ref
+            if (!stored[live])
+                stored[live] = []
+            stored[live].push(r.ref)
         }
-        if (names.every(n => members[n]))
-            _saveCollection(quick, {remove: names})
-        else
-            _saveCollection(quick, {add: names.filter(n => !members[n])})
+        if (names.every(n => stored[n])) {
+            // Every stored name of each, so nothing of the asset stays behind.
+            let remove = []
+            for (const n of names)
+                remove = remove.concat(stored[n])
+            _saveCollection(quick, {remove: remove}, names.length)
+        } else {
+            const add = names.filter(n => !stored[n])
+            _saveCollection(quick, {add: add}, add.length)
+        }
     }
 
-    // One `collection.save` of `change` ({add} or {remove}) on the collection `c`; the line says
-    // what it did, or the core's words.
-    function _saveCollection(c, change) {
+    // One `collection.save` of `change` ({add} or {remove}) on the collection `c`, for `count`
+    // assets; the line says what it did, or the core's words. Its answer (the collection as saved)
+    // replaces the held entry at once, so the next B decides on it.
+    function _saveCollection(c, change, count) {
         const what = c.builtin === "quick" ? "the quick collection" : "“" + Core.shownText(String(c.name), 80) + "”"
         const What = what.charAt(0).toUpperCase() + what.slice(1)
         if (!connected) {
             _say(What + " wasn't changed: the core isn't connected.")
             return
         }
+        const asked = sourceList.workspaceId()
         CoreCall.call(core, "collection.save", Object.assign({id: c.id}, change), {
             owner: root,
-            ok: () => root._say(change.add ? "Added " + change.add.length + " to " + what + "."
-                                           : "Removed " + change.remove.length + " from " + what + "."),
+            ok: r => {
+                const view = r && r.structured ? r.structured.collection : null
+                if (view && sourceList.workspaceId() === asked)
+                    sourceList.replaceCollection(view)
+                root._say((change.add ? "Added " + count + " to " : "Removed " + count + " from ") + what + ".")
+            },
             error: e => root._say(What + " wasn't changed: "
                                   + Core.shownText(String(e && e.message ? e.message : "the core didn't answer."), 200))
         })
@@ -1044,7 +1063,7 @@ ScopeKeys {
         const c = sourceList.collections.find(c => c.id === id)
         const names = _names(_menu.rows)
         if (c && names.length > 0)
-            _saveCollection(c, {add: names})
+            _saveCollection(c, {add: names}, names.length)
     }
 
     Component {

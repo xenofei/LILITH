@@ -372,23 +372,20 @@ TestCase {
         compare(callsOf(core, "collection.save").length, 0)
         compare(line(panel), "The collections aren't read yet, so the quick collection wasn't changed.")
 
-        // a0000 is in it already (a ref not "ok" still counts by its ref): only a0001 is added.
-        answerLists(core, [Shapes.quickCollection([{ref: "p/a0000", state: "redirected", to: "q/a0000"}]),
-                           Shapes.collection(c1, "Moodboard")])
+        // a0000 is in it already: only a0001 is added.
+        answerLists(core, [Shapes.quickCollection([{ref: "p/a0000", state: "ok"}]), Shapes.collection(c1, "Moodboard")])
         tryVerify(() => panel.sources.collectionsRead, 2000)
         keyClick(Qt.Key_B)
         compare(callsOf(core, "collection.save").map(c => c.args), [{id: Shapes.quickId, add: ["p/a0001"]}],
                 "one call for the whole selection")
         core.respond(open(core, "collection.save")[0].id,
-                     Shapes.collectionSaved(Shapes.quickCollection([{ref: "p/a0000", state: "redirected", to: "q/a0000"},
-                                                                    {ref: "p/a0001", state: "ok"}])))
+                     Shapes.collectionSaved(Shapes.quickCollection([{ref: "p/a0000", state: "ok"}, {ref: "p/a0001", state: "ok"}])))
         compare(line(panel), "Added 1 to the quick collection.")
 
         // The core's event, then the list read again: every selected one is in, so B takes them out.
         core.emit("workspace", "event", Shapes.collectionEvent(Shapes.quickId, Shapes.quickCollection([])))
         tryVerify(() => open(core, "collections.list").length === 1, 2000)
-        answerLists(core, [Shapes.quickCollection([{ref: "p/a0000", state: "redirected", to: "q/a0000"},
-                                                   {ref: "p/a0001", state: "ok"}])])
+        answerLists(core, [Shapes.quickCollection([{ref: "p/a0000", state: "ok"}, {ref: "p/a0001", state: "ok"}])])
         tryVerify(() => panel.sources.collections[0].refs.length === 2, 2000)
         keyClick(Qt.Key_B)
         compare(lastArgs(core, "collection.save"), {id: Shapes.quickId, remove: ["p/a0000", "p/a0001"]})
@@ -399,6 +396,56 @@ TestCase {
         keyClick(Qt.Key_B)
         core.respond(open(core, "collection.save")[0].id, Shapes.refusal("store.io", "The disk is full."))
         compare(line(panel), "The quick collection wasn't changed: The disk is full.")
+    }
+
+    // A moved asset is a member under where it is now: `collections.list` gives the stored old name
+    // as `redirected`, `to` the live one (pipeline/collections.rs RefState). B takes out the stored
+    // name, and the live one too when the collection holds both; the line counts assets.
+    function test_b_on_a_moved_asset() { // spec: APP-143, CORE-155
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "b0000")]
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, [Shapes.quickCollection([{ref: "p/a0000", state: "redirected", to: "p/b0000"}])])
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        keyClick(Qt.Key_B)
+        compare(callsOf(core, "collection.save").map(c => c.args), [{id: Shapes.quickId, remove: ["p/a0000"]}],
+                "it is in already: nothing added, the old name removed")
+        core.respond(open(core, "collection.save")[0].id, Shapes.collectionSaved(Shapes.quickCollection([])))
+        compare(line(panel), "Removed 1 from the quick collection.")
+
+        // The collection holds both the old name and the live one: both go, one asset.
+        core.emit("workspace", "event", Shapes.collectionEvent(Shapes.quickId, Shapes.quickCollection([])))
+        tryVerify(() => open(core, "collections.list").length === 1, 2000)
+        answerLists(core, [Shapes.quickCollection([{ref: "p/a0000", state: "redirected", to: "p/b0000"},
+                                                   {ref: "p/b0000", state: "ok"}])])
+        tryVerify(() => panel.sources.collections[0].refs.length === 2, 2000)
+        keyClick(Qt.Key_B)
+        compare(lastArgs(core, "collection.save"), {id: Shapes.quickId, remove: ["p/a0000", "p/b0000"]})
+        core.respond(open(core, "collection.save")[0].id, Shapes.collectionSaved(Shapes.quickCollection([])))
+        compare(line(panel), "Removed 1 from the quick collection.")
+    }
+
+    // B decides on what the core last answered: the save's answer replaces the held entry at once.
+    function test_b_twice_before_the_event() { // spec: APP-143, CORE-155
+        const core = makeCore()
+        const all = plain(2)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, [Shapes.quickCollection([])])
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        keyClick(Qt.Key_B)
+        compare(lastArgs(core, "collection.save"), {id: Shapes.quickId, add: ["p/a0000"]})
+        core.respond(open(core, "collection.save")[0].id,
+                     Shapes.collectionSaved(Shapes.quickCollection([{ref: "p/a0000", state: "ok"}])))
+        compare(line(panel), "Added 1 to the quick collection.")
+        keyClick(Qt.Key_B)
+        compare(lastArgs(core, "collection.save"), {id: Shapes.quickId, remove: ["p/a0000"]}, "no event between: removed")
+        core.respond(open(core, "collection.save")[0].id, Shapes.collectionSaved(Shapes.quickCollection([])))
+        compare(line(panel), "Removed 1 from the quick collection.")
+        keyClick(Qt.Key_B)
+        compare(lastArgs(core, "collection.save"), {id: Shapes.quickId, add: ["p/a0000"]}, "and added again")
+        compare(callsOf(core, "collection.save").length, 3)
     }
 
     function test_e_c_n_open_review() { // spec: APP-143, APP-141, APP-142
