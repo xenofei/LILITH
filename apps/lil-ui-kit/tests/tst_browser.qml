@@ -9,6 +9,7 @@
 import QtQuick
 import QtTest
 import Lilith.Core
+import Lilith.Shim
 import Lilith.UiKit
 import "CoreShapes.js" as Shapes
 
@@ -41,17 +42,32 @@ TestCase {
             required property var core
             property bool shownAtStart: true
             readonly property alias panel: panel
+            // An item outside the panel, to take the keyboard from it.
+            readonly property alias outside: outside
+            // The keys the panel didn't take, as its parent sees them.
+            property var keysSeen: []
             width: 1280
             height: 800
             visible: true
             color: Theme.bg
 
-            BrowserPanel {
-                id: panel
+            Item {
                 anchors.fill: parent
-                core: host.core
-                title: "Asset browser"
-                shown: host.shownAtStart
+                Keys.onPressed: event => host.keysSeen = host.keysSeen.concat([event.key])
+
+                BrowserPanel {
+                    id: panel
+                    anchors.fill: parent
+                    core: host.core
+                    title: "Asset browser"
+                    shown: host.shownAtStart
+                }
+            }
+
+            Item {
+                id: outside
+                width: 1
+                height: 1
             }
         }
     }
@@ -98,6 +114,13 @@ TestCase {
     }
 
     A11yWalk { id: walk }
+
+    // The walk's exemption: a tile's stack button is a button for a screen reader (named, with a
+    // press action) but not a tab stop, as the grid is one (APP-156); the grid's Return does what
+    // it does from the keyboard.
+    function stackButtons(item) {
+        return item.objectName === "stackButton"
+    }
 
     // The calls the test has answered, by id.
     property var answered: ({})
@@ -213,6 +236,66 @@ TestCase {
     function focusGrid(panel) {
         panel.grid.forceActiveFocus(Qt.TabFocusReason)
         tryVerify(() => panel.grid.activeFocus, 2000, "the grid has the keyboard")
+    }
+
+    // The panel listing every one of `all` (the pages after the first fetched as a view would).
+    function loadAll(core, panel, all) {
+        loadPanel(core, panel, all)
+        const m = panel.assets
+        tryVerify(() => {
+            answerQueries(core, all)
+            if (m.canFetchMore(m.index(-1, -1)))
+                m.fetchMore(m.index(-1, -1))
+            return panel.grid.count === all.length
+        }, 10000, "every row is listed")
+        answerQueries(core, all)
+    }
+
+    // `asset.get`'s answer for `id` with `runs` in place of its open round (rounds 1 and 2, signed
+    // off, stay first): each [status, created, takes], its takes take1.png, take2.png, ...
+    function detailWithRuns(id, runs) {
+        const base = Shapes.assetGetResult("p", id)
+        const list = base.candidate_runs.slice(0, 2)
+        runs.forEach(([status, created, takes], i) => {
+            const run = "r_2026120" + (i + 1) + "_0900"
+            const files = []
+            for (let t = 1; t <= takes; ++t)
+                files.push({path: "candidates/" + run + "/take" + t + ".png", role: "candidate", sha256: "a".repeat(64),
+                            take: t, primary: true})
+            list.push({run_id: run, path: "candidates/" + run + "/", status: status, created: created,
+                       target_version: "1.2.0", files: files,
+                       selected: status === "open" ? null : ["take1.png"],
+                       signed_off: status === "open" ? null : {by: "user", date: created.slice(0, 10), version: "1.2.0"}})
+        })
+        return Shapes.tool(Object.assign(base, {candidate_runs: list}))
+    }
+
+    // The tooltip's lines, as drawn.
+    function tipLines(tip) {
+        const out = []
+        for (let i = 0; i < tip.contentItem.children.length; ++i)
+            if (tip.contentItem.children[i].objectName === "tipLine")
+                out.push(tip.contentItem.children[i])
+        return out
+    }
+
+    // Whether `item` lies inside the grid's own rectangle.
+    function inGrid(panel, item) {
+        const g = panel.grid
+        const p = item.mapToItem(g, 0, 0)
+        return p.x >= -0.5 && p.y >= -0.5 && p.x + item.width <= g.width + 0.5 && p.y + item.height <= g.height + 0.5
+    }
+
+    // The `app/thumbs.request` calls since call number `from`.
+    function thumbAsks(core, from) {
+        return core.calls.slice(from).filter(c => c.name === "app/thumbs.request")
+    }
+
+    // The rows in the grid's view, [first, last].
+    function rowsInView(g) {
+        const first = Math.floor(g.contentY / g.cellHeight) * g.columns
+        const last = Math.min(g.count - 1, (Math.floor((g.contentY + g.height - 1) / g.cellHeight) + 1) * g.columns - 1)
+        return [first, last]
     }
 
     // ---- tests --------------------------------------------------------------------------------
@@ -409,6 +492,7 @@ TestCase {
         verify(panel.quickLook.open, "quick look shows while Space is held")
         compare(panel.quickLook.row.asset_id, all[1].asset_id)
         compare(find(panel.quickLook, "quickLookName").text.indexOf(all[1].asset_id), 0)
+        compare(find(panel.quickLook, "quickLookName").textFormat, Text.PlainText)
         compare(panel.detail.assetRef, shown)
         verify(panel.detail.active, "the one AssetDetail follows it")
         tryVerify(() => open(core, "asset.get").length === 1, 2000, "it is read")
@@ -421,9 +505,30 @@ TestCase {
         verify([1024, 2048, 4096].indexOf(pic.largePx) >= 0, "large size " + pic.largePx)
         tryVerify(() => core.calls.some(c => c.name === "app/thumbs.request" && c.args.large_px === pic.largePx), 2000,
                   "the large picture is asked of the thumbnail service")
+        // It follows the selection while Space is held (APP-143: the selected item).
+        keyClick(Qt.Key_Right)
+        compare(panel.selection.active, ref(all[2].asset_id))
+        compare(panel.quickLook.row.asset_id, all[2].asset_id)
+        compare(panel.detail.assetRef, ref(all[2].asset_id))
         keyRelease(Qt.Key_Space)
         verify(!panel.quickLook.open, "released, it closes")
         verify(!panel.detail.active, "and the asset isn't followed any more")
+        // The panel hidden while Space is held: released, and nothing followed while hidden.
+        keyPress(Qt.Key_Space)
+        verify(panel.quickLook.open)
+        panel.visible = false
+        compare(panel.quickLookRef, "", "hidden, quick look is let go")
+        verify(!panel.detail.active, "a hidden panel follows no asset")
+        keyRelease(Qt.Key_Space)
+        panel.visible = true
+        // The keyboard leaving the panel lets it go too.
+        focusGrid(panel)
+        keyPress(Qt.Key_Space)
+        verify(panel.quickLook.open)
+        panel.Window.window.outside.forceActiveFocus()
+        verify(!panel.quickLook.open, "the keyboard left the panel")
+        keyRelease(Qt.Key_Space)
+        focusGrid(panel)
         // Not while the search field has the keyboard: the space is text.
         panel.toolbar.searchField.forceActiveFocus()
         keyPress(Qt.Key_Space)
@@ -539,7 +644,7 @@ TestCase {
         tryVerify(() => open(core, "asset.get").length === 1, 2000, "read again")
         answerGets(core, Shapes.tool(Shapes.assetGetResult("p", "hero")))
         tryVerify(() => panel.takeStack.round === 3, 2000, "the takes show")
-        compare(walk.report(panel), [])
+        compare(walk.report(panel, stackButtons), [])
     }
 
     function test_hostile_names_are_plain_text() { // spec: APP-156, ARCH-060
@@ -556,7 +661,10 @@ TestCase {
         const long = "x".repeat(2000)
         const rtl = "abc\u202Egnp.exe"
         const all = [Shapes.assetSummary("p", markup, {last_change: {to: "draft", by: "<i>agent</i>", utc: "2026-12-01T00:00:00Z"}}),
-                     Shapes.assetSummary("p", long), Shapes.assetSummary("p", rtl)]
+                     Shapes.assetSummary("p", long), Shapes.assetSummary("p", rtl),
+                     // Strings the core passes on, with a direction override in each.
+                     Shapes.assetSummary("p", "dir", {status: "in‮review", approved_version: "1.0‮",
+                                                      last_change: {to: "draft", by: "agent‮x", utc: "2026-12-01T00:00:00Z"}})]
         const panel = makePanel(core)
         loadPanel(core, panel, all)
         const tile = i => { panel.grid.positionViewAtIndex(i, GridView.Contain); return panel.grid.itemAtIndex(i) }
@@ -577,7 +685,23 @@ TestCase {
         panel.grid.hoveredIndex = rowById(markup)
         const tip = panel.grid.tooltip
         verify(tip.text.indexOf(markup) === 0 && tip.text.indexOf("<i>agent</i>") > 0, tip.text)
-        compare(tip.contentItem.textFormat, Text.PlainText)
+        for (const line of tipLines(tip))
+            compare(line.textFormat, Text.PlainText)
+        // The status, the version and `by` are shown as the name is, in the tile, its description
+        // and quick look.
+        const dirRow = rowById("dir")
+        const dir = tile(dirRow)
+        verify(dir.Accessible.description.indexOf("⟨U+202E⟩") > 0 && dir.Accessible.description.indexOf("‮") < 0,
+               "the description: " + dir.Accessible.description)
+        const badge = find(dir, "statusBadge")
+        verify(badge.text.indexOf("⟨U+202E⟩") > 0 && badge.text.indexOf("‮") < 0, "the status: " + badge.text)
+        verify(dir.Accessible.name.indexOf("‮") < 0, "the tile's name: " + dir.Accessible.name)
+        focusGrid(panel)
+        panel.grid.selectRow(dirRow, "only")
+        keyPress(Qt.Key_Space)
+        const qlName = find(panel.quickLook, "quickLookName").text
+        keyRelease(Qt.Key_Space)
+        verify(qlName.indexOf("‮") < 0 && qlName.indexOf("⟨U+202E⟩") > 0, "quick look: " + qlName)
         // A filter value as a chip.
         panel.setFilter({field: "tags", value: "<u>tag</u>"}, false)
         const chip = find(panel.toolbar, "filterChip_tags")
@@ -594,6 +718,11 @@ TestCase {
         compare(state.text, "Reading the assets…")
         // Empty.
         answerQueries(core, [])
+        tryVerify(() => state.text === "Nothing here yet.", 2000, state.text)
+        // Empty while the core is away: it may be out of date, and says so.
+        core.connection = "reconnecting"
+        tryVerify(() => state.text === "Nothing here yet. Not connected to the core, so this may be out of date.", 2000, state.text)
+        core.connection = "ready"
         tryVerify(() => state.text === "Nothing here yet.", 2000, state.text)
         // A failed read with nothing to show, and Try again.
         panel.setFilter({field: "status", value: "approved"}, false)
@@ -748,31 +877,508 @@ TestCase {
                      Shapes.assetSummary("p", "a2", {rating: 3, label: "red"})]
         const panel = makePanel(core)
         loadPanel(core, panel, all)
-        compare(walk.report(panel), [])
+        compare(walk.report(panel, stackButtons), [])
         verify(walk.interactiveCount(panel) >= 5, "the field, the sort, the slider, the grid and the tiles: "
                + walk.interactiveCount(panel))
         const tile = panel.grid.itemAtIndex(1)
         compare(tile.Accessible.role, Accessible.Row)
         verify(tile.Accessible.name.indexOf("hero, draft") === 0, tile.Accessible.name)
         compare(panel.grid.Accessible.role, Accessible.List)
-        // With the stack open and a filter chip.
+        // The stack button: a button to a screen reader, named for what it does, pressable.
+        const button = find(tile, "stackButton")
+        const a = LilShim.accessibleOf(button)
+        compare(a.role, Accessible.Button)
+        compare(a.name, "Show the takes")
+        verify(a.actions.some(n => n.replace(/\s/g, "") === "Press"), "pressable: " + JSON.stringify(a.actions))
+        // With a filter chip, then the stack open (a filter starts the list afresh, closing it).
+        panel.setFilter({field: "status", value: "draft"}, false)
+        loadPanel(core, panel, all)
         focusGrid(panel)
         panel.grid.selectRow(1, "only")
         keyClick(Qt.Key_Return)
         tryVerify(() => open(core, "asset.get").length === 1, 2000)
         answerGets(core, Shapes.tool(Shapes.assetGetResult("p", "hero")))
         tryVerify(() => panel.takeStack.round === 3, 2000)
-        panel.setFilter({field: "status", value: "draft"}, false)
-        wait(50)
-        answerQueries(core, all)
-        compare(walk.report(panel), [])
+        verify(panel.takeStack.open && panel.takeStack.visible && find(panel.toolbar, "filterChip_status"), "the stack is open, with the chip")
+        compare(LilShim.accessibleOf(find(panel.grid.itemAtIndex(1), "stackButton")).name, "Hide the takes")
+        compare(walk.report(panel, stackButtons), [])
         // Quick look.
-        loadPanel(core, panel, all)
+        keyClick(Qt.Key_Escape)
         panel.grid.selectRow(0, "only")
         focusGrid(panel)
         keyPress(Qt.Key_Space)
         verify(panel.quickLook.open)
-        compare(walk.report(panel), [])
+        compare(walk.report(panel, stackButtons), [])
         keyRelease(Qt.Key_Space)
+    }
+
+    // ---- fix round 1 --------------------------------------------------------------------------
+
+    function test_the_tooltip_has_a_size_and_three_lines() { // spec: APP-147, APP-156
+        const core = makeCore()
+        const s = (id, over) => Shapes.assetSummary("p", id, over)
+        const all = [s("approved", {status: "approved", approved_version: "1.4.0",
+                                    last_change: {to: "approved", by: "agent", utc: "2026-12-01T00:00:00Z"}}),
+                     s("long", {last_change: {to: "draft", by: "y".repeat(2000), utc: "2026-12-01T00:00:00Z"}})]
+        for (const a of plain(40))
+            all.push(a)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const g = panel.grid
+        const tip = g.tooltip
+        const inPanel = () => {
+            const p = tip.background.mapToItem(panel, 0, 0)
+            return p.x >= -0.5 && p.y >= -0.5 && p.x + tip.background.width <= panel.width + 0.5
+                   && p.y + tip.background.height <= panel.height + 0.5
+        }
+        g.hoveredIndex = panel.assets.rowOf(ref("approved"))
+        tryVerify(() => tip.opened, 3000, "the tooltip opens")
+        verify(tip.width > 0 && tip.height > 0, "a size: " + tip.width + " x " + tip.height)
+        verify(tip.background.width > 0 && tip.background.height > 0, "its frame")
+        verify(inPanel(), "inside the panel")
+        compare(tipLines(tip).map(t => t.text), ["approved", "approved · version 1.4.0", "Status set by agent"])
+        verify(tipLines(tip).every(t => t.visible && t.height > 0 && !t.truncated), "three lines drawn, nothing cut")
+        // A long `by` is cut inside a bounded width.
+        g.hoveredIndex = panel.assets.rowOf(ref("long"))
+        tryVerify(() => tip.opened && tip.text.indexOf("yyy") > 0, 3000, "the long one's tooltip")
+        verify(tip.width > 0 && tip.width <= 360, "bounded: " + tip.width)
+        const by = tipLines(tip)[2]
+        verify(by.truncated && by.width <= tip.width, "elided: " + by.width + " of " + by.implicitWidth)
+        verify(inPanel(), "inside the panel")
+        // A tile on the last row in view: still inside the panel.
+        const last = rowsInView(g)[1]
+        g.hoveredIndex = last
+        tryVerify(() => tip.opened && tip.text.indexOf(all[last].asset_id) === 0, 3000, "the last row's tooltip")
+        verify(inPanel(), "inside the panel at the bottom")
+    }
+
+    function test_the_tooltip_follows_its_row() { // spec: APP-147
+        const core = makeCore()
+        const all = plain(12)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const g = panel.grid
+        const tip = g.tooltip
+        g.hoveredIndex = 3
+        tryVerify(() => tip.opened, 3000)
+        verify(tip.text.indexOf("\ndraft") > 0, tip.text)
+        // The row read again: the tooltip says so.
+        core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: all[3].asset_id, change: "status"})
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "re-read")
+        answerGets(core, Shapes.tool(Shapes.assetDetail(Shapes.assetSummary("p", all[3].asset_id, {status: "approved"}))))
+        tryVerify(() => tip.text.indexOf("\napproved") > 0, 2000, tip.text)
+        // A row removed: no tooltip is kept on a row number.
+        core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: all[1].asset_id, change: "trashed"})
+        tryVerify(() => g.count === 11, 2000, "removed")
+        tryVerify(() => g.hoveredIndex === -1 || tip.text.indexOf(g.refAt(g.hoveredIndex).split("/").pop()) === 0, 2000,
+                  "the tooltip is its row's or none: " + tip.text)
+        verify(tip.text.indexOf(all[4].asset_id) < 0, "not the row that moved up: " + tip.text)
+    }
+
+    function test_a_wide_stack_scrolls_its_takes_inside_the_grid_data() {
+        return [{tag: "9 takes at 160 px", takes: 9, px: 160}, {tag: "3 takes at 512 px", takes: 3, px: 512}]
+    }
+
+    function test_a_wide_stack_scrolls_its_takes_inside_the_grid(data) { // spec: APP-147, APP-163, APP-142
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "hero", {runs_waiting: 1})].concat(plain(3))
+        const panel = makePanel(core)
+        panel.tilePx = data.px
+        loadPanel(core, panel, all)
+        const g = panel.grid
+        const stack = panel.takeStack
+        focusGrid(panel)
+        keyClick(Qt.Key_Right)
+        keyClick(Qt.Key_Return)
+        compare(g.expandedRef, ref("hero"))
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "read")
+        answerGets(core, detailWithRuns("hero", [["open", "2026-12-01T09:00:00Z", data.takes]]))
+        tryVerify(() => stack.round === 3 && stack.takeCount === data.takes, 2000, "the round's " + data.takes + " takes")
+        waitForRendering(g)
+        verify(stack.width <= g.width + 0.5, "the stack (" + stack.width + ") is no wider than the grid (" + g.width + ")")
+        verify(inGrid(panel, stack), "the stack is inside the grid")
+        verify(inGrid(panel, stack.currentItem), "take 1 is in view")
+        for (let i = 2; i <= data.takes; ++i) {
+            keyClick(Qt.Key_Right)
+            compare(stack.currentTake, i)
+            tryVerify(() => inGrid(panel, stack.currentItem), 1000, "take " + i + " is in view")
+        }
+        verify(inGrid(panel, find(stack, "roundLabel")), "the round label stays")
+        for (let i = 1; i < data.takes; ++i)
+            keyClick(Qt.Key_Left)
+        compare(stack.currentTake, 1)
+        tryVerify(() => inGrid(panel, stack.currentItem), 1000, "take 1 is in view again")
+        // The wheel scrolls the takes; the last one, in view, takes a click.
+        const flick = find(stack, "takeFlick")
+        verify(flick, "the takes scroll")
+        verify(!inGrid(panel, stack.itemForTake(data.takes)), "the last take starts out of view")
+        // A drag scrolls them too, and leaves the stack open.
+        const x0 = flick.contentX
+        mouseDrag(flick, flick.width * 0.6, flick.height / 2, -flick.width * 0.4, 0)
+        tryVerify(() => flick.contentX > x0 + 20, 2000, "dragged: " + flick.contentX)
+        compare(g.expandedRef, ref("hero"))
+        flick.contentX = 0
+        for (let n = 0; n < 60 && !inGrid(panel, stack.itemForTake(data.takes)); ++n) {
+            mouseWheel(flick, flick.width / 2, flick.height / 2, 0, -120)
+            wait(30)
+        }
+        const last = stack.itemForTake(data.takes)
+        verify(inGrid(panel, last), "the wheel brings the last take into view")
+        mouseClick(last, last.width / 2, 20)
+        compare(stack.currentTake, data.takes)
+        compare(g.expandedRef, ref("hero"), "a click on a take keeps the stack open")
+    }
+
+    function test_a_size_change_keeps_the_current_tile_and_the_stack_in_place() { // spec: APP-147, APP-038
+        const core = makeCore()
+        const all = plain(120)
+        all[60] = Shapes.assetSummary("p", "a0060", {runs_waiting: 1})
+        const panel = makePanel(core)
+        panel.tilePx = 96
+        loadPanel(core, panel, all)
+        const g = panel.grid
+        const stack = panel.takeStack
+        focusGrid(panel)
+        g.selectRow(60, "only")
+        keyClick(Qt.Key_Return)
+        compare(g.expandedRef, ref("a0060"))
+        verify(find(stack, "stackState").text.indexOf("Reading the takes") === 0, "its read is out")
+        for (const px of [160, 256, 512]) {
+            panel.tilePx = px
+            tryVerify(() => {
+                const t = g.itemAtIndex(60)
+                return !!t && t.y >= g.contentY - 0.5 && t.y + t.height <= g.contentY + g.height + 0.5
+                       && Math.abs(stack.y - t.y) < 0.5 && stack.x <= t.x + 0.5
+                       && stack.x + stack.width >= Math.min(t.x + t.width, g.width) - 0.5
+            }, 2000, "at " + px + " px the current tile is in view and the stack on it")
+        }
+    }
+
+    function test_show_asset_closes_the_stack_and_quick_look_shows_that_asset() { // spec: APP-147, APP-143, APP-145
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "hero", {runs_waiting: 1}),
+                     Shapes.assetSummary("p", "other", {status: "candidate"}), Shapes.assetSummary("p", "a0002")]
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const g = panel.grid
+        focusGrid(panel)
+        keyClick(Qt.Key_Right)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => open(core, "asset.get").length === 1, 2000)
+        answerGets(core, Shapes.tool(Shapes.assetGetResult("p", "hero")))
+        tryVerify(() => panel.takeStack.round === 3, 2000)
+        // The Inspector's links or Home: another asset becomes current, and the stack closes.
+        panel.showAsset(ref("other"), false)
+        compare(g.currentRef, ref("other"))
+        compare(g.expandedRef, "", "the stack is the current tile's or none")
+        keyPress(Qt.Key_Space)
+        compare(panel.quickLook.row.asset_id, "other")
+        compare(panel.quickLook.path, all[1].display.path, "its own picture")
+        compare(panel.quickLook.status, "candidate")
+        compare(panel.quickLook.version, "")
+        keyRelease(Qt.Key_Space)
+        // Anything that makes another tile current (here what Ctrl+arrow does) closes it too.
+        g.selectRow(0, "only")
+        keyClick(Qt.Key_Return)
+        compare(g.expandedRef, ref("hero"))
+        g.setCurrent(1)
+        compare(g.expandedRef, "")
+    }
+
+    function test_quick_look_and_the_stack_use_only_their_own_assets_detail() { // spec: APP-147, APP-143
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "hero", {runs_waiting: 1}),
+                     Shapes.assetSummary("p", "other", {status: "candidate"})]
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const g = panel.grid
+        const stack = panel.takeStack
+        focusGrid(panel)
+        // The stack: the detail driven to another asset with a round of its own.
+        keyClick(Qt.Key_Right)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => open(core, "asset.get").length === 1, 2000)
+        answerGets(core, Shapes.tool(Shapes.assetGetResult("p", "hero")))
+        tryVerify(() => stack.round === 3, 2000)
+        panel.detail.assetRef = ref("other")
+        tryVerify(() => open(core, "asset.get").some(c => c.args.asset_id === "other"), 3000, "the other asset is read")
+        answerGets(core, detailWithRuns("other", [["open", "2026-12-01T09:00:00Z", 5]]))
+        wait(100)
+        compare(stack.takeCount, 0, "no take of another asset")
+        compare(find(stack, "stackState").text, "Reading the takes…")
+        keyClick(Qt.Key_Escape)
+    }
+
+    function test_quick_look_uses_only_its_own_assets_detail() { // spec: APP-143, APP-147
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "hero", {runs_waiting: 1}),
+                     Shapes.assetSummary("p", "other", {status: "candidate"})]
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.selectRow(1, "only")
+        keyPress(Qt.Key_Space)
+        compare(panel.quickLook.row.asset_id, "other")
+        panel.detail.assetRef = ref("hero")
+        tryVerify(() => open(core, "asset.get").some(c => c.args.asset_id === "hero"), 3000, "hero is read")
+        answerGets(core, Shapes.tool(Shapes.assetGetResult("p", "hero", {approved_version: "9.9.9", status: "approved"})))
+        wait(100)
+        compare(panel.quickLook.path, all[1].display.path, "other's picture")
+        compare(panel.quickLook.status, "candidate")
+        compare(panel.quickLook.version, "")
+        verify(find(panel.quickLook, "quickLookName").text.indexOf("9.9.9") < 0, find(panel.quickLook, "quickLookName").text)
+        keyRelease(Qt.Key_Space)
+    }
+
+    function test_a_range_keeps_the_rows_it_had() { // spec: APP-145, APP-156
+        const core = makeCore()
+        const all = plain(600)
+        const panel = makePanel(core)
+        loadAll(core, panel, all)
+        const g = panel.grid
+        const sel = panel.selection
+        focusGrid(panel)
+        g.selectRow(0, "only")
+        g.selectRow(499, "range")
+        compare(sel.refs.length, 500)
+        compare(sel.rows.length, 500)
+        const before = sel.rows.slice()
+        keyClick(Qt.Key_Right, Qt.ShiftModifier)
+        compare(sel.refs.length, 501)
+        compare(sel.rows.length, 501)
+        let same = 0
+        for (let i = 0; i < 500; ++i)
+            if (sel.rows[i] === before[i])
+                ++same
+        compare(same, 500, "the rows still selected are the same maps")
+        compare(sel.rows[500].asset_id, all[500].asset_id)
+        // A selected row read again: at the next write, that entry alone is new, with the new value.
+        const kept = sel.rows.slice()
+        core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: all[3].asset_id, change: "status"})
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "re-read")
+        answerGets(core, Shapes.tool(Shapes.assetDetail(Shapes.assetSummary("p", all[3].asset_id, {status: "approved"}))))
+        tryVerify(() => panel.assets.get(3).status === "approved", 2000)
+        keyClick(Qt.Key_Right, Qt.ShiftModifier)
+        compare(sel.rows.length, 502)
+        verify(sel.rows[3] !== kept[3], "the changed row is a new map")
+        compare(sel.rows[3].status, "approved")
+        let others = 0
+        for (let i = 0; i < 501; ++i)
+            if (i !== 3 && sel.rows[i] === kept[i])
+                ++others
+        compare(others, 500, "the others are kept")
+    }
+
+    function test_a_range_keeps_the_browsers_order() { // spec: APP-145, APP-156
+        const core = makeCore()
+        const all = plain(40)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const g = panel.grid
+        const sel = panel.selection
+        const check = (rowsWanted, why) => {
+            compare(sel.refs, rowsWanted.map(i => ref(all[i].asset_id)), why)
+            compare(sel.rows.map(r => r.ref), sel.refs, why + ": rows in refs order")
+        }
+        g.selectRow(10, "only")
+        g.selectRow(15, "range")
+        check([10, 11, 12, 13, 14, 15], "grown")
+        g.selectRow(12, "range")
+        check([10, 11, 12], "shrunk")
+        g.selectRow(7, "range")
+        check([7, 8, 9, 10], "across its start")
+        g.selectRow(4, "range")
+        check([4, 5, 6, 7, 8, 9, 10], "grown at the start")
+        g.selectRow(13, "range")
+        check([10, 11, 12, 13], "across its start again")
+        g.selectRow(20, "toggle")
+        g.selectRow(2, "toggle")
+        check([2, 10, 11, 12, 13, 20], "Ctrl adds in place")
+        g.selectRow(11, "toggle")
+        check([2, 10, 12, 13, 20], "and takes out")
+        g.selectRow(5, "range")
+        check([5, 6, 7, 8, 9, 10, 11], "a range from the last anchor replaces it")
+    }
+
+    function test_search_reaches_the_query() { // spec: APP-157
+        const core = makeCore()
+        const panel = makePanel(core)
+        loadPanel(core, panel, plain(5))
+        const queries = () => core.calls.filter(c => c.name === "assets.query" && c.args.limit !== 1)
+        const n = queries().length
+        panel.toolbar.searchField.forceActiveFocus()
+        for (const ch of "crane")
+            keyClick(ch)
+        tryVerify(() => queries().length > n && queries()[queries().length - 1].args.text === "crane", 3000,
+                  "the search is asked as `text`")
+    }
+
+    function test_each_sort_reaches_the_query() { // spec: APP-157
+        const core = makeCore()
+        const panel = makePanel(core)
+        loadPanel(core, panel, plain(5))
+        const queries = () => core.calls.filter(c => c.name === "assets.query" && c.args.limit !== 1)
+        const sorts = panel.toolbar.sorts
+        for (let i = sorts.length - 1; i >= 0; --i) {
+            panel.toolbar.sortBox.activated(i)
+            tryVerify(() => {
+                const asked = queries()[queries().length - 1].args.sort
+                return !!asked && asked.field === sorts[i].sort.field && asked.dir === sorts[i].sort.dir
+            }, 2000, sorts[i].text + " is asked as `sort`: " + JSON.stringify(queries()[queries().length - 1].args.sort))
+            answerQueries(core, plain(5))
+        }
+    }
+
+    function test_the_slider_sets_the_tile_size() { // spec: APP-038, APP-157
+        const core = makeCore()
+        const all = plain(30)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        compare(panel.tilePx, 160)
+        const from = core.calls.length
+        panel.toolbar.sizeSlider.forceActiveFocus()
+        keyClick(Qt.Key_Right)
+        compare(panel.tilePx, 256)
+        compare(panel.grid.tilePx, 256)
+        tryVerify(() => thumbAsks(core, from).some(c => c.args.tier === 256
+                                                    && c.args.items.some(i => i.path === all[0].display.path)), 2000,
+                  "the thumbnails are asked at the new size")
+    }
+
+    function test_the_view_tells_the_rows_in_view_as_it_scrolls() { // spec: APP-138, APP-038
+        const core = makeCore()
+        const all = plain(600)
+        const panel = makePanel(core)
+        loadAll(core, panel, all)
+        const g = panel.grid
+        const from = core.calls.length
+        g.positionViewAtIndex(300, GridView.Beginning)
+        const [first, last] = rowsInView(g)
+        verify(first > 200, "scrolled: " + first)
+        const asked = row => thumbAsks(core, from).some(c => c.args.tier === 160
+                                                         && c.args.items.some(i => i.path === all[row].display.path))
+        tryVerify(() => asked(first) && asked(last), 2000, "the rows in view ask their thumbnails: " + first + " to " + last)
+        verify(!asked(0), "not the rows out of view")
+    }
+
+    function test_the_view_tells_the_rows_in_view_after_a_size_change() { // spec: APP-138, APP-038
+        const core = makeCore()
+        const all = plain(60)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const g = panel.grid
+        const from = core.calls.length
+        panel.tilePx = 256
+        const asked = row => thumbAsks(core, from).some(c => c.args.tier === 256
+                                                         && c.args.items.some(i => i.path === all[row].display.path))
+        tryVerify(() => { const [first, last] = rowsInView(g); return asked(first) && asked(last) }, 2000,
+                  "the rows in view at 256 px ask their thumbnails at 256")
+    }
+
+    function test_the_stack_shows_the_latest_open_round() { // spec: APP-147, APP-163
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "hero", {runs_waiting: 2})]
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        keyClick(Qt.Key_Right)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => open(core, "asset.get").length === 1, 2000)
+        // Rounds 3 and 4 open, round 5 signed off since.
+        answerGets(core, detailWithRuns("hero", [["open", "2026-12-01T09:00:00Z", 2], ["open", "2026-12-02T09:00:00Z", 4],
+                                                 ["selected", "2026-12-03T09:00:00Z", 1]]))
+        tryVerify(() => panel.takeStack.round > 0, 2000)
+        compare(panel.takeStack.round, 4, "the latest open round, not the latest")
+        compare(panel.takeStack.takes.map(t => t.take), [1, 2, 3, 4])
+        compare(panel.takeStack.currentRunId, "r_20261202_0900")
+    }
+
+    function test_escape_with_no_stack_open_is_not_taken() { // spec: APP-156, APP-147
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "hero", {runs_waiting: 1}), Shapes.assetSummary("p", "a0001")]
+        const panel = makePanel(core)
+        const host = panel.Window.window
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        keyClick(Qt.Key_Right)
+        host.keysSeen = []
+        keyClick(Qt.Key_Escape)
+        compare(host.keysSeen, [Qt.Key_Escape], "Escape reaches what is above the grid")
+        keyClick(Qt.Key_Return)
+        compare(panel.grid.expandedRef, ref("hero"))
+        host.keysSeen = []
+        keyClick(Qt.Key_Escape)
+        compare(host.keysSeen, [], "with a stack open the grid takes it")
+        compare(panel.grid.expandedRef, "")
+    }
+
+    function test_return_on_a_tile_with_no_round_is_not_taken() { // spec: APP-156, APP-147
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "a0000"), Shapes.assetSummary("p", "hero", {runs_waiting: 1})]
+        const panel = makePanel(core)
+        const host = panel.Window.window
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        keyClick(Qt.Key_Right)
+        host.keysSeen = []
+        keyClick(Qt.Key_Return)
+        keyClick(Qt.Key_Enter)
+        compare(host.keysSeen, [Qt.Key_Return, Qt.Key_Enter], "Return and Enter reach what is above the grid")
+        compare(panel.grid.expandedRef, "")
+        keyClick(Qt.Key_Right)
+        host.keysSeen = []
+        keyClick(Qt.Key_Return)
+        compare(host.keysSeen, [], "on a tile with a round the grid takes it")
+        compare(panel.grid.expandedRef, ref("hero"))
+    }
+
+    function test_alt_with_a_move_key_is_not_taken() { // spec: APP-156
+        const core = makeCore()
+        const panel = makePanel(core)
+        const host = panel.Window.window
+        loadPanel(core, panel, plain(12))
+        focusGrid(panel)
+        keyClick(Qt.Key_Right)
+        compare(panel.grid.currentIndex, 0)
+        host.keysSeen = []
+        for (const k of [Qt.Key_Right, Qt.Key_Down, Qt.Key_End, Qt.Key_PageDown])
+            keyClick(k, Qt.AltModifier)
+        compare(host.keysSeen.filter(k => k !== Qt.Key_Alt), [Qt.Key_Right, Qt.Key_Down, Qt.Key_End, Qt.Key_PageDown],
+                "Alt and a move key aren't the grid's")
+        compare(panel.grid.currentIndex, 0)
+    }
+
+    function test_hiding_the_panel_closes_the_stack() { // spec: APP-147, APP-138
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "hero", {runs_waiting: 1})]
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        keyClick(Qt.Key_Right)
+        keyClick(Qt.Key_Return)
+        verify(panel.detail.active)
+        panel.visible = false
+        compare(panel.grid.expandedRef, "")
+        verify(!panel.detail.active, "a hidden panel follows no asset")
+        compare(core.subscribed.filter(t => t.startsWith("asset:")), [])
+        panel.visible = true
+    }
+
+    function test_a_source_change_rewrites_the_selection() { // spec: APP-145, APP-157
+        const core = makeCore()
+        const panel = makePanel(core)
+        loadPanel(core, panel, plain(5))
+        const sel = panel.selection
+        const other = ws + "q/elsewhere"
+        panel.showAsset(other, false)
+        compare(sel.active, other)
+        compare(sel.source, "project:p")
+        let told = 0
+        sel.selectionChanged.connect(() => ++told)
+        core.project = "q"
+        tryVerify(() => sel.source === "project:q", 2000, "the source written")
+        compare(sel.active, "", "the asset shown the unlisted way isn't active any more")
+        compare(sel.refs, [])
+        verify(told > 0, "and told")
     }
 }

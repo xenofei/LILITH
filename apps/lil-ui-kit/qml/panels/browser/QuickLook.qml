@@ -6,7 +6,8 @@
 // at Quality (the default; `loupe` is the Settings entry browser.json will keep), the smallest of
 // the fixed large sizes, 1024, 2048 and 4096, that covers the panel at the screen's scale; at Speed,
 // the 512 tier scaled. The asset is read through the panel's one AssetDetail (APP-147), which
-// follows it only while quick look shows; until that read is in, the list's row says what it shows.
+// follows it only while quick look shows; until that read is in, and whenever the detail follows
+// another asset (`detail.assetRef`, by asset), the list's row says what it shows.
 // An Inbox item shows from its row alone (it is no asset). A failed read says so, with "Try again"
 // (AssetDetail.reload()). Names are plain text, through Core.shownText.
 import QtQuick
@@ -24,18 +25,20 @@ Rectangle {
     property string loupe: "quality"
 
     readonly property bool open: !!row
-    readonly property var summary: detail && detail.loaded && !detail.gone && detail.summary ? detail.summary : null
+    // The detail follows the item shown (whatever version its ref names).
+    readonly property bool detailIsMine: !!detail && !!row && String(detail.assetRef).replace(/@.*$/, "") === String(row.ref).replace(/@.*$/, "")
+    readonly property var summary: detailIsMine && detail.loaded && !detail.gone && detail.summary ? detail.summary : null
     readonly property string path: summary && summary.display ? String(summary.display.path || "")
                                   : row ? row.display_path : ""
     readonly property string shownName: !row ? "" : Core.shownText(row.name !== "" ? row.name : row.asset_id, 200)
-    readonly property string status: summary ? String(summary.status || "") : row ? row.status : ""
-    readonly property string version: summary ? String(summary.approved_version || "") : row ? row.approved_version : ""
+    readonly property string status: Core.shownText(summary ? String(summary.status || "") : row ? row.status : "", 60)
+    readonly property string version: Core.shownText(summary ? String(summary.approved_version || "") : row ? row.approved_version : "", 40)
     // The large size asked for at Quality: the smallest that covers the panel.
     readonly property int largePx: {
         const need = Math.max(width, height) * Screen.devicePixelRatio
         return need <= 1024 ? 1024 : need <= 2048 ? 2048 : 4096
     }
-    readonly property bool failed: !!detail && !!detail.error && !detail.loaded
+    readonly property bool failed: detailIsMine && !!detail.error && !detail.loaded
 
     visible: open
     color: Theme.bg

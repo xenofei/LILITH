@@ -76,7 +76,8 @@ Item {
 
     // What is shown, as shown.
     readonly property string shownName: Core.shownText(name !== "" ? name : asset_id, 200)
-    readonly property string shownStatus: status.replace(/_/g, " ")
+    readonly property string shownStatus: Core.shownText(status.replace(/_/g, " "), 60)
+    readonly property string shownVersion: Core.shownText(approved_version, 40)
     readonly property bool stale: status === "stale"
     readonly property bool blocked: status === "blocked"
     // The counters and the marks it shows: [{id (the item's objectName), text, name, kind or tone}].
@@ -102,11 +103,6 @@ Item {
             m.push({id: "markBlocked", text: "⊘", name: "blocked", tone: Theme.danger})
         if (needs_repair)
             m.push({id: "markRepair", text: "!", name: "needs repair", tone: Theme.danger})
-        // Opens and closes the stack of the latest round's takes; the grid takes the click (and
-        // Return), so the grid stays one tab stop.
-        if (runs_waiting > 0)
-            m.push({id: "stackButton", text: expanded ? "▼" : "▶", name: expanded ? "Hide the takes" : "Show the takes",
-                    tone: Theme.accent})
         return m
     }
     // The name and the badges are drawn (the first-page bench waits for this on every tile in view).
@@ -116,8 +112,9 @@ Item {
     function stackButtonRect() {
         let b = null
         for (let i = 0; i < marksRow.children.length; ++i) {
-            if (marksRow.children[i].objectName === "stackButton")
-                b = marksRow.children[i]
+            const c = marksRow.children[i]
+            if (c.item && c.item.objectName === "stackButton")
+                b = c.item
         }
         if (!b || !b.visible)
             return null
@@ -132,9 +129,9 @@ Item {
     Accessible.role: Accessible.Row
     Accessible.name: untrusted ? shownName + ", untrusted Inbox item"
                                : shownName + ", " + shownStatus
-                                 + (approved_version !== "" ? ", version " + approved_version : "")
+                                 + (approved_version !== "" ? ", version " + shownVersion : "")
                                  + (deprecated ? ", deprecated" : "")
-    Accessible.description: last_change_by !== "" ? "Status set by " + last_change_by : ""
+    Accessible.description: last_change_by !== "" ? "Status set by " + Core.shownText(last_change_by, 80) : ""
     Accessible.selected: selected
 
     // A click selects (Ctrl adds or removes, Shift selects a range); on the stack button it opens or
@@ -201,8 +198,8 @@ Item {
             active: tile.approved_version !== "" && !tile.untrusted
             sourceComponent: LBadge {
                 objectName: "versionBadge"
-                text: "v" + tile.approved_version
-                name: "version " + tile.approved_version
+                text: "v" + tile.shownVersion
+                name: "version " + tile.shownVersion
                 kind: "ok"
             }
         }
@@ -222,6 +219,23 @@ Item {
                     glyph: modelData.text
                     name: modelData.name
                     tone: modelData.tone
+                }
+            }
+            // Opens and closes the stack of the latest round's takes: a button to a screen reader
+            // (its press action does it), not a tab stop: the grid takes the click and Return, so
+            // it stays one tab stop.
+            Loader {
+                active: tile.runs_waiting > 0
+                sourceComponent: TileMark {
+                    objectName: "stackButton"
+                    glyph: tile.expanded ? "▼" : "▶"
+                    name: tile.expanded ? "Hide the takes" : "Show the takes"
+                    tone: Theme.accent
+                    Accessible.role: Accessible.Button
+                    Accessible.onPressAction: {
+                        if (tile.grid)
+                            tile.grid.toggleStack(tile.index)
+                    }
                 }
             }
         }

@@ -6,21 +6,25 @@
 //
 // Reads start when the panel is first shown (P4c-R18: `shown` latches then), never before: until
 // then its AssetListModel has no core, so nothing is asked and no topic is followed; its AssetDetail
-// is active only while a stack is open or quick look shows, so a panel not in use holds no `asset:`
-// subscription. The list follows the core's events itself (P4c-R15).
+// is active only while a stack is open or quick look shows, and the panel is visible, so a panel
+// not in use holds no `asset:` subscription. Hidden, it lets quick look go and closes the stack.
+// The list follows the core's events itself (P4c-R15).
 //
 // States, in words: loading ("Reading the assets…"), empty ("Nothing here yet.", or with filters
-// "Nothing here matches the filters."), a read that failed with nothing to show (the core's message,
-// and "Try again"), and stale rows (a line over the grid). With no workspace or no project it says
-// so.
+// "Nothing here matches the filters.", each saying it may be out of date while the core isn't
+// connected), a read that failed with nothing to show (the core's message, and "Try again"), and
+// stale rows (a line over the grid). With no workspace or no project it says so.
 //
 // Keys: the panel's root is a ScopeKeys (P4c-R16, scope "browser_review"), so the browser and Review
 // scope's keys reach it only through the focus chain, never while the search field has the focus.
-// This task handles `view.quick_look` (Space held: QuickLook shows the active item, and closes on
-// `released`); Task 16 adds the others to `onAction`. The grid's own keys are AssetGrid's.
+// This task handles `view.quick_look` (Space held: QuickLook shows the active item, follows the
+// selection while held, and closes on `released`); Task 16 adds the others to `onAction`. The
+// grid's own keys are AssetGrid's.
 //
 // Selection: the panel writes the shell's Selection (`refs` in the list's order, `rows`, `active`,
-// `source`, then `selectionChanged()`) whenever the grid's selection changes. Open requests reach it
+// `source`, then `selectionChanged()`) whenever the grid's selection changes, and when the source
+// changes. `rows` are the grid's kept maps (AssetGrid.selectedRows), read again only for rows the
+// model says changed. Open requests reach it
 // through the shell's `openPanelOn` (`content[method](arg, focus)`):
 //   showAsset(ref, focus)     selects the asset and scrolls it into view when the source lists it;
 //                             otherwise sets Selection.active (the Inspector shows it) and leaves
@@ -104,6 +108,12 @@ ScopeKeys {
         if (name === "view.quick_look")
             quickLookRef = ""
     }
+    onVisibleChanged: {
+        if (!visible) {
+            quickLookRef = ""
+            grid.closeStack()
+        }
+    }
 
     // ---- open requests ------------------------------------------------------------------------
 
@@ -135,6 +145,7 @@ ScopeKeys {
         if (!selection || ref === "")
             return
         selection.active = ref
+        selection.source = source
         selection.selectionChanged()
     }
 
@@ -186,18 +197,32 @@ ScopeKeys {
     function writeSelection() {
         if (!selection)
             return
-        const refs = grid.selectedRefs()
+        const all = grid.selectedRefs()
+        const maps = grid.selectedRows()
+        // A ref no longer listed (between a removal and the grid's pruning) is left out.
+        const refs = []
+        const rows = []
+        for (let i = 0; i < all.length; ++i) {
+            if (maps[i]) {
+                refs.push(all[i])
+                rows.push(maps[i])
+            }
+        }
         selection.refs = refs
-        selection.rows = refs.map(r => assets.get(assets.rowOf(r)))
+        selection.rows = rows
         selection.active = grid.currentRef !== "" && grid.isSelected(grid.currentRef) ? grid.currentRef
                          : refs.length > 0 ? refs[0] : ""
         selection.source = source
         selection.selectionChanged()
+        // Quick look shows the selected item while Space is held.
+        if (quickLookRef !== "")
+            showQuickLook()
     }
 
     onSourceChanged: {
         grid.startFresh()
         quickLookRef = ""
+        writeSelection()
     }
     onFiltersChanged: quickLookRef = ""
 
@@ -221,7 +246,7 @@ ScopeKeys {
         core: root.shown ? root.core : null
         assetRef: grid.expandedRef !== "" ? grid.expandedRef
                 : root.quickLookRef !== "" && root.source !== "inbox" ? root.quickLookRef : ""
-        active: assetRef !== ""
+        active: assetRef !== "" && root.visible
     }
 
     Rectangle {
@@ -240,7 +265,8 @@ ScopeKeys {
         onSearchEdited: searchWait.restart()
         onSortChosen: sort => {
             grid.startFresh()
-            root.sortIndex = Math.max(0, toolbar.sorts.findIndex(s => s.sort === sort))
+            // By value: the signal hands over a copy of the toolbar's sort (a map, keys in any order).
+            root.sortIndex = Math.max(0, toolbar.sorts.findIndex(s => s.sort.field === sort.field && s.sort.dir === sort.dir))
         }
         onTileSizeChosen: px => root.tilePx = px
         onFilterRemoved: field => root.removeFilter(field)
@@ -329,7 +355,8 @@ ScopeKeys {
                     return "The assets couldn't be read: " + Core.shownText(String(assets.error.message || assets.error.code || ""), 300)
                 if (!assets.loaded)
                     return root.connected ? "Reading the assets…" : "Waiting for the core…"
-                return Object.keys(root.filters).length > 0 ? "Nothing here matches the filters." : "Nothing here yet."
+                return (Object.keys(root.filters).length > 0 ? "Nothing here matches the filters." : "Nothing here yet.")
+                       + (root.connected ? "" : " Not connected to the core, so this may be out of date.")
             }
             textFormat: Text.PlainText
             horizontalAlignment: Text.AlignHCenter

@@ -9,9 +9,15 @@
 // the latest open round is the newest run still open). The strip is the `takes` model itself, so a
 // take's thumbnail and flag follow the detail as it changes; rows of other rounds take no room.
 //
+// It is never wider than the grid (`maxWidth`): it stays one row, the round label at its left, and
+// when the takes don't fit they scroll sideways inside it (the wheel, a drag), the current take
+// kept in view as Left and Right move it. It shows the detail's takes only while the detail is
+// its own asset's (`detail.assetRef`, by asset); while the detail follows another, it is reading.
+//
 // It is a row of the grid for the accessibility walk (role Row, named "Takes of <name>, round N"),
 // so the grid stays one tab stop; each take is a static item named "Take N" with its flag. A read
-// that failed says so with "Try again" (AssetDetail.reload()).
+// that failed says so with "Try again" (AssetDetail.reload()). A click on a take says
+// `takeTapped(index)`, its place in `takes`.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -27,8 +33,14 @@ Rectangle {
     property int tilePx: 160
     property real cellWidth: tilePx + 2 * Theme.spacing
     property real cellHeight: tilePx + 60
+    // The widest it may be: the grid's width.
+    property real maxWidth: Infinity
+
+    signal takeTapped(int index)
 
     readonly property bool open: assetRef !== ""
+    // The detail follows this stack's asset (whatever version its ref names).
+    readonly property bool detailIsMine: !!detail && open && assetKey(detail.assetRef) === assetKey(assetRef)
     // The latest open round: its number (0 when the asset has none, or isn't read yet), and its
     // takes in order: [{row, take, run_id, file, flag}].
     property int round: 0
@@ -43,13 +55,19 @@ Rectangle {
     // The current take's item (objectName "take<N>"), or null.
     readonly property Item currentItem: current ? itemForTake(current.take) : null
 
-    readonly property bool ready: !!detail && detail.loaded && !detail.gone && round > 0
+    readonly property bool ready: detailIsMine && detail.loaded && !detail.gone && round > 0
     readonly property string stateText: !detail || !open ? ""
+        : !detailIsMine ? "Reading the takes…"
         : detail.error && !detail.loaded ? "The takes couldn't be read: " + Core.shownText(String(detail.error.message || detail.error.code || ""), 200)
         : !detail.loaded ? "Reading the takes…"
         : detail.gone ? "This asset is gone."
         : round === 0 ? "No round is open."
         : ""
+
+    // A ref's asset: the ref without its version.
+    function assetKey(ref) {
+        return String(ref || "").replace(/@.*$/, "")
+    }
 
     // Moves the current take by `by` (Left -1, Right +1), staying in the round.
     function move(by) {
@@ -76,9 +94,23 @@ Rectangle {
         return takes.findIndex(t => t.take === c.takeNumber)
     }
 
+    // Scrolls the takes so the current one is in view.
+    function showCurrent() {
+        const t = currentIndex >= 0 && currentIndex < takes.length ? takes[currentIndex] : null
+        const item = t ? itemForTake(t.take) : null
+        if (!item)
+            return
+        const left = strip.x + item.x - 3
+        const right = strip.x + item.x + item.width + 3
+        if (left < takeFlick.contentX)
+            takeFlick.contentX = Math.max(0, left)
+        else if (right > takeFlick.contentX + takeFlick.width)
+            takeFlick.contentX = Math.max(0, Math.min(takeFlick.contentWidth - takeFlick.width, right - takeFlick.width))
+    }
+
     // The round and its takes, read again from the detail's takes.
     function refresh() {
-        const model = detail ? detail.takes : null
+        const model = detailIsMine ? detail.takes : null
         const n = model && open ? model.rowCount() : 0
         let latest = 0
         for (let i = 0; i < n; ++i) {
@@ -104,15 +136,20 @@ Rectangle {
         currentIndex = list.length === 0 ? -1 : at >= 0 ? at : 0
         // The strip's places now, not at the next polish: itemForTake and indexAt read them.
         strip.forceLayout()
+        showCurrent()
         if (model && first >= 0)
             model.visibleRange(first, last, tilePx, Math.max(100, Math.min(400, Math.round(Screen.devicePixelRatio * 100))))
     }
 
     onAssetRefChanged: {
         currentIndex = -1
+        takeFlick.contentX = 0
         refresh()
     }
+    onDetailIsMineChanged: refresh()
     onTilePxChanged: refresh()
+    onCurrentIndexChanged: showCurrent()
+    onWidthChanged: showCurrent()
 
     Connections {
         target: root.detail
@@ -120,7 +157,7 @@ Rectangle {
     }
 
     visible: open
-    width: ready ? Math.max(cellWidth, strip.implicitWidth + 2 * Theme.spacing) : Math.max(cellWidth, 260)
+    width: Math.min(maxWidth, ready ? takeFlick.x + takeFlick.contentWidth + Theme.spacing - 3 : Math.max(cellWidth, 260))
     height: cellHeight
     radius: Theme.radius
     color: Theme.surface
@@ -132,99 +169,136 @@ Rectangle {
     Accessible.name: "Takes of " + shownName + (round > 0 ? ", round " + round : "")
                      + (current ? ", take " + current.take + " is current" : "")
 
-    Row {
-        id: strip
-        objectName: "takeStrip"
+    Text {
+        id: roundLabel
+        objectName: "roundLabel"
         x: Theme.spacing
         y: Theme.spacing
-        spacing: Theme.spacing
+        width: Math.min(root.tilePx, 72)
+        height: root.tilePx
         visible: root.ready
+        text: "▼ Round " + root.round
+        textFormat: Text.PlainText
+        wrapMode: Text.Wrap
+        verticalAlignment: Text.AlignVCenter
+        color: Theme.textMuted
+        font.pixelSize: Theme.fontSize
+    }
 
-        Text {
-            objectName: "roundLabel"
-            width: Math.min(root.tilePx, 72)
-            height: root.tilePx
-            text: "▼ Round " + root.round
-            textFormat: Text.PlainText
-            wrapMode: Text.Wrap
-            verticalAlignment: Text.AlignVCenter
-            color: Theme.textMuted
-            font.pixelSize: Theme.fontSize
+    // The takes, scrolled sideways when they don't fit (3 px of room around them for the ring).
+    Flickable {
+        id: takeFlick
+        objectName: "takeFlick"
+        x: roundLabel.x + roundLabel.width + Theme.spacing - 3
+        y: Theme.spacing - 3
+        width: Math.max(0, root.width - x - Theme.spacing + 3)
+        height: strip.height + 6
+        contentWidth: strip.implicitWidth + 6
+        contentHeight: height
+        visible: root.ready
+        clip: true
+        flickableDirection: Flickable.HorizontalFlick
+        boundsBehavior: Flickable.StopAtBounds
+        interactive: contentWidth > width
+
+        // The wheel, either way, scrolls the takes (and not the grid under them).
+        WheelHandler {
+            enabled: takeFlick.interactive
+            onWheel: event => {
+                const d = event.angleDelta.x !== 0 ? event.angleDelta.x : event.angleDelta.y
+                const step = (root.tilePx + Theme.spacing) / 2
+                takeFlick.contentX = Math.max(0, Math.min(takeFlick.contentWidth - takeFlick.width,
+                                                          takeFlick.contentX - d / 120 * step))
+            }
         }
 
-        Repeater {
-            model: root.detail && root.open ? root.detail.takes : null
-            delegate: Item {
-                id: takeItem
-                required property int index
-                required property int round
-                required property int take
-                required property string file
-                required property string flag
-                required property int rating
-                required property var thumb
+        Row {
+            id: strip
+            objectName: "takeStrip"
+            x: 3
+            y: 3
+            spacing: Theme.spacing
 
-                readonly property bool inRound: round === root.round
-                readonly property bool isCurrent: inRound && !!root.current && root.current.take === take
-                // Read by indexAt (only the round's take items have it).
-                readonly property var takeNumber: inRound ? take : undefined
+            Repeater {
+                model: root.detailIsMine ? root.detail.takes : null
+                delegate: Item {
+                    id: takeItem
+                    required property int index
+                    required property int round
+                    required property int take
+                    required property string file
+                    required property string flag
+                    required property int rating
+                    required property var thumb
 
-                objectName: inRound ? "take" + take : ""
-                visible: inRound
-                width: inRound ? root.tilePx : 0
-                height: root.tilePx + 2 * Theme.fontSize + 6
+                    readonly property bool inRound: round === root.round
+                    readonly property bool isCurrent: inRound && !!root.current && root.current.take === take
+                    // Read by indexAt (only the round's take items have it).
+                    readonly property var takeNumber: inRound ? take : undefined
 
-                Accessible.role: Accessible.StaticText
-                Accessible.name: "Take " + take + (flag === "pick" ? ", picked" : flag === "reject" ? ", rejected" : "")
-                                 + (rating > 0 ? ", rated " + rating + " of 5" : "")
+                    objectName: inRound ? "take" + take : ""
+                    visible: inRound
+                    width: inRound ? root.tilePx : 0
+                    height: root.tilePx + 2 * Theme.fontSize + 6
 
-                Rectangle {
-                    id: pictureFrame
-                    width: root.tilePx
-                    height: root.tilePx
-                    radius: Theme.radius
-                    color: Theme.surfaceRaised
-                    opacity: takeItem.flag === "reject" ? 0.5 : 1
-
-                    ThumbImage {
-                        anchors.fill: parent
-                        path: takeItem.file
-                        thumb: takeItem.thumb
-                        tier: root.tilePx
+                    // A click makes it current; it takes the press, so nothing under the stack gets it.
+                    TapHandler {
+                        gesturePolicy: TapHandler.WithinBounds
+                        onTapped: root.takeTapped(root.takes.findIndex(t => t.take === takeItem.take))
                     }
 
-                    LBadge {
-                        objectName: "takeFlag"
-                        x: 4
-                        y: 4
-                        visible: takeItem.flag === "pick" || takeItem.flag === "reject"
-                        text: takeItem.flag
-                        kind: takeItem.flag === "pick" ? "ok" : "danger"
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: "Take " + take + (flag === "pick" ? ", picked" : flag === "reject" ? ", rejected" : "")
+                                     + (rating > 0 ? ", rated " + rating + " of 5" : "")
+
+                    Rectangle {
+                        id: pictureFrame
+                        width: root.tilePx
+                        height: root.tilePx
+                        radius: Theme.radius
+                        color: Theme.surfaceRaised
+                        opacity: takeItem.flag === "reject" ? 0.5 : 1
+
+                        ThumbImage {
+                            anchors.fill: parent
+                            path: takeItem.file
+                            thumb: takeItem.thumb
+                            tier: root.tilePx
+                        }
+
+                        LBadge {
+                            objectName: "takeFlag"
+                            x: 4
+                            y: 4
+                            visible: takeItem.flag === "pick" || takeItem.flag === "reject"
+                            text: takeItem.flag
+                            kind: takeItem.flag === "pick" ? "ok" : "danger"
+                        }
                     }
-                }
 
-                Rectangle {
-                    objectName: "currentTakeRing"
-                    x: -3
-                    y: -3
-                    width: root.tilePx + 6
-                    height: root.tilePx + 6
-                    radius: Theme.radius + 2
-                    color: "transparent"
-                    visible: takeItem.isCurrent
-                    border.width: Theme.focusWidth
-                    border.color: Theme.focus
-                }
+                    Rectangle {
+                        objectName: "currentTakeRing"
+                        x: -3
+                        y: -3
+                        width: root.tilePx + 6
+                        height: root.tilePx + 6
+                        radius: Theme.radius + 2
+                        color: "transparent"
+                        visible: takeItem.isCurrent
+                        border.width: Theme.focusWidth
+                        border.color: Theme.focus
+                    }
 
-                Text {
-                    y: root.tilePx + 3
-                    width: root.tilePx
-                    text: "Take " + takeItem.take
-                          + (takeItem.rating > 0 ? "  " + "★★★★★".slice(0, Math.min(5, takeItem.rating)) : "")
-                    textFormat: Text.PlainText
-                    elide: Text.ElideRight
-                    color: Theme.text
-                    font.pixelSize: Theme.fontSize
+                    Text {
+                        y: root.tilePx + 3
+                        width: root.tilePx
+                        text: "Take " + takeItem.take
+                              + (takeItem.rating > 0 ? "  " + "★★★★★".slice(0, Math.min(5, takeItem.rating)) : "")
+                        textFormat: Text.PlainText
+                        elide: Text.ElideRight
+                        color: Theme.text
+                        font.pixelSize: Theme.fontSize
+                    }
                 }
             }
         }
@@ -234,7 +308,7 @@ Rectangle {
     Column {
         x: Theme.spacing
         y: Theme.spacing
-        width: Math.max(root.cellWidth, 260) - 2 * Theme.spacing
+        width: root.width - 2 * Theme.spacing
         spacing: Theme.spacing / 2
         visible: root.stateText !== ""
 
@@ -252,7 +326,7 @@ Rectangle {
 
         LButton {
             objectName: "stackTryAgain"
-            visible: !!root.detail && !!root.detail.error && !root.detail.loaded
+            visible: root.detailIsMine && !!root.detail.error && !root.detail.loaded
             text: "Try again"
             onClicked: root.detail.reload()
         }

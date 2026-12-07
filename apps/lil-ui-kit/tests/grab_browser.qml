@@ -3,9 +3,10 @@
 // on FakeCore's scripted answers: the panel alone at the shell's 1280 x 800 with the mockup's tiles
 // (approved with its version, in review with rounds waiting, stale, blocked, a working document, a
 // linked outside file, open notes, rated with a label, deprecated and dimmed, needs repair) at tile
-// sizes 160 and 256; a selection of three with the keyboard's ring on the current tile; and a tile's
-// stack open on its latest round's four takes (one picked, one rejected). Every thumbnail is one
-// fixture PNG. Each grab must have its window's size and not be one flat colour.
+// sizes 160 and 256; a selection of three with the keyboard's ring on the current tile; a tile's
+// stack open on its latest round's four takes (one picked, one rejected); a stack of nine takes
+// scrolled to its last; and a tile's tooltip. Every thumbnail is one fixture PNG. Each grab must
+// have its window's size and not be one flat colour.
 import QtQuick
 import QtTest
 import Lilith.Core
@@ -61,9 +62,12 @@ TestCase {
     }
 
     property var answered: ({})
+    // The takes in the crane's open round.
+    property int craneTakes: 4
 
     function init() {
         answered = {}
+        craneTakes = 4
     }
 
     function cleanup() {
@@ -103,10 +107,12 @@ TestCase {
                            take: take, primary: true}, extra || {})
         const base = Shapes.assetGetResult("harbor", "chr_crane", {status: "in_review"})
         const runs = base.candidate_runs.slice(0, 2)
+        const files = [file("take1.png", 1, {flag: "pick", rating: 4}), file("take2.png", 2),
+                       file("take3.png", 3, {flag: "reject"}), file("take4.png", 4, {rating: 2})]
+        for (let t = 5; t <= craneTakes; ++t)
+            files.push(file("take" + t + ".png", t, t % 3 === 0 ? {flag: "reject"} : {}))
         runs.push({run_id: run, path: "candidates/" + run + "/", status: "open", created: "2026-12-01T09:00:00Z",
-                   target_version: "1.2.0", selected: null, signed_off: null,
-                   files: [file("take1.png", 1, {flag: "pick", rating: 4}), file("take2.png", 2),
-                           file("take3.png", 3, {flag: "reject"}), file("take4.png", 4, {rating: 2})]})
+                   target_version: "1.2.0", selected: null, signed_off: null, files: files.slice(0, craneTakes)})
         return Shapes.tool(Object.assign(base, {candidate_runs: runs}))
     }
 
@@ -221,5 +227,34 @@ TestCase {
         compare(host.panel.takeStack.takeCount, 4)
         keyClick(Qt.Key_Right)
         save(host, core, all, "stack")
+    }
+
+    function test_grab_stack_of_nine_scrolled() { // spec: APP-147, APP-163, APP-142
+        craneTakes = 9
+        const all = assets()
+        const [host, core] = makeHost(160, all)
+        const g = host.panel.grid
+        g.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => g.activeFocus, 2000)
+        g.selectRow(1, "only")
+        keyClick(Qt.Key_Return)
+        tryVerify(() => {
+            answerOpen(core, all)
+            return host.panel.takeStack.takeCount === 9
+        }, 5000, "the crane's nine takes")
+        for (let i = 0; i < 8; ++i)
+            keyClick(Qt.Key_Right)
+        compare(host.panel.takeStack.currentTake, 9)
+        save(host, core, all, "stack-9-takes")
+    }
+
+    function test_grab_tooltip() { // spec: APP-147
+        const all = assets()
+        const [host, core] = makeHost(160, all)
+        const g = host.panel.grid
+        g.hoveredIndex = 0
+        tryVerify(() => g.tooltip.opened, 3000, "the tooltip shows")
+        save(host, core, all, "tooltip")
+        verify(g.tooltip.opened, "still shown")
     }
 }
