@@ -761,6 +761,156 @@ TestCase {
         verify(selectionSpy.count <= 2, "one write a batch at most: " + selectionSpy.count)
     }
 
+    // The list re-reads `ids` (their events, then their `asset.get`s answered with `over`).
+    function reread(core, ids, over) {
+        for (const id of ids)
+            core.emit("workspace", "event", Shapes.assetChanged("p", id, "mark"))
+        tryVerify(() => open(core, "asset.get").length === ids.length, 2000, "the list reads them again")
+        for (const c of open(core, "asset.get"))
+            core.respond(c.id, Shapes.tool(Shapes.assetDetail(Shapes.assetSummary("p", c.args.asset_id, over))))
+    }
+
+    // An answered asset whose row already shows the answer doesn't wait: a mark that changes
+    // nothing gets no event, so nothing would re-read it. Its batch writes once all the same.
+    function test_an_unchanged_asset_doesnt_wait() { // spec: APP-145, APP-143
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "a0000"), Shapes.assetSummary("p", "a0001", {rating: 4}),
+                     Shapes.assetSummary("p", "a0002")]
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(2, "range")
+        selectionSpy.target = panel.selection
+        selectionSpy.clear()
+
+        // One already rated 4: the two that change wait, then their events come.
+        keyClick(Qt.Key_4)
+        answerMarks(core, Shapes.markResult(4))
+        compare(panel._waitCount, 2, "the one rated 4 already doesn't wait")
+        reread(core, ["a0000", "a0002"], {rating: 4})
+        tryVerify(() => panel.selection.rows.map(r => r.rating).join() === "4,4,4", 2000,
+                  "the Inspector's rows: " + JSON.stringify(panel.selection.rows.map(r => r.rating)))
+        wait(50)
+        compare(selectionSpy.count, 1, "one write")
+        compare(panel._waitCount, 0, "nothing left waiting")
+
+        // All three rated 4 already: no event comes; one write, nothing waits.
+        selectionSpy.clear()
+        keyClick(Qt.Key_4)
+        answerMarks(core, Shapes.markResult(4))
+        compare(panel._waitCount, 0)
+        tryCompare(selectionSpy, "count", 1, 2000, "one write")
+        wait(50)
+        compare(selectionSpy.count, 1)
+
+        // The same for a label.
+        keyClick(Qt.Key_6)
+        answerMarks(core, Shapes.markResult(4, "red"))
+        reread(core, ["a0000", "a0001", "a0002"], {rating: 4, label: "red"})
+        tryVerify(() => panel.selection.rows.every(r => r.label === "red"), 2000, "red")
+        tryCompare(panel, "_waitCount", 0, 2000)
+        selectionSpy.clear()
+        keyClick(Qt.Key_6)
+        answerMarks(core, Shapes.markResult(4, "red"))
+        compare(panel._waitCount, 0, "red already: nothing waits")
+        tryCompare(selectionSpy, "count", 1, 2000, "one write")
+    }
+
+    // A waiting asset whose row is removed without a re-read (trashed) lets its batch write. [R4]
+    function test_a_removed_row_settles_its_wait() { // spec: APP-145
+        const core = makeCore()
+        const all = plain(2)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(1, "range")
+        keyClick(Qt.Key_4)
+        answerMarks(core, Shapes.markResult(4))
+        compare(panel._waitCount, 2)
+        core.emit("workspace", "event", Shapes.assetChanged("p", "a0000", "trashed"))
+        tryVerify(() => panel.grid.count === 1, 2000, "the row goes")
+        compare(panel._waitCount, 1, "its wait is settled")
+        reread(core, ["a0001"], {rating: 4})
+        tryCompare(panel, "_waitCount", 0, 2000)
+        tryVerify(() => panel.selection.rows.length === 1 && panel.selection.rows[0].rating === 4, 2000,
+                  "the batch wrote: " + JSON.stringify(panel.selection.rows.map(r => r.rating)))
+    }
+
+    // A batch whose calls out were all answered when a drop takes the rest ends at the drop: its
+    // line, and its write. [R10]
+    function test_a_batch_ends_at_the_drop() { // spec: APP-143, APP-145
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "a0000"), Shapes.assetSummary("p", "a0001", {rating: 5}),
+                     Shapes.assetSummary("p", "a0002")]
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        keyClick(Qt.Key_4)
+        panel.grid.selectRow(2, "range")
+        selectionSpy.target = panel.selection
+        selectionSpy.clear()
+        keyClick(Qt.Key_5)
+        const out = open(core, "asset.mark").filter(c => c.args.rating === 5)
+        compare(out.map(c => c.args.asset_id), ["a0001", "a0002"], "a0000's 5 waits behind its 4")
+        core.respond(out[0].id, Shapes.markResult(5))
+        core.respond(out[1].id, Shapes.refusal("asset.unknown", "No such asset."))
+        compare(line(panel), "", "not ended: a0000's 5 is still to go")
+        core.connection = "connecting"
+        compare(line(panel), "1 edit wasn't sent and 1 wasn't changed: No such asset.", "it ends at the drop")
+        tryCompare(selectionSpy, "count", 1, 2000, "and writes")
+    }
+
+    // A batch's line is said once: a later settle of the same batch doesn't bring it back. [R22]
+    function test_a_batch_line_is_said_once() { // spec: APP-143
+        const core = makeCore()
+        const all = plain(2)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(1, "range")
+        keyClick(Qt.Key_4)
+        const out = open(core, "asset.mark")
+        core.respond(out[0].id, Shapes.refusal("asset.unknown", "No such asset."))
+        core.respond(out[1].id, Shapes.markResult(4))
+        compare(line(panel), "1 of 2 wasn't changed: No such asset.")
+        keyClick(Qt.Key_P)
+        compare(line(panel), noTake, "a newer line")
+        reread(core, ["a0001"], {rating: 4})
+        tryCompare(panel, "_waitCount", 0, 2000, "the batch settles")
+        wait(20)
+        compare(line(panel), noTake, "the older line doesn't come back")
+    }
+
+    // An asset that left the list before its answer (a filter change) doesn't wait. [R26]
+    function test_an_asset_gone_from_the_list_doesnt_wait() { // spec: APP-145
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "a0000"), Shapes.assetSummary("p", "d0001", {status: "deprecated"})]
+        const panel = makePanel(core)
+        panel.filters = {deprecated: "show"}
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(1, "range")
+        keyClick(Qt.Key_4)
+        compare(open(core, "asset.mark").length, 2)
+        panel.filters = {deprecated: "only"}
+        tryVerify(() => {
+            answerQueries(core, all)
+            return panel.assets.loaded && panel.grid.count === 1
+        }, 2000, "only the deprecated one is listed")
+        selectionSpy.target = panel.selection
+        selectionSpy.clear()
+        answerMarks(core, Shapes.markResult(4))
+        compare(panel._waitCount, 1, "only the listed one waits")
+        reread(core, ["d0001"], {status: "deprecated", rating: 4})
+        tryCompare(panel, "_waitCount", 0, 2000)
+        tryVerify(() => selectionSpy.count >= 1, 2000, "the batch wrote")
+    }
+
     // The wait costs nothing per thumbnail change, reads only the rows a change names, and a reset
     // settles it all.
     function test_the_wait_reads_only_the_rows_named() { // spec: APP-145, P4c-R23

@@ -721,7 +721,7 @@ ScopeKeys {
     // none says nothing. A batch of ratings or labels writes the Selection once (the Inspector
     // reads it), when the rows of the assets it changed are read again: an answered asset waits,
     // by its ref, until the list re-reads its row, a later batch's answer on it for the same key
-    // comes, or the list is read afresh.
+    // comes, or the list is read afresh; one whose row already shows the answer doesn't wait.
 
     // The most per-asset calls out unanswered at a time.
     readonly property int editsAtOnce: 8
@@ -942,7 +942,7 @@ ScopeKeys {
         } else {
             ++b.ok
             if (b.key !== "")
-                _waitFor(e.ref, b)
+                _waitFor(e.ref, b, s)
         }
         _ended(b)
         _pump()
@@ -964,23 +964,23 @@ ScopeKeys {
         }
         if (b.key !== "" && b.ok > 0 && b.waiting === 0 && !b.written) {
             b.written = true
-            // After the list's other handlers (the grid reads the rows again on the same change).
-            writeLater.restart()
+            writeSelection()
         }
     }
 
-    Timer {
-        id: writeLater
-        interval: 0
-        onTriggered: root.writeSelection()
-    }
-
-    // `ref` answered in batch `b`: an earlier batch's wait on it for the same key is settled (this
-    // answer is later), and it waits for its row's re-read; not when it isn't listed.
-    function _waitFor(ref, b) {
+    // `ref` answered `s` in batch `b`: an earlier batch's wait on it for the same key is settled
+    // (this answer is later), and it waits for its row's re-read; not when it isn't listed, nor
+    // when its row already shows the answer (a mark that changes nothing gets no event, or the
+    // re-read came first). One row read per answer.
+    function _waitFor(ref, b, s) {
         if (_waits[ref])
             _settle(ref, b.key)
-        if (assets.rowOf(ref) < 0)
+        const row = assets.rowOf(ref)
+        if (row < 0)
+            return
+        const m = assets.get(row)
+        if (m && (b.key === "rating" ? Number(m.rating || 0) === Number(s.rating || 0)
+                                     : String(m.label || "") === String(s.label || "")))
             return
         if (!_waits[ref])
             _waits[ref] = []
