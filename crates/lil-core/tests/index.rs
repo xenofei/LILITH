@@ -924,6 +924,127 @@ async fn locked_read_is_parked_not_removed() {
     assert_eq!(row.sha256, Some(sha256_bytes(b"rewritten")));
 }
 
+/// The manifest of [`held_after_a_write`].
+const HELD: &str = "projects/p/assets/held/held.manifest.json";
+
+/// `held`, with 1.0.0 sealed and no notes, reconciled; then a store write of its manifest with
+/// a counted open note, reported while the index's read of the file fails with error 32 (an
+/// antivirus scan or a sync client holding the new file). The index, the probe and the
+/// manifest's bytes before the write.
+async fn held_after_a_write(fx: &Fx) -> (Arc<Index>, Arc<FakeProbe>, Vec<u8>) {
+    let before = manifest_json("p", "held", json!({"approved_version": "1.0.0"}));
+    fx.write(HELD, &before);
+    let probe = FakeProbe::new();
+    let index = fx.open(probe.clone());
+    index.reconcile(Scope::All).await.unwrap();
+    assert_eq!(
+        index.asset("p", "held").await.unwrap().unwrap().open_notes,
+        0
+    );
+
+    let after = manifest_json(
+        "p",
+        "held",
+        json!({"approved_version": "1.0.0",
+               "notes": [stored_note(1, json!({"version": "1.0.0"}), "open")], "notes_seq": 1}),
+    );
+    fx.write(HELD, &after);
+    probe.set(|b| {
+        b.locked.insert("held.manifest.json".into());
+    });
+    let identity = probe.identity(&fx.file(HELD)).unwrap();
+    index
+        .applied(&[StoreEvent {
+            path: p(HELD),
+            kind: ChangeKind::Written,
+            sha256: Some(sha256_bytes(&after)),
+            identity: Some(identity),
+        }])
+        .await;
+    (index, probe, before)
+}
+
+fn open_notes_query() -> AssetQuery {
+    AssetQuery {
+        notes: Some(NotesFilter::Open),
+        ..query()
+    }
+}
+
+/// Task 8's audit M1: a manifest the index can't read again right after a store write isn't
+/// recorded as indexed; once the read works, a reconcile parses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-079, CORE-180
+async fn a_manifest_the_index_cannot_reread_after_a_write_is_parsed_once_it_can() {
+    let fx = fx();
+    let (index, probe, _) = held_after_a_write(&fx).await;
+    probe.set(|b| {
+        b.locked.clear();
+    });
+    index.reconcile(Scope::All).await.unwrap();
+    assert_eq!(
+        index.asset("p", "held").await.unwrap().unwrap().open_notes,
+        1
+    );
+    assert_eq!(ids_of(&index, open_notes_query()).await, ["p/held"]);
+}
+
+/// The same with the file held for good: the asset keeps its old row, the files row keeps the
+/// old bytes' identity, and the manifest stays parked for a retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-079, CORE-180
+async fn a_manifest_the_index_cannot_reread_stays_parked() {
+    let fx = fx();
+    let (index, _probe, before) = held_after_a_write(&fx).await;
+    index.reconcile(Scope::All).await.unwrap();
+    let row = index.asset("p", "held").await.unwrap().unwrap();
+    assert_eq!(row.open_notes, 0);
+    assert!(!row.needs_repair);
+    assert!(ids_of(&index, open_notes_query()).await.is_empty());
+    let file = index.files_of_path(&p(HELD)).await.unwrap().unwrap();
+    assert_eq!(file.sha256, Some(sha256_bytes(&before)));
+    let report = index.retry_parked().await.unwrap();
+    assert_eq!(report.parked, [p(HELD)], "{report:?}");
+}
+
+/// A manifest the store wrote that is read but doesn't parse is told apart from one that can't
+/// be read: it isn't parked, its files row takes the new bytes, and the asset keeps its last
+/// indexed values, marked as needing repair.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-079, CORE-180
+async fn a_manifest_that_stops_parsing_after_a_write_keeps_its_last_values() {
+    let fx = fx();
+    let before = manifest_json(
+        "p",
+        "held",
+        json!({"approved_version": "1.0.0",
+               "notes": [stored_note(1, json!({"version": "1.0.0"}), "open")], "notes_seq": 1}),
+    );
+    fx.write(HELD, &before);
+    let probe = FakeProbe::new();
+    let index = fx.open(probe.clone());
+    index.reconcile(Scope::All).await.unwrap();
+    assert_eq!(
+        index.asset("p", "held").await.unwrap().unwrap().open_notes,
+        1
+    );
+
+    let after = b"{ not json".to_vec();
+    fx.write(HELD, &after);
+    let identity = probe.identity(&fx.file(HELD)).unwrap();
+    index
+        .applied(&[StoreEvent {
+            path: p(HELD),
+            kind: ChangeKind::Written,
+            sha256: Some(sha256_bytes(&after)),
+            identity: Some(identity),
+        }])
+        .await;
+    let row = index.asset("p", "held").await.unwrap().unwrap();
+    assert_eq!(row.open_notes, 1);
+    assert!(row.needs_repair);
+    let file = index.files_of_path(&p(HELD)).await.unwrap().unwrap();
+    assert_eq!(file.sha256, Some(sha256_bytes(&after)));
+    assert!(index.retry_parked().await.unwrap().parked.is_empty());
+}
+
 const ASSET: &str = "projects/p/assets/a";
 
 #[tokio::test] // spec: ARCH-079, CORE-038

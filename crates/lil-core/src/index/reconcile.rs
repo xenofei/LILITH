@@ -2323,23 +2323,39 @@ pub(super) async fn apply_events(index: &Index, events: &[StoreEvent]) -> Result
         .zip(rows.iter().map(|r| r.last_write))
         .filter(|(p, _)| kind_of(p) == FileKind::Manifest)
         .collect();
-    let parsed: Vec<Parsed> = if manifests.is_empty() {
-        Vec::new()
+    // A manifest whose bytes can't be read again (error 32 or 33: an antivirus scan or a sync
+    // client holding the new file) isn't recorded as indexed: its row is left out of this
+    // change and the scoped rescan below reads it, parking a held read and retrying it as the
+    // walk does. Bytes read that don't parse are a `Parsed` with no fields, as before.
+    let (parsed, unread): (Vec<Parsed>, Vec<(WsPath, std::io::Error)>) = if manifests.is_empty() {
+        (Vec::new(), Vec::new())
     } else {
         blocking(move || {
-            manifests
+            let mut parsed = Vec::new();
+            let mut unread = Vec::new();
+            for (rel, last_write) in manifests
                 .into_iter()
                 .filter(|(rel, _)| is_folder_manifest(&root, rel))
-                .filter_map(|(rel, last_write)| {
-                    let mut file = probe.open_read(&rel.abs(&root)).ok()?;
+            {
+                let read = probe.open_read(&rel.abs(&root)).and_then(|mut file| {
                     let mut bytes = Vec::new();
-                    file.read_to_end(&mut bytes).ok()?;
-                    parse_manifest(&rel, &bytes, last_write)
-                })
-                .collect()
+                    file.read_to_end(&mut bytes).map(|_| bytes)
+                });
+                match read {
+                    Ok(bytes) => parsed.extend(parse_manifest(&rel, &bytes, last_write)),
+                    Err(e) => unread.push((rel, e)),
+                }
+            }
+            (parsed, unread)
         })
         .await?
     };
+    for (rel, error) in unread {
+        tracing::warn!(path = %rel, error = %error, "a manifest the store wrote can't be read again; the rescan retries it");
+        let key = path_key(rel.as_str());
+        rows.retain(|r| r.key != key);
+        rescan.push(rel);
+    }
     for p in &parsed {
         let key = path_key(p.manifest.as_str());
         if let Some(row) = rows.iter_mut().find(|r| r.key == key) {
