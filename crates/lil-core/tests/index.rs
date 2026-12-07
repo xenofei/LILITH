@@ -4029,14 +4029,15 @@ async fn notes_facet_counts_over_the_other_filters() {
     assert_eq!(in_review.facets.unwrap().notes, []);
 }
 
-/// P4c-R34: an index.db of schema 3 or 4 (no note columns) is rebuilt, not migrated, and then
-/// answers `notes`; so is a schema-5 file without the two columns.
+/// P4c-R34: an index.db of schema 3 or 4 is rebuilt, not migrated, and then answers `notes`:
+/// by its version alone, since these files keep both note columns; and a schema-5 file without
+/// the two columns is rebuilt too.
 #[tokio::test] // spec: ARCH-089, CORE-180
 async fn schema_3_and_4_indexes_are_rebuilt() {
-    for (old, version) in [
-        ("schema 3", 3),
-        ("schema 4", 4),
-        ("schema 5 without the columns", 5),
+    for (old, version, drop_columns) in [
+        ("schema 3", 3, false),
+        ("schema 4", 4, false),
+        ("schema 5 without the columns", 5, true),
     ] {
         let fx = fx();
         put_note_assets(&fx);
@@ -4045,11 +4046,13 @@ async fn schema_3_and_4_indexes_are_rebuilt() {
         drop(index);
         {
             let db = Connection::open(&fx.db).unwrap();
-            db.execute_batch(
-                "ALTER TABLE assets DROP COLUMN open_notes;
-                 ALTER TABLE assets DROP COLUMN notes_any;",
-            )
-            .unwrap();
+            if drop_columns {
+                db.execute_batch(
+                    "ALTER TABLE assets DROP COLUMN open_notes;
+                     ALTER TABLE assets DROP COLUMN notes_any;",
+                )
+                .unwrap();
+            }
             db.pragma_update(None, "user_version", version).unwrap();
         }
         let index = fx.open(Arc::new(SystemProbe));
@@ -4458,6 +4461,39 @@ async fn open_notes_follows_the_note_tools_and_signoff() {
     assert_eq!(core.manifest()["notes"].as_array().unwrap().len(), 3);
     assert_eq!(core.crane().await["open_notes"], 2);
     assert_eq!(core.listed("any").await, [json!(CRANE)]);
+
+    // A restore of 1.0.0 seals a new version from a fresh run, with no notes of its own, and
+    // leaves the other open runs open (CORE-177): the note on the third run still counts, and
+    // so do the two on 1.1.0, which stays sealed.
+    let src = core.env.root().join("import-src").join("crane_e.png");
+    write_file(&src, b"crane e");
+    let imported = core
+        .ok(
+            CallerKind::Cli,
+            "asset.import",
+            json!({"project": SKETCHBOOK, "asset_id": CRANE, "type": "image",
+                   "files": [src.to_string_lossy()], "mode": "copy"}),
+        )
+        .await;
+    let third = imported["run_id"].as_str().expect("a run id").to_string();
+    let (_, n) = core
+        .add(json!({"run_id": third, "file": "crane_e.png"}))
+        .await;
+    assert_eq!(n, 3);
+    let restored = core
+        .ok(
+            CallerKind::Cli,
+            "asset.restore_version",
+            json!({"project": SKETCHBOOK, "asset_id": CRANE, "version": "1.0.0"}),
+        )
+        .await;
+    let crane = core.crane().await;
+    assert_eq!(
+        crane["approved_version"], restored["version"],
+        "the index took the restore's manifest edit: {crane}"
+    );
+    assert_eq!(crane["open_notes"], 3, "{crane}");
+    assert_eq!(core.listed("open").await, [json!(CRANE)]);
     core.shutdown().await;
 }
 
