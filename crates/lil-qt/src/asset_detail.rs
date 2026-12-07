@@ -7,8 +7,8 @@
 //!   header ([`Detail::summary`]: the summary's fields, `external`, `human_edits`, `trust` and
 //!   `open_notes`), the versions, the runs, the stored notes, the status log, the inputs, the
 //!   dependents and the file states. A result `{"error": body}` (a snapshot's error, or a failed
-//!   call wrapped so) is gone for `asset.unknown` and `asset.trashed` ([`GoneReason`]), and a
-//!   failed read otherwise ([`Detail::failed`]), which the bridge shows without dropping what it
+//!   call wrapped so) is gone for `asset.unknown`, `ref.redirect_broken` (reason unknown) and
+//!   `asset.trashed` ([`GoneReason`]), and a failed read otherwise ([`Detail::failed`]), which the bridge shows without dropping what it
 //!   holds. Anything else that isn't an object with a non-empty string `asset_id` (an array,
 //!   null, a string, `{}`) is a failed read with `core.bug`. The runs are read once, each run's
 //!   files indexed once and its `qa` names once, so a read is linear in its size.
@@ -699,7 +699,10 @@ impl Detail {
     pub fn from_value(result: Value) -> Detail {
         if let Some(error) = result.get("error").filter(|e| e.is_object()) {
             return match error.get("code").and_then(Value::as_str) {
-                Some("asset.unknown") => Detail::gone_as(GoneReason::Unknown),
+                // A name whose redirect chain ends nowhere is gone too (fix round 2, m3).
+                Some("asset.unknown" | "ref.redirect_broken") => {
+                    Detail::gone_as(GoneReason::Unknown)
+                }
                 Some("asset.trashed") => Detail::gone_as(GoneReason::Trashed),
                 _ => Detail {
                     failed: Some(error.clone()),
@@ -1633,6 +1636,17 @@ mod tests {
         let d = Detail::from_get(&get(json!({"notes": notes, "open_notes": 7})));
         assert_eq!(d.open_counted_notes().len(), 1);
         assert_eq!(d.summary()["open_notes"], json!(7));
+    }
+
+    /// A read that answers `ref.redirect_broken` is gone, its reason unknown, as
+    /// `asset.unknown` is: the name's redirect chain ends nowhere (fix round 2, m3).
+    #[test]
+    fn a_read_that_answers_redirect_broken_is_gone_as_unknown() {
+        let broken = json!({"error": {"code": "ref.redirect_broken", "message": "m",
+                                      "trace_id": "t", "retry": "never"}});
+        let detail = Detail::from_get(&broken);
+        assert_eq!(detail.gone(), Some(GoneReason::Unknown));
+        assert!(detail.failed().is_none());
     }
 
     #[test] // spec: APP-145, CORE-157

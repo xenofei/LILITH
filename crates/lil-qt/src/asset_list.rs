@@ -44,8 +44,8 @@
 //!   answer. When more than [`REREAD_RELOAD_OVER`] listed assets wait, they are dropped and one
 //!   reload takes their place; while a reload is wanted no re-read is queued (the reload reads
 //!   every listed asset anew). A re-read answer older than the row (by `updated`) is dropped.
-//!   `asset.unknown` or `asset.trashed` removes the row ([`AssetList::reread_failed`]); any other
-//!   failure leaves it as it is.
+//!   `asset.unknown`, `asset.trashed` or `ref.redirect_broken` removes the row
+//!   ([`AssetList::reread_failed`]); any other failure leaves it as it is.
 //! - **Events during a load or a page**: an asset the source can hold (under a project source,
 //!   one of its project) named by an event while a load reads its pages or a page is out may be
 //!   in those pages in its state from before the event, so each such asset listed once they land
@@ -1554,11 +1554,12 @@ impl AssetList {
     }
 
     /// `asset.get` for the asset `r` failed with `error` (an `ErrorBody`): whether its row is now
-    /// to be removed (`asset.unknown` or `asset.trashed`), in the next frame.
+    /// to be removed (`asset.unknown`, `asset.trashed` or `ref.redirect_broken`), in the next
+    /// frame.
     pub fn reread_failed(&mut self, r: &str, error: &Value) -> bool {
         let gone = matches!(
             error.get("code").and_then(Value::as_str),
-            Some("asset.unknown" | "asset.trashed")
+            Some("asset.unknown" | "asset.trashed" | "ref.redirect_broken")
         );
         if gone {
             self.rereads_out.remove(r);
@@ -2267,6 +2268,18 @@ mod tests {
         assert!(!list.has_rereads());
         assert!(!list.has_removals());
         assert_eq!(list.len(), 6);
+    }
+
+    /// A re-read that answers `ref.redirect_broken` removes the row, as `asset.unknown` does:
+    /// a name whose redirect chain ends nowhere isn't there for the browser (fix round 2, m3).
+    #[test]
+    fn a_reread_that_answers_redirect_broken_removes_the_row() {
+        let mut list = three_pages();
+        list.apply_event("workspace", &changed("p", "c0", "status"));
+        assert_eq!(list.take_rereads(), ["p/c0"]);
+        assert!(list.reread_failed("p/c0", &json!({"code": "ref.redirect_broken"})));
+        assert_eq!(flush(&mut list), [(4, 4)]);
+        assert_eq!(list.len(), 5);
     }
 
     /// M23: a row to be removed, or removed, is not re-read.
