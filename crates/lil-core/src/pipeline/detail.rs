@@ -16,7 +16,8 @@
 //!   `cloud_only: true`, ruling Q32), `next_versions` (bumps of `approved_version`, or `1.0.0` when there is
 //!   none), `proposed_bump` (`patch` when the open run's `target_version` is the patch bump,
 //!   else `minor`), the manifest's own `candidate_runs`, `human_edits`, `external`,
-//!   `status_log` and `trust` (as written), the index's file states (paths relative to the
+//!   `status_log` and `trust` (as written), `notes` (the region notes, each with `counted` and
+//!   the untrusted tag, CORE-180), the index's file states (paths relative to the
 //!   asset folder), `uses` (the manifest's and its open runs' inputs, `{ref, role, resolved}`;
 //!   APP-148) and `used_by` (depth 1, from the index's edges to the asset and to every name
 //!   that resolves to it through `registry/redirects.yaml`: `{ref: "<project>/<asset_id>",
@@ -184,6 +185,9 @@ pub struct AssetDetail {
     pub status_log: Value,
     /// The manifest's `trust`, as written (`{}` when it has none).
     pub trust: Value,
+    /// The manifest's region notes (CORE-180), each as written plus `counted` and, on a note by
+    /// anyone but you, `untrusted: true` (`lil_schema::notes::listed`); `[]` when it has none.
+    pub notes: Vec<Value>,
     pub files: Vec<FileEntry>,
     /// The manifest's and its open runs' inputs, once each.
     pub uses: Vec<UseEntry>,
@@ -445,6 +449,10 @@ pub async fn asset_detail(
         external: list("external"),
         status_log: list("status_log"),
         trust,
+        notes: manifest
+            .as_ref()
+            .map(lil_schema::notes::listed)
+            .unwrap_or_default(),
         files,
         uses,
         used_by,

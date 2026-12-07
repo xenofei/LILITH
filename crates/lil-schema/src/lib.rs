@@ -11,6 +11,7 @@
 //!   by [`change_status`];
 //! - [`marks`], [`takes`], [`attribution`]: marks and tags, takes, actors and trust records
 //!   (Appendix H; CORE-023, CORE-152, ARCH-060);
+//! - [`notes`]: region notes, their ids, targets and limits (Appendix J; CORE-180);
 //! - [`display`]: the display file of an asset and the media kinds (P4b-R30, APP-038);
 //! - [`paths`]: workspace-relative path rules (CORE-040);
 //! - [`yaml_edit`], [`workspace_yaml`], [`suite_edit`]: comment-preserving YAML and TOML edits;
@@ -27,6 +28,7 @@ pub mod logs;
 pub mod manifest;
 pub mod marks;
 pub mod money;
+pub mod notes;
 pub mod pass_env;
 pub mod paths;
 pub mod refs;

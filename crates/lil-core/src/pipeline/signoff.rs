@@ -397,6 +397,12 @@ fn overridden(
 /// - `record.other_runs` (P4c-R12): [`OtherRuns::Leave`] leaves the other open runs as they
 ///   are instead of rejecting them; those in `keep_runs` are pinned either way.
 ///
+/// The region notes on the chosen files (CORE-180; Appendix J "Sign-off and maintenance") go to
+/// the version in the same manifest (`lil_schema::notes::move_notes_to_version`): `{version}` on
+/// its display file, the first chosen, `{version, file}` on the others. Every other note stays
+/// where it is; those on the files of a run this rejects, or on the files the run left out, no
+/// longer count.
+///
 /// # Errors
 /// As [`plan_signoff`]; `params.invalid` for an `overrides` that names no automatic sign-off,
 /// one whose run isn't `run_id` while `run_id` is open, or a chosen file the overridden run
@@ -628,6 +634,8 @@ pub fn plan_signoff_with(
             );
         }
     }
+    let names: Vec<String> = chosen.iter().map(|(n, _)| (*n).to_string()).collect();
+    lil_schema::notes::move_notes_to_version(&mut out, &run_id, &names, &version);
     Ok((out, version))
 }
 

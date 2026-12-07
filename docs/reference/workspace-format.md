@@ -250,7 +250,7 @@ Keys that are left out inherit the workspace `defaults`; a project can override 
   1. Move the chosen file or files from the run into a new `v<version>/` folder. Copy instead of moving when other files in the run were derived from them.
   2. Record their hashes under `hashes`.
   3. Set `approved_version` to `version`, set `status: approved`, set the run's `status: selected`, `selected` (the chosen file names) and `signed_off: {"by": "user" | "assistant" | "claude-code" | "cli" | "auto", "date": "…", "version": "1.4.0"}`. Mark other open runs for that version `rejected` unless the user wants to keep them open. A restore as a new version is the exception: its sign-off leaves the other open runs as they are, neither rejected nor pinned (plan 4c clarification: spec Appendix J).
-  4. Write `v<version>/manifest.snapshot.json`: a copy of the manifest as it stands after step 3.
+  4. Write `v<version>/manifest.snapshot.json`: a copy of the manifest as it stands after step 3, without `notes` and `notes_seq` (plan 4c clarification: spec Appendix J).
 - From then on the `v<version>/` folder is sealed: never write into it again. Fixes and changes go into a new run and a new version.
 - `signed_off` may also hold (plan 4b clarification: spec Appendix H):
   - `by: "auto"` for a sign-off the gates made on their own (`pipeline.auto_approve`);
@@ -274,6 +274,13 @@ Keys that are left out inherit the workspace `defaults`; a project can override 
 - `trust: {<asset-relative path>: {state, sources, marked_trusted?}}`: `state` is `trusted` or `untrusted`; `sources` is `[{kind, ref}]` with `kind` one of `import`, `collect`, `inbox` or `derived`; `marked_trusted` is `{utc}`.
 - Imported, collected and inbox files are recorded `untrusted` with their source. Sign-off, restore, copy and derived files carry the record with them. Only your own "Mark as trusted" in the app makes a file trusted.
 - A file with no entry was made by the suite and counts as trusted; so do files imported before plan 4b.
+
+**Region notes** (CORE-180; plan 4c clarification: spec Appendix J)
+- `notes: [{id, target, region?, text, state, by, utc, resolved?}]`, optional. `id` is `n_` and 8 lowercase hex digits; `target` is `{version}` (a sealed version's display file), `{version, file}` (another file that version holds, by its path in the version folder) or `{run_id, file}` (a file of a candidate run, by its path in the run folder); `region` is `{kind: "point", x, y}` or `{kind: "rect", x, y, w, h}`, fractions of the picture from 0 to 1 from its top left (`x + w` and `y + h` at most 1), absent for a note on the whole file; `text` is 1–2,000 characters, stored trimmed; `state` is `open` or `resolved`; `by` is the `actor` that wrote the note (Attribution); `resolved` is `{by, utc, in_version?}`, where `in_version` is the approved version when that is later than the note's version.
+- `notes_seq`: the highest note number ever given out. The next note's number is one more than the larger of `notes_seq` and the highest stored id, so a removed note's id never returns.
+- A note counts while its target is a sealed version or a file of an open run; a note on a file of a closed run stays readable and doesn't count. An asset holds at most 500 counted notes.
+- Sign-off moves the notes on the chosen files to the new version in the same manifest edit: `{version}` for its display file, `{version, file}` for the others. The maintenance that moves a rejected run's files to the trash removes that run's notes in the same edit. A version's `manifest.snapshot.json` holds no `notes` and no `notes_seq`.
+- An older `notes` value that is not a list (free text) is no region notes; the first note written moves it, unchanged, to `notes_text`.
 
 **Schema version.** The fields plan 4b added are all optional, and an older reader keeps unknown fields in place, so `schema_version` stays 1 (plan 4b ruling P4b-R2; ARCH-076).
 

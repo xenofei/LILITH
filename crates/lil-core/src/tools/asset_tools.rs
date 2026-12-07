@@ -82,6 +82,15 @@
 //!   `signed_off.overrides_auto_pick`, which replaces the run's record of the automatic
 //!   sign-off. After an override the automatic record lives in that version's snapshot
 //!   (`asset.get_version`).
+//! - **Region notes at sign-off** (CORE-180; Appendix J "Sign-off and maintenance"; P4c-R7,
+//!   P4c-R10): `plan_signoff_with` moves the chosen files' notes to the version in the same
+//!   manifest edit (all three sealing paths: a plain sign-off, a restore, and a retried restore
+//!   that adopts its leftover run, go through it). The seal's `manifest.snapshot.json` is the
+//!   planned manifest without `notes` and `notes_seq` (`lil_schema::notes::without_notes`).
+//!   Once the sign-off is recorded, `{kind: "notes_changed", change: "updated", open_notes}`
+//!   (no `id`) goes out on the asset's topic and, with `asset_id`, on `project:<slug>` when the
+//!   edit moved a note or changed the asset's count of open notes, before a restore's
+//!   `restored` and the pick log's lines.
 //! - **`asset.restore_version`** (CORE-177; Appendix H): under one hold of the asset's version
 //!   lock, in four steps. 1. The pre-flight, before anything is staged or written: the
 //!   version's snapshot must parse (`manifest.needs_repair`; none for a legacy version); its
@@ -525,7 +534,7 @@ impl From<FlagArg> for Flag {
 
 /// A present field, `null` included: `Some(None)` for `null`, `Some(Some(v))` for a value (an
 /// absent field is `None` through `#[serde(default)]`).
-fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -668,27 +677,27 @@ struct PinResult {
 // ---------------------------------------------------------------------------------------------
 
 /// The asset a call works on.
-struct Asset {
+pub(crate) struct Asset {
     open: Arc<OpenWorkspace>,
-    project: String,
-    asset_id: String,
+    pub(crate) project: String,
+    pub(crate) asset_id: String,
     /// `projects/<project>/assets/<asset_id>`.
     dir: WsPath,
     /// `<dir>/<asset_id>.manifest.json`.
-    manifest: WsPath,
+    pub(crate) manifest: WsPath,
 }
 
 impl Asset {
-    fn store(&self) -> &Arc<Store> {
+    pub(crate) fn store(&self) -> &Arc<Store> {
         &self.open.store
     }
 
-    fn topic(&self) -> String {
+    pub(crate) fn topic(&self) -> String {
         asset_topic(&self.open.ws.id, &self.project, &self.asset_id)
     }
 }
 
-fn invalid(ctx: &CallCtx, why: String) -> ErrorBody {
+pub(crate) fn invalid(ctx: &CallCtx, why: String) -> ErrorBody {
     ErrorBody::new(&PARAMS_INVALID, why, ctx.trace_id.clone())
 }
 
@@ -697,7 +706,7 @@ fn traced(ctx: &CallCtx, mut e: ErrorBody) -> ErrorBody {
     e
 }
 
-fn unknown_asset(ctx: &CallCtx, a: &Asset) -> ErrorBody {
+pub(crate) fn unknown_asset(ctx: &CallCtx, a: &Asset) -> ErrorBody {
     ErrorBody::new(
         &ASSET_UNKNOWN,
         format!(
@@ -728,7 +737,7 @@ pub(crate) fn validate_ids(ctx: &CallCtx, project: &str, asset_id: &str) -> Resu
     Ok(())
 }
 
-async fn asset_of(
+pub(crate) async fn asset_of(
     ctx: &CallCtx,
     project: Option<String>,
     asset_id: &str,
@@ -756,7 +765,10 @@ async fn asset_of(
 
 /// The manifest at `rel`, parsed; `None` when there is none. One that doesn't parse is
 /// `manifest.needs_repair`.
-async fn read_manifest(store: &Store, rel: &WsPath) -> Result<Option<Manifest>, StoreError> {
+pub(crate) async fn read_manifest(
+    store: &Store,
+    rel: &WsPath,
+) -> Result<Option<Manifest>, StoreError> {
     let Some(bytes) = store.read(rel).await? else {
         return Ok(None);
     };
@@ -1792,7 +1804,8 @@ async fn signoff_locked(
                 version,
                 run_id: run.run_id.clone(),
                 files: run.selected.clone(),
-                snapshot: planned.clone(),
+                // P4c-R10: the version's snapshot holds no region notes and no `notes_seq`.
+                snapshot: lil_schema::notes::without_notes(&planned),
                 expected,
             },
             Writer::of(&ctx.session.caller),
@@ -1836,6 +1849,10 @@ async fn signoff_locked(
         run.run_id.clone(),
         args.keep_runs.clone(),
     );
+    // P4c-R7: the asset's count of open notes after the edit, when the sign-off moved a note or
+    // changed the count (the last run of the edit is the one recorded).
+    let notes_changed: Arc<std::sync::Mutex<Option<usize>>> = Arc::default();
+    let notes_seen = notes_changed.clone();
     let edit: ManifestEdit = Arc::new(move |m: &mut Manifest| {
         let (mut out, again) = plan_signoff_with(
             &with_recorded(m, &run_id, &filled),
@@ -1904,6 +1921,12 @@ async fn signoff_locked(
                 }
             }
         }
+        let open_after = lil_schema::notes::open_count(&out);
+        let changed =
+            m.get("notes") != out.get("notes") || lil_schema::notes::open_count(m) != open_after;
+        *notes_seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = changed.then_some(open_after);
         *m = out;
         Ok(())
     });
@@ -1915,6 +1938,25 @@ async fn signoff_locked(
         sha256: Some(sealed.content_hash.clone()),
     }
     .to_string();
+    // Once the sign-off is recorded: `notes_changed` without an `id` on both topics when it
+    // moved a note or changed the count (P4c-R7; Appendix J "Sign-off and maintenance").
+    {
+        let (events, topic) = (ctx.events.clone(), a.topic());
+        let (project, asset_id) = (a.project.clone(), a.asset_id.clone());
+        ctx.record.after(Box::pin(async move {
+            let open = *notes_changed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(open_notes) = open {
+                let event = json!({"kind": "notes_changed", "change": "updated",
+                                   "open_notes": open_notes});
+                events.publish(&topic, event.clone());
+                let mut on_project = event;
+                on_project["asset_id"] = json!(asset_id);
+                events.publish(&format!("project:{project}"), on_project);
+            }
+        }));
+    }
     if !pick_lines.is_empty() {
         // The sealed files are in `v<version>/` by then. The work holds a copy of the call
         // without its record slot, which holds the work.
@@ -1929,7 +1971,11 @@ async fn signoff_locked(
         let mut later = ctx.clone();
         later.record = Arc::new(RecordSlot::new());
         let thumbs = services.thumbs.get().cloned();
+        let earlier = ctx.record.take_after();
         ctx.record.after(Box::pin(async move {
+            if let Some(earlier) = earlier {
+                earlier.await;
+            }
             for (line, thumb) in lines {
                 let sha = line.sha256.clone();
                 let at = thumb.as_ref().zip(sha.as_deref());
