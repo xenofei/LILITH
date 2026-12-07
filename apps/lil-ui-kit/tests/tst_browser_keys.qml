@@ -276,8 +276,19 @@ TestCase {
         compare(line(panel), noTake)
         compare(find(panel.sources, "sourceMessage").text, noTake)
 
+        // The stack open but its takes not read yet (not ready): the same.
+        keyClick(Qt.Key_Return)
+        compare(panel.grid.expandedRef, ref("hero"))
+        verify(panel.takeStack.open && !panel.takeStack.ready, "open, not ready")
+        panel.sources.message = ""
+        keyClick(Qt.Key_P)
+        compare(callsOf(core, "asset.mark").length, 0, "not ready, no flag")
+        compare(line(panel), noTake)
+
         // The stack open on the hero's round: P, X and U on its current take.
-        openStack(core, panel, 1, "hero", 3)
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "the takes are read")
+        core.respond(open(core, "asset.get")[0].id, detailWithOpenRound("hero", 3))
+        tryVerify(() => panel.takeStack.ready && panel.takeStack.currentTake === 1, 2000, "the takes show")
         keyClick(Qt.Key_P)
         compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "hero", run_id: "r_20261201_0900", take: 1,
                                                flag: "pick", review_view: "grid"})
@@ -293,6 +304,10 @@ TestCase {
                                                flag: null, review_view: "grid"})
         compare(callsOf(core, "asset.mark").length, 3, "one call a key")
         compare(panel.takeStack.currentTake, 2, "a plain flag stays on its take")
+        // G: the browser is the grid already; the stack stays open.
+        keyClick(Qt.Key_G)
+        verify(panel.takeStack.open, "G leaves the stack open")
+        compare(panel.grid.expandedRef, ref("hero"))
 
         // A refusal shows the core's words (one asset: the same line as for several).
         core.respond(open(core, "asset.mark")[0].id, Shapes.runClosed())
@@ -567,9 +582,35 @@ TestCase {
         keyClick(Qt.Key_B)
         compare(lastArgs(core, "collection.save"), {id: Shapes.quickId, add: ["p/a0000", "p/hero"]})
         // The facet panel too.
+        answerMarks(core, Shapes.markResult(2))
         panel.facets.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => panel.facets.activeFocus && !panel.grid.activeFocus, 2000, "the keyboard in the facet panel")
         keyClick(Qt.Key_5)
         compare(callsOf(core, "asset.mark").length, 5)
+        answerMarks(core, Shapes.markResult(5))
+        for (const c of open(core, "collection.save"))
+            core.respond(c.id, Shapes.collectionSaved(Shapes.quickCollection([])))
+
+        // A filter chip too (a filter starts the list afresh: the stack is opened again).
+        panel.setFilter({field: "status", value: "draft"}, false)
+        loadPanel(core, panel, all, true)
+        select(panel, [0, 1])
+        openStack(core, panel, 1, "hero", 2, true)
+        const chip = find(panel.chips, "filterChip_status_0")
+        verify(chip, "the chip")
+        chip.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => chip.activeFocus, 2000, "the keyboard on the chip")
+        const from = callsOf(core, "asset.mark").length
+        keyClick(Qt.Key_P)
+        compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "hero", run_id: "r_20261201_0900", take: 1,
+                                               flag: "pick", review_view: "grid"})
+        answerMarks(core, Shapes.markResult(0))
+        keyClick(Qt.Key_3)
+        compare(callsOf(core, "asset.mark").slice(from + 1).map(c => c.args), [{project: "p", asset_id: "a0000", rating: 3},
+                                                                             {project: "p", asset_id: "hero", rating: 3}])
+        keyClick(Qt.Key_B)
+        compare(lastArgs(core, "collection.save"), {id: Shapes.quickId, add: ["p/a0000", "p/hero"]})
+        verify(chip.activeFocus, "the keyboard stayed on the chip")
     }
 
     function test_several_selected_one_call_each_and_one_summary_line() { // spec: APP-143, CORE-152
@@ -858,6 +899,9 @@ TestCase {
         keyClick(Qt.Key_Escape)
         tryVerify(() => !panel.assetMenu.visible, 2000)
         tryVerify(() => panel.grid.activeFocus, 2000)
+        keyClick(Qt.Key_F10)
+        wait(50)
+        verify(!panel.assetMenu.visible, "F10 alone opens no menu")
         keyClick(Qt.Key_F10, Qt.ShiftModifier)
         tryVerify(() => panel.assetMenu.opened, 2000, "Shift+F10 opens it")
         compare(panel.assetMenu.ref, ref("a0002"))
