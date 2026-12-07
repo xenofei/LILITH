@@ -11,8 +11,9 @@
 // with Alt held aren't taken, so they reach what is above the grid. The scope's keys (Space, P,
 // 1 ...) aren't the grid's: they reach the panel's ScopeKeys through the focus chain. An open stack
 // is always the current tile's: whatever makes another tile current closes it. The Menu key or
-// Shift+F10 asks for the context menu at the current tile, a right click on a tile asks for it
-// there (`menuRequested`; the panel opens AssetMenu): a tile not selected is selected alone first.
+// Shift+F10 asks for the context menu at the current tile (brought into view first), a right click
+// on a tile asks for it there, and one on the open stack asks for the stack's asset's
+// (`menuRequested`; the panel opens AssetMenu): a tile not selected is selected alone first.
 //
 // Mouse: a click selects the tile alone, Ctrl+click adds or removes it, Shift+click selects the
 // range from the anchor; a click on a tile's stack button opens or closes its stack; a click on a
@@ -409,8 +410,12 @@ GridView {
         const ctrl = (event.modifiers & Qt.ControlModifier) !== 0
         const shift = (event.modifiers & Qt.ShiftModifier) !== 0
         const enter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter
-        // The menu at the current tile: under its picture.
+        // The menu at the current tile, brought into view first: under its picture.
         if (event.key === Qt.Key_Menu || (event.key === Qt.Key_F10 && shift && !ctrl)) {
+            if (currentIndex >= 0 && !itemAtIndex(currentIndex)) {
+                positionViewAtIndex(currentIndex, GridView.Contain)
+                forceLayout()
+            }
             const tile = currentIndex >= 0 ? itemAtIndex(currentIndex) : null
             if (tile) {
                 const p = tile.mapToItem(grid, Theme.spacing, tile.height - Theme.spacing)
@@ -665,10 +670,18 @@ GridView {
         }
 
         // A tap on the stack but not on a take (its round label) closes it; the tiles under it
-        // don't get it (WithinBounds takes the press for itself).
+        // don't get it (WithinBounds takes the press for itself). A right click anywhere on the
+        // stack, a take included, asks for the menu of the stack's asset; the stack stays open.
         TapHandler {
             gesturePolicy: TapHandler.WithinBounds
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
             onTapped: (eventPoint, button) => {
+                if (button === Qt.RightButton) {
+                    grid.forceActiveFocus(Qt.MouseFocusReason)
+                    const at = stack.mapToItem(grid, eventPoint.position.x, eventPoint.position.y)
+                    grid.askMenu(grid.rowOf(grid.expandedRef), at.x, at.y)
+                    return
+                }
                 grid.userActed()
                 grid.forceActiveFocus(Qt.MouseFocusReason)
                 const i = stack.indexAt(eventPoint.position.x, eventPoint.position.y)

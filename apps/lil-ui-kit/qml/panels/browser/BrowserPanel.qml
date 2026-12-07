@@ -965,10 +965,14 @@ ScopeKeys {
         target: root.core
         ignoreUnknownSignals: true
         function onConnectionChanged() {
-            if (!root.connected)
+            if (!root.connected) {
+                root._closeMenu()
                 root._drop("the core isn't connected")
+            }
         }
         function onWorkspaceChanged() {
+            if (sourceList.workspaceId() !== root._menuWorkspace)
+                root._closeMenu()
             if (root._queue.length > 0 && sourceList.workspaceId() !== root._queueWorkspace)
                 root._drop("the workspace changed")
         }
@@ -984,6 +988,20 @@ ScopeKeys {
 
     // ---- the menu ----
 
+    // The workspace the menu was opened in.
+    property string _menuWorkspace
+
+    // What the menu was opened on went away (another source or workspace, the core not ready):
+    // it closes and forgets it, so an entry chosen after sends nothing.
+    function _closeMenu() {
+        if (!_menu)
+            return
+        _menu.close()
+        _menu.ref = ""
+        _menu.refs = []
+        _menu.rows = []
+    }
+
     // Opens the menu at `row` (the grid's menuRequested), at (`x`, `y`) in the grid, on the
     // selection; never on the Inbox.
     function openAssetMenu(row, x, y) {
@@ -994,6 +1012,7 @@ ScopeKeys {
             return
         if (!_menu)
             _menu = menuComponent.createObject(root)
+        _menuWorkspace = sourceList.workspaceId()
         _menu.ref = ref
         _menu.refs = grid.selectedRefs()
         _menu.rows = grid.selectedRows()
@@ -1080,6 +1099,7 @@ ScopeKeys {
         grid.startFresh()
         grid.setSelection([])
         quickLookRef = ""
+        _closeMenu()
         writeSelection()
     }
     onFiltersChanged: {

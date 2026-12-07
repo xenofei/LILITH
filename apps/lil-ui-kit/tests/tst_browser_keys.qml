@@ -660,6 +660,90 @@ TestCase {
         closeMenu(panel)
     }
 
+    // A right click on a take is the stack's asset's: the menu is for it, the selection stays, the
+    // stack stays open, and the tile under the take gets nothing.
+    function test_a_right_click_on_a_take_is_the_stacks_asset() { // spec: APP-147, APP-156
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "hero", {runs_waiting: 1})].concat(plain(5))
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, true)
+        focusGrid(panel)
+        select(panel, [3, 0])
+        openStack(core, panel, 0, "hero", 3, true)
+        const take2 = panel.takeStack.itemForTake(2)
+        verify(take2, "take 2")
+        const p = take2.mapToItem(panel.grid, take2.width / 2, take2.height / 3)
+        const under = panel.grid.indexAt(p.x + panel.grid.contentX, p.y + panel.grid.contentY)
+        verify(under > 0 && under !== 3, "take 2 lies over another tile, not selected: " + under)
+        mouseClick(take2, take2.width / 2, take2.height / 3, Qt.RightButton)
+        tryVerify(() => panel.assetMenu && panel.assetMenu.opened, 2000, "the menu opens")
+        compare(panel.assetMenu.ref, ref("hero"), "the stack's asset's menu")
+        compare(panel.grid.selectedRefs(), [ref("hero"), ref("a0002")], "the selection stays")
+        compare(panel.assetMenu.refs, [ref("hero"), ref("a0002")])
+        verify(panel.takeStack.open, "the stack stays open")
+        compare(panel.grid.expandedRef, ref("hero"))
+        compare(panel.grid.currentIndex, 0, "the tile beneath isn't current")
+        verify(!panel.grid.isSelected(panel.grid.refAt(under)), "nor selected")
+        closeMenu(panel)
+    }
+
+    // The Menu key with the current tile scrolled out of view brings it back, then opens the menu.
+    function test_the_menu_key_on_a_tile_out_of_view() { // spec: APP-147, APP-156
+        const core = makeCore()
+        const all = plain(150)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, true)
+        focusGrid(panel)
+        panel.grid.selectRow(1, "only")
+        panel.grid.positionViewAtEnd()
+        tryVerify(() => panel.grid.itemAtIndex(1) === null, 2000, "the current tile is out of view")
+        keyClick(Qt.Key_Menu)
+        tryVerify(() => panel.assetMenu && panel.assetMenu.opened, 2000, "the menu opens")
+        compare(panel.assetMenu.ref, ref("a0001"))
+        verify(panel.grid.itemAtIndex(1) !== null, "the current tile is in view")
+        closeMenu(panel)
+    }
+
+    // The menu closes when what it was opened on goes away, and an entry chosen after sends nothing.
+    function test_the_menu_closes_when_its_assets_go_away() { // spec: APP-147, CORE-170
+        const core = makeCore()
+        const all = plain(3)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, true)
+        focusGrid(panel)
+        panel.grid.selectRow(1, "only")
+
+        // The source changes.
+        let menu = menuAtCurrent(panel)
+        panel.chooseSource("inbox")
+        tryVerify(() => !menu.visible, 2000, "closed on a change of source")
+        menu.deprecateItem.triggered()
+        compare(callsOf(core, "asset.deprecate").length, 0, "no call after the source changed")
+
+        // The connection leaves ready.
+        panel.chooseSource("all")
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.selectRow(1, "only")
+        menu = menuAtCurrent(panel)
+        core.connection = "connecting"
+        tryVerify(() => !menu.visible, 2000, "closed when the connection leaves ready")
+        core.connection = "ready"
+        menu.deprecateItem.triggered()
+        compare(callsOf(core, "asset.deprecate").length, 0, "no call after the connection came back")
+
+        // The workspace changes.
+        focusGrid(panel)
+        panel.grid.selectRow(1, "only")
+        menu = menuAtCurrent(panel)
+        core.workspace = {id: "ws2", path: "D:/art/quay"}
+        tryVerify(() => !menu.visible, 2000, "closed on a change of workspace")
+        menu.deprecateItem.triggered()
+        menu.trashItem.triggered()
+        compare(callsOf(core, "asset.deprecate").length + callsOf(core, "asset.trash").length, 0,
+                "no call after the workspace changed")
+    }
+
     function test_menu_items_by_state() { // spec: APP-147, CORE-155, CORE-157, CORE-170, APP-068
         const core = makeCore()
         const s = (id, over) => Shapes.assetSummary("p", id, over)
