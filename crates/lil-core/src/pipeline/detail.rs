@@ -252,12 +252,18 @@ pub fn asset_summary(ws_id: &str, row: &AssetRow) -> AssetSummary {
     }
 }
 
-/// The answer for a name the index holds no asset for: the resolver's answer when it is
+/// The answer for a name the index holds no asset for (`asset.get`, the snapshot) or the store
+/// has no manifest for (`asset.get_version`): the resolver's answer when it is
 /// `asset.trashed` (with `data.entry_id`) or `ref.redirect_broken`; otherwise `asset.unknown`,
 /// as before, for a name never used, one a redirect leads away from (a read never follows a
 /// redirect), one the index hasn't caught up with, or one that a redirects file that can't be
-/// read leaves unresolved. Only this miss path loads the resolver.
-async fn not_indexed(store: &Store, index: &Index, project: &str, asset_id: &str) -> ErrorBody {
+/// read leaves unresolved. Only this miss path loads the resolver. The trace id is empty.
+pub(crate) async fn not_indexed(
+    store: &Store,
+    index: &Index,
+    project: &str,
+    asset_id: &str,
+) -> ErrorBody {
     let resolved = match Resolver::load(index, store).await {
         Ok(resolver) => resolver.resolve_name(project, asset_id).await,
         Err(e) => Err(e),

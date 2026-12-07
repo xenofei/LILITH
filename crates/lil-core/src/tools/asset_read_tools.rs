@@ -33,7 +33,10 @@
 //! the snapshot's run's `signed_off` as written, `restored_from` that run's, and
 //! `trust` the manifest's records under `v<version>/`. A legacy version (no snapshot) gives
 //! its files and hashes only. A project that isn't a slug or an asset id that isn't one is
-//! `params.invalid`, as for every asset tool; an unknown asset or version is `asset.unknown`.
+//! `params.invalid`, as for every asset tool. An asset with no manifest answers as `asset.get`
+//! does for a name the index lacks: `asset.trashed` (with `data.entry_id`) when it is in the
+//! trash, `ref.redirect_broken` when its name ends in a broken redirect, else `asset.unknown`;
+//! an unknown version is `asset.unknown`.
 
 use lil_protocol::codes::{ASSET_UNKNOWN, PARAMS_INVALID};
 use lil_protocol::{EffectClass, ErrorBody};
@@ -49,6 +52,7 @@ use crate::index::{
     AssetQuery, Choice, DeprecatedFilter, FacetCount, Facets, NotesFilter, SortDir, SortField,
     decode_cursor, encode_cursor,
 };
+use crate::pipeline::detail::not_indexed;
 use crate::pipeline::{AssetDetail, AssetSummary, asset_detail, asset_summary};
 use crate::store::{SNAPSHOT, StoreError, WsPath};
 
@@ -530,10 +534,10 @@ async fn get_version(
         .join(&format!("{asset_id}.manifest.json"))
         .map_err(error)?;
     let Some(bytes) = store.read(&manifest).await.map_err(error)? else {
-        return Err(unknown(format!(
-            "There is no asset `{asset_id}` in the project `{project}`; assets.query lists the \
-             assets there are."
-        )));
+        // As `asset.get` answers: `asset.trashed`, `ref.redirect_broken` or `asset.unknown`.
+        let mut e = not_indexed(store, &open.index, &project, &asset_id).await;
+        e.trace_id.clone_from(&ctx.trace_id);
+        return Err(e);
     };
     let live = std::str::from_utf8(&bytes)
         .ok()

@@ -2980,6 +2980,38 @@ async fn a_read_of_a_trashed_asset_answers_asset_trashed() {
     fx.shutdown().await;
 }
 
+/// `asset.get_version` of an asset not found answers as `asset.get` does (item 1's lookup):
+/// `asset.trashed` with the trash entry's id for an asset in the trash, the version again once
+/// it is restored, and `asset.unknown` for a name never used.
+#[tokio::test] // spec: CORE-157, CORE-177
+async fn a_version_read_of_a_trashed_asset_answers_asset_trashed() {
+    let (fx, _fake) = AssetFx::faked(|_| {}).await;
+    let version_args = |asset: &str| json!({"project": P4, "asset_id": asset, "version": "1.0.0"});
+    let before = fx.ok("asset.get_version", version_args(CRANE)).await;
+    assert_eq!(before["version"], "1.0.0", "{before}");
+
+    let entry_id = fx.trash_ok(CRANE).await;
+    let e = fx.err("asset.get_version", version_args(CRANE)).await;
+    assert_eq!(e.code, "asset.trashed", "{e:?}");
+    assert_eq!(
+        e.data.as_ref().unwrap()["entry_id"],
+        entry_id.as_str(),
+        "{e:?}"
+    );
+
+    fx.ok("trash.restore", json!({ "entry_id": entry_id }))
+        .await;
+    let after = fx.ok("asset.get_version", version_args(CRANE)).await;
+    assert_eq!(after, before);
+
+    let never = fx
+        .err("asset.get_version", version_args("chr_never_named"))
+        .await;
+    assert_eq!(never.code, "asset.unknown", "{never:?}");
+    assert_eq!(never.data, None, "{never:?}");
+    fx.shutdown().await;
+}
+
 /// Final review B (M1): a plain `trash.restore` of a whole asset (no `to`, or `to` its own id)
 /// publishes `untrashed` where `asset.trash` published `trashed`: on the asset's topic and on
 /// `project:<p>`.
