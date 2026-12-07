@@ -257,7 +257,8 @@ pub fn asset_summary(ws_id: &str, row: &AssetRow) -> AssetSummary {
 /// `asset.trashed` (with `data.entry_id`) or `ref.redirect_broken`; otherwise `asset.unknown`,
 /// as before, for a name never used, one a redirect leads away from (a read never follows a
 /// redirect), one the index hasn't caught up with, or one that a redirects file that can't be
-/// read leaves unresolved. Only this miss path loads the resolver. The trace id is empty.
+/// read leaves unresolved, or a resolution that fails (a trash that can't be listed). Only this
+/// miss path loads the resolver. The trace id is empty.
 pub(crate) async fn not_indexed(
     store: &Store,
     index: &Index,
