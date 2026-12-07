@@ -36,7 +36,9 @@
 //! from what the index knows.
 
 use lil_protocol::ErrorBody;
-use lil_protocol::codes::{ASSET_UNKNOWN, MANIFEST_NEEDS_REPAIR};
+use lil_protocol::codes::{
+    ASSET_TRASHED, ASSET_UNKNOWN, MANIFEST_NEEDS_REPAIR, REF_REDIRECT_BROKEN,
+};
 use lil_schema::{AssetRef, Bump, Manifest, SCHEME, Version};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -250,12 +252,37 @@ pub fn asset_summary(ws_id: &str, row: &AssetRow) -> AssetSummary {
     }
 }
 
+/// The answer for a name the index holds no asset for: the resolver's answer when it is
+/// `asset.trashed` (with `data.entry_id`) or `ref.redirect_broken`; otherwise `asset.unknown`,
+/// as before, for a name never used, one a redirect leads away from (a read never follows a
+/// redirect), one the index hasn't caught up with, or one that a redirects file that can't be
+/// read leaves unresolved. Only this miss path loads the resolver.
+async fn not_indexed(store: &Store, index: &Index, project: &str, asset_id: &str) -> ErrorBody {
+    let resolved = match Resolver::load(index, store).await {
+        Ok(resolver) => resolver.resolve_name(project, asset_id).await,
+        Err(e) => Err(e),
+    };
+    match resolved {
+        Err(e) if e.code == ASSET_TRASHED.code || e.code == REF_REDIRECT_BROKEN.code => e,
+        _ => ErrorBody::new(
+            &ASSET_UNKNOWN,
+            format!(
+                "There is no asset `{asset_id}` in the project `{project}`; assets.query lists \
+                 the assets there are."
+            ),
+            "",
+        ),
+    }
+}
+
 /// `asset.get` of `projects/<project>/assets/<asset_id>/` in workspace `ws_id`. The errors
 /// carry an empty trace id; the caller sets its own.
 ///
 /// # Errors
-/// `asset.unknown` for an asset the index doesn't have; `manifest.needs_repair` (with
-/// `data.missing`) when its manifest is missing; `store.io` when a read fails.
+/// For an asset the index doesn't have: `asset.trashed` (with `data.entry_id`) when it is in
+/// the trash, `ref.redirect_broken` when its name ends in a broken redirect, else
+/// `asset.unknown`; `manifest.needs_repair` (with `data.missing`) when its manifest is missing;
+/// `store.io` when a read fails.
 pub async fn asset_detail(
     store: &Store,
     index: &Index,
@@ -266,17 +293,10 @@ pub async fn asset_detail(
     let row = index
         .asset(project, asset_id)
         .await
-        .map_err(|e| e.to_error(""))?
-        .ok_or_else(|| {
-            ErrorBody::new(
-                &ASSET_UNKNOWN,
-                format!(
-                    "There is no asset `{asset_id}` in the project `{project}`; assets.query lists \
-                     the assets there are."
-                ),
-                "",
-            )
-        })?;
+        .map_err(|e| e.to_error(""))?;
+    let Some(row) = row else {
+        return Err(not_indexed(store, index, project, asset_id).await);
+    };
     let files = index
         .files_of(project, asset_id)
         .await

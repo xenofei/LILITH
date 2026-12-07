@@ -21,7 +21,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use lil_core::confirm::{
     AgentConfirm, Confirm, ListState, McpConfirmation, NoNotificationPath, UiPresence,
 };
-use lil_core::events::EventBus;
+use lil_core::events::{EventBus, SnapshotProvider};
 use lil_core::identity::TrustedDirs;
 use lil_core::index::Scope as IndexScope;
 use lil_core::session::Session;
@@ -31,7 +31,8 @@ use lil_core::store::{
     Writer, WsPath,
 };
 use lil_core::tools::{
-    AssetServices, AssetUse, Dispatcher, InUse, PipelineHooks, TestGates, core_registry,
+    AssetServices, AssetSnapshots, AssetUse, Dispatcher, InUse, PipelineHooks, TestGates,
+    core_registry,
 };
 use lil_core::workspace::{OpenWorkspace, WorkspaceHub, WorkspaceRef};
 use lil_core::{CoreConfig, Lifecycle, start_in_thread};
@@ -2906,6 +2907,75 @@ async fn refs_and_dependents_see_asset_trashed() {
             .iter()
             .all(|a| a["asset_id"] != CRANE),
         "{listed}"
+    );
+    fx.shutdown().await;
+}
+
+/// Task 13's audit M2: a read of an asset in the trash, `asset.get` and the `asset:` topic's
+/// snapshot alike, answers `asset.trashed` with the entry's id, as the resolver does; restored,
+/// both answer the asset again; a name never used is `asset.unknown` as before.
+#[tokio::test] // spec: CORE-157, ARCH-125, ARCH-044
+async fn a_read_of_a_trashed_asset_answers_asset_trashed() {
+    let (fx, _fake) = AssetFx::faked(|ws| {
+        write_file(
+            &ws_file(ws, "registry/redirects.yaml"),
+            format!(
+                "redirects:
+  - from: {P4}/chr_old_crane
+    to: {P4}/{CRANE}
+    moved_utc: 2026-11-01T10:00:00Z
+    by: cli
+"
+            )
+            .as_bytes(),
+        );
+    })
+    .await;
+    let snapshots = AssetSnapshots::new(&fx.hub);
+    let topic = |asset: &str| format!("asset:lil://{}/{P4}/{asset}", fx.ws_id());
+    let never = fx.err("asset.get", trash_args("chr_never_named")).await;
+    let never_snapshot = snapshots.snapshot(&topic("chr_never_named")).await;
+    // A read doesn't follow a redirect: the old name is unknown while its target lives.
+    let old = fx.err("asset.get", trash_args("chr_old_crane")).await;
+    assert_eq!(old.code, "asset.unknown", "{old:?}");
+
+    let entry_id = fx.trash_ok(CRANE).await;
+    let e = fx.err("asset.get", trash_args(CRANE)).await;
+    assert_eq!(e.code, "asset.trashed", "{e:?}");
+    assert_eq!(e.data.as_ref().unwrap()["entry_id"], entry_id.as_str());
+    let snapshot = snapshots.snapshot(&topic(CRANE)).await;
+    assert_eq!(snapshot["error"]["code"], "asset.trashed", "{snapshot}");
+    assert_eq!(
+        snapshot["error"]["data"]["entry_id"],
+        entry_id.as_str(),
+        "{snapshot}"
+    );
+    // The old name now ends in the trash, as the resolver answers for it.
+    let old = fx.err("asset.get", trash_args("chr_old_crane")).await;
+    assert_eq!(old.code, "asset.trashed", "{old:?}");
+    assert_eq!(old.data.as_ref().unwrap()["entry_id"], entry_id.as_str());
+
+    fx.ok("trash.restore", json!({ "entry_id": entry_id }))
+        .await;
+    let detail = fx.ok("asset.get", trash_args(CRANE)).await;
+    assert_eq!(detail["asset_id"], CRANE, "{detail}");
+    let snapshot = snapshots.snapshot(&topic(CRANE)).await;
+    assert_eq!(snapshot["asset_id"], CRANE, "{snapshot}");
+
+    // A name never used: `asset.unknown`, the same answer before and after.
+    assert_eq!(never.code, "asset.unknown", "{never:?}");
+    let again = fx.err("asset.get", trash_args("chr_never_named")).await;
+    assert_eq!(
+        (&again.code, &again.message, &again.data),
+        (&never.code, &never.message, &never.data)
+    );
+    assert_eq!(
+        never_snapshot["error"]["code"], "asset.unknown",
+        "{never_snapshot}"
+    );
+    assert_eq!(
+        snapshots.snapshot(&topic("chr_never_named")).await,
+        never_snapshot
     );
     fx.shutdown().await;
 }
