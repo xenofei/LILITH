@@ -1,0 +1,831 @@
+// The Asset browser's culling keys and its context menu (APP-143, CORE-152, CORE-155, CORE-157,
+// CORE-170, APP-156; P4c-R8, P4c-R16; Appendix H "Organising tools"; Appendix J "Shortcut map"):
+// P, X and U on the open stack's current take, Shift+P and Shift+X moving on; 1 to 5 and 0, and
+// 6 to 9, on the selected assets, one call each, through one queue of at most 8 unanswered calls;
+// one summary line for a batch with failures; B and the quick collection; E, C and N opening
+// Review; nothing while text is typed; the Inbox taking none of them; the menu (Open in Review,
+// Add to collection, Copy, Copy reference, Deprecate or its undo, Move to trash) by state; names
+// and the core's words as plain text; the Inspector's rows after a batch; and the accessibility
+// walk. The panel runs in a window of its own at the shell's 1280 x 800, on FakeCore and the
+// core's own shapes (CoreShapes.js).
+import QtQuick
+import QtTest
+import Lilith.Core
+import Lilith.Shim
+import Lilith.UiKit
+import "CoreShapes.js" as Shapes
+
+TestCase {
+    id: tc
+    name: "BrowserKeys"
+    when: windowShown
+    width: 200
+    height: 100
+
+    readonly property string ws: "lil://0123456789abcdef/"
+    readonly property string c1: "11111111-2222-4333-8444-555555555555"
+    readonly property string s1: "11111111-2222-4333-8444-666666666666"
+    readonly property string noTake: "A flag goes on a take: press Return on a tile with a round waiting to see its takes."
+
+    Component {
+        id: fakeComponent
+        FakeCore {
+            project: "p"
+            workspace: ({id: "ws1", path: "D:/art/harbor"})
+        }
+    }
+
+    Component {
+        id: selectionComponent
+        Selection {}
+    }
+
+    // The shell as the panel uses it: `openPanelOn`, recorded.
+    Component {
+        id: shellComponent
+        QtObject {
+            property var opened: []
+            function openPanelOn(id, method, arg, focus) {
+                opened = opened.concat([{id: id, method: method, arg: arg, focus: focus}])
+            }
+        }
+    }
+
+    Component {
+        id: hostComponent
+        Window {
+            id: host
+            required property var core
+            readonly property alias panel: panel
+            width: 1280
+            height: 800
+            visible: true
+            color: Theme.bg
+
+            BrowserPanel {
+                id: panel
+                anchors.fill: parent
+                core: host.core
+                title: "Asset browser"
+                shown: true
+                stateWriteMs: 60000
+            }
+        }
+    }
+
+    A11yWalk { id: walk }
+
+    SignalSpy {
+        id: selectionSpy
+        signalName: "selectionChanged"
+    }
+
+    SignalSpy {
+        id: actedSpy
+        signalName: "userActed"
+    }
+
+    function cleanup() {
+        Thumbs.core = null
+        selectionSpy.target = null
+        actedSpy.target = null
+    }
+
+    // ---- helpers ------------------------------------------------------------------------------
+
+    function makeCore(over) {
+        return fakeComponent.createObject(tc, over || {})
+    }
+
+    // The panel in its window, active, with a Selection and a shell.
+    function makePanel(core) {
+        Thumbs.core = core
+        const host = createTemporaryObject(hostComponent, tc, {core: core})
+        verify(host, "the panel's window")
+        host.panel.selection = selectionComponent.createObject(host)
+        host.panel.shell = shellComponent.createObject(host)
+        host.requestActivate()
+        tryVerify(() => host.active, 5000, "the panel's window is active")
+        return host.panel
+    }
+
+    function ref(id) {
+        return ws + "p/" + id
+    }
+
+    function plain(n) {
+        const list = []
+        for (let i = 0; i < n; ++i)
+            list.push(Shapes.assetSummary("p", "a" + String(i).padStart(4, "0")))
+        return list
+    }
+
+    // The calls of `name` still open (neither answered nor cancelled).
+    function open(core, name) {
+        return core.calls.filter(c => c.name === name && (c.id in core._open))
+    }
+
+    function callsOf(core, name) {
+        return core.calls.filter(c => c.name === name)
+    }
+
+    // The calls that write or open something: what no key may send while text is typed.
+    function writes(core) {
+        return core.calls.filter(c => ["asset.mark", "asset.deprecate", "asset.trash", "collection.save"].indexOf(c.name) >= 0)
+    }
+
+    function answerQueries(core, all) {
+        for (const c of open(core, "assets.query"))
+            core.respond(c.id, core.assetsQueryAnswer(c.args, all))
+    }
+
+    function answerLists(core, collections) {
+        for (const c of open(core, "projects.list"))
+            core.respond(c.id, Shapes.projectsList([{project: "p", name: "Pier", status: "active", assets: 5}]))
+        for (const c of open(core, "collections.list"))
+            core.respond(c.id, Shapes.collectionsList(collections || [Shapes.quickCollection(), Shapes.collection(c1, "Moodboard"),
+                                                                     Shapes.savedSearch(s1, "Approved heroes", {status: ["approved"]})]))
+        for (const c of open(core, "inbox.list").filter(c => c.args.limit === 500))
+            core.respond(c.id, Shapes.inboxPage([]))
+    }
+
+    // The panel listing `all`; with `lists`, the source list's reads answered too.
+    function loadPanel(core, panel, all, lists) {
+        tryVerify(() => {
+            answerQueries(core, all)
+            if (lists)
+                answerLists(core, lists === true ? undefined : lists)
+            return panel.assets.loaded && panel.grid.count === all.length
+                   && (!lists || panel.sources.collectionsRead)
+        }, 5000, "the first page is listed")
+    }
+
+    function find(item, name) {
+        if (!item)
+            return null
+        if (item.objectName === name)
+            return item
+        for (let i = 0; i < item.children.length; ++i) {
+            const f = find(item.children[i], name)
+            if (f)
+                return f
+        }
+        return null
+    }
+
+    function focusGrid(panel) {
+        panel.grid.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => panel.grid.activeFocus, 2000, "the grid has the keyboard")
+    }
+
+    // Selects the rows `rows` (numbers) of the grid.
+    function select(panel, rows) {
+        panel.grid.selectRow(rows[0], "only")
+        for (const r of rows.slice(1))
+            panel.grid.selectRow(r, "toggle")
+    }
+
+    // `asset.get`'s answer for `id` with one open round (round 3) of `takes` takes, after rounds 1
+    // and 2, signed off.
+    function detailWithOpenRound(id, takes) {
+        const base = Shapes.assetGetResult("p", id)
+        const run = "r_20261201_0900"
+        const files = []
+        for (let t = 1; t <= takes; ++t)
+            files.push({path: "candidates/" + run + "/take" + t + ".png", role: "candidate", sha256: "a".repeat(64),
+                        take: t, primary: true})
+        const runs = base.candidate_runs.slice(0, 2).concat([{run_id: run, path: "candidates/" + run + "/", status: "open",
+                                                              created: "2026-12-01T09:00:00Z", target_version: "1.2.0",
+                                                              files: files, selected: null, signed_off: null}])
+        return Shapes.tool(Object.assign(base, {candidate_runs: runs}))
+    }
+
+    // The stack of `id` (at `row`) opened with Return and its takes read; with `keep`, `row` is
+    // current already and the selection stays as it is.
+    function openStack(core, panel, row, id, takes, keep) {
+        focusGrid(panel)
+        if (!keep)
+            panel.grid.selectRow(row, "only")
+        compare(panel.grid.currentIndex, row)
+        keyClick(Qt.Key_Return)
+        compare(panel.grid.expandedRef, ref(id))
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "the takes are read")
+        core.respond(open(core, "asset.get")[0].id, detailWithOpenRound(id, takes))
+        tryVerify(() => panel.takeStack.ready && panel.takeStack.currentTake === 1, 2000, "the takes show")
+    }
+
+    // The last call's arguments of `name`.
+    function lastArgs(core, name) {
+        const list = callsOf(core, name)
+        return list.length > 0 ? list[list.length - 1].args : null
+    }
+
+    function line(panel) {
+        return panel.sources.message
+    }
+
+    // The menu opened from the keyboard at the current tile.
+    function menuAtCurrent(panel) {
+        focusGrid(panel)
+        keyClick(Qt.Key_Menu)
+        tryVerify(() => panel.assetMenu && panel.assetMenu.opened, 2000, "the menu opens")
+        return panel.assetMenu
+    }
+
+    function closeMenu(panel) {
+        if (panel.assetMenu && panel.assetMenu.visible) {
+            panel.assetMenu.close()
+            tryVerify(() => !panel.assetMenu.visible, 2000)
+        }
+    }
+
+    // The menu's entries' texts and whether each is enabled.
+    function entries(menu) {
+        const out = []
+        for (let i = 0; i < menu.count; ++i) {
+            const it = menu.itemAt(i)
+            out.push(it.text + (it.enabled ? "" : " (off)"))
+        }
+        return out
+    }
+
+    // ---- tests --------------------------------------------------------------------------------
+
+    function test_flag_keys_on_an_expanded_take() { // spec: APP-143, CORE-152, P4c-R8
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "a0000"), Shapes.assetSummary("p", "hero", {runs_waiting: 1})]
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.selectRow(1, "only")
+
+        // No stack open: nothing is sent, and the line says where a flag goes.
+        keyClick(Qt.Key_P)
+        compare(callsOf(core, "asset.mark").length, 0, "no flag without a take")
+        compare(line(panel), noTake)
+        compare(find(panel.sources, "sourceMessage").text, noTake)
+
+        // The stack open on the hero's round: P, X and U on its current take.
+        openStack(core, panel, 1, "hero", 3)
+        keyClick(Qt.Key_P)
+        compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "hero", run_id: "r_20261201_0900", take: 1,
+                                               flag: "pick", review_view: "grid"})
+        keyClick(Qt.Key_Right)
+        keyClick(Qt.Key_X)
+        compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "hero", run_id: "r_20261201_0900", take: 2,
+                                               flag: "reject", review_view: "grid"})
+        keyClick(Qt.Key_U)
+        compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "hero", run_id: "r_20261201_0900", take: 2,
+                                               flag: null, review_view: "grid"})
+        compare(callsOf(core, "asset.mark").length, 3, "one call a key")
+        compare(panel.takeStack.currentTake, 2, "a plain flag stays on its take")
+
+        // A refusal shows the core's words (one asset: the same line as for several).
+        core.respond(open(core, "asset.mark")[0].id, Shapes.runClosed())
+        compare(line(panel), "1 of 1 wasn't changed: This run is closed: its marks don't change after sign-off.")
+
+        // P4c-R8: the stack shows only an open round's takes. Its round signed off since (only
+        // sealed runs left), no take shows, so no flag goes out.
+        const closed = Shapes.assetGetResult("p", "hero")
+        panel.detail.reload()
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "read again")
+        core.respond(open(core, "asset.get")[0].id, Shapes.tool(Object.assign(closed, {candidate_runs: closed.candidate_runs.slice(0, 2)})))
+        tryVerify(() => panel.takeStack.round === 0, 2000, "no open round")
+        const before = callsOf(core, "asset.mark").length
+        keyClick(Qt.Key_P)
+        compare(callsOf(core, "asset.mark").length, before, "no take, no flag")
+        compare(line(panel), noTake)
+    }
+
+    function test_rating_and_label_keys_on_the_selection() { // spec: APP-143, CORE-152
+        const core = makeCore()
+        const all = plain(3).concat([Shapes.assetSummary("p", "hero", {runs_waiting: 1})])
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+
+        // Nothing selected: nothing sent.
+        panel.grid.clearSelection()
+        keyClick(Qt.Key_3)
+        compare(callsOf(core, "asset.mark").length, 0, "nothing selected, nothing sent")
+
+        select(panel, [0, 2])
+        const keys = [[Qt.Key_1, {rating: 1}], [Qt.Key_2, {rating: 2}], [Qt.Key_3, {rating: 3}], [Qt.Key_4, {rating: 4}],
+                      [Qt.Key_5, {rating: 5}], [Qt.Key_0, {rating: 0}], [Qt.Key_6, {label: "red"}],
+                      [Qt.Key_7, {label: "yellow"}], [Qt.Key_8, {label: "green"}], [Qt.Key_9, {label: "blue"}]]
+        for (const [key, mark] of keys) {
+            const from = core.calls.length
+            keyClick(key)
+            const sent = core.calls.slice(from).filter(c => c.name === "asset.mark")
+            compare(sent.map(c => c.args), [Object.assign({project: "p", asset_id: "a0000"}, mark),
+                                            Object.assign({project: "p", asset_id: "a0002"}, mark)],
+                    "one asset-level call per selected asset for key " + key)
+            for (const c of sent)
+                core.respond(c.id, Shapes.markResult(mark.rating || 0, mark.label))
+        }
+        // The same label key again sets it again: it doesn't toggle.
+        const from = core.calls.length
+        keyClick(Qt.Key_9)
+        compare(core.calls.slice(from).filter(c => c.name === "asset.mark").map(c => c.args.label), ["blue", "blue"])
+        compare(line(panel), "", "all answered well: no line")
+
+        // With a stack open, a rating still goes to the selection, not to the take.
+        openStack(core, panel, 3, "hero", 2)
+        const at = core.calls.length
+        keyClick(Qt.Key_4)
+        compare(core.calls.slice(at).filter(c => c.name === "asset.mark").map(c => c.args),
+                [{project: "p", asset_id: "hero", rating: 4}])
+    }
+
+    function test_shift_p_and_shift_x_move_on() { // spec: APP-143
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "hero", {runs_waiting: 1})]
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        openStack(core, panel, 0, "hero", 3)
+
+        keyClick(Qt.Key_P, Qt.ShiftModifier)
+        compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "hero", run_id: "r_20261201_0900", take: 1,
+                                               flag: "pick", review_view: "grid"})
+        compare(panel.takeStack.currentTake, 2, "on to the next take at once, before the answer")
+        keyClick(Qt.Key_X, Qt.ShiftModifier)
+        compare(lastArgs(core, "asset.mark").take, 2)
+        compare(lastArgs(core, "asset.mark").flag, "reject")
+        compare(panel.takeStack.currentTake, 3)
+        // On the last take it stays.
+        keyClick(Qt.Key_P, Qt.ShiftModifier)
+        compare(lastArgs(core, "asset.mark").take, 3)
+        compare(panel.takeStack.currentTake, 3, "the last take stays current")
+        compare(callsOf(core, "asset.mark").length, 3)
+    }
+
+    function test_b_toggles_the_quick_collection() { // spec: APP-143, CORE-155
+        const core = makeCore()
+        const all = plain(3)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        select(panel, [0, 1])
+
+        // The collections not read yet: nothing sent.
+        keyClick(Qt.Key_B)
+        compare(callsOf(core, "collection.save").length, 0)
+        compare(line(panel), "The collections aren't read yet, so the quick collection wasn't changed.")
+
+        // a0000 is in it already (a ref not "ok" still counts by its ref): only a0001 is added.
+        answerLists(core, [Shapes.quickCollection([{ref: "p/a0000", state: "redirected", to: "q/a0000"}]),
+                           Shapes.collection(c1, "Moodboard")])
+        tryVerify(() => panel.sources.collectionsRead, 2000)
+        keyClick(Qt.Key_B)
+        compare(callsOf(core, "collection.save").map(c => c.args), [{id: Shapes.quickId, add: ["p/a0001"]}],
+                "one call for the whole selection")
+        core.respond(open(core, "collection.save")[0].id,
+                     Shapes.collectionSaved(Shapes.quickCollection([{ref: "p/a0000", state: "redirected", to: "q/a0000"},
+                                                                    {ref: "p/a0001", state: "ok"}])))
+        compare(line(panel), "Added 1 to the quick collection.")
+
+        // The core's event, then the list read again: every selected one is in, so B takes them out.
+        core.emit("workspace", "event", Shapes.collectionEvent(Shapes.quickId, Shapes.quickCollection([])))
+        tryVerify(() => open(core, "collections.list").length === 1, 2000)
+        answerLists(core, [Shapes.quickCollection([{ref: "p/a0000", state: "redirected", to: "q/a0000"},
+                                                   {ref: "p/a0001", state: "ok"}])])
+        tryVerify(() => panel.sources.collections[0].refs.length === 2, 2000)
+        keyClick(Qt.Key_B)
+        compare(lastArgs(core, "collection.save"), {id: Shapes.quickId, remove: ["p/a0000", "p/a0001"]})
+        core.respond(open(core, "collection.save")[0].id, Shapes.collectionSaved(Shapes.quickCollection([])))
+        compare(line(panel), "Removed 2 from the quick collection.")
+
+        // A refusal: the core's words.
+        keyClick(Qt.Key_B)
+        core.respond(open(core, "collection.save")[0].id, Shapes.refusal("store.io", "The disk is full."))
+        compare(line(panel), "The quick collection wasn't changed: The disk is full.")
+    }
+
+    function test_e_c_n_open_review() { // spec: APP-143, APP-141, APP-142
+        const core = makeCore()
+        const all = plain(3)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+
+        // No current asset: nothing.
+        keyClick(Qt.Key_E)
+        compare(panel.shell.opened.length, 0, "no current asset, no Review")
+
+        panel.grid.selectRow(1, "only")
+        keyClick(Qt.Key_E)
+        keyClick(Qt.Key_C)
+        keyClick(Qt.Key_N)
+        compare(panel.shell.opened, [
+            {id: "review", method: "showView", arg: {ref: ref("a0001"), view: "loupe"}, focus: true},
+            {id: "review", method: "showView", arg: {ref: ref("a0001"), view: "compare"}, focus: true},
+            {id: "review", method: "showView", arg: {ref: ref("a0001"), view: "survey"}, focus: true}])
+        // G: the browser is the grid already; nothing closes.
+        keyPress(Qt.Key_Space)
+        verify(panel.quickLook.open)
+        keyClick(Qt.Key_G)
+        verify(panel.quickLook.open, "G leaves quick look open")
+        keyRelease(Qt.Key_Space)
+        compare(panel.shell.opened.length, 3, "G opens nothing")
+        compare(writes(core).length, 0)
+    }
+
+    function test_no_key_while_search_has_focus() { // spec: APP-143, APP-156, P4c-R16
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "a0000"), Shapes.assetSummary("p", "hero", {runs_waiting: 1})]
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, true)
+        select(panel, [0, 1])
+        openStack(core, panel, 1, "hero", 2, true)
+        const typed = ["p", "3", "6", "b", "e"]
+
+        // The search field.
+        const field = panel.toolbar.searchField
+        field.forceActiveFocus()
+        for (const ch of typed)
+            keyClick(ch)
+        compare(field.text, "p36be", "every character reached the field")
+        compare(writes(core).length, 0, "no call from the search field")
+        compare(panel.shell.opened.length, 0)
+        field.text = ""
+
+        // The collection dialog's name field.
+        const dialog = panel.sources.dialog
+        dialog.openFor("collection", "")
+        tryVerify(() => dialog.opened, 2000)
+        dialog.nameField.forceActiveFocus()
+        tryVerify(() => dialog.nameField.activeFocus, 2000)
+        for (const ch of typed)
+            keyClick(ch)
+        compare(dialog.nameField.text, "p36be")
+        compare(writes(core).length, 0, "no call from the dialog")
+        dialog.close()
+        tryVerify(() => !dialog.visible, 2000)
+
+        // An open combo box (the sort).
+        const box = panel.toolbar.sortBox
+        box.forceActiveFocus()
+        box.popup.open()
+        tryVerify(() => box.popup.opened, 2000)
+        for (const ch of typed)
+            keyClick(ch)
+        compare(writes(core).length, 0, "no call from the combo box")
+        compare(panel.shell.opened.length, 0)
+        box.popup.close()
+
+        // Back on the grid, the same keys act.
+        focusGrid(panel)
+        keyClick(Qt.Key_3)
+        compare(callsOf(core, "asset.mark").length, 2, "from the grid they act")
+        verify(panel.takeStack.open, "the stack stayed open throughout")
+        keyClick(Qt.Key_P)
+        compare(lastArgs(core, "asset.mark").flag, "pick")
+    }
+
+    function test_keys_act_from_the_left_column() { // spec: APP-143, P4c-R16
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "a0000"), Shapes.assetSummary("p", "hero", {runs_waiting: 1})]
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, true)
+        select(panel, [0, 1])
+        openStack(core, panel, 1, "hero", 2, true)
+        // The keyboard in the source list: P, a rating and B act on the grid's stack and selection.
+        panel.sources.view.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => panel.sources.view.activeFocus, 2000)
+        keyClick(Qt.Key_P)
+        compare(lastArgs(core, "asset.mark").flag, "pick")
+        compare(lastArgs(core, "asset.mark").asset_id, "hero")
+        keyClick(Qt.Key_2)
+        compare(callsOf(core, "asset.mark").slice(1).map(c => c.args), [{project: "p", asset_id: "a0000", rating: 2},
+                                                                      {project: "p", asset_id: "hero", rating: 2}])
+        keyClick(Qt.Key_B)
+        compare(lastArgs(core, "collection.save"), {id: Shapes.quickId, add: ["p/a0000", "p/hero"]})
+        // The facet panel too.
+        panel.facets.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_5)
+        compare(callsOf(core, "asset.mark").length, 5)
+    }
+
+    function test_several_selected_one_call_each_and_one_summary_line() { // spec: APP-143, CORE-152
+        const core = makeCore()
+        const all = plain(4)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        select(panel, [0, 1, 3])
+        keyClick(Qt.Key_4)
+        const sent = open(core, "asset.mark")
+        compare(sent.map(c => c.args.asset_id), ["a0000", "a0001", "a0003"], "one call each, in the selection's order")
+        core.respond(sent[0].id, Shapes.markResult(4))
+        core.respond(sent[1].id, Shapes.refusal("asset.in_use", "This asset is in use by a job.\nTry again <b>later</b>."))
+        compare(line(panel), "", "no line before the batch's last answer")
+        core.respond(sent[2].id, Shapes.refusal("store.io", "The disk is full."))
+        compare(line(panel), "2 of 3 weren't changed: This asset is in use by a job.Try again <b>later</b>.",
+                "one line: the count and the first failure's words, on one line")
+        const text = find(panel.sources, "sourceMessage")
+        compare(text.textFormat, Text.PlainText)
+        compare(text.elide, Text.ElideRight)
+
+        // A batch that all goes well shows nothing new; a newer failing one replaces the line.
+        keyClick(Qt.Key_5)
+        for (const c of open(core, "asset.mark"))
+            core.respond(c.id, Shapes.markResult(5))
+        keyClick(Qt.Key_6)
+        const labels = open(core, "asset.mark")
+        core.respond(labels[0].id, Shapes.refusal("asset.unknown", "No such asset."))
+        core.respond(labels[1].id, Shapes.markResult(5, "red"))
+        core.respond(labels[2].id, Shapes.markResult(5, "red"))
+        compare(line(panel), "1 of 3 wasn't changed: No such asset.")
+    }
+
+    function test_at_most_eight_out_and_one_queue() { // spec: APP-143, CORE-152
+        const core = makeCore()
+        const all = plain(12)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(11, "range")
+        keyClick(Qt.Key_4)
+        compare(open(core, "asset.mark").length, 8, "8 out, the rest wait")
+        // An edit while calls are out joins the queue behind them.
+        keyClick(Qt.Key_7)
+        compare(open(core, "asset.mark").length, 8)
+        // Answering lets the next go, in order, each once.
+        for (let n = 0; n < 40 && open(core, "asset.mark").length > 0; ++n)
+            core.respond(open(core, "asset.mark")[0].id, Shapes.markResult(4))
+        const sent = callsOf(core, "asset.mark").map(c => c.args)
+        compare(sent.length, 24, "every edit sent, none twice")
+        compare(sent.slice(0, 12).map(a => a.rating), Array(12).fill(4))
+        compare(sent.slice(12).map(a => a.label), Array(12).fill("yellow"))
+        compare(sent.slice(12).map(a => a.asset_id), all.map(a => a.asset_id))
+
+        // The connection lost: what waits is dropped, not sent, and the line says how many.
+        keyClick(Qt.Key_1)
+        compare(open(core, "asset.mark").length, 8)
+        core.connection = "connecting"
+        compare(line(panel), "4 edits weren't sent: the core isn't connected.")
+        for (const c of open(core, "asset.mark"))
+            core.respond(c.id, Shapes.refusal("core.unreachable", "The core went away."))
+        compare(callsOf(core, "asset.mark").length, 32, "nothing more sent")
+        compare(line(panel), "4 edits weren't sent: the core isn't connected.", "the dropped batch makes no other line")
+
+        // While not connected, a key sends nothing.
+        keyClick(Qt.Key_2)
+        compare(callsOf(core, "asset.mark").length, 32)
+        compare(line(panel), "12 edits weren't sent: the core isn't connected.")
+
+        // The workspace changed: the same.
+        core.connection = "ready"
+        keyClick(Qt.Key_3)
+        compare(open(core, "asset.mark").length, 8)
+        core.workspace = {id: "ws2", path: "D:/art/quay"}
+        tryCompare(panel.sources, "message", "4 edits weren't sent: the workspace changed.")
+        for (const c of open(core, "asset.mark"))
+            core.respond(c.id, Shapes.markResult(3))
+        compare(callsOf(core, "asset.mark").length, 40)
+    }
+
+    function test_a_batch_writes_the_selection_once() { // spec: APP-145, APP-143
+        const core = makeCore()
+        const all = plain(3)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(2, "range")
+        selectionSpy.target = panel.selection
+        selectionSpy.clear()
+        keyClick(Qt.Key_4)
+        for (const c of open(core, "asset.mark"))
+            core.respond(c.id, Shapes.markResult(4))
+        compare(selectionSpy.count, 0, "not before the list has the new rows")
+        for (const a of all)
+            core.emit("workspace", "event", Shapes.assetChanged("p", a.asset_id, "mark"))
+        tryVerify(() => open(core, "asset.get").length === 3, 2000, "the list reads them again")
+        for (const c of open(core, "asset.get"))
+            core.respond(c.id, Shapes.tool(Shapes.assetDetail(Shapes.assetSummary("p", c.args.asset_id, {rating: 4}))))
+        tryVerify(() => panel.selection.rows.length === 3 && panel.selection.rows.every(r => r.rating === 4), 2000,
+                  "the Inspector's rows have the new rating")
+        wait(50)
+        compare(selectionSpy.count, 1, "one selectionChanged for the batch")
+    }
+
+    function test_menu_opens_from_the_pointer_and_the_keyboard() { // spec: APP-156, APP-147
+        const core = makeCore()
+        const all = plain(4)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, true)
+        verify(panel.assetMenu === null, "no menu before it is first used")
+        actedSpy.target = panel.grid
+        focusGrid(panel)
+        select(panel, [0, 1])
+
+        // A right click on a tile not selected selects it alone.
+        const t3 = panel.grid.itemAtIndex(3)
+        actedSpy.clear()
+        mouseClick(t3, t3.width / 2, t3.height / 3, Qt.RightButton)
+        tryVerify(() => panel.assetMenu && panel.assetMenu.opened, 2000, "a right click opens it")
+        compare(actedSpy.count, 1, "as a tap does, the grid says the user acted")
+        compare(panel.grid.selectedRefs(), [ref("a0003")])
+        compare(panel.assetMenu.ref, ref("a0003"))
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !panel.assetMenu.visible, 2000)
+        tryVerify(() => panel.grid.activeFocus, 2000, "the keyboard is back on the grid")
+
+        // On a selected tile it keeps the selection.
+        select(panel, [0, 1])
+        const t1 = panel.grid.itemAtIndex(1)
+        mouseClick(t1, t1.width / 2, t1.height / 3, Qt.RightButton)
+        tryVerify(() => panel.assetMenu.opened, 2000)
+        compare(panel.grid.selectedRefs(), [ref("a0000"), ref("a0001")])
+        compare(panel.assetMenu.ref, ref("a0001"))
+        compare(panel.assetMenu.refs, [ref("a0000"), ref("a0001")])
+        closeMenu(panel)
+
+        // The Menu key and Shift+F10 at the current tile.
+        focusGrid(panel)
+        panel.grid.selectRow(2, "only")
+        actedSpy.clear()
+        keyClick(Qt.Key_Menu)
+        tryVerify(() => panel.assetMenu.opened, 2000, "the Menu key opens it")
+        compare(actedSpy.count, 1)
+        compare(panel.assetMenu.ref, ref("a0002"))
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !panel.assetMenu.visible, 2000)
+        tryVerify(() => panel.grid.activeFocus, 2000)
+        keyClick(Qt.Key_F10, Qt.ShiftModifier)
+        tryVerify(() => panel.assetMenu.opened, 2000, "Shift+F10 opens it")
+        compare(panel.assetMenu.ref, ref("a0002"))
+        closeMenu(panel)
+    }
+
+    function test_menu_items_by_state() { // spec: APP-147, CORE-155, CORE-157, CORE-170, APP-068
+        const core = makeCore()
+        const s = (id, over) => Shapes.assetSummary("p", id, over)
+        const all = [s("a0000"), s("a0001"), s("d0002", {status: "deprecated"}), s("d0003", {status: "deprecated"})]
+        const panel = makePanel(core)
+        panel.filters = {deprecated: "show"}
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+
+        // Collections not read yet: the submenu says so and offers nothing.
+        panel.grid.selectRow(0, "only")
+        let menu = menuAtCurrent(panel)
+        compare(entries(menu), ["Open in Review", "Add to collection", "Copy (off)", "Copy reference (off)",
+                                "Deprecate", "Move to trash"], "one asset")
+        compare(entries(menu.collectionsMenu), ["The collections aren't read yet. (off)"])
+        closeMenu(panel)
+
+        // Read: the quick collection first, then each collection; no saved search, no "New collection".
+        answerLists(core)
+        tryVerify(() => panel.sources.collectionsRead, 2000)
+        menu = menuAtCurrent(panel)
+        compare(entries(menu.collectionsMenu), ["Quick collection", "Moodboard"])
+        closeMenu(panel)
+
+        // Several, none deprecated.
+        select(panel, [0, 1])
+        menu = menuAtCurrent(panel)
+        compare(entries(menu), ["Open in Review", "Add to collection", "Copy (off)", "Copy reference (off)",
+                                "Deprecate", "Move to trash"], "several")
+        closeMenu(panel)
+
+        // All deprecated: its undo.
+        select(panel, [2, 3])
+        menu = menuAtCurrent(panel)
+        compare(menu.itemAt(4).text, "Undo deprecate")
+        menu.deprecateItem.triggered()
+        tryVerify(() => !menu.visible, 2000)
+        compare(callsOf(core, "asset.deprecate").map(c => c.args),
+                [{project: "p", asset_id: "d0002", deprecated: false}, {project: "p", asset_id: "d0003", deprecated: false}])
+
+        // A mix: Deprecate, for those not deprecated yet.
+        select(panel, [1, 2])
+        menu = menuAtCurrent(panel)
+        compare(menu.itemAt(4).text, "Deprecate")
+        menu.deprecateItem.triggered()
+        tryVerify(() => !menu.visible, 2000)
+        compare(callsOf(core, "asset.deprecate").slice(2).map(c => c.args),
+                [{project: "p", asset_id: "a0001", deprecated: true}])
+
+        // Not connected: every entry that writes is off.
+        core.connection = "connecting"
+        menu = menuAtCurrent(panel)
+        compare(entries(menu), ["Open in Review", "Add to collection", "Copy (off)", "Copy reference (off)",
+                                "Deprecate (off)", "Move to trash (off)"])
+        compare(entries(menu.collectionsMenu), ["Quick collection (off)", "Moodboard (off)"])
+        closeMenu(panel)
+        core.connection = "ready"
+    }
+
+    function test_menu_entries_act() { // spec: APP-147, CORE-155, CORE-157, ARCH-052
+        const core = makeCore()
+        const all = plain(3)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, true)
+        focusGrid(panel)
+        select(panel, [0, 2])
+
+        // Open in Review: the tile it was opened on, in the grid view.
+        let menu = menuAtCurrent(panel)
+        menu.openInReviewItem.triggered()
+        compare(panel.shell.opened, [{id: "review", method: "showView", arg: {ref: ref("a0002"), view: "grid"}, focus: true}])
+
+        // Add to collection: one call for the selection.
+        menu = menuAtCurrent(panel)
+        menu.collectionsMenu.itemAt(1).triggered()
+        compare(lastArgs(core, "collection.save"), {id: c1, add: ["p/a0000", "p/a0002"]})
+        core.respond(open(core, "collection.save")[0].id, Shapes.collectionSaved(Shapes.collection(c1, "Moodboard")))
+        compare(line(panel), "Added 2 to “Moodboard”.")
+
+        // Move to trash: one call each; each waits for its confirmation, which the shared dialog
+        // shows (the Confirmations panel), one after another.
+        menu = menuAtCurrent(panel)
+        menu.trashItem.triggered()
+        const trash = open(core, "asset.trash")
+        compare(trash.map(c => c.args), [{project: "p", asset_id: "a0000"}, {project: "p", asset_id: "a0002"}])
+        core.respond(trash[0].id, Shapes.pendingConfirmation("cf_1", "ik_1"))
+        core.respond(trash[1].id, Shapes.pendingConfirmation("cf_2", "ik_2"))
+        compare(panel.shell.opened.slice(1), [{id: "confirmations", method: "showConfirmation", arg: "cf_1", focus: true},
+                                              {id: "confirmations", method: "showConfirmation", arg: "cf_2", focus: true}])
+        // Approved: sent again once with its token, then trashed; denied: one line.
+        core.emit("confirmations", "event", Shapes.confirmationEvent("answered", Shapes.confirmation("cf_1", "asset.trash", "2026-12-07T00:00:00Z", {state: "approved"})))
+        compare(core.resends.length, 1)
+        core.respond(trash[0].id, Shapes.trashed("tr_1"))
+        core.emit("confirmations", "event", Shapes.confirmationEvent("answered", Shapes.confirmation("cf_2", "asset.trash", "2026-12-07T00:00:00Z", {state: "denied"})))
+        compare(line(panel), "1 of 2 wasn't changed: The confirmation was denied.")
+        compare(open(core, "asset.trash").length, 0)
+    }
+
+    function test_the_inbox_takes_no_key_and_no_menu() { // spec: APP-143, CORE-179
+        const core = makeCore()
+        const panel = makePanel(core)
+        loadPanel(core, panel, [], true)
+        panel.chooseSource("inbox")
+        tryVerify(() => open(core, "inbox.list").some(c => c.args.limit !== 500), 2000, "the Inbox is listed")
+        for (const c of open(core, "inbox.list").filter(c => c.args.limit !== 500))
+            core.respond(c.id, Shapes.inboxPage([Shapes.inboxEntry("i1", "a.png"), Shapes.inboxEntry("i2", "b.png")]))
+        tryVerify(() => panel.grid.count === 2, 2000)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        for (const k of [Qt.Key_P, Qt.Key_X, Qt.Key_U, Qt.Key_3, Qt.Key_0, Qt.Key_6, Qt.Key_B, Qt.Key_E, Qt.Key_C, Qt.Key_N])
+            keyClick(k)
+        keyClick(Qt.Key_P, Qt.ShiftModifier)
+        compare(writes(core).length, 0, "no key sends anything")
+        compare(panel.shell.opened.length, 0)
+        compare(line(panel), "", "and says nothing")
+        keyClick(Qt.Key_Menu)
+        const t = panel.grid.itemAtIndex(1)
+        mouseClick(t, t.width / 2, t.height / 3, Qt.RightButton)
+        wait(100)
+        verify(!panel.assetMenu || !panel.assetMenu.visible, "no menu opens")
+    }
+
+    function test_hostile_names_are_plain_text() { // spec: APP-156, ARCH-060
+        const core = makeCore()
+        const all = plain(2)
+        const panel = makePanel(core)
+        const hostile = "<b>Bold</b> \u202Egnp.exe " + "x".repeat(400)
+        loadPanel(core, panel, all, [Shapes.quickCollection(), Shapes.collection(c1, hostile)])
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        const menu = menuAtCurrent(panel)
+        const item = menu.collectionsMenu.itemAt(1)
+        verify(item.text.indexOf("<b>Bold</b>") === 0, "shown as written: " + item.text.slice(0, 20))
+        verify(item.text.indexOf("\u202E") < 0, "a direction override shown as a marker")
+        verify(item.text.length < 200, "cut")
+        compare(item.contentItem.textFormat, Text.PlainText)
+        compare(item.contentItem.elide, Text.ElideRight)
+        verify(menu.collectionsMenu.width < 600, "the submenu stays narrow: " + menu.collectionsMenu.width)
+        item.triggered()
+        core.respond(open(core, "collection.save")[0].id, Shapes.refusal("store.io", "<i>disk</i>\nfull \u202E"))
+        verify(line(panel).indexOf("<i>disk</i>") > 0, line(panel))
+        verify(line(panel).indexOf("\n") < 0 && line(panel).indexOf("\u202E") < 0, "one line, no override")
+    }
+
+    function test_a11y() { // spec: APP-156
+        const core = makeCore()
+        const all = plain(3)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, true)
+        compare(walk.report(panel), [])
+        focusGrid(panel)
+        panel.grid.selectRow(1, "only")
+        const menu = menuAtCurrent(panel)
+        compare(LilShim.accessibleOf(menu.contentItem.parent).role, Accessible.PopupMenu)
+        compare(LilShim.accessibleOf(menu.contentItem.parent).name, "Asset")
+        compare(walk.report(menu.contentItem), [])
+        verify(walk.interactiveCount(menu.contentItem) >= 4, "the walk saw the entries: " + walk.interactiveCount(menu.contentItem))
+        // The submenu from the keyboard: Down to it, Right opens it.
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Down)
+        keyClick(Qt.Key_Right)
+        tryVerify(() => menu.collectionsMenu.opened, 2000, "the submenu opens from the keyboard")
+        compare(walk.report(menu.collectionsMenu.contentItem), [])
+        keyClick(Qt.Key_Escape)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !menu.visible, 2000)
+        compare(walk.report(panel), [])
+    }
+}

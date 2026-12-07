@@ -10,7 +10,9 @@
 // move as usual. Return on a tile with no round waiting, Escape with no stack open, and any key
 // with Alt held aren't taken, so they reach what is above the grid. The scope's keys (Space, P,
 // 1 ...) aren't the grid's: they reach the panel's ScopeKeys through the focus chain. An open stack
-// is always the current tile's: whatever makes another tile current closes it.
+// is always the current tile's: whatever makes another tile current closes it. The Menu key or
+// Shift+F10 asks for the context menu at the current tile, a right click on a tile asks for it
+// there (`menuRequested`; the panel opens AssetMenu): a tile not selected is selected alone first.
 //
 // Mouse: a click selects the tile alone, Ctrl+click adds or removes it, Shift+click selects the
 // range from the anchor; a click on a tile's stack button opens or closes its stack; a click on a
@@ -87,6 +89,10 @@ GridView {
     // or the stack button's accessible press. Emitted once per action, before the action's effect
     // (the panel ends a showAsset search on it).
     signal userActed()
+    // The context menu is asked for at `row`, at (`x`, `y`) in the grid: a right click on a tile,
+    // or the Menu key or Shift+F10 at the current tile. A tile not selected is selected alone
+    // first; on a selected one the selection stays.
+    signal menuRequested(int row, real x, real y)
 
     cellWidth: tilePx + 2 * Theme.spacing
     cellHeight: tilePx + 2 * Theme.spacing + 2 * Theme.fontSize + 10
@@ -359,6 +365,24 @@ GridView {
             selectRow(row, "only")
     }
 
+    // A tile's right click: `pos` in the tile's coordinates.
+    function tileMenu(row, pos) {
+        forceActiveFocus(Qt.MouseFocusReason)
+        const item = itemAtIndex(row)
+        const p = item ? item.mapToItem(grid, pos.x, pos.y) : Qt.point(0, 0)
+        askMenu(row, p.x, p.y)
+    }
+
+    // The menu asked for at `row` (at `x`, `y` in the grid), as a tap acts: userActed first.
+    function askMenu(row, x, y) {
+        if (row < 0 || row >= count)
+            return
+        userActed()
+        if (!isSelected(refAt(row)))
+            selectRow(row, "only")
+        menuRequested(row, x, y)
+    }
+
     // Where a key moves the current tile from `from`, or -1 when it isn't a move key.
     function target(key, from) {
         const last = count - 1
@@ -385,6 +409,16 @@ GridView {
         const ctrl = (event.modifiers & Qt.ControlModifier) !== 0
         const shift = (event.modifiers & Qt.ShiftModifier) !== 0
         const enter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+        // The menu at the current tile: under its picture.
+        if (event.key === Qt.Key_Menu || (event.key === Qt.Key_F10 && shift && !ctrl)) {
+            const tile = currentIndex >= 0 ? itemAtIndex(currentIndex) : null
+            if (tile) {
+                const p = tile.mapToItem(grid, Theme.spacing, tile.height - Theme.spacing)
+                askMenu(currentIndex, Math.max(0, Math.min(width, p.x)), Math.max(0, Math.min(height, p.y)))
+                event.accepted = true
+            }
+            return
+        }
         // userActed, once, before what the key does.
         let told = false
         const act = () => {

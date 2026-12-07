@@ -135,10 +135,15 @@ Item {
     Accessible.selected: selected
 
     // A click selects (Ctrl adds or removes, Shift selects a range); on the stack button it opens or
-    // closes the stack. The grid does the work.
+    // closes the stack. A right click asks for the context menu. The grid does the work.
     TapHandler {
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
         onTapped: (eventPoint, button) => {
-            if (tile.grid)
+            if (!tile.grid)
+                return
+            if (button === Qt.RightButton)
+                tile.grid.tileMenu(tile.index, eventPoint.position)
+            else
                 tile.grid.tileTapped(tile.index, eventPoint.position, point.modifiers)
         }
     }

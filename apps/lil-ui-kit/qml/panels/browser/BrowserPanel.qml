@@ -49,9 +49,9 @@
 //
 // Keys: the panel's root is a ScopeKeys (P4c-R16, scope "browser_review"), so the browser and Review
 // scope's keys reach it only through the focus chain, never while the search field has the focus.
-// This task handles `view.quick_look` (Space held: QuickLook shows the active item, follows the
-// selection while held, and closes on `released`); Task 16 adds the others to `onAction`. The
-// grid's own keys are AssetGrid's.
+// `view.quick_look` (Space held: QuickLook shows the active item, follows the selection while
+// held, and closes on `released`), and the culling keys (below, "the culling keys and the context
+// menu"). The grid's own keys are AssetGrid's.
 //
 // Selection: the panel writes the shell's Selection (`refs` in the list's order, `rows`, `active`,
 // `source`, then `selectionChanged()`) whenever the grid's selection changes, and when the source
@@ -103,6 +103,7 @@ import QtQuick
 import QtQuick.Controls.Basic as QQC
 import Lilith.Core
 import Lilith.UiKit
+import "../../core/CoreCall.js" as CoreCall
 
 ScopeKeys {
     id: root
@@ -227,6 +228,8 @@ ScopeKeys {
         if (name === "view.quick_look") {
             _endSeek()
             showQuickLook()
+        } else {
+            _cullKey(name)
         }
     }
     onReleased: name => {
@@ -238,6 +241,8 @@ ScopeKeys {
             _endSeek()
             quickLookRef = ""
             grid.closeStack()
+            if (_menu)
+                _menu.close()
             if (writeWait.running)
                 flushBrowserState()
         }
@@ -687,6 +692,355 @@ ScopeKeys {
         quickLookRef = ref
     }
 
+    // ---- the culling keys and the context menu (APP-143) ---------------------------------------
+    //
+    // P, X and U (and Shift+P, Shift+X, which then move to the next take at once) mark the open
+    // stack's current take: `asset.mark {project, asset_id, run_id, take, flag, review_view:
+    // "grid"}`, `flag: null` for U. The stack shows only an open round's takes, so a sealed version
+    // is never flagged (P4c-R8). With no take shown nothing is sent and the message line says
+    // where a flag goes. 1 to 5 and 0 (`rating`, 0 clears) and 6 to 9 (`label`, set, not toggled)
+    // mark every selected asset, asset-level, one call each. B adds the selection to the quick
+    // collection, or takes it out when all of it is in (one `collection.save`). E, C and N open
+    // Review on the current asset; G does nothing here. On the Inbox none of them does anything.
+    //
+    // The per-asset calls (marks, and the menu's deprecate and trash) go through one queue, in
+    // order, at most `editsAtOnce` unanswered at a time; an edit made meanwhile waits behind them.
+    // What waits is dropped, not sent, when the workspace changes or the core isn't ready, and the
+    // message line says how many. One key press (or menu choice) is one batch: when its last call
+    // is answered with failures, one line says how many of how many weren't changed and the first
+    // failure's words; a batch with none says nothing. A batch of ratings or labels writes the
+    // Selection once, when the list's rows show what the core answered (the Inspector reads them).
+    // A call that waits for a confirmation (`asset.trash` asks every caller, CORE-157) is shown in
+    // the shared dialog: the shell opens the Confirmations panel on it.
+
+    // The most per-asset calls out unanswered at a time.
+    readonly property int editsAtOnce: 8
+    // The context menu (AssetMenu), made the first time it is used; null before.
+    readonly property var assetMenu: _menu
+    property var _menu: null
+    // The calls waiting to go out: [{tool, args, ref, batch}]; how many are out unanswered; the
+    // workspace they were queued in.
+    property var _queue: []
+    property int _out: 0
+    property string _queueWorkspace
+    // Batches of marks answered whose rows don't show the answers yet.
+    property var _unshown: []
+
+    readonly property string _noTakeLine: "A flag goes on a take: press Return on a tile with a round waiting to see its takes."
+
+    // The message line (the source list's).
+    function _say(text) {
+        sourceList.message = text
+    }
+
+    function _cullKey(name) {
+        if (source === "" || source === "inbox")
+            return
+        switch (name) {
+        case "flag.pick": return _flag("pick", false)
+        case "flag.reject": return _flag("reject", false)
+        case "flag.clear": return _flag(null, false)
+        case "flag.pick_next": return _flag("pick", true)
+        case "flag.reject_next": return _flag("reject", true)
+        case "quick.toggle": return _quickToggle()
+        case "view.loupe": return _openReview(grid.currentRef, "loupe")
+        case "view.compare": return _openReview(grid.currentRef, "compare")
+        case "view.survey": return _openReview(grid.currentRef, "survey")
+        }
+        const rate = /^rate\.([0-5])$/.exec(name)
+        if (rate)
+            return _markSelection({rating: Number(rate[1])})
+        const label = /^label\.(red|yellow|green|blue)$/.exec(name)
+        if (label)
+            return _markSelection({label: label[1]})
+    }
+
+    // `ref`'s {project, asset_id}, from its row; null when it isn't listed.
+    function _target(ref) {
+        const row = assets.rowOf(ref)
+        if (row < 0)
+            return null
+        const m = assets.get(row)
+        return m && m.asset_id ? {project: String(m.project), asset_id: String(m.asset_id)} : null
+    }
+
+    function _flag(flag, next) {
+        const s = takeStack
+        const t = s.ready && s.currentTake > 0 && s.currentRunId !== "" ? _target(grid.expandedRef) : null
+        if (!t) {
+            _say(_noTakeLine)
+            return
+        }
+        _send("asset.mark", [{ref: grid.expandedRef, args: Object.assign(t, {run_id: s.currentRunId, take: s.currentTake,
+                                                                              flag: flag, review_view: "grid"})}], null)
+        if (next)
+            s.move(1)
+    }
+
+    // `mark` ({rating} or {label}) on each selected asset.
+    function _markSelection(mark) {
+        const items = []
+        for (const ref of grid.selectedRefs()) {
+            const m = grid.rowMap(ref)
+            if (m && m.asset_id)
+                items.push({ref: ref, args: Object.assign({project: String(m.project), asset_id: String(m.asset_id)}, mark)})
+        }
+        _send("asset.mark", items, mark)
+    }
+
+    function _openReview(ref, view) {
+        if (ref !== "" && shell && typeof shell.openPanelOn === "function")
+            shell.openPanelOn("review", "showView", {ref: ref, view: view}, true)
+    }
+
+    // `<project>/<asset_id>` of each of `rows` (row maps), as collections hold them.
+    function _names(rows) {
+        return rows.filter(m => !!m && !!m.asset_id).map(m => String(m.project) + "/" + String(m.asset_id))
+    }
+
+    function _quickToggle() {
+        const names = _names(grid.selectedRows())
+        if (names.length === 0)
+            return
+        const quick = sourceList.collectionsRead ? sourceList.collections.find(c => c.builtin === "quick") : undefined
+        if (!quick) {
+            _say("The collections aren't read yet, so the quick collection wasn't changed.")
+            return
+        }
+        // Members by `ref`, whatever its state.
+        const members = {}
+        for (const r of Array.isArray(quick.refs) ? quick.refs : []) {
+            if (r && typeof r.ref === "string")
+                members[r.ref] = true
+        }
+        if (names.every(n => members[n]))
+            _saveCollection(quick, {remove: names})
+        else
+            _saveCollection(quick, {add: names.filter(n => !members[n])})
+    }
+
+    // One `collection.save` of `change` ({add} or {remove}) on the collection `c`; the line says
+    // what it did, or the core's words.
+    function _saveCollection(c, change) {
+        const what = c.builtin === "quick" ? "the quick collection" : "“" + Core.shownText(String(c.name), 80) + "”"
+        const What = what.charAt(0).toUpperCase() + what.slice(1)
+        if (!connected) {
+            _say(What + " wasn't changed: the core isn't connected.")
+            return
+        }
+        CoreCall.call(core, "collection.save", Object.assign({id: c.id}, change), {
+            owner: root,
+            ok: () => root._say(change.add ? "Added " + change.add.length + " to " + what + "."
+                                           : "Removed " + change.remove.length + " from " + what + "."),
+            error: e => root._say(What + " wasn't changed: "
+                                  + Core.shownText(String(e && e.message ? e.message : "the core didn't answer."), 200))
+        })
+    }
+
+    // Queues one call of `tool` per item ({ref, args}) as one batch; `mark` ({rating} or {label})
+    // when the Selection is to be written once the rows show the answers.
+    function _send(tool, items, mark) {
+        if (items.length === 0)
+            return
+        const batch = {total: items.length, answered: 0, failed: 0, first: "", mark: mark, unshown: {}, dropped: false}
+        for (const it of items)
+            _queue.push({tool: tool, args: it.args, ref: it.ref, batch: batch})
+        _queueWorkspace = sourceList.workspaceId()
+        _pump()
+    }
+
+    function _pump() {
+        if (_queue.length === 0)
+            return
+        if (!connected) {
+            _drop("the core isn't connected")
+            return
+        }
+        while (_out < editsAtOnce && _queue.length > 0) {
+            const e = _queue.shift()
+            ++_out
+            CoreCall.call(core, e.tool, e.args, {
+                owner: root,
+                ok: r => root._answered(e, (r && r.structured) || {}, null),
+                error: err => root._answered(e, null, err || {}),
+                pending: p => root._confirm(p)
+            })
+        }
+    }
+
+    // A call waits for a confirmation: the shared dialog shows it (the Confirmations panel, which
+    // shows several one after another).
+    function _confirm(p) {
+        if (p && typeof p.confirmation_id === "string" && shell && typeof shell.openPanelOn === "function")
+            shell.openPanelOn("confirmations", "showConfirmation", p.confirmation_id, true)
+    }
+
+    function _answered(e, s, err) {
+        --_out
+        const b = e.batch
+        ++b.answered
+        if (err) {
+            if (++b.failed === 1)
+                b.first = Core.shownText(String(err.message || err.code || "the core didn't answer."), 200)
+        } else if (b.mark) {
+            const want = {}
+            for (const k in b.mark)
+                want[k] = s[k]
+            if (!_shows(e.ref, want))
+                b.unshown[e.ref] = want
+        }
+        if (b.answered === b.total && !b.dropped)
+            _ended(b)
+        _pump()
+    }
+
+    function _ended(b) {
+        if (b.failed > 0)
+            _say(b.failed + " of " + b.total + (b.failed === 1 ? " wasn't" : " weren't") + " changed: " + b.first)
+        if (!b.mark || b.failed === b.total)
+            return
+        if (Object.keys(b.unshown).length === 0)
+            writeSelection()
+        else
+            _unshown = _unshown.concat([b])
+    }
+
+    // Whether `ref`'s row shows `want` ({rating} or {label}, as the core answered), or is gone.
+    function _shows(ref, want) {
+        const row = assets.rowOf(ref)
+        if (row < 0)
+            return true
+        const m = assets.get(row)
+        if ("rating" in want && Number(m.rating) !== Number(want.rating || 0))
+            return false
+        if ("label" in want && String(m.label || "") !== String(want.label || ""))
+            return false
+        return true
+    }
+
+    // The list changed: a batch whose rows all show its answers now writes the Selection, once.
+    function _rowsShown() {
+        if (_unshown.length === 0)
+            return
+        let done = false
+        const left = []
+        for (const b of _unshown) {
+            for (const ref in b.unshown) {
+                if (_shows(ref, b.unshown[ref]))
+                    delete b.unshown[ref]
+            }
+            if (Object.keys(b.unshown).length === 0)
+                done = true
+            else
+                left.push(b)
+        }
+        _unshown = left
+        if (done)
+            writeSelection()
+    }
+
+    // What waits is dropped, not sent; the line says how many.
+    function _drop(why) {
+        const n = _queue.length
+        if (n === 0)
+            return
+        for (const e of _queue)
+            e.batch.dropped = true
+        _queue = []
+        const text = (n === 1 ? "1 edit wasn't sent: " : n + " edits weren't sent: ") + why + "."
+        // The source list clears its line at a change of workspace: this one comes after.
+        sayLater.text = text
+        sayLater.restart()
+        _say(text)
+    }
+
+    Timer {
+        id: sayLater
+        property string text
+        interval: 0
+        onTriggered: root._say(text)
+    }
+
+    Connections {
+        target: root.core
+        ignoreUnknownSignals: true
+        function onConnectionChanged() {
+            if (!root.connected)
+                root._drop("the core isn't connected")
+        }
+        function onWorkspaceChanged() {
+            if (root._queue.length > 0 && sourceList.workspaceId() !== root._queueWorkspace)
+                root._drop("the workspace changed")
+        }
+    }
+
+    Connections {
+        target: assets
+        function onDataChanged() { root._rowsShown() }
+        function onRowsRemoved() { root._rowsShown() }
+        // Rows read afresh: the grid's own restore rewrites what it must.
+        function onModelReset() { root._unshown = [] }
+    }
+
+    // ---- the menu ----
+
+    // Opens the menu at `row` (the grid's menuRequested), at (`x`, `y`) in the grid, on the
+    // selection; never on the Inbox.
+    function openAssetMenu(row, x, y) {
+        if (source === "" || source === "inbox")
+            return
+        const ref = grid.refAt(row)
+        if (ref === "")
+            return
+        if (!_menu)
+            _menu = menuComponent.createObject(root)
+        _menu.ref = ref
+        _menu.refs = grid.selectedRefs()
+        _menu.rows = grid.selectedRows()
+        _menu.popup(grid, x, y)
+    }
+
+    function _menuItems() {
+        const items = []
+        const refs = _menu.refs
+        const rows = _menu.rows
+        for (let i = 0; i < refs.length; ++i) {
+            const m = rows[i]
+            if (m && m.asset_id)
+                items.push({ref: refs[i], row: m, args: {project: String(m.project), asset_id: String(m.asset_id)}})
+        }
+        return items
+    }
+
+    function _deprecate(deprecated) {
+        _send("asset.deprecate", _menuItems().filter(it => !deprecated || it.row.deprecated !== true)
+              .map(it => ({ref: it.ref, args: Object.assign(it.args, {deprecated: deprecated})})), null)
+    }
+
+    function _trash() {
+        _send("asset.trash", _menuItems(), null)
+    }
+
+    function _addToCollection(id) {
+        const c = sourceList.collections.find(c => c.id === id)
+        const names = _names(_menu.rows)
+        if (c && names.length > 0)
+            _saveCollection(c, {add: names})
+    }
+
+    Component {
+        id: menuComponent
+        AssetMenu {
+            core: root.core
+            collections: sourceList.collections
+            collectionsRead: sourceList.collectionsRead
+            onOpenInReviewChosen: ref => root._openReview(ref, "grid")
+            onCollectionChosen: id => root._addToCollection(id)
+            onDeprecateChosen: deprecated => root._deprecate(deprecated)
+            onTrashChosen: root._trash()
+        }
+    }
+
     // ---- the selection ------------------------------------------------------------------------
 
     function writeSelection() {
@@ -1012,6 +1366,7 @@ ScopeKeys {
         detail: detail
         tilePx: root.tilePx
         onSelectionEdited: root.writeSelection()
+        onMenuRequested: (row, x, y) => root.openAssetMenu(row, x, y)
         // The user acting on the grid ends a showAsset search (the grid's own changes don't), and
         // the act at once replaces an asset shown the unlisted way (nothing is written otherwise).
         onUserActed: {

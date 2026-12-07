@@ -30,6 +30,8 @@ const codes = {
     "collection.name_taken": ["data_conflict", "after_resolve"],
     "trash.unknown": ["user_fixable", "after_resolve"],
     "trash.restore_conflict": ["data_conflict", "after_resolve"],
+    "status.invalid_transition": ["user_fixable", "after_resolve"],
+    "asset.in_use": ["data_conflict", "after_resolve"],
 }
 
 function errorBody(code, message) {
@@ -366,4 +368,41 @@ function versionDetail(project, id, version) {
                      media_kind: "image", primary: true}],
             companions: [], recipe: {}, inputs: {}, signed_off: {by: "user", date: "2026-11-01", version: version},
             trust: {}}
+}
+
+// `asset.mark`'s structured result (tools/asset_tools.rs MarkResult: `{tags, rating, label,
+// take?: {run_id, take, flag, rating}}`; `label` and a take's `flag` null for none).
+function markResult(rating, label, take) {
+    const s = {tags: [], rating: rating || 0, label: label || null}
+    if (take)
+        s.take = take
+    return tool(s)
+}
+
+// `asset.deprecate`'s (tools/asset_tools.rs StatusResult: `{status}`).
+function deprecated(status) {
+    return tool({status: status})
+}
+
+// `asset.trash`'s (tools/asset_tools.rs TrashResult: `{entry_id, dependents: [<project>/<asset_id>]}`).
+function trashed(entryId, dependents) {
+    return tool({entry_id: entryId, dependents: dependents || []})
+}
+
+// A call that waits for a confirmation (lil_protocol::outcome::PendingConfirmation:
+// `{confirmation_id, retry_token, expires_at, covers}`); `asset.trash` asks every caller.
+function pendingConfirmation(id, token) {
+    return {status: "pending_confirmation", confirmation_id: id, retry_token: token,
+            expires_at: "2026-12-31T00:00:00Z", covers: ["confirm"]}
+}
+
+// The `workspace` topic's mirror of an asset's event (events.rs asset_changed:
+// `{kind: "asset_changed", project, asset_id, change}`).
+function assetChanged(project, id, change) {
+    return {kind: "asset_changed", project: project, asset_id: id, change: change}
+}
+
+// The refusal of a take's mark on a closed run (tools/asset_tools.rs mark_request).
+function runClosed() {
+    return refusal("status.invalid_transition", "This run is closed: its marks don't change after sign-off.")
 }
