@@ -972,7 +972,8 @@ fn open_notes_query() -> AssetQuery {
 }
 
 /// Task 8's audit M1: a manifest the index can't read again right after a store write isn't
-/// recorded as indexed; once the read works, a reconcile parses it.
+/// recorded as indexed; the write's own scoped rescan parks it, and once the read works, the
+/// retry of the parked paths parses it (no full reconcile).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-079, CORE-180
 async fn a_manifest_the_index_cannot_reread_after_a_write_is_parsed_once_it_can() {
     let fx = fx();
@@ -980,7 +981,7 @@ async fn a_manifest_the_index_cannot_reread_after_a_write_is_parsed_once_it_can(
     probe.set(|b| {
         b.locked.clear();
     });
-    index.reconcile(Scope::All).await.unwrap();
+    index.retry_parked().await.unwrap();
     assert_eq!(
         index.asset("p", "held").await.unwrap().unwrap().open_notes,
         1
@@ -994,6 +995,9 @@ async fn a_manifest_the_index_cannot_reread_after_a_write_is_parsed_once_it_can(
 async fn a_manifest_the_index_cannot_reread_stays_parked() {
     let fx = fx();
     let (index, _probe, before) = held_after_a_write(&fx).await;
+    // The write's own scoped rescan parked it, before any full reconcile.
+    let report = index.retry_parked().await.unwrap();
+    assert_eq!(report.parked, [p(HELD)], "{report:?}");
     index.reconcile(Scope::All).await.unwrap();
     let row = index.asset("p", "held").await.unwrap().unwrap();
     assert_eq!(row.open_notes, 0);
