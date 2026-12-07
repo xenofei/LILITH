@@ -728,6 +728,31 @@ TestCase {
         answerLists(core)
     }
 
+    // M-3: a list whose read failed can be read again from its message.
+    function test_a_failed_list_can_be_tried_again() { // spec: APP-157, P4c-R15
+        const core = makeCore()
+        const panel = makePanel(core)
+        const sources = panel.sources
+        tryVerify(() => open(core, "projects.list").length === 1, 2000, "the projects are asked")
+        answer(core, open(core, "projects.list")[0], Shapes.refusal("store.io", "The disk is busy."))
+        answerLists(core)
+        compare(sources.message, "The projects couldn't be read: The disk is busy.")
+        verify(!sources.projectsRead)
+        const again = sources.tryAgainButton
+        verify(again.visible, "Try again is offered")
+        compare([again.text, LilShim.accessibleOf(again).role], ["Try again", Accessible.Button])
+        const asked = () => core.calls.filter(c => c.name === "projects.list").length
+        compare(asked(), 1)
+        clickRow(panel, again)
+        compare(asked(), 2, "one new call")
+        compare(core.calls.filter(c => c.name === "collections.list").length, 1, "only the list that failed")
+        answerLists(core)
+        verify(sources.projectsRead)
+        compare(find(sourceRow(panel, "project:q"), "sourceName").text, "Quay")
+        compare(sources.message, "", "the message goes once it is read")
+        verify(!again.visible)
+    }
+
     function test_a_gone_last_source_falls_back_and_says_so() { // spec: APP-157, P4c-R15
         const core = makeCore()
         const dir = TestFiles.newDir("gone-last")

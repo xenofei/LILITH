@@ -21,6 +21,8 @@
 // - `inbox` (subscribed once): any event re-reads the count;
 // - `snapshot` and `resync_required` on either, a change of workspace, and the core ready again
 //   after a read failed: everything is read again.
+// A read that failed says so in the message line, with "Try again", which reads again the lists
+// that failed; the message goes once they are read.
 // One read per list is out at a time; one wanted meanwhile follows it.
 //
 // The "Recently deleted" line holds the latest entry of this session only (nothing is kept on
@@ -72,6 +74,7 @@ Column {
     readonly property alias renameButton: renameButton
     readonly property alias deleteButton: deleteButton
     readonly property alias restoreButton: restoreButton
+    readonly property alias tryAgainButton: tryAgainButton
     readonly property alias recentLine: recentLine
     // The current row (the keyboard's), or null.
     readonly property var currentRow: view.currentIndex >= 0 && view.currentIndex < sourceModel.count
@@ -141,6 +144,9 @@ Column {
     property var _calls: ({})
     property var _again: ({})
     property var _failed: ({})
+    // A list's read failed and hasn't been read since; the message its failure set.
+    property bool readFailed: false
+    property string _readMessage
     property string _workspace
 
     function workspaceId() {
@@ -177,7 +183,7 @@ Column {
     }
 
     function _landed(w, asked, s) {
-        _failed[w] = false
+        _setFailed(w, false)
         if (asked === workspaceId()) {
             if (w === "projects") {
                 projects = Array.isArray(s.projects) ? s.projects.filter(p => p && typeof p.project === "string" && p.project !== "") : []
@@ -197,9 +203,26 @@ Column {
     }
 
     function _readFailed(w, e) {
-        _failed[w] = true
         message = "The " + (w === "inbox" ? "Inbox" : w) + " couldn't be read: " + shown(e && e.message ? e.message : "the core didn't answer.", 200)
+        _readMessage = message
+        _setFailed(w, true)
         _done(w)
+    }
+
+    // Whether `w`'s read failed; once none has, a failure's message goes.
+    function _setFailed(w, failed) {
+        _failed[w] = failed
+        readFailed = ["projects", "collections", "inbox"].some(l => !!_failed[l])
+        if (!readFailed && message !== "" && message === _readMessage)
+            message = ""
+    }
+
+    // "Try again": the lists whose read failed, read again.
+    function tryAgain() {
+        for (const w of ["projects", "collections", "inbox"]) {
+            if (_failed[w])
+                reread(w)
+        }
     }
 
     // ---- events -------------------------------------------------------------------------------
@@ -714,6 +737,17 @@ Column {
         font.pixelSize: Theme.fontSize - 1
         Accessible.role: Accessible.StaticText
         Accessible.name: text
+    }
+
+    // A list's read failed: read the lists that failed again.
+    LButton {
+        id: tryAgainButton
+        objectName: "sourcesTryAgain"
+        visible: root.readFailed
+        text: "Try again"
+        core: root.core
+        requiresCore: true
+        onClicked: root.tryAgain()
     }
 
     CollectionDialog {
