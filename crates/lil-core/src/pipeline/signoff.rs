@@ -402,7 +402,10 @@ fn overridden(
 /// (`lil_schema::notes::move_notes_to_version`): `{version}` on its display file, the first
 /// chosen, `{version, file}` on the other chosen files and on the derived files the seal takes
 /// along with them ([`with_derived`]), so a sign-off by files and one by takes leave the same
-/// notes. Every other note stays where it is; those on the files of a run this rejects, or on
+/// notes. A derived file's notes move only when `hashes` holds its `v<version>/` key: the
+/// store's seal skips a derived file it doesn't find, and the Record stage plans with the
+/// sealed files' keys in `hashes`, so a recorded derived file that is missing on disk keeps
+/// its notes on the run. Every other note stays where it is; those on the files of a run this rejects, or on
 /// the files the seal left in the run, no longer count.
 ///
 /// # Errors
@@ -581,6 +584,7 @@ pub fn plan_signoff_with(
             Value::from(hash_value(sha256)),
         );
     }
+    let hashed: Vec<String> = hashes.keys().map(|k| path_key(k)).collect();
     out.set("hashes", Value::Object(hashes));
     out.set("version", Value::from(version.to_string()));
     out.set("approved_version", Value::from(version.to_string()));
@@ -588,14 +592,17 @@ pub fn plan_signoff_with(
         &run.files,
         chosen.iter().map(|(_, record)| *record).collect(),
     );
-    // The chosen names first, then the derived files the seal takes along, by bare name.
+    // The chosen names first, then the derived files the seal takes along, by bare name: a
+    // derived file only when `hashes` holds its `v<version>/` key, since the store's seal skips
+    // a derived file it doesn't find (the Record stage plans with the sealed files' keys).
     let sealed_names: Vec<String> = chosen
         .iter()
         .map(|(n, _)| (*n).to_string())
         .chain(
             sealed[chosen.len()..]
                 .iter()
-                .map(|f| bare_name(&f.path).to_string()),
+                .map(|f| bare_name(&f.path).to_string())
+                .filter(|name| hashed.contains(&path_key(&format!("v{version}/{name}")))),
         )
         .collect();
     carry_to_version(&mut out, &run.run_id, &run.files, sealed, version);

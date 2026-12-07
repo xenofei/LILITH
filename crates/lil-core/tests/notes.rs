@@ -2028,3 +2028,54 @@ async fn a_run_with_no_status_is_open_everywhere() {
     assert_eq!(note["counted"], true, "{note}");
     fx.shutdown().await;
 }
+
+/// A derived file the run records but that is missing on disk isn't sealed, so its note stays
+/// on the run and stops counting once the run is closed; the derived file the seal takes along
+/// has its note moved to the version.
+#[tokio::test] // spec: CORE-180, CORE-031
+async fn a_signoff_moves_a_derived_files_notes_only_when_it_seals_the_file() {
+    let fx = Fx::with(
+        |ws| {
+            edit_manifest(ws, CRANE, |m| {
+                let run = m["candidate_runs"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|r| r["run_id"] == CRANE_OPEN)
+                    .unwrap();
+                run["files"].as_array_mut().unwrap().push(json!({
+                    "path": format!("candidates/{CRANE_OPEN}/crane_c_ghost.png"),
+                    "role": "derived", "from": "crane_c.png",
+                    "sha256": sha256_bytes(b"never written")}));
+            });
+        },
+        FailPoints::none(),
+    );
+    let on = |file: &str| json!({"run_id": CRANE_OPEN, "file": file});
+    let ghost = fx
+        .add(CRANE, on("crane_c_ghost.png"), "On the missing file")
+        .await;
+    let cutout = fx
+        .add(CRANE, on("crane_c_cutout.png"), "On the cutout")
+        .await;
+    let signed = fx.signoff(CRANE, CRANE_OPEN, &["crane_c.png"]).await;
+    assert_eq!(signed["version"], "1.1.0", "{signed}");
+
+    let m = fx.manifest(CRANE);
+    assert!(m["hashes"].get("v1.1.0/crane_c_ghost.png").is_none(), "{m}");
+    assert!(
+        m["hashes"].get("v1.1.0/crane_c_cutout.png").is_some(),
+        "{m}"
+    );
+    let note = fx.note(CRANE, &ghost).await;
+    assert_eq!(note["target"], on("crane_c_ghost.png"), "{note}");
+    assert_eq!(note["counted"], false, "{note}");
+    let note = fx.note(CRANE, &cutout).await;
+    assert_eq!(
+        note["target"],
+        json!({"version": "1.1.0", "file": "crane_c_cutout.png"}),
+        "{note}"
+    );
+    assert_eq!(note["counted"], true, "{note}");
+    fx.shutdown().await;
+}

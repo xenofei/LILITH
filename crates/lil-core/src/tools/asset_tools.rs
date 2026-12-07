@@ -1688,6 +1688,25 @@ async fn signoff(
     signoff_locked(ctx, services, a, guard, chosen, call, record).await
 }
 
+/// `m` with the sealed files' `v<version>/` keys (`sealed_files`: path and bare hex) added to
+/// its `hashes`, keeping a key it has: the Record stage's plan moves a derived file's notes only
+/// when the version holds the file (CORE-180). A `hashes` that isn't an object is left for the
+/// plan to refuse.
+fn with_sealed_keys(mut m: Manifest, sealed_files: &[(String, String)]) -> Manifest {
+    let mut hashes = match m.get("hashes") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(h)) => h.clone(),
+        Some(_) => return m,
+    };
+    for (path, hex) in sealed_files {
+        hashes
+            .entry(path.clone())
+            .or_insert_with(|| Value::from(hash_value(hex)));
+    }
+    m.set("hashes", Value::Object(hashes));
+    m
+}
+
 /// `asset.signoff` from the version lock on (module docs), `guard` holding it: the Record
 /// stage drops it.
 async fn signoff_locked(
@@ -1856,7 +1875,7 @@ async fn signoff_locked(
     let notes_seen = notes_changed.clone();
     let edit: ManifestEdit = Arc::new(move |m: &mut Manifest| {
         let (mut out, again) = plan_signoff_with(
-            &with_recorded(m, &run_id, &filled),
+            &with_sealed_keys(with_recorded(m, &run_id, &filled), &sealed_files),
             &run_id,
             &chosen,
             bump,
