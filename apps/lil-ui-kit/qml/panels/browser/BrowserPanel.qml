@@ -833,6 +833,21 @@ ScopeKeys {
         return rows.filter(m => !!m && !!m.asset_id).map(m => String(m.project) + "/" + String(m.asset_id))
     }
 
+    // The stored names of the collection `c` by where each leads now: a `redirected` entry (a moved
+    // asset) under its `to`, any other under its `ref`, whatever its state.
+    function _stored(c) {
+        const stored = {}
+        for (const r of Array.isArray(c.refs) ? c.refs : []) {
+            if (!r || typeof r.ref !== "string")
+                continue
+            const live = r.state === "redirected" && typeof r.to === "string" ? r.to : r.ref
+            if (!stored[live])
+                stored[live] = []
+            stored[live].push(r.ref)
+        }
+        return stored
+    }
+
     function _quickToggle() {
         const names = _names(grid.selectedRows())
         if (names.length === 0)
@@ -842,17 +857,7 @@ ScopeKeys {
             _say("The collections aren't read yet, so the quick collection wasn't changed.")
             return
         }
-        // The stored names by where each leads now: a `redirected` entry (a moved asset) under its
-        // `to`, any other under its `ref`, whatever its state.
-        const stored = {}
-        for (const r of Array.isArray(quick.refs) ? quick.refs : []) {
-            if (!r || typeof r.ref !== "string")
-                continue
-            const live = r.state === "redirected" && typeof r.to === "string" ? r.to : r.ref
-            if (!stored[live])
-                stored[live] = []
-            stored[live].push(r.ref)
-        }
+        const stored = _stored(quick)
         if (names.every(n => stored[n])) {
             // Every stored name of each, so nothing of the asset stays behind.
             let remove = []
@@ -1155,10 +1160,17 @@ ScopeKeys {
     }
 
     function _addToCollection(id) {
+        // B's rule: only the assets not in it yet are added (a moved one is in under its `to`).
         const c = sourceList.collections.find(c => c.id === id)
         const names = _names(_menu.rows)
-        if (c && names.length > 0)
-            _saveCollection(c, {add: names}, names.length)
+        if (!c || names.length === 0)
+            return
+        const stored = _stored(c)
+        const add = names.filter(n => !stored[n])
+        if (add.length === 0)
+            _say("Already in " + (c.builtin === "quick" ? "the quick collection" : "“" + Core.shownText(String(c.name), 80) + "”") + ".")
+        else
+            _saveCollection(c, {add: add}, add.length)
     }
 
     Component {

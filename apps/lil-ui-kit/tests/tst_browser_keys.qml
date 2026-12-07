@@ -479,6 +479,61 @@ TestCase {
         compare(callsOf(core, "collection.save").length, 3)
     }
 
+    // The menu's "Add to collection" uses B's rule: it adds only what isn't in (a moved asset is in
+    // under where it is now), and says so when all of it is.
+    function test_add_to_collection_adds_only_what_isnt_in() { // spec: APP-147, CORE-155
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "b0000"), Shapes.assetSummary("p", "a0001"), Shapes.assetSummary("p", "a0002")]
+        const panel = makePanel(core)
+        const moved = {ref: "p/a0000", state: "redirected", to: "p/b0000"}
+        loadPanel(core, panel, all, [Shapes.quickCollection(), Shapes.collection(c1, "Fire set", [moved])])
+        focusGrid(panel)
+
+        // The collection holds the asset's old name: it is in already, nothing is sent.
+        panel.grid.selectRow(0, "only")
+        let menu = menuAtCurrent(panel)
+        menu.collectionsMenu.itemAt(1).triggered()
+        tryVerify(() => !menu.visible, 2000)
+        compare(callsOf(core, "collection.save").length, 0, "nothing sent")
+        compare(line(panel), "Already in “Fire set”.")
+
+        // A mix: only the two not in are added, and counted.
+        panel.grid.selectRow(2, "range")
+        menu = menuAtCurrent(panel)
+        menu.collectionsMenu.itemAt(1).triggered()
+        compare(callsOf(core, "collection.save").map(c => c.args), [{id: c1, add: ["p/a0001", "p/a0002"]}])
+        core.respond(open(core, "collection.save")[0].id,
+                     Shapes.collectionSaved(Shapes.collection(c1, "Fire set", [moved, {ref: "p/a0001", state: "ok"},
+                                                                              {ref: "p/a0002", state: "ok"}])))
+        compare(line(panel), "Added 2 to “Fire set”.")
+
+        // All in now (the answer is held at once): nothing sent.
+        menu = menuAtCurrent(panel)
+        menu.collectionsMenu.itemAt(1).triggered()
+        compare(callsOf(core, "collection.save").length, 1, "nothing more sent")
+        compare(line(panel), "Already in “Fire set”.")
+    }
+
+    // A save's answer that comes after the workspace changed isn't held in the new list. [R14]
+    function test_an_answer_for_another_workspace_isnt_held() { // spec: CORE-155
+        const core = makeCore()
+        const all = plain(1)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, [Shapes.quickCollection([])])
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        keyClick(Qt.Key_B)
+        const save = open(core, "collection.save")
+        compare(save.length, 1)
+        core.workspace = {id: "ws2", path: "D:/art/quay"}
+        tryVerify(() => {
+            answerLists(core, [Shapes.quickCollection([])])
+            return panel.sources.collectionsRead
+        }, 2000, "the new workspace's collections are read")
+        core.respond(save[0].id, Shapes.collectionSaved(Shapes.quickCollection([{ref: "p/a0000", state: "ok"}])))
+        compare(panel.sources.collections[0].refs.length, 0, "the old workspace's answer isn't held")
+    }
+
     function test_e_c_n_open_review() { // spec: APP-143, APP-141, APP-142
         const core = makeCore()
         const all = plain(3)
