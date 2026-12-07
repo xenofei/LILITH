@@ -22,8 +22,11 @@
 // - `inbox` (subscribed once): an event re-reads the count, at most once a second;
 // - `snapshot` and `resync_required` on either, a change of workspace, and the core ready again
 //   after a read failed: everything is read again.
-// A read that failed says so in the message line, with "Try again", which reads again the lists
-// that failed; the message goes once they are read.
+// A read that failed (an error, or a collections answer with no list) says which list in its own
+// line, with "Try again" under it, which reads again the lists that failed; both stay while a list
+// is failed, whatever else the message line says, and go once they are read (the keyboard, if on
+// "Try again", goes to the list). A collections read that fails keeps the collections events named
+// for the next read that lands, so a delete is never missed.
 // One read per list is out at a time; one wanted meanwhile follows it.
 //
 // The "Recently deleted" line holds the latest entry of this session only (nothing is kept on
@@ -150,9 +153,10 @@ Column {
     property var _failed: ({})
     // The collections a `collection` event named since the last read of the collections started.
     property var _named: ({})
-    // A list's read failed and hasn't been read since; the message its failure set.
+    // A list's read failed and hasn't been read since; the last failure's words, shown with "Try
+    // again" while it is.
     property bool readFailed: false
-    property string _readMessage
+    property string readMessage
     property string _workspace
 
     function workspaceId() {
@@ -182,7 +186,7 @@ Column {
         _calls[w] = CoreCall.call(core, _tools[w], args, {
             owner: root,
             ok: r => root._landed(w, asked, (r && r.structured) || {}, named),
-            error: e => root._readFailed(w, e)
+            error: e => root._readFailed(w, e, asked, named)
         })
     }
 
@@ -193,6 +197,11 @@ Column {
     }
 
     function _landed(w, asked, s, named) {
+        // A collections answer with no list is a failed read: it says nothing of what was deleted.
+        if (w === "collections" && asked === workspaceId() && !Array.isArray(s.collections)) {
+            _readFailed(w, {message: "the core's answer held no list."}, asked, named)
+            return
+        }
         _setFailed(w, false)
         if (asked === workspaceId()) {
             if (w === "projects") {
@@ -216,19 +225,26 @@ Column {
         _done(w)
     }
 
-    function _readFailed(w, e) {
-        message = "The " + (w === "inbox" ? "Inbox" : w) + " couldn't be read: " + shown(e && e.message ? e.message : "the core didn't answer.", 200)
-        _readMessage = message
+    // `named`: the collections events named before the read, kept for the next one (in the same
+    // workspace).
+    function _readFailed(w, e, asked, named) {
+        readMessage = "The " + (w === "inbox" ? "Inbox" : w) + " couldn't be read: "
+                      + shown(e && e.message ? e.message : "the core didn't answer.", 200)
+        if (asked === workspaceId()) {
+            for (const id of named || [])
+                _named[id] = true
+        }
         _setFailed(w, true)
         _done(w)
     }
 
-    // Whether `w`'s read failed; once none has, a failure's message goes.
+    // Whether `w`'s read failed. Once none has, "Try again" hides: the keyboard, if on it, goes to
+    // the list.
     function _setFailed(w, failed) {
         _failed[w] = failed
         readFailed = ["projects", "collections", "inbox"].some(l => !!_failed[l])
-        if (!readFailed && message !== "" && message === _readMessage)
-            message = ""
+        if (!readFailed && tryAgainButton.activeFocus)
+            view.forceActiveFocus(Qt.OtherFocusReason)
     }
 
     // "Try again": the lists whose read failed, read again.
@@ -766,7 +782,22 @@ Column {
         Accessible.name: text
     }
 
-    // A list's read failed: read the lists that failed again.
+    // A list's read failed: which, and "Try again", which reads the lists that failed again.
+    Text {
+        objectName: "sourceReadMessage"
+        width: parent.width
+        visible: root.readFailed
+        text: root.readMessage
+        textFormat: Text.PlainText
+        elide: Text.ElideRight
+        maximumLineCount: 2
+        wrapMode: Text.Wrap
+        color: Theme.warning
+        font.pixelSize: Theme.fontSize - 1
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+    }
+
     LButton {
         id: tryAgainButton
         objectName: "sourcesTryAgain"

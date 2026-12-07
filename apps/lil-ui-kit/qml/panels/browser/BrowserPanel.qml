@@ -26,8 +26,8 @@
 // would write is what was last read or written. A source's entry is dropped only when this panel
 // sees the source deleted (its own Delete, or the `workspace` event of a collection the lists then
 // no longer hold): the file is shared by every workspace, so a source the lists don't hold keeps
-// its entry. Over `_sourcesKeptMax` (500) entries, those the lists don't hold go first, in key
-// order. `loupe` and every key the browser doesn't know, in an entry too, are kept (ShellState).
+// its entry. Over `_sourcesKeptMax` (500) entries, those a list read lacks go first, in key order,
+// then the others (those of a list unread or failed among them), never the source shown. `loupe` and every key the browser doesn't know, in an entry too, are kept (ShellState).
 // Nothing is written before first show, nor with no `stateDir`.
 //
 // Reads start when the panel is first shown (P4c-R18: `shown` latches then), never before: until
@@ -551,7 +551,7 @@ ScopeKeys {
     }
 
     // Writes browser.json now, unless it would hold what it held when last read or written: every
-    // source's kept state (at most `_sourcesKeptMax`: those the lists don't hold go first, in key
+    // source's kept state (at most `_sourcesKeptMax`: those a list read lacks go first, in key
     // order, then the others but the one shown) and the last source shown.
     function flushBrowserState() {
         writeWait.stop()
@@ -560,8 +560,12 @@ ScopeKeys {
         _keepState()
         const keys = Object.keys(_states)
         if (keys.length > _sourcesKeptMax) {
-            const held = k => sourceList.exists(k) === true
-            const order = keys.filter(k => !held(k)).sort().concat(keys.filter(k => held(k) && k !== _source).sort())
+            // First the keys a list read lacks (`exists` false); then the rest, those of a list
+            // unread or failed (`undefined`) among them. Never the source shown.
+            const others = keys.filter(k => k !== _source)
+            const lacked = k => sourceList.exists(k) === false
+            const order = others.filter(k => lacked(k)).sort().concat(others.filter(k => !lacked(k)).sort())
+            // Were more than the bound left after this, the file would be written over it this once.
             for (const k of order.slice(0, keys.length - _sourcesKeptMax))
                 delete _states[k]
         }

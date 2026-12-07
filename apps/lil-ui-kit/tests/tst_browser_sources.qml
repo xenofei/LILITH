@@ -454,6 +454,54 @@ TestCase {
         compare(kept["project:p"].tile_px, 384, "the source the lists hold stays")
     }
 
+    // L-B: the bound never drops the source shown, nor guesses from a list not read (or failed).
+    function test_the_bound_keeps_the_source_shown() { // spec: APP-157, P4c-R15
+        const sources = {"project:p": {filters: {tags: ["sea"]}, sort: null, tile_px: 96}}
+        const projects = [{project: "p", name: "Pier", status: "active", assets: 3}]
+        for (let i = 0; i < 500; ++i) {
+            const x = "x" + String(i).padStart(3, "0")
+            sources["project:" + x] = {filters: {}, sort: null, tile_px: 256}
+            projects.push({project: x, name: x, status: "active", assets: 0})
+        }
+        const file = JSON.stringify({version: 1, last_source: "project:p", sources: sources})
+        // R3: a flush before projects.list lands; R3b: with it refused; then with every key held.
+        for (const how of ["unread", "refused", "held"]) {
+            const core = makeCore()
+            const dir = TestFiles.newDir("bound-" + how)
+            verify(TestFiles.write(dir + "/browser.json", file))
+            const panel = makePanel(core, {stateDir: dir})
+            tryVerify(() => open(core, "projects.list").length === 1, 2000)
+            if (how === "refused")
+                answer(core, open(core, "projects.list")[0], Shapes.refusal("store.io", "The disk is busy."))
+            else if (how === "held")
+                answerLists(core, {projects: projects})
+            compare(panel.source, "project:p", how)
+            panel.tilePx = 384
+            panel.flushBrowserState()
+            const kept = JSON.parse(TestFiles.read(dir + "/browser.json")).sources
+            compare(Object.keys(kept).length, 500, how)
+            compare(kept["project:p"] && kept["project:p"].tile_px, 384, how + ": the source shown is kept")
+            verify(!("project:x000" in kept) && "project:x001" in kept, how + ": the first other key goes")
+        }
+        // A key a read list lacks goes before one of a list not read yet, whatever their order.
+        const mixed = {"project:p": {filters: {}, sort: null, tile_px: 96}, "project:zzz": {filters: {}, sort: null, tile_px: 96}}
+        for (let i = 0; i < 499; ++i)
+            mixed["collection:c" + String(i).padStart(3, "0")] = {filters: {}, sort: null, tile_px: 256}
+        const core = makeCore()
+        const dir = TestFiles.newDir("bound-mixed")
+        verify(TestFiles.write(dir + "/browser.json", JSON.stringify({version: 1, last_source: "project:p", sources: mixed})))
+        const panel = makePanel(core, {stateDir: dir})
+        tryVerify(() => open(core, "projects.list").length === 1, 2000)
+        answer(core, open(core, "projects.list")[0], Shapes.projectsList(projectRows()))
+        verify(panel.sources.projectsRead && !panel.sources.collectionsRead)
+        panel.tilePx = 384
+        panel.flushBrowserState()
+        const kept = JSON.parse(TestFiles.read(dir + "/browser.json")).sources
+        compare(Object.keys(kept).length, 500)
+        verify(!("project:zzz" in kept), "the key the projects lack goes")
+        verify("collection:c000" in kept, "not one of the collections, unread")
+    }
+
     // L-1, L-2, L-3: values that aren't the shape are left out when restored; an entry keeps the
     // keys this build doesn't know; nothing is written when nothing changed.
     function test_kept_state_is_checked_and_written_only_when_changed() { // spec: APP-157, P4c-R15
@@ -938,7 +986,9 @@ TestCase {
         tryVerify(() => open(core, "projects.list").length === 1, 2000, "the projects are asked")
         answer(core, open(core, "projects.list")[0], Shapes.refusal("store.io", "The disk is busy."))
         answerLists(core)
-        compare(sources.message, "The projects couldn't be read: The disk is busy.")
+        const readLine = find(sources, "sourceReadMessage")
+        verify(readLine && readLine.visible, "the line says which list failed")
+        compare(readLine.text, "The projects couldn't be read: The disk is busy.")
         verify(!sources.projectsRead)
         const again = sources.tryAgainButton
         verify(again.visible, "Try again is offered")
@@ -951,8 +1001,78 @@ TestCase {
         answerLists(core)
         verify(sources.projectsRead)
         compare(find(sourceRow(panel, "project:q"), "sourceName").text, "Quay")
-        compare(sources.message, "", "the message goes once it is read")
+        verify(!readLine.visible, "the line goes once it is read")
         verify(!again.visible)
+    }
+
+    // L-C, N-A: the keyboard leaves "Try again" for the list when the read succeeds; while it
+    // shows, the line saying which list failed shows with it, whatever else is said.
+    function test_try_again_keeps_its_line_and_gives_the_keyboard_back() { // spec: APP-156, APP-157
+        const core = makeCore()
+        const panel = makePanel(core)
+        const sources = panel.sources
+        tryVerify(() => open(core, "projects.list").length === 1, 2000)
+        answer(core, open(core, "projects.list")[0], Shapes.refusal("store.io", "The disk is busy."))
+        answerLists(core)
+        const again = sources.tryAgainButton
+        const readLine = find(sources, "sourceReadMessage")
+        verify(again.visible && readLine && readLine.visible)
+        // Another message (a new collection saved) leaves the line in place.
+        const dialog = sources.dialog
+        clickRow(panel, sources.newCollectionButton)
+        tryVerify(() => dialog.opened, 2000)
+        dialog.nameField.text = "Boats"
+        mouseClick(dialog.actionButton)
+        tryVerify(() => open(core, "collection.save").length === 1, 2000)
+        answer(core, open(core, "collection.save")[0],
+               Shapes.collectionSaved(Shapes.collection("11111111-2222-4333-8444-777777777777", "Boats")))
+        tryVerify(() => !dialog.visible, 2000)
+        verify(again.visible, "Try again still shows")
+        verify(readLine.visible, "and so does the line saying what failed")
+        compare(readLine.text, "The projects couldn't be read: The disk is busy.")
+        answerLists(core)
+        // Space on Try again; the read succeeds: the keyboard goes to the list.
+        again.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => open(core, "projects.list").length === 1, 2000)
+        answerLists(core)
+        verify(!again.visible)
+        verify(sources.view.activeFocus, "the source list has the keyboard")
+        keyClick(Qt.Key_Tab)
+        verify(sources.newCollectionButton.activeFocus, "Tab goes on from the list")
+    }
+
+    // L-A, L-D: a collections read that fails, or whose answer holds no list, keeps the deletes
+    // it was to see for the next read that lands.
+    function test_a_failed_collections_read_keeps_the_deletes_to_see() { // spec: APP-157, P4c-R15
+        const core = makeCore()
+        const dir = TestFiles.newDir("named-kept")
+        verify(TestFiles.write(dir + "/browser.json", JSON.stringify({version: 1, last_source: "project:p", sources: {
+            ["collection:" + c1]: {filters: {tags: ["sea"]}, sort: null, tile_px: 256}}})))
+        const panel = makePanel(core, {stateDir: dir})
+        ready(core, panel, plain("p", 3))
+        const sources = panel.sources
+        const kept = () => JSON.parse(TestFiles.read(dir + "/browser.json")).sources
+        const withoutC1 = [Shapes.quickCollection(), Shapes.savedSearch(s1, "Approved heroes", {status: ["approved"]})]
+        // L-D: an answer with no list deletes nothing and counts as a failure.
+        core.emit("workspace", "event", Shapes.collectionEvent(c1, {id: c1, name: "Moodboard", kind: "collection", refs: []}))
+        tryVerify(() => open(core, "collections.list").length === 1, 2000)
+        answer(core, open(core, "collections.list")[0], Shapes.tool({}))
+        panel.tilePx = 384
+        panel.flushBrowserState()
+        verify(("collection:" + c1) in kept(), "nothing deleted on an answer with no list")
+        verify(sources.readFailed && sources.tryAgainButton.visible, "the failure shows")
+        compare(find(sources, "sourceReadMessage").text, "The collections couldn't be read: the core's answer held no list.")
+        // L-A: the read after it fails too; Try again's read, without c1, sees the delete.
+        clickRow(panel, sources.tryAgainButton)
+        tryVerify(() => open(core, "collections.list").length === 1, 2000)
+        answer(core, open(core, "collections.list")[0], Shapes.refusal("store.io", "The disk is busy."))
+        verify(sources.tryAgainButton.visible)
+        clickRow(panel, sources.tryAgainButton)
+        tryVerify(() => open(core, "collections.list").length === 1, 2000)
+        answerLists(core, {collections: withoutC1})
+        panel.flushBrowserState()
+        verify(!(("collection:" + c1) in kept()), "the delete is seen by the read that lands")
     }
 
     function test_a_gone_last_source_falls_back_and_says_so() { // spec: APP-157, P4c-R15
