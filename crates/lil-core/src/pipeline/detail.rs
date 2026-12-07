@@ -188,8 +188,9 @@ pub struct AssetDetail {
     pub status_log: Value,
     /// The manifest's `trust`, as written (`{}` when it has none).
     pub trust: Value,
-    /// The manifest's region notes (CORE-180), each as written plus `counted` and, on a note by
-    /// anyone but you, `untrusted: true` (`lil_schema::notes::listed`); `[]` when it has none.
+    /// The manifest's region notes (CORE-180), each as written with `state` as read (`open` or
+    /// `resolved`), plus `counted` and, on a note by anyone but you, `untrusted: true`
+    /// (`lil_schema::notes::listed`); `[]` when it has none.
     pub notes: Vec<Value>,
     pub files: Vec<FileEntry>,
     /// The manifest's and its open runs' inputs, once each.

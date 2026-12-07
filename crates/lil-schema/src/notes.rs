@@ -435,8 +435,9 @@ pub fn any_counted(m: &Manifest) -> bool {
     notes(m).iter().any(|n| places.counts(n))
 }
 
-/// Every readable note of `m` as `asset.get` lists it: the note as written, plus `counted`, and
-/// `untrusted: true` on a note by anyone but you ([`Note::untrusted`]; ARCH-060).
+/// Every readable note of `m` as `asset.get` lists it: the note as written, with `state` as it
+/// was read (`open` or `resolved`), plus `counted`, and `untrusted: true` on a note by anyone
+/// but you ([`Note::untrusted`]; ARCH-060).
 pub fn listed(m: &Manifest) -> Vec<Value> {
     let places = Places::of(&m.view());
     notes(m)
@@ -445,10 +446,13 @@ pub fn listed(m: &Manifest) -> Vec<Value> {
         .collect()
 }
 
-/// `note` as a result shows it: as written, plus `counted`, and `untrusted: true` when
-/// [`Note::untrusted`] (otherwise no `untrusted` key).
+/// `note` as a result shows it: as written, with `state` as it was read ([`NoteState`]: a
+/// stored value other than `resolved`, or none, is `open`), plus `counted`, and
+/// `untrusted: true` when [`Note::untrusted`] (otherwise no `untrusted` key). The stored note
+/// is not changed.
 pub fn shown(note: &Note, counted: bool) -> Value {
     let mut out = note.fields.clone();
+    out.insert("state".into(), Value::from(note.state.as_str()));
     out.insert("counted".into(), Value::Bool(counted));
     if note.untrusted() {
         out.insert("untrusted".into(), Value::Bool(true));
@@ -1351,6 +1355,45 @@ mod tests {
             assert_eq!(any_counted(&m), by_listed, "{what}");
             assert_eq!(any_counted(&m), want, "{what}");
         }
+    }
+
+    #[test] // spec: CORE-180
+    fn a_listed_note_carries_the_state_it_was_read_as() {
+        let mut m = manifest();
+        m.set(
+            "notes",
+            json!([
+                {"id": "n_00000001", "target": {"version": "1.0.0"}, "state": "OPEN"},
+                {"id": "n_00000002", "target": {"version": "1.0.0"}, "state": "closed"},
+                {"id": "n_00000003", "target": {"version": "1.0.0"}},
+                {"id": "n_00000004", "target": {"version": "1.0.0"}, "state": 5},
+                {"id": "n_00000005", "target": {"version": "1.0.0"}, "state": "resolved"}
+            ]),
+        );
+        let before = m.to_text();
+        let shown = listed(&m);
+        let states: Vec<&Value> = shown.iter().map(|n| &n["state"]).collect();
+        assert_eq!(
+            states,
+            [
+                &json!("open"),
+                &json!("open"),
+                &json!("open"),
+                &json!("open"),
+                &json!("resolved")
+            ]
+        );
+        let open = shown
+            .iter()
+            .filter(|n| n["state"] == "open" && n["counted"] == true)
+            .count();
+        assert_eq!(open, open_count(&m));
+        assert_eq!(
+            shown_by_id(&m, "n_00000002").unwrap()["state"],
+            "open",
+            "a single note shows the same"
+        );
+        assert_eq!(m.to_text(), before, "a read rewrites nothing");
     }
 
     #[test] // spec: CORE-180

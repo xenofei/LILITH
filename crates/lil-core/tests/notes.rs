@@ -2079,3 +2079,59 @@ async fn a_signoff_moves_a_derived_files_notes_only_when_it_seals_the_file() {
     assert_eq!(note["counted"], true, "{note}");
     fx.shutdown().await;
 }
+
+/// A listed note's `state` is the state it was read as (`open` or `resolved`), so counting
+/// `state == "open" && counted` from `asset.get` agrees with `open_notes`; the stored manifest
+/// keeps what it holds.
+#[tokio::test] // spec: CORE-180
+async fn a_listed_note_carries_the_state_it_was_read_as() {
+    let states = [json!("OPEN"), json!("closed"), Value::Null];
+    let fx = Fx::with(
+        |ws| {
+            edit_manifest(ws, CRANE, |m| {
+                let notes: Vec<Value> = states
+                    .iter()
+                    .zip(1..)
+                    .map(|(state, n)| {
+                        let mut note = written(n, v1());
+                        match state {
+                            Value::Null => {
+                                note.as_object_mut().unwrap().shift_remove("state");
+                            }
+                            s => note["state"] = s.clone(),
+                        }
+                        note
+                    })
+                    .collect();
+                m["notes"] = json!(notes);
+                m["notes_seq"] = json!(3);
+            });
+        },
+        FailPoints::none(),
+    );
+    let before = std::fs::read(manifest_file(&fx.ws, CRANE)).unwrap();
+    let notes = fx.notes(CRANE).await;
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    for note in &notes {
+        assert_eq!(note["state"], "open", "{note}");
+        assert_eq!(note["counted"], true, "{note}");
+    }
+    let detail = fx
+        .ok(
+            CallerKind::Cli,
+            "asset.get",
+            json!({"project": P, "asset_id": CRANE}),
+        )
+        .await;
+    let open = notes
+        .iter()
+        .filter(|n| n["state"] == "open" && n["counted"] == true)
+        .count();
+    assert_eq!(detail["open_notes"], open, "{detail}");
+    assert_eq!(
+        std::fs::read(manifest_file(&fx.ws, CRANE)).unwrap(),
+        before,
+        "a read rewrites nothing"
+    );
+    fx.shutdown().await;
+}
