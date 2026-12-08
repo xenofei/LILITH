@@ -972,7 +972,16 @@ ScopeKeys {
                 _waitFor(e.ref, b, s)
         }
         _ended(b)
-        _pump()
+        // `core.unreachable` is what a call gets when the core couldn't be used: lil-qt's
+        // `client_error` (crates/lil-qt/src/requests.rs) gives it for lil-client's `NotConnected`
+        // (no connection, nothing sent) and `Closed` (the connection was lost or left, a workspace
+        // switch included, while the call was out). Either way the queue's connection is gone, so
+        // what waits is dropped, not sent, whatever `connection` reads yet: lil-client tells the
+        // state apart from the calls' outcomes, in no fixed order.
+        if (err && err.code === "core.unreachable")
+            _drop("the core isn't connected")
+        else
+            _pump()
     }
 
     // The batch's line once its last call is answered, and its Selection write once its last

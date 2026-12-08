@@ -534,6 +534,74 @@ TestCase {
         compare(panel.sources.collections[0].refs.length, 0, "the old workspace's answer isn't held")
     }
 
+    // A call that couldn't reach the core (`core.unreachable`: not connected, or the connection
+    // closed while it was out) means the queue's connection is gone: what waits is dropped, not
+    // sent, even while `connection` still reads ready (lil-client tells the state apart from the
+    // calls' outcomes, in no fixed order).
+    function test_a_call_that_couldnt_reach_the_core_drops_the_queue() { // spec: CORE-157, APP-143
+        const core = makeCore()
+        const all = plain(20)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(19, "range")
+        keyClick(Qt.Key_4)
+        const out = open(core, "asset.mark")
+        compare(out.length, 8)
+        for (const c of out)
+            core.respond(c.id, Shapes.refusal("core.unreachable", "The LILITH core closed the connection."))
+        compare(core.connection, "ready", "the connection still reads ready")
+        compare(callsOf(core, "asset.mark").length, 8, "nothing more sent")
+        compare(panel._queue.length, 0, "the queue is dropped")
+        compare(line(panel), "12 edits weren't sent and 8 weren't changed: The LILITH core closed the connection.")
+    }
+
+    // The same with the trash's lane holding calls: the lane is dropped too.
+    function test_a_call_that_couldnt_reach_the_core_drops_the_lane() { // spec: CORE-157, APP-143
+        const core = makeCore()
+        const all = plain(13)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, true)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(2, "range")
+        const menu = menuAtCurrent(panel)
+        menu.trashItem.triggered()
+        tryVerify(() => !menu.visible, 2000)
+        const trash = open(core, "asset.trash")
+        compare(trash.length, 1, "one trash out, two in the lane")
+        focusGrid(panel)
+        panel.grid.selectRow(3, "only")
+        panel.grid.selectRow(12, "range")
+        keyClick(Qt.Key_4)
+        compare(open(core, "asset.mark").length, 8, "eight marks out, two queued")
+        core.respond(trash[0].id, Shapes.refusal("core.unreachable", "The LILITH core closed the connection."))
+        compare(callsOf(core, "asset.trash").length, 1, "no other trash sent")
+        compare(panel._trashQueue.length, 0, "the lane is dropped")
+        compare(panel._queue.length, 0, "and the queue")
+        compare(line(panel), "2 edits weren't sent and 1 wasn't changed: The LILITH core closed the connection.")
+        answerMarks(core, Shapes.markResult(4))
+        compare(callsOf(core, "asset.mark").length, 8, "no queued mark sent")
+    }
+
+    // Any other failure still sends the next.
+    function test_another_failure_still_sends_the_next() { // spec: CORE-157, APP-143
+        const core = makeCore()
+        const all = plain(20)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(19, "range")
+        keyClick(Qt.Key_4)
+        const out = open(core, "asset.mark")
+        core.respond(out[0].id, Shapes.refusal("asset.trashed", "a0000 is in the trash."))
+        compare(open(core, "asset.mark").length, 8, "the next went out")
+        compare(callsOf(core, "asset.mark").length, 9)
+        compare(panel._queue.length, 11)
+    }
+
     function test_e_c_n_open_review() { // spec: APP-143, APP-141, APP-142
         const core = makeCore()
         const all = plain(3)
