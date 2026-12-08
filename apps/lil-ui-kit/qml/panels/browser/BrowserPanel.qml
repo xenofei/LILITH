@@ -859,10 +859,11 @@ ScopeKeys {
         }
         const stored = _stored(quick)
         if (names.every(n => stored[n])) {
-            // Every stored name of each, so nothing of the asset stays behind.
-            let remove = []
+            // Every stored name of each, so nothing of the asset stays behind; one array, in one pass.
+            const remove = []
             for (const n of names)
-                remove = remove.concat(stored[n])
+                for (const s of stored[n])
+                    remove.push(s)
             _saveCollection(quick, {remove: remove}, names.length)
         } else {
             const add = names.filter(n => !stored[n])
