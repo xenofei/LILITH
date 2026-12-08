@@ -1255,8 +1255,10 @@ TestCase {
         compare(line(panel), "Waits for the trash confirmation.")
     }
 
-    // One asset's mark and trash go in order, each after the other's answer. [R8]
-    function test_a_mark_and_a_trash_on_one_asset_go_in_order() { // spec: APP-143, CORE-157
+    // One call per asset, both ways: a trash waits while the asset's mark is out, and a mark while
+    // its trash is out; each goes after the other's answer. (A mark still queued, not out, can be
+    // passed by a trash: a known limit.) [R8]
+    function test_a_trash_waits_for_a_mark_out_and_a_mark_for_a_trash_out() { // spec: APP-143, CORE-157
         const core = makeCore()
         const all = plain(2)
         const panel = makePanel(core)

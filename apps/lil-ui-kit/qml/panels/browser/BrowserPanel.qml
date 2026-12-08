@@ -1024,6 +1024,11 @@ ScopeKeys {
         }
         if (b.key !== "" && b.ok > 0 && b.waiting === 0 && !b.written) {
             b.written = true
+            // Reads the grid's kept row maps, which the grid's own `dataChanged` and `modelReset`
+            // handlers drop: the rows written are fresh because those handlers, connected first to
+            // the same model, run before this panel's. test_an_unchanged_asset_doesnt_wait shows it
+            // for `dataChanged` (the Selection's rows read 4, 4, 4 after the re-read); no test here
+            // shows it for a reset.
             writeSelection()
         }
     }
