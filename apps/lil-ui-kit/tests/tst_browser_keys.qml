@@ -602,6 +602,43 @@ TestCase {
         compare(panel._queue.length, 11)
     }
 
+    // A re-read that fails leaves its row as it was and says nothing; once the list's rows are out
+    // of date (`stale`: here, the connection gone with the failure), every wait is settled, so the
+    // batch writes the Selection once.
+    function test_a_stale_list_settles_every_wait() { // spec: APP-145, APP-143
+        const core = makeCore()
+        const all = plain(2)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(1, "range")
+        selectionSpy.target = panel.selection
+        selectionSpy.clear()
+        keyClick(Qt.Key_4)
+        answerMarks(core, Shapes.markResult(4))
+        compare(panel._waitCount, 2, "both wait")
+
+        // The list reads both again: one lands, one fails.
+        for (const id of ["a0000", "a0001"])
+            core.emit("workspace", "event", Shapes.assetChanged("p", id, "mark"))
+        tryVerify(() => open(core, "asset.get").length === 2, 2000, "the list reads them again")
+        for (const c of open(core, "asset.get")) {
+            if (c.args.asset_id === "a0000")
+                core.respond(c.id, Shapes.tool(Shapes.assetDetail(Shapes.assetSummary("p", "a0000", {rating: 4}))))
+            else
+                core.respond(c.id, Shapes.refusal("core.unreachable", "The LILITH core closed the connection."))
+        }
+        tryCompare(panel, "_waitCount", 1, 2000, "the one read settles")
+        compare(selectionSpy.count, 0, "no write yet")
+
+        core.connection = "connecting"
+        tryVerify(() => panel.assets.stale, 2000, "the rows are out of date")
+        compare(panel._waitCount, 0, "nothing waits")
+        wait(50)
+        compare(selectionSpy.count, 1, "written once")
+    }
+
     function test_e_c_n_open_review() { // spec: APP-143, APP-141, APP-142
         const core = makeCore()
         const all = plain(3)

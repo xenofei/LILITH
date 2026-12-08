@@ -1043,6 +1043,11 @@ ScopeKeys {
         }
     }
 
+    function _settleAll() {
+        for (const ref of Object.keys(_waits))
+            _settle(ref)
+    }
+
     // Rows `first` to `last` were re-read (or are going): their waits are settled.
     function _rowsRead(first, last) {
         for (let r = first; r <= last && _waitCount > 0; ++r) {
@@ -1107,8 +1112,13 @@ ScopeKeys {
         }
         // Rows read afresh: every wait is settled.
         function onModelReset() {
-            for (const ref of Object.keys(root._waits))
-                root._settle(ref)
+            root._settleAll()
+        }
+        // Rows out of date (the core not connected, a resync to come, a failed page): a row whose
+        // re-read failed would never be read for its wait, so every wait is settled, as on a reset.
+        function onStaleChanged() {
+            if (assets.stale)
+                root._settleAll()
         }
     }
 
