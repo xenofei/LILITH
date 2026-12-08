@@ -671,6 +671,20 @@ TestCase {
         compare(line(panel), "Still saving “Fire set”.")
     }
 
+    // B while the core isn't connected sends nothing and says so.
+    function test_b_while_not_connected_sends_nothing() { // spec: APP-147, CORE-155
+        const core = makeCore()
+        const panel = makePanel(core)
+        loadPanel(core, panel, plain(1), [Shapes.quickCollection([])])
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        core.connection = "connecting"
+        keyClick(Qt.Key_B)
+        compare(callsOf(core, "collection.save").length, 0, "nothing sent")
+        compare(line(panel), "The quick collection wasn't changed: the core isn't connected.")
+        core.connection = "ready"
+    }
+
     function test_e_c_n_open_review() { // spec: APP-143, APP-141, APP-142
         const core = makeCore()
         const all = plain(3)
@@ -1441,6 +1455,9 @@ TestCase {
         tryVerify(() => !menu.visible, 2000)
         compare(callsOf(core, "asset.deprecate").map(c => c.args),
                 [{project: "p", asset_id: "d0002", deprecated: false}, {project: "p", asset_id: "d0003", deprecated: false}])
+        // Answered (the rows still show them deprecated: no event yet), so nothing holds a call back.
+        for (const c of open(core, "asset.deprecate"))
+            core.respond(c.id, Shapes.tool({status: "active"}))
 
         // A mix: Deprecate, for those not deprecated yet.
         select(panel, [1, 2])
@@ -1448,8 +1465,10 @@ TestCase {
         compare(menu.itemAt(4).text, "Deprecate")
         menu.deprecateItem.triggered()
         tryVerify(() => !menu.visible, 2000)
-        compare(callsOf(core, "asset.deprecate").slice(2).map(c => c.args),
-                [{project: "p", asset_id: "a0001", deprecated: true}])
+        compare(open(core, "asset.deprecate").map(c => c.args), [{project: "p", asset_id: "a0001", deprecated: true}],
+                "only the one not deprecated")
+        compare(callsOf(core, "asset.deprecate").length, 3)
+        core.respond(open(core, "asset.deprecate")[0].id, Shapes.tool({status: "deprecated"}))
 
         // Not connected: every entry that writes is off.
         core.connection = "connecting"
