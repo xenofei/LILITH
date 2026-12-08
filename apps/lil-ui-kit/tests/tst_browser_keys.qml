@@ -602,14 +602,9 @@ TestCase {
         compare(panel._queue.length, 11)
     }
 
-    // A re-read that fails leaves its row as it was and says nothing; once the list's rows are out
-    // of date (`stale`: here, the connection gone with the failure), every wait is settled, so the
-    // batch writes the Selection once.
-    function test_a_stale_list_settles_every_wait() { // spec: APP-145, APP-143
-        const core = makeCore()
-        const all = plain(2)
-        const panel = makePanel(core)
-        loadPanel(core, panel, all)
+    // Two assets rated 4, both answered and waiting for their rows.
+    function staleSetup(core, panel) {
+        loadPanel(core, panel, plain(2))
         focusGrid(panel)
         panel.grid.selectRow(0, "only")
         panel.grid.selectRow(1, "range")
@@ -618,25 +613,45 @@ TestCase {
         keyClick(Qt.Key_4)
         answerMarks(core, Shapes.markResult(4))
         compare(panel._waitCount, 2, "both wait")
+    }
 
-        // The list reads both again: one lands, one fails.
-        for (const id of ["a0000", "a0001"])
-            core.emit("workspace", "event", Shapes.assetChanged("p", id, "mark"))
-        tryVerify(() => open(core, "asset.get").length === 2, 2000, "the list reads them again")
-        for (const c of open(core, "asset.get")) {
-            if (c.args.asset_id === "a0000")
-                core.respond(c.id, Shapes.tool(Shapes.assetDetail(Shapes.assetSummary("p", "a0000", {rating: 4}))))
-            else
-                core.respond(c.id, Shapes.refusal("core.unreachable", "The LILITH core closed the connection."))
-        }
-        tryCompare(panel, "_waitCount", 1, 2000, "the one read settles")
-        compare(selectionSpy.count, 0, "no write yet")
-
-        core.connection = "connecting"
-        tryVerify(() => panel.assets.stale, 2000, "the rows are out of date")
-        compare(panel._waitCount, 0, "nothing waits")
+    // The reload lands: one write, with the reloaded rows.
+    function reloadLands(core, panel) {
+        tryVerify(() => open(core, "assets.query").length > 0, 3000, "the list reloads")
+        answerQueries(core, [Shapes.assetSummary("p", "a0000", {rating: 4}), Shapes.assetSummary("p", "a0001", {rating: 4})])
+        tryCompare(selectionSpy, "count", 1, 2000, "one write after the reload")
+        compare(panel.selection.rows.map(r => r.rating), [4, 4], "with the reloaded rows")
+        compare(panel._waitCount, 0)
         wait(50)
-        compare(selectionSpy.count, 1, "written once")
+        compare(selectionSpy.count, 1, "only one")
+    }
+
+    // A list that turns stale settles nothing: the waits stay until the reload lands, and the batch
+    // writes the Selection once, then, with the reloaded rows.
+    function test_a_resync_writes_after_the_reload() { // spec: APP-145, APP-143
+        const core = makeCore()
+        const panel = makePanel(core)
+        staleSetup(core, panel)
+        core.emit("workspace", "resync_required", null)
+        verify(panel.assets.stale)
+        compare(selectionSpy.count, 0, "no write while stale")
+        compare(panel._waitCount, 2, "still waiting")
+        reloadLands(core, panel)
+    }
+
+    // The same with the connection lost and back (the core's resync on the way back).
+    function test_a_lost_connection_writes_after_the_reload() { // spec: APP-145, APP-143
+        const core = makeCore()
+        const panel = makePanel(core)
+        staleSetup(core, panel)
+        core.connection = "reconnecting"
+        verify(panel.assets.stale)
+        compare(selectionSpy.count, 0, "no write while the core is away")
+        core.connection = "ready"
+        core.emit("workspace", "resync_required", null)
+        compare(selectionSpy.count, 0, "nor on the way back")
+        compare(panel._waitCount, 2, "still waiting")
+        reloadLands(core, panel)
     }
 
     // While a save of a collection is out, B (or "Add to collection" for it) sends nothing and says
@@ -669,6 +684,14 @@ TestCase {
         tryVerify(() => !menu.visible, 2000)
         compare(open(core, "collection.save").map(c => c.args), [{id: c1, add: ["p/a0000"]}], "one call")
         compare(line(panel), "Still saving “Fire set”.")
+
+        // A save answered with an error is no longer out: the next sends again.
+        core.respond(open(core, "collection.save")[0].id, Shapes.refusal("core.bug", "The core failed."))
+        compare(line(panel), "“Fire set” wasn't changed: The core failed.")
+        menu = menuAtCurrent(panel)
+        menu.collectionsMenu.itemAt(1).triggered()
+        tryVerify(() => !menu.visible, 2000)
+        compare(open(core, "collection.save").map(c => c.args), [{id: c1, add: ["p/a0000"]}], "sent again")
     }
 
     // B while the core isn't connected sends nothing and says so.

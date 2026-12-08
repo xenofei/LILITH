@@ -1143,12 +1143,6 @@ ScopeKeys {
         function onModelReset() {
             root._settleAll()
         }
-        // Rows out of date (the core not connected, a resync to come, a failed page): a row whose
-        // re-read failed would never be read for its wait, so every wait is settled, as on a reset.
-        function onStaleChanged() {
-            if (assets.stale)
-                root._settleAll()
-        }
     }
 
     // ---- the menu ----
