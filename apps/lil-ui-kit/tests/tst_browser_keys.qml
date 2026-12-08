@@ -639,6 +639,38 @@ TestCase {
         compare(selectionSpy.count, 1, "written once")
     }
 
+    // While a save of a collection is out, B (or "Add to collection" for it) sends nothing and says
+    // so; once it is answered, B decides on the answer.
+    function test_b_while_a_save_is_out_sends_nothing() { // spec: APP-147, CORE-155
+        const core = makeCore()
+        const all = plain(2)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, [Shapes.quickCollection([]), Shapes.collection(c1, "Fire set", [])])
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        keyClick(Qt.Key_B)
+        keyClick(Qt.Key_B)
+        const save = open(core, "collection.save")
+        compare(save.map(c => c.args), [{id: Shapes.quickId, add: ["p/a0000"]}], "one call")
+        compare(line(panel), "Still saving the quick collection.")
+        core.respond(save[0].id, Shapes.collectionSaved(Shapes.quickCollection([{ref: "p/a0000", state: "ok"}])))
+        compare(line(panel), "Added 1 to the quick collection.")
+        keyClick(Qt.Key_B)
+        compare(open(core, "collection.save").map(c => c.args), [{id: Shapes.quickId, remove: ["p/a0000"]}],
+                "B decides on the answer")
+        core.respond(open(core, "collection.save")[0].id, Shapes.collectionSaved(Shapes.quickCollection([])))
+
+        // The menu's entry for another collection, the same way.
+        let menu = menuAtCurrent(panel)
+        menu.collectionsMenu.itemAt(1).triggered()
+        tryVerify(() => !menu.visible, 2000)
+        menu = menuAtCurrent(panel)
+        menu.collectionsMenu.itemAt(1).triggered()
+        tryVerify(() => !menu.visible, 2000)
+        compare(open(core, "collection.save").map(c => c.args), [{id: c1, add: ["p/a0000"]}], "one call")
+        compare(line(panel), "Still saving “Fire set”.")
+    }
+
     function test_e_c_n_open_review() { // spec: APP-143, APP-141, APP-142
         const core = makeCore()
         const all = plain(3)

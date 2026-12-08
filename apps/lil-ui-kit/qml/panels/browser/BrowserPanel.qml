@@ -857,6 +857,8 @@ ScopeKeys {
             _say("The collections aren't read yet, so the quick collection wasn't changed.")
             return
         }
+        if (_stillSaving(quick))
+            return
         const stored = _stored(quick)
         if (names.every(n => stored[n])) {
             // Every stored name of each, so nothing of the asset stays behind; one array, in one pass.
@@ -871,27 +873,49 @@ ScopeKeys {
         }
     }
 
+    // How lines name the collection `c`.
+    function _collectionName(c) {
+        return c.builtin === "quick" ? "the quick collection" : "“" + Core.shownText(String(c.name), 80) + "”"
+    }
+
+    // The saves out, by workspace and collection id: while one is, the held entry doesn't show
+    // what it asked yet, so B (or "Add to collection") on it sends nothing and says so.
+    property var _saving: ({})
+
+    function _stillSaving(c) {
+        if (!_saving[sourceList.workspaceId() + "/" + c.id])
+            return false
+        _say("Still saving " + _collectionName(c) + ".")
+        return true
+    }
+
     // One `collection.save` of `change` ({add} or {remove}) on the collection `c`, for `count`
     // assets; the line says what it did, or the core's words. Its answer (the collection as saved)
     // replaces the held entry at once, so the next B decides on it.
     function _saveCollection(c, change, count) {
-        const what = c.builtin === "quick" ? "the quick collection" : "“" + Core.shownText(String(c.name), 80) + "”"
+        const what = _collectionName(c)
         const What = what.charAt(0).toUpperCase() + what.slice(1)
         if (!connected) {
             _say(What + " wasn't changed: the core isn't connected.")
             return
         }
         const asked = sourceList.workspaceId()
+        const saving = asked + "/" + c.id
+        _saving[saving] = true
         CoreCall.call(core, "collection.save", Object.assign({id: c.id}, change), {
             owner: root,
             ok: r => {
+                delete root._saving[saving]
                 const view = r && r.structured ? r.structured.collection : null
                 if (view && sourceList.workspaceId() === asked)
                     sourceList.replaceCollection(view)
                 root._say((change.add ? "Added " + count + " to " : "Removed " + count + " from ") + what + ".")
             },
-            error: e => root._say(What + " wasn't changed: "
-                                  + Core.shownText(String(e && e.message ? e.message : "the core didn't answer."), 200))
+            error: e => {
+                delete root._saving[saving]
+                root._say(What + " wasn't changed: "
+                          + Core.shownText(String(e && e.message ? e.message : "the core didn't answer."), 200))
+            }
         })
     }
 
@@ -1180,12 +1204,12 @@ ScopeKeys {
         // B's rule: only the assets not in it yet are added (a moved one is in under its `to`).
         const c = sourceList.collections.find(c => c.id === id)
         const names = _names(_menu.rows)
-        if (!c || names.length === 0)
+        if (!c || names.length === 0 || _stillSaving(c))
             return
         const stored = _stored(c)
         const add = names.filter(n => !stored[n])
         if (add.length === 0)
-            _say("Already in " + (c.builtin === "quick" ? "the quick collection" : "“" + Core.shownText(String(c.name), 80) + "”") + ".")
+            _say("Already in " + _collectionName(c) + ".")
         else
             _saveCollection(c, {add: add}, add.length)
     }
