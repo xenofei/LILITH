@@ -79,10 +79,13 @@ T.Popup {
     }
 
     // What would be sent.
-    readonly property string chosenProject: projectIndex >= 0 ? String(projects[projectIndex].project) : ""
+    // (An index is checked against its list: a list may change before its index is computed again.)
+    readonly property string chosenProject: projectIndex >= 0 && projectIndex < projects.length
+                                            ? String(projects[projectIndex].project) : ""
     readonly property string assetId: nameField.text
     readonly property bool otherChosen: typeIndex === types.length
-    readonly property string chosenType: otherChosen ? otherField.text.trim() : String(types[typeIndex])
+    readonly property string chosenType: otherChosen ? otherField.text.trim()
+                                         : typeIndex >= 0 && typeIndex < types.length ? String(types[typeIndex]) : ""
     // What is wrong with the name and the type, or "".
     readonly property string nameProblem: idProblem(nameField.text)
     readonly property string typeProblem: otherChosen ? typeProblemOf(otherField.text) : ""

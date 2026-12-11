@@ -1310,6 +1310,8 @@ ScopeKeys {
             _keepDialog = keepComponent.createObject(root, {parent: root.Window.contentItem})
         const d = _keepDialog
         _closeKeep()
+        // Over the window the panel is in now (a floating dock moves the panel to another).
+        d.parent = root.Window.contentItem
         const serial = _keepSerial
         _keepId = String(m.ref)
         _keepWorkspace = sourceList.workspaceId()

@@ -70,6 +70,17 @@ TestCase {
         }
     }
 
+    // A second window, as a floating dock's (the panel item moved into it).
+    Component {
+        id: floatComponent
+        Window {
+            width: 1280
+            height: 800
+            visible: true
+            color: Theme.bg
+        }
+    }
+
     // The panel in a Loader, so a test can take it away; `overlay` is the window's popup layer.
     Component {
         id: loaderHostComponent
@@ -1340,5 +1351,97 @@ TestCase {
         compare(LilShim.accessibleOf(hint).name, "Inbox keys: P keep, X dismiss")
         panel.chooseSource("project:sketchbook")
         compare(hint.text, "G grid · E loupe · C compare · N survey")
+    }
+
+    // ---- fix round 2 ----------------------------------------------------------------------------
+
+    function test_the_dialog_opens_in_the_panels_window() { // spec: APP-010, ARCH-116
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1)
+        panel.grid.selectRow(0, "only")
+        const first = panel.parent
+        const d = openKeep(core, panel, w)
+        compare(d.parent, first, "made in the first window")
+        d.close()
+        tryVerify(() => !d.visible, 2000)
+        const prompts = OpenPrompts.count
+
+        // The panel floats: the same item, in a window of its own.
+        const float = createTemporaryObject(floatComponent, tc)
+        panel.parent = float.contentItem
+        float.requestActivate()
+        tryVerify(() => float.active, 5000, "the float is active")
+        focusGrid(panel)
+        keyClick(Qt.Key_P)
+        tryVerify(() => d.opened, 2000, "P opens it")
+        compare(d.parent, float.contentItem, "over the float")
+        tryVerify(() => d.nameField.activeFocus, 2000, "it has the keyboard")
+        compare(OpenPrompts.count, prompts + 1)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !d.visible, 2000, "Escape in the float closes it")
+        compare(OpenPrompts.count, prompts, "released")
+    }
+
+    function test_a_list_emptied_after_a_choice_prints_nothing() { // spec: APP-010
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1)
+        panel.grid.selectRow(0, "only")
+        const d = openKeep(core, panel, w)
+        failOnWarning(/SaveToProjectDialog/)
+        const harbor = d.projects.findIndex(p => p.project === "harbor")
+        d.projectBox.currentIndex = harbor
+        d.projectBox.activated(harbor)
+        compare(d.chosenProject, "harbor")
+        const h = {project: "harbor", name: "Harbor", status: "active", assets: 1}
+        d.projects = [{project: "aaa", name: "Aaa", status: "active", assets: 0}, h, h]
+        compare(d.chosenProject, "harbor")
+        d.projects = []
+        compare(d.chosenProject, "")
+        compare(d.projectIndex, -1)
+        verify(find(d.contentItem, "saveProjectProblem").visible, "the no-project line")
+        verify(!d.keepButton.enabled, "Keep off")
+        // The types likewise: a hand's type, then none.
+        const brief = d.types.indexOf("prompt_brief")
+        d.typeBox.currentIndex = brief
+        d.typeBox.activated(brief)
+        d.types = ["image", "prompt_brief"]
+        d.types = []
+        verify(d.otherChosen, "Other… with no type")
+        compare(d.chosenType, "")
+        d.close()
+    }
+
+    function test_an_unchanged_state_reads_nothing() { // spec: APP-157, CORE-179
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png"), entry(2, "b.png")]})
+        start(core, panel, w)
+
+        // On an asset source an unchanged setFilters reads nothing.
+        const queries = callsOf(core, "assets.query").length
+        panel.setFilters(JSON.parse(JSON.stringify(panel.filters)))
+        wait(50)
+        answerOpen(core, w)
+        compare(callsOf(core, "assets.query").length, queries, "an asset source: no read")
+
+        // On the Inbox neither, and the current tile stays.
+        showInbox(core, panel, w, 2)
+        focusGrid(panel)
+        panel.grid.selectRow(1, "only")
+        const lists = pageReads(core)
+        panel.setFilters({state: "new"})
+        panel.setFilters({})
+        panel.setFilters({state: "bogus"})
+        panel.setInboxState("new")
+        wait(50)
+        answerOpen(core, w)
+        compare(pageReads(core), lists, "the Inbox: no read")
+        compare(panel.grid.currentRef, iid(2), "the current tile stays")
     }
 }
