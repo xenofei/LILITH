@@ -858,6 +858,108 @@ TestCase {
         compare(panel.editError, "4 changes weren't sent and 8" + lost)
     }
 
+    // A connection failure can be answered before QML sees the connection go (audit R-M1): the
+    // answer itself stops its batch, and the batches waiting in that session.
+    function test_a_connection_failure_stops_its_batch() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        select(panel, rowsOf("img_a", 20))
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 20, 2000)
+        const stars = find(panel.severalView, "ratingStars")
+        stars.rate(4)
+        stars.rate(5)
+        const out = open(core, "asset.mark")
+        compare(out.length, 8)
+        compare(core.connection, "ready")
+        answer(core, out[0], Shapes.refusal("core.unreachable", "The connection to the core closed while the call was under way. It may have run."))
+        compare(core.connection, "ready", "QML still reads the connection as ready")
+        compare(marksMade(core).length, 8, "nothing more is sent after a connection failure")
+        compare(panel.editError, "32 changes weren't sent and 8 may not have been applied: the connection was lost.")
+        // The rest answer normally: still nothing sent; they come off M.
+        for (let i = 1; i < 8; ++i)
+            answer(core, out[i], Shapes.markResultWithTags([], 4))
+        wait(50)
+        compare(marksMade(core).length, 8, "an ordinary answer after it sends nothing either")
+        compare(panel.editError, "32 changes weren't sent and 1 may not have been applied: the connection was lost.")
+        compare(panel.editProgress, "")
+        // An ordinary refusal is a failure of its own: the batch goes on.
+        select(panel, rowsOf("img_b", 12))
+        tryVerify(() => panel.shared && panel.shared.count === 12, 2000)
+        stars.rate(3)
+        compare(panel.editError, "")
+        const next = open(core, "asset.mark")
+        compare(next.length, 8)
+        answer(core, next[0], Shapes.refusal("params.invalid", "That rating isn't one it takes."))
+        compare(marksMade(core).length, 17, "a refusal pumps the next target")
+        answerMarksWhere(core, () => true, c => Shapes.markResultWithTags([], 3))
+        compare(marksMade(core).length, 20)
+        compare(panel.editError, "1 of 12 changes failed: That rating isn't one it takes.")
+    }
+
+    // A real switch goes through "connecting" (no workspace) to "ready" on the other workspace: the
+    // batches dropped as a lost connection were the old workspace's (audit R-L1).
+    function test_a_real_switch_says_the_workspace_changed() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        const unreachable = () => Shapes.refusal("core.unreachable", "The connection to the core closed while the call was under way. It may have run.")
+        select(panel, rowsOf("img_a", 20))
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 20, 2000)
+        find(panel.severalView, "ratingStars").rate(4)
+        let out = open(core, "asset.mark")
+        core.applyState({connection: "connecting"})
+        compare(panel.editError, "12 changes weren't sent and 8 may not have been applied: the connection was lost.")
+        core.applyState({connection: "ready", workspace: {id: "ws2", path: "D:/art/other"}})
+        compare(panel.editError, "12 changes weren't sent and 8 may not have been applied: the workspace changed.")
+        for (const c of out)
+            answer(core, c, unreachable())
+        compare(marksMade(core).length, 8)
+        compare(panel.editError, "12 changes weren't sent and 8 may not have been applied: the workspace changed.")
+        // A reconnect to the same workspace (a new object, the same id): the reason stays.
+        select(panel, rowsOf("img_b", 20))
+        tryVerify(() => panel.shared && panel.shared.count === 20, 2000)
+        find(panel.severalView, "ratingStars").rate(3)
+        out = open(core, "asset.mark")
+        compare(out.length, 8)
+        core.applyState({connection: "reconnecting"})
+        core.applyState({connection: "ready", workspace: {id: "ws2", path: "D:/art/other"}})
+        for (const c of out)
+            answer(core, c, unreachable())
+        compare(marksMade(core).length, 16)
+        compare(panel.editError, "12 changes weren't sent and 8 may not have been applied: the connection was lost.")
+    }
+
+    // The not-sent line stays over an Inbox item and shows there (audit R25).
+    function test_inbox_view_shows_the_not_sent_line() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        select(panel, rowsOf("img_a", 12))
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 12, 2000)
+        find(panel.severalView, "ratingStars").rate(4)
+        core.applyState({connection: "reconnecting"})
+        const said = "4 changes weren't sent and 8 may not have been applied: the connection was lost."
+        compare(panel.editError, said)
+        const rows = [Shapes.inboxListRow(Shapes.inboxEntry("in_0000000000000001", "first.png"))]
+        select(panel, rows, {source: "inbox"})
+        compare(panel.mode, "inbox")
+        tryVerify(() => panel.inboxView !== null, 2000)
+        const line = find(panel.inboxView, "editError")
+        verify(line.visible, "the line shows over the Inbox item")
+        compare(line.text, said)
+        compare(line.textFormat, Text.PlainText)
+        compare(line.Accessible.role, Accessible.StaticText)
+        compare(line.Accessible.name, said)
+        // The next edit clears it: in the Inbox view, none shows.
+        core.applyState({connection: "ready"})
+        select(panel, rowsOf("img_b", 2))
+        tryVerify(() => panel.shared && panel.shared.count === 2, 2000)
+        find(panel.severalView, "ratingStars").rate(1)
+        select(panel, rows, {source: "inbox"})
+        verify(!find(panel.inboxView, "editError").visible)
+    }
+
     function test_edits_stop_when_the_workspace_changes() { // spec: APP-145
         const core = makeCore()
         const host = makePanel(core)

@@ -52,7 +52,10 @@
 // session (`_session`, which rises each time the connection leaves "ready"). When the connection
 // leaves "ready", or the workspace's id changes, every batch out stops sending (its targets not yet
 // sent are dropped; it ends when its calls out settle) and every batch waiting is dropped; nothing is
-// sent unless the connection is "ready" on the batch's workspace and session. The line then says how
+// sent unless the connection is "ready" on the batch's workspace and session. A call answered with
+// a connection failure (`core.unreachable`) stops its own batch and the batches waiting in its
+// session at once, as a lost connection does: the answer can come before the change of
+// `core.connection` does. The line then says how
 // many changes weren't sent and how many may not have been applied (the dropped batches' calls out
 // at the change), and why: "N changes weren't sent and M may not have been applied: the connection
 // was lost." (or "the workspace changed"; one half alone when the other is 0). A call out that is
@@ -60,7 +63,8 @@
 // gives for both NotConnected and Closed) counts as applied and comes off M; the line is brought
 // up to date when the dropped batch's last call settles. That line isn't under the generation rule
 // (a workspace change clears the selection, and the user must still be told): it stays until the
-// next edit, and a dropped batch's answers that come after it leave the next edit's line alone. A
+// next edit. Its reason becomes "the workspace changed" when the workspace that comes next isn't
+// the dropped batches' own (a real switch goes through "connecting" first), and a dropped batch's answers that come after it leave the next edit's line alone. A
 // dropped batch's answers merge nothing into another workspace's records, and its failures show no
 // line of their own.
 //
@@ -225,6 +229,8 @@ FocusScope {
     // The calls out of the dropped batches that may not have been applied, and why they were dropped.
     property int _maybe: 0
     property string _unsentWhy
+    // The workspace of the batches the line is about.
+    property string _unsentWorkspace
     // Rises with each edit: a dropped batch counts toward the line only while it is unchanged.
     property int _unsentRound: 0
     property bool _unsentShown: false
@@ -673,13 +679,15 @@ FocusScope {
     function _drop(stale, why) {
         let n = 0
         let m = 0
+        let where = ""
         for (const field in _waiting) {
             const queue = _waiting[field] || []
             const keep = []
             for (const job of queue) {
-                if (stale(job))
+                if (stale(job)) {
                     n += job.targets.length
-                else
+                    where = job.workspace
+                } else
                     keep.push(job)
             }
             _waiting[field] = keep
@@ -693,6 +701,7 @@ FocusScope {
                 job.dropped = true
                 job.round = _unsentRound
                 m += job.out
+                where = job.workspace
             }
             n += job.targets.length - job.next
             job.next = job.targets.length
@@ -703,6 +712,7 @@ FocusScope {
             _unsent += n
             _maybe += m
             _unsentWhy = why
+            _unsentWorkspace = where
             _unsentShown = true
             editError = _unsentText()
         }
@@ -722,6 +732,11 @@ FocusScope {
         function onWorkspaceChanged() {
             const id = root._workspaceId()
             root._drop(job => job.workspace !== id, "the workspace changed")
+            // Dropped as a lost connection on the way to another workspace: it changed.
+            if (root._unsentShown && id !== root._unsentWorkspace && root._unsentWhy !== "the workspace changed") {
+                root._unsentWhy = "the workspace changed"
+                root.editError = root._unsentText()
+            }
         }
     }
 
@@ -748,6 +763,13 @@ FocusScope {
     }
 
     function _settle(job, ref, structured, error) {
+        // A connection failure stops the batch and the batches waiting in its session, whatever
+        // `core.connection` reads yet. Dropped while this call is still counted out, so it is among
+        // those that may not have been applied.
+        if (!job.dropped && error && error.code === "core.unreachable") {
+            _drop(j => j === job || (j !== _running[j.field] && j.session === job.session),
+                  "the connection was lost")
+        }
         job.out -= 1
         // A call out when its batch was dropped, answered with anything but a connection failure:
         // applied (or refused), so not among those that may not have been.
