@@ -53,10 +53,16 @@
 // leaves "ready", or the workspace's id changes, every batch out stops sending (its targets not yet
 // sent are dropped; it ends when its calls out settle) and every batch waiting is dropped; nothing is
 // sent unless the connection is "ready" on the batch's workspace and session. The line then says how
-// many changes weren't sent and why. That line isn't under the generation rule (a workspace change
-// clears the selection, and the user must still be told): it stays until the next edit. A dropped
-// batch's answers merge nothing into another workspace's records, and its failures show no line of
-// their own.
+// many changes weren't sent and how many may not have been applied (the dropped batches' calls out
+// at the change), and why: "N changes weren't sent and M may not have been applied: the connection
+// was lost." (or "the workspace changed"; one half alone when the other is 0). A call out that is
+// answered afterwards with anything but a connection failure (`core.unreachable`, which the session
+// gives for both NotConnected and Closed) counts as applied and comes off M; the line is brought
+// up to date when the dropped batch's last call settles. That line isn't under the generation rule
+// (a workspace change clears the selection, and the user must still be told): it stays until the
+// next edit, and a dropped batch's answers that come after it leave the next edit's line alone. A
+// dropped batch's answers merge nothing into another workspace's records, and its failures show no
+// line of their own.
 //
 // The several view's values are worked out only while the panel is visible; a selection changed
 // while it is hidden is worked out once when it is visible again.
@@ -216,6 +222,11 @@ FocusScope {
     // The changes not sent since the last edit, and whether `editError` says so (then it stays
     // through a generation rise).
     property int _unsent: 0
+    // The calls out of the dropped batches that may not have been applied, and why they were dropped.
+    property int _maybe: 0
+    property string _unsentWhy
+    // Rises with each edit: a dropped batch counts toward the line only while it is unchanged.
+    property int _unsentRound: 0
     property bool _unsentShown: false
     // A shared pass was skipped while the panel was hidden.
     property bool _passOwed: false
@@ -605,6 +616,8 @@ FocusScope {
             return false
         editError = ""
         _unsent = 0
+        _maybe = 0
+        _unsentRound += 1
         _unsentShown = false
         const job = {field: field, args: args, targets: targets, next: 0, out: 0, failed: 0, firstError: "",
                      gen: _gen, confirmed: {}, workspace: _workspaceId(), session: _session, dropped: false}
@@ -642,10 +655,24 @@ FocusScope {
         return connected && job.session === _session && job.workspace === _workspaceId()
     }
 
+    // The line about what wasn't sent and what may not have been applied, or "" when there is none.
+    function _unsentText() {
+        const n = _unsent
+        const m = _maybe
+        const sent = n === 1 ? "1 change wasn't sent" : n + " changes weren't sent"
+        const head = n > 0 && m > 0 ? sent + " and " + m + " may not have been applied"
+                   : n > 0 ? sent
+                   : m === 1 ? "1 change may not have been applied"
+                   : m > 0 ? m + " changes may not have been applied" : ""
+        return head === "" ? "" : head + ": " + _unsentWhy + "."
+    }
+
     // Stops every batch that `stale(job)` names: a running one sends no more (it ends when its calls
-    // out settle), a waiting one is dropped; the line says how many changes weren't sent, `why`.
+    // out settle; those calls may not have been applied), a waiting one is dropped; the line says
+    // how many changes weren't sent and how many may not have been applied, `why`.
     function _drop(stale, why) {
         let n = 0
+        let m = 0
         for (const field in _waiting) {
             const queue = _waiting[field] || []
             const keep = []
@@ -662,16 +689,22 @@ FocusScope {
             const job = _running[field]
             if (!job || !stale(job))
                 continue
-            job.dropped = true
+            if (!job.dropped) {
+                job.dropped = true
+                job.round = _unsentRound
+                m += job.out
+            }
             n += job.targets.length - job.next
             job.next = job.targets.length
             if (job.out === 0)
                 ended.push(job)
         }
-        if (n > 0) {
+        if (n > 0 || m > 0) {
             _unsent += n
+            _maybe += m
+            _unsentWhy = why
             _unsentShown = true
-            editError = (_unsent === 1 ? "1 change wasn't sent: " : _unsent + " changes weren't sent: ") + why + "."
+            editError = _unsentText()
         }
         for (const job of ended)
             _finish(job)
@@ -716,6 +749,10 @@ FocusScope {
 
     function _settle(job, ref, structured, error) {
         job.out -= 1
+        // A call out when its batch was dropped, answered with anything but a connection failure:
+        // applied (or refused), so not among those that may not have been.
+        if (job.dropped && job.round === _unsentRound && !(error && error.code === "core.unreachable"))
+            _maybe -= 1
         if (error) {
             job.failed += 1
             if (job.firstError === "")
@@ -775,6 +812,12 @@ FocusScope {
             _longJobs.splice(at, 1)
             const live = _longJobs.filter(j => j.gen === _gen)
             _progress = live.length > 0 ? _progressText(live[live.length - 1]) : ""
+        }
+        // A dropped batch's last call settled: the line is brought up to date (unless an edit came
+        // since, with its own line).
+        if (job.dropped && job.round === _unsentRound && _unsentShown) {
+            editError = _unsentText()
+            _unsentShown = editError !== ""
         }
         // A failure line belongs to the selection the edit was made for; a dropped batch's line is
         // the one that says what wasn't sent.
