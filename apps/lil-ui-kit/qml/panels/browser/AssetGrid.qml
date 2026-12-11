@@ -13,7 +13,8 @@
 // is always the current tile's: whatever makes another tile current closes it. The Menu key or
 // Shift+F10 asks for the context menu at the current tile (brought into view first), a right click
 // on a tile asks for it there, and one on the open stack asks for the stack's asset's
-// (`menuRequested`; the panel opens AssetMenu): a tile not selected is selected alone first.
+// (`menuRequested`; the panel opens AssetMenu): a tile not selected is selected alone first. With
+// `menuless` (the Inbox) none of them does anything, the selection and the focus included.
 //
 // Mouse: a click selects the tile alone, Ctrl+click adds or removes it, Shift+click selects the
 // range from the anchor; a click on a tile's stack button opens or closes its stack; a click on a
@@ -49,6 +50,12 @@ GridView {
     property int tilePx: 160
     // The panel's AssetDetail, which the stack reads.
     property var detail: null
+    // A refused Inbox item's reason in words, `refusedWords(code)` (the panel's), for the tiles and
+    // the tooltip; null: the code as it is.
+    property var refusedWords: null
+    // No context menu here (the Inbox): a right click, the Menu key and Shift+F10 change nothing,
+    // the selection included.
+    property bool menuless: false
 
     // The selection, by ref (edited in place; `selectionRevision` changes with every edit, and the
     // tiles' bindings read it); its refs in the list's order; whether it is exactly the range from
@@ -368,6 +375,8 @@ GridView {
 
     // A tile's right click: `pos` in the tile's coordinates.
     function tileMenu(row, pos) {
+        if (menuless)
+            return
         forceActiveFocus(Qt.MouseFocusReason)
         const item = itemAtIndex(row)
         const p = item ? item.mapToItem(grid, pos.x, pos.y) : Qt.point(0, 0)
@@ -376,7 +385,7 @@ GridView {
 
     // The menu asked for at `row` (at `x`, `y` in the grid), as a tap acts: userActed first.
     function askMenu(row, x, y) {
-        if (row < 0 || row >= count)
+        if (menuless || row < 0 || row >= count)
             return
         userActed()
         if (!isSelected(refAt(row)))
@@ -739,7 +748,10 @@ GridView {
                 return ""
             const name = Core.shownText(row.name !== "" ? row.name : row.asset_id, 200)
             if (row.untrusted)
-                return name + "\nInbox item (untrusted)"
+                return name + (row.refused ? "\nInbox item, not copied: "
+                                             + (typeof grid.refusedWords === "function" ? grid.refusedWords(row.refused)
+                                                                                         : Core.shownText(row.refused, 60))
+                                           : "\nInbox item (untrusted)")
             const lines = [name, Core.shownText(row.status.replace(/_/g, " "), 60)
                                  + (row.approved_version !== "" ? " · version " + Core.shownText(row.approved_version, 40) : "")]
             if (row.last_change_by !== "")

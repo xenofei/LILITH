@@ -32,6 +32,8 @@ const codes = {
     "trash.restore_conflict": ["data_conflict", "after_resolve"],
     "status.invalid_transition": ["user_fixable", "after_resolve"],
     "asset.in_use": ["data_conflict", "after_resolve"],
+    "inbox.unknown": ["user_fixable", "after_resolve"],
+    "store.hash_conflict": ["data_conflict", "after_resolve"],
 }
 
 function errorBody(code, message) {
@@ -213,6 +215,56 @@ function inboxEntry(importId, name, over) {
 // `inbox.list`'s structured result (inbox/tools.rs).
 function inboxPage(entries, cursor) {
     return tool({entries: entries, next_cursor: cursor || null, watch: {state: "on"}})
+}
+
+// `inbox.list`'s structured result with its watch (inbox/tools.rs ListResult and WatchView:
+// `{entries, next_cursor, watch: {state: "off" | "seeding" | "on", folder?}}`, `folder` left out
+// when there is none).
+function inboxListPage(entries, cursor, watch) {
+    return tool({entries: entries, next_cursor: cursor || null, watch: watch || {state: "off"}})
+}
+
+// `inbox.keep`'s answer for an entry it imported: asset.import's result (tools/asset_tools.rs
+// ImportResult: `{ref, run_id?, handoff: {unlocks, made_stale, refs}, files: [{name, untrusted}],
+// warnings, left_out?}`, `ref` the candidate ref of its file).
+function inboxKept(ref, name, warnings) {
+    return tool({ref: ref, run_id: "r_20261211_0900", handoff: {unlocks: [], made_stale: [], refs: [ref]},
+                 files: [{name: name, untrusted: true}], warnings: warnings || []})
+}
+
+// `inbox.keep`'s answer for an entry kept already (inbox/tools.rs keep: `{ref, kept_as}`, both its
+// `kept_as`).
+function inboxAlreadyKept(keptAs) {
+    return tool({ref: keptAs, kept_as: keptAs})
+}
+
+// `inbox.dismiss`'s (inbox/tools.rs DismissResult: `{dismissed}`).
+function inboxDismissed(ids) {
+    return tool({dismissed: ids})
+}
+
+// The `inbox` topic (inbox/mod.rs, the module docs and set_watch; watch.rs and tools.rs publish):
+// `{kind: "new" | "kept" | "dismissed", import_id}`, and `{kind: "watching", state}`.
+function inboxEvent(kind, importId) {
+    return {kind: kind, import_id: importId}
+}
+
+function watchingEvent(state) {
+    return {kind: "watching", state: state}
+}
+
+// inbox/tools.rs `unknown`: an import_id with no entry.
+function inboxUnknown() {
+    return refusal("inbox.unknown", "There is no inbox entry with this import_id; inbox.list lists them.")
+}
+
+// inbox/tools.rs keep: a copy that isn't the bytes its entry records is store.hash_conflict, with
+// StoreError::Changed's words (store/write.rs, Display) and data `{path, expected, found}`.
+function inboxHashConflict(path) {
+    const r = refusal("store.hash_conflict", "`" + path + "` changed outside LILITH since the suite recorded it, so it "
+                      + "was not used; start a new run with the changed file, or put the recorded one back")
+    r.error.data = {path: path, expected: "b".repeat(64), found: "c".repeat(64)}
+    return r
 }
 
 // `projects.list`'s structured result (tools/project_tools.rs, module docs' table: `{projects:

@@ -95,7 +95,36 @@
 //                             With `source` (a source key; Home's buckets name their project's),
 //                             that source is chosen first (its kept state restored) and the
 //                             filter put on top; without, the source shown stays.
+//   keepInboxItem({import_id}, focus)
+//                             Keep for that Inbox item (the Inspector's Keep, Task 18): found
+//                             among the loaded rows of the Inbox source, it acts as P does
+//                             (below, "the Inbox"); not there (another source, or the item gone),
+//                             nothing opens and the message line says so. An argument that isn't
+//                             {import_id: <a non-empty string>} changes nothing.
 // With `focus` the grid takes the keyboard.
+//
+// The Inbox (CORE-179; Appendix J "Asset browser" and "Shared dialogs"): on the `inbox` source, and
+// made only then (a Loader), a bar above the grid: the watch line (InboxWatchLine), the choice New /
+// Kept / Dismissed (the Inbox's `state` filter, through `setInboxState`, kept per source as other
+// filters are), "Keep…" and "Dismiss", which do what P and X do. X (and Shift+X) dismisses the
+// selected items whose row is new, in calls of at most 500 ids, one at a time (the next when the
+// previous is answered): none new, nothing is sent and the line says only new items can be
+// dismissed; a failure stops the rest and the line counts what wasn't dismissed with the core's
+// words; success says nothing (the items leave the list through the model's reload on the events);
+// while one is out another X sends nothing and says so; a workspace change or a lost connection
+// drops what wasn't sent and says how many. No confirmation: nothing is deleted, and a dismissed
+// item can still be kept. P (and Shift+P) keeps the grid's current item, however many are
+// selected: a refused item opens nothing and the line says why it wasn't copied
+// (`refusedWords(code)`) and that it can only be dismissed; a kept one says what it was kept as;
+// any other opens "Save to project" (SaveToProjectDialog, made the first time), with the projects
+// read again, the types the index knows (the `type` facet of one `assets.query {facets: true,
+// limit: 1}` over every project, with the entry's media kind's type when the index doesn't know it
+// yet), and the entry's name made an asset id (`suggestedAssetId`). Its Keep sends `inbox.keep
+// {import_id, project, asset_id, type}`; a `kept_as` answer closes it with "Already kept as …",
+// any other with "Kept as <ref>." and the first warning; a refusal keeps it open with the core's
+// words. It closes, and what it waits for is dropped, when the workspace changes, the connection
+// isn't ready or the source changes. A right click on the Inbox changes nothing (no menu, no
+// selection). Every other key stays inert there.
 //
 // What the shell passes (DockedPanel, ShellWindow.createDock) is declared with a literal default or
 // none, never a binding, and only `core` and `title` are required (setSource's initial properties).
@@ -143,6 +172,12 @@ ScopeKeys {
     readonly property alias chips: chips
     readonly property alias leftColumn: leftColumn
     readonly property alias sourceNoticeLine: sourceNoticeLine
+    // The Inbox bar and its watch line, null off the Inbox; "Save to project", null until first used.
+    readonly property Item inboxBar: inboxBarLoader.item
+    readonly property Item watchLine: inboxBar ? inboxBar.watchLine : null
+    readonly property var keepDialog: _keepDialog
+    // A dismiss is out (its calls go one at a time).
+    readonly property bool dismissing: _dismissOut
 
     readonly property bool connected: !!core && core.connection === "ready"
     readonly property bool hasWorkspace: !!core && !!core.workspace
@@ -769,8 +804,20 @@ ScopeKeys {
     }
 
     function _cullKey(name) {
-        if (source === "" || source === "inbox")
+        if (source === "")
             return
+        // The Inbox takes X and P (and their "and next" forms, as X and P), nothing else.
+        if (source === "inbox") {
+            switch (name) {
+            case "flag.reject":
+            case "flag.reject_next":
+                return dismissSelected()
+            case "flag.pick":
+            case "flag.pick_next":
+                return keepCurrent()
+            }
+            return
+        }
         switch (name) {
         case "flag.pick": return _flag("pick", false)
         case "flag.reject": return _flag("reject", false)
@@ -1114,6 +1161,8 @@ ScopeKeys {
             if (!root.connected) {
                 root._closeMenu()
                 root._drop("the core isn't connected")
+                root._closeKeep()
+                root._dropDismiss("the core isn't connected", false)
             }
         }
         function onWorkspaceChanged() {
@@ -1121,7 +1170,303 @@ ScopeKeys {
                 root._closeMenu()
             if (root._queue.length + root._trashQueue.length > 0 && sourceList.workspaceId() !== root._queueWorkspace)
                 root._drop("the workspace changed", true)
+            if (sourceList.workspaceId() !== root._keepWorkspace)
+                root._closeKeep()
+            if (root._dismissOut && sourceList.workspaceId() !== root._dismissWorkspace)
+                root._dropDismiss("the workspace changed", true)
         }
+    }
+
+    // ---- the Inbox ----------------------------------------------------------------------------
+
+    // A refused Inbox item's reason (its `refused` code) in words; a code these don't know, as it
+    // is. The spec lists the codes only (Appendix H), so the words are ours.
+    function refusedWords(code) {
+        switch (String(code)) {
+        case "too_large": return "too large"
+        case "link": return "a link, not a file"
+        case "path_invalid": return "its path can't be used"
+        case "instruction_surface": return "named like an agent's instruction file"
+        }
+        return Core.shownText(String(code), 60)
+    }
+
+    // The Inbox's state shown: "new", "kept" or "dismissed", through the filters (as setFilter).
+    function setInboxState(state) {
+        if (source !== "inbox" || ["new", "kept", "dismissed"].indexOf(state) < 0)
+            return
+        const v = _filterValue("state", state, "inbox")
+        if (v !== undefined && filters.state !== v)
+            setFilters({state: v})
+    }
+
+    // A listed Inbox row's map (AssetListModel.get), or null.
+    function _inboxRow(id) {
+        const row = source === "inbox" ? grid.rowOf(id) : -1
+        return row >= 0 ? assets.get(row) : null
+    }
+
+    // "Keep…" can act: the grid's current item is listed and wasn't refused.
+    readonly property bool _currentKeepable: {
+        assets.loaded
+        grid.count
+        const m = _inboxRow(grid.currentRef)
+        return !!m && !m.refused
+    }
+    readonly property bool _anySelected: grid.selectionRevision >= 0 && grid.selectedRefs().length > 0
+
+    // ---- Keep ----
+
+    property var _keepDialog: null
+    // The Inbox item the dialog is for, the workspace it was opened in, and a serial that every
+    // opening and closing (not by the user) moves on: an answer for an older one is dropped.
+    property string _keepId
+    property string _keepWorkspace
+    property int _keepSerial: 0
+    property var _typesCall: null
+
+    function keepCurrent() {
+        if (source !== "inbox" || grid.currentRef === "")
+            return
+        const m = _inboxRow(grid.currentRef)
+        if (m)
+            _keepRow(m)
+    }
+
+    function keepInboxItem(arg, focus) {
+        const id = arg && typeof arg === "object" && typeof arg.import_id === "string" ? arg.import_id : ""
+        if (id === "")
+            return
+        if (focus)
+            grid.forceActiveFocus()
+        const m = _inboxRow(id)
+        if (!m) {
+            _say("That Inbox item isn't listed any more.")
+            return
+        }
+        _keepRow(m)
+    }
+
+    function _keepRow(m) {
+        if (m.refused) {
+            _say("This item wasn't copied (" + refusedWords(m.refused) + "), so it can only be dismissed.")
+            return
+        }
+        if (m.inbox_state === "kept") {
+            _say("Already kept as " + Core.shownText(String(m.kept_as || ""), 300) + ".")
+            return
+        }
+        if (!connected) {
+            _say("Nothing was kept: the core isn't connected.")
+            return
+        }
+        _openKeep(m)
+    }
+
+    // The asset type the core gives a file of this media kind (lil-core interchange/handlers.rs,
+    // "The asset type a file format is"); "" for a kind with none of its own.
+    function _typeOfKind(kind) {
+        switch (kind) {
+        case "image": return "image"
+        case "audio": return "audio"
+        case "video": return "video"
+        case "model_3d": return "model3d"
+        }
+        return ""
+    }
+
+    // An Inbox file's name made an asset id (lil_schema::refs::is_asset_id): the stem (the name
+    // before its last ".", unless that is its first character), accents taken off (NFKD, then
+    // the combining marks U+0300–U+036F dropped), lowercase, each run of anything but a-z and 0-9
+    // one "_", no "_" at either end; "item_" before it when it doesn't start with a letter ("item"
+    // when nothing is left); at most 63 characters, no "_" at the end.
+    function suggestedAssetId(name) {
+        let stem = String(name || "")
+        const dot = stem.lastIndexOf(".")
+        if (dot > 0)
+            stem = stem.slice(0, dot)
+        let id = stem.normalize("NFKD").replace(/[̀-ͯ]/g, "").toLowerCase()
+                     .replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "")
+        if (!/^[a-z]/.test(id))
+            id = id === "" ? "item" : "item_" + id
+        return id.slice(0, 63).replace(/_+$/, "")
+    }
+
+    function _openKeep(m) {
+        if (!_keepDialog)
+            _keepDialog = keepComponent.createObject(root.Window.contentItem || root)
+        const d = _keepDialog
+        _closeKeep()
+        const serial = _keepSerial
+        _keepId = String(m.ref)
+        _keepWorkspace = sourceList.workspaceId()
+        const kindType = _typeOfKind(String(m.media_kind || ""))
+        d.defaultAssetId = suggestedAssetId(String(m.name || ""))
+        d.defaultType = kindType
+        d.types = kindType !== "" ? [kindType] : []
+        // The projects read again; the types the index knows, over every project.
+        sourceList.reread("projects")
+        _typesCall = CoreCall.call(core, "assets.query", {facets: true, limit: 1}, {
+            owner: root,
+            ok: r => {
+                if (serial !== root._keepSerial)
+                    return
+                root._typesCall = null
+                const f = r && r.structured && r.structured.facets
+                const types = []
+                for (const e of (f && Array.isArray(f.type) ? f.type : [])) {
+                    if (e && typeof e.value === "string" && e.value.trim() !== "" && types.indexOf(e.value) < 0)
+                        types.push(e.value)
+                }
+                if (kindType !== "" && types.indexOf(kindType) < 0)
+                    types.push(kindType)
+                d.types = types
+            },
+            error: () => {
+                if (serial === root._keepSerial)
+                    root._typesCall = null
+            }
+        })
+        d.open()
+    }
+
+    function _sendKeep(project, assetId, type) {
+        const serial = _keepSerial
+        const d = _keepDialog
+        CoreCall.call(core, "inbox.keep", {import_id: _keepId, project: project, asset_id: assetId, type: type}, {
+            owner: root,
+            ok: r => {
+                if (serial !== root._keepSerial)
+                    return
+                d.busy = false
+                d.close()
+                const s = (r && r.structured) || {}
+                if (typeof s.kept_as === "string" && s.kept_as !== "") {
+                    root._say("Already kept as " + Core.shownText(s.kept_as, 300) + ".")
+                } else {
+                    const w = Array.isArray(s.warnings) && s.warnings.length > 0 ? String(s.warnings[0]) : ""
+                    root._say("Kept as " + Core.shownText(String(s.ref || ""), 300) + "."
+                              + (w !== "" ? " " + Core.shownText(w, 200) : ""))
+                }
+            },
+            error: e => {
+                if (serial !== root._keepSerial)
+                    return
+                const text = Core.shownText(String(e && (e.message || e.code) || "the core didn't answer."), 2000)
+                d.busy = false
+                if (d.visible)
+                    d.errorText = text
+                else
+                    root._say("Not kept: " + text)
+            }
+        })
+    }
+
+    // The dialog closes and what it waits for is dropped (another workspace, source or connection).
+    function _closeKeep() {
+        ++_keepSerial
+        if (_typesCall) {
+            _typesCall.cancel()
+            _typesCall = null
+        }
+        if (_keepDialog) {
+            _keepDialog.busy = false
+            _keepDialog.close()
+        }
+    }
+
+    Component {
+        id: keepComponent
+        SaveToProjectDialog {
+            core: root.core
+            projects: sourceList.projects
+            onAccepted: (project, assetId, type) => root._sendKeep(project, assetId, type)
+        }
+    }
+
+    // ---- Dismiss ----
+
+    property bool _dismissOut: false
+    // The calls still to send (lists of at most 500 ids), the workspace they were asked in, and a
+    // serial a drop moves on (the answer of the call out is then dropped).
+    property var _dismissQueue: []
+    property string _dismissWorkspace
+    property int _dismissSerial: 0
+    readonly property int dismissAtOnce: 500
+
+    function dismissSelected() {
+        if (source !== "inbox")
+            return
+        if (_dismissOut) {
+            _say("Still dismissing.")
+            return
+        }
+        const refs = grid.selectedRefs()
+        if (refs.length === 0)
+            return
+        if (!connected) {
+            _say("Nothing was dismissed: the core isn't connected.")
+            return
+        }
+        const rows = grid.selectedRows()
+        const ids = []
+        for (let i = 0; i < refs.length; ++i) {
+            if (rows[i] && rows[i].inbox_state === "new")
+                ids.push(refs[i])
+        }
+        if (ids.length === 0) {
+            _say("Only new items can be dismissed.")
+            return
+        }
+        const calls = []
+        for (let i = 0; i < ids.length; i += dismissAtOnce)
+            calls.push(ids.slice(i, i + dismissAtOnce))
+        _dismissQueue = calls
+        _dismissWorkspace = sourceList.workspaceId()
+        _dismissOut = true
+        _dismissNext()
+    }
+
+    function _dismissNext() {
+        if (_dismissQueue.length === 0) {
+            _dismissOut = false
+            return
+        }
+        const ids = _dismissQueue[0]
+        _dismissQueue = _dismissQueue.slice(1)
+        const serial = _dismissSerial
+        CoreCall.call(core, "inbox.dismiss", {import_ids: ids}, {
+            owner: root,
+            ok: () => {
+                if (serial === root._dismissSerial)
+                    root._dismissNext()
+            },
+            error: e => {
+                if (serial !== root._dismissSerial)
+                    return
+                const n = ids.length + root._dismissQueue.reduce((a, c) => a + c.length, 0)
+                ++root._dismissSerial
+                root._dismissQueue = []
+                root._dismissOut = false
+                root._say((n === 1 ? "1 wasn't" : n + " weren't") + " dismissed: "
+                          + Core.shownText(String(e && (e.message || e.code) || "the core didn't answer."), 200))
+            }
+        })
+    }
+
+    // What wasn't sent is dropped, and the line says how many (the call out may still land).
+    function _dropDismiss(why, after) {
+        if (!_dismissOut)
+            return
+        const n = _dismissQueue.reduce((a, c) => a + c.length, 0)
+        ++_dismissSerial
+        _dismissQueue = []
+        _dismissOut = false
+        if (n === 0)
+            return
+        _sayAfter = !!after
+        _say((n === 1 ? "1 wasn't" : n + " weren't") + " dismissed: " + why + ".")
+        _sayAfter = false
     }
 
     Connections {
@@ -1266,6 +1611,7 @@ ScopeKeys {
         grid.setSelection([])
         quickLookRef = ""
         _closeMenu()
+        _closeKeep()
         writeSelection()
     }
     onFiltersChanged: {
@@ -1539,10 +1885,93 @@ ScopeKeys {
         }
     }
 
+    // The Inbox bar: made only while the Inbox is shown.
+    Loader {
+        id: inboxBarLoader
+        anchors.top: staleLine.bottom
+        anchors.left: leftColumn.right
+        anchors.right: parent.right
+        height: item ? item.implicitHeight : 0
+        active: root.shown && root.source === "inbox"
+        sourceComponent: inboxBarComponent
+    }
+
+    Component {
+        id: inboxBarComponent
+        Item {
+            id: bar
+            objectName: "inboxBar"
+            readonly property alias watchLine: watch
+            implicitHeight: Math.max(stateChoice.implicitHeight, keepButton.implicitHeight) + Theme.spacing
+
+            InboxWatchLine {
+                id: watch
+                objectName: "inboxWatchLine"
+                core: root.core
+                anchors.left: parent.left
+                anchors.leftMargin: Theme.spacing
+                anchors.right: controls.left
+                anchors.rightMargin: 2 * Theme.spacing
+                anchors.verticalCenter: parent.verticalCenter
+            }
+
+            Row {
+                id: controls
+                anchors.right: parent.right
+                anchors.rightMargin: Theme.spacing
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Theme.spacing
+
+                // New / Kept / Dismissed: one always chosen; its name says which.
+                LComboBox {
+                    id: stateChoice
+                    objectName: "inboxStateChoice"
+                    readonly property var states: ["new", "kept", "dismissed"]
+                    width: 150
+                    model: ["New", "Kept", "Dismissed"]
+                    label: "Show: " + displayText
+                    currentIndex: Math.max(0, states.indexOf(root.filters.state || "new"))
+                    onActivated: index => {
+                        root.setInboxState(states[index])
+                        currentIndex = Qt.binding(() => Math.max(0, states.indexOf(root.filters.state || "new")))
+                    }
+                }
+
+                LButton {
+                    id: keepButton
+                    objectName: "inboxKeep"
+                    text: "Keep…"
+                    core: root.core
+                    requiresCore: true
+                    enabled: root._currentKeepable
+                    onClicked: root.keepCurrent()
+                }
+
+                LButton {
+                    objectName: "inboxDismiss"
+                    text: "Dismiss"
+                    core: root.core
+                    requiresCore: true
+                    enabled: root._anySelected
+                    onClicked: root.dismissSelected()
+                }
+            }
+
+            // `watching`: the watch line reads the watch again.
+            Connections {
+                target: sourceList
+                function onInboxEvent(data) {
+                    if (data.kind === "watching")
+                        watch.reread()
+                }
+            }
+        }
+    }
+
     AssetGrid {
         id: grid
         objectName: "assetGrid"
-        anchors.top: staleLine.bottom
+        anchors.top: inboxBarLoader.bottom
         anchors.left: leftColumn.right
         anchors.right: parent.right
         anchors.bottom: parent.bottom
@@ -1551,6 +1980,8 @@ ScopeKeys {
         model: assets
         detail: detail
         tilePx: root.tilePx
+        menuless: root.source === "inbox"
+        Component.onCompleted: refusedWords = root.refusedWords
         onSelectionEdited: root.writeSelection()
         onMenuRequested: (row, x, y) => root.openAssetMenu(row, x, y)
         // The user acting on the grid ends a showAsset search (the grid's own changes don't), and

@@ -1541,7 +1541,8 @@ TestCase {
         verify(!toolbar.sortBox.enabled, "no sort")
         compare(toolbar.searchField.Accessible.description, "The Inbox can't be searched.")
         compare(toolbar.sortBox.Accessible.description, "The Inbox can't be sorted.")
-        const pages = () => open(core, "inbox.list").filter(c => c.args.limit !== 500)
+        // Not the count (500) nor the watch line's read (1).
+        const pages = () => open(core, "inbox.list").filter(c => c.args.limit !== 500 && c.args.limit !== 1)
         tryVerify(() => pages().length === 1, 2000, "the Inbox is listed")
         verify(pages()[0].args.text === undefined, JSON.stringify(pages()[0].args))
         answer(core, pages()[0], Shapes.inboxPage([], null))

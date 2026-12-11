@@ -3,7 +3,8 @@
 // notes), the marks bottom right (a working document, a linked outside file, stale, blocked, needs
 // repair) beside the stack button of a tile with rounds waiting; the name under the picture, and
 // under it the rating and the label. A deprecated asset is dimmed; an Inbox item says "untrusted"
-// where an asset shows its status, and has no version.
+// where an asset shows its status ("not copied" when it was refused, its accessible name saying why
+// in the panel's words, `grid.refusedWords`), and has no version.
 //
 // It is AssetGrid's delegate: its data are the AssetListModel roles it declares (required
 // properties, so only those are read), and the grid gives it its size, its selection and the
@@ -62,6 +63,8 @@ Item {
     required property string label
     required property bool deprecated
     required property bool untrusted
+    // An Inbox item that wasn't copied: why (its code), else "".
+    required property string refused
     required property string last_change_by
     required property string display_path
     required property var thumb
@@ -78,6 +81,10 @@ Item {
     readonly property string shownName: Core.shownText(name !== "" ? name : asset_id, 200)
     readonly property string shownStatus: Core.shownText(status.replace(/_/g, " "), 60)
     readonly property string shownVersion: Core.shownText(approved_version, 40)
+    // A refused Inbox item's reason in words (the panel's, through the grid).
+    readonly property string refusedText: refused === "" ? ""
+                                          : grid && typeof grid.refusedWords === "function" ? grid.refusedWords(refused)
+                                          : Core.shownText(refused, 60)
     readonly property bool stale: status === "stale"
     readonly property bool blocked: status === "blocked"
     // The counters and the marks it shows: [{id (the item's objectName), text, name, kind or tone}].
@@ -127,7 +134,7 @@ Item {
     opacity: deprecated ? 0.45 : 1
 
     Accessible.role: Accessible.Row
-    Accessible.name: untrusted ? shownName + ", untrusted Inbox item"
+    Accessible.name: untrusted ? shownName + ", untrusted Inbox item" + (refused !== "" ? ", not copied: " + refusedText : "")
                                : shownName + ", " + shownStatus
                                  + (approved_version !== "" ? ", version " + shownVersion : "")
                                  + (deprecated ? ", deprecated" : "")
@@ -165,7 +172,7 @@ Item {
             tier: tile.tilePx
         }
 
-        // The status, or "untrusted" on an Inbox item (which has none).
+        // The status, or "untrusted" on an Inbox item (which has none): "not copied" on a refused one.
         LBadge {
             id: statusBadge
             objectName: tile.untrusted ? "untrustedBadge" : "statusBadge"
@@ -174,7 +181,7 @@ Item {
             // Cut to the space left of the counters (of the tile with none).
             width: Math.max(0, Math.min(implicitWidth, (countersRow.width > 0 ? countersRow.x - 2 : frame.width - 4) - x))
             elide: Text.ElideRight
-            text: tile.untrusted ? "untrusted" : tile.shownStatus
+            text: tile.untrusted ? (tile.refused !== "" ? "not copied" : "untrusted") : tile.shownStatus
             kind: tile.untrusted ? "warning"
                 : tile.status === "approved" || tile.status === "exported" || tile.status === "released" ? "ok"
                 : tile.status === "blocked" ? "danger"

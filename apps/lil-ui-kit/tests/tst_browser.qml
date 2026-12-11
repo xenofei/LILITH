@@ -2198,8 +2198,9 @@ TestCase {
         loadPanel(core, panel, plain(3))
         panel.chooseSource("inbox")
         compare(panel.source, "inbox")
-        // The grid's own pages (the source list counts the Inbox with a read of 500).
-        const pages = () => open(core, "inbox.list").filter(c => c.args.limit !== 500)
+        // The grid's own pages (the source list counts the Inbox with a read of 500, the watch line
+        // reads the watch with one of 1).
+        const pages = () => open(core, "inbox.list").filter(c => c.args.limit !== 500 && c.args.limit !== 1)
         tryVerify(() => pages().length > 0, 2000, "the Inbox is read")
         compare(pages()[0].args.state, "new")
         answer(core, pages()[0], Shapes.inboxPage([Shapes.inboxEntry("imp_1", "render.png")]))

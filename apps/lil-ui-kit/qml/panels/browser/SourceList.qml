@@ -20,7 +20,8 @@
 //   `git_resumed` and `default_changed` re-read the projects and the collections (the core
 //   publishes no event of its own for a project created or removed); an `asset_changed` naming a
 //   project the list doesn't hold re-reads the projects, at most once a second;
-// - `inbox` (subscribed once): an event re-reads the count, at most once a second;
+// - `inbox` (subscribed once): an event re-reads the count, at most once a second, and is passed
+//   on as `inboxEvent(data)` (the panel's watch line reads `watching`);
 // - `snapshot` and `resync_required` on either, a change of workspace, and the core ready again
 //   after a read failed: everything is read again.
 // A read that failed (an error, or a collections answer with no list) says which list in its own
@@ -102,6 +103,10 @@ Column {
     signal sourceDeleted(string key)
     // The keyboard moved to `item` (a row): the column scrolls it into view.
     signal reveal(Item item)
+    // An `inbox` event, passed on from this list's one subscription to the topic (the panel's
+    // only one): `data` is the event (`{kind: "new" | "kept" | "dismissed", import_id}` or
+    // `{kind: "watching", state}`); snapshots and resyncs aren't passed on.
+    signal inboxEvent(var data)
 
     // The rows: [{key, group, heading, kind, id, name, count}]; `heading` is the group's name on its
     // first row, else "".
@@ -287,11 +292,15 @@ Column {
         if (!active || !core)
             return
         _subs = [CoreCall.subscribe(core, "workspace", root, (kind, seq, data) => root._workspaceEvent(kind, data)),
-                 CoreCall.subscribe(core, "inbox", root, kind => {
-                     if (kind === "event" && !inboxAgain.running)
-                         inboxAgain.start()
-                     else if (kind === "snapshot" || kind === "resync_required")
+                 CoreCall.subscribe(core, "inbox", root, (kind, seq, data) => {
+                     if (kind === "event") {
+                         if (!inboxAgain.running)
+                             inboxAgain.start()
+                         if (data && typeof data === "object")
+                             root.inboxEvent(data)
+                     } else if (kind === "snapshot" || kind === "resync_required") {
                          root.reread("all")
+                     }
                  })]
     }
 

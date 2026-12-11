@@ -1,0 +1,962 @@
+// The Asset browser's Inbox (CORE-179, APP-010, APP-143, APP-156, ARCH-060; Appendix H "ComfyUI
+// inbox"; Appendix J "Asset browser" and "Shared dialogs"): the Inbox bar (the watch line, New /
+// Kept / Dismissed, "Keep…" and "Dismiss"), X and P on the Inbox, Dismiss in calls of at most 500,
+// Keep through "Save to project" and `inbox.keep`'s answers, `keepInboxItem`, refused items, the
+// `inbox` events, closing on a change of workspace, connection or source, untrusted text as plain
+// text, and the accessibility walk. The panel runs in a window of its own at the shell's
+// 1280 x 800, on FakeCore and the core's own shapes (CoreShapes.js).
+import QtQuick
+import QtTest
+import Lilith.Core
+import Lilith.Shim
+import Lilith.UiKit
+import "CoreShapes.js" as Shapes
+
+TestCase {
+    id: tc
+    name: "Inbox"
+    when: windowShown
+    width: 200
+    height: 100
+
+    readonly property string ws: "lil://0123456789abcdef/"
+    readonly property string folder: "D:\\ComfyUI\\output"
+
+    Component {
+        id: fakeComponent
+        FakeCore {
+            project: "sketchbook"
+            workspace: ({id: "ws1", path: "D:/art/harbor"})
+        }
+    }
+
+    Component {
+        id: selectionComponent
+        Selection {}
+    }
+
+    Component {
+        id: shellComponent
+        QtObject {
+            property var opened: []
+            function openPanelOn(id, method, arg, focus) {
+                opened = opened.concat([{id: id, method: method, arg: arg, focus: focus}])
+            }
+        }
+    }
+
+    Component {
+        id: hostComponent
+        Window {
+            id: host
+            required property var core
+            readonly property alias panel: panel
+            width: 1280
+            height: 800
+            visible: true
+            color: Theme.bg
+
+            BrowserPanel {
+                id: panel
+                anchors.fill: parent
+                core: host.core
+                title: "Asset browser"
+                shown: true
+                stateWriteMs: 60000
+            }
+        }
+    }
+
+    A11yWalk { id: walk }
+
+    // The walk's exemption, as tst_browser's: a tile's stack button is a button for a screen
+    // reader but not a tab stop, as the grid is one (APP-156).
+    function stackButtons(item) {
+        return item.objectName === "stackButton"
+    }
+
+    function cleanup() {
+        Thumbs.core = null
+    }
+
+    // ---- helpers ------------------------------------------------------------------------------
+
+    function makeCore() {
+        return fakeComponent.createObject(tc)
+    }
+
+    function makePanel(core) {
+        Thumbs.core = core
+        const host = createTemporaryObject(hostComponent, tc, {core: core})
+        verify(host, "the panel's window")
+        host.panel.selection = selectionComponent.createObject(host)
+        host.panel.shell = shellComponent.createObject(host)
+        host.requestActivate()
+        tryVerify(() => host.active, 5000, "the panel's window is active")
+        return host.panel
+    }
+
+    function iid(n) {
+        return "in_" + n.toString(16).padStart(16, "0")
+    }
+
+    function entry(n, name, over) {
+        return Shapes.inboxEntry(iid(n), name, over)
+    }
+
+    function refused(n, name, code, over) {
+        return entry(n, name, Object.assign({sha256: null, refused: code, metadata_state: "none", metadata: undefined}, over || {}))
+    }
+
+    // What the fake core holds: the Inbox's entries (`any`: a page lists them whatever its state
+    // asks), the watch, the projects, and the assets the types are counted over. `holdWatch`: the
+    // watch reads are the test's to answer.
+    function world(over) {
+        return Object.assign({list: [], any: false, watch: {state: "on", folder: folder}, holdWatch: false,
+                              projects: [{project: "harbor", name: "Harbor", status: "active", assets: 1},
+                                         {project: "sketchbook", name: "Sketchbook", status: "active", assets: 2}],
+                              assets: [Shapes.assetSummary("harbor", "brief_a", {type: "prompt_brief"}),
+                                       Shapes.assetSummary("sketchbook", "b", {type: "image"}),
+                                       Shapes.assetSummary("sketchbook", "c", {type: "image"})]}, over || {})
+    }
+
+    function open(core, name) {
+        return core.calls.filter(c => c.name === name && (c.id in core._open))
+    }
+
+    function callsOf(core, name) {
+        return core.calls.filter(c => c.name === name)
+    }
+
+    // The three kinds of `inbox.list` read: the source list's count (500), the watch line's (1),
+    // and the list's pages.
+    function isCount(c) { return c.name === "inbox.list" && c.args.limit === 500 }
+    function isWatch(c) { return c.name === "inbox.list" && c.args.limit === 1 }
+    function isPage(c) { return c.name === "inbox.list" && !isCount(c) && !isWatch(c) }
+
+    function pageReads(core) { return core.calls.filter(isPage).length }
+    function countReads(core) { return core.calls.filter(isCount).length }
+    function watchReads(core) { return core.calls.filter(isWatch).length }
+    function openWatch(core) { return open(core, "inbox.list").filter(isWatch) }
+
+    // `inbox.list`'s answer over the world's entries: by state (unless `any`), in pages of the
+    // call's limit with a cursor of its own.
+    function inboxAnswer(args, w) {
+        const listed = w.list.filter(e => w.any || !args.state || e.state === args.state)
+        const at = args.cursor ? Number(args.cursor.slice(1)) : 0
+        const size = args.limit || 100
+        const more = at + size < listed.length
+        return Shapes.inboxListPage(listed.slice(at, at + size), more ? "c" + (at + size) : null, w.watch)
+    }
+
+    // Answers what is open.
+    function answerOpen(core, w) {
+        for (const c of core.calls) {
+            if (!(c.id in core._open))
+                continue
+            if (c.name === "projects.list")
+                core.respond(c.id, Shapes.projectsList(w.projects))
+            else if (c.name === "collections.list")
+                core.respond(c.id, Shapes.collectionsList([Shapes.quickCollection()]))
+            else if (c.name === "inbox.list" && !(w.holdWatch && isWatch(c)))
+                core.respond(c.id, inboxAnswer(c.args, w))
+            else if (c.name === "assets.query")
+                core.respond(c.id, core.assetsQueryAnswer(c.args, w.assets))
+        }
+    }
+
+    // The panel on its first source (project sketchbook), the source list's lists read.
+    function start(core, panel, w) {
+        tryVerify(() => {
+            answerOpen(core, w)
+            return panel.assets.loaded && panel.sources.collectionsRead && panel.sources.projectsRead
+        }, 5000, "the first source is listed")
+    }
+
+    // The Inbox shown, `n` rows listed (page after page).
+    function showInbox(core, panel, w, n) {
+        panel.chooseSource("inbox")
+        compare(panel.source, "inbox")
+        const top = panel.assets.index(-1, -1)
+        tryVerify(() => {
+            answerOpen(core, w)
+            if (panel.assets.loaded && panel.grid.count < n && panel.assets.canFetchMore(top))
+                panel.assets.fetchMore(top)
+            return panel.assets.source === "inbox" && panel.assets.loaded && panel.grid.count === n
+        }, 20000, "the Inbox is listed")
+    }
+
+    // Shows another state of the Inbox and waits for its `n` rows.
+    function showState(core, panel, w, index, n) {
+        const choice = find(panel.inboxBar, "inboxStateChoice")
+        choice.currentIndex = index
+        choice.activated(index)
+        tryVerify(() => {
+            answerOpen(core, w)
+            return panel.assets.loaded && panel.grid.count === n
+        }, 5000, "the state's rows")
+    }
+
+    function find(item, name) {
+        if (!item)
+            return null
+        if (item.objectName === name)
+            return item
+        for (let i = 0; i < item.children.length; ++i) {
+            const f = find(item.children[i], name)
+            if (f)
+                return f
+        }
+        return null
+    }
+
+    function focusGrid(panel) {
+        panel.grid.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => panel.grid.activeFocus, 2000, "the grid has the keyboard")
+    }
+
+    function line(panel) {
+        return panel.sources.message
+    }
+
+    // P on the current tile, and the dialog open with its reads answered.
+    function openKeep(core, panel, w) {
+        focusGrid(panel)
+        keyClick(Qt.Key_P)
+        tryVerify(() => panel.keepDialog && panel.keepDialog.opened, 2000, "the dialog opens")
+        const d = panel.keepDialog
+        tryVerify(() => {
+            answerOpen(core, w)
+            return open(core, "projects.list").length === 0 && open(core, "assets.query").length === 0
+        }, 2000, "its reads answered")
+        wait(20)
+        return d
+    }
+
+    function keptRef(project, id, name) {
+        return ws + project + "/" + id + "@candidate/r_20261211_0900/" + name
+    }
+
+    // ---- tests --------------------------------------------------------------------------------
+
+    function test_lists_new_by_default_with_kept_and_dismissed_filters() { // spec: CORE-179, APP-157
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png"), entry(2, "b.png", {state: "kept", kept_as: keptRef("sketchbook", "b", "b.png")}),
+                                entry(3, "c.png", {state: "dismissed"})]})
+        start(core, panel, w)
+        compare(panel.inboxBar, null, "no bar off the Inbox")
+        showInbox(core, panel, w, 1)
+        const pages = () => core.calls.filter(isPage)
+        compare(pages()[pages().length - 1].args.state, "new", "new items by default")
+        verify(panel.inboxBar !== null, "the bar shows on the Inbox")
+        const choice = find(panel.inboxBar, "inboxStateChoice")
+        compare(choice.displayText, "New")
+        compare(choice.Accessible.name, "Show: New")
+        verify(panel.inboxBar.mapToItem(panel, 0, panel.inboxBar.height).y <= panel.grid.y, "the bar is above the grid")
+
+        // Kept, from the keyboard.
+        choice.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Down)
+        compare(panel.filters, {state: "kept"})
+        tryVerify(() => {
+            answerOpen(core, w)
+            return panel.assets.loaded && panel.grid.count === 1 && panel.grid.refAt(0) === iid(2)
+        }, 3000, "the kept item")
+        compare(pages()[pages().length - 1].args.state, "kept")
+        compare(choice.Accessible.name, "Show: Kept")
+
+        // Dismissed.
+        showState(core, panel, w, 2, 1)
+        compare(panel.grid.refAt(0), iid(3))
+        compare(pages()[pages().length - 1].args.state, "dismissed")
+
+        // Kept per source, as other filters are; no bar elsewhere.
+        panel.chooseSource("project:sketchbook")
+        tryVerify(() => panel.inboxBar === null, 2000, "the bar goes with the Inbox")
+        panel.chooseSource("inbox")
+        compare(panel.filters, {state: "dismissed"})
+        tryVerify(() => panel.inboxBar !== null, 2000)
+        compare(find(panel.inboxBar, "inboxStateChoice").displayText, "Dismissed")
+        // The setter takes only the three states.
+        panel.setInboxState("other")
+        compare(panel.filters, {state: "dismissed"})
+        panel.setInboxState("new")
+        compare(panel.filters, {state: "new"})
+    }
+
+    function test_keep_opens_save_to_project_and_calls_inbox_keep() { // spec: APP-010, CORE-179
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "ComfyUI_00001_.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        const projectReads = callsOf(core, "projects.list").length
+
+        keyClick(Qt.Key_P)
+        tryVerify(() => panel.keepDialog && panel.keepDialog.opened, 2000, "P opens Save to project")
+        const d = panel.keepDialog
+        compare(d.title, "Save to project")
+        // The projects read again; the types from one assets.query over every project.
+        tryVerify(() => callsOf(core, "projects.list").length === projectReads + 1, 2000, "the projects are read again")
+        const typeReads = open(core, "assets.query").filter(c => c.args.facets)
+        compare(typeReads.length, 1)
+        compare(typeReads[0].args, {facets: true, limit: 1})
+        answerOpen(core, w)
+        tryVerify(() => d.types.length === 2, 2000, "the types the index knows")
+        compare(d.types.slice().sort(), ["image", "prompt_brief"])
+        tryVerify(() => d.chosenProject === "sketchbook", 2000, "sketchbook by default")
+        compare(d.assetId, "comfyui_00001")
+        tryVerify(() => d.chosenType === "image", 2000, "the type of its media kind")
+        compare(d.typeBox.displayText, "image")
+        compare(d.typeBox.count, 3, "the types, then Other…")
+        verify(d.keepButton.enabled)
+
+        mouseClick(d.keepButton)
+        const keep = open(core, "inbox.keep")
+        compare(keep.length, 1)
+        compare(keep[0].args, {import_id: iid(1), project: "sketchbook", asset_id: "comfyui_00001", type: "image"})
+        verify(d.busy, "busy until the answer")
+        verify(!d.keepButton.enabled)
+        const k = keptRef("sketchbook", "comfyui_00001", "ComfyUI_00001_.png")
+        core.respond(keep[0].id, Shapes.inboxKept(k, "ComfyUI_00001_.png", ["the thumbnail couldn't be made"]))
+        tryVerify(() => !d.visible, 2000, "closed")
+        compare(line(panel), "Kept as " + k + ". the thumbnail couldn't be made")
+        compare(panel.grid.count, 1, "no change until the model reloads")
+        compare(panel.grid.refAt(0), iid(1))
+
+        // With no warning: the ref alone.
+        keyClick(Qt.Key_P)
+        tryVerify(() => d.opened, 2000)
+        answerOpen(core, w)
+        mouseClick(d.keepButton)
+        core.respond(open(core, "inbox.keep")[0].id, Shapes.inboxKept(k, "ComfyUI_00001_.png"))
+        tryVerify(() => !d.visible, 2000)
+        compare(line(panel), "Kept as " + k + ".")
+
+        // The button and Shift+P open it too; Escape cancels.
+        const button = find(panel.inboxBar, "inboxKeep")
+        mouseClick(button)
+        tryVerify(() => d.opened, 2000, "the button opens it")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !d.visible, 2000, "Escape cancels")
+        focusGrid(panel)
+        keyClick(Qt.Key_P, Qt.ShiftModifier)
+        tryVerify(() => d.opened, 2000, "Shift+P opens it")
+        mouseClick(d.cancelButton)
+        tryVerify(() => !d.visible, 2000)
+        compare(open(core, "inbox.keep").length, 0, "nothing sent by a cancel")
+
+        // Sketchbook not listed: the first project.
+        w.projects = [{project: "harbor", name: "Harbor", status: "active", assets: 1}]
+        focusGrid(panel)
+        keyClick(Qt.Key_P)
+        tryVerify(() => d.opened, 2000)
+        answerOpen(core, w)
+        tryVerify(() => d.chosenProject === "harbor", 2000, "the first listed")
+        d.close()
+    }
+
+    function test_already_kept() { // spec: CORE-179
+        const core = makeCore()
+        const panel = makePanel(core)
+        const k = keptRef("sketchbook", "b", "b.png")
+        const w = world({list: [entry(1, "a.png"), entry(2, "b.png", {state: "kept", kept_as: k})]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1)
+        panel.grid.selectRow(0, "only")
+
+        // Kept by someone else meanwhile: the core answers its kept_as.
+        const d = openKeep(core, panel, w)
+        mouseClick(d.keepButton)
+        const other = keptRef("harbor", "a_other", "a.png")
+        core.respond(open(core, "inbox.keep")[0].id, Shapes.inboxAlreadyKept(other))
+        tryVerify(() => !d.visible, 2000)
+        compare(line(panel), "Already kept as " + other + ".")
+
+        // A kept item opens no dialog.
+        showState(core, panel, w, 1, 1)
+        panel.grid.selectRow(0, "only")
+        focusGrid(panel)
+        panel.sources.message = ""
+        keyClick(Qt.Key_P)
+        wait(50)
+        verify(!d.visible, "no dialog for a kept item")
+        compare(line(panel), "Already kept as " + k + ".")
+
+        // Only new items are dismissed.
+        keyClick(Qt.Key_X)
+        compare(callsOf(core, "inbox.dismiss").length, 0)
+        compare(line(panel), "Only new items can be dismissed.")
+    }
+
+    function test_keep_inbox_item_opens_the_dialog() { // spec: APP-010, CORE-179, P4c-R29
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "first.png"), entry(2, "second.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 2)
+        panel.grid.selectRow(0, "only")
+
+        panel.keepInboxItem({import_id: iid(2)}, true)
+        tryVerify(() => panel.keepDialog && panel.keepDialog.opened, 2000, "the dialog opens for that item")
+        const d = panel.keepDialog
+        compare(d.assetId, "second")
+        answerOpen(core, w)
+        tryVerify(() => d.keepButton.enabled, 2000)
+        mouseClick(d.keepButton)
+        compare(open(core, "inbox.keep")[0].args.import_id, iid(2))
+        core.respond(open(core, "inbox.keep")[0].id, Shapes.inboxKept(keptRef("sketchbook", "second", "second.png"), "second.png"))
+        tryVerify(() => !d.visible, 2000)
+
+        // Anything else than {import_id: <a non-empty string>} changes nothing.
+        panel.sources.message = ""
+        const keeps = callsOf(core, "inbox.keep").length
+        for (const bad of [undefined, null, {}, {import_id: ""}, {import_id: 5}, iid(1), {id: iid(1)}]) {
+            panel.keepInboxItem(bad, true)
+            verify(!d.visible, "nothing opens for " + JSON.stringify(bad))
+        }
+        compare(line(panel), "")
+        compare(callsOf(core, "inbox.keep").length, keeps)
+
+        // Not listed: an item gone, or another source.
+        panel.keepInboxItem({import_id: iid(9)}, false)
+        verify(!d.visible)
+        compare(line(panel), "That Inbox item isn't listed any more.")
+        panel.chooseSource("project:sketchbook")
+        panel.sources.message = ""
+        panel.keepInboxItem({import_id: iid(1)}, true)
+        verify(!d.visible)
+        compare(line(panel), "That Inbox item isn't listed any more.")
+    }
+
+    function test_dismiss_many_in_calls_of_500() { // spec: CORE-179, APP-143
+        const core = makeCore()
+        const panel = makePanel(core)
+        const list = []
+        for (let i = 0; i < 1103; ++i)
+            list.push(entry(i + 1, "out_" + i + ".png", i === 0 || i === 600 || i === 1102 ? {state: "kept", kept_as: "x"} : {}))
+        const w = world({list: list, any: true})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1103)
+        const fresh = list.filter(e => e.state === "new").map(e => e.import_id)
+        compare(fresh.length, 1100)
+        const selectAll = () => {
+            panel.grid.selectRow(0, "only")
+            panel.grid.selectRow(panel.grid.count - 1, "range")
+        }
+        focusGrid(panel)
+        selectAll()
+
+        keyClick(Qt.Key_X)
+        let calls = open(core, "inbox.dismiss")
+        compare(calls.length, 1, "one call at a time")
+        compare(calls[0].args.import_ids, fresh.slice(0, 500), "the new ones only, 500 a call")
+        // Another X (or Shift+X) while it is out sends nothing.
+        keyClick(Qt.Key_X)
+        keyClick(Qt.Key_X, Qt.ShiftModifier)
+        compare(callsOf(core, "inbox.dismiss").length, 1)
+        compare(line(panel), "Still dismissing.")
+        core.respond(calls[0].id, Shapes.inboxDismissed(calls[0].args.import_ids))
+        calls = open(core, "inbox.dismiss")
+        compare(calls.length, 1, "the next once answered")
+        compare(calls[0].args.import_ids, fresh.slice(500, 1000))
+        core.respond(calls[0].id, Shapes.inboxDismissed(calls[0].args.import_ids))
+        calls = open(core, "inbox.dismiss")
+        compare(calls[0].args.import_ids, fresh.slice(1000))
+        panel.sources.message = ""
+        core.respond(calls[0].id, Shapes.inboxDismissed(calls[0].args.import_ids))
+        compare(open(core, "inbox.dismiss").length, 0)
+        compare(callsOf(core, "inbox.dismiss").length, 3)
+        compare(line(panel), "", "success says nothing")
+        verify(!panel.dismissing)
+
+        // A failure stops the rest; the line counts what wasn't dismissed.
+        keyClick(Qt.Key_X, Qt.ShiftModifier)
+        calls = open(core, "inbox.dismiss")
+        compare(calls.length, 1, "Shift+X dismisses as X does")
+        core.respond(calls[0].id, Shapes.refusal("store.io", "The disk is full."))
+        compare(open(core, "inbox.dismiss").length, 0, "the rest isn't sent")
+        compare(line(panel), "1100 weren't dismissed: The disk is full.", "the call that failed and the rest")
+
+        // The button does what X does.
+        mouseClick(find(panel.inboxBar, "inboxDismiss"))
+        calls = open(core, "inbox.dismiss")
+        compare(calls.length, 1, "the button")
+        compare(calls[0].args.import_ids.length, 500)
+
+        // The connection lost: what wasn't sent is dropped, and said.
+        core.applyState({connection: "reconnecting"})
+        tryVerify(() => line(panel) === "600 weren't dismissed: the core isn't connected.", 2000)
+        core.respond(calls[0].id, Shapes.inboxDismissed(calls[0].args.import_ids))
+        compare(open(core, "inbox.dismiss").length, 0, "nothing more is sent")
+        core.applyState({connection: "ready"})
+
+        // A workspace change likewise.
+        tryVerify(() => {
+            answerOpen(core, w)
+            return panel.assets.loaded && !panel.assets.stale && panel.grid.count === 1103
+        }, 20000, "listed again")
+        focusGrid(panel)
+        selectAll()
+        keyClick(Qt.Key_X)
+        calls = open(core, "inbox.dismiss")
+        compare(calls.length, 1)
+        core.workspace = {id: "ws2", path: "D:/art/quay"}
+        tryVerify(() => line(panel) === "600 weren't dismissed: the workspace changed.", 2000)
+        core.respond(calls[0].id, Shapes.inboxDismissed(calls[0].args.import_ids))
+        compare(open(core, "inbox.dismiss").length, 0, "nothing more is sent")
+    }
+
+    function test_refused_items_say_why_and_only_dismiss() { // spec: CORE-179, ARCH-060, APP-156
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "ok.png"), refused(2, "huge.mov", "too_large", {media_kind: "video"}),
+                                refused(3, "lnk.png", "link"), refused(4, "bad.png", "path_invalid"),
+                                refused(5, "CLAUDE.md", "instruction_surface", {media_kind: "text"}),
+                                refused(6, "odd.png", "some_new_code")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 6)
+
+        compare(panel.refusedWords("too_large"), "too large")
+        compare(panel.refusedWords("link"), "a link, not a file")
+        compare(panel.refusedWords("path_invalid"), "its path can't be used")
+        compare(panel.refusedWords("instruction_surface"), "named like an agent's instruction file")
+        compare(panel.refusedWords("some_new_code"), "some_new_code", "another code as it is")
+
+        const tile = i => panel.grid.itemAtIndex(i)
+        tryVerify(() => tile(5) !== null, 2000)
+        compare(find(tile(0), "untrustedBadge").text, "untrusted")
+        compare(tile(0).Accessible.name, "ok.png, untrusted Inbox item")
+        compare(find(tile(1), "untrustedBadge").text, "not copied")
+        compare(tile(1).Accessible.name, "huge.mov, untrusted Inbox item, not copied: too large")
+        compare(tile(4).Accessible.name, "CLAUDE.md, untrusted Inbox item, not copied: named like an agent's instruction file")
+        compare(tile(5).Accessible.name, "odd.png, untrusted Inbox item, not copied: some_new_code")
+        // The tooltip.
+        panel.grid.hoveredIndex = 2
+        tryVerify(() => panel.grid.tooltip.text === "lnk.png\nInbox item, not copied: a link, not a file", 2000)
+        panel.grid.hoveredIndex = 0
+        tryVerify(() => panel.grid.tooltip.text === "ok.png\nInbox item (untrusted)", 2000)
+        panel.grid.hoveredIndex = -1
+
+        // Keep… is off while the current item is refused; P says why.
+        const keepButton = find(panel.inboxBar, "inboxKeep")
+        focusGrid(panel)
+        panel.grid.selectRow(1, "only")
+        verify(!keepButton.enabled, "Keep… off on a refused item")
+        keyClick(Qt.Key_P)
+        wait(50)
+        verify(!panel.keepDialog || !panel.keepDialog.visible, "no dialog")
+        compare(line(panel), "This item wasn't copied (too large), so it can only be dismissed.")
+        panel.grid.selectRow(0, "only")
+        verify(keepButton.enabled, "Keep… on a copied item")
+
+        // Dismiss works on it.
+        panel.grid.selectRow(1, "only")
+        keyClick(Qt.Key_X)
+        compare(open(core, "inbox.dismiss").map(c => c.args), [{import_ids: [iid(2)]}])
+        core.respond(open(core, "inbox.dismiss")[0].id, Shapes.inboxDismissed([iid(2)]))
+        panel.grid.selectRow(4, "only")
+        mouseClick(find(panel.inboxBar, "inboxDismiss"))
+        compare(open(core, "inbox.dismiss").map(c => c.args), [{import_ids: [iid(5)]}])
+    }
+
+    function test_inbox_unknown_and_hash_conflict_texts() { // spec: CORE-179, APP-010
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1)
+        panel.grid.selectRow(0, "only")
+        const d = openKeep(core, panel, w)
+        const error = find(d.contentItem, "saveError")
+
+        mouseClick(d.keepButton)
+        core.respond(open(core, "inbox.keep")[0].id, Shapes.inboxUnknown())
+        verify(d.opened, "it stays open")
+        verify(!d.busy)
+        verify(d.keepButton.enabled, "Keep again")
+        compare(d.errorText, "There is no inbox entry with this import_id; inbox.list lists them.")
+        verify(error.visible)
+
+        mouseClick(d.keepButton)
+        verify(d.errorText === "", "cleared while it asks")
+        const conflict = Shapes.inboxHashConflict("inbox/" + iid(1) + "/a.png")
+        core.respond(open(core, "inbox.keep")[0].id, conflict)
+        verify(d.opened)
+        compare(d.errorText, conflict.error.message)
+        compare(error.text, conflict.error.message)
+        compare(error.textFormat, Text.PlainText)
+        compare(error.wrapMode, Text.Wrap)
+        compare(error.maximumLineCount, 3)
+        compare(d.errorTip.text, conflict.error.message, "whole in the tooltip")
+        compare(error.Accessible.name, conflict.error.message)
+
+        // A refused entry kept from elsewhere: params.invalid's words.
+        mouseClick(d.keepButton)
+        const words = "this inbox entry was refused and never copied, so there is no file to keep"
+        core.respond(open(core, "inbox.keep")[0].id, Shapes.refusal("params.invalid", words))
+        compare(d.errorText, words)
+        compare(line(panel), "", "the line says nothing")
+        d.close()
+    }
+
+    function test_dialog_validation() { // spec: APP-010
+        const core = makeCore()
+        const panel = makePanel(core)
+        // A media kind with no type of its own: the first listed type.
+        const w = world({list: [entry(1, "00042.png", {media_kind: "other"})],
+                         assets: [Shapes.assetSummary("harbor", "brief_a", {type: "prompt_brief"})]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1)
+        panel.grid.selectRow(0, "only")
+        const d = openKeep(core, panel, w)
+        compare(d.assetId, "item_00042")
+        tryVerify(() => d.chosenType === "prompt_brief", 2000, "the first listed type")
+        const nameProblem = find(d.contentItem, "saveAssetNameProblem")
+        const typeProblem = find(d.contentItem, "saveTypeProblem")
+
+        const name = (text, problem) => {
+            d.nameField.text = text
+            compare(nameProblem.text, problem, JSON.stringify(text))
+            compare(d.keepButton.enabled, problem === "", "Keep for " + JSON.stringify(text))
+        }
+        const rule = "A name is a lowercase letter, then lowercase letters, digits and '_', at most 63 characters."
+        name("", "Give it a name.")
+        name("9lives", rule)
+        name("Bad-Name", rule)
+        name("bad name", rule)
+        name("a".repeat(64), rule)
+        name("a".repeat(63), "")
+        name("good_name_2", "")
+
+        // Other…: a type of one's own.
+        verify(!d.otherField.visible)
+        d.typeBox.currentIndex = d.types.length
+        d.typeBox.activated(d.types.length)
+        verify(d.otherField.visible, "Other… shows its field")
+        compare(typeProblem.text, "Give it a type.")
+        verify(!d.keepButton.enabled)
+        d.otherField.text = "a\u0007b"
+        compare(typeProblem.text, "A type is one line of text.")
+        verify(!d.keepButton.enabled)
+        d.otherField.text = "  my type  "
+        compare(typeProblem.text, "")
+        verify(d.keepButton.enabled)
+        // A later list of types keeps Other… chosen.
+        d.types = ["prompt_brief", "image"]
+        wait(20)
+        verify(d.otherChosen, "still Other…")
+        mouseClick(d.keepButton)
+        compare(open(core, "inbox.keep")[0].args, {import_id: iid(1), project: "sketchbook", asset_id: "good_name_2", type: "my type"})
+        core.respond(open(core, "inbox.keep")[0].id, Shapes.inboxKept(keptRef("sketchbook", "good_name_2", "00042.png"), "00042.png"))
+        tryVerify(() => !d.visible, 2000)
+
+        // No type listed and none for the media kind: Other… by default.
+        w.assets = []
+        const d2 = openKeep(core, panel, w)
+        verify(d2.otherChosen, "Other… when nothing is listed")
+        compare(d2.typeBox.displayText, "Other…")
+        d2.close()
+
+        // The prefill: the stem made an asset id.
+        compare(panel.suggestedAssetId("ComfyUI_00001_.png"), "comfyui_00001")
+        compare(panel.suggestedAssetId("00042.png"), "item_00042")
+        compare(panel.suggestedAssetId("Sunset Glow (v2).PNG"), "sunset_glow_v2")
+        compare(panel.suggestedAssetId("Café crème.webp"), "cafe_creme")
+        compare(panel.suggestedAssetId(".png"), "png")
+        compare(panel.suggestedAssetId("日本.png"), "item")
+        compare(panel.suggestedAssetId("no_extension"), "no_extension")
+        compare(panel.suggestedAssetId("x".repeat(100) + ".png"), "x".repeat(63))
+        compare(panel.suggestedAssetId("ab_".repeat(30)), ("ab_".repeat(21)).slice(0, 62))
+        for (const n of ["ComfyUI_00001_.png", "00042.png", "日本.png", "<b>x</b>\u202E.png", "y".repeat(4000)])
+            verify(/^[a-z][a-z0-9_]{0,62}$/.test(panel.suggestedAssetId(n)), "a valid id from " + n.slice(0, 20))
+    }
+
+    function test_events_new_kept_dismissed_watching() { // spec: CORE-179, APP-157
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png"), entry(2, "b.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 2)
+        wait(1100)
+        answerOpen(core, w)
+
+        for (const kind of ["new", "kept", "dismissed"]) {
+            const pages = pageReads(core)
+            const counts = countReads(core)
+            const watches = watchReads(core)
+            core.emit("inbox", "event", Shapes.inboxEvent(kind, iid(1)))
+            tryVerify(() => {
+                answerOpen(core, w)
+                return pageReads(core) > pages && countReads(core) > counts
+            }, 4000, kind + ": the list and the count are read again")
+            compare(watchReads(core), watches, kind + ": not the watch")
+            wait(1100)
+            answerOpen(core, w)
+        }
+
+        // `watching`: the watch line reads it again; the list doesn't.
+        const pages = pageReads(core)
+        const watches = watchReads(core)
+        w.watch = {state: "seeding", folder: folder}
+        core.emit("inbox", "event", Shapes.watchingEvent("seeding"))
+        tryVerify(() => watchReads(core) === watches + 1, 2000, "the watch is read again")
+        answerOpen(core, w)
+        tryVerify(() => panel.watchLine.text === "Starting…", 2000)
+        wait(1100)
+        answerOpen(core, w)
+        compare(pageReads(core), pages, "the list isn't read again")
+
+        // Decision 13's measure: the reads while 500 `dismissed` events arrive after one dismiss.
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(1, "range")
+        keyClick(Qt.Key_X)
+        const call = open(core, "inbox.dismiss")[0]
+        core.respond(call.id, Shapes.inboxDismissed(call.args.import_ids))
+        const before = core.calls.length
+        const t0 = Date.now()
+        for (let i = 0; i < 500; ++i)
+            core.emit("inbox", "event", Shapes.inboxEvent("dismissed", iid(i + 1)))
+        const spent = Date.now() - t0
+        for (let i = 0; i < 30; ++i) {
+            answerOpen(core, w)
+            wait(100)
+        }
+        const after = core.calls.slice(before)
+        const reads = after.filter(c => c.name === "inbox.list").length
+        console.log("decision 13: 500 dismissed events (emitted in " + spent + " ms) gave " + reads
+                    + " inbox.list reads in the 3 s after (pages " + after.filter(isPage).length + ", counts "
+                    + after.filter(isCount).length + ", watch " + after.filter(isWatch).length + ")")
+        verify(reads >= 1 && reads < 50, "a few reads, not one an event: " + reads)
+    }
+
+    function test_watch_line_words() { // spec: CORE-179, APP-156, ARCH-060
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png")], holdWatch: true})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1)
+        const wl = panel.watchLine
+        verify(wl !== null)
+        compare(wl.text, "", "empty before the first answer")
+        let reads = openWatch(core)
+        compare(reads.length, 1, "one read when the Inbox is shown")
+        compare(reads[0].args, {state: "new", limit: 1})
+
+        core.respond(reads[0].id, Shapes.inboxListPage([entry(1, "a.png")], null, {state: "on", folder: folder}))
+        compare(wl.text, "Watching " + folder)
+        const shownFolder = find(wl, "inboxWatchFolder")
+        compare(shownFolder.text, folder)
+        compare(shownFolder.elide, Text.ElideMiddle)
+        compare(shownFolder.textFormat, Text.PlainText)
+        compare(wl.tip, folder, "whole in the tooltip")
+        compare(wl.Accessible.name, "Watching " + folder)
+        compare(wl.Accessible.description, folder)
+
+        core.emit("inbox", "event", Shapes.watchingEvent("seeding"))
+        reads = openWatch(core)
+        compare(reads.length, 1)
+        core.respond(reads[0].id, Shapes.inboxListPage([], null, {state: "seeding", folder: folder}))
+        compare(wl.text, "Starting…")
+
+        core.emit("inbox", "event", Shapes.watchingEvent("off"))
+        core.respond(openWatch(core)[0].id, Shapes.inboxListPage([], null, {state: "off"}))
+        compare(wl.text, "Not watching: ComfyUI isn't set up")
+
+        // A failed read says so; the core's words in the tooltip.
+        core.emit("inbox", "event", Shapes.watchingEvent("on"))
+        core.respond(openWatch(core)[0].id, Shapes.refusal("store.io", "The <b>disk</b> can't be read."))
+        compare(wl.text, "The watch couldn't be read.")
+        compare(wl.tip, "The <b>disk</b> can't be read.")
+
+        // When the connection is ready again: read again; the answer from before is dropped.
+        core.emit("inbox", "event", Shapes.watchingEvent("on"))
+        const old = openWatch(core)[0]
+        core.applyState({connection: "reconnecting"})
+        core.applyState({connection: "ready"})
+        tryVerify(() => openWatch(core).length >= 1 && openWatch(core).some(c => c.id !== old.id), 2000, "read when ready")
+        core.respond(old.id, Shapes.inboxListPage([], null, {state: "on", folder: "D:\\Old"}))
+        verify(wl.text !== "Watching D:\\Old", "the older connection's answer is dropped")
+        for (const c of openWatch(core))
+            core.respond(c.id, Shapes.inboxListPage([], null, {state: "on", folder: folder}))
+        compare(wl.text, "Watching " + folder)
+
+        // Another workspace: empty, read again; the older workspace's answer is dropped.
+        core.emit("inbox", "event", Shapes.watchingEvent("on"))
+        const older = openWatch(core)[0]
+        core.workspace = {id: "ws2", path: "D:/art/quay"}
+        compare(wl.text, "", "empty for the new workspace")
+        tryVerify(() => openWatch(core).some(c => c.id !== older.id), 2000, "read for the new workspace")
+        core.respond(older.id, Shapes.inboxListPage([], null, {state: "on", folder: "D:\\Old"}))
+        compare(wl.text, "", "dropped")
+        for (const c of openWatch(core))
+            core.respond(c.id, Shapes.inboxListPage([], null, {state: "seeding", folder: folder}))
+        compare(wl.text, "Starting…")
+    }
+
+    function test_right_click_changes_nothing() { // spec: CORE-179, APP-143
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png"), entry(2, "b.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 2)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        const t = panel.grid.itemAtIndex(1)
+        mouseClick(t, t.width / 2, t.height / 3, Qt.RightButton)
+        keyClick(Qt.Key_Menu)
+        keyClick(Qt.Key_F10, Qt.ShiftModifier)
+        wait(100)
+        compare(panel.grid.selectedRefs(), [iid(1)], "the selection stays")
+        compare(panel.grid.currentIndex, 0)
+        verify(!panel.assetMenu || !panel.assetMenu.visible, "no menu")
+    }
+
+    function test_closing_drops_answers() { // spec: CORE-179, APP-010
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1)
+        panel.grid.selectRow(0, "only")
+
+        // Another workspace: closed, the keep's answer dropped.
+        let d = openKeep(core, panel, w)
+        mouseClick(d.keepButton)
+        let keep = open(core, "inbox.keep")[0]
+        core.workspace = {id: "ws2", path: "D:/art/quay"}
+        tryVerify(() => !d.visible, 2000, "closed with the workspace")
+        core.respond(keep.id, Shapes.inboxKept(keptRef("sketchbook", "a", "a.png"), "a.png"))
+        wait(20)
+        verify(line(panel).indexOf("Kept as") < 0, "dropped: " + line(panel))
+        showInbox(core, panel, w, 1)
+
+        // Another source: closed; the types' late answer is dropped.
+        panel.grid.selectRow(0, "only")
+        focusGrid(panel)
+        keyClick(Qt.Key_P)
+        tryVerify(() => d.opened, 2000)
+        panel.chooseSource("project:sketchbook")
+        tryVerify(() => !d.visible, 2000, "closed with the source")
+        answerOpen(core, w)
+        verify(!d.visible)
+        showInbox(core, panel, w, 1)
+
+        // The connection lost: closed; every writing control off.
+        panel.grid.selectRow(0, "only")
+        d = openKeep(core, panel, w)
+        mouseClick(d.keepButton)
+        keep = open(core, "inbox.keep")[0]
+        core.applyState({connection: "reconnecting"})
+        tryVerify(() => !d.visible, 2000, "closed with the connection")
+        verify(!find(panel.inboxBar, "inboxKeep").enabled)
+        verify(!find(panel.inboxBar, "inboxDismiss").enabled)
+        verify(!d.keepButton.enabled)
+        core.respond(keep.id, Shapes.inboxKept(keptRef("sketchbook", "a", "a.png"), "a.png"))
+        verify(line(panel).indexOf("Kept as") < 0, "dropped")
+        core.applyState({connection: "ready"})
+        tryVerify(() => find(panel.inboxBar, "inboxKeep").enabled, 2000)
+        verify(find(panel.inboxBar, "inboxDismiss").enabled)
+    }
+
+    function test_typing_in_the_dialog_sends_nothing() { // spec: APP-143, P4c-R16
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1)
+        panel.grid.selectRow(0, "only")
+        const d = openKeep(core, panel, w)
+        tryVerify(() => d.nameField.activeFocus, 2000, "the name field has the keyboard")
+        d.nameField.text = ""
+        keyClick("p")
+        keyClick("x")
+        keyClick("P", Qt.ShiftModifier)
+        keyClick("X", Qt.ShiftModifier)
+        compare(d.nameField.text, "pxPX", "the letters reach the field")
+        compare(callsOf(core, "inbox.dismiss").length, 0, "no dismiss")
+        compare(callsOf(core, "inbox.keep").length, 0, "no keep")
+        verify(d.opened)
+        d.close()
+    }
+
+    function test_hostile_text_is_plain() { // spec: ARCH-060, APP-156
+        const core = makeCore()
+        const panel = makePanel(core)
+        const hostile = "<b>Bold</b>\u202Egnp.exe" + "y".repeat(4000) + ".png"
+        const w = world({list: [entry(1, hostile)],
+                         projects: [{project: "sketchbook", name: "<i>Sketch</i>\u202Ebook", status: "active", assets: 1}],
+                         assets: [Shapes.assetSummary("sketchbook", "b", {type: "<u>odd</u>\u202Etype"})]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1)
+
+        // The tile's tooltip.
+        panel.grid.hoveredIndex = 0
+        tryVerify(() => panel.grid.tooltip.text !== "", 2000)
+        const tip = panel.grid.tooltip.text
+        verify(tip.indexOf("<b>Bold</b>") === 0, "as written: " + tip.slice(0, 20))
+        verify(tip.indexOf("\u202E") < 0, "no direction override")
+        verify(tip.length < 400, "cut: " + tip.length)
+        panel.grid.hoveredIndex = -1
+
+        // The dialog's prefill and its lists.
+        panel.grid.selectRow(0, "only")
+        const d = openKeep(core, panel, w)
+        verify(/^[a-z][a-z0-9_]{0,62}$/.test(d.assetId), d.assetId)
+        compare(d.projectBox.displayText.indexOf("\u202E"), -1)
+        verify(d.projectBox.displayText.indexOf("<i>Sketch</i>") === 0)
+        compare(d.projectBox.contentItem.textFormat, Text.PlainText)
+        verify(d.typeBox.model[0].indexOf("\u202E") < 0, "the type shown plain")
+
+        // The message line: the core's words with markup, a newline and an override.
+        mouseClick(d.keepButton)
+        core.respond(open(core, "inbox.keep")[0].id, Shapes.inboxKept("<i>ref</i>\n\u202E" + "z".repeat(3000), hostile))
+        tryVerify(() => !d.visible, 2000)
+        const said = line(panel)
+        verify(said.indexOf("Kept as <i>ref</i>") === 0, said.slice(0, 30))
+        verify(said.indexOf("\n") < 0 && said.indexOf("\u202E") < 0, "one line, no override")
+        verify(said.length < 600, "cut: " + said.length)
+        const message = find(panel.sources, "sourceMessage")
+        compare(message.textFormat, Text.PlainText)
+    }
+
+    function test_a11y() { // spec: APP-156
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png"), refused(2, "big.mov", "too_large")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 2)
+        panel.grid.selectRow(0, "only")
+        compare(walk.report(panel, stackButtons), [])
+        const bar = panel.inboxBar
+        const choice = find(bar, "inboxStateChoice")
+        // As the accessibility layer exposes it: one combo box, named with the state chosen.
+        compare(LilShim.accessibleOf(choice).role, Accessible.ComboBox)
+        compare(LilShim.accessibleOf(choice).name, "Show: New")
+        for (const name of ["inboxStateChoice", "inboxKeep", "inboxDismiss"]) {
+            const item = find(bar, name)
+            verify(item.activeFocusOnTab || item.focusPolicy & Qt.TabFocus, name + " takes the keyboard")
+            verify(item.Accessible.name !== "", name + " is named")
+        }
+        compare(LilShim.accessibleOf(panel.watchLine).role, Accessible.StaticText)
+        compare(LilShim.accessibleOf(panel.watchLine).name, "Watching " + folder)
+
+        // The dialog open.
+        const d = openKeep(core, panel, w)
+        compare(walk.report(d.contentItem), [])
+        verify(walk.interactiveCount(d.contentItem) >= 4, "the walk saw the fields: " + walk.interactiveCount(d.contentItem))
+        // Keep from the keyboard: Return in the name field.
+        tryVerify(() => d.nameField.activeFocus, 2000)
+        keyClick(Qt.Key_Return)
+        compare(open(core, "inbox.keep").length, 1, "Return keeps")
+        core.respond(open(core, "inbox.keep")[0].id, Shapes.inboxUnknown())
+        compare(walk.report(d.contentItem), [], "with the refusal shown")
+        d.close()
+        tryVerify(() => !d.visible, 2000)
+        compare(walk.report(panel, stackButtons), [])
+    }
+}
