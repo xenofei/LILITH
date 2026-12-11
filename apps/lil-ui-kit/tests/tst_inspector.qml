@@ -665,6 +665,97 @@ TestCase {
                     + (Date.now() - t0) + " ms")
     }
 
+    // Answers the open asset.mark calls that `pick` takes, with `outcome(call)`, until none is open.
+    function answerMarksWhere(core, pick, outcome) {
+        for (let n = 0; n < 500; ++n) {
+            const out = open(core, "asset.mark").filter(pick)
+            if (out.length === 0)
+                break
+            for (const c of out)
+                answer(core, c, outcome(c))
+            wait(0)
+        }
+    }
+
+    function test_a_long_batch_says_it_is_running() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        const rows = (prefix, n) => {
+            const out = []
+            for (let i = 0; i < n; ++i)
+                out.push(row(prefix + String(i).padStart(2, "0"), {rating: 2}))
+            return out
+        }
+        const seen = []
+        panel.editProgressChanged.connect(() => seen.push(panel.editProgress))
+        const ok = c => Shapes.markResult([], c.args.rating || 0, c.args.label || null)
+        // 20 selected, the answers held: the line from the edit to the last answer, set once.
+        select(panel, rows("img_a", 20))
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 20, 2000)
+        const view = panel.severalView
+        const line = find(view, "editProgress")
+        compare(panel.editProgress, "")
+        verify(!line.visible)
+        find(view, "ratingStars").rate(4)
+        compare(panel.editProgress, "Changing 20 assets…")
+        verify(line.visible)
+        compare(line.text, "Changing 20 assets…")
+        compare(line.textFormat, Text.PlainText)
+        compare(line.Accessible.role, Accessible.StaticText)
+        compare(line.Accessible.name, "Changing 20 assets…")
+        answerMarksWhere(core, () => true, ok)
+        compare(panel.editProgress, "")
+        verify(!line.visible)
+        compare(seen, ["Changing 20 assets…", ""], "set once, cleared once")
+        // 3 selected: never shown.
+        seen.length = 0
+        select(panel, rows("img_b", 3))
+        tryVerify(() => panel.shared && panel.shared.count === 3, 2000)
+        find(view, "ratingStars").rate(1)
+        answerMarksWhere(core, () => true, ok)
+        compare(seen, [], "a batch of 8 or fewer never shows it")
+        // A failing batch of 20: the failure line at the end, no progress line.
+        select(panel, rows("img_c", 20))
+        tryVerify(() => panel.shared && panel.shared.count === 20, 2000)
+        find(view, "ratingStars").rate(3)
+        compare(panel.editProgress, "Changing 20 assets…")
+        answerMarksWhere(core, () => true,
+                         c => c.args.asset_id === "img_c07" ? Shapes.refusal("store.io", "Locked.") : ok(c))
+        compare(panel.editProgress, "")
+        compare(panel.editError, "1 of 20 changes failed: Locked.")
+        verify(find(view, "editError").visible)
+        verify(!line.visible)
+        // Two batches out (two fields): the line stays until neither is out.
+        select(panel, rows("img_d", 12))
+        tryVerify(() => panel.shared && panel.shared.count === 12, 2000)
+        seen.length = 0
+        find(view, "ratingStars").rate(5)
+        find(view, "labelDots").choose("red")
+        compare(panel.editProgress, "Changing 12 assets…")
+        answerMarksWhere(core, c => c.args.rating !== undefined, ok)
+        compare(panel.editProgress, "Changing 12 assets…", "the label batch is still out")
+        answerMarksWhere(core, () => true, ok)
+        compare(panel.editProgress, "")
+        compare(seen, ["Changing 12 assets…", ""])
+        // The selection changes while two batches are out: "" at once, and stays "" when one of
+        // them ends; and the other ending later clears nothing of the new view's.
+        find(view, "ratingStars").rate(1)
+        find(view, "labelDots").choose("green")
+        compare(panel.editProgress, "Changing 12 assets…")
+        select(panel, rows("img_e", 10))
+        compare(panel.editProgress, "", "the line goes with its selection")
+        tryVerify(() => panel.shared && panel.shared.count === 10, 2000)
+        answerMarksWhere(core, c => c.args.label !== undefined, ok)
+        compare(panel.editProgress, "", "an earlier selection's batch doesn't come back")
+        find(view, "labelDots").choose("blue")
+        compare(panel.editProgress, "Changing 10 assets…")
+        answerMarksWhere(core, c => c.args.rating !== undefined, ok)
+        compare(panel.editProgress, "Changing 10 assets…", "the old batch clears nothing of the new view's")
+        answerMarksWhere(core, () => true, ok)
+        compare(panel.editProgress, "")
+    }
+
     function test_active_outside_the_selection_is_shown() { // spec: APP-145, APP-147
         const core = makeCore()
         const host = makePanel(core)

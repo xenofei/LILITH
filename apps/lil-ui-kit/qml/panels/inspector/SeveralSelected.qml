@@ -6,7 +6,8 @@
 // Marks: the stars, the label dots and the tags edit every selected asset (the panel's `edit`). The
 // stars show no star while the ratings are mixed, and say "‹mixed›"; a star chosen goes to all, the
 // first Right or Up sets 1, Left or Down does nothing, and only the clear control (the stars' 0)
-// sends 0. The label dots choose no dot while the labels are mixed, and say "‹mixed›".
+// sends 0. The label dots choose no dot while the labels are mixed, and say "‹mixed›". While an
+// edit of more than 8 assets is out, "Changing N assets…" shows where its failure line will.
 // The tags every selected asset has are chips (Delete removes the tag from all); "‹mixed›" follows
 // when some have others. The tag field adds a tag to all: Return adds and keeps the field, Escape
 // clears the text first and leaves the field second.
@@ -125,6 +126,22 @@ FocusScope {
 
             ScopeChip {
                 text: view.panel.chipText
+            }
+
+            // While a long batch is out, where its failure line will show.
+            Text {
+                objectName: "editProgress"
+                visible: text !== ""
+                width: column.width
+                text: view.panel.editProgress
+                textFormat: Text.PlainText
+                color: Theme.textMuted
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.Wrap
+                maximumLineCount: 3
+                elide: Text.ElideRight
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
             }
 
             Text {

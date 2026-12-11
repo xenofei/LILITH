@@ -37,7 +37,9 @@
 // panel keeps the confirmed marks per ref (`confirmed`): a batch gathers its answers and merges
 // them once when it ends, for the refs still selected, with one pass of the several view's values;
 // while it is out, the view shows the values from before. They are dropped at the next
-// `selectionChanged`.
+// `selectionChanged`. While a batch of more than `editsAtOnce` targets is out, `editProgress` reads
+// "Changing N assets…" (set when it starts, cleared when it ends, not per answer), under the same
+// selection-generation rule as the failure line.
 //
 // Known limit: with several selected, the shared values come from `Selection.rows`, the rows as the
 // browser listed them when it last wrote the selection, and the panel's own confirmed edits. No
@@ -99,6 +101,10 @@ FocusScope {
     readonly property int selectionGeneration: _gen
     // The last batch's failures in words, or "".
     property string editError
+    // While a batch of more than `editsAtOnce` targets is out: "Changing N assets…" (the one started
+    // last), else "". Set when the batch starts and cleared when it ends, not per answer; like
+    // `editError`, it belongs to the selection it was made for.
+    readonly property string editProgress: _progress
     // The most `asset.mark` calls out at once.
     readonly property int editsAtOnce: 8
 
@@ -180,6 +186,9 @@ FocusScope {
     // The edit batches out and waiting, by field ("rating", "label", "tags").
     property var _running: ({})
     property var _waiting: ({})
+    // The batches of more than `editsAtOnce` targets out, in the order they started.
+    property var _longJobs: []
+    property string _progress
     // Each view, made once it is first needed.
     property bool _assetMade: false
     property bool _severalMade: false
@@ -404,6 +413,7 @@ FocusScope {
             _refsKey = refsKey
             _gen += 1
             editError = ""
+            _progress = ""
         }
         _show(mode, ref, inbox)
         if (mode === "several" && shown)
@@ -566,7 +576,16 @@ FocusScope {
 
     function _start(job) {
         _running[job.field] = job
+        if (job.targets.length > editsAtOnce) {
+            _longJobs.push(job)
+            if (job.gen === _gen)
+                _progress = _progressText(job)
+        }
         _pump(job)
+    }
+
+    function _progressText(job) {
+        return "Changing " + job.targets.length + " assets…"
     }
 
     function _pump(job) {
@@ -624,6 +643,14 @@ FocusScope {
                 if (_mode === "several")
                     Qt.callLater(root._pass)
             }
+        }
+        // The progress line names the long batch of this selection started last, until none is out;
+        // a batch of an earlier selection doesn't count.
+        const at = _longJobs.indexOf(job)
+        if (at >= 0) {
+            _longJobs.splice(at, 1)
+            const live = _longJobs.filter(j => j.gen === _gen)
+            _progress = live.length > 0 ? _progressText(live[live.length - 1]) : ""
         }
         // A failure line belongs to the selection the edit was made for.
         if (job.failed > 0 && job.gen === _gen) {
