@@ -124,9 +124,9 @@ TestCase {
         host.panel.edit("rating", {rating: 5})
         const marks = core.calls.filter(c => c.name === "asset.mark")
         compare(marks.length, 3)
-        core.respond(marks[0].id, Shapes.markResult(["paper", "hero", "dawn"], 5, "green"))
+        core.respond(marks[0].id, Shapes.markResultWithTags(["paper", "hero", "dawn"], 5, "green"))
         core.respond(marks[1].id, Shapes.refusal("store.io", "The manifest is locked by another program."))
-        core.respond(marks[2].id, Shapes.markResult(["paper", "dawn", "night"], 5, "green"))
+        core.respond(marks[2].id, Shapes.markResultWithTags(["paper", "dawn", "night"], 5, "green"))
         tryVerify(() => host.panel.editError !== "", 2000, "the failure line")
         save(host, "multi-failed")
     }

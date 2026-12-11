@@ -439,7 +439,7 @@ TestCase {
         const marks = open(core, "asset.mark")
         compare(marks.length, 3)
         for (const c of marks)
-            answer(core, c, Shapes.markResult(["sea"], 5, "red"))
+            answer(core, c, Shapes.markResultWithTags(["sea"], 5, "red"))
         tryVerify(() => find(view, "ratingStars").value === 5, 2000, "the panel's own edit shows")
         compare(value("rating").valueText, "5 of 5")
         // The next selectionChanged drops what the panel kept: the rows are the browser's.
@@ -491,7 +491,7 @@ TestCase {
         find(panel.severalView, "ratingStars").rate(4)
         compare(open(core, "asset.mark").map(c => c.args.asset_id), ["img_a", "img_b", "img_c"])
         for (const c of open(core, "asset.mark"))
-            answer(core, c, Shapes.markResult([], 4))
+            answer(core, c, Shapes.markResultWithTags([], 4))
         // Loupe (Review writes scope "active"): the active item only.
         select(panel, rows, {scope: "active", active: rows[1].ref})
         compare(panel.mode, "asset")
@@ -523,24 +523,24 @@ TestCase {
         keyClick(Qt.Key_Right)
         let c = nextCall(core, "asset.mark")
         compare(c.args, {project: "sketchbook", asset_id: "img_dock", rating: 4})
-        answer(core, c, Shapes.markResult(["sea", "dock"], 4, "red"))
+        answer(core, c, Shapes.markResultWithTags(["sea", "dock"], 4, "red"))
         const dots = find(info(panel), "labelDots")
         compare(dots.value, "red")
         dots.choose("blue")
         c = nextCall(core, "asset.mark")
         compare(c.args, {project: "sketchbook", asset_id: "img_dock", label: "blue"})
-        answer(core, c, Shapes.markResult(["sea", "dock"], 4, "blue"))
+        answer(core, c, Shapes.markResultWithTags(["sea", "dock"], 4, "blue"))
         dots.choose("")
         c = nextCall(core, "asset.mark")
         compare(c.args, {project: "sketchbook", asset_id: "img_dock", label: null}, "none clears the label")
-        answer(core, c, Shapes.markResult(["sea", "dock"], 4, null))
+        answer(core, c, Shapes.markResultWithTags(["sea", "dock"], 4, null))
         compare(panel.editError, "", "a batch that ends well shows nothing")
         // The clear control (the stars' 0) sends rating 0.
         stars.forceActiveFocus(Qt.TabFocusReason)
         keyClick(Qt.Key_0)
         c = nextCall(core, "asset.mark")
         compare(c.args, {project: "sketchbook", asset_id: "img_dock", rating: 0})
-        answer(core, c, Shapes.markResult(["sea", "dock"], 0, null))
+        answer(core, c, Shapes.markResultWithTags(["sea", "dock"], 0, null))
         // A mixed rating: the clear control sends 0 to every ref, a star sends that rating to all.
         select(panel, [row("img_m1", {rating: 2}), row("img_m2", {rating: 5})])
         tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 2, 2000)
@@ -550,13 +550,13 @@ TestCase {
         keyClick(Qt.Key_0)
         compare(open(core, "asset.mark").map(x => [x.args.asset_id, x.args.rating]), [["img_m1", 0], ["img_m2", 0]])
         for (const x of open(core, "asset.mark"))
-            answer(core, x, Shapes.markResult([], 0))
+            answer(core, x, Shapes.markResultWithTags([], 0))
         select(panel, [row("img_m1", {rating: 2}), row("img_m2", {rating: 5})])
         tryVerify(() => panel.shared && panel.shared.rating.mixed, 2000)
         find(panel.severalView, "ratingStars").rate(3)
         compare(open(core, "asset.mark").map(x => [x.args.asset_id, x.args.rating]), [["img_m1", 3], ["img_m2", 3]])
         for (const x of open(core, "asset.mark"))
-            answer(core, x, Shapes.markResult([], 3))
+            answer(core, x, Shapes.markResultWithTags([], 3))
 
         // Twelve selected: one call per asset in the browser's order, at most 8 out at a time.
         const rows = []
@@ -575,13 +575,13 @@ TestCase {
         out = open(core, "asset.mark")
         compare(out.filter(x => x.args.label === "green").length, 8, "another field's batch isn't held")
         for (const x of out.filter(x => x.args.label === "green"))
-            answer(core, x, Shapes.markResult([], 0, "green"))
+            answer(core, x, Shapes.markResultWithTags([], 0, "green"))
         tryVerify(() => open(core, "asset.mark").filter(x => x.args.label === "green").length === 4, 2000)
         for (const x of open(core, "asset.mark").filter(x => x.args.label === "green"))
-            answer(core, x, Shapes.markResult([], 0, "green"))
+            answer(core, x, Shapes.markResultWithTags([], 0, "green"))
         // The first answer lets the ninth go.
         const first = open(core, "asset.mark").filter(x => x.args.rating === 1)
-        answer(core, first[0], Shapes.markResult([], 1))
+        answer(core, first[0], Shapes.markResultWithTags([], 1))
         tryVerify(() => open(core, "asset.mark").filter(x => x.args.rating === 1).length === 8, 2000, "the ninth goes")
         compare(open(core, "asset.mark").filter(x => x.args.rating === 1).map(x => x.args.asset_id)[7], "img_08")
         // Two fail: one line, how many of how many, with the first failure's words.
@@ -593,7 +593,7 @@ TestCase {
                     answer(core, x, Shapes.refusal("store.io", x.args.asset_id === "img_03" ? "The manifest is locked."
                                                                                             : "Second failure."))
                 } else {
-                    answer(core, x, Shapes.markResult([], 1))
+                    answer(core, x, Shapes.markResultWithTags([], 1))
                 }
             }
             wait(0)
@@ -641,7 +641,7 @@ TestCase {
         let answered = 0
         for (let n = 0; n < 100 && open(core, "asset.mark").length > 0; ++n) {
             for (const c of open(core, "asset.mark")) {
-                answer(core, c, Shapes.markResult([], 4))
+                answer(core, c, Shapes.markResultWithTags([], 4))
                 ++answered
             }
             wait(0)
@@ -659,7 +659,7 @@ TestCase {
         tryVerify(() => panel.shared && panel.shared.count === 3000, 5000)
         const t0 = Date.now()
         find(panel.severalView, "ratingStars").rate(5)
-        answerMarks(core, () => Shapes.markResult([], 5))
+        answerMarks(core, () => Shapes.markResultWithTags([], 5))
         tryVerify(() => find(panel.severalView, "ratingStars").value === 5, 5000)
         console.log("Inspector: a rating edit over 3000 refs, answered 8 a turn, to the values shown: "
                     + (Date.now() - t0) + " ms")
@@ -689,7 +689,7 @@ TestCase {
         }
         const seen = []
         panel.editProgressChanged.connect(() => seen.push(panel.editProgress))
-        const ok = c => Shapes.markResult([], c.args.rating || 0, c.args.label || null)
+        const ok = c => Shapes.markResultWithTags([], c.args.rating || 0, c.args.label || null)
         // 20 selected, the answers held: the line from the edit to the last answer, set once.
         select(panel, rows("img_a", 20))
         tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 20, 2000)
@@ -774,7 +774,7 @@ TestCase {
         find(info(panel), "ratingStars").rate(2)
         const marks = open(core, "asset.mark")
         compare(marks.map(c => c.args), [{project: "sketchbook", asset_id: "img_far", rating: 2}])
-        answer(core, marks[0], Shapes.markResult([], 2))
+        answer(core, marks[0], Shapes.markResultWithTags([], 2))
         // `active` back on one of the refs: the several view again.
         select(panel, rows, {active: rows[1].ref})
         compare(panel.mode, "several")
@@ -790,7 +790,7 @@ TestCase {
         tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 2, 2000)
         find(panel.severalView, "ratingStars").rate(1)
         let marks = open(core, "asset.mark")
-        answer(core, marks[0], Shapes.markResult([], 1))
+        answer(core, marks[0], Shapes.markResultWithTags([], 1))
         answer(core, marks[1], Shapes.refusal("store.io", "Locked."))
         tryVerify(() => panel.editError !== "", 2000)
         select(panel, [row("img_c"), row("img_d"), row("img_e")])
@@ -805,7 +805,7 @@ TestCase {
         compare(marks.length, 2)
         select(panel, [row("img_b", {rating: 2}), row("img_f", {rating: 2})])
         answer(core, marks[0], Shapes.refusal("store.io", "Locked."))
-        answer(core, marks[1], Shapes.markResult([], 5))
+        answer(core, marks[1], Shapes.markResultWithTags([], 5))
         wait(50)
         compare(panel.editError, "", "an old batch's failure isn't shown")
         verify(panel.confirmed[ref("img_a")] === undefined, "nothing kept for a ref no longer selected")
@@ -855,14 +855,14 @@ TestCase {
         keyClick(Qt.Key_Right)
         compare(open(core, "asset.mark").map(c => [c.args.asset_id, c.args.rating]), [["img_a", 1], ["img_b", 1]])
         for (const c of open(core, "asset.mark"))
-            answer(core, c, Shapes.markResult([], 1))
+            answer(core, c, Shapes.markResultWithTags([], 1))
         select(panel, [row("img_a", {rating: 2}), row("img_b", {rating: 4})])
         tryVerify(() => panel.shared && panel.shared.rating.mixed, 2000)
         find(panel.severalView, "ratingStars").forceActiveFocus(Qt.TabFocusReason)
         keyClick(Qt.Key_Up)
         compare(open(core, "asset.mark").map(c => c.args.rating), [1, 1])
         for (const c of open(core, "asset.mark"))
-            answer(core, c, Shapes.markResult([], 1))
+            answer(core, c, Shapes.markResultWithTags([], 1))
         // Not mixed: the stars' own keys as before.
         select(panel, [row("img_a", {rating: 2}), row("img_b", {rating: 2})])
         tryVerify(() => panel.shared && !panel.shared.rating.mixed, 2000)
@@ -934,7 +934,7 @@ TestCase {
             keyClick(Qt.Key_Delete)
             const c = nextCall(core, "asset.mark")
             compare(c.args.remove_tags, [tag])
-            answer(core, c, Shapes.markResult([], 3, "red"))
+            answer(core, c, Shapes.markResultWithTags([], 3, "red"))
         }
         // The chip that takes its place.
         removeBy("dock")
@@ -980,14 +980,14 @@ TestCase {
         compare(add.args, {project: "sketchbook", asset_id: "img_dock", add_tags: ["har"]})
         verify(fieldItem.activeFocus, "Return keeps the field")
         compare(fieldItem.text, "")
-        answer(core, add, Shapes.markResult(["sea", "dock", "har"], 3, "red"))
+        answer(core, add, Shapes.markResultWithTags(["sea", "dock", "har"], 3, "red"))
         // A chip's Delete removes its tag.
         const dock = findAll(info(panel), "tagChip").find(c => c.tag === "dock")
         dock.forceActiveFocus(Qt.TabFocusReason)
         keyClick(Qt.Key_Delete)
         const remove = nextCall(core, "asset.mark")
         compare(remove.args, {project: "sketchbook", asset_id: "img_dock", remove_tags: ["dock"]})
-        answer(core, remove, Shapes.markResult(["sea", "har"], 3, "red"))
+        answer(core, remove, Shapes.markResultWithTags(["sea", "har"], 3, "red"))
         // A blank tag isn't sent.
         fieldItem.forceActiveFocus(Qt.TabFocusReason)
         keyClick(Qt.Key_Space)

@@ -442,9 +442,9 @@ function inboxListRow(entry) {
             metadata: entry.metadata && typeof entry.metadata === "object" ? JSON.stringify(entry.metadata) : ""}
 }
 
-// `asset.mark`'s structured result for asset-level marks (tools/asset_tools.rs MarkResult):
+// `asset.mark`'s structured result for asset-level marks with their tags (tools/asset_tools.rs MarkResult):
 // `label` null for none.
-function markResult(tags, rating, label) {
+function markResultWithTags(tags, rating, label) {
     return tool({tags: tags, rating: rating, label: label === undefined ? null : label})
 }
 
