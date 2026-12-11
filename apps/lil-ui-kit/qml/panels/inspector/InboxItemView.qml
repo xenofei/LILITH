@@ -8,11 +8,17 @@
 // `inbox.dismiss` for this one item, and a failure shows the core's words until the next try. An
 // answer that names the item in `dismissed` says it was dismissed and turns Keep and Dismiss off
 // (the row is the browser's snapshot until it writes the selection again); one that doesn't says
-// nothing was dismissed, and the buttons stay on.
+// nothing was dismissed, and the buttons stay on. The panel's line about edits not sent (the
+// connection lost or the workspace changed) shows here too.
+//
+// The keyboard (APP-156): a control that takes it comes into view, and Page Up, Page Down, Home and
+// End scroll the view when the focused control doesn't use them (InspectorScroll), so the metadata
+// below the fold can be read.
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
+import "InspectorScroll.js" as Scroll
 
 FocusScope {
     id: view
@@ -108,7 +114,18 @@ FocusScope {
         })
     }
 
+    Keys.onPressed: event => Scroll.key(scroll, event)
+
+    Connections {
+        target: view.Window.window
+        function onActiveFocusItemChanged() {
+            Scroll.reveal(scroll, column, view.Window.window.activeFocusItem)
+        }
+    }
+
     Flickable {
+        id: scroll
+        objectName: "inboxScroll"
         anchors.fill: parent
         anchors.margins: Theme.spacing
         contentWidth: width
@@ -178,6 +195,21 @@ FocusScope {
                         Accessible.name: text
                     }
                 }
+            }
+
+            Text {
+                objectName: "editError"
+                visible: text !== ""
+                width: column.width
+                text: view.panel.editError
+                textFormat: Text.PlainText
+                color: Theme.warning
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.Wrap
+                maximumLineCount: 3
+                elide: Text.ElideRight
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
             }
 
             InspectorField {

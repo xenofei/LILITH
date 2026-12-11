@@ -14,7 +14,11 @@
 //
 // The tag field (Review Focus 2): typing fires no key of the shell or the browser's scope (a text
 // field keeps its keys); Return adds the tag and keeps the field focused; Escape clears the text
-// first, and leaves the field (for the tab row) second.
+// first, and leaves the field (for the tab row) second. Text typed and not added goes when another
+// asset is shown: it was typed for the one before.
+//
+// The keyboard (APP-156): a control that takes it comes into view (InspectorScroll); Page Up, Page
+// Down, Home and End that the focused control doesn't use scroll the tab (the panel's asset view).
 //
 // What is shown is worked out again when the asset is read (`updated()`), a version's recipe comes
 // in (`versionRead`) or the preset changes, and replaces what is shown only when it differs, so a
@@ -23,6 +27,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
+import "InspectorScroll.js" as Scroll
 
 Flickable {
     id: tab
@@ -221,6 +226,17 @@ Flickable {
 
     onPresetChanged: refresh()
     Component.onCompleted: refresh()
+
+    // The asset shown (its key): text typed for another one is cleared.
+    readonly property string _assetKey: panel.keyOf(panel.assetRef)
+    on_AssetKeyChanged: tagField.text = ""
+
+    Connections {
+        target: tab.Window.window
+        function onActiveFocusItemChanged() {
+            Scroll.reveal(tab, column, tab.Window.window.activeFocusItem)
+        }
+    }
 
     Connections {
         target: tab.panel.detail

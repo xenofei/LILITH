@@ -12,10 +12,14 @@
 //
 // The rows are AssetDetail's `uses`, `usedBy` and `files`, copied when the asset is read and
 // replaced only when they differ, so a read that changes nothing keeps the keyboard where it is.
+//
+// The keyboard (APP-156): a link that takes it comes into view (InspectorScroll); Page Up, Page Down,
+// Home and End scroll the tab (the panel's asset view), so the files below the fold can be read.
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
+import "InspectorScroll.js" as Scroll
 
 Flickable {
     id: tab
@@ -61,6 +65,13 @@ Flickable {
     }
 
     Component.onCompleted: refresh()
+
+    Connections {
+        target: tab.Window.window
+        function onActiveFocusItemChanged() {
+            Scroll.reveal(tab, column, tab.Window.window.activeFocusItem)
+        }
+    }
 
     Connections {
         target: tab.panel.detail

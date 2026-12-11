@@ -73,6 +73,29 @@ TestCase {
         }
     }
 
+    // The real Asset browser, not shown (it reads nothing), on a FakeCore of its own: a filter
+    // link's argument goes through its setFilter.
+    Component {
+        id: browserHostComponent
+        Window {
+            id: browserHost
+            required property var core
+            readonly property alias browser: browser
+            width: 900
+            height: 600
+            visible: false
+
+            BrowserPanel {
+                id: browser
+                anchors.fill: parent
+                core: browserHost.core
+                title: "Asset browser"
+                shown: false
+                stateWriteMs: 60000
+            }
+        }
+    }
+
     A11yWalk { id: walk }
 
     property var answered: ({})
@@ -100,6 +123,7 @@ TestCase {
         host.panel.shell = Scene.shellStub()
         host.requestActivate()
         tryVerify(() => host.active, 5000, "the window is active")
+        tryVerify(() => host.panel.height > 0, 5000, "the panel is laid out")
         if (!notShown)
             host.panel.shown = true
         return host
@@ -366,11 +390,23 @@ TestCase {
         const core = makeCore()
         const host = makePanel(core)
         const panel = showAsset(host, "img_dock", dockResult())
+        const browserHost = createTemporaryObject(browserHostComponent, tc, {core: makeCore()})
+        const browser = browserHost.browser
+        browser.chooseSource("project:harbor")
+        // Each link's request, then its effect on the real browser: the argument as recorded goes
+        // through BrowserPanel.setFilter, and the browser's filters (or its source) say so.
         const expectCall = (item, field, value) => {
             const before = shellCalls(panel).length
             clickItem(item)
             compare(shellCalls(panel).length, before + 1, field + " sends one request")
-            compare(lastShellCall(panel), {id: "browser", method: "setFilter", arg: {field: field, value: value}, focus: true})
+            const call = lastShellCall(panel)
+            compare(call, {id: "browser", method: "setFilter", arg: {field: field, value: value}, focus: true})
+            browser.removeFilter(field)
+            browser.setFilter(panel.shell.calls[panel.shell.calls.length - 1].arg, false)
+            if (field === "project")
+                compare(browser.source, "project:" + value, "the browser shows the project")
+            else
+                compare(JSON.stringify(browser.filters[field]), JSON.stringify(value), "the browser filters on " + field)
         }
         expectCall(field(panel, "project").link, "project", "sketchbook")
         expectCall(field(panel, "status").link, "status", "approved")
@@ -675,6 +711,98 @@ TestCase {
                 answer(core, c, outcome(c))
             wait(0)
         }
+    }
+
+    // `n` rows named `prefix` and a two-digit number, rated 2.
+    function rowsOf(prefix, n) {
+        const out = []
+        for (let i = 0; i < n; ++i)
+            out.push(row(prefix + String(i).padStart(2, "0"), {rating: 2}))
+        return out
+    }
+
+    // Every asset.mark call made so far, answered or not.
+    function marksMade(core) {
+        return core.calls.filter(c => c.name === "asset.mark")
+    }
+
+    function test_edits_stop_when_the_connection_goes() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        const rows = rowsOf("img_a", 12)
+        select(panel, rows)
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 12, 2000)
+        const view = panel.severalView
+        // Rate 4 (8 out, 4 to go), then 5 (waiting behind it).
+        find(view, "ratingStars").rate(4)
+        find(view, "ratingStars").rate(5)
+        compare(marksMade(core).length, 8)
+        // The connection goes: said at once, the 4 left and the 12 waiting not sent.
+        const inFlight = open(core, "asset.mark")
+        core.applyState({connection: "reconnecting"})
+        compare(panel.editError, "16 changes weren't sent: the connection was lost.")
+        verify(find(view, "editError").visible)
+        // Back on the same workspace before the calls out settle; then they fail, as the session
+        // fails them: none of the dropped ones goes.
+        core.applyState({connection: "ready"})
+        for (const c of inFlight)
+            answer(core, c, Shapes.refusal("core.unreachable", "Not connected."))
+        wait(50)
+        compare(marksMade(core).length, 8, "nothing more is sent, after the reconnect either")
+        compare(panel.editError, "16 changes weren't sent: the connection was lost.")
+        compare(panel.editProgress, "")
+        // A new edit works, and clears the line.
+        find(view, "ratingStars").rate(3)
+        compare(panel.editError, "")
+        compare(open(core, "asset.mark").length, 8)
+        answerMarksWhere(core, () => true, () => Shapes.markResultWithTags([], 3))
+        compare(marksMade(core).length, 20)
+        tryVerify(() => panel.shared.rating.value === 3 && !panel.shared.rating.mixed, 2000)
+        compare(panel.editError, "")
+        // One change not sent: said in the singular.
+        select(panel, rowsOf("img_c", 9))
+        tryVerify(() => panel.shared && panel.shared.count === 9, 2000)
+        find(view, "ratingStars").rate(4)
+        core.applyState({connection: "closed"})
+        compare(panel.editError, "1 change wasn't sent: the connection was lost.")
+    }
+
+    function test_edits_stop_when_the_workspace_changes() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        const rows = rowsOf("img_b", 20)
+        select(panel, rows)
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 20, 2000)
+        find(panel.severalView, "ratingStars").rate(4)
+        const out = open(core, "asset.mark")
+        compare(out.length, 8)
+        // Another workspace, and the browser clears the selection.
+        core.applyState({connection: "ready", workspace: {id: "ws2", path: "D:/art/other"}})
+        select(panel, [])
+        compare(panel.mode, "none")
+        compare(marksMade(core).length, 8, "nothing more is sent after the workspace changed")
+        compare(panel.editError, "12 changes weren't sent: the workspace changed.")
+        const lines = visibleAll(panel, "editError")
+        compare(lines.length, 1, "the line shows with nothing selected")
+        compare(lines[0].text, "12 changes weren't sent: the workspace changed.")
+        // The same refs selected there: the old workspace's answers merge nothing.
+        select(panel, rows.slice(0, 8))
+        tryVerify(() => panel.shared && panel.shared.count === 8, 2000)
+        for (const c of out)
+            answer(core, c, Shapes.markResultWithTags([], 4))
+        wait(50)
+        compare(marksMade(core).length, 8, "still nothing more")
+        compare(JSON.stringify(panel.confirmed), "{}", "no answer of the old workspace is kept")
+        compare(panel.shared.rating.value, 2)
+        compare(panel.editError, "12 changes weren't sent: the workspace changed.")
+        // A new edit on the new workspace goes.
+        find(panel.severalView, "ratingStars").rate(3)
+        compare(open(core, "asset.mark").length, 8)
+        answerMarksWhere(core, () => true, () => Shapes.markResultWithTags([], 3))
+        tryVerify(() => panel.shared.rating.value === 3 && !panel.shared.rating.mixed, 2000)
+        compare(panel.editError, "")
     }
 
     function test_a_long_batch_says_it_is_running() { // spec: APP-145
@@ -1143,6 +1271,8 @@ TestCase {
         keyClick(Qt.Key_Delete)
         wait(50)
         compare(open(core, "asset.mark").length, 0, "Delete removes nothing while writes are off")
+        verify(!panel.edit("tags", {add_tags: ["night"]}), "edit() refuses")
+        compare(open(core, "asset.mark").length, 0, "edit() sends nothing while writes are off")
         core.connection = "ready"
         tryVerify(() => panel.canWrite, 2000)
         checkWritesOn(view)
@@ -1217,6 +1347,160 @@ TestCase {
         keyClick(Qt.Key_Return)
         compare(open(core, "asset.mark").map(x => [x.args.asset_id, x.args.add_tags]),
                 [["img_a", ["night"]], ["img_b", ["night"]]])
+        verify(sf.activeFocus, "Return keeps the field")
+        // Escape clears the text first, and leaves the field second, for a real control.
+        keyClick(Qt.Key_A)
+        compare(sf.text, "a")
+        keyClick(Qt.Key_Escape)
+        compare(sf.text, "")
+        verify(sf.activeFocus, "the field keeps the keyboard")
+        keyClick(Qt.Key_Escape)
+        verify(!sf.activeFocus, "a second Escape leaves the field")
+        verify(find(panel.severalView, "ratingStars").activeFocus, "the keyboard is on the stars")
+    }
+
+    function test_tag_field_text_stays_with_its_asset() { // spec: APP-145; Review Focus 2
+        const core = makeCore()
+        const host = makePanel(core)
+        // One asset: text typed for img_dock, without Return; then img_pier is shown and read.
+        const panel = showAsset(host, "img_dock", dockResult())
+        const fieldItem = find(info(panel), "tagField")
+        fieldItem.forceActiveFocus(Qt.TabFocusReason)
+        fieldItem.text = "night"
+        select(panel, [row("img_pier")])
+        answer(core, nextCall(core, "asset.get"), Shapes.tool(Shapes.assetGetResult("sketchbook", "img_pier")))
+        tryVerify(() => panel.canWrite, 2000)
+        compare(fieldItem.text, "", "the text goes with the asset it was typed for")
+        fieldItem.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        wait(50)
+        compare(open(core, "asset.mark").length, 0, "Return sends nothing")
+        // Several: the text goes when the set of selected refs changes.
+        select(panel, [row("img_a"), row("img_b")])
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 2, 2000)
+        const sf = find(panel.severalView, "tagField")
+        sf.forceActiveFocus(Qt.TabFocusReason)
+        sf.text = "night"
+        select(panel, [row("img_c"), row("img_d")])
+        tryVerify(() => panel.shared && panel.shared.count === 2 && panel.selection.refs[0] === ref("img_c"), 2000)
+        compare(sf.text, "")
+        sf.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        wait(50)
+        compare(open(core, "asset.mark").length, 0, "Return sends nothing")
+    }
+
+    function test_no_pass_while_hidden() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        select(panel, [row("img_a", {rating: 1}), row("img_b", {rating: 1})])
+        tryVerify(() => panel.shared && panel.shared.count === 2, 2000)
+        wait(50)
+        const before = panel.passCount
+        panel.visible = false
+        select(panel, [row("img_c", {rating: 3}), row("img_d", {rating: 3}), row("img_e", {rating: 3})])
+        select(panel, [row("img_c", {rating: 4}), row("img_d", {rating: 4})])
+        wait(100)
+        compare(panel.passCount, before, "no pass while the panel is hidden")
+        panel.visible = true
+        tryVerify(() => panel.passCount > before, 2000, "one pass when it is shown again")
+        wait(50)
+        compare(panel.passCount, before + 1)
+        compare(panel.shared.count, 2)
+        compare(panel.shared.rating.value, 4, "the selection as it is now")
+        // Hidden and shown again with nothing changed: no pass.
+        panel.visible = false
+        panel.visible = true
+        wait(100)
+        compare(panel.passCount, before + 1)
+    }
+
+    // True when `item` lies inside the window and inside the viewport of the Flickable holding it.
+    function inViewport(item) {
+        const w = item.mapToItem(null, 0, 0)
+        if (w.y < -0.5 || w.y + item.height > item.Window.height + 0.5)
+            return false
+        for (let p = item.parent; p; p = p.parent) {
+            if (p.contentItem !== undefined && p.contentY !== undefined && p.flickableDirection !== undefined) {
+                const y = item.mapToItem(p, 0, 0).y
+                return y >= -0.5 && y + item.height <= p.height + 0.5
+            }
+        }
+        return true
+    }
+
+    // Tab from the item before `last` reaches it, inside the viewport; then Home goes to the top
+    // and Page Down moves down.
+    function checkScrolls(flick, before, last, where) {
+        before.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Tab)
+        verify(last.activeFocus, where + ": Tab reaches the last control")
+        verify(inViewport(last), where + ": the focused control is in view")
+        verify(flick.contentY > 0, where + ": the view scrolled to it")
+        keyClick(Qt.Key_Home)
+        compare(flick.contentY, 0, where + ": Home goes to the top")
+        keyClick(Qt.Key_PageDown)
+        verify(flick.contentY > 0, where + ": Page Down moves down")
+        const down = flick.contentY
+        keyClick(Qt.Key_End)
+        verify(flick.contentY >= down, where + ": End goes to the bottom")
+        keyClick(Qt.Key_PageUp)
+        verify(flick.contentY < flick.contentHeight - flick.height, where + ": Page Up moves up")
+    }
+
+    function test_views_scroll_for_the_keyboard() { // spec: APP-145, APP-156; Review Focus 2
+        const core = makeCore()
+        const host = makePanel(core)
+        const log = []
+        for (let i = 0; i < 50; ++i)
+            log.push({from: i % 2 === 0 ? "draft" : "approved", to: i % 2 === 0 ? "approved" : "draft", by: "user",
+                      utc: "2026-11-01T09:05:00Z"})
+        const uses = []
+        for (let i = 0; i < 40; ++i)
+            uses.push({ref: "img_r" + String(i).padStart(2, "0") + "@1.0.0", role: "reference"})
+        const panel = showAsset(host, "img_dock", dockResult({status_log: log, uses: uses}))
+        // The Info tab: the status log's last link, by Tab.
+        const info1 = info(panel)
+        tryVerify(() => info1.contentHeight > info1.height * 2, 2000, "the Info tab is taller than its view")
+        const links = visibleAll(info1, "statusLink")
+        compare(links.length, 100)
+        checkScrolls(info1, links[98], links[99], "Info")
+        // The Links tab.
+        panel.showTab("links")
+        const linksTab = panel.tabPage("links")
+        tryVerify(() => linksTab.contentHeight > linksTab.height * 2, 2000, "the Links tab is taller than its view")
+        const useLinks = visibleAll(linksTab, "useEntry").map(u => u.link)
+        compare(useLinks.length, 40)
+        checkScrolls(linksTab, useLinks[38], useLinks[39], "Links")
+        // Plain text with no control in its view: Page Down from the tab row scrolls the tab shown.
+        // (Home and End are the tab row's own keys.)
+        linksTab.contentY = 0
+        find(panel.assetView, "inspectorTabs").itemAt(1).forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_PageDown)
+        verify(linksTab.contentY > 0, "Page Down on the tab row scrolls the tab shown")
+        compare(panel.tabPage("links").visible, true, "the Links tab is still shown")
+        // Several selected, with many tags on all: the last shared link.
+        const tags = []
+        for (let i = 0; i < 200; ++i)
+            tags.push("tag" + String(i).padStart(3, "0"))
+        select(panel, [row("img_a", {tags: tags}), row("img_b", {tags: tags})])
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 2, 2000)
+        const view = panel.severalView
+        const flick = find(view, "severalScroll")
+        tryVerify(() => flick.contentHeight > flick.height, 2000, "the several view is taller than its view")
+        checkScrolls(flick, find(view, "shared_project").link, find(view, "shared_type").link, "several")
+        // An Inbox item with much metadata: Dismiss, below it.
+        const metadata = {untrusted: true}
+        for (let i = 0; i < 60; ++i)
+            metadata["key_" + String(i).padStart(2, "0")] = "value " + i
+        select(panel, [Shapes.inboxListRow(Shapes.inboxEntry("in_00112233aabbccdd", "a.png", {metadata: metadata}))],
+               {source: "inbox"})
+        tryVerify(() => panel.inboxView !== null, 2000)
+        const inbox = panel.inboxView
+        const inboxFlick = find(inbox, "inboxScroll")
+        tryVerify(() => inboxFlick.contentHeight > inboxFlick.height, 2000, "the Inbox view is taller than its view")
+        checkScrolls(inboxFlick, find(inbox, "keepButton"), find(inbox, "dismissButton"), "Inbox")
     }
 
     function test_links_select_the_asset() { // spec: APP-148
@@ -1372,6 +1656,27 @@ TestCase {
         verify(find(view, "keepButton").enabled && find(view, "dismissButton").enabled, "the buttons stay on")
     }
 
+    function test_inbox_view_shows_the_active_row() { // spec: APP-145, CORE-179; P4c-R29
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        const rows = [Shapes.inboxListRow(Shapes.inboxEntry("in_0000000000000001", "first.png")),
+                      Shapes.inboxListRow(Shapes.inboxEntry("in_0000000000000002", "second.png")),
+                      Shapes.inboxListRow(Shapes.inboxEntry("in_0000000000000003", "third.png"))]
+        // Three Inbox rows selected, the second active.
+        select(panel, rows, {source: "inbox", active: rows[1].ref})
+        compare(panel.mode, "inbox")
+        tryVerify(() => panel.inboxView !== null, 2000)
+        const view = panel.inboxView
+        compare(panel.inboxRow.ref, "in_0000000000000002")
+        compare(find(view, "inboxName").text, "second.png")
+        clickItem(find(view, "keepButton"))
+        compare(lastShellCall(panel), {id: "browser", method: "keepInboxItem",
+                                       arg: {import_id: "in_0000000000000002"}, focus: true})
+        clickItem(find(view, "dismissButton"))
+        compare(nextCall(core, "inbox.dismiss").args, {import_ids: ["in_0000000000000002"]})
+    }
+
     function test_inbox_metadata_keys_in_sentence_case() { // spec: APP-145, ARCH-060; P4c-R29
         const core = makeCore()
         const host = makePanel(core)
@@ -1411,6 +1716,9 @@ TestCase {
         compare(chips.length, 2)
         verify(!find(panel.assetView, "inspectorTryAgain").visible, "no Try again for a gone asset")
         compare(panel.canWrite, false)
+        // edit() itself sends nothing while writes are off.
+        verify(!panel.edit("rating", {rating: 2}), "edit() refuses")
+        compare(open(core, "asset.mark").length, 0, "edit() sends nothing while gone")
         // No write by the keyboard either; the chip's link still works.
         chips[0].forceActiveFocus(Qt.TabFocusReason)
         keyClick(Qt.Key_Delete)
@@ -1558,6 +1866,8 @@ TestCase {
             verify(a.role !== 0, where + ": a role for " + walk.describe(item, a))
             if (roles[item.objectName] !== undefined)
                 compare(a.role, roles[item.objectName], where + ": the role of " + item.objectName)
+            item.forceActiveFocus(Qt.TabFocusReason)
+            verify(inViewport(item), where + ": in view when focused: " + walk.describe(item, a))
         }
         let last = -1
         for (const item of order) {
@@ -1574,9 +1884,14 @@ TestCase {
         const host = makePanel(core)
         // Nothing selected.
         compare(walk.report(host.panel), [])
+        // A status log longer than the view: each control focused must come into view.
+        const log = []
+        for (let i = 0; i < 20; ++i)
+            log.push({from: "draft", to: "approved", by: "user", utc: "2026-11-01T09:05:00Z"})
         const panel = showAsset(host, "img_dock", dockResult({uses: [{ref: "img_rock@1.0.0", role: "reference",
                                                                        resolved: Shapes.resolvedSealed("sketchbook", "img_rock", "1.0.0")}],
-                                                              used_by: [{ref: "sketchbook/img_port", kind: "input"}]}))
+                                                              used_by: [{ref: "sketchbook/img_port", kind: "input"}],
+                                                              status_log: log}))
         compare(walk.report(panel), [])
         // The Info tab: the tab row, then the tags, the stars and their link, the dots and their link,
         // the preset switch, the field links and the status log's links, in that order.

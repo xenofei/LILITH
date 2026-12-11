@@ -10,11 +10,16 @@
 // edit of more than 8 assets is out, "Changing N assets…" shows where its failure line will.
 // The tags every selected asset has are chips (Delete removes the tag from all); "‹mixed›" follows
 // when some have others. The tag field adds a tag to all: Return adds and keeps the field, Escape
-// clears the text first and leaves the field second.
+// clears the text first and leaves the field (for the stars) second. Text typed and not added goes
+// when the set of selected refs changes: it was typed for the ones before.
+//
+// The keyboard (APP-156): a control that takes it comes into view, and Page Up, Page Down, Home and
+// End scroll the view when the focused control doesn't use them (InspectorScroll).
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
+import "InspectorScroll.js" as Scroll
 
 FocusScope {
     id: view
@@ -98,7 +103,25 @@ FocusScope {
             field.text = ""
     }
 
+    Connections {
+        target: view.panel
+        function onSelectionGenerationChanged() {
+            tagField.text = ""
+        }
+    }
+
+    Keys.onPressed: event => Scroll.key(scroll, event)
+
+    Connections {
+        target: view.Window.window
+        function onActiveFocusItemChanged() {
+            Scroll.reveal(scroll, column, view.Window.window.activeFocusItem)
+        }
+    }
+
     Flickable {
+        id: scroll
+        objectName: "severalScroll"
         anchors.fill: parent
         anchors.margins: Theme.spacing
         contentWidth: width
@@ -233,7 +256,7 @@ FocusScope {
                         if (tagField.text !== "")
                             tagField.text = ""
                         else
-                            view.forceActiveFocus(Qt.OtherFocusReason)
+                            stars.forceActiveFocus(Qt.TabFocusReason)
                         event.accepted = true
                     }
                 }
@@ -243,6 +266,7 @@ FocusScope {
                 spacing: Theme.spacing
 
                 LStars {
+                    id: stars
                     objectName: "ratingStars"
                     // -1 while mixed: no star shows, and any rating chosen (0 included) is sent.
                     value: view.ratingMixed ? -1 : view.rating

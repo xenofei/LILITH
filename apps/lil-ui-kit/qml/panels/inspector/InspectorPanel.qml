@@ -30,7 +30,9 @@
 // "Applies to N selected", and to `Selection.active` only when it reads "Applies to the active
 // item"; with one asset in the grid, to that asset. `edit(field, args)` sends one `asset.mark` per
 // asset (the tool takes one), in `Selection.refs` order, at most `editsAtOnce` (8) unanswered at a
-// time; another edit of the same field waits for the batch out. A batch that ends well shows nothing
+// time; another edit of the same field waits for the batch out. The cap and the queue are per field
+// (rating, label, tags): batches of different fields run side by side, so up to 24 calls can be
+// unanswered at once. A batch that ends well shows nothing
 // more; one with failures sets `editError`: how many of how many failed and the first failure's
 // words from the core, but only while `selectionGeneration` is the one the edit was made under (it
 // rises when the selected refs, the asset shown or the mode change, and clears the line). The
@@ -44,6 +46,20 @@
 // `selectionChanged`. While a batch of more than `editsAtOnce` targets is out, `editProgress` reads
 // "Changing N assets…" (set when it starts, cleared when it ends, not per answer), under the same
 // selection-generation rule as the failure line.
+//
+// An edit reaches only the workspace and the connection it was made in (a call names only
+// `{project, asset_id}`). Each batch is stamped with the workspace's id and the connection's
+// session (`_session`, which rises each time the connection leaves "ready"). When the connection
+// leaves "ready", or the workspace's id changes, every batch out stops sending (its targets not yet
+// sent are dropped; it ends when its calls out settle) and every batch waiting is dropped; nothing is
+// sent unless the connection is "ready" on the batch's workspace and session. The line then says how
+// many changes weren't sent and why. That line isn't under the generation rule (a workspace change
+// clears the selection, and the user must still be told): it stays until the next edit. A dropped
+// batch's answers merge nothing into another workspace's records, and its failures show no line of
+// their own.
+//
+// The several view's values are worked out only while the panel is visible; a selection changed
+// while it is hidden is worked out once when it is visible again.
 //
 // Known limit: with several selected, the shared values come from `Selection.rows`, the rows as the
 // browser listed them when it last wrote the selection, and the panel's own confirmed edits. No
@@ -71,6 +87,7 @@ import QtQuick
 import Lilith.Core
 import Lilith.UiKit
 import "../hardware/HardwareFormat.js" as Format
+import "InspectorScroll.js" as Scroll
 
 FocusScope {
     id: root
@@ -104,7 +121,7 @@ FocusScope {
     // Rises whenever the set of selected refs, the asset shown or the mode changes. An edit is
     // stamped with it: its failure line shows only while it is unchanged.
     readonly property int selectionGeneration: _gen
-    // The last batch's failures in words, or "".
+    // The last batch's failures in words, or how many changes weren't sent and why, or "".
     property string editError
     // While a batch of more than `editsAtOnce` targets is out: "Changing N assets…" (the one started
     // last), else "". Set when the batch starts and cleared when it ends, not per answer; like
@@ -194,6 +211,14 @@ FocusScope {
     // The batches of more than `editsAtOnce` targets out, in the order they started.
     property var _longJobs: []
     property string _progress
+    // Rises each time the connection leaves "ready": a batch made before it sends nothing more.
+    property int _session: 0
+    // The changes not sent since the last edit, and whether `editError` says so (then it stays
+    // through a generation rise).
+    property int _unsent: 0
+    property bool _unsentShown: false
+    // A shared pass was skipped while the panel was hidden.
+    property bool _passOwed: false
     // Each view, made once it is first needed.
     property bool _assetMade: false
     property bool _severalMade: false
@@ -417,7 +442,8 @@ FocusScope {
                 || (mode === "inbox" && (!_inboxRow || !inbox || _inboxRow.ref !== inbox.ref))) {
             _refsKey = refsKey
             _gen += 1
-            editError = ""
+            if (!_unsentShown)
+                editError = ""
             _progress = ""
         }
         _show(mode, ref, inbox)
@@ -473,6 +499,11 @@ FocusScope {
     // The several view's values are worked out once the panel is shown, not before.
     onShownChanged: {
         if (shown && _mode === "several")
+            Qt.callLater(root._pass)
+    }
+    // Nor while the panel is hidden: one pass when it is visible again, if one was skipped.
+    onVisibleChanged: {
+        if (visible && _passOwed)
             Qt.callLater(root._pass)
     }
 
@@ -536,6 +567,11 @@ FocusScope {
     function _pass() {
         if (!shown || _mode !== "several" || !selection)
             return
+        if (!visible) {
+            _passOwed = true
+            return
+        }
+        _passOwed = false
         _shared = computeShared(selection.rows || [], _confirmed)
         _passCount += 1
     }
@@ -568,8 +604,10 @@ FocusScope {
         if (targets.length === 0)
             return false
         editError = ""
-        const job = {field: field, args: args, targets: targets, next: 0, out: 0, done: 0, failed: 0, firstError: "",
-                     gen: _gen, confirmed: {}}
+        _unsent = 0
+        _unsentShown = false
+        const job = {field: field, args: args, targets: targets, next: 0, out: 0, failed: 0, firstError: "",
+                     gen: _gen, confirmed: {}, workspace: _workspaceId(), session: _session, dropped: false}
         if (_running[field]) {
             const queue = _waiting[field] || []
             queue.push(job)
@@ -594,7 +632,72 @@ FocusScope {
         return "Changing " + job.targets.length + " assets…"
     }
 
+    // The id of the workspace open now, or "".
+    function _workspaceId() {
+        return core && core.workspace ? String(core.workspace.id || "") : ""
+    }
+
+    // True while `job` may send: the connection is ready, on the job's workspace and session.
+    function _canSend(job) {
+        return connected && job.session === _session && job.workspace === _workspaceId()
+    }
+
+    // Stops every batch that `stale(job)` names: a running one sends no more (it ends when its calls
+    // out settle), a waiting one is dropped; the line says how many changes weren't sent, `why`.
+    function _drop(stale, why) {
+        let n = 0
+        for (const field in _waiting) {
+            const queue = _waiting[field] || []
+            const keep = []
+            for (const job of queue) {
+                if (stale(job))
+                    n += job.targets.length
+                else
+                    keep.push(job)
+            }
+            _waiting[field] = keep
+        }
+        const ended = []
+        for (const field in _running) {
+            const job = _running[field]
+            if (!job || !stale(job))
+                continue
+            job.dropped = true
+            n += job.targets.length - job.next
+            job.next = job.targets.length
+            if (job.out === 0)
+                ended.push(job)
+        }
+        if (n > 0) {
+            _unsent += n
+            _unsentShown = true
+            editError = (_unsent === 1 ? "1 change wasn't sent: " : _unsent + " changes weren't sent: ") + why + "."
+        }
+        for (const job of ended)
+            _finish(job)
+    }
+
+    Connections {
+        target: root.core
+        ignoreUnknownSignals: true
+        function onConnectionChanged() {
+            if (root.core.connection !== "ready") {
+                root._session += 1
+                root._drop(job => job.session !== root._session, "the connection was lost")
+            }
+        }
+        function onWorkspaceChanged() {
+            const id = root._workspaceId()
+            root._drop(job => job.workspace !== id, "the workspace changed")
+        }
+    }
+
     function _pump(job) {
+        if (!_canSend(job) && job.next < job.targets.length) {
+            // Not on the connection or workspace it was made for: nothing more goes.
+            _drop(j => j === job, _workspaceId() !== job.workspace ? "the workspace changed" : "the connection was lost")
+            return
+        }
         while (job.out < editsAtOnce && job.next < job.targets.length) {
             const t = job.targets[job.next++]
             job.out += 1
@@ -613,7 +716,6 @@ FocusScope {
 
     function _settle(job, ref, structured, error) {
         job.out -= 1
-        job.done += 1
         if (error) {
             job.failed += 1
             if (job.firstError === "")
@@ -627,7 +729,8 @@ FocusScope {
                                : f === "label" ? (typeof structured.label === "string" ? structured.label : "")
                                : Array.isArray(structured.tags) ? structured.tags : []
         }
-        if (job.done >= job.targets.length)
+        // It ends when nothing is out and nothing is left to send (targets dropped included).
+        if (job.out === 0 && job.next >= job.targets.length)
             _finish(job)
         else
             _pump(job)
@@ -637,8 +740,9 @@ FocusScope {
         // The confirmed field, for the refs still selected (or the asset still shown), at once, into
         // each ref's record; the record's other fields stay. Under the generation the edit was made
         // in, the selection is the one the batch was made for: no lookup. Otherwise one of the refs
-        // selected now (a plain object: a Set of thousands is slow to build and to ask).
-        const got = Object.keys(job.confirmed)
+        // selected now (a plain object: a Set of thousands is slow to build and to ask). Nothing of
+        // a batch made in another workspace.
+        const got = job.workspace === _workspaceId() ? Object.keys(job.confirmed) : []
         if (got.length > 0) {
             let now = null
             if (job.gen !== _gen) {
@@ -672,8 +776,9 @@ FocusScope {
             const live = _longJobs.filter(j => j.gen === _gen)
             _progress = live.length > 0 ? _progressText(live[live.length - 1]) : ""
         }
-        // A failure line belongs to the selection the edit was made for.
-        if (job.failed > 0 && job.gen === _gen) {
+        // A failure line belongs to the selection the edit was made for; a dropped batch's line is
+        // the one that says what wasn't sent.
+        if (job.failed > 0 && job.gen === _gen && !job.dropped) {
             const words = shownText(job.firstError, 300)
             editError = job.targets.length === 1 ? "The change failed: " + words
                       : job.failed + " of " + job.targets.length + " changes failed: " + words
@@ -740,7 +845,28 @@ FocusScope {
         sourceComponent: inboxComponent
     }
 
+    // With nothing selected, the line that says what wasn't sent (the selection may have been
+    // cleared by the change that dropped it).
     Text {
+        objectName: "editError"
+        visible: root._mode === "none" && text !== ""
+        anchors.top: nothingSelected.bottom
+        anchors.topMargin: Theme.spacing / 2
+        x: Theme.spacing
+        width: Math.max(0, root.width - 2 * Theme.spacing)
+        text: root.editError
+        textFormat: Text.PlainText
+        color: Theme.warning
+        font.pixelSize: Theme.fontSize
+        wrapMode: Text.Wrap
+        maximumLineCount: 3
+        elide: Text.ElideRight
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+    }
+
+    Text {
+        id: nothingSelected
         objectName: "nothingSelected"
         visible: root._mode === "none"
         x: Theme.spacing
@@ -792,6 +918,11 @@ FocusScope {
                 if (tab)
                     tab.forceActiveFocus(Qt.TabFocusReason)
             }
+
+            // Page Up, Page Down, Home and End that the focused item doesn't use scroll the tab
+            // shown: from a tab's own controls, and from the tab row (which keeps Home and End for
+            // itself), so a tab with no control in it can be read too.
+            Keys.onPressed: event => Scroll.key(view.page(root._tabKey), event)
 
             InspectorHeader {
                 id: header
