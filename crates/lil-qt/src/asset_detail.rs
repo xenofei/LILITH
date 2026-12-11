@@ -103,8 +103,10 @@ pub const NOTE_ROLES: [&str; 12] = [
 ];
 /// `timeline`'s roles, newest first.
 pub const TIMELINE_ROLES: [&str; 4] = ["from", "to", "by", "utc"];
-/// `uses`' roles.
-pub const USE_ROLES: [&str; 3] = ["ref", "role", "state"];
+/// `uses`' roles. `resolved_ref` is `<project>/<asset_id>` where the input resolves now (through
+/// renames), or `""` when it doesn't resolve to an asset (a library or style input, one that
+/// doesn't resolve, an Inbox item or an outside file).
+pub const USE_ROLES: [&str; 4] = ["ref", "role", "state", "resolved_ref"];
 /// `usedBy`'s roles.
 pub const USED_BY_ROLES: [&str; 2] = ["ref", "kind"];
 /// `files`' roles.
@@ -1055,7 +1057,8 @@ impl Detail {
     }
 
     /// The inputs: `broken` when one doesn't resolve, `stale` when it is the input that made
-    /// the asset stale (the newest status-log entry to `stale` names it), else `ok`.
+    /// the asset stale (the newest status-log entry to `stale` names it), else `ok`; and where
+    /// it resolves now, `<project>/<asset_id>` from `resolved` (`""` without both).
     pub fn use_rows(&self) -> Rows {
         let stale_by = (self.summary.get("status").and_then(Value::as_str) == Some("stale"))
             .then(|| {
@@ -1080,10 +1083,18 @@ impl Detail {
             } else {
                 "ok"
             };
+            let resolved_ref = u
+                .get("resolved")
+                .filter(|v| v.is_object())
+                .map(|v| (text(v, "project"), text(v, "asset_id")))
+                .filter(|(p, a)| !p.is_empty() && !a.is_empty())
+                .map(|(p, a)| format!("{p}/{a}"))
+                .unwrap_or_default();
             let values = vec![
                 Value::from(r.as_str()),
                 Value::from(text(u, "role")),
                 Value::from(state),
+                Value::from(resolved_ref),
             ];
             (r, values)
         }))
@@ -1811,6 +1822,51 @@ mod tests {
         );
     }
 
+    #[test] // spec: APP-148
+    fn a_use_row_names_where_its_input_resolves_now() {
+        let mut result = get(json!({}));
+        result["uses"] = json!([
+            // Renamed: written as img_old, resolved through the redirect to harbor/img_new.
+            {"ref": "img_old@1.0.0", "role": "input",
+             "resolved": {"kind": "sealed",
+                          "ref": format!("lil://{WS}/harbor/img_new@1.0.0#sha256={SHA_B}"),
+                          "project": "harbor", "asset_id": "img_new", "version": "1.0.0",
+                          "read_only": true,
+                          "redirected_from": ["sketchbook/img_old", "harbor/img_new"],
+                          "sha256_ok": true}},
+            // A library or style input.
+            {"ref": "style@3", "role": "style", "resolved": null},
+            // One that doesn't resolve.
+            {"ref": "img_gone@1.0.0", "role": "reference", "resolved": null,
+             "error": {"code": "asset.trashed", "message": "in the trash"}},
+            // Resolved to something with no project or asset: an Inbox item, an outside file.
+            {"ref": "inbox:in_0011223344556677", "role": "reference",
+             "resolved": {"kind": "inbox", "file": "inbox/in_0011223344556677/a.png",
+                          "read_only": true, "redirected_from": []}},
+            {"ref": "lil://outside/x.png", "role": "reference",
+             "resolved": {"kind": "outside", "read_only": true, "redirected_from": []}}
+        ]);
+        let d = Detail::from_get(&result);
+        let rows = d.use_rows();
+        let resolved: Vec<&Value> = rows.values.iter().map(|v| &v[3]).collect();
+        assert_eq!(
+            resolved,
+            [
+                &json!("harbor/img_new"),
+                &json!(""),
+                &json!(""),
+                &json!(""),
+                &json!("")
+            ]
+        );
+        // The first three roles are as before.
+        assert_eq!(
+            rows.values[0][..3],
+            [json!("img_old@1.0.0"), json!("input"), json!("ok")]
+        );
+        assert_eq!(rows.values[2][2], json!("broken"));
+    }
+
     #[test] // spec: APP-145, APP-148, CORE-052
     fn the_header_versions_and_links() {
         let mut result = get(json!({"status": "stale"}));
@@ -1857,9 +1913,10 @@ mod tests {
                 vec![
                     json!("sketchbook/img_sea@1.0.0"),
                     json!("reference"),
-                    json!("broken")
+                    json!("broken"),
+                    json!("")
                 ],
-                vec![json!("style@3"), json!("style"), json!("stale")],
+                vec![json!("style@3"), json!("style"), json!("stale"), json!("")],
             ]
         );
         assert_eq!(

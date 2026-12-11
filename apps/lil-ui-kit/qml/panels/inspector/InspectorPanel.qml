@@ -237,8 +237,8 @@ FocusScope {
     // The asset a `uses` entry names, as a ref the browser can show (`lil://<ws>/<project>/<id>`),
     // or "" when it names none of this workspace's assets: a library or style input, text that
     // isn't a link, a ref of another workspace (I6: `<asset_id>@<v>`, `proj:<slug>/<asset_id>@<v>`,
-    // `lil://…`). It is the name as written: an input whose asset was renamed since names the old
-    // name (the `uses` rows carry no `resolved`; known limit).
+    // `lil://…`). It is the name as written; the Links tab follows a renamed input by the row's
+    // `resolved_ref` (where it resolves now) and uses this only for a row without one.
     function useTarget(text) {
         const t = String(text || "")
         const prefix = workspacePrefix()

@@ -3,7 +3,10 @@
 // Uses: each input by its ref as written and its role; one that doesn't resolve is marked
 // "Broken" and is text, one that made the asset stale is marked "Stale". An input that names an asset
 // of this workspace is a link: choosing it asks the Asset browser to show that asset (`showAsset`),
-// and the Inspector follows the selection; a library or style input is text.
+// and the Inspector follows the selection; a library or style input is text. An input whose asset
+// was renamed or moved since is followed to where it is now (the row's `resolved_ref`): the row
+// still shows the name as written, with a quieter "Now: <project>/<asset_id>" under it, and its link
+// opens the asset where it is now.
 // Used by: each asset that uses this one, a link the same way.
 // Files: each file and its state in words.
 //
@@ -44,7 +47,8 @@ Flickable {
             return
         _shownKey = d.loaded && !d.gone && d.error === undefined ? key : ""
         _set("uses", panel.rowsOf(d.uses).map(u => ({ref: String(u.ref || ""), role: String(u.role || ""),
-                                                     state: String(u.state || "ok")})))
+                                                     state: String(u.state || "ok"),
+                                                     resolved: String(u.resolved_ref || "")})))
         _set("usedBy", panel.rowsOf(d.usedBy).map(u => ({ref: String(u.ref || ""), kind: String(u.kind || "")})))
         _set("files", panel.rowsOf(d.files).map(f => ({path: String(f.path || ""), state: String(f.state || "")})))
     }
@@ -93,10 +97,13 @@ Flickable {
         property string detail
         property string target
         property string mark
+        // Where the asset is now, when it isn't the name as written, or "".
+        property string now
         property string linkDescription: "Shows this asset in the Asset browser"
 
         readonly property Item link: target !== "" ? linkItem : null
         readonly property Item markText: markWords
+        readonly property Item nowLine: nowWords
 
         width: column.width
         spacing: 0
@@ -110,7 +117,8 @@ Flickable {
                 visible: entry.target !== ""
                 width: Math.min(implicitWidth, entry.width - (markWords.visible ? markWords.width + parent.spacing : 0))
                 text: entry.words
-                Accessible.name: entry.words + (entry.detail !== "" ? ", " + entry.detail : "")
+                Accessible.name: entry.words + (entry.now !== "" ? ", now " + entry.now : "")
+                                 + (entry.detail !== "" ? ", " + entry.detail : "")
                                  + (markWords.visible ? ", " + markWords.text : "")
                 Accessible.description: entry.linkDescription
                 onClicked: tab.panel.showLinked(entry.target)
@@ -140,6 +148,18 @@ Flickable {
                 font.bold: true
                 Accessible.ignored: true
             }
+        }
+
+        Text {
+            id: nowWords
+            visible: entry.now !== ""
+            width: entry.width
+            text: "Now: " + entry.now
+            textFormat: Text.PlainText
+            color: Theme.textMuted
+            font.pixelSize: Theme.fontSize - 2
+            elide: Text.ElideRight
+            Accessible.ignored: true
         }
 
         Text {
@@ -173,11 +193,17 @@ Flickable {
 
             Entry {
                 required property var modelData
+                // The asset as written, and where it resolves now ("" when it doesn't resolve to one).
+                readonly property string written: tab.panel.useTarget(modelData.ref)
+                readonly property string resolved: modelData.resolved !== ""
+                                                   && tab.panel.workspacePrefix() !== ""
+                                                   ? tab.panel.workspacePrefix() + modelData.resolved : ""
                 objectName: "useEntry"
                 words: tab.panel.shownText(modelData.ref, 300)
                 detail: tab.panel.idWords(modelData.role, 60)
                 mark: modelData.state === "ok" ? "" : modelData.state
-                target: modelData.state === "broken" ? "" : tab.panel.useTarget(modelData.ref)
+                target: modelData.state === "broken" ? "" : resolved !== "" ? resolved : written
+                now: resolved !== "" && resolved !== written ? tab.panel.shownText(modelData.resolved, 200) : ""
             }
         }
 

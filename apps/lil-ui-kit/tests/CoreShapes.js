@@ -459,3 +459,12 @@ function resolvedSealed(project, id, version) {
     return {kind: "sealed", ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version + "#sha256=" + "c".repeat(64),
             project: project, asset_id: id, version: version, read_only: true, redirected_from: []}
 }
+
+// projects::Resolved for a link that followed a rename (projects/resolve.rs resolve_link, through
+// the redirects): the place the asset is now, `redirected_from` the names followed, the asked
+// name first.
+function resolvedRedirected(fromProject, fromId, project, id, version) {
+    return {kind: "sealed", ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version + "#sha256=" + "c".repeat(64),
+            project: project, asset_id: id, version: version, read_only: true,
+            redirected_from: [fromProject + "/" + fromId, project + "/" + id], sha256_ok: true}
+}

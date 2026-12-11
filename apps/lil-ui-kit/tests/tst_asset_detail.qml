@@ -196,7 +196,7 @@ TestCase {
         compare(keys(detail.takes), ["file", "flag", "media_kind", "open", "qa", "rating", "round", "run_id", "take",
                                      "thumb"])
         compare(keys(detail.timeline), ["by", "from", "to", "utc"])
-        compare(keys(detail.uses), ["ref", "role", "state"])
+        compare(keys(detail.uses), ["ref", "resolved_ref", "role", "state"])
         compare(keys(detail.usedBy), ["kind", "ref"])
         compare(keys(detail.files), ["path", "state"])
 

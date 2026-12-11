@@ -812,6 +812,31 @@ TestCase {
         compare(panel.assetRef, ws + "sketchbook/img_port")
     }
 
+    function test_renamed_input_is_followed() { // spec: APP-148
+        const core = makeCore()
+        const host = makePanel(core)
+        const result = dockResult({
+            uses: [{ref: "img_old@1.0.0", role: "input",
+                    resolved: Shapes.resolvedRedirected("sketchbook", "img_old", "harbor", "img_new", "1.0.0")},
+                   {ref: "img_rock@1.0.0", role: "reference"}]})
+        const panel = showAsset(host, "img_dock", result)
+        panel.showTab("links")
+        const uses = visibleAll(panel.tabPage("links"), "useEntry")
+        compare(uses.length, 2)
+        // The name as written, then where the asset is now.
+        compare(uses[0].words, "img_old@1.0.0")
+        verify(uses[0].nowLine.visible, "the Now: line shows")
+        compare(uses[0].nowLine.text, "Now: harbor/img_new")
+        compare(uses[0].nowLine.textFormat, Text.PlainText)
+        verify(String(uses[0].link.Accessible.name).indexOf("harbor/img_new") >= 0, uses[0].link.Accessible.name)
+        clickItem(uses[0].link)
+        compare(lastShellCall(panel), {id: "browser", method: "showAsset", arg: ws + "harbor/img_new", focus: false})
+        // A row without `resolved`: as before.
+        verify(!uses[1].nowLine.visible)
+        clickItem(uses[1].link)
+        compare(lastShellCall(panel), {id: "browser", method: "showAsset", arg: ws + "sketchbook/img_rock", focus: false})
+    }
+
     function test_inbox_item_view() { // spec: APP-145, CORE-179, ARCH-060; P4c-R29
         const core = makeCore()
         const host = makePanel(core)
