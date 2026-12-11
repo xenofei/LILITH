@@ -18,6 +18,9 @@
 // The choice shown and the one sent are one value (`projectIndex`, `typeIndex`), computed from the
 // lists in the same turn a list changes: the boxes follow it, so no turn shows another.
 //
+// Under the title, the item's file name (`itemName`): plain, one line, elided in the middle, whole
+// in its tooltip and its accessible description.
+//
 // Keep is the default (Return in a field), Cancel and Escape close it. Keep is off while `busy`,
 // while a field is wrong, with no project, and while the core isn't ready (requiresCore). The
 // refusal is the core's text as given (the caller passes it through Core.shownText), plain,
@@ -43,6 +46,8 @@ T.Popup {
     property string defaultProject: "sketchbook"
     property string defaultAssetId
     property string defaultType
+    // The file name of the item kept, as shown (the caller passes it through Core.shownText).
+    property string itemName
     // A call is out: Keep waits for it.
     property bool busy: false
     // The core's refusal, shown under the fields, or "".
@@ -59,6 +64,7 @@ T.Popup {
     readonly property alias cancelButton: cancelButton
     readonly property alias errorLine: errorLine
     readonly property alias errorTip: errorTip
+    readonly property alias itemTip: itemTip
 
     // The project and the type chosen: the one chosen by hand while it is listed, else the
     // default when listed, else the first (the type: else "Other…", at `types.length`).
@@ -202,6 +208,36 @@ T.Popup {
             font.bold: true
             Accessible.role: Accessible.Heading
             Accessible.name: text
+        }
+
+        // The item kept.
+        Text {
+            id: itemLine
+            objectName: "saveItemName"
+            width: parent.width
+            visible: text !== ""
+            text: root.itemName
+            textFormat: Text.PlainText
+            elide: Text.ElideMiddle
+            maximumLineCount: 1
+            color: Theme.textMuted
+            font.pixelSize: Theme.fontSize
+            Accessible.role: Accessible.StaticText
+            Accessible.name: "Inbox file"
+            Accessible.description: text
+
+            HoverHandler {
+                id: itemHover
+            }
+
+            QQC.ToolTip {
+                id: itemTip
+                objectName: "saveItemTip"
+                visible: itemHover.hovered && root.itemName !== ""
+                text: root.itemName
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontSize
+            }
         }
 
         Text {

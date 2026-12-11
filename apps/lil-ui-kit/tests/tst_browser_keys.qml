@@ -947,6 +947,28 @@ TestCase {
         compare(panel._queue.length, 0)
     }
 
+    // A workspace switch as the real Core makes it (not ready, then ready with the other
+    // workspace, its workspace signal first): the count of the edits dropped is said again once the
+    // source list has cleared its line for the new workspace.
+    function test_the_dropped_edits_survive_a_real_switch() { // spec: APP-143, CORE-152
+        const core = makeCore()
+        const all = plain(12)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(11, "range")
+        keyClick(Qt.Key_4)
+        compare(open(core, "asset.mark").length, 8)
+        core.applyState({connection: "connecting"})
+        compare(line(panel), "4 edits weren't sent: the core isn't connected.")
+        core.applyState({connection: "ready", workspace: {id: "ws2", path: "D:/art/quay"}})
+        tryCompare(panel.sources, "message", "4 edits weren't sent: the core isn't connected.", 1000,
+                   "said again once the new workspace is shown")
+        wait(20)
+        compare(line(panel), "4 edits weren't sent: the core isn't connected.", "and it stays")
+    }
+
     function test_a_batch_writes_the_selection_once() { // spec: APP-145, APP-143
         const core = makeCore()
         const all = plain(3)

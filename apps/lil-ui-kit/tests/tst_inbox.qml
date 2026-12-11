@@ -350,6 +350,7 @@ TestCase {
         tryVerify(() => panel.keepDialog && panel.keepDialog.opened, 2000, "P opens Save to project")
         const d = panel.keepDialog
         compare(d.title, "Save to project")
+        compare(find(d.contentItem, "saveItemName").text, "ComfyUI_00001_.png", "the item kept is named")
         // The projects read again; the types from one assets.query over every project.
         tryVerify(() => callsOf(core, "projects.list").length === projectReads + 1, 2000, "the projects are read again")
         const typeReads = open(core, "assets.query").filter(c => c.args.facets)
@@ -849,8 +850,9 @@ TestCase {
         core.emit("inbox", "event", Shapes.watchingEvent("on"))
         const late = openWatch(core)[0]
         core.applyState({connection: "reconnecting"})
+        compare(wl.text, "", "nothing shown while not ready")
         verify(core.respond(late.id, Shapes.inboxListPage([], null, {state: "on", folder: "D:\\Late"})), "delivered")
-        compare(wl.text, "The watch couldn't be read.", "the late answer is dropped")
+        compare(wl.text, "", "the late answer is dropped")
         core.applyState({connection: "ready"})
         for (const c of openWatch(core))
             core.respond(c.id, Shapes.inboxListPage([], null, {state: "off"}))
@@ -1001,6 +1003,16 @@ TestCase {
         panel.grid.selectRow(0, "only")
         const d = openKeep(core, panel, w)
         verify(/^[a-z][a-z0-9_]{0,62}$/.test(d.assetId), d.assetId)
+        // The item's file name: plain, one line, elided in the middle, whole in its tooltip.
+        const itemLine = find(d.contentItem, "saveItemName")
+        compare(itemLine.textFormat, Text.PlainText)
+        compare(itemLine.elide, Text.ElideMiddle)
+        compare(itemLine.maximumLineCount, 1)
+        verify(itemLine.text.indexOf("<b>Bold</b>") === 0, itemLine.text.slice(0, 20))
+        verify(itemLine.text.indexOf("\u202E") < 0, "no direction override")
+        verify(itemLine.text.length > 4000, "whole: " + itemLine.text.length)
+        compare(d.itemTip.text, itemLine.text, "whole in the tooltip")
+        compare(itemLine.Accessible.description, itemLine.text, "whole in the accessible description")
         compare(d.projectBox.displayText.indexOf("\u202E"), -1)
         verify(d.projectBox.displayText.indexOf("<i>Sketch</i>") === 0)
         compare(d.projectBox.contentItem.textFormat, Text.PlainText)
@@ -1443,5 +1455,268 @@ TestCase {
         answerOpen(core, w)
         compare(pageReads(core), lists, "the Inbox: no read")
         compare(panel.grid.currentRef, iid(2), "the current tile stays")
+    }
+
+    // ---- fix round 3 ----------------------------------------------------------------------------
+
+    function test_a_keep_answer_is_never_lost() { // spec: APP-010, CORE-179
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "first.png"), entry(2, "second.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 2)
+        const r1 = keptRef("sketchbook", "first", "first.png")
+
+        // Keep, Cancel, P on another item, then the first answer: said, named; the dialog left alone.
+        panel.grid.selectRow(0, "only")
+        let d = openKeep(core, panel, w)
+        mouseClick(d.keepButton)
+        const k1 = open(core, "inbox.keep")[0]
+        mouseClick(d.cancelButton)
+        tryVerify(() => !d.visible, 2000)
+        panel.grid.selectRow(1, "only")
+        d = openKeep(core, panel, w)
+        compare(d.assetId, "second")
+        core.respond(k1.id, Shapes.inboxKept(r1, "first.png"))
+        compare(line(panel), "Kept first.png as " + r1 + ".")
+        verify(d.opened, "the dialog for the other item stays")
+        verify(!d.busy)
+        compare(d.errorText, "")
+
+        // The same with a refusal.
+        mouseClick(d.keepButton)
+        const k2 = open(core, "inbox.keep")[0]
+        mouseClick(d.cancelButton)
+        tryVerify(() => !d.visible, 2000)
+        panel.grid.selectRow(0, "only")
+        d = openKeep(core, panel, w)
+        compare(d.assetId, "first")
+        core.respond(k2.id, Shapes.refusal("store.io", "The disk is full."))
+        compare(line(panel), "second.png wasn't kept: The disk is full.")
+        verify(d.opened)
+        verify(!d.busy)
+        compare(d.errorText, "", "no error from the other keep")
+
+        // Keep, then keepInboxItem for another item while busy, then the first answer fails.
+        mouseClick(d.keepButton)
+        verify(d.busy)
+        const k3 = open(core, "inbox.keep")[0]
+        compare(k3.args.import_id, iid(1))
+        panel.keepInboxItem({import_id: iid(2)}, false)
+        tryVerify(() => d.opened && d.assetId === "second", 2000, "the dialog is for the other item")
+        verify(!d.busy)
+        core.respond(k3.id, Shapes.refusal("store.io", "The disk is full."))
+        compare(line(panel), "first.png wasn't kept: The disk is full.")
+        verify(!d.busy)
+        compare(d.errorText, "")
+        // And an "already kept" answer of an earlier keep.
+        mouseClick(d.keepButton)
+        const k4 = open(core, "inbox.keep")[0]
+        panel.keepInboxItem({import_id: iid(1)}, false)
+        tryVerify(() => d.opened && d.assetId === "first", 2000)
+        core.respond(k4.id, Shapes.inboxAlreadyKept(r1))
+        compare(line(panel), "Already kept as " + r1 + ".")
+        verify(d.opened && !d.busy)
+        d.close()
+    }
+
+    // The way the real Core switches: not ready first, then ready with the other workspace.
+    function switchWorkspace(core, id) {
+        core.applyState({connection: "connecting"})
+        core.applyState({connection: "ready", workspace: {id: id, path: "D:/art/" + id}})
+    }
+
+    function test_the_count_survives_a_real_switch() { // spec: CORE-179, APP-143
+        const core = makeCore()
+        const panel = makePanel(core)
+        const list = []
+        for (let i = 0; i < 1100; ++i)
+            list.push(entry(i + 1, "out_" + i + ".png"))
+        const w = world({list: list})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1100)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(1099, "range")
+        keyClick(Qt.Key_X)
+        compare(open(core, "inbox.dismiss").length, 1)
+        switchWorkspace(core, "ws2")
+        tryCompare(panel.sources, "message", "600 weren't dismissed: the core isn't connected.", 1000,
+                   "said again once the new workspace is shown")
+        wait(20)
+        compare(line(panel), "600 weren't dismissed: the core isn't connected.", "and it stays")
+        // A reconnect to the same workspace afterwards doesn't say it again.
+        panel.sources.message = ""
+        core.applyState({connection: "reconnecting"})
+        core.applyState({connection: "ready"})
+        wait(20)
+        compare(line(panel), "")
+    }
+
+    function test_a_late_answer_after_a_drop_and_a_new_x() { // spec: CORE-179
+        const core = makeCore()
+        const panel = makePanel(core)
+        const list = []
+        for (let i = 0; i < 1100; ++i)
+            list.push(entry(i + 1, "out_" + i + ".png"))
+        const w = world({list: list})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1100)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(1099, "range")
+        keyClick(Qt.Key_X)
+        const old = open(core, "inbox.dismiss")[0]
+        core.applyState({connection: "reconnecting"})
+        core.applyState({connection: "ready"})
+        focusGrid(panel)
+        keyClick(Qt.Key_X)
+        const now = open(core, "inbox.dismiss").filter(c => c.id !== old.id)
+        compare(now.length, 1, "the new X's first call")
+        core.respond(old.id, Shapes.inboxDismissed(old.args.import_ids))
+        compare(open(core, "inbox.dismiss").length, 1, "exactly one call out")
+        compare(open(core, "inbox.dismiss")[0].id, now[0].id)
+    }
+
+    function test_x_while_not_connected_and_with_nothing_selected() { // spec: CORE-179, APP-143
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png"), entry(2, "b.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 2)
+        focusGrid(panel)
+        // Nothing selected: nothing sent, nothing said.
+        panel.grid.setSelection([])
+        compare(panel.grid.selectedRefs(), [])
+        keyClick(Qt.Key_X)
+        compare(callsOf(core, "inbox.dismiss").length, 0)
+        compare(line(panel), "")
+        // Not connected: nothing sent, and said.
+        panel.grid.selectRow(0, "only")
+        core.applyState({connection: "reconnecting"})
+        focusGrid(panel)
+        keyClick(Qt.Key_X)
+        compare(callsOf(core, "inbox.dismiss").length, 0, "nothing sent")
+        compare(line(panel), "Nothing was dismissed: the core isn't connected.")
+    }
+
+    function test_a_dismiss_carries_on() { // spec: CORE-179
+        const core = makeCore()
+        const panel = makePanel(core)
+        const list = []
+        for (let i = 0; i < 1100; ++i)
+            list.push(entry(i + 1, "out_" + i + ".png"))
+        const w = world({list: list})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1100)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(1099, "range")
+        keyClick(Qt.Key_X)
+        let out = open(core, "inbox.dismiss")
+        compare(out.length, 1)
+        // Another source: the next call goes all the same.
+        panel.chooseSource("project:sketchbook")
+        core.respond(out[0].id, Shapes.inboxDismissed(out[0].args.import_ids))
+        out = open(core, "inbox.dismiss")
+        compare(out.length, 1, "the second call, from another source")
+        // The panel hidden: the last one goes too.
+        panel.visible = false
+        core.respond(out[0].id, Shapes.inboxDismissed(out[0].args.import_ids))
+        out = open(core, "inbox.dismiss")
+        compare(out.length, 1, "the third call, hidden")
+        compare(out[0].args.import_ids.length, 100)
+        core.respond(out[0].id, Shapes.inboxDismissed(out[0].args.import_ids))
+        compare(callsOf(core, "inbox.dismiss").length, 3)
+        verify(!panel.dismissing)
+        panel.visible = true
+    }
+
+    function test_x_reads_no_whole_row() { // spec: CORE-179
+        const core = makeCore()
+        const panel = makePanel(core)
+        const list = []
+        for (let i = 0; i < 300; ++i)
+            list.push(entry(i + 1, "out_" + i + ".png", i === 5 ? {state: "kept", kept_as: "x"} : {}))
+        const w = world({list: list, any: true})
+        start(core, panel, w)
+        showInbox(core, panel, w, 300)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(299, "range")
+        // A reload (an event) forgets the grid's row maps.
+        wait(1100)
+        const pages = pageReads(core)
+        core.emit("inbox", "event", Shapes.inboxEvent("new", iid(999)))
+        tryVerify(() => {
+            answerOpen(core, w)
+            return pageReads(core) > pages && panel.assets.loaded
+        }, 4000, "read again")
+        tryVerify(() => Object.keys(panel.grid._maps).length === 0, 2000, "the maps are cold")
+        keyClick(Qt.Key_X)
+        const sent = open(core, "inbox.dismiss")[0].args.import_ids
+        compare(sent.length, 299, "the new ones")
+        verify(sent.indexOf(iid(6)) < 0, "not the kept one")
+        compare(Object.keys(panel.grid._maps).length, 0, "no whole row read")
+    }
+
+    function test_the_watch_line_is_empty_while_not_ready() { // spec: CORE-179, APP-156
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1)
+        answerOpen(core, w)
+        const wl = panel.watchLine
+        tryVerify(() => wl.text === "Watching " + folder, 2000)
+        core.applyState({connection: "reconnecting"})
+        compare(wl.text, "", "nothing while not ready")
+        compare(wl.tip, "")
+        const reads = watchReads(core)
+        core.applyState({connection: "ready"})
+        compare(watchReads(core), reads + 1, "read again when ready")
+        answerOpen(core, w)
+        compare(wl.text, "Watching " + folder)
+    }
+
+    function test_quick_look_on_the_inbox_writes_nothing() { // spec: APP-143, CORE-179
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png"), entry(2, "b.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 2)
+        focusGrid(panel)
+        panel.grid.selectRow(1, "only")
+        const before = core.calls.length
+        keyPress(Qt.Key_Space)
+        verify(panel.quickLook.open, "quick look shows while Space is held")
+        compare(panel.quickLookRef, iid(2))
+        wait(50)
+        answerOpen(core, w)
+        keyRelease(Qt.Key_Space)
+        verify(!panel.quickLook.open)
+        const reads = /^(inbox\.list|projects\.list|collections\.list|assets\.query|asset\.get|app\/thumbs\.request)$/
+        compare(core.calls.slice(before).filter(c => !reads.test(c.name)).map(c => c.name), [], "no write")
+    }
+
+    function test_a_document_defaults_to_its_type() { // spec: APP-010
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "notes.lildoc", {media_kind: "document"}),
+                                entry(2, "readme.txt", {media_kind: "text"})]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 2)
+        panel.grid.selectRow(0, "only")
+        let d = openKeep(core, panel, w)
+        tryVerify(() => d.chosenType === "document", 2000, "a document's type")
+        verify(d.types.indexOf("document") >= 0)
+        d.close()
+        tryVerify(() => !d.visible, 2000)
+        // Text has no type of its own: the first listed.
+        panel.grid.selectRow(1, "only")
+        d = openKeep(core, panel, w)
+        compare(d.chosenType, d.types[0])
+        verify(d.types.indexOf("text") < 0)
+        d.close()
     }
 }

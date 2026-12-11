@@ -6,7 +6,7 @@
 // holds the panel's one `inbox` subscription). A one-entry answer is read here.
 //
 // Words: `on` "Watching <folder>", `seeding` "Starting…", `off` "Not watching: ComfyUI isn't set
-// up". Before the first answer the line is empty; a failed read says so, with the core's text in
+// up". Before the first answer, and while the connection isn't ready, the line is empty; a failed read says so, with the core's text in
 // its tooltip. An answer for an older workspace or connection is dropped: each read carries the
 // serial of the workspace and connection it was asked under. The folder is plain text (through
 // Core.shownText), elided in the middle, whole in the tooltip and the accessible description.
@@ -82,10 +82,16 @@ Item {
     Connections {
         target: root.core
         ignoreUnknownSignals: true
+        // Not ready: the line shows nothing (its last words may no longer hold); ready: read again.
         function onConnectionChanged() {
             ++root._serial
-            if (root.core.connection === "ready")
+            if (root.core.connection === "ready") {
                 root.reread()
+            } else {
+                root.watchState = ""
+                root.folder = ""
+                root.failure = ""
+            }
         }
         function onWorkspaceChanged() {
             if (root._workspaceId() === root._workspace)

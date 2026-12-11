@@ -747,8 +747,9 @@ ScopeKeys {
     // mark every selected asset, asset-level, one call each. B adds the selection to the quick
     // collection, or takes it out when all of it is in (one `collection.save`; a moved asset is in
     // it under where it is now, and the save's answer is held at once, before the event's read).
-    // E, C and N open Review on the current asset; G does nothing here. On the Inbox none of them
-    // does anything.
+    // E, C and N open Review on the current asset; G does nothing here. On the Inbox X and P (and
+    // Shift+X, Shift+P) dismiss the selection and keep the current item instead (see "the Inbox"
+    // below), and none of the others does anything.
     //
     // The per-asset calls (marks, and the menu's deprecate) go through one queue, in order, at
     // most `editsAtOnce` unanswered at a time; an edit made meanwhile waits behind them. One asset
@@ -796,6 +797,8 @@ ScopeKeys {
     // replaces one still to come.
     property bool _sayAfter: false
     function _say(text) {
+        if (_lostWorkspace !== null)
+            _lostLine = text
         if (_sayAfter) {
             sayLater.text = text
             sayLater.restart()
@@ -803,6 +806,19 @@ ScopeKeys {
         }
         sayLater.stop()
         sourceList.message = text
+    }
+
+    // A drop on a lost connection (edits not sent, a dismiss's rest): the real Core switches
+    // workspaces by dropping the connection first, so the count is said then, and the source list
+    // clears its line when the other workspace comes. `_lostWorkspace` is the workspace of the
+    // drop (null: none to keep), `_lostLine` the line said since; a workspace change to another
+    // one says it again after the change's handlers. The next `ready` forgets it.
+    property var _lostWorkspace: null
+    property string _lostLine
+
+    function _keepLost() {
+        if (_lostWorkspace === null)
+            _lostWorkspace = sourceList.workspaceId()
     }
 
     // A Timer of the panel's, so nothing fires into a destroyed panel.
@@ -1157,6 +1173,8 @@ ScopeKeys {
         for (const e of lost)
             ++e.batch.unsent
         const n = lost.length
+        if (!after)
+            _keepLost()
         _sayAfter = !!after
         _say((n === 1 ? "1 edit wasn't sent: " : n + " edits weren't sent: ") + why + ".")
         for (const e of lost)
@@ -1173,9 +1191,16 @@ ScopeKeys {
                 root._drop("the core isn't connected")
                 root._closeKeep()
                 root._dropDismiss("the core isn't connected", false)
+            } else {
+                root._lostWorkspace = null
             }
         }
         function onWorkspaceChanged() {
+            if (root._lostWorkspace !== null && sourceList.workspaceId() !== root._lostWorkspace) {
+                root._sayAfter = true
+                root._say(root._lostLine)
+                root._sayAfter = false
+            }
             if (sourceList.workspaceId() !== root._menuWorkspace)
                 root._closeMenu()
             if (root._queue.length + root._trashQueue.length > 0 && sourceList.workspaceId() !== root._queueWorkspace)
@@ -1233,6 +1258,10 @@ ScopeKeys {
     property string _keepId
     property string _keepWorkspace
     property int _keepSerial: 0
+    // Moved by a workspace, connection or source change only: a keep sent before is dropped.
+    property int _keptSerial: 0
+    // The file name of the Inbox item the dialog is for.
+    property string _keepName
     property var _typesCall: null
 
     function keepCurrent() {
@@ -1273,14 +1302,16 @@ ScopeKeys {
         _openKeep(m)
     }
 
-    // The asset type the core gives a file of this media kind (lil-core interchange/handlers.rs,
-    // "The asset type a file format is"); "" for a kind with none of its own.
+    // The asset type the core gives a file of this media kind (lil-core interchange/handlers.rs
+    // `kind_of_format`, "The asset type a file format is": image, audio, video, model3d and
+    // document); "" for a kind with none of its own (text, archive, font, other).
     function _typeOfKind(kind) {
         switch (kind) {
         case "image": return "image"
         case "audio": return "audio"
         case "video": return "video"
         case "model_3d": return "model3d"
+        case "document": return "document"
         }
         return ""
     }
@@ -1309,12 +1340,14 @@ ScopeKeys {
         if (!_keepDialog)
             _keepDialog = keepComponent.createObject(root, {parent: root.Window.contentItem})
         const d = _keepDialog
-        _closeKeep()
+        _resetKeep()
         // Over the window the panel is in now (a floating dock moves the panel to another).
         d.parent = root.Window.contentItem
         const serial = _keepSerial
         _keepId = String(m.ref)
+        _keepName = String(m.name || "")
         _keepWorkspace = sourceList.workspaceId()
+        d.itemName = Core.shownText(_keepName, 4096)
         const kindType = _typeOfKind(String(m.media_kind || ""))
         d.defaultAssetId = suggestedAssetId(String(m.name || ""))
         d.defaultType = kindType
@@ -1345,40 +1378,58 @@ ScopeKeys {
         d.open()
     }
 
+    // The answer of a keep sent is dropped only when the workspace, the connection or the source
+    // changed since (`_keptSerial`). Otherwise, while the dialog is still the opening it was sent
+    // from and open, the answer goes there; if it was closed or opened for another item since, the
+    // line says the outcome with the item named, and the dialog is left alone.
     function _sendKeep(project, assetId, type) {
-        const serial = _keepSerial
+        const opening = _keepSerial
+        const sent = _keptSerial
+        const name = Core.shownText(_keepName, 200)
         const d = _keepDialog
+        const here = () => opening === root._keepSerial && d.visible
         CoreCall.call(core, "inbox.keep", {import_id: _keepId, project: project, asset_id: assetId, type: type}, {
             owner: root,
             ok: r => {
-                if (serial !== root._keepSerial)
+                if (sent !== root._keptSerial)
                     return
-                d.busy = false
-                d.close()
+                const there = here()
+                if (there) {
+                    d.busy = false
+                    d.close()
+                }
                 const s = (r && r.structured) || {}
                 if (typeof s.kept_as === "string" && s.kept_as !== "") {
                     root._say("Already kept as " + Core.shownText(s.kept_as, 300) + ".")
                 } else {
                     const w = Array.isArray(s.warnings) && s.warnings.length > 0 ? String(s.warnings[0]) : ""
-                    root._say("Kept as " + Core.shownText(String(s.ref || ""), 300) + "."
+                    root._say((there ? "Kept as " : "Kept " + name + " as ") + Core.shownText(String(s.ref || ""), 300) + "."
                               + (w !== "" ? " " + Core.shownText(w, 200) : ""))
                 }
             },
             error: e => {
-                if (serial !== root._keepSerial)
+                if (sent !== root._keptSerial)
                     return
                 const text = Core.shownText(String(e && (e.message || e.code) || "the core didn't answer."), 2000)
-                d.busy = false
-                if (d.visible)
+                if (here()) {
+                    d.busy = false
                     d.errorText = text
-                else
-                    root._say("Not kept: " + text)
+                } else {
+                    root._say(name + " wasn't kept: " + text)
+                }
             }
         })
     }
 
-    // The dialog closes and what it waits for is dropped (another workspace, source or connection).
+    // The dialog closes and what it waits for is dropped, a keep sent included (another workspace,
+    // source or connection).
     function _closeKeep() {
+        ++_keptSerial
+        _resetKeep()
+    }
+
+    // The dialog closes and its opening's reads are dropped (it opens again, or closes).
+    function _resetKeep() {
         ++_keepSerial
         if (_typesCall) {
             _typesCall.cancel()
@@ -1423,12 +1474,8 @@ ScopeKeys {
             _say("Nothing was dismissed: the core isn't connected.")
             return
         }
-        const rows = grid.selectedRows()
-        const ids = []
-        for (let i = 0; i < refs.length; ++i) {
-            if (rows[i] && rows[i].inbox_state === "new")
-                ids.push(refs[i])
-        }
+        // Each row's `inbox_state` alone (role 24, AssetListModel's ROLES), not its whole map.
+        const ids = refs.filter(r => grid.roleAt(grid.rowOf(r), 24) === "new")
         if (ids.length === 0) {
             _say("Only new items can be dismissed.")
             return
@@ -1479,6 +1526,8 @@ ScopeKeys {
         _dismissOut = false
         if (n === 0)
             return
+        if (!after)
+            _keepLost()
         _sayAfter = !!after
         _say((n === 1 ? "1 wasn't" : n + " weren't") + " dismissed: " + why + ".")
         _sayAfter = false
