@@ -398,8 +398,7 @@ FocusScope {
             _scope = "grid"
             _refsCount = 0
         }
-        const refsKey = s && s.refs ? Array.from(s.refs).join("
-") : ""
+        const refsKey = s && s.refs ? Array.from(s.refs).join("\n") : ""
         if (refsKey !== _refsKey || mode !== _mode || (mode === "asset" && keyOf(ref) !== keyOf(_assetRef))
                 || (mode === "inbox" && (!_inboxRow || !inbox || _inboxRow.ref !== inbox.ref))) {
             _refsKey = refsKey
