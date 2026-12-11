@@ -754,6 +754,38 @@ TestCase {
         compare(panel.editProgress, "Changing 10 assets…", "the old batch clears nothing of the new view's")
         answerMarksWhere(core, () => true, ok)
         compare(panel.editProgress, "")
+        // A long batch of an earlier selection, waiting behind another, that starts under the new
+        // selection: no line on the new view.
+        select(panel, rows("img_f", 20))
+        tryVerify(() => panel.shared && panel.shared.count === 20, 2000)
+        seen.length = 0
+        find(view, "ratingStars").rate(4)
+        find(view, "ratingStars").rate(5)
+        compare(open(core, "asset.mark").filter(c => c.args.rating === 5).length, 0, "the second waits")
+        compare(panel.editProgress, "Changing 20 assets…")
+        select(panel, rows("img_g", 3))
+        compare(panel.editProgress, "")
+        tryVerify(() => panel.shared && panel.shared.count === 3, 2000)
+        answerMarksWhere(core, c => c.args.rating === 4, ok)
+        tryVerify(() => open(core, "asset.mark").some(c => c.args.rating === 5), 2000, "the waiting batch starts")
+        compare(panel.editProgress, "", "a waiting batch of an earlier selection shows nothing here")
+        answerMarksWhere(core, () => true, ok)
+        compare(panel.editProgress, "")
+        compare(seen, ["Changing 20 assets…", ""])
+        // Exactly 8: never shown; 9: shown.
+        seen.length = 0
+        select(panel, rows("img_h", 8))
+        tryVerify(() => panel.shared && panel.shared.count === 8, 2000)
+        find(view, "ratingStars").rate(4)
+        compare(open(core, "asset.mark").length, 8)
+        answerMarksWhere(core, () => true, ok)
+        compare(seen, [], "a batch of exactly 8 never shows it")
+        select(panel, rows("img_i", 9))
+        tryVerify(() => panel.shared && panel.shared.count === 9, 2000)
+        find(view, "ratingStars").rate(4)
+        compare(panel.editProgress, "Changing 9 assets…")
+        answerMarksWhere(core, () => true, ok)
+        compare(seen, ["Changing 9 assets…", ""])
     }
 
     function test_active_outside_the_selection_is_shown() { // spec: APP-145, APP-147
@@ -797,15 +829,16 @@ TestCase {
         compare(panel.editError, "", "the line goes with its selection")
         verify(!find(panel.severalView, "editError").visible)
         // A batch whose failure lands after the selection changed: nothing on the new view, and no
-        // value of the old batch for a ref that isn't selected now.
-        select(panel, [row("img_a", {rating: 2}), row("img_b", {rating: 2})])
-        tryVerify(() => panel.shared && panel.shared.count === 2, 2000)
+        // value of the old batch for a ref that isn't selected now, though its call succeeded.
+        select(panel, [row("img_a", {rating: 2}), row("img_b", {rating: 2}), row("img_c", {rating: 2})])
+        tryVerify(() => panel.shared && panel.shared.count === 3, 2000)
         find(panel.severalView, "ratingStars").rate(5)
         marks = open(core, "asset.mark")
-        compare(marks.length, 2)
+        compare(marks.map(c => c.args.asset_id), ["img_a", "img_b", "img_c"])
         select(panel, [row("img_b", {rating: 2}), row("img_f", {rating: 2})])
-        answer(core, marks[0], Shapes.refusal("store.io", "Locked."))
+        answer(core, marks[0], Shapes.markResultWithTags([], 5))
         answer(core, marks[1], Shapes.markResultWithTags([], 5))
+        answer(core, marks[2], Shapes.refusal("store.io", "Locked."))
         wait(50)
         compare(panel.editError, "", "an old batch's failure isn't shown")
         verify(panel.confirmed[ref("img_a")] === undefined, "nothing kept for a ref no longer selected")
@@ -819,6 +852,27 @@ TestCase {
         wait(50)
         compare(shown.assetRef, ref("img_pier"))
         compare(shown.editError, "", "img_dock's failure isn't shown on img_pier")
+        // Two assets shown the unlisted way in turn, the same refs selected: another asset shown
+        // raises the generation, so img_far's failure isn't shown on img_near.
+        const listed = [row("img_g"), row("img_h")]
+        const readOf = id => {
+            let c = null
+            tryVerify(() => (c = open(core, "asset.get").find(x => x.args.asset_id === id) || null) !== null, 3000)
+            return c
+        }
+        select(shown, listed, {active: ref("img_far")})
+        compare(shown.assetRef, ref("img_far"))
+        answer(core, readOf("img_far"), Shapes.tool(Shapes.assetGetResult("sketchbook", "img_far")))
+        tryVerify(() => shown.canWrite, 2000, "img_far is read")
+        find(info(shown), "ratingStars").rate(2)
+        answer(core, nextCall(core, "asset.mark"), Shapes.refusal("store.io", "Locked."))
+        tryVerify(() => shown.editError === "The change failed: Locked.", 2000)
+        const gen = shown.selectionGeneration
+        select(shown, listed, {active: ref("img_near")})
+        compare(shown.assetRef, ref("img_near"))
+        compare(shown.editError, "", "img_far's failure isn't shown on img_near")
+        verify(!find(info(shown), "editError").visible)
+        verify(shown.selectionGeneration > gen, "another asset shown raises the generation")
     }
 
     // The field an asset.mark call edits: "rating", "label" or "tags".
@@ -1072,6 +1126,44 @@ TestCase {
         tryVerify(() => find(info(panel), "tagField").activeFocus, 2000, "the tag field")
     }
 
+    function test_several_tag_chips_gating_and_focus() { // spec: APP-145, APP-156; Review Focus 2
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        const tags = ["sea", "dock", "har"]
+        select(panel, [row("img_a", {tags: tags}), row("img_b", {tags: tags})])
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 2, 2000)
+        const view = panel.severalView
+        checkWritesOn(view)
+        // Writes off (the core not connected): each chip stays a link, its remove control is off.
+        core.connection = "closed"
+        tryVerify(() => !panel.canWrite, 2000)
+        compare(checkWritesOff(view, "Needs the core, which isn't connected.").length, 3)
+        findAll(view, "tagChip")[0].forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Delete)
+        wait(50)
+        compare(open(core, "asset.mark").length, 0, "Delete removes nothing while writes are off")
+        core.connection = "ready"
+        tryVerify(() => panel.canWrite, 2000)
+        checkWritesOn(view)
+        // After a chip goes: the chip that took its place, else the chip before it, else the field.
+        const chip = tag => findAll(view, "tagChip").find(c => c.tag === tag) || null
+        const removeBy = (tag, left) => {
+            chip(tag).forceActiveFocus(Qt.TabFocusReason)
+            keyClick(Qt.Key_Delete)
+            const calls = open(core, "asset.mark")
+            compare(calls.map(c => [c.args.asset_id, c.args.remove_tags]), [["img_a", [tag]], ["img_b", [tag]]])
+            for (const c of calls)
+                answer(core, c, Shapes.markResultWithTags(left, 0, null))
+        }
+        removeBy("dock", ["sea", "har"])
+        tryVerify(() => chip("har") !== null && chip("har").activeFocus, 2000, "the chip that took its place")
+        removeBy("har", ["sea"])
+        tryVerify(() => chip("sea") !== null && chip("sea").activeFocus, 2000, "the chip before it")
+        removeBy("sea", [])
+        tryVerify(() => find(view, "tagField").activeFocus, 2000, "the tag field")
+    }
+
     function test_tags_add_and_remove() { // spec: APP-145, CORE-152; Review Focus 2
         const core = makeCore()
         const host = makePanel(core)
@@ -1187,11 +1279,13 @@ TestCase {
         const result = dockResult({
             uses: [{ref: "img_old@1.0.0", role: "input",
                     resolved: Shapes.resolvedRedirected("sketchbook", "img_old", "harbor", "img_new", "1.0.0")},
-                   {ref: "img_rock@1.0.0", role: "reference"}]})
+                   {ref: "img_rock@1.0.0", role: "reference"},
+                   {ref: "proj:harbor/img_buoy@2.0.0", role: "input",
+                    resolved: Shapes.resolvedSealed("harbor", "img_buoy", "2.0.0")}]})
         const panel = showAsset(host, "img_dock", result)
         panel.showTab("links")
         const uses = visibleAll(panel.tabPage("links"), "useEntry")
-        compare(uses.length, 2)
+        compare(uses.length, 3)
         // The name as written, then where the asset is now.
         compare(uses[0].words, "img_old@1.0.0")
         verify(uses[0].nowLine.visible, "the Now: line shows")
@@ -1204,6 +1298,10 @@ TestCase {
         verify(!uses[1].nowLine.visible)
         clickItem(uses[1].link)
         compare(lastShellCall(panel), {id: "browser", method: "showAsset", arg: ws + "sketchbook/img_rock", focus: false})
+        // A row that resolves where it was written (not renamed): no "Now:" line.
+        verify(!uses[2].nowLine.visible, "no Now: line for an input not renamed")
+        clickItem(uses[2].link)
+        compare(lastShellCall(panel), {id: "browser", method: "showAsset", arg: ws + "harbor/img_buoy", focus: false})
     }
 
     function test_inbox_item_view() { // spec: APP-145, CORE-179, ARCH-060; P4c-R29
