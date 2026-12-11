@@ -1,0 +1,885 @@
+// The Inspector (APP-145, APP-148, CORE-156, ARCH-060; Appendix J "Inspector"; P4c-R29, P4c-R36):
+// the panel over the shell's Selection and one AssetDetail, on FakeCore's answers in the core's own
+// shapes (CoreShapes.js), with a shell that records the open requests it is asked for
+// (ShellScene.shellStub). Each test checks what the panel shows and the calls it makes: the field
+// presets, the filter links, a link that selects an asset, the several-selected view with shared
+// and "‹mixed›" values, the scope chip, the marks and tags edits (one `asset.mark` per asset, at
+// most 8 out, a failure line), an Inbox item, a gone asset, hostile strings, the keys, what is
+// created and read before the panel is shown, and the accessibility walk. The panel runs in a
+// window of its own, inside a ScopeKeys that stands for the browser's.
+import QtQuick
+import QtTest
+import Lilith.Core
+import Lilith.Shim
+import Lilith.UiKit
+import "CoreShapes.js" as Shapes
+import "ShellScene.js" as Scene
+
+TestCase {
+    id: tc
+    name: "Inspector"
+    when: windowShown
+    width: 200
+    height: 100
+
+    readonly property string ws: "lil://0123456789abcdef/"
+
+    Component {
+        id: fakeComponent
+        FakeCore {
+            project: "sketchbook"
+            workspace: ({id: "ws1", path: "D:/art/harbor"})
+        }
+    }
+
+    Component {
+        id: selectionComponent
+        Selection {}
+    }
+
+    Component {
+        id: hostComponent
+        Window {
+            id: host
+            required property var core
+            property bool shownAtStart: false
+            readonly property alias panel: panel
+            readonly property alias keys: keys
+            // The scope keys that reached the stand-in for the browser's ScopeKeys.
+            property var actions: []
+            width: 420
+            height: 800
+            visible: true
+            color: Theme.bg
+
+            ScopeKeys {
+                id: keys
+                anchors.fill: parent
+                scope: "browser_review"
+                bindings: [{keys: "P", action: "flag.pick", scope: "browser_review"},
+                           {keys: "X", action: "flag.reject", scope: "browser_review"},
+                           {keys: "5", action: "rate.5", scope: "browser_review"},
+                           {keys: "Space", action: "view.quick_look", scope: "browser_review"}]
+                onAction: name => host.actions = host.actions.concat([name])
+
+                InspectorPanel {
+                    id: panel
+                    anchors.fill: parent
+                    core: host.core
+                    title: "Inspector"
+                    shown: host.shownAtStart
+                }
+            }
+        }
+    }
+
+    A11yWalk { id: walk }
+
+    property var answered: ({})
+
+    function init() {
+        answered = {}
+    }
+
+    function cleanup() {
+        Thumbs.core = null
+    }
+
+    // ---- helpers ------------------------------------------------------------------------------
+
+    function makeCore() {
+        return fakeComponent.createObject(tc)
+    }
+
+    // The panel in its window, active, with a Selection and a recording shell; shown unless asked.
+    function makePanel(core, notShown) {
+        Thumbs.core = core
+        const host = createTemporaryObject(hostComponent, tc, {core: core})
+        verify(host, "the panel's window")
+        host.panel.selection = selectionComponent.createObject(host)
+        host.panel.shell = Scene.shellStub()
+        host.requestActivate()
+        tryVerify(() => host.active, 5000, "the window is active")
+        if (!notShown)
+            host.panel.shown = true
+        return host
+    }
+
+    function ref(id) {
+        return ws + "sketchbook/" + id
+    }
+
+    function summary(id, over) {
+        return Shapes.assetSummary("sketchbook", id, over)
+    }
+
+    function row(id, over) {
+        return Shapes.listRow(summary(id, over))
+    }
+
+    // Writes the Selection as the browser does, then tells it.
+    function select(panel, rows, over) {
+        const s = panel.selection
+        const o = over || {}
+        s.refs = rows.map(r => r.ref)
+        s.rows = rows
+        s.active = o.active !== undefined ? o.active : rows.length > 0 ? rows[0].ref : ""
+        s.source = o.source !== undefined ? o.source : "project:sketchbook"
+        s.scope = o.scope || "grid"
+        s.selectionChanged()
+    }
+
+    function open(core, name) {
+        return core.calls.filter(c => c.name === name && !answered[c.id] && core.cancelled.indexOf(c.id) < 0)
+    }
+
+    function answer(core, c, outcome) {
+        answered[c.id] = true
+        return core.respond(c.id, outcome)
+    }
+
+    // The one open call of `name`, waited for.
+    function nextCall(core, name) {
+        let c = null
+        tryVerify(() => (c = open(core, name)[0] || null) !== null, 3000, name + " is asked")
+        return c
+    }
+
+    // The asset `id` shown and read with `result` (asset.get's structured result).
+    function showAsset(host, id, result) {
+        const panel = host.panel
+        select(panel, [row(id)])
+        const get = nextCall(host.core, "asset.get")
+        compare(get.args.asset_id, id)
+        answer(host.core, get, Shapes.tool(result))
+        tryVerify(() => panel.detail.loaded, 2000, "the read is shown")
+        return panel
+    }
+
+    // asset.get for img_dock with marks and links.
+    function dockResult(over) {
+        return Shapes.assetGetResult("sketchbook", "img_dock", Object.assign({
+            tags: ["sea", "dock"], rating: 3, label: "red"}, over || {}))
+    }
+
+    function find(item, name) {
+        if (!item)
+            return null
+        if (item.objectName === name)
+            return item
+        for (let i = 0; i < item.children.length; ++i) {
+            const f = find(item.children[i], name)
+            if (f)
+                return f
+        }
+        return null
+    }
+
+    function findAll(item, name, out) {
+        const all = out || []
+        if (!item)
+            return all
+        if (item.objectName === name)
+            all.push(item)
+        for (let i = 0; i < item.children.length; ++i)
+            findAll(item.children[i], name, all)
+        return all
+    }
+
+    function visibleAll(item, name) {
+        return findAll(item, name).filter(i => i.visible)
+    }
+
+    // Every Text under `item`, visible.
+    function texts(item, out) {
+        const all = out || []
+        if (!item)
+            return all
+        if (item.visible === false)
+            return all
+        if (String(item).startsWith("QQuickText(") || String(item).startsWith("QQuickText_QML"))
+            all.push(item)
+        for (let i = 0; i < item.children.length; ++i)
+            texts(item.children[i], all)
+        return all
+    }
+
+    function info(panel) {
+        return panel.tabPage("info")
+    }
+
+    // The shown field rows of the Info tab, by key.
+    function fieldKeys(panel) {
+        return visibleAll(info(panel), "fieldRow").map(f => f.key)
+    }
+
+    function field(panel, key) {
+        return visibleAll(info(panel), "fieldRow").find(f => f.key === key) || null
+    }
+
+    function usePreset(panel, preset) {
+        info(panel).preset = preset
+        wait(0)
+    }
+
+    function shellCalls(panel) {
+        return panel.shell.calls
+    }
+
+    function lastShellCall(panel) {
+        const calls = panel.shell.calls
+        return calls.length > 0 ? JSON.parse(JSON.stringify(calls[calls.length - 1])) : null
+    }
+
+    function clickItem(item) {
+        verify(item, "an item to click")
+        waitForRendering(item)
+        mouseClick(item)
+    }
+
+    // Every interactive thing a write goes through, in the view shown.
+    function writeControls(view) {
+        return [find(view, "tagField"), find(view, "ratingStars"), find(view, "labelDots")]
+               .concat(findAll(view, "tagChip"))
+    }
+
+    // ---- tests --------------------------------------------------------------------------------
+
+    function test_nothing_is_read_or_made_before_shown() { // spec: APP-145; P4c-R18
+        const core = makeCore()
+        const host = makePanel(core, true)
+        const panel = host.panel
+        select(panel, [row("img_dock")])
+        wait(300)
+        compare(core.calls.filter(c => c.name === "asset.get").length, 0, "no read before shown")
+        compare(core.subscribed.filter(t => t.startsWith("asset:")), [], "no asset: topic before shown")
+        compare(panel.assetView, null, "the asset view isn't made")
+        compare(panel.severalView, null)
+        compare(panel.inboxView, null)
+        panel.shown = true
+        const get = nextCall(core, "asset.get")
+        compare(get.args, {project: "sketchbook", asset_id: "img_dock"})
+        verify(core.subscribed.indexOf("asset:" + ref("img_dock")) >= 0, "the asset's topic once shown")
+        answer(core, get, Shapes.tool(dockResult()))
+        tryVerify(() => panel.detail.loaded, 2000)
+        // A tab other than Info is made when it is first shown; the several view when several are.
+        compare(panel.tabPage("links"), null, "Links isn't made yet")
+        compare(panel.severalView, null, "the several view isn't made yet")
+        panel.showTab("links")
+        verify(panel.tabPage("links") !== null, "Links is made when shown")
+        // Nothing selected: one plain line, and the asset's topic is left.
+        select(panel, [])
+        compare(panel.mode, "none")
+        const nothing = find(panel, "nothingSelected")
+        verify(nothing.visible)
+        compare(nothing.text, "Nothing is selected.")
+        compare(nothing.textFormat, Text.PlainText)
+        tryVerify(() => core.subscribed.filter(t => t.startsWith("asset:")).length === 0, 2000, "the topic is left")
+    }
+
+    function test_field_presets() { // spec: APP-145, CORE-156
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult({open_notes: 2}))
+        compare(panel.mode, "asset")
+        // The tabs that exist now, in the owner's order.
+        compare(panel.tabs.map(t => t.title), ["Info", "Links"])
+        const presetSwitch = find(info(panel), "presetSwitch")
+        verify(presetSwitch.visible)
+        // Generation: the approved version's recipe, read on demand.
+        compare(info(panel).preset, "generation")
+        const vget = nextCall(core, "asset.get_version")
+        compare(vget.args, {project: "sketchbook", asset_id: "img_dock", version: "1.1.0"})
+        const vd = Shapes.versionDetail("sketchbook", "img_dock", "1.1.0")
+        vd.recipe = {tool: "comfyui", seed: 184467, model: "sdxl_base.safetensors", prompt: "a harbour at dawn"}
+        answer(core, vget, Shapes.tool(vd))
+        tryVerify(() => fieldKeys(panel).indexOf("recipe_seed") >= 0, 2000, "the recipe shows")
+        // Known recipe keys in a fixed order (a map reaches QML with its keys sorted), then the rest.
+        compare(fieldKeys(panel), ["project", "type", "status", "version", "recipe_tool", "recipe_model",
+                                   "recipe_seed", "recipe_prompt"])
+        compare(field(panel, "recipe_seed").valueText, "184467")
+        compare(field(panel, "version").valueText, "1.1.0")
+        // File.
+        usePreset(panel, "file")
+        compare(fieldKeys(panel), ["project", "type", "status", "display", "kind", "hash", "updated", "versions",
+                                   "external", "working_doc"])
+        compare(field(panel, "display").valueText, "b.png")
+        compare(field(panel, "kind").valueText, "image")
+        compare(field(panel, "versions").valueText, "2")
+        compare(field(panel, "external").valueText, "No")
+        // QA: the open round's checks, by take.
+        usePreset(panel, "qa")
+        compare(fieldKeys(panel), ["project", "type", "status", "repair", "untrusted", "qa_3_2"])
+        compare(field(panel, "repair").valueText, "No")
+        compare(field(panel, "untrusted").valueText, "None")
+        compare(field(panel, "qa_3_2").label, "Round 3, take 2")
+        compare(field(panel, "qa_3_2").valueText, "size: pass, vision_score: 0.8")
+        // Usage.
+        usePreset(panel, "usage")
+        compare(fieldKeys(panel), ["project", "type", "status", "runs_waiting", "open_notes", "uses", "used_by",
+                                   "last_change", "flag_pick"])
+        compare(field(panel, "open_notes").valueText, "2")
+        compare(field(panel, "uses").valueText, "1")
+        compare(field(panel, "used_by").valueText, "1")
+        compare(field(panel, "flag_pick").valueText, "Picked: 1 take")
+        // The switch is the kit's combo box, and the choice sticks across another asset.
+        presetSwitch.currentIndex = 1
+        presetSwitch.activated(1)
+        compare(info(panel).preset, "file")
+        // The status log, newest first, as a timeline of plain text.
+        const entries = visibleAll(info(panel), "timelineEntry")
+        compare(entries.length, 2)
+        verify(entries[0].text.indexOf("draft") >= 0 && entries[0].text.indexOf("approved") >= 0, entries[0].text)
+        verify(entries[1].text.indexOf("planned") >= 0, entries[1].text)
+        compare(entries[0].textFormat, Text.PlainText)
+    }
+
+    function test_filter_link_sets_the_browsers_filter() { // spec: APP-145, APP-157; P4c-R36
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const expectCall = (item, field, value) => {
+            const before = shellCalls(panel).length
+            clickItem(item)
+            compare(shellCalls(panel).length, before + 1, field + " sends one request")
+            compare(lastShellCall(panel), {id: "browser", method: "setFilter", arg: {field: field, value: value}, focus: true})
+        }
+        expectCall(field(panel, "project").link, "project", "sketchbook")
+        expectCall(field(panel, "status").link, "status", "approved")
+        expectCall(field(panel, "type").link, "type", "image")
+        const sea = findAll(info(panel), "tagChip").find(c => c.tag === "sea")
+        expectCall(sea, "tags", ["sea"])
+        expectCall(find(info(panel), "ratingLink"), "rating_min", 3)
+        expectCall(find(info(panel), "labelLink"), "label", ["red"])
+        usePreset(panel, "usage")
+        expectCall(field(panel, "flag_pick").link, "flag", ["pick"])
+        // From the keyboard too.
+        const before = shellCalls(panel).length
+        field(panel, "status").link.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        compare(shellCalls(panel).length, before + 1)
+        compare(lastShellCall(panel).arg, {field: "status", value: "approved"})
+        // A link is a link to a screen reader; a seed, a model or a date is plain text.
+        compare(field(panel, "status").link.Accessible.role, Accessible.Link)
+        usePreset(panel, "generation")
+        const vget = nextCall(core, "asset.get_version")
+        const vd = Shapes.versionDetail("sketchbook", "img_dock", "1.1.0")
+        vd.recipe = {seed: 7, model: "m.safetensors"}
+        answer(core, vget, Shapes.tool(vd))
+        tryVerify(() => field(panel, "recipe_seed") !== null, 2000)
+        for (const key of ["recipe_seed", "recipe_model", "version"]) {
+            const f = field(panel, key)
+            compare(f.link, null, key + " is no link")
+            compare(f.valueItem.textFormat, Text.PlainText)
+        }
+        usePreset(panel, "file")
+        compare(field(panel, "updated").link, null, "a date is no link")
+    }
+
+    function test_mixed_values_over_three_assets() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        const rows = [row("img_a", {status: "approved", rating: 3, label: "red", tags: ["sea", "dock"]}),
+                      row("img_b", {status: "draft", rating: 3, label: "blue", tags: ["Sea"]}),
+                      row("img_c", {status: "approved", rating: 3, label: "red", tags: ["sea", "night"]})]
+        select(panel, rows)
+        compare(panel.mode, "several")
+        tryVerify(() => panel.severalView !== null && panel.shared !== null && panel.shared.count === 3, 2000)
+        const view = panel.severalView
+        // No read for several: the values come from the rows.
+        wait(200)
+        compare(core.calls.filter(c => c.name === "asset.get").length, 0, "no asset.get for several")
+        const value = key => find(view, "shared_" + key)
+        compare(value("project").valueText, "sketchbook")
+        verify(value("project").link !== null, "a shared project is a link")
+        compare(value("type").valueText, "image")
+        compare(value("status").valueText, "‹mixed›")
+        compare(value("status").link, null, "‹mixed› is no link")
+        compare(value("label").valueText, "‹mixed›")
+        compare(value("rating").valueText, "3 of 5")
+        compare(find(view, "ratingStars").value, 3)
+        // Tags: those every asset has (whatever their case), and ‹mixed› for the rest.
+        compare(findAll(view, "tagChip").map(c => c.tag), ["sea"])
+        verify(find(view, "tagsMixed").visible, "‹mixed› for the tags not on all")
+        // A confirmed edit shows at once, without the browser writing again.
+        find(view, "ratingStars").rate(5)
+        const marks = open(core, "asset.mark")
+        compare(marks.length, 3)
+        for (const c of marks)
+            answer(core, c, Shapes.markResult(["sea"], 5, "red"))
+        tryVerify(() => find(view, "ratingStars").value === 5, 2000, "the panel's own edit shows")
+        compare(value("rating").valueText, "5 of 5")
+        // The next selectionChanged drops what the panel kept: the rows are the browser's.
+        select(panel, rows)
+        tryVerify(() => find(panel.severalView, "ratingStars").value === 3, 2000, "the rows again")
+        // Several signals in one turn make one pass.
+        const before = panel.passCount
+        select(panel, rows)
+        select(panel, rows)
+        select(panel, rows)
+        tryVerify(() => panel.passCount > before, 2000)
+        wait(50)
+        compare(panel.passCount, before + 1, "one pass for three signals")
+    }
+
+    function test_shared_pass_over_10000_rows() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        const rows = []
+        for (let i = 0; i < 10000; ++i)
+            rows.push(row("img_" + i, {tags: ["sea", "t" + (i % 7)], rating: i % 5, status: "approved"}))
+        const t0 = Date.now()
+        const shared = panel.computeShared(rows, {})
+        const ms = Date.now() - t0
+        console.log("Inspector: one shared-values pass over 10000 rows took " + ms + " ms")
+        compare(shared.count, 10000)
+        compare(shared.status.mixed, false)
+        compare(shared.rating.mixed, true)
+        compare(shared.tags.common, ["sea"])
+        // Through the Selection, as the browser writes it.
+        const t1 = Date.now()
+        select(panel, rows)
+        tryVerify(() => panel.shared !== null && panel.shared.count === 10000, 5000)
+        console.log("Inspector: selectionChanged to the shared values shown, 10000 rows: " + (Date.now() - t1) + " ms")
+    }
+
+    function test_scope_chip_in_grid_and_loupe() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        const rows = [row("img_a"), row("img_b"), row("img_c")]
+        // The grid: every selected item.
+        select(panel, rows)
+        tryVerify(() => panel.severalView !== null, 2000)
+        const chip = find(panel.severalView, "scopeChip")
+        verify(chip.visible)
+        compare(chip.text, "Applies to 3 selected")
+        find(panel.severalView, "ratingStars").rate(4)
+        compare(open(core, "asset.mark").map(c => c.args.asset_id), ["img_a", "img_b", "img_c"])
+        for (const c of open(core, "asset.mark"))
+            answer(core, c, Shapes.markResult([], 4))
+        // Loupe (Review writes scope "active"): the active item only.
+        select(panel, rows, {scope: "active", active: rows[1].ref})
+        compare(panel.mode, "asset")
+        compare(panel.assetRef, rows[1].ref)
+        const get = nextCall(core, "asset.get")
+        compare(get.args.asset_id, "img_b")
+        answer(core, get, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_b")))
+        tryVerify(() => panel.detail.loaded, 2000)
+        const activeChip = find(panel.assetView, "scopeChip")
+        verify(activeChip.visible)
+        compare(activeChip.text, "Applies to the active item")
+        find(info(panel), "ratingStars").rate(2)
+        const marks = open(core, "asset.mark")
+        compare(marks.length, 1)
+        compare(marks[0].args, {project: "sketchbook", asset_id: "img_b", rating: 2})
+        // One asset in the grid: no chip.
+        select(panel, [rows[0]])
+        compare(panel.mode, "asset")
+        verify(!find(panel.assetView, "scopeChip").visible, "no chip for one asset")
+    }
+
+    function test_marks_edits_send_asset_mark() { // spec: APP-145, APP-143, CORE-152
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const stars = find(info(panel), "ratingStars")
+        compare(stars.value, 3)
+        stars.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Right)
+        let c = nextCall(core, "asset.mark")
+        compare(c.args, {project: "sketchbook", asset_id: "img_dock", rating: 4})
+        answer(core, c, Shapes.markResult(["sea", "dock"], 4, "red"))
+        const dots = find(info(panel), "labelDots")
+        compare(dots.value, "red")
+        dots.choose("blue")
+        c = nextCall(core, "asset.mark")
+        compare(c.args, {project: "sketchbook", asset_id: "img_dock", label: "blue"})
+        answer(core, c, Shapes.markResult(["sea", "dock"], 4, "blue"))
+        dots.choose("")
+        c = nextCall(core, "asset.mark")
+        compare(c.args, {project: "sketchbook", asset_id: "img_dock", label: null}, "none clears the label")
+        answer(core, c, Shapes.markResult(["sea", "dock"], 4, null))
+        compare(panel.editError, "", "a batch that ends well shows nothing")
+
+        // Twelve selected: one call per asset in the browser's order, at most 8 out at a time.
+        const rows = []
+        for (let i = 0; i < 12; ++i)
+            rows.push(row("img_" + String(i).padStart(2, "0")))
+        select(panel, rows)
+        tryVerify(() => panel.severalView !== null, 2000)
+        find(panel.severalView, "ratingStars").rate(1)
+        let out = open(core, "asset.mark")
+        compare(out.map(x => x.args.asset_id), rows.slice(0, 8).map(r => r.asset_id), "8 out, in order")
+        // Another rating edit waits for the batch out.
+        find(panel.severalView, "ratingStars").rate(2)
+        compare(open(core, "asset.mark").length, 8, "the second batch waits")
+        // A label edit is another field: it goes at once.
+        find(panel.severalView, "labelDots").choose("green")
+        out = open(core, "asset.mark")
+        compare(out.filter(x => x.args.label === "green").length, 8, "another field's batch isn't held")
+        for (const x of out.filter(x => x.args.label === "green"))
+            answer(core, x, Shapes.markResult([], 0, "green"))
+        tryVerify(() => open(core, "asset.mark").filter(x => x.args.label === "green").length === 4, 2000)
+        for (const x of open(core, "asset.mark").filter(x => x.args.label === "green"))
+            answer(core, x, Shapes.markResult([], 0, "green"))
+        // The first answer lets the ninth go.
+        const first = open(core, "asset.mark").filter(x => x.args.rating === 1)
+        answer(core, first[0], Shapes.markResult([], 1))
+        tryVerify(() => open(core, "asset.mark").filter(x => x.args.rating === 1).length === 8, 2000, "the ninth goes")
+        compare(open(core, "asset.mark").filter(x => x.args.rating === 1).map(x => x.args.asset_id)[7], "img_08")
+        // Two fail: one line, how many of how many, with the first failure's words.
+        let failed = 0
+        for (let n = 0; n < 20 && open(core, "asset.mark").some(x => x.args.rating === 1); ++n) {
+            for (const x of open(core, "asset.mark").filter(x => x.args.rating === 1)) {
+                if (failed < 2 && (x.args.asset_id === "img_03" || x.args.asset_id === "img_10")) {
+                    ++failed
+                    answer(core, x, Shapes.refusal("store.io", x.args.asset_id === "img_03" ? "The manifest is locked."
+                                                                                            : "Second failure."))
+                } else {
+                    answer(core, x, Shapes.markResult([], 1))
+                }
+            }
+            wait(0)
+        }
+        tryVerify(() => panel.editError !== "", 2000, "the failure line")
+        compare(panel.editError, "2 of 12 changes failed: The manifest is locked.")
+        const line = find(panel.severalView, "editError")
+        verify(line.visible)
+        compare(line.textFormat, Text.PlainText)
+        // Then the waiting rating batch goes.
+        tryVerify(() => open(core, "asset.mark").filter(x => x.args.rating === 2).length === 8, 2000, "the waiting batch goes")
+    }
+
+    function test_tags_add_and_remove() { // spec: APP-145, CORE-152; Review Focus 2
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const fieldItem = find(info(panel), "tagField")
+        fieldItem.forceActiveFocus(Qt.TabFocusReason)
+        // Typing fires no key of the browser's scope.
+        keyClick(Qt.Key_P)
+        keyClick(Qt.Key_X)
+        keyClick(Qt.Key_5)
+        keyClick(Qt.Key_Space)
+        compare(host.actions, [], "no scope key while typing")
+        compare(fieldItem.text, "px5 ")
+        // Escape clears the text first, and keeps the field.
+        keyClick(Qt.Key_Escape)
+        compare(fieldItem.text, "")
+        verify(fieldItem.activeFocus, "the field keeps the keyboard")
+        keyClick(Qt.Key_Escape)
+        verify(!fieldItem.activeFocus, "a second Escape leaves the field")
+        verify(panel.activeFocus, "the keyboard stays in the panel")
+        // Return adds the tag and keeps the field.
+        fieldItem.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_H)
+        keyClick(Qt.Key_A)
+        keyClick(Qt.Key_R)
+        keyClick(Qt.Key_Return)
+        const add = nextCall(core, "asset.mark")
+        compare(add.args, {project: "sketchbook", asset_id: "img_dock", add_tags: ["har"]})
+        verify(fieldItem.activeFocus, "Return keeps the field")
+        compare(fieldItem.text, "")
+        answer(core, add, Shapes.markResult(["sea", "dock", "har"], 3, "red"))
+        // A chip's Delete removes its tag.
+        const dock = findAll(info(panel), "tagChip").find(c => c.tag === "dock")
+        dock.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Delete)
+        const remove = nextCall(core, "asset.mark")
+        compare(remove.args, {project: "sketchbook", asset_id: "img_dock", remove_tags: ["dock"]})
+        answer(core, remove, Shapes.markResult(["sea", "har"], 3, "red"))
+        // A blank tag isn't sent.
+        fieldItem.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        keyClick(Qt.Key_Return)
+        wait(50)
+        compare(open(core, "asset.mark").length, 0, "nothing for a blank tag")
+        // Several selected: added and removed on each.
+        select(panel, [row("img_a", {tags: ["sea"]}), row("img_b", {tags: ["sea"]})])
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 2, 2000)
+        const sf = find(panel.severalView, "tagField")
+        sf.forceActiveFocus(Qt.TabFocusReason)
+        sf.text = "night"
+        keyClick(Qt.Key_Return)
+        compare(open(core, "asset.mark").map(x => [x.args.asset_id, x.args.add_tags]),
+                [["img_a", ["night"]], ["img_b", ["night"]]])
+    }
+
+    function test_links_select_the_asset() { // spec: APP-148
+        const core = makeCore()
+        const host = makePanel(core)
+        const result = dockResult({
+            status: "stale",
+            status_log: [{from: "draft", to: "approved", by: "user", utc: "2026-11-01T09:05:00Z"},
+                         {from: "approved", to: "stale", by: "core", utc: "2026-12-02T00:00:00Z",
+                          reason: {code: "input_changed", ref: "proj:harbor/img_buoy@2.0.0"}}],
+            uses: [{ref: "img_rock@1.0.0", role: "reference", resolved: Shapes.resolvedSealed("sketchbook", "img_rock", "1.0.0")},
+                   {ref: "proj:harbor/img_buoy@2.0.0", role: "input", resolved: Shapes.resolvedSealed("harbor", "img_buoy", "2.0.0")},
+                   {ref: "img_gone@1.0.0", role: "reference", resolved: null,
+                    error: Shapes.errorBody("asset.trashed", "The asset is in the trash.")},
+                   {ref: "lib:brush@1.0.0", role: "style", resolved: null}],
+            used_by: [{ref: "sketchbook/img_port", kind: "input"}],
+            files: [{path: "v1.0.0/a.png", state: "ok"}, {path: "v1.1.0/b.png", state: "missing"}]})
+        const panel = showAsset(host, "img_dock", result)
+        panel.showTab("links")
+        const links = panel.tabPage("links")
+        verify(links)
+        const uses = visibleAll(links, "useEntry")
+        compare(uses.length, 4)
+        compare(uses.map(u => u.mark), ["", "stale", "broken", ""])
+        // A broken link and a library input are text, not links.
+        compare(uses[2].link, null)
+        compare(uses[3].link, null)
+        verify(uses[2].markText.visible && uses[2].markText.text === "Broken")
+        compare(uses[1].markText.text, "Stale")
+        // Used by.
+        const usedBy = visibleAll(links, "usedByEntry")
+        compare(usedBy.length, 1)
+        // File states.
+        const files = visibleAll(links, "fileEntry")
+        compare(files.map(f => f.valueText), ["v1.0.0/a.png: OK", "v1.1.0/b.png: Missing"])
+        // Choosing a link asks the browser to show that asset, without taking the keyboard.
+        uses[1].link.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        compare(lastShellCall(panel), {id: "browser", method: "showAsset", arg: ws + "harbor/img_buoy", focus: false})
+        clickItem(usedBy[0].link)
+        compare(lastShellCall(panel), {id: "browser", method: "showAsset", arg: ws + "sketchbook/img_port", focus: false})
+        // The browser selects it; the panel follows, and the keyboard is on the tab row.
+        uses[0].link.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        compare(lastShellCall(panel).arg, ws + "sketchbook/img_rock")
+        select(panel, [row("img_rock")])
+        compare(panel.assetRef, ws + "sketchbook/img_rock")
+        const tabs = find(panel.assetView, "inspectorTabs")
+        verify(tabs.activeFocus, "the keyboard is on the tab row")
+        compare(tabs.currentIndex, panel.tabs.findIndex(t => t.key === "links"), "the tab shown stays")
+        // The unlisted way: no ref selected, Selection.active set.
+        select(panel, [], {active: ws + "sketchbook/img_port"})
+        compare(panel.mode, "asset")
+        compare(panel.assetRef, ws + "sketchbook/img_port")
+    }
+
+    function test_inbox_item_view() { // spec: APP-145, CORE-179, ARCH-060; P4c-R29
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        const entry = Shapes.inboxEntry("in_00112233aabbccdd", "ComfyUI_00012_.png",
+                                        {size: 1258291, detected_utc: "2026-12-15T12:00:00Z", metadata: {prompt: "a cat on a <b>dock</b>", negative: "blurry",
+                                                                   model: "sdxl.safetensors", seed: 42, untrusted: true}})
+        const r = Shapes.inboxListRow(entry)
+        select(panel, [r], {source: "inbox"})
+        compare(panel.mode, "inbox")
+        tryVerify(() => panel.inboxView !== null, 2000)
+        const view = panel.inboxView
+        wait(200)
+        compare(core.calls.filter(c => c.name === "asset.get").length, 0, "no asset read")
+        compare(core.subscribed.filter(t => t.startsWith("asset:")), [])
+        compare(find(view, "inboxName").text, "ComfyUI_00012_.png")
+        compare(find(view, "inboxSize").valueText, "1.2 MiB")
+        verify(find(view, "inboxDetected").valueText.indexOf("2026-12-1") === 0, find(view, "inboxDetected").valueText)
+        // The metadata: plain text under a visible "untrusted" label, never a link.
+        const label = find(view, "untrustedLabel")
+        verify(label.visible)
+        verify(label.text.toLowerCase().indexOf("untrusted") >= 0, label.text)
+        const prompt = visibleAll(view, "metadataEntry").find(m => m.key === "prompt")
+        compare(prompt.valueText, "a cat on a <b>dock</b>")
+        compare(prompt.valueItem.textFormat, Text.PlainText)
+        compare(prompt.link, null)
+        compare(visibleAll(view, "metadataEntry").map(m => m.key), ["prompt", "negative", "model", "seed"])
+        // No marks, versions, notes, links or tab row.
+        compare(find(view, "ratingStars"), null)
+        compare(find(view, "labelDots"), null)
+        compare(find(view, "tagField"), null)
+        compare(find(view, "inspectorTabs"), null)
+        verify(!panel.assetView || !panel.assetView.visible, "no asset view")
+        // Keep: the browser's keepInboxItem.
+        clickItem(find(view, "keepButton"))
+        compare(lastShellCall(panel), {id: "browser", method: "keepInboxItem",
+                                       arg: {import_id: "in_00112233aabbccdd"}, focus: true})
+        // Dismiss: inbox.dismiss for this one item; a failure shows the core's words.
+        clickItem(find(view, "dismissButton"))
+        const d = nextCall(core, "inbox.dismiss")
+        compare(d.args, {import_ids: ["in_00112233aabbccdd"]})
+        answer(core, d, Shapes.refusal("store.io", "The inbox folder is locked."))
+        tryVerify(() => find(view, "inboxError").visible, 2000)
+        compare(find(view, "inboxError").text, "Couldn't dismiss it: The inbox folder is locked.")
+        clickItem(find(view, "dismissButton"))
+        const again = nextCall(core, "inbox.dismiss")
+        answer(core, again, Shapes.dismissResult(["in_00112233aabbccdd"]))
+        tryVerify(() => !find(view, "inboxError").visible, 2000, "the line goes")
+        compare(walk.report(panel), [])
+    }
+
+    function test_gone_disables_writes() { // spec: APP-145; Review Focus 4
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const topic = "asset:" + ref("img_dock")
+        const name = find(panel.assetView, "headerName")
+        compare(name.text, "img_dock")
+        for (const control of writeControls(info(panel)))
+            verify(control.enabled, control.objectName + " is enabled before")
+        // In the trash.
+        core.emit(topic, "event", {kind: "trashed", entry_id: "te_0011223344556677"})
+        tryVerify(() => panel.detail.gone, 2000)
+        const state = find(panel.assetView, "inspectorState")
+        verify(state.visible)
+        compare(state.text, "This asset is in the trash.")
+        compare(name.text, "img_dock", "the header keeps the name")
+        compare(findAll(info(panel), "tagChip").map(c => c.tag), ["sea", "dock"], "the tags read stay shown")
+        compare(field(panel, "project").valueText, "sketchbook", "the fields read stay shown")
+        for (const control of writeControls(info(panel))) {
+            verify(!control.enabled, control.objectName + " is disabled")
+            compare(control.Accessible.description, "This asset is in the trash.")
+        }
+        compare(panel.canWrite, false)
+        // Renamed or moved.
+        select(panel, [row("img_pier")])
+        let get = nextCall(core, "asset.get")
+        answer(core, get, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_pier")))
+        tryVerify(() => panel.detail.loaded && !panel.detail.gone, 2000)
+        core.emit("asset:" + ref("img_pier"), "event", {kind: "moved", from: "sketchbook/img_pier", to: "harbor/img_pier"})
+        tryVerify(() => panel.detail.gone, 2000)
+        compare(find(panel.assetView, "inspectorState").text, "This asset was renamed or moved.")
+        compare(find(panel.assetView, "headerName").text, "img_pier")
+        for (const control of writeControls(info(panel)))
+            verify(!control.enabled, control.objectName + " is disabled")
+        // No longer exists: a read that answers asset.unknown.
+        select(panel, [row("img_lost")])
+        get = nextCall(core, "asset.get")
+        answer(core, get, Shapes.refusal("asset.unknown", "No asset sketchbook/img_lost."))
+        tryVerify(() => panel.detail.gone, 2000)
+        compare(find(panel.assetView, "inspectorState").text, "This asset no longer exists.")
+        compare(find(panel.assetView, "headerName").text, "img_lost", "the name from the ref")
+        verify(!find(info(panel), "ratingStars").enabled)
+        compare(walk.report(panel), [])
+    }
+
+    function test_failed_read_offers_try_again() { // spec: APP-145, APP-156
+        const core = makeCore()
+        const host = makePanel(core)
+        // A first read that fails: nothing to write to.
+        select(host.panel, [row("img_dock")])
+        let get = nextCall(core, "asset.get")
+        answer(core, get, Shapes.refusal("store.io", "The disk is busy."))
+        const panel = host.panel
+        tryVerify(() => panel.detail.error !== undefined, 2000)
+        const state = find(panel.assetView, "inspectorState")
+        compare(state.text, "Couldn't read the asset: The disk is busy.")
+        verify(!find(info(panel), "ratingStars").enabled, "no read landed: no writes")
+        const retry = find(panel.assetView, "inspectorTryAgain")
+        verify(retry.visible)
+        clickItem(retry)
+        get = nextCall(core, "asset.get")
+        answer(core, get, Shapes.tool(dockResult()))
+        tryVerify(() => panel.detail.loaded && panel.detail.error === undefined, 2000)
+        verify(!find(panel.assetView, "inspectorState").visible || find(panel.assetView, "inspectorState").text === "")
+        verify(find(info(panel), "ratingStars").enabled)
+        // A later read fails: what is shown stays, and writes stay on.
+        core.emit("asset:" + ref("img_dock"), "event", {kind: "manifest"})
+        get = nextCall(core, "asset.get")
+        answer(core, get, Shapes.refusal("store.io", "The disk is busy."))
+        tryVerify(() => panel.detail.error !== undefined, 2000)
+        compare(find(panel.assetView, "inspectorState").text, "Couldn't read the asset: The disk is busy.")
+        compare(find(panel.assetView, "headerName").text, "img_dock")
+        verify(find(info(panel), "ratingStars").enabled, "a read landed before: writes stay")
+    }
+
+    function test_hostile_strings() { // spec: APP-156, ARCH-060; Review Focus 3
+        const before = TestFiles.networkRequests()
+        const core = makeCore()
+        const host = makePanel(core)
+        const markup = "<b>bold</b><img src=\"http://127.0.0.1:9/x.png\">"
+        const rtl = "abc\u202Egnp.exe"
+        const ctrl = "bell\u0007tab\tline\nend"
+        const long = "y".repeat(10000)
+        const hostile = [markup, rtl, ctrl, long]
+        const result = dockResult({
+            asset_id: markup + rtl, type: rtl, status: ctrl, tags: hostile,
+            status_log: [{from: markup, to: rtl, by: ctrl + long, utc: "2026-11-01T09:05:00Z"}],
+            uses: [{ref: markup + "@1.0.0", role: rtl, resolved: null}],
+            used_by: [{ref: "sketchbook/" + rtl, kind: "input"}],
+            files: [{path: long, state: ctrl}]})
+        const panel = showAsset(host, "img_dock", result)
+        const check = (item, where) => {
+            const t = item.text
+            verify(t.indexOf("\u202E") < 0 && t.indexOf("\u0007") < 0 && t.indexOf("\n") < 0,
+                   where + ": no raw control or override: " + t.slice(0, 80))
+            verify(t.length <= 2002, where + ": cut: " + t.length)
+            if (item.textFormat !== undefined)
+                compare(item.textFormat, Text.PlainText, where + " is plain text")
+            const a = item.Accessible ? String(item.Accessible.name || "") : ""
+            verify(a.indexOf("\u202E") < 0 && a.indexOf("\u0007") < 0, where + ": accessible name")
+        }
+        // The header and the Info tab, then the Links tab.
+        const infoTexts = texts(panel.assetView)
+        panel.showTab("links")
+        const allTexts = infoTexts.concat(texts(panel.tabPage("links")))
+        verify(allTexts.length > 20, "texts seen: " + allTexts.length)
+        for (const t of allTexts)
+            check(t, t.objectName || "a text")
+        // Each hostile string is shown, not obeyed: the override as a marker, controls taken out.
+        verify(allTexts.some(t => t.text.indexOf("⟨U+202E⟩") >= 0), "the override is shown")
+        verify(allTexts.some(t => t.text.indexOf("belltabline") >= 0), "controls are taken out, the rest shown")
+        verify(allTexts.some(t => t.text.indexOf("<b>bold</b>") >= 0), "markup is shown as written")
+        // The header elides; its accessible name holds the whole (cut) text.
+        const name = find(panel.assetView, "headerName")
+        verify(name.elide !== Text.ElideNone)
+        verify(name.Accessible.name.indexOf("<b>bold</b>") >= 0 && name.Accessible.name.indexOf("\u202E") < 0,
+               name.Accessible.name)
+        // Tags: chips' accessible names too.
+        for (const chip of findAll(info(panel), "tagChip")) {
+            verify(chip.text.indexOf("\u202E") < 0 && chip.text.length <= 200, "chip: " + chip.text.length)
+            verify(String(chip.Accessible.name).indexOf("\u0007") < 0)
+        }
+        // A core error's words.
+        core.emit("asset:" + ref("img_dock"), "event", {kind: "manifest"})
+        const get = nextCall(core, "asset.get")
+        answer(core, get, Shapes.refusal("store.io", markup + rtl + ctrl + long))
+        tryVerify(() => panel.detail.error !== undefined, 2000)
+        check(find(panel.assetView, "inspectorState"), "the error line")
+        // Several selected: hostile values in the rows.
+        select(panel, [row("img_a", {status: rtl, tags: [markup]}), row("img_b", {status: rtl, tags: [markup]})])
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 2, 2000)
+        for (const t of texts(panel.severalView))
+            check(t, "several: " + (t.objectName || "a text"))
+        // An Inbox item: its name and metadata.
+        const entry = Shapes.inboxEntry("in_0011223344556677", markup + rtl,
+                                        {metadata: {prompt: ctrl + long, model: rtl, untrusted: true}})
+        select(panel, [Shapes.inboxListRow(entry)], {source: "inbox"})
+        tryVerify(() => panel.inboxView !== null, 2000)
+        for (const t of texts(panel.inboxView))
+            check(t, "inbox: " + (t.objectName || "a text"))
+        wait(300)
+        compare(TestFiles.networkRequests(), before, "nothing loaded the <img>")
+    }
+
+    function test_a11y() { // spec: APP-156
+        const core = makeCore()
+        const host = makePanel(core)
+        // Nothing selected.
+        compare(walk.report(host.panel), [])
+        const panel = showAsset(host, "img_dock", dockResult({uses: [{ref: "img_rock@1.0.0", role: "reference",
+                                                                       resolved: Shapes.resolvedSealed("sketchbook", "img_rock", "1.0.0")}]}))
+        verify(walk.interactiveCount(panel) > 8, "the walk saw the controls")
+        compare(walk.report(panel), [])
+        for (const preset of ["file", "qa", "usage"]) {
+            usePreset(panel, preset)
+            compare(walk.report(panel), [], preset)
+        }
+        panel.showTab("links")
+        compare(walk.report(panel), [], "Links")
+        // Everything is reached by Tab, in order: the tabs, then the Links tab's links.
+        const chain = walk.tabChain(panel)
+        verify(chain.indexOf(find(panel.assetView, "inspectorTabs").itemAt(0)) >= 0, "the Info tab")
+        verify(chain.indexOf(visibleAll(panel.tabPage("links"), "useEntry")[0].link) >= 0, "a use's link")
+        // Several selected.
+        select(panel, [row("img_a"), row("img_b")])
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 2, 2000)
+        compare(walk.report(panel), [], "several")
+        verify(walk.tabChain(panel).indexOf(find(panel.severalView, "tagField")) >= 0, "the tag field is a tab stop")
+    }
+}

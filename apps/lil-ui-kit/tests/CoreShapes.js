@@ -406,3 +406,56 @@ function assetChanged(project, id, change) {
 function runClosed() {
     return refusal("status.invalid_transition", "This run is closed: its marks don't change after sign-off.")
 }
+
+// What AssetListModel.get(row) gives for an AssetSummary, and so what the browser writes in
+// Selection.rows (crates/lil-qt/src/asset_list.rs, Row::from_summary and Row::to_json): every role
+// but `thumb`, a missing text as "", `repair` as `repair_kind`, `last_change` as `last_change_by`,
+// `display` as `display_path` and `media_kind`, the Inbox roles empty.
+function listRow(summary) {
+    const text = v => typeof v === "string" ? v : ""
+    const display = summary.display || {}
+    const external = summary.external
+    return {ref: summary.ref, project: summary.project, asset_id: summary.asset_id, type: text(summary.type),
+            status: text(summary.status), approved_version: text(summary.approved_version),
+            runs_waiting: summary.runs_waiting || 0, working_doc: !!summary.working_doc,
+            external: Array.isArray(external) ? external.length > 0 : external === true,
+            needs_repair: !!summary.needs_repair, repair_kind: summary.repair ? text(summary.repair.kind) : "",
+            tags: (summary.tags || []).filter(t => typeof t === "string"), rating: summary.rating || 0,
+            label: text(summary.label), open_notes: summary.open_notes || 0,
+            deprecated: summary.status === "deprecated",
+            last_change_by: summary.last_change ? text(summary.last_change.by) : "",
+            display_path: text(display.path), media_kind: text(display.media_kind), untrusted: false,
+            name: "", size: 0, detected_utc: "", inbox_state: "", refused: "", kept_as: "", metadata: ""}
+}
+
+// The same for an `inbox.list` entry (Row::from_inbox): `ref` is the import id, `asset_id` the
+// name, `display_path` the copy (none for a refused entry), `metadata` the object as JSON text.
+function inboxListRow(entry) {
+    const text = v => typeof v === "string" ? v : ""
+    const copied = !!entry.sha256 && !entry.refused
+    return {ref: entry.import_id, project: "", asset_id: text(entry.name), type: "", status: "", approved_version: "",
+            runs_waiting: 0, working_doc: false, external: false, needs_repair: false, repair_kind: "", tags: [],
+            rating: 0, label: "", open_notes: 0, deprecated: false, last_change_by: "",
+            display_path: copied ? "inbox/" + entry.import_id + "/" + entry.name : "", media_kind: text(entry.media_kind),
+            untrusted: true, name: text(entry.name), size: entry.size || 0, detected_utc: text(entry.detected_utc),
+            inbox_state: text(entry.state), refused: text(entry.refused), kept_as: text(entry.kept_as),
+            metadata: entry.metadata && typeof entry.metadata === "object" ? JSON.stringify(entry.metadata) : ""}
+}
+
+// `asset.mark`'s structured result for asset-level marks (tools/asset_tools.rs MarkResult):
+// `label` null for none.
+function markResult(tags, rating, label) {
+    return tool({tags: tags, rating: rating, label: label === undefined ? null : label})
+}
+
+// `inbox.dismiss`'s structured result (inbox/tools.rs DismissResult): the ids now dismissed.
+function dismissResult(ids) {
+    return tool({dismissed: ids})
+}
+
+// projects::Resolved for a link to a sealed version (projects/resolve.rs resolve_link): the ref
+// where the asset is now, with the version's content hash.
+function resolvedSealed(project, id, version) {
+    return {kind: "sealed", ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version + "#sha256=" + "c".repeat(64),
+            project: project, asset_id: id, version: version, read_only: true, redirected_from: []}
+}

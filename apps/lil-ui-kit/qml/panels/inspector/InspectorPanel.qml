@@ -1,15 +1,784 @@
-// The Inspector panel's placeholder; Task 18 replaces this file with the panel. It declares what
-// the shell passes it (DockedPanel and ShellWindow.createDock), as the panel will: each with a
-// literal default or none, never a binding and never `required` (a required one isn't initialised,
-// and the panel fails to load). `selection` arrives after Component.onCompleted, before `shown` turns
-// true.
+// The Inspector (APP-145, APP-148, CORE-156; Appendix J "Inspector"; OD-16; P4c-R29, P4c-R36): what
+// is selected in the Asset browser or Review, read from the shell's one Selection and nothing else.
+//
+// What it shows, decided at each `selectionChanged` (and when `selection` is set):
+//   - an Inbox item (`Selection.source` "inbox", its row in `Selection.rows`): InboxItemView, from
+//     the row; no AssetDetail (P4c-R29);
+//   - one asset (`Selection.scope` "active" with an active item, one ref selected, or none
+//     selected but `Selection.active` set: the browser's unlisted way): the asset view, a header
+//     (InspectorHeader) over the scope chip, a state line, the tab row and the tabs, and the
+//     actions area below, all on one AssetDetail whose `assetRef` is that ref;
+//   - several selected in the grid: SeveralSelected, from `Selection.rows`;
+//   - nothing: one plain line.
+//
+// Reads: nothing is read, and no `asset:` topic is followed, before the panel is shown (`shown`,
+// P4c-R18). AssetDetail is active only while the panel is shown and visible and there is exactly
+// one asset to show; while it isn't, it follows no topic. The views are made when first needed
+// (the asset view at the first asset, SeveralSelected when several are first selected,
+// InboxItemView at the first Inbox item) and kept; a tab other than Info is made when it is first
+// shown. Nothing here runs a timer.
+//
+// The tabs: `tabs` lists them in the owner's order, Info, Versions, Notes, Links (OD-16). This task
+// builds Info and Links; Task 19 inserts {key: "versions", title: "Versions", source:
+// "VersionsTab.qml"} after Info and Task 24 {key: "notes", ...} before Links, one entry each. A
+// tab's file is loaded with `panel` (this panel) as its one initial property. The actions area under
+// the tabs (`actionsArea`, objectName "inspectorActions") is empty: Task 19 fills it.
+//
+// Edits (APP-145): a marks or tags edit goes to every selected ref when the scope chip reads
+// "Applies to N selected", and to `Selection.active` only when it reads "Applies to the active
+// item"; with one asset in the grid, to that asset. `edit(field, args)` sends one `asset.mark` per
+// asset (the tool takes one), in `Selection.refs` order, at most `editsAtOnce` (8) unanswered at a
+// time; another edit of the same field waits for the batch out. A batch that ends well shows nothing
+// more; one with failures sets `editError`: how many of how many failed and the first failure's
+// words from the core. The panel keeps the confirmed marks per ref (`confirmed`, from each
+// `asset.mark` answer) so the several-selected view is right after its own edit; they are dropped at
+// the next `selectionChanged`.
+//
+// Known limit: with several selected, the shared values come from `Selection.rows`, the rows as the
+// browser listed them when it last wrote the selection, and the panel's own confirmed edits. No
+// asset is read for them. A change made elsewhere to a selected asset shows when the browser next
+// writes the selection.
+//
+// Gone (Review Focus 4): an asset in the trash, renamed or moved, or that no longer exists says so;
+// the header keeps the last name shown and every write control is disabled, the reason in its
+// accessible description. A failed read keeps what is shown, says so with the core's words and
+// offers "Try again"; writes stay enabled only if a read of this asset landed before.
+//
+// Links: a filter link calls `shell.openPanelOn("browser", "setFilter", {field, value}, true)`, with
+// `field` the `assets.query` argument (project, status, type a text; tags, label, flag a one-item
+// list; rating_min a whole number) and no `source`, so the browser keeps its source for every field
+// but `project`. A link to another asset calls `shell.openPanelOn("browser", "showAsset", ref,
+// false)`; when the shown asset changes because of it, the keyboard goes to the tab row.
+//
+// Keys: the panel adds no letter key and no scope binding. Every string from the workspace, the
+// Inbox or the core is shown as plain text through Core.shownText, elided.
+//
+// What the shell passes (DockedPanel, ShellWindow.createDock) is declared with a literal default or
+// none, never a binding; only `core` and `title` are required (setSource's initial properties).
+pragma ComponentBehavior: Bound
 import QtQuick
+import Lilith.Core
 import Lilith.UiKit
+import "../hardware/HardwareFormat.js" as Format
 
-PlaceholderPanel {
-    // True from the first time the panel is on the screen (visible in front of its tabs, in a shown
-    // window), then for good (P4c-R18): the panel's reads start then.
+FocusScope {
+    id: root
+
+    required property var core
+    required property string title
+    // True from the first time the panel is on the screen, then for good (P4c-R18). Set by its dock.
     property bool shown
-    // The shell's one Selection.
-    property Selection selection: null
+    // The shell's one Selection (set after Component.onCompleted, before `shown` can turn true).
+    property var selection: null
+    // The shell (openPanelOn), or null.
+    property var shell: null
+
+    // ---- what is shown ------------------------------------------------------------------------
+
+    // "none", "asset", "several" or "inbox".
+    readonly property string mode: _mode
+    // The asset shown ("" unless `mode` is "asset").
+    readonly property string assetRef: _mode === "asset" ? _assetRef : ""
+    // The Inbox item's row (AssetListModel.get's map), or null.
+    readonly property var inboxRow: _mode === "inbox" ? _inboxRow : null
+    readonly property alias detail: detail
+    // The several-selected view's values ({count, project, type, status, approved_version, rating,
+    // label: {mixed, value}, tags: {common, mixed}}), or null before its first pass.
+    readonly property var shared: _shared
+    // How many shared-value passes have run (a test reads it).
+    readonly property int passCount: _passCount
+    // The confirmed marks per ref ({tags, rating, label}), dropped at the next selectionChanged.
+    readonly property var confirmed: _confirmed
+    // The last batch's failures in words, or "".
+    property string editError
+    // The most `asset.mark` calls out at once.
+    readonly property int editsAtOnce: 8
+
+    // The views, each null until first needed.
+    readonly property Item assetView: assetLoader.item
+    readonly property Item severalView: severalLoader.item
+    readonly property Item inboxView: inboxLoader.item
+    // Where Task 19 puts the actions below the tabs (null until the asset view is made).
+    readonly property Item actionsArea: assetLoader.item ? assetLoader.item.actionsArea : null
+
+    // The tabs, in the owner's order (OD-16): Info, Versions (Task 19), Notes (Task 24), Links.
+    readonly property var tabs: [
+        {key: "info", title: "Info", source: "InfoTab.qml"},
+        {key: "links", title: "Links", source: "LinksTab.qml"}
+    ]
+
+    readonly property bool connected: !!core && core.connection === "ready"
+    // The scope chip's words, or "" when it isn't shown.
+    readonly property string chipText: _mode === "several" ? "Applies to " + _refsCount + " selected"
+                                     : _mode === "asset" && _scope === "active" ? "Applies to the active item"
+                                     : ""
+    // Why the shown asset is gone, in words, or "".
+    readonly property string goneText: !detail.gone ? ""
+                                     : detail.goneReason === "trashed" ? "This asset is in the trash."
+                                     : detail.goneReason === "moved" ? "This asset was renamed or moved."
+                                     : "This asset no longer exists."
+    // Why an edit can't be made now, in words, or "" when it can.
+    readonly property string writeBlock: {
+        if (!connected)
+            return "Needs the core, which isn't connected."
+        if (_mode === "several")
+            return ""
+        if (_mode !== "asset")
+            return "Nothing to change."
+        if (detail.gone)
+            return goneText
+        if (_landed === "" || _landed !== keyOf(_assetRef))
+            return detail.error !== undefined ? "The asset couldn't be read." : "The asset is being read."
+        return ""
+    }
+    readonly property bool canWrite: writeBlock === ""
+    // The asset view's state line: gone, a failed read, reading, or out of date.
+    readonly property string stateText: {
+        if (_mode !== "asset")
+            return ""
+        if (detail.gone)
+            return goneText
+        if (detail.error !== undefined)
+            return "Couldn't read the asset: " + shownText(detail.error && detail.error.message
+                                                       ? detail.error.message : "no reason given", 300)
+        if (!detail.loaded)
+            return "Reading the asset…"
+        if (!connected)
+            return "The core isn't connected: this may be out of date."
+        return ""
+    }
+    // The header's words ({name, ref, type, status, path, mediaKind}), kept while the asset is gone.
+    readonly property var headerWords: _header
+
+    property string _mode: "none"
+    property string _assetRef
+    property var _inboxRow: null
+    property string _scope: "grid"
+    property int _refsCount: 0
+    property var _shared: null
+    property int _passCount: 0
+    property var _confirmed: ({})
+    // The asset (its key) whose read last landed, or "".
+    property string _landed
+    property var _header: ({name: "", ref: "", type: "", status: "", path: "", mediaKind: "other"})
+    // The tab shown, by key.
+    property string _tabKey: "info"
+    // A link of the panel's own was chosen: the next change of the asset shown takes the keyboard
+    // to the tab row.
+    property bool _linkFocus: false
+    // The edit batches out and waiting, by field ("rating", "label", "tags").
+    property var _running: ({})
+    property var _waiting: ({})
+    // Each view, made once it is first needed.
+    property bool _assetMade: false
+    property bool _severalMade: false
+    property bool _inboxMade: false
+
+    // ---- text ---------------------------------------------------------------------------------
+
+    // Workspace, Inbox or core text as shown (P4a-R8): control and direction characters as markers,
+    // cut to `max` characters.
+    function shownText(text, max) {
+        return Core.shownText(text === undefined || text === null ? "" : String(text), max || 200)
+    }
+
+    // A status or a type by its id (P4c-R37), underscores read as spaces.
+    function idWords(id, max) {
+        return shownText(String(id === undefined || id === null ? "" : id).replace(/_/g, " "), max || 60)
+    }
+
+    // An RFC 3339 time in local time, "yyyy-MM-dd HH:mm"; the text itself when it isn't one.
+    function when(utc) {
+        const ms = Date.parse(String(utc || ""))
+        return isNaN(ms) ? shownText(utc, 40) : Qt.formatDateTime(new Date(ms), "yyyy-MM-dd HH:mm")
+    }
+
+    // A size in bytes: "500 B", "30 KiB", "1.2 MiB", "6.5 GiB".
+    function sizeText(bytes) {
+        const units = [[1073741824, " GiB"], [1048576, " MiB"], [1024, " KiB"]]
+        for (const [size, unit] of units) {
+            if (bytes >= size)
+                return Format.oneDecimal(bytes / size) + unit
+        }
+        return Format.group(bytes) + " B"
+    }
+
+    // ---- refs ---------------------------------------------------------------------------------
+
+    // An asset's identity in a ref: `lil://<ws>/<project>/<asset_id>`, without version or hash.
+    function keyOf(ref) {
+        const m = /^(?:lil|ww):\/\/([^\/]+)\/([^\/@#]+)\/([^\/@#]+)/.exec(String(ref || ""))
+        return m ? "lil://" + m[1] + "/" + m[2] + "/" + m[3] : ""
+    }
+
+    // {project, asset_id} of a ref, or null.
+    function nameOf(ref) {
+        const m = /^(?:lil|ww):\/\/[^\/]+\/([^\/@#]+)\/([^\/@#]+)/.exec(String(ref || ""))
+        return m ? {project: m[1], asset_id: m[2]} : null
+    }
+
+    // `lil://<ws>/` of the asset shown, or "".
+    function workspacePrefix() {
+        const m = /^(?:lil|ww):\/\/([^\/]+)\//.exec(_assetRef)
+        return m ? "lil://" + m[1] + "/" : ""
+    }
+
+    // The asset a `uses` entry names, as a ref the browser can show (`lil://<ws>/<project>/<id>`),
+    // or "" when it names none of this workspace's assets: a library or style input, text that
+    // isn't a link, a ref of another workspace (I6: `<asset_id>@<v>`, `proj:<slug>/<asset_id>@<v>`,
+    // `lil://…`). It is the name as written: an input whose asset was renamed since names the old
+    // name (the `uses` rows carry no `resolved`; known limit).
+    function useTarget(text) {
+        const t = String(text || "")
+        const prefix = workspacePrefix()
+        if (prefix === "")
+            return ""
+        const slug = "[a-z0-9][a-z0-9-]{0,62}"
+        const id = "[a-z][a-z0-9_]{0,62}"
+        const version = "@\\d+\\.\\d+\\.\\d+$"
+        let m = new RegExp("^(" + id + ")" + version).exec(t)
+        const here = nameOf(_assetRef)
+        if (m && here)
+            return prefix + here.project + "/" + m[1]
+        m = new RegExp("^proj:(" + slug + ")/(" + id + ")" + version).exec(t)
+        if (m)
+            return prefix + m[1] + "/" + m[2]
+        m = new RegExp("^(?:lil|ww)://([0-9a-f]{16})/(" + slug + ")/(" + id + ")(?:[@#].*)?$").exec(t)
+        if (m && prefix === "lil://" + m[1] + "/")
+            return prefix + m[2] + "/" + m[3]
+        return ""
+    }
+
+    // The asset a `used_by` entry (`<project>/<asset_id>`) names, as a ref, or "".
+    function usedByTarget(text) {
+        const prefix = workspacePrefix()
+        const m = /^([a-z0-9][a-z0-9-]{0,62})\/([a-z][a-z0-9_]{0,62})$/.exec(String(text || ""))
+        return prefix !== "" && m ? prefix + m[1] + "/" + m[2] : ""
+    }
+
+    // A DetailRows model's rows as maps.
+    function rowsOf(model) {
+        const out = []
+        const n = model ? model.rowCount() : 0
+        for (let i = 0; i < n; ++i)
+            out.push(model.get(i))
+        return out
+    }
+
+    // ---- links --------------------------------------------------------------------------------
+
+    // A filter link: the Asset browser shows its source filtered by `field` = `value`.
+    function filter(field, value) {
+        if (shell)
+            shell.openPanelOn("browser", "setFilter", {field: field, value: value}, true)
+    }
+
+    // A link to another asset: the browser selects it (or shows it the unlisted way), and this
+    // panel follows Selection.active; the keyboard stays here.
+    function showLinked(ref) {
+        if (!shell || ref === "")
+            return
+        _linkFocus = true
+        shell.openPanelOn("browser", "showAsset", ref, false)
+    }
+
+    // The Inbox's Keep: the browser's flow (Task 17).
+    function keepInbox(importId) {
+        if (shell)
+            shell.openPanelOn("browser", "keepInboxItem", {import_id: importId}, true)
+    }
+
+    // ---- tabs ---------------------------------------------------------------------------------
+
+    function tabIndex(key) {
+        return tabs.findIndex(t => t.key === key)
+    }
+
+    function showTab(key) {
+        if (tabIndex(key) >= 0)
+            _tabKey = key
+    }
+
+    // The tab `key`'s item, or null while it isn't made.
+    function tabPage(key) {
+        return assetView ? assetView.page(key) : null
+    }
+
+    // The keyboard to the tab row's shown tab.
+    function focusTabs() {
+        if (assetView && _mode === "asset")
+            assetView.focusTabs()
+    }
+
+    function _inside(item, ancestor) {
+        for (let p = item; p; p = p.parent) {
+            if (p === ancestor)
+                return true
+        }
+        return false
+    }
+
+    // ---- the selection ------------------------------------------------------------------------
+
+    function _readSelection() {
+        const s = selection
+        _confirmed = ({})
+        let mode = "none"
+        let ref = ""
+        let inbox = null
+        if (s) {
+            const refs = s.refs || []
+            const rows = s.rows || []
+            const active = s.active || ""
+            _scope = s.scope || "grid"
+            _refsCount = refs.length
+            if (s.source === "inbox") {
+                const at = rows.findIndex(r => !!r && r.ref === active)
+                if (at >= 0) {
+                    mode = "inbox"
+                    inbox = rows[at]
+                } else if (active !== "") {
+                    mode = "asset"
+                    ref = active
+                } else if (rows.length > 0) {
+                    mode = "inbox"
+                    inbox = rows[0]
+                }
+            } else if (_scope === "active" && active !== "") {
+                mode = "asset"
+                ref = active
+            } else if (refs.length > 1) {
+                mode = "several"
+            } else if (refs.length === 1) {
+                mode = "asset"
+                ref = active !== "" ? active : refs[0]
+            } else if (active !== "") {
+                mode = "asset"
+                ref = active
+            }
+        } else {
+            _scope = "grid"
+            _refsCount = 0
+        }
+        _show(mode, ref, inbox)
+        if (mode === "several")
+            Qt.callLater(root._pass)
+    }
+
+    function _show(mode, ref, inbox) {
+        const hadFocus = root.activeFocus
+        const before = _mode
+        const newAsset = mode === "asset" && keyOf(ref) !== keyOf(_assetRef)
+        if (newAsset) {
+            // The old asset's rows go with the new ref: a link of theirs holding the keyboard (the
+            // panel's own link, or any on the Links tab) hands it to the tab row first.
+            const focused = root.Window.activeFocusItem
+            const links = tabPage("links")
+            if (hadFocus && before === "asset" && (_linkFocus || (links && _inside(focused, links))))
+                focusTabs()
+            _landed = ""
+            const name = nameOf(ref)
+            _header = {name: shownText(name ? name.asset_id : ref, 200), ref: shownText(ref, 300), type: "", status: "",
+                       path: "", mediaKind: "other"}
+        }
+        if (newAsset || mode !== before) {
+            _linkFocus = false
+            editError = ""
+        }
+        if (mode === "asset") {
+            _assetRef = ref
+            _assetMade = true
+        } else if (mode === "several") {
+            _severalMade = true
+        } else if (mode === "inbox") {
+            _inboxMade = true
+        }
+        _inboxRow = inbox
+        _mode = mode
+        // A view that went away held the keyboard: it stays in the panel, on the view shown now.
+        if (hadFocus && mode !== before)
+            Qt.callLater(root._focusView)
+    }
+
+    function _focusView() {
+        if (_mode === "asset" && assetView)
+            focusTabs()
+        else if (_mode === "several" && severalView)
+            severalView.forceActiveFocus(Qt.OtherFocusReason)
+        else if (_mode === "inbox" && inboxView)
+            inboxView.forceActiveFocus(Qt.OtherFocusReason)
+        else
+            root.forceActiveFocus(Qt.OtherFocusReason)
+    }
+
+    onSelectionChanged: _readSelection()
+
+    Connections {
+        target: root.selection
+        function onSelectionChanged() {
+            root._readSelection()
+        }
+    }
+
+    // ---- the several-selected view's values ---------------------------------------------------
+
+    // The shared and "‹mixed›" values of `rows` (Selection.rows' maps), with `overlay`'s confirmed
+    // marks over them, in one pass. Tags compare without regard to case, as the core's do.
+    function computeShared(rows, overlay) {
+        const keys = ["project", "type", "status", "approved_version", "rating", "label"]
+        const out = {count: rows.length}
+        const over = overlay || {}
+        const valueOf = (r, k) => {
+            const o = over[r.ref]
+            if (k === "rating")
+                return (o ? o.rating : r.rating) || 0
+            if (k === "label")
+                return (o ? o.label : r.label) || ""
+            if (k === "tags")
+                return (o ? o.tags : r.tags) || []
+            return r[k] === undefined || r[k] === null ? "" : r[k]
+        }
+        if (rows.length === 0) {
+            for (const k of keys)
+                out[k] = {mixed: false, value: k === "rating" ? 0 : ""}
+            out.tags = {common: [], mixed: false}
+            return out
+        }
+        const first = rows[0]
+        for (const k of keys)
+            out[k] = {mixed: false, value: valueOf(first, k)}
+        const firstTags = Array.from(valueOf(first, "tags")).map(t => String(t))
+        const fold = t => String(t).toLowerCase()
+        let common = firstTags.map(fold)
+        const firstKey = common.slice().sort().join("\u0000")
+        let sameTags = true
+        for (let i = 1; i < rows.length; ++i) {
+            const r = rows[i]
+            for (const k of keys) {
+                const f = out[k]
+                if (!f.mixed && valueOf(r, k) !== f.value)
+                    f.mixed = true
+            }
+            const tags = Array.from(valueOf(r, "tags")).map(fold)
+            if (common.length > 0)
+                common = common.filter(t => tags.indexOf(t) >= 0)
+            if (sameTags && tags.slice().sort().join("\u0000") !== firstKey)
+                sameTags = false
+        }
+        out.tags = {common: firstTags.filter(t => common.indexOf(fold(t)) >= 0), mixed: !sameTags}
+        return out
+    }
+
+    function _pass() {
+        if (_mode !== "several" || !selection)
+            return
+        _shared = computeShared(selection.rows || [], _confirmed)
+        _passCount += 1
+    }
+
+    // ---- edits --------------------------------------------------------------------------------
+
+    // What an edit now goes to: [{ref, name: {project, asset_id} | null}] in Selection.refs order.
+    function _targets() {
+        if (_mode === "several" && selection) {
+            const refs = selection.refs || []
+            const rows = selection.rows || []
+            return refs.map((r, i) => {
+                const row = rows[i]
+                const name = row && row.project && row.asset_id ? {project: row.project, asset_id: row.asset_id}
+                                                                : nameOf(r)
+                return {ref: r, name: name}
+            })
+        }
+        if (_mode === "asset")
+            return [{ref: _assetRef, name: nameOf(_assetRef)}]
+        return []
+    }
+
+    // A marks or tags edit (`field` "rating", "label" or "tags"; `args` the asset.mark arguments
+    // beyond project and asset_id), to what the scope chip says. False when nothing was sent.
+    function edit(field, args) {
+        if (!canWrite)
+            return false
+        const targets = _targets()
+        if (targets.length === 0)
+            return false
+        editError = ""
+        const job = {field: field, args: args, targets: targets, next: 0, out: 0, done: 0, failed: 0, firstError: ""}
+        if (_running[field]) {
+            const queue = _waiting[field] || []
+            queue.push(job)
+            _waiting[field] = queue
+        } else {
+            _start(job)
+        }
+        return true
+    }
+
+    function _start(job) {
+        _running[job.field] = job
+        _pump(job)
+    }
+
+    function _pump(job) {
+        while (job.out < editsAtOnce && job.next < job.targets.length) {
+            const t = job.targets[job.next++]
+            job.out += 1
+            if (!t.name) {
+                _settle(job, t.ref, null, {message: "This isn't an asset's ref."})
+                continue
+            }
+            const args = Object.assign({project: t.name.project, asset_id: t.name.asset_id}, job.args)
+            CoreCall.call(core, "asset.mark", args, {
+                owner: root,
+                ok: result => root._settle(job, t.ref, result ? result.structured : null, null),
+                error: error => root._settle(job, t.ref, null, error || {})
+            })
+        }
+    }
+
+    function _settle(job, ref, structured, error) {
+        job.out -= 1
+        job.done += 1
+        if (error) {
+            job.failed += 1
+            if (job.firstError === "")
+                job.firstError = String(error.message || error.code || "no reason given")
+        } else if (structured && typeof structured === "object") {
+            const kept = Object.assign({}, _confirmed)
+            kept[ref] = {tags: Array.isArray(structured.tags) ? structured.tags : [],
+                         rating: typeof structured.rating === "number" ? structured.rating : 0,
+                         label: typeof structured.label === "string" ? structured.label : ""}
+            _confirmed = kept
+            if (_mode === "several")
+                Qt.callLater(root._pass)
+        }
+        if (job.done >= job.targets.length)
+            _finish(job)
+        else
+            _pump(job)
+    }
+
+    function _finish(job) {
+        if (job.failed > 0) {
+            const words = shownText(job.firstError, 300)
+            editError = job.targets.length === 1 ? "The change failed: " + words
+                      : job.failed + " of " + job.targets.length + " changes failed: " + words
+        }
+        delete _running[job.field]
+        const queue = _waiting[job.field] || []
+        if (queue.length > 0)
+            _start(queue.shift())
+    }
+
+    // ---- the one asset ------------------------------------------------------------------------
+
+    AssetDetail {
+        id: detail
+        core: root.core
+        assetRef: root._assetRef
+        active: root.shown && root.visible && root._mode === "asset"
+    }
+
+    Connections {
+        target: detail
+        function onUpdated() {
+            const s = detail.summary
+            if (s && typeof s.asset_id === "string" && s.asset_id !== "") {
+                const display = s.display && typeof s.display === "object" ? s.display : null
+                root._header = {name: root.shownText(s.asset_id, 200), ref: root.shownText(s.ref || root._assetRef, 300),
+                                type: root.idWords(s.type || "", 60), status: root.idWords(s.status || "", 60),
+                                path: display && typeof display.path === "string" ? display.path : "",
+                                mediaKind: display && display.media_kind ? String(display.media_kind) : "other"}
+            }
+            if (detail.loaded && !detail.gone && detail.error === undefined)
+                root._landed = root.keyOf(root._assetRef)
+        }
+    }
+
+    // ---- views --------------------------------------------------------------------------------
+
+    Loader {
+        id: assetLoader
+        anchors.fill: parent
+        active: root.shown && root._assetMade
+        visible: root._mode === "asset"
+        sourceComponent: assetComponent
+    }
+
+    Loader {
+        id: severalLoader
+        anchors.fill: parent
+        active: root.shown && root._severalMade
+        visible: root._mode === "several"
+        sourceComponent: severalComponent
+    }
+
+    Loader {
+        id: inboxLoader
+        anchors.fill: parent
+        active: root.shown && root._inboxMade
+        visible: root._mode === "inbox"
+        sourceComponent: inboxComponent
+    }
+
+    Text {
+        objectName: "nothingSelected"
+        visible: root._mode === "none"
+        x: Theme.spacing
+        y: Theme.spacing
+        width: Math.max(0, root.width - 2 * Theme.spacing)
+        text: "Nothing is selected."
+        textFormat: Text.PlainText
+        color: Theme.textMuted
+        font.pixelSize: Theme.fontSize
+        wrapMode: Text.Wrap
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
+    }
+
+    Component {
+        id: severalComponent
+        SeveralSelected {
+            panel: root
+        }
+    }
+
+    Component {
+        id: inboxComponent
+        InboxItemView {
+            panel: root
+        }
+    }
+
+    Component {
+        id: assetComponent
+
+        FocusScope {
+            id: view
+
+            readonly property alias tabBar: tabBar
+            readonly property alias actionsArea: actions
+
+            function page(key) {
+                for (let i = 0; i < pages.count; ++i) {
+                    const loader = pages.itemAt(i)
+                    if (loader && loader.key === key)
+                        return loader.item
+                }
+                return null
+            }
+
+            function focusTabs() {
+                const tab = tabBar.itemAt(tabBar.currentIndex)
+                if (tab)
+                    tab.forceActiveFocus(Qt.TabFocusReason)
+            }
+
+            InspectorHeader {
+                id: header
+                x: Theme.spacing
+                y: Theme.spacing / 2
+                width: view.width - 2 * Theme.spacing
+                path: root._header.path
+                mediaKind: root._header.mediaKind
+                name: root._header.name
+                idText: root._header.ref
+                typeText: root._header.type
+                statusText: root._header.status
+            }
+
+            Column {
+                id: lines
+                x: Theme.spacing
+                anchors.top: header.bottom
+                width: view.width - 2 * Theme.spacing
+                spacing: Theme.spacing / 2
+
+                ScopeChip {
+                    text: root.chipText
+                }
+
+                Text {
+                    objectName: "inspectorState"
+                    visible: text !== ""
+                    width: parent.width
+                    text: root.stateText
+                    textFormat: Text.PlainText
+                    color: root.detail.gone || root.detail.error !== undefined ? Theme.warning : Theme.textMuted
+                    font.pixelSize: Theme.fontSize
+                    elide: Text.ElideRight
+                    maximumLineCount: 3
+                    wrapMode: Text.Wrap
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                }
+
+                LButton {
+                    objectName: "inspectorTryAgain"
+                    visible: !root.detail.gone && root.detail.error !== undefined
+                    requiresCore: true
+                    text: "Try again"
+                    onClicked: root.detail.reload()
+                }
+            }
+
+            LTabs {
+                id: tabBar
+                objectName: "inspectorTabs"
+                anchors.top: lines.bottom
+                anchors.topMargin: Theme.spacing / 2
+                x: Theme.spacing
+                width: view.width - 2 * Theme.spacing
+                label: "Inspector tabs"
+                titles: root.tabs.map(t => t.title)
+                currentIndex: Math.max(0, root.tabIndex(root._tabKey))
+                onCurrentIndexChanged: {
+                    const t = root.tabs[currentIndex]
+                    if (t)
+                        root._tabKey = t.key
+                }
+            }
+
+            Item {
+                id: pageArea
+                anchors.top: tabBar.bottom
+                anchors.topMargin: Theme.spacing / 2
+                anchors.bottom: actions.top
+                x: Theme.spacing
+                width: view.width - 2 * Theme.spacing
+
+                Repeater {
+                    id: pages
+                    model: root.tabs
+
+                    Loader {
+                        required property var modelData
+                        required property int index
+                        readonly property string key: modelData.key
+                        objectName: "tabPage_" + modelData.key
+                        anchors.fill: parent
+                        visible: index === tabBar.currentIndex
+                        // Made when first shown, then kept.
+                        function make() {
+                            if (visible && !item)
+                                setSource(Qt.resolvedUrl(modelData.source), {panel: root})
+                        }
+                        onVisibleChanged: make()
+                        Component.onCompleted: make()
+                    }
+                }
+            }
+
+            // The actions below the tabs: Task 19's.
+            Item {
+                id: actions
+                objectName: "inspectorActions"
+                anchors.bottom: parent.bottom
+                x: Theme.spacing
+                width: view.width - 2 * Theme.spacing
+                height: childrenRect.height
+            }
+        }
+    }
 }

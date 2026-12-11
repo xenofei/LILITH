@@ -170,3 +170,16 @@ function answerOpen(core, answered, s) {
     }
     return n
 }
+
+// A shell for a panel test: it records each open request a panel makes through `openPanelOn`
+// (ShellWindow.openPanelOn(id, method, arg, focus)) in `calls`, as {id, method, arg, focus}, and
+// opens nothing.
+function shellStub() {
+    const calls = []
+    return {
+        calls: calls,
+        openPanelOn: function (id, method, arg, focus) {
+            calls.push({id: id, method: method, arg: arg, focus: focus})
+        }
+    }
+}
