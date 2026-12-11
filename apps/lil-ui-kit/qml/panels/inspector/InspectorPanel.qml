@@ -299,6 +299,28 @@ FocusScope {
             shell.openPanelOn("browser", "keepInboxItem", {import_id: importId}, true)
     }
 
+    // A tag chip's accessible description: its link, and its remove control or why that is off.
+    function tagChipDescription() {
+        return canWrite ? "Return shows the assets with this tag in the Asset browser; Delete removes it"
+                        : "Return shows the assets with this tag in the Asset browser. It can't be removed now: "
+                          + writeBlock
+    }
+
+    // After a tag chip of `owner` (a view) was removed, `at` its index in `chips` (a Repeater): the
+    // keyboard goes to the chip that took its place, else the chip before it, else `field`. Only
+    // when the keyboard didn't move on meanwhile: it is on `owner` or an item holding it, in the
+    // panel (where it lands when the focused chip goes).
+    function refocusChips(owner, chips, field, at) {
+        const f = owner.Window.activeFocusItem
+        if (!f || !_inside(f, root) || (f !== owner && !_inside(owner, f)))
+            return
+        const n = chips.count
+        const i = Math.min(at, n - 1)
+        const target = i >= 0 ? chips.itemAt(i) : field
+        if (target)
+            target.forceActiveFocus(Qt.TabFocusReason)
+    }
+
     // ---- tabs ---------------------------------------------------------------------------------
 
     function tabIndex(key) {

@@ -2,7 +2,7 @@
 // link when `linkArg` is set (a filter link, P4c-R36: `linkActivated()` asks the owner to act on
 // it), else plain text. `valueText` is shown as given: the owner passes workspace text through
 // Core.shownText first. Both are elided to the field's width; the accessible name holds the whole
-// (cut) text.
+// (cut) text. `detail`, when set, is a quieter plain line under the value (who and when, say).
 import QtQuick
 import Lilith.UiKit
 
@@ -17,10 +17,13 @@ Column {
     property var linkArg: null
     // What the link does, as a screen reader says it.
     property string linkDescription
+    // A quieter line under the value, or "".
+    property string detail
 
     // The link, or null when the value is plain text; the plain text, or null when it is a link.
     readonly property Item link: linkArg ? linkItem : null
     readonly property Item valueItem: linkArg ? null : plain
+    readonly property Item detailItem: detailLine
 
     signal linkActivated()
 
@@ -58,5 +61,18 @@ Column {
         elide: Text.ElideRight
         Accessible.role: Accessible.StaticText
         Accessible.name: field.label + ": " + field.valueText
+    }
+
+    Text {
+        id: detailLine
+        visible: field.detail !== ""
+        width: field.width
+        text: field.detail
+        textFormat: Text.PlainText
+        color: Theme.textMuted
+        font.pixelSize: Theme.fontSize - 2
+        elide: Text.ElideRight
+        Accessible.role: Accessible.StaticText
+        Accessible.name: text
     }
 }

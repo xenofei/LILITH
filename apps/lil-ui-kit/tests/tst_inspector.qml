@@ -237,10 +237,28 @@ TestCase {
         mouseClick(item)
     }
 
-    // Every interactive thing a write goes through, in the view shown.
-    function writeControls(view) {
-        return [find(view, "tagField"), find(view, "ratingStars"), find(view, "labelDots")]
-               .concat(findAll(view, "tagChip"))
+    // Every interactive thing a write goes through, in the view shown: the tag field, the stars,
+    // the label dots, and each tag chip's remove control (the chip itself is a filter link).
+    function checkWritesOn(view) {
+        for (const name of ["tagField", "ratingStars", "labelDots"])
+            verify(find(view, name).enabled, name + " is enabled")
+        for (const chip of findAll(view, "tagChip"))
+            verify(chip.enabled && find(chip, "removeArea").enabled, "the chip and its remove control: " + chip.tag)
+    }
+
+    function checkWritesOff(view, reason) {
+        for (const name of ["tagField", "ratingStars", "labelDots"]) {
+            const c = find(view, name)
+            verify(!c.enabled, name + " is disabled")
+            compare(c.Accessible.description, reason, name + "'s description")
+        }
+        const chips = findAll(view, "tagChip")
+        for (const chip of chips) {
+            verify(chip.enabled, "a tag chip stays a filter link: " + chip.tag)
+            verify(!find(chip, "removeArea").enabled, "its remove control is off: " + chip.tag)
+            verify(String(chip.Accessible.description).indexOf(reason) >= 0, chip.Accessible.description)
+        }
+        return chips
     }
 
     // ---- tests --------------------------------------------------------------------------------
@@ -340,9 +358,8 @@ TestCase {
         // The status log, newest first, as a timeline of plain text.
         const entries = visibleAll(info(panel), "timelineEntry")
         compare(entries.length, 2)
-        verify(entries[0].text.indexOf("draft") >= 0 && entries[0].text.indexOf("approved") >= 0, entries[0].text)
-        verify(entries[1].text.indexOf("planned") >= 0, entries[1].text)
-        compare(entries[0].textFormat, Text.PlainText)
+        verify(entries[0].change.indexOf("draft") >= 0 && entries[0].change.indexOf("approved") >= 0, entries[0].change)
+        verify(entries[1].change.indexOf("planned") >= 0, entries[1].change)
     }
 
     function test_filter_link_sets_the_browsers_filter() { // spec: APP-145, APP-157; P4c-R36
@@ -408,6 +425,10 @@ TestCase {
         compare(value("status").valueText, "‹mixed›")
         compare(value("status").link, null, "‹mixed› is no link")
         compare(value("label").valueText, "‹mixed›")
+        // Mixed label dots say so.
+        const dots = find(view, "labelDots")
+        verify(dots.mixed, "the dots know the label is mixed")
+        compare(dots.Accessible.name, "Label, ‹mixed›")
         compare(value("rating").valueText, "3 of 5")
         compare(find(view, "ratingStars").value, 3)
         // Tags: those every asset has (whatever their case), and ‹mixed› for the rest.
@@ -514,6 +535,28 @@ TestCase {
         compare(c.args, {project: "sketchbook", asset_id: "img_dock", label: null}, "none clears the label")
         answer(core, c, Shapes.markResult(["sea", "dock"], 4, null))
         compare(panel.editError, "", "a batch that ends well shows nothing")
+        // The clear control (the stars' 0) sends rating 0.
+        stars.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_0)
+        c = nextCall(core, "asset.mark")
+        compare(c.args, {project: "sketchbook", asset_id: "img_dock", rating: 0})
+        answer(core, c, Shapes.markResult(["sea", "dock"], 0, null))
+        // A mixed rating: the clear control sends 0 to every ref, a star sends that rating to all.
+        select(panel, [row("img_m1", {rating: 2}), row("img_m2", {rating: 5})])
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 2, 2000)
+        const mixedStars = find(panel.severalView, "ratingStars")
+        verify(panel.shared.rating.mixed)
+        mixedStars.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_0)
+        compare(open(core, "asset.mark").map(x => [x.args.asset_id, x.args.rating]), [["img_m1", 0], ["img_m2", 0]])
+        for (const x of open(core, "asset.mark"))
+            answer(core, x, Shapes.markResult([], 0))
+        select(panel, [row("img_m1", {rating: 2}), row("img_m2", {rating: 5})])
+        tryVerify(() => panel.shared && panel.shared.rating.mixed, 2000)
+        find(panel.severalView, "ratingStars").rate(3)
+        compare(open(core, "asset.mark").map(x => [x.args.asset_id, x.args.rating]), [["img_m1", 3], ["img_m2", 3]])
+        for (const x of open(core, "asset.mark"))
+            answer(core, x, Shapes.markResult([], 3))
 
         // Twelve selected: one call per asset in the browser's order, at most 8 out at a time.
         const rows = []
@@ -701,6 +744,119 @@ TestCase {
         verify(!find(info(panel), "ratingStars").enabled)
         answer(core, get, Shapes.tool(dockResult()))
         tryVerify(() => panel.canWrite, 2000, "writes once it lands")
+    }
+
+    function test_arrow_keys_on_mixed_ratings() { // spec: APP-143, APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        select(panel, [row("img_a", {rating: 2}), row("img_b", {rating: 4})])
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 2, 2000)
+        const stars = find(panel.severalView, "ratingStars")
+        compare(stars.Accessible.name, "Rating, ‹mixed›")
+        stars.forceActiveFocus(Qt.TabFocusReason)
+        // Left or Down on ‹mixed› does nothing.
+        keyClick(Qt.Key_Left)
+        keyClick(Qt.Key_Down)
+        wait(50)
+        compare(open(core, "asset.mark").length, 0, "Left and Down send nothing on mixed")
+        // Right sets 1 on all; Up too.
+        keyClick(Qt.Key_Right)
+        compare(open(core, "asset.mark").map(c => [c.args.asset_id, c.args.rating]), [["img_a", 1], ["img_b", 1]])
+        for (const c of open(core, "asset.mark"))
+            answer(core, c, Shapes.markResult([], 1))
+        select(panel, [row("img_a", {rating: 2}), row("img_b", {rating: 4})])
+        tryVerify(() => panel.shared && panel.shared.rating.mixed, 2000)
+        find(panel.severalView, "ratingStars").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Up)
+        compare(open(core, "asset.mark").map(c => c.args.rating), [1, 1])
+        for (const c of open(core, "asset.mark"))
+            answer(core, c, Shapes.markResult([], 1))
+        // Not mixed: the stars' own keys as before.
+        select(panel, [row("img_a", {rating: 2}), row("img_b", {rating: 2})])
+        tryVerify(() => panel.shared && !panel.shared.rating.mixed, 2000)
+        find(panel.severalView, "ratingStars").forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Left)
+        compare(open(core, "asset.mark").map(c => c.args.rating), [1, 1])
+    }
+
+    function test_statuses_are_filter_links() { // spec: APP-145; P4c-R36, P4c-R37
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult({
+            status: "on_hold_x",
+            status_log: [{from: "draft", to: "approved", by: "user", utc: "2026-11-01T09:05:00Z"},
+                         {from: "approved", to: "on_hold_x", by: "user", utc: "2026-12-01T10:00:00Z"}],
+            last_change: {to: "on_hold_x", by: "user", utc: "2026-12-01T10:00:00Z"}}))
+        // The status log, newest first: each "from" and "to" is a link.
+        const links = visibleAll(info(panel), "statusLink")
+        compare(links.map(l => l.statusId), ["approved", "on_hold_x", "draft", "approved"])
+        for (const l of links) {
+            compare(l.Accessible.role, Accessible.Link)
+            verify(String(l.Accessible.name).indexOf("Status: ") === 0, l.Accessible.name)
+            compare(l.Accessible.description, "Shows the assets with this status in the Asset browser")
+        }
+        compare(links[1].text, "on hold x", "a status no studio declares shows by its id")
+        // By mouse.
+        for (const l of links) {
+            clickItem(l)
+            compare(lastShellCall(panel), {id: "browser", method: "setFilter",
+                                           arg: {field: "status", value: l.statusId}, focus: true})
+        }
+        // By keyboard.
+        for (const l of links) {
+            const before = shellCalls(panel).length
+            l.forceActiveFocus(Qt.TabFocusReason)
+            keyClick(Qt.Key_Return)
+            compare(shellCalls(panel).length, before + 1)
+            compare(lastShellCall(panel).arg, {field: "status", value: l.statusId})
+        }
+        // The status in "Last status change".
+        usePreset(panel, "usage")
+        const last = field(panel, "last_change")
+        verify(last.link !== null, "the last change's status is a link")
+        compare(last.valueText, "on hold x")
+        verify(last.detailItem.visible && last.detailItem.text.indexOf("by user") === 0, last.detailItem.text)
+        clickItem(last.link)
+        compare(lastShellCall(panel).arg, {field: "status", value: "on_hold_x"})
+        last.link.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        compare(lastShellCall(panel).arg, {field: "status", value: "on_hold_x"})
+    }
+
+    // The asset re-read with `tags` after a mark event, as the core tells it.
+    function rereadTags(core, panel, tags) {
+        core.emit("asset:" + ref("img_dock"), "event", {kind: "manifest"})
+        const get = nextCall(core, "asset.get")
+        answer(core, get, Shapes.tool(dockResult({tags: tags})))
+        tryVerify(() => JSON.stringify(findAll(info(panel), "tagChip").map(c => c.tag)) === JSON.stringify(tags), 2000)
+        wait(0)
+    }
+
+    function test_focus_after_a_tag_chip_goes() { // spec: APP-145, APP-156; Review Focus 2
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult({tags: ["sea", "dock", "har"]}))
+        const chip = tag => findAll(info(panel), "tagChip").find(c => c.tag === tag)
+        const removeBy = tag => {
+            chip(tag).forceActiveFocus(Qt.TabFocusReason)
+            keyClick(Qt.Key_Delete)
+            const c = nextCall(core, "asset.mark")
+            compare(c.args.remove_tags, [tag])
+            answer(core, c, Shapes.markResult([], 3, "red"))
+        }
+        // The chip that takes its place.
+        removeBy("dock")
+        rereadTags(core, panel, ["sea", "har"])
+        tryVerify(() => chip("har").activeFocus, 2000, "the chip that took its place")
+        // The last chip: the one before it.
+        removeBy("har")
+        rereadTags(core, panel, ["sea"])
+        tryVerify(() => chip("sea").activeFocus, 2000, "the chip before it")
+        // The only chip: the tag field.
+        removeBy("sea")
+        rereadTags(core, panel, [])
+        tryVerify(() => find(info(panel), "tagField").activeFocus, 2000, "the tag field")
     }
 
     function test_tags_add_and_remove() { // spec: APP-145, CORE-152; Review Focus 2
@@ -895,8 +1051,7 @@ TestCase {
         const topic = "asset:" + ref("img_dock")
         const name = find(panel.assetView, "headerName")
         compare(name.text, "img_dock")
-        for (const control of writeControls(info(panel)))
-            verify(control.enabled, control.objectName + " is enabled before")
+        checkWritesOn(info(panel))
         // In the trash.
         core.emit(topic, "event", {kind: "trashed", entry_id: "te_0011223344556677"})
         tryVerify(() => panel.detail.gone, 2000)
@@ -906,11 +1061,19 @@ TestCase {
         compare(name.text, "img_dock", "the header keeps the name")
         compare(findAll(info(panel), "tagChip").map(c => c.tag), ["sea", "dock"], "the tags read stay shown")
         compare(field(panel, "project").valueText, "sketchbook", "the fields read stay shown")
-        for (const control of writeControls(info(panel))) {
-            verify(!control.enabled, control.objectName + " is disabled")
-            compare(control.Accessible.description, "This asset is in the trash.")
-        }
+        const chips = checkWritesOff(info(panel), "This asset is in the trash.")
+        compare(chips.length, 2)
+        verify(!find(panel.assetView, "inspectorTryAgain").visible, "no Try again for a gone asset")
         compare(panel.canWrite, false)
+        // No write by the keyboard either; the chip's link still works.
+        chips[0].forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Delete)
+        wait(50)
+        compare(open(core, "asset.mark").length, 0, "Delete removes nothing while gone")
+        keyClick(Qt.Key_Return)
+        compare(lastShellCall(panel), {id: "browser", method: "setFilter", arg: {field: "tags", value: ["sea"]}, focus: true})
+        clickItem(chips[1])
+        compare(lastShellCall(panel).arg, {field: "tags", value: ["dock"]})
         // Renamed or moved.
         select(panel, [row("img_pier")])
         let get = nextCall(core, "asset.get")
@@ -920,8 +1083,7 @@ TestCase {
         tryVerify(() => panel.detail.gone, 2000)
         compare(find(panel.assetView, "inspectorState").text, "This asset was renamed or moved.")
         compare(find(panel.assetView, "headerName").text, "img_pier")
-        for (const control of writeControls(info(panel)))
-            verify(!control.enabled, control.objectName + " is disabled")
+        checkWritesOff(info(panel), "This asset was renamed or moved.")
         // No longer exists: a read that answers asset.unknown.
         select(panel, [row("img_lost")])
         get = nextCall(core, "asset.get")
@@ -929,7 +1091,7 @@ TestCase {
         tryVerify(() => panel.detail.gone, 2000)
         compare(find(panel.assetView, "inspectorState").text, "This asset no longer exists.")
         compare(find(panel.assetView, "headerName").text, "img_lost", "the name from the ref")
-        verify(!find(info(panel), "ratingStars").enabled)
+        checkWritesOff(info(panel), "This asset no longer exists.")
         compare(walk.report(panel), [])
     }
 

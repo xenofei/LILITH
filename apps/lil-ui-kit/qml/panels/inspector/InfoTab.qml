@@ -7,9 +7,10 @@
 // (AssetDetail): a change shows when the core's `mark` event has been read. They are disabled while
 // the panel can't write (`panel.canWrite`), the reason in their accessible description.
 //
-// Filter links (P4c-R36): the project, type, status, each tag (a chip's click), the rating ("N stars
-// or more"), the label and each flag of the takes set the Asset browser's filter. Every other value
-// (the version, seeds, models, sizes, dates, counts) is plain text.
+// Filter links (P4c-R36): the project, type, status, each tag (a chip's click, also while writes
+// are off: only its remove control is), the rating ("N stars or more"), the label, each flag of the
+// takes and every status of the status log and of the last status change set the Asset browser's
+// filter. Every other value (the version, seeds, models, sizes, dates, counts) is plain text.
 //
 // The tag field (Review Focus 2): typing fires no key of the shell or the browser's scope (a text
 // field keeps its keys); Return adds the tag and keeps the field focused; Escape clears the text
@@ -78,7 +79,8 @@ Flickable {
         _set("rating", Number(s.rating) || 0)
         _set("label", typeof s.label === "string" ? s.label : "")
         _set("timeline", panel.rowsOf(d.timeline).map(e => ({
-            change: (e.from ? panel.idWords(e.from) + " → " : "") + panel.idWords(e.to),
+            from: String(e.from || ""), to: String(e.to || ""),
+            fromText: panel.idWords(e.from), toText: panel.idWords(e.to),
             who: "by " + panel.shownText(e.by, 80) + ", " + panel.when(e.utc)
         })))
         _set("fields", fieldsFor(preset, s, d))
@@ -93,8 +95,9 @@ Flickable {
 
     function fieldsFor(which, s, d) {
         const out = []
-        const add = (key, label, text, link, description) =>
-            out.push({key: key, label: label, text: text, link: link || null, description: description || ""})
+        const add = (key, label, text, link, description, detail) =>
+            out.push({key: key, label: label, text: text, link: link || null, description: description || "",
+                      detail: detail || ""})
         add("project", "Project", s.project ? panel.shownText(s.project, 100) : "None",
             s.project ? {field: "project", value: String(s.project)} : null, "Shows this project in the Asset browser")
         add("type", "Type", s.type ? panel.idWords(s.type) : "None",
@@ -166,8 +169,12 @@ Flickable {
             add("uses", "Uses", String(d.uses.rowCount()))
             add("used_by", "Used by", String(d.usedBy.rowCount()))
             const lc = s.last_change && typeof s.last_change === "object" ? s.last_change : null
-            add("last_change", "Last status change", lc ? "To " + panel.idWords(lc.to) + " by " + panel.shownText(lc.by, 40)
-                                                           + ", " + panel.when(lc.utc) : "None")
+            if (lc && lc.to)
+                add("last_change", "Last status change", panel.idWords(lc.to), {field: "status", value: String(lc.to)},
+                    "Shows the assets with this status in the Asset browser",
+                    "by " + panel.shownText(lc.by, 40) + ", " + panel.when(lc.utc))
+            else
+                add("last_change", "Last status change", "None")
             const counts = {pick: 0, reject: 0}
             for (const t of panel.rowsOf(d.takes)) {
                 if (t.flag === "pick" || t.flag === "reject")
@@ -184,6 +191,19 @@ Flickable {
                 add("flags", "Flags", "No take is flagged")
         }
         return out
+    }
+
+    // After a tag chip's removal, the keyboard goes to the chip in its place once the tags are read
+    // again (the panel's refocusChips).
+    property int _refocusAt: -1
+    property string _refocusTag
+
+    onTagListChanged: {
+        if (_refocusAt < 0 || tagList.some(t => t.toLowerCase() === _refocusTag.toLowerCase()))
+            return
+        const at = _refocusAt
+        _refocusAt = -1
+        Qt.callLater(() => tab.panel.refocusChips(tab, chipRepeater, tagField, at))
     }
 
     function addTag(field) {
@@ -249,22 +269,27 @@ Flickable {
                 spacing: Theme.spacing / 2
 
                 Repeater {
+                    id: chipRepeater
                     model: tab.tagList
 
+                    // A filter link always; its remove control (× and Delete) only while writes are on.
                     LChip {
                         required property string modelData
+                        required property int index
                         readonly property string tag: modelData
                         objectName: "tagChip"
                         width: Math.min(implicitWidth, tab.width)
                         text: tab.panel.shownText(modelData, 80)
-                        requiresCore: true
-                        enabled: tab.panel.canWrite
+                        removable: tab.panel.canWrite
                         Accessible.name: "Tag " + text
-                        Accessible.description: tab.panel.canWrite
-                                                ? "Return shows the assets with this tag in the Asset browser; Delete removes it"
-                                                : tab.panel.writeBlock
+                        Accessible.description: tab.panel.tagChipDescription()
                         onClicked: tab.panel.filter("tags", [modelData])
-                        onRemoveRequested: tab.panel.edit("tags", {remove_tags: [modelData]})
+                        onRemoveRequested: {
+                            if (tab.panel.edit("tags", {remove_tags: [modelData]})) {
+                                tab._refocusAt = index
+                                tab._refocusTag = modelData
+                            }
+                        }
                     }
                 }
 
@@ -404,6 +429,7 @@ Flickable {
                 valueText: modelData.text
                 linkArg: modelData.link
                 linkDescription: modelData.description
+                detail: modelData.detail
                 onLinkActivated: tab.panel.filter(modelData.link.field, modelData.link.value)
             }
         }
@@ -411,6 +437,7 @@ Flickable {
         StatusTimeline {
             width: parent.width
             entries: tab.timeline
+            onStatusActivated: id => tab.panel.filter("status", id)
         }
     }
 }

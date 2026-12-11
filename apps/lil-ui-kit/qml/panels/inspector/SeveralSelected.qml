@@ -4,7 +4,9 @@
 // a shared project, type, status, rating or label is a filter link as in the Info tab.
 //
 // Marks: the stars, the label dots and the tags edit every selected asset (the panel's `edit`). The
-// stars show no star while the ratings are mixed, and say "‹mixed›"; any rating chosen goes to all.
+// stars show no star while the ratings are mixed, and say "‹mixed›"; a star chosen goes to all, the
+// first Right or Up sets 1, Left or Down does nothing, and only the clear control (the stars' 0)
+// sends 0. The label dots choose no dot while the labels are mixed, and say "‹mixed›".
 // The tags every selected asset has are chips (Delete removes the tag from all); "‹mixed›" follows
 // when some have others. The tag field adds a tag to all: Return adds and keeps the field, Escape
 // clears the text first and leaves the field second.
@@ -60,6 +62,31 @@ FocusScope {
     function labelName(name) {
         return ["red", "yellow", "green", "blue", "purple"].indexOf(name) >= 0
                ? name.charAt(0).toUpperCase() + name.slice(1) : panel.shownText(name, 40)
+    }
+
+    // After a tag chip's removal, the keyboard goes to the chip in its place once the shared tags
+    // are worked out again (the panel's refocusChips).
+    property int _refocusAt: -1
+    property string _refocusTag
+
+    onCommonTagsChanged: {
+        if (_refocusAt < 0 || commonTags.some(t => String(t).toLowerCase() === _refocusTag.toLowerCase()))
+            return
+        const at = _refocusAt
+        _refocusAt = -1
+        Qt.callLater(() => view.panel.refocusChips(view, chipRepeater, tagField, at))
+    }
+
+    // An arrow key on the stars while the ratings are mixed: Right or Up sets 1 on all, Left or Down
+    // does nothing. Otherwise the stars' own keys.
+    function arrowOnMixed(event, up) {
+        if (!ratingMixed) {
+            event.accepted = false
+            return
+        }
+        event.accepted = true
+        if (up)
+            panel.edit("rating", {rating: 1})
     }
 
     function addTag(field) {
@@ -129,22 +156,29 @@ FocusScope {
                 spacing: Theme.spacing / 2
 
                 Repeater {
+                    id: chipRepeater
                     model: view.commonTags
 
+                    // A filter link always; its remove control (× and Delete) only while writes are on.
                     LChip {
                         required property string modelData
+                        required property int index
                         readonly property string tag: modelData
                         objectName: "tagChip"
                         width: Math.min(implicitWidth, column.width)
                         text: view.panel.shownText(modelData, 80)
-                        requiresCore: true
-                        enabled: view.panel.canWrite
+                        removable: view.panel.canWrite
                         Accessible.name: "Tag " + text
                         Accessible.description: view.panel.canWrite
                                                 ? "Return shows the assets with this tag in the Asset browser; Delete removes it from all selected"
-                                                : view.panel.writeBlock
+                                                : view.panel.tagChipDescription()
                         onClicked: view.panel.filter("tags", [modelData])
-                        onRemoveRequested: view.panel.edit("tags", {remove_tags: [modelData]})
+                        onRemoveRequested: {
+                            if (view.panel.edit("tags", {remove_tags: [modelData]})) {
+                                view._refocusAt = index
+                                view._refocusTag = modelData
+                            }
+                        }
                     }
                 }
 
@@ -199,15 +233,22 @@ FocusScope {
                     enabled: view.panel.canWrite
                     Accessible.name: view.ratingMixed ? "Rating, ‹mixed›" : "Rating, " + view.rating + " of 5"
                     Accessible.description: view.panel.canWrite ? "Applies to all selected" : view.panel.writeBlock
+                    Keys.onRightPressed: event => view.arrowOnMixed(event, true)
+                    Keys.onUpPressed: event => view.arrowOnMixed(event, true)
+                    Keys.onLeftPressed: event => view.arrowOnMixed(event, false)
+                    Keys.onDownPressed: event => view.arrowOnMixed(event, false)
                     onRated: value => view.panel.edit("rating", {rating: value})
                 }
 
                 LLabelDots {
+                    // True while the selected assets' labels differ.
+                    readonly property bool mixed: view.labelMixed
                     objectName: "labelDots"
                     // "mixed" (no label's name) while mixed: no dot shows as chosen.
                     value: view.labelMixed ? "mixed" : view.labelValue
                     requiresCore: true
                     enabled: view.panel.canWrite
+                    Accessible.name: mixed ? "Label, ‹mixed›" : "Label"
                     Accessible.description: view.panel.canWrite ? "Applies to all selected" : view.panel.writeBlock
                     onLabelled: value => view.panel.edit("label", {label: value === "" ? null : value})
                 }
