@@ -5,7 +5,10 @@
 // tab row: an Inbox item is not an asset yet.
 //
 // Keep goes through the Asset browser's flow (`keepInboxItem`, Task 17); Dismiss sends
-// `inbox.dismiss` for this one item, and a failure shows the core's words until the next try.
+// `inbox.dismiss` for this one item, and a failure shows the core's words until the next try. An
+// answer that names the item in `dismissed` says it was dismissed and turns Keep and Dismiss off
+// (the row is the browser's snapshot until it writes the selection again); one that doesn't says
+// nothing was dismissed, and the buttons stay on.
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.Core
@@ -39,12 +42,15 @@ FocusScope {
         for (const k of order) {
             const v = parsed[k]
             const text = v !== null && typeof v === "object" ? JSON.stringify(v) : v
-            out.push({key: k, label: names[k] || panel.shownText(k, 60), text: panel.shownText(text, 2000)})
+            out.push({key: k, label: names[k] || sentenceCase(k), text: panel.shownText(text, 2000)})
         }
         return out
     }
     property string error
     property bool busy
+    // This item was dismissed (the core's answer named it), and what the last answer said, or "".
+    property bool dismissed
+    property string note
 
     objectName: "inboxItemView"
     focus: true
@@ -52,6 +58,18 @@ FocusScope {
     onImportIdChanged: {
         error = ""
         busy = false
+        dismissed = false
+        note = ""
+    }
+
+    // A metadata key in sentence case: underscores as spaces, the first letter upper-case
+    // ("color_space" reads "Color space"); a key with no letters (no upper and lower case) as it is.
+    function sentenceCase(key) {
+        const k = String(key)
+        if (k.toLowerCase() === k.toUpperCase())
+            return panel.shownText(k, 60)
+        const words = k.replace(/_/g, " ").trim()
+        return panel.shownText(words.charAt(0).toUpperCase() + words.slice(1), 60)
     }
 
     function stateWords(state) {
@@ -64,12 +82,22 @@ FocusScope {
             return
         busy = true
         error = ""
+        note = ""
         const id = importId
         CoreCall.call(panel.core, "inbox.dismiss", {import_ids: [id]}, {
             owner: view,
-            ok: () => {
-                if (view.importId === id)
-                    view.busy = false
+            ok: result => {
+                if (view.importId !== id)
+                    return
+                view.busy = false
+                const s = result ? result.structured : null
+                const ids = s && s.dismissed ? Array.from(s.dismissed) : []
+                if (ids.indexOf(id) >= 0) {
+                    view.dismissed = true
+                    view.note = "It was dismissed."
+                } else {
+                    view.note = "Nothing was dismissed."
+                }
             },
             error: e => {
                 if (view.importId !== id)
@@ -164,7 +192,7 @@ FocusScope {
                 objectName: "inboxDetected"
                 key: "detected"
                 width: column.width
-                label: "Found"
+                label: "Detected"
                 valueText: view.row ? view.panel.when(view.row.detected_utc) : ""
             }
 
@@ -222,7 +250,7 @@ FocusScope {
                     objectName: "keepButton"
                     text: "Keep"
                     requiresCore: true
-                    enabled: !!view.row && view.row.inbox_state === "new" && !view.row.refused
+                    enabled: !!view.row && view.row.inbox_state === "new" && !view.row.refused && !view.dismissed
                     Accessible.description: "Adds it to a project, in the Asset browser"
                     onClicked: view.panel.keepInbox(view.importId)
                 }
@@ -231,10 +259,23 @@ FocusScope {
                     objectName: "dismissButton"
                     text: "Dismiss"
                     requiresCore: true
-                    enabled: !!view.row && view.row.inbox_state === "new" && !view.busy
+                    enabled: !!view.row && view.row.inbox_state === "new" && !view.busy && !view.dismissed
                     Accessible.description: "Takes it out of the Inbox"
                     onClicked: view.dismiss()
                 }
+            }
+
+            Text {
+                objectName: "inboxNote"
+                visible: text !== ""
+                width: column.width
+                text: view.note
+                textFormat: Text.PlainText
+                color: Theme.textMuted
+                font.pixelSize: Theme.fontSize
+                wrapMode: Text.Wrap
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
             }
 
             Text {

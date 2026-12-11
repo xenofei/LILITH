@@ -1010,6 +1010,7 @@ TestCase {
         compare(core.subscribed.filter(t => t.startsWith("asset:")), [])
         compare(find(view, "inboxName").text, "ComfyUI_00012_.png")
         compare(find(view, "inboxSize").valueText, "1.2 MiB")
+        compare(find(view, "inboxDetected").label, "Detected")
         verify(find(view, "inboxDetected").valueText.indexOf("2026-12-1") === 0, find(view, "inboxDetected").valueText)
         // The metadata: plain text under a visible "untrusted" label, never a link.
         const label = find(view, "untrustedLabel")
@@ -1041,7 +1042,41 @@ TestCase {
         const again = nextCall(core, "inbox.dismiss")
         answer(core, again, Shapes.dismissResult(["in_00112233aabbccdd"]))
         tryVerify(() => !find(view, "inboxError").visible, 2000, "the line goes")
+        // Dismissed: the view says so, and Keep and Dismiss are off.
+        tryVerify(() => find(view, "inboxNote").visible, 2000)
+        compare(find(view, "inboxNote").text, "It was dismissed.")
+        verify(!find(view, "keepButton").enabled && !find(view, "dismissButton").enabled, "Keep and Dismiss are off")
         compare(walk.report(panel), [])
+        // An answer that dismissed nothing says so, and the buttons stay on.
+        const other = Shapes.inboxListRow(Shapes.inboxEntry("in_8899aabbccddeeff", "ComfyUI_00013_.png"))
+        select(panel, [other], {source: "inbox"})
+        tryVerify(() => !find(view, "inboxNote").visible, 2000, "nothing said for the next item")
+        verify(find(view, "dismissButton").enabled)
+        clickItem(find(view, "dismissButton"))
+        const none = nextCall(core, "inbox.dismiss")
+        compare(none.args, {import_ids: ["in_8899aabbccddeeff"]})
+        answer(core, none, Shapes.dismissResult([]))
+        tryVerify(() => find(view, "inboxNote").visible, 2000)
+        compare(find(view, "inboxNote").text, "Nothing was dismissed.")
+        verify(find(view, "keepButton").enabled && find(view, "dismissButton").enabled, "the buttons stay on")
+    }
+
+    function test_inbox_metadata_keys_in_sentence_case() { // spec: APP-145, ARCH-060; P4c-R29
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        const entry = Shapes.inboxEntry("in_00112233aabbccdd", "a.png",
+                                        {metadata: {color_space: "sRGB", "123": "<i>x</i>", sampler: "euler", untrusted: true}})
+        select(panel, [Shapes.inboxListRow(entry)], {source: "inbox"})
+        tryVerify(() => panel.inboxView !== null, 2000)
+        const entries = visibleAll(panel.inboxView, "metadataEntry")
+        const byKey = k => entries.find(m => m.key === k)
+        compare(byKey("color_space").label, "Color space")
+        compare(byKey("sampler").label, "Sampler")
+        compare(byKey("123").label, "123", "a key with no letters as it is")
+        compare(byKey("123").valueText, "<i>x</i>")
+        compare(byKey("123").valueItem.textFormat, Text.PlainText)
+        compare(byKey("123").link, null)
     }
 
     function test_gone_disables_writes() { // spec: APP-145; Review Focus 4
