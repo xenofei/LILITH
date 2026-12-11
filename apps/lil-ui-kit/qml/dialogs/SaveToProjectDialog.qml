@@ -6,14 +6,17 @@
 //
 // - Project: one of `projects` ([{project, name}], as projects.list gives them), the default
 //   `defaultProject` when it is listed, else the first. A project chosen stays chosen when the
-//   list is read again, while it is listed.
+//   list is read again, while it is listed. With none listed, a line under the box says so.
 // - Asset name: the asset id, prefilled with `defaultAssetId`. The core's rule for an asset id is
 //   mirrored here (`idProblem`: a lowercase letter, then lowercase letters, digits and '_', at most
-//   63 characters), only to enable Keep and say what is wrong under the field; the core decides.
+//   63 characters, and not a name Windows keeps for a device, which the asset's folder can't be),
+//   only to enable Keep and say what is wrong under the field; the core decides.
 // - Type: one of `types` (the types the index knows), then "Other…", which shows a field for a type
 //   of one's own: after trimming, not empty and without control characters (the core's rule). The
 //   default is `defaultType` when it is listed, else the first listed, else "Other…"; it is put
 //   again when `types` changes until a type is chosen by hand.
+// The choice shown and the one sent are one value (`projectIndex`, `typeIndex`), computed from the
+// lists in the same turn a list changes: the boxes follow it, so no turn shows another.
 //
 // Keep is the default (Return in a field), Cancel and Escape close it. Keep is off while `busy`,
 // while a field is wrong, with no project, and while the core isn't ready (requiresCore). The
@@ -57,13 +60,29 @@ T.Popup {
     readonly property alias errorLine: errorLine
     readonly property alias errorTip: errorTip
 
+    // The project and the type chosen: the one chosen by hand while it is listed, else the
+    // default when listed, else the first (the type: else "Other…", at `types.length`).
+    readonly property int projectIndex: {
+        const at = slug => projects.findIndex(p => p && String(p.project) === slug)
+        let i = _projectChosen !== "" ? at(_projectChosen) : -1
+        if (i < 0)
+            i = at(defaultProject)
+        return i >= 0 ? i : projects.length > 0 ? 0 : -1
+    }
+    readonly property int typeIndex: {
+        if (_typeChosen === "\u0000other")
+            return types.length
+        let i = _typeChosen !== "" ? types.indexOf(_typeChosen) : -1
+        if (i < 0)
+            i = types.indexOf(defaultType)
+        return i >= 0 ? i : types.length > 0 ? 0 : types.length
+    }
+
     // What would be sent.
-    readonly property string chosenProject: projectBox.currentIndex >= 0 && projectBox.currentIndex < projects.length
-                                            ? String(projects[projectBox.currentIndex].project) : ""
+    readonly property string chosenProject: projectIndex >= 0 ? String(projects[projectIndex].project) : ""
     readonly property string assetId: nameField.text
-    readonly property bool otherChosen: typeBox.currentIndex === types.length
-    readonly property string chosenType: otherChosen ? otherField.text.trim()
-                                         : typeBox.currentIndex >= 0 ? String(types[typeBox.currentIndex]) : ""
+    readonly property bool otherChosen: typeIndex === types.length
+    readonly property string chosenType: otherChosen ? otherField.text.trim() : String(types[typeIndex])
     // What is wrong with the name and the type, or "".
     readonly property string nameProblem: idProblem(nameField.text)
     readonly property string typeProblem: otherChosen ? typeProblemOf(otherField.text) : ""
@@ -73,12 +92,16 @@ T.Popup {
     signal accepted(string project, string assetId, string type)
 
     // The core's asset id rule (lil_schema::refs::is_asset_id, checked by inbox.keep through
-    // asset.import): ^[a-z][a-z0-9_]{0,62}$.
+    // asset.import): ^[a-z][a-z0-9_]{0,62}$; and the asset's folder can't be a name Windows keeps
+    // for a device (lil_schema::paths `is_reserved`; in an id's letters: con, prn, aux, nul,
+    // com1-com9, lpt1-lpt9).
     function idProblem(id) {
         if (id === "")
             return "Give it a name."
         if (!/^[a-z][a-z0-9_]{0,62}$/.test(id))
             return "A name is a lowercase letter, then lowercase letters, digits and '_', at most 63 characters."
+        if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(id))
+            return "A name can't be one Windows keeps for a device (con, prn, aux, nul, com1 to com9, lpt1 to lpt9)."
         return ""
     }
 
@@ -108,25 +131,6 @@ T.Popup {
     property string _projectChosen
     property bool _held: false
 
-    function _placeProject() {
-        const want = _projectChosen !== "" ? _projectChosen : defaultProject
-        let at = projects.findIndex(p => p && p.project === want)
-        if (at < 0)
-            at = projects.findIndex(p => p && p.project === defaultProject)
-        projectBox.currentIndex = at >= 0 ? at : projects.length > 0 ? 0 : -1
-    }
-
-    function _placeType() {
-        if (_typeChosen === "\u0000other") {
-            typeBox.currentIndex = types.length
-            return
-        }
-        let at = _typeChosen !== "" ? types.indexOf(_typeChosen) : -1
-        if (at < 0)
-            at = types.indexOf(defaultType)
-        typeBox.currentIndex = at >= 0 ? at : types.length > 0 ? 0 : types.length
-    }
-
     function _hold(on) {
         if (_held !== on) {
             _held = on
@@ -135,18 +139,6 @@ T.Popup {
     }
 
     Component.onDestruction: _hold(false)
-    // After the boxes took their new model (a box may reset its current entry then).
-    onProjectsChanged: placeLater.restart()
-    onTypesChanged: placeLater.restart()
-
-    Timer {
-        id: placeLater
-        interval: 0
-        onTriggered: {
-            root._placeProject()
-            root._placeType()
-        }
-    }
 
     objectName: "saveToProjectDialog"
     modal: true
@@ -176,8 +168,6 @@ T.Popup {
         busy = false
         nameField.text = defaultAssetId
         otherField.text = ""
-        _placeProject()
-        _placeType()
     }
     onOpened: {
         _hold(true)
@@ -227,10 +217,31 @@ T.Popup {
             textRole: "text"
             model: root.projects.map(p => ({text: Core.shownText(typeof p.name === "string" && p.name.trim() !== ""
                                                                  ? p.name : String(p.project), 80)}))
+            // The box follows `projectIndex`, also when its model changes (a box may reset its
+            // entry then) and after a choice by hand (which writes over the binding).
+            currentIndex: root.projectIndex
+            onModelChanged: currentIndex = Qt.binding(() => root.projectIndex)
+            onCountChanged: currentIndex = Qt.binding(() => root.projectIndex)
             onActivated: index => {
                 if (index >= 0 && index < root.projects.length)
                     root._projectChosen = String(root.projects[index].project)
+                currentIndex = Qt.binding(() => root.projectIndex)
             }
+        }
+
+        Text {
+            objectName: "saveProjectProblem"
+            width: parent.width
+            visible: root.projects.length === 0
+            text: "This workspace has no project to save to."
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            maximumLineCount: 2
+            elide: Text.ElideRight
+            color: Theme.warning
+            font.pixelSize: Theme.fontSize - 1
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
         }
 
         Text {
@@ -279,7 +290,13 @@ T.Popup {
             width: parent.width
             label: "Type"
             model: root.types.map(t => Core.shownText(String(t), 80)).concat([root.otherText])
-            onActivated: index => root._typeChosen = index >= root.types.length ? "\u0000other" : String(root.types[index])
+            currentIndex: root.typeIndex
+            onModelChanged: currentIndex = Qt.binding(() => root.typeIndex)
+            onCountChanged: currentIndex = Qt.binding(() => root.typeIndex)
+            onActivated: index => {
+                root._typeChosen = index >= root.types.length ? "\u0000other" : String(root.types[index])
+                currentIndex = Qt.binding(() => root.typeIndex)
+            }
         }
 
         LTextField {

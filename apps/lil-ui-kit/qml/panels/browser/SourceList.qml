@@ -21,7 +21,8 @@
 //   publishes no event of its own for a project created or removed); an `asset_changed` naming a
 //   project the list doesn't hold re-reads the projects, at most once a second;
 // - `inbox` (subscribed once): an event re-reads the count, at most once a second, and is passed
-//   on as `inboxEvent(data)` (the panel's watch line reads `watching`);
+//   on as `inboxEvent(data)` (the panel's watch line reads `watching`); a snapshot or a resync
+//   re-reads everything and is passed on as `inboxResynced()`;
 // - `snapshot` and `resync_required` on either, a change of workspace, and the core ready again
 //   after a read failed: everything is read again.
 // A read that failed (an error, or a collections answer with no list) says which list in its own
@@ -107,6 +108,8 @@ Column {
     // only one): `data` is the event (`{kind: "new" | "kept" | "dismissed", import_id}` or
     // `{kind: "watching", state}`); snapshots and resyncs aren't passed on.
     signal inboxEvent(var data)
+    // A `snapshot` or `resync_required` of `inbox` (events may have been missed).
+    signal inboxResynced()
 
     // The rows: [{key, group, heading, kind, id, name, count}]; `heading` is the group's name on its
     // first row, else "".
@@ -300,6 +303,7 @@ Column {
                              root.inboxEvent(data)
                      } else if (kind === "snapshot" || kind === "resync_required") {
                          root.reread("all")
+                         root.inboxResynced()
                      }
                  })]
     }

@@ -6,6 +6,7 @@
 // text, and the accessibility walk. The panel runs in a window of its own at the shell's
 // 1280 x 800, on FakeCore and the core's own shapes (CoreShapes.js).
 import QtQuick
+import QtQuick.Templates as T
 import QtTest
 import Lilith.Core
 import Lilith.Shim
@@ -50,6 +51,7 @@ TestCase {
         Window {
             id: host
             required property var core
+            property string stateDir
             readonly property alias panel: panel
             width: 1280
             height: 800
@@ -62,10 +64,47 @@ TestCase {
                 core: host.core
                 title: "Asset browser"
                 shown: true
+                stateDir: host.stateDir
                 stateWriteMs: 60000
             }
         }
     }
+
+    // The panel in a Loader, so a test can take it away; `overlay` is the window's popup layer.
+    Component {
+        id: loaderHostComponent
+        Window {
+            id: lhost
+            required property var core
+            readonly property alias loader: loader
+            readonly property Item overlay: probe.overlay
+            width: 1280
+            height: 800
+            visible: true
+            color: Theme.bg
+
+            Item {
+                id: probe
+                readonly property Item overlay: T.Overlay.overlay
+            }
+
+            Loader {
+                id: loader
+                anchors.fill: parent
+                sourceComponent: Component {
+                    BrowserPanel {
+                        core: lhost.core
+                        title: "Asset browser"
+                        shown: true
+                        stateWriteMs: 60000
+                    }
+                }
+            }
+        }
+    }
+
+    // The dialog, held by a guarded reference: null once it is destroyed.
+    property QtObject heldDialog: null
 
     A11yWalk { id: walk }
 
@@ -77,6 +116,7 @@ TestCase {
 
     function cleanup() {
         Thumbs.core = null
+        heldDialog = null
     }
 
     // ---- helpers ------------------------------------------------------------------------------
@@ -85,9 +125,9 @@ TestCase {
         return fakeComponent.createObject(tc)
     }
 
-    function makePanel(core) {
+    function makePanel(core, stateDir) {
         Thumbs.core = core
-        const host = createTemporaryObject(hostComponent, tc, {core: core})
+        const host = createTemporaryObject(hostComponent, tc, {core: core, stateDir: stateDir || ""})
         verify(host, "the panel's window")
         host.panel.selection = selectionComponent.createObject(host)
         host.panel.shell = shellComponent.createObject(host)
@@ -421,10 +461,30 @@ TestCase {
         compare(line(panel), "")
         compare(callsOf(core, "inbox.keep").length, keeps)
 
-        // Not listed: an item gone, or another source.
-        panel.keepInboxItem({import_id: iid(9)}, false)
+        // With focus: the dialog's name field has the keyboard, and the grid has it back after.
+        // (Elsewhere first: the state choice, as the search is off on the Inbox.)
+        const elsewhere = find(panel.inboxBar, "inboxStateChoice")
+        elsewhere.forceActiveFocus()
+        tryVerify(() => elsewhere.activeFocus, 2000)
+        panel.keepInboxItem({import_id: iid(1)}, true)
+        tryVerify(() => d.opened, 2000)
+        tryVerify(() => d.nameField.activeFocus, 2000, "the name field has the keyboard")
+        d.close()
+        tryVerify(() => !d.visible, 2000)
+        tryVerify(() => panel.grid.activeFocus, 2000, "the grid has the keyboard after")
+
+        // Not listed: an item gone, or another source; with focus, the grid takes the keyboard.
+        elsewhere.forceActiveFocus()
+        tryVerify(() => elsewhere.activeFocus, 2000)
+        panel.keepInboxItem({import_id: iid(9)}, true)
         verify(!d.visible)
         compare(line(panel), "That Inbox item isn't listed any more.")
+        tryVerify(() => panel.grid.activeFocus, 2000, "focus: the grid")
+        elsewhere.forceActiveFocus()
+        tryVerify(() => elsewhere.activeFocus, 2000)
+        panel.keepInboxItem({import_id: iid(9)}, false)
+        wait(20)
+        verify(elsewhere.activeFocus, "no focus: the keyboard stays")
         panel.chooseSource("project:sketchbook")
         panel.sources.message = ""
         panel.keepInboxItem({import_id: iid(1)}, true)
@@ -773,6 +833,18 @@ TestCase {
         compare(wl.text, "The watch couldn't be read.")
         compare(wl.tip, "The <b>disk</b> can't be read.")
 
+        // An answer asked under a connection that dropped since arrives late (the call wasn't
+        // cancelled): it is dropped.
+        core.emit("inbox", "event", Shapes.watchingEvent("on"))
+        const late = openWatch(core)[0]
+        core.applyState({connection: "reconnecting"})
+        verify(core.respond(late.id, Shapes.inboxListPage([], null, {state: "on", folder: "D:\\Late"})), "delivered")
+        compare(wl.text, "The watch couldn't be read.", "the late answer is dropped")
+        core.applyState({connection: "ready"})
+        for (const c of openWatch(core))
+            core.respond(c.id, Shapes.inboxListPage([], null, {state: "off"}))
+        compare(wl.text, "Not watching: ComfyUI isn't set up")
+
         // When the connection is ready again: read again; the answer from before is dropped.
         core.emit("inbox", "event", Shapes.watchingEvent("on"))
         const old = openWatch(core)[0]
@@ -813,6 +885,17 @@ TestCase {
         wait(100)
         compare(panel.grid.selectedRefs(), [iid(1)], "the selection stays")
         compare(panel.grid.currentIndex, 0)
+        verify(!panel.assetMenu || !panel.assetMenu.visible, "no menu")
+
+        // The current tile not selected: the menu keys still change nothing.
+        keyClick(Qt.Key_Right, Qt.ControlModifier)
+        compare(panel.grid.currentIndex, 1, "the current tile moved")
+        compare(panel.grid.selectedRefs(), [iid(1)], "without selecting it")
+        keyClick(Qt.Key_Menu)
+        keyClick(Qt.Key_F10, Qt.ShiftModifier)
+        wait(100)
+        compare(panel.grid.selectedRefs(), [iid(1)], "the selection stays")
+        compare(panel.grid.currentIndex, 1)
         verify(!panel.assetMenu || !panel.assetMenu.visible, "no menu")
     }
 
@@ -958,5 +1041,304 @@ TestCase {
         d.close()
         tryVerify(() => !d.visible, 2000)
         compare(walk.report(panel, stackButtons), [])
+    }
+
+    // ---- fix round 1 ----------------------------------------------------------------------------
+
+    // P with the reads still out: the dialog opens, its reads unanswered.
+    function pressKeep(core, panel) {
+        focusGrid(panel)
+        keyClick(Qt.Key_P)
+        tryVerify(() => panel.keepDialog && panel.keepDialog.opened, 2000, "the dialog opens")
+        return panel.keepDialog
+    }
+
+    function test_the_panel_owns_the_dialog() { // spec: APP-010, CORE-179
+        const core = makeCore()
+        Thumbs.core = core
+        const host = createTemporaryObject(loaderHostComponent, tc, {core: core})
+        host.requestActivate()
+        tryVerify(() => host.active, 5000)
+        const w = world({list: [entry(1, "a.png")]})
+        const prompts = OpenPrompts.count
+        const made = () => {
+            const panel = host.loader.item
+            panel.selection = selectionComponent.createObject(host)
+            panel.shell = shellComponent.createObject(host)
+            start(core, panel, w)
+            showInbox(core, panel, w, 1)
+            panel.grid.selectRow(0, "only")
+            return panel
+        }
+
+        // Closed: the dialog goes with its panel.
+        let panel = made()
+        let d = openKeep(core, panel, w)
+        d.close()
+        tryVerify(() => !d.visible, 2000)
+        heldDialog = d
+        d = null
+        panel = null
+        host.loader.active = false
+        tryVerify(() => heldDialog === null, 2000, "no dialog left after its panel")
+
+        // Open: gone with the panel, and nothing modal stays.
+        host.loader.active = true
+        panel = made()
+        d = openKeep(core, panel, w)
+        compare(OpenPrompts.count, prompts + 1, "held while open")
+        heldDialog = d
+        d = null
+        panel = null
+        host.loader.active = false
+        tryVerify(() => heldDialog === null, 2000, "the open dialog goes with its panel")
+        compare(OpenPrompts.count, prompts, "released")
+        compare(host.overlay.children.filter(c => c.visible).length, 0, "nothing modal stays")
+    }
+
+    function test_a_list_landing_shows_and_sends_one_choice() { // spec: APP-010
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1)
+        panel.grid.selectRow(0, "only")
+
+        // The projects land; a keep in that very turn sends what is shown.
+        let d = pressKeep(core, panel)
+        const types = open(core, "assets.query")[0]
+        core.respond(types.id, core.assetsQueryAnswer(types.args, w.assets))
+        compare(d.chosenType, "image")
+        const projects = open(core, "projects.list")[0]
+        core.respond(projects.id, Shapes.projectsList([{project: "aaa", name: "Aaa", status: "active", assets: 0},
+                                                       {project: "sketchbook", name: "Sketchbook", status: "active", assets: 2}]))
+        compare(d.projectBox.displayText, "Sketchbook", "shown in the same turn")
+        compare(d.chosenProject, "sketchbook")
+        d.keep()
+        compare(open(core, "inbox.keep")[0].args.project, "sketchbook", "sent as shown")
+        core.respond(open(core, "inbox.keep")[0].id, Shapes.inboxKept(keptRef("sketchbook", "a", "a.png"), "a.png"))
+        tryVerify(() => !d.visible, 2000)
+
+        // The types land; a keep in that very turn sends what is shown.
+        d = pressKeep(core, panel)
+        core.respond(open(core, "projects.list")[0].id, Shapes.projectsList(w.projects))
+        compare(d.chosenProject, "sketchbook")
+        const t2 = open(core, "assets.query")[0]
+        core.respond(t2.id, core.assetsQueryAnswer(t2.args, [Shapes.assetSummary("harbor", "x", {type: "prompt_brief"}),
+                                                             Shapes.assetSummary("sketchbook", "y", {type: "image"})]))
+        compare(d.typeBox.displayText, "image", "shown in the same turn")
+        compare(d.chosenType, "image")
+        d.keep()
+        compare(open(core, "inbox.keep")[0].args.type, "image", "sent as shown")
+        core.respond(open(core, "inbox.keep")[0].id, Shapes.inboxKept(keptRef("sketchbook", "a", "a.png"), "a.png"))
+        tryVerify(() => !d.visible, 2000)
+
+        // A list landing after a choice by hand keeps that choice while it is listed.
+        d = pressKeep(core, panel)
+        const harbor = d.projects.findIndex(p => p.project === "harbor")
+        verify(harbor >= 0)
+        d.projectBox.currentIndex = harbor
+        d.projectBox.activated(harbor)
+        compare(d.chosenProject, "harbor")
+        d.typeBox.currentIndex = d.types.length
+        d.typeBox.activated(d.types.length)
+        verify(d.otherChosen)
+        core.respond(open(core, "projects.list")[0].id,
+                     Shapes.projectsList([{project: "aaa", name: "Aaa", status: "active", assets: 0}].concat(w.projects)))
+        compare(d.chosenProject, "harbor", "the hand's project stays")
+        compare(d.projectBox.displayText, "Harbor")
+        const t3 = open(core, "assets.query")[0]
+        core.respond(t3.id, core.assetsQueryAnswer(t3.args, w.assets))
+        verify(d.otherChosen, "the hand's type stays")
+        compare(d.typeBox.displayText, "Other…")
+        d.close()
+        tryVerify(() => !d.visible, 2000)
+        d = pressKeep(core, panel)
+        const t4 = open(core, "assets.query")[0]
+        core.respond(t4.id, core.assetsQueryAnswer(t4.args, w.assets))
+        const brief = d.types.indexOf("prompt_brief")
+        d.typeBox.currentIndex = brief
+        d.typeBox.activated(brief)
+        compare(d.chosenType, "prompt_brief")
+        d.types = ["video"].concat(d.types)
+        compare(d.chosenType, "prompt_brief", "the hand's type stays when listed")
+        compare(d.typeBox.displayText, "prompt_brief")
+        d.close()
+    }
+
+    function test_no_device_names() { // spec: APP-010
+        const core = makeCore()
+        const panel = makePanel(core)
+        // lil-schema paths.rs `is_reserved`: con, prn, aux, nul, com1-com9, lpt1-lpt9.
+        compare(panel.suggestedAssetId("NUL_.png"), "nul_item")
+        compare(panel.suggestedAssetId("Com1 .png"), "com1_item")
+        compare(panel.suggestedAssetId("aux!.png"), "aux_item")
+        compare(panel.suggestedAssetId("LPT9-.png"), "lpt9_item")
+        compare(panel.suggestedAssetId("prn.png"), "prn_item")
+        compare(panel.suggestedAssetId("console.png"), "console", "only the names themselves")
+        compare(panel.suggestedAssetId("com10.png"), "com10")
+
+        const w = world({list: [entry(1, "NUL_.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1)
+        panel.grid.selectRow(0, "only")
+        const d = openKeep(core, panel, w)
+        compare(d.assetId, "nul_item")
+        verify(d.keepButton.enabled)
+        const problem = find(d.contentItem, "saveAssetNameProblem")
+        for (const typed of ["con", "nul", "com1", "lpt9"]) {
+            d.nameField.text = typed
+            compare(problem.text, "A name can't be one Windows keeps for a device (con, prn, aux, nul, com1 to com9, lpt1 to lpt9).", typed)
+            verify(!d.keepButton.enabled, typed)
+        }
+        d.nameField.text = "con_x"
+        compare(problem.text, "")
+        verify(d.keepButton.enabled)
+        d.close()
+    }
+
+    function test_keep_takes_the_current_item() { // spec: CORE-179, APP-010
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "first.png"), entry(2, "second.png"), entry(3, "third.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 3)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(2, "range")
+        compare(panel.grid.selectedRefs(), [iid(1), iid(2), iid(3)])
+        compare(panel.grid.currentRef, iid(3), "row 2 current")
+        keyClick(Qt.Key_P)
+        tryVerify(() => panel.keepDialog && panel.keepDialog.opened, 2000)
+        const d = panel.keepDialog
+        answerOpen(core, w)
+        compare(d.assetId, "third")
+        tryVerify(() => d.keepButton.enabled, 2000)
+        mouseClick(d.keepButton)
+        compare(open(core, "inbox.keep")[0].args.import_id, iid(3))
+        d.close()
+    }
+
+    function test_every_other_key_does_nothing_on_the_inbox() { // spec: APP-143, CORE-179, P4c-R16
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png"), entry(2, "b.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 2)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        const keys = [Qt.Key_U, Qt.Key_0, Qt.Key_1, Qt.Key_2, Qt.Key_3, Qt.Key_4, Qt.Key_5, Qt.Key_6, Qt.Key_7,
+                      Qt.Key_8, Qt.Key_9, Qt.Key_B, Qt.Key_E, Qt.Key_C, Qt.Key_N, Qt.Key_G]
+        for (const k of keys)
+            keyClick(k)
+        keyClick(Qt.Key_U, Qt.ShiftModifier)
+        keyClick(Qt.Key_Menu)
+        keyClick(Qt.Key_F10, Qt.ShiftModifier)
+        wait(50)
+        compare(callsOf(core, "inbox.dismiss").length, 0, "nothing dismissed")
+        compare(callsOf(core, "inbox.keep").length, 0, "nothing kept")
+        verify(!panel.keepDialog || !panel.keepDialog.visible, "no dialog")
+        verify(!panel.assetMenu || !panel.assetMenu.visible, "no menu")
+        compare(panel.shell.opened.length, 0, "nothing opened")
+        compare(line(panel), "", "nothing said")
+    }
+
+    function test_the_watch_is_read_again_on_resync_and_snapshot() { // spec: CORE-179, APP-157
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1)
+        answerOpen(core, w)
+        tryVerify(() => panel.watchLine.text === "Watching " + folder, 2000)
+        for (const kind of ["resync_required", "snapshot"]) {
+            const before = watchReads(core)
+            w.watch = kind === "snapshot" ? {state: "off"} : {state: "seeding", folder: folder}
+            core.emit("inbox", kind, kind === "snapshot" ? {} : null)
+            tryVerify(() => watchReads(core) > before, 2000, kind + ": the watch is read again")
+            answerOpen(core, w)
+            tryVerify(() => panel.watchLine.text === (kind === "snapshot" ? "Not watching: ComfyUI isn't set up" : "Starting…"),
+                      2000, kind)
+        }
+    }
+
+    function test_the_state_takes_only_its_three_values() { // spec: CORE-179, APP-157
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1)
+        const choice = () => find(panel.inboxBar, "inboxStateChoice")
+        panel.setFilters({state: "bogus"})
+        compare(panel.filters, {state: "new"}, "bogus changes nothing")
+        compare(choice().displayText, "New")
+        panel.setFilters({state: "kept"})
+        compare(panel.filters, {state: "kept"})
+        panel.setFilters({state: "bogus"})
+        compare(panel.filters, {state: "kept"}, "bogus changes nothing")
+        panel.setFilters({state: "kept", status: "approved"})
+        compare(panel.filters, {state: "kept"}, "no other filter")
+        panel.setFilter({field: "state", value: "bogus"}, false)
+        compare(panel.filters, {state: "kept"})
+        tryVerify(() => {
+            answerOpen(core, w)
+            return panel.assets.loaded
+        }, 2000)
+        verify(!core.calls.some(c => c.name === "inbox.list" && c.args.state === "bogus"), "never asked")
+
+        // A state restored from browser.json.
+        const dir = TestFiles.newDir("inbox-bogus-state")
+        verify(TestFiles.write(dir + "/browser.json", JSON.stringify({version: 1, last_source: "inbox",
+                                                                      sources: {inbox: {filters: {state: "bogus"}}}})))
+        const core2 = makeCore()
+        const panel2 = makePanel(core2, dir)
+        compare(panel2.source, "inbox")
+        compare(panel2.filters, {state: "new"}, "restored: new")
+        tryVerify(() => panel2.inboxBar !== null, 2000)
+        compare(find(panel2.inboxBar, "inboxStateChoice").displayText, "New")
+        tryVerify(() => {
+            answerOpen(core2, w)
+            return panel2.assets.loaded
+        }, 3000)
+        verify(!core2.calls.some(c => c.name === "inbox.list" && c.args.state === "bogus"), "never asked")
+    }
+
+    function test_no_project_says_so() { // spec: APP-010
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png")]})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1)
+        panel.grid.selectRow(0, "only")
+        w.projects = []
+        const d = openKeep(core, panel, w)
+        const said = find(d.contentItem, "saveProjectProblem")
+        compare(d.chosenProject, "")
+        verify(said.visible)
+        compare(said.text, "This workspace has no project to save to.")
+        compare(said.textFormat, Text.PlainText)
+        verify(!d.keepButton.enabled)
+        compare(walk.report(d.contentItem), [])
+        d.close()
+        tryVerify(() => !d.visible, 2000)
+        w.projects = world().projects
+        const d2 = openKeep(core, panel, w)
+        verify(!said.visible, "gone with a project")
+        verify(d2.keepButton.enabled)
+        d2.close()
+    }
+
+    function test_the_key_hint_on_the_inbox() { // spec: APP-143, CORE-179
+        const core = makeCore()
+        const panel = makePanel(core)
+        const w = world({list: [entry(1, "a.png")]})
+        start(core, panel, w)
+        const hint = panel.toolbar.viewKeyHint
+        compare(hint.text, "G grid · E loupe · C compare · N survey")
+        showInbox(core, panel, w, 1)
+        compare(hint.text, "P keep · X dismiss")
+        compare(LilShim.accessibleOf(hint).name, "Inbox keys: P keep, X dismiss")
+        panel.chooseSource("project:sketchbook")
+        compare(hint.text, "G grid · E loupe · C compare · N survey")
     }
 }

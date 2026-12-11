@@ -413,9 +413,19 @@ ScopeKeys {
 
     // `next` as plain JSON values: a list that came through a `var` signal argument is a sequence,
     // which isn't an Array to the code that reads the filters.
+    // On the Inbox only its `state` is taken, and only one of its three values; without one the
+    // state shown stays.
     function setFilters(next) {
+        let f = JSON.parse(JSON.stringify(next || {}))
+        if (_source === "inbox") {
+            f = _cleanFilters(f, "inbox")
+            if (f.state === undefined)
+                f.state = _filterValue("state", filters.state, "inbox") || "new"
+            if (_canon(f) === _canon(filters))
+                return
+        }
         grid.startFresh()
-        filters = JSON.parse(JSON.stringify(next || {}))
+        filters = f
     }
 
     function removeFilter(field) {
@@ -528,7 +538,7 @@ ScopeKeys {
     function _filterValue(key, v, source) {
         const texts = x => Array.isArray(x) && x.every(t => typeof t === "string")
         if (source === "inbox")
-            return key === "state" && typeof v === "string" ? v : undefined
+            return key === "state" && ["new", "kept", "dismissed"].indexOf(v) >= 0 ? v : undefined
         switch (key) {
         case "status":
         case "type":
@@ -1279,7 +1289,9 @@ ScopeKeys {
     // before its last ".", unless that is its first character), accents taken off (NFKD, then
     // the combining marks U+0300–U+036F dropped), lowercase, each run of anything but a-z and 0-9
     // one "_", no "_" at either end; "item_" before it when it doesn't start with a letter ("item"
-    // when nothing is left); at most 63 characters, no "_" at the end.
+    // when nothing is left); at most 63 characters, no "_" at the end; "_item" after a name Windows
+    // keeps for a device (con, prn, aux, nul, com1-com9, lpt1-lpt9: lil-schema paths.rs
+    // `is_reserved`, which the asset's folder must pass).
     function suggestedAssetId(name) {
         let stem = String(name || "")
         const dot = stem.lastIndexOf(".")
@@ -1289,12 +1301,13 @@ ScopeKeys {
                      .replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "")
         if (!/^[a-z]/.test(id))
             id = id === "" ? "item" : "item_" + id
-        return id.slice(0, 63).replace(/_+$/, "")
+        id = id.slice(0, 63).replace(/_+$/, "")
+        return /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(id) ? id + "_item" : id
     }
 
     function _openKeep(m) {
         if (!_keepDialog)
-            _keepDialog = keepComponent.createObject(root.Window.contentItem || root)
+            _keepDialog = keepComponent.createObject(root, {parent: root.Window.contentItem})
         const d = _keepDialog
         _closeKeep()
         const serial = _keepSerial
@@ -1775,6 +1788,7 @@ ScopeKeys {
         sortIndex: root.sortIndex
         // The Inbox lists its new items as the core gives them: no search, no sort (L-4).
         searchOff: root.source === "inbox" ? "The Inbox can't be searched." : ""
+        inboxKeys: root.source === "inbox"
         sortOff: root.source === "inbox" ? "The Inbox can't be sorted." : ""
         onSearchEdited: searchWait.restart()
         onSortChosen: sort => {
@@ -1957,12 +1971,15 @@ ScopeKeys {
                 }
             }
 
-            // `watching`: the watch line reads the watch again.
+            // `watching`, a snapshot or a resync of `inbox`: the watch line reads the watch again.
             Connections {
                 target: sourceList
                 function onInboxEvent(data) {
                     if (data.kind === "watching")
                         watch.reread()
+                }
+                function onInboxResynced() {
+                    watch.reread()
                 }
             }
         }

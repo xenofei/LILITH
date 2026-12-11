@@ -1,6 +1,6 @@
 // The Asset browser's toolbar (APP-157): the search field, the sort, the thumbnail size (a slider
 // over Theme.tileSizes, APP-038) and the view keys as a hint (G grid, E loupe, C compare, N survey;
-// APP-143). The active filters' chips are FilterChips, under it.
+// APP-143; on the Inbox, `inboxKeys`, its own: P keep, X dismiss). The active filters' chips are FilterChips, under it.
 //
 // It holds no state of the panel's: the panel gives it `tilePx` and `sortIndex`, and it says what
 // the user asked for (`searchEdited(text)` as typed, `sortChosen(sort)`, `tileSizeChosen(px)`).
@@ -19,6 +19,8 @@ Rectangle {
     // Why the search, or the sort, is off; "" while it is on.
     property string searchOff
     property string sortOff
+    // The Inbox: the hint names its keys (P keep, X dismiss) instead of the view keys.
+    property bool inboxKeys: false
 
     // The sort choices, as `assets.query`'s `sort` (the core's default first).
     readonly property var sorts: [
@@ -144,12 +146,13 @@ Rectangle {
                 id: viewKeyHint
                 objectName: "viewKeyHint"
                 anchors.verticalCenter: parent.verticalCenter
-                text: "G grid · E loupe · C compare · N survey"
+                text: root.inboxKeys ? "P keep · X dismiss" : "G grid · E loupe · C compare · N survey"
                 textFormat: Text.PlainText
                 color: Theme.textMuted
                 font.pixelSize: Theme.fontSize - 1
                 Accessible.role: Accessible.StaticText
-                Accessible.name: "View keys: G grid, E loupe, C compare, N survey"
+                Accessible.name: root.inboxKeys ? "Inbox keys: P keep, X dismiss"
+                                                : "View keys: G grid, E loupe, C compare, N survey"
             }
         }
     }
