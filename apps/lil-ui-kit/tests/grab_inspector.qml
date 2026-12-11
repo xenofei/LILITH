@@ -2,8 +2,9 @@
 // asset, saved as <grab dir>/inspector-<state>.png (LIL_GRAB_DIR, else CMake's build/<preset>/grabs)
 // for the reviewer, on FakeCore's answers in the core's shapes: the panel alone at a side dock's
 // 360 x 800, the asset's picture one fixture PNG. The states: the Info tab with tags, a rating, a
-// label, the approved version's recipe and the status log; the File preset; the Links tab with an
-// input that is fine, one that made the asset stale, a broken one and a library input; the asset
+// label, the approved version's recipe and the status log (its statuses filter links); the File
+// preset; the Links tab with an input that is fine, one renamed since (its "Now:" line), one that
+// made the asset stale, a broken one and a library input; the asset
 // gone to the trash; and an Inbox item. Each grab must have its window's size and not be one flat
 // colour.
 import QtQuick
@@ -77,6 +78,8 @@ TestCase {
                           reason: {code: "input_changed", ref: "proj:sketchbook/bg_harbor@2.0.0"}}],
             uses: [{ref: "prop_lantern@1.0.0", role: "reference",
                     resolved: Shapes.resolvedSealed("harbor", "prop_lantern", "1.0.0")},
+                   {ref: "bg_quay@1.0.0", role: "input",
+                    resolved: Shapes.resolvedRedirected("harbor", "bg_quay", "sketchbook", "bg_harbor_quay", "1.0.0")},
                    {ref: "proj:sketchbook/bg_harbor@2.0.0", role: "input",
                     resolved: Shapes.resolvedSealed("sketchbook", "bg_harbor", "2.0.0")},
                    {ref: "fx_spray@1.0.0", role: "reference", resolved: null,

@@ -1229,29 +1229,100 @@ TestCase {
         compare(TestFiles.networkRequests(), before, "nothing loaded the <img>")
     }
 
+    // Every control Tab reaches under `root`: a name, a role, the role `roles` names for its
+    // objectName; and `order` (items) all in the chain, in that order.
+    function checkChain(root, order, where) {
+        const roles = {tagChip: Accessible.Button, tagField: Accessible.EditableText, ratingStars: Accessible.Slider,
+                       labelDots: Accessible.List, presetSwitch: Accessible.ComboBox, statusLink: Accessible.Link,
+                       ratingLink: Accessible.Link, labelLink: Accessible.Link, keepButton: Accessible.Button,
+                       dismissButton: Accessible.Button, inspectorTryAgain: Accessible.Button}
+        const chain = walk.tabChain(root)
+        let seen = 0
+        for (const item of chain) {
+            if (!walk.interactiveKind(item))
+                continue
+            ++seen
+            const a = LilShim.accessibleOf(item)
+            verify(a.name && String(a.name).trim() !== "", where + ": a name for " + walk.describe(item, a))
+            verify(a.role !== 0, where + ": a role for " + walk.describe(item, a))
+            if (roles[item.objectName] !== undefined)
+                compare(a.role, roles[item.objectName], where + ": the role of " + item.objectName)
+        }
+        let last = -1
+        for (const item of order) {
+            const at = chain.indexOf(item)
+            verify(at >= 0, where + ": in the tab chain: " + walk.describe(item, LilShim.accessibleOf(item)))
+            verify(at > last, where + ": in order: " + walk.describe(item, LilShim.accessibleOf(item)))
+            last = at
+        }
+        return seen
+    }
+
     function test_a11y() { // spec: APP-156
         const core = makeCore()
         const host = makePanel(core)
         // Nothing selected.
         compare(walk.report(host.panel), [])
         const panel = showAsset(host, "img_dock", dockResult({uses: [{ref: "img_rock@1.0.0", role: "reference",
-                                                                       resolved: Shapes.resolvedSealed("sketchbook", "img_rock", "1.0.0")}]}))
-        verify(walk.interactiveCount(panel) > 8, "the walk saw the controls")
+                                                                       resolved: Shapes.resolvedSealed("sketchbook", "img_rock", "1.0.0")}],
+                                                              used_by: [{ref: "sketchbook/img_port", kind: "input"}]}))
         compare(walk.report(panel), [])
+        // The Info tab: the tab row, then the tags, the stars and their link, the dots and their link,
+        // the preset switch, the field links and the status log's links, in that order.
+        const page = info(panel)
+        const tabs = find(panel.assetView, "inspectorTabs")
+        const chips = findAll(page, "tagChip")
+        compare(chips.length, 2)
+        const infoOrder = [tabs.itemAt(0), tabs.itemAt(1), chips[0], chips[1], find(page, "tagField"),
+                           find(page, "ratingStars"), find(page, "ratingLink"), find(page, "labelDots"),
+                           find(page, "labelLink"), find(page, "presetSwitch"), field(panel, "project").link,
+                           field(panel, "type").link, field(panel, "status").link]
+                          .concat(visibleAll(page, "statusLink"))
+        verify(checkChain(panel, infoOrder, "Info") >= infoOrder.length)
+        compare(field(panel, "project").link.Accessible.role, Accessible.Link)
         for (const preset of ["file", "qa", "usage"]) {
             usePreset(panel, preset)
             compare(walk.report(panel), [], preset)
+            checkChain(panel, [find(page, "presetSwitch")], preset)
         }
+        // The Links tab: the tab row, then the uses' and used-by's links.
         panel.showTab("links")
         compare(walk.report(panel), [], "Links")
-        // Everything is reached by Tab, in order: the tabs, then the Links tab's links.
-        const chain = walk.tabChain(panel)
-        verify(chain.indexOf(find(panel.assetView, "inspectorTabs").itemAt(0)) >= 0, "the Info tab")
-        verify(chain.indexOf(visibleAll(panel.tabPage("links"), "useEntry")[0].link) >= 0, "a use's link")
-        // Several selected.
-        select(panel, [row("img_a"), row("img_b")])
+        const links = panel.tabPage("links")
+        checkChain(panel, [tabs.itemAt(0), tabs.itemAt(1), visibleAll(links, "useEntry")[0].link,
+                           visibleAll(links, "usedByEntry")[0].link], "Links")
+        compare(visibleAll(links, "useEntry")[0].link.Accessible.role, Accessible.Link)
+        // Disabled controls say why: the asset gone.
+        panel.showTab("info")
+        core.emit("asset:" + ref("img_dock"), "event", {kind: "trashed", entry_id: "te_0011223344556677"})
+        tryVerify(() => panel.detail.gone, 2000)
+        for (const name of ["tagField", "ratingStars", "labelDots"]) {
+            const c = find(page, name)
+            verify(!c.enabled && String(c.Accessible.description) !== "", name + " says why it is off")
+        }
+        for (const chip of findAll(page, "tagChip"))
+            verify(String(chip.Accessible.description).indexOf("can't be removed") >= 0, chip.Accessible.description)
+        compare(walk.report(panel), [], "gone")
+        // Several selected: the tags, the field, the stars, the dots, then the shared links.
+        select(panel, [row("img_a", {tags: ["sea"]}), row("img_b", {tags: ["sea"]})])
         tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 2, 2000)
+        const view = panel.severalView
         compare(walk.report(panel), [], "several")
-        verify(walk.tabChain(panel).indexOf(find(panel.severalView, "tagField")) >= 0, "the tag field is a tab stop")
+        checkChain(view, [findAll(view, "tagChip")[0], find(view, "tagField"), find(view, "ratingStars"),
+                          find(view, "labelDots"), find(view, "shared_project").link, find(view, "shared_type").link],
+                   "several")
+        // The Inbox item: Keep, then Dismiss; once dismissed both off, each still described.
+        const entry = Shapes.inboxEntry("in_00112233aabbccdd", "a.png")
+        select(panel, [Shapes.inboxListRow(entry)], {source: "inbox"})
+        tryVerify(() => panel.inboxView !== null, 2000)
+        const inbox = panel.inboxView
+        compare(walk.report(panel), [], "inbox")
+        checkChain(inbox, [find(inbox, "keepButton"), find(inbox, "dismissButton")], "inbox")
+        clickItem(find(inbox, "dismissButton"))
+        answer(core, nextCall(core, "inbox.dismiss"), Shapes.dismissResult(["in_00112233aabbccdd"]))
+        tryVerify(() => !find(inbox, "dismissButton").enabled, 2000)
+        for (const name of ["keepButton", "dismissButton"])
+            verify(String(find(inbox, name).Accessible.description) !== "", name + " is described")
+        compare(walk.report(panel), [], "inbox dismissed")
     }
 }
