@@ -821,6 +821,128 @@ TestCase {
         compare(shown.editError, "", "img_dock's failure isn't shown on img_pier")
     }
 
+    // The field an asset.mark call edits: "rating", "label" or "tags".
+    function markField(c) {
+        return c.args.rating !== undefined ? "rating" : c.args.label !== undefined ? "label" : "tags"
+    }
+
+    function test_a_later_batch_keeps_another_fields_mark() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        const rows = []
+        for (let i = 0; i < 20; ++i)
+            rows.push(row("img_a" + String(i).padStart(2, "0"), {rating: 2, label: ""}))
+        // 20 rated 4; the first 8 answers land.
+        select(panel, rows)
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 20, 2000)
+        find(panel.severalView, "ratingStars").rate(4)
+        const first = open(core, "asset.mark")
+        compare(first.length, 8)
+        for (const c of first)
+            answer(core, c, Shapes.markResultWithTags([], 4, null))
+        tryVerify(() => open(core, "asset.mark").length === 8, 2000, "the next 8 go")
+        // Narrowed to two of those; labelled red, and that batch ends at once.
+        select(panel, rows.slice(0, 2))
+        tryVerify(() => panel.shared && panel.shared.count === 2, 2000)
+        find(panel.severalView, "labelDots").choose("red")
+        answerMarksWhere(core, c => markField(c) === "label", () => Shapes.markResultWithTags([], 4, "red"))
+        tryVerify(() => panel.shared.label.value === "red", 2000, "the label batch's red")
+        // Then the rating batch ends, its answers from before the label: red stays, and the rating
+        // shows the new value.
+        const before = panel.passCount
+        answerMarksWhere(core, () => true, () => Shapes.markResultWithTags([], 4, null))
+        tryVerify(() => panel.passCount > before, 2000, "a pass when the rating batch ends")
+        compare(panel.shared.label.mixed, false)
+        compare(panel.shared.label.value, "red", "the label stays red")
+        compare(find(panel.severalView, "labelDots").value, "red")
+        compare(panel.shared.rating.mixed, false)
+        compare(panel.shared.rating.value, 4, "the rating shows the new value")
+        // The kept records hold only the fields an answer was trusted for.
+        const kept = panel.confirmed[rows[0].ref]
+        compare(kept.label, "red")
+        compare(kept.rating, 4)
+        verify(kept.tags === undefined, "no tags kept: no answer was trusted for them")
+    }
+
+    function test_two_fields_answered_out_of_order() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        const rows = [row("img_a", {rating: 2, label: "", tags: []}), row("img_b", {rating: 2, label: "", tags: []})]
+        const mark = Shapes.markResultWithTags
+        // Two batches out on one selection; `answers[field][asset_id]` is what the core answered,
+        // the core having applied the two fields in a different order on each asset. The batch of
+        // `firstField` ends first.
+        const run = (edits, answers, firstField) => {
+            select(panel, rows)
+            tryVerify(() => panel.shared && panel.shared.count === 2 && !panel.shared.rating.mixed
+                      && panel.shared.rating.value === 2, 2000)
+            edits()
+            compare(open(core, "asset.mark").length, 4, "both batches out")
+            const before = panel.passCount
+            const fields = [firstField].concat(Object.keys(answers).filter(f => f !== firstField))
+            for (const f of fields)
+                answerMarksWhere(core, c => markField(c) === f, c => answers[f][c.args.asset_id])
+            tryVerify(() => panel.passCount >= before + 2, 2000, "a pass per batch")
+            wait(0)
+        }
+        const view = () => panel.severalView
+        // A rating and a label: img_a got the rating first, img_b the label first.
+        const ratingAndLabel = {rating: {img_a: mark([], 4, null), img_b: mark([], 4, "red")},
+                                label: {img_a: mark([], 4, "red"), img_b: mark([], 2, "red")}}
+        for (const firstField of ["label", "rating"]) {
+            run(() => {
+                find(view(), "ratingStars").rate(4)
+                find(view(), "labelDots").choose("red")
+            }, ratingAndLabel, firstField)
+            const where = " (" + firstField + " first)"
+            compare(panel.shared.rating.mixed, false, "the rating isn't mixed" + where)
+            compare(panel.shared.rating.value, 4, where)
+            compare(panel.shared.label.mixed, false, "the label isn't mixed" + where)
+            compare(panel.shared.label.value, "red", where)
+            verify(!find(view(), "labelDots").mixed, where)
+        }
+        // Tags and a rating: img_a got the tag first, img_b the rating first.
+        const tagsAndRating = {tags: {img_a: mark(["night"], 2, null), img_b: mark(["night"], 4, null)},
+                               rating: {img_a: mark(["night"], 4, null), img_b: mark([], 4, null)}}
+        for (const firstField of ["tags", "rating"]) {
+            run(() => {
+                find(view(), "ratingStars").rate(4)
+                verify(panel.edit("tags", {add_tags: ["night"]}))
+            }, tagsAndRating, firstField)
+            const where = " (" + firstField + " first)"
+            compare(panel.shared.rating.mixed, false, "the rating isn't mixed" + where)
+            compare(panel.shared.rating.value, 4, where)
+            compare(panel.shared.tags.mixed, false, "the tags aren't mixed" + where)
+            compare(panel.shared.tags.common, ["night"], where)
+            verify(!find(view(), "tagsMixed").visible, where)
+        }
+    }
+
+    function test_same_field_batches_end_in_order() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        const rows = [row("img_a", {rating: 2}), row("img_b", {rating: 2}), row("img_c", {rating: 2})]
+        select(panel, rows)
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 3, 2000)
+        find(panel.severalView, "ratingStars").rate(4)
+        compare(open(core, "asset.mark").length, 3)
+        // Narrowed while the first is out; the second waits for it.
+        select(panel, rows.slice(0, 2))
+        tryVerify(() => panel.shared && panel.shared.count === 2, 2000)
+        find(panel.severalView, "ratingStars").rate(5)
+        compare(open(core, "asset.mark").length, 3, "the second batch waits")
+        answerMarksWhere(core, c => c.args.rating === 4, () => Shapes.markResultWithTags([], 4))
+        tryVerify(() => open(core, "asset.mark").filter(c => c.args.rating === 5).length === 2, 2000, "the second goes")
+        tryVerify(() => panel.shared.rating.value === 4 && !panel.shared.rating.mixed, 2000, "the first's value")
+        answerMarksWhere(core, c => c.args.rating === 5, () => Shapes.markResultWithTags([], 5))
+        tryVerify(() => panel.shared.rating.value === 5 && !panel.shared.rating.mixed, 2000, "the second's value")
+        compare(find(panel.severalView, "ratingStars").value, 5)
+        verify(panel.confirmed[rows[2].ref] === undefined, "nothing kept for a ref no longer selected")
+    }
+
     function test_writes_wait_for_a_new_read_after_hiding() { // spec: APP-145; P4c-R18
         const core = makeCore()
         const host = makePanel(core)

@@ -36,7 +36,11 @@
 // rises when the selected refs, the asset shown or the mode change, and clears the line). The
 // panel keeps the confirmed marks per ref (`confirmed`): a batch gathers its answers and merges
 // them once when it ends, for the refs still selected, with one pass of the several view's values;
-// while it is out, the view shows the values from before. They are dropped at the next
+// while it is out, the view shows the values from before. An answer is trusted for the field its
+// own call set and nothing else (the core runs each call on its own, so the order answers arrive
+// in isn't the order it applied them in), so a ref's record holds the fields confirmed so far and
+// the view takes the others from the row; batches of one field run one after another, so the last
+// to end holds that field's newest answer. The records are dropped at the next
 // `selectionChanged`. While a batch of more than `editsAtOnce` targets is out, `editProgress` reads
 // "Changing N assets…" (set when it starts, cleared when it ends, not per answer), under the same
 // selection-generation rule as the failure line.
@@ -94,7 +98,8 @@ FocusScope {
     readonly property var shared: _shared
     // How many shared-value passes have run (a test reads it).
     readonly property int passCount: _passCount
-    // The confirmed marks per ref ({tags, rating, label}), dropped at the next selectionChanged.
+    // The confirmed marks per ref ({tags, rating, label}, each only once an edit of that field
+    // confirmed it: a record may hold one, two or three), dropped at the next selectionChanged.
     readonly property var confirmed: _confirmed
     // Rises whenever the set of selected refs, the asset shown or the mode changes. An edit is
     // stamped with it: its failure line shows only while it is unchanged.
@@ -487,13 +492,14 @@ FocusScope {
         const out = {count: rows.length}
         const over = overlay || {}
         const valueOf = (r, k) => {
+            // A kept record holds only the fields an edit confirmed; the others come from the row.
             const o = over[r.ref]
             if (k === "rating")
-                return (o ? o.rating : r.rating) || 0
+                return (o && o.rating !== undefined ? o.rating : r.rating) || 0
             if (k === "label")
-                return (o ? o.label : r.label) || ""
+                return (o && o.label !== undefined ? o.label : r.label) || ""
             if (k === "tags")
-                return (o ? o.tags : r.tags) || []
+                return (o && o.tags !== undefined ? o.tags : r.tags) || []
             return r[k] === undefined || r[k] === null ? "" : r[k]
         }
         if (rows.length === 0) {
@@ -613,10 +619,13 @@ FocusScope {
             if (job.firstError === "")
                 job.firstError = String(error.message || error.code || "no reason given")
         } else if (structured && typeof structured === "object") {
-            // Gathered in the job; merged once when the batch ends (one pass per batch).
-            job.confirmed[ref] = {tags: Array.isArray(structured.tags) ? structured.tags : [],
-                                  rating: typeof structured.rating === "number" ? structured.rating : 0,
-                                  label: typeof structured.label === "string" ? structured.label : ""}
+            // Only the job's own field: the core runs each call on its own, so the answer's other
+            // fields may be older than another batch's. Gathered in the job; merged once when the
+            // batch ends (one pass per batch).
+            const f = job.field
+            job.confirmed[ref] = f === "rating" ? (typeof structured.rating === "number" ? structured.rating : 0)
+                               : f === "label" ? (typeof structured.label === "string" ? structured.label : "")
+                               : Array.isArray(structured.tags) ? structured.tags : []
         }
         if (job.done >= job.targets.length)
             _finish(job)
@@ -625,16 +634,27 @@ FocusScope {
     }
 
     function _finish(job) {
-        // The confirmed marks, for the refs still selected (or the asset still shown), at once.
+        // The confirmed field, for the refs still selected (or the asset still shown), at once, into
+        // each ref's record; the record's other fields stay. Under the generation the edit was made
+        // in, the selection is the one the batch was made for: no lookup. Otherwise one of the refs
+        // selected now (a plain object: a Set of thousands is slow to build and to ask).
         const got = Object.keys(job.confirmed)
         if (got.length > 0) {
-            const now = new Set(_mode === "several" && selection ? Array.from(selection.refs || [])
-                              : _mode === "asset" ? [_assetRef] : [])
+            let now = null
+            if (job.gen !== _gen) {
+                now = Object.create(null)
+                const refs = _mode === "several" && selection ? selection.refs || [] : _mode === "asset" ? [_assetRef] : []
+                for (let i = 0; i < refs.length; ++i)
+                    now[refs[i]] = true
+            }
             const kept = Object.assign({}, _confirmed)
+            const field = job.field
             let merged = 0
             for (const r of got) {
-                if (now.has(r)) {
-                    kept[r] = job.confirmed[r]
+                if (now === null || now[r] === true) {
+                    const record = Object.assign({}, kept[r])
+                    record[field] = job.confirmed[r]
+                    kept[r] = record
                     ++merged
                 }
             }
