@@ -926,9 +926,11 @@ TestCase {
         let keep = open(core, "inbox.keep")[0]
         core.workspace = {id: "ws2", path: "D:/art/quay"}
         tryVerify(() => !d.visible, 2000, "closed with the workspace")
+        wait(20)
+        let before = line(panel)
         core.respond(keep.id, Shapes.inboxKept(keptRef("sketchbook", "a", "a.png"), "a.png"))
         wait(20)
-        verify(line(panel).indexOf("Kept as") < 0, "dropped: " + line(panel))
+        compare(line(panel), before, "the answer is dropped, the line unchanged")
         showInbox(core, panel, w, 1)
 
         // Another source: closed; the types' late answer is dropped.
@@ -942,6 +944,19 @@ TestCase {
         verify(!d.visible)
         showInbox(core, panel, w, 1)
 
+        // Another source with a keep out: its answer is dropped too.
+        panel.grid.selectRow(0, "only")
+        d = openKeep(core, panel, w)
+        mouseClick(d.keepButton)
+        keep = open(core, "inbox.keep")[0]
+        panel.chooseSource("project:sketchbook")
+        tryVerify(() => !d.visible, 2000, "closed with the source")
+        before = line(panel)
+        core.respond(keep.id, Shapes.inboxKept(keptRef("sketchbook", "a", "a.png"), "a.png"))
+        wait(20)
+        compare(line(panel), before, "the answer is dropped, the line unchanged")
+        showInbox(core, panel, w, 1)
+
         // The connection lost: closed; every writing control off.
         panel.grid.selectRow(0, "only")
         d = openKeep(core, panel, w)
@@ -952,8 +967,10 @@ TestCase {
         verify(!find(panel.inboxBar, "inboxKeep").enabled)
         verify(!find(panel.inboxBar, "inboxDismiss").enabled)
         verify(!d.keepButton.enabled)
+        before = line(panel)
         core.respond(keep.id, Shapes.inboxKept(keptRef("sketchbook", "a", "a.png"), "a.png"))
-        verify(line(panel).indexOf("Kept as") < 0, "dropped")
+        wait(20)
+        compare(line(panel), before, "the answer is dropped, the line unchanged")
         core.applyState({connection: "ready"})
         tryVerify(() => find(panel.inboxBar, "inboxKeep").enabled, 2000)
         verify(find(panel.inboxBar, "inboxDismiss").enabled)
@@ -1551,6 +1568,10 @@ TestCase {
         core.applyState({connection: "ready"})
         wait(20)
         compare(line(panel), "")
+        // A later switch with nothing dropped says nothing: `ready` forgot the drop.
+        switchWorkspace(core, "ws3")
+        wait(50)
+        compare(line(panel), "", "nothing said again in a third workspace")
     }
 
     function test_a_late_answer_after_a_drop_and_a_new_x() { // spec: CORE-179
@@ -1702,21 +1723,42 @@ TestCase {
     function test_a_document_defaults_to_its_type() { // spec: APP-010
         const core = makeCore()
         const panel = makePanel(core)
-        const w = world({list: [entry(1, "notes.lildoc", {media_kind: "document"}),
-                                entry(2, "readme.txt", {media_kind: "text"})]})
+        // As the core gives them (lil-schema display.rs `media_kind_of`): a .lildoc has no media
+        // kind of its own (other), a PDF is a document.
+        const w = world({list: [entry(1, "notes.LilDoc", {media_kind: "other"}),
+                                entry(2, "brief.pdf", {media_kind: "document"}),
+                                entry(3, "readme.txt", {media_kind: "text"})],
+                         assets: [Shapes.assetSummary("harbor", "brief_a", {type: "prompt_brief"}),
+                                  Shapes.assetSummary("sketchbook", "d", {type: "document"})]})
         start(core, panel, w)
-        showInbox(core, panel, w, 2)
+        showInbox(core, panel, w, 3)
+        // A .lildoc (case ignored): type document, listed.
         panel.grid.selectRow(0, "only")
         let d = openKeep(core, panel, w)
-        tryVerify(() => d.chosenType === "document", 2000, "a document's type")
-        verify(d.types.indexOf("document") >= 0)
+        tryVerify(() => d.chosenType === "document", 2000, "a LILITH document's type")
         d.close()
         tryVerify(() => !d.visible, 2000)
-        // Text has no type of its own: the first listed.
+        // A PDF: not document; the first listed.
         panel.grid.selectRow(1, "only")
         d = openKeep(core, panel, w)
         compare(d.chosenType, d.types[0])
+        compare(d.chosenType, "prompt_brief")
+        d.close()
+        tryVerify(() => !d.visible, 2000)
+        // Text has no type of its own: the first listed.
+        panel.grid.selectRow(2, "only")
+        d = openKeep(core, panel, w)
+        compare(d.chosenType, "prompt_brief")
         verify(d.types.indexOf("text") < 0)
+        d.close()
+        tryVerify(() => !d.visible, 2000)
+
+        // A .lildoc where no project lists the type: the first listed.
+        w.assets = [Shapes.assetSummary("harbor", "brief_a", {type: "prompt_brief"})]
+        panel.grid.selectRow(0, "only")
+        d = openKeep(core, panel, w)
+        compare(d.chosenType, "prompt_brief", "not offered when unlisted")
+        verify(d.types.indexOf("document") < 0)
         d.close()
     }
 }

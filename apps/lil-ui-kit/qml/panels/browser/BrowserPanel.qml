@@ -1302,16 +1302,18 @@ ScopeKeys {
         _openKeep(m)
     }
 
-    // The asset type the core gives a file of this media kind (lil-core interchange/handlers.rs
-    // `kind_of_format`, "The asset type a file format is": image, audio, video, model3d and
-    // document); "" for a kind with none of its own (text, archive, font, other).
+    // The asset type for a file of this media kind (lil-schema display.rs `media_kind_of` gives the
+    // kind from the extension; lil-core interchange/handlers.rs `kind_of_format` gives image,
+    // audio, video and model3d for the same formats); "" for a kind with none of its own. The
+    // media kind `document` is PDFs and office files, not the asset type `document`, which is a
+    // LILITH document (`.lildoc`, whose media kind is `other`): `_openKeep` names that type from
+    // the extension.
     function _typeOfKind(kind) {
         switch (kind) {
         case "image": return "image"
         case "audio": return "audio"
         case "video": return "video"
         case "model_3d": return "model3d"
-        case "document": return "document"
         }
         return ""
     }
@@ -1350,7 +1352,8 @@ ScopeKeys {
         d.itemName = Core.shownText(_keepName, 4096)
         const kindType = _typeOfKind(String(m.media_kind || ""))
         d.defaultAssetId = suggestedAssetId(String(m.name || ""))
-        d.defaultType = kindType
+        // A LILITH document (kind_of_format "lildoc"): type `document` when the index lists it.
+        d.defaultType = kindType !== "" ? kindType : /\.lildoc$/i.test(_keepName) ? "document" : ""
         d.types = kindType !== "" ? [kindType] : []
         // The projects read again; the types the index knows, over every project.
         sourceList.reread("projects")
