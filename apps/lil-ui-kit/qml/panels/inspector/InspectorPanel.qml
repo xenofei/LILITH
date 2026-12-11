@@ -4,16 +4,18 @@
 // What it shows, decided at each `selectionChanged` (and when `selection` is set):
 //   - an Inbox item (`Selection.source` "inbox", its row in `Selection.rows`): InboxItemView, from
 //     the row; no AssetDetail (P4c-R29);
-//   - one asset (`Selection.scope` "active" with an active item, one ref selected, or none
-//     selected but `Selection.active` set: the browser's unlisted way): the asset view, a header
+//   - one asset (`Selection.scope` "active" with an active item, one ref selected, or a
+//     `Selection.active` that isn't among `Selection.refs`, however many are selected: the
+//     browser's unlisted way): the asset view, a header
 //     (InspectorHeader) over the scope chip, a state line, the tab row and the tabs, and the
 //     actions area below, all on one AssetDetail whose `assetRef` is that ref;
 //   - several selected in the grid: SeveralSelected, from `Selection.rows`;
 //   - nothing: one plain line.
 //
 // Reads: nothing is read, and no `asset:` topic is followed, before the panel is shown (`shown`,
-// P4c-R18). AssetDetail is active only while the panel is shown and visible and there is exactly
-// one asset to show; while it isn't, it follows no topic. The views are made when first needed
+// P4c-R18), and the several view's values aren't worked out before then either. AssetDetail is
+// active only while the panel is shown and visible and there is exactly one asset to show; while it
+// isn't, it follows no topic, and when it turns on again a read must land before writes are on. The views are made when first needed
 // (the asset view at the first asset, SeveralSelected when several are first selected,
 // InboxItemView at the first Inbox item) and kept; a tab other than Info is made when it is first
 // shown. Nothing here runs a timer.
@@ -30,9 +32,12 @@
 // asset (the tool takes one), in `Selection.refs` order, at most `editsAtOnce` (8) unanswered at a
 // time; another edit of the same field waits for the batch out. A batch that ends well shows nothing
 // more; one with failures sets `editError`: how many of how many failed and the first failure's
-// words from the core. The panel keeps the confirmed marks per ref (`confirmed`, from each
-// `asset.mark` answer) so the several-selected view is right after its own edit; they are dropped at
-// the next `selectionChanged`.
+// words from the core, but only while `selectionGeneration` is the one the edit was made under (it
+// rises when the selected refs, the asset shown or the mode change, and clears the line). The
+// panel keeps the confirmed marks per ref (`confirmed`): a batch gathers its answers and merges
+// them once when it ends, for the refs still selected, with one pass of the several view's values;
+// while it is out, the view shows the values from before. They are dropped at the next
+// `selectionChanged`.
 //
 // Known limit: with several selected, the shared values come from `Selection.rows`, the rows as the
 // browser listed them when it last wrote the selection, and the panel's own confirmed edits. No
@@ -89,6 +94,9 @@ FocusScope {
     readonly property int passCount: _passCount
     // The confirmed marks per ref ({tags, rating, label}), dropped at the next selectionChanged.
     readonly property var confirmed: _confirmed
+    // Rises whenever the set of selected refs, the asset shown or the mode changes. An edit is
+    // stamped with it: its failure line shows only while it is unchanged.
+    readonly property int selectionGeneration: _gen
     // The last batch's failures in words, or "".
     property string editError
     // The most `asset.mark` calls out at once.
@@ -158,6 +166,9 @@ FocusScope {
     property var _shared: null
     property int _passCount: 0
     property var _confirmed: ({})
+    property int _gen: 0
+    // The refs last read, joined: a new set raises `_gen`.
+    property string _refsKey
     // The asset (its key) whose read last landed, or "".
     property string _landed
     property var _header: ({name: "", ref: "", type: "", status: "", path: "", mediaKind: "other"})
@@ -176,8 +187,8 @@ FocusScope {
 
     // ---- text ---------------------------------------------------------------------------------
 
-    // Workspace, Inbox or core text as shown (P4a-R8): control and direction characters as markers,
-    // cut to `max` characters.
+    // Workspace, Inbox or core text as shown (P4a-R8): control characters removed, direction and
+    // zero-width characters as markers, cut to `max` characters.
     function shownText(text, max) {
         return Core.shownText(text === undefined || text === null ? "" : String(text), max || 200)
     }
@@ -347,6 +358,11 @@ FocusScope {
             } else if (_scope === "active" && active !== "") {
                 mode = "asset"
                 ref = active
+            } else if (active !== "" && refs.indexOf(active) < 0) {
+                // The browser's unlisted way: an active item outside the selection is shown alone,
+                // and an edit goes to it alone.
+                mode = "asset"
+                ref = active
             } else if (refs.length > 1) {
                 mode = "several"
             } else if (refs.length === 1) {
@@ -360,8 +376,16 @@ FocusScope {
             _scope = "grid"
             _refsCount = 0
         }
+        const refsKey = s && s.refs ? Array.from(s.refs).join("
+") : ""
+        if (refsKey !== _refsKey || mode !== _mode || (mode === "asset" && keyOf(ref) !== keyOf(_assetRef))
+                || (mode === "inbox" && (!_inboxRow || !inbox || _inboxRow.ref !== inbox.ref))) {
+            _refsKey = refsKey
+            _gen += 1
+            editError = ""
+        }
         _show(mode, ref, inbox)
-        if (mode === "several")
+        if (mode === "several" && shown)
             Qt.callLater(root._pass)
     }
 
@@ -381,10 +405,8 @@ FocusScope {
             _header = {name: shownText(name ? name.asset_id : ref, 200), ref: shownText(ref, 300), type: "", status: "",
                        path: "", mediaKind: "other"}
         }
-        if (newAsset || mode !== before) {
+        if (newAsset || mode !== before)
             _linkFocus = false
-            editError = ""
-        }
         if (mode === "asset") {
             _assetRef = ref
             _assetMade = true
@@ -412,6 +434,11 @@ FocusScope {
     }
 
     onSelectionChanged: _readSelection()
+    // The several view's values are worked out once the panel is shown, not before.
+    onShownChanged: {
+        if (shown && _mode === "several")
+            Qt.callLater(root._pass)
+    }
 
     Connections {
         target: root.selection
@@ -470,7 +497,7 @@ FocusScope {
     }
 
     function _pass() {
-        if (_mode !== "several" || !selection)
+        if (!shown || _mode !== "several" || !selection)
             return
         _shared = computeShared(selection.rows || [], _confirmed)
         _passCount += 1
@@ -504,7 +531,8 @@ FocusScope {
         if (targets.length === 0)
             return false
         editError = ""
-        const job = {field: field, args: args, targets: targets, next: 0, out: 0, done: 0, failed: 0, firstError: ""}
+        const job = {field: field, args: args, targets: targets, next: 0, out: 0, done: 0, failed: 0, firstError: "",
+                     gen: _gen, confirmed: {}}
         if (_running[field]) {
             const queue = _waiting[field] || []
             queue.push(job)
@@ -545,13 +573,10 @@ FocusScope {
             if (job.firstError === "")
                 job.firstError = String(error.message || error.code || "no reason given")
         } else if (structured && typeof structured === "object") {
-            const kept = Object.assign({}, _confirmed)
-            kept[ref] = {tags: Array.isArray(structured.tags) ? structured.tags : [],
-                         rating: typeof structured.rating === "number" ? structured.rating : 0,
-                         label: typeof structured.label === "string" ? structured.label : ""}
-            _confirmed = kept
-            if (_mode === "several")
-                Qt.callLater(root._pass)
+            // Gathered in the job; merged once when the batch ends (one pass per batch).
+            job.confirmed[ref] = {tags: Array.isArray(structured.tags) ? structured.tags : [],
+                                  rating: typeof structured.rating === "number" ? structured.rating : 0,
+                                  label: typeof structured.label === "string" ? structured.label : ""}
         }
         if (job.done >= job.targets.length)
             _finish(job)
@@ -560,7 +585,27 @@ FocusScope {
     }
 
     function _finish(job) {
-        if (job.failed > 0) {
+        // The confirmed marks, for the refs still selected (or the asset still shown), at once.
+        const got = Object.keys(job.confirmed)
+        if (got.length > 0) {
+            const now = new Set(_mode === "several" && selection ? Array.from(selection.refs || [])
+                              : _mode === "asset" ? [_assetRef] : [])
+            const kept = Object.assign({}, _confirmed)
+            let merged = 0
+            for (const r of got) {
+                if (now.has(r)) {
+                    kept[r] = job.confirmed[r]
+                    ++merged
+                }
+            }
+            if (merged > 0) {
+                _confirmed = kept
+                if (_mode === "several")
+                    Qt.callLater(root._pass)
+            }
+        }
+        // A failure line belongs to the selection the edit was made for.
+        if (job.failed > 0 && job.gen === _gen) {
             const words = shownText(job.firstError, 300)
             editError = job.targets.length === 1 ? "The change failed: " + words
                       : job.failed + " of " + job.targets.length + " changes failed: " + words
@@ -582,6 +627,11 @@ FocusScope {
 
     Connections {
         target: detail
+        // A read from before the panel was last hidden doesn't count as landed.
+        function onActiveChanged() {
+            if (detail.active)
+                root._landed = ""
+        }
         function onUpdated() {
             const s = detail.summary
             if (s && typeof s.asset_id === "string" && s.asset_id !== "") {

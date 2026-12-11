@@ -275,6 +275,17 @@ TestCase {
         compare(nothing.text, "Nothing is selected.")
         compare(nothing.textFormat, Text.PlainText)
         tryVerify(() => core.subscribed.filter(t => t.startsWith("asset:")).length === 0, 2000, "the topic is left")
+        // Several selected before the first show: no pass and no view for them until it is shown.
+        const early = makePanel(core, true).panel
+        select(early, [row("img_a"), row("img_b")])
+        wait(100)
+        compare(early.passCount, 0, "no pass before shown")
+        compare(early.shared, null)
+        compare(early.severalView, null, "no several view before shown")
+        early.shown = true
+        tryVerify(() => early.passCount === 1 && early.severalView !== null, 2000, "one pass once shown")
+        wait(50)
+        compare(early.passCount, 1)
     }
 
     function test_field_presets() { // spec: APP-145, CORE-156
@@ -551,6 +562,145 @@ TestCase {
         compare(line.textFormat, Text.PlainText)
         // Then the waiting rating batch goes.
         tryVerify(() => open(core, "asset.mark").filter(x => x.args.rating === 2).length === 8, 2000, "the waiting batch goes")
+    }
+
+    // Answers every open asset.mark, up to 8 a turn as the review's probe did, with `outcome(call)`,
+    // until none is open; the time it took.
+    function answerMarks(core, outcome) {
+        const t0 = Date.now()
+        for (let n = 0; n < 5000; ++n) {
+            const out = open(core, "asset.mark")
+            if (out.length === 0)
+                break
+            for (const c of out)
+                answer(core, c, outcome(c))
+            wait(0)
+        }
+        return Date.now() - t0
+    }
+
+    function test_edit_batch_makes_one_pass() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        const rows = n => {
+            const out = []
+            for (let i = 0; i < n; ++i)
+                out.push(row("img_" + String(i).padStart(4, "0"), {rating: i % 2 === 0 ? 2 : 3}))
+            return out
+        }
+        select(panel, rows(200))
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 200, 2000)
+        const view = panel.severalView
+        verify(panel.shared.rating.mixed)
+        const before = panel.passCount
+        find(view, "ratingStars").rate(4)
+        let answered = 0
+        for (let n = 0; n < 100 && open(core, "asset.mark").length > 0; ++n) {
+            for (const c of open(core, "asset.mark")) {
+                answer(core, c, Shapes.markResult([], 4))
+                ++answered
+            }
+            wait(0)
+            if (answered < 200)
+                compare(panel.passCount, before, "no pass while the batch is out")
+        }
+        compare(answered, 200)
+        tryVerify(() => panel.passCount === before + 1, 2000, "one pass after the last answer")
+        wait(50)
+        compare(panel.passCount, before + 1, "exactly one pass for the batch")
+        compare(find(view, "ratingStars").value, 4, "the confirmed values are shown")
+        compare(panel.shared.rating.mixed, false)
+        // Timed as the review timed it: 3,000 refs, answered 8 a turn, to the values shown.
+        select(panel, rows(3000))
+        tryVerify(() => panel.shared && panel.shared.count === 3000, 5000)
+        const t0 = Date.now()
+        find(panel.severalView, "ratingStars").rate(5)
+        answerMarks(core, () => Shapes.markResult([], 5))
+        tryVerify(() => find(panel.severalView, "ratingStars").value === 5, 5000)
+        console.log("Inspector: a rating edit over 3000 refs, answered 8 a turn, to the values shown: "
+                    + (Date.now() - t0) + " ms")
+    }
+
+    function test_active_outside_the_selection_is_shown() { // spec: APP-145, APP-147
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        const rows = [row("img_a"), row("img_b"), row("img_c")]
+        // The browser's unlisted way with three selected: `active` isn't among `refs`.
+        select(panel, rows, {active: ref("img_far")})
+        compare(panel.mode, "asset")
+        compare(panel.assetRef, ref("img_far"))
+        const get = nextCall(core, "asset.get")
+        compare(get.args.asset_id, "img_far")
+        answer(core, get, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_far")))
+        tryVerify(() => panel.detail.loaded, 2000)
+        verify(!find(panel.assetView, "scopeChip").visible, "the chip reads as for one asset")
+        // An edit goes to that asset alone.
+        find(info(panel), "ratingStars").rate(2)
+        const marks = open(core, "asset.mark")
+        compare(marks.map(c => c.args), [{project: "sketchbook", asset_id: "img_far", rating: 2}])
+        answer(core, marks[0], Shapes.markResult([], 2))
+        // `active` back on one of the refs: the several view again.
+        select(panel, rows, {active: rows[1].ref})
+        compare(panel.mode, "several")
+        tryVerify(() => panel.severalView !== null && panel.severalView.visible, 2000)
+    }
+
+    function test_failure_line_stays_with_its_selection() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        // A failed batch, then another selection: no failure line.
+        select(panel, [row("img_a"), row("img_b")])
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 2, 2000)
+        find(panel.severalView, "ratingStars").rate(1)
+        let marks = open(core, "asset.mark")
+        answer(core, marks[0], Shapes.markResult([], 1))
+        answer(core, marks[1], Shapes.refusal("store.io", "Locked."))
+        tryVerify(() => panel.editError !== "", 2000)
+        select(panel, [row("img_c"), row("img_d"), row("img_e")])
+        compare(panel.editError, "", "the line goes with its selection")
+        verify(!find(panel.severalView, "editError").visible)
+        // A batch whose failure lands after the selection changed: nothing on the new view, and no
+        // value of the old batch for a ref that isn't selected now.
+        select(panel, [row("img_a", {rating: 2}), row("img_b", {rating: 2})])
+        tryVerify(() => panel.shared && panel.shared.count === 2, 2000)
+        find(panel.severalView, "ratingStars").rate(5)
+        marks = open(core, "asset.mark")
+        compare(marks.length, 2)
+        select(panel, [row("img_b", {rating: 2}), row("img_f", {rating: 2})])
+        answer(core, marks[0], Shapes.refusal("store.io", "Locked."))
+        answer(core, marks[1], Shapes.markResult([], 5))
+        wait(50)
+        compare(panel.editError, "", "an old batch's failure isn't shown")
+        verify(panel.confirmed[ref("img_a")] === undefined, "nothing kept for a ref no longer selected")
+        compare(panel.confirmed[ref("img_b")].rating, 5, "a ref still selected keeps its confirmed mark")
+        // The same for one asset: rate img_dock, show img_pier, then the call fails.
+        const shown = showAsset(host, "img_dock", dockResult())
+        find(info(shown), "ratingStars").rate(1)
+        const one = nextCall(core, "asset.mark")
+        select(shown, [row("img_pier")])
+        answer(core, one, Shapes.refusal("store.io", "Locked."))
+        wait(50)
+        compare(shown.assetRef, ref("img_pier"))
+        compare(shown.editError, "", "img_dock's failure isn't shown on img_pier")
+    }
+
+    function test_writes_wait_for_a_new_read_after_hiding() { // spec: APP-145; P4c-R18
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        verify(panel.canWrite)
+        panel.visible = false
+        tryVerify(() => !panel.detail.active, 2000)
+        panel.visible = true
+        tryVerify(() => panel.detail.active, 2000)
+        const get = nextCall(core, "asset.get")
+        compare(panel.canWrite, false, "no write before the new read lands")
+        verify(!find(info(panel), "ratingStars").enabled)
+        answer(core, get, Shapes.tool(dockResult()))
+        tryVerify(() => panel.canWrite, 2000, "writes once it lands")
     }
 
     function test_tags_add_and_remove() { // spec: APP-145, CORE-152; Review Focus 2
