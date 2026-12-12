@@ -43,7 +43,7 @@ use lil_parse::{LilUrl, parse_lil_url, strip_argument};
 use lil_platform::Env;
 use lil_platform::desktop::split_first_argument;
 use lil_platform::fs::DriveKind;
-use lil_platform::paths::{is_drive_absolute, is_unc_like, may_hand_on};
+use lil_platform::paths::{is_device_name, is_drive_absolute, is_unc_like, may_hand_on};
 use serde_json::{Value, json};
 
 /// Qt's `applicationName`: the app's folder under the channel's local data folder.
@@ -619,6 +619,10 @@ fn lilref_on(arg: &str, drive_kind: impl FnOnce(char) -> DriveKind) -> Result<Op
     }
     check_target(arg)?;
     let unreadable = || "LILITH couldn't read this .lilref file.".to_string();
+    // A part that names a device is no file: refused on its text, before anything is asked.
+    if arg.split(['\\', '/']).any(is_device_name) {
+        return Err(unreadable());
+    }
     // The drive's kind first (`GetDriveTypeW` on its root alone), before anything touches the
     // path: a mapped network drive, or one whose kind can't be told, is refused at once, and a
     // letter with no volume holds no file to read.
@@ -1056,6 +1060,14 @@ mod tests {
             });
             assert_eq!(answer, Err(LILREF_NOT_LOCAL.to_string()), "{kind:?}");
             assert_eq!(asked, [char::from(path.as_bytes()[0])], "{kind:?}");
+        }
+        // A device name in any part is refused on its text: not even the drive's kind is asked.
+        for device in [r"C:\x\LPT1.lilref", r"C:\nul\a.lilref", "C:/x/CONIN$"] {
+            assert_eq!(
+                lilref_on(device, |_| panic!("no drive is asked")),
+                Err("LILITH couldn't read this .lilref file.".to_string()),
+                "{device}"
+            );
         }
         // A letter with no volume, and a local kind whose volume checks can't read the file:
         // the file can't be read, as before the kind was asked.

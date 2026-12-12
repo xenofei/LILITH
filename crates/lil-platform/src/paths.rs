@@ -75,20 +75,22 @@ pub fn may_hand_on(
 
 /// Whether the path part `part` names a reserved DOS device: its text up to the first `.`, with
 /// trailing spaces and dots dropped, compared without case, is `CON`, `PRN`, `AUX`, `NUL`,
-/// `COM0` to `COM9`, `LPT0` to `LPT9`, `COM¹` to `COM³`, `LPT¹` to `LPT³`, `CONIN$` or
-/// `CONOUT$`. So `NUL.`, `nul.tar.gz` and `aux .png` are devices; `console.png`, `COM10` and
-/// `nullable` are not.
+/// `COM0` to `COM9`, `LPT0` to `LPT9`, `COM¹` to `COM³` or `LPT¹` to `LPT³`. So `NUL.`,
+/// `nul.tar.gz` and `aux .png` are devices; `console.png`, `COM10` and `nullable` are not. The
+/// console's `CONIN$` and `CONOUT$` are devices as a whole part only (trailing spaces and dots
+/// dropped): `conout$.txt` is an ordinary name.
 pub fn is_device_name(part: &str) -> bool {
+    let whole = part.trim_end_matches([' ', '.']);
+    if whole.eq_ignore_ascii_case("CONIN$") || whole.eq_ignore_ascii_case("CONOUT$") {
+        return true;
+    }
     let stem = part
         .split('.')
         .next()
         .unwrap_or("")
         .trim_end_matches([' ', '.'])
         .to_ascii_uppercase();
-    if matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) {
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
         return true;
     }
     stem.strip_prefix("COM")
@@ -585,7 +587,9 @@ mod tests {
             r"C:\CON",
             "C:/x/Com9/a.png",
             "CONIN$",
-            "conout$.txt",
+            "conout$ .",
+            r"C:\x\CONOUT$",
+            "nul.tar.gz",
             "COM0",
             "lpt0.log",
             "COM\u{b9}",
@@ -602,6 +606,7 @@ mod tests {
             "COM10",
             "lpt.png",
             "CONIN",
+            "conout$.txt",
             "com",
         ] {
             assert!(judged_unasked(name), "{name}");
