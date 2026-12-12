@@ -56,10 +56,10 @@
 // shows, the first ask covers the long side the last picture this view showed would have at fit
 // (its shape), or the view's own long side while it has shown none; the step-up after the rest
 // corrects it when the new picture needs more. Under Speed, Thumbs.request(path, 512, scalePct)
-// only. A new `path` asks at once when the path before it changed at least the rest (150 ms) ago,
-// or while the view has shown no picture yet; one that comes sooner asks nothing at once and asks
-// once the path has rested (the placeholder shows meanwhile), so a held key asks for where it
-// starts and where it stops (Speed alike). A change of the screen's scale restarts the rest.
+// only. A new `path` asks at once when the path before it was empty or was set at least the rest
+// (150 ms) ago; one that comes sooner asks nothing at once and asks once the path has rested (the
+// placeholder shows meanwhile), so a held key asks for where it starts and where it stops, also
+// before the first picture has come (Speed alike). A change of the screen's scale restarts the rest.
 // Changing `quality` or `path` starts again from fit. Hidden and shown again with the same path,
 // the view first asks the size it showed and comes back where it was (centre and zoom) once the
 // picture is ready. A smaller render stays while a larger one loads, and while a changed file's
@@ -167,7 +167,8 @@ Item {
     // The view kept while the view was hidden, {path, cx, cy, z, px (the size shown)}, restored
     // when the same path's picture is ready again; null otherwise.
     property var _hiddenView: null
-    // When `path` last changed (Date.now()), and whether the first ask waits for the rest.
+    // When `path` was last set to a path (Date.now(); 0 after an empty one), and whether the first
+    // ask waits for the rest.
     property real _pathMs: 0
     property bool _askAfterRest: false
     // The image shown (imageA or imageB), or null; the other is the one loading.
@@ -560,14 +561,14 @@ Item {
             _state = "icon"
     }
 
-    // A path that comes sooner than the rest after the one before, once this view has shown a
-    // picture, asks only when the path has rested: a held key asks for where it starts and where
-    // it stops, not each path between.
+    // A path that comes sooner than the rest after the path before asks only when the path has
+    // rested: a held key asks for where it starts and where it stops, not each path between
+    // (whether or not a picture has come yet: a slow first render is when each ask costs most).
     onPathChanged: {
         _hiddenView = null
         const now = Date.now()
-        const quick = _lastShape > 0 && now - _pathMs < rest.interval
-        _pathMs = now
+        const quick = _pathMs > 0 && now - _pathMs < rest.interval
+        _pathMs = path === "" ? 0 : now
         _restart(quick)
     }
     onQualityChanged: {

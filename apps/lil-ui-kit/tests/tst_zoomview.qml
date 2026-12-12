@@ -1370,12 +1370,19 @@ TestCase {
         const view = createTemporaryObject(viewComponent, win.contentItem, {path: ""})
         view.path = path
         verify(!view._askAfterRest, "the first path asks at once")
-        // Sooner than the rest, but no picture shown yet: at once too.
-        view.path = path2
-        verify(!view._askAfterRest, "nothing shown yet: at once")
         const asked = () => requests(core).reduce((l, c) => l.concat(c.args.items.map(i => i.path)), [])
-        tryVerify(() => asked().length === 2, 2000, "both asked")
+        // Sooner than the rest, before any picture came: these wait too, and only the last is asked.
+        // (No wait between: on a slow machine a wait could outlast the rest.)
+        view.path = path2
+        verify(view._askAfterRest, "a quick second path waits for the rest")
+        view.path = path
+        view.path = path2
+        tryVerify(() => asked().length === 2, 2000, "the last asked after the rest")
         compare(asked(), [path, path2])
+        // After an empty path, a path asks at once again.
+        view.path = ""
+        view.path = path
+        verify(!view._askAfterRest, "a path after an empty one asks at once")
     }
 
     // ---- the audit's M-3, L-1, L-2, L-6, L-7 -----------------------------------------------------
