@@ -1053,10 +1053,67 @@ TestCase {
         core.respond(open(core, "asset.signoff")[0].id, Shapes.refusal("core.unreachable", "The core is not running."))
         compare(panel.message.text, "The connection was lost before the answer came: the sign-off may have gone through.")
         compare(find(panel.bar, "signoffRefusal").text, "")
+        // Ready again, with no event and no snapshot: the panel reads the asset itself, once.
         core.applyState({connection: "ready"})
         verify(!button.enabled, "off until the next read")
-        snap(core, "img_dock", twoRounds("img_dock", {1: "pick"}))
-        verify(button.enabled)
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "the panel reads the asset again")
+        compare(callsOf(core, "asset.get").length, 2)
+        core.respond(open(core, "asset.get")[0].id, twoRounds("img_dock", {3: "pick"}))
+        tryVerify(() => button.enabled, 2000, "on after the read")
+        compare(find(panel.bar, "chosenText").text, "Round 2: take 3")
+    }
+
+    function test_a_connection_lost_with_a_mark_out() { // spec: APP-034, CORE-027
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {1: "pick"}))
+        watchUpdates(panel)
+        const button = find(panel.bar, "signoffButton")
+        focusGrid(panel)
+        keyClick(Qt.Key_X)
+        compare(markArgs(core).length, 1)
+        core.applyState({connection: "reconnecting"})
+        core.respond(open(core, "asset.mark")[0].id, Shapes.refusal("core.unreachable", "The core is not running."))
+        core.applyState({connection: "ready"})
+        verify(!button.enabled, "off: the mark may have gone through")
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "the panel reads the asset again")
+        compare(callsOf(core, "asset.get").length, 2)
+        core.respond(open(core, "asset.get")[0].id, twoRounds("img_dock", {1: "reject", 2: "pick"}))
+        tryVerify(() => button.enabled, 2000, "on after the read")
+        compare(find(panel.bar, "chosenText").text, "Round 2: take 2")
+    }
+
+    function test_a_reconnect_with_nothing_held_reads_nothing() { // spec: APP-034
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {1: "pick"}))
+        core.applyState({connection: "reconnecting"})
+        core.applyState({connection: "ready"})
+        wait(100)
+        compare(callsOf(core, "asset.get").length, 1, "no read but the first")
+        verify(find(panel.bar, "signoffButton").enabled)
+    }
+
+    function test_a_failed_reread_keeps_the_hold() { // spec: APP-034, CORE-027
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {1: "pick"}))
+        watchUpdates(panel)
+        const button = find(panel.bar, "signoffButton")
+        mouseClick(button)
+        core.applyState({connection: "reconnecting"})
+        core.respond(open(core, "asset.signoff")[0].id, Shapes.refusal("core.unreachable", "The core is not running."))
+        core.applyState({connection: "ready"})
+        tryVerify(() => open(core, "asset.get").length === 1, 2000)
+        core.respond(open(core, "asset.get")[0].id, Shapes.refusal("store.io", "The manifest couldn't be read."))
+        tryVerify(() => !!panel.detail.error, 2000)
+        verify(!button.enabled, "still held after a failed read")
+        tryVerify(() => find(panel, "reviewError").visible, 2000)
+        waitForItemPolished(find(panel, "reviewTryAgain").parent.parent)
+        mouseClick(find(panel, "reviewTryAgain"))
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "Try again reads")
+        core.respond(open(core, "asset.get")[0].id, twoRounds("img_dock", {1: "pick"}))
+        tryVerify(() => button.enabled, 2000, "on after a read that succeeded")
     }
 
     function test_the_grid_takes_the_keyboard_when_a_button_turns_off_data() {

@@ -41,8 +41,14 @@
 // answered `core.unreachable`) or the shown asset turns gone (its own marks), and the line says how
 // many edits weren't sent. A failed mark shows the core's words in the line. Cells change through
 // the detail's own re-read: nothing is changed ahead of the core. The marks are "settled" when none
-// is out or waiting and, if one landed, the detail's `updated()` after it has come (or, should that
-// read have come before the answer, after a re-read the panel asks 3 s later).
+// is out or waiting and, if one landed (or was answered `core.unreachable`: it may have gone
+// through), the detail's `updated()` after it has come (or, should that read have come before the
+// answer, after a re-read the panel asks 3 s later).
+//
+// A hold waiting for a re-read (those marks, or a sign-off below) ends only on an `updated()` whose
+// read succeeded: a failed read keeps it, and "Try again" (or the next read) ends it. The detail
+// doesn't read again by itself when the connection comes back, so when it turns `ready` while a
+// hold waits, the panel calls `detail.reload()`.
 //
 // Sign-off (SignoffBar) and Override (AutoPickBanner) send `asset.signoff`, one at a time; while
 // one is out both are off and the take keys send nothing. Both are also off until the marks are
@@ -368,7 +374,8 @@ ScopeKeys {
         _out = null
         if (err)
             _say(Core.shownText(String(err.message || err.code || "The core didn't answer."), 200))
-        else
+        // Landed, or lost on the way back (it may have gone through): wait for a read.
+        if (!err || err.code === "core.unreachable")
             _needRead = true
         if (err && err.code === "core.unreachable")
             _drop("the core isn't connected")
@@ -401,10 +408,13 @@ ScopeKeys {
     Connections {
         target: root.detail
         function onUpdated() {
-            root._needRead = false
-            root._signoffSettling = false
-            settleTimer.stop()
-            root._checkSettled()
+            // A failed read keeps the holds: "Try again" or the next read ends them.
+            if (!root.detail.error) {
+                root._needRead = false
+                root._signoffSettling = false
+                settleTimer.stop()
+                root._checkSettled()
+            }
             const s = root.detail.summary || {}
             if (!root.detail.gone && s.project && s.asset_id)
                 root._shownName = String(s.project) + "/" + String(s.asset_id)
@@ -431,6 +441,8 @@ ScopeKeys {
         function onConnectionChanged() {
             if (!root.connected)
                 root._drop("the core isn't connected")
+            else if (root._needRead || root._signoffSettling)
+                root.detail.reload()
         }
         function onWorkspaceChanged() {
             if (root._queue.length > 0 && root._workspaceId() !== root._queueWorkspace)
