@@ -542,15 +542,33 @@ fn closing() -> bool {
     crate::csv::WRITES.closing()
 }
 
-/// The folder of `src` lies in `workspace` by the disk's own account (each link on the way
-/// followed, as [`compare_key`] does; the file itself is never opened), else `Changed`.
+/// Each folder of `src` below `workspace`, top down (the file's own last part is
+/// [`check_source`]'s), judged by its own attributes, following nothing: the first name surrogate
+/// (a junction, a symbolic link, a mount point; or a tag that can't be read) is `Changed`, and
+/// nothing at or below it is opened, listed or canonicalised. A folder with a cloud-files tag is
+/// an ordinary folder; a part that isn't there is left to the later checks. The workspace root and
+/// everything above it aren't judged: the owner chose them.
 fn inside_workspace(src: &Path, workspace: &Path) -> Result<(), WhyNot> {
-    let folder = src.parent().unwrap_or(src);
-    if compare_key(folder).starts_with(&compare_key(workspace)) {
-        Ok(())
-    } else {
-        Err(WhyNot::Changed)
+    const REPARSE_POINT: u32 = 0x400;
+    let Some(folders) = src.parent().and_then(|p| p.strip_prefix(workspace).ok()) else {
+        return Err(WhyNot::Changed);
+    };
+    let mut folder = workspace.to_path_buf();
+    for part in folders {
+        folder.push(part);
+        let Ok(attributes) = lil_platform::fs::attributes(&folder) else {
+            return Ok(());
+        };
+        if attributes & REPARSE_POINT != 0
+            && lil_platform::fs::reparse_tag(&folder)
+                .ok()
+                .flatten()
+                .is_none_or(lil_platform::fs::is_name_surrogate)
+        {
+            return Err(WhyNot::Changed);
+        }
     }
+    Ok(())
 }
 
 /// The whole file, read once through [`open_checked`] and hashed; its bytes when `keep` (else
@@ -769,8 +787,8 @@ impl Failure {
 /// source's place and attributes, its length, its hash (every file up to 64 MiB; the exact bytes
 /// are kept when offered, never for a file over 64 MiB, which is offered as a file), and the copy
 /// at once when [`eager`] (which hashes it). An exports folder that is the workspace or lies in it
-/// is `NoFolder`, and nothing is made; a source whose folder isn't really in the workspace is
-/// `Changed`, never opened. A failure writes one `export_failed {why}` line.
+/// is `NoFolder`, and nothing is made; a source with a link on the way below the workspace
+/// ([`inside_workspace`]) is `Changed`, and nothing behind the link is touched. A failure writes one `export_failed {why}` line.
 pub fn prepare(job: &Job) -> Result<Prepared, Failure> {
     let outcome = prepare_checked(job);
     if let Err(f) = &outcome {
@@ -869,8 +887,8 @@ pub fn export_file(token: &str) -> String {
     }
 }
 
-/// The exported copy behind `token`: the source checked again (inside the workspace, by its
-/// attributes), then [`materialize`]d. A file over the eager limit is never copied or hashed here
+/// The exported copy behind `token`: the source checked again (no link on the way,
+/// [`inside_workspace`]; its attributes), then [`materialize`]d. A file over the eager limit is never copied or hashed here
 /// (the asking thread): only its entry known unchanged is handed out.
 fn export(token: &str) -> Result<PathBuf, Failure> {
     let Some(t) = tokens().as_ref().and_then(|m| m.get(token).cloned()) else {
@@ -1850,40 +1868,87 @@ mod tests {
         );
     }
 
+    /// Moves the folder `up` levels above `src` (1: the version's folder, 2: the asset's) into
+    /// `into`, and puts a junction to it where it was: the same file, with its right bytes, behind
+    /// a link.
+    fn plant(src: &Path, up: usize, into: &Path) {
+        let folder = src.ancestors().nth(up).unwrap().to_path_buf();
+        let moved = into.join(folder.file_name().unwrap());
+        std::fs::create_dir_all(into).unwrap();
+        std::fs::rename(&folder, &moved).unwrap();
+        lil_platform::fs::create_junction(&folder, &moved).unwrap();
+    }
+
     #[test] // spec: APP-070
-    fn a_source_reached_through_a_link_out_of_the_workspace_is_changed_and_never_opened() {
-        let bytes = b"outside";
+    fn a_link_on_the_way_is_changed_without_being_followed() {
+        let bytes = b"behind a link";
         let sha = sha_of(bytes);
         let exports = tempfile::tempdir().unwrap();
-        // The asset's folder a junction to a folder elsewhere, holding the "same" file.
-        let ws = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        let there = outside.path().join("img_a\\v1.0.0\\a.png");
-        write(&there, bytes);
-        let assets = ws.path().join("projects\\proj\\assets");
-        std::fs::create_dir_all(&assets).unwrap();
-        lil_platform::fs::create_junction(&assets.join("img_a"), &outside.path().join("img_a"))
-            .unwrap();
-        // Held with no sharing: opening it would fail with another error than Changed.
-        let held = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&there)
-            .unwrap();
-        assert_eq!(
-            why(prepare(&job(ws.path(), exports.path(), "a.png", &sha))),
-            WhyNot::Changed
-        );
-        drop(held);
-        // The same planted after prepare: export refuses it too.
-        let (ws, src) = workspace("a.png", bytes);
-        let p = prepare(&job(ws.path(), exports.path(), "a.png", &sha)).unwrap();
-        let folder = src.parent().unwrap().parent().unwrap().to_path_buf();
-        let moved = tempfile::tempdir().unwrap();
-        std::fs::rename(&folder, moved.path().join("img_a")).unwrap();
-        lil_platform::fs::create_junction(&folder, &moved.path().join("img_a")).unwrap();
-        assert_eq!(why(export(&p.token)), WhyNot::Changed);
+        // At the asset's folder and at the version's, leading out of the workspace or to another
+        // folder in it.
+        for (up, out) in [(2, true), (1, true), (2, false), (1, false)] {
+            let case = format!("up {up}, out {out}");
+            let (ws, src) = workspace("a.png", bytes);
+            let into = if out {
+                outside.path().join(format!("{up}"))
+            } else {
+                ws.path().join("stash")
+            };
+            plant(&src, up, &into);
+            // Held with no sharing where it really is: opening it would fail otherwise.
+            let real = into.join(
+                src.strip_prefix(src.ancestors().nth(up + 1).unwrap())
+                    .unwrap(),
+            );
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&real)
+                .unwrap();
+            logged();
+            let j = job(ws.path(), exports.path(), "a.png", &sha);
+            assert_eq!(why(prepare(&j)), WhyNot::Changed, "{case}");
+            assert_eq!(
+                logged(),
+                [("export_failed".to_string(), json!({"why": "changed"}))],
+                "{case}"
+            );
+            drop(held);
+            // Planted after prepare: export_file gives nothing.
+            let (ws, src) = workspace("a.png", bytes);
+            let p = prepare(&job(ws.path(), exports.path(), "a.png", &sha)).unwrap();
+            let into = if out {
+                outside.path().join(format!("later{up}"))
+            } else {
+                ws.path().join("stash")
+            };
+            plant(&src, up, &into);
+            logged();
+            assert_eq!(export_file(&p.token), "", "{case}");
+            assert_eq!(
+                logged(),
+                [("export_failed".to_string(), json!({"why": "changed"}))],
+                "{case}"
+            );
+        }
         assert_eq!(tree(&exports.path().join(&sha)), Vec::<String>::new());
+    }
+
+    #[test] // spec: APP-070
+    fn a_plain_tree_and_a_workspace_reached_through_a_link_pass() {
+        let bytes = b"plain";
+        let sha = sha_of(bytes);
+        let exports = tempfile::tempdir().unwrap();
+        let (ws, _src) = workspace("a.png", bytes);
+        let p = prepare(&job(ws.path(), exports.path(), "a.png", &sha)).unwrap();
+        assert_ne!(export_file(&p.token), "");
+        // The workspace root itself a junction: the owner chose it, so it isn't judged.
+        let other = tempfile::tempdir().unwrap();
+        let door = other.path().join("ws");
+        lil_platform::fs::create_junction(&door, ws.path()).unwrap();
+        let p = prepare(&job(&door, exports.path(), "a.png", &sha)).unwrap();
+        assert_ne!(export_file(&p.token), "");
     }
 
     #[test] // spec: APP-070
