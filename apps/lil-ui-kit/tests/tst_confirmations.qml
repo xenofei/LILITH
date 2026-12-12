@@ -339,6 +339,48 @@ TestCase {
         verify(!card.rowRepeater.itemAt(1).rightToLeftLine.visible)
     }
 
+    // A tool's facts (asset.trash's ConfirmFacts) come from the workspace: each value is shown as
+    // the arguments are, set apart from the words around it, as plain text.
+    function test_facts_are_plain_text_set_apart() { // spec: APP-115, P4a-R8; Appendix H "Trash an asset"
+        const before = TestFiles.networkRequests()
+        const markup = '<b>x</b><img src="http://127.0.0.1:9/f.png">'
+        const panel = makePanel([Shapes.view({id: "cf_00000000000000b1", tool: "asset.trash",
+                                              facts: {dependents: ["p/a‮b", markup], dependents_total: 2,
+                                                      versions: ["1.0.0\u0007"], locked: ["projects/p/‮z.png"],
+                                                      locked_total: 1}})])
+        const card = panel.cardRepeater.itemAt(0)
+        compare(card.factRows.map(f => f.key), ["dependents", "versions", "locked"])
+        const dependents = card.factItems.itemAt(0)
+        compare(dependents.objectName, "factDependents")
+        compare(dependents.textFormat, Text.PlainText)
+        compare(dependents.text, "‎Used by 2 assets: ⁨p/a⟨U+202E⟩b⁩, ⁨" + markup + "⁩")
+        compare(dependents.Accessible.name, "Used by 2 assets: p/a⟨U+202E⟩b, " + markup)
+        compare(plain(card.factItems.itemAt(1).text), "Sealed versions: ⁨1.0.0⟨U+0007⟩⁩")
+        compare(plain(card.factItems.itemAt(2).text), "Locked files: ⁨projects/p/⟨U+202E⟩z.png⁩")
+        for (let i = 0; i < 3; ++i)
+            verify(card.factItems.itemAt(i).text.indexOf("‮") < 0, "no raw override")
+        // In the dialog too: the same component.
+        openDialog(panel, "cf_00000000000000b1")
+        compare(panel.dialog.card.factRows.length, 3)
+        wait(200)
+        compare(TestFiles.networkRequests(), before, "markup loads nothing")
+    }
+
+    function test_no_facts_no_lines() { // spec: APP-115; Appendix H "Trash an asset"
+        const panel = makePanel([Shapes.view({id: "cf_00000000000000b2", tool: "asset.trash",
+                                              facts: {dependents: [], dependents_total: 0, versions: []}}),
+                                 Shapes.view({id: "cf_00000000000000b3"}),
+                                 Shapes.view({id: "cf_00000000000000b4", tool: "asset.trash",
+                                              facts: {dependents: ["p/a"], dependents_total: 1}})])
+        compare(panel.cardRepeater.count, 3)
+        const keys = i => panel.cardRepeater.itemAt(i).factRows.map(f => f.key)
+        compare(keys(0), [], "empty lists: nothing")
+        compare(keys(1), [], "no facts: nothing")
+        compare(keys(2), ["dependents"], "a missing field: nothing for it")
+        compare(plain(panel.cardRepeater.itemAt(2).factItems.itemAt(0).text), "Used by 1 asset: ⁨p/a⁩")
+        compare(walk.report(panel), [])
+    }
+
     function test_the_queue_has_a_limit() { // spec: P4a-R10
         const panel = makePanel([crane])
         openDialog(panel, crane.id)

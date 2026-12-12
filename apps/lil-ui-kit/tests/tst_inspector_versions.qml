@@ -1,0 +1,950 @@
+// The Inspector's Versions tab and its actions area (APP-113, CORE-177, CORE-154, CORE-157,
+// CORE-170, APP-039, ARCH-060, CORE-034; Appendix H "Moved and copied folders", "Restore as new
+// version and version detail", "Trash an asset", "Deprecation", "Attribution", "Trust"; OD-10),
+// on FakeCore's answers in the core's own shapes (CoreShapes.js), with a shell that records the
+// open requests (ShellScene.shellStub). The panel runs in a window of its own.
+import QtQuick
+import QtTest
+import Lilith.Core
+import Lilith.Shim
+import Lilith.UiKit
+import "CoreShapes.js" as Shapes
+import "ShellScene.js" as Scene
+
+TestCase {
+    id: tc
+    name: "InspectorVersions"
+    when: windowShown
+    width: 200
+    height: 100
+
+    readonly property string ws: "lil://0123456789abcdef/"
+
+    Component {
+        id: fakeComponent
+        FakeCore {
+            project: "sketchbook"
+            workspace: ({id: "ws1", path: "D:/art/harbor"})
+        }
+    }
+
+    Component {
+        id: selectionComponent
+        Selection {}
+    }
+
+    Component {
+        id: hostComponent
+        Window {
+            id: host
+            required property var core
+            readonly property alias panel: panel
+            width: 420
+            height: 900
+            visible: true
+            color: Theme.bg
+
+            InspectorPanel {
+                id: panel
+                anchors.fill: parent
+                core: host.core
+                title: "Inspector"
+            }
+        }
+    }
+
+    // A confirmation card alone, as the Confirmations panel and the core's dialog show one.
+    Component {
+        id: cardComponent
+        ConfirmationCard {
+            width: 600
+        }
+    }
+
+    A11yWalk { id: walk }
+
+    property var answered: ({})
+
+    function init() {
+        answered = {}
+    }
+
+    function cleanup() {
+        Thumbs.core = null
+    }
+
+    // ---- helpers ------------------------------------------------------------------------------
+
+    function makeCore() {
+        return fakeComponent.createObject(tc)
+    }
+
+    function makePanel(core) {
+        Thumbs.core = core
+        const host = createTemporaryObject(hostComponent, tc, {core: core})
+        verify(host, "the panel's window")
+        host.panel.selection = selectionComponent.createObject(host)
+        host.panel.shell = Scene.shellStub()
+        host.requestActivate()
+        tryVerify(() => host.active, 5000, "the window is active")
+        tryVerify(() => host.panel.height > 0, 5000, "the panel is laid out")
+        host.panel.shown = true
+        return host
+    }
+
+    function ref(id) {
+        return ws + "sketchbook/" + id
+    }
+
+    function row(id) {
+        return Shapes.listRow(Shapes.assetSummary("sketchbook", id))
+    }
+
+    function select(panel, rows) {
+        const s = panel.selection
+        s.refs = rows.map(r => r.ref)
+        s.rows = rows
+        s.active = rows.length > 0 ? rows[0].ref : ""
+        s.source = "project:sketchbook"
+        s.scope = "grid"
+        s.selectionChanged()
+    }
+
+    function open(core, name) {
+        return core.calls.filter(c => c.name === name && !answered[c.id] && core.cancelled.indexOf(c.id) < 0)
+    }
+
+    function answer(core, c, outcome) {
+        answered[c.id] = true
+        return core.respond(c.id, outcome)
+    }
+
+    function nextCall(core, name) {
+        let c = null
+        tryVerify(() => (c = open(core, name)[0] || null) !== null, 3000, name + " is asked")
+        return c
+    }
+
+    // The asset `id` shown and read with `result`.
+    function showAsset(host, id, result) {
+        const panel = host.panel
+        select(panel, [row(id)])
+        const get = nextCall(host.core, "asset.get")
+        compare(get.args.asset_id, id)
+        answer(host.core, get, Shapes.tool(result))
+        tryVerify(() => panel.detail.loaded && panel.canWrite, 2000, "the read is shown")
+        return panel
+    }
+
+    // The asset read again after an event on its topic, answered with `result`.
+    function reread(host, id, result) {
+        host.core.emit("asset:" + ref(id), "event", {kind: "manifest"})
+        const get = nextCall(host.core, "asset.get")
+        answer(host.core, get, Shapes.tool(result))
+        tryVerify(() => host.panel.detail.loaded && open(host.core, "asset.get").length === 0, 2000)
+        wait(0)
+    }
+
+    // img_dock with four versions: 1.1.0 (restored from 1.0.0, picked automatically), 1.0.0
+    // (signed off by you), 0.2.0 (legacy) and 0.1.0 (legacy, its files in the cloud only).
+    function dockResult(over) {
+        const base = Shapes.assetGetResult("sketchbook", "img_dock")
+        return Shapes.assetGetResult("sketchbook", "img_dock", Object.assign({
+            versions: [Shapes.cloudOnlyVersion("sketchbook", "img_dock", "0.1.0"),
+                       Shapes.legacyVersion("sketchbook", "img_dock", "0.2.0")].concat(base.versions)}, over || {}))
+    }
+
+    function versionsOf(result, extra) {
+        return result.versions.concat(extra)
+    }
+
+    function versionsTab(panel) {
+        panel.showTab("versions")
+        tryVerify(() => panel.tabPage("versions") !== null, 2000, "the Versions tab is made")
+        const tab = panel.tabPage("versions")
+        tryVerify(() => tab.list.count === panel.detail.versions.rowCount(), 2000)
+        return tab
+    }
+
+    function find(item, name) {
+        if (!item)
+            return null
+        if (item.objectName === name)
+            return item
+        for (let i = 0; i < item.children.length; ++i) {
+            const f = find(item.children[i], name)
+            if (f)
+                return f
+        }
+        return null
+    }
+
+    function findAll(item, name, out) {
+        const all = out || []
+        if (!item)
+            return all
+        if (item.objectName === name)
+            all.push(item)
+        for (let i = 0; i < item.children.length; ++i)
+            findAll(item.children[i], name, all)
+        return all
+    }
+
+    function visibleAll(item, name) {
+        return findAll(item, name).filter(i => i.visible)
+    }
+
+    function texts(item, out) {
+        const all = out || []
+        if (!item || item.visible === false)
+            return all
+        if (String(item).startsWith("QQuickText(") || String(item).startsWith("QQuickText_QML"))
+            all.push(item)
+        for (let i = 0; i < item.children.length; ++i)
+            texts(item.children[i], all)
+        return all
+    }
+
+    function rows(tab) {
+        tab.list.forceLayout()
+        const out = []
+        for (let i = 0; i < tab.list.count; ++i) {
+            const item = tab.list.itemAtIndex(i)
+            if (item)
+                out.push(item)
+        }
+        return out
+    }
+
+    function clickItem(item) {
+        verify(item, "an item to click")
+        waitForRendering(item)
+        mouseClick(item)
+    }
+
+    function lastShellCall(panel) {
+        const calls = panel.shell.calls
+        return calls.length > 0 ? JSON.parse(JSON.stringify(calls[calls.length - 1])) : null
+    }
+
+    function actions(panel) {
+        verify(panel.actions, "the actions area is made")
+        return panel.actions
+    }
+
+    function line(panel) {
+        return find(actions(panel), "actionLine")
+    }
+
+    // The restore dialog opened from the tab's button for the current row, by the keyboard.
+    function openRestore(tab) {
+        tab.restoreButton.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => tab.restoreDialog.opened, 2000, "the dialog opens")
+        return tab.restoreDialog
+    }
+
+    // ---- tests --------------------------------------------------------------------------------
+
+    function test_versions_list() { // spec: APP-113, CORE-177, CORE-033
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        compare(panel.tabs.map(t => t.title), ["Info", "Versions", "Links"])
+        const tab = versionsTab(panel)
+        compare(tab.objectName, "versionsTab")
+        const r = rows(tab)
+        compare(r.map(x => x.version), ["1.1.0", "1.0.0", "0.2.0", "0.1.0"], "newest first")
+        // 1.1.0: its date, who signed it off, the version it was restored from and the mark.
+        compare(r[0].titleText, "Version 1.1.0")
+        compare(r[0].lines, ["2026-11-15", "Signed off by automatic pick", "Restored from version 1.0.0"])
+        verify(r[0].approved, "1.1.0 is the approved version")
+        compare(r[0].markText, "Approved")
+        compare(LilShim.accessibleOf(r[0]).role, Accessible.ListItem)
+        compare(r[0].Accessible.name, "Version 1.1.0, 2026-11-15, Signed off by automatic pick, "
+                                      + "Restored from version 1.0.0, Approved")
+        compare(r[1].lines, ["2026-11-01", "Signed off by you"])
+        verify(!r[1].approved)
+        compare(r[2].lines, ["No sign-off record."])
+        compare(r[3].lines, ["No sign-off record.", "Its files are in the cloud only."])
+        compare(r[3].Accessible.name, "Version 0.1.0, No sign-off record, Its files are in the cloud only")
+        for (const t of texts(tab))
+            compare(t.textFormat, Text.PlainText, "plain text: " + t.text)
+        // The signers in words; an unknown one as it is.
+        const signers = {user: "you", assistant: "the assistant", "claude-code": "Claude Code", cli: "the command line",
+                         auto: "automatic pick", robot_7: "robot_7"}
+        for (const by in signers) {
+            const result = dockResult()
+            result.candidate_runs[0].signed_off.by = by
+            reread(host, "img_dock", result)
+            tryCompare(rows(tab)[1], "lines", ["2026-11-01", "Signed off by " + signers[by]])
+        }
+        // No version.
+        reread(host, "img_dock", dockResult({versions: [], approved_version: null}))
+        tryCompare(tab.list, "count", 0)
+        verify(find(tab, "versionsEmpty").visible)
+        compare(find(tab, "versionsEmpty").text, "No sealed versions yet.")
+    }
+
+    function test_current_row() { // spec: APP-113, APP-156
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const tab = versionsTab(panel)
+        compare(tab.currentVersion, "1.1.0", "the first row at first")
+        tab.list.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Down)
+        compare(tab.currentVersion, "1.0.0")
+        keyClick(Qt.Key_End)
+        compare(tab.currentVersion, "0.1.0")
+        keyClick(Qt.Key_Up)
+        compare(tab.currentVersion, "0.2.0")
+        keyClick(Qt.Key_Home)
+        compare(tab.currentVersion, "1.1.0")
+        clickItem(rows(tab)[1])
+        compare(tab.currentVersion, "1.0.0", "a click makes a row current")
+        compare(tab.list.currentIndex, 1)
+        // A re-read that adds a version keeps the current row by its version.
+        const more = dockResult()
+        more.versions = more.versions.concat([{version: "1.2.0", ref: ref("img_dock") + "@1.2.0#sha256=" + "c".repeat(64),
+                                              legacy: false}])
+        reread(host, "img_dock", more)
+        compare(rows(tab).map(x => x.version)[0], "1.2.0")
+        compare(tab.currentVersion, "1.0.0", "kept across the re-read")
+        compare(tab.list.currentIndex, 2)
+        // A re-read that no longer lists it: the first row.
+        const fewer = dockResult()
+        fewer.versions = fewer.versions.filter(v => v.version !== "1.0.0")
+        reread(host, "img_dock", fewer)
+        compare(tab.currentVersion, "1.1.0", "falls back to the first row")
+        compare(tab.list.currentIndex, 0)
+        // Page Down still scrolls the tab: the list doesn't take it.
+        const many = dockResult()
+        for (let i = 0; i < 40; ++i)
+            many.versions = many.versions.concat([Shapes.legacyVersion("sketchbook", "img_dock", "0.0." + (i + 1))])
+        reread(host, "img_dock", many)
+        tab.list.forceActiveFocus(Qt.TabFocusReason)
+        tab.contentY = 0
+        keyClick(Qt.Key_PageDown)
+        verify(tab.contentY > 0, "Page Down scrolls the tab")
+        keyClick(Qt.Key_End)
+        tryVerify(() => {
+            const item = tab.list.currentItem
+            const top = item.mapToItem(tab.contentItem, 0, 0).y
+            return top >= tab.contentY && top + item.height <= tab.contentY + tab.height + 1
+        }, 2000, "the current row is scrolled into view")
+    }
+
+    function test_buttons_for_sealed_legacy_and_cloud_only() { // spec: APP-113, CORE-177
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const tab = versionsTab(panel)
+        const note = find(tab, "versionNote")
+        // Sealed.
+        verify(tab.compareButton.enabled && tab.restoreButton.enabled, "a sealed version offers both")
+        verify(!note.visible)
+        // Legacy.
+        tab.setCurrent(2)
+        compare(tab.currentVersion, "0.2.0")
+        verify(tab.compareButton.enabled && tab.restoreButton.enabled, "a legacy version offers both")
+        // Cloud-only.
+        tab.setCurrent(3)
+        compare(tab.currentVersion, "0.1.0")
+        verify(!tab.compareButton.enabled && !tab.restoreButton.enabled, "a cloud-only version offers neither")
+        verify(note.visible)
+        compare(note.text, "Make its files available offline to compare or restore it.")
+        // No other version to compare with: one sealed and one cloud-only.
+        reread(host, "img_dock", dockResult({versions: [Shapes.cloudOnlyVersion("sketchbook", "img_dock", "0.1.0"),
+                                                        Shapes.legacyVersion("sketchbook", "img_dock", "0.2.0")],
+                                             approved_version: null}))
+        tab.setCurrent(0)
+        compare(tab.currentVersion, "0.2.0")
+        verify(!tab.compareButton.enabled, "nothing to compare with")
+        verify(tab.restoreButton.enabled)
+        compare(note.text, "There is no other version to compare with.")
+        // Restore is a write: off without the core.
+        reread(host, "img_dock", dockResult())
+        core.applyState({connection: "reconnecting"})
+        tryVerify(() => !tab.restoreButton.enabled, 2000)
+        verify(tab.restoreButton.requiresCore)
+        verify(String(tab.restoreButton.Accessible.description) !== "", "it says why")
+        verify(tab.compareButton.enabled, "Compare isn't a write")
+        core.applyState({connection: "ready", workspace: {id: "ws1", path: "D:/art/harbor"}})
+    }
+
+    function test_compare_with_opens_compare() { // spec: APP-113, APP-141
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const tab = versionsTab(panel)
+        tab.compareButton.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => tab.compareMenu.opened, 2000, "the menu opens")
+        // The other versions that aren't cloud-only, newest first.
+        const items = []
+        for (let i = 0; i < tab.compareMenu.count; ++i)
+            items.push(tab.compareMenu.itemAt(i))
+        compare(items.map(i => i.text), ["Version 1.0.0", "Version 0.2.0"])
+        // Escape closes it, the keyboard back on the button.
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !tab.compareMenu.visible, 2000)
+        tryVerify(() => tab.compareButton.activeFocus, 2000, "the focus is back on the button")
+        compare(panel.shell.calls.length, 0, "nothing opened")
+        // From the keyboard: Down to the second, Return.
+        keyClick(Qt.Key_Return)
+        tryVerify(() => tab.compareMenu.opened, 2000)
+        for (let i = 0; i < 3 && tab.compareMenu.currentIndex < 1; ++i)
+            keyClick(Qt.Key_Down)
+        compare(tab.compareMenu.currentIndex, 1)
+        keyClick(Qt.Key_Return)
+        tryVerify(() => panel.shell.calls.length === 1, 2000)
+        compare(lastShellCall(panel), {id: "review", method: "compareVersions",
+                                       arg: {ref: ws + "sketchbook/img_dock", versions: ["1.1.0", "0.2.0"]}, focus: true})
+        // From another current row.
+        tab.setCurrent(1)
+        clickItem(tab.compareButton)
+        tryVerify(() => tab.compareMenu.opened, 2000)
+        compare(tab.compareMenu.itemAt(0).text, "Version 1.1.0")
+        tab.compareMenu.itemAt(0).triggered()
+        compare(lastShellCall(panel).arg, {ref: ws + "sketchbook/img_dock", versions: ["1.0.0", "1.1.0"]})
+    }
+
+    function test_restore_text_says_open_takes_stay_open() { // spec: CORE-177; OD-18
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const tab = versionsTab(panel)
+        tab.setCurrent(1)
+        const dialog = openRestore(tab)
+        compare(dialog.version, "1.0.0")
+        compare(dialog.title, "Restore version 1.0.0 as a new version")
+        compare(dialog.text, "A copy of version 1.0.0 is sealed as a new version. No version is changed or removed. "
+                             + "Open takes stay open.")
+        verify(dialog.text.endsWith("Open takes stay open."))
+        compare(dialog.textItem.textFormat, Text.PlainText)
+        // The bump: minor at first; each choice shows the version it gives (an approved version).
+        compare(dialog.bump, "minor")
+        compare(dialog.choiceText("major"), "Major, 2.0.0")
+        compare(dialog.choiceText("minor"), "Minor, 1.2.0")
+        compare(dialog.choiceText("patch"), "Patch, 1.1.1")
+        compare(LilShim.accessibleOf(dialog.choice("minor")).role, Accessible.RadioButton)
+        verify(dialog.choice("minor").Accessible.checked)
+        compare(walk.report(dialog.contentItem), [])
+        // Escape closes it, the keyboard back on the button.
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !dialog.visible, 2000)
+        tryVerify(() => tab.restoreButton.activeFocus, 2000, "the focus is back on the button")
+        // With no approved version, a choice shows its name alone.
+        reread(host, "img_dock", dockResult({approved_version: null}))
+        const again = openRestore(tab)
+        compare(again.choiceText("minor"), "Minor")
+        compare(again.choiceText("major"), "Major")
+        clickItem(again.cancelButton)
+        tryVerify(() => !again.visible, 2000)
+        tryVerify(() => tab.restoreButton.activeFocus, 2000, "Cancel gives the focus back too")
+        compare(open(core, "asset.restore_version").length, 0, "nothing sent")
+    }
+
+    function test_restore_sends_bump_and_selects_the_new_version() { // spec: CORE-177, APP-113
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const tab = versionsTab(panel)
+        tab.setCurrent(1)
+        const dialog = openRestore(tab)
+        // The dialog sits in the panel's window.
+        compare(dialog.parent, panel.Window.window.contentItem)
+        clickItem(dialog.choice("major"))
+        compare(dialog.bump, "major")
+        clickItem(dialog.restoreButton)
+        const c = nextCall(core, "asset.restore_version")
+        compare(c.args, {project: "sketchbook", asset_id: "img_dock", version: "1.0.0", bump: "major"})
+        // While it is out the dialog's controls are off, and a second click sends nothing.
+        verify(!dialog.restoreButton.enabled && !dialog.choice("minor").enabled && !dialog.cancelButton.enabled)
+        mouseClick(dialog.restoreButton)
+        compare(core.calls.filter(x => x.name === "asset.restore_version").length, 1)
+        answer(core, c, Shapes.restoreResult("sketchbook", "img_dock", "2.0.0", "1.0.0", ["The thumbnail cache wasn't updated."]))
+        tryVerify(() => !dialog.visible, 2000, "success closes the dialog")
+        compare(line(panel).text, "Restored version 1.0.0 as version 2.0.0. The thumbnail cache wasn't updated.")
+        compare(line(panel).textFormat, Text.PlainText)
+        // The re-read lists 2.0.0: it becomes the current row.
+        const result = dockResult({approved_version: "2.0.0"})
+        result.versions = result.versions.concat([{version: "2.0.0", ref: ref("img_dock") + "@2.0.0#sha256=" + "e".repeat(64),
+                                                  legacy: false}])
+        reread(host, "img_dock", result)
+        compare(tab.currentVersion, "2.0.0", "the new version is current")
+        compare(tab.list.currentIndex, 0)
+        // A re-read before the answer: the answer selects it at once.
+        tab.setCurrent(1)
+        const d2 = openRestore(tab)
+        clickItem(d2.restoreButton)
+        const c2 = nextCall(core, "asset.restore_version")
+        compare(c2.args.bump, "minor", "minor at each open")
+        compare(c2.args.version, "1.1.0")
+        const later = dockResult({approved_version: "2.1.0"})
+        later.versions = result.versions.concat([{version: "2.1.0", ref: ref("img_dock") + "@2.1.0#sha256=" + "e".repeat(64),
+                                                 legacy: false}])
+        reread(host, "img_dock", later)
+        answer(core, c2, Shapes.restoreResult("sketchbook", "img_dock", "2.1.0", "1.1.0"))
+        tryCompare(tab, "currentVersion", "2.1.0")
+        compare(line(panel).text, "Restored version 1.1.0 as version 2.1.0.")
+    }
+
+    function test_errors_in_use_not_needed_version_exists() { // spec: CORE-157, CORE-154, CORE-177
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult({repair: Shapes.repairMoved("harbor/img_old", "sketchbook/img_dock"),
+                                                              needs_repair: true}))
+        const a = actions(panel)
+        // asset.in_use: the core's words.
+        clickItem(find(a, "trashButton"))
+        answer(core, nextCall(core, "asset.trash"), Shapes.inUse())
+        tryCompare(line(panel), "text", "This asset is in use by a job, a sign-off or an open document. Try again when that is done.")
+        verify(line(panel).warning, "in the warning colour")
+        verify(Qt.colorEqual(line(panel).color, Theme.warning))
+        // repair.not_needed: the core's words, and the asset is read again.
+        clickItem(find(a, "repairButton"))
+        answer(core, nextCall(core, "asset.accept_move"), Shapes.repairNotNeeded())
+        tryVerify(() => line(panel).text.indexOf("This asset doesn't need that repair.") === 0, 2000)
+        const get = nextCall(core, "asset.get")
+        answer(core, get, Shapes.tool(dockResult()))
+        tryVerify(() => !find(a, "repairBlock").visible, 2000, "the stale block goes")
+        // version.exists: the dialog stays open with the core's words, and another bump is sent.
+        const tab = versionsTab(panel)
+        tab.setCurrent(1)
+        const dialog = openRestore(tab)
+        clickItem(dialog.restoreButton)
+        answer(core, nextCall(core, "asset.restore_version"), Shapes.restoreVersionExists("img_dock", "1.2.0"))
+        tryVerify(() => dialog.error !== "", 2000)
+        verify(dialog.visible, "the dialog stays open")
+        compare(dialog.error, "Version 1.2.0 of `img_dock` has a folder already (`v1.2.0/`); confirm another bump.")
+        compare(dialog.errorItem.textFormat, Text.PlainText)
+        compare(line(panel).text, "", "said in the dialog, not the line")
+        verify(dialog.restoreButton.enabled, "the controls are back")
+        clickItem(dialog.choice("patch"))
+        clickItem(dialog.restoreButton)
+        const c = nextCall(core, "asset.restore_version")
+        compare(c.args.bump, "patch")
+        // store.hash_conflict and manifest.needs_repair: the same.
+        answer(core, c, Shapes.hashConflict("sketchbook", "img_dock", "1.0.0"))
+        tryVerify(() => dialog.error.indexOf("was changed outside LILITH") >= 0, 2000)
+        clickItem(dialog.restoreButton)
+        answer(core, nextCall(core, "asset.restore_version"), Shapes.needsRepair("sketchbook", "img_dock", "1.0.0"))
+        tryVerify(() => dialog.error.indexOf("needs repair") >= 0, 2000)
+        verify(dialog.visible)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !dialog.visible, 2000)
+    }
+
+    function test_late_restore_answers() { // spec: CORE-177
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const tab = versionsTab(panel)
+        // Closed before the answer: said in the line, the version named.
+        tab.setCurrent(1)
+        let dialog = openRestore(tab)
+        clickItem(dialog.restoreButton)
+        let c = nextCall(core, "asset.restore_version")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !dialog.visible, 2000)
+        answer(core, c, Shapes.restoreVersionExists("img_dock", "1.2.0"))
+        tryCompare(line(panel), "text", "Version 1.0.0 wasn't restored: Version 1.2.0 of `img_dock` has a folder already "
+                                        + "(`v1.2.0/`); confirm another bump.")
+        compare(dialog.error, "")
+        // Opened again for another version before the answer: nothing goes into it.
+        dialog = openRestore(tab)
+        clickItem(dialog.restoreButton)
+        c = nextCall(core, "asset.restore_version")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !dialog.visible, 2000)
+        tab.setCurrent(2)
+        dialog = openRestore(tab)
+        compare(dialog.version, "0.2.0")
+        verify(!dialog.restoreButton.enabled, "a call is out: its controls are off")
+        answer(core, c, Shapes.restoreVersionExists("img_dock", "1.2.0"))
+        tryVerify(() => line(panel).text.indexOf("Version 1.0.0 wasn't restored: ") === 0, 2000)
+        compare(dialog.error, "", "the other version's dialog says nothing")
+        verify(dialog.visible, "and stays open")
+        verify(dialog.restoreButton.enabled, "its controls are back")
+        // A late success doesn't close the dialog now open either.
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !dialog.visible, 2000)
+        tab.setCurrent(1)
+        dialog = openRestore(tab)
+        clickItem(dialog.restoreButton)
+        c = nextCall(core, "asset.restore_version")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !dialog.visible, 2000)
+        tab.setCurrent(2)
+        dialog = openRestore(tab)
+        answer(core, c, Shapes.restoreResult("sketchbook", "img_dock", "1.2.0", "1.0.0"))
+        tryCompare(line(panel), "text", "Restored version 1.0.0 as version 1.2.0.")
+        verify(dialog.visible, "the dialog for 0.2.0 stays open")
+        compare(dialog.version, "0.2.0")
+        keyClick(Qt.Key_Escape)
+    }
+
+    function test_repair_by_kind() { // spec: CORE-154; Appendix H "Moved and copied folders"
+        const core = makeCore()
+        const host = makePanel(core)
+        let panel = showAsset(host, "img_dock", dockResult({repair: Shapes.repairMoved("harbor/img_old", "sketchbook/img_dock"),
+                                                            needs_repair: true}))
+        const a = actions(panel)
+        const block = find(a, "repairBlock")
+        const text = find(a, "repairText")
+        const button = find(a, "repairButton")
+        verify(block.visible)
+        compare(text.text, "This asset's folder was moved from harbor/img_old to sketchbook/img_dock.")
+        compare(text.textFormat, Text.PlainText)
+        verify(button.visible)
+        compare(button.text, "Accept move")
+        clickItem(button)
+        const move = nextCall(core, "asset.accept_move")
+        compare(move.args, {project: "sketchbook", asset_id: "img_dock"})
+        answer(core, move, Shapes.acceptMoveResult("sketchbook", "img_dock", "harbor/img_old"))
+        tryCompare(line(panel), "text", "Move accepted.")
+        verify(!line(panel).warning)
+        // A copy.
+        reread(host, "img_dock", dockResult({repair: Shapes.repairCopy("sketchbook/img_pier"), needs_repair: true}))
+        compare(text.text, "This asset's folder is a copy of sketchbook/img_pier.")
+        compare(button.text, "Make independent copy")
+        clickItem(button)
+        const indep = nextCall(core, "asset.make_independent")
+        compare(indep.args, {project: "sketchbook", asset_id: "img_dock"})
+        answer(core, indep, Shapes.madeIndependent())
+        tryCompare(line(panel), "text", "Made independent.")
+        // Two with one identity.
+        reread(host, "img_dock", dockResult({repair: Shapes.repairDuplicate("sketchbook/img_pier"), needs_repair: true}))
+        compare(text.text, "This asset has the same identity as sketchbook/img_pier.")
+        compare(button.text, "Make independent copy")
+        verify(button.visible)
+        // Invalid: by hand, no button.
+        reread(host, "img_dock", dockResult({repair: Shapes.repairInvalid(), needs_repair: true}))
+        compare(text.text, "This asset's manifest needs repair by hand. LILITH never rewrites it.")
+        verify(!button.visible, "no button for invalid")
+        // Another kind.
+        reread(host, "img_dock", dockResult({repair: {kind: "unheard_of"}, needs_repair: true}))
+        compare(text.text, "This asset needs repair.")
+        verify(!button.visible)
+        // None.
+        reread(host, "img_dock", dockResult())
+        verify(!block.visible)
+    }
+
+    function test_trash_confirmation_shows_facts() { // spec: CORE-157, APP-115; Appendix H "Trash an asset", "Confirmations"
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const a = actions(panel)
+        const trash = find(a, "trashButton")
+        compare(trash.text, "Move to trash")
+        clickItem(trash)
+        const c = nextCall(core, "asset.trash")
+        compare(c.args, {project: "sketchbook", asset_id: "img_dock"})
+        core.respond(c.id, Shapes.pendingConfirmation("cf_00112233aabbccdd", "rt_1"))
+        // The core's confirmation opens by its id; the call waits for it.
+        tryCompare(line(panel), "text", "Waiting for your confirmation.")
+        compare(lastShellCall(panel), {id: "confirmations", method: "showConfirmation", arg: "cf_00112233aabbccdd", focus: true})
+        verify(!trash.enabled && !find(a, "deprecateButton").enabled, "the buttons wait for the answer")
+        // Approved: the call is sent again with its token; the asset goes by its own event.
+        core.emit("confirmations", "event", {kind: "answered", confirmation: {id: "cf_00112233aabbccdd", state: "approved"}})
+        compare(core.resends.length, 1)
+        compare(core.resends[0].retryToken, "rt_1")
+        core.respond(c.id, Shapes.trashed("te_0011223344556677", []))
+        answered[c.id] = true
+        tryCompare(line(panel), "text", "")
+        core.emit("asset:" + ref("img_dock"), "event", {kind: "trashed", entry_id: "te_0011223344556677"})
+        tryVerify(() => panel.detail.gone, 2000)
+        compare(find(panel.assetView, "inspectorState").text, "This asset is in the trash.")
+        // Denied and expired, in words.
+        showAsset(host, "img_pier", Shapes.assetGetResult("sketchbook", "img_pier"))
+        clickItem(trash)
+        let t = nextCall(core, "asset.trash")
+        core.respond(t.id, Shapes.pendingConfirmation("cf_00112233aabbccde", "rt_2"))
+        core.emit("confirmations", "event", {kind: "answered", confirmation: {id: "cf_00112233aabbccde", state: "denied"}})
+        tryCompare(line(panel), "text", "Not moved to the trash.")
+        answered[t.id] = true
+        verify(trash.enabled, "the buttons are back")
+        clickItem(trash)
+        t = nextCall(core, "asset.trash")
+        core.respond(t.id, Shapes.pendingConfirmation("cf_00112233aabbccdf", "rt_3"))
+        core.emit("confirmations", "event", {kind: "expired", confirmation: {id: "cf_00112233aabbccdf", state: "expired"}})
+        tryCompare(line(panel), "text", "The confirmation ran out: nothing was moved.")
+        // The confirmation's own component shows the facts: the dependents and the versions.
+        const view = Shapes.confirmation("cf_00112233aabbccdd", "asset.trash", "2026-12-05T10:00:00Z", {
+            caller_kind: "ui:image", arguments: {project: "sketchbook", asset_id: "img_dock"},
+            facts: Shapes.trashFacts(["sketchbook/img_pier", "sketchbook/img_port", "harbor/scene_quay"], 53,
+                                     ["1.0.0", "1.1.0"], ["projects/sketchbook/assets/img_dock/v1.0.0/a.png"], 2)})
+        const card = createTemporaryObject(cardComponent, tc, {core: core, confirmationId: view.id, view: view})
+        const spoken = t => String(t).replace(/[\u200E\u2068\u2069]/g, "")
+        compare(card.factRows.map(f => f.key), ["dependents", "versions", "locked"])
+        compare(spoken(find(card, "factDependents").text),
+                "Used by 53 assets: sketchbook/img_pier, sketchbook/img_port, harbor/scene_quay and 50 more")
+        compare(spoken(find(card, "factVersions").text), "Sealed versions: 1.0.0, 1.1.0")
+        compare(spoken(find(card, "factLocked").text),
+                "Locked files: projects/sketchbook/assets/img_dock/v1.0.0/a.png and 1 more")
+        compare(find(card, "factVersions").textFormat, Text.PlainText)
+    }
+
+    function test_deprecate_and_undo() { // spec: CORE-170; Appendix H "Deprecation"
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const a = actions(panel)
+        const button = find(a, "deprecateButton")
+        compare(button.text, "Deprecate")
+        clickItem(button)
+        const c = nextCall(core, "asset.deprecate")
+        compare(c.args, {project: "sketchbook", asset_id: "img_dock", deprecated: true})
+        answer(core, c, Shapes.deprecated("deprecated"))
+        tryCompare(line(panel), "text", "Deprecated.")
+        reread(host, "img_dock", dockResult({status: "deprecated"}))
+        compare(find(panel.assetView, "headerStatus").text.indexOf("deprecated") >= 0, true, "the header changes")
+        compare(button.text, "Undo deprecate")
+        clickItem(button)
+        const u = nextCall(core, "asset.deprecate")
+        compare(u.args, {project: "sketchbook", asset_id: "img_dock", deprecated: false})
+        answer(core, u, Shapes.deprecated("approved"))
+        tryCompare(line(panel), "text", "No longer deprecated.")
+        reread(host, "img_dock", dockResult())
+        compare(button.text, "Deprecate")
+    }
+
+    function test_trust_and_ai_edit_call_the_app_methods() { // spec: APP-039, ARCH-060, CORE-034; OD-10
+        const core = makeCore()
+        const host = makePanel(core)
+        const edits = [Shapes.humanEdit("source/old.psd", {date: "2026-11-01"}),
+                       Shapes.humanEdit("source/claimed.psd", {date: "2026-11-02", actor: {kind: "claude_code"},
+                                                               relabelled: {utc: "x-not-a-time"}}),
+                       Shapes.humanEdit("source/mine.psd", {date: "2026-11-03", actor: {kind: "owner"}}),
+                       Shapes.humanEdit("source/agent.psd", {actor: {kind: "claude_code"}}),
+                       Shapes.humanEdit("source/tether.psd", {date: "2026-11-05", actor: {kind: "tether"}})]
+        const trust = {"a.png": Shapes.trustRecord("untrusted"), "b.png": Shapes.trustRecord("untrusted"),
+                       "c.png": Shapes.trustRecord("trusted"), "d.png": Shapes.trustRecord("untrusted"),
+                       "e.png": Shapes.trustRecord("untrusted"), "f.png": Shapes.trustRecord("untrusted")}
+        const panel = showAsset(host, "img_dock", dockResult({human_edits: edits, trust: trust}))
+        const a = actions(panel)
+        // Mark as trusted: the untrusted files, the first three, then how many more.
+        const block = find(a, "trustBlock")
+        verify(block.visible)
+        compare(find(a, "trustHeading").text, "5 files are untrusted")
+        compare(visibleAll(a, "trustPath").map(t => t.text), ["a.png", "b.png", "d.png"])
+        compare(find(a, "trustMore").text, "and 2 more")
+        const trustButton = find(a, "trustButton")
+        compare(trustButton.text, "Mark as trusted")
+        clickItem(trustButton)
+        const tc1 = nextCall(core, "app/asset.trust")
+        compare(tc1.kind, "appCall")
+        compare(tc1.args, {project: "sketchbook", asset_id: "img_dock"})
+        answer(core, tc1, Shapes.trustResult(["a.png", "b.png", "d.png", "e.png", "f.png"]))
+        tryCompare(line(panel), "text", "Marked 5 files as trusted.")
+        reread(host, "img_dock", dockResult({human_edits: edits, trust: {"a.png": Shapes.trustRecord("untrusted")}}))
+        compare(find(a, "trustHeading").text, "1 file is untrusted")
+        verify(!find(a, "trustMore").visible)
+        clickItem(trustButton)
+        answer(core, nextCall(core, "app/asset.trust"), Shapes.trustResult([]))
+        tryCompare(line(panel), "text", "Nothing needed marking.")
+        clickItem(trustButton)
+        answer(core, nextCall(core, "app/asset.trust"), Shapes.trustResult(["a.png"]))
+        tryCompare(line(panel), "text", "Marked 1 file as trusted.")
+        reread(host, "img_dock", dockResult({human_edits: edits}))
+        verify(!block.visible, "no block with nothing untrusted")
+        // The hand edits, newest first, who and when.
+        const tab = versionsTab(panel)
+        const entries = visibleAll(tab, "handEdit")
+        compare(entries.map(e => e.pathText), ["source/tether.psd", "source/agent.psd", "source/mine.psd",
+                                               "source/claimed.psd", "source/old.psd"])
+        compare(entries.map(e => e.whoText), ["Edit by tether, 2026-11-05", "AI edit, 2026-11-20", "Edit by you, 2026-11-03",
+                                              "AI edit, relabelled x-not-a-time, 2026-11-02", "Hand edit, 2026-11-01"])
+        // "This was an AI edit" only on an entry with no actor and not relabelled.
+        compare(entries.map(e => !!e.aiButton && e.aiButton.visible), [false, false, false, false, true])
+        const ai = entries[4].aiButton
+        compare(ai.text, "This was an AI edit")
+        verify(String(ai.Accessible.description).indexOf("can't be undone") >= 0, ai.Accessible.description)
+        clickItem(ai)
+        const ac = nextCall(core, "app/asset.ai_edit")
+        compare(ac.kind, "appCall")
+        compare(ac.args, {project: "sketchbook", asset_id: "img_dock", path: "source/old.psd", sha256: "f".repeat(64)})
+        answer(core, ac, Shapes.aiEditResult(edits[0]))
+        tryCompare(line(panel), "text", "Recorded as an AI edit.")
+        const relabelled = edits.slice()
+        relabelled[0] = Object.assign({}, edits[0], {actor: {kind: "claude_code"}, relabelled: {utc: "y-not-a-time"}})
+        reread(host, "img_dock", dockResult({human_edits: relabelled}))
+        const after = visibleAll(tab, "handEdit")
+        compare(after[4].whoText, "AI edit, relabelled y-not-a-time, 2026-11-01")
+        verify(!after[4].aiButton.visible, "the button goes")
+        // None: one line. Over 50: the newest 50 and how many more.
+        reread(host, "img_dock", dockResult())
+        compare(visibleAll(tab, "handEdit").length, 0)
+        compare(find(tab, "handEditsEmpty").text, "No hand edits recorded.")
+        verify(find(tab, "handEditsEmpty").visible)
+        const many = []
+        for (let i = 0; i < 53; ++i)
+            many.push(Shapes.humanEdit("source/f" + i + ".png"))
+        reread(host, "img_dock", dockResult({human_edits: many}))
+        const shown = visibleAll(tab, "handEdit")
+        compare(shown.length, 50)
+        compare(shown[0].pathText, "source/f52.png")
+        compare(find(tab, "handEditsMore").text, "and 3 more")
+        verify(find(tab, "handEditsMore").visible)
+    }
+
+    function test_core_unreachable() { // spec: APP-029
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        clickItem(find(actions(panel), "deprecateButton"))
+        answer(core, nextCall(core, "asset.deprecate"), Shapes.refusal("core.unreachable", "The core isn't connected."))
+        tryCompare(line(panel), "text", "The connection was lost before the answer came: it may have gone through.")
+        verify(line(panel).warning)
+    }
+
+    function test_failure_after_the_shown_asset_changed() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        let panel = showAsset(host, "img_dock", dockResult())
+        const a = actions(panel)
+        clickItem(find(a, "deprecateButton"))
+        const c = nextCall(core, "asset.deprecate")
+        clickItem(find(a, "trashButton"))
+        compare(open(core, "asset.trash").length, 0, "one action at a time: the second sends nothing")
+        verify(!find(a, "trashButton").enabled && !find(a, "deprecateButton").enabled, "every action button is off")
+        panel = showAsset(host, "img_pier", Shapes.assetGetResult("sketchbook", "img_pier"))
+        compare(line(panel).text, "", "the line is cleared for another asset")
+        answer(core, c, Shapes.refusal("status.invalid_transition", "That status change isn't allowed."))
+        tryCompare(panel, "editError", "img_dock: That status change isn't allowed.")
+        compare(line(panel).text, "", "nothing in the new asset's line")
+        verify(find(a, "deprecateButton").enabled, "the buttons are back")
+        // A success after the change says nothing.
+        clickItem(find(a, "deprecateButton"))
+        const d = nextCall(core, "asset.deprecate")
+        showAsset(host, "img_dock", dockResult())
+        panel.editError = ""
+        answer(core, d, Shapes.deprecated("deprecated"))
+        wait(50)
+        compare(line(panel).text, "")
+        compare(panel.editError, "")
+    }
+
+    function test_gone_offers_nothing() { // spec: APP-145; Review Focus 4
+        const core = makeCore()
+        const host = makePanel(core)
+        const edits = [Shapes.humanEdit("source/old.psd")]
+        const panel = showAsset(host, "img_dock", dockResult({human_edits: edits,
+                                                              trust: {"a.png": Shapes.trustRecord("untrusted")},
+                                                              repair: Shapes.repairCopy("sketchbook/img_pier"),
+                                                              needs_repair: true}))
+        const tab = versionsTab(panel)
+        const a = actions(panel)
+        verify(a.visible && find(a, "trashButton").visible)
+        core.emit("asset:" + ref("img_dock"), "event", {kind: "trashed", entry_id: "te_0011223344556677"})
+        tryVerify(() => panel.detail.gone, 2000)
+        verify(!a.visible, "the actions area shows nothing")
+        compare(a.height, 0)
+        // The tab keeps its last rows, with nothing that writes or opens.
+        compare(rows(tab).map(x => x.version), ["1.1.0", "1.0.0", "0.2.0", "0.1.0"])
+        verify(!tab.compareButton.enabled && !tab.restoreButton.enabled, "both buttons off")
+        const entries = visibleAll(tab, "handEdit")
+        compare(entries.length, 1)
+        verify(!entries[0].aiButton.enabled, "This was an AI edit is off")
+        verify(String(entries[0].aiButton.Accessible.description).indexOf("This asset is in the trash.") >= 0)
+        tab.setCurrent(1)
+        compare(tab.currentVersion, "1.0.0", "the rows can still be gone through")
+        compare(walk.report(panel), [])
+    }
+
+    function test_hostile_strings() { // spec: APP-156, ARCH-060; Review Focus 3
+        const before = TestFiles.networkRequests()
+        const core = makeCore()
+        const host = makePanel(core)
+        const markup = "<b>bold</b><img src=\"http://127.0.0.1:9/x.png\">"
+        const rtl = "abc\u202Egnp.exe"
+        const long = "y".repeat(2000)
+        const result = dockResult({human_edits: [Shapes.humanEdit(markup + rtl + long)],
+                                   repair: Shapes.repairCopy(markup + rtl + long), needs_repair: true,
+                                   trust: {[markup + rtl]: Shapes.trustRecord("untrusted")}})
+        result.candidate_runs[0].signed_off.by = markup + rtl + long
+        const panel = showAsset(host, "img_dock", result)
+        const tab = versionsTab(panel)
+        const a = actions(panel)
+        // A refusal's words.
+        clickItem(find(a, "deprecateButton"))
+        answer(core, nextCall(core, "asset.deprecate"), Shapes.refusal("status.invalid_transition", markup + rtl + long))
+        tryVerify(() => line(panel).text !== "", 2000)
+        const check = (item, where) => {
+            const t = String(item.text)
+            verify(t.indexOf("\u202E") < 0, where + ": no raw override: " + t.slice(0, 80))
+            verify(t.length <= 2100, where + ": cut: " + t.length)
+            compare(item.textFormat, Text.PlainText, where + " is plain text")
+            verify(item.elide !== Text.ElideNone || item.wrapMode !== Text.NoWrap, where + " elides or wraps")
+            const n = String(item.Accessible.name || "")
+            verify(n.indexOf("\u202E") < 0, where + ": accessible name")
+        }
+        const all = texts(tab).concat(texts(a))
+        verify(all.length > 15, "texts seen: " + all.length)
+        for (const t of all)
+            check(t, t.objectName || "a text")
+        verify(all.some(t => t.text.indexOf("⟨U+202E⟩") >= 0), "the override is shown as a marker")
+        verify(all.some(t => t.text.indexOf("<b>bold</b>") >= 0), "markup is shown as written")
+        compare(find(a, "repairText").elide !== Text.ElideNone || find(a, "repairText").maximumLineCount < 10, true)
+        // The rows' accessible names too.
+        for (const r of rows(tab))
+            verify(String(r.Accessible.name).indexOf("\u202E") < 0)
+        wait(300)
+        compare(TestFiles.networkRequests(), before, "nothing loaded the <img>")
+    }
+
+    function test_a11y() { // spec: APP-156
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult({
+            human_edits: [Shapes.humanEdit("source/old.psd"), Shapes.humanEdit("source/mine.psd", {actor: {kind: "owner"}})],
+            trust: {"a.png": Shapes.trustRecord("untrusted")},
+            repair: Shapes.repairMoved("harbor/img_old", "sketchbook/img_dock"), needs_repair: true}))
+        const tab = versionsTab(panel)
+        const a = actions(panel)
+        for (const name of ["repairButton", "trustButton", "deprecateButton", "trashButton"]) {
+            const b = find(a, name)
+            verify(b.visible, name)
+            compare(LilShim.accessibleOf(b).role, Accessible.Button, name)
+            verify(b.activeFocusOnTab || (b.focusPolicy & Qt.TabFocus), name + " takes the keyboard")
+        }
+        compare(walk.report(panel), [])
+        // The list is one tab stop with rows; the buttons and the hand edit's button follow.
+        const chain = walk.tabChain(panel)
+        verify(chain.indexOf(tab.list) >= 0, "the list is a tab stop")
+        compare(LilShim.accessibleOf(tab.list).role, Accessible.List)
+        compare(LilShim.accessibleOf(tab.list).name, "Versions")
+        for (const r of rows(tab))
+            verify(chain.indexOf(r) < 0, "a row isn't a tab stop")
+        const ai = visibleAll(tab, "handEdit").map(e => e.aiButton).filter(b => b && b.visible)
+        compare(ai.length, 1)
+        const order = [tab.list, tab.compareButton, tab.restoreButton, ai[0]]
+        let last = -1
+        for (const item of order) {
+            const at = chain.indexOf(item)
+            verify(at > last, "in order: " + walk.describe(item, LilShim.accessibleOf(item)))
+            last = at
+        }
+        // The open dialog.
+        tab.setCurrent(1)
+        const dialog = openRestore(tab)
+        compare(walk.report(dialog.contentItem), [])
+        compare(LilShim.accessibleOf(dialog.contentItem.parent).name, "Restore version 1.0.0 as a new version")
+        verify(dialog.choice("minor").activeFocus || dialog.contentItem.activeFocus || dialog.restoreButton.activeFocus,
+               "the keyboard is in the dialog")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !dialog.visible, 2000)
+        // Writes off: every button says why.
+        core.applyState({connection: "reconnecting"})
+        for (const name of ["repairButton", "trustButton", "deprecateButton", "trashButton"]) {
+            const b = find(a, name)
+            tryVerify(() => !b.enabled, 2000, name + " is off")
+            verify(String(b.Accessible.description) !== "", name + " says why")
+        }
+        verify(!ai[0].enabled && String(ai[0].Accessible.description) !== "")
+        compare(walk.report(panel), [], "writes off")
+    }
+}

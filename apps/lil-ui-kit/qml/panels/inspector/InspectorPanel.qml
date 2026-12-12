@@ -20,11 +20,12 @@
 // InboxItemView at the first Inbox item) and kept; a tab other than Info is made when it is first
 // shown. Nothing here runs a timer.
 //
-// The tabs: `tabs` lists them in the owner's order, Info, Versions, Notes, Links (OD-16). This task
-// builds Info and Links; Task 19 inserts {key: "versions", title: "Versions", source:
-// "VersionsTab.qml"} after Info and Task 24 {key: "notes", ...} before Links, one entry each. A
-// tab's file is loaded with `panel` (this panel) as its one initial property. The actions area under
-// the tabs (`actionsArea`, objectName "inspectorActions") is empty: Task 19 fills it.
+// The tabs: `tabs` lists them in the owner's order, Info, Versions, Notes, Links (OD-16): Info,
+// Versions (VersionsTab) and Links are built; Task 24 inserts {key: "notes", ...} before Links, one
+// entry. A tab's file is loaded with `panel` (this panel) as its one initial property. The actions
+// area under the tabs (`actionsArea`, objectName "inspectorActions") holds InspectorActions
+// (`actions`): the repair and trust blocks, Deprecate and Move to trash, and the one helper every
+// Inspector action is sent through (`actions.run`), the Versions tab's included.
 //
 // Edits (APP-145): a marks or tags edit goes to every selected ref when the scope chip reads
 // "Applies to N selected", and to `Selection.active` only when it reads "Applies to the active
@@ -144,12 +145,15 @@ FocusScope {
     readonly property Item assetView: assetLoader.item
     readonly property Item severalView: severalLoader.item
     readonly property Item inboxView: inboxLoader.item
-    // Where Task 19 puts the actions below the tabs (null until the asset view is made).
+    // The item below the tabs that holds the actions, and the actions (InspectorActions), each
+    // null until the asset view is made.
     readonly property Item actionsArea: assetLoader.item ? assetLoader.item.actionsArea : null
+    readonly property Item actions: assetLoader.item ? assetLoader.item.inspectorActions : null
 
-    // The tabs, in the owner's order (OD-16): Info, Versions (Task 19), Notes (Task 24), Links.
+    // The tabs, in the owner's order (OD-16): Info, Versions, Notes (Task 24), Links.
     readonly property var tabs: [
         {key: "info", title: "Info", source: "InfoTab.qml"},
+        {key: "versions", title: "Versions", source: "VersionsTab.qml"},
         {key: "links", title: "Links", source: "LinksTab.qml"}
     ]
 
@@ -968,6 +972,7 @@ FocusScope {
 
             readonly property alias tabBar: tabBar
             readonly property alias actionsArea: actions
+            readonly property alias inspectorActions: inspectorActions
 
             function page(key) {
                 for (let i = 0; i < pages.count; ++i) {
@@ -1084,7 +1089,7 @@ FocusScope {
                 }
             }
 
-            // The actions below the tabs: Task 19's.
+            // The actions below the tabs.
             Item {
                 id: actions
                 objectName: "inspectorActions"
@@ -1092,6 +1097,12 @@ FocusScope {
                 x: Theme.spacing
                 width: view.width - 2 * Theme.spacing
                 height: childrenRect.height
+
+                InspectorActions {
+                    id: inspectorActions
+                    panel: root
+                    width: parent.width
+                }
             }
         }
     }

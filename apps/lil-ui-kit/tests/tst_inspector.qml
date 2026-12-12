@@ -336,7 +336,7 @@ TestCase {
         const panel = showAsset(host, "img_dock", dockResult({open_notes: 2}))
         compare(panel.mode, "asset")
         // The tabs that exist now, in the owner's order.
-        compare(panel.tabs.map(t => t.title), ["Info", "Links"])
+        compare(panel.tabs.map(t => t.title), ["Info", "Versions", "Links"])
         const presetSwitch = find(info(panel), "presetSwitch")
         verify(presetSwitch.visible)
         // Generation: the approved version's recipe, read on demand.

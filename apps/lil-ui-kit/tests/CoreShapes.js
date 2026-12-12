@@ -35,6 +35,10 @@ const codes = {
     "inbox.unknown": ["user_fixable", "after_resolve"],
     "store.hash_conflict": ["data_conflict", "after_resolve"],
     "version.exists": ["data_conflict", "after_resolve"],
+    "repair.not_needed": ["user_fixable", "never"],
+    "manifest.needs_repair": ["user_fixable", "after_resolve"],
+    "confirm.denied": ["declined", "never"],
+    "confirm.expired": ["cancelled", "after_resolve"],
 }
 
 function errorBody(code, message) {
@@ -552,4 +556,130 @@ function signedOff(ref, version) {
 // The refusal of a sign-off whose version is taken (pipeline/signoff.rs plan_signoff_with).
 function versionExists(version, assetId) {
     return refusal("version.exists", "Version " + version + " of `" + assetId + "` is signed off already; confirm another bump.")
+}
+
+// ---- Task 19: versions and the Inspector's actions --------------------------------------------
+
+// An `asset.get` `versions` entry (pipeline/detail.rs VersionEntry) for a legacy version: no
+// snapshot and no run signed off as it (CORE-033), so the bridge's row has no date and no signer.
+function legacyVersion(project, id, version) {
+    return {version: version, ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version + "#sha256=" + "d".repeat(64),
+            legacy: true}
+}
+
+// The same for a legacy version holding a cloud-only file (ruling Q32): `cloud_only: true`, and its
+// ref has no `#sha256`.
+function cloudOnlyVersion(project, id, version) {
+    return {version: version, ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version, legacy: true,
+            cloud_only: true}
+}
+
+// `asset.restore_version`'s structured result (tools/asset_tools.rs RestoreResult: `{ref, version,
+// restored_from, handoff: HandOff {unlocks, made_stale, refs}, warnings}`).
+function restoreResult(project, id, version, from, warnings) {
+    return tool({ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version + "#sha256=" + "e".repeat(64),
+                 version: version, restored_from: from, handoff: {unlocks: [], made_stale: [], refs: []},
+                 warnings: warnings || []})
+}
+
+// `asset.accept_move`'s (tools/asset_tools.rs AcceptMoveResult: `{project, asset_id, redirect:
+// {from, to}, warnings}`, the redirect's names `<project>/<asset_id>`).
+function acceptMoveResult(project, id, from) {
+    return tool({project: project, asset_id: id, redirect: {from: from, to: project + "/" + id}, warnings: []})
+}
+
+// `asset.make_independent`'s (tools/asset_tools.rs MakeIndependentResult: `{creation_uuid}`).
+function madeIndependent() {
+    return tool({creation_uuid: "0f1e2d3c-4b5a-4968-8778-695a4b3c2d1e"})
+}
+
+// `app/asset.trust`'s answer (lil_protocol::app::AssetTrustResult: `{trusted: [path]}`).
+function trustResult(paths) {
+    return app({trusted: paths})
+}
+
+// A `human_edits` entry as the core writes it (watch/mod.rs human_edit: `{path (asset-relative),
+// sha256, previous_sha256, date (YYYY-MM-DD)}`, `actor` for an agent edit; lil_schema HumanEdit),
+// with `over` merged in (`actor: {kind}`, `relabelled: {utc}`).
+function humanEdit(path, over) {
+    return Object.assign({path: path, sha256: "f".repeat(64), previous_sha256: "a".repeat(64), date: "2026-11-20"},
+                         over || {})
+}
+
+// `app/asset.ai_edit`'s answer (lil_protocol::app::AiEditResult: `{human_edit}`, the entry as the
+// manifest now holds it: `actor: {kind: "claude_code"}` and `relabelled: {utc}` set,
+// lil_schema manifest.rs set_human_edit_actor).
+function aiEditResult(edit) {
+    return app({human_edit: Object.assign({}, edit, {actor: {kind: "claude_code"},
+                                                     relabelled: {utc: "2026-12-05T10:00:00Z"}})})
+}
+
+// A `trust` record (lil_schema attribution.rs TrustRecord: `{state, sources: [{kind, ref}],
+// marked_trusted?: {utc}}`).
+function trustRecord(state) {
+    const r = {state: state, sources: [{kind: "import", ref: "import:2026-11-20"}]}
+    if (state === "trusted")
+        r.marked_trusted = {utc: "2026-11-21T00:00:00Z"}
+    return r
+}
+
+// `repair` in AssetSummary (index/repair.rs's wire forms): `moved {from, to}`, `copy {other}`,
+// `duplicate_uuid {other}`, `invalid` (no other field); names are `<project>/<asset_id>`.
+function repairMoved(from, to) {
+    return {kind: "moved", from: from, to: to}
+}
+
+function repairCopy(other) {
+    return {kind: "copy", other: other}
+}
+
+function repairDuplicate(other) {
+    return {kind: "duplicate_uuid", other: other}
+}
+
+function repairInvalid() {
+    return {kind: "invalid"}
+}
+
+// `asset.trash`'s confirmation facts (lil_protocol::app::ConfirmFacts: `{dependents (at most 50),
+// dependents_total, versions, locked?, locked_total?}`, `locked` and `locked_total` left out when
+// there are none).
+function trashFacts(dependents, total, versions, locked, lockedTotal) {
+    const f = {dependents: dependents, dependents_total: total, versions: versions}
+    if (locked && locked.length > 0) {
+        f.locked = locked
+        f.locked_total = lockedTotal
+    }
+    return f
+}
+
+// The core's refusals with its own words: `version.exists` (asset_tools.rs restore_version),
+// `repair.not_needed` (projects/repair.rs, REPAIR_NOT_NEEDED_MESSAGE then the reason),
+// `store.hash_conflict` (asset_tools.rs restore_files), `manifest.needs_repair` (store/write.rs
+// StoreError::NeedsRepair), `asset.in_use` (ASSET_IN_USE_MESSAGE, `data {by}`).
+function restoreVersionExists(id, version) {
+    return refusal("version.exists", "Version " + version + " of `" + id + "` has a folder already (`v" + version
+                   + "/`); confirm another bump.")
+}
+
+function repairNotNeeded() {
+    return refusal("repair.not_needed", "This asset doesn't need that repair. asset.accept_move accepts a folder "
+                   + "moved outside the suite (project.status lists them under moved).")
+}
+
+function hashConflict(project, id, version) {
+    return refusal("store.hash_conflict", "`projects/" + project + "/assets/" + id + "/v" + version + "/a.png` "
+                   + "can't be read: the sealed version " + version + " was changed outside LILITH, so it can't be "
+                   + "restored as it was.")
+}
+
+function needsRepair(project, id, version) {
+    return refusal("manifest.needs_repair", "`projects/" + project + "/assets/" + id + "/v" + version
+                   + "/manifest.snapshot.json` needs repair: it can't be edited as a manifest, so it was left as it is")
+}
+
+function inUse() {
+    const r = refusal("asset.in_use", "This asset is in use by a job, a sign-off or an open document. Try again when that is done.")
+    r.error.data = {by: "job"}
+    return r
 }
