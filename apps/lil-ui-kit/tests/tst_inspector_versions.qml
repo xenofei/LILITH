@@ -822,6 +822,67 @@ TestCase {
         compare(panel.editError, "")
     }
 
+    function test_failures_for_an_asset_no_longer_held_while_behind() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        let panel = showAsset(host, "img_dock", dockResult())
+        const a = actions(panel)
+        const refusal = Shapes.refusal("status.invalid_transition", "That status change isn't allowed.")
+        // Sent for img_dock; the Inspector then holds img_pier, behind another tab, when the
+        // failure comes: on the actions line with img_dock's id, read when it comes forward.
+        mouseClick(find(a, "deprecateButton"))
+        let c = nextCall(core, "asset.deprecate")
+        panel = showAsset(host, "img_pier", Shapes.assetGetResult("sketchbook", "img_pier"))
+        panel.visible = false
+        answer(core, c, refusal)
+        tryCompare(line(panel), "text", "img_dock: That status change isn't allowed.")
+        compare(panel.editError, "")
+        showPanel(host, Shapes.assetGetResult("sketchbook", "img_pier"))
+        compare(line(panel).text, "img_dock: That status change isn't allowed.")
+        verify(line(panel).visible && line(panel).warning)
+        // Holding nothing (no asset mode), behind: the panel's `editError`, as in front.
+        mouseClick(find(a, "deprecateButton"))
+        c = nextCall(core, "asset.deprecate")
+        select(panel, [])
+        compare(panel.mode, "none")
+        panel.visible = false
+        answer(core, c, refusal)
+        tryCompare(panel, "editError", "img_pier: That status change isn't allowed.")
+        compare(line(panel).text, "")
+        panel.visible = true
+        compare(visibleAll(panel, "editError").map(t => t.text), ["img_pier: That status change isn't allowed."])
+    }
+
+    function test_identical_hand_edits_keep_their_own_rows() { // spec: APP-113, CORE-034; OD-10
+        const core = makeCore()
+        const host = makePanel(core)
+        const twin = () => Shapes.humanEdit("source/same.psd", {sha256: "7".repeat(64), date: "2026-11-21"})
+        const panel = showAsset(host, "img_dock", dockResult({human_edits: [twin(), twin()]}))
+        const tab = versionsTab(panel)
+        let shown = visibleAll(tab, "handEdit")
+        compare(shown.length, 2)
+        const newer = shown[0]
+        const older = shown[1]
+        verify(newer.key !== older.key, "each has a key of its own")
+        older.aiButton.forceActiveFocus(Qt.TabFocusReason)
+        // A third identical entry arrives, the newest: each row keeps its delegate, one place down.
+        reread(host, "img_dock", dockResult({human_edits: [twin(), twin(), twin()]}))
+        shown = visibleAll(tab, "handEdit")
+        compare(shown.length, 3)
+        verify(shown[1] === newer, "the newer twin keeps its delegate")
+        verify(shown[2] === older, "the older twin keeps its delegate")
+        verify(older.aiButton.activeFocus, "the keyboard stays on its button: " + host.activeFocusItem)
+        // Its button sends once, with its values.
+        keyClick(Qt.Key_Space)
+        const c = nextCall(core, "app/asset.ai_edit")
+        compare(c.args.path, "source/same.psd")
+        compare(c.args.sha256, "7".repeat(64))
+        answer(core, c, Shapes.aiEditResult(twin()))
+        tryVerify(() => !actions(panel).busy, 2000)
+        wait(50)
+        compare(core.calls.filter(x => x.name === "app/asset.ai_edit").length, 1, "sent once")
+    }
+
     function test_coming_back_to_a_trash_that_waits() { // spec: CORE-157, APP-145
         const core = makeCore()
         const host = makePanel(core)
