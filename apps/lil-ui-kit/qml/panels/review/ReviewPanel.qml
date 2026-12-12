@@ -13,7 +13,7 @@
 // shown: `view` when `views` lists it, else `grid`. Grid and Loupe are built, so `views` is
 // ["grid", "loupe"]; a later task adds its name there and an item shown while `shownView` names it
 // (in the middle Item, beside the grid and the Loupe's Loader), and `_takeKeyboard()` gives it the
-// keyboard.
+// keyboard (also after Sign off or Override, pressed from the keyboard, turns off).
 //   showView({ref, view}, focus)   sets the asset (when `ref` names one) and stores `view`; any other
 //                                  `view` changes nothing (a warning says so). With `focus` the
 //                                  panel takes the keyboard (the grid or the Loupe's picture, once
@@ -272,13 +272,19 @@ ScopeKeys {
     function compareVersions(arg, focus) {
     }
 
-    function _takeKeyboard() {
-        if (loupeLoader.item)
-            loupeLoader.item.takeKeyboard()
-        else if (grid.visible)
-            grid.forceActiveFocus(Qt.OtherFocusReason)
-        else
+    // The view shown takes the keyboard: the Loupe when it is made, else the grid when it shows (a
+    // later view joins this order here), else the panel. `back` (Sign off or Override turned off
+    // while it had the keyboard): only a view shown that hasn't the keyboard takes it.
+    function _takeKeyboard(back) {
+        const view = loupeLoader.item ? loupeLoader.item : grid.visible ? grid : null
+        if (back && (!view || view.activeFocus))
+            return
+        if (!view)
             root.forceActiveFocus(Qt.OtherFocusReason)
+        else if (typeof view.takeKeyboard === "function")
+            view.takeKeyboard()
+        else
+            view.forceActiveFocus(Qt.OtherFocusReason)
     }
 
     // The Speed / Quality setting, read now (Loupe and quick look read it each time they open).
@@ -788,12 +794,9 @@ ScopeKeys {
         }
     }
 
-    // Sign off or Override turned off while it had the keyboard: the grid takes it.
+    // Sign off or Override turned off while it had the keyboard: the view shown takes it.
     function _keyboardBack() {
-        Qt.callLater(() => {
-            if (grid.visible && !grid.activeFocus)
-                grid.forceActiveFocus(Qt.OtherFocusReason)
-        })
+        Qt.callLater(() => root._takeKeyboard(true))
     }
 
     // ---- what is shown ------------------------------------------------------------------------

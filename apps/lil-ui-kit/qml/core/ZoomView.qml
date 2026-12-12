@@ -18,7 +18,7 @@
 //                      picture's width and height, origin top left
 //   zoom               1 is fit; the range is 1 to 8 × zoomAtFull
 // Out (read-only):
-//   pictureState  "none" (no path, or not visible), "pending", "ready", "icon"
+//   pictureState  "none" (no path, not visible, or no width or height), "pending", "ready", "icon"
 //   largePx       the large size asked for now: 1024, 2048 or 4096; 0 under Speed
 //   pictureRect   the picture's rectangle in the view's coordinates
 //   zoomAtFull    the zoom at which one picture pixel is one screen pixel
@@ -29,50 +29,71 @@
 // `default property alias overlay`: children land in an item that always has pictureRect's place
 // and size, above the picture, so a child at `x: 0.25 * parent.width` stays on the same picture
 // point at any zoom and pan. It is hidden unless pictureState is "ready". Its children get hover
-// and clicks before the view's own drag.
+// and their own presses, whatever handler takes them (a MouseArea or a TapHandler): a press that
+// lands on a visible child never taps the view (it takes no keyboard and counts toward no double
+// click) and a drag begun there never pans it. The wheel over a child still zooms the view.
 //
-// Fit and full size: at zoom 1 the whole picture shows, as large as fits the view but never more
-// than one picture pixel per screen pixel (a small picture sits at its own size, centred, and then
-// zoomAtFull is 1). "Full" (100%) is one pixel of the largest render the rules allow per screen
-// pixel: the 4096 render, or the original when it is smaller (P4c-R14); under Speed, one pixel of
-// the 512-tier render. The answer doesn't carry the picture's size, so it is read from the loaded
+// Fit and full size: at zoom 1 the whole picture shows, as large as fits the view. The only cap is
+// the original's own pixels, when the original is known (a render smaller than the box asked is
+// the original) and smaller than the view: it sits at its own size, centred, never more than one
+// picture pixel per screen pixel, and then zoomAtFull is 1. Under Quality, until the 4096 render is
+// known, the picture is taken as 4096 on the long side, so fit never exceeds one of those pixels
+// per screen pixel either. "Full" (100%) is one pixel of the largest render the rules allow per
+// screen pixel: the 4096 render, or the original when it is smaller (P4c-R14); under Speed, one
+// pixel of the 512-tier render, so a 512-tier render of a larger picture is scaled up to fit and
+// full is never below fit (zoomAtFull is at least 1; at fit both atFit and atFull hold when the
+// render is scaled up). The answer doesn't carry the picture's size, so it is read from the loaded
 // PNG (Image's implicit size, no sourceSize set): a render whose long side is smaller than the box
 // asked is the original, nothing larger is asked for that path, and its long side is what full
-// means; until the 4096 render is known, full is taken as 4096 on the long side; a view at full
-// when a render shows otherwise stays at full.
+// means; a view at full when a render shows otherwise stays at full.
 //
 // Sizes asked: under Quality, the smallest of 1024, 2048 and 4096 that covers the picture's long
-// side on screen in device pixels (the view's long side while nothing is shown), never smaller than
-// one already asked, capped at 4096; a larger one is asked only after the view has rested 150 ms.
-// Under Speed, Thumbs.request(path, 512, scalePct) only. Changing `quality` or `path`, or the view
-// turning visible, starts again from fit. A smaller render stays while a larger one loads, and while
-// a changed file's new render loads: two images, the new one shown only when it is ready; the view
-// (in fractions) doesn't move at the swap. A view with no path, or not visible, asks for nothing
-// and holds no image.
+// side on screen in device pixels, never smaller than one already asked for the path, capped at
+// 4096; a larger one is asked only after the view has rested 150 ms. Before a path's first render
+// shows, the first ask covers the long side the last picture this view showed would have at fit
+// (its shape), or the view's own long side while it has shown none; the step-up after the rest
+// corrects it when the new picture needs more. Under Speed, Thumbs.request(path, 512, scalePct)
+// only. Changing `quality` or `path` starts again from fit. Hidden and shown again with the same
+// path, the view comes back where it was (centre and zoom) once the picture is ready. A smaller
+// render stays while a larger one loads, and while a changed file's new render loads: two images,
+// the new one shown only when it is ready; the view (in fractions) doesn't move at the swap. A view
+// with no path, not visible, or with no width or height, asks for nothing and holds no image.
 //
 // Nothing to show: pending with nothing yet, the placeholder ThumbImage shows; an icon answer, the
 // client's time-out, or a PNG that fails to load, the kind's icon with "No preview for this kind of
-// file" under it, and no zoom, pan or overlay.
+// file" under it, and no zoom, pan or overlay. Once a picture shows, an icon or timed-out answer
+// for a larger size of the same file keeps it; an icon answer once the file changed (the size
+// shown no longer answers the render shown) replaces it with the icon.
 //
 // Pointer: the wheel zooms about the pointer (one notch × 1.25), a pinch about its centre, a drag
 // pans, a double click switches between fit and full about the pointer; the picture point under
 // the pointer stays under it, except where the pan limits forbid: on an axis where the picture is
 // larger than the view its edge never comes inside the view's edge, on one where it is smaller it
-// is centred. Keys, only while it has the keyboard and `interactive`: + and = zoom in, - out (about
-// the middle, × 1.25), Shift with an arrow pans by a tenth of the view, Return or Enter switches
-// between fit and full. Any other key goes on to what holds the view. A click gives it the keyboard
-// when it is a tab stop (activeFocusOnTab, the default; quick look sets it off: it has no keys).
+// is centred. A double click is two clicks within Qt.styleHints.mouseDoubleClickInterval and
+// mouseDoubleClickDistance of each other; a drag between them cancels the first. The pointer
+// handlers sit in one child item, `zoomPointer`, below the picture and the overlay. Keys, only
+// while it has the keyboard and `interactive`: + and = zoom in, - out (about the middle, × 1.25),
+// Shift with an arrow pans by a tenth of the view, Return or Enter switches between fit and full.
+// Any other key goes on to what holds the view. A click gives it the keyboard when it is a tab stop
+// (activeFocusOnTab, the default; quick look sets it off: it has no keys) and `interactive` (off,
+// a click doesn't either).
 //
 // `follows`: while set, this view shows the other's centreX, centreY and zoom (clamped to its own
 // picture), and a gesture, key or function call on it moves the one it follows, so both move
 // together (APP-141). Set back to null, this view stays where it is and then moves alone; set
 // again, it takes the other's view. One level only: a view that is followed doesn't itself follow
 // (a `follows` whose own `follows` is set is ignored, with a warning). `quality`, `path` and the
-// sizes asked stay each view's own.
+// sizes asked stay each view's own. The zoom is relative to each view's own fit (zoom 1 is fit in
+// each), so two pictures of different full sizes show different percents at the same zoom. A new
+// `path` starts from fit (a view that follows takes its leader's view when its picture shows): a
+// caller that swaps paths and wants the spot kept keeps the view and restores it with setView once
+// the picture is ready.
 //
 // Accessibility (APP-156): one tab stop with the focus ring, role Graphic, named "<name>, 50%"
-// ("<name>, fit" at fit; "<name>: no preview for this kind of file" for the icon), its keys in the
-// description; its increase and decrease actions zoom, its press action switches fit and full.
+// ("<name>, fit" at fit; "<name>, loading" while pending; "<name>: no preview for this kind of
+// file" for the icon), its keys in the description; as a tab stop, its increase and decrease
+// actions zoom and its press action switches fit and full. A view that is no tab stop
+// (activeFocusOnTab false) exposes no action; its role and name stay.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -111,8 +132,8 @@ Item {
 
     readonly property real _dpr: Screen.devicePixelRatio > 0 ? Screen.devicePixelRatio : 1
     readonly property int _scalePct: Math.max(100, Math.min(400, Math.round(Screen.devicePixelRatio * 100)))
-    // It asks and holds only while it has a path and is visible.
-    readonly property bool _active: path !== "" && visible
+    // It asks and holds only while it has a path, is visible and has a size.
+    readonly property bool _active: path !== "" && visible && width > 0 && height > 0
     property bool _complete: false
     property string _state: "none"
     property int _largePx: 0
@@ -121,9 +142,17 @@ Item {
     property real _fullH: 0
     // The render shown is the original (smaller than the box asked): nothing larger is asked.
     property bool _original: false
-    // Logical pixels per full picture pixel at zoom 1; 0 while nothing is shown.
+    // Logical pixels per full picture pixel at zoom 1; 0 while nothing is shown. Capped at one
+    // picture pixel per screen pixel under Quality and for a known original; a 512-tier render
+    // under Speed that isn't the original is scaled up to fit.
     readonly property real _fit: _fullW > 0 && _fullH > 0 && width > 0 && height > 0
-                                 ? Math.min(width / _fullW, height / _fullH, 1 / _dpr) : 0
+                                 ? Math.min(width / _fullW, height / _fullH, quality || _original ? 1 / _dpr : Infinity) : 0
+    // The shape (width / height) of the last picture this view showed, 0 before the first: a new
+    // path's first ask covers the long side that shape has at fit.
+    property real _lastShape: 0
+    // The view kept while the view was hidden, {path, cx, cy, z}, restored when the same path's
+    // picture is ready again; null otherwise.
+    property var _hiddenView: null
     // The image shown (imageA or imageB), or null; the other is the one loading.
     property Image _front: null
     readonly property Image _back: _front === imageA ? imageB : imageA
@@ -143,9 +172,22 @@ Item {
     Accessible.description: "Plus and minus zoom in and out, Shift with an arrow pans, Return switches between fit and 100%; "
                             + "the wheel zooms, a drag pans, a double click switches between fit and 100%."
     Accessible.focusable: true
-    Accessible.onIncreaseAction: if (root._state === "ready") root.zoomAbout(root.width / 2, root.height / 2, 1.25)
-    Accessible.onDecreaseAction: if (root._state === "ready") root.zoomAbout(root.width / 2, root.height / 2, 1 / 1.25)
-    Accessible.onPressAction: root._toggle(root.width / 2, root.height / 2)
+
+    // The actions, only while it is a tab stop: an item the keyboard can't reach offers none.
+    Connections {
+        target: root.activeFocusOnTab ? root.Accessible : null
+        function onIncreaseAction() {
+            if (root._state === "ready")
+                root.zoomAbout(root.width / 2, root.height / 2, 1.25)
+        }
+        function onDecreaseAction() {
+            if (root._state === "ready")
+                root.zoomAbout(root.width / 2, root.height / 2, 1 / 1.25)
+        }
+        function onPressAction() {
+            root._toggle(root.width / 2, root.height / 2)
+        }
+    }
 
     // ---- the view -------------------------------------------------------------------------------
 
@@ -286,17 +328,22 @@ Item {
         return px <= 1024 ? 1024 : px <= 2048 ? 2048 : 4096
     }
 
-    // What must be covered now: the picture's long side on screen, or the view's while nothing
-    // shows.
+    // What must be covered now: the picture's long side on screen; while nothing shows, the long
+    // side the last picture's shape has at fit, or the view's before any.
     function _need() {
-        const r = pictureRect
-        return (_front ? Math.max(r.width, r.height) : Math.max(width, height)) * _dpr
+        if (_front) {
+            const r = pictureRect
+            return Math.max(r.width, r.height) * _dpr
+        }
+        if (_lastShape > 0) {
+            const w = Math.min(width, height * _lastShape)
+            return Math.max(w, w / _lastShape) * _dpr
+        }
+        return Math.max(width, height) * _dpr
     }
 
-    // From nothing: no image, at fit, and (active) the first answer asked for.
-    function _restart() {
-        if (!_complete)
-            return
+    // No image held, nothing waiting for the rest.
+    function _drop() {
         rest.stop()
         imageA.source = ""
         imageB.source = ""
@@ -304,6 +351,13 @@ Item {
         _fullW = 0
         _fullH = 0
         _original = false
+    }
+
+    // From nothing: no image, at fit, and (active) the first answer asked for.
+    function _restart() {
+        if (!_complete)
+            return
+        _drop()
         _state = _active ? "pending" : "none"
         _setOwn(0.5, 0.5, 1)
         _largePx = _active && quality ? _cover(_need()) : 0
@@ -328,9 +382,25 @@ Item {
             }
             return
         }
+        if (state === "icon" && _front && _fileChanged()) {
+            _drop()
+            _state = "icon"
+            _setOwn(0.5, 0.5, 1)
+            return
+        }
         if (_front || String(_back.source) !== "")
             return
         _state = state === "icon" ? "icon" : "pending"
+    }
+
+    // Whether the file shown changed, for an icon answer while a render shows: an answer for the
+    // size shown is about that file itself (a ready key turns into an icon only once it is
+    // forgotten); for a larger size, the size shown must still answer the render shown.
+    function _fileChanged() {
+        if (!quality || _largePx === _front.box)
+            return true
+        const a = Thumbs.requestLarge(path, _front.box)
+        return !(a && String(a.state) === "ready" && String(a.url) === String(_front.source))
     }
 
     // The view rested (or the view's size changed): a larger size when the picture needs it.
@@ -373,13 +443,19 @@ Item {
         _original = original
         _fullW = rw * k
         _fullH = rh * k
+        _lastShape = rw / rh
         _front = image
         if (old)
             old.source = ""
         const first = _state !== "ready"
         _state = "ready"
+        const kept = first && _hiddenView && _hiddenView.path === path ? _hiddenView : null
+        if (first)
+            _hiddenView = null
         if (first && _lead())
             _takeLeader()
+        else if (kept)
+            _setOwn(kept.cx, kept.cy, kept.z)
         else
             _setOwn(centreX, centreY, wasFull ? zoomAtFull : zoom)
         _sized()
@@ -393,9 +469,20 @@ Item {
             _state = "icon"
     }
 
-    onPathChanged: _restart()
-    onQualityChanged: _restart()
-    on_ActiveChanged: _restart()
+    onPathChanged: {
+        _hiddenView = null
+        _restart()
+    }
+    onQualityChanged: {
+        _hiddenView = null
+        _restart()
+    }
+    // Hidden (or no size): the view is kept for the same path's next show.
+    on_ActiveChanged: {
+        if (!_active && _state === "ready")
+            _hiddenView = {path: path, cx: centreX, cy: centreY, z: zoom}
+        _restart()
+    }
     Component.onCompleted: {
         _complete = true
         _restart()
@@ -412,25 +499,13 @@ Item {
 
     // ---- the pointer and the keys ---------------------------------------------------------------
 
-    WheelHandler {
-        target: null
-        enabled: root.interactive && root._state === "ready"
-        onWheel: event => root.zoomAbout(event.x, event.y, Math.pow(1.25, event.angleDelta.y / 120))
-    }
-
-    PinchHandler {
-        id: pinch
-        target: null
-        enabled: root.interactive && root._state === "ready"
-        onScaleChanged: delta => root.zoomAbout(pinch.centroid.position.x, pinch.centroid.position.y, delta)
-    }
-
-    // It takes no drag from an item that has the press (a note pin's MouseArea in the overlay).
-    DragHandler {
-        target: null
-        grabPermissions: PointerHandler.CanTakeOverFromHandlersOfDifferentType | PointerHandler.ApprovesTakeOverByAnything
-        enabled: root.interactive && root._state === "ready"
-        onTranslationChanged: delta => root.panBy(delta.x, delta.y)
+    // Whether view point (x, y) is on a visible child of the overlay (a note pin): its press is the
+    // child's.
+    function _onOverlayChild(x, y) {
+        if (!overlayItem.visible)
+            return false
+        const p = overlayItem.mapFromItem(root, x, y)
+        return overlayItem.childAt(p.x, p.y) !== null
     }
 
     // A second tap within the double-click interval, near the first, switches fit and full. Timed
@@ -439,21 +514,66 @@ Item {
     property real _lastTapMs: 0
     property point _lastTapAt: Qt.point(0, 0)
 
-    TapHandler {
-        enabled: root.interactive
-        onTapped: point => {
-            if (root.activeFocusOnTab && !root.activeFocus)
-                root.forceActiveFocus(Qt.MouseFocusReason)
-            const now = Date.now()
-            const at = point.position
-            const near = Math.abs(at.x - root._lastTapAt.x) <= Qt.styleHints.startDragDistance
-                         && Math.abs(at.y - root._lastTapAt.y) <= Qt.styleHints.startDragDistance
-            if (now - root._lastTapMs <= Qt.styleHints.mouseDoubleClickInterval && near) {
+    // The pointer handlers, in one item filling the view, below the picture and the overlay, so an
+    // overlay child has a press first. (The accessibility walk knows them by this item's name.)
+    Item {
+        id: pointerItem
+        objectName: "zoomPointer"
+        anchors.fill: parent
+
+        WheelHandler {
+            target: null
+            enabled: root.interactive && root._state === "ready"
+            onWheel: event => root.zoomAbout(event.x, event.y, Math.pow(1.25, event.angleDelta.y / 120))
+        }
+
+        PinchHandler {
+            id: pinch
+            target: null
+            enabled: root.interactive && root._state === "ready"
+            onScaleChanged: delta => root.zoomAbout(pinch.centroid.position.x, pinch.centroid.position.y, delta)
+        }
+
+        // It takes no drag from an item that has the press (a pin's MouseArea), and a drag begun on
+        // an overlay child (a pin's TapHandler) pans nothing. A drag cancels a first click.
+        DragHandler {
+            id: drag
+            property bool fromOverlay: false
+            target: null
+            grabPermissions: PointerHandler.CanTakeOverFromHandlersOfDifferentType | PointerHandler.ApprovesTakeOverByAnything
+            enabled: root.interactive && root._state === "ready"
+            onActiveChanged: {
+                if (!active)
+                    return
                 root._lastTapMs = 0
-                root._toggle(at.x, at.y)
-            } else {
-                root._lastTapMs = now
-                root._lastTapAt = at
+                fromOverlay = root._onOverlayChild(centroid.pressPosition.x, centroid.pressPosition.y)
+            }
+            onTranslationChanged: delta => {
+                if (!drag.fromOverlay)
+                    root.panBy(delta.x, delta.y)
+            }
+        }
+
+        TapHandler {
+            enabled: root.interactive
+            onTapped: point => {
+                const at = point.position
+                if (root._onOverlayChild(at.x, at.y)) {
+                    root._lastTapMs = 0
+                    return
+                }
+                if (root.activeFocusOnTab && !root.activeFocus)
+                    root.forceActiveFocus(Qt.MouseFocusReason)
+                const now = Date.now()
+                const near = Math.abs(at.x - root._lastTapAt.x) <= Qt.styleHints.mouseDoubleClickDistance
+                             && Math.abs(at.y - root._lastTapAt.y) <= Qt.styleHints.mouseDoubleClickDistance
+                if (now - root._lastTapMs <= Qt.styleHints.mouseDoubleClickInterval && near) {
+                    root._lastTapMs = 0
+                    root._toggle(at.x, at.y)
+                } else {
+                    root._lastTapMs = now
+                    root._lastTapAt = at
+                }
             }
         }
     }

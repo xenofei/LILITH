@@ -13,7 +13,8 @@
 // Moving to another take of the same asset keeps the view (centre and zoom, in fractions), to
 // compare one spot across takes; another asset, or opening Loupe again, starts at fit. The line:
 // "Round 2, take 3 of 4 · picked · rated 4 of 5", then "Fit" and "100%" and the zoom ("Fit", or
-// "150%"). A sealed version (`sealed`: no open round, an approved version) shows its display file
+// "150%"; under Speed, 100% is one pixel of the 512-tier render and never below fit, and the
+// percent counts screen pixels per pixel of that render). A sealed version (`sealed`: no open round, an approved version) shows its display file
 // with the line "Version 1.1.0" and no filmstrip.
 //
 // Task 24's note pins go in `zoomView`'s overlay (children of the ZoomView are placed in picture
@@ -51,10 +52,13 @@ FocusScope {
           + (current.rating > 0 ? "rated " + current.rating + " of 5" : "not rated")
         : sealed ? "Version " + Core.shownText(sealed.version, 40) : ""
 
-    // The view kept from the take before, until the next take's picture shows.
+    // The view kept from the take before, {cx, cy, z, asset}, until the next take's picture shows:
+    // it is restored only when that picture's asset is the one the kept view showed.
     property var _keep: null
     property string _shownPath
-    property string _shownAsset
+    // The asset of the picture shown, read when it showed (both the path and the asset are settled
+    // by then, whichever of the two changed first).
+    property string _readyAsset
 
     objectName: "loupeView"
 
@@ -92,25 +96,25 @@ FocusScope {
 
     // The picture follows the path; a take of the same asset keeps the view.
     function _follow() {
-        if (path === _shownPath && assetKey === _shownAsset)
+        if (path === _shownPath)
             return
-        _keep = assetKey === _shownAsset && _shownPath !== "" && zoom.pictureState === "ready"
-                ? {cx: zoom.centreX, cy: zoom.centreY, z: zoom.zoom} : null
+        _keep = _shownPath !== "" && zoom.pictureState === "ready"
+                ? {cx: zoom.centreX, cy: zoom.centreY, z: zoom.zoom, asset: _readyAsset} : null
         _shownPath = path
-        _shownAsset = assetKey
         zoom.path = path
     }
 
     onPathChanged: _follow()
-    onAssetKeyChanged: _follow()
     Component.onCompleted: _follow()
 
     Connections {
         target: zoom
         function onPictureStateChanged() {
-            if (zoom.pictureState === "ready" && root._keep) {
-                zoom.setView(root._keep.cx, root._keep.cy, root._keep.z)
+            if (zoom.pictureState === "ready") {
+                if (root._keep && root._keep.asset === root.assetKey)
+                    zoom.setView(root._keep.cx, root._keep.cy, root._keep.z)
                 root._keep = null
+                root._readyAsset = root.assetKey
             } else if (zoom.pictureState !== "pending") {
                 root._keep = null
             }

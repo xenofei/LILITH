@@ -2,12 +2,16 @@
 // panels"): one zoomable picture from the thumbnail service, through the real Thumbs singleton on a
 // FakeCore. The PNGs the fake core names are made here, at the sizes a render of each box would have
 // (a picture of 3000 x 2000: 1024 x 683 at 1024, 2048 x 1365 at 2048, itself at 4096), so the
-// pictures really load and the view reads their size. Covered: fit and full, zoom about a point, the
-// pan limits, the sizes asked (1024, 2048 and 4096 under Quality, the 512 tier under Speed), the
-// 150 ms rest, a render smaller than its box, the smaller render kept while a larger one loads and
-// while a changed file's new render loads, the icon state, the keys (and the keys it passes on),
-// two views bound and unlinked, the overlay in picture coordinates, a hidden view, the accessibility
-// walk.
+// pictures really load and the view reads their size. Covered: fit and full (and the 512 tier
+// scaled up to fit under Speed), zoom about a point, the pan limits, the double click (its distance,
+// a drag between), the sizes asked (1024, 2048 and 4096 under Quality, the 512 tier under Speed;
+// the first ask by the last shape shown; never smaller than one shown), the 150 ms rest, a render
+// smaller than its box, the smaller render kept while a larger one loads and while a changed file's
+// new render loads, an icon after a change and for a larger size, the icon state, the keys (and the
+// keys it passes on), two views bound and unlinked (one level), the overlay in picture coordinates
+// and its children's presses, a hidden view and one with no size, the accessibility walk.
+// test_speed_fills_the_view_at_fit is also run at screen scales 1.25 and 2 (by hand, with the
+// offscreen platform's configfile).
 import QtQuick
 import QtTest
 import Lilith.Core
@@ -25,6 +29,8 @@ TestCase {
     readonly property url craneUrl: Qt.resolvedUrl("../../../crates/lil-spec-tests/fixtures/sample-workspace/projects/sketchbook/assets/chr_paper_crane/v1.0.0/crane_b.png")
     readonly property string path: "projects/p/assets/img_dock/candidates/r_1/t1.png"
     readonly property string path2: "projects/p/assets/img_dock/candidates/r_1/t2.png"
+    readonly property string path3: "projects/p/assets/img_dock/candidates/r_1/t3.png"
+    readonly property string path4: "projects/p/assets/img_dock/candidates/r_1/t4.png"
     readonly property real dpr: Screen.devicePixelRatio > 0 ? Screen.devicePixelRatio : 1
 
     // The made PNGs: name -> absolute path.
@@ -105,6 +111,40 @@ TestCase {
         }
     }
 
+    // A pin that takes its clicks with a TapHandler (the kit's usual handler).
+    Component {
+        id: tapPinComponent
+        ZoomView {
+            id: tv
+            width: 800
+            height: 600
+            name: "t1.png"
+            property alias pin: tapPin
+            property int clicks: 0
+            Rectangle {
+                id: tapPin
+                x: 0.25 * parent.width - width / 2
+                y: 0.75 * parent.height - height / 2
+                width: 20
+                height: 20
+                color: "red"
+                TapHandler {
+                    onTapped: tv.clicks++
+                }
+            }
+        }
+    }
+
+    // A wide view (1600 x 500), where a picture's shape decides the size it needs.
+    Component {
+        id: wideComponent
+        ZoomView {
+            width: 1600
+            height: 500
+            name: "wide.png"
+        }
+    }
+
     // Makes a w x h PNG named `name` in the test folder.
     function makePng(name, w, h) {
         const dir = TestFiles.newDir("zoomview")
@@ -126,6 +166,28 @@ TestCase {
         makePng("q2048", 2048, 1536)
         makePng("t512", 512, 341)
         makePng("n1024", 1024, 683)
+        makePng("r4096", 4096, 2731)
+        makePng("w1024", 1024, 256)
+        makePng("w2048", 2048, 512)
+    }
+
+    // The smallest of the fixed large sizes that covers `px` device pixels.
+    function cover(px) {
+        return px <= 1024 ? 1024 : px <= 2048 ? 2048 : 4096
+    }
+
+    // The box of the 512 tier at this screen's scale, and a 3:2 render of that box (a 512-tier
+    // render of a 3000 x 2000 picture).
+    function speedBox() {
+        return Math.min(2048, Math.round(512 * Math.max(100, Math.min(400, Math.round(dpr * 100))) / 100))
+    }
+
+    function speedPng() {
+        const box = speedBox()
+        const name = "s" + box
+        if (!png[name])
+            makePng(name, box, Math.round(box * 2 / 3))
+        return png[name]
     }
 
     // The keys go to the active window: this one.
@@ -241,6 +303,39 @@ TestCase {
         compare(view.percent, 100)
     }
 
+    function test_speed_fills_the_view_at_fit() { // spec: APP-038, APP-143, P4c-R14
+        // Run at screen scales 1, 1.25 and 2 (the offscreen platform's configfile); the 512 tier's
+        // box is 512 × the scale.
+        const core = fakeCore()
+        const box = speedBox()
+        const file = speedPng()
+        const view = createTemporaryObject(viewComponent, win.contentItem, {path: path, quality: false})
+        tryVerify(() => openRequests(core).length === 1, 2000, "the 512 tier asked")
+        compare(answer(core, path, box, file), 1, "answered at its box")
+        tryCompare(view, "pictureState", "ready", 5000)
+        // The render's long side is the box asked: not the original, so it is scaled up to fit.
+        verify(view.atFit)
+        near(view.pictureRect.width, 800, 1e-6, "fills the width at screen scale " + dpr)
+        near(view.pictureRect.height, 800 * Math.round(box * 2 / 3) / box, 1e-6, "keeps the aspect")
+        near(view.pictureRect.y, (600 - view.pictureRect.height) / 2, 1e-6, "centred")
+        // Full is one pixel of that render, never below fit: here fit itself.
+        near(view.zoomAtFull, Math.max(1, box / (800 * dpr)), 1e-6, "zoomAtFull")
+        verify(view.atFull)
+        compare(view.percent, Math.round(800 / box * dpr * 100))
+        // The range is 1 to max(8, 8 × zoomAtFull).
+        view.zoom = 1000
+        near(view.zoom, Math.max(8, 8 * view.zoomAtFull), 1e-6, "the range's end")
+        // A small original (its 512-tier render smaller than the box) sits at its own size.
+        const small = createTemporaryObject(viewComponent, win.contentItem, {path: path2, quality: false})
+        tryVerify(() => openRequests(core).length === 1, 2000, "the small one asked")
+        compare(answer(core, path2, box, png.p300), 1, "answered at its box")
+        tryCompare(small, "pictureState", "ready", 5000)
+        near(small.pictureRect.width, 300 / dpr, 1e-6, "at its own size")
+        compare(small.zoomAtFull, 1)
+        verify(small.atFit && small.atFull)
+        compare(small.percent, 100)
+    }
+
     function test_zoom_about_a_point_keeps_it_still() { // spec: APP-038
         const core = fakeCore()
         const view = readyView(core)
@@ -311,6 +406,28 @@ TestCase {
         tryVerify(() => view.atFit, 2000, "and fit again")
     }
 
+    function test_double_click_distance_and_a_drag_between_clicks() { // spec: APP-038
+        const core = fakeCore()
+        const view = readyView(core)
+        view.zoomAbout(400, 300, 1.5)
+        const z = view.zoom
+        // Two clicks farther apart than the platform's double-click distance: no switch.
+        const d = Qt.styleHints.mouseDoubleClickDistance
+        mouseClick(view, 400, 300)
+        mouseClick(view, 400 + d + 2, 300)
+        compare(view.zoom, z, "farther apart than " + d + " px: no double click")
+        wait(Qt.styleHints.mouseDoubleClickInterval + 50)
+        // A click, a drag, a click: the drag cancels the first click.
+        mouseClick(view, 400, 300)
+        mousePress(view, 300, 200)
+        mouseMove(view, 330, 220)
+        mouseMove(view, 360, 240)
+        mouseRelease(view, 360, 240)
+        verify(view.centreX !== 0.5, "the drag panned")
+        mouseClick(view, 400, 300)
+        compare(view.zoom, z, "a drag between two clicks: no double click")
+    }
+
     // ---- the sizes asked -------------------------------------------------------------------------
 
     function test_sizes_asked_are_1024_2048_4096_only() { // spec: APP-038, P4c-R14, P4c-R27
@@ -318,8 +435,9 @@ TestCase {
         const view = readyView(core)
         compare(view.largePx, 1024, "the 800 px view: 1024")
         compare(requests(core)[0].args.large_px, 1024)
-        // Zoom in step by step to the end and out again, answering every size as it is asked.
-        const files = {1024: png.r1024, 2048: png.r2048, 4096: png.p3000}
+        // Zoom in step by step to the end (8 × full of a picture larger than 4096, so no answer is
+        // the original) and out again, answering every size as it is asked.
+        const files = {1024: png.r1024, 2048: png.r2048, 4096: png.r4096}
         const seen = []
         const step = (factor) => {
             view.zoomAbout(400, 300, factor)
@@ -327,9 +445,13 @@ TestCase {
             for (const c of openRequests(core))
                 answer(core, path, c.args.large_px, files[c.args.large_px])
             seen.push(view.largePx)
+            verify([0, 1024, 2048, 4096].indexOf(view.largePx) >= 0, "largePx " + view.largePx + " at zoom " + view.zoom)
         }
         for (let i = 0; i < 14; ++i)
             step(1.5)
+        near(view.zoom, 8 * view.zoomAtFull, 1e-6, "zoomed in to 8 × full")
+        wait(200)
+        verify([0, 1024, 2048, 4096].indexOf(view.largePx) >= 0, "largePx at 8 × full: " + view.largePx)
         for (let i = 0; i < 14; ++i)
             step(1 / 1.5)
         for (const c of requests(core)) {
@@ -350,7 +472,7 @@ TestCase {
         compare(args.tier, 512)
         compare(args.scale, Math.max(100, Math.min(400, Math.round(dpr * 100))) / 100)
         verify(args.large_px === undefined)
-        answer(speedCore, path2, Math.round(512 * args.scale), png.t512)
+        answer(speedCore, path2, speedBox(), speedPng())
         tryCompare(slow, "pictureState", "ready", 5000)
         for (let i = 0; i < 10; ++i) {
             slow.zoomAbout(400, 300, 1.5)
@@ -358,9 +480,65 @@ TestCase {
         }
         compare(ofSlow().length, 1, "nothing more asked")
         compare(slow.largePx, 0)
-        // Full under Speed is one pixel of the 512-tier render.
+        // Full under Speed is one pixel of the 512-tier render, never below fit.
         slow.showFull()
-        near(slow.pictureRect.width, 512 / dpr, 1e-6, "full is the tier render's pixels")
+        near(slow.pictureRect.width, Math.max(800, speedBox() / dpr), 1e-6, "full is the tier render's pixels, or fit")
+    }
+
+    function test_never_smaller_than_one_shown() { // spec: APP-038, P4c-R14
+        const core = fakeCore()
+        const view = readyView(core)
+        // Stepped up to 2048 with a render that isn't the original (the picture is larger).
+        view.zoomAbout(400, 300, 2.2)
+        tryVerify(() => openRequests(core).some(c => c.args.large_px === 2048), 1000, "2048 asked")
+        answer(core, path, 2048, png.r2048)
+        tryVerify(() => String(front(view).source).indexOf("r2048") > 0, 5000, "the 2048 render shows")
+        // Back at fit, past the rest: nothing smaller is asked.
+        view.showFit()
+        wait(400)
+        compare(requests(core).map(c => c.args.large_px), [1024, 2048], "nothing new asked")
+        compare(view.largePx, 2048)
+    }
+
+    function test_the_first_ask_follows_the_last_shape() { // spec: APP-038, P4c-R14
+        const core = fakeCore()
+        const of = p => openRequests(core).filter(c => c.args.items[0].path === p)
+        const files = {1024: png.r1024, 2048: png.r2048, 4096: png.p3000}
+        const wide = {1024: png.w1024, 2048: png.w2048, 4096: png.w2048}
+        // Nothing shown yet: the cover of the view's long side.
+        const view = createTemporaryObject(wideComponent, win.contentItem, {path: path})
+        const first = cover(1600 * dpr)
+        tryVerify(() => of(path).length === 1, 2000, "asked")
+        compare(of(path)[0].args.large_px, first, "the view's long side")
+        answer(core, path, first, files[first])
+        tryCompare(view, "pictureState", "ready", 5000)
+        // 3:2 at fit in 1600 x 500 is 750 x 500.
+        near(view.pictureRect.width, 750, 1)
+        // The next path: the cover of the long side that shape has at fit.
+        const next = cover(750 * dpr)
+        view.path = path2
+        tryVerify(() => of(path2).length === 1, 2000, "the next asked")
+        compare(of(path2)[0].args.large_px, next, "the last shape's long side")
+        compare(view.largePx, next)
+        if (dpr === 1)
+            compare([first, next], [2048, 1024])
+        answer(core, path2, next, files[next])
+        tryCompare(view, "pictureState", "ready", 5000)
+        wait(300)
+        compare(requests(core).length, 2, "it covers the next one: nothing more")
+        // Another shape that needs more (4:1 at fit is 1600 x 400): asked by the last shape, then
+        // the larger size after the rest.
+        view.path = path3
+        tryVerify(() => of(path3).length === 1, 2000, "the third asked")
+        compare(of(path3)[0].args.large_px, next)
+        answer(core, path3, next, wide[next])
+        tryCompare(view, "pictureState", "ready", 5000)
+        near(view.pictureRect.width, 1600, 1)
+        tryVerify(() => of(path3).some(c => c.args.large_px === cover(1600 * dpr)), 2000, "stepped up after the rest")
+        // A new view keeps nothing of it: the view's long side again.
+        const fresh = createTemporaryObject(wideComponent, win.contentItem, {path: path4})
+        tryVerify(() => of(path4).length === 1, 2000, "the new view asked")
+        compare(of(path4)[0].args.large_px, first, "a new view: the view's long side")
     }
 
     function test_a_larger_size_waits_for_a_150_ms_rest() { // spec: APP-038, P4c-R14
@@ -368,13 +546,30 @@ TestCase {
         const view = readyView(core)
         compare(requests(core).length, 1)
         // Zoomed past what 1024 covers, then on again before 150 ms: nothing is asked meanwhile.
+        // Each "nothing asked" is checked straight after a change (no event runs in between) or
+        // where the clock shows the rest can't have ended (a Timer may fire up to 5% early, so
+        // 140 ms); a stall skips that check rather than failing it.
+        const t0 = Date.now()
         view.zoomAbout(400, 300, 1.6)
-        wait(100)
+        compare(requests(core).length, 1, "not straight after the change")
+        wait(50)
+        const t1 = Date.now()
+        const restarted = t1 - t0 < 140
         view.zoomAbout(400, 300, 1.1)
-        wait(100)
-        compare(requests(core).length, 1, "not while zooming")
-        compare(view.largePx, 1024)
-        tryVerify(() => requests(core).length === 2, 1000, "asked once it rested")
+        if (restarted)
+            compare(requests(core).length, 1, "not before the first change rested")
+        wait(110)
+        const t2 = Date.now()
+        // Past the first change's 150 ms, inside the second's: the second change started it again.
+        if (restarted && t2 - t1 < 140) {
+            compare(requests(core).length, 1, "not while zooming (" + (t2 - t0) + " ms after the first change)")
+            compare(view.largePx, 1024)
+        } else {
+            console.log("ZoomView: a stall (" + (t1 - t0) + ", " + (t2 - t1) + " ms) skipped the check inside the rest")
+        }
+        tryVerify(() => requests(core).length === 2, 2000, "asked once it rested")
+        if (restarted)
+            verify(Date.now() - t1 >= 140, "asked no earlier than the rest after the last change")
         compare(requests(core)[1].args.large_px, 2048)
         compare(view.largePx, 2048)
     }
@@ -436,7 +631,9 @@ TestCase {
         compare(front(view), small)
         verify(String(small.source).indexOf("r1024") > 0)
         const was = [view.centreX, view.centreY, view.zoom]
-        const rect = view.pictureRect
+        // Copied: a rect read from a property is read again at each use.
+        const r = view.pictureRect
+        const rect = {x: r.x, y: r.y, width: r.width, height: r.height}
         answer(core, path, 2048, png.r2048)
         // From the answer until the 2048 render shows, a render shows all along.
         tryVerify(() => {
@@ -445,8 +642,10 @@ TestCase {
         }, 5000, "the 2048 render shows")
         // The swap doesn't move the view.
         compare([view.centreX, view.centreY, view.zoom], was)
-        compare([view.pictureRect.x, view.pictureRect.y, view.pictureRect.width, view.pictureRect.height],
-                [rect.x, rect.y, rect.width, rect.height])
+        // (Within a pixel: the two renders' heights are rounded differently, 683 of 1024 and 1365 of
+        // 2048.)
+        for (const k of ["x", "y", "width", "height"])
+            near(view.pictureRect[k], rect[k], 1, k)
         compare(String(small.source), "", "the smaller one is let go")
     }
 
@@ -474,6 +673,47 @@ TestCase {
             return String(front(view).source).indexOf("n1024") > 0
         }, 5000, "the new render shows")
         compare([view.centreX, view.centreY, view.zoom], was)
+    }
+
+    function test_an_icon_answer_after_a_change_replaces_the_picture() { // spec: APP-038, Review Focus 5
+        const core = fakeCore()
+        const view = readyView(core)
+        view.zoomAbout(300, 300, 1.2)
+        // The file changed to one with no renderer: the new answer decides.
+        Thumbs.forget(path)
+        tryVerify(() => openRequests(core).length === 1, 2000, "asked again")
+        compare(view.pictureState, "ready", "the old render shows while the new answer is out")
+        answer(core, path, 1024, "", "icon")
+        tryCompare(view, "pictureState", "icon", 2000)
+        compare(front(view), null, "the old picture is gone")
+        verify(view.children.filter(c => String(c).startsWith("QQuickImage")).every(i => String(i.source) === ""),
+               "no image held")
+        verify(findChild(view, "zoomNoPreviewText").visible)
+        verify(view.atFit)
+    }
+
+    function test_an_icon_or_time_out_for_a_larger_size_keeps_the_smaller() { // spec: APP-038, P4c-R14
+        const core = fakeCore()
+        const view = readyView(core)
+        const small = front(view)
+        // A larger size of the same file comes back as the icon: the smaller render stays.
+        view.zoomAbout(400, 300, 2.2)
+        tryVerify(() => openRequests(core).some(c => c.args.large_px === 2048), 1000, "2048 asked")
+        answer(core, path, 2048, "", "icon")
+        wait(100)
+        compare(view.pictureState, "ready", "an icon for 2048")
+        compare(front(view), small)
+        verify(String(small.source).indexOf("r1024") > 0)
+        // A larger one that times out: the same.
+        Thumbs.fallbackMs = 300
+        view.zoomAbout(400, 300, 3)
+        tryVerify(() => openRequests(core).some(c => c.args.large_px === 4096), 1000, "4096 asked")
+        answer(core, path, 4096, "", "pending")
+        tryVerify(() => Thumbs.requestLarge(path, 4096).state === "icon", 3000, "4096 timed out")
+        wait(50)
+        compare(view.pictureState, "ready", "a time-out for 4096")
+        compare(front(view), small)
+        verify(String(small.source).indexOf("r1024") > 0)
     }
 
     // ---- nothing to show -------------------------------------------------------------------------
@@ -619,9 +859,17 @@ TestCase {
         const c = createTemporaryObject(viewComponent, win.contentItem, {path: path})
         tryCompare(c, "pictureState", "ready", 5000)
         ignoreWarning("ZoomView: a view that follows another can't be followed; it moves alone.")
+        a.showFit()
         c.follows = b
-        c.zoom = 2
+        // A gesture on c moves c alone: neither b nor the one b follows.
+        c.zoomAbout(200, 150, 2)
+        verify(c.zoom > 1, "c zoomed")
         verify(a.atFit && b.atFit, "c moves alone")
+        // And c takes no view from b when b moves.
+        const cWas = [c.centreX, c.centreY, c.zoom]
+        b.zoomAbout(600, 400, 3)
+        verify(b.zoom > 1 && !a.atFit, "b moved (with a)")
+        compare([c.centreX, c.centreY, c.zoom], cWas, "c doesn't follow b")
     }
 
     // ---- the overlay -----------------------------------------------------------------------------
@@ -657,6 +905,46 @@ TestCase {
         verify(view.centreX !== was[0], "the view's own drag pans")
     }
 
+    function test_a_press_on_an_overlay_child_is_the_childs() { // spec: APP-165, APP-038
+        const core = fakeCore()
+        // A pin that takes the press with a TapHandler, then one with a MouseArea.
+        for (const [comp, p, kind] of [[tapPinComponent, path, "TapHandler"], [overlayComponent, path2, "MouseArea"]]) {
+            const view = createTemporaryObject(comp, win.contentItem, {path: p})
+            tryVerify(() => {
+                answer(core, p, 1024, png.r1024)
+                return view.pictureState === "ready"
+            }, 5000, kind + ": ready")
+            view.zoomAbout(400, 300, 1.5)
+            const c = view.pin.mapToItem(view, view.pin.width / 2, view.pin.height / 2)
+            win.contentItem.forceActiveFocus()
+            verify(!view.activeFocus)
+            // One click: the pin's only.
+            mouseClick(view, c.x, c.y)
+            compare(view.clicks, 1, kind + ": the pin has its click")
+            verify(!view.activeFocus, kind + ": the view doesn't take the keyboard")
+            // Two quick clicks: the pin's twice, and the zoom stays.
+            const was = [view.centreX, view.centreY, view.zoom]
+            mouseClick(view, c.x, c.y)
+            mouseClick(view, c.x, c.y)
+            compare(view.clicks, 3, kind + ": two more clicks")
+            compare([view.centreX, view.centreY, view.zoom], was, kind + ": two clicks on the pin leave the zoom alone")
+            // A drag begun on the pin doesn't pan.
+            mouseDrag(view, c.x, c.y, 80, 60)
+            compare([view.centreX, view.centreY, view.zoom], was, kind + ": a drag from the pin doesn't pan")
+            // The wheel over it still zooms the view.
+            mouseWheel(view, c.x, c.y, 0, 120)
+            near(view.zoom, was[2] * 1.25, 1e-6, kind + ": the wheel over the pin zooms")
+            // A click beside it gives the view the keyboard.
+            wait(Qt.styleHints.mouseDoubleClickInterval + 50)
+            mouseClick(view, c.x + 100, c.y - 100)
+            verify(view.activeFocus, kind + ": a click beside the pin gives the view the keyboard")
+            compare(view.clicks, 3)
+            // Gone before the next, which would lie over it.
+            view.destroy()
+            wait(0)
+        }
+    }
+
     // ---- cost ------------------------------------------------------------------------------------
 
     function test_a_hidden_view_asks_nothing() { // spec: APP-038, P4c-R14
@@ -673,7 +961,9 @@ TestCase {
         tryVerify(() => requests(core).length === 1, 2000, "shown: asked")
         answer(core, path, 1024, png.r1024)
         tryCompare(view, "pictureState", "ready", 5000)
-        view.zoom = 2
+        view.zoomAbout(250, 200, 2)
+        view.panBy(-30, 20)
+        const kept = [view.centreX, view.centreY, view.zoom]
         view.visible = false
         compare(view.pictureState, "none")
         verify(view.children.filter(c => String(c).startsWith("QQuickImage")).every(i => String(i.source) === ""),
@@ -681,10 +971,37 @@ TestCase {
         view.zoom = 3
         wait(300)
         compare(requests(core).length, 1, "nothing asked while hidden")
-        // Shown again: from fit.
+        // Shown again with the same path: its centre and zoom once the picture is ready.
         view.visible = true
         tryCompare(view, "pictureState", "ready", 5000)
+        compare([view.centreX, view.centreY, view.zoom], kept, "the view as it was")
+        // Hidden, then shown on another path: from fit.
+        view.visible = false
+        view.path = path2
+        view.visible = true
+        tryVerify(() => {
+            answer(core, path2, 1024, png.r1024)
+            return view.pictureState === "ready"
+        }, 5000, "the other path shows")
         verify(view.atFit)
+    }
+
+    function test_a_view_with_no_size_asks_nothing() { // spec: APP-038, P4c-R14
+        const core = fakeCore()
+        const flat = createTemporaryObject(viewComponent, win.contentItem, {path: path, width: 0})
+        const low = createTemporaryObject(viewComponent, win.contentItem, {path: path2, height: 0})
+        wait(100)
+        compare(requests(core).length, 0, "no width or no height: nothing asked")
+        compare([flat.pictureState, low.pictureState], ["none", "none"])
+        compare(flat.largePx, 0)
+        flat.width = 800
+        tryVerify(() => requests(core).length === 1, 2000, "a size: asked")
+        answer(core, path, 1024, png.r1024)
+        tryCompare(flat, "pictureState", "ready", 5000)
+        flat.width = 0
+        compare(flat.pictureState, "none")
+        verify(flat.children.filter(c => String(c).startsWith("QQuickImage")).every(i => String(i.source) === ""),
+               "no image held")
     }
 
     function test_quality_or_path_starts_from_fit() { // spec: APP-038, P4c-R27
@@ -738,5 +1055,28 @@ TestCase {
         win.contentItem.forceActiveFocus()
         mouseClick(view, 400, 300)
         verify(view.activeFocus)
+        // A tab stop's actions: zoom in, zoom out, fit and 100%.
+        const others = item => LilShim.accessibleOf(item).actions.filter(n => n.replace(/\s/g, "") !== "SetFocus")
+        compare(others(view).sort(), ["Decrease", "Increase", "Press"])
+
+        // A view that is no tab stop (quick look) exposes no action; its role and name stay.
+        const look = createTemporaryObject(viewComponent, win.contentItem, {path: path, activeFocusOnTab: false})
+        tryCompare(look, "pictureState", "ready", 5000)
+        compare(others(look), [])
+        compare(LilShim.accessibleOf(look).role, Accessible.Graphic)
+        compare(LilShim.accessibleOf(look).name, "t1.png, fit")
+        // The walk still reports its pointer handlers (wheel, drag and double click, with no keys
+        // there by design), held by one item, zoomPointer: that item alone is what to exempt.
+        verify(walk.report(look).length > 0, "its pointer handlers have no tab stop to own them")
+        verify(walk.report(look).every(w => w.indexOf("zoomPointer") >= 0), "only zoomPointer: " + walk.report(look))
+        compare(walk.report(look, item => item.objectName === "zoomPointer" && !item.parent.activeFocusOnTab), [])
+        look.activeFocusOnTab = true
+        compare(others(look).sort(), ["Decrease", "Increase", "Press"], "a tab stop again: the actions again")
+
+        // One of Survey's cells (interactive false, a tab stop): the walk passes with nothing
+        // exempted, its handlers being off.
+        const cell = createTemporaryObject(viewComponent, win.contentItem, {path: path, interactive: false})
+        tryCompare(cell, "pictureState", "ready", 5000)
+        compare(walk.report(cell), [])
     }
 }

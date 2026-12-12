@@ -919,9 +919,13 @@ TestCase {
         focusGrid(panel)
         keyPress(Qt.Key_Space)
         verify(panel.quickLook.open)
-        // Its picture (a ZoomView) is skipped: it shows only while Space is held with the keyboard on
-        // the grid, so it is no tab stop, and its wheel and drag have no keys by design (Task 22).
-        compare(walk.report(panel, item => stackButtons(item) || item.objectName === "quickLookPicture"), [])
+        // Its picture (a ZoomView) shows only while Space is held with the keyboard on the grid, so
+        // it is no tab stop and exposes no actions; its wheel, drag and double click have no keys by
+        // design (Task 22: Loupe has them). So its pointer handlers, which ZoomView holds in one
+        // item (zoomPointer), have no tab stop to own them: that item, of a view that is no tab
+        // stop, is all the walk skips of it.
+        compare(walk.report(panel, item => stackButtons(item)
+                                           || (item.objectName === "zoomPointer" && !item.parent.activeFocusOnTab)), [])
         verify(LilShim.accessibleOf(find(panel.quickLook, "quickLookPicture")).name.indexOf("a0") === 0, "named")
         keyRelease(Qt.Key_Space)
     }
@@ -2184,6 +2188,67 @@ TestCase {
         verify(sizes[0] !== sizes[1], "two panel sizes, two large sizes: " + sizes)
         win.width = 1280
         win.height = 800
+    }
+
+    // The PNG maker's canvas, made in a panel's window.
+    Component {
+        id: pngCanvasComponent
+        Rectangle {
+            width: 64
+            height: 64
+            gradient: Gradient {
+                GradientStop { position: 0; color: "#7aa2f7" }
+                GradientStop { position: 1; color: "#f7768e" }
+            }
+        }
+    }
+
+    function test_quick_look_reads_speed_at_each_open_and_fills_the_panel() { // spec: APP-038, APP-143, P4c-R27
+        const core = makeCore()
+        const all = plain(12)
+        const dir = TestFiles.newDir("browser-loupe")
+        TestFiles.write(dir + "/browser.json", JSON.stringify({version: 1, sources: {}, loupe: "speed"}))
+        const panel = makePanel(core)
+        panel.stateDir = dir
+        loadPanel(core, panel, all)
+        // A 512-tier render of a 3:2 picture: its long side is the box asked.
+        const scale = Math.max(100, Math.min(400, Math.round(Screen.devicePixelRatio * 100))) / 100
+        const box = Math.min(2048, Math.round(512 * scale))
+        const canvas = createTemporaryObject(pngCanvasComponent, panel)
+        const file = TestFiles.newDir("browser-png") + "/s.png"
+        let saved = false
+        canvas.grabToImage(r => { saved = r.saveToFile(file) }, Qt.size(box, Math.round(box * 2 / 3)))
+        tryVerify(() => saved, 10000, "the render is made")
+        focusGrid(panel)
+        panel.grid.setCurrent(1)
+        keyPress(Qt.Key_Space)
+        verify(panel.quickLook.open)
+        const pic = find(panel.quickLook, "quickLookPicture")
+        verify(!pic.quality, "Speed, as kept")
+        compare(pic.largePx, 0)
+        const p = pic.path
+        const asked = () => core.calls.filter(c => c.name === "app/thumbs.request" && c.args.items.some(i => i.path === p))
+        tryVerify(() => asked().some(c => c.args.tier === 512), 2000, "the 512 tier asked")
+        verify(!asked().some(c => c.args.large_px), "no large size under Speed")
+        // Its render fills the panel's picture.
+        for (const c of open(core, "app/thumbs.request").filter(c => c.args.tier === 512 && c.args.items.some(i => i.path === p)))
+            answer(core, c, {status: "ok", thumbs: [{path: p, sha256: "c".repeat(64), media_kind: "image", renderer: "image@1",
+                                                     state: "ready", px: box, file: file}]})
+        tryCompare(pic, "pictureState", "ready", 5000)
+        const r = pic.pictureRect
+        verify(Math.abs(r.width - pic.width) < 1e-6 || Math.abs(r.height - pic.height) < 1e-6,
+               "fills: " + r.width + " x " + r.height + " in " + pic.width + " x " + pic.height)
+        verify(r.width > box / Screen.devicePixelRatio, "the 512 tier scaled up")
+        keyRelease(Qt.Key_Space)
+        // Changed to Quality between two opens: the next open asks a large size.
+        compare(ShellState.setLoupeQuality(dir, "quality"), "")
+        keyPress(Qt.Key_Space)
+        verify(panel.quickLook.open)
+        const pic2 = find(panel.quickLook, "quickLookPicture")
+        verify(pic2.quality, "Quality, read again")
+        verify([1024, 2048, 4096].indexOf(pic2.largePx) >= 0, "a large size: " + pic2.largePx)
+        tryVerify(() => asked().some(c => c.args.large_px === pic2.largePx), 2000, "the large size asked")
+        keyRelease(Qt.Key_Space)
     }
 
     // ---- Task 15: the source's own rule -------------------------------------------------------

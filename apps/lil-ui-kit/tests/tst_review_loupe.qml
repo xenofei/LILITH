@@ -2,14 +2,17 @@
 // P4c-R14, P4c-R16, P4c-R27; Appendix J "Review", "Shortcut map", "Thumbnails in the panels"): the
 // current take large in a ZoomView, shared with the Grid view; the keys (the culling keys with
 // `review_view: "loupe"`, Left and Right, Home and End); the filmstrip of the round (lazy cells,
-// its names); the line and its buttons; the view kept across takes; a sealed version's display file;
-// the icon state; Space held in Grid; the Speed / Quality setting read at each open; plain text for
-// hostile names; the accessibility walk. The panel runs in a window of its own at the shell's
+// its names); the line and its buttons (also at Speed); the view kept across takes, reset on another
+// asset, kept behind another tab; the sizes the takes ask; the keyboard back after Sign off or
+// Override; a sealed version's display file; the icon state; Space held in Grid; the Speed / Quality
+// setting read at each open; plain text for hostile names; the accessibility walk (also with Space
+// held). The panel runs in a window of its own at the shell's
 // 1280 x 800, on FakeCore and the core's own shapes (CoreShapes.js), with the real Thumbs answered
 // with PNGs made here.
 import QtQuick
 import QtTest
 import Lilith.Core
+import Lilith.Shim
 import Lilith.UiKit
 import "CoreShapes.js" as Shapes
 import "../qml/panels/review/TakeRoles.js" as TakeRoles
@@ -112,9 +115,19 @@ TestCase {
         png[name] = file
     }
 
+    // The 512 tier's box at this screen's scale.
+    readonly property int speedBox: Math.min(2048, Math.round(512 * Math.max(100, Math.min(400, Math.round(Screen.devicePixelRatio * 100))) / 100))
+
     function initTestCase() {
         makePng("r1024", 1024, 683)
         makePng("t96", 96, 64)
+        // A 512-tier render of a 3:2 picture: its long side is the box.
+        makePng("s512", speedBox, Math.round(speedBox * 2 / 3))
+    }
+
+    // The smallest of the fixed large sizes that covers `px` device pixels.
+    function cover(px) {
+        return px <= 1024 ? 1024 : px <= 2048 ? 2048 : 4096
     }
 
     function cleanup() {
@@ -241,7 +254,7 @@ TestCase {
                 const v = {path: i.path, sha256: sha, media_kind: "image", renderer: st === "icon" ? "icon@1" : "image@1",
                            state: st, px: box}
                 if (st === "ready")
-                    v.file = box <= 512 ? png.t96 : png.r1024
+                    v.file = c.args.tier === 512 ? png.s512 : box <= 512 ? png.t96 : png.r1024
                 return v
             })
             core.respond(c.id, {status: "ok", thumbs: thumbs})
@@ -383,6 +396,48 @@ TestCase {
         compare(open(core2, "asset.signoff")[0].args.review_view, "loupe")
     }
 
+    // Sign off or Override pressed from the keyboard turns off while the call is out: the keyboard
+    // comes back to the Loupe (the grid's own case is tst_review's).
+    function test_the_keyboard_comes_back_to_the_loupe_after_signoff_or_override_data() {
+        return [{tag: "sign off", kind: "signoff"}, {tag: "override", kind: "override"}]
+    }
+
+    function test_the_keyboard_comes_back_to_the_loupe_after_signoff_or_override(data) { // spec: APP-156, APP-143
+        const core = makeCore()
+        const panel = makePanel(core)
+        let button
+        if (data.kind === "signoff") {
+            loupeOn(core, panel, "img_dock", detailOf("img_dock", [closedRun(), takesRun(r2, "2026-11-20T09:00:00Z", 2, {1: "pick"})]))
+            button = find(panel.bar, "signoffButton")
+        } else {
+            const r2files = ["t1.png", "t2.png", "t3.png"].map((n, i) => Shapes.runFile(r2, n, {take: i + 1, primary: true}))
+            const sealedRun = Shapes.candidateRun(r2, "selected", "2026-11-20T09:00:00Z", r2files, {
+                selected: ["t2.png"], signed_off: {by: "auto", date: "2026-11-20", version: "1.1.0", takes: [2],
+                                                   auto_pick: Shapes.autoPick("t2.png", "lowest_seed", [
+                                                       {file: "t1.png", gates: {size: "pass"}},
+                                                       {file: "t2.png", gates: {size: "pass"}},
+                                                       {file: "t3.png", gates: {size: "pass"}}])}})
+            loupeOn(core, panel, "img_dock", detailOf("img_dock", [closedRun(), sealedRun, takesRun(r3, "2026-12-01T09:00:00Z", 2)],
+                                                      {version: "1.1.0", approved_version: "1.1.0"}))
+            button = find(findAll(panel.banner, "autoPickRow")[2], "overrideButton")
+        }
+        tryVerify(() => button.enabled, 2000)
+        button.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => button.activeFocus, 2000)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => open(core, "asset.signoff").length === 1, 2000, "sent")
+        verify(!button.enabled)
+        const zoom = panel.loupe.zoomView
+        tryVerify(() => zoom.activeFocus, 2000, "the Loupe's picture has the keyboard")
+        // Right moves the take, + zooms.
+        const was = current(panel)
+        keyClick(Qt.Key_Right)
+        verify(JSON.stringify(current(panel)) !== JSON.stringify(was), "Right moved the take: " + current(panel))
+        waitPicture(core, panel)
+        keyClick(Qt.Key_Plus)
+        verify(zoom.zoom > 1, "+ zoomed")
+    }
+
     function test_left_right_move_through_the_filmstrip() { // spec: APP-112, APP-163
         const core = makeCore()
         const panel = makePanel(core)
@@ -475,6 +530,89 @@ TestCase {
         tryCompare(find(panel, "currentQaLine"), "text", "")
     }
 
+    function test_line_and_buttons_at_speed() { // spec: APP-038, APP-112, P4c-R27
+        const core = makeCore()
+        const dir = TestFiles.newDir("loupe-speed")
+        TestFiles.write(dir + "/browser.json", JSON.stringify({version: 1, sources: {}, loupe: "speed"}))
+        const panel = makePanel(core, dir)
+        const zoom = loupeOn(core, panel, "img_dock")
+        verify(!zoom.quality, "Speed")
+        // The 512-tier render is scaled up to fit the view (a render of the box asked isn't the
+        // original).
+        const r = zoom.pictureRect
+        const fitWidth = r.width
+        verify(Math.abs(r.height - zoom.height) < 1e-6 || Math.abs(r.width - zoom.width) < 1e-6,
+               "fills the view: " + r.width + " x " + r.height + " in " + zoom.width + " x " + zoom.height)
+        verify(fitWidth > speedBox / Screen.devicePixelRatio, "larger than the render's own pixels")
+        // Full is one pixel of that render, never below fit: here fit itself, so 100% stays at fit.
+        verify(zoom.atFit && zoom.atFull)
+        const percent = find(panel.loupe, "loupePercent")
+        compare(percent.text, "Fit")
+        mouseClick(find(panel.loupe, "loupeFull"))
+        verify(zoom.atFit, "100% at Speed: fit")
+        compare(percent.text, "Fit")
+        // Zoomed, the line reads screen pixels per render pixel.
+        zoom.forceActiveFocus()
+        keyClick(Qt.Key_Plus)
+        const want = Math.round(fitWidth / speedBox * 1.25 * Screen.devicePixelRatio * 100)
+        compare(zoom.percent, want)
+        compare(percent.text, want + "%")
+        console.log("Loupe at Speed: fit is " + Math.round(fitWidth / speedBox * Screen.devicePixelRatio * 100)
+                    + "% of the 512-tier render; one + reads " + percent.text)
+        mouseClick(find(panel.loupe, "loupeFit"))
+        verify(zoom.atFit)
+        compare(percent.text, "Fit")
+    }
+
+    function test_the_first_take_asks_the_views_cover_the_next_by_the_shape_shown() { // spec: APP-038, P4c-R14
+        const core = makeCore()
+        const panel = makePanel(core)
+        const zoom = loupeOn(core, panel, "img_dock")
+        tryVerify(() => zoom.activeFocus, 2000)
+        const dpr = Screen.devicePixelRatio
+        const large = name => thumbAsks(core).filter(a => a.large_px && a.items[0].path === takePath("img_dock", r2, name))
+                                              .map(a => a.large_px)
+        // Nothing shown before: the cover of the view's long side.
+        const first = cover(Math.max(zoom.width, zoom.height) * dpr)
+        compare(large("t1.png"), [first], "the first take")
+        // Then the cover of the long side the shape shown has at fit.
+        const next = cover(Math.max(zoom.pictureRect.width, zoom.pictureRect.height) * dpr)
+        keyClick(Qt.Key_Right)
+        tryCompare(zoom, "path", takePath("img_dock", r2, "t2.png"))
+        waitPicture(core, panel)
+        keyClick(Qt.Key_Right)
+        tryCompare(zoom, "path", takePath("img_dock", r2, "t3.png"))
+        waitPicture(core, panel)
+        wait(300)
+        compare(large("t2.png"), [next], "the next take")
+        compare(large("t3.png"), [next], "and the one after")
+        if (dpr === 1)
+            compare([first, next], [2048, 1024], "1280 x 800: 2048 first, then 1024")
+    }
+
+    function test_the_loupe_hidden_and_shown_again_keeps_its_view() { // spec: APP-112, APP-038
+        const core = makeCore()
+        const panel = makePanel(core)
+        const zoom = loupeOn(core, panel, "img_dock")
+        const made = panel.loupe
+        zoom.zoomAbout(300, 200, 3)
+        zoom.panBy(-50, 40)
+        const kept = [zoom.centreX, zoom.centreY, zoom.zoom]
+        const asks = thumbAsks(core).length
+        // Behind another dock tab.
+        panel.visible = false
+        compare(zoom.pictureState, "none", "hidden: no picture held")
+        wait(300)
+        compare(thumbAsks(core).length, asks, "nothing asked while hidden")
+        panel.visible = true
+        tryVerify(() => {
+            answerThumbs(core)
+            return zoom.pictureState === "ready"
+        }, 5000, "shown again")
+        verify(panel.loupe === made, "the same Loupe")
+        compare([zoom.centreX, zoom.centreY, zoom.zoom], kept, "the view as it was")
+    }
+
     function test_the_view_is_kept_across_takes_and_reset_on_another_asset() { // spec: APP-112
         const core = makeCore()
         const panel = makePanel(core)
@@ -507,6 +645,65 @@ TestCase {
         tryVerify(() => !!panel.loupe)
         zoom = waitPicture(core, panel)
         verify(zoom.atFit, "opened again: fit")
+    }
+
+    Component {
+        id: loupeComponent
+        LoupeView {
+            width: 900
+            height: 600
+        }
+    }
+
+    function test_another_asset_starts_at_fit_in_a_living_loupe() { // spec: APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        loupeOn(core, panel, "img_dock")
+        const made = panel.loupe
+        // In the panel, an asset switch (as the browser's selection makes it) takes the Loupe down:
+        // the panel isn't readable until the new asset's read is in.
+        panel.selection.active = ref("img_two")
+        panel.selection.selectionChanged()
+        tryVerify(() => panel.loupe !== made, 3000, "the switch takes the Loupe down")
+        // So the asset check is tested where it lives, in a LoupeView alive across the switch, with
+        // the asset and the path changing in either order.
+        const pa = "projects/p/assets/img_a/v1.0.0/a.png"
+        const pa2 = "projects/p/assets/img_a/v1.1.0/a.png"
+        const pb = "projects/p/assets/img_b/v1.0.0/b.png"
+        const sealedAt = p => ({path: p, media_kind: "image", version: "1.0.0"})
+        const shows = (zoom, p) => tryVerify(() => {
+            answerThumbs(core)
+            return zoom.path === p && zoom.pictureState === "ready"
+        }, 5000, p + " shows")
+        for (const assetFirst of [false, true]) {
+            // The filmstrip's model needs a detail (the panel's), and the Loupe goes before the panel
+            // (a SortFilterProxyModel whose model turns null crashes in Qt).
+            const lv = loupeComponent.createObject(maker.contentItem, {detail: panel.detail, assetKey: "p/img_a",
+                                                                         sealed: sealedAt(pa)})
+            try {
+                const zoom = lv.zoomView
+                shows(zoom, pa)
+                zoom.zoomAbout(300, 200, 3)
+                const kept = [zoom.centreX, zoom.centreY, zoom.zoom]
+                // The same asset, another picture: the view stays.
+                lv.sealed = sealedAt(pa2)
+                shows(zoom, pa2)
+                compare([zoom.centreX, zoom.centreY, zoom.zoom], kept, "the same asset keeps the view")
+                // Another asset: fit.
+                if (assetFirst) {
+                    lv.assetKey = "p/img_b"
+                    lv.sealed = sealedAt(pb)
+                } else {
+                    lv.sealed = sealedAt(pb)
+                    lv.assetKey = "p/img_b"
+                }
+                shows(zoom, pb)
+                verify(zoom.atFit, "another asset starts at fit (" + (assetFirst ? "the asset first" : "the path first") + ")")
+            } finally {
+                lv.destroy()
+                wait(0)
+            }
+        }
     }
 
     function test_filmstrip_cells_are_made_lazily() { // spec: APP-163, APP-156
@@ -711,6 +908,22 @@ TestCase {
         tryVerify(() => !!panel.loupe)
         waitPicture(core, panel)
         compare(walk.report(panel), [])
+        // Grid with Space held: the quick look's picture is no tab stop (the grid keeps the
+        // keyboard) and has no actions; its wheel, drag and double click have no keys by design
+        // (Loupe has them), so its pointer handlers (zoomPointer) are what the walk exempts, and
+        // nothing else.
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"), "grid")
+        panel.grid.forceActiveFocus()
+        keyPress(Qt.Key_Space)
+        tryVerify(() => !!panel.quickLook, 2000, "quick look shows")
+        const pic = find(panel.quickLook, "reviewQuickLookPicture")
+        tryVerify(() => {
+            answerThumbs(core)
+            return pic.pictureState === "ready"
+        }, 5000, "its picture shows")
+        compare(walk.report(panel, item => item.objectName === "zoomPointer" && !item.parent.activeFocusOnTab), [])
+        compare(LilShim.accessibleOf(pic).name, "t1.png, fit")
+        keyRelease(Qt.Key_Space)
     }
 
     function test_loupe_opening_time() { // spec: APP-038
