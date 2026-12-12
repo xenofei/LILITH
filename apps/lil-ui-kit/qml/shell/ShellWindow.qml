@@ -462,9 +462,13 @@ Window {
         LilShim.applyPalette(Theme.palette)
         Thumbs.core = core
         // Copy's exports folder (APP-070), none without a state folder; then, once, the entries
-        // older than 7 days go, sparing the files the clipboard names now.
+        // older than 7 days go, sparing the files the clipboard names now. The clipboard is read
+        // only then, and never on a test channel (the desktop tests, and every QML test's
+        // FakeCore, "lil-test-fake"), so no test on a real platform reads it.
         Exports.dir = stateDir !== "" ? stateDir + "/exports" : ""
-        Exports.cleanUp(Clipboard.clipboardBytes("text/uri-list"))
+        const scheme = String(core && core.channelScheme || "")
+        if (Exports.dir !== "" && scheme !== "" && scheme.indexOf("lil-test-") !== 0)
+            Exports.cleanUp(Clipboard.clipboardBytes("text/uri-list"))
         for (const panel of Panels.all)
             createDock(panel.id)
         openedCard = docks.home.content.openedCard

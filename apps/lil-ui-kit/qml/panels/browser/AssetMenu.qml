@@ -7,7 +7,7 @@
 //                        collections are read it says so and offers nothing.
 //   Copy                 the selected asset's approved version's file (APP-068): one asset at a
 //                        time, with an approved version; off otherwise, the reason under it.
-//   Copy reference       the selected assets' refs as text, one per line (APP-069): needs no
+//   Copy reference       the selected assets' refs as text, one per line (APP-068): needs no
 //                        core, so it is on whenever an asset is selected.
 //   Deprecate            for the selected assets not deprecated yet; when every one is, its undo,
 //                        "Undo deprecate", for all of them.

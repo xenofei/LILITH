@@ -151,23 +151,22 @@ void ClipboardBridge::setTestButtonDown(bool down)
 
 void ClipboardBridge::copy(const QVariantMap &payload)
 {
-    start(false, payload, nullptr);
+    start(false, payload);
 }
 
-void ClipboardBridge::drag(const QVariantMap &payload, QObject *source)
+void ClipboardBridge::drag(const QVariantMap &payload)
 {
     m_lastActions = 0;
     m_lastDefault = 0;
-    start(true, payload, source);
+    start(true, payload);
 }
 
-void ClipboardBridge::start(bool isDrag, const QVariantMap &payload, QObject *source)
+void ClipboardBridge::start(bool isDrag, const QVariantMap &payload)
 {
     const quint64 serial = ++m_serial;
     emit serialChanged();
     m_isDrag = isDrag;
     m_payload = payload;
-    m_source = source;
     const QString bitmapFile = localFile(payload.value(QStringLiteral("bitmapFile")));
     const QString dragImageFile = isDrag ? localFile(payload.value(QStringLiteral("dragImageFile"))) : QString();
     QThreadPool::globalInstance()->start([serial, bitmapFile, dragImageFile] {
@@ -188,22 +187,25 @@ void ClipboardBridge::decoded(quint64 serial, const QImage &bitmap, const QImage
         return;
     const bool isDrag = m_isDrag;
     const QVariantMap payload = m_payload;
-    QObject *source = m_source.data();
     m_payload.clear();
-    m_source = nullptr;
     QMimeData *mime = build(payload, bitmap);
     if (!mime) {
         lilshim::logEvent(QStringLiteral("clip_refused"), {{QStringLiteral("why"), QStringLiteral("png")}});
         if (isDrag)
-            emit dragEnded(0);
+            emit dragEnded(-1);
         else
             emit copied(false);
         return;
     }
     m_formats = mime->formats();
     if (!isDrag) {
-        QGuiApplication::clipboard()->setMimeData(mime); // takes it
-        emit copied(true);
+        QClipboard *clipboard = QGuiApplication::clipboard();
+        clipboard->setMimeData(mime); // takes it
+        // A clipboard that didn't take it (another program holds it open) no longer owns it.
+        const bool took = clipboard->mimeData() == mime;
+        if (!took)
+            lilshim::logEvent(QStringLiteral("clip_refused"), {{QStringLiteral("why"), QStringLiteral("clipboard")}});
+        emit copied(took);
         return;
     }
     const bool down = m_runDrags ? (QGuiApplication::mouseButtons() & Qt::LeftButton) != 0 : m_testButtonDown;
@@ -212,19 +214,21 @@ void ClipboardBridge::decoded(quint64 serial, const QImage &bitmap, const QImage
         emit dragEnded(0);
         return;
     }
-    auto *drag = new QDrag(source ? source : this);
+    // This object's, never the pressed item's (which may go during exec), and guarded, so it is
+    // deleted once.
+    const QPointer<QDrag> drag = new QDrag(this);
     drag->setMimeData(mime); // the drag takes it
     if (!dragImage.isNull())
         drag->setPixmap(QPixmap::fromImage(dragImage));
     m_lastActions = int(kDragActions);
     m_lastDefault = int(kDragDefault);
     if (!m_runDrags) {
-        delete drag;
+        delete drag.data();
         emit dragEnded(0);
         return;
     }
     const Qt::DropAction action = drag->exec(kDragActions, kDragDefault);
-    delete drag;
+    delete drag.data(); // null when something deleted it during exec
     emit dragEnded(int(action));
 }
 
@@ -232,7 +236,6 @@ void ClipboardBridge::cancel()
 {
     ++m_serial;
     m_payload.clear();
-    m_source = nullptr;
     emit serialChanged();
 }
 

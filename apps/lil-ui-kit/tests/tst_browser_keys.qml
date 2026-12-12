@@ -1393,7 +1393,7 @@ TestCase {
         mouseRelease(item, x + dx, y + dy, Qt.LeftButton, modifiers || Qt.NoModifier)
     }
 
-    function test_menu_copy_and_copy_reference() { // spec: APP-068, APP-069
+    function test_menu_copy_and_copy_reference() { // spec: APP-068
         const core = makeCore()
         Exports.dir = TestFiles.newDir("exports")
         const all = [Shapes.assetSummary("p", "s0000", {approved_version: "1.2.0"})].concat(plain(2))
@@ -1463,6 +1463,85 @@ TestCase {
         tryVerify(() => panel.assetMenu && panel.assetMenu.opened, 2000, "a right click opens the menu")
         closeMenu(panel)
         compare(g.contentY, y0)
+        Exports.dir = ""
+    }
+
+    // A mouse drag is a drag-out, never a flick (the grid's `acceptedButtons: Qt.NoButton`): one
+    // where no tile is, on a grid scrolled to its end, leaves the grid where it is.
+    function test_a_mouse_drag_off_the_tiles_leaves_the_grid_where_it_is() { // spec: APP-070, APP-147
+        const core = makeCore()
+        const panel = makePanel(core)
+        const g = panel.grid
+        tryVerify(() => g.width > g.cellWidth, 2000)
+        const cols = Math.floor(g.width / g.cellWidth)
+        loadPanel(core, panel, plain(cols * 12 + 1), true)
+        focusGrid(panel)
+        verify(g.contentHeight > g.height * 2, "the grid scrolls")
+        // The last tile current: the grid is scrolled to its end.
+        g.setCurrent(g.count - 1)
+        wait(50)
+        const y0 = g.contentY
+        verify(y0 > g.originY, "scrolled to the end")
+        // The last row holds one tile: its right end is empty.
+        const last = g.itemAtIndex(g.count - 1)
+        const x = g.width - g.cellWidth / 2
+        const y = last.mapToItem(g, 0, last.height / 2).y
+        verify(g.indexAt(x + g.contentX, y + g.contentY) < 0, "no tile there")
+        let dragged = false
+        const seen = () => { dragged = dragged || g.dragging || g.moving }
+        g.draggingChanged.connect(seen)
+        g.movingChanged.connect(seen)
+        dragBy(g, x, y, 0, g.cellHeight * 2)
+        g.draggingChanged.disconnect(seen)
+        g.movingChanged.disconnect(seen)
+        verify(!dragged, "the mouse doesn't move the grid")
+        compare(g.contentY, y0)
+        compare(callsOf(core, "asset.get_version").length, 0)
+    }
+
+    // Only a left-button mouse drag drags a tile out: a right-button drag and a touch drag don't.
+    function test_only_a_left_mouse_drag_drags_a_tile() { // spec: APP-070, APP-147
+        const core = makeCore()
+        Exports.dir = TestFiles.newDir("exports")
+        Clipboard.runDrags = false
+        const s = (id, over) => Shapes.assetSummary("p", id, over)
+        const all = plain(6).map((a, i) => i === 1 ? s("s0001", {approved_version: "1.0.0"}) : a)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, true)
+        const g = panel.grid
+        focusGrid(panel)
+        const tile = g.itemAtIndex(1)
+        verify(tile)
+        let dragged = 0
+        const count = () => ++dragged
+        g.tileDragged.connect(count)
+        const d = Qt.styleHints.startDragDistance
+        const x = tile.width / 2
+        const y = tile.height / 3
+        mousePress(tile, x, y, Qt.RightButton)
+        for (let i = 1; i <= 8; ++i) {
+            mouseMove(tile, x + (d * 4 + 20) * i / 8, y, -1, Qt.RightButton)
+            wait(10)
+        }
+        mouseRelease(tile, x + d * 4 + 20, y, Qt.RightButton)
+        compare(dragged, 0, "a right-button drag drags nothing")
+        if (panel.assetMenu && panel.assetMenu.opened)
+            closeMenu(panel)
+        const w = tile.Window.window
+        const at = tile.mapToItem(null, x, y)
+        touchEvent(w).press(0, w.contentItem, at.x, at.y).commit()
+        for (let i = 1; i <= 8; ++i) {
+            touchEvent(w).move(0, w.contentItem, at.x + (d * 4 + 20) * i / 8, at.y).commit()
+            wait(10)
+        }
+        touchEvent(w).release(0, w.contentItem, at.x + d * 4 + 20, at.y).commit()
+        compare(dragged, 0, "a touch drag drags nothing")
+        compare(callsOf(core, "asset.get_version").length, 0)
+        // The left button does.
+        dragBy(tile, x, y, d * 4 + 20, 0)
+        compare(dragged, 1)
+        g.tileDragged.disconnect(count)
+        tryVerify(() => callsOf(core, "asset.get_version").length === 1, 2000)
         Exports.dir = ""
     }
 

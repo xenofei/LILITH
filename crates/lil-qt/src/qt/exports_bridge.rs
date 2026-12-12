@@ -5,8 +5,9 @@
 //! - **`dir`**: the exports folder (the app's state folder's `exports`, set by the shell at start),
 //!   or "" for none, when Copy isn't available.
 //! - **`prepare(job)`** returns a ticket (rising from 1) and works on a thread of its own, never the
-//!   GUI thread: the source's place and attributes, its length, the exact bytes when the file
-//!   offers them, and the copy at once for a file over 64 MiB ([`crate::exports::prepare`]). Then,
+//!   GUI thread: the exports folder (made when missing), the source's place and attributes, its
+//!   length, the exact bytes when the file offers them (hashed against `sha256`), and the copy at
+//!   once for a file over 64 MiB ([`crate::exports::prepare`]). Then,
 //!   on the GUI thread, `prepared(ticket, payload)` or `failed(ticket, words)`. `job` is a map
 //!   `{root, project, asset_id, type, version, ref, path, sha256, media_kind, thumb}`; `words` is
 //!   the reason's sentence ([`crate::exports::why_not`]), or "" for a failure with no words of its
@@ -15,6 +16,8 @@
 //!   shim's export sink calls when a program asks for the file URL), `name`, `eager` (it was copied
 //!   now) and `offers` (`{refJson, png, bitmap, url}`). Bytes never cross as text.
 //! - **`whyNot(code)`** and **`offers(mediaKind, name)`**: the words and the formats, for QML.
+//! - **`workspacePath(project, assetId, path)`**: an asset-relative path made workspace-relative
+//!   ([`crate::asset_detail::workspace_path`]), as the thumbnail service names a file.
 //! - **`cleanUp(uriList)`**: at start, the entries older than 7 days go, sparing the files named
 //!   by the clipboard's `text/uri-list` bytes (on a thread of its own; nothing when `dir` is "").
 //!
@@ -62,6 +65,15 @@ pub mod qobject {
         /// `{refJson, png, bitmap, url}` for a file of `media_kind` named `name`.
         #[qinvokable]
         fn offers(self: &Exports, media_kind: &QString, name: &QString) -> QVariant;
+
+        /// `projects/<project>/assets/<asset_id>/<path>`.
+        #[qinvokable]
+        fn workspace_path(
+            self: &Exports,
+            project: &QString,
+            asset_id: &QString,
+            path: &QString,
+        ) -> QString;
 
         /// The clean-up at start, sparing the files `uri_list` names.
         #[qinvokable]
@@ -176,6 +188,14 @@ impl qobject::Exports {
             &media_kind.to_string(),
             &name.to_string(),
         )))
+    }
+
+    fn workspace_path(&self, project: &QString, asset_id: &QString, path: &QString) -> QString {
+        QString::from(crate::asset_detail::workspace_path(
+            &project.to_string(),
+            &asset_id.to_string(),
+            &path.to_string(),
+        ))
     }
 
     fn clean_up(self: Pin<&mut Self>, uri_list: &QByteArray) {

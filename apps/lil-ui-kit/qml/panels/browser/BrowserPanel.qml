@@ -1672,7 +1672,7 @@ ScopeKeys {
         if (!m || !m.asset_id || ref === "")
             return
         const t = tile ? tile.thumb : null
-        copyOut.drag(_copyItem(ref, m), tile, t && t.state === "ready" ? String(t.url) : "")
+        copyOut.drag(_copyItem(ref, m), t && t.state === "ready" ? String(t.url) : "")
     }
 
     CopyOut {

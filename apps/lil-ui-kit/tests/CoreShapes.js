@@ -418,12 +418,13 @@ function assetGetResult(project, id, over) {
     }, over || {})
 }
 
-// `asset.get_version`'s structured result (asset_read_tools.rs VersionDetail).
+// `asset.get_version`'s structured result (asset_read_tools.rs VersionDetail; see sealedVersion
+// below): the sealed ref with `#sha256=`, `files[].path` asset-relative (`v<version>/<inside>`),
+// `recipe` null without a snapshot's, `inputs` a list.
 function versionDetail(project, id, version) {
-    return {version: version, ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version,
-            files: [{path: "projects/" + project + "/assets/" + id + "/v" + version + "/a.png", sha256: "a".repeat(64),
-                     media_kind: "image", primary: true}],
-            companions: [], recipe: {}, inputs: {}, signed_off: {by: "user", date: "2026-11-01", version: version},
+    return {version: version, ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version + "#sha256=" + "e".repeat(64),
+            files: [{path: "v" + version + "/a.png", sha256: "a".repeat(64), media_kind: "image", primary: true}],
+            companions: [], recipe: null, inputs: [], signed_off: {by: "user", date: "2026-11-01", version: version},
             trust: {}}
 }
 
@@ -791,8 +792,7 @@ function restored(path) {
 // asset-relative, `v<version>/<path in the version>` (`format!("{prefix}{inside}")`), `sha256` is
 // null when it isn't recorded and the file can't be read, `primary` is true for a file the sign-off
 // chose and not as a companion; `recipe` is null without a snapshot's, `inputs` a list, `signed_off`
-// the run's (manifest "signed_off" {by, date, version}). (versionDetail above names its file by a
-// workspace-relative path, which the core never gives.)
+// the run's (manifest "signed_off" {by, date, version}).
 function sealedVersion(project, id, version, files) {
     return tool({version: version, ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version + "#sha256=" + "e".repeat(64),
                  files: files, companions: [], recipe: null, inputs: [],

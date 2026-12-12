@@ -17,12 +17,15 @@
 // No text, ever. Qt's own extra Windows formats (UniformResourceLocator(W), image/*) are
 // tolerated.
 //
-//   copy(payload)        builds it and sets the clipboard; `copied(ok)` (false: refused).
-//   drag(payload, src)   builds it, then runs QDrag::exec(Copy, Copy) and deletes the QDrag, only
-//                        if the left button is still down when it is ready (else no drag runs:
-//                        OLE would take a drag begun with the button up as a drop); `dragEnded(
-//                        action)`, 0 when it didn't start. The drag image is `dragImageFile`,
-//                        at most 128 px on its long side.
+//   copy(payload)        builds it and sets the clipboard; `copied(ok)`, true only when the
+//                        clipboard took it (false: refused, or the clipboard didn't take it).
+//   drag(payload)        builds it, then runs QDrag::exec(Copy, Copy), only if the left button is
+//                        still down when it is ready (else no drag runs: OLE would take a drag
+//                        begun with the button up as a drop); `dragEnded(action)`, 0 when it
+//                        didn't start, -1 when its data was refused. The drag image is
+//                        `dragImageFile`, at most 128 px on its long side. The QDrag belongs to
+//                        this object (never to the item pressed, which may go during exec) and is
+//                        held through a guarded pointer, so it is deleted once.
 //   copyText(text)       text alone (Copy reference).
 //   formats()            the formats the last MIME data built declares.
 //   lastDragActions(), lastDragDefaultAction()
@@ -64,7 +67,7 @@ public:
     ~ClipboardBridge() override;
 
     Q_INVOKABLE void copy(const QVariantMap &payload);
-    Q_INVOKABLE void drag(const QVariantMap &payload, QObject *source);
+    Q_INVOKABLE void drag(const QVariantMap &payload);
     Q_INVOKABLE void copyText(const QString &text);
     Q_INVOKABLE void cancel();
     Q_INVOKABLE QStringList formats() const;
@@ -89,7 +92,7 @@ signals:
     void testButtonDownChanged();
 
 private:
-    void start(bool isDrag, const QVariantMap &payload, QObject *source);
+    void start(bool isDrag, const QVariantMap &payload);
 
     bool m_runDrags = true;
     bool m_testButtonDown = true;
@@ -97,7 +100,6 @@ private:
     // The request decoding now (the latest).
     bool m_isDrag = false;
     QVariantMap m_payload;
-    QPointer<QObject> m_source;
     QStringList m_formats;
     int m_lastActions = 0;
     int m_lastDefault = 0;

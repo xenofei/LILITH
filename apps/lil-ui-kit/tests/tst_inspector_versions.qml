@@ -1,5 +1,5 @@
 // The Inspector's Versions tab and its actions area (APP-113, CORE-177, CORE-154, CORE-157,
-// CORE-170, APP-039, ARCH-060, CORE-034, APP-068, APP-069; Appendix H "Moved and copied folders", "Restore as new
+// CORE-170, APP-039, ARCH-060, CORE-034, APP-068; Appendix H "Moved and copied folders", "Restore as new
 // version and version detail", "Trash an asset", "Deprecation", "Attribution", "Trust"; OD-10),
 // on FakeCore's answers in the core's own shapes (CoreShapes.js), with a shell that records the
 // open requests (ShellScene.shellStub). The panel runs in a window of its own.
@@ -1581,10 +1581,10 @@ TestCase {
         compare(TestFiles.networkRequests(), before, "nothing loaded the <img>")
     }
 
-    // Copy and Copy reference (APP-068, APP-069): first in the row of buttons; they write nothing,
+    // Copy and Copy reference (APP-068): first in the row of buttons; they write nothing,
     // so a call out doesn't turn them off; Copy copies the approved version, and says why it is off
     // when there is none.
-    function test_copy_buttons() { // spec: APP-068, APP-069
+    function test_copy_buttons() { // spec: APP-068
         const core = makeCore()
         const host = makePanel(core)
         Exports.dir = TestFiles.newDir("exports")

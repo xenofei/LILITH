@@ -25,6 +25,7 @@
 #include <QAccessible>
 #include <QAccessibleActionInterface>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QKeyEvent>
 #include <QNetworkAccessManager>
 #include <QNetworkRequest>
@@ -340,6 +341,17 @@ public:
         if (!f.open(QIODevice::ReadOnly))
             return {};
         return QString::fromLatin1(f.readAll().toBase64());
+    }
+
+    // A file's SHA-256 as 64 lower-case hex digits, or "" when it can't be read (tst_clipboard's
+    // sealed files: Copy hands out only bytes with the recorded hash).
+    Q_INVOKABLE QString sha256(const QString &path) const
+    {
+        QFile f(path);
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        if (!f.open(QIODevice::ReadOnly) || !hash.addData(&f))
+            return {};
+        return QString::fromLatin1(hash.result().toHex());
     }
 
     // Runs `program` with `args` in this process's environment and waits for it (at most 120 s):

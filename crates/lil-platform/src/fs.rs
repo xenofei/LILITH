@@ -874,9 +874,17 @@ pub fn open_shared(path: &Path, share: Share) -> io::Result<File> {
 /// The reparse tag of `path` when it is a reparse point (`FileAttributeTagInfo` through an
 /// attribute-only open that doesn't follow links), `None` otherwise.
 pub fn reparse_tag(path: &Path) -> io::Result<Option<u32>> {
-    let file = open_attributes(path)?;
+    reparse_tag_of(&open_attributes(path)?)
+}
+
+/// The reparse tag of the open `file` when it is a reparse point (`FileAttributeTagInfo`),
+/// `None` otherwise: what a handle opened without following links ([`open_read_no_follow`]) is.
+///
+/// # Errors
+/// When Windows can't say.
+pub fn reparse_tag_of(file: &File) -> io::Result<Option<u32>> {
     // SAFETY: the class is read into its documented structure.
-    let info: FILE_ATTRIBUTE_TAG_INFO = unsafe { info(&file, FileAttributeTagInfo) }?;
+    let info: FILE_ATTRIBUTE_TAG_INFO = unsafe { info(file, FileAttributeTagInfo) }?;
     Ok((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0).then_some(info.ReparseTag))
 }
 

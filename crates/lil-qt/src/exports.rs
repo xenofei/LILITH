@@ -6,14 +6,22 @@
 //! - **The source** ([`source_path`]): `<workspace root>\projects\<project>\assets\<asset_id>\<path>`
 //!   by [`crate::asset_detail::workspace_path`]'s rule, each part checked on its text first.
 //!   [`check_source`] looks at it by its attributes alone, never opening it: a cloud placeholder,
-//!   a link or another reparse point, and a missing file are refused ([`WhyNot`]).
+//!   a link (a name-surrogate reparse point, the core's rule) and a missing file are refused
+//!   ([`WhyNot`]).
+//! - **The signed-off bytes or nothing**: every byte handed out is checked against the core's
+//!   `sha256`. The copy streams through one handle that follows no link, checked again by its
+//!   attributes, hashing as it goes; the "PNG" bytes are hashed the same way. A mismatch is
+//!   `Changed`, and nothing is left.
 //! - **What each kind offers** ([`offers`], P4c-R35) and **the ref payload** ([`ref_payload`],
 //!   ARCH-043: `{"refs":[{"ref","type","version","thumb"?}]}`).
 //! - **The cache** (`<exports>\<sha256>\<name>`, [`export_path`]): [`materialize`] copies the
-//!   source in through a temporary name, never read-only and never under the workspace;
-//!   [`evict`] removes the entries whose folder is older than 7 days, sparing those in use.
-//!   One lock covers both, and every path `materialize` hands out in this run stays in use for
-//!   the rest of the run.
+//!   source in through a temporary name, never read-only and never under the workspace, and
+//!   reuses an entry only when it is known unchanged (this run wrote or hashed it, and its length
+//!   and modified time are what they were then); any other entry is hashed first. [`evict`]
+//!   removes the entries whose folder is older than 7 days, sparing those in use, and temporary
+//!   files older than a day. The lock is held to look up and record an entry, to rename a copy
+//!   into place, and through `evict`; a copy runs unlocked. Every path `materialize` hands out
+//!   in this run stays in use for the rest of the run.
 //! - **Prepared files** ([`prepare`], [`export_file`]): the bridge prepares a Copy or a drag off
 //!   the GUI thread and gets a token; the shim's lazy file URL asks [`export_file`] by that token
 //!   when a program wants the file, and the copy is made then (at once for a file over 64 MiB,
@@ -23,14 +31,16 @@
 //! `export_failed {why}`.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 /// An entry whose folder is older than this is removed at app start.
 pub const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -40,6 +50,10 @@ pub const EAGER_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_URI_LIST: usize = 1024 * 1024;
 /// The temporary copies' suffix (`.<name>.<n>.lil-tmp` in the entry's folder).
 const TMP_SUFFIX: &str = ".lil-tmp";
+/// A temporary file younger than this may be a copy under way: [`evict`] leaves it.
+const TMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// How much of a file is read at a time while it is hashed.
+const CHUNK: usize = 1024 * 1024;
 
 /// Why a Copy or a drag isn't made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,14 +170,34 @@ pub fn ref_payload(refs: &[RefItem]) -> Vec<u8> {
     json!({ "refs": refs }).to_string().into_bytes()
 }
 
-/// One plain part of a path: not empty, not ending in `.` or a space (so not `.` or `..`), and
-/// none of `<>:"/\|?*` or a control character.
+/// One plain part of a path: not empty, not ending in `.` or a space (so not `.` or `..`), none
+/// of `<>:"/\|?*` or a control character, and not a device's name.
 pub fn plain_part(part: &str) -> bool {
     !part.is_empty()
         && !part.ends_with(['.', ' '])
         && !part.chars().any(|c| {
             c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
         })
+        && !device_name(part)
+}
+
+/// A name Windows keeps for a device, whatever its case and extension (`aux.png` is the device
+/// too): `CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`, `LPT1` to `LPT9`, `CONIN$`, `CONOUT$`.
+fn device_name(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let numbered = stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && matches!(stem.as_bytes()[3], b'1'..=b'9');
+    numbered
+        || matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
 }
 
 /// The sealed file's place: `<root>\projects\<project>\assets\<asset_id>\<path>`, with `root`
@@ -195,10 +229,14 @@ pub fn source_path(
     Ok(Path::new(root).join(rel.replace('/', "\\")))
 }
 
-/// The verdict on a source by its attributes (`None`: there is nothing at the path): a cloud
-/// placeholder is `Cloud`, a link or another reparse point `Changed`, a folder or nothing
-/// `Missing`.
-pub fn attribute_verdict(attributes: Option<u32>) -> Result<(), WhyNot> {
+/// The verdict on a source by its attributes (`None`: there is nothing at the path), by the
+/// core's rule: any placeholder attribute is `Cloud`; a reparse point whose `tag` (read only for
+/// one; `None` when it can't be read) is a name surrogate, or can't be read, is a link and
+/// `Changed`; another reparse point is fine (its bytes decide); a folder or nothing is `Missing`.
+pub fn attribute_verdict(
+    attributes: Option<u32>,
+    tag: impl FnOnce() -> Option<u32>,
+) -> Result<(), WhyNot> {
     const DIRECTORY: u32 = 0x10;
     const REPARSE_POINT: u32 = 0x400;
     let Some(a) = attributes else {
@@ -206,7 +244,7 @@ pub fn attribute_verdict(attributes: Option<u32>) -> Result<(), WhyNot> {
     };
     if a & lil_platform::fs::PLACEHOLDER_ATTRIBUTES != 0 {
         Err(WhyNot::Cloud)
-    } else if a & REPARSE_POINT != 0 {
+    } else if a & REPARSE_POINT != 0 && tag().is_none_or(lil_platform::fs::is_name_surrogate) {
         Err(WhyNot::Changed)
     } else if a & DIRECTORY != 0 {
         Err(WhyNot::Missing)
@@ -219,7 +257,9 @@ pub fn attribute_verdict(attributes: Option<u32>) -> Result<(), WhyNot> {
 /// isn't recalled and a link isn't followed), then gives its length.
 pub fn check_source(src: &Path) -> Result<u64, WhyNot> {
     // Any failure to read the attributes (nothing there, no access) is a file that isn't there.
-    attribute_verdict(lil_platform::fs::attributes(src).ok())?;
+    attribute_verdict(lil_platform::fs::attributes(src).ok(), || {
+        lil_platform::fs::reparse_tag(src).ok().flatten()
+    })?;
     std::fs::symlink_metadata(src)
         .map(|m| m.len())
         .map_err(|_| WhyNot::Missing)
@@ -245,110 +285,273 @@ pub fn eager(len: u64) -> bool {
     len > EAGER_BYTES
 }
 
-/// The handed-out paths and the one lock of `materialize` and `evict`.
-static CACHE: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+/// An entry's length and modified time when this run wrote or hashed it.
+type Stamp = (u64, SystemTime);
 
-fn cache() -> MutexGuard<'static, Option<HashSet<PathBuf>>> {
+/// The paths handed out in this run (in use for the rest of it) and the entries known unchanged.
+#[derive(Default)]
+struct Cache {
+    handed: HashSet<PathBuf>,
+    stamps: HashMap<PathBuf, Stamp>,
+}
+
+/// The lock of `materialize`'s look-ups, records and renames, and of `evict`.
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
+
+fn cache() -> MutexGuard<'static, Cache> {
     CACHE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A regular file's stamp; `None` for anything else or nothing.
+fn stamp_of(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    (meta.is_file() && !reparse(&meta)).then_some((meta.len(), meta.modified().ok()?))
+}
+
 /// Copies `src` (a file of the workspace at `workspace`) to its entry under the exports folder
-/// `root`, or reuses the entry when its file is there with the source's length. The copy goes
-/// to a temporary name in the entry's folder and is renamed into place, and it isn't read-only.
-/// A `root` inside the workspace is refused. The path is in use for the rest of the run.
+/// `root`: the signed-off bytes (`sha256`) or nothing. An entry is reused as it is when this run
+/// wrote or hashed it and its length and modified time are unchanged since; any other entry is
+/// hashed, and reused when it matches. Otherwise the source is copied through
+/// [`copy_checked`] to a temporary name in the entry's folder (unlocked) and renamed into place,
+/// replacing the entry; it isn't read-only. A `root` inside the workspace is refused. The path is
+/// in use for the rest of the run.
 pub fn materialize(
     src: &Path,
     workspace: &Path,
     root: &Path,
     sha256: &str,
     name: &str,
-) -> io::Result<PathBuf> {
-    let mut handed = cache();
-    let dest = export_path(root, sha256, name)?;
+) -> Result<PathBuf, Failure> {
+    let dest = export_path(root, sha256, name).map_err(Failure::Other)?;
     if compare_key(root).starts_with(&compare_key(workspace)) {
-        return Err(invalid("the exports folder is inside the workspace"));
+        return Err(Failure::Other(invalid(
+            "the exports folder is inside the workspace",
+        )));
     }
     let started = Instant::now();
-    let len = std::fs::symlink_metadata(src)?.len();
-    let reused = std::fs::symlink_metadata(&dest)
-        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink() && m.len() == len);
-    if !reused {
+    let known = {
+        let mut cache = cache();
+        cache.handed.insert(dest.clone());
+        let now = stamp_of(&dest);
+        cache.stamps.get(&dest).copied().filter(|s| now == Some(*s))
+    };
+    let (bytes, reused) = if let Some((len, _)) = known {
+        (len, true)
+    } else if let Some(stamp) = hashed_entry(&dest, sha256) {
+        cache().stamps.insert(dest.clone(), stamp);
+        (stamp.0, true)
+    } else {
         let folder = dest.parent().unwrap_or(root);
-        std::fs::create_dir_all(folder)?;
+        std::fs::create_dir_all(folder).map_err(Failure::Other)?;
         let tmp = folder.join(format!(
             ".{name}.{}{TMP_SUFFIX}",
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
-        let copied = lil_platform::fs::copy_new(src, &tmp)
-            .and_then(|_| lil_platform::fs::set_readonly(&tmp, false))
-            .and_then(|()| std::fs::rename(&tmp, &dest));
-        if let Err(e) = copied {
+        let len = copy_checked(src, &tmp, sha256)?;
+        let mut cache = cache();
+        if let Err(e) = std::fs::rename(&tmp, &dest) {
+            drop(cache);
             let _ = std::fs::remove_file(&tmp);
-            return Err(e);
+            return Err(Failure::Other(e));
         }
-    }
-    handed.get_or_insert_with(HashSet::new).insert(dest.clone());
-    drop(handed);
+        if let Some(stamp) = stamp_of(&dest) {
+            cache.stamps.insert(dest.clone(), stamp);
+        }
+        (len, false)
+    };
     log_event(
         "export_made",
-        json!({"ms": started.elapsed().as_secs_f64() * 1000.0, "bytes": len, "reused": reused}),
+        json!({"ms": started.elapsed().as_secs_f64() * 1000.0, "bytes": bytes, "reused": reused}),
     );
     Ok(dest)
 }
 
-/// Removes each entry of `root` whose folder's modified time is more than [`MAX_AGE`] before
-/// `now` (never by the file's time, which is the source's) and every leftover temporary file,
-/// sparing an entry with a file in `in_use` or handed out in this run. Anything in `root` that
-/// isn't an entry's shape (a folder named by 64 hex digits) is left alone, and no link is
-/// followed. It returns how many entries and temporary files it removed.
-pub fn evict(root: &Path, now: SystemTime, in_use: &[PathBuf]) -> io::Result<usize> {
-    let handed = cache();
-    let used: HashSet<String> = in_use
+/// The stamp of the entry `dest` when it is a regular file whose bytes hash to `sha256`.
+fn hashed_entry(dest: &Path, sha256: &str) -> Option<Stamp> {
+    stamp_of(dest)?;
+    let mut file = open_checked(dest).ok()?;
+    let meta = file.metadata().ok()?;
+    let stamp = (meta.len(), meta.modified().ok()?);
+    let (hash, _) = hash_through(&mut file, |_| Ok(())).ok()?;
+    (hash == sha256).then_some(stamp)
+}
+
+/// Opens `path` without following a link, then checks the handle by [`attribute_verdict`]
+/// (still no placeholder, still no link).
+fn open_checked(path: &Path) -> Result<File, Failure> {
+    let file = lil_platform::fs::open_read_no_follow(path).map_err(Failure::Other)?;
+    let attributes = lil_platform::fs::identity_of(&file)
+        .map_err(Failure::Other)?
+        .attributes;
+    attribute_verdict(Some(attributes), || {
+        lil_platform::fs::reparse_tag_of(&file).ok().flatten()
+    })
+    .map_err(Failure::Why)?;
+    Ok(file)
+}
+
+/// Reads `file` to its end, handing each piece to `out`, and gives the bytes' SHA-256 (lower-case
+/// hex) and length.
+fn hash_through(
+    file: &mut File,
+    mut out: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<(String, u64)> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; CHUNK];
+    let mut len = 0u64;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hasher.update(&buf[..n]);
+        out(&buf[..n])?;
+        len += n as u64;
+    }
+    let hex = hasher
+        .finalize()
         .iter()
-        .chain(handed.iter().flatten())
-        .map(|p| same_key(p))
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok((hex, len))
+}
+
+/// Copies `src` into the new file `tmp` through one handle of `src` ([`open_checked`]), hashing
+/// as it goes. Bytes that don't hash to `sha256` are `Changed`; on any failure `tmp` is removed.
+fn copy_checked(src: &Path, tmp: &Path, sha256: &str) -> Result<u64, Failure> {
+    let mut file = open_checked(src)?;
+    let mut out = File::options()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
+        .map_err(Failure::Other)?;
+    #[cfg(test)]
+    let mut first = true;
+    let streamed = hash_through(&mut file, |piece| {
+        out.write_all(piece)?;
+        #[cfg(test)]
+        if std::mem::take(&mut first) {
+            paused(tmp);
+        }
+        Ok(())
+    });
+    drop(out);
+    let failure = match streamed {
+        Ok((hash, len)) if hash == sha256 => return Ok(len),
+        Ok(_) => Failure::Why(WhyNot::Changed),
+        Err(e) => Failure::Other(e),
+    };
+    let _ = std::fs::remove_file(tmp);
+    Err(failure)
+}
+
+/// The whole file, read once through [`open_checked`]; bytes that don't hash to `sha256` are
+/// `Changed`.
+fn read_checked(src: &Path, sha256: &str) -> Result<Vec<u8>, Failure> {
+    let mut file = open_checked(src)?;
+    let mut bytes = Vec::new();
+    let (hash, _) = hash_through(&mut file, |piece| {
+        bytes.extend_from_slice(piece);
+        Ok(())
+    })
+    .map_err(Failure::Other)?;
+    if hash == sha256 {
+        Ok(bytes)
+    } else {
+        Err(Failure::Why(WhyNot::Changed))
+    }
+}
+
+/// `.<name>.<n>.lil-tmp`: the shape of [`materialize`]'s temporary names.
+fn temporary_shaped(file: &str) -> bool {
+    let Some(inner) = file
+        .strip_prefix('.')
+        .and_then(|f| f.strip_suffix(TMP_SUFFIX))
+    else {
+        return false;
+    };
+    inner.rsplit_once('.').is_some_and(|(name, n)| {
+        plain_part(name) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+fn skipped(e: &io::Error) {
+    tracing::warn!(kind = ?e.kind(), "an export wasn't removed");
+}
+
+/// Removes each entry of `root` whose folder's modified time is more than [`MAX_AGE`] before
+/// `now` (never by the file's time, which is the source's), sparing an entry with a file in
+/// `in_use` or handed out in this run, and every temporary file ([`temporary_shaped`]) more than
+/// a day old (a younger one may be a copy under way). Anything in `root` that isn't an entry's
+/// shape (a folder named by 64 hex digits) is left alone, and no link is followed. What can't be
+/// removed is logged and passed over. It returns how many entries and temporary files it removed.
+pub fn evict(root: &Path, now: SystemTime, in_use: &[PathBuf]) -> io::Result<usize> {
+    let cache = cache();
+    let busy: HashSet<String> = in_use
+        .iter()
+        .chain(cache.handed.iter())
+        .filter_map(|p| p.parent().map(same_key))
         .collect();
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
     };
+    let older = |t: io::Result<SystemTime>, age: Duration| {
+        t.ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|a| a > age)
+    };
     let mut removed = 0;
     for entry in entries {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                skipped(&e);
+                continue;
+            }
+        };
         let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
             continue;
         };
         // DirEntry's metadata on Windows is the entry's own, a link's included (never followed).
-        let meta = entry.metadata()?;
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
         if !is_sha256(&name) || !meta.is_dir() || meta.file_type().is_symlink() || reparse(&meta) {
             continue;
         }
         let folder = entry.path();
-        let mut files = Vec::new();
-        for f in std::fs::read_dir(&folder)? {
-            let f = f?;
-            files.push((
-                f.path(),
-                f.file_name().to_string_lossy().into_owned(),
-                f.metadata()?,
-            ));
-        }
-        let busy = files.iter().any(|(p, _, _)| used.contains(&same_key(p)));
-        let old = meta
-            .modified()
-            .ok()
-            .and_then(|t| now.duration_since(t).ok())
-            .is_some_and(|age| age > MAX_AGE);
-        if old && !busy {
-            std::fs::remove_dir_all(&folder)?;
-            removed += 1;
+        if older(meta.modified(), MAX_AGE) && !busy.contains(&same_key(&folder)) {
+            match std::fs::remove_dir_all(&folder) {
+                Ok(()) => removed += 1,
+                Err(e) => skipped(&e),
+            }
             continue;
         }
-        for (path, file, m) in files {
-            if file.starts_with('.') && file.ends_with(TMP_SUFFIX) && m.is_file() && !reparse(&m) {
-                std::fs::remove_file(&path)?;
-                removed += 1;
+        let files = match std::fs::read_dir(&folder) {
+            Ok(files) => files,
+            Err(e) => {
+                skipped(&e);
+                continue;
+            }
+        };
+        for f in files.flatten() {
+            let Ok(m) = f.metadata() else {
+                continue;
+            };
+            let file = f.file_name().to_string_lossy().into_owned();
+            if temporary_shaped(&file)
+                && m.is_file()
+                && !reparse(&m)
+                && older(m.modified(), TMP_MAX_AGE)
+            {
+                match std::fs::remove_file(f.path()) {
+                    Ok(()) => removed += 1,
+                    Err(e) => skipped(&e),
+                }
             }
         }
     }
@@ -356,7 +559,8 @@ pub fn evict(root: &Path, now: SystemTime, in_use: &[PathBuf]) -> io::Result<usi
 }
 
 /// The local files a `text/uri-list` names that lie under `root`; `None` when the bytes are over
-/// [`MAX_URI_LIST`] or not UTF-8 (then nothing is evicted). A `file://host/` URL is never one.
+/// [`MAX_URI_LIST`] or not UTF-8 (then nothing is evicted). The scheme is read in any case, the
+/// host must be empty or `localhost`, and `.` and `..` are resolved on the text (no disk access).
 pub fn in_use_from_uri_list(bytes: &[u8], root: &Path) -> Option<Vec<PathBuf>> {
     if bytes.len() > MAX_URI_LIST {
         return None;
@@ -372,13 +576,23 @@ pub fn in_use_from_uri_list(bytes: &[u8], root: &Path) -> Option<Vec<PathBuf>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some(rest) = line.strip_prefix("file:///") else {
+        let Some(rest) = line
+            .get(..7)
+            .filter(|scheme| scheme.eq_ignore_ascii_case("file://"))
+            .map(|_| &line[7..])
+        else {
             continue;
         };
+        let Some((host, rest)) = rest.split_once('/') else {
+            continue;
+        };
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            continue;
+        }
         let Some(path) = percent_decode(rest) else {
             continue;
         };
-        let path = path.replace('/', "\\");
+        let path = resolve_dots(&path.replace('/', "\\"));
         if path.to_lowercase().starts_with(&under) {
             out.push(PathBuf::from(path));
         }
@@ -414,7 +628,7 @@ pub struct Job {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
     pub ref_json: Vec<u8>,
-    /// The exact bytes, when `offers.png`.
+    /// The exact bytes, when `offers.png` (never for a file over 64 MiB).
     pub png: Option<Vec<u8>>,
     /// Names the file to [`export_file`].
     pub token: String,
@@ -432,10 +646,21 @@ pub enum Failure {
     Other(io::Error),
 }
 
-/// Prepares `job` (off the GUI thread): the source's place and attributes, its length, the exact
-/// bytes when offered (read once), and the copy at once when [`eager`].
+impl Failure {
+    /// What a log line says: the reason's code or the error's kind, never a path.
+    pub fn code(&self) -> String {
+        match self {
+            Failure::Why(w) => w.code().to_string(),
+            Failure::Other(e) => format!("{:?}", e.kind()),
+        }
+    }
+}
+
+/// Prepares `job` (off the GUI thread): the exports folder (made when it isn't there), the
+/// source's place and attributes, its length, the exact bytes when offered (read once and hashed;
+/// never for a file over 64 MiB, which is offered as a file), and the copy at once when [`eager`].
 pub fn prepare(job: &Job) -> Result<Prepared, Failure> {
-    if job.exports.is_empty() {
+    if job.exports.is_empty() || std::fs::create_dir_all(&job.exports).is_err() {
         return Err(Failure::Why(WhyNot::NoFolder));
     }
     if job.version.is_empty() {
@@ -456,16 +681,17 @@ pub fn prepare(job: &Job) -> Result<Prepared, Failure> {
     let name = job.path.rsplit('/').next().unwrap_or_default().to_string();
     let root = PathBuf::from(&job.exports);
     export_path(&root, &job.sha256, &name).map_err(Failure::Other)?;
-    let offers = offers(&job.media_kind, &name);
+    let eager = eager(len);
+    let mut offers = offers(&job.media_kind, &name);
+    offers.png &= !eager;
     let png = if offers.png {
-        Some(read_all(&src).map_err(Failure::Other)?)
+        Some(read_checked(&src, &job.sha256)?)
     } else {
         None
     };
     let workspace = PathBuf::from(&job.root);
-    let eager = eager(len);
     if eager {
-        materialize(&src, &workspace, &root, &job.sha256, &name).map_err(Failure::Other)?;
+        materialize(&src, &workspace, &root, &job.sha256, &name)?;
     }
     let ref_json = ref_payload(&[RefItem {
         r#ref: job.r#ref.clone(),
@@ -506,24 +732,23 @@ static SERIAL: AtomicU64 = AtomicU64::new(0);
 /// The path of the exported copy behind `token`, made now when it wasn't made at prepare; "" on
 /// any failure (one `export_failed` line) and for a token never handed out in this run.
 pub fn export_file(token: &str) -> String {
-    let Some(t) = tokens().as_ref().and_then(|m| m.get(token).cloned()) else {
-        log_event(
-            "export_failed",
-            json!({"why": format!("{:?}", io::ErrorKind::NotFound)}),
-        );
-        return String::new();
-    };
-    if let Err(w) = check_source(&t.src) {
-        log_event("export_failed", json!({"why": w.code()}));
-        return String::new();
-    }
-    match materialize(&t.src, &t.workspace, &t.root, &t.sha256, &t.name) {
+    match export(token) {
         Ok(path) => path.display().to_string(),
-        Err(e) => {
-            log_event("export_failed", json!({"why": format!("{:?}", e.kind())}));
+        Err(f) => {
+            log_event("export_failed", json!({"why": f.code()}));
             String::new()
         }
     }
+}
+
+/// The exported copy behind `token`: the source checked again by its attributes, then
+/// [`materialize`]d.
+fn export(token: &str) -> Result<PathBuf, Failure> {
+    let Some(t) = tokens().as_ref().and_then(|m| m.get(token).cloned()) else {
+        return Err(Failure::Other(io::ErrorKind::NotFound.into()));
+    };
+    check_source(&t.src).map_err(Failure::Why)?;
+    materialize(&t.src, &t.workspace, &t.root, &t.sha256, &t.name)
 }
 
 /// Not empty, and no drive, root, `\\?\` or `..` part: a path inside the workspace.
@@ -588,6 +813,24 @@ fn reparse(meta: &std::fs::Metadata) -> bool {
     meta.file_attributes() & 0x400 != 0
 }
 
+/// `path` (`\` separators) with each `.` part dropped and each `..` part taking the one before
+/// it, never the first (the drive).
+fn resolve_dots(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('\\') {
+        match part {
+            "." => {}
+            ".." => {
+                if parts.len() > 1 {
+                    parts.pop();
+                }
+            }
+            _ => parts.push(part),
+        }
+    }
+    parts.join("\\")
+}
+
 fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -605,11 +848,29 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The whole file, read once through a handle that doesn't follow a link.
-fn read_all(src: &Path) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    lil_platform::fs::open_read_no_follow(src)?.read_to_end(&mut bytes)?;
-    Ok(bytes)
+/// A copy held in the middle (tests): the next copy whose file's name holds `name` says where it
+/// is writing on `reached`, then waits for `go`.
+#[cfg(test)]
+struct Pause {
+    name: String,
+    reached: std::sync::mpsc::Sender<PathBuf>,
+    go: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static PAUSE: Mutex<Option<Pause>> = Mutex::new(None);
+
+#[cfg(test)]
+fn paused(tmp: &Path) {
+    let file = tmp.file_name().unwrap_or_default().to_string_lossy();
+    let pause = PAUSE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take_if(|p| file.contains(p.name.as_str()));
+    if let Some(p) = pause {
+        let _ = p.reached.send(tmp.to_path_buf());
+        let _ = p.go.recv();
+    }
 }
 
 fn tokens() -> MutexGuard<'static, Option<HashMap<String, Token>>> {
@@ -680,6 +941,48 @@ mod tests {
             )
         }
         .unwrap();
+    }
+
+    fn sha_of(bytes: &[u8]) -> String {
+        lil_schema::sha256_hex(bytes)
+    }
+
+    fn why(r: Result<impl std::fmt::Debug, Failure>) -> WhyNot {
+        match r {
+            Err(Failure::Why(w)) => w,
+            other => panic!("expected a reason, got {other:?}"),
+        }
+    }
+
+    fn other_kind(r: Result<impl std::fmt::Debug, Failure>) -> io::ErrorKind {
+        match r {
+            Err(Failure::Other(e)) => e.kind(),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    /// Every name under `dir`, folders and files, recursively ("" for a missing folder).
+    fn tree(dir: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries {
+                let e = e.unwrap();
+                out.push(e.file_name().to_string_lossy().into_owned());
+                if e.file_type().unwrap().is_dir() {
+                    out.extend(tree(&e.path()));
+                }
+            }
+        }
+        out
+    }
+
+    fn set_modified(path: &Path, t: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
     }
 
     fn readonly(path: &Path) -> bool {
@@ -790,6 +1093,45 @@ mod tests {
     }
 
     #[test] // spec: APP-070
+    fn plain_parts_refuse_controls_trailing_spaces_and_device_names() {
+        for ok in [
+            "a.png",
+            "console.png",
+            "auxiliary.png",
+            "com10",
+            "lpt.png",
+            "nul_a.png",
+            "con-1",
+            ".a.png",
+        ] {
+            assert!(plain_part(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "a\u{7}b",
+            "a\tb",
+            "a ",
+            "a.png ",
+            "a.",
+            "CON",
+            "con",
+            "PRN",
+            "aux",
+            "NUL",
+            "aux.png",
+            "nul.tar.gz",
+            "Com1",
+            "COM9.txt",
+            "lpt1",
+            "LPT9.png",
+            "CONIN$",
+            "conout$.log",
+        ] {
+            assert!(!plain_part(bad), "{bad:?}");
+        }
+    }
+
+    #[test] // spec: APP-070
     fn why_not_for_a_take_nothing_sealed_and_cloud_only() {
         assert_eq!(
             why_not(WhyNot::Take),
@@ -841,29 +1183,55 @@ mod tests {
 
     #[test] // spec: APP-070
     fn placeholders_links_and_missing_files_by_attributes() {
-        use lil_platform::fs::PLACEHOLDER_ATTRIBUTES;
-        assert_eq!(attribute_verdict(Some(0x20)), Ok(()));
-        assert_eq!(attribute_verdict(Some(0x80)), Ok(()), "normal");
-        assert_eq!(attribute_verdict(Some(0x1)), Ok(()), "read-only");
-        assert_eq!(attribute_verdict(None), Err(WhyNot::Missing));
+        use lil_platform::fs::{IO_REPARSE_TAG_MOUNT_POINT, PLACEHOLDER_ATTRIBUTES};
+        let no_tag = || -> Option<u32> { panic!("a tag is read only for a reparse point") };
+        assert_eq!(attribute_verdict(Some(0x20), no_tag), Ok(()));
+        assert_eq!(attribute_verdict(Some(0x80), no_tag), Ok(()), "normal");
+        assert_eq!(attribute_verdict(Some(0x1), no_tag), Ok(()), "read-only");
+        assert_eq!(attribute_verdict(None, no_tag), Err(WhyNot::Missing));
         assert_eq!(
-            attribute_verdict(Some(0x10)),
+            attribute_verdict(Some(0x10), no_tag),
             Err(WhyNot::Missing),
             "a folder"
         );
+        // 1. Any placeholder attribute is Cloud, whatever else is set.
         for bit in [0x1000, 0x40000, 0x400000] {
             assert_eq!(PLACEHOLDER_ATTRIBUTES & bit, bit);
-            assert_eq!(attribute_verdict(Some(0x20 | bit)), Err(WhyNot::Cloud));
             assert_eq!(
-                attribute_verdict(Some(0x20 | 0x400 | bit)),
+                attribute_verdict(Some(0x20 | bit), no_tag),
+                Err(WhyNot::Cloud)
+            );
+            assert_eq!(
+                attribute_verdict(Some(0x20 | 0x400 | bit), || Some(0x9000_101A)),
                 Err(WhyNot::Cloud)
             );
         }
-        assert_eq!(attribute_verdict(Some(0x20 | 0x400)), Err(WhyNot::Changed));
+        // 3. A reparse point whose tag isn't a name surrogate (a cloud file's, a deduplicated
+        // file's) is fine: its bytes decide.
+        for tag in [0x9000_101A, 0x8000_0013, 0x8000_0017] {
+            assert!(!lil_platform::fs::is_name_surrogate(tag));
+            assert_eq!(
+                attribute_verdict(Some(0x20 | 0x400), || Some(tag)),
+                Ok(()),
+                "{tag:x}"
+            );
+        }
+        // 4. A name surrogate (a junction, a symbolic link), or a tag that can't be read, is Changed.
+        for tag in [IO_REPARSE_TAG_MOUNT_POINT, 0xA000_000C] {
+            assert_eq!(
+                attribute_verdict(Some(0x20 | 0x400), || Some(tag)),
+                Err(WhyNot::Changed),
+                "{tag:x}"
+            );
+            assert_eq!(
+                attribute_verdict(Some(0x10 | 0x400), || Some(tag)),
+                Err(WhyNot::Changed),
+                "a junction {tag:x}"
+            );
+        }
         assert_eq!(
-            attribute_verdict(Some(0x10 | 0x400)),
-            Err(WhyNot::Changed),
-            "a junction"
+            attribute_verdict(Some(0x20 | 0x400), || None),
+            Err(WhyNot::Changed)
         );
     }
 
@@ -912,69 +1280,286 @@ mod tests {
 
     #[test] // spec: APP-070
     fn materialize_copies_once_and_reuses_the_entry() {
-        let (ws, src) = workspace("a.png", b"the png bytes");
+        let bytes = b"the png bytes";
+        let sha = sha_of(bytes);
+        let (ws, src) = workspace("a.png", bytes);
         let exports = tempfile::tempdir().unwrap();
-        let first = materialize(&src, ws.path(), exports.path(), SHA, "a.png").unwrap();
-        assert_eq!(first, exports.path().join(SHA).join("a.png"));
-        assert_eq!(std::fs::read(&first).unwrap(), b"the png bytes");
-        // The same length: reused, not copied again (the entry's own bytes stay).
-        std::fs::write(&first, b"THE PNG BYTES").unwrap();
-        let again = materialize(&src, ws.path(), exports.path(), SHA, "a.png").unwrap();
+        let first = materialize(&src, ws.path(), exports.path(), &sha, "a.png").unwrap();
+        assert_eq!(first, exports.path().join(&sha).join("a.png"));
+        assert_eq!(std::fs::read(&first).unwrap(), bytes);
+        // Unchanged since this run wrote it: reused as it is.
+        let again = materialize(&src, ws.path(), exports.path(), &sha, "a.png").unwrap();
         assert_eq!(again, first);
-        assert_eq!(std::fs::read(&again).unwrap(), b"THE PNG BYTES");
-        // Another length: copied again.
+        // Edited at the same length (an editor's save moves the modified time): not reused,
+        // replaced by a checked copy.
+        std::fs::write(&first, b"THE PNG BYTES").unwrap();
+        set_modified(&first, SystemTime::now() + Duration::from_secs(5));
+        materialize(&src, ws.path(), exports.path(), &sha, "a.png").unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), bytes);
+        // Another length: replaced too.
         std::fs::write(&first, b"short").unwrap();
-        materialize(&src, ws.path(), exports.path(), SHA, "a.png").unwrap();
-        assert_eq!(std::fs::read(&first).unwrap(), b"the png bytes");
-        let left: Vec<_> = std::fs::read_dir(exports.path().join(SHA))
+        materialize(&src, ws.path(), exports.path(), &sha, "a.png").unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), bytes);
+        assert_eq!(
+            tree(&exports.path().join(&sha)),
+            ["a.png"],
+            "no temporary file is left"
+        );
+    }
+
+    #[test] // spec: APP-070
+    fn an_entry_from_an_earlier_run_is_hashed_before_it_is_reused() {
+        let bytes = b"made in an earlier run";
+        let sha = sha_of(bytes);
+        let (ws, src) = workspace("a.png", bytes);
+        // The right bytes, from an earlier run (made by hand): reused without a copy, so its
+        // modified time stays.
+        let exports = tempfile::tempdir().unwrap();
+        let entry = exports.path().join(&sha).join("a.png");
+        write(&entry, bytes);
+        let then = SystemTime::now() - Duration::from_secs(3600);
+        set_modified(&entry, then);
+        assert_eq!(
+            materialize(&src, ws.path(), exports.path(), &sha, "a.png").unwrap(),
+            entry
+        );
+        assert_eq!(std::fs::metadata(&entry).unwrap().modified().unwrap(), then);
+        // Other bytes of the same length, from an earlier run: replaced by a checked copy.
+        let stale = tempfile::tempdir().unwrap();
+        let entry = stale.path().join(&sha).join("a.png");
+        write(&entry, b"MADE IN AN EARLIER RUN");
+        materialize(&src, ws.path(), stale.path(), &sha, "a.png").unwrap();
+        assert_eq!(std::fs::read(&entry).unwrap(), bytes);
+        // A changed entry another program holds: the export fails, and no temporary file stays.
+        let held = tempfile::tempdir().unwrap();
+        let entry = held.path().join(&sha).join("a.png");
+        write(&entry, b"MADE IN AN EARLIER RUN");
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&entry)
+            .unwrap();
+        let r = materialize(&src, ws.path(), held.path(), &sha, "a.png");
+        assert!(matches!(r, Err(Failure::Other(_))), "{r:?}");
+        drop(lock);
+        assert_eq!(tree(&held.path().join(&sha)), ["a.png"]);
+    }
+
+    #[test] // spec: APP-070
+    fn a_source_whose_bytes_don_t_match_is_changed_and_leaves_nothing() {
+        let wrong = sha_of(b"the bytes that were signed off");
+        // The "PNG" bytes read at prepare.
+        let (ws, _src) = workspace("a.png", b"\x89PNG\r\n\x1a\n edited since");
+        let exports = tempfile::tempdir().unwrap();
+        assert_eq!(
+            why(prepare(&job(ws.path(), exports.path(), "a.png", &wrong))),
+            WhyNot::Changed
+        );
+        // The lazy copy, when a program asks for the file.
+        let (ws, _src) = workspace("a.glb", b"glTF edited since");
+        let p = prepare(&job(ws.path(), exports.path(), "a.glb", &wrong)).unwrap();
+        assert_eq!(why(export(&p.token)), WhyNot::Changed);
+        assert_eq!(export_file(&p.token), "");
+        // The eager copy of a file over 64 MiB.
+        let (ws, src) = workspace("big.glb", b"");
+        std::fs::File::options()
+            .write(true)
+            .open(&src)
             .unwrap()
-            .collect();
-        assert_eq!(left.len(), 1, "no temporary file is left");
+            .set_len(EAGER_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            why(prepare(&job(ws.path(), exports.path(), "big.glb", &wrong))),
+            WhyNot::Changed
+        );
+        assert_eq!(
+            tree(&exports.path().join(&wrong)),
+            Vec::<String>::new(),
+            "nothing is left"
+        );
+    }
+
+    #[test] // spec: APP-070
+    fn export_checks_the_source_again() {
+        let bytes = b"glTF";
+        let (ws, src) = workspace("a.glb", bytes);
+        let exports = tempfile::tempdir().unwrap();
+        let p = prepare(&job(ws.path(), exports.path(), "a.glb", &sha_of(bytes))).unwrap();
+        // Gone offline since, and held with no sharing: refused by its attributes, never opened.
+        set_attributes(&src, 0x1000 | 0x80);
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&src)
+            .unwrap();
+        assert_eq!(why(export(&p.token)), WhyNot::Cloud);
+        drop(held);
+        set_attributes(&src, 0x80);
+        assert!(export(&p.token).is_ok());
+    }
+
+    #[test] // spec: APP-070
+    fn one_copy_doesn_t_hold_up_another() {
+        let slow_bytes = vec![7u8; 3 * 1024 * 1024];
+        let (ws, slow) = workspace("slow.png", &slow_bytes);
+        let fast = ws
+            .path()
+            .join("projects\\proj\\assets\\img_a\\v1.0.0\\fast.png");
+        write(&fast, b"fast");
+        let exports = tempfile::tempdir().unwrap();
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        *PAUSE.lock().unwrap() = Some(Pause {
+            name: "slow.png".into(),
+            reached: reached_tx,
+            go: go_rx,
+        });
+        let (wsp, root, sha) = (
+            ws.path().to_path_buf(),
+            exports.path().to_path_buf(),
+            sha_of(&slow_bytes),
+        );
+        let held = std::thread::spawn(move || materialize(&slow, &wsp, &root, &sha, "slow.png"));
+        let tmp = reached
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the copy began");
+        // Held in the middle: written to a temporary name, never to the final one.
+        assert!(tmp.exists());
+        assert!(
+            !exports
+                .path()
+                .join(sha_of(&slow_bytes))
+                .join("slow.png")
+                .exists()
+        );
+        // Another export completes meanwhile.
+        let (done_tx, done) = std::sync::mpsc::channel();
+        let (wsp, root) = (ws.path().to_path_buf(), exports.path().to_path_buf());
+        std::thread::spawn(move || {
+            let _ = done_tx.send(materialize(
+                &fast,
+                &wsp,
+                &root,
+                &sha_of(b"fast"),
+                "fast.png",
+            ));
+        });
+        let other = done.recv_timeout(Duration::from_secs(10));
+        go.send(()).unwrap();
+        let made = held.join().unwrap().unwrap();
+        assert!(
+            other
+                .expect("the other export completed while one was held")
+                .is_ok()
+        );
+        assert_eq!(std::fs::read(made).unwrap(), slow_bytes);
     }
 
     #[test] // spec: APP-070
     fn an_export_is_not_read_only_and_not_under_the_workspace() {
         let (ws, src) = workspace("a.png", b"sealed");
+        let sha = sha_of(b"sealed");
         lil_platform::fs::set_readonly(&src, true).unwrap();
         assert!(readonly(&src));
         let exports = tempfile::tempdir().unwrap();
-        let made = materialize(&src, ws.path(), exports.path(), SHA, "a.png").unwrap();
+        let made = materialize(&src, ws.path(), exports.path(), &sha, "a.png").unwrap();
         assert!(!readonly(&made), "the copy isn't read-only");
         assert!(readonly(&src), "the source keeps its mark");
         std::fs::write(&made, b"edited").unwrap();
 
         // An exports folder inside the workspace (one that exists, and one that doesn't yet).
         for inside in [ws.path().join("projects"), ws.path().join("cache\\exports")] {
-            let e = materialize(&src, ws.path(), &inside, SHA, "a.png").unwrap_err();
+            let r = materialize(&src, ws.path(), &inside, &sha, "a.png");
             assert_eq!(
-                e.kind(),
+                other_kind(r),
                 io::ErrorKind::InvalidInput,
                 "{}",
                 inside.display()
             );
-            assert!(!inside.join(SHA).exists());
+            assert!(!inside.join(&sha).exists());
         }
         // The same, named with other case and a `..`.
         let sly = PathBuf::from(ws.path().display().to_string().to_uppercase()).join("x\\..\\y");
-        assert!(materialize(&src, ws.path(), &sly, SHA, "a.png").is_err());
+        assert!(materialize(&src, ws.path(), &sly, &sha, "a.png").is_err());
+        // The same, reached through a junction that leads into the workspace.
+        let outside = tempfile::tempdir().unwrap();
+        let door = outside.path().join("door");
+        lil_platform::fs::create_junction(&door, ws.path()).unwrap();
+        let through = door.join("cache\\exports");
+        let r = materialize(&src, ws.path(), &through, &sha, "a.png");
+        assert_eq!(other_kind(r), io::ErrorKind::InvalidInput);
+        assert!(
+            !ws.path().join("cache").exists(),
+            "nothing is made in the workspace"
+        );
         lil_platform::fs::set_readonly(&src, false).unwrap();
     }
 
     #[test] // spec: APP-070
     fn a_half_made_temporary_file_is_cleaned_and_never_reused() {
         let (ws, src) = workspace("a.png", b"0123456789");
+        let sha = sha_of(b"0123456789");
         let exports = tempfile::tempdir().unwrap();
-        let entry = exports.path().join(SHA);
+        let entry = exports.path().join(&sha);
         // A copy cut short by a quit: the source's length under a temporary name.
         let tmp = entry.join(format!(".a.png.7{TMP_SUFFIX}"));
         write(&tmp, b"012345XXXX");
-        let made = materialize(&src, ws.path(), exports.path(), SHA, "a.png").unwrap();
+        let made = materialize(&src, ws.path(), exports.path(), &sha, "a.png").unwrap();
         assert_eq!(std::fs::read(&made).unwrap(), b"0123456789");
         assert!(tmp.exists());
-        // The clean-up at start removes it at any age, and keeps the fresh entry.
-        assert_eq!(evict(exports.path(), SystemTime::now(), &[]).unwrap(), 1);
+        // A young temporary file may be a copy under way: the clean-up leaves it.
+        assert_eq!(evict(exports.path(), SystemTime::now(), &[]).unwrap(), 0);
+        assert!(tmp.exists());
+        // Older than a day, it goes, and the fresh entry stays.
+        assert_eq!(evict(exports.path(), days(2), &[]).unwrap(), 1);
         assert!(!tmp.exists());
         assert!(made.exists());
+    }
+
+    #[test] // spec: APP-070
+    fn evict_removes_only_temporary_shaped_files_from_a_young_entry() {
+        let exports = tempfile::tempdir().unwrap();
+        let entry = exports.path().join(SHA);
+        let names = [
+            "a.png",
+            "notes.txt",
+            "a.png.lil-tmp",
+            ".a.png.lil-tmp",
+            ".a.png.x7.lil-tmp",
+            ".a.png.7.lil-tmp.png",
+            "..7.lil-tmp",
+        ];
+        for name in names {
+            write(&entry.join(name), b"x");
+        }
+        write(&entry.join(format!(".b.png.12{TMP_SUFFIX}")), b"x");
+        assert_eq!(evict(exports.path(), days(2), &[]).unwrap(), 1);
+        let mut left = tree(&entry);
+        left.sort_unstable();
+        let mut want: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
+        want.sort_unstable();
+        assert_eq!(left, want);
+    }
+
+    #[test] // spec: APP-070
+    fn evict_logs_what_it_can_t_remove_and_goes_on() {
+        let exports = tempfile::tempdir().unwrap();
+        let first = exports.path().join("0".repeat(64)).join("a.png");
+        let second = exports.path().join("f".repeat(64)).join("b.png");
+        write(&first, b"held");
+        write(&second, b"free");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&first)
+            .unwrap();
+        assert_eq!(evict(exports.path(), days(8), &[]).unwrap(), 1);
+        assert!(
+            !second.exists(),
+            "the clean-up went on past the one it couldn't remove"
+        );
+        drop(held);
+        assert!(first.exists());
     }
 
     #[test] // spec: APP-070
@@ -1031,7 +1616,7 @@ mod tests {
         // What materialize handed out in this run is in use for the rest of the run.
         let (ws, src) = workspace("c.png", b"z");
         let fresh = tempfile::tempdir().unwrap();
-        let made = materialize(&src, ws.path(), fresh.path(), SHA, "c.png").unwrap();
+        let made = materialize(&src, ws.path(), fresh.path(), &sha_of(b"z"), "c.png").unwrap();
         assert_eq!(evict(fresh.path(), days(30), &[]).unwrap(), 0);
         assert!(made.exists());
     }
@@ -1097,14 +1682,31 @@ mod tests {
             in_use_from_uri_list(sibling.as_bytes(), root),
             Some(Vec::new())
         );
+        // Any case of the scheme, an empty host or `localhost`, and `..` resolved (on the text).
+        let spelled = format!(
+            "FILE:///C:/State/exports/{SHA}/a.png\r\nFile://localhost/C:/State/exports/{SHA}/b.png\r\n\
+             file://LOCALHOST/C:/State/other/../exports/{SHA}/c.png\r\n\
+             file:///C:/State/exports/{SHA}/./d.png\r\nfile:///C:/State/exports/../other/e.png\r\n\
+             file:///C:/State/exports/{SHA}/../../../x.png\r\nfile://elsewhere/C:/State/exports/{SHA}/f.png\r\n"
+        );
+        assert_eq!(
+            in_use_from_uri_list(spelled.as_bytes(), root).unwrap(),
+            vec![
+                PathBuf::from(format!("C:\\State\\exports\\{SHA}\\a.png")),
+                PathBuf::from(format!("C:\\State\\exports\\{SHA}\\b.png")),
+                PathBuf::from(format!("C:\\State\\exports\\{SHA}\\c.png")),
+                PathBuf::from(format!("C:\\State\\exports\\{SHA}\\d.png")),
+            ]
+        );
     }
 
     #[test] // spec: APP-068, APP-070
     fn prepare_offers_by_kind_and_copies_lazily() {
         let png = b"\x89PNG\r\n\x1a\n not really".to_vec();
+        let sha = sha_of(&png);
         let (ws, _src) = workspace("a.png", &png);
         let exports = tempfile::tempdir().unwrap();
-        let p = prepare(&job(ws.path(), exports.path(), "a.png", SHA)).unwrap();
+        let p = prepare(&job(ws.path(), exports.path(), "a.png", &sha)).unwrap();
         assert_eq!(p.png.as_deref(), Some(&png[..]));
         assert_eq!(p.name, "a.png");
         assert!(p.offers.png && p.offers.bitmap && p.offers.url && p.offers.ref_json);
@@ -1116,19 +1718,49 @@ mod tests {
         );
         assert_eq!(refs["refs"][0]["type"], "image");
         assert!(
-            !exports.path().join(SHA).exists(),
+            !exports.path().join(&sha).exists(),
             "nothing is copied before a program asks"
         );
         assert!(!p.token.contains('\\') && !p.token.contains('/'));
         let path = export_file(&p.token);
-        assert_eq!(PathBuf::from(&path), exports.path().join(SHA).join("a.png"));
+        assert_eq!(
+            PathBuf::from(&path),
+            exports.path().join(&sha).join("a.png")
+        );
         assert_eq!(std::fs::read(&path).unwrap(), png);
         assert_eq!(export_file(&p.token), path, "asked again: the same entry");
 
         let (ws2, _src2) = workspace("a.jpg", b"jpeg");
-        let j = prepare(&job(ws2.path(), exports.path(), "a.jpg", SHA)).unwrap();
+        let j = prepare(&job(ws2.path(), exports.path(), "a.jpg", &sha_of(b"jpeg"))).unwrap();
         assert_eq!(j.png, None);
         assert!(j.offers.bitmap && !j.offers.png);
+    }
+
+    #[test] // spec: APP-068, APP-070
+    fn a_png_over_64_mib_is_offered_as_a_file_not_bytes() {
+        let (ws, src) = workspace("huge.png", b"");
+        std::fs::File::options()
+            .write(true)
+            .open(&src)
+            .unwrap()
+            .set_len(EAGER_BYTES + 1)
+            .unwrap();
+        let sha = sha_of(&vec![0u8; usize::try_from(EAGER_BYTES).unwrap() + 1]);
+        let exports = tempfile::tempdir().unwrap();
+        let p = prepare(&job(ws.path(), exports.path(), "huge.png", &sha)).unwrap();
+        assert!(p.eager);
+        assert_eq!(p.png, None, "no \"PNG\" bytes");
+        assert_eq!(
+            p.offers,
+            Offers {
+                ref_json: true,
+                png: false,
+                bitmap: true,
+                url: true
+            }
+        );
+        let made = exports.path().join(&sha).join("huge.png");
+        assert_eq!(std::fs::metadata(made).unwrap().len(), EAGER_BYTES + 1);
     }
 
     #[test] // spec: APP-070
@@ -1139,7 +1771,7 @@ mod tests {
             Err(Failure::Why(w)) => Some(w),
             _ => None,
         };
-        let base = job(ws.path(), exports.path(), "a.png", SHA);
+        let base = job(ws.path(), exports.path(), "a.png", &sha_of(b"png"));
         assert_eq!(
             why(&Job {
                 exports: String::new(),
@@ -1147,6 +1779,26 @@ mod tests {
             }),
             Some(WhyNot::NoFolder)
         );
+        // A folder that can't be made (a file is in its place): the same words.
+        let blocked = exports.path().join("blocked");
+        write(&blocked, b"a file");
+        assert_eq!(
+            why(&Job {
+                exports: blocked.join("exports").display().to_string(),
+                ..base.clone()
+            }),
+            Some(WhyNot::NoFolder)
+        );
+        // A folder that isn't there yet is made.
+        let later = exports.path().join("later\\exports");
+        assert!(
+            prepare(&Job {
+                exports: later.display().to_string(),
+                ..base.clone()
+            })
+            .is_ok()
+        );
+        assert!(later.is_dir());
         assert_eq!(
             why(&Job {
                 version: String::new(),
@@ -1162,7 +1814,7 @@ mod tests {
             Some(WhyNot::NoHash)
         );
         assert_eq!(
-            why(&job(ws.path(), exports.path(), "b.png", SHA)),
+            why(&job(ws.path(), exports.path(), "b.png", &sha_of(b"png"))),
             Some(WhyNot::Missing)
         );
         set_attributes(&src, 0x1000 | 0x80);

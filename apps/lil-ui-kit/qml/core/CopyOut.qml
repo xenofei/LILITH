@@ -3,10 +3,10 @@
 // one; it owns the whole sequence, so neither panel repeats it, and it shows nothing itself: what
 // it has to say comes out of `said(words, warning)`.
 //
-//   copy(item)                         Copy: the sealed version's primary file on the clipboard.
-//   drag(item, sourceItem, dragImage)  drag-out of the same, from `sourceItem` (a tile), with the
-//                                      file `dragImage` (the tile's own thumbnail) as its image.
-//   copyReference(refs)                Copy reference: the refs as text, one per line.
+//   copy(item)              Copy: the sealed version's primary file on the clipboard.
+//   drag(item, dragImage)   drag-out of the same, with the file `dragImage` (the tile's own
+//                           thumbnail) as its image.
+//   copyReference(refs)     Copy reference: the refs as text, one per line.
 // `item` is {ref, project, asset_id, type, version, thumb}: `version` the asset's approved
 // version ("" when none), `thumb` its `display.path` ("" when none).
 //
@@ -14,19 +14,23 @@
 // then `asset.get_version` (a refusal says the core's words); the primary file is the first entry
 // with `primary: true` (none: NoPrimary's words); when the file offers a bitmap, the thumbnail
 // service's 4096 render is asked for and waited for (`Thumbs.changed`: `ready` gives it, `icon` no
-// bitmap; the client's own time limit ends a `pending`); then `Exports.prepare` (its `failed` says
-// the reason's words) and `Clipboard.copy`, which says "Copied." or, refused, "The copy didn't
-// work.". A drag is the same, except that the bitmap is offered only when the render is `ready`
-// at once (a drag doesn't wait for a render) and the last step is `Clipboard.drag`. A drag that
-// couldn't start because the button was let go says "The file is ready. Drag it again." when its
-// file (over 64 MiB) was copied meanwhile, else nothing; a drag that ends says nothing.
+// bitmap; the client's own time limit ends a `pending`), and while it waits the line says
+// "Copying…" (not a warning; a Copy that doesn't wait shows nothing until its answer); then
+// `Exports.prepare` (its `failed` says the reason's words, "The copy didn't work." for a failure
+// with none) and `Clipboard.copy`, which says "Copied." only when the clipboard took it, else "The
+// copy didn't work.". A drag is the same, except that the bitmap is offered only when the render
+// is `ready` at once (a drag doesn't wait for a render) and the last step is `Clipboard.drag`. A
+// drag whose data was refused says "The copy didn't work."; one that couldn't start because the
+// button was let go says "The file is ready. Drag it again." when its file (over 64 MiB) was copied
+// meanwhile, else nothing; a drag that ends says nothing.
 //
-// One at a time: a new copy or drag replaces the one out (its answers are dropped by a serial), as
-// does one of the other CopyOut's or a Copy reference reaching the clipboard after it
-// (`Clipboard.serial`). Every answer is also dropped when the workspace isn't the one the request
-// started in, or the connection was lost meanwhile (and a request then still being placed is
-// cancelled, so it sets nothing). `busy` is true from the start to the last answer. Values read
-// out of a core answer or a row are copied before the next asynchronous step.
+// One at a time, across panels: a new Copy, drag or Copy reference, from this CopyOut or the other,
+// replaces the one out from its start. Each start takes `Clipboard.serial` (a Copy or a drag by
+// `Clipboard.cancel()`, which also drops a request still decoding); a request whose serial is no
+// longer the latest is replaced, and its later answers set nothing and say nothing (a "Copying…"
+// it said is cleared). Every answer is also dropped when the workspace isn't the one the request
+// started in, or the connection was lost meanwhile. `busy` is true from the start to the last
+// answer. Values read out of a core answer or a row are copied before the next asynchronous step.
 //
 // Copy reference needs no core call and works for an asset with nothing sealed: "Copied the
 // reference." or "Copied N references.".
@@ -45,34 +49,36 @@ QtObject {
 
     property bool _busy: false
     property int _serial: 0
-    // The request out: its workspace, whether it is a drag, its source item and drag image, the
-    // render waited for (its workspace-relative path, "" when none), the job, the bitmap file,
-    // the Exports ticket, the payload's `eager`, and the Clipboard serial it was placed under.
+    // The request out: its workspace, whether it is a drag, its drag image, the render waited for
+    // (its workspace-relative path, "" when none), whether "Copying…" was said, the job, the
+    // bitmap file, the Exports ticket, the payload's `eager`, and the Clipboard serial it holds
+    // (`_inCall` while this CopyOut itself moves that serial).
     property string _workspace
     property bool _isDrag: false
-    property var _source: null
     property string _dragImage
     property string _renderPath
+    property bool _copying: false
     property var _job: null
     property string _bitmapFile
     property int _ticket: 0
     property bool _eager: false
-    property bool _placing: false
     property int _placed: 0
+    property bool _inCall: false
     property var _call: null
 
     function copy(item) {
-        _start(item, false, null, "")
+        _start(item, false, "")
     }
 
-    function drag(item, sourceItem, dragImageFile) {
-        _start(item, true, sourceItem, dragImageFile || "")
+    function drag(item, dragImageFile) {
+        _start(item, true, dragImageFile || "")
     }
 
     function copyReference(refs) {
         const list = (refs || []).map(r => String(r)).filter(r => r !== "")
         if (list.length === 0)
             return
+        _drop()
         Clipboard.copyText(list.join("\n"))
         said(list.length === 1 ? "Copied the reference." : "Copied " + list.length + " references.", false)
     }
@@ -91,32 +97,45 @@ QtObject {
             _call.cancel()
         _call = null
         _busy = false
-        _placing = false
         _ticket = 0
         _renderPath = ""
         _job = null
-        _source = null
-        if (words !== "")
+        const cleared = _copying && words === ""
+        _copying = false
+        if (words !== "" || cleared)
             said(words, warning)
     }
 
-    // The request out is dropped: nothing more of it is said or set.
-    function _drop() {
-        if (!_busy)
-            return
+    // `Clipboard`'s serial moved by this CopyOut: what it holds now is the latest.
+    function _take(move) {
+        _inCall = true
+        move()
+        _inCall = false
+        _placed = Clipboard.serial
+    }
+
+    // The request out is replaced: nothing more of it is said or set (its answers find another
+    // serial).
+    function _replaced() {
         ++_serial
-        if (_placing)
-            Clipboard.cancel()
         _end("", false)
     }
 
-    function _start(item, isDrag, source, dragImage) {
+    // The request out is dropped, and whatever of it is still decoding.
+    function _drop() {
+        if (!_busy)
+            return
+        _take(() => Clipboard.cancel())
+        _replaced()
+    }
+
+    function _start(item, isDrag, dragImage) {
         _drop()
         const it = JSON.parse(JSON.stringify(item || {}))
         const serial = ++_serial
+        _take(() => Clipboard.cancel())
         _busy = true
         _isDrag = isDrag
-        _source = source
         _dragImage = dragImage
         _eager = false
         _bitmapFile = ""
@@ -167,7 +186,7 @@ QtObject {
             return
         }
         // The file as the thumbnail service names it: workspace-relative.
-        _renderPath = "projects/" + it.project + "/assets/" + it.asset_id + "/" + path
+        _renderPath = Exports.workspacePath(String(it.project), String(it.asset_id), path)
         _render(serial)
     }
 
@@ -176,8 +195,13 @@ QtObject {
     function _render(serial) {
         const t = Thumbs.requestLarge(_renderPath, 4096)
         const state = t ? String(t.state) : "icon"
-        if (state === "pending" && !_isDrag)
+        if (state === "pending" && !_isDrag) {
+            if (!_copying) {
+                _copying = true
+                said("Copying…", false)
+            }
             return
+        }
         _bitmapFile = state === "ready" ? String(t.url || "") : ""
         _renderPath = ""
         _prepare(serial)
@@ -192,15 +216,12 @@ QtObject {
     function _prepared(payload) {
         const p = Object.assign({}, payload, {bitmapFile: _bitmapFile})
         _eager = p.eager === true
-        _placing = false
         if (_isDrag) {
             p.dragImageFile = _dragImage
-            Clipboard.drag(p, _source)
+            _take(() => Clipboard.drag(p))
         } else {
-            Clipboard.copy(p)
+            _take(() => Clipboard.copy(p))
         }
-        _placed = Clipboard.serial
-        _placing = true
     }
 
     property Connections _thumbs: Connections {
@@ -229,20 +250,24 @@ QtObject {
     property Connections _clipboard: Connections {
         target: Clipboard
         function onCopied(ok) {
-            if (!root._placing || root._isDrag || Clipboard.serial !== root._placed || !root._here(root._serial))
+            if (root._isDrag || Clipboard.serial !== root._placed || !root._here(root._serial))
                 return
             root._end(ok ? "Copied." : "The copy didn't work.", !ok)
         }
         function onDragEnded(action) {
-            if (!root._placing || !root._isDrag || Clipboard.serial !== root._placed || !root._here(root._serial))
+            if (!root._isDrag || Clipboard.serial !== root._placed || !root._here(root._serial))
                 return
+            if (action < 0) {
+                root._end("The copy didn't work.", true)
+                return
+            }
             const notStarted = action === 0 && Clipboard.lastDragActions() === 0
             root._end(notStarted && root._eager ? "The file is ready. Drag it again." : "", false)
         }
         function onSerialChanged() {
-            // Another request reached the clipboard after this one: this one is replaced.
-            if (root._placing && Clipboard.serial !== root._placed)
-                root._end("", false)
+            // A Copy, a drag or a Copy reference began after this one, here or in the other panel.
+            if (root._busy && !root._inCall && Clipboard.serial !== root._placed)
+                root._replaced()
         }
     }
 
@@ -250,11 +275,11 @@ QtObject {
         target: root.core
         ignoreUnknownSignals: true
         function onWorkspaceChanged() {
-            if (root._workspaceId() !== root._workspace)
+            if (!root._here(root._serial))
                 root._drop()
         }
         function onConnectionChanged() {
-            if (root.core.connection !== "ready")
+            if (!root._here(root._serial))
                 root._drop()
         }
     }

@@ -21,7 +21,8 @@ TestCase {
 
     readonly property url pngUrl: Qt.resolvedUrl("../../../crates/lil-spec-tests/fixtures/sample-workspace/projects/sketchbook/assets/chr_paper_crane/v1.0.0/crane_b.png")
     readonly property string pngFile: decodeURIComponent(pngUrl.toString().replace(/^file:\/\/\//, ""))
-    readonly property string sha: "c".repeat(64)
+    // The thumbnail service's own hash of a render (any; Copy doesn't read it).
+    readonly property string thumbSha: "c".repeat(64)
     readonly property string refFormat: "application/x-lilith-ref"
     readonly property string pngFormat: "application/x-qt-windows-mime;value=\"PNG\""
     readonly property string bitmapFormat: "application/x-qt-image"
@@ -57,6 +58,13 @@ TestCase {
     SignalSpy {
         id: saidSpy
         signalName: "said"
+    }
+
+    Component {
+        id: spyComponent
+        SignalSpy {
+            signalName: "said"
+        }
     }
 
     SignalSpy {
@@ -104,6 +112,17 @@ TestCase {
         return c
     }
 
+    // Another CopyOut on the same core (the other panel's), with a spy on what it says.
+    function makeOther(core) {
+        const c = createTemporaryObject(copyOutComponent, tc, {core: core})
+        const spy = createTemporaryObject(spyComponent, tc, {target: c})
+        return {out: c, said: () => spy.signalArguments.map(a => a[0])}
+    }
+
+    function sealedFile(id, inside) {
+        return root + "/projects/p/assets/" + id + "/v1.0.0/" + inside
+    }
+
     // The sealed file `inside` of asset `id` at version 1.0.0, in the workspace: the PNG fixture,
     // or with `bytes` that many zero bytes.
     function seal(id, inside, bytes) {
@@ -112,6 +131,11 @@ TestCase {
         const file = dir + "/" + inside
         verify(bytes === undefined ? TestFiles.copy(pngFile, file) : TestFiles.writeSized(file, bytes), file)
         return file
+    }
+
+    // The hash the core records for the sealed file: its bytes' (one that isn't there: any).
+    function hashOf(id, inside) {
+        return TestFiles.sha256(sealedFile(id, inside)) || "f".repeat(64)
     }
 
     function item(id, version) {
@@ -123,14 +147,20 @@ TestCase {
         return core.calls.filter(c => c.name === name && (c.id in core._open))
     }
 
-    // The open `asset.get_version` call, answered with the file `inside` as its primary file.
-    function answerVersion(core, id, inside) {
+    // The open `asset.get_version` call, answered with the file `inside` as its primary file, its
+    // hash the file's own, or `sha256` when given.
+    function answerVersion(core, id, inside, sha256) {
         let c = null
         tryVerify(() => (c = open(core, "asset.get_version")[0] || null) !== null, 3000, "asset.get_version is asked")
         compare(c.args, {project: "p", asset_id: id, version: "1.0.0"})
+        const hash = sha256 === undefined ? hashOf(id, inside) : sha256
         core.respond(c.id, Shapes.sealedVersion("p", id, "1.0.0", [Shapes.versionFile("1.0.0", "notes.txt", "d".repeat(64), false),
-                                                                     Shapes.versionFile("1.0.0", inside, sha, true)]))
+                                                                     Shapes.versionFile("1.0.0", inside, hash, true)]))
         return c
+    }
+
+    function exported(id, inside) {
+        return exportsDir + "/" + hashOf(id, inside) + "/" + inside
     }
 
     function renderPath(id, inside) {
@@ -160,7 +190,7 @@ TestCase {
         answerVersion(core, id, inside)
         if (render) {
             tryVerify(() => largeRequests(core).length > 0, 3000, "the 4096 render is asked for")
-            const view = render === "ready" ? {state: "ready", sha256: sha, file: pngFile} : {state: "icon"}
+            const view = render === "ready" ? {state: "ready", sha256: thumbSha, file: pngFile} : {state: "icon"}
             compare(core.answerThumbs({[renderPath(id, inside)]: view}), 1)
         }
         tryVerify(() => !out.busy, 5000, "the copy is done")
@@ -181,8 +211,8 @@ TestCase {
         const out = makeCopyOut(core)
         seal("a1", data.inside)
         copyThrough(core, out, "a1", data.inside, data.render)
-        compare(said(), ["Copied."])
-        compare(saidSpy.signalArguments[0][1], false, "not a warning")
+        compare(said(), data.render !== "" ? ["Copying…", "Copied."] : ["Copied."])
+        verify(saidSpy.signalArguments.every(a => a[1] === false), "not a warning")
         compare(Clipboard.formats().slice().sort(), data.formats.slice().sort())
         verify(Clipboard.formats().indexOf("text/plain") < 0, "no text")
         if (data.render === "")
@@ -212,20 +242,35 @@ TestCase {
         const out = makeCopyOut(core)
         seal("a1", "a.png")
         copyThrough(core, out, "a1", "a.png", "ready")
-        compare(TestFiles.size(exportsDir + "/" + sha + "/a.png"), 0, "copy made no export")
+        const file = exported("a1", "a.png")
+        compare(TestFiles.size(file), 0, "copy made no export")
 
         const uri = text(Clipboard.clipboardBytes(urlFormat)).trim()
-        const exported = exportsDir + "/" + sha + "/a.png"
-        compare(TestFiles.size(exported), TestFiles.size(pngFile))
+        compare(TestFiles.size(file), TestFiles.size(pngFile))
         verify(uri.indexOf("file:///") === 0, uri)
-        compare(decodeURIComponent(uri.replace(/^file:\/\/\//, "")).toLowerCase(), exported.toLowerCase())
+        compare(decodeURIComponent(uri.replace(/^file:\/\/\//, "")).toLowerCase(), file.toLowerCase())
+        compare(TestFiles.sha256(file), TestFiles.sha256(pngFile), "the signed-off bytes")
 
-        // A second ask reuses the entry: a mark put in it (the same length) stays.
-        verify(TestFiles.writeSized(exported, TestFiles.size(pngFile)))
-        const marked = TestFiles.readBase64(exported)
-        const again = text(Clipboard.clipboardBytes(urlFormat)).trim()
-        compare(again, uri)
-        compare(TestFiles.readBase64(exported), marked, "not copied again")
+        // A second ask gives the same entry, with the same bytes.
+        compare(text(Clipboard.clipboardBytes(urlFormat)).trim(), uri)
+        compare(TestFiles.sha256(file), TestFiles.sha256(pngFile))
+    }
+
+    function test_a_file_that_isn_t_the_signed_off_one_isn_t_copied() { // spec: APP-070
+        const core = makeCore()
+        const out = makeCopyOut(core)
+        seal("a1", "a.png")
+        const before = Clipboard.serial
+        out.copy(item("a1"))
+        answerVersion(core, "a1", "a.png", "b".repeat(64))
+        tryVerify(() => largeRequests(core).length > 0, 3000)
+        core.answerThumbs({[renderPath("a1", "a.png")]: {state: "ready", sha256: thumbSha, file: pngFile}})
+        tryVerify(() => !out.busy, 5000)
+        compare(said(), ["Copying…", "This file isn't the one that was signed off, so it isn't copied."])
+        compare(saidSpy.signalArguments[1][1], true, "a warning")
+        compare(copiedSpy.count, 0, "nothing placed")
+        compare(TestFiles.list(exportsDir + "/" + "b".repeat(64)), [], "nothing left")
+        verify(Clipboard.serial === before + 1, "only the start's claim")
     }
 
     // ---- the large render ---------------------------------------------------------------------
@@ -239,13 +284,25 @@ TestCase {
         answerVersion(core, "a1", "a.jpg")
         tryVerify(() => largeRequests(core).length === 1, 3000, "the 4096 render is asked for")
         compare(largeRequests(core)[0].args.items, [{path: renderPath("a1", "a.jpg")}])
+        // From the start of the wait, the line that will say "Copied." says "Copying…", not as a
+        // warning.
+        compare(said(), ["Copying…"])
+        compare(saidSpy.signalArguments[0][1], false)
         wait(100)
         compare(copiedSpy.count, 0, "nothing placed while the render is out")
         verify(out.busy)
-        compare(core.answerThumbs({[renderPath("a1", "a.jpg")]: {state: "ready", sha256: sha, file: pngFile}}), 1)
+        compare(said(), ["Copying…"], "said once")
+        compare(core.answerThumbs({[renderPath("a1", "a.jpg")]: {state: "ready", sha256: thumbSha, file: pngFile}}), 1)
         tryVerify(() => !out.busy, 5000)
         compare(copiedSpy.count, 1)
         verify(Clipboard.formats().indexOf(bitmapFormat) >= 0, "the render is the bitmap")
+        compare(said(), ["Copying…", "Copied."])
+
+        // The render there already: no wait, and nothing shown before "Copied.".
+        saidSpy.clear()
+        out.copy(item("a1"))
+        answerVersion(core, "a1", "a.jpg")
+        tryVerify(() => !out.busy, 5000)
         compare(said(), ["Copied."])
     }
 
@@ -254,7 +311,7 @@ TestCase {
         const out = makeCopyOut(core)
         seal("a1", "a.jpg")
         copyThrough(core, out, "a1", "a.jpg", "icon")
-        compare(said(), ["Copied."])
+        compare(said(), ["Copying…", "Copied."])
         compare(Clipboard.formats().slice().sort(), [refFormat, urlFormat].sort())
     }
 
@@ -264,7 +321,7 @@ TestCase {
         const core = makeCore()
         const out = makeCopyOut(core)
         seal("a1", "a.png")
-        out.drag(item("a1"), win.contentItem, pngFile)
+        out.drag(item("a1"), pngFile)
         answerVersion(core, "a1", "a.png")
         tryVerify(() => !out.busy, 5000)
         compare(dragSpy.count, 1)
@@ -281,19 +338,19 @@ TestCase {
         const out = makeCopyOut(core)
         seal("big", "a.glb", 65 * 1024 * 1024)
         Clipboard.testButtonDown = false
-        out.drag(item("big"), win.contentItem, "")
+        out.drag(item("big"), "")
         answerVersion(core, "big", "a.glb")
         tryVerify(() => !out.busy, 10000)
         compare(dragSpy.count, 1)
         compare(dragSpy.signalArguments[0][0], 0, "no drag ran")
         compare(Clipboard.lastDragActions(), 0)
         compare(said(), ["The file is ready. Drag it again."])
-        compare(TestFiles.size(exportsDir + "/" + sha + "/a.glb"), 65 * 1024 * 1024, "copied at once")
+        compare(TestFiles.size(exported("big", "a.glb")), 65 * 1024 * 1024, "copied at once")
 
         // A small file with the button up: no drag, nothing said.
         saidSpy.clear()
         seal("a1", "a.png")
-        out.drag(item("a1"), win.contentItem, "")
+        out.drag(item("a1"), "")
         answerVersion(core, "a1", "a.png")
         tryVerify(() => !out.busy, 5000)
         compare(said(), [])
@@ -301,7 +358,7 @@ TestCase {
 
     // ---- Copy reference -----------------------------------------------------------------------
 
-    function test_copy_reference_is_text() { // spec: APP-069
+    function test_copy_reference_is_text() { // spec: APP-068
         const core = makeCore()
         const out = makeCopyOut(core)
         out.copyReference(["lil://0123456789abcdef/p/a1"])
@@ -331,6 +388,33 @@ TestCase {
         compare(said()[1], "Copy isn't available in this run.")
         compare(core.calls.length, 0)
         verify(!out.busy)
+
+        // An exports folder that can't be made (a file is in its place): the same words.
+        const blocked = TestFiles.newDir("blocked") + "/file"
+        verify(TestFiles.write(blocked, "x"))
+        Exports.dir = blocked + "/exports"
+        seal("a1", "a.glb", 10)
+        out.copy(item("a1"))
+        answerVersion(core, "a1", "a.glb")
+        tryVerify(() => !out.busy, 5000)
+        compare(said()[2], "Copy isn't available in this run.")
+        Exports.dir = exportsDir
+
+        // No hash recorded (the core's null), and a file in the cloud only (offline): their words.
+        out.copy(item("a1"))
+        answerVersion(core, "a1", "a.glb", null)
+        tryVerify(() => !out.busy, 5000)
+        compare(said()[3], "This file's hash isn't recorded, so it isn't copied.")
+        const attrib = TestFiles.env("SystemRoot") + "\\System32\\attrib.exe"
+        const native = sealedFile("a1", "a.glb").replace(/\//g, "\\")
+        compare(TestFiles.run(attrib, ["+O", native]).code, 0, "offline")
+        out.copy(item("a1"))
+        answerVersion(core, "a1", "a.glb")
+        tryVerify(() => !out.busy, 5000)
+        compare(TestFiles.run(attrib, ["-O", native]).code, 0)
+        compare(said()[4], "This file is in the cloud only. Make it available offline to copy it.")
+        compare(saidSpy.signalArguments[4][1], true, "a warning")
+        compare(copiedSpy.count, 0)
 
         // The menu: off with the reason under it, as its accessible description.
         const row = (id, approved) => Shapes.listRow(Shapes.assetSummary("p", id, {approved_version: approved}))
@@ -394,7 +478,7 @@ TestCase {
         out.copy(item("a1"))
         tryVerify(() => open(core, "asset.get_version").length === 1, 3000)
         core.respond(open(core, "asset.get_version")[0].id,
-                     Shapes.sealedVersion("p", "a1", "1.0.0", [Shapes.versionFile("1.0.0", "a.png", sha, false)]))
+                     Shapes.sealedVersion("p", "a1", "1.0.0", [Shapes.versionFile("1.0.0", "a.png", "b".repeat(64), false)]))
         compare(said()[1], "This version has no file to copy.")
 
         // A file gone from the workspace: Exports' words.
@@ -431,13 +515,15 @@ TestCase {
         answerVersion(core, "a1", "a.jpg")
         tryVerify(() => largeRequests(core).length === 1, 3000)
         const serial = Clipboard.serial
+        compare(said(), ["Copying…"])
         core.workspace = {id: "ws2", path: root}
         verify(!out.busy, "dropped with the workspace")
-        compare(core.answerThumbs({[renderPath("a1", "a.jpg")]: {state: "ready", sha256: sha, file: pngFile}}), 1)
+        compare(core.answerThumbs({[renderPath("a1", "a.jpg")]: {state: "ready", sha256: thumbSha, file: pngFile}}), 1)
         wait(200)
-        compare(Clipboard.serial, serial, "nothing placed")
+        verify(Clipboard.serial <= serial + 1, "nothing placed")
         compare(copiedSpy.count, 0)
-        compare(said(), [])
+        compare(said(), ["Copying…", ""], "the line cleared, nothing said")
+        saidSpy.clear()
 
         // The connection lost while the version is read: the answer sets nothing either.
         core.workspace = {id: "ws1", path: root}
@@ -447,7 +533,7 @@ TestCase {
         core.connection = "connecting"
         verify(!out.busy)
         core.connection = "ready"
-        core.respond(c.id, Shapes.sealedVersion("p", "a1", "1.0.0", [Shapes.versionFile("1.0.0", "a.jpg", sha, true)]))
+        core.respond(c.id, Shapes.sealedVersion("p", "a1", "1.0.0", [Shapes.versionFile("1.0.0", "a.jpg", hashOf("a1", "a.jpg"), true)]))
         wait(200)
         compare(largeRequests(core).length, 1, "nothing more asked")
         compare(said(), [])
@@ -461,8 +547,108 @@ TestCase {
         copyThrough(core, out, "a1", "a.png", "icon")
         compare(copiedSpy.count, 1)
         compare(copiedSpy.signalArguments[0][0], false, "refused")
+        compare(said(), ["Copying…", "The copy didn't work."])
+        compare(saidSpy.signalArguments[1][1], true)
+        compare(Clipboard.formats(), before, "nothing built")
+
+        // A drag of the same: refused with an answer of its own, never "Drag it again".
+        saidSpy.clear()
+        out.drag(item("a1"), "")
+        answerVersion(core, "a1", "a.png")
+        tryVerify(() => !out.busy, 5000)
+        compare(dragSpy.count, 1)
+        compare(dragSpy.signalArguments[0][0], -1, "refused")
         compare(said(), ["The copy didn't work."])
         compare(saidSpy.signalArguments[0][1], true)
-        compare(Clipboard.formats(), before, "nothing built")
+    }
+
+    // ---- one at a time, across panels ---------------------------------------------------------
+
+    function test_a_newer_copy_from_the_other_panel_replaces_an_older_one() { // spec: APP-068
+        const core = makeCore()
+        const out = makeCopyOut(core)
+        const other = makeOther(core)
+        seal("a1", "a.jpg")
+        seal("a2", "a.glb", 10)
+        out.copy(item("a1"))
+        answerVersion(core, "a1", "a.jpg")
+        tryVerify(() => largeRequests(core).length === 1, 3000)
+        other.out.copy(item("a2"))
+        verify(!out.busy, "the older one is replaced from the newer one's start")
+        answerVersion(core, "a2", "a.glb")
+        tryVerify(() => !other.out.busy, 5000)
+        compare(other.said(), ["Copied."])
+        const holds = () => JSON.parse(text(Clipboard.clipboardBytes(refFormat))).refs[0].ref
+        verify(holds().indexOf("/p/a2@") > 0, "the newer one's")
+        // The older one's render comes: it sets nothing and says nothing.
+        compare(core.answerThumbs({[renderPath("a1", "a.jpg")]: {state: "ready", sha256: thumbSha, file: pngFile}}), 1)
+        wait(300)
+        verify(holds().indexOf("/p/a2@") > 0, "still the newer one's")
+        compare(copiedSpy.count, 1)
+        compare(said(), ["Copying…", ""], "its line cleared, nothing said")
+    }
+
+    function test_copy_reference_during_a_copy_s_wait_ends_the_copy() { // spec: APP-068
+        const core = makeCore()
+        const out = makeCopyOut(core)
+        const other = makeOther(core)
+        seal("a1", "a.jpg")
+        out.copy(item("a1"))
+        answerVersion(core, "a1", "a.jpg")
+        tryVerify(() => largeRequests(core).length === 1, 3000)
+        other.out.copyReference(["lil://0123456789abcdef/p/a9"])
+        verify(!out.busy)
+        compare(core.answerThumbs({[renderPath("a1", "a.jpg")]: {state: "ready", sha256: thumbSha, file: pngFile}}), 1)
+        wait(300)
+        compare(Clipboard.formats(), ["text/plain"], "the text stays")
+        compare(text(Clipboard.clipboardBytes("text/plain")), "lil://0123456789abcdef/p/a9")
+        verify(said().indexOf("Copied.") < 0, "\"Copied.\" is never said")
+        compare(copiedSpy.count, 0)
+
+        // The same from this panel's own Copy reference.
+        saidSpy.clear()
+        Thumbs.forget(renderPath("a1", "a.jpg"))
+        out.copy(item("a1"))
+        answerVersion(core, "a1", "a.jpg")
+        tryVerify(() => largeRequests(core).length === 2, 3000)
+        compare(said(), ["Copying…"])
+        out.copyReference(["lil://0123456789abcdef/p/a8"])
+        compare(said(), ["Copying…", "", "Copied the reference."])
+        compare(core.answerThumbs({[renderPath("a1", "a.jpg")]: {state: "ready", sha256: thumbSha, file: pngFile}}), 1)
+        wait(300)
+        compare(text(Clipboard.clipboardBytes("text/plain")), "lil://0123456789abcdef/p/a8")
+        compare(said(), ["Copying…", "", "Copied the reference."])
+    }
+
+    function test_a_drag_during_a_copy_s_wait_ends_the_copy() { // spec: APP-068
+        const core = makeCore()
+        const out = makeCopyOut(core)
+        const other = makeOther(core)
+        seal("a1", "a.jpg")
+        seal("a2", "a.png")
+        out.copy(item("a1"))
+        answerVersion(core, "a1", "a.jpg")
+        tryVerify(() => largeRequests(core).length === 1, 3000)
+        other.out.drag(item("a2"), "")
+        verify(!out.busy, "the drag ends the Copy")
+        answerVersion(core, "a2", "a.png")
+        tryVerify(() => !other.out.busy, 5000)
+        compare(dragSpy.count, 1)
+        compare(core.answerThumbs({[renderPath("a1", "a.jpg")]: {state: "ready", sha256: thumbSha, file: pngFile}}), 1)
+        wait(300)
+        compare(copiedSpy.count, 0, "the Copy placed nothing")
+        verify(said().indexOf("Copied.") < 0)
+    }
+
+    function test_a_newer_request_drops_a_decode_still_out() { // spec: APP-068
+        const payload = (ref, bitmap) => ({refJson: ref, token: "", name: "a.png", eager: false,
+                                           offers: {refJson: true, png: false, bitmap: !!bitmap, url: false},
+                                           bitmapFile: bitmap || ""})
+        Clipboard.copy(payload("one", pngFile))
+        Clipboard.copy(payload("two", ""))
+        tryVerify(() => copiedSpy.count > 0, 3000)
+        wait(300)
+        compare(copiedSpy.count, 1, "the older decode answers nothing")
+        compare(text(Clipboard.clipboardBytes(refFormat)), "two")
     }
 }

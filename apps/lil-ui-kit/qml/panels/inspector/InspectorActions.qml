@@ -6,7 +6,7 @@
 //     for a copy or a shared identity; a manifest that needs repair by hand has no button;
 //   - the trust block, when files are untrusted: how many, the first three, "Mark as trusted"
 //     (`app/asset.trust`, which marks them all);
-//   - one row of buttons: "Copy" and "Copy reference" (APP-068, APP-069: the approved version's
+//   - one row of buttons: "Copy" and "Copy reference" (APP-068: the approved version's
 //     file, and the asset's ref as text, through CopyOut; they write nothing, so they aren't sent
 //     through `run` and the busy and confirmation states don't turn them off: Copy is on while an
 //     asset with an approved version is held, the core is ready and no copy is out, and says why
