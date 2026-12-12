@@ -1439,8 +1439,14 @@ mod tests {
             fake
         }
 
+        /// The next request, which must be `method`; fails the test when none comes within
+        /// [`PROMPT`] (a call that should have gone out was refused).
         async fn request(&mut self, method: &str) -> Value {
-            let line = self.lines.next_line().await.unwrap().expect("a request");
+            let line = tokio::time::timeout(PROMPT, self.lines.next_line())
+                .await
+                .unwrap_or_else(|_| panic!("no {method} reached the core within {PROMPT:?}"))
+                .unwrap()
+                .expect("a request");
             let request: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(request["method"], method, "{request}");
             request

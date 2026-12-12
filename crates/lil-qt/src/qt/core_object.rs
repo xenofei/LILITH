@@ -26,6 +26,9 @@
 //!   on its confirmation is never sent again: the confirmation stays answerable (the
 //!   Confirmations panel, a notification), and approving it runs nothing; a cancel just after
 //!   an approval can come after the resend reached the core, which then runs the call once.
+//!   A `call` or `appCall` is bound to the workspace `workspace` shows when it is made, and is
+//!   sent only to that workspace: `setWorkspace`'s answer can come before `workspace` shows the
+//!   new one, and a call made in between fails `core.unreachable` with nothing sent.
 //!   QML makes calls through `CoreCall.js`. When a call's owner is destroyed, CoreCall drops its
 //!   callbacks; a call waiting on its confirmation is then detached, not cancelled (APP-029):
 //!   Core keeps the request, an approval still resends it once, and its outcome, signalled to

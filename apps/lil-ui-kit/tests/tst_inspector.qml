@@ -28,7 +28,7 @@ TestCase {
         id: fakeComponent
         FakeCore {
             project: "sketchbook"
-            workspace: ({id: "ws1", path: "D:/art/harbor"})
+            workspace: ({id: "0123456789abcdef", path: "D:/art/harbor"})
         }
     }
 
@@ -1331,6 +1331,56 @@ TestCase {
         verify(!find(info(panel), "ratingStars").enabled)
         answer(core, get, Shapes.tool(dockResult()))
         tryVerify(() => panel.canWrite, 2000, "writes once it lands")
+    }
+
+    // An asset of a workspace other than the one shown isn't shown, read or written: after a switch
+    // the panel shows nothing selected; back on that workspace, or with an asset of the new one
+    // selected, it shows the asset again, read anew before writes are on.
+    function test_an_asset_of_another_workspace_is_not_shown() { // spec: APP-145, ARCH-030
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        verify(panel.canWrite)
+        const stars = find(info(panel), "ratingStars")
+        const gets = () => core.calls.filter(c => c.name === "asset.get").length
+        const marks = () => core.calls.filter(c => c.name === "asset.mark").length
+        const read = gets()
+        const other = {id: "fedcba9876543210", path: "D:/art/other"}
+        core.applyState({connection: "ready", workspace: other})
+        compare(panel.mode, "none")
+        compare(panel.assetRef, "")
+        compare(panel.detail.assetRef, "", "AssetDetail is handed no ref")
+        verify(find(panel, "nothingSelected").visible, "the nothing-selected line shows")
+        verify(!panel.assetView.visible, "the asset view doesn't")
+        compare(panel.canWrite, false)
+        compare(panel.edit("rating", {rating: 4}), false, "an edit sends nothing")
+        stars.rate(5)
+        wait(300)
+        compare(marks(), 0, "the stars send nothing")
+        compare(gets(), read, "nothing is read for the old ref")
+
+        // Back on its workspace: shown again, read anew.
+        core.applyState({connection: "ready", workspace: {id: "0123456789abcdef", path: "D:/art/harbor"}})
+        compare(panel.mode, "asset")
+        compare(panel.assetRef, ref("img_dock"))
+        const get = nextCall(core, "asset.get")
+        compare(get.args.asset_id, "img_dock")
+        compare(panel.canWrite, false, "no write before the new read lands")
+        answer(core, get, Shapes.tool(dockResult()))
+        tryVerify(() => panel.canWrite, 2000, "writes once it lands")
+
+        // Away again, and an asset of the workspace shown is selected: it shows.
+        core.applyState({connection: "ready", workspace: other})
+        compare(panel.mode, "none")
+        const there = "lil://fedcba9876543210/sketchbook/img_pier"
+        select(panel, [Shapes.listRow(summary("img_pier", {ref: there}))])
+        compare(panel.mode, "asset")
+        compare(panel.assetRef, there)
+        const pier = nextCall(core, "asset.get")
+        compare(pier.args.asset_id, "img_pier")
+        answer(core, pier, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_pier", {ref: there})))
+        tryVerify(() => panel.canWrite, 2000, "writes once it lands")
+        compare(marks(), 0)
     }
 
     function test_arrow_keys_on_mixed_ratings() { // spec: APP-143, APP-145

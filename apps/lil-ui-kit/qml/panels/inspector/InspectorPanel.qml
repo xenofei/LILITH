@@ -11,6 +11,9 @@
 //     actions area below, all on one AssetDetail whose `assetRef` is that ref;
 //   - several selected in the grid: SeveralSelected, from `Selection.rows`;
 //   - nothing: one plain line.
+// An asset whose ref is of a workspace other than the one `core.workspace` shows (the one a switch
+// left) is shown as nothing: AssetDetail gets no ref and no call goes to it. It shows again when
+// that workspace does, or when the selection names an asset of the workspace shown.
 //
 // Reads: nothing is read, and no `asset:` topic is followed, before the panel is shown (`shown`,
 // P4c-R18), and the several view's values aren't worked out before then either. AssetDetail is
@@ -200,8 +203,14 @@ FocusScope {
     // The header's words ({name, ref, type, status, path, mediaKind}), kept while the asset is gone.
     readonly property var headerWords: _header
 
-    property string _mode: "none"
-    property string _assetRef
+    // What the selection names ("none", "asset", "several" or "inbox"), and the asset it names.
+    property string _chosenMode: "none"
+    property string _chosenRef
+    // `_chosenRef` when it is of the workspace `core.workspace` shows (or that isn't known), else "":
+    // the ref AssetDetail reads and the panel's calls go to. An asset of another workspace (the one
+    // the panel left) shows as nothing selected.
+    readonly property string _assetRef: _inWorkspace(_chosenRef) ? _chosenRef : ""
+    readonly property string _mode: _chosenMode === "asset" && _assetRef === "" ? "none" : _chosenMode
     property var _inboxRow: null
     property string _scope: "grid"
     property int _refsCount: 0
@@ -459,7 +468,7 @@ FocusScope {
             _refsCount = 0
         }
         const refsKey = s && s.refs ? Array.from(s.refs).join("\n") : ""
-        if (refsKey !== _refsKey || mode !== _mode || (mode === "asset" && keyOf(ref) !== keyOf(_assetRef))
+        if (refsKey !== _refsKey || mode !== _chosenMode || (mode === "asset" && keyOf(ref) !== keyOf(_chosenRef))
                 || (mode === "inbox" && (!_inboxRow || !inbox || _inboxRow.ref !== inbox.ref))) {
             _refsKey = refsKey
             _gen += 1
@@ -475,7 +484,7 @@ FocusScope {
     function _show(mode, ref, inbox) {
         const hadFocus = root.activeFocus
         const before = _mode
-        const newAsset = mode === "asset" && keyOf(ref) !== keyOf(_assetRef)
+        const newAsset = mode === "asset" && keyOf(ref) !== keyOf(_chosenRef)
         if (newAsset) {
             // The old asset's rows go with the new ref: a link of theirs holding the keyboard (the
             // panel's own link, or any on the Links tab) hands it to the tab row first.
@@ -491,7 +500,7 @@ FocusScope {
         if (newAsset || mode !== before)
             _linkFocus = false
         if (mode === "asset") {
-            _assetRef = ref
+            _chosenRef = ref
             _assetMade = true
         } else if (mode === "several") {
             _severalMade = true
@@ -499,9 +508,9 @@ FocusScope {
             _inboxMade = true
         }
         _inboxRow = inbox
-        _mode = mode
+        _chosenMode = mode
         // A view that went away held the keyboard: it stays in the panel, on the view shown now.
-        if (hadFocus && mode !== before)
+        if (hadFocus && _mode !== before)
             Qt.callLater(root._focusView)
     }
 
@@ -658,6 +667,14 @@ FocusScope {
     // The id of the workspace open now, or "".
     function _workspaceId() {
         return core && core.workspace ? String(core.workspace.id || "") : ""
+    }
+
+    // Whether `ref` is of the workspace open now: true when that isn't known or `ref` names none
+    // (Review's test of a ref, ReviewPanel._inWorkspace).
+    function _inWorkspace(ref) {
+        const id = _workspaceId()
+        const m = /^lil:\/\/([^\/@#]+)\//.exec(String(ref || ""))
+        return id === "" || !m || m[1] === id
     }
 
     // True while `job` may send: the connection is ready, on the job's workspace and session.

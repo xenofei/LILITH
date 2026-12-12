@@ -24,7 +24,7 @@ TestCase {
         id: fakeComponent
         FakeCore {
             project: "sketchbook"
-            workspace: ({id: "ws1", path: "D:/art/harbor"})
+            workspace: ({id: "0123456789abcdef", path: "D:/art/harbor"})
         }
     }
 
@@ -400,7 +400,7 @@ TestCase {
         verify(tab.restoreButton.requiresCore)
         verify(String(tab.restoreButton.Accessible.description) !== "", "it says why")
         verify(tab.compareButton.enabled, "Compare isn't a write")
-        core.applyState({connection: "ready", workspace: {id: "ws1", path: "D:/art/harbor"}})
+        core.applyState({connection: "ready", workspace: {id: "0123456789abcdef", path: "D:/art/harbor"}})
     }
 
     function test_compare_with_opens_compare() { // spec: APP-113, APP-141

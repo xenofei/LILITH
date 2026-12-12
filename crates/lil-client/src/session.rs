@@ -1284,10 +1284,16 @@ mod tests {
                 .await;
         }
 
-        /// Answers the next request, which must be `method`, with `result`.
+        /// Answers the next request, which must be `method`, with `result`; fails the test when
+        /// none comes within [`PROMPT`] (a call that should have gone out was refused).
         async fn answer<T: serde::Serialize>(&mut self, method: &str, result: T) {
-            let request = self.request(method).await;
-            self.reply(&request, &Outcome::Ok(result)).await;
+            let answered = async {
+                let request = self.request(method).await;
+                self.reply(&request, &Outcome::Ok(result)).await;
+            };
+            tokio::time::timeout(PROMPT, answered)
+                .await
+                .unwrap_or_else(|_| panic!("no {method} reached the core within {PROMPT:?}"));
         }
 
         /// Whether the session sends nothing for `within` (a failure only shows as a request).
