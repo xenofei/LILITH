@@ -404,6 +404,55 @@ TestCase {
         compare(survey.list.Accessible.name, "Survey of round 2", "the same round")
     }
 
+    // ---- an empty Survey ----------------------------------------------------------------------
+
+    // Round 2 with four takes, each with a QA check; `flags` by take.
+    function qaRounds(id, flags) {
+        const files = []
+        const qa = {}
+        for (let t = 1; t <= 4; ++t) {
+            const f = {take: t, primary: true}
+            if (flags && flags[t])
+                f.flag = flags[t]
+            files.push(Shapes.runFile(r2, "t" + t + ".png", f))
+            qa["t" + t + ".png"] = {size: "pass"}
+        }
+        return detailOf(id, [closedRun(), Shapes.candidateRun(r2, "open", "2026-11-20T09:00:00Z", files, {qa: qa}),
+                             takesRun(r3, "2026-12-01T09:00:00Z", 2)])
+    }
+
+    function test_an_empty_survey_marks_nothing() { // spec: APP-142, APP-143
+        const core = makeCore()
+        const panel = makePanel(core)
+        const survey = surveyOn(core, panel, "img_dock", qaRounds("img_dock"))
+        const qaLine = find(panel, "currentQaLine")
+        tryCompare(qaLine, "text", "Round 2, take 1 · QA size: pass")
+        // Every take rejected from outside: no cell is left.
+        snapshot(core, "img_dock", qaRounds("img_dock", {1: "reject", 2: "reject", 3: "reject", 4: "reject"}))
+        tryCompare(survey.list, "count", 0)
+        compare(survey.activeIndex, -1)
+        verify(survey.list.activeFocus, "Survey keeps the keyboard")
+        verify(panel.grid.currentTake > 0, "the Grid still has a current take, shown nowhere")
+        compare(qaLine.text, "", "no QA line for a take shown nowhere")
+        const keys = [[Qt.Key_P, 0], [Qt.Key_X, 0], [Qt.Key_U, 0], [Qt.Key_0, 0], [Qt.Key_3, 0],
+                      [Qt.Key_P, Qt.ShiftModifier], [Qt.Key_X, Qt.ShiftModifier]]
+        for (const [key, mods] of keys)
+            keyClick(key, mods)
+        wait(50)
+        compare(markArgs(core).length, 0, "no take key marks a take shown nowhere")
+        compare(panel.message.text, "", "and nothing is said")
+        // The labels act on the asset, as everywhere.
+        keyClick(Qt.Key_6)
+        compare(markArgs(core).pop(), {project: "p", asset_id: "img_dock", label: "red"})
+        answerMarks(core)
+        // In the Grid, the keys act on its current take again.
+        keyClick(Qt.Key_G)
+        tryVerify(() => panel.grid.visible && panel.grid.activeFocus, 2000)
+        const at = [panel.grid.currentRunId, panel.grid.currentTake]
+        keyClick(Qt.Key_U)
+        compare(markArgs(core).pop(), {project: "p", asset_id: "img_dock", run_id: at[0], take: at[1], flag: null, review_view: "grid"})
+    }
+
     // ---- the keyboard goes to the view shown --------------------------------------------------
 
     function test_the_keyboard_goes_to_the_view_shown() { // spec: APP-143, APP-156

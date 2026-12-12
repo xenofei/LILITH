@@ -509,9 +509,12 @@ TestCase {
         tryVerify(() => !!panel.compare)
         compare(shown(panel.compare.shownB), [r2, 1], "from the last take, B wraps to the first")
         // One take in all.
-        showAsset(core, panel, "img_one", detailOf("img_one", [closedRun(), takesRun(r2, "2026-11-20T09:00:00Z", 1)]), "compare")
+        showAsset(core, panel, "img_one", detailOf("img_one", [closedRun(), takesRun(r2, "2026-11-20T09:00:00Z", 1, {}, {},
+                                                                                      {qa: {"t1.png": {size: "pass"}}})]), "compare")
         tryVerify(() => !!panel.compare)
         const cmp = panel.compare
+        tryVerify(() => cmp.zoomA.activeFocus, 2000)
+        tryCompare(find(panel, "currentQaLine"), "text", "Round 2, take 1 · QA size: pass")
         compare(shown(cmp.shownA), [r2, 1])
         compare(cmp.shownB, null)
         compare(cmp.zoomB.path, "")
@@ -522,6 +525,24 @@ TestCase {
         verify(!find(cmp, "compareSwap").enabled, "Swap is off")
         cmp.next(1)
         compare(cmp.shownB, null)
+        // The empty side made active (its picture took the keyboard): no take key marks A's take,
+        // which isn't the active one; no QA line.
+        cmp.zoomB.forceActiveFocus(Qt.TabFocusReason)
+        compare(cmp.activeSide, "b")
+        compare(cmp.activeTake, null)
+        const before = markArgs(core).length
+        for (const [key, mods] of [[Qt.Key_P, 0], [Qt.Key_X, 0], [Qt.Key_U, 0], [Qt.Key_0, 0], [Qt.Key_3, 0],
+                                   [Qt.Key_P, Qt.ShiftModifier], [Qt.Key_X, Qt.ShiftModifier]])
+            keyClick(key, mods)
+        wait(50)
+        compare(markArgs(core).length, before, "nothing marked while the active side shows no take")
+        compare(find(panel, "currentQaLine").text, "", "no QA line while the active side shows no take")
+        // A active again: the keys act on its take.
+        cmp.zoomA.forceActiveFocus(Qt.TabFocusReason)
+        compare(cmp.activeSide, "a")
+        compare(cmp.activeTake, {run_id: r2, take: 1})
+        keyClick(Qt.Key_P)
+        compare(markArgs(core).pop(), {project: "p", asset_id: "img_one", run_id: r2, take: 1, flag: "pick", review_view: "compare"})
     }
 
     // ---- the active side and the keys ---------------------------------------------------------

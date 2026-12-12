@@ -62,8 +62,9 @@
 // in a ZoomView at fit (no filmstrip, no line); it goes on release or when the keyboard leaves
 // (ScopeKeys' `released`); the grid keeps the keyboard and the current take. In Loupe, or with no
 // take, it does nothing. A and Shift+A (notes) are for Task 24. With no asset, a gone asset,
-// no open round or no current take, the take keys send nothing; while a sign-off is out they send
-// nothing and the line says so.
+// no open round or no current take, the take keys send nothing; nor, silently, while the view shown
+// shows no active take (Survey with no cell left, Compare whose active side shows no take); while a
+// sign-off is out they send nothing and the line says so.
 //
 // The queue: the marks go out one at a time, in the order pressed; a key pressed while one is out
 // waits behind it; nothing is dropped or sent twice, and each carries its own asset. What waits is
@@ -114,8 +115,9 @@
 // the grid takes it; when no open round is left (the grid hidden), the keyboard stays in the panel
 // (its focus scope), so its keys keep working.
 //
-// While the grid, the Loupe, Compare (of takes, never in versions mode) or Survey has the keyboard,
-// the current take's QA checks show in one line above
+// While the grid, the Loupe, Compare (of takes, never in versions mode, with a take on its active
+// side) or Survey (with an active cell) has the keyboard, the current take's QA checks show in one
+// line above
 // the message line ("Round 2, take 3 · QA seams: fail; size: pass"), elided, the whole text its accessible
 // description.
 //
@@ -443,10 +445,22 @@ ScopeKeys {
         return s.project && s.asset_id ? {project: String(s.project), asset_id: String(s.asset_id)} : null
     }
 
+    // A take key acts only on a take the view shows as active: Survey with no cell left, or Compare
+    // whose active side shows no take, has none (the grid's current take is then shown nowhere, or
+    // on the side that isn't active).
+    function _viewShowsActiveTake() {
+        if (shownView === "survey")
+            return !!survey && survey.activeIndex >= 0
+        if (shownView === "compare")
+            return !!compare && !!compare.activeTake
+        return true
+    }
+
     // The current take's {project, asset_id, run_id, take}, or null when the take keys send nothing.
     function _take() {
         const a = _asset()
-        if (!a || versionsMode || grid.rounds.length === 0 || grid.currentTake <= 0 || grid.currentRunId === "")
+        if (!a || versionsMode || !_viewShowsActiveTake() || grid.rounds.length === 0 || grid.currentTake <= 0
+                || grid.currentRunId === "")
             return null
         if (_signoffOut) {
             _say("A sign-off is out: the takes can't change until it is answered.")
@@ -1089,8 +1103,8 @@ ScopeKeys {
             Layout.fillWidth: true
             visible: text !== ""
             text: ((root.grid.activeFocus && root.grid.visible) || (!!root.loupe && root.loupe.activeFocus && root.hasOpenRound)
-                   || (!!root.compare && root.compare.activeFocus && !root.versionsMode)
-                   || (!!root.survey && root.survey.activeFocus))
+                   || (!!root.compare && root.compare.activeFocus && !!root.compare.activeTake)
+                   || (!!root.survey && root.survey.activeFocus && root.survey.activeIndex >= 0))
                   && root.grid.currentQaText !== ""
                   ? "Round " + root.grid.currentRound + ", take " + root.grid.currentTake + " · QA " + root.grid.currentQaText
                   : ""

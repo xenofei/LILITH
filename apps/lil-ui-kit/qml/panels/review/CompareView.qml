@@ -28,7 +28,7 @@
 // stays the same side, so its new take becomes the Grid's current take.
 //
 // For the notes (Task 24): `zoomA`, `zoomB` (objectNames `comparePictureA`, `comparePictureB`),
-// `activeSide` ("a" or "b"), `shownA`, `shownB` ({run_id, take}, {version} or null).
+// `activeSide` ("a" or "b"), `shownA`, `shownB` ({run_id, take}, {version} or null), `activeTake`.
 import QtQuick
 import QtQuick.Layouts
 import Lilith.Core
@@ -72,6 +72,10 @@ FocusScope {
     readonly property var infoA: { _rev; return _info(shownA) }
     readonly property var infoB: { _rev; return _info(shownB) }
     readonly property ZoomView activeZoom: activeSide === "b" ? zoomB : zoomA
+    // The active side's take ({run_id, take}), or null: in versions mode, or while the active side
+    // shows no take (B made active while it says "There is no other take to compare."). The panel's
+    // take keys act only on this take.
+    readonly property var activeTake: versionsMode ? null : activeSide === "b" ? shownB : shownA
     readonly property bool _canStep: { _rev; return versionsMode ? _versionStep(1) !== null : _takeStep(1) !== null }
 
     objectName: "compareView"
