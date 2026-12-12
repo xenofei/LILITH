@@ -48,7 +48,7 @@ pub const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub const EAGER_BYTES: u64 = 64 * 1024 * 1024;
 /// The most a `text/uri-list` read at start may hold.
 pub const MAX_URI_LIST: usize = 1024 * 1024;
-/// The temporary copies' suffix (`.<name>.<n>.lil-tmp` in the entry's folder).
+/// The temporary copies' suffix (`.<process id>.<n>.lil-tmp` in the entry's folder).
 const TMP_SUFFIX: &str = ".lil-tmp";
 /// The temporary copy's sharing while it is written: `FILE_SHARE_READ | FILE_SHARE_DELETE`, so no
 /// other program writes to it, and it can still be renamed into place.
@@ -285,6 +285,10 @@ pub fn export_path(root: &Path, sha256: &str, name: &str) -> io::Result<PathBuf>
 
 /// Whether a file of `len` bytes is copied at once, off the GUI thread.
 pub fn eager(len: u64) -> bool {
+    #[cfg(test)]
+    if let Some(limit) = TEST_EAGER.get() {
+        return len > limit;
+    }
     len > EAGER_BYTES
 }
 
@@ -321,13 +325,27 @@ fn stamp_of(path: &Path) -> Option<Stamp> {
 /// entry's folder (unlocked) and renamed into place while its handle is still open, replacing the
 /// entry; the stamp is the handle's, and the copy isn't read-only. A rename that fails while an
 /// entry that hashes right is there (another export of the same file won the race) answers that
-/// entry. The path is in use for the rest of the run.
+/// entry. An entry that is read-only is replaced like one with more than one name. The path is in
+/// use for the rest of the run.
 pub fn materialize(
     src: &Path,
     workspace: &Path,
     root: &Path,
     sha256: &str,
     name: &str,
+) -> Result<PathBuf, Failure> {
+    materialize_with(src, workspace, root, sha256, name, false)
+}
+
+/// [`materialize`]; with `only_known`, an entry not known unchanged is never hashed or copied:
+/// that answers `WouldBlock` (a file over the eager limit, asked for on the asking thread).
+fn materialize_with(
+    src: &Path,
+    workspace: &Path,
+    root: &Path,
+    sha256: &str,
+    name: &str,
+    only_known: bool,
 ) -> Result<PathBuf, Failure> {
     let dest = export_path(root, sha256, name).map_err(Failure::Other)?;
     let in_workspace = || Failure::Other(invalid("the exports folder is inside the workspace"));
@@ -344,30 +362,34 @@ pub fn materialize(
         return Err(in_workspace());
     }
     let started = Instant::now();
-    let shared = lil_platform::fs::links(&dest).is_ok_and(|n| n > 1);
-    if shared {
-        // Only this name goes: the file's other names (a sealed file's) are left as they are.
-        let _ = std::fs::remove_file(&dest);
-    }
+    // Never reused: an entry with more than one name, or one marked read-only.
+    let stale = lil_platform::fs::links(&dest).is_ok_and(|n| n > 1)
+        || std::fs::symlink_metadata(&dest).is_ok_and(|m| m.permissions().readonly());
     let known = {
         let now = stamp_of(&dest);
         cache()
             .stamps
             .get(&dest)
             .copied()
-            .filter(|s| now == Some(*s))
+            .filter(|s| !stale && now == Some(*s))
     };
-    let (bytes, reused) = if let Some((len, _)) = known.filter(|_| !shared) {
+    if only_known && known.is_none() {
+        return Err(Failure::Other(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "a file over the eager limit is copied only by Copy",
+        )));
+    }
+    if stale {
+        // Only this name goes: the file's other names (a sealed file's) are left as they are.
+        let _ = std::fs::remove_file(&dest);
+    }
+    let (bytes, reused) = if let Some((len, _)) = known {
         (len, true)
     } else if let Some(stamp) = hashed_entry(&dest, sha256) {
         cache().stamps.insert(dest.clone(), stamp);
         (stamp.0, true)
     } else {
-        let tmp = folder.join(format!(
-            ".{name}.{}{TMP_SUFFIX}",
-            SERIAL.fetch_add(1, Ordering::Relaxed)
-        ));
-        let (out, len) = copy_checked(src, &tmp, sha256)?;
+        let (out, tmp, len) = copy_checked(src, folder, sha256)?;
         // Renamed while its handle is open (no other program can write to it), and stamped from
         // that handle.
         let placed = (|| {
@@ -454,37 +476,81 @@ fn hash_through(
     Ok((hex, len))
 }
 
-/// Copies `src` into the new file `tmp` through one handle of `src` ([`open_checked`]), hashing
-/// as it goes, and gives `tmp`'s handle, still open (no other program may write to it while it
-/// is, [`SHARE_READ_DELETE`]), and the length. Bytes that don't hash to `sha256` are `Changed`; on
-/// any failure `tmp` is removed.
-fn copy_checked(src: &Path, tmp: &Path, sha256: &str) -> Result<(File, u64), Failure> {
-    use std::os::windows::fs::OpenOptionsExt;
+/// Copies `src` into a new temporary file in `folder` ([`create_temporary`]) through one handle of
+/// `src` ([`open_checked`]), hashing as it goes, and gives the temporary file's handle, still open
+/// (no other program may write to it while it is, [`SHARE_READ_DELETE`]), its path and the length.
+/// Bytes that don't hash to `sha256` are `Changed`; a copy under way when the app closes stops
+/// (`Interrupted`); on any failure the temporary file is removed.
+fn copy_checked(src: &Path, folder: &Path, sha256: &str) -> Result<(File, PathBuf, u64), Failure> {
     let mut file = open_checked(src)?;
-    let mut out = File::options()
-        .write(true)
-        .create_new(true)
-        .share_mode(SHARE_READ_DELETE)
-        .open(tmp)
-        .map_err(Failure::Other)?;
+    let (tmp, mut out) = create_temporary(folder).map_err(Failure::Other)?;
     #[cfg(test)]
     let mut first = true;
     let streamed = hash_through(&mut file, |piece| {
+        if closing() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         out.write_all(piece)?;
         #[cfg(test)]
         if std::mem::take(&mut first) {
-            paused(tmp);
+            paused(src, &tmp);
         }
         Ok(())
     });
     let failure = match streamed {
-        Ok((hash, len)) if hash == sha256 => return Ok((out, len)),
+        Ok((hash, len)) if hash == sha256 => return Ok((out, tmp, len)),
         Ok(_) => Failure::Why(WhyNot::Changed),
         Err(e) => Failure::Other(e),
     };
     drop(out);
-    let _ = std::fs::remove_file(tmp);
+    let _ = std::fs::remove_file(&tmp);
     Err(failure)
+}
+
+/// A new temporary file in `folder`, `.<process id>.<n>.lil-tmp` (never the file's name, so any
+/// name fits, and never a name an earlier run left), opened for writing with
+/// [`SHARE_READ_DELETE`]. A name that is taken all the same moves on to the next number, at most
+/// eight times in all.
+fn create_temporary(folder: &Path) -> io::Result<(PathBuf, File)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut tries = 1;
+    loop {
+        let tmp = folder.join(format!(
+            ".{}.{}{TMP_SUFFIX}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        match File::options()
+            .write(true)
+            .create_new(true)
+            .share_mode(SHARE_READ_DELETE)
+            .open(&tmp)
+        {
+            Ok(out) => return Ok((tmp, out)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 8 => tries += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Whether the app is closing, so a copy under way stops ([`crate::csv::WRITES`]).
+fn closing() -> bool {
+    #[cfg(test)]
+    if TEST_CLOSING.get() {
+        return true;
+    }
+    crate::csv::WRITES.closing()
+}
+
+/// The folder of `src` lies in `workspace` by the disk's own account (each link on the way
+/// followed, as [`compare_key`] does; the file itself is never opened), else `Changed`.
+fn inside_workspace(src: &Path, workspace: &Path) -> Result<(), WhyNot> {
+    let folder = src.parent().unwrap_or(src);
+    if compare_key(folder).starts_with(&compare_key(workspace)) {
+        Ok(())
+    } else {
+        Err(WhyNot::Changed)
+    }
 }
 
 /// The whole file, read once through [`open_checked`] and hashed; its bytes when `keep` (else
@@ -506,7 +572,8 @@ fn read_checked(src: &Path, sha256: &str, keep: bool) -> Result<Vec<u8>, Failure
     }
 }
 
-/// `.<name>.<n>.lil-tmp`: the shape of [`materialize`]'s temporary names.
+/// `.<process id>.<n>.lil-tmp`, the shape of [`create_temporary`]'s names, or `.<name>.<n>.lil-tmp`,
+/// the shape earlier builds gave them (a leftover is still removed after its day).
 fn temporary_shaped(file: &str) -> bool {
     let Some(inner) = file
         .strip_prefix('.')
@@ -701,9 +768,23 @@ impl Failure {
 /// Prepares `job` (off the GUI thread): the exports folder (made when it isn't there), the
 /// source's place and attributes, its length, its hash (every file up to 64 MiB; the exact bytes
 /// are kept when offered, never for a file over 64 MiB, which is offered as a file), and the copy
-/// at once when [`eager`] (which hashes it).
+/// at once when [`eager`] (which hashes it). An exports folder that is the workspace or lies in it
+/// is `NoFolder`, and nothing is made; a source whose folder isn't really in the workspace is
+/// `Changed`, never opened. A failure writes one `export_failed {why}` line.
 pub fn prepare(job: &Job) -> Result<Prepared, Failure> {
-    if job.exports.is_empty() || std::fs::create_dir_all(&job.exports).is_err() {
+    let outcome = prepare_checked(job);
+    if let Err(f) = &outcome {
+        log_event("export_failed", json!({"why": f.code()}));
+    }
+    outcome
+}
+
+fn prepare_checked(job: &Job) -> Result<Prepared, Failure> {
+    let exports = Path::new(&job.exports);
+    if job.exports.is_empty()
+        || compare_key(exports).starts_with(&compare_key(Path::new(&job.root)))
+        || std::fs::create_dir_all(exports).is_err()
+    {
         return Err(Failure::Why(WhyNot::NoFolder));
     }
     if job.version.is_empty() {
@@ -717,6 +798,7 @@ pub fn prepare(job: &Job) -> Result<Prepared, Failure> {
         &job.path,
     )
     .map_err(|why| Failure::Other(invalid(&why)))?;
+    inside_workspace(&src, Path::new(&job.root)).map_err(Failure::Why)?;
     let len = check_source(&src).map_err(Failure::Why)?;
     if job.sha256.is_empty() {
         return Err(Failure::Why(WhyNot::NoHash));
@@ -787,14 +869,23 @@ pub fn export_file(token: &str) -> String {
     }
 }
 
-/// The exported copy behind `token`: the source checked again by its attributes, then
-/// [`materialize`]d.
+/// The exported copy behind `token`: the source checked again (inside the workspace, by its
+/// attributes), then [`materialize`]d. A file over the eager limit is never copied or hashed here
+/// (the asking thread): only its entry known unchanged is handed out.
 fn export(token: &str) -> Result<PathBuf, Failure> {
     let Some(t) = tokens().as_ref().and_then(|m| m.get(token).cloned()) else {
         return Err(Failure::Other(io::ErrorKind::NotFound.into()));
     };
-    check_source(&t.src).map_err(Failure::Why)?;
-    materialize(&t.src, &t.workspace, &t.root, &t.sha256, &t.name)
+    inside_workspace(&t.src, &t.workspace).map_err(Failure::Why)?;
+    let len = check_source(&t.src).map_err(Failure::Why)?;
+    materialize_with(
+        &t.src,
+        &t.workspace,
+        &t.root,
+        &t.sha256,
+        &t.name,
+        eager(len),
+    )
 }
 
 /// Not empty, and no drive, root, `\\?\` or `..` part: a path inside the workspace.
@@ -845,6 +936,8 @@ fn compare_key(path: &Path) -> String {
 }
 
 fn log_event(event: &str, fields: Value) {
+    #[cfg(test)]
+    LOGGED.with_borrow_mut(|l| l.push((event.to_string(), fields.clone())));
     let fields = fields.to_string();
     tracing::info!(target: "app", event, fields, "app event");
 }
@@ -906,13 +999,22 @@ struct Pause {
 #[cfg(test)]
 static PAUSE: Mutex<Option<Pause>> = Mutex::new(None);
 
+// Seams for the tests, on the test's own thread: the eager limit lowered (no test makes a file
+// over 64 MiB), the app closing, and the log lines written.
 #[cfg(test)]
-fn paused(tmp: &Path) {
-    let file = tmp.file_name().unwrap_or_default().to_string_lossy();
+thread_local! {
+    static TEST_EAGER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static TEST_CLOSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LOGGED: std::cell::RefCell<Vec<(String, Value)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn paused(src: &Path, tmp: &Path) {
+    let file = src.file_name().unwrap_or_default().to_string_lossy();
     let pause = PAUSE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .take_if(|p| file.contains(p.name.as_str()));
+        .take_if(|p| file == p.name.as_str());
     if let Some(p) = pause {
         let _ = p.reached.send(tmp.to_path_buf());
         let _ = p.go.recv();
@@ -1610,6 +1712,180 @@ mod tests {
         );
     }
 
+    /// The log lines written on this thread since the last call: (event, fields).
+    fn logged() -> Vec<(String, Value)> {
+        LOGGED.with_borrow_mut(std::mem::take)
+    }
+
+    #[test] // spec: APP-070
+    fn a_leftover_temporary_file_or_a_long_name_doesn_t_block_an_export() {
+        let bytes = b"leftovers";
+        let sha = sha_of(bytes);
+        let (ws, src) = workspace("a.png", bytes);
+        let exports = tempfile::tempdir().unwrap();
+        let entry = exports.path().join(&sha);
+        // Left by a run killed mid-copy, under the names this run takes first.
+        let pid = std::process::id();
+        let leftovers: Vec<PathBuf> = (0..3)
+            .map(|n| entry.join(format!(".{pid}.{n}{TMP_SUFFIX}")))
+            .chain([entry.join(format!(".a.png.0{TMP_SUFFIX}"))])
+            .collect();
+        for l in &leftovers {
+            write(l, b"half");
+        }
+        let made = materialize(&src, ws.path(), exports.path(), &sha, "a.png").unwrap();
+        assert_eq!(std::fs::read(&made).unwrap(), bytes);
+        assert!(
+            leftovers.iter().all(|l| l.exists()),
+            "never reused or removed"
+        );
+        // A 250-character name exports.
+        let long = format!("{}.png", "n".repeat(246));
+        let (ws, src) = workspace(&long, bytes);
+        let exports = tempfile::tempdir().unwrap();
+        let made = materialize(&src, ws.path(), exports.path(), &sha, &long).unwrap();
+        assert_eq!(std::fs::read(&made).unwrap(), bytes);
+    }
+
+    #[test] // spec: APP-070
+    fn a_read_only_entry_is_replaced_never_handed_out() {
+        let bytes = b"marked";
+        let sha = sha_of(bytes);
+        let (ws, src) = workspace("a.png", bytes);
+        // An earlier run's entry with the right bytes, marked read-only.
+        let exports = tempfile::tempdir().unwrap();
+        let entry = exports.path().join(&sha).join("a.png");
+        write(&entry, bytes);
+        lil_platform::fs::set_readonly(&entry, true).unwrap();
+        let made = materialize(&src, ws.path(), exports.path(), &sha, "a.png").unwrap();
+        assert_eq!(made, entry);
+        assert!(!readonly(&made), "replaced by a fresh copy");
+        assert_eq!(std::fs::read(&made).unwrap(), bytes);
+        // This run's own entry, marked since it was written (its stamp unchanged).
+        lil_platform::fs::set_readonly(&made, true).unwrap();
+        let again = materialize(&src, ws.path(), exports.path(), &sha, "a.png").unwrap();
+        assert!(!readonly(&again));
+        assert_eq!(std::fs::read(&again).unwrap(), bytes);
+    }
+
+    #[test] // spec: APP-070
+    fn an_exports_folder_in_the_workspace_is_no_folder_and_nothing_is_made() {
+        let bytes = b"inside";
+        let (ws, _src) = workspace("a.png", bytes);
+        let state = ws.path().join("state");
+        let inside = state.join("exports");
+        let j = job(ws.path(), &inside, "a.png", &sha_of(bytes));
+        assert_eq!(why(prepare(&j)), WhyNot::NoFolder);
+        assert!(!state.exists(), "nothing is made in the workspace");
+        let j = job(ws.path(), ws.path(), "a.png", &sha_of(bytes));
+        assert_eq!(why(prepare(&j)), WhyNot::NoFolder);
+    }
+
+    #[test] // spec: APP-070, P4c-R19
+    fn a_large_file_is_copied_only_by_the_eager_path() {
+        TEST_EAGER.set(Some(1000));
+        let bytes = vec![7u8; 2000];
+        let sha = sha_of(&bytes);
+        let (ws, _src) = workspace("big.glb", &bytes);
+        let exports = tempfile::tempdir().unwrap();
+        let p = prepare(&job(ws.path(), exports.path(), "big.glb", &sha)).unwrap();
+        assert!(p.eager);
+        let entry = exports.path().join(&sha).join("big.glb");
+        // Known unchanged: handed out.
+        assert_eq!(export(&p.token).unwrap(), entry);
+        // Changed since: never copied again on the asking thread.
+        std::fs::write(&entry, b"rewritten in place").unwrap();
+        set_modified(&entry, SystemTime::now() + Duration::from_secs(5));
+        logged();
+        assert_eq!(export_file(&p.token), "");
+        let lines = logged();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].0, "export_failed");
+        assert_eq!(std::fs::read(&entry).unwrap(), b"rewritten in place");
+        // Gone since: nothing is made.
+        std::fs::remove_file(&entry).unwrap();
+        assert_eq!(export_file(&p.token), "");
+        assert!(!entry.exists());
+        TEST_EAGER.set(None);
+    }
+
+    #[test] // spec: APP-070
+    fn a_quit_stops_a_copy_under_way() {
+        let bytes = b"quitting";
+        let sha = sha_of(bytes);
+        let (ws, src) = workspace("a.png", bytes);
+        let exports = tempfile::tempdir().unwrap();
+        TEST_CLOSING.set(true);
+        let r = materialize(&src, ws.path(), exports.path(), &sha, "a.png");
+        TEST_CLOSING.set(false);
+        assert_eq!(other_kind(r), io::ErrorKind::Interrupted);
+        assert_eq!(
+            tree(&exports.path().join(&sha)),
+            Vec::<String>::new(),
+            "nothing is left"
+        );
+    }
+
+    #[test] // spec: APP-070
+    fn a_failed_prepare_writes_one_export_failed_line() {
+        let (ws, _src) = workspace("a.png", b"edited since");
+        let exports = tempfile::tempdir().unwrap();
+        logged();
+        let wrong = sha_of(b"signed off");
+        assert_eq!(
+            why(prepare(&job(ws.path(), exports.path(), "a.png", &wrong))),
+            WhyNot::Changed
+        );
+        assert_eq!(
+            logged(),
+            [("export_failed".to_string(), json!({"why": "changed"}))]
+        );
+        assert_eq!(
+            why(prepare(&job(ws.path(), exports.path(), "none.png", &wrong))),
+            WhyNot::Missing
+        );
+        assert_eq!(
+            logged(),
+            [("export_failed".to_string(), json!({"why": "missing"}))]
+        );
+    }
+
+    #[test] // spec: APP-070
+    fn a_source_reached_through_a_link_out_of_the_workspace_is_changed_and_never_opened() {
+        let bytes = b"outside";
+        let sha = sha_of(bytes);
+        let exports = tempfile::tempdir().unwrap();
+        // The asset's folder a junction to a folder elsewhere, holding the "same" file.
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let there = outside.path().join("img_a\\v1.0.0\\a.png");
+        write(&there, bytes);
+        let assets = ws.path().join("projects\\proj\\assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        lil_platform::fs::create_junction(&assets.join("img_a"), &outside.path().join("img_a"))
+            .unwrap();
+        // Held with no sharing: opening it would fail with another error than Changed.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&there)
+            .unwrap();
+        assert_eq!(
+            why(prepare(&job(ws.path(), exports.path(), "a.png", &sha))),
+            WhyNot::Changed
+        );
+        drop(held);
+        // The same planted after prepare: export refuses it too.
+        let (ws, src) = workspace("a.png", bytes);
+        let p = prepare(&job(ws.path(), exports.path(), "a.png", &sha)).unwrap();
+        let folder = src.parent().unwrap().parent().unwrap().to_path_buf();
+        let moved = tempfile::tempdir().unwrap();
+        std::fs::rename(&folder, moved.path().join("img_a")).unwrap();
+        lil_platform::fs::create_junction(&folder, &moved.path().join("img_a")).unwrap();
+        assert_eq!(why(export(&p.token)), WhyNot::Changed);
+        assert_eq!(tree(&exports.path().join(&sha)), Vec::<String>::new());
+    }
+
     #[test] // spec: APP-070
     fn export_checks_the_source_again() {
         let bytes = b"glTF";
@@ -1764,7 +2040,8 @@ mod tests {
             write(&entry.join(name), b"x");
         }
         write(&entry.join(format!(".b.png.12{TMP_SUFFIX}")), b"x");
-        assert_eq!(evict(exports.path(), days(2), &[]).unwrap(), 1);
+        write(&entry.join(format!(".4321.12{TMP_SUFFIX}")), b"x");
+        assert_eq!(evict(exports.path(), days(2), &[]).unwrap(), 2);
         let mut left = tree(&entry);
         left.sort_unstable();
         let mut want: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
@@ -1868,6 +2145,10 @@ mod tests {
         std::fs::create_dir_all(exports.path().join("a".repeat(64) + "x")).unwrap();
         evict(exports.path(), days(30), &[]).unwrap();
         assert!(kept_file.exists(), "nothing behind a link is touched");
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok(),
+            "the link itself is left alone"
+        );
         assert!(exports.path().join("notes.txt").exists());
         assert!(exports.path().join("short").join("a.png").exists());
         assert!(
