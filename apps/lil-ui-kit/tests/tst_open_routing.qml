@@ -568,8 +568,9 @@ TestCase {
         const insp = inspector(shell)
         const nothing = find(insp, "nothingSelected")
         verify(noteOf(shell).visible)
-        if (nothing && nothing.visible)
-            verify(nothing.y >= noteOf(shell).y + noteOf(shell).height, "the note sits above")
+        verify(nothing, "the Inspector's empty state")
+        tryVerify(() => nothing.visible, 2000, "nothing is selected")
+        verify(nothing.y >= noteOf(shell).y + noteOf(shell).height, "the note sits above")
     }
 
     // ---- untrusted text -------------------------------------------------------------------------
@@ -836,6 +837,290 @@ TestCase {
         tryVerify(() => inspector(shell).visible, 3000, "the Inspector comes to the front of its tabs")
         verify(!jobs.content.visible)
         tryVerify(() => browser(shell).grid.activeFocus, 2000, "the keyboard is in the browser's grid")
+    }
+
+    // ---- the keyboard and the selection where the user works (audit M1, M2) -----------------
+
+    readonly property string lamp: "lil://" + wsId + "/sketchbook/prop_signal_lamp"
+
+    function twoAssets() {
+        return [Shapes.assetSummary("sketchbook", "chr_paper_crane"), Shapes.assetSummary("sketchbook", "prop_signal_lamp")]
+    }
+
+    function marks() {
+        return fake.calls.filter(c => c.name === "asset.mark")
+    }
+
+    // The Asset browser in front, its list read.
+    function showBrowser(shell) {
+        shell.showPanel("browser")
+        const b = browser(shell)
+        tryVerify(() => {
+            answerQueries(twoAssets())
+            return b.visible && b.assets.loaded && b.assets.rowCount() === 2
+        }, 3000, "the browser lists the two assets")
+        return b
+    }
+
+    // The user at work in the grid on the lamp.
+    function workOnTheLamp(shell) {
+        const b = showBrowser(shell)
+        b.grid.selectRow(b.assets.rowOf(lamp), "only")
+        b.grid.forceActiveFocus()
+        tryVerify(() => b.grid.currentRef === lamp && b.grid.activeFocus, 2000, "the lamp, the keyboard in the grid")
+        compare(inspector(shell).keyOf(b.selection.active), lamp)
+        return b
+    }
+
+    function agentEvent(target) {
+        fake.emit("open_requests:image", "event", {target: target, intent: "open", focus: false})
+    }
+
+    function test_a_late_answer_leaves_a_focus_that_has_moved_on() { // spec: APP-019, P4a-R21
+        const shell = makeShell()
+        const b = showBrowser(shell)
+        b.grid.forceActiveFocus()
+        fake.applyState({connection: "connecting"})
+        launch(shell, {kind: "ref", target: sealed})
+        // The person goes on while the core connects.
+        b.toolbar.searchField.forceActiveFocus()
+        verify(b.toolbar.searchField.activeFocus)
+        fake.applyState({connection: "ready"})
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        compare(inspector(shell).keyOf(b.selection.active), key, "the asset is selected")
+        compare(inspector(shell).opened.key, key, "with its note")
+        verify(b.toolbar.searchField.activeFocus, "the search field keeps the keyboard")
+        const before = marks().length
+        keyClick(Qt.Key_3)
+        wait(50)
+        compare(marks().length, before, "the digit goes into the search, it marks nothing")
+    }
+
+    function test_a_late_refusal_leaves_a_focus_that_has_moved_on() { // spec: APP-019, P4a-R21
+        const shell = makeShell()
+        const b = showBrowser(shell)
+        b.grid.forceActiveFocus()
+        fake.applyState({connection: "connecting"})
+        launch(shell, {kind: "ref", target: sealed})
+        b.toolbar.searchField.forceActiveFocus()
+        fake.applyState({connection: "ready"})
+        answerResolve(Shapes.assetUnknownName("sketchbook", "chr_paper_crane"))
+        compare(inspector(shell).opened.code, "asset.unknown", "the note shows")
+        wait(50)
+        verify(b.toolbar.searchField.activeFocus, "the search field keeps the keyboard")
+    }
+
+    function test_a_request_dropped_by_a_workspace_change_leaves_the_focus() { // spec: APP-019, P4a-R21
+        const shell = makeShell()
+        const b = showBrowser(shell)
+        b.grid.forceActiveFocus()
+        fake.applyState({connection: "connecting"})
+        launch(shell, {kind: "ref", target: sealed})
+        b.toolbar.searchField.forceActiveFocus()
+        fake.applyState({connection: "ready", workspace: {id: "fedcba9876543210", path: "D:/art/quay"}})
+        compare(noteOf(shell).outcomeText, "The workspace changed before this could be opened.")
+        wait(50)
+        verify(b.toolbar.searchField.activeFocus, "the search field keeps the keyboard")
+    }
+
+    function test_a_late_answer_takes_a_focus_that_stayed() { // spec: APP-019
+        const shell = makeShell()
+        const b = showBrowser(shell)
+        b.toolbar.searchField.forceActiveFocus()
+        fake.applyState({connection: "connecting"})
+        launch(shell, {kind: "ref", target: sealed})
+        fake.applyState({connection: "ready"})
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        tryVerify(() => b.grid.activeFocus, 2000, "the keyboard goes to the grid as it always did")
+    }
+
+    function test_an_agents_event_keeps_the_selection_while_you_work_in_the_browser() { // spec: APP-019, APP-065
+        const shell = makeShell()
+        tryVerify(() => fake.subscriberCount("open_requests:image") === 1, 2000)
+        const b = workOnTheLamp(shell)
+        const insp = inspector(shell)
+        agentEvent(sealed)
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        compare(insp.keyOf(b.selection.active), lamp, "the selection is kept")
+        compare(b.grid.currentRef, lamp, "and the current item")
+        compare(insp.keyOf(insp.assetRef), lamp, "and the Inspector's asset")
+        verify(b.grid.activeFocus, "the keyboard stays in the grid")
+        const note = noteOf(shell)
+        verify(note.visible)
+        compare(insp.opened.target, sealed)
+        verify(note.shownTarget.indexOf(key + "@1.0.0") === 0, note.shownTarget)
+        compare(note.outcomeText, "Version 1.0.0, read-only.")
+        compare(note.keptText, "Your selection was kept.")
+        compare(find(note, "openNoteKept").color, Theme.textMuted, "a quiet line")
+        verify(note.showInBrowserButton.visible)
+        compare(note.showInBrowserButton.text, "Show in browser")
+        compare(insp.opened.key, undefined, "a note without an asset")
+        // The user's next digit marks the user's asset.
+        keyClick(Qt.Key_3)
+        tryVerify(() => marks().length === 1, 2000)
+        compare(marks()[0].args.asset_id, "prop_signal_lamp")
+        // "Show in browser" does what a person's request does: selected, shown, the keyboard.
+        note.showInBrowserButton.clicked()
+        compare(insp.keyOf(b.selection.active), key)
+        tryVerify(() => b.grid.currentRef === key, 2000)
+        tryVerify(() => b.grid.activeFocus, 2000, "the keyboard in the grid")
+        compare(insp.opened.key, key, "the note now goes with its asset")
+        verify(!note.showInBrowserButton.visible)
+    }
+
+    function test_an_agents_event_keeps_the_selection_while_you_work_in_the_inspector() { // spec: APP-019
+        const shell = makeShell()
+        tryVerify(() => fake.subscriberCount("open_requests:image") === 1, 2000)
+        const b = workOnTheLamp(shell)
+        const insp = inspector(shell)
+        shell.docks.inspector.setAsCurrentTab()
+        let field = null
+        tryVerify(() => {
+            for (const c of fake.calls) {
+                if (c.name === "asset.get" && !answered[c.id] && fake.cancelled.indexOf(c.id) < 0) {
+                    answered[c.id] = true
+                    fake.respond(c.id, Shapes.tool(Shapes.assetGetResult(c.args.project, c.args.asset_id)))
+                }
+            }
+            field = find(insp, "tagField")
+            return insp.visible && field && field.visible
+        }, 3000, "the Inspector shows the lamp's tags")
+        field.forceActiveFocus()
+        verify(field.activeFocus)
+        agentEvent(sealed)
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        compare(insp.keyOf(b.selection.active), lamp, "the selection is kept")
+        compare(insp.keyOf(insp.assetRef), lamp, "the Inspector still shows the lamp")
+        verify(field.activeFocus, "the field keeps the keyboard")
+        compare(noteOf(shell).keptText, "Your selection was kept.")
+    }
+
+    function test_an_agents_event_keeps_the_selection_while_you_work_in_review() { // spec: APP-019
+        const shell = makeShell()
+        tryVerify(() => fake.subscriberCount("open_requests:image") === 1, 2000)
+        const b = workOnTheLamp(shell)
+        const review = shell.docks.review
+        if (!review.isOpen)
+            review.open()
+        review.setAsCurrentTab()
+        review.focusPanel()
+        tryVerify(() => review.panelHasFocus, 2000, "Review has the keyboard")
+        agentEvent(sealed)
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        compare(inspector(shell).keyOf(b.selection.active), lamp, "the selection Review shows is kept")
+        verify(review.panelHasFocus, "Review keeps the keyboard")
+        compare(noteOf(shell).keptText, "Your selection was kept.")
+    }
+
+    function test_an_agents_event_selects_when_you_work_elsewhere() { // spec: APP-019, APP-065
+        const shell = makeShell()
+        tryVerify(() => fake.subscriberCount("open_requests:image") === 1, 2000)
+        // The keyboard nowhere.
+        agentEvent(sealed)
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        compare(inspector(shell).keyOf(browser(shell).selection.active), key, "selected")
+        compare(noteOf(shell).keptText, "")
+        verify(!noteOf(shell).showInBrowserButton.visible)
+        // The keyboard on Home.
+        const b = workOnTheLamp(shell)
+        const holder = focusHome(shell)
+        agentEvent(sealed)
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        compare(inspector(shell).keyOf(b.selection.active), key, "selected from Home too")
+        verify(shell.activeFocusItem === holder, "the keyboard stays on Home")
+    }
+
+    function test_a_kept_selection_note_is_replaced_and_leaves_with_its_workspace() { // spec: APP-019
+        const shell = makeShell()
+        tryVerify(() => fake.subscriberCount("open_requests:image") === 1, 2000)
+        const b = workOnTheLamp(shell)
+        const insp = inspector(shell)
+        agentEvent(sealed)
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        compare(insp.opened.target, sealed)
+        // The user's own moves leave it: it stays until dismissed or replaced.
+        keyClick(Qt.Key_Right)
+        wait(50)
+        compare(insp.opened.target, sealed, "it stays")
+        // A second event replaces it.
+        const other = "lil://" + wsId + "/sketchbook/chr_heron@2.0.0"
+        agentEvent(other)
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_heron", "2.0.0", [], true))
+        compare(insp.opened.target, other)
+        compare(noteOf(shell).keptText, "Your selection was kept.")
+        compare(insp.keyOf(b.selection.active) === key, false, "still the user's selection")
+        // A walk over the Inspector with the new action.
+        compare(walk.problems(insp), [])
+        // Cleared with its workspace.
+        fake.applyState({connection: "ready", workspace: {id: "fedcba9876543210", path: "D:/art/quay"}})
+        compare(insp.opened, null)
+    }
+
+    function test_a_kept_selection_note_shows_no_token() { // spec: P4a-R9
+        const shell = makeShell()
+        tryVerify(() => fake.subscriberCount("open_requests:image") === 1, 2000)
+        workOnTheLamp(shell)
+        const token = "00112233445566778899aabbccddeeff"
+        const clean = text => {
+            const lower = String(text).toLowerCase()
+            return lower.indexOf(token.slice(0, 16)) < 0 && lower.indexOf(token.slice(16)) < 0
+        }
+        const target = "C:\\art\\deny\\cf_0123456789abcdef\\" + token + ".png"
+        agentEvent(target)
+        answerResolve(Shapes.resolvedSealedPath(wsId, "sketchbook", "chr_paper_crane", "1.0.0", token + ".png"))
+        const note = noteOf(shell)
+        compare(note.keptText, "Your selection was kept.")
+        verify(clean(note.shownTarget), note.shownTarget)
+        verify(clean(note.outcomeText), note.outcomeText)
+        verify(clean(find(note, "openNoteTarget").Accessible.name))
+    }
+
+    // ---- the queue, the case of a ref, the log line (audit L1, L3, L4) ------------------------
+
+    function test_an_event_behind_an_unreachable_answer_waits_for_the_core() { // spec: APP-019, APP-065
+        const shell = makeShell()
+        tryVerify(() => fake.subscriberCount("open_requests:image") === 1, 2000)
+        launch(shell, {kind: "ref", target: sealed})
+        tryVerify(() => resolves().length === 1, 2000)
+        agentEvent("C:\\agent.png")
+        wait(50)
+        // The core is gone before the connection says so.
+        answerResolve(Shapes.refusal("core.unreachable", "The core isn't running."))
+        wait(100)
+        compare(allResolves().length, 1, "the event isn't sent on a session that is gone")
+        fake.applyState({connection: "reconnecting"})
+        fake.applyState({connection: "ready"})
+        tryVerify(() => allResolves().length === 2, 2000, "sent when the core is back")
+        compare(allResolves()[1].args, {path: "C:\\agent.png"})
+        wait(100)
+        compare(allResolves().length, 2, "once")
+    }
+
+    function test_an_upper_case_ref_is_sent_as_a_ref() { // spec: APP-019
+        const shell = makeShell()
+        const upper = "LIL://" + wsId + "/sketchbook/chr_paper_crane@1.0.0"
+        launch(shell, {kind: "ref", target: upper})
+        tryVerify(() => resolves().length === 1, 2000)
+        compare(resolves()[0].args, {ref: upper})
+    }
+
+    function test_the_log_line_holds_only_the_outcome() { // spec: APP-019
+        const shell = makeShell()
+        const token = "00112233445566778899aabbccddeeff"
+        const target = "C:\\art\\" + token + "\\crane_b.png"
+        TestFiles.captureMessages()
+        openWith(shell, "target", target, Shapes.resolvedSealedPath(wsId, "sketchbook", "chr_paper_crane", "1.0.0", "crane_b.png"))
+        launch(shell, {kind: "target", target: target})
+        answerResolve(Shapes.assetUnknownName("sketchbook", "chr_paper_crane"))
+        const lines = TestFiles.capturedMessages().filter(m => m.indexOf("open request:") >= 0)
+        TestFiles.stopCapture()
+        compare(lines.length, 2, "one line per request: " + JSON.stringify(lines))
+        for (const line of lines) {
+            const lower = line.toLowerCase()
+            verify(line.indexOf(target) < 0 && lower.indexOf("crane_b") < 0 && lower.indexOf("art\\") < 0
+                   && lower.indexOf(token.slice(0, 16)) < 0 && lower.indexOf(token.slice(16)) < 0, line)
+        }
+        compare(lines.map(l => l.slice(l.indexOf("open request:"))), ["open request: sealed", "open request: asset.unknown"])
     }
 
     // ---- accessibility ------------------------------------------------------------------------

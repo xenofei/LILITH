@@ -583,7 +583,9 @@ fn on_this_pc(
 
 /// Whether the path `target` is the folder `folder` or inside it, judged on their text alone:
 /// `/` read as `\`, ASCII case ignored, a trailing separator ignored, at a component boundary. A
-/// target with a `.` or `..` component, or a `\\?\` or `\\.\` prefix, is never inside.
+/// target with a `.` or `..` component, or a `\\?\` or `\\.\` prefix, is never inside. Only a
+/// folder that names a server and a share (`\\server\share` or deeper) admits anything: a server
+/// alone admits none of its shares (review N3).
 fn is_inside(target: &str, folder: &str) -> bool {
     let norm = |s: &str| {
         s.replace('/', "\\")
@@ -592,7 +594,12 @@ fn is_inside(target: &str, folder: &str) -> bool {
             .to_string()
     };
     let (t, f) = (norm(target), norm(folder));
-    if f.is_empty()
+    let names_a_share = f.strip_prefix(r"\\").is_some_and(|rest| {
+        let mut names = rest.split('\\');
+        names.next().is_some_and(|server| !server.is_empty())
+            && names.next().is_some_and(|share| !share.is_empty())
+    });
+    if !names_a_share
         || t.starts_with(r"\\?\")
         || t.starts_with(r"\\.\")
         || t.split('\\').any(|c| c == "." || c == "..")
@@ -1695,6 +1702,29 @@ mod tests {
             assert!(
                 !judged(r"\\host\share\a.png", DriveKind::Fixed, &[root]),
                 "{root}"
+            );
+        }
+    }
+
+    #[test] // spec: APP-020, APP-021
+    fn a_registered_folder_names_a_server_and_a_share() {
+        // A folder of a server alone admits nothing on it (review N3); one with its share does.
+        for server in [
+            r"\\server",
+            r"\\server\",
+            "//server",
+            "//server/",
+            r"\\\server\share",
+        ] {
+            assert!(
+                !judged(r"\\server\share\a.png", DriveKind::Fixed, &[server]),
+                "{server}"
+            );
+        }
+        for share in [r"\\server\share", r"\\server\share\", "//SERVER/Share"] {
+            assert!(
+                judged(r"\\server\share\a.png", DriveKind::Fixed, &[share]),
+                "{share}"
             );
         }
     }

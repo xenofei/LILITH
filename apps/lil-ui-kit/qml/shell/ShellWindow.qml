@@ -58,7 +58,13 @@
 // note keeps the workspace it was made in and is cleared when another one comes. With `focus`
 // both are visible afterwards and the keyboard is in the browser's grid; without it nothing takes
 // the keyboard and no panel is put over the one in use; nor while a confirmation is open (P4a-R10),
-// whatever the request asked. Every other outcome is the note alone. Each request that ends writes
+// whatever the request asked. A person's request takes the keyboard only if the focus stayed: the
+// window's focus item when its answer comes is the one it was when the request was accepted (or
+// there was none and there is none); the user may have gone on while it was out (audit M1, as task
+// links do, P4a-R21). An agent's asset never moves the selection while the window's focus item is
+// in the Asset browser, the Inspector or Review (their keys and fields act on the selection, audit
+// M2): the note alone shows it, with "Your selection was kept." and "Show in browser"
+// (showKeptInBrowser). Every other outcome is the note alone. Each request that ends writes
 // one log line with its outcome's kind or code only ("open request: sealed"), never a target, ref,
 // path or name.
 import QtQuick
@@ -212,7 +218,7 @@ Window {
     }
 
     // openTarget's state (Task 20): the request waiting for the core ({target, title, intent,
-    // focus}) and the workspace it was made in; the one out ({request, workspace, call}); the
+    // focus, agent, focusFrom}) and the workspace it was made in; the one out ({request, workspace, call}); the
     // workspace of the one the connection lost, with the note that says so, while it is shown.
     property var _openWaiting: null
     property string _openWaitingWorkspace
@@ -221,6 +227,13 @@ Window {
     property var _openLostNote: null
     // An `open_requests` event waiting behind the request out (or a person's waiting one).
     property var _openNext: null
+    // The window's focus item as it was last: Qt says none while the window isn't active, and gives
+    // that item the keyboard back when it is again.
+    property Item _lastFocusItem: null
+    onActiveFocusItemChanged: {
+        if (activeFocusItem)
+            _lastFocusItem = activeFocusItem
+    }
     readonly property string _openWorkspace: core && core.workspace ? String(core.workspace.id) : ""
     readonly property bool _openConnected: !!core && core.connection === "ready"
     readonly property bool _openReady: _openConnected && layoutSettled
@@ -238,12 +251,7 @@ Window {
         _openOut = null
         out.call.cancel()
         _openLost(out.request, out.workspace)
-        // The event behind it was never sent: it waits for the core with the rest.
-        if (_openNext) {
-            _openWaiting = _openNext
-            _openWaitingWorkspace = out.workspace
-            _openNext = null
-        }
+        _openKeepNext(out.workspace)
     }
     on_OpenWorkspaceChanged: {
         const ws = _openWorkspace
@@ -892,14 +900,9 @@ Window {
             return
         }
         // Anything else wins: what waits or is out is dropped, and its answer with it.
-        _openNext = null
-        _openWaiting = null
-        if (_openOut) {
-            const out = _openOut
-            _openOut = null
-            out.call.cancel()
-        }
-        _openLostNote = null
+        _openDropPending()
+        // Where the keyboard is as it is accepted (also as a held request is replayed).
+        r.focusFrom = _focusItem()
         // What is a ref and what a path: the same rule as lil_qt::args::on_this_pc (`@` and
         // `doc:` as written, `lil://` and `ww://` in any case in _sendOpen, anything else a path);
         // change both together.
@@ -916,14 +919,38 @@ Window {
         _sendOpen(r)
     }
 
+    // What waits or is out is dropped, and its answer with it.
+    function _openDropPending() {
+        _openNext = null
+        _openWaiting = null
+        if (_openOut) {
+            const out = _openOut
+            _openOut = null
+            out.call.cancel()
+        }
+        _openLostNote = null
+    }
+
+    // The event behind a request the connection lost was never sent: it waits for the core, stamped
+    // with that request's workspace.
+    function _openKeepNext(workspace) {
+        if (!_openNext)
+            return
+        _openWaiting = _openNext
+        _openWaitingWorkspace = workspace
+        _openNext = null
+    }
+
     function _sendOpen(r) {
         _openNoteOnly(_openNote(r, {state: "resolving", message: "Opening…"}))
         const asRef = /^(lil|ww):\/\//i.test(r.target)
         _openCall(r, asRef ? {ref: r.target} : {path: r.target}, s => _openResolved(r, s), e => _openRefused(r, e))
     }
 
-    // One `ref.resolve` for request `r` (the one out): `ok` with its result, `refused` with a refusal
-    // (a lost core reads as a lost connection); then the event waiting behind it, if any, goes.
+    // One `ref.resolve` for request `r` (the one out): `ok` with its result, `refused` with a refusal;
+    // then the event waiting behind it, if any, goes. A lost core reads as a lost connection, and the
+    // event behind waits for the core (audit L1: the session is gone whatever the connection says
+    // yet).
     function _openCall(r, args, ok, refused) {
         const out = {request: r, workspace: _openWorkspace, call: null}
         _openOut = out
@@ -940,10 +967,12 @@ Window {
                 if (root._openOut !== out)
                     return
                 root._openOut = null
-                if (e && e.code === "core.unreachable")
+                if (e && e.code === "core.unreachable") {
                     root._openLost(r, out.workspace)
-                else
-                    refused(e || {})
+                    root._openKeepNext(out.workspace)
+                    return
+                }
+                refused(e || {})
                 root._openNextGo()
             }
         })
@@ -969,10 +998,64 @@ Window {
         return m ? "lil://" + m[1] + "/" + m[2] + "/" + m[3] : ""
     }
 
-    // The request's `focus`, unless a confirmation is open now: then nothing moves the keyboard
-    // (P4a-R10).
+    // The request's `focus`, unless a confirmation is open now (then nothing moves the keyboard,
+    // P4a-R10), or unless the focus didn't stay: the user has moved it since the request was
+    // accepted (audit M1).
     function _openFocus(r) {
-        return r.focus && OpenPrompts.count === 0
+        return r.focus && OpenPrompts.count === 0 && _focusItem() === (r.focusFrom || null)
+    }
+
+    // The window's focus item: Qt's, or while the window isn't active (Qt then says none) the one it
+    // had last, which gets the keyboard back. The window's content item counts as none.
+    function _focusItem() {
+        const item = activeFocusItem || _lastFocusItem
+        return item && item !== contentItem ? item : null
+    }
+
+    // Whether the user works where the selection acts: the window's focus item in the Asset browser,
+    // the Inspector or Review (their keys and fields act on the selection), or one of them holding
+    // the keyboard in a window of its own.
+    function _selectionInUse() {
+        const item = _focusItem()
+        return ["browser", "inspector", "review"].some(id => {
+            const dock = docks[id]
+            const holder = dock && dock.content ? dock.content.parent : null
+            if (!holder)
+                return false
+            if (dock.panelHasFocus)
+                return true
+            for (let p = item; p; p = p.parent) {
+                if (p === holder)
+                    return true
+            }
+            return false
+        })
+    }
+
+    // The asset `ref` of request `r`'s answer: selected and shown with the note `fields`. An agent's
+    // never moves the selection under a user who works where it acts (audit M2): then the note
+    // alone, without an asset (it stays until dismissed or replaced), saying the selection was kept.
+    function _openAsset(r, ref, fields) {
+        if (r.agent && _selectionInUse()) {
+            const kept = Object.assign({}, fields, {selectionKept: true, keptRef: ref})
+            delete kept.key
+            _openNoteOnly(_openNote(r, kept))
+            return
+        }
+        _openShowAsset(ref, _openNote(r, fields), _openFocus(r))
+    }
+
+    // "Show in browser" on a note whose selection was kept: what a person's request for its target
+    // does now. What waits or is out is dropped, the asset is selected and shown, and the keyboard
+    // goes to the grid as a button press may (not while a confirmation is open).
+    function showKeptInBrowser(note) {
+        if (!note || !note.keptRef || note.workspace !== _openWorkspace)
+            return
+        _openDropPending()
+        const n = Object.assign({}, note, {key: _openKeyOf(note.keptRef)})
+        delete n.keptRef
+        delete n.selectionKept
+        _openShowAsset(note.keptRef, n, OpenPrompts.count === 0)
     }
 
     function _openResolved(r, s) {
@@ -988,7 +1071,7 @@ Window {
             fields.readOnly = s.read_only === true
             fields.redirectedFrom = Array.isArray(s.redirected_from) ? s.redirected_from.map(String) : []
             fields.key = _openKeyOf(ref)
-            _openShowAsset(ref, _openNote(r, fields), _openFocus(r))
+            _openAsset(r, ref, fields)
         } else {
             _openShowNote(_openNote(r, fields), _openFocus(r))
         }
@@ -1023,7 +1106,7 @@ Window {
             fields.state = "shown"
             fields.key = _openKeyOf(ref)
             fields.redirectedFrom = Array.isArray(s.redirected_from) ? s.redirected_from.map(String) : []
-            _openShowAsset(ref, _openNote(r, fields), _openFocus(r))
+            _openAsset(r, ref, fields)
         } else {
             _openShowNote(_openNote(r, fields), _openFocus(r))
         }

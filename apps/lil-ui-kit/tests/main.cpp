@@ -34,6 +34,7 @@
 #include <QProcess>
 #include <QQuickWindow>
 #include <QThread>
+#include <QMutex>
 #include <QTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -195,6 +196,24 @@ private:
 // test of the controls checks that markup in their text loads nothing.
 static std::atomic<int> s_networkRequests{0};
 
+// The messages logged while a test captures them (TestFiles.captureMessages): QtTest can catch a
+// warning but not a `console.info`. Each message still goes on to the handler before (QtTest's).
+static QMutex s_capturedLock;
+static QStringList s_captured;
+static bool s_capturing = false;
+static QtMessageHandler s_handlerBefore = nullptr;
+
+static void captureMessage(QtMsgType type, const QMessageLogContext &context, const QString &message)
+{
+    {
+        QMutexLocker lock(&s_capturedLock);
+        if (s_capturing)
+            s_captured.append(message);
+    }
+    if (s_handlerBefore)
+        s_handlerBefore(type, context, message);
+}
+
 class CountingNam : public QNetworkAccessManager
 {
 public:
@@ -285,6 +304,31 @@ public:
     // How many network requests the QML engine has made so far.
     Q_INVOKABLE int networkRequests() const { return s_networkRequests; }
 
+    // Captures every message logged from now on, until stopCapture (the shell's log lines).
+    Q_INVOKABLE void captureMessages()
+    {
+        QMutexLocker lock(&s_capturedLock);
+        s_captured.clear();
+        s_capturing = true;
+        if (!m_capturing) {
+            m_capturing = true;
+            s_handlerBefore = qInstallMessageHandler(captureMessage);
+        }
+    }
+
+    Q_INVOKABLE QStringList capturedMessages() const
+    {
+        QMutexLocker lock(&s_capturedLock);
+        return s_captured;
+    }
+
+    Q_INVOKABLE void stopCapture()
+    {
+        QMutexLocker lock(&s_capturedLock);
+        s_capturing = false;
+        s_captured.clear();
+    }
+
     // A file's bytes as base64, or "" when it can't be read (the benches' preview frames).
     Q_INVOKABLE QString readBase64(const QString &path) const
     {
@@ -312,6 +356,8 @@ public:
 private:
     QTemporaryDir m_root;
     int m_dirs = 0;
+    // The message handler is installed (once; it stays, passing every message on).
+    bool m_capturing = false;
 };
 
 // BenchProbe (a context property): the benches' measures of the GUI thread, as spike 10's shim took

@@ -3,7 +3,8 @@
 // (ShellWindow.openTarget) and hands it to InspectorPanel.showOpened, which keeps it in `opened`;
 // this shows `panel.opened` and nothing else. The note is a plain object:
 //   {state: "resolving" | "shown" | "failed", target, title, intent, workspace, kind, key, version,
-//    file, readOnly, redirectedFrom, code, message, entryId}, the fields that don't apply absent.
+//    file, readOnly, redirectedFrom, code, message, entryId, selectionKept, keptRef}, the fields
+//    that don't apply absent.
 //
 // It shows, as plain text: a heading (the `.lilref`'s title, else "Opened"); the target; one
 // line for the outcome; "Opened through its old name <name>." after a redirect; the intent when it
@@ -12,6 +13,9 @@
 //     open request once more, a refusal shows the core's text here;
 //   - an Inbox file: "Show the Inbox" (the Asset browser on its Inbox source);
 //   - a file outside the workspace: "Copy path" (the target as it came, to the clipboard);
+//   - an agent's asset the shell didn't select because the user works where the selection acts
+//     (`selectionKept`): the quiet line "Your selection was kept." and "Show in browser"
+//     (ShellWindow.showKeptInBrowser with the note: what a person's request for it does now);
 //   - always: "Dismiss", which clears the note; the keyboard stays in the Inspector.
 // A refusal's text is the core's, in the warning colour. Everything it shows (the title, the
 // target, the core's words, a file name, a version, a redirect's names) goes through
@@ -41,6 +45,7 @@ Rectangle {
         const from = note && Array.isArray(note.redirectedFrom) ? note.redirectedFrom : []
         return from.length > 0 ? "Opened through its old name " + shown(from[0], 200) + "." : ""
     }
+    readonly property string keptText: note && note.selectionKept ? "Your selection was kept." : ""
     readonly property string intentText: !note ? ""
                                         : note.intent === "edit" ? "Intent: Edit"
                                         : note.intent === "use_as_input" ? "Intent: Use as input" : ""
@@ -51,6 +56,7 @@ Rectangle {
     readonly property alias restoreButton: restoreButton
     readonly property alias inboxButton: inboxButton
     readonly property alias copyButton: copyButton
+    readonly property alias showInBrowserButton: showInBrowserButton
     readonly property alias dismissButton: dismissButton
 
     // A control of the note that held the keyboard went: the Inspector takes it.
@@ -136,6 +142,12 @@ Rectangle {
             panel.shell.openPanelOn("browser", "chooseSource", "inbox", true)
     }
 
+    // The keyboard goes on to the browser's grid with the asset.
+    function showInBrowser() {
+        if (note && panel.shell)
+            panel.shell.showKeptInBrowser(note)
+    }
+
     function copyPath() {
         if (!note || !note.target)
             return
@@ -151,7 +163,7 @@ Rectangle {
     }
 
     function _holdsFocus() {
-        for (const b of [restoreButton, inboxButton, copyButton, dismissButton]) {
+        for (const b of [restoreButton, inboxButton, copyButton, showInBrowserButton, dismissButton]) {
             if (b.activeFocus)
                 return true
         }
@@ -251,6 +263,19 @@ Rectangle {
         }
 
         Text {
+            objectName: "openNoteKept"
+            width: parent.width
+            visible: text !== ""
+            text: root.keptText
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            color: Theme.textMuted
+            font.pixelSize: Theme.fontSize
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
+        }
+
+        Text {
             objectName: "openNoteRestoreError"
             width: parent.width
             visible: text !== ""
@@ -310,6 +335,15 @@ Rectangle {
                 text: "Copy path"
                 Accessible.description: "Copies the file's path to the clipboard"
                 onClicked: root.copyPath()
+            }
+
+            LButton {
+                id: showInBrowserButton
+                objectName: "openNoteShowInBrowser"
+                visible: !!root.note && !!root.note.selectionKept && !!root.note.keptRef
+                text: "Show in browser"
+                Accessible.description: "Selects the asset in the Asset browser"
+                onClicked: root.showInBrowser()
             }
 
             LButton {

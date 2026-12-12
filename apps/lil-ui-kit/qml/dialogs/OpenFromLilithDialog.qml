@@ -454,7 +454,7 @@ T.Popup {
                 id: looseButton
                 objectName: "openLooseFile"
                 text: "Loose file…"
-                Accessible.description: "Picks a file on this PC with the system's file dialog"
+                Accessible.description: "Picks a file with the system's file dialog"
                 onClicked: root.chooseLooseFile()
             }
 
