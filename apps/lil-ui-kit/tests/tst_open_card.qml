@@ -353,6 +353,7 @@ TestCase {
 
     function test_agent_open_request_never_takes_focus() {
         const shell = makeShell()
+        const from = fake.calls.length
         tryVerify(() => fake.subscriberCount("open_requests:image") === 1, 2000,
                   "the shell follows its open requests")
         fake.emit("open_requests:image", "event", {target: sealed, intent: "open", focus: false})
@@ -361,7 +362,12 @@ TestCase {
         verify(!shell.openedCard.visible, "not the card")
         compare(fakeShim.activations.length, 1)
         compare(fakeShim.activations[0].takeFocus, false, "APP-065: the window only flashes")
-        // A person's request (from an app or lil) may bring it forward.
+        // A person's request (from an app or lil) may bring it forward. An event waits behind the
+        // request out (Task 20, fix round 1): the first is answered (`ref.resolve`'s answer for a
+        // file outside the workspace, CoreShapes.resolvedOutside), then the next goes.
+        for (const c of fake.calls.slice(from).filter(c => c.name === "ref.resolve" && fake.cancelled.indexOf(c.id) < 0))
+            fake.respond(c.id, {status: "ok", structured: {kind: "outside", read_only: false, redirected_from: []},
+                                artifacts: [], summary_text: ""})
         fake.emit("open_requests:image", "event", {target: "C:\\x.png", intent: "edit", focus: true})
         compare(fakeShim.activations.length, 2)
         compare(fakeShim.activations[1].takeFocus, true)

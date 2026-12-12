@@ -597,6 +597,48 @@ impl VolumeInfo {
 /// `System_WindowsProgramming`, a feature `lil-platform` does not otherwise need).
 const DRIVE_REMOTE: u32 = 4;
 
+/// What kind of drive a drive letter names, as `GetDriveTypeW` says of its root (`X:\`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriveKind {
+    /// `DRIVE_UNKNOWN`: the kind can't be told.
+    Unknown,
+    /// `DRIVE_NO_ROOT_DIR`: no volume is there (or the letter isn't one).
+    NoRootDir,
+    /// `DRIVE_REMOVABLE`.
+    Removable,
+    /// `DRIVE_FIXED`.
+    Fixed,
+    /// `DRIVE_REMOTE`: a network drive.
+    Remote,
+    /// `DRIVE_CDROM`.
+    CdRom,
+    /// `DRIVE_RAMDISK`.
+    RamDisk,
+}
+
+/// The [`DriveKind`] of drive `letter` (ASCII, either case), from `GetDriveTypeW` on `X:\` alone:
+/// nothing on the drive is opened or read. Anything that isn't an ASCII letter is
+/// [`DriveKind::NoRootDir`]; an answer `GetDriveTypeW` doesn't document is [`DriveKind::Unknown`].
+pub fn drive_kind(letter: char) -> DriveKind {
+    if !letter.is_ascii_alphabetic() {
+        return DriveKind::NoRootDir;
+    }
+    let root: Vec<u16> = format!("{}:\\", letter.to_ascii_uppercase())
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `root` is NUL-terminated and outlives the call.
+    match unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } {
+        1 => DriveKind::NoRootDir,
+        2 => DriveKind::Removable,
+        3 => DriveKind::Fixed,
+        DRIVE_REMOTE => DriveKind::Remote,
+        5 => DriveKind::CdRom,
+        6 => DriveKind::RamDisk,
+        _ => DriveKind::Unknown,
+    }
+}
+
 /// The [`VolumeInfo`] of the volume holding `path`: `volume::volume_root`, then
 /// `GetVolumeInformationByHandleW` (file system name) and `GetDriveTypeW` on the root, and
 /// `CfGetSyncRootInfoByPath(CF_SYNC_ROOT_INFO_BASIC)` on `path`'s nearest existing folder,
@@ -1409,6 +1451,28 @@ mod tests {
         assert_eq!(link_count(&File::open(&path).unwrap()).unwrap(), 1);
         std::fs::hard_link(&path, dir.path().join("two.bin")).unwrap();
         assert_eq!(link_count(&File::open(&path).unwrap()).unwrap(), 2);
+    }
+
+    #[test]
+    fn a_drive_kind_is_the_letter_s_root_s() {
+        use windows::Win32::Storage::FileSystem::GetLogicalDrives;
+        // This process's own drive is a fixed one, in either case.
+        let exe = std::env::current_exe().unwrap();
+        let own = char::from(exe.to_string_lossy().as_bytes()[0]);
+        assert_eq!(drive_kind(own.to_ascii_uppercase()), DriveKind::Fixed);
+        assert_eq!(drive_kind(own.to_ascii_lowercase()), DriveKind::Fixed);
+        // A letter that names no volume, and what isn't a letter.
+        // SAFETY: a plain query.
+        let used = unsafe { GetLogicalDrives() };
+        let free = (b'D'..=b'Z')
+            .rev()
+            .find(|l| used & (1 << (l - b'A')) == 0)
+            .map(char::from)
+            .expect("a free drive letter");
+        assert_eq!(drive_kind(free), DriveKind::NoRootDir);
+        for not in ['1', ':', '\\', 'é'] {
+            assert_eq!(drive_kind(not), DriveKind::NoRootDir, "{not}");
+        }
     }
 
     #[test]

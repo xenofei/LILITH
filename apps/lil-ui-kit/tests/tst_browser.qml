@@ -1264,11 +1264,12 @@ TestCase {
         const g = panel.grid
         const from = core.calls.length
         g.positionViewAtIndex(300, GridView.Beginning)
-        const [first, last] = rowsInView(g)
-        verify(first > 200, "scrolled: " + first)
+        verify(rowsInView(g)[0] > 200, "scrolled: " + rowsInView(g)[0])
         const asked = row => thumbAsks(core, from).some(c => c.args.tier === 160
                                                          && c.args.items.some(i => i.path === all[row].display.path))
-        tryVerify(() => asked(first) && asked(last), 2000, "the rows in view ask their thumbnails: " + first + " to " + last)
+        // The rows in view once the view has settled (a 600-row source is still paging).
+        tryVerify(() => { const [first, last] = rowsInView(g); return first > 200 && asked(first) && asked(last) }, 2000,
+                  "the rows in view ask their thumbnails")
         verify(!asked(0), "not the rows out of view")
     }
 

@@ -289,6 +289,60 @@ TestCase {
         d.close()
     }
 
+    // Decision 22: the dialog holds OpenPrompts while it is open (the shell's shortcuts wait), and
+    // lets go on every way out.
+    function test_the_dialog_holds_the_open_prompts_while_open() { // spec: APP-010, P4a-R10
+        const core = makeCore()
+        const panel = makePanel(core)
+        const base = OpenPrompts.count
+        const all = sample()
+        // Open.
+        let d = openDialog(panel)
+        compare(OpenPrompts.count, base + 1, "held while open")
+        loaded(core, d, all, 4)
+        tryVerify(() => {
+            answerGets(core)
+            return d.detail.loaded && d.choices.length === 4
+        }, 3000)
+        d.openButton.clicked()
+        compare(OpenPrompts.count, base, "let go on Open")
+        // Cancel.
+        d = openDialog(panel)
+        compare(OpenPrompts.count, base + 1)
+        d.cancelButton.clicked()
+        compare(OpenPrompts.count, base, "let go on Cancel")
+        // Escape.
+        d = openDialog(panel)
+        tryVerify(() => d.searchField.activeFocus, 2000)
+        compare(OpenPrompts.count, base + 1)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !d.visible, 2000)
+        compare(OpenPrompts.count, base, "let go on Escape")
+        // "Loose file…": held while the file dialog is open; its Cancel keeps this one open and held,
+        // a file accepted closes it and lets go.
+        d = openDialog(panel)
+        d.looseButton.clicked()
+        tryVerify(() => d.fileDialog.item !== null, 2000)
+        compare(OpenPrompts.count, base + 1, "held under the file dialog")
+        d.fileDialog.item.reject()
+        verify(d.visible)
+        compare(OpenPrompts.count, base + 1, "still held once the file dialog is cancelled")
+        // A file accepted: the file dialog's onAccepted, as the test above reaches it (the offscreen
+        // platform's dialog picks no file).
+        d.looseButton.clicked()
+        d.fileDialog.item.reject()
+        d.chooseLoose("file:///D:/art/loose/c.png")
+        tryVerify(() => !d.visible, 2000, "a file accepted closes it")
+        compare(chosenSpy.got[chosenSpy.got.length - 1], "D:/art/loose/c.png")
+        compare(OpenPrompts.count, base, "let go on a file accepted")
+        // The opener destroyed while it is open.
+        const other = makePanel(core)
+        d = openDialog(other)
+        compare(OpenPrompts.count, base + 1)
+        other.Window.window.destroy()
+        tryVerify(() => OpenPrompts.count === base, 2000, "let go when its opener goes")
+    }
+
     function test_a11y() { // spec: APP-156
         const core = makeCore()
         const panel = makePanel(core)

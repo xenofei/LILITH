@@ -48,7 +48,8 @@ TestCase {
         fake.applyState({connection: "ready", workspace: {id: wsId, path: "D:/art/harbor"}})
     }
 
-    // The browser's list and the Inspector's detail, as the core would answer them.
+    // The browser's list, the Inspector's detail and a second `ref.resolve`, as the core would
+    // answer them.
     function answerPanels() {
         const all = [Shapes.assetSummary("sketchbook", "chr_paper_crane", {status: "approved", approved_version: "1.0.0",
                                                                          version: "1.0.0"}),
@@ -59,6 +60,10 @@ TestCase {
             if (c.name === "assets.query") {
                 answered[c.id] = true
                 fake.respond(c.id, fake.assetsQueryAnswer(c.args, all))
+            } else if (c.name === "ref.resolve") {
+                // A hash mismatch's name, resolved once more without the hash.
+                answered[c.id] = true
+                fake.respond(c.id, Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", []))
             } else if (c.name === "asset.get") {
                 answered[c.id] = true
                 fake.respond(c.id, Shapes.tool(Shapes.assetGetResult(c.args.project, c.args.asset_id)))

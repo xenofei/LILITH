@@ -263,31 +263,61 @@ TestCase {
     function test_hash_mismatch_text() { // spec: SP-08
         const shell = makeShell()
         openWith(shell, "ref", sealed, Shapes.hashMismatch(sealed, "sketchbook/chr_paper_crane", "1.0.0"))
+        // Its name is resolved once more, without the hash.
+        compare(answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [])),
+                {ref: key + "@1.0.0"})
         const note = noteOf(shell)
         compare(note.outcomeText, "This file changed since the link was made.")
         verify(note.warns, "in the warning colour")
         compare(String(find(note, "openNoteText").color), String(Theme.warning))
+        compare(note.redirectText, "")
         compare(inspector(shell).keyOf(browser(shell).selection.active), key, "the asset is still shown")
         compare(inspector(shell).opened.key, key)
         compare(shell.openOutcome, "ref.hash_mismatch")
+        wait(100)
+        compare(allResolves().length, 2, "two calls, never a third")
+    }
+
+    function test_a_hash_mismatch_after_a_redirect_shows_the_end_name() { // spec: SP-08, APP-019
+        const shell = makeShell()
+        const old = "lil://" + wsId + "/sketchbook/old_crane@1.0.0#sha256=" + "c".repeat(64)
+        // The refusal names the asset as asked (resolve.rs: data.ref is the ref given).
+        openWith(shell, "ref", old, Shapes.hashMismatch(old, "sketchbook/chr_paper_crane", "1.0.0", ["sketchbook/old_crane"]))
+        compare(answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", ["sketchbook/old_crane"])),
+                {ref: "lil://" + wsId + "/sketchbook/old_crane@1.0.0"})
+        const note = noteOf(shell)
+        compare(note.outcomeText, "This file changed since the link was made.")
+        compare(note.redirectText, "Opened through its old name sketchbook/old_crane.")
+        compare(inspector(shell).keyOf(browser(shell).selection.active), key, "the end name is shown")
+        compare(inspector(shell).opened.key, key)
+        // A refusal of the second call: the note alone.
+        const before = browser(shell).selection.active
+        openWith(shell, "ref", old, Shapes.hashMismatch(old, "sketchbook/chr_paper_crane", "1.0.0", ["sketchbook/old_crane"]))
+        answerResolve(Shapes.assetUnknownName("sketchbook", "old_crane"))
+        compare(noteOf(shell).outcomeText, "This file changed since the link was made.")
+        compare(inspector(shell).opened.key, undefined, "no asset")
+        compare(browser(shell).selection.active, before, "nothing more is shown")
+        compare(shell.openOutcome, "ref.hash_mismatch")
+        wait(100)
+        compare(allResolves().length, 4, "two calls each")
     }
 
     function test_trashed_offers_the_trash_entry() { // spec: APP-019
         const shell = makeShell()
         const before = browser(shell).selection.active
-        openWith(shell, "ref", sealed, Shapes.assetTrashed("tr_0123456789abcdef"))
+        openWith(shell, "ref", sealed, Shapes.assetTrashed("te_0123456789abcdef"))
         const note = noteOf(shell)
         compare(note.outcomeText, "This asset is in the trash.")
         verify(note.restoreButton.visible && note.restoreButton.enabled, "Restore from trash")
         compare(note.restoreButton.text, "Restore from trash")
         verify(note.restoreButton.requiresCore, "it needs the core")
         compare(browser(shell).selection.active, before, "nothing is shown")
-        compare(inspector(shell).opened.entryId, "tr_0123456789abcdef")
+        compare(inspector(shell).opened.entryId, "te_0123456789abcdef")
         // A refusal shows the core's words in the note.
         note.restoreButton.clicked()
         let restore = fake.calls.filter(c => c.name === "trash.restore")
         compare(restore.length, 1)
-        compare(restore[0].args, {entry_id: "tr_0123456789abcdef"})
+        compare(restore[0].args, {entry_id: "te_0123456789abcdef"})
         fake.respond(restore[0].id, Shapes.refusal("trash.restore_conflict", "Something is already at projects/sketchbook/assets/chr_paper_crane."))
         compare(note.restoreError, "Something is already at projects/sketchbook/assets/chr_paper_crane.")
         compare(resolves().length, 0, "nothing more is asked")
@@ -301,7 +331,7 @@ TestCase {
         compare(noteOf(shell).outcomeText, "Version 1.0.0, read-only.")
         compare(allResolves().length, 2, "sent twice in all: once, and once after the restore")
         // With no core the button is off.
-        openWith(shell, "ref", sealed, Shapes.assetTrashed("tr_0123456789abcdef"))
+        openWith(shell, "ref", sealed, Shapes.assetTrashed("te_0123456789abcdef"))
         fake.applyState({connection: "reconnecting"})
         verify(!note.restoreButton.enabled, "off without the core")
     }
@@ -363,7 +393,7 @@ TestCase {
         const before = browser(shell).selection.active
         openWith(shell, "ref", sealed, data.outcome)
         const note = noteOf(shell)
-        compare(note.outcomeText, Core.shownText(data.outcome.error.message, 2000))
+        compare(note.outcomeText, Core.shownLinkText(data.outcome.error.message, 2000))
         verify(note.warns, "in the warning colour")
         compare(String(find(note, "openNoteText").color), String(Theme.warning))
         verify(!note.restoreButton.visible && !note.inboxButton.visible && !note.copyButton.visible,
@@ -569,6 +599,33 @@ TestCase {
             answerResolve(Shapes.resolvedOutside())
             verify(clean(noteOf(shell).shownTarget), noteOf(shell).shownTarget)
         }
+        // What the core repeats of the target: a take's file name, an asset id, a whole ref with its
+        // hash, a redirect's names; each line and its accessible name.
+        const lines = () => {
+            const note = noteOf(shell)
+            return [note.outcomeText, note.redirectText, find(note, "openNoteText").Accessible.name,
+                    find(note, "openNoteRedirect").Accessible.name]
+        }
+        const take = key + "@candidate/r_0123456789abcdef/" + token + ".png"
+        openWith(shell, "ref", take, Shapes.resolvedCandidate(wsId, "sketchbook", "chr_paper_crane", "r_0123456789abcdef",
+                                                              token + ".png"))
+        verify(noteOf(shell).outcomeText.indexOf("A take's file: ") === 0, noteOf(shell).outcomeText)
+        for (const line of lines())
+            verify(clean(line), line)
+        openWith(shell, "ref", "lil://" + wsId + "/sketchbook/" + token, Shapes.assetUnknownName("sketchbook", token))
+        verify(noteOf(shell).outcomeText.indexOf("There is no asset") === 0, noteOf(shell).outcomeText)
+        for (const line of lines())
+            verify(clean(line), line)
+        const other = "lil://fedcba9876543210/sketchbook/chr_paper_crane@1.0.0#sha256=" + token + token
+        openWith(shell, "ref", other, Shapes.refInvalid(other, "`" + other + "` is a ref of the workspace fedcba9876543210; "
+                                                        + "this session's workspace is " + wsId))
+        for (const line of lines())
+            verify(clean(line), line)
+        openWith(shell, "ref", sealed, Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0",
+                                                                ["sketchbook/" + token]))
+        verify(noteOf(shell).redirectText.indexOf("Opened through its old name") === 0, noteOf(shell).redirectText)
+        for (const line of lines())
+            verify(clean(line), line)
         launch(shell, {kind: "target", target: "C:\\art\\100%25 crane.png"})
         compare(noteOf(shell).shownTarget, "C:\\art\\100%25 crane.png", "what holds no token reads as it came")
     }
@@ -604,11 +661,98 @@ TestCase {
         compare(TestFiles.networkRequests(), before, "nothing was loaded")
     }
 
+    // ---- the note's workspace, events behind a person's request, the tabs ---------------------
+
+    function test_a_note_leaves_with_its_workspace() { // spec: APP-019
+        const shell = makeShell()
+        const insp = inspector(shell)
+        // A trashed asset's note, and its restore.
+        openWith(shell, "ref", sealed, Shapes.assetTrashed("te_0123456789abcdef"))
+        const trashed = insp.opened
+        compare(trashed.workspace, wsId)
+        fake.applyState({connection: "ready", workspace: {id: "fedcba9876543210", path: "D:/art/quay"}})
+        compare(insp.opened, null, "another workspace: the note goes")
+        // Even shown again, its restore never reaches this workspace's trash.
+        insp.showOpened(trashed, false)
+        noteOf(shell).restoreButton.clicked()
+        compare(fake.calls.filter(c => c.name === "trash.restore").length, 0, "nothing restored")
+        // Every note, not only a trashed asset's.
+        openWith(shell, "target", "C:\\x.png", Shapes.resolvedOutside())
+        compare(insp.opened.workspace, "fedcba9876543210")
+        fake.applyState({connection: "ready", workspace: {id: wsId, path: "D:/art/harbor"}})
+        compare(insp.opened, null)
+    }
+
+    function test_an_event_waits_behind_a_persons_request() { // spec: APP-019, APP-065
+        const shell = makeShell()
+        tryVerify(() => fake.subscriberCount("open_requests:image") === 1, 2000, "the shell follows its open requests")
+        launch(shell, {kind: "ref", target: sealed})
+        tryVerify(() => resolves().length === 1, 2000)
+        const person = resolves()[0]
+        fake.emit("open_requests:image", "event", {target: "C:\\agent.png", intent: "open", focus: false})
+        wait(100)
+        compare(fake.cancelled.indexOf(person.id), -1, "the person's request isn't cancelled")
+        compare(allResolves().length, 1, "the event waits")
+        // The person's answer is shown, then the event's request goes.
+        answered[person.id] = true
+        fake.respond(person.id, Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        compare(inspector(shell).keyOf(browser(shell).selection.active), key, "the person's asset is shown")
+        compare(shell.openOutcome, "sealed")
+        tryVerify(() => resolves().length === 1, 2000, "then the event's goes")
+        compare(resolves()[0].args, {path: "C:\\agent.png"})
+        // A person's request replaces an event's out.
+        const event = resolves()[0]
+        launch(shell, {kind: "target", target: "C:\\person.png"})
+        verify(fake.cancelled.indexOf(event.id) >= 0, "the event's call is dropped")
+        compare(resolves()[0].args, {path: "C:\\person.png"})
+    }
+
+    function test_a_flood_of_events_sends_one_call_at_a_time() { // spec: APP-019, APP-065
+        const shell = makeShell()
+        tryVerify(() => fake.subscriberCount("open_requests:image") === 1, 2000)
+        for (let i = 0; i < 10; ++i)
+            fake.emit("open_requests:image", "event", {target: "C:\\e" + i + ".png", intent: "open", focus: false})
+        wait(100)
+        compare(allResolves().length, 1, "one call")
+        compare(allResolves()[0].args, {path: "C:\\e0.png"}, "the first")
+        compare(fake.cancelled.length, 0, "none cancelled")
+        answerResolve(Shapes.resolvedOutside())
+        tryVerify(() => allResolves().length === 2, 2000)
+        compare(allResolves()[1].args, {path: "C:\\e9.png"}, "then the last")
+        answerResolve(Shapes.resolvedOutside())
+        wait(100)
+        compare(allResolves().length, 2, "and no more")
+        compare(inspector(shell).opened.target, "C:\\e9.png")
+    }
+
+    function test_focus_brings_the_inspector_to_the_front_of_its_tabs() { // spec: APP-019
+        const shell = makeShell()
+        const insp = shell.docks.inspector
+        const jobs = shell.docks.jobs
+        verify(insp.tabHolder() === jobs.tabHolder(), "Jobs shares the Inspector's tabs")
+        verify(insp.tabHolder() !== shell.docks.browser.tabHolder(), "and the browser is elsewhere")
+        // The browser floating: the keyboard it takes is in its own window, so in the main window
+        // Jobs still holds it when the Inspector is shown.
+        shell.docks.browser.isFloating = true
+        tryVerify(() => browser(shell).Window.window && browser(shell).Window.window !== shell
+                  && browser(shell).Window.window.visible, 5000, "the browser floats")
+        // Jobs in front of the Inspector, and holding the keyboard: a panel shown without the focus
+        // would stay behind it (showWithoutFocus).
+        jobs.setAsCurrentTab()
+        tryVerify(() => !inspector(shell).visible && jobs.content.visible, 3000, "Jobs is in front of the Inspector")
+        jobs.focusPanel()
+        tryVerify(() => jobs.panelHasFocus, 2000, "Jobs has the keyboard")
+        openWith(shell, "ref", sealed, Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        tryVerify(() => inspector(shell).visible, 3000, "the Inspector comes to the front of its tabs")
+        verify(!jobs.content.visible)
+        tryVerify(() => browser(shell).grid.activeFocus, 2000, "the keyboard is in the browser's grid")
+    }
+
     // ---- accessibility ------------------------------------------------------------------------
 
     function test_a11y_walk_over_the_inspector_with_the_note() { // spec: APP-156
         const shell = makeShell()
-        openWith(shell, "ref", sealed, Shapes.assetTrashed("tr_0123456789abcdef"), {intent: "edit"})
+        openWith(shell, "ref", sealed, Shapes.assetTrashed("te_0123456789abcdef"), {intent: "edit"})
         const insp = inspector(shell)
         tryVerify(() => insp.visible && noteOf(shell).visible, 2000)
         compare(walk.problems(insp), [])

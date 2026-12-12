@@ -40,21 +40,26 @@
 // `shim.activate(window, focus)` (LilShim; the tests pass a fake): an agent's request, or a launch
 // with --no-activate, only flashes the taskbar button.
 //
-// openTarget({target, title?, intent, focus}): a target starting `lil://` (or the legacy `ww://`)
-// is resolved as `{ref}`; one starting `@` or `doc:` isn't something `ref.resolve` takes, and the
-// note says "LILITH can't show this target yet."; anything else is resolved as `{path}`. One request
-// at a time, the newest wins: a request made while the core isn't ready (or the layout hasn't
-// settled) waits ("Waiting for the core…") and is sent once when it is; a newer one replaces one
-// waiting or out, and an older answer is dropped. One out or waiting when the workspace changes is
+// openTarget({target, title?, intent, focus, agent?}): a target starting `lil://` (or the legacy
+// `ww://`) is resolved as `{ref}`; one starting `@` or `doc:` isn't something `ref.resolve` takes,
+// and the note says "LILITH can't show this target yet."; anything else is resolved as `{path}`.
+// One request at a time: a request made while the core isn't ready (or the layout hasn't settled)
+// waits ("Waiting for the core…") and is sent once when it is. A person's request (a link, the
+// dialog) replaces whatever waits or is out, and an older answer is dropped; an `open_requests`
+// event (`agent`) never does: it waits behind the request out or a person's waiting one, only the
+// newest such event kept, and goes when that ends. One out or waiting when the workspace changes is
 // dropped ("The workspace changed before this could be opened."), one out when the connection is
 // lost too ("The connection was lost before this could be opened."), and none is ever sent twice.
-// A sealed, candidate or asset answer (and `ref.hash_mismatch`, whose `data.ref` names the asset)
-// goes to the browser's showAsset and then to the Inspector's note; with `focus` both are visible
-// afterwards and the keyboard is in the browser's grid, without it nothing takes the keyboard and no
-// panel is put over the one in use; nor while a confirmation is open (P4a-R10), whatever the
-// request asked. Every other outcome is the note alone. Each request that ends
-// writes one log line with its outcome's kind or code only ("open request: sealed"), never a
-// target, ref, path or name.
+// A sealed, candidate or asset answer goes to the browser's showAsset and then to the Inspector's
+// note. `ref.hash_mismatch` resolves its `data.ref` once more without the hash (the name it gives
+// is the one asked, before any redirect): the asset of that answer is shown with the note "This
+// file changed since the link was made."; a refusal of it leaves the note without an asset. The
+// note keeps the workspace it was made in and is cleared when another one comes. With `focus`
+// both are visible afterwards and the keyboard is in the browser's grid; without it nothing takes
+// the keyboard and no panel is put over the one in use; nor while a confirmation is open (P4a-R10),
+// whatever the request asked. Every other outcome is the note alone. Each request that ends writes
+// one log line with its outcome's kind or code only ("open request: sealed"), never a target, ref,
+// path or name.
 import QtQuick
 import com.kdab.dockwidgets 2.0 as KDDW
 import Lilith.Core
@@ -213,6 +218,8 @@ Window {
     property var _openOut: null
     property string _openLostWorkspace
     property var _openLostNote: null
+    // An `open_requests` event waiting behind the request out (or a person's waiting one).
+    property var _openNext: null
     readonly property string _openWorkspace: core && core.workspace ? String(core.workspace.id) : ""
     readonly property bool _openConnected: !!core && core.connection === "ready"
     readonly property bool _openReady: _openConnected && layoutSettled
@@ -230,11 +237,18 @@ Window {
         _openOut = null
         out.call.cancel()
         _openLost(out.request, out.workspace)
+        // The event behind it was never sent: it waits for the core with the rest.
+        if (_openNext) {
+            _openWaiting = _openNext
+            _openWaitingWorkspace = out.workspace
+            _openNext = null
+        }
     }
     on_OpenWorkspaceChanged: {
         const ws = _openWorkspace
         if (ws === "")
             return
+        _openNext = null
         const changed = r => _openEnded(r, {state: "failed", message: "The workspace changed before this could be opened."},
                                         "workspace_changed")
         if (_openOut && _openOut.workspace !== ws) {
@@ -253,8 +267,11 @@ Window {
         if (_openLostNote && insp && insp.opened === _openLostNote && _openLostWorkspace !== ws) {
             const n = Object.assign({}, _openLostNote, {message: "The workspace changed before this could be opened."})
             _openLostNote = null
-            insp.showOpened(n, false)
+            insp.showOpened(Object.assign(n, {workspace: ws}), false)
         }
+        // A note of another workspace goes (its asset, its trash entry, are that workspace's).
+        if (insp && insp.opened && insp.opened.workspace && insp.opened.workspace !== ws)
+            insp.showOpened(null, false)
     }
     // --- end of open requests ---
 
@@ -812,7 +829,8 @@ Window {
         if (launch.activate !== false)
             shim.activate(root, focus)
         if (launch.kind === "target" || launch.kind === "ref" || launch.kind === "lilref") {
-            openTarget({target: launch.target, title: launch.title, intent: launch.intent, focus: focus})
+            openTarget({target: launch.target, title: launch.title, intent: launch.intent, focus: focus,
+                        agent: launch.agent === true})
         } else if (launch.kind === "refused") {
             openedCard.showRefused(launch.message || "")
             showOpenedCard(focus)
@@ -853,7 +871,7 @@ Window {
         if (kind !== "event" || !data || typeof data.target !== "string")
             return
         handleLaunch({kind: "target", target: data.target, intent: data.intent,
-                      focus: data.focus === true, activate: true})
+                      focus: data.focus === true, activate: true, agent: true})
     }
 
     // An open request (Task 20; the rules are in the header): {target, title?, intent, focus}.
@@ -862,8 +880,16 @@ Window {
         const r = {target: q.target === undefined || q.target === null ? "" : String(q.target),
                    title: typeof q.title === "string" ? q.title : "",
                    intent: typeof q.intent === "string" && q.intent !== "" ? q.intent : "open",
-                   focus: q.focus === true}
-        // The newest wins: what waits or is out is dropped, and its answer with it.
+                   focus: q.focus === true,
+                   agent: q.agent === true}
+        // An event never replaces the request out or a person's waiting one: it waits behind it,
+        // the newest only.
+        if (r.agent && (_openOut || (_openWaiting && !_openWaiting.agent))) {
+            _openNext = r
+            return
+        }
+        // Anything else wins: what waits or is out is dropped, and its answer with it.
+        _openNext = null
         _openWaiting = null
         if (_openOut) {
             const out = _openOut
@@ -885,17 +911,24 @@ Window {
     }
 
     function _sendOpen(r) {
-        const out = {request: r, workspace: _openWorkspace, call: null}
-        _openOut = out
         _openNoteOnly(_openNote(r, {state: "resolving", message: "Opening…"}))
         const asRef = /^(lil|ww):\/\//i.test(r.target)
-        out.call = CoreCall.call(core, "ref.resolve", asRef ? {ref: r.target} : {path: r.target}, {
+        _openCall(r, asRef ? {ref: r.target} : {path: r.target}, s => _openResolved(r, s), e => _openRefused(r, e))
+    }
+
+    // One `ref.resolve` for request `r` (the one out): `ok` with its result, `refused` with a refusal
+    // (a lost core reads as a lost connection); then the event waiting behind it, if any, goes.
+    function _openCall(r, args, ok, refused) {
+        const out = {request: r, workspace: _openWorkspace, call: null}
+        _openOut = out
+        out.call = CoreCall.call(core, "ref.resolve", args, {
             owner: root,
             ok: result => {
                 if (root._openOut !== out)
                     return
                 root._openOut = null
-                root._openResolved(r, result && result.structured ? result.structured : {})
+                ok(result && result.structured ? result.structured : {})
+                root._openNextGo()
             },
             error: e => {
                 if (root._openOut !== out)
@@ -904,14 +937,24 @@ Window {
                 if (e && e.code === "core.unreachable")
                     root._openLost(r, out.workspace)
                 else
-                    root._openRefused(r, e || {})
+                    refused(e || {})
+                root._openNextGo()
             }
         })
     }
 
+    // The event that waited behind the request that just ended.
+    function _openNextGo() {
+        if (_openOut || !_openNext)
+            return
+        const r = _openNext
+        _openNext = null
+        openTarget(r)
+    }
+
     // The note for request `r`, with `fields`.
     function _openNote(r, fields) {
-        return Object.assign({target: r.target, title: r.title, intent: r.intent}, fields)
+        return Object.assign({target: r.target, title: r.title, intent: r.intent, workspace: _openWorkspace}, fields)
     }
 
     // `lil://<ws>/<project>/<asset_id>` of a ref, or "".
@@ -951,17 +994,34 @@ Window {
         const data = e.data && typeof e.data === "object" ? e.data : {}
         const fields = {state: "failed", code: code, message: String(e.message || code)}
         if (code === "ref.hash_mismatch" && typeof data.ref === "string" && _openKeyOf(data.ref) !== "") {
-            // The asset is still shown, the note says the file changed.
+            // `data.ref` is the name as asked: resolved once more without its hash, its answer is
+            // the asset to show (through any redirect), with the note that the file changed.
+            const plain = data.ref.replace(/#.*$/, "")
+            _openCall(r, {ref: plain}, s => _openMismatchResolved(r, fields, s), () => {
+                _openShowNote(_openNote(r, fields), _openFocus(r))
+                _openLog(code)
+            })
+            return
+        }
+        if (code === "asset.trashed" && typeof data.entry_id === "string")
+            fields.entryId = data.entry_id
+        _openShowNote(_openNote(r, fields), _openFocus(r))
+        _openLog(code)
+    }
+
+    // A hash mismatch's second answer: its asset with the note, or the note alone.
+    function _openMismatchResolved(r, fields, s) {
+        const kind = String(s.kind || "")
+        const ref = typeof s.ref === "string" ? s.ref : ""
+        if ((kind === "sealed" || kind === "candidate" || kind === "asset") && _openKeyOf(ref) !== "") {
             fields.state = "shown"
-            fields.key = _openKeyOf(data.ref)
-            fields.redirectedFrom = Array.isArray(data.redirected_from) ? data.redirected_from.map(String) : []
-            _openShowAsset(data.ref, _openNote(r, fields), _openFocus(r))
+            fields.key = _openKeyOf(ref)
+            fields.redirectedFrom = Array.isArray(s.redirected_from) ? s.redirected_from.map(String) : []
+            _openShowAsset(ref, _openNote(r, fields), _openFocus(r))
         } else {
-            if (code === "asset.trashed" && typeof data.entry_id === "string")
-                fields.entryId = data.entry_id
             _openShowNote(_openNote(r, fields), _openFocus(r))
         }
-        _openLog(code)
+        _openLog(fields.code)
     }
 
     function _openLost(r, workspace) {

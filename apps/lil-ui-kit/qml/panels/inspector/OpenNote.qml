@@ -2,11 +2,10 @@
 // came out, at the top of the Inspector in every mode. The shell builds the note
 // (ShellWindow.openTarget) and hands it to InspectorPanel.showOpened, which keeps it in `opened`;
 // this shows `panel.opened` and nothing else. The note is a plain object:
-//   {state: "resolving" | "shown" | "failed", target, title, intent, kind, key, version, file,
-//    readOnly, redirectedFrom, code, message, entryId}, the fields that don't apply absent.
+//   {state: "resolving" | "shown" | "failed", target, title, intent, workspace, kind, key, version,
+//    file, readOnly, redirectedFrom, code, message, entryId}, the fields that don't apply absent.
 //
-// It shows, as plain text: a heading (the `.lilref`'s title, else "Opened"); the target, only
-// through Core.shownLinkText, so no token reaches the screen however it is spelled (P4a-R9); one
+// It shows, as plain text: a heading (the `.lilref`'s title, else "Opened"); the target; one
 // line for the outcome; "Opened through its old name <name>." after a redirect; the intent when it
 // isn't `open` (nothing acts on it before documents exist); and its actions:
 //   - `asset.trashed`: "Restore from trash" (`trash.restore {entry_id}`); success sends the same
@@ -14,7 +13,10 @@
 //   - an Inbox file: "Show the Inbox" (the Asset browser on its Inbox source);
 //   - a file outside the workspace: "Copy path" (the target as it came, to the clipboard);
 //   - always: "Dismiss", which clears the note; the keyboard stays in the Inspector.
-// A refusal's text is the core's, through Core.shownText, in the warning colour.
+// A refusal's text is the core's, in the warning colour. Everything it shows (the title, the
+// target, the core's words, a file name, a version, a redirect's names) goes through
+// Core.shownLinkText, so no token reaches the screen however it is spelled (P4a-R9): the core
+// repeats parts of the target in several of its answers.
 //
 // A note about an asset (`key`) goes away by itself when the Inspector comes to show another
 // asset; one without stays until it is dismissed or the next request replaces it. It never writes
@@ -31,8 +33,8 @@ Rectangle {
     readonly property var note: panel ? panel.opened : null
 
     // What it shows (plain text, already cut), for the tests and the accessible names.
-    readonly property string heading: note && note.title ? shownLink(note.title, 200) : "Opened"
-    readonly property string shownTarget: note && note.target ? shownLink(note.target, 300) : ""
+    readonly property string heading: note && note.title ? shown(note.title, 200) : "Opened"
+    readonly property string shownTarget: note && note.target ? shown(note.target, 300) : ""
     readonly property string outcomeText: outcomeOf(note)
     readonly property bool warns: !!note && (note.state === "failed" || !!note.code)
     readonly property string redirectText: {
@@ -56,14 +58,10 @@ Rectangle {
 
     property var _restoreCall: null
 
-    // lil_qt::args::shown_outside: a target or a title, which came from outside.
-    function shownLink(text, max) {
-        return Core.shownLinkText(String(text), max)
-    }
-
-    // The core's or the workspace's text (P4a-R8).
+    // lil_qt::args::shown_outside (P4a-R8, P4a-R9): what came from outside, and what the core
+    // repeats of it.
     function shown(text, max) {
-        return Core.shownText(text === undefined || text === null ? "" : String(text), max)
+        return Core.shownLinkText(text === undefined || text === null ? "" : String(text), max)
     }
 
     // A workspace-relative path's last name.
@@ -107,6 +105,10 @@ Rectangle {
     function restore() {
         const n = note
         if (!n || !n.entryId || _restoreCall || !panel.core)
+            return
+        // Never into another workspace's trash.
+        const ws = panel.core.workspace ? String(panel.core.workspace.id) : ""
+        if (!n.workspace || n.workspace !== ws)
             return
         restoreError = ""
         _restoreCall = CoreCall.call(panel.core, "trash.restore", {entry_id: n.entryId}, {
