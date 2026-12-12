@@ -1,6 +1,6 @@
 // Review (APP-112, APP-161, APP-163; Appendix J "Review"): one asset's open rounds and their takes,
-// culled with the keys, and signed off. Its Grid view (RoundGrid) and its Loupe (LoupeView) are
-// built; Compare and Survey come with Task 23, the notes with Task 24.
+// culled with the keys, and signed off. Its Grid view (RoundGrid), Loupe (LoupeView), Compare
+// (CompareView) and Survey (SurveyView) are built; the notes come with Task 24.
 //
 // The asset: the panel's one AssetDetail (`detail`), active only while the panel is shown and
 // visible, so a panel that isn't shown holds no `asset:` subscription. Its `assetRef` is the last
@@ -10,15 +10,30 @@
 // a time (RoundGrid, AutoPickBanner) follows the detail's `updated()`.
 //
 // Views: `view` is what was asked (`grid`, `loupe`, `compare` or `survey`), `shownView` what is
-// shown: `view` when `views` lists it, else `grid`. Grid and Loupe are built, so `views` is
-// ["grid", "loupe"]; a later task adds its name there and an item shown while `shownView` names it
-// (in the middle Item, beside the grid and the Loupe's Loader), and `_takeKeyboard()` gives it the
+// shown: `view` when `views` lists it, else `grid`. Every view is built, so `views` is ["grid",
+// "loupe", "compare", "survey"]; each view but the grid is a Loader in the middle Item, made only
+// while `shownView` names it and there is something to show, and `_takeKeyboard()` gives it the
 // keyboard (also after Sign off or Override, pressed from the keyboard, turns off).
 //   showView({ref, view}, focus)   sets the asset (when `ref` names one) and stores `view`; any other
 //                                  `view` changes nothing (a warning says so). With `focus` the
-//                                  panel takes the keyboard (the grid or the Loupe's picture, once
-//                                  it shows). As the Asset browser's setFilter.
-//   compareVersions(arg, focus)    Task 23's; does nothing yet.
+//                                  panel takes the keyboard (the view's own item, once it shows).
+//                                  As the Asset browser's setFilter. It ends versions mode.
+//   compareVersions(arg, focus)    the Inspector's Compare of two sealed versions: `arg` is {ref:
+//                                  the asset's ref, versions: [first, second]}. It shows that asset
+//                                  when another is shown (compared without `@version` and `#…`),
+//                                  sets the view to Compare and remembers the request; with `focus`
+//                                  the panel takes the keyboard as with showView. A request whose
+//                                  `ref` isn't an asset of this workspace, or whose `versions` isn't
+//                                  a list of two strings, is ignored with one warning naming no
+//                                  value. The request waits for the asset's read; it is dropped by a
+//                                  workspace change, another asset shown (the selection or
+//                                  showView), the asset gone, or any showView (G, E, C, N too).
+// Versions mode (`versionsMode`) is on while the request names the asset shown: Compare shows the two
+// versions whether or not a round is open, and nothing marks or signs off: the take keys (P, X, U,
+// Shift+P, Shift+X, 0 to 5) send nothing and say nothing, the sign-off bar and the automatic-pick
+// banner are hidden, and `review_view` is never sent. 6 to 9 and B act on the asset as everywhere.
+// Compare's layout (`compareStacked`) and link (`compareLinked`, on at first) live in the panel for
+// the session (across views and assets), not in browser.json.
 // While the keyboard is inside the panel it writes the shell Selection's `scope`: "grid" while the
 // Grid view is shown, "active" while another is, then `selectionChanged()`. It writes no other
 // field.
@@ -34,7 +49,8 @@
 // flag it pick, reject or clear (`flag: null`); Shift+P and Shift+X flag it and move to the next
 // take at once (across a round's end; the last take stays); 0 to 5 rate it (0 clears). Each is
 // `asset.mark {project, asset_id, run_id, take, flag | rating, review_view}`, `review_view` the view
-// shown ("grid" or "loupe"; "grid" during Grid's quick look). 6 to 9 set
+// shown ("grid", "loupe", "compare" or "survey"; "grid" during Grid's quick look). Compare's active
+// side and Survey's active cell are the grid's current take, so the keys act on them. 6 to 9 set
 // the shown asset's label (a take has none), as the browser sends it for one asset:
 // `asset.mark {project, asset_id, label}`. B puts the shown asset in the quick collection or takes
 // it out: it reads the quick collection (`collections.list`), then sends one `collection.save`
@@ -96,7 +112,8 @@
 // the grid takes it; when no open round is left (the grid hidden), the keyboard stays in the panel
 // (its focus scope), so its keys keep working.
 //
-// While the grid or the Loupe has the keyboard, the current take's QA checks show in one line above
+// While the grid, the Loupe, Compare (of takes, never in versions mode) or Survey has the keyboard,
+// the current take's QA checks show in one line above
 // the message line ("Round 2, take 3 · QA seams: fail; size: pass"), elided, the whole text its accessible
 // description.
 //
@@ -129,8 +146,15 @@ ScopeKeys {
 
     // The view asked, and the view shown (above).
     property string view: "grid"
-    readonly property var views: ["grid", "loupe"]
+    readonly property var views: ["grid", "loupe", "compare", "survey"]
     readonly property string shownView: views.indexOf(view) >= 0 ? view : "grid"
+    // Compare's layout (stacked: A above B) and its link, for the session (above).
+    property bool compareStacked: false
+    property bool compareLinked: true
+    // Compare of two sealed versions (above): the request remembered, {ref, key, versions: [a, b]},
+    // or null; versions mode is on while it names the asset shown.
+    property var _versionsAsk: null
+    readonly property bool versionsMode: !!_versionsAsk && _versionsAsk.key === _shownAsset
 
     readonly property alias detail: detail
     readonly property alias grid: grid
@@ -141,6 +165,9 @@ ScopeKeys {
     // is held, else null.
     readonly property var loupe: loupeLoader.item
     readonly property var quickLook: quickLookLoader.item
+    // Compare (CompareView) and Survey (SurveyView) while shown, else null.
+    readonly property var compare: compareLoader.item
+    readonly property var survey: surveyLoader.item
 
     readonly property bool connected: !!core && core.connection === "ready"
     readonly property bool hasAsset: detail.assetRef !== ""
@@ -261,6 +288,7 @@ ScopeKeys {
             return
         }
         const ref = arg.ref !== undefined && arg.ref !== null ? String(arg.ref) : ""
+        _versionsAsk = null
         if (_isAssetRef(ref))
             _assetRef = ref
         root.view = view
@@ -268,15 +296,29 @@ ScopeKeys {
             _takeKeyboard()
     }
 
-    // Task 23 fills this in (Compare of two sealed versions).
+    // Compare of two sealed versions (above).
     function compareVersions(arg, focus) {
+        const ref = arg && arg.ref !== undefined && arg.ref !== null ? String(arg.ref) : ""
+        const v = arg ? arg.versions : null
+        const list = v !== null && typeof v === "object" && typeof v.length === "number" ? Array.from(v) : null
+        if (!_isAssetRef(ref) || !_inWorkspace(ref) || !list || list.length !== 2 || list.some(x => typeof x !== "string")) {
+            console.warn("Review: compareVersions needs an asset of this workspace and two versions, so it is ignored.")
+            return
+        }
+        if (_assetKey(ref) !== _assetKey(_assetRef))
+            _assetRef = ref
+        root.view = "compare"
+        // After the asset changed, so its change doesn't drop the request.
+        _versionsAsk = {ref: ref, key: _assetKey(ref), versions: list}
+        if (focus)
+            _takeKeyboard()
     }
 
-    // The view shown takes the keyboard: the Loupe when it is made, else the grid when it shows (a
-    // later view joins this order here), else the panel. `back` (Sign off or Override turned off
-    // while it had the keyboard): only a view shown that hasn't the keyboard takes it.
+    // The view shown takes the keyboard: Compare, Survey or the Loupe when it is made, else the grid
+    // when it shows, else the panel. `back` (Sign off or Override turned off while it had the
+    // keyboard): only a view shown that hasn't the keyboard takes it.
     function _takeKeyboard(back) {
-        const view = loupeLoader.item ? loupeLoader.item : grid.visible ? grid : null
+        const view = compareLoader.item || surveyLoader.item || loupeLoader.item || (grid.visible ? grid : null)
         if (back && (!view || view.activeFocus))
             return
         if (!view)
@@ -292,21 +334,34 @@ ScopeKeys {
         return ShellState.loupeQuality(stateDir) !== "speed"
     }
 
+    // Run `runId`'s take `take` of the open rounds, read from the takes model: {run_id, round, take,
+    // count, path, file, media_kind, flag, rating}, or null. Compare and Survey read their takes here.
+    function readTake(runId, take) {
+        const f = grid.flatOf(runId, take)
+        const at = f >= 0 ? grid.placeOf(f) : null
+        if (!at || !detail.takes)
+            return null
+        const r = grid.rounds[at.index]
+        const t = detail.takes
+        const ix = t.index(r.first + at.pos, 0)
+        const get = name => t.data(ix, TakeRoles.role(name))
+        return {run_id: r.run_id, round: r.round, take: take, count: r.count,
+                path: String(get("display_path") || ""), file: String(get("file") || ""),
+                media_kind: String(get("media_kind") || "other"), flag: String(get("flag") || ""),
+                rating: Number(get("rating") || 0)}
+    }
+
+    // A take's line, in the Loupe's words ("Round 2, take 3 of 4 · picked · rated 4 of 5").
+    function takeLine(t) {
+        return t ? "Round " + t.round + ", take " + t.take + " of " + t.count + " · "
+                   + (t.flag === "pick" ? "picked" : t.flag === "reject" ? "rejected" : "not flagged") + " · "
+                   + (t.rating > 0 ? "rated " + t.rating + " of 5" : "not rated")
+                 : ""
+    }
+
     // The current take read from the takes model (above), given anew only when it differs.
     function _readCurrent() {
-        let next = null
-        const f = grid.flatOf(grid.currentRunId, grid.currentTake)
-        const at = f >= 0 ? grid.placeOf(f) : null
-        if (at && detail.takes) {
-            const r = grid.rounds[at.index]
-            const t = detail.takes
-            const ix = t.index(r.first + at.pos, 0)
-            const get = name => t.data(ix, TakeRoles.role(name))
-            next = {run_id: r.run_id, round: r.round, take: grid.currentTake, count: r.count,
-                    path: String(get("display_path") || ""), file: String(get("file") || ""),
-                    media_kind: String(get("media_kind") || "other"), flag: String(get("flag") || ""),
-                    rating: Number(get("rating") || 0)}
-        }
+        const next = readTake(grid.currentRunId, grid.currentTake)
         if (JSON.stringify(next) !== JSON.stringify(_current))
             _current = next
     }
@@ -385,7 +440,7 @@ ScopeKeys {
     // The current take's {project, asset_id, run_id, take}, or null when the take keys send nothing.
     function _take() {
         const a = _asset()
-        if (!a || grid.rounds.length === 0 || grid.currentTake <= 0 || grid.currentRunId === "")
+        if (!a || versionsMode || grid.rounds.length === 0 || grid.currentTake <= 0 || grid.currentRunId === "")
             return null
         if (_signoffOut) {
             _say("A sign-off is out: the takes can't change until it is answered.")
@@ -658,8 +713,10 @@ ScopeKeys {
                 root.detail.reload()
         }
         function onGoneChanged() {
-            if (root.detail.gone)
+            if (root.detail.gone) {
+                root._versionsAsk = null
                 root._drop("the asset is gone", root._shownName)
+            }
         }
     }
 
@@ -702,6 +759,8 @@ ScopeKeys {
             }
         }
         function onWorkspaceChanged() {
+            if (root._versionsAsk && !root._inWorkspace(root._versionsAsk.ref))
+                root._versionsAsk = null
             if (root._queue.length > 0 && root._workspaceId() !== root._queueWorkspace)
                 root._drop("the workspace changed")
             else if (root.connected)
@@ -713,7 +772,7 @@ ScopeKeys {
 
     // A sign-off or Override may go: an asset, nothing out or settling, the marks settled.
     function _mayDecide() {
-        return !!_asset() && !_signoffOut && !_signoffSettling && _marksSettled && connected
+        return !!_asset() && !versionsMode && !_signoffOut && !_signoffSettling && _marksSettled && connected
     }
 
     function _signOff(runId, takes, bump, keepRuns) {
@@ -818,6 +877,8 @@ ScopeKeys {
     on_ShownAssetChanged: {
         banner.refusal = ""
         _sealed = null
+        if (_versionsAsk && _versionsAsk.key !== _shownAsset)
+            _versionsAsk = null
         // Another asset: the holds were for the one before.
         _endMarkHold()
         _endSignoffHold()
@@ -878,7 +939,7 @@ ScopeKeys {
             id: banner
             Layout.fillWidth: true
             Layout.preferredHeight: implicitHeight
-            visible: root.readable && !!root.detail.autoPick
+            visible: root.readable && !!root.detail.autoPick && !root.versionsMode
             detail: root.detail
             busy: root._signoffOut || root._signoffSettling || !root._marksSettled
             gone: root.detail.gone
@@ -916,6 +977,37 @@ ScopeKeys {
                     sealed: root.hasOpenRound ? null : root._sealed
                     assetKey: root._shownAsset
                     quality: root._readQuality()
+                }
+                onLoaded: {
+                    if (root.activeFocus)
+                        root._takeKeyboard()
+                }
+            }
+
+            // Compare, made only while it is shown, with an open round or in versions mode.
+            Loader {
+                id: compareLoader
+                objectName: "compareLoader"
+                anchors.fill: parent
+                active: root.readable && root.shownView === "compare" && (root.hasOpenRound || root.versionsMode)
+                sourceComponent: CompareView {
+                    panel: root
+                    versions: root.versionsMode ? root._versionsAsk.versions : null
+                }
+                onLoaded: {
+                    if (root.activeFocus)
+                        root._takeKeyboard()
+                }
+            }
+
+            // Survey, made only while it is shown, with an open round.
+            Loader {
+                id: surveyLoader
+                objectName: "surveyLoader"
+                anchors.fill: parent
+                active: root.readable && root.shownView === "survey" && root.hasOpenRound
+                sourceComponent: SurveyView {
+                    panel: root
                 }
                 onLoaded: {
                     if (root.activeFocus)
@@ -966,7 +1058,8 @@ ScopeKeys {
                 objectName: "nothingToReview"
                 anchors.centerIn: parent
                 width: Math.min(parent.width - 2 * Theme.spacing, 480)
-                visible: root.readable && root.grid.rounds.length === 0 && !loupeLoader.active
+                visible: root.readable && root.grid.rounds.length === 0 && !loupeLoader.active && !compareLoader.active
+                         && !surveyLoader.active
                 text: "Nothing to review. This asset has no open takes."
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
@@ -978,12 +1071,15 @@ ScopeKeys {
             }
         }
 
-        // The current take's QA checks, while the grid has the keyboard.
+        // The current take's QA checks, while the grid, the Loupe, Compare (of takes) or Survey has
+        // the keyboard.
         Text {
             objectName: "currentQaLine"
             Layout.fillWidth: true
             visible: text !== ""
-            text: ((root.grid.activeFocus && root.grid.visible) || (!!root.loupe && root.loupe.activeFocus && root.hasOpenRound))
+            text: ((root.grid.activeFocus && root.grid.visible) || (!!root.loupe && root.loupe.activeFocus && root.hasOpenRound)
+                   || (!!root.compare && root.compare.activeFocus && !root.versionsMode)
+                   || (!!root.survey && root.survey.activeFocus))
                   && root.grid.currentQaText !== ""
                   ? "Round " + root.grid.currentRound + ", take " + root.grid.currentTake + " · QA " + root.grid.currentQaText
                   : ""
@@ -1006,7 +1102,7 @@ ScopeKeys {
             id: bar
             Layout.fillWidth: true
             Layout.preferredHeight: implicitHeight
-            visible: root.hasOpenRound
+            visible: root.hasOpenRound && !root.versionsMode
             rounds: root.grid.rounds
             picks: root.grid.picks
             nextVersions: root.detail.nextVersions

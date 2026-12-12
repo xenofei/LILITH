@@ -514,10 +514,10 @@ TestCase {
         const panel = makePanel(core)
         showAsset(core, panel, "img_dock", twoRounds("img_dock"))
         focusGrid(panel)
-        // Grid and Loupe are built: E shows Loupe; C and N, not built yet, show the grid; the asset
-        // stays.
-        for (const [key, view, shown] of [[Qt.Key_E, "loupe", "loupe"], [Qt.Key_C, "compare", "grid"],
-                                          [Qt.Key_N, "survey", "grid"], [Qt.Key_G, "grid", "grid"]]) {
+        // Every view is built: E shows Loupe, C Compare, N Survey, G the grid; the asset stays.
+        compare(panel.views, ["grid", "loupe", "compare", "survey"])
+        for (const [key, view, shown] of [[Qt.Key_E, "loupe", "loupe"], [Qt.Key_C, "compare", "compare"],
+                                          [Qt.Key_N, "survey", "survey"], [Qt.Key_G, "grid", "grid"]]) {
             keyClick(key)
             compare(panel.view, view)
             compare(panel.shownView, shown)
@@ -1806,11 +1806,11 @@ TestCase {
         panel.showView({ref: ref("img_dock"), view: "compare"}, true)
         compare(panel.detail.assetRef, ref("img_dock"))
         compare(panel.view, "compare")
-        compare(panel.shownView, "grid", "a view not built yet shows the grid")
+        compare(panel.shownView, "compare")
         tryVerify(() => panel.activeFocus, 2000, "the panel takes the keyboard")
         tryVerify(() => open(core, "asset.get").length === 1, 3000)
         core.respond(open(core, "asset.get")[0].id, twoRounds("img_dock"))
-        tryVerify(() => panel.grid.activeFocus, 2000, "the grid takes it once it shows")
+        tryVerify(() => !!panel.compare && panel.compare.zoomA.activeFocus, 2000, "Compare's first picture takes it once it shows")
         // Anything else changes nothing.
         panel.showView({ref: ref("img_two"), view: "filmstrip"}, false)
         compare(panel.detail.assetRef, ref("img_dock"))
@@ -1823,7 +1823,9 @@ TestCase {
         compare(panel.view, "survey")
         verify(outside.activeFocus, "the keyboard stays outside")
         panel.compareVersions({ref: ref("img_dock"), versions: ["1.0.0", "1.1.0"]}, false)
-        compare(panel.view, "survey", "compareVersions does nothing yet")
+        compare(panel.view, "compare", "compareVersions shows Compare")
+        verify(panel.versionsMode, "of two sealed versions")
+        verify(outside.activeFocus, "without focus the keyboard stays outside")
     }
 
     function test_gone_asset() { // spec: APP-112, APP-145, CORE-157

@@ -296,7 +296,7 @@ TestCase {
         const core = makeCore()
         const panel = makePanel(core)
         showAsset(core, panel, "img_dock", twoRounds("img_dock"))
-        compare(panel.views, ["grid", "loupe"])
+        compare(panel.views, ["grid", "loupe", "compare", "survey"])
         verify(!panel.loupe, "a closed Loupe costs nothing")
         compare(findAll(panel, "loupeView").length, 0)
         panel.grid.forceActiveFocus()
