@@ -1,17 +1,554 @@
-// The Review panel's placeholder; Task 21 replaces this file with the panel. It declares what
-// the shell passes it (DockedPanel and ShellWindow.createDock), as the panel will: each with a
-// literal default or none, never a binding and never `required` (a required one isn't initialised,
-// and the panel fails to load). `selection` arrives after Component.onCompleted, before `shown` turns
-// true.
+// Review (APP-112, APP-161, APP-163; Appendix J "Review"): one asset's open rounds and their takes,
+// culled with the keys, and signed off. This task builds its Grid view (RoundGrid); Loupe, Compare
+// and Survey come with Tasks 22 and 23, the notes with Task 24.
+//
+// The asset: the panel's one AssetDetail (`detail`), active only while the panel is shown and
+// visible, so a panel that isn't shown holds no `asset:` subscription. Its `assetRef` is the last
+// of: the shell Selection's `active` when it changes to an asset's ref (an Inbox item or nothing
+// leaves the asset as it is), and the `ref` of a `showView` call. With no asset it says, in one
+// sentence, to select one in the Asset browser. What it reads of the detail more than one thing at
+// a time (RoundGrid, AutoPickBanner) follows the detail's `updated()`.
+//
+// Views: `view` is what was asked (`grid`, `loupe`, `compare` or `survey`), `shownView` what is
+// shown: `view` when `views` lists it, else `grid`. Only the Grid view is built, so `views` is
+// ["grid"]; a later task adds its name there and an item shown while `shownView` names it.
+//   showView({ref, view}, focus)   sets the asset (when `ref` names one) and stores `view`; any other
+//                                  `view` changes nothing (a warning says so). With `focus` the
+//                                  panel takes the keyboard (the grid, once it shows). As the
+//                                  Asset browser's setFilter.
+//   compareVersions(arg, focus)    Task 23's; does nothing yet.
+// While the keyboard is inside the panel it writes the shell Selection's `scope`: "grid" while the
+// Grid view is shown (Tasks 22 and 23 write "active" for theirs), then `selectionChanged()`. It
+// writes no other field.
+//
+// Keys (P4c-R16): the panel's root is a ScopeKeys (scope "browser_review"), so a key reaches it only
+// through the focus chain and never while text is typed. On the current take (RoundGrid): P, X, U
+// flag it pick, reject or clear (`flag: null`); Shift+P and Shift+X flag it and move to the next
+// take at once (across a round's end; the last take stays); 0 to 5 rate it (0 clears). Each is
+// `asset.mark {project, asset_id, run_id, take, flag | rating, review_view: "grid"}`. 6 to 9 set
+// the shown asset's label (a take has none), as the browser sends it for one asset:
+// `asset.mark {project, asset_id, label}`. B puts the shown asset in the quick collection or takes
+// it out: it reads the quick collection (`collections.list`), then sends one `collection.save`
+// (`add` the asset's `<project>/<asset_id>`, or `remove` every stored name that leads to it); a
+// second B while that is out sends nothing. G, E, C and N call showView's path for the shown asset.
+// Space (quick look), A and Shift+A (notes) are for Tasks 22 and 24. With no asset, a gone asset,
+// no open round or no current take, the take keys send nothing; while a sign-off is out they send
+// nothing and the line says so.
+//
+// The queue: the marks go out one at a time, in the order pressed; a key pressed while one is out
+// waits behind it; nothing is dropped or sent twice, and each carries its own asset. What waits is
+// dropped, not sent, when the workspace changes or the connection leaves `ready` (or a call is
+// answered `core.unreachable`), and the line says how many edits weren't sent. A failed mark shows
+// the core's words in the line. Cells change through the detail's own re-read: nothing is changed
+// ahead of the core.
+//
+// Sign-off (SignoffBar) and Override (AutoPickBanner) send `asset.signoff`, one at a time; while
+// one is out both are off and the take keys send nothing. Your own sign-off asks no confirmation
+// (ARCH-052); a call that waited for one would show the shared dialog, as the browser's trash
+// does. Success: the line says "Signed off as version <version>." and the detail's re-read changes
+// the panel. A refusal: the core's words in the bar (or the banner, for Override).
+//
+// States, in words: no asset; reading; nothing to review; gone (trashed, moved, unknown: nothing
+// that writes is offered); a failed read (the core's words and "Try again"; what is shown is
+// kept); not connected (everything that writes is off).
+//
+// What the shell passes (DockedPanel, ShellWindow.createDock) is declared with a literal default or
+// none, never a binding, and only `core` and `title` are required.
 import QtQuick
+import QtQuick.Layouts
+import Lilith.Core
 import Lilith.UiKit
+import "../../core/CoreCall.js" as CoreCall
 
-PlaceholderPanel {
-    // The app's state folder (Panels.js wantsStateDir).
+ScopeKeys {
+    id: root
+
+    required property var core
+    required property string title
+    // The app's state folder (Panels.js wantsStateDir); Review keeps nothing there yet.
     property string stateDir
-    // True from the first time the panel is on the screen (visible in front of its tabs, in a shown
-    // window), then for good (P4c-R18): the panel's reads start then.
+    // True from the first time the panel is on the screen, then for good (P4c-R18).
     property bool shown
-    // The shell's one Selection.
+    // The shell's one Selection, set after Component.onCompleted (null in a test without one).
     property Selection selection: null
+    // The shell (`openPanelOn`), or null.
+    property var shell: null
+
+    // The view asked, and the view shown (above).
+    property string view: "grid"
+    readonly property var views: ["grid"]
+    readonly property string shownView: views.indexOf(view) >= 0 ? view : "grid"
+
+    readonly property alias detail: detail
+    readonly property alias grid: grid
+    readonly property alias banner: banner
+    readonly property alias bar: bar
+    readonly property alias message: message
+
+    readonly property bool connected: !!core && core.connection === "ready"
+    readonly property bool hasAsset: detail.assetRef !== ""
+    // The asset is read and not gone: what is shown can be written to.
+    readonly property bool readable: hasAsset && detail.loaded && !detail.gone
+    readonly property bool hasOpenRound: readable && grid.rounds.length > 0
+    readonly property bool signoffOut: _signoffOut
+
+    readonly property string stateText: !hasAsset ? "Select an asset in the Asset browser to review its takes."
+        : detail.gone ? (detail.goneReason === "trashed" ? "This asset is in the trash, so nothing here can be changed."
+                         : detail.goneReason === "moved" ? "This asset was moved; select it again in the Asset browser to review it there."
+                         : "This asset can't be found; it may have been renamed or removed.")
+        : !detail.loaded && !detail.error ? "Reading the asset…"
+        : ""
+
+    property string _assetRef
+    // The Selection's `active` last seen: only a change of it names an asset.
+    property string _lastActive
+    property bool _signoffOut: false
+    // The marks waiting ([args]), the one out (its args, or null), and the workspace they were
+    // pressed in.
+    property var _queue: []
+    property var _out: null
+    property string _queueWorkspace
+    // B's read and save are out.
+    property bool _quickOut: false
+
+    scope: "browser_review"
+    bindings: JSON.parse(ShellState.shortcuts())
+
+    Accessible.role: Accessible.Pane
+    Accessible.name: title
+
+    onAction: name => _key(name)
+    onActiveFocusChanged: _writeScope()
+    onShownViewChanged: _writeScope()
+    onSelectionChanged: {
+        _lastActive = ""
+        _followSelection()
+    }
+
+    Connections {
+        target: root.selection
+        function onSelectionChanged() { root._followSelection() }
+    }
+
+    // ---- the asset and the view ---------------------------------------------------------------
+
+    // `lil://<workspace>/<project>/<asset_id>`, with or without `@<version>` and `#…`.
+    function _isAssetRef(ref) {
+        return /^lil:\/\/[^\/@#]+\/[^\/@#]+\/[^\/@#]+(@[^\/#]*)?(#.*)?$/.test(ref)
+    }
+
+    function _assetKey(ref) {
+        return String(ref || "").replace(/[@#].*$/, "")
+    }
+
+    function _followSelection() {
+        if (!selection)
+            return
+        const active = String(selection.active || "")
+        if (active === _lastActive)
+            return
+        _lastActive = active
+        if (_isAssetRef(active))
+            _assetRef = active
+    }
+
+    function showView(arg, focus) {
+        const view = arg && arg.view !== undefined && arg.view !== null ? String(arg.view) : ""
+        if (["grid", "loupe", "compare", "survey"].indexOf(view) < 0) {
+            console.warn("Review: \"" + Core.shownText(view, 40) + "\" isn't a view it has, so it is ignored.")
+            return
+        }
+        const ref = arg.ref !== undefined && arg.ref !== null ? String(arg.ref) : ""
+        if (_isAssetRef(ref))
+            _assetRef = ref
+        root.view = view
+        if (focus)
+            _takeKeyboard()
+    }
+
+    // Task 23 fills this in (Compare of two sealed versions).
+    function compareVersions(arg, focus) {
+    }
+
+    function _takeKeyboard() {
+        if (grid.visible)
+            grid.forceActiveFocus(Qt.OtherFocusReason)
+        else
+            root.forceActiveFocus(Qt.OtherFocusReason)
+    }
+
+    function _writeScope() {
+        if (!selection || !activeFocus)
+            return
+        const scope = shownView === "grid" ? "grid" : "active"
+        if (selection.scope === scope)
+            return
+        selection.scope = scope
+        selection.selectionChanged()
+    }
+
+    // ---- the keys -----------------------------------------------------------------------------
+
+    function _key(name) {
+        const v = /^view\.(grid|loupe|compare|survey)$/.exec(name)
+        if (v) {
+            showView({ref: _assetRef, view: v[1]}, false)
+            return
+        }
+        switch (name) {
+        case "flag.pick": return _flag("pick", false)
+        case "flag.reject": return _flag("reject", false)
+        case "flag.clear": return _flag(null, false)
+        case "flag.pick_next": return _flag("pick", true)
+        case "flag.reject_next": return _flag("reject", true)
+        case "quick.toggle": return _quickToggle()
+        }
+        const rate = /^rate\.([0-5])$/.exec(name)
+        if (rate)
+            return _rate(Number(rate[1]))
+        const label = /^label\.(red|yellow|green|blue)$/.exec(name)
+        if (label)
+            return _label(label[1])
+    }
+
+    // {project, asset_id} of the shown asset when something may be written to it, else null.
+    function _asset() {
+        if (!readable)
+            return null
+        const s = detail.summary || {}
+        return s.project && s.asset_id ? {project: String(s.project), asset_id: String(s.asset_id)} : null
+    }
+
+    // The current take's {project, asset_id, run_id, take}, or null when the take keys send nothing.
+    function _take() {
+        const a = _asset()
+        if (!a || grid.rounds.length === 0 || grid.currentTake <= 0 || grid.currentRunId === "")
+            return null
+        if (_signoffOut) {
+            _say("A sign-off is out: the takes can't change until it is answered.")
+            return null
+        }
+        return Object.assign(a, {run_id: grid.currentRunId, take: grid.currentTake})
+    }
+
+    function _flag(flag, next) {
+        const t = _take()
+        if (!t)
+            return
+        _send(Object.assign(t, {flag: flag, review_view: "grid"}))
+        if (next)
+            grid.move(1)
+    }
+
+    function _rate(n) {
+        const t = _take()
+        if (t)
+            _send(Object.assign(t, {rating: n, review_view: "grid"}))
+    }
+
+    function _label(label) {
+        const a = _asset()
+        if (a)
+            _send(Object.assign(a, {label: label}))
+    }
+
+    function _quickToggle() {
+        const a = _asset()
+        if (!a)
+            return
+        if (_quickOut) {
+            _say("Still saving the quick collection.")
+            return
+        }
+        if (!connected) {
+            _say("The quick collection wasn't changed: the core isn't connected.")
+            return
+        }
+        _quickOut = true
+        const name = a.project + "/" + a.asset_id
+        const failed = e => {
+            root._quickOut = false
+            root._say("The quick collection wasn't changed: "
+                      + Core.shownText(String(e && e.message ? e.message : "the core didn't answer."), 200))
+        }
+        CoreCall.call(core, "collections.list", {}, {
+            owner: root,
+            error: failed,
+            ok: r => {
+                const list = r && r.structured && Array.isArray(r.structured.collections) ? r.structured.collections : []
+                const quick = list.find(c => !!c && c.builtin === "quick")
+                if (!quick || typeof quick.id !== "string") {
+                    failed({message: "the core listed no quick collection."})
+                    return
+                }
+                // Every stored name that leads to the asset now: a `redirected` entry by its `to`.
+                const stored = []
+                for (const e of Array.isArray(quick.refs) ? quick.refs : []) {
+                    if (!e || typeof e.ref !== "string")
+                        continue
+                    const live = e.state === "redirected" && typeof e.to === "string" ? e.to : e.ref
+                    if (live === name)
+                        stored.push(e.ref)
+                }
+                const change = stored.length > 0 ? {remove: stored} : {add: [name]}
+                CoreCall.call(root.core, "collection.save", Object.assign({id: quick.id}, change), {
+                    owner: root,
+                    error: failed,
+                    ok: () => {
+                        root._quickOut = false
+                        root._say(change.add ? "Added to the quick collection." : "Removed from the quick collection.")
+                    }
+                })
+            }
+        })
+    }
+
+    // ---- the queue ----------------------------------------------------------------------------
+
+    function _workspaceId() {
+        return core && core.workspace ? String(core.workspace.id || "") : ""
+    }
+
+    function _send(args) {
+        _queue.push(args)
+        _queueWorkspace = _workspaceId()
+        _pump()
+    }
+
+    function _pump() {
+        if (_out || _queue.length === 0)
+            return
+        if (!connected) {
+            _drop("the core isn't connected")
+            return
+        }
+        const args = _queue.shift()
+        _out = args
+        CoreCall.call(core, "asset.mark", args, {
+            owner: root,
+            ok: () => root._answered(null),
+            error: e => root._answered(e || {}),
+            pending: p => root._confirm(p)
+        })
+    }
+
+    function _answered(err) {
+        _out = null
+        if (err)
+            _say(Core.shownText(String(err.message || err.code || "The core didn't answer."), 200))
+        if (err && err.code === "core.unreachable")
+            _drop("the core isn't connected")
+        else
+            _pump()
+    }
+
+    // What waits is dropped, not sent; the line says how many.
+    function _drop(why) {
+        const n = _queue.length
+        if (n === 0)
+            return
+        _queue = []
+        _say((n === 1 ? "1 edit wasn't sent: " : n + " edits weren't sent: ") + why + ".")
+    }
+
+    // A call waits for a confirmation: the shared dialog shows it (the Confirmations panel).
+    function _confirm(p) {
+        if (p && typeof p.confirmation_id === "string" && shell && typeof shell.openPanelOn === "function")
+            shell.openPanelOn("confirmations", "showConfirmation", p.confirmation_id, true)
+    }
+
+    function _say(text) {
+        message.say(text)
+    }
+
+    Connections {
+        target: root.core
+        ignoreUnknownSignals: true
+        function onConnectionChanged() {
+            if (!root.connected)
+                root._drop("the core isn't connected")
+        }
+        function onWorkspaceChanged() {
+            if (root._queue.length > 0 && root._workspaceId() !== root._queueWorkspace)
+                root._drop("the workspace changed")
+        }
+    }
+
+    // ---- sign-off -----------------------------------------------------------------------------
+
+    function _signOff(runId, takes, bump, keepRuns) {
+        const a = _asset()
+        if (!a || _signoffOut || !connected)
+            return
+        _startSignoff(Object.assign(a, {run_id: String(runId), takes: Array.from(takes).map(Number), bump: String(bump),
+                                        keep_runs: Array.from(keepRuns).map(String), review_view: "grid"}), bar)
+    }
+
+    function _override(runId, take, version) {
+        const a = _asset()
+        if (!a || _signoffOut || !connected)
+            return
+        _startSignoff(Object.assign(a, {run_id: String(runId), takes: [Number(take)], overrides: String(version),
+                                        review_view: "grid"}), banner)
+    }
+
+    // `place` (the bar or the banner) shows a refusal.
+    function _startSignoff(args, place) {
+        bar.refusal = ""
+        banner.refusal = ""
+        _signoffOut = true
+        CoreCall.call(core, "asset.signoff", args, {
+            owner: root,
+            ok: r => {
+                root._signoffOut = false
+                const s = r && r.structured ? r.structured : {}
+                root._say("Signed off as version " + Core.shownText(String(s.version || ""), 40) + ".")
+            },
+            error: e => {
+                root._signoffOut = false
+                place.refusal = Core.shownText(String(e && (e.message || e.code) ? (e.message || e.code) : "The core didn't answer."), 2000)
+            },
+            pending: p => root._confirm(p)
+        })
+    }
+
+    // ---- what is shown ------------------------------------------------------------------------
+
+    AssetDetail {
+        id: detail
+        core: root.core
+        active: root.shown && root.visible
+        assetRef: root._assetRef
+    }
+
+    property string _shownAsset: _assetKey(detail.assetRef)
+    on_ShownAssetChanged: banner.refusal = ""
+
+    Rectangle {
+        anchors.fill: parent
+        color: Theme.surface
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
+        anchors.margins: Theme.spacing
+        spacing: Theme.spacing / 2
+
+        Text {
+            objectName: "reviewOffline"
+            Layout.fillWidth: true
+            visible: root.hasAsset && !root.connected
+            text: "The core isn't connected: nothing here can be changed until it is."
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            color: Theme.warning
+            font.pixelSize: Theme.fontSize
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            visible: root.hasAsset && !!root.detail.error && !root.detail.gone
+            spacing: Theme.spacing
+
+            Text {
+                objectName: "reviewError"
+                Layout.fillWidth: true
+                visible: parent.visible
+                text: root.detail.error
+                      ? "The asset couldn't be read: " + Core.shownText(String(root.detail.error.message || root.detail.error.code || ""), 200)
+                      : ""
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                color: Theme.danger
+                font.pixelSize: Theme.fontSize
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
+            }
+
+            LButton {
+                objectName: "reviewTryAgain"
+                text: "Try again"
+                requiresCore: true
+                onClicked: root.detail.reload()
+            }
+        }
+
+        AutoPickBanner {
+            id: banner
+            Layout.fillWidth: true
+            Layout.preferredHeight: implicitHeight
+            visible: root.readable && !!root.detail.autoPick
+            detail: root.detail
+            busy: root._signoffOut
+            gone: root.detail.gone
+            onOverrideRequested: (runId, take, version) => root._override(runId, take, version)
+        }
+
+        Item {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+
+            RoundGrid {
+                id: grid
+                anchors.fill: parent
+                detail: root.detail
+                visible: root.hasOpenRound && root.shownView === "grid"
+                onVisibleChanged: {
+                    if (visible && root.activeFocus && !activeFocus)
+                        forceActiveFocus(Qt.OtherFocusReason)
+                }
+            }
+
+            Text {
+                objectName: "reviewState"
+                anchors.centerIn: parent
+                width: Math.min(parent.width - 2 * Theme.spacing, 480)
+                visible: text !== ""
+                text: root.stateText
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignHCenter
+                color: Theme.textMuted
+                font.pixelSize: Theme.fontSize
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
+            }
+
+            Text {
+                objectName: "nothingToReview"
+                anchors.centerIn: parent
+                width: Math.min(parent.width - 2 * Theme.spacing, 480)
+                visible: root.readable && root.grid.rounds.length === 0
+                text: "Nothing to review. This asset has no open takes."
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignHCenter
+                color: Theme.textMuted
+                font.pixelSize: Theme.fontSize
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
+            }
+        }
+
+        ReviewMessage {
+            id: message
+            Layout.fillWidth: true
+        }
+
+        SignoffBar {
+            id: bar
+            Layout.fillWidth: true
+            Layout.preferredHeight: implicitHeight
+            visible: root.hasOpenRound
+            rounds: root.grid.rounds
+            nextVersions: root.detail.nextVersions
+            proposedBump: root.detail.proposedBump
+            assetKey: root._shownAsset
+            busy: root._signoffOut
+            gone: root.detail.gone
+            onSignOff: (runId, takes, bump, keepRuns) => root._signOff(runId, takes, bump, keepRuns)
+        }
+    }
 }

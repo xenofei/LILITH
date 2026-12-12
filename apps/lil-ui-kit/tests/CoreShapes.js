@@ -34,6 +34,7 @@ const codes = {
     "asset.in_use": ["data_conflict", "after_resolve"],
     "inbox.unknown": ["user_fixable", "after_resolve"],
     "store.hash_conflict": ["data_conflict", "after_resolve"],
+    "version.exists": ["data_conflict", "after_resolve"],
 }
 
 function errorBody(code, message) {
@@ -519,4 +520,36 @@ function resolvedRedirected(fromProject, fromId, project, id, version) {
     return {kind: "sealed", ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version + "#sha256=" + "c".repeat(64),
             project: project, asset_id: id, version: version, read_only: true,
             redirected_from: [fromProject + "/" + fromId, project + "/" + id], sha256_ok: true}
+}
+
+// A `candidate_runs` entry as `asset.get` returns it (the manifest's run as written; Appendix H
+// "Manifest fields"): `{run_id, path, status, created, target_version, files, selected, signed_off}`,
+// with `extra` merged in (`qa`: workspace-format I5, keyed by file name, then check id).
+function candidateRun(runId, status, created, files, extra) {
+    return Object.assign({run_id: runId, path: "candidates/" + runId + "/", status: status, created: created,
+                          target_version: "1.2.0", files: files, selected: null, signed_off: null}, extra || {})
+}
+
+// A run's `files[]` entry (Appendix H "Manifest fields": `take?`, `primary?`, `flag?`, `rating?`,
+// `from?` beside `path`, `role` and `sha256`), with `extra` merged in.
+function runFile(runId, name, extra) {
+    return Object.assign({path: "candidates/" + runId + "/" + name, role: "candidate", sha256: "a".repeat(64)},
+                         extra || {})
+}
+
+// `signed_off.auto_pick` (Appendix H; lil_schema takes.rs AutoPick: `{picked, reason: "vision_score" |
+// "lowest_seed", candidates: [{file, gates: {<name>: "pass" | "fail"}, vision_score?, vision_reason?}]}`).
+function autoPick(picked, reason, candidates) {
+    return {picked: picked, reason: reason, candidates: candidates}
+}
+
+// `asset.signoff`'s answer (tools/asset_tools.rs SignoffResult: `{ref, version, handoff, warnings}`;
+// its `handoff` is pipeline/record.rs HandOff `{unlocks, made_stale, refs}`, `refs` the version's ref).
+function signedOff(ref, version) {
+    return tool({ref: ref, version: version, handoff: {unlocks: [], made_stale: [], refs: [ref]}, warnings: []})
+}
+
+// The refusal of a sign-off whose version is taken (pipeline/signoff.rs plan_signoff_with).
+function versionExists(version, assetId) {
+    return refusal("version.exists", "Version " + version + " of `" + assetId + "` is signed off already; confirm another bump.")
 }

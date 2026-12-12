@@ -1,0 +1,939 @@
+// The Review panel's Grid view (APP-112, APP-161, APP-163, APP-143, CORE-026, CORE-027, CORE-052,
+// CORE-152; P4c-R8, P4c-R14, P4c-R16, P4c-R24, P4c-R25; Appendix H "Takes", "Organising tools";
+// Appendix J "Review", "Shortcut map"): the open rounds and their takes from AssetDetail's `takes`
+// (fixtures with and without `take` fields), QA chips from the run's `qa` block by the take's primary
+// file, the culling keys on the current take with `review_view: "grid"` (one call at a time), the
+// label keys and B on the shown asset, the view keys, the sign-off bar (the takes chosen, one round,
+// the bump, the rounds kept open, its answers), the automatic pick's banner and its Override, the
+// states in words (no asset, reading, nothing to review, gone, a failed read, not connected), plain
+// text for hostile strings, the first paint of 500 takes, and the accessibility walk. The panel runs
+// in a window of its own at the shell's 1280 x 800, on FakeCore and the core's own shapes
+// (CoreShapes.js).
+import QtQuick
+import QtTest
+import Lilith.Core
+import Lilith.UiKit
+import "CoreShapes.js" as Shapes
+
+TestCase {
+    id: tc
+    name: "Review"
+    when: windowShown
+    width: 200
+    height: 100
+
+    readonly property string ws: "lil://0123456789abcdef/"
+    // Round 1 (signed off as 1.0.0), round 2 (open, with `take` fields), round 3 (open, without).
+    readonly property string r1: "r_20261101_0900"
+    readonly property string r2: "r_20261120_0900"
+    readonly property string r3: "r_20261201_0900"
+
+    Component {
+        id: fakeComponent
+        FakeCore {
+            project: "p"
+            workspace: ({id: "ws1", path: "D:/art/harbor"})
+        }
+    }
+
+    Component {
+        id: selectionComponent
+        Selection {}
+    }
+
+    // The shell as the panel uses it: `openPanelOn`, recorded.
+    Component {
+        id: shellComponent
+        QtObject {
+            property var opened: []
+            function openPanelOn(id, method, arg, focus) {
+                opened = opened.concat([{id: id, method: method, arg: arg, focus: focus}])
+            }
+        }
+    }
+
+    Component {
+        id: hostComponent
+        Window {
+            id: host
+            required property var core
+            readonly property alias panel: panel
+            readonly property alias outside: outside
+            width: 1280
+            height: 800
+            visible: true
+            color: Theme.bg
+
+            // Somewhere for the keyboard outside the panel.
+            Item {
+                id: outside
+                width: 1
+                height: 1
+            }
+
+            ReviewPanel {
+                id: panel
+                anchors.fill: parent
+                core: host.core
+                title: "Review"
+                shown: true
+            }
+        }
+    }
+
+    A11yWalk { id: walk }
+
+    // The last panel's window.
+    property var host: null
+
+    function cleanup() {
+        Thumbs.core = null
+        host = null
+    }
+
+    // ---- helpers ------------------------------------------------------------------------------
+
+    function ref(id) {
+        return ws + "p/" + id
+    }
+
+    function makeCore(over) {
+        return createTemporaryObject(fakeComponent, tc, over || {})
+    }
+
+    // The panel in its window, active, with a Selection and a shell.
+    function makePanel(core) {
+        Thumbs.core = core
+        const host = createTemporaryObject(hostComponent, tc, {core: core})
+        verify(host, "the panel's window")
+        host.panel.selection = selectionComponent.createObject(host)
+        host.panel.shell = shellComponent.createObject(host)
+        host.requestActivate()
+        tryVerify(() => host.active, 5000, "the panel's window is active")
+        tc.host = host
+        return host.panel
+    }
+
+    function open(core, name) {
+        return core.calls.filter(c => c.name === name && (c.id in core._open))
+    }
+
+    function callsOf(core, name) {
+        return core.calls.filter(c => c.name === name)
+    }
+
+    function lastArgs(core, name) {
+        const list = callsOf(core, name)
+        return list.length > 0 ? list[list.length - 1].args : null
+    }
+
+    function find(item, name) {
+        if (!item)
+            return null
+        if (item.objectName === name)
+            return item
+        for (let i = 0; i < item.children.length; ++i) {
+            const f = find(item.children[i], name)
+            if (f)
+                return f
+        }
+        return null
+    }
+
+    function findAll(item, name, out) {
+        const list = out || []
+        if (!item)
+            return list
+        if (item.objectName === name && item.visible)
+            list.push(item)
+        for (let i = 0; i < item.children.length; ++i)
+            findAll(item.children[i], name, list)
+        return list
+    }
+
+    // A run of `n` takes with `take` fields (t1.png ...), each with `flags[t]` and `ratings[t]`.
+    function takesRun(runId, created, n, flags, ratings, extra) {
+        const files = []
+        for (let t = 1; t <= n; ++t) {
+            const f = {take: t, primary: true}
+            if (flags && flags[t])
+                f.flag = flags[t]
+            if (ratings && ratings[t])
+                f.rating = ratings[t]
+            files.push(Shapes.runFile(runId, "t" + t + ".png", f))
+        }
+        return Shapes.candidateRun(runId, "open", created, files, extra)
+    }
+
+    // A run without `take` fields: each candidate file is its own take, in file order.
+    function legacyRun(runId, created, names, extra) {
+        return Shapes.candidateRun(runId, "open", created, names.map(n => Shapes.runFile(runId, n)), extra)
+    }
+
+    function closedRun() {
+        return Shapes.candidateRun(r1, "selected", "2026-11-01T09:00:00Z", [Shapes.runFile(r1, "a.png")],
+                                   {selected: ["a.png"], signed_off: {by: "user", date: "2026-11-01", version: "1.0.0"}})
+    }
+
+    // `asset.get`'s answer for `id` with `runs`, approved as 1.0.0 (no automatic pick).
+    function detailOf(id, runs, over) {
+        return Shapes.tool(Object.assign(Shapes.assetGetResult("p", id),
+                                         {candidate_runs: runs, version: "1.0.0", approved_version: "1.0.0"}, over || {}))
+    }
+
+    // Round 2 (4 takes, `take` fields) and round 3 (2 takes, none), after round 1, closed.
+    function twoRounds(id, flags2, flags3, extra2) {
+        const r3files = ["c1.png", "c2.png"].map((n, i) => Shapes.runFile(r3, n, flags3 && flags3[i + 1] ? {flag: flags3[i + 1]} : {}))
+        return detailOf(id, [closedRun(), takesRun(r2, "2026-11-20T09:00:00Z", 4, flags2, {2: 4}, extra2),
+                             Shapes.candidateRun(r3, "open", "2026-12-01T09:00:00Z", r3files)])
+    }
+
+    // Shows `id` through showView and answers its read with `answer`.
+    function showAsset(core, panel, id, answer) {
+        panel.showView({ref: ref(id), view: "grid"}, true)
+        tryVerify(() => open(core, "asset.get").length === 1, 3000, "the asset is read")
+        core.respond(open(core, "asset.get")[0].id, answer)
+        tryVerify(() => panel.detail.loaded, 3000, "the asset is in")
+        wait(0)
+    }
+
+    function headings(panel) {
+        return findAll(panel.grid, "roundHeading").map(t => t.text)
+    }
+
+    function cells(panel) {
+        return findAll(panel.grid, "takeCell")
+    }
+
+    function cellNamed(panel, round, take) {
+        return cells(panel).find(c => c.round === round && c.take === take) || null
+    }
+
+    function chipTexts(cell) {
+        return findAll(cell, "qaChipText").map(t => t.text)
+    }
+
+    function focusGrid(panel) {
+        panel.grid.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => panel.grid.activeFocus, 2000, "the grid has the keyboard")
+    }
+
+    function current(panel) {
+        return [panel.grid.currentRunId, panel.grid.currentTake]
+    }
+
+    // Answers every open `asset.mark`, as they go out.
+    function answerMarks(core) {
+        for (let n = 0; n < 100 && open(core, "asset.mark").length > 0; ++n) {
+            for (const c of open(core, "asset.mark"))
+                core.respond(c.id, Shapes.markResult(0, null))
+        }
+    }
+
+    function markArgs(core) {
+        return callsOf(core, "asset.mark").map(c => c.args)
+    }
+
+    // ---- rounds and takes ---------------------------------------------------------------------
+
+    function test_rounds_and_takes() { // spec: APP-161, APP-163, APP-112, P4c-R24
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        // The open rounds only, oldest first, each under its heading; round 1 is closed: no cells.
+        compare(headings(panel), ["Round 2 · 4 takes", "Round 3 · 2 takes"])
+        compare(cells(panel).map(c => c.round + "/" + c.take), ["2/1", "2/2", "2/3", "2/4", "3/1", "3/2"])
+        // Round 3's files have no `take`: each candidate is its own take, numbered in file order.
+        const c32 = cellNamed(panel, 3, 2)
+        compare(find(c32, "takeLabel").text.indexOf("Take 2"), 0)
+        compare(c32.Accessible.name, "Round 3, take 2, not flagged, not rated")
+        compare(cellNamed(panel, 2, 2).Accessible.name, "Round 2, take 2, not flagged, rated 4 of 5")
+        // The first take is current.
+        compare(current(panel), [r2, 1])
+
+        // One take: "1 take". A round with a preview companion is still one take.
+        const one = [closedRun(), Shapes.candidateRun(r2, "open", "2026-11-20T09:00:00Z", [
+                         Shapes.runFile(r2, "x.exr", {take: 1, primary: true, flag: "pick"}),
+                         Shapes.runFile(r2, "x_prev.png", {role: "preview", take: 1, from: "x.exr"})])]
+        core.emit("asset:" + ref("img_dock"), "snapshot", JSON.parse(JSON.stringify(detailOf("img_dock", one).structured)))
+        tryVerify(() => headings(panel).length === 1 && headings(panel)[0] === "Round 2 · 1 take", 3000,
+                  "one take: " + headings(panel))
+        compare(cellNamed(panel, 2, 1).Accessible.name, "Round 2, take 1, picked, not rated")
+    }
+
+    function test_qa_chips_from_the_qa_block_by_take_primary() { // spec: APP-112, P4c-R25
+        const core = makeCore()
+        const panel = makePanel(core)
+        // Keyed by file name, then check id; a name in another case still names the take's primary;
+        // an entry for a file that is no take's primary shows nowhere.
+        const qa = {"t1.png": {size: "pass", vision_score: 0.8}, "T3.PNG": {sharpness: "fail"},
+                    "other.png": {size: "fail"}}
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {}, {}, {qa: qa}))
+        compare(chipTexts(cellNamed(panel, 2, 1)).sort(), ["size: pass", "vision_score: 0.8"])
+        compare(chipTexts(cellNamed(panel, 2, 2)), [])
+        compare(chipTexts(cellNamed(panel, 2, 3)), ["sharpness: fail"])
+        compare(chipTexts(cellNamed(panel, 3, 1)), [])
+        // A chip is plain text, named for a screen reader.
+        const chip = findAll(cellNamed(panel, 2, 3), "qaChip")[0]
+        compare(chip.Accessible.name, "QA sharpness: fail")
+        compare(find(chip, "qaChipText").textFormat, Text.PlainText)
+    }
+
+    function test_no_qa_block_no_chips() { // spec: P4c-R25
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        compare(findAll(panel.grid, "qaChip").length, 0, "no chip")
+        for (const c of cells(panel))
+            compare(find(c, "qaChips").height, 0, "no placeholder in " + c.Accessible.name)
+    }
+
+    // ---- the keys -----------------------------------------------------------------------------
+
+    function test_key_flag_pick() { // spec: APP-143, CORE-152, P4c-R16
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        keyClick(Qt.Key_P)
+        compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "img_dock", run_id: r2, take: 1, flag: "pick",
+                                                review_view: "grid"})
+        compare(current(panel), [r2, 1], "P stays on the take")
+    }
+
+    function test_key_flag_reject() { // spec: APP-143, CORE-152
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        keyClick(Qt.Key_Right)
+        keyClick(Qt.Key_X)
+        compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "img_dock", run_id: r2, take: 2, flag: "reject",
+                                                review_view: "grid"})
+    }
+
+    function test_key_flag_clear() { // spec: APP-143, CORE-152
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {1: "pick"}))
+        focusGrid(panel)
+        keyClick(Qt.Key_U)
+        // `flag: null` clears (Appendix H; asset_tools.rs MarkArgs).
+        compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "img_dock", run_id: r2, take: 1, flag: null,
+                                                review_view: "grid"})
+    }
+
+    function test_key_flag_pick_next() { // spec: APP-143, CORE-152
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        keyClick(Qt.Key_End)
+        keyClick(Qt.Key_Left)
+        keyClick(Qt.Key_Left)
+        compare(current(panel), [r2, 4])
+        // Over the round's end, into the next open round, at once.
+        keyClick(Qt.Key_P, Qt.ShiftModifier)
+        compare(current(panel), [r3, 1])
+        compare(markArgs(core).length, 1, "one call")
+        compare(markArgs(core)[0], {project: "p", asset_id: "img_dock", run_id: r2, take: 4, flag: "pick", review_view: "grid"})
+        keyClick(Qt.Key_P, Qt.ShiftModifier)
+        compare(current(panel), [r3, 2])
+        // On the last take the current take stays.
+        keyClick(Qt.Key_P, Qt.ShiftModifier)
+        compare(current(panel), [r3, 2])
+        answerMarks(core)
+        compare(markArgs(core).map(a => a.run_id + "/" + a.take + "/" + a.flag), [r2 + "/4/pick", r3 + "/1/pick", r3 + "/2/pick"])
+    }
+
+    function test_key_flag_reject_next() { // spec: APP-143, CORE-152
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        keyClick(Qt.Key_X, Qt.ShiftModifier)
+        compare(current(panel), [r2, 2])
+        compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "img_dock", run_id: r2, take: 1, flag: "reject",
+                                                review_view: "grid"})
+    }
+
+    function test_key_rate_data() {
+        return [0, 1, 2, 3, 4, 5].map(n => ({tag: "rate." + n, n: n}))
+    }
+
+    function test_key_rate(data) { // spec: APP-143, CORE-152
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        keyClick(Qt.Key_Down)
+        compare(current(panel), [r3, 1], "Down from round 2's only line goes to round 3")
+        keyClick(Qt.Key_0 + data.n)
+        // The current take's own rating; 0 clears (Appendix H: `rating: null` is refused).
+        compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "img_dock", run_id: r3, take: 1, rating: data.n,
+                                                review_view: "grid"})
+    }
+
+    function test_key_label_data() {
+        return [["red", Qt.Key_6], ["yellow", Qt.Key_7], ["green", Qt.Key_8], ["blue", Qt.Key_9]]
+            .map(p => ({tag: "label." + p[0], label: p[0], key: p[1]}))
+    }
+
+    function test_key_label(data) { // spec: APP-143, CORE-152
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        keyClick(data.key)
+        // A take has no label: the shown asset's, as the browser sends it for one asset.
+        compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "img_dock", label: data.label})
+    }
+
+    function test_key_quick_toggle() { // spec: APP-143, CORE-155
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        // One press reads the quick collection, then adds the asset.
+        keyClick(Qt.Key_B)
+        compare(open(core, "collections.list").length, 1)
+        compare(lastArgs(core, "collections.list"), {})
+        // A second B while the first is out sends nothing.
+        keyClick(Qt.Key_B)
+        compare(callsOf(core, "collections.list").length, 1)
+        core.respond(open(core, "collections.list")[0].id,
+                     Shapes.collectionsList([Shapes.quickCollection([{ref: "p/img_other", state: "ok"}])]))
+        compare(open(core, "collection.save").length, 1)
+        compare(lastArgs(core, "collection.save"), {id: Shapes.quickId, add: ["p/img_dock"]})
+        keyClick(Qt.Key_B)
+        compare(callsOf(core, "collections.list").length, 1, "still out: nothing sent")
+        core.respond(open(core, "collection.save")[0].id,
+                     Shapes.collectionSaved(Shapes.quickCollection([{ref: "p/img_other", state: "ok"}, {ref: "p/img_dock", state: "ok"}])))
+        compare(panel.message.text, "Added to the quick collection.")
+        // In it (stored under its old name, moved here): B removes it.
+        keyClick(Qt.Key_B)
+        core.respond(open(core, "collections.list")[0].id,
+                     Shapes.collectionsList([Shapes.quickCollection([{ref: "p/img_old", state: "redirected", to: "p/img_dock"}])]))
+        compare(lastArgs(core, "collection.save"), {id: Shapes.quickId, remove: ["p/img_old"]})
+        core.respond(open(core, "collection.save")[0].id, Shapes.collectionSaved(Shapes.quickCollection([])))
+        compare(panel.message.text, "Removed from the quick collection.")
+        // A refusal shows the core's words.
+        keyClick(Qt.Key_B)
+        core.respond(open(core, "collections.list")[0].id, Shapes.refusal("store.io", "The registry couldn't be read."))
+        compare(panel.message.text, "The quick collection wasn't changed: The registry couldn't be read.")
+    }
+
+    function test_key_views() { // spec: APP-143, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        for (const [key, view] of [[Qt.Key_E, "loupe"], [Qt.Key_C, "compare"], [Qt.Key_N, "survey"], [Qt.Key_G, "grid"]]) {
+            keyClick(key)
+            compare(panel.view, view)
+            // Only the Grid view is built: it stays shown, and the asset stays.
+            compare(panel.shownView, "grid")
+            compare(panel.detail.assetRef, ref("img_dock"))
+        }
+        compare(markArgs(core).length, 0)
+        // Quick look and the note keys stay unhandled here (Tasks 22 and 24).
+        keyClick(Qt.Key_A)
+        keyClick(Qt.Key_Space)
+        compare(core.calls.filter(c => c.name !== "asset.get" && c.name !== "app/thumbs.request").length, 0)
+    }
+
+    // ---- one call at a time -------------------------------------------------------------------
+
+    function test_marks_go_one_at_a_time_in_order() { // spec: APP-143, CORE-152
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        keyClick(Qt.Key_P)
+        keyClick(Qt.Key_3)
+        keyClick(Qt.Key_X, Qt.ShiftModifier)
+        compare(open(core, "asset.mark").length, 1, "one out")
+        compare(markArgs(core).length, 1)
+        // Each waits behind the one before; the asset of each is the one shown when it was pressed.
+        panel.showView({ref: ref("img_other"), view: "grid"}, false)
+        core.respond(open(core, "asset.mark")[0].id, Shapes.markResult(0, null))
+        compare(markArgs(core).length, 2)
+        compare(markArgs(core)[1], {project: "p", asset_id: "img_dock", run_id: r2, take: 1, rating: 3, review_view: "grid"})
+        // A failure shows the core's words and the next goes out.
+        core.respond(open(core, "asset.mark")[0].id, Shapes.runClosed())
+        compare(panel.message.text, "This run is closed: its marks don't change after sign-off.")
+        compare(markArgs(core).length, 3)
+        compare(markArgs(core)[2].flag, "reject")
+        core.respond(open(core, "asset.mark")[0].id, Shapes.markResult(0, null))
+        compare(markArgs(core).length, 3, "nothing sent twice")
+    }
+
+    function test_marks_waiting_are_dropped_when_the_core_goes() { // spec: APP-143, APP-034
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        keyClick(Qt.Key_P)
+        keyClick(Qt.Key_1)
+        keyClick(Qt.Key_2)
+        compare(markArgs(core).length, 1)
+        core.applyState({connection: "reconnecting"})
+        compare(panel.message.text, "2 edits weren't sent: the core isn't connected.")
+        core.applyState({connection: "ready"})
+        core.respond(open(core, "asset.mark")[0].id, Shapes.markResult(0, null))
+        compare(markArgs(core).length, 1, "the dropped edits are never sent")
+        // A change of workspace drops them too.
+        keyClick(Qt.Key_P)
+        keyClick(Qt.Key_4)
+        core.applyState({connection: "ready", workspace: {id: "ws2", path: "D:/art/quay"}})
+        compare(panel.message.text, "1 edit wasn't sent: the workspace changed.")
+    }
+
+    // ---- the grid's keys and pointer ----------------------------------------------------------
+
+    function test_grid_moves_across_rounds() { // spec: APP-156, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", detailOf("img_dock", [closedRun(), takesRun(r2, "2026-11-20T09:00:00Z", 13),
+                                                                  takesRun(r3, "2026-12-01T09:00:00Z", 3)]))
+        focusGrid(panel)
+        const cols = panel.grid.columns
+        verify(cols >= 2 && cols < 13, "several lines in round 2: " + cols)
+        compare(current(panel), [r2, 1])
+        keyClick(Qt.Key_Down)
+        compare(current(panel), [r2, 1 + cols])
+        keyClick(Qt.Key_End)
+        compare(current(panel), [r3, 3])
+        keyClick(Qt.Key_Up)
+        // From round 3's only line up into round 2's last line, at the same column or its last take.
+        const lastLine = Math.floor(12 / cols) * cols
+        compare(current(panel), [r2, Math.min(lastLine + 3, 13)])
+        keyClick(Qt.Key_Home)
+        compare(current(panel), [r2, 1])
+        keyClick(Qt.Key_Left)
+        compare(current(panel), [r2, 1], "Left at the first take stays")
+        // A click makes a cell current; the grid is one tab stop.
+        const c = cellNamed(panel, 3, 2)
+        mouseClick(c, c.width / 2, 20)
+        compare(current(panel), [r3, 2])
+        verify(panel.grid.activeFocus)
+        compare(panel.grid.Accessible.role, Accessible.Table)
+        // The current cell is kept through a re-read by its round and take.
+        core.emit("asset:" + ref("img_dock"), "event", {kind: "mark", asset: "img_dock"})
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "re-read")
+        core.respond(open(core, "asset.get")[0].id,
+                     detailOf("img_dock", [closedRun(), takesRun(r2, "2026-11-20T09:00:00Z", 13, {2: "pick"}),
+                                           takesRun(r3, "2026-12-01T09:00:00Z", 3)]))
+        tryVerify(() => cellNamed(panel, 2, 2) && cellNamed(panel, 2, 2).flag === "pick", 2000, "the re-read shows")
+        compare(current(panel), [r3, 2])
+    }
+
+    // ---- the sign-off bar ---------------------------------------------------------------------
+
+    function test_signoff_arguments_for_one_and_several_takes() { // spec: CORE-026, CORE-027, APP-112, P4c-R12
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {3: "pick"}))
+        const bar = panel.bar
+        verify(bar.visible)
+        compare(find(bar, "chosenText").text, "Round 2: take 3")
+        const button = find(bar, "signoffButton")
+        verify(button.enabled)
+        mouseClick(button)
+        compare(lastArgs(core, "asset.signoff"), {project: "p", asset_id: "img_dock", run_id: r2, takes: [3], bump: "minor",
+                                                   keep_runs: [], review_view: "grid"})
+        core.respond(open(core, "asset.signoff")[0].id, Shapes.signedOff(ref("img_dock") + "@1.1.0#sha256=" + "b".repeat(64), "1.1.0"))
+        compare(panel.message.text, "Signed off as version 1.1.0.")
+
+        // Several takes, in ascending order; round 3 kept open (pinned); the patch bump chosen.
+        core.emit("asset:" + ref("img_dock"), "snapshot",
+                  JSON.parse(JSON.stringify(twoRounds("img_dock", {4: "pick", 1: "pick"}).structured)))
+        tryVerify(() => find(bar, "chosenText").text === "Round 2: takes 1 and 4", 2000, find(bar, "chosenText").text)
+        const keep = find(bar, "keepRound_" + r3)
+        verify(keep && keep.visible, "round 3 can be kept open")
+        compare(keep.text, "Round 3")
+        compare(keep.checked, false)
+        waitForItemPolished(keep.parent)
+        mouseClick(keep)
+        compare(keep.checked, true)
+        compare(keep.text, "Round 3 (pinned)")
+        const combo = find(bar, "bumpChoice")
+        combo.currentIndex = 2
+        combo.activated(2)
+        compare(bar.bump, "patch")
+        mouseClick(button)
+        compare(lastArgs(core, "asset.signoff"), {project: "p", asset_id: "img_dock", run_id: r2, takes: [1, 4], bump: "patch",
+                                                   keep_runs: [r3], review_view: "grid"})
+    }
+
+    function test_signoff_bar_words_and_bump() { // spec: CORE-027, APP-112, P4c-R12
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        const bar = panel.bar
+        const button = find(bar, "signoffButton")
+        // No pick.
+        compare(find(bar, "chosenText").text, "No take is picked yet.")
+        compare(find(bar, "signoffHint").text, "Flag a take as a pick (P) to sign it off.")
+        verify(!button.enabled)
+        // The bump: each with its version, the proposed one chosen.
+        const combo = find(bar, "bumpChoice")
+        compare(combo.count, 3)
+        compare([0, 1, 2].map(i => combo.textAt(i)), ["Major: 2.0.0", "Minor: 1.2.0", "Patch: 1.1.1"])
+        compare(combo.currentIndex, 1)
+        compare(bar.bump, "minor")
+        combo.currentIndex = 0
+        combo.activated(0)
+        compare(bar.bump, "major")
+        // Picks in two rounds: named, and what to do.
+        core.emit("asset:" + ref("img_dock"), "snapshot",
+                  JSON.parse(JSON.stringify(twoRounds("img_dock", {2: "pick"}, {1: "pick"}).structured)))
+        tryVerify(() => find(bar, "chosenText").text === "Round 2: take 2; round 3: take 1", 2000, find(bar, "chosenText").text)
+        compare(find(bar, "signoffHint").text, "A sign-off takes one round, and rounds 2 and 3 hold picks: clear the picks in all but one.")
+        verify(!button.enabled)
+        compare(bar.bump, "major", "the choice stays while the asset stays")
+        // Picks in one round, with another open round: it can be kept, and the words say what
+        // happens to one that isn't.
+        core.emit("asset:" + ref("img_dock"), "snapshot",
+                  JSON.parse(JSON.stringify(twoRounds("img_dock", {2: "pick"}).structured)))
+        tryVerify(() => button.enabled, 2000, "one round holds picks")
+        compare(find(bar, "signoffHint").text, "")
+        compare(find(bar, "keepNote").text, "Keep these rounds open: an open round that isn't kept is rejected at sign-off.")
+        verify(!find(bar, "keepRound_" + r2), "the round signed off isn't offered")
+        // Another asset: the proposed bump again, and nothing kept.
+        waitForItemPolished(find(bar, "keepRound_" + r3).parent)
+        mouseClick(find(bar, "keepRound_" + r3))
+        verify(find(bar, "keepRound_" + r3).checked)
+        panel.showView({ref: ref("img_two"), view: "grid"}, false)
+        tryVerify(() => open(core, "asset.get").length === 1, 3000, "the other asset is read")
+        core.respond(open(core, "asset.get")[0].id, twoRounds("img_two", {2: "pick"}))
+        tryVerify(() => panel.detail.loaded && button.enabled, 3000, "the other asset is in")
+        compare(bar.bump, "minor")
+        compare(combo.currentIndex, 1)
+        compare(find(bar, "keepRound_" + r3).checked, false)
+    }
+
+    function test_version_exists_text() { // spec: CORE-027, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {1: "pick"}))
+        const bar = panel.bar
+        const button = find(bar, "signoffButton")
+        mouseClick(button)
+        // While it is out the bar is off and the take keys send nothing.
+        verify(!button.enabled)
+        focusGrid(panel)
+        keyClick(Qt.Key_P)
+        compare(markArgs(core).length, 0)
+        compare(panel.message.text, "A sign-off is out: the takes can't change until it is answered.")
+        core.respond(open(core, "asset.signoff")[0].id, Shapes.versionExists("1.2.0", "img_dock"))
+        const refusal = find(bar, "signoffRefusal")
+        verify(refusal.visible)
+        compare(refusal.text, "Version 1.2.0 of `img_dock` is signed off already; confirm another bump.")
+        compare(refusal.textFormat, Text.PlainText)
+        compare(refusal.maximumLineCount, 2)
+        compare(refusal.toolTipText, refusal.text)
+        verify(button.enabled, "the bar is on again")
+    }
+
+    function test_signoff_waiting_for_a_confirmation() { // spec: ARCH-052, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {2: "pick"}))
+        const button = find(panel.bar, "signoffButton")
+        mouseClick(button)
+        // Your own sign-off asks nothing; a call that waits for a confirmation shows the shared
+        // dialog, and the bar stays off until the call is answered.
+        core.respond(open(core, "asset.signoff")[0].id, Shapes.pendingConfirmation("c_1", "tok_1"))
+        compare(panel.shell.opened, [{id: "confirmations", method: "showConfirmation", arg: "c_1", focus: true}])
+        verify(!button.enabled)
+        core.respond(open(core, "asset.signoff")[0].id, Shapes.signedOff(ref("img_dock") + "@1.2.0", "1.2.0"))
+        compare(panel.message.text, "Signed off as version 1.2.0.")
+        verify(button.enabled)
+    }
+
+    // ---- the automatic pick -------------------------------------------------------------------
+
+    // Version 1.1.0, signed off automatically from round 2's take 2 (of three), round 3 open.
+    function autoPicked(id, candidates, reason) {
+        const r2files = ["t1.png", "t2.png", "t3.png"].map((n, i) => Shapes.runFile(r2, n, {take: i + 1, primary: true}))
+        const sealed = Shapes.candidateRun(r2, "selected", "2026-11-20T09:00:00Z", r2files, {
+            selected: ["t2.png"], signed_off: {by: "auto", date: "2026-11-20", version: "1.1.0", takes: [2],
+                                               auto_pick: Shapes.autoPick("t2.png", reason || "lowest_seed", candidates || [
+                                                   {file: "t1.png", gates: {size: "pass", seams: "fail"}},
+                                                   {file: "t2.png", gates: {size: "pass", seams: "pass"}},
+                                                   {file: "t3.png", gates: {size: "pass", seams: "pass"}}])}})
+        return detailOf(id, [closedRun(), sealed, takesRun(r3, "2026-12-01T09:00:00Z", 2)],
+                        {version: "1.1.0", approved_version: "1.1.0"})
+    }
+
+    function test_override_sends_overrides() { // spec: CORE-052, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", autoPicked("img_dock"))
+        const banner = panel.banner
+        verify(banner.visible)
+        compare(find(banner, "autoPickTitle").text, "Version 1.1.0 was picked automatically. Reason: lowest_seed")
+        // One row per take of the run that sealed it, with its gate results; the picked one marked.
+        const rows = findAll(banner, "autoPickRow")
+        compare(rows.map(r => r.take), [1, 2, 3])
+        compare(rows.map(r => r.picked), [false, true, false])
+        compare(chipTexts(rows[0]).sort(), ["seams: fail", "size: pass"])
+        verify(!find(rows[1], "overrideButton").visible, "no Override on the take picked")
+        const override = find(rows[2], "overrideButton")
+        compare(override.Accessible.name, "Override: sign off take 3 instead")
+        mouseClick(override)
+        // The core's proposed version: no bump.
+        compare(lastArgs(core, "asset.signoff"), {project: "p", asset_id: "img_dock", run_id: r2, takes: [3], overrides: "1.1.0",
+                                                   review_view: "grid"})
+        verify(!override.enabled, "off while it is out")
+        core.respond(open(core, "asset.signoff")[0].id, Shapes.refusal("params.invalid",
+                     "overrides 1.1.0 names a version an automatic sign-off didn't make."))
+        compare(find(banner, "overrideRefusal").text, "overrides 1.1.0 names a version an automatic sign-off didn't make.")
+        verify(override.enabled)
+        mouseClick(override)
+        core.respond(open(core, "asset.signoff")[0].id, Shapes.signedOff(ref("img_dock") + "@1.2.0", "1.2.0"))
+        compare(panel.message.text, "Signed off as version 1.2.0.")
+    }
+
+    // ---- states -------------------------------------------------------------------------------
+
+    function test_nothing_to_review_text() { // spec: APP-163, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        // No asset yet: one sentence.
+        compare(find(panel, "reviewState").text, "Select an asset in the Asset browser to review its takes.")
+        verify(!panel.bar.visible)
+        panel.showView({ref: ref("img_dock"), view: "grid"}, false)
+        tryVerify(() => find(panel, "reviewState").text === "Reading the asset…", 2000, "reading")
+        tryVerify(() => open(core, "asset.get").length === 1, 3000)
+        core.respond(open(core, "asset.get")[0].id, detailOf("img_dock", [closedRun()]))
+        tryVerify(() => panel.detail.loaded, 2000)
+        compare(find(panel, "nothingToReview").text, "Nothing to review. This asset has no open takes.")
+        verify(find(panel, "nothingToReview").visible)
+        verify(!panel.bar.visible, "no bar without an open round")
+        compare(cells(panel).length, 0)
+        // No open round: the take keys send nothing.
+        panel.forceActiveFocus()
+        keyClick(Qt.Key_P)
+        keyClick(Qt.Key_3)
+        compare(markArgs(core).length, 0)
+    }
+
+    function test_follows_the_browsers_active_asset() { // spec: APP-145, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        const selection = panel.selection
+        selection.active = ref("img_dock")
+        selection.selectionChanged()
+        compare(panel.detail.assetRef, ref("img_dock"))
+        // An Inbox item, or nothing, doesn't change the asset.
+        selection.active = "inbox/i_1/cat.png"
+        selection.selectionChanged()
+        compare(panel.detail.assetRef, ref("img_dock"))
+        selection.active = ""
+        selection.selectionChanged()
+        compare(panel.detail.assetRef, ref("img_dock"))
+        // The last of the two wins: showView, then the browser's active asset.
+        panel.showView({ref: ref("img_two"), view: "grid"}, false)
+        compare(panel.detail.assetRef, ref("img_two"))
+        selection.refs = [ref("img_three")]
+        selection.active = ref("img_three")
+        selection.selectionChanged()
+        compare(panel.detail.assetRef, ref("img_three"))
+        // A selection write that leaves the active asset as it was doesn't take the asset back.
+        panel.showView({ref: ref("img_two"), view: "grid"}, false)
+        selection.selectionChanged()
+        compare(panel.detail.assetRef, ref("img_two"))
+        // Review writes nothing but the scope, and only while it has the keyboard.
+        compare(selection.refs, [ref("img_three")])
+        compare(selection.active, ref("img_three"))
+    }
+
+    function test_selection_scope_is_grid_while_review_has_the_keyboard() { // spec: APP-145
+        const core = makeCore()
+        const panel = makePanel(core)
+        const selection = panel.selection
+        const outside = tc.host.outside
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        compare(selection.scope, "grid", "the Grid view is shown")
+        // Another writes the scope, then the keyboard leaves Review: Review leaves it as it is.
+        selection.scope = "active"
+        outside.forceActiveFocus()
+        tryVerify(() => !panel.activeFocus, 2000, "the keyboard is outside Review")
+        panel.showView({ref: ref("img_dock"), view: "loupe"}, false)
+        wait(50)
+        compare(selection.scope, "active", "not written without the keyboard")
+    }
+
+    function test_show_view() { // spec: APP-112, APP-143
+        const core = makeCore()
+        const panel = makePanel(core)
+        verify(typeof panel.compareVersions === "function", "compareVersions exists")
+        const outside = tc.host.outside
+        outside.forceActiveFocus()
+        tryVerify(() => !panel.activeFocus, 2000, "the keyboard is outside Review")
+        panel.showView({ref: ref("img_dock"), view: "loupe"}, true)
+        compare(panel.detail.assetRef, ref("img_dock"))
+        compare(panel.view, "loupe")
+        compare(panel.shownView, "grid", "a view not built yet shows the grid")
+        tryVerify(() => panel.activeFocus, 2000, "the panel takes the keyboard")
+        tryVerify(() => open(core, "asset.get").length === 1, 3000)
+        core.respond(open(core, "asset.get")[0].id, twoRounds("img_dock"))
+        tryVerify(() => panel.grid.activeFocus, 2000, "the grid takes it once it shows")
+        // Anything else changes nothing.
+        panel.showView({ref: ref("img_two"), view: "filmstrip"}, false)
+        compare(panel.detail.assetRef, ref("img_dock"))
+        compare(panel.view, "loupe")
+        panel.showView(null, true)
+        compare(panel.view, "loupe")
+        // Without focus the keyboard stays where it is.
+        outside.forceActiveFocus()
+        panel.showView({ref: ref("img_dock"), view: "survey"}, false)
+        compare(panel.view, "survey")
+        verify(outside.activeFocus, "the keyboard stays outside")
+        panel.compareVersions({ref: ref("img_dock"), versions: ["1.0.0", "1.1.0"]}, false)
+        compare(panel.view, "survey", "compareVersions does nothing yet")
+    }
+
+    function test_gone_asset() { // spec: APP-112, APP-145, CORE-157
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", autoPicked("img_dock"))
+        verify(panel.bar.visible && panel.banner.visible)
+        focusGrid(panel)
+        // Trashed.
+        core.emit("asset:" + ref("img_dock"), "event", {kind: "trashed", entry_id: "t_1"})
+        tryVerify(() => panel.detail.gone, 2000)
+        compare(find(panel, "reviewState").text, "This asset is in the trash, so nothing here can be changed.")
+        verify(!panel.bar.visible, "no bar")
+        verify(!panel.banner.visible, "no Override")
+        keyClick(Qt.Key_P)
+        keyClick(Qt.Key_4)
+        keyClick(Qt.Key_6)
+        keyClick(Qt.Key_B)
+        compare(core.calls.filter(c => ["asset.mark", "asset.signoff", "collections.list", "collection.save"].indexOf(c.name) >= 0).length,
+                0, "the keys are inert")
+        // Moved away.
+        showAsset(core, panel, "img_two", twoRounds("img_two"))
+        core.emit("asset:" + ref("img_two"), "event", {kind: "moved", from: "p/img_two", to: "q/img_two"})
+        tryVerify(() => panel.detail.gone, 2000)
+        compare(find(panel, "reviewState").text, "This asset was moved; select it again in the Asset browser to review it there.")
+        // Unknown.
+        panel.showView({ref: ref("img_gone"), view: "grid"}, false)
+        tryVerify(() => open(core, "asset.get").length === 1, 3000)
+        core.respond(open(core, "asset.get")[0].id, Shapes.refusal("asset.unknown", "No asset img_gone in p."))
+        tryVerify(() => panel.detail.gone, 2000)
+        compare(find(panel, "reviewState").text, "This asset can't be found; it may have been renamed or removed.")
+        verify(!panel.bar.visible && !panel.banner.visible)
+    }
+
+    function test_a_failed_read_and_not_connected() { // spec: APP-034, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {1: "pick"}))
+        // A failed re-read keeps what is shown, says the core's words, and offers Try again.
+        core.emit("asset:" + ref("img_dock"), "event", {kind: "manifest"})
+        tryVerify(() => open(core, "asset.get").length === 1, 2000)
+        core.respond(open(core, "asset.get")[0].id, Shapes.refusal("store.io", "The manifest couldn't be read."))
+        tryVerify(() => find(panel, "reviewError").visible, 2000)
+        compare(find(panel, "reviewError").text, "The asset couldn't be read: The manifest couldn't be read.")
+        compare(cells(panel).length, 6, "what is shown is kept")
+        // The panel's column is laid out again with the error's row in it.
+        waitForItemPolished(find(panel, "reviewTryAgain").parent.parent)
+        mouseClick(find(panel, "reviewTryAgain"))
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "Try again reads it again")
+        // Not connected: everything that writes is off.
+        core.applyState({connection: "reconnecting"})
+        verify(find(panel, "reviewOffline").visible)
+        verify(!find(panel.bar, "signoffButton").enabled)
+        verify(!find(panel, "reviewTryAgain").enabled)
+        core.applyState({connection: "ready"})
+        tryVerify(() => find(panel.bar, "signoffButton").enabled, 2000)
+    }
+
+    // ---- untrusted text -----------------------------------------------------------------------
+
+    function test_hostile_strings_are_plain_text() { // spec: APP-156, ARCH-060, P4c-R25
+        const core = makeCore()
+        const panel = makePanel(core)
+        const long = "<b>bold</b><img src=\"http://example.invalid/x.png\">\u202E" + "w".repeat(2000)
+        const cands = [{file: "t1.png", gates: {[long]: "pass"}}, {file: "t2.png", gates: {}}, {file: "t3.png", gates: {}}]
+        const answer = autoPicked("img_dock", cands, "<b>x</b>\u202E" + "r".repeat(2000))
+        // The open round's QA: a hostile check id and verdict.
+        answer.structured.candidate_runs[2] = takesRun(r3, "2026-12-01T09:00:00Z", 2, {}, {},
+                                                       {qa: {"t1.png": {[long]: "<i>pass</i>\u202E" + "v".repeat(2000)}}})
+        showAsset(core, panel, "img_dock", answer)
+        const texts = findAll(panel, "qaChipText")
+        verify(texts.length >= 2, "the chips show: " + texts.length)
+        for (const t of texts) {
+            compare(t.textFormat, Text.PlainText)
+            verify(t.text.indexOf("\u202E") < 0, "no bidi control left: " + t.text.slice(0, 40))
+            verify(t.text.indexOf("<b>bold</b>") === 0, "markup as written")
+            verify(t.width <= t.parent.parent.width + 1, "the chip stays inside its row")
+        }
+        const cell = cellNamed(panel, 3, 1)
+        verify(cell.width < 400, "the cell keeps its size")
+        const title = find(panel.banner, "autoPickTitle")
+        compare(title.textFormat, Text.PlainText)
+        verify(title.text.indexOf("\u202E") < 0)
+        verify(title.text.indexOf("<b>x</b>") >= 0)
+        verify(title.width <= panel.banner.width)
+        compare(title.elide, Text.ElideRight)
+        // Nothing was loaded from the markup.
+        compare(core.calls.filter(c => JSON.stringify(c.args).indexOf("example.invalid") >= 0).length, 0)
+    }
+
+    // ---- the first paint ----------------------------------------------------------------------
+
+    function test_first_paint_of_500_takes_in_10_rounds() { // spec: APP-038, P4c-R14
+        const core = makeCore()
+        const panel = makePanel(core)
+        const runs = [closedRun()]
+        for (let r = 0; r < 10; ++r)
+            runs.push(takesRun("r_202612" + String(r + 10) + "_0900", "2026-12-" + String(r + 10) + "T09:00:00Z", 50))
+        const answer = detailOf("img_big", runs)
+        panel.showView({ref: ref("img_big"), view: "grid"}, true)
+        tryVerify(() => open(core, "asset.get").length === 1, 3000)
+        const start = Date.now()
+        core.respond(open(core, "asset.get")[0].id, answer)
+        tryVerify(() => cells(panel).length > 0, 5000, "cells show")
+        waitForRendering(panel)
+        const ms = Date.now() - start
+        compare(headings(panel)[0], "Round 2 · 50 takes")
+        wait(100)
+        const asked = core.calls.filter(c => c.kind === "appCall" && c.name === "app/thumbs.request")
+                                .reduce((n, c) => n + (c.args.items || []).length, 0)
+        const inView = cells(panel).filter(c => {
+            const p = c.mapToItem(panel.grid, 0, 0)
+            return p.y < panel.grid.height && p.y + c.height > 0
+        }).length
+        console.log("Review first paint, 500 takes in 10 rounds: " + ms + " ms; cells made " + cells(panel).length
+                    + ", in view " + inView + ", thumbnails asked " + asked)
+        verify(asked > 0, "the cells in view ask")
+        verify(asked <= inView, "only the cells in view ask: " + asked + " of " + inView)
+        // Each at the tier nearest above the picture's size.
+        const tiers = core.calls.filter(c => c.name === "app/thumbs.request").map(c => c.args.tier)
+        verify(tiers.every(t => t === panel.grid.tier), "tier " + tiers)
+        compare(panel.grid.tier, 160)
+    }
+
+    // ---- accessibility ------------------------------------------------------------------------
+
+    function test_a11y() { // spec: APP-156
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", autoPicked("img_dock", undefined, "vision_score"))
+        verify(panel.banner.visible && panel.bar.visible)
+        compare(headings(panel), ["Round 3 · 2 takes"])
+        // Two open rounds, the banner and the bar.
+        const answer = autoPicked("img_dock")
+        answer.structured.candidate_runs.push(takesRun("r_20261205_0900", "2026-12-05T09:00:00Z", 3, {1: "pick"}))
+        core.emit("asset:" + ref("img_dock"), "snapshot", JSON.parse(JSON.stringify(answer.structured)))
+        tryVerify(() => headings(panel).length === 2, 2000, "two open rounds: " + headings(panel))
+        compare(walk.report(panel), [])
+        verify(walk.interactiveCount(panel) >= 6, "the walk saw the controls")
+        compare(panel.grid.Accessible.name.indexOf("Takes"), 0)
+    }
+}
