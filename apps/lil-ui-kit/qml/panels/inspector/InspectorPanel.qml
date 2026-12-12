@@ -12,8 +12,10 @@
 //   - several selected in the grid: SeveralSelected, from `Selection.rows`;
 //   - nothing: one plain line.
 // An asset whose ref is of a workspace other than the one `core.workspace` shows (the one a switch
-// left) is shown as nothing: AssetDetail gets no ref and no call goes to it. It shows again when
-// that workspace does, or when the selection names an asset of the workspace shown.
+// left), or several selected of which any is, is shown as nothing (Refs.ofWorkspace): AssetDetail
+// gets no ref, nothing can be written, and the keyboard goes to what is shown. It shows again when
+// that workspace does, or when the selection names assets of the workspace shown. An Inbox row
+// names no workspace (its ref is its import id); the browser clears the selection at a switch.
 //
 // Reads: nothing is read, and no `asset:` topic is followed, before the panel is shown (`shown`,
 // P4c-R18), and the several view's values aren't worked out before then either. AssetDetail is
@@ -102,6 +104,7 @@ import Lilith.Core
 import Lilith.UiKit
 import "../hardware/HardwareFormat.js" as Format
 import "InspectorScroll.js" as Scroll
+import "../../core/Refs.js" as Refs
 
 FocusScope {
     id: root
@@ -206,11 +209,13 @@ FocusScope {
     // What the selection names ("none", "asset", "several" or "inbox"), and the asset it names.
     property string _chosenMode: "none"
     property string _chosenRef
-    // `_chosenRef` when it is of the workspace `core.workspace` shows (or that isn't known), else "":
-    // the ref AssetDetail reads and the panel's calls go to. An asset of another workspace (the one
-    // the panel left) shows as nothing selected.
-    readonly property string _assetRef: _inWorkspace(_chosenRef) ? _chosenRef : ""
-    readonly property string _mode: _chosenMode === "asset" && _assetRef === "" ? "none" : _chosenMode
+    // `_chosenRef` when it is of the workspace `core.workspace` shows, else "": the ref AssetDetail
+    // reads and the panel's calls go to. An asset of another workspace (the one the panel left), or
+    // several selected not all of the workspace shown, show as nothing selected.
+    readonly property string _assetRef: Refs.ofWorkspace(_chosenRef, _workspaceId()) ? _chosenRef : ""
+    readonly property bool _severalHere: _chosenMode !== "several" || !selection
+                                         || Array.from(selection.refs || []).every(r => Refs.ofWorkspace(r, _workspaceId()))
+    readonly property string _mode: (_chosenMode === "asset" && _assetRef === "") || !_severalHere ? "none" : _chosenMode
     property var _inboxRow: null
     property string _scope: "grid"
     property int _refsCount: 0
@@ -521,11 +526,21 @@ FocusScope {
             severalView.forceActiveFocus(Qt.OtherFocusReason)
         else if (_mode === "inbox" && inboxView)
             inboxView.forceActiveFocus(Qt.OtherFocusReason)
-        else
+        else {
+            // The panel itself, not the hidden view this scope last gave the keyboard to.
+            assetLoader.focus = false
+            severalLoader.focus = false
+            inboxLoader.focus = false
             root.forceActiveFocus(Qt.OtherFocusReason)
+        }
     }
 
     onSelectionChanged: _readSelection()
+    // A view the workspace guard hid or showed again held the keyboard: as `_show` does.
+    on_ModeChanged: {
+        if (activeFocus)
+            Qt.callLater(root._focusView)
+    }
     // The several view's values are worked out once the panel is shown, not before.
     onShownChanged: {
         if (shown && _mode === "several")
@@ -667,14 +682,6 @@ FocusScope {
     // The id of the workspace open now, or "".
     function _workspaceId() {
         return core && core.workspace ? String(core.workspace.id || "") : ""
-    }
-
-    // Whether `ref` is of the workspace open now: true when that isn't known or `ref` names none
-    // (Review's test of a ref, ReviewPanel._inWorkspace).
-    function _inWorkspace(ref) {
-        const id = _workspaceId()
-        const m = /^lil:\/\/([^\/@#]+)\//.exec(String(ref || ""))
-        return id === "" || !m || m[1] === id
     }
 
     // True while `job` may send: the connection is ready, on the job's workspace and session.

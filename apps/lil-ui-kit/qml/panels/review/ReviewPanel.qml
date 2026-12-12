@@ -429,6 +429,8 @@ ScopeKeys {
         }
         _quickOut = true
         const name = a.project + "/" + a.asset_id
+        // The workspace at the press: a read answered after a switch saves nothing.
+        const asked = _workspaceId()
         const failed = e => {
             root._quickOut = false
             root._say("The quick collection wasn't changed: "
@@ -438,6 +440,10 @@ ScopeKeys {
             owner: root,
             error: failed,
             ok: r => {
+                if (root._workspaceId() !== asked) {
+                    failed({message: "the workspace changed."})
+                    return
+                }
                 const list = r && r.structured && Array.isArray(r.structured.collections) ? r.structured.collections : []
                 const quick = list.find(c => !!c && c.builtin === "quick")
                 if (!quick || typeof quick.id !== "string") {

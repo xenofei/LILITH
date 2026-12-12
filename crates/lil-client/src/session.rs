@@ -2737,8 +2737,9 @@ mod tests {
         });
     }
 
-    /// A call is bound to a workspace, not to a connection: after a lost connection and a
-    /// reconnect to the same workspace, a call bound to it goes out.
+    /// A call is bound to a workspace, not to a connection: a call bound to it goes out before a
+    /// lost connection, and after a reconnect to the same workspace (another core, another
+    /// session) too.
     #[test] // spec: ARCH-100, ARCH-030
     fn a_reconnect_to_the_same_workspace_takes_its_bound_calls() {
         let env = lil_testkit::TestEnv::new();
@@ -2747,8 +2748,13 @@ mod tests {
         let pipe = env.env.pipe_name();
         current_thread().block_on(async {
             let server = lil_platform::pipe::create_instance(&pipe, true).expect("the pipe");
-            let (session, fake) =
+            let (session, mut fake) =
                 ready_on(cfg, server, hello_in("c_0000000000000001", WS_OLD)).await;
+            let (tool, ()) = tokio::join!(
+                bound_tool(&session, Some(WS_OLD)),
+                fake.answer("tools/call", tool_output())
+            );
+            assert!(matches!(tool, Ok(Outcome::Ok(_))), "{tool:?}");
             let mut state = session.state();
             let next = lil_platform::pipe::create_instance(&pipe, false).expect("the pipe");
             drop(fake);
@@ -2756,8 +2762,11 @@ mod tests {
                 matches!(s, SessionState::Reconnecting { .. })
             })
             .await;
-            let mut fake =
-                FakeCore::accept_with(next, hello_in("c_0000000000000001", WS_OLD)).await;
+            let again = HelloResult {
+                session_id: "s_0000000000000002".into(),
+                ..hello_in("c_0000000000000002", WS_OLD)
+            };
+            let mut fake = FakeCore::accept_with(next, again).await;
             fake.subscribed("test:r", 0).await;
             wait_until(&mut state, |s| matches!(s, SessionState::Ready(_))).await;
             let (tool, ()) = tokio::join!(

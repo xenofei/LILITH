@@ -493,6 +493,22 @@ TestCase {
         compare(panel.message.text, "The quick collection wasn't changed: The registry couldn't be read.")
     }
 
+    // B pressed, then the workspace changes before the quick collection is read: nothing is saved,
+    // in the new workspace or any (the read's answer comes after the switch).
+    function test_quick_toggle_answered_after_a_switch_saves_nothing() { // spec: APP-143, CORE-155, ARCH-030
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        keyClick(Qt.Key_B)
+        compare(open(core, "collections.list").length, 1)
+        core.workspace = {id: "fedcba9876543210", path: "D:/art/other"}
+        core.respond(open(core, "collections.list")[0].id,
+                     Shapes.collectionsList([Shapes.quickCollection([{ref: "p/img_other", state: "ok"}])]))
+        compare(callsOf(core, "collection.save").length, 0, "nothing saved")
+        compare(panel.message.text, "The quick collection wasn't changed: the workspace changed.")
+    }
+
     function test_key_views() { // spec: APP-143, APP-112
         const core = makeCore()
         const panel = makePanel(core)

@@ -141,6 +141,11 @@ TestCase {
         return Shapes.listRow(summary(id, over))
     }
 
+    // `rows` as the other workspace the tests switch to ("fedcba9876543210") lists them.
+    function inOther(rows) {
+        return rows.map(r => Object.assign({}, r, {ref: r.ref.replace("lil://0123456789abcdef/", "lil://fedcba9876543210/")}))
+    }
+
     // Writes the Selection as the browser does, then tells it.
     function select(panel, rows, over) {
         const s = panel.selection
@@ -910,20 +915,20 @@ TestCase {
         let out = open(core, "asset.mark")
         core.applyState({connection: "connecting"})
         compare(panel.editError, "12 changes weren't sent and 8 may not have been applied: the connection was lost.")
-        core.applyState({connection: "ready", workspace: {id: "ws2", path: "D:/art/other"}})
+        core.applyState({connection: "ready", workspace: {id: "fedcba9876543210", path: "D:/art/other"}})
         compare(panel.editError, "12 changes weren't sent and 8 may not have been applied: the workspace changed.")
         for (const c of out)
             answer(core, c, unreachable())
         compare(marksMade(core).length, 8)
         compare(panel.editError, "12 changes weren't sent and 8 may not have been applied: the workspace changed.")
         // A reconnect to the same workspace (a new object, the same id): the reason stays.
-        select(panel, rowsOf("img_b", 20))
+        select(panel, inOther(rowsOf("img_b", 20)))
         tryVerify(() => panel.shared && panel.shared.count === 20, 2000)
         find(panel.severalView, "ratingStars").rate(3)
         out = open(core, "asset.mark")
         compare(out.length, 8)
         core.applyState({connection: "reconnecting"})
-        core.applyState({connection: "ready", workspace: {id: "ws2", path: "D:/art/other"}})
+        core.applyState({connection: "ready", workspace: {id: "fedcba9876543210", path: "D:/art/other"}})
         for (const c of out)
             answer(core, c, unreachable())
         compare(marksMade(core).length, 16)
@@ -971,7 +976,7 @@ TestCase {
         const out = open(core, "asset.mark")
         compare(out.length, 8)
         // Another workspace, and the browser clears the selection.
-        core.applyState({connection: "ready", workspace: {id: "ws2", path: "D:/art/other"}})
+        core.applyState({connection: "ready", workspace: {id: "fedcba9876543210", path: "D:/art/other"}})
         select(panel, [])
         compare(panel.mode, "none")
         compare(marksMade(core).length, 8, "nothing more is sent after the workspace changed")
@@ -979,8 +984,8 @@ TestCase {
         const lines = visibleAll(panel, "editError")
         compare(lines.length, 1, "the line shows with nothing selected")
         compare(lines[0].text, "12 changes weren't sent and 8 may not have been applied: the workspace changed.")
-        // The same refs selected there: the old workspace's answers merge nothing.
-        select(panel, rows.slice(0, 8))
+        // The same names selected there: the old workspace's answers merge nothing.
+        select(panel, inOther(rows.slice(0, 8)))
         tryVerify(() => panel.shared && panel.shared.count === 8, 2000)
         for (const c of out)
             answer(core, c, Shapes.markResultWithTags([], 4))
@@ -1381,6 +1386,58 @@ TestCase {
         answer(core, pier, Shapes.tool(Shapes.assetGetResult("sketchbook", "img_pier", {ref: there})))
         tryVerify(() => panel.canWrite, 2000, "writes once it lands")
         compare(marks(), 0)
+    }
+
+    // Several selected, then a switch to another workspace: the panel shows nothing selected, can
+    // write nothing, and the keyboard goes to what it shows; back on the workspace, several again.
+    function test_several_of_another_workspace_are_not_written() { // spec: APP-145, ARCH-030
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        select(panel, rowsOf("img_b", 3))
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 3, 2000)
+        verify(panel.canWrite)
+        const stars = find(panel.severalView, "ratingStars")
+        stars.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => stars.activeFocus, 2000, "the stars have the keyboard")
+        core.applyState({connection: "ready", workspace: {id: "fedcba9876543210", path: "D:/art/other"}})
+        compare(panel.mode, "none")
+        verify(find(panel, "nothingSelected").visible, "the nothing-selected line shows")
+        verify(!panel.severalView.visible, "the several view doesn't")
+        compare(panel.chipText, "")
+        compare(panel.canWrite, false)
+        compare(panel.edit("rating", {rating: 5}), false, "an edit sends nothing")
+        stars.rate(5)
+        wait(50)
+        compare(marksMade(core).length, 0, "the stars send nothing")
+        tryVerify(() => host.activeFocusItem !== null && host.activeFocusItem.visible, 2000,
+                  "the keyboard is on something shown: " + host.activeFocusItem)
+        core.applyState({connection: "ready", workspace: {id: "0123456789abcdef", path: "D:/art/harbor"}})
+        compare(panel.mode, "several")
+        verify(panel.canWrite)
+    }
+
+    // One asset with the keyboard on its tab row, then a switch: the keyboard goes to what the
+    // panel shows. A legacy `ww://` ref of another workspace is hidden like a `lil://` one.
+    function test_the_keyboard_leaves_a_hidden_asset() { // spec: APP-145, APP-156, ARCH-030
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        panel.focusTabs()
+        tryVerify(() => host.activeFocusItem !== null && host.activeFocusItem.visible && panel.activeFocus, 2000,
+                  "the tab row has the keyboard")
+        core.applyState({connection: "ready", workspace: {id: "fedcba9876543210", path: "D:/art/other"}})
+        compare(panel.mode, "none")
+        tryVerify(() => host.activeFocusItem !== null && host.activeFocusItem.visible, 2000,
+                  "the keyboard is on something shown: " + host.activeFocusItem)
+        verify(panel.activeFocus, "and stays in the panel")
+
+        // `ww://` refs: of the workspace shown, shown; of another, hidden.
+        select(panel, [row("img_ww", {ref: "ww://fedcba9876543210/sketchbook/img_ww"})])
+        compare(panel.mode, "asset", "of the workspace shown now")
+        select(panel, [row("img_ww", {ref: "ww://0123456789abcdef/sketchbook/img_ww"})])
+        compare(panel.mode, "none", "of another workspace")
+        compare(panel.detail.assetRef, "")
     }
 
     function test_arrow_keys_on_mixed_ratings() { // spec: APP-143, APP-145

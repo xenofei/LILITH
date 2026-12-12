@@ -137,6 +137,7 @@ import QtQuick.Controls.Basic as QQC
 import Lilith.Core
 import Lilith.UiKit
 import "../../core/CoreCall.js" as CoreCall
+import "../../core/Refs.js" as Refs
 
 ScopeKeys {
     id: root
@@ -230,6 +231,8 @@ ScopeKeys {
     property string _unlistedRef
     // The source before the last change ("" when there was none).
     property string _lastSource
+    // The workspace the selection was made in: another one clears it (a reconnect to the same keeps it).
+    property string _selectionWorkspace
     // SHOW_ASSET_PAGES_MAX: the most pages one showAsset search lets come in before it ends
     // unfound (50 pages of 200 rows). A test may lower it.
     property int showAssetPagesMax: 50
@@ -247,6 +250,7 @@ ScopeKeys {
         _sessionSeen = currentProject
         _source = currentProject !== "" ? "project:" + currentProject : ""
         _lastSource = source
+        _selectionWorkspace = sourceList.workspaceId()
         _readState()
         _made = true
         if (shown)
@@ -917,9 +921,19 @@ ScopeKeys {
             shell.openPanelOn("review", "showView", {ref: ref, view: view}, true)
     }
 
-    // `<project>/<asset_id>` of each of `rows` (row maps), as collections hold them.
+    // `<project>/<asset_id>` of each of `rows` (row maps), as collections hold them; a row of
+    // another workspace is left out (`_writable`).
     function _names(rows) {
-        return rows.filter(m => !!m && !!m.asset_id).map(m => String(m.project) + "/" + String(m.asset_id))
+        return rows.filter(m => !!m && !!m.asset_id && _writable(String(m.ref)))
+                   .map(m => String(m.project) + "/" + String(m.asset_id))
+    }
+
+    // Whether a write may name the asset `ref`: it is of the workspace shown (Refs.ofWorkspace). A
+    // call names `{project, asset_id}` and goes to the workspace shown, so a row still listed from
+    // the workspace a switch left would write a same-named asset there. Every write goes through
+    // `_send` (marks, flags, deprecate, trash) or `_names` (collection saves), which both ask this.
+    function _writable(ref) {
+        return Refs.ofWorkspace(ref, sourceList.workspaceId())
     }
 
     // The stored names of the collection `c` by where each leads now: a `redirected` entry (a moved
@@ -1011,6 +1025,7 @@ ScopeKeys {
     // Queues one call of `tool` per item ({ref, args}) as one batch, the trash's in its lane;
     // `mark` ({rating} or {label}) when the Selection is to be written once the rows are re-read.
     function _send(tool, items, mark) {
+        items = items.filter(it => _writable(it.ref))
         if (items.length === 0)
             return
         const batch = {total: items.length, answered: 0, unsent: 0, failed: 0, ok: 0, first: "",
@@ -1225,6 +1240,16 @@ ScopeKeys {
                 root._closeKeep()
             if (root._dismissOut && sourceList.workspaceId() !== root._dismissWorkspace)
                 root._dropDismiss("the workspace changed", true)
+            // Another workspace (not a reconnect to the same): the selection goes, as at a source
+            // change, so nothing of the old workspace is offered to the Inspector, Review or a key.
+            if (sourceList.workspaceId() !== root._selectionWorkspace) {
+                root._selectionWorkspace = sourceList.workspaceId()
+                root._unlistedRef = ""
+                root.quickLookRef = ""
+                grid.closeStack()
+                grid.setSelection([])
+                root.writeSelection()
+            }
         }
     }
 
@@ -1746,7 +1771,8 @@ ScopeKeys {
     }
 
     // A source change clears the selection at once (nothing of the old source is written under
-    // the new one's name). A showAsset waiting for a source to appear is kept, and stays shown.
+    // the new one's name), and so does a change to another workspace (`onWorkspaceChanged`). A
+    // showAsset waiting for a source to appear is kept, and stays shown.
     onSourceChanged: {
         const keep = _lastSource === "" ? _pendingShow : ""
         if (_lastSource !== "")

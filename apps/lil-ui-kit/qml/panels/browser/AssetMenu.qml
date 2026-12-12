@@ -13,14 +13,17 @@
 //                        "Undo deprecate", for all of them.
 //   Move to trash        each selected asset (each asks for a confirmation, CORE-157).
 // It does nothing itself: each entry says what was chosen, and the panel sends the calls. Every
-// entry that writes is off while the core isn't ready (`requiresCore`). It is made the first time
-// it is used, never with the panel, and no tile holds anything of it.
+// entry that writes is off while the core isn't ready (`requiresCore`), and, as then with no words
+// of its own, while any selected ref is of a workspace other than the one shown (rows still listed
+// from the workspace a switch left; the panel sends nothing for them either). It is made the first
+// time it is used, never with the panel, and no tile holds anything of it.
 //
 // Collection names are plain text, cut by Core.shownText and elided on one line.
 import QtQuick
 import QtQuick.Templates as T
 import Lilith.Core
 import Lilith.UiKit
+import "../../core/Refs.js" as Refs
 
 LMenu {
     id: root
@@ -41,6 +44,11 @@ LMenu {
     readonly property alias deprecateItem: deprecate
     readonly property alias trashItem: trash
 
+    // Every selected ref is of the workspace shown: the entries that write may be on.
+    readonly property bool ofWorkspace: {
+        const id = core && core.workspace ? String(core.workspace.id || "") : ""
+        return (refs || []).every(r => Refs.ofWorkspace(r, id))
+    }
     // Every selected asset is deprecated: Deprecate becomes its undo.
     readonly property bool allDeprecated: rows.length > 0 && rows.every(r => !!r && r.deprecated === true)
     // What "Add to collection" offers: the quick collection, then the collections in the list's
@@ -105,7 +113,7 @@ LMenu {
                 objectName: isTarget ? "menuCollection_" + modelData.id : "menuNoCollections"
                 text: isTarget ? Core.shownText(String(modelData.name), 120) : "The collections aren't read yet."
                 requiresCore: isTarget
-                enabled: isTarget
+                enabled: isTarget && root.ofWorkspace
                 onTriggered: {
                     if (isTarget)
                         root.collectionChosen(modelData.id)
@@ -139,6 +147,7 @@ LMenu {
         objectName: "menuDeprecate"
         text: root.allDeprecated ? "Undo deprecate" : "Deprecate"
         requiresCore: true
+        enabled: root.ofWorkspace
         onTriggered: root.deprecateChosen(!root.allDeprecated)
     }
 
@@ -147,6 +156,7 @@ LMenu {
         objectName: "menuTrash"
         text: "Move to trash"
         requiresCore: true
+        enabled: root.ofWorkspace
         onTriggered: root.trashChosen()
     }
 }

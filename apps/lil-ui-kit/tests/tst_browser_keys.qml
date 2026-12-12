@@ -31,7 +31,7 @@ TestCase {
         id: fakeComponent
         FakeCore {
             project: "p"
-            workspace: ({id: "ws1", path: "D:/art/harbor"})
+            workspace: ({id: "0123456789abcdef", path: "D:/art/harbor"})
         }
     }
 
@@ -920,7 +920,7 @@ TestCase {
         core.connection = "ready"
         keyClick(Qt.Key_3)
         compare(open(core, "asset.mark").length, 8)
-        core.workspace = {id: "ws2", path: "D:/art/quay"}
+        core.workspace = {id: "fedcba9876543210", path: "D:/art/quay"}
         tryCompare(panel.sources, "message", "4 edits weren't sent: the workspace changed.", 1000,
                    "said after the change's handlers")
         wait(20)
@@ -934,7 +934,8 @@ TestCase {
         panel.shown = false
         wait(10)
         panel.shown = true
-        loadPanel(core, panel, all, true)
+        // This workspace's assets (one of another workspace isn't written).
+        loadPanel(core, panel, all.map(a => Object.assign({}, a, {ref: "lil://fedcba9876543210/p/" + a.asset_id})), true)
         focusGrid(panel)
         panel.grid.selectRow(0, "only")
         panel.grid.selectRow(11, "range")
@@ -1775,6 +1776,101 @@ TestCase {
         core.emit("confirmations", "event", Shapes.confirmationEvent("answered", Shapes.confirmation("cf_2", "asset.trash", "2026-12-07T00:00:00Z", {state: "denied"})))
         compare(line(panel), "1 of 2 wasn't changed: The confirmation was denied.")
         compare(open(core, "asset.trash").length, 0)
+    }
+
+    // Which workspace a ref is of (Refs.js): a ref that names none may be written anywhere; one
+    // that names a workspace, only while that workspace is shown. The legacy `ww://` spelling too.
+    function test_a_refs_workspace_data() {
+        const here = "0123456789abcdef"
+        return [
+            {tag: "this workspace", ref: "lil://" + here + "/p/a0000", id: here, want: true},
+            {tag: "with a version and a hash", ref: "lil://" + here + "/p/a0000@1.0.0#sha256=" + "e".repeat(64), id: here, want: true},
+            {tag: "another workspace", ref: "lil://fedcba9876543210/p/a0000", id: here, want: false},
+            {tag: "legacy spelling, this workspace", ref: "ww://" + here + "/p/a0000", id: here, want: true},
+            {tag: "legacy spelling, another workspace", ref: "ww://fedcba9876543210/p/a0000", id: here, want: false},
+            {tag: "a workspace while none is shown", ref: "lil://" + here + "/p/a0000", id: "", want: false},
+            {tag: "an Inbox import id", ref: "in_0123456789abcdef", id: here, want: true},
+            {tag: "an Inbox import id while none is shown", ref: "in_0123456789abcdef", id: "", want: true},
+            {tag: "empty", ref: "", id: here, want: true},
+            {tag: "another scheme", ref: "https://" + here + "/p/a0000", id: "", want: true}
+        ]
+    }
+
+    function test_a_refs_workspace(data) { // spec: ARCH-030
+        compare(Refs.ofWorkspace(data.ref, data.id), data.want)
+    }
+
+    // A switch to another workspace leaves nothing of the old one to write: the selection is
+    // cleared at once (the grid's and the shell's); while the old rows are still listed, no key,
+    // menu entry or take-stack key sends anything for them; once the new workspace's same-named
+    // rows are listed nothing is selected. A reconnect to the same workspace keeps the selection.
+    // The source is one every workspace has (All assets): a project's source goes with its
+    // workspace's project list, and the selection with it.
+    function test_a_switch_leaves_nothing_of_the_old_workspace_to_write() { // spec: APP-143, APP-145, ARCH-030
+        const core = makeCore()
+        const all = plain(3).concat([Shapes.assetSummary("p", "hero", {runs_waiting: 1})])
+        const panel = makePanel(core)
+        panel.chooseSource("all")
+        loadPanel(core, panel, all, true)
+        focusGrid(panel)
+        select(panel, [0, 2])
+        compare(panel.selection.refs, [ref("a0000"), ref("a0002")])
+
+        // A reconnect to the same workspace: the selection stays.
+        core.applyState({connection: "reconnecting"})
+        core.applyState({connection: "ready", workspace: {id: "0123456789abcdef", path: "D:/art/harbor"}})
+        compare(panel.grid.selectedRefs(), [ref("a0000"), ref("a0002")], "kept through a reconnect")
+        compare(panel.selection.refs, [ref("a0000"), ref("a0002")])
+
+        // Another workspace: cleared at once, the old rows still listed.
+        const there = "lil://fedcba9876543210/p/"
+        core.applyState({connection: "connecting"})
+        core.applyState({connection: "ready", workspace: {id: "fedcba9876543210", path: "D:/art/quay"}})
+        compare(panel.grid.selectedRefs(), [], "the grid's selection is cleared")
+        compare(panel.selection.refs, [], "and the shell's")
+        compare(panel.selection.active, "")
+        compare(panel.grid.count, 4, "the old rows are still listed")
+        // The source list reads the new workspace's collections (the old rows stay listed).
+        tryVerify(() => {
+            answerLists(core)
+            return panel.sources.collectionsRead
+        }, 5000, "the new workspace's collections are read")
+
+        // The old rows selected again: the rating and label keys and B send nothing.
+        focusGrid(panel)
+        select(panel, [0, 2])
+        keyClick(Qt.Key_3)
+        keyClick(Qt.Key_6)
+        keyClick(Qt.Key_B)
+        // The menu on them: its writing entries are off, and chosen anyway they send nothing.
+        let menu = menuAtCurrent(panel)
+        verify(!menu.deprecateItem.enabled, "Deprecate is off")
+        verify(!menu.trashItem.enabled, "Move to trash is off")
+        verify(!menu.collectionsMenu.itemAt(0).enabled && !menu.collectionsMenu.itemAt(1).enabled, "no collection is offered")
+        menu.deprecateItem.triggered()
+        menu = menuAtCurrent(panel)
+        menu.trashItem.triggered()
+        menu = menuAtCurrent(panel)
+        menu.collectionsMenu.itemAt(1).triggered()
+        closeMenu(panel)
+        // The take stack opened on an old tile: its flag keys send nothing.
+        openStack(core, panel, 3, "hero", 2)
+        keyClick(Qt.Key_P)
+        keyClick(Qt.Key_X, Qt.ShiftModifier)
+        compare(writes(core), [], "nothing of the old workspace is written")
+
+        // The new workspace's list, with the same names: nothing is selected, and a key sends nothing.
+        const fresh = all.map(a => Object.assign({}, a, {ref: there + a.asset_id}))
+        panel.assets.reload()
+        tryVerify(() => {
+            answerQueries(core, fresh)
+            return panel.grid.refAt(0) === there + "a0000"
+        }, 5000, "the new workspace's rows are listed")
+        tryVerify(() => panel.grid.selectedRefs().length === 0, 1000,
+                  "no same-named asset inherits the selection: " + panel.grid.selectedRefs())
+        compare(panel.selection.refs, [])
+        keyClick(Qt.Key_4)
+        compare(writes(core), [], "still nothing")
     }
 
     function test_the_inbox_takes_no_key_and_no_menu() { // spec: APP-143, CORE-179

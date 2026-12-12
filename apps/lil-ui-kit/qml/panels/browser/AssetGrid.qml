@@ -48,6 +48,7 @@ import QtQuick
 import QtQuick.Templates as T
 import Lilith.Core
 import Lilith.UiKit
+import "../../core/Refs.js" as Refs
 
 GridView {
     id: grid
@@ -588,11 +589,16 @@ GridView {
         currentRef = currentIndex >= 0 && currentIndex < count ? refAt(currentIndex) : ""
     }
 
-    // Leaves out of the selection what the list no longer holds (a trashed asset, a reload without it).
+    // Leaves out of the selection what the list no longer holds (a trashed asset, a reload without it),
+    // and a ref whose row is now another workspace's same-named asset (the list finds a row by
+    // project and asset id alone): no asset inherits a selection made in another workspace.
     function pruneSelection() {
         if (!model || !model.loaded)
             return
-        const kept = _order.filter(r => rowOf(r) >= 0)
+        const kept = _order.filter(r => {
+            const row = rowOf(r)
+            return row >= 0 && Refs.workspaceOf(refAt(row)) === Refs.workspaceOf(r)
+        })
         if (kept.length !== _order.length) {
             _setOrder(kept, _isRange, _rangeEndRef)
             selectionEdited()

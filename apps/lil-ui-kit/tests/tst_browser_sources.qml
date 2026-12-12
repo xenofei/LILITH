@@ -28,7 +28,7 @@ TestCase {
         id: fakeComponent
         FakeCore {
             project: "p"
-            workspace: ({id: "ws1", path: "D:/art/harbor"})
+            workspace: ({id: "0123456789abcdef", path: "D:/art/harbor"})
         }
     }
 
@@ -419,7 +419,7 @@ TestCase {
                 "the other workspace's entries are kept")
         compare(kept()["project:p"].filters, {status: ["approved"]})
         // Back: a collection deleted elsewhere (its event, then the list without it) loses its entry.
-        core.workspace = {id: "ws1", path: "D:/art/harbor"}
+        core.workspace = {id: "0123456789abcdef", path: "D:/art/harbor"}
         answerLists(core)
         tryVerify(() => panel.sources.collectionsRead, 2000)
         core.emit("workspace", "event", Shapes.collectionEvent(s1, {id: s1, name: "Approved heroes", kind: "search", rule: {}}))
