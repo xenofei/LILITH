@@ -681,6 +681,12 @@ TestCase {
         compare(insp.opened.workspace, "fedcba9876543210")
         fake.applyState({connection: "ready", workspace: {id: wsId, path: "D:/art/harbor"}})
         compare(insp.opened, null)
+        // A note made while no workspace is open goes when one comes.
+        fake.applyState({connection: "ready", workspace: null})
+        openWith(shell, "target", "C:\\x.png", Shapes.resolvedOutside())
+        compare(insp.opened.workspace, "")
+        fake.applyState({connection: "ready", workspace: {id: wsId, path: "D:/art/harbor"}})
+        compare(insp.opened, null, "a note of no workspace goes too")
     }
 
     function test_an_event_waits_behind_a_persons_request() { // spec: APP-019, APP-065
@@ -705,6 +711,90 @@ TestCase {
         launch(shell, {kind: "target", target: "C:\\person.png"})
         verify(fake.cancelled.indexOf(event.id) >= 0, "the event's call is dropped")
         compare(resolves()[0].args, {path: "C:\\person.png"})
+    }
+
+    function test_another_apps_request_is_a_persons() { // spec: APP-019, APP-065
+        const shell = makeShell()
+        tryVerify(() => fake.subscriberCount("open_requests:image") === 1, 2000)
+        const ev = (target, focus) => fake.emit("open_requests:image", "event", {target: target, intent: "open", focus: focus})
+        ev("C:\\e1.png", false)
+        tryVerify(() => resolves().length === 1, 2000)
+        const e1 = resolves()[0]
+        compare(e1.args, {path: "C:\\e1.png"})
+        // Another app's request (it asks for the focus) replaces the agent's out.
+        ev("C:\\p.png", true)
+        verify(fake.cancelled.indexOf(e1.id) >= 0, "the agent's call is dropped")
+        compare(resolves().length, 1)
+        const p = resolves()[0]
+        compare(p.args, {path: "C:\\p.png"})
+        // A later agent's event waits behind it.
+        ev("C:\\e2.png", false)
+        wait(100)
+        compare(fake.cancelled.indexOf(p.id), -1, "the app's request isn't cancelled")
+        compare(allResolves().length, 2, "E2 waits")
+        // E1's answer, when it comes, is dropped.
+        fake.respond(e1.id, Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        wait(100)
+        compare(inspector(shell).opened.target, "C:\\p.png", "E1's answer changes nothing")
+        answered[p.id] = true
+        fake.respond(p.id, Shapes.resolvedOutside())
+        compare(shell.openOutcome, "outside", "the app's answer is shown")
+        tryVerify(() => resolves().length === 1, 2000, "then E2 goes")
+        compare(resolves()[0].args, {path: "C:\\e2.png"})
+        compare(allResolves().length, 3)
+    }
+
+    function test_an_event_goes_after_a_refusal() { // spec: APP-019, APP-065
+        const shell = makeShell()
+        tryVerify(() => fake.subscriberCount("open_requests:image") === 1, 2000)
+        launch(shell, {kind: "ref", target: sealed})
+        tryVerify(() => resolves().length === 1, 2000)
+        fake.emit("open_requests:image", "event", {target: "C:\\agent.png", intent: "open", focus: false})
+        wait(100)
+        compare(allResolves().length, 1, "the event waits")
+        answerResolve(Shapes.assetUnknownName("sketchbook", "chr_paper_crane"))
+        compare(shell.openOutcome, "asset.unknown")
+        tryVerify(() => resolves().length === 1, 2000, "the event goes after the refusal")
+        compare(resolves()[0].args, {path: "C:\\agent.png"})
+    }
+
+    function test_an_event_behind_a_lost_request_waits_for_the_core() { // spec: APP-019, APP-065
+        const shell = makeShell()
+        tryVerify(() => fake.subscriberCount("open_requests:image") === 1, 2000)
+        launch(shell, {kind: "ref", target: sealed})
+        tryVerify(() => resolves().length === 1, 2000)
+        fake.emit("open_requests:image", "event", {target: "C:\\agent.png", intent: "open", focus: false})
+        wait(100)
+        fake.applyState({connection: "reconnecting"})
+        compare(noteOf(shell).outcomeText, "The connection was lost before this could be opened.")
+        compare(inspector(shell).opened.target, sealed, "the note is the lost request's")
+        wait(100)
+        compare(resolves().length, 0, "nothing is sent without the core")
+        fake.applyState({connection: "ready", workspace: {id: wsId, path: "D:/art/harbor"}})
+        tryVerify(() => resolves().length === 1, 2000, "sent when the core is back")
+        compare(resolves()[0].args, {path: "C:\\agent.png"})
+        wait(100)
+        compare(allResolves().filter(c => c.args.path === "C:\\agent.png").length, 1, "once")
+    }
+
+    function test_an_event_behind_a_request_goes_with_its_workspace() { // spec: APP-019, APP-065
+        const shell = makeShell()
+        tryVerify(() => fake.subscriberCount("open_requests:image") === 1, 2000)
+        // A person's request waits for the core before any workspace is open, an agent's event
+        // waits behind it.
+        fake.applyState({connection: "connecting", workspace: null})
+        launch(shell, {kind: "target", target: "C:\\person.png"})
+        fake.emit("open_requests:image", "event", {target: "C:\\agent.png", intent: "open", focus: false})
+        wait(100)
+        compare(allResolves().length, 0, "nothing is sent without the core")
+        // A workspace comes with the core: the person's request goes, the event is dropped.
+        fake.applyState({connection: "ready", workspace: {id: wsId, path: "D:/art/harbor"}})
+        tryVerify(() => resolves().length === 1, 2000)
+        compare(resolves()[0].args, {path: "C:\\person.png"})
+        answerResolve(Shapes.resolvedOutside())
+        wait(200)
+        compare(resolves().length, 0, "the event isn't sent into the workspace that came")
+        compare(allResolves().filter(c => c.args.path === "C:\\agent.png").length, 0)
     }
 
     function test_a_flood_of_events_sends_one_call_at_a_time() { // spec: APP-019, APP-065

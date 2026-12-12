@@ -45,9 +45,10 @@
 // and the note says "LILITH can't show this target yet."; anything else is resolved as `{path}`.
 // One request at a time: a request made while the core isn't ready (or the layout hasn't settled)
 // waits ("Waiting for the core…") and is sent once when it is. A person's request (a link, the
-// dialog) replaces whatever waits or is out, and an older answer is dropped; an `open_requests`
-// event (`agent`) never does: it waits behind the request out or a person's waiting one, only the
-// newest such event kept, and goes when that ends. One out or waiting when the workspace changes is
+// dialog, another app's `open_requests` event, which asks for the focus) replaces whatever waits
+// or is out, and an older answer is dropped; an agent's event (`agent`: one without the focus)
+// never does: it waits behind the request out or a person's waiting one, only the newest such
+// event kept, and goes when that ends. One out or waiting when the workspace changes is
 // dropped ("The workspace changed before this could be opened."), one out when the connection is
 // lost too ("The connection was lost before this could be opened."), and none is ever sent twice.
 // A sealed, candidate or asset answer goes to the browser's showAsset and then to the Inspector's
@@ -269,8 +270,9 @@ Window {
             _openLostNote = null
             insp.showOpened(Object.assign(n, {workspace: ws}), false)
         }
-        // A note of another workspace goes (its asset, its trash entry, are that workspace's).
-        if (insp && insp.opened && insp.opened.workspace && insp.opened.workspace !== ws)
+        // A note of another workspace, or of none, goes (its asset, its trash entry, are that
+        // workspace's).
+        if (insp && insp.opened && insp.opened.workspace !== ws)
             insp.showOpened(null, false)
     }
     // --- end of open requests ---
@@ -866,12 +868,13 @@ Window {
         return !!view && view.state === "pending"
     }
 
-    // An `open_requests:image` event: {target, intent, focus} (APP-063, APP-065).
+    // An `open_requests:image` event: {target, intent, focus} (APP-063, APP-065). The core asks
+    // for the focus only for another app's request, a person's: that one is a person's here too.
     function onOpenRequest(kind, seq, data) {
         if (kind !== "event" || !data || typeof data.target !== "string")
             return
         handleLaunch({kind: "target", target: data.target, intent: data.intent,
-                      focus: data.focus === true, activate: true, agent: true})
+                      focus: data.focus === true, activate: true, agent: data.focus !== true})
     }
 
     // An open request (Task 20; the rules are in the header): {target, title?, intent, focus}.
@@ -897,6 +900,9 @@ Window {
             out.call.cancel()
         }
         _openLostNote = null
+        // What is a ref and what a path: the same rule as lil_qt::args::on_this_pc (`@` and
+        // `doc:` as written, `lil://` and `ww://` in any case in _sendOpen, anything else a path);
+        // change both together.
         if (r.target.startsWith("@") || r.target.startsWith("doc:")) {
             _openEnded(r, {state: "failed", message: "LILITH can't show this target yet."}, "not_resolvable")
             return

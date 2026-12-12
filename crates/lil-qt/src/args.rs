@@ -26,10 +26,11 @@
 //! judged on its text and its drive's kind alone: nothing of the target is opened or read. A
 //! drive path passes when `GetDriveTypeW` names its drive fixed, removable, a CD-ROM or a RAM
 //! disk; a network path (`\\host\share\…`) passes only inside a registered workspace's folder
-//! (`suite.toml`, as the core registers it); a remote drive and every other spelling Windows takes
-//! as absolute are refused ("LILITH opens files from this PC only."). A ref form (`lil://`,
-//! `ww://`, `doc:`, `@…`) and a plain relative path get no check here: the core resolves those
-//! inside the workspace.
+//! (`suite.toml`, as the core registers it); a remote drive, a path with a `:` past a drive
+//! path's own, and every other spelling Windows takes as absolute are refused ("LILITH opens
+//! files from this PC only."). A ref form, told from a path as the shell tells it (`lil://` or
+//! `ww://` in any case, `doc:` or `@…` as written), and a plain relative path get no further
+//! check here: the core resolves those inside the workspace.
 //!
 //! Text from a link, a `.lilref`, a target or a title reaches a card only through
 //! [`shown_outside`], which cuts what may be a deny token in every spelling a toast or a URL
@@ -525,8 +526,14 @@ const NOT_LOCAL: &str = "LILITH opens files from this PC only.";
 /// Whether the target `target` may go to the core as one of this PC (LT-06), from its text, the
 /// kind of its drive (`drive_kind`, asked only for a drive path) and the registered workspaces'
 /// folders (`registered`, read only for a network path):
-/// - a ref form (`lil://`, `ww://`, `doc:`, `@…`) or a plain relative path (no prefix, no root,
-///   no `:` in its first component): yes, the core resolves it inside the workspace;
+/// - a ref form, exactly as `ShellWindow.openTarget` tells one from a path: `lil://` or `ww://`
+///   in any ASCII case (sent as `{ref}`), `@…` or `doc:` as written (never sent): yes. Anything
+///   else is sent as `{path}` and judged as a path here;
+/// - a path with a `:` anywhere but a drive path's own (`X:` at its start): no, before anything
+///   is asked. The core rebuilds a joined path part by part, and a later `X:` part replaces what
+///   came before it (review H3); this also refuses an alternate data stream (`a.png:s`), which
+///   nothing needs;
+/// - a plain relative path (no prefix, no root): yes, the core resolves it inside the workspace;
 /// - a drive path (`X:\…`, `X:/…`): yes on a fixed, removable, CD-ROM or RAM disk drive; no on a
 ///   remote drive, or one whose kind can't be told or that has no volume;
 /// - a network path (`\\host\share\…`, either slash): yes only inside a registered folder
@@ -537,13 +544,21 @@ fn on_this_pc(
     drive_kind: impl FnOnce(char) -> DriveKind,
     registered: impl FnOnce() -> Vec<PathBuf>,
 ) -> bool {
+    // The same rule as ShellWindow.qml's openTarget and _sendOpen; change both together.
     let lower = target.to_ascii_lowercase();
     if lower.starts_with("lil://")
         || lower.starts_with("ww://")
-        || lower.starts_with("doc:")
+        || target.starts_with("doc:")
         || target.starts_with('@')
     {
         return true;
+    }
+    let drive_colon = is_drive_absolute(target).then_some(1);
+    if target
+        .char_indices()
+        .any(|(i, c)| c == ':' && Some(i) != drive_colon)
+    {
+        return false;
     }
     if is_drive_absolute(target) {
         return matches!(
@@ -560,12 +575,10 @@ fn on_this_pc(
             .iter()
             .any(|folder| is_inside(target, &folder.to_string_lossy()));
     }
-    let mut parts = Path::new(target).components();
-    match parts.next() {
-        Some(Component::Normal(first)) => !first.to_string_lossy().contains(':'),
-        Some(Component::CurDir | Component::ParentDir) => true,
-        _ => false,
-    }
+    matches!(
+        Path::new(target).components().next(),
+        Some(Component::Normal(_) | Component::CurDir | Component::ParentDir)
+    )
 }
 
 /// Whether the path `target` is the folder `folder` or inside it, judged on their text alone:
@@ -1621,6 +1634,68 @@ mod tests {
         ] {
             let p = plan_with_suite(suite, &b64(outside));
             assert_eq!(p.link_refused.as_deref(), Some(NOT_LOCAL), "{outside}");
+        }
+    }
+
+    #[test] // spec: APP-020, APP-021
+    fn a_path_target_holds_no_colon_but_a_drive_path_s_own() {
+        // The core rebuilds a joined path part by part, and a later `X:` part replaces what came
+        // before it (review H3): so a `:` past a drive path's own reaches drive X:. Refused in
+        // both forms (the argument only takes drive and network paths), with nothing read.
+        let suite = "default_workspace = '\\\\server\\share\\ws'\n";
+        let as_argument = |t: &str| is_drive_absolute(t) || is_unc_like(t);
+        for odd in [
+            r"x\Z:\a.png",
+            r".\Z:\a.png",
+            r"x\Z:a.png",
+            "x/Z:/a.png",
+            r"C:\x\Z:\a.png",
+            r"C:\Z:a.png",
+            "C:/x/../Z:/a.png",
+            r"C:\a.png:stream",
+            r"DOC:\x\Z:\a.png",
+            r"\\server\share\ws\Z:\a.png",
+        ] {
+            assert!(!judged_unasked(odd), "{odd}");
+            let p = plan_with_suite(suite, &b64(odd));
+            assert_eq!(p.opened, None, "{odd}");
+            assert_eq!(p.link_refused.as_deref(), Some(NOT_LOCAL), "{odd}");
+            if as_argument(odd) {
+                let p = plan_with_suite(suite, &format!("\"{odd}\""));
+                assert_eq!(p.opened, None, "{odd}");
+                assert_eq!(p.link_refused.as_deref(), Some(NOT_LOCAL), "{odd}");
+            }
+        }
+        // Still the core's: a drive path, a relative one (also from `.` or `..`), a `doc:`
+        // target as the shell spells it, a ref with its hash.
+        for fine in [
+            r"C:\art\a.png",
+            "C:/art/a.png",
+            r"art\a.png",
+            r".\art\a.png",
+            r"..\art\a.png",
+            "doc:0123456789abcdef/part",
+            "lil://0123456789abcdef/sketchbook/chr_paper_crane@1.0.0#sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            assert_eq!(
+                plan_with_suite(suite, &b64(fine)).opened,
+                Some(Opened::Target(fine.into())),
+                "{fine}"
+            );
+            if as_argument(fine) {
+                assert_eq!(
+                    plan_with_suite(suite, &format!("\"{fine}\"")).opened,
+                    Some(Opened::Target(fine.into())),
+                    "{fine}"
+                );
+            }
+        }
+        // A registered folder that is only a separator admits nothing (review N9).
+        for root in [r"\", "/"] {
+            assert!(
+                !judged(r"\\host\share\a.png", DriveKind::Fixed, &[root]),
+                "{root}"
+            );
         }
     }
 
