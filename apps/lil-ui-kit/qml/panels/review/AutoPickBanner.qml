@@ -6,8 +6,12 @@
 // that take's gate results (QaChips: each gate's name and verdict, generically) and its vision score
 // and reason when the record has them; the take picked is marked. Every other take's row has
 // Override, the spec's one click: the panel signs that take off instead, as the next version
-// (`overrideRequested`: `asset.signoff {run_id: autoPick.run_id, takes: [n], overrides: <version>}`
-// with no bump).
+// (`overrideRequested`: `asset.signoff {run_id: autoPick.run_id, takes: [n], overrides: <version>,
+// keep_runs}` with no bump). Override never rejects a round: the panel sends every other open round
+// in `keep_runs`, and the banner says "Open rounds stay open." while the asset has one. Override is
+// off while a sign-off is out or settling or the panel's own edits haven't landed (`busy`); when it
+// turns off while it has the keyboard, `keyboardLost()` lets the panel give the keyboard to the
+// grid.
 //
 // Where the rows come from: the run's takes in the detail's `takes` model, by `run_id` (a sealed
 // run's takes stay listed there, `open` false, each with its primary's `file`), each joined to the
@@ -17,23 +21,28 @@
 //
 // Every text from the record (reason, gate names and verdicts, file names) is untrusted: plain
 // text through Core.shownText, single line, elided. A refusal of an Override shows as the bar's
-// does: plain, two lines at most, whole in its tooltip.
+// does: plain, two lines at most, whole in its tooltip (on hover, and on keyboard focus when cut).
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
+import "TakeRoles.js" as TakeRoles
 
 Rectangle {
     id: root
 
     // The panel's AssetDetail.
     property var detail: null
-    // A sign-off is out; the asset is gone.
+    // A sign-off is out or settling, or the panel's edits are out or not read back yet; the asset
+    // is gone.
     property bool busy: false
     property bool gone: false
+    // The asset's open rounds (how many): they stay open after an Override.
+    property int openRounds: 0
     // The core's words for the last refused Override, or "".
     property string refusal
 
     signal overrideRequested(string runId, int take, string version)
+    signal keyboardLost()
 
     readonly property var autoPick: detail ? detail.autoPick : null
     readonly property string version: autoPick ? Core.shownText(String(autoPick.version || ""), 40) : ""
@@ -44,10 +53,10 @@ Rectangle {
     property string runId
     property var rows: []
 
-    // `takes` roles, numbered from Qt.UserRole (lil_qt TAKE_ROLES): run_id, take, file.
-    readonly property int _runIdRole: Qt.UserRole
-    readonly property int _takeRole: Qt.UserRole + 3
-    readonly property int _fileRole: Qt.UserRole + 4
+    // AssetDetail's `takes` roles (TakeRoles.js).
+    readonly property int _runIdRole: TakeRoles.role("run_id")
+    readonly property int _takeRole: TakeRoles.role("take")
+    readonly property int _fileRole: TakeRoles.role("file")
 
     Connections {
         target: root.detail
@@ -98,7 +107,7 @@ Rectangle {
 
     objectName: "autoPickBanner"
     implicitHeight: column.implicitHeight + 2 * Theme.spacing
-    color: Theme.surfaceRaised
+    color: Theme.surface
     radius: Theme.radius
     border.width: 1
     border.color: Theme.accent
@@ -123,6 +132,19 @@ Rectangle {
             color: Theme.text
             font.pixelSize: Theme.fontSize
             font.bold: true
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
+        }
+
+        Text {
+            objectName: "autoPickKeepNote"
+            width: parent.width
+            visible: root.openRounds > 0
+            text: "Open rounds stay open."
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            color: Theme.textMuted
+            font.pixelSize: Theme.fontSize
             Accessible.role: Accessible.StaticText
             Accessible.name: text
         }
@@ -190,6 +212,7 @@ Rectangle {
                     enabled: !root.busy && !root.gone
                     Accessible.name: "Override: sign off take " + pickRow.take + " instead"
                     onClicked: root.overrideRequested(root.runId, pickRow.take, String(root.autoPick.version))
+                    onActiveFocusChanged: if (!activeFocus && !enabled) root.keyboardLost()
                 }
             }
         }
@@ -198,8 +221,10 @@ Rectangle {
             id: overrideText
             objectName: "overrideRefusal"
             readonly property string toolTipText: root.refusal
+            readonly property alias tip: overrideTip
             width: parent.width
             visible: root.refusal !== ""
+            activeFocusOnTab: visible && truncated
             text: root.refusal
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
@@ -209,10 +234,22 @@ Rectangle {
             font.pixelSize: Theme.fontSize
             Accessible.role: Accessible.StaticText
             Accessible.name: "Not signed off: " + root.refusal
+            Accessible.focusable: overrideText.activeFocusOnTab
+
+            Rectangle {
+                anchors.fill: parent
+                anchors.margins: -2
+                visible: overrideText.activeFocus
+                color: "transparent"
+                radius: Theme.radius
+                border.width: Theme.focusWidth
+                border.color: Theme.focus
+            }
 
             HoverHandler { id: refusalHover }
             PlainToolTip {
-                visible: refusalHover.hovered && overrideText.truncated
+                id: overrideTip
+                visible: (refusalHover.hovered || overrideText.activeFocus) && overrideText.truncated
                 text: overrideText.toolTipText
             }
         }

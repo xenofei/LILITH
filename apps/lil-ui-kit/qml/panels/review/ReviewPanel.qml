@@ -37,16 +37,30 @@
 //
 // The queue: the marks go out one at a time, in the order pressed; a key pressed while one is out
 // waits behind it; nothing is dropped or sent twice, and each carries its own asset. What waits is
-// dropped, not sent, when the workspace changes or the connection leaves `ready` (or a call is
-// answered `core.unreachable`), and the line says how many edits weren't sent. A failed mark shows
-// the core's words in the line. Cells change through the detail's own re-read: nothing is changed
-// ahead of the core.
+// dropped, not sent, when the workspace changes, the connection leaves `ready` (or a call is
+// answered `core.unreachable`) or the shown asset turns gone (its own marks), and the line says how
+// many edits weren't sent. A failed mark shows the core's words in the line. Cells change through
+// the detail's own re-read: nothing is changed ahead of the core. The marks are "settled" when none
+// is out or waiting and, if one landed, the detail's `updated()` after it has come (or, should that
+// read have come before the answer, after a re-read the panel asks 3 s later).
 //
 // Sign-off (SignoffBar) and Override (AutoPickBanner) send `asset.signoff`, one at a time; while
-// one is out both are off and the take keys send nothing. Your own sign-off asks no confirmation
-// (ARCH-052); a call that waited for one would show the shared dialog, as the browser's trash
-// does. Success: the line says "Signed off as version <version>." and the detail's re-read changes
-// the panel. A refusal: the core's words in the bar (or the banner, for Override).
+// one is out both are off and the take keys send nothing. Both are also off until the marks are
+// settled (the bar: "Waiting for your last edits."), so a sign-off never seals a pick the user has
+// just taken back, and after a success (or a connection lost before the answer) until the
+// detail's next `updated()`. Override sends every other open round in `keep_runs`: it never rejects
+// a round. Your own sign-off asks no confirmation (ARCH-052); a call that waited for one would show
+// the shared dialog, as the browser's trash does. Success: the line says "Signed off as version
+// <version>." and the detail's re-read changes the panel. A refusal: the core's words in the bar
+// (or the banner, for Override). An answer for an asset that is no longer the one shown goes to the
+// line, the asset named ("Signed off img_dock as version 1.2.0.", "img_dock wasn't signed off:
+// …"). A connection lost before the answer: "The connection was lost before the answer came: the
+// sign-off may have gone through." When Sign off or Override turns off while it has the keyboard,
+// the grid takes it.
+//
+// While the grid has the keyboard, the current take's QA checks show in one line above the message
+// line ("Round 2, take 3 · QA seams: fail; size: pass"), elided, the whole text its accessible
+// description.
 //
 // States, in words: no asset; reading; nothing to review; gone (trashed, moved, unknown: nothing
 // that writes is offered); a failed read (the core's words and "Try again"; what is shown is
@@ -103,6 +117,13 @@ ScopeKeys {
     // The Selection's `active` last seen: only a change of it names an asset.
     property string _lastActive
     property bool _signoffOut: false
+    // After a sign-off's success, or a connection lost before its answer: off until the next read.
+    property bool _signoffSettling: false
+    // The marks are settled (above); one landed and the detail hasn't been read since.
+    property bool _marksSettled: true
+    property bool _needRead: false
+    // `<project>/<asset_id>` of the asset shown, kept when it turns gone.
+    property string _shownName
     // The marks waiting ([args]), the one out (its args, or null), and the workspace they were
     // pressed in.
     property var _queue: []
@@ -312,7 +333,18 @@ ScopeKeys {
     function _send(args) {
         _queue.push(args)
         _queueWorkspace = _workspaceId()
+        _marksSettled = false
         _pump()
+    }
+
+    // Settled when nothing is out or waiting and no landed mark waits for a read.
+    function _checkSettled() {
+        if (_out || _queue.length > 0)
+            return
+        if (_needRead)
+            settleTimer.restart()
+        else
+            _marksSettled = true
     }
 
     function _pump() {
@@ -336,19 +368,51 @@ ScopeKeys {
         _out = null
         if (err)
             _say(Core.shownText(String(err.message || err.code || "The core didn't answer."), 200))
+        else
+            _needRead = true
         if (err && err.code === "core.unreachable")
             _drop("the core isn't connected")
         else
             _pump()
+        _checkSettled()
     }
 
-    // What waits is dropped, not sent; the line says how many.
-    function _drop(why) {
-        const n = _queue.length
+    // What waits (of asset `name` only, when given) is dropped, not sent; the line says how many.
+    function _drop(why, name) {
+        const keep = name ? _queue.filter(a => a.project + "/" + a.asset_id !== name) : []
+        const n = _queue.length - keep.length
         if (n === 0)
             return
-        _queue = []
+        _queue = keep
         _say((n === 1 ? "1 edit wasn't sent: " : n + " edits weren't sent: ") + why + ".")
+        _checkSettled()
+    }
+
+    // A landed mark's read came before its answer: the panel reads the asset again itself.
+    Timer {
+        id: settleTimer
+        interval: 3000
+        onTriggered: {
+            if (root._needRead)
+                root.detail.reload()
+        }
+    }
+
+    Connections {
+        target: root.detail
+        function onUpdated() {
+            root._needRead = false
+            root._signoffSettling = false
+            settleTimer.stop()
+            root._checkSettled()
+            const s = root.detail.summary || {}
+            if (!root.detail.gone && s.project && s.asset_id)
+                root._shownName = String(s.project) + "/" + String(s.asset_id)
+        }
+        function onGoneChanged() {
+            if (root.detail.gone)
+                root._drop("the asset is gone", root._shownName)
+        }
     }
 
     // A call waits for a confirmation: the shared dialog shows it (the Confirmations panel).
@@ -376,39 +440,69 @@ ScopeKeys {
 
     // ---- sign-off -----------------------------------------------------------------------------
 
+    // A sign-off or Override may go: an asset, nothing out or settling, the marks settled.
+    function _mayDecide() {
+        return !!_asset() && !_signoffOut && !_signoffSettling && _marksSettled && connected
+    }
+
     function _signOff(runId, takes, bump, keepRuns) {
-        const a = _asset()
-        if (!a || _signoffOut || !connected)
+        if (!_mayDecide())
             return
-        _startSignoff(Object.assign(a, {run_id: String(runId), takes: Array.from(takes).map(Number), bump: String(bump),
-                                        keep_runs: Array.from(keepRuns).map(String), review_view: "grid"}), bar)
+        _startSignoff(Object.assign(_asset(), {run_id: String(runId), takes: Array.from(takes).map(Number), bump: String(bump),
+                                               keep_runs: Array.from(keepRuns).map(String), review_view: "grid"}), bar)
     }
 
+    // Every other open round is kept open (pinned): an Override rejects none.
     function _override(runId, take, version) {
-        const a = _asset()
-        if (!a || _signoffOut || !connected)
+        if (!_mayDecide())
             return
-        _startSignoff(Object.assign(a, {run_id: String(runId), takes: [Number(take)], overrides: String(version),
-                                        review_view: "grid"}), banner)
+        const keep = grid.rounds.map(r => r.run_id).filter(id => id !== String(runId))
+        _startSignoff(Object.assign(_asset(), {run_id: String(runId), takes: [Number(take)], overrides: String(version),
+                                               keep_runs: keep, review_view: "grid"}), banner)
     }
 
-    // `place` (the bar or the banner) shows a refusal.
+    // `place` (the bar or the banner) shows a refusal, while the call's asset is still the one shown.
     function _startSignoff(args, place) {
         bar.refusal = ""
         banner.refusal = ""
         _signoffOut = true
+        const key = _shownAsset
+        const name = Core.shownText(String(args.asset_id), 80)
         CoreCall.call(core, "asset.signoff", args, {
             owner: root,
             ok: r => {
                 root._signoffOut = false
                 const s = r && r.structured ? r.structured : {}
-                root._say("Signed off as version " + Core.shownText(String(s.version || ""), 40) + ".")
+                const version = Core.shownText(String(s.version || ""), 40)
+                if (key === root._shownAsset) {
+                    root._signoffSettling = true
+                    root._say("Signed off as version " + version + ".")
+                } else {
+                    root._say("Signed off " + name + " as version " + version + ".")
+                }
             },
             error: e => {
                 root._signoffOut = false
-                place.refusal = Core.shownText(String(e && (e.message || e.code) ? (e.message || e.code) : "The core didn't answer."), 2000)
+                const text = Core.shownText(String(e && (e.message || e.code) ? (e.message || e.code) : "The core didn't answer."), 2000)
+                if (e && e.code === "core.unreachable") {
+                    if (key === root._shownAsset)
+                        root._signoffSettling = true
+                    root._say("The connection was lost before the answer came: the sign-off may have gone through.")
+                } else if (key === root._shownAsset) {
+                    place.refusal = text
+                } else {
+                    root._say(name + " wasn't signed off: " + text)
+                }
             },
             pending: p => root._confirm(p)
+        })
+    }
+
+    // Sign off or Override turned off while it had the keyboard: the grid takes it.
+    function _keyboardBack() {
+        Qt.callLater(() => {
+            if (grid.visible && !grid.activeFocus)
+                grid.forceActiveFocus(Qt.OtherFocusReason)
         })
     }
 
@@ -481,9 +575,11 @@ ScopeKeys {
             Layout.preferredHeight: implicitHeight
             visible: root.readable && !!root.detail.autoPick
             detail: root.detail
-            busy: root._signoffOut
+            busy: root._signoffOut || root._signoffSettling || !root._marksSettled
             gone: root.detail.gone
+            openRounds: root.grid.rounds.length
             onOverrideRequested: (runId, take, version) => root._override(runId, take, version)
+            onKeyboardLost: root._keyboardBack()
         }
 
         Item {
@@ -532,6 +628,24 @@ ScopeKeys {
             }
         }
 
+        // The current take's QA checks, while the grid has the keyboard.
+        Text {
+            objectName: "currentQaLine"
+            Layout.fillWidth: true
+            visible: text !== ""
+            text: root.grid.activeFocus && root.grid.visible && root.grid.currentQaText !== ""
+                  ? "Round " + root.grid.currentRound + ", take " + root.grid.currentTake + " · QA " + root.grid.currentQaText
+                  : ""
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            maximumLineCount: 1
+            color: Theme.text
+            font.pixelSize: Theme.fontSize
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
+            Accessible.description: text
+        }
+
         ReviewMessage {
             id: message
             Layout.fillWidth: true
@@ -543,12 +657,15 @@ ScopeKeys {
             Layout.preferredHeight: implicitHeight
             visible: root.hasOpenRound
             rounds: root.grid.rounds
+            picks: root.grid.picks
             nextVersions: root.detail.nextVersions
             proposedBump: root.detail.proposedBump
             assetKey: root._shownAsset
-            busy: root._signoffOut
+            busy: root._signoffOut || root._signoffSettling
+            waiting: !root._marksSettled
             gone: root.detail.gone
             onSignOff: (runId, takes, bump, keepRuns) => root._signOff(runId, takes, bump, keepRuns)
+            onKeyboardLost: root._keyboardBack()
         }
     }
 }

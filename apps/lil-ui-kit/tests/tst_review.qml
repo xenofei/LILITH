@@ -14,6 +14,7 @@ import QtTest
 import Lilith.Core
 import Lilith.UiKit
 import "CoreShapes.js" as Shapes
+import "../qml/panels/review/TakeRoles.js" as TakeRoles
 
 TestCase {
     id: tc
@@ -27,6 +28,8 @@ TestCase {
     readonly property string r1: "r_20261101_0900"
     readonly property string r2: "r_20261120_0900"
     readonly property string r3: "r_20261201_0900"
+    readonly property string r4: "r_20261205_0900"
+    readonly property string r5: "r_20261207_0900"
 
     Component {
         id: fakeComponent
@@ -82,6 +85,11 @@ TestCase {
     }
 
     A11yWalk { id: walk }
+
+    Component {
+        id: tipComponent
+        PlainToolTip {}
+    }
 
     // The last panel's window.
     property var host: null
@@ -232,6 +240,24 @@ TestCase {
 
     function markArgs(core) {
         return callsOf(core, "asset.mark").map(c => c.args)
+    }
+
+    // `id`'s detail read again from `answer` (an `asset:` snapshot), and the panel told.
+    function snap(core, id, answer) {
+        const before = tc.updates
+        core.emit("asset:" + ref(id), "snapshot", JSON.parse(JSON.stringify(answer.structured)))
+        tryVerify(() => tc.updates > before, 2000, "the detail is read again")
+        wait(0)
+    }
+
+    // The detail's updated() signals, counted (watchUpdates).
+    property int updates: 0
+    function watchUpdates(panel) {
+        panel.detail.updated.connect(() => tc.updates++)
+    }
+
+    function signoffArgs(core) {
+        return callsOf(core, "asset.signoff").map(c => c.args)
     }
 
     // ---- rounds and takes ---------------------------------------------------------------------
@@ -663,7 +689,6 @@ TestCase {
         compare(refusal.text, "Version 1.2.0 of `img_dock` is signed off already; confirm another bump.")
         compare(refusal.textFormat, Text.PlainText)
         compare(refusal.maximumLineCount, 2)
-        compare(refusal.toolTipText, refusal.text)
         verify(button.enabled, "the bar is on again")
     }
 
@@ -680,6 +705,9 @@ TestCase {
         verify(!button.enabled)
         core.respond(open(core, "asset.signoff")[0].id, Shapes.signedOff(ref("img_dock") + "@1.2.0", "1.2.0"))
         compare(panel.message.text, "Signed off as version 1.2.0.")
+        verify(!button.enabled, "off until the detail is read again")
+        watchUpdates(panel)
+        snap(core, "img_dock", twoRounds("img_dock", {2: "pick"}))
         verify(button.enabled)
     }
 
@@ -687,7 +715,7 @@ TestCase {
 
     // Version 1.1.0, signed off automatically from round 2's take 2 (of three), round 3 open; a
     // later run (round 4), signed off by hand, holds files of the same names (t1.png to t3.png).
-    function autoPicked(id, candidates, reason) {
+    function autoPicked(id, candidates, reason, opens) {
         const r2files = ["t1.png", "t2.png", "t3.png"].map((n, i) => Shapes.runFile(r2, n, {take: i + 1, primary: true}))
         const sealed = Shapes.candidateRun(r2, "selected", "2026-11-20T09:00:00Z", r2files, {
             selected: ["t2.png"], signed_off: {by: "auto", date: "2026-11-20", version: "1.1.0", takes: [2],
@@ -699,7 +727,8 @@ TestCase {
         const twin = Shapes.candidateRun(later, "selected", "2026-12-03T09:00:00Z",
                                          ["t1.png", "t2.png", "t3.png"].map((n, i) => Shapes.runFile(later, n, {take: i + 1, primary: true})),
                                          {selected: ["t1.png"], signed_off: {by: "user", date: "2026-12-03", version: "1.0.1", takes: [1]}})
-        return detailOf(id, [closedRun(), sealed, takesRun(r3, "2026-12-01T09:00:00Z", 2), twin],
+        const open = opens !== undefined ? opens : [takesRun(r3, "2026-12-01T09:00:00Z", 2)]
+        return detailOf(id, [closedRun(), sealed].concat(open).concat([twin]),
                         {version: "1.1.0", approved_version: "1.1.0"})
     }
 
@@ -723,7 +752,7 @@ TestCase {
         // names; the core's proposed version: no bump.
         compare(lastArgs(core, "asset.signoff").run_id, r2, "the record's own run")
         compare(lastArgs(core, "asset.signoff"), {project: "p", asset_id: "img_dock", run_id: r2, takes: [3], overrides: "1.1.0",
-                                                   review_view: "grid"})
+                                                   keep_runs: [r3], review_view: "grid"})
         verify(!override.enabled, "off while it is out")
         core.respond(open(core, "asset.signoff")[0].id, Shapes.refusal("params.invalid",
                      "overrides 1.1.0 names a version an automatic sign-off didn't make."))
@@ -732,6 +761,325 @@ TestCase {
         mouseClick(override)
         core.respond(open(core, "asset.signoff")[0].id, Shapes.signedOff(ref("img_dock") + "@1.2.0", "1.2.0"))
         compare(panel.message.text, "Signed off as version 1.2.0.")
+    }
+
+    // ---- fix round 2 --------------------------------------------------------------------------
+
+    // Rounds 2 to 5 of 12 takes each, `flags4` on round 4.
+    function fourRounds(id, flags4) {
+        return detailOf(id, [closedRun(), takesRun(r2, "2026-11-20T09:00:00Z", 12), takesRun(r3, "2026-12-01T09:00:00Z", 12),
+                             takesRun(r4, "2026-12-05T09:00:00Z", 12, flags4), takesRun(r5, "2026-12-07T09:00:00Z", 12)])
+    }
+
+    function test_a_pick_keeps_the_rounds_and_the_scroll() { // spec: APP-112, APP-163
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", fourRounds("img_dock", {}))
+        watchUpdates(panel)
+        const grid = panel.grid
+        focusGrid(panel)
+        grid.choose(r4, 3, true)
+        waitForRendering(grid)
+        verify(grid.contentY > 0, "round 4 is below the first screen: " + grid.contentY)
+        const steps = [
+            {key: Qt.Key_P, mods: Qt.NoModifier, flags: {3: "pick"}, then: [r4, 3]},
+            {key: Qt.Key_U, mods: Qt.NoModifier, flags: {}, then: [r4, 3]},
+            {key: Qt.Key_P, mods: Qt.ShiftModifier, flags: {3: "pick"}, then: [r4, 4]}
+        ]
+        for (const step of steps) {
+            keyClick(step.key, step.mods)
+            compare(current(panel), step.then)
+            waitForRendering(grid)
+            const y = grid.contentY
+            const cell = grid.cellOf(r4, step.then[1])
+            const roundItem = grid.itemAtIndex(2)
+            verify(cell, "the current cell is made")
+            answerMarks(core)
+            snap(core, "img_dock", fourRounds("img_dock", step.flags))
+            compare(grid.cellOf(r4, 3).flag, step.flags[3] || "")
+            compare(grid.contentY, y, "the scroll stays")
+            verify(grid.cellOf(r4, step.then[1]) === cell, "the same cell")
+            verify(grid.itemAtIndex(2) === roundItem, "the same round")
+            compare(current(panel), step.then)
+        }
+    }
+
+    function test_a_vanished_take_falls_back_by_its_place() { // spec: APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        const runs = [takesRun(r2, "2026-11-20T09:00:00Z", 4), takesRun(r3, "2026-12-01T09:00:00Z", 3),
+                      takesRun(r4, "2026-12-05T09:00:00Z", 2), takesRun(r5, "2026-12-07T09:00:00Z", 4)]
+        showAsset(core, panel, "img_dock", detailOf("img_dock", [closedRun()].concat(runs)))
+        watchUpdates(panel)
+        panel.grid.choose(r3, 3, false)
+        // Rounds 2 and 3 go (trashed), the current take with them: the take at its place (the 7th
+        // of 13, clamped to the last of the 6 left) is current, in view.
+        snap(core, "img_dock", detailOf("img_dock", [closedRun(), runs[2], runs[3]]))
+        compare(current(panel), [r5, 4])
+        waitForRendering(panel.grid)
+        verify(panel.grid.cellOf(r5, 4), "the current cell is in view")
+    }
+
+    function test_signoff_waits_for_your_last_edits() { // spec: CORE-027, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {1: "pick"}))
+        watchUpdates(panel)
+        const bar = panel.bar
+        const button = find(bar, "signoffButton")
+        focusGrid(panel)
+        keyClick(Qt.Key_X)
+        compare(markArgs(core).length, 1)
+        verify(!button.enabled, "off while a mark is out")
+        compare(find(bar, "signoffHint").text, "Waiting for your last edits.")
+        mouseClick(button)
+        answerMarks(core)
+        verify(!button.enabled, "off until the detail is read again")
+        mouseClick(button)
+        snap(core, "img_dock", twoRounds("img_dock", {1: "reject"}))
+        compare(find(bar, "chosenText").text, "No take is picked yet.")
+        verify(!button.enabled)
+        compare(signoffArgs(core).length, 0, "nothing sent")
+    }
+
+    function test_override_waits_for_your_last_edits() { // spec: CORE-052, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", autoPicked("img_dock"))
+        watchUpdates(panel)
+        const override = find(findAll(panel.banner, "autoPickRow")[2], "overrideButton")
+        focusGrid(panel)
+        keyClick(Qt.Key_P)
+        compare(markArgs(core).length, 1)
+        verify(!override.enabled, "off while a mark is out")
+        mouseClick(override)
+        answerMarks(core)
+        verify(!override.enabled, "off until the detail is read again")
+        mouseClick(override)
+        compare(signoffArgs(core).length, 0, "nothing sent")
+        snap(core, "img_dock", autoPicked("img_dock"))
+        verify(override.enabled)
+        mouseClick(override)
+        compare(signoffArgs(core).length, 1)
+    }
+
+    function test_override_keeps_open_rounds_open_data() {
+        return [
+            {tag: "one open round", opens: [r3]},
+            {tag: "two open rounds", opens: [r3, r4]},
+            {tag: "none", opens: []}
+        ]
+    }
+
+    function test_override_keeps_open_rounds_open(data) { // spec: CORE-052, CORE-032
+        const core = makeCore()
+        const panel = makePanel(core)
+        const created = {[r3]: "2026-12-01T09:00:00Z", [r4]: "2026-12-05T09:00:00Z"}
+        showAsset(core, panel, "img_dock", autoPicked("img_dock", undefined, undefined,
+                                                      data.opens.map(r => takesRun(r, created[r], 2))))
+        const note = find(panel.banner, "autoPickKeepNote")
+        compare(note.visible, data.opens.length > 0)
+        compare(note.text, "Open rounds stay open.")
+        mouseClick(find(findAll(panel.banner, "autoPickRow")[2], "overrideButton"))
+        // Every other open round, never the sealing run or a closed one; none: an empty list (the
+        // core's `keep_runs` defaults to empty).
+        compare(lastArgs(core, "asset.signoff").keep_runs, data.opens)
+    }
+
+    function test_an_answer_for_another_asset_goes_to_the_line_data() {
+        return [
+            {tag: "sign-off, signed off", kind: "signoff", ok: true},
+            {tag: "sign-off, refused", kind: "signoff", ok: false},
+            {tag: "override, signed off", kind: "override", ok: true},
+            {tag: "override, refused", kind: "override", ok: false}
+        ]
+    }
+
+    function test_an_answer_for_another_asset_goes_to_the_line(data) { // spec: APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        if (data.kind === "signoff") {
+            showAsset(core, panel, "img_dock", twoRounds("img_dock", {1: "pick"}))
+            mouseClick(find(panel.bar, "signoffButton"))
+        } else {
+            showAsset(core, panel, "img_dock", autoPicked("img_dock"))
+            mouseClick(find(findAll(panel.banner, "autoPickRow")[2], "overrideButton"))
+        }
+        compare(signoffArgs(core).length, 1)
+        panel.showView({ref: ref("img_two"), view: "grid"}, false)
+        tryVerify(() => open(core, "asset.get").length === 1, 3000, "the other asset is read")
+        core.respond(open(core, "asset.get")[0].id, autoPicked("img_two"))
+        tryVerify(() => panel.detail.loaded, 3000)
+        core.respond(open(core, "asset.signoff")[0].id, data.ok ? Shapes.signedOff(ref("img_dock") + "@1.2.0", "1.2.0")
+                                                                : Shapes.versionExists("1.2.0", "img_dock"))
+        compare(panel.message.text, data.ok ? "Signed off img_dock as version 1.2.0."
+                                            : "img_dock wasn't signed off: Version 1.2.0 of `img_dock` is signed off already; confirm another bump.")
+        compare(find(panel.bar, "signoffRefusal").text, "")
+        compare(find(panel.banner, "overrideRefusal").text, "")
+    }
+
+    function test_signoff_stays_off_until_the_reread() { // spec: CORE-027
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {2: "pick"}))
+        watchUpdates(panel)
+        const button = find(panel.bar, "signoffButton")
+        mouseClick(button)
+        core.respond(open(core, "asset.signoff")[0].id, Shapes.signedOff(ref("img_dock") + "@1.2.0", "1.2.0"))
+        verify(!button.enabled)
+        mouseClick(button)
+        compare(signoffArgs(core).length, 1, "a second click sends nothing")
+        snap(core, "img_dock", twoRounds("img_dock", {2: "pick"}))
+        verify(button.enabled)
+    }
+
+    function test_queued_marks_are_dropped_when_the_asset_goes_data() {
+        return [{tag: "two queued", keys: [Qt.Key_3, Qt.Key_4], line: "2 edits weren't sent: the asset is gone."},
+                {tag: "one queued", keys: [Qt.Key_3], line: "1 edit wasn't sent: the asset is gone."}]
+    }
+
+    function test_queued_marks_are_dropped_when_the_asset_goes(data) { // spec: APP-145, APP-143
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        keyClick(Qt.Key_P)
+        for (const k of data.keys)
+            keyClick(k)
+        compare(markArgs(core).length, 1, "one out")
+        core.emit("asset:" + ref("img_dock"), "event", {kind: "trashed", entry_id: "t_1"})
+        tryVerify(() => panel.detail.gone, 2000)
+        compare(panel.message.text, data.line)
+        core.respond(open(core, "asset.mark")[0].id, Shapes.refusal("asset.trashed", "The asset is in the trash."))
+        compare(markArgs(core).length, 1, "nothing more is sent")
+    }
+
+    function test_the_bump_choice_takes_no_letters() { // spec: APP-143, P4c-R16
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {2: "pick"}))
+        const bar = panel.bar
+        const combo = find(bar, "bumpChoice")
+        combo.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => combo.activeFocus, 2000)
+        for (const k of [Qt.Key_P, Qt.Key_X, Qt.Key_3, Qt.Key_B])
+            keyClick(k)
+        compare(core.calls.filter(c => ["asset.mark", "collections.list", "asset.signoff"].indexOf(c.name) >= 0).length, 0,
+                "no call")
+        compare(bar.bump, "minor", "the bump as it was")
+        compare(combo.currentIndex, 1)
+        keyClick(Qt.Key_Down)
+        compare(bar.bump, "patch")
+        keyClick(Qt.Key_Up)
+        keyClick(Qt.Key_Up)
+        compare(bar.bump, "major")
+    }
+
+    function test_the_current_takes_qa_line() { // spec: APP-156, P4c-R25
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {}, {}, {qa: {"t1.png": {size: "pass", seams: "fail"}}}))
+        const line = find(panel, "currentQaLine")
+        focusGrid(panel)
+        compare(line.text, "Round 2, take 1 · QA seams: fail; size: pass")
+        verify(line.visible)
+        compare(line.textFormat, Text.PlainText)
+        compare(line.elide, Text.ElideRight)
+        verify(line.width <= panel.width)
+        compare(line.Accessible.description, line.text)
+        // A take without QA: no line; the keyboard elsewhere: no line.
+        keyClick(Qt.Key_Right)
+        compare(line.text, "")
+        keyClick(Qt.Key_Left)
+        compare(line.text, "Round 2, take 1 · QA seams: fail; size: pass")
+        tc.host.outside.forceActiveFocus()
+        tryVerify(() => !panel.grid.activeFocus, 2000)
+        compare(line.text, "")
+    }
+
+    function test_a_cut_refusal_shows_its_whole_text_on_focus() { // spec: APP-156, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {1: "pick"}))
+        mouseClick(find(panel.bar, "signoffButton"))
+        const long = "The version can't be sealed: " + "every word of this refusal matters ".repeat(30)
+        core.respond(open(core, "asset.signoff")[0].id, Shapes.refusal("params.invalid", long))
+        const refusal = find(panel.bar, "signoffRefusal")
+        waitForItemPolished(refusal.parent)
+        verify(refusal.truncated, "cut at two lines")
+        verify(refusal.activeFocusOnTab, "a tab stop while cut")
+        verify(!refusal.tip.visible)
+        refusal.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => refusal.tip.visible, 2000, "the tooltip shows on keyboard focus")
+        compare(refusal.tip.contentItem.text, Core.shownText(long, 2000))
+    }
+
+    function test_plain_tooltip() { // spec: APP-156, ARCH-060
+        const tip = createTemporaryObject(tipComponent, tc, {text: "<b>x</b> " + "word ".repeat(600)})
+        const t = tip.contentItem
+        compare(t.textFormat, Text.PlainText)
+        compare(t.font.family, Theme.fontFamily)
+        compare(t.maximumLineCount, 12)
+        compare(t.elide, Text.ElideRight)
+        compare(t.Accessible.description, tip.text)
+    }
+
+    function test_take_roles_are_the_bridges() { // spec: APP-161
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {1: "pick"}, {}, {qa: {"t1.png": {size: "pass"}}}))
+        const m = panel.detail.takes
+        const row = 1 // round 2's take 1 (round 1's file is row 0)
+        const g = m.get(row)
+        compare(Object.keys(g).sort(), TakeRoles.names.slice().sort())
+        compare(TakeRoles.names.length, 10)
+        for (const name of TakeRoles.names) {
+            if (name === "thumb")
+                continue
+            compare(m.data(m.index(row, 0), TakeRoles.role(name)), g[name], name)
+        }
+        // Values that tell the roles apart.
+        compare([g.run_id, g.round, g.open, g.take, g.file, g.flag, g.rating], [r2, 2, true, 1, "t1.png", "pick", 0])
+    }
+
+    function test_a_connection_lost_during_a_signoff() { // spec: APP-034, CORE-027
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {1: "pick"}))
+        watchUpdates(panel)
+        const button = find(panel.bar, "signoffButton")
+        mouseClick(button)
+        core.applyState({connection: "reconnecting"})
+        core.respond(open(core, "asset.signoff")[0].id, Shapes.refusal("core.unreachable", "The core is not running."))
+        compare(panel.message.text, "The connection was lost before the answer came: the sign-off may have gone through.")
+        compare(find(panel.bar, "signoffRefusal").text, "")
+        core.applyState({connection: "ready"})
+        verify(!button.enabled, "off until the next read")
+        snap(core, "img_dock", twoRounds("img_dock", {1: "pick"}))
+        verify(button.enabled)
+    }
+
+    function test_the_grid_takes_the_keyboard_when_a_button_turns_off_data() {
+        return [{tag: "sign off", kind: "signoff"}, {tag: "override", kind: "override"}]
+    }
+
+    function test_the_grid_takes_the_keyboard_when_a_button_turns_off(data) { // spec: APP-156
+        const core = makeCore()
+        const panel = makePanel(core)
+        let button
+        if (data.kind === "signoff") {
+            showAsset(core, panel, "img_dock", twoRounds("img_dock", {1: "pick"}))
+            button = find(panel.bar, "signoffButton")
+        } else {
+            showAsset(core, panel, "img_dock", autoPicked("img_dock"))
+            button = find(findAll(panel.banner, "autoPickRow")[2], "overrideButton")
+        }
+        button.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => button.activeFocus, 2000)
+        keyClick(Qt.Key_Space)
+        compare(signoffArgs(core).length, 1)
+        verify(!button.enabled)
+        tryVerify(() => panel.grid.activeFocus, 2000, "the grid has the keyboard")
     }
 
     // ---- states -------------------------------------------------------------------------------
@@ -793,9 +1141,16 @@ TestCase {
         const panel = makePanel(core)
         const selection = panel.selection
         const outside = tc.host.outside
+        // The browser had the keyboard and its scope; then Review takes the keyboard.
+        outside.forceActiveFocus()
+        selection.scope = "active"
+        let changes = 0
+        const count = () => ++changes
+        selection.selectionChanged.connect(count)
         showAsset(core, panel, "img_dock", twoRounds("img_dock"))
-        focusGrid(panel)
+        tryVerify(() => panel.grid.activeFocus, 2000, "the grid has the keyboard")
         compare(selection.scope, "grid", "the Grid view is shown")
+        compare(changes, 1, "one selectionChanged()")
         // Another writes the scope, then the keyboard leaves Review: Review leaves it as it is.
         selection.scope = "active"
         outside.forceActiveFocus()
@@ -803,6 +1158,8 @@ TestCase {
         panel.showView({ref: ref("img_dock"), view: "loupe"}, false)
         wait(50)
         compare(selection.scope, "active", "not written without the keyboard")
+        compare(changes, 1)
+        selection.selectionChanged.disconnect(count)
     }
 
     function test_show_view() { // spec: APP-112, APP-143

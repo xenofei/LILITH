@@ -4,19 +4,24 @@
 // no cells. It reads AssetDetail's `takes` model (`detail.takes`) and copies none of its rows: each
 // round's cells are that model through a filter on the round's run (a SortFilterProxyModel), so a
 // take's flag, rating, QA and thumbnail follow the detail as it changes. What it keeps of its own is
-// one entry per open round, `rounds` ([{round, run_id, first, count, picks}]: `first` the round's
-// first row in `takes`, `picks` its takes flagged pick, ascending), read again on the detail's
-// `updated()` from the roles it needs (`run_id`, `round`, `open`, `take`, `flag`, through `data()`,
-// never `get()`, which would read `thumb` and ask for thumbnails), and given anew only when it
-// differs, so a re-read that changes flags or ratings keeps every cell.
+// one entry per open round, `rounds` ([{round, run_id, first, count}]: `first` the round's first row
+// in `takes`), the ListView's model, and apart from it `picks` ({run_id: [take]}, each round's takes
+// flagged pick, ascending), both read again on the detail's `updated()` from the roles they need
+// (TakeRoles.js; through `data()`, never `get()`, which would read `thumb` and ask for thumbnails).
+// Each is given anew only when it differs, and a flag, a rating or a pick changes nothing in
+// `rounds`, so such a re-read keeps every round, every cell and the scroll. When the set of rounds
+// really changes, the current take is scrolled into view again.
 //
 // One take is current (`currentRunId`, `currentTake`); there is no selection of several takes
 // (the takes chosen are those flagged pick). The grid is one tab stop (a ListView of rounds, role
 // Table); Left and Right move to the previous and next take, across a round's end; Up and Down move
 // a line, into the round before or after at the same column (or its last take); Home and End go to
 // the first and the last take; a click makes a cell current. The current take is kept through a
-// re-read by its run and number; when it has gone, the take at the same place in the order (or
-// the last) is current; with no open round there is none. The current cell is scrolled into view.
+// re-read by its run and number; when it has gone, the take at the place it had in the order (kept
+// as `currentPlace`, never worked out again from old offsets against new rows; the last when there
+// are fewer) is current; with no open round there is none. The current cell is scrolled into view.
+// `currentQaText` is the current take's QA checks ("seams: fail; size: pass", plain), for the
+// panel's QA line.
 //
 // Thumbnails (P4c-R14): a cell shows the tier nearest above its picture's size (`tier`); only the
 // cells in view ask, through `detail.takes.visibleRange(first, last, tier, scalePct)` over the rows
@@ -24,7 +29,9 @@
 // nothing).
 import QtQuick
 import QtQml.Models
+import Lilith.Core
 import Lilith.UiKit
+import "TakeRoles.js" as TakeRoles
 
 ListView {
     id: root
@@ -42,22 +49,27 @@ ListView {
     readonly property int gap: Theme.spacing * 2
     readonly property int columns: Math.max(1, Math.floor((width - 2 * Theme.spacing + gap) / (cellWidth + gap)))
 
-    // The open rounds (above), and the current take.
+    // The open rounds and their picks (above), and the current take and its place in the order.
     property var rounds: []
+    property var picks: ({})
     property string currentRunId
     property int currentTake: 0
+    property int currentPlace: -1
+    // The current take's QA checks, "seams: fail; size: pass"; "" for none.
+    property string currentQaText
     readonly property int currentRound: {
         const r = rounds.find(x => x.run_id === currentRunId)
         return r ? r.round : 0
     }
     readonly property int takeCount: rounds.reduce((n, r) => n + r.count, 0)
 
-    // AssetDetail's `takes` roles, numbered from Qt.UserRole in this order (lil_qt TAKE_ROLES).
-    readonly property int _runIdRole: Qt.UserRole
-    readonly property int _roundRole: Qt.UserRole + 1
-    readonly property int _openRole: Qt.UserRole + 2
-    readonly property int _takeRole: Qt.UserRole + 3
-    readonly property int _flagRole: Qt.UserRole + 6
+    // AssetDetail's `takes` roles (TakeRoles.js).
+    readonly property int _runIdRole: TakeRoles.role("run_id")
+    readonly property int _roundRole: TakeRoles.role("round")
+    readonly property int _openRole: TakeRoles.role("open")
+    readonly property int _takeRole: TakeRoles.role("take")
+    readonly property int _flagRole: TakeRoles.role("flag")
+    readonly property int _qaRole: TakeRoles.role("qa")
 
     objectName: "roundGrid"
     model: rounds
@@ -106,11 +118,12 @@ ListView {
 
     // ---- the rounds ---------------------------------------------------------------------------
 
-    // The open rounds read again from the detail's takes; the current take kept (above).
+    // The open rounds and picks read again from the detail's takes; the current take kept (above).
     function refresh() {
         const m = detail ? detail.takes : null
         const n = m ? m.rowCount() : 0
         const list = []
+        const picked = {}
         let cur = null
         for (let i = 0; i < n; ++i) {
             const ix = m.index(i, 0)
@@ -120,21 +133,41 @@ ListView {
             }
             const round = m.data(ix, _roundRole)
             if (!cur || cur.round !== round) {
-                cur = {round: round, run_id: String(m.data(ix, _runIdRole)), first: i, count: 0, picks: []}
+                cur = {round: round, run_id: String(m.data(ix, _runIdRole)), first: i, count: 0}
                 list.push(cur)
+                picked[cur.run_id] = []
             }
             cur.count++
             if (m.data(ix, _flagRole) === "pick")
-                cur.picks.push(m.data(ix, _takeRole))
+                picked[cur.run_id].push(m.data(ix, _takeRole))
         }
-        for (const r of list)
-            r.picks.sort((a, b) => a - b)
-        const before = flatOf(currentRunId, currentTake)
-        if (JSON.stringify(list) !== JSON.stringify(rounds))
+        for (const id in picked)
+            picked[id].sort((a, b) => a - b)
+        if (JSON.stringify(picked) !== JSON.stringify(picks))
+            picks = picked
+        const changed = JSON.stringify(list) !== JSON.stringify(rounds)
+        if (changed)
             rounds = list
-        if (flatOf(currentRunId, currentTake) < 0)
-            toFlat(takeCount === 0 ? -1 : Math.min(Math.max(before, 0), takeCount - 1), true)
+        const place = flatOf(currentRunId, currentTake)
+        if (place < 0)
+            toFlat(takeCount === 0 ? -1 : Math.min(Math.max(currentPlace, 0), takeCount - 1), true)
+        else
+            currentPlace = place
+        readCurrentQa()
+        if (changed)
+            Qt.callLater(showCurrent)
         Qt.callLater(updateRange)
+    }
+
+    // `currentQaText` from the current take's row.
+    function readCurrentQa() {
+        const f = flatOf(currentRunId, currentTake)
+        const at = f >= 0 ? placeOf(f) : null
+        const q = at ? detail.takes.data(detail.takes.index(rounds[at.index].first + at.pos, 0), _qaRole) : null
+        currentQaText = q && typeof q === "object"
+                ? Object.keys(q).map(k => Core.shownText(String(k), 80) + ": "
+                                     + Core.shownText(typeof q[k] === "string" ? q[k] : JSON.stringify(q[k]), 80)).join("; ")
+                : ""
     }
 
     // The take at `row` of `takes`.
@@ -178,11 +211,15 @@ ListView {
         if (!at) {
             currentRunId = ""
             currentTake = 0
+            currentPlace = -1
+            currentQaText = ""
             return
         }
         const r = rounds[at.index]
         currentRunId = r.run_id
         currentTake = takeAt(r.first + at.pos)
+        currentPlace = Math.max(0, Math.min(takeCount - 1, f))
+        readCurrentQa()
         if (!quiet)
             showCurrent()
     }
@@ -193,6 +230,8 @@ ListView {
             return
         currentRunId = runId
         currentTake = take
+        currentPlace = flatOf(runId, take)
+        readCurrentQa()
         if (focus)
             forceActiveFocus(Qt.MouseFocusReason)
         showCurrent()

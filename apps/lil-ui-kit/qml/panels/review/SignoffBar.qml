@@ -5,15 +5,20 @@
 //     it names them and says to clear the picks in all but one;
 //   - the bump is a one-of-three choice (major, minor, patch), each with the version it gives from
 //     `nextVersions`, `proposedBump` chosen again whenever the shown asset changes (a choice made
-//     stays while the asset stays);
+//     stays while the asset stays); the arrow keys, Space, Return and the mouse change it, and a
+//     letter or digit typed while it has the keyboard changes nothing (no type-ahead to "Patch"
+//     from a P meant as a pick);
 //   - "Keep these rounds open": one check box per other open round, unchecked at first; a checked
 //     round is "pinned" (it goes in `keep_runs`); the words say that an open round that isn't kept
 //     is rejected at sign-off;
 //   - Sign off asks the panel (`signOff(runId, takes, bump, keepRuns)`, the takes ascending): it is
-//     on when exactly one open round holds picks, the core is ready, the asset isn't gone and no
-//     sign-off is out (`busy`).
+//     on when exactly one open round holds picks, the core is ready, the asset isn't gone, no
+//     sign-off is out or settling (`busy`) and the panel's own edits have landed (`waiting`: the bar
+//     says "Waiting for your last edits."). When it turns off while it has the keyboard,
+//     `keyboardLost()` lets the panel give the keyboard to the grid.
 // A refusal (`refusal`, the core's words through Core.shownText) shows plain, two lines at most,
-// whole in its tooltip; the panel clears it at the next sign-off or another asset.
+// whole in its tooltip, which shows on hover and, when the text is cut, on keyboard focus (it is
+// then a tab stop); the panel clears it at the next sign-off or another asset.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -21,26 +26,32 @@ import Lilith.UiKit
 Rectangle {
     id: root
 
-    // The open rounds (RoundGrid.rounds: [{round, run_id, first, count, picks}]).
+    // The open rounds (RoundGrid.rounds: [{round, run_id, first, count}]) and their picks
+    // (RoundGrid.picks: {run_id: [take]}).
     property var rounds: []
+    property var picks: ({})
     // `{major, minor, patch}` and `minor` or `patch` (AssetDetail.nextVersions, proposedBump).
     property var nextVersions: ({})
     property string proposedBump
     // The shown asset (without its version): a change chooses the proposed bump again.
     property string assetKey
-    // A sign-off is out; the asset is gone.
+    // A sign-off is out or settling; the panel's edits are out or not read back yet; the asset is
+    // gone.
     property bool busy: false
+    property bool waiting: false
     property bool gone: false
     // The core's words for the last refusal, or "".
     property string refusal
 
     signal signOff(string runId, var takes, string bump, var keepRuns)
+    signal keyboardLost()
 
     // The rounds that hold picks, the one signed off (when there is exactly one), and the others.
-    readonly property var pickRounds: rounds.filter(r => r.picks.length > 0)
+    readonly property var pickRounds: rounds.filter(r => (picks[r.run_id] || []).length > 0)
+                                            .map(r => ({round: r.round, run_id: r.run_id, picks: picks[r.run_id]}))
     readonly property var signedRound: pickRounds.length === 1 ? pickRounds[0] : null
     readonly property var otherRounds: signedRound ? rounds.filter(r => r.run_id !== signedRound.run_id) : []
-    readonly property bool canSignOff: !!signedRound && !busy && !gone
+    readonly property bool canSignOff: !!signedRound && !busy && !waiting && !gone
     // The bump chosen: the user's while the asset stays, else the proposed one.
     readonly property string bump: _chosen !== "" ? _chosen : proposedBump !== "" ? proposedBump : "minor"
     readonly property var bumps: ["major", "minor", "patch"]
@@ -96,6 +107,8 @@ Rectangle {
     }
 
     function hintWords() {
+        if (waiting)
+            return "Waiting for your last edits."
         if (pickRounds.length === 0)
             return "Flag a take as a pick (P) to sign it off."
         if (pickRounds.length > 1)
@@ -196,6 +209,11 @@ Rectangle {
                     model: bumpModel
                     currentIndex: root.bumps.indexOf(root.bump)
                     onActivated: index => root._chosen = root.bumps[index]
+                    // No type-ahead: a letter, digit or sign typed here changes nothing.
+                    Keys.onPressed: event => {
+                        if (event.text.length > 0 && event.text.split("").every(c => c > " "))
+                            event.accepted = true
+                    }
                 }
 
                 LButton {
@@ -206,6 +224,7 @@ Rectangle {
                     text: root.busy ? "Signing off…" : "Sign off"
                     enabled: root.canSignOff
                     onClicked: root.signOffNow()
+                    onActiveFocusChanged: if (!activeFocus && !enabled) root.keyboardLost()
                 }
             }
         }
@@ -244,9 +263,11 @@ Rectangle {
         Text {
             id: refusalText
             objectName: "signoffRefusal"
-            // The whole refusal, for the tooltip.
+            // The whole refusal, for the tooltip, and the tooltip.
             readonly property string toolTipText: root.refusal
+            readonly property alias tip: refusalTip
             width: parent.width
+            activeFocusOnTab: visible && truncated
             visible: root.refusal !== ""
             text: root.refusal
             textFormat: Text.PlainText
@@ -258,9 +279,22 @@ Rectangle {
             Accessible.role: Accessible.StaticText
             Accessible.name: "Not signed off: " + root.refusal
 
+            Accessible.focusable: refusalText.activeFocusOnTab
+
+            Rectangle {
+                anchors.fill: parent
+                anchors.margins: -2
+                visible: refusalText.activeFocus
+                color: "transparent"
+                radius: Theme.radius
+                border.width: Theme.focusWidth
+                border.color: Theme.focus
+            }
+
             HoverHandler { id: refusalHover }
             PlainToolTip {
-                visible: refusalHover.hovered && refusalText.truncated
+                id: refusalTip
+                visible: (refusalHover.hovered || refusalText.activeFocus) && refusalText.truncated
                 text: refusalText.toolTipText
             }
         }
