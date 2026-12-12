@@ -196,6 +196,13 @@ TestCase {
                              Shapes.candidateRun(r3, "open", "2026-12-01T09:00:00Z", r3files)])
     }
 
+    // `answer` with `version` approved (as a sign-off of it leaves the asset).
+    function approved(answer, version) {
+        answer.structured.approved_version = version
+        answer.structured.version = version
+        return answer
+    }
+
     // Shows `id` through showView and answers its read with `answer`.
     function showAsset(core, panel, id, answer) {
         panel.showView({ref: ref(id), view: "grid"}, true)
@@ -604,7 +611,7 @@ TestCase {
 
         // Several takes, in ascending order; round 3 kept open (pinned); the patch bump chosen.
         core.emit("asset:" + ref("img_dock"), "snapshot",
-                  JSON.parse(JSON.stringify(twoRounds("img_dock", {4: "pick", 1: "pick"}).structured)))
+                  JSON.parse(JSON.stringify(approved(twoRounds("img_dock", {4: "pick", 1: "pick"}), "1.1.0").structured)))
         tryVerify(() => find(bar, "chosenText").text === "Round 2: takes 1 and 4", 2000, find(bar, "chosenText").text)
         const keep = find(bar, "keepRound_" + r3)
         verify(keep && keep.visible, "round 3 can be kept open")
@@ -707,7 +714,7 @@ TestCase {
         compare(panel.message.text, "Signed off as version 1.2.0.")
         verify(!button.enabled, "off until the detail is read again")
         watchUpdates(panel)
-        snap(core, "img_dock", twoRounds("img_dock", {2: "pick"}))
+        snap(core, "img_dock", approved(twoRounds("img_dock", {2: "pick"}), "1.2.0"))
         verify(button.enabled)
     }
 
@@ -930,7 +937,7 @@ TestCase {
         verify(!button.enabled)
         mouseClick(button)
         compare(signoffArgs(core).length, 1, "a second click sends nothing")
-        snap(core, "img_dock", twoRounds("img_dock", {2: "pick"}))
+        snap(core, "img_dock", approved(twoRounds("img_dock", {2: "pick"}), "1.2.0"))
         verify(button.enabled)
     }
 
@@ -1301,6 +1308,45 @@ TestCase {
         snap(core, "img_dock", grownRounds("img_dock", 14, [takesRun("r_20261209_0900", "2026-12-09T09:00:00Z", 2)]))
         compare(grid.contentY, 0, "the view stays where the user put it")
         compare(current(panel), [r4, 3])
+    }
+
+    function test_the_signoff_hold_ends_on_a_read_that_shows_it_data() {
+        return [
+            {tag: "sign off", kind: "signoff", fallback: false},
+            {tag: "sign off, the fallback", kind: "signoff", fallback: true},
+            {tag: "override", kind: "override", fallback: false},
+            {tag: "override, the fallback", kind: "override", fallback: true}
+        ]
+    }
+
+    function test_the_signoff_hold_ends_on_a_read_that_shows_it(data) { // spec: CORE-027, CORE-052
+        const core = makeCore()
+        const panel = makePanel(core)
+        if (data.fallback)
+            panel.settleMs = 100
+        const before = () => data.kind === "signoff" ? twoRounds("img_dock", {2: "pick"}) : autoPicked("img_dock")
+        showAsset(core, panel, "img_dock", before())
+        watchUpdates(panel)
+        const button = data.kind === "signoff" ? find(panel.bar, "signoffButton")
+                                               : find(findAll(panel.banner, "autoPickRow")[2], "overrideButton")
+        mouseClick(button)
+        core.respond(open(core, "asset.signoff")[0].id, Shapes.signedOff(ref("img_dock") + "@1.2.0", "1.2.0"))
+        // A stale read (the run still open, or the old approved version) after the answer.
+        snap(core, "img_dock", before())
+        verify(!button.enabled, "a stale read keeps the hold")
+        verify(panel.bar.busy && panel.banner.busy)
+        mouseClick(button)
+        compare(signoffArgs(core).length, 1, "a second click sends nothing")
+        if (data.fallback) {
+            tryVerify(() => open(core, "asset.get").length === 1, 2000, "the fallback reads the asset")
+            verify(panel.bar.busy && panel.banner.busy, "held until the fallback's own read answers")
+            core.respond(open(core, "asset.get")[0].id, before())
+            tryVerify(() => !panel.bar.busy && !panel.banner.busy, 2000, "the fallback's read ends the hold")
+        } else {
+            snap(core, "img_dock", approved(before(), "1.2.0"))
+            verify(!panel.bar.busy && !panel.banner.busy, "the read that shows the sign-off ends the hold")
+        }
+        compare(signoffArgs(core).length, 1)
     }
 
     // ---- states -------------------------------------------------------------------------------

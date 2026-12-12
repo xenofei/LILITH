@@ -60,8 +60,12 @@
 // Sign-off (SignoffBar) and Override (AutoPickBanner) send `asset.signoff`, one at a time; while
 // one is out both are off and the take keys send nothing. Both are also off until the marks are
 // settled (the bar: "Waiting for your last edits."), so a sign-off never seals a pick the user has
-// just taken back, and after a success (or a connection lost before the answer) until the
-// detail's next `updated()`. Override sends every other open round in `keep_runs`: it never rejects
+// just taken back, and after a success until a read shows it: an `updated()` without `error` whose
+// summary has the answered version as `approved_version` (a sign-off and an Override both make
+// the version they answer the approved one; the run's open state isn't used, as an Override's run
+// was closed before it). Fallback as for the marks: `settleMs` after the answer with no such read,
+// the panel calls `detail.reload()` and the next good `updated()` ends the hold. A connection lost
+// before the answer holds until a read the panel asked (reconnect or fallback). Override sends every other open round in `keep_runs`: it never rejects
 // a round. Your own sign-off asks no confirmation (ARCH-052); a call that waited for one would show
 // the shared dialog, as the browser's trash does. Success: the line says "Signed off as version
 // <version>." and the detail's re-read changes the panel. A refusal: the core's words in the bar
@@ -131,8 +135,12 @@ ScopeKeys {
     // The Selection's `active` last seen: only a change of it names an asset.
     property string _lastActive
     property bool _signoffOut: false
-    // After a sign-off's success, or a connection lost before its answer: off until the next read.
+    // After a sign-off's success, or a connection lost before its answer: off until a read shows
+    // it (above). `_signedVersion`: the version answered ("" when lost); `_signoffReadAsked`: the
+    // panel asked a read for this hold.
     property bool _signoffSettling: false
+    property string _signedVersion
+    property bool _signoffReadAsked: false
     // The marks are settled (above); one landed and the detail hasn't been read since.
     property bool _marksSettled: true
     property bool _needRead: false
@@ -470,7 +478,8 @@ ScopeKeys {
         function onUpdated() {
             // A failed read keeps the holds: "Try again" or the next read ends them.
             if (!root.detail.error) {
-                root._signoffSettling = false
+                if (root._signoffSettling && (root._signoffReadAsked || root._showsSignoff()))
+                    root._endSignoffHold()
                 if (root._needRead && (root._readAsked || root._showsLastMark()))
                     root._endMarkHold()
             }
@@ -500,6 +509,8 @@ ScopeKeys {
             else if (root._needRead || root._signoffSettling) {
                 if (root._needRead)
                     root._readAsked = true
+                if (root._signoffSettling)
+                    root._signoffReadAsked = true
                 root.detail.reload()
             }
         }
@@ -546,7 +557,7 @@ ScopeKeys {
                 const s = r && r.structured ? r.structured : {}
                 const version = Core.shownText(String(s.version || ""), 40)
                 if (key === root._shownAsset) {
-                    root._signoffSettling = true
+                    root._holdSignoff(String(s.version || ""))
                     root._say("Signed off as version " + version + ".")
                 } else {
                     root._say("Signed off " + name + " as version " + version + ".")
@@ -557,7 +568,7 @@ ScopeKeys {
                 const text = Core.shownText(String(e && (e.message || e.code) ? (e.message || e.code) : "The core didn't answer."), 2000)
                 if (e && e.code === "core.unreachable") {
                     if (key === root._shownAsset)
-                        root._signoffSettling = true
+                        root._holdSignoff("")
                     root._say("The connection was lost before the answer came: the sign-off may have gone through.")
                 } else if (key === root._shownAsset) {
                     place.refusal = text
@@ -567,6 +578,37 @@ ScopeKeys {
             },
             pending: p => root._confirm(p)
         })
+    }
+
+    // The sign-off's hold (above): `version` the one answered, "" when the answer was lost.
+    function _holdSignoff(version) {
+        _signoffSettling = true
+        _signedVersion = version
+        _signoffReadAsked = false
+        signoffTimer.restart()
+    }
+
+    function _showsSignoff() {
+        return _signedVersion !== "" && String((detail.summary || {}).approved_version || "") === _signedVersion
+    }
+
+    function _endSignoffHold() {
+        _signoffSettling = false
+        _signedVersion = ""
+        _signoffReadAsked = false
+        signoffTimer.stop()
+    }
+
+    // No read has shown the sign-off: the panel reads the asset itself.
+    Timer {
+        id: signoffTimer
+        interval: root.settleMs
+        onTriggered: {
+            if (root._signoffSettling) {
+                root._signoffReadAsked = true
+                root.detail.reload()
+            }
+        }
     }
 
     // Sign off or Override turned off while it had the keyboard: the grid takes it.
@@ -589,8 +631,9 @@ ScopeKeys {
     property string _shownAsset: _assetKey(detail.assetRef)
     on_ShownAssetChanged: {
         banner.refusal = ""
-        // Another asset: the hold was for the one before.
+        // Another asset: the holds were for the one before.
         _endMarkHold()
+        _endSignoffHold()
     }
 
     Rectangle {
