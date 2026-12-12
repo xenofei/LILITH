@@ -448,6 +448,12 @@ ScopeKeys {
 
     // A good `updated()` for a hold (above): "end" when it ends, "again" when the panel asked and
     // asks once more, "" when it waits on.
+    // The second ask relies on the detail: an `updated()` after the first ask comes from a read's
+    // answer (the bridge clears its read before telling, so the `reload()` here starts a new one)
+    // or from a snapshot, and the detail delivers no snapshot of an older read once a newer read
+    // was asked (a snapshot comes only after a subscribe, which a new read or a reconnect brings).
+    // If the bridge ever changes that, an older read still out could take the second step and the
+    // hold end one read early.
     function _holdStep(shows, ask) {
         if (shows || ask === 2)
             return "end"

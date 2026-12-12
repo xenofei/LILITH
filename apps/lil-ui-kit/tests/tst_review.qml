@@ -1547,19 +1547,20 @@ TestCase {
         const qa = {"t1.png": {size: "pass"}, "t2.png": {size: "pass"}, "t3.png": {size: "fail"}, "t4.png": {size: "pass"}}
         showAsset(core, panel, "img_dock", twoRounds("img_dock", {}, {}, {qa: qa}))
         const made = () => cells(panel).filter(c => !!find(c, "takeTipLoader").item)
-        // The grid has the keyboard: only the current cell made one.
-        verify(panel.grid.activeFocus)
+        // The grid has the keyboard: no cell made one (the QA line is the keyboard's place).
+        verify(panel.grid.activeFocus, "the grid has the keyboard")
         compare(current(panel), [r2, 1])
-        compare(made().length, 1, "one tooltip made, of " + cells(panel).length + " cells")
-        verify(made()[0] === cellNamed(panel, 2, 1))
-        // The current cell moves: so does the tooltip.
+        compare(made().length, 0, "no tooltip made, of " + cells(panel).length + " cells")
         keyClick(Qt.Key_Right)
-        tryVerify(() => made().length === 1 && made()[0] === cellNamed(panel, 2, 2), 2000, "made for the new current cell")
-        // The pointer on another cell makes its own.
+        compare(current(panel), [r2, 2])
+        wait(50)
+        compare(made().length, 0, "none after a move either")
+        compare(find(panel, "currentQaLine").text, "Round 2, take 2 · QA size: pass")
+        // The pointer on a cell makes its own, and leaving lets it go.
         const other = cellNamed(panel, 2, 4)
         mouseMove(other, other.width / 2, other.height / 2)
         tryVerify(() => !!find(other, "takeTipLoader").item, 2000, "made on hover")
-        compare(made().length, 2)
+        compare(made().length, 1)
         mouseMove(panel, panel.width - 2, panel.height - 2)
         tryVerify(() => !find(other, "takeTipLoader").item, 2000, "and let go after")
     }
@@ -1594,6 +1595,108 @@ TestCase {
         tryVerify(() => panel.activeFocus, 2000, "the keyboard is in the panel")
         keyClick(Qt.Key_6)
         compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "img_dock", label: "red"})
+    }
+
+    // ---- fix round 5: the rules of the hold and of "+N", one test each ------------------------
+
+    // P16: a mark that lands after the panel asked a read resets the asking, so the read that was
+    // out (started before that mark landed) doesn't end the hold.
+    function test_a_new_mark_resets_the_asking() { // spec: CORE-027, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        panel.settleMs = 100
+        showAsset(core, panel, "img_dock", oneRound("img_dock"))
+        watchUpdates(panel)
+        const bar = panel.bar
+        focusGrid(panel)
+        keyClick(Qt.Key_X)
+        answerMarks(core)
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "the fallback reads the asset")
+        // That read doesn't show the reject: the panel asks once more.
+        core.respond(open(core, "asset.get")[0].id, oneRound("img_dock"))
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "the panel reads once more")
+        panel.settleMs = 60000
+        // A rating lands while that read is out.
+        keyClick(Qt.Key_3)
+        answerMarks(core)
+        compare(markArgs(core).length, 2)
+        // The read out answers: it shows the reject, not the rating, and it started before the
+        // rating landed: held.
+        core.respond(open(core, "asset.get")[0].id, oneRound("img_dock", {1: "reject"}))
+        tryVerify(() => open(core, "asset.get").length === 0, 2000, "the read is in")
+        wait(0)
+        verify(bar.waiting, "a read older than the new mark doesn't end the hold")
+        snap(core, "img_dock", oneRound("img_dock", {1: "reject"}, {1: 3}))
+        verify(!bar.waiting, "a read that shows both ends it")
+    }
+
+    // P17: a mark lost on the way keeps the hold from ending on a read that shows only the marks
+    // that landed; the reads the panel asks end it.
+    function test_a_lost_mark_holds_past_a_read_of_the_landed_ones() { // spec: CORE-027, APP-034
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", oneRound("img_dock"))
+        watchUpdates(panel)
+        const bar = panel.bar
+        focusGrid(panel)
+        keyClick(Qt.Key_X)
+        answerMarks(core)
+        keyClick(Qt.Key_Right)
+        keyClick(Qt.Key_P)
+        core.respond(open(core, "asset.mark")[0].id, Shapes.refusal("core.unreachable", "The core is not running."))
+        // A read that shows the landed reject but not take 2's pick (which may have gone through).
+        snap(core, "img_dock", oneRound("img_dock", {1: "reject"}))
+        verify(bar.waiting, "held: the lost mark is unknown")
+        // The reconnect's two asked reads end it.
+        core.applyState({connection: "connecting"})
+        core.applyState({connection: "ready"})
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "the panel reads the asset")
+        core.respond(open(core, "asset.get")[0].id, oneRound("img_dock", {1: "reject"}))
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "the panel reads once more")
+        verify(bar.waiting)
+        core.respond(open(core, "asset.get")[0].id, oneRound("img_dock", {1: "reject"}))
+        tryVerify(() => !bar.waiting, 2000, "the read after the asking ends it")
+    }
+
+    // The held places are forgotten when a hold ends: a later hold waits only for its own marks.
+    function test_a_later_hold_forgets_the_earlier_places() { // spec: CORE-027, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", oneRound("img_dock"))
+        watchUpdates(panel)
+        const bar = panel.bar
+        focusGrid(panel)
+        keyClick(Qt.Key_X)
+        answerMarks(core)
+        snap(core, "img_dock", oneRound("img_dock", {1: "reject"}))
+        verify(!bar.waiting, "the first hold ends")
+        // Another session puts the pick back; then a rating of the same take.
+        snap(core, "img_dock", oneRound("img_dock"))
+        keyClick(Qt.Key_3)
+        answerMarks(core)
+        verify(bar.waiting, "the rating holds")
+        snap(core, "img_dock", oneRound("img_dock", undefined, {1: 3}))
+        verify(!bar.waiting, "a read that shows the rating ends it; the old reject isn't waited for")
+    }
+
+    // "+N" takes the last line's chips back until it fits there: at every width, every chip and
+    // the "+N" stay inside the two lines.
+    function test_the_more_chip_takes_places_back_to_fit() { // spec: P4c-R25, APP-156
+        // In a shown window: the Flow places only visible chips.
+        const panel = makePanel(makeCore())
+        const q = {}
+        for (let i = 1; i <= 14; ++i)
+            q["c" + String(i).padStart(2, "0")] = i % 3 ? "pass" : "fail"
+        for (let w = 90; w <= 330; w += 3) {
+            const c = createTemporaryObject(chipsComponent, panel, {width: w, maxLines: 2, qa: q})
+            waitForItemPolished(c)
+            const more = find(c, "qaMore")
+            verify(more && more.visible, "width " + w + ": \"+N\" shows")
+            compare(c.shownCount + c.hiddenCount, 14, "width " + w + ": every check counted")
+            for (const chip of findAll(c, "qaChip").concat([more]))
+                verify(chip.y + chip.height <= c.linesHeight + 0.5,
+                       "width " + w + ": inside the two lines, y " + chip.y + " of " + c.linesHeight)
+        }
     }
 
     // ---- states -------------------------------------------------------------------------------
@@ -1778,53 +1881,58 @@ TestCase {
         const texts = findAll(panel, "qaChipText")
         verify(texts.length >= 2, "the chips show: " + texts.length)
         for (const t of texts) {
-            compare(t.textFormat, Text.PlainText)
+            compare(t.textFormat, Text.PlainText, "a chip is plain text")
             verify(t.text.indexOf("\u202E") < 0, "no bidi control left: " + t.text.slice(0, 40))
             verify(t.text.indexOf("<b>bold</b>") === 0, "markup as written")
-            verify(t.width <= t.parent.parent.width + 1, "the chip stays inside its row")
+            tryVerify(() => t.width <= t.parent.parent.width + 1, 2000, "the chip stays inside its row")
         }
         const cell = cellNamed(panel, 3, 1)
-        verify(cell.width < 400, "the cell keeps its size")
+        tryVerify(() => cell.width < 400, 2000, "the cell keeps its size: " + cell.width)
+        // The banner's title (the sizes after the banner's layout).
         const title = find(panel.banner, "autoPickTitle")
-        compare(title.textFormat, Text.PlainText)
-        verify(title.text.indexOf("\u202E") < 0)
-        verify(title.text.indexOf("<b>x</b>") >= 0)
-        verify(title.width <= panel.banner.width)
-        compare(title.elide, Text.ElideRight)
+        compare(title.textFormat, Text.PlainText, "the title is plain text")
+        verify(title.text.indexOf("\u202E") < 0, "no bidi control in the title")
+        verify(title.text.indexOf("<b>x</b>") >= 0, "the title's markup as written")
+        waitForItemPolished(panel.banner)
+        tryVerify(() => title.width <= panel.banner.width, 2000,
+                  "the title stays inside the banner: " + title.width + " of " + panel.banner.width)
+        compare(title.elide, Text.ElideRight, "the title is elided")
         // The QA line, while the grid has the keyboard on that take.
         panel.grid.choose(r3, 1, true)
         const line = find(panel, "currentQaLine")
-        compare(line.textFormat, Text.PlainText)
-        verify(line.text.indexOf("\u202E") < 0 && line.text.indexOf("<b>bold</b>") >= 0, line.text.slice(0, 60))
-        compare(line.elide, Text.ElideRight)
-        verify(line.width <= panel.width)
+        compare(line.textFormat, Text.PlainText, "the QA line is plain text")
+        verify(line.text.indexOf("\u202E") < 0 && line.text.indexOf("<b>bold</b>") >= 0, "the QA line: " + line.text.slice(0, 60))
+        compare(line.elide, Text.ElideRight, "the QA line is elided")
+        tryVerify(() => line.width <= panel.width, 2000, "the QA line stays inside the panel: " + line.width)
         // A mark refused with hostile words: the message line.
         keyClick(Qt.Key_P)
         core.respond(open(core, "asset.mark")[0].id, Shapes.refusal("params.invalid", "<b>no</b>\u202E" + "m".repeat(2000)))
         const msg = panel.message
-        compare(msg.textFormat, Text.PlainText)
-        verify(msg.text.indexOf("\u202E") < 0 && msg.text.indexOf("<b>no</b>") === 0, msg.text.slice(0, 40))
+        compare(msg.textFormat, Text.PlainText, "the message line is plain text")
+        verify(msg.text.indexOf("\u202E") < 0 && msg.text.indexOf("<b>no</b>") === 0, "the message line: " + msg.text.slice(0, 40))
         waitForItemPolished(msg.parent)
-        verify(msg.text.length < 400 && msg.width <= panel.width, "cut: " + msg.text.length + ", " + msg.width)
+        tryVerify(() => msg.text.length < 400 && msg.width <= panel.width, 2000, "cut: " + msg.text.length + ", " + msg.width)
         // An Override refused with hostile words: the banner's refusal; a sign-off's: the bar's.
         mouseClick(find(findAll(panel.banner, "autoPickRow")[0], "overrideButton"))
         core.respond(open(core, "asset.signoff")[0].id, Shapes.refusal("params.invalid", "<i>o</i>\u202E" + "o".repeat(3000)))
         const over = find(panel.banner, "overrideRefusal")
-        compare(over.textFormat, Text.PlainText)
-        verify(over.text.indexOf("\u202E") < 0 && over.text.indexOf("<i>o</i>") === 0)
-        compare(over.maximumLineCount, 2)
+        compare(over.textFormat, Text.PlainText, "the banner's refusal is plain text")
+        verify(over.text.indexOf("\u202E") < 0 && over.text.indexOf("<i>o</i>") === 0, "the banner's refusal: " + over.text.slice(0, 40))
+        compare(over.maximumLineCount, 2, "the banner's refusal takes two lines at most")
         snap(core, "img_dock", (() => { const a = autoPicked("img_dock", cands, "x");
                                         a.structured.candidate_runs[2] = takesRun(r3, "2026-12-01T09:00:00Z", 2, {1: "pick"});
                                         return a })())
         mouseClick(find(panel.bar, "signoffButton"))
         core.respond(open(core, "asset.signoff")[0].id, Shapes.refusal("params.invalid", "<u>s</u>\u202E" + "s".repeat(3000)))
         const bar = find(panel.bar, "signoffRefusal")
-        compare(bar.textFormat, Text.PlainText)
-        verify(bar.text.indexOf("\u202E") < 0 && bar.text.indexOf("<u>s</u>") === 0)
-        compare(bar.maximumLineCount, 2)
-        verify(bar.width <= panel.bar.width)
+        compare(bar.textFormat, Text.PlainText, "the bar's refusal is plain text")
+        verify(bar.text.indexOf("\u202E") < 0 && bar.text.indexOf("<u>s</u>") === 0, "the bar's refusal: " + bar.text.slice(0, 40))
+        compare(bar.maximumLineCount, 2, "the bar's refusal takes two lines at most")
+        waitForItemPolished(panel.bar)
+        tryVerify(() => bar.width <= panel.bar.width, 2000, "the bar's refusal stays inside the bar: " + bar.width)
         // Nothing was loaded from the markup.
-        compare(core.calls.filter(c => JSON.stringify(c.args).indexOf("example.invalid") >= 0).length, 0)
+        compare(core.calls.filter(c => JSON.stringify(c.args).indexOf("example.invalid") >= 0).length, 0,
+                "nothing loaded from the markup")
     }
 
     function test_a_hostile_file_name_in_a_banner_row() { // spec: APP-156, ARCH-060

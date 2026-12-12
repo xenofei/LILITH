@@ -6,9 +6,9 @@
 // with `visibleRange`, at RoundGrid's tier); a rejected take is dimmed. Its QA chips take two
 // lines at most, the last place saying how many more when they don't fit ("+3"); every check with
 // its verdict is in the cell's tooltip and accessible description ("QA size: pass; seams: fail";
-// the first 50, then "and N more"), as plain text. The tooltip is made only when it is needed:
-// while the pointer is on the cell, or the cell is current while the grid has the keyboard. A click
-// makes it the current take (RoundGrid.choose) and gives the grid the keyboard. It is a row of the
+// the first 50, then "and N more"), as plain text. The tooltip is made only while the pointer is on
+// the cell; with the keyboard, the panel's QA line shows the current take's checks. A click makes
+// it the current take (RoundGrid.choose) and gives the grid the keyboard. It is a row of the
 // grid for a screen reader: role Row, named "Round 2, take 3, picked, rated 4 of 5". It is no tab
 // stop: the grid is.
 import QtQuick
@@ -53,8 +53,7 @@ Item {
     Loader {
         objectName: "takeTipLoader"
         anchors.fill: parent
-        readonly property bool wanted: cellHover.hovered || (root.isCurrent && !!root.grid && root.grid.activeFocus)
-        active: wanted && root.toolTipText !== ""
+        active: cellHover.hovered && root.toolTipText !== ""
         sourceComponent: PlainToolTip {
             visible: true
             text: root.toolTipText
