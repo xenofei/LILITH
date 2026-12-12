@@ -12,7 +12,9 @@
 // unlinked (one level; a follower hidden and shown), the overlay in picture coordinates and its
 // children's presses (a pin's own drag; only visible, enabled children), a hidden view and one with
 // no size, no switch where fit is full, the actions (none while not interactive), the
-// accessibility walk.
+// description of a view that is no tab stop, a quick run of paths (the first and the last asked),
+// a known original zoomed past full, a follower whose leader isn't ready or is shown again, the
+// size asked first after a show, the need at another screen scale, the accessibility walk.
 // test_speed_fills_the_view_at_fit is also run at screen scales 1.25 and 2 (by hand, with the
 // offscreen platform's configfile).
 import QtQuick
@@ -1296,5 +1298,186 @@ TestCase {
         keyClick(Qt.Key_Plus)
         view.Accessible.pressAction()
         verify(view.atFull, "the press action switches")
+    }
+
+    function test_a_view_that_is_no_tab_stop_describes_no_keys() { // spec: APP-156
+        // Read from the attached Accessible.description itself (LilShim's accessibleOf doesn't carry
+        // the description).
+        const core = fakeCore()
+        const look = readyView(core, {activeFocusOnTab: false})
+        compare(look.Accessible.description, "The wheel zooms, a drag pans, a double click switches between fit and 100%.")
+        look.interactive = false
+        compare(look.Accessible.description, "")
+        // Where fit is full (Speed, the render scaled up), no double click either.
+        const speed = createTemporaryObject(viewComponent, win.contentItem, {path: path2, quality: false, activeFocusOnTab: false})
+        tryVerify(() => openRequests(core).some(c => c.args.items[0].path === path2), 2000)
+        compare(answer(core, path2, speedBox(), speedPng()), 1)
+        tryCompare(speed, "pictureState", "ready", 5000)
+        verify(speed.atFit && speed.atFull)
+        compare(speed.Accessible.description, "The wheel zooms, a drag pans.")
+    }
+
+    // ---- a quick run of paths (the audit's M-2) --------------------------------------------------
+
+    function test_a_quick_run_of_paths_asks_for_the_first_and_the_last() { // spec: APP-038, P4c-R14
+        const core = fakeCore()
+        const view = readyView(core)
+        const p = n => "projects/p/assets/img_dock/candidates/r_1/s" + n + ".png"
+        // Each path asked, in order (a request may carry several items).
+        const asked = n0 => requests(core).slice(n0).reduce((l, c) => l.concat(c.args.items.map(i => i.path)), [])
+        // After a pause, a new path asks at once.
+        wait(200)
+        let n = requests(core).length
+        view.path = p(1)
+        verify(!view._askAfterRest, "a path after a pause asks at once")
+        tryVerify(() => asked(n).length === 1, 2000, "asked")
+        compare(asked(n), [p(1)])
+        // Five, each sooner than the rest after the one before: the first at once, the last once it
+        // has rested, nothing for the three between. (Set back to back: no wait between them.)
+        wait(200)
+        n = requests(core).length
+        view.path = p(2)
+        verify(!view._askAfterRest, "the first of five asks at once")
+        view.path = p(3)
+        view.path = p(4)
+        view.path = p(5)
+        view.path = p(6)
+        verify(view._askAfterRest, "the fifth waits for the rest")
+        compare(view.pictureState, "pending", "the placeholder meanwhile")
+        tryVerify(() => asked(n).length === 2, 2000, "the fifth asked once rested")
+        wait(300)
+        compare(asked(n), [p(2), p(6)], "nothing for the three between")
+        compare(answer(core, p(6), 1024, png.r1024), 1)
+        tryCompare(view, "pictureState", "ready", 5000)
+        // Speed asks (the 512 tier) follow the same rule.
+        const speed = createTemporaryObject(viewComponent, win.contentItem, {path: path2, quality: false})
+        tryVerify(() => openRequests(core).some(c => c.args.items[0].path === path2), 2000)
+        compare(answer(core, path2, speedBox(), speedPng()), 1)
+        tryCompare(speed, "pictureState", "ready", 5000)
+        wait(200)
+        n = requests(core).length
+        speed.path = p(7)
+        speed.path = p(8)
+        speed.path = p(9)
+        tryVerify(() => asked(n).length === 2, 2000, "Speed: the last asked once rested")
+        wait(300)
+        compare(asked(n), [p(7), p(9)], "Speed: the first and the last")
+        verify(requests(core).slice(n).every(c => c.args.tier === 512), "the 512 tier")
+    }
+
+    function test_a_views_first_path_asks_at_once() { // spec: APP-038, P4c-R14
+        const core = fakeCore()
+        const view = createTemporaryObject(viewComponent, win.contentItem, {path: ""})
+        view.path = path
+        verify(!view._askAfterRest, "the first path asks at once")
+        // Sooner than the rest, but no picture shown yet: at once too.
+        view.path = path2
+        verify(!view._askAfterRest, "nothing shown yet: at once")
+        const asked = () => requests(core).reduce((l, c) => l.concat(c.args.items.map(i => i.path)), [])
+        tryVerify(() => asked().length === 2, 2000, "both asked")
+        compare(asked(), [path, path2])
+    }
+
+    // ---- the audit's M-3, L-1, L-2, L-6, L-7 -----------------------------------------------------
+
+    function test_a_known_original_zoomed_past_full_asks_nothing_more() { // spec: APP-038, P4c-R14
+        const core = fakeCore()
+        // The 1024 answer is 600 x 400: the original.
+        const view = readyView(core, {}, png.p600)
+        compare(view.zoomAtFull, 1)
+        view.zoomAbout(400, 300, 6)
+        verify(view.zoom > view.zoomAtFull, "past full")
+        view.zoom = 1000
+        wait(400)
+        compare(requests(core).length, 1, "nothing more asked for a known original")
+        compare(view.largePx, 1024)
+    }
+
+    function test_a_follower_moves_alone_while_its_leader_isnt_ready() { // spec: APP-141, APP-038
+        const core = fakeCore()
+        // The leader shows the icon.
+        const a = createTemporaryObject(viewComponent, win.contentItem, {path: path})
+        tryVerify(() => openRequests(core).some(c => c.args.items[0].path === path), 2000)
+        answer(core, path, 1024, "", "icon")
+        tryCompare(a, "pictureState", "icon", 2000)
+        const b = createTemporaryObject(viewComponent, win.contentItem, {path: path2})
+        tryVerify(() => openRequests(core).some(c => c.args.items[0].path === path2), 2000)
+        answer(core, path2, 1024, png.q1024)
+        tryCompare(b, "pictureState", "ready", 5000)
+        b.follows = a
+        // The wheel, zoomAbout, a key and setView move the follower alone.
+        mouseWheel(b, 400, 300, 0, 120)
+        near(b.zoom, 1.25, 1e-6, "the wheel zooms the follower")
+        b.zoomAbout(400, 300, 1.6)
+        near(b.zoom, 2, 1e-6, "zoomAbout zooms it")
+        b.forceActiveFocus()
+        keyClick(Qt.Key_Plus)
+        near(b.zoom, 2.5, 1e-6, "a key zooms it")
+        b.setView(0.4, 0.45, 3)
+        compare([b.centreX, b.centreY, b.zoom], [0.4, 0.45, 3], "setView sets it")
+        compare(a.zoom, 1)
+        // The leader's picture turns ready (its file changed): the follower takes its view.
+        Thumbs.forget(path)
+        tryVerify(() => openRequests(core).some(c => c.args.items[0].path === path), 2000, "the leader asks again")
+        answer(core, path, 1024, png.r1024)
+        tryCompare(a, "pictureState", "ready", 5000)
+        compare([b.centreX, b.centreY, b.zoom], [a.centreX, a.centreY, a.zoom], "the leader's view again")
+        // And from then on it moves with it.
+        b.zoomAbout(400, 300, 2)
+        compare([a.centreX, a.centreY, a.zoom], [b.centreX, b.centreY, b.zoom])
+        verify(a.zoom > 1)
+    }
+
+    function test_a_follower_takes_its_leader_shown_again() { // spec: APP-141, APP-038
+        const core = fakeCore()
+        const a = readyView(core)
+        const b = createTemporaryObject(viewComponent, win.contentItem, {path: path2})
+        tryVerify(() => openRequests(core).some(c => c.args.items[0].path === path2))
+        answer(core, path2, 1024, png.q1024)
+        tryCompare(b, "pictureState", "ready", 5000)
+        b.follows = a
+        a.setView(0.4, 0.45, 3)
+        compare([b.centreX, b.centreY, b.zoom], [a.centreX, a.centreY, a.zoom])
+        // The leader hidden and shown again: it comes back at zoom 3, and so does the follower.
+        a.visible = false
+        a.visible = true
+        tryCompare(a, "pictureState", "ready", 5000)
+        near(a.zoom, 3, 1e-6, "the leader as it was")
+        compare([b.centreX, b.centreY, b.zoom], [a.centreX, a.centreY, a.zoom], "the follower at the leader's view")
+    }
+
+    function test_a_view_shown_again_asks_first_the_size_it_showed() { // spec: APP-038, P4c-R14
+        const core = fakeCore()
+        const view = readyView(core)
+        view.zoomAbout(400, 300, 2.2)
+        tryVerify(() => openRequests(core).some(c => c.args.large_px === 2048), 1000, "2048 asked")
+        answer(core, path, 2048, png.r2048)
+        tryVerify(() => front(view) !== null && String(front(view).source).indexOf("r2048") > 0, 5000, "2048 shows")
+        view.visible = false
+        // The client forgets what it had, so what the view asks reaches the core.
+        Thumbs.reset()
+        const n = requests(core).length
+        view.visible = true
+        compare(view.largePx, 2048, "the size it showed")
+        tryVerify(() => requests(core).length > n, 2000, "asked")
+        compare(requests(core)[n].args.large_px, 2048, "the first ask after the show")
+        answer(core, path, 2048, png.r2048)
+        tryCompare(view, "pictureState", "ready", 5000)
+        verify(String(front(view).source).indexOf("r2048") > 0)
+        wait(300)
+        verify(!requests(core).slice(n).some(c => c.args.large_px === 1024), "no 1024 asked")
+    }
+
+    function test_the_need_follows_the_screen_scale() { // spec: APP-038, P4c-R14
+        // Offscreen can't change the scale: the need the scale handler works out again, at two
+        // scales (the handler itself is checked by reading).
+        const core = fakeCore()
+        const view = readyView(core)
+        near(view._needAt(1), 800, 1e-6, "the picture's long side at scale 1")
+        near(view._needAt(2), 1600, 1e-6, "twice at scale 2")
+        compare([view._cover(view._needAt(1)), view._cover(view._needAt(2))], [1024, 2048])
+        // Before any picture, by the view's own long side.
+        const fresh = createTemporaryObject(viewComponent, win.contentItem, {path: ""})
+        near(fresh._needAt(2), 1600, 1e-6)
     }
 }

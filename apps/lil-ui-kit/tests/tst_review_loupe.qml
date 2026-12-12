@@ -2,7 +2,8 @@
 // P4c-R14, P4c-R16, P4c-R27; Appendix J "Review", "Shortcut map", "Thumbnails in the panels"): the
 // current take large in a ZoomView, shared with the Grid view; the keys (the culling keys with
 // `review_view: "loupe"`, Left and Right, Home and End); the filmstrip of the round (lazy cells,
-// its names); the line and its buttons (also at Speed); the view kept across takes, reset on another
+// its names); the line and its buttons (also at Speed); the view kept across takes (also over quick
+// moves), a held Right asking for the first and the last take, reset on another
 // asset, kept behind another tab; the sizes the takes ask; the keyboard back after Sign off or
 // Override; a sealed version's display file; the icon state; Space held in Grid; the Speed / Quality
 // setting read at each open; plain text for hostile names; the accessibility walk (also with Space
@@ -656,6 +657,53 @@ TestCase {
         verify(zoom.atFit, "opened again: fit")
     }
 
+    function test_the_kept_view_survives_quick_moves() { // spec: APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        const zoom = loupeOn(core, panel, "img_dock")
+        zoom.zoomAbout(300, 200, 2.5)
+        zoom.panBy(-40, 30)
+        const kept = [zoom.centreX, zoom.centreY, zoom.zoom]
+        // Right, and Right again before the second take's picture is in.
+        keyClick(Qt.Key_Right)
+        keyClick(Qt.Key_Right)
+        tryCompare(zoom, "path", takePath("img_dock", r2, "t3.png"))
+        waitPicture(core, panel)
+        compare([zoom.centreX, zoom.centreY, zoom.zoom], kept, "two quick moves keep the view")
+        // Three quick moves.
+        zoom.zoomAbout(500, 300, 1.4)
+        const kept2 = [zoom.centreX, zoom.centreY, zoom.zoom]
+        verify(kept2[2] !== kept[2])
+        keyClick(Qt.Key_Left)
+        keyClick(Qt.Key_Left)
+        keyClick(Qt.Key_Right)
+        tryCompare(zoom, "path", takePath("img_dock", r2, "t2.png"))
+        waitPicture(core, panel)
+        compare([zoom.centreX, zoom.centreY, zoom.zoom], kept2, "three quick moves keep the view")
+    }
+
+    function test_a_held_right_asks_for_the_first_and_the_last_take() { // spec: APP-038, APP-112, P4c-R14
+        const core = makeCore()
+        const panel = makePanel(core)
+        const zoom = loupeOn(core, panel, "img_ten", detailOf("img_ten", [closedRun(), takesRun(r2, "2026-11-20T09:00:00Z", 10)]))
+        wait(300)
+        // Each large size asked, by path (a request may carry several items).
+        const large = () => thumbAsks(core).filter(a => a.large_px).reduce((l, a) => l.concat(a.items.map(i => i.path)), [])
+        const n = large().length
+        // Right held over the round: nine moves, back to back.
+        for (let i = 0; i < 9; ++i)
+            keyClick(Qt.Key_Right)
+        tryCompare(zoom, "path", takePath("img_ten", r2, "t10.png"))
+        tryVerify(() => large().slice(n).indexOf(takePath("img_ten", r2, "t10.png")) >= 0, 2000, "the last take asked")
+        wait(300)
+        const asked = large().slice(n)
+        console.log("Loupe: a held Right over ten takes asked " + asked.length + " large sizes: "
+                    + asked.map(p => p.substring(p.lastIndexOf("/") + 1)).join(", "))
+        verify(asked.length <= 2, "at most two large sizes: " + asked.length)
+        compare(asked[0], takePath("img_ten", r2, "t2.png"), "the first move's take")
+        waitPicture(core, panel)
+    }
+
     Component {
         id: loupeComponent
         LoupeView {
@@ -844,7 +892,10 @@ TestCase {
     function test_quality_setting_is_kept() { // spec: APP-038, P4c-R27
         const core = makeCore()
         const dir = TestFiles.newDir("loupe-state")
-        TestFiles.write(dir + "/browser.json", JSON.stringify({version: 1, sources: {}, loupe: "speed"}))
+        // With the browser's own keys: a source, its last source and a key this build doesn't know.
+        TestFiles.write(dir + "/browser.json", JSON.stringify({
+            version: 1, loupe: "speed", zoom_hint: 3, last_source: "project:q",
+            sources: {"project:q": {filters: {tags: ["sea"]}, sort: null, tile_px: 96}}}))
         const panel = makePanel(core, dir)
         showAsset(core, panel, "img_dock", twoRounds("img_dock"))
         keyClick(Qt.Key_E)
@@ -870,7 +921,12 @@ TestCase {
         verify(!find(panel.quickLook, "reviewQuickLookPicture").quality, "quick look: Speed")
         keyRelease(Qt.Key_Space)
         // The file keeps the browser's keys.
-        compare(JSON.parse(TestFiles.read(dir + "/browser.json")).loupe, "speed")
+        const kept = JSON.parse(TestFiles.read(dir + "/browser.json"))
+        compare(kept.loupe, "speed")
+        compare(kept.last_source, "project:q", "the browser's last source")
+        compare(kept.sources["project:q"].tile_px, 96, "the browser's source")
+        compare(kept.sources["project:q"].filters.tags, ["sea"])
+        compare(kept.zoom_hint, 3, "a key this build doesn't know")
     }
 
     // ---- hostile names ------------------------------------------------------------------------

@@ -56,11 +56,16 @@
 // shows, the first ask covers the long side the last picture this view showed would have at fit
 // (its shape), or the view's own long side while it has shown none; the step-up after the rest
 // corrects it when the new picture needs more. Under Speed, Thumbs.request(path, 512, scalePct)
-// only. Changing `quality` or `path` starts again from fit. Hidden and shown again with the same
-// path, the view comes back where it was (centre and zoom) once the picture is ready. A smaller
-// render stays while a larger one loads, and while a changed file's new render loads: two images,
-// the new one shown only when it is ready; the view (in fractions) doesn't move at the swap. A view
-// with no path, not visible, or with no width or height, asks for nothing and holds no image.
+// only. A new `path` asks at once when the path before it changed at least the rest (150 ms) ago,
+// or while the view has shown no picture yet; one that comes sooner asks nothing at once and asks
+// once the path has rested (the placeholder shows meanwhile), so a held key asks for where it
+// starts and where it stops (Speed alike). A change of the screen's scale restarts the rest.
+// Changing `quality` or `path` starts again from fit. Hidden and shown again with the same path,
+// the view first asks the size it showed and comes back where it was (centre and zoom) once the
+// picture is ready. A smaller render stays while a larger one loads, and while a changed file's
+// new render loads: two images, the new one shown only when it is ready; the view (in fractions)
+// doesn't move at the swap. A view with no path, not visible, or with no width or height, asks
+// for nothing and holds no image.
 //
 // Nothing to show: pending with nothing yet, the placeholder ThumbImage shows; an icon answer, the
 // client's time-out, or a PNG that fails to load, the kind's icon with "No preview for this kind of
@@ -85,22 +90,24 @@
 //
 // `follows`: while set, this view shows the other's centreX, centreY and zoom (clamped to its own
 // picture), and a gesture, key or function call on it moves the one it follows, so both move
-// together (APP-141). Set back to null, this view stays where it is and then moves alone; set
-// again, it takes the other's view. One level only: a view that is followed doesn't itself follow
-// (a `follows` whose own `follows` is set is ignored, with a warning). `quality`, `path` and the
-// sizes asked stay each view's own. The zoom is relative to each view's own fit (zoom 1 is fit in
-// each), so two pictures of different full sizes show different percents at the same zoom. A new
-// `path` starts from fit (a view that follows takes its leader's view when its picture shows): a
-// caller that swaps paths and wants the spot kept keeps the view and restores it with setView once
-// the picture is ready.
+// together (APP-141). While the one it follows isn't ready (icon, pending, hidden, no path), this
+// view moves alone and takes nothing from it; when that one's picture turns ready (first, after a
+// hide, after a new path), this view takes its view again. Set back to null, this view stays where
+// it is and then moves alone; set again, it takes the other's view. One level only: a view that is
+// followed doesn't itself follow (a `follows` whose own `follows` is set is ignored, with a
+// warning). `quality`, `path` and the sizes asked stay each view's own. The zoom is relative to
+// each view's own fit (zoom 1 is fit in each), so two pictures of different full sizes show
+// different percents at the same zoom. A new `path` starts from fit (a view that follows takes its
+// ready leader's view when its picture shows): a caller that swaps paths and wants the spot kept
+// keeps the view and restores it with setView once the picture is ready.
 //
 // Accessibility (APP-156): one tab stop with the focus ring, role Graphic, named "<name>, 50%"
 // ("<name>, fit" at fit; "<name>, loading" while pending; "<name>: no preview for this kind of
-// file" for the icon), its keys in the description; as a tab stop that is interactive, its
+// file" for the icon), its keys and pointer in the description (the pointer only while it is no
+// tab stop, nothing while it isn't interactive); as a tab stop that is interactive, its
 // increase and decrease actions zoom and its press action switches fit and full. Where fit is full
 // the press action isn't listed and the description leaves the switch out. A view that is no tab
-// stop (activeFocusOnTab false) or isn't interactive exposes no action, and one that isn't
-// interactive has no description; its role and name stay.
+// stop (activeFocusOnTab false) or isn't interactive exposes no action; its role and name stay.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -157,9 +164,12 @@ Item {
     // The shape (width / height) of the last picture this view showed, 0 before the first: a new
     // path's first ask covers the long side that shape has at fit.
     property real _lastShape: 0
-    // The view kept while the view was hidden, {path, cx, cy, z}, restored when the same path's
-    // picture is ready again; null otherwise.
+    // The view kept while the view was hidden, {path, cx, cy, z, px (the size shown)}, restored
+    // when the same path's picture is ready again; null otherwise.
     property var _hiddenView: null
+    // When `path` last changed (Date.now()), and whether the first ask waits for the rest.
+    property real _pathMs: 0
+    property bool _askAfterRest: false
     // The image shown (imageA or imageB), or null; the other is the one loading.
     property Image _front: null
     readonly property Image _back: _front === imageA ? imageB : imageA
@@ -177,6 +187,8 @@ Item {
                    : _state === "ready" ? name + ", " + (atFit ? "fit" : percent + "%")
                    : name
     Accessible.description: !interactive ? ""
+                            : !activeFocusOnTab ? (_switchOff ? "The wheel zooms, a drag pans."
+                                                   : "The wheel zooms, a drag pans, a double click switches between fit and 100%.")
                             : _switchOff ? "Plus and minus zoom in and out, Shift with an arrow pans; the wheel zooms, a drag pans."
                             : "Plus and minus zoom in and out, Shift with an arrow pans, Return switches between fit and 100%; "
                               + "the wheel zooms, a drag pans, a double click switches between fit and 100%."
@@ -287,6 +299,13 @@ Item {
         return follows && follows !== root && !follows.follows ? follows : null
     }
 
+    // The one it follows while that one's picture is ready: until then this view moves alone and
+    // takes nothing from it.
+    function _readyLead() {
+        const lead = _lead()
+        return lead && lead.pictureState === "ready" ? lead : null
+    }
+
     onFollowsChanged: {
         if (follows && (follows === root || follows.follows))
             console.warn("ZoomView: a view that follows another can't be followed; it moves alone.")
@@ -294,7 +313,7 @@ Item {
     }
 
     function _takeLeader() {
-        const lead = _lead()
+        const lead = _readyLead()
         if (lead)
             _setOwn(lead.centreX, lead.centreY, lead.zoom)
     }
@@ -304,11 +323,13 @@ Item {
         function onCentreXChanged() { root._takeLeader() }
         function onCentreYChanged() { root._takeLeader() }
         function onZoomChanged() { root._takeLeader() }
+        // Its picture turned ready (first, after a hide, after a new path): its view again.
+        function onPictureStateChanged() { root._takeLeader() }
     }
 
-    // All three at once; on the one it follows, while it follows one.
+    // All three at once; on the one it follows, while it follows one whose picture is ready.
     function setView(cx, cy, z) {
-        const lead = _lead()
+        const lead = _readyLead()
         if (lead)
             lead.setView(cx, cy, z)
         else
@@ -369,19 +390,28 @@ Item {
         return px <= 1024 ? 1024 : px <= 2048 ? 2048 : 4096
     }
 
-    // What must be covered now: the picture's long side on screen; while nothing shows, the long
-    // side the last picture's shape has at fit, or the view's before any.
+    // What must be covered now, in device pixels at the screen's scale (`_needAt` at another): the
+    // picture's long side on screen; while nothing shows, the long side the last picture's shape
+    // has at fit, or the view's before any.
     function _need() {
+        return _needAt(_dpr)
+    }
+
+    function _needAt(dpr) {
         if (_front) {
             const r = pictureRect
-            return Math.max(r.width, r.height) * _dpr
+            return Math.max(r.width, r.height) * dpr
         }
         if (_lastShape > 0) {
             const w = Math.min(width, height * _lastShape)
-            return Math.max(w, w / _lastShape) * _dpr
+            return Math.max(w, w / _lastShape) * dpr
         }
-        return Math.max(width, height) * _dpr
+        return Math.max(width, height) * dpr
     }
+
+    // Another screen scale (the window moved to another screen): the size needed is worked out
+    // again after the rest.
+    on_DprChanged: _sized()
 
     // No image held, nothing waiting for the rest.
     function _drop() {
@@ -394,15 +424,24 @@ Item {
         _original = false
     }
 
-    // From nothing: no image, at fit, and (active) the first answer asked for.
-    function _restart() {
+    // From nothing: no image, at fit, and (active) the first answer asked for: at once, or with
+    // `afterRest` once the view has rested (a path that came sooner than the rest after the one
+    // before). Shown again with the same path, the first ask is the size it showed.
+    function _restart(afterRest) {
         if (!_complete)
             return
         _drop()
+        _askAfterRest = false
         _state = _active ? "pending" : "none"
         _setOwn(0.5, 0.5, 1)
-        _largePx = _active && quality ? _cover(_need()) : 0
-        _ask()
+        const shown = _hiddenView && _hiddenView.path === path ? _hiddenView.px : 0
+        _largePx = _active && quality ? Math.max(shown, _cover(_need())) : 0
+        if (afterRest && _active) {
+            _askAfterRest = true
+            rest.restart()
+        } else {
+            _ask()
+        }
     }
 
     function _ask() {
@@ -467,7 +506,14 @@ Item {
     Timer {
         id: rest
         interval: 150
-        onTriggered: root._stepUp()
+        onTriggered: {
+            if (root._askAfterRest) {
+                root._askAfterRest = false
+                root._ask()
+            } else {
+                root._stepUp()
+            }
+        }
     }
 
     // The image that has loaded is shown; the other goes.
@@ -497,7 +543,7 @@ Item {
         const kept = first && _hiddenView && _hiddenView.path === path ? _hiddenView : null
         if (first)
             _hiddenView = null
-        if (first && _lead())
+        if (first && _readyLead())
             _takeLeader()
         else if (kept)
             _setOwn(kept.cx, kept.cy, kept.z)
@@ -514,18 +560,24 @@ Item {
             _state = "icon"
     }
 
+    // A path that comes sooner than the rest after the one before, once this view has shown a
+    // picture, asks only when the path has rested: a held key asks for where it starts and where
+    // it stops, not each path between.
     onPathChanged: {
         _hiddenView = null
-        _restart()
+        const now = Date.now()
+        const quick = _lastShape > 0 && now - _pathMs < rest.interval
+        _pathMs = now
+        _restart(quick)
     }
     onQualityChanged: {
         _hiddenView = null
         _restart()
     }
-    // Hidden (or no size): the view is kept for the same path's next show.
+    // Hidden (or no size): the view is kept, with the size shown, for the same path's next show.
     on_ActiveChanged: {
         if (!_active && _state === "ready")
-            _hiddenView = {path: path, cx: centreX, cy: centreY, z: zoom}
+            _hiddenView = {path: path, cx: centreX, cy: centreY, z: zoom, px: quality && _front ? _front.box : 0}
         _restart()
     }
     Component.onCompleted: {
@@ -538,7 +590,7 @@ Item {
         target: Thumbs
         enabled: root._active
         function onChanged(changedPath) {
-            if (changedPath === root.path)
+            if (changedPath === root.path && !root._askAfterRest)
                 root._ask()
         }
     }

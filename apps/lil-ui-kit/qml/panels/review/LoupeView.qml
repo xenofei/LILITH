@@ -11,7 +11,8 @@
 // take of the shown round, with the keyboard on the picture, the buttons or the filmstrip.
 //
 // Moving to another take of the same asset keeps the view (centre and zoom, in fractions), to
-// compare one spot across takes; another asset, or opening Loupe again, starts at fit. The line:
+// compare one spot across takes, also over moves made before a take's picture came; another asset,
+// or opening Loupe again, starts at fit. The line:
 // "Round 2, take 3 of 4 · picked · rated 4 of 5", then "Fit" and "100%" and the zoom ("Fit", or
 // "150%"; under Speed, 100% is one pixel of the 512-tier render and never below fit, and the
 // percent counts screen pixels per pixel of that render; "100%" is off where fit is full). A sealed version (`sealed`: no open round, an approved version) shows its display file
@@ -98,8 +99,11 @@ FocusScope {
     function _follow() {
         if (path === _shownPath)
             return
-        _keep = _shownPath !== "" && zoom.pictureState === "ready"
-                ? {cx: zoom.centreX, cy: zoom.centreY, z: zoom.zoom, asset: _readyAsset} : null
+        // While the picture isn't ready (a move before it came), the view kept before stays.
+        if (_shownPath === "")
+            _keep = null
+        else if (zoom.pictureState === "ready")
+            _keep = {cx: zoom.centreX, cy: zoom.centreY, z: zoom.zoom, asset: _readyAsset}
         _shownPath = path
         zoom.path = path
     }
