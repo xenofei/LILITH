@@ -857,7 +857,8 @@ TestCase {
         verify(!override.enabled, "off until the detail is read again")
         mouseClick(override)
         compare(signoffArgs(core).length, 0, "nothing sent")
-        snap(core, "img_dock", autoPicked("img_dock"))
+        snap(core, "img_dock", autoPicked("img_dock", undefined, undefined,
+                                          [takesRun(r3, "2026-12-01T09:00:00Z", 2, {1: "pick"})]))
         verify(override.enabled)
         mouseClick(override)
         compare(signoffArgs(core).length, 1)
@@ -1137,6 +1138,169 @@ TestCase {
         compare(signoffArgs(core).length, 1)
         verify(!button.enabled)
         tryVerify(() => panel.grid.activeFocus, 2000, "the grid has the keyboard")
+    }
+
+    // ---- fix round 3 --------------------------------------------------------------------------
+
+    // Round 2 (4 takes, take 1 picked, `ratings`), after round 1, closed; `over` on the summary.
+    function oneRound(id, flags, ratings, over) {
+        return detailOf(id, [closedRun(), takesRun(r2, "2026-11-20T09:00:00Z", 4, flags || {1: "pick"}, ratings)], over)
+    }
+
+    // The automatic pick's asset with round 3 open, `flags3` on it.
+    function autoPickedWith(id, flags3) {
+        return autoPicked(id, undefined, undefined, [takesRun(r3, "2026-12-01T09:00:00Z", 2, flags3)])
+    }
+
+    // What a hold waits for: the mark (`key`), the state before it, and the state that shows it.
+    function staleReadCases() {
+        return [
+            {tag: "flag, a stale read", kind: "signoff", key: Qt.Key_X, via: "read",
+             before: () => oneRound("img_dock"), after: () => oneRound("img_dock", {1: "reject", 2: "pick"})},
+            {tag: "flag, a stale snapshot", kind: "signoff", key: Qt.Key_X, via: "snapshot",
+             before: () => oneRound("img_dock"), after: () => oneRound("img_dock", {1: "reject", 2: "pick"})},
+            {tag: "flag, Override, a stale read", kind: "override", key: Qt.Key_P, via: "read",
+             before: () => autoPickedWith("img_dock", {}), after: () => autoPickedWith("img_dock", {1: "pick"})},
+            {tag: "flag, Override, a stale snapshot", kind: "override", key: Qt.Key_P, via: "snapshot",
+             before: () => autoPickedWith("img_dock", {}), after: () => autoPickedWith("img_dock", {1: "pick"})},
+            {tag: "rating", kind: "signoff", key: Qt.Key_3, via: "snapshot",
+             before: () => oneRound("img_dock"), after: () => oneRound("img_dock", undefined, {1: 3})},
+            {tag: "label", kind: "signoff", key: Qt.Key_6, via: "read",
+             before: () => oneRound("img_dock"), after: () => oneRound("img_dock", undefined, undefined, {label: "red"})}
+        ]
+    }
+
+    function test_the_hold_ends_on_a_read_that_shows_the_mark_data() {
+        return staleReadCases()
+    }
+
+    function test_the_hold_ends_on_a_read_that_shows_the_mark(data) { // spec: CORE-027, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", data.before())
+        watchUpdates(panel)
+        const button = data.kind === "signoff" ? find(panel.bar, "signoffButton")
+                                               : find(findAll(panel.banner, "autoPickRow")[2], "overrideButton")
+        // Override: the take keys act on round 3's take 1.
+        if (data.kind === "override")
+            panel.grid.choose(r3, 1, false)
+        focusGrid(panel)
+        // A read goes out (an event) before the mark lands, and answers after the mark's answer.
+        if (data.via === "read") {
+            core.emit("asset:" + ref("img_dock"), "event", {kind: "manifest"})
+            tryVerify(() => open(core, "asset.get").length === 1, 2000, "a read is out")
+        }
+        keyClick(data.key)
+        compare(markArgs(core).length, 1)
+        answerMarks(core)
+        const before = tc.updates
+        if (data.via === "read")
+            core.respond(open(core, "asset.get")[0].id, data.before())
+        else
+            core.emit("asset:" + ref("img_dock"), "snapshot", JSON.parse(JSON.stringify(data.before().structured)))
+        tryVerify(() => tc.updates > before, 2000, "the stale state is read")
+        wait(0)
+        verify(!button.enabled, "a read that doesn't show the mark keeps the hold")
+        mouseClick(button)
+        compare(signoffArgs(core).length, 0, "nothing sent")
+        snap(core, "img_dock", data.after())
+        verify(button.enabled, "the read that shows the mark ends the hold")
+        compare(signoffArgs(core).length, 0)
+    }
+
+    function test_the_hold_falls_back_on_its_own_read() { // spec: CORE-027, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        panel.settleMs = 100
+        showAsset(core, panel, "img_dock", oneRound("img_dock"))
+        watchUpdates(panel)
+        const button = find(panel.bar, "signoffButton")
+        focusGrid(panel)
+        keyClick(Qt.Key_X)
+        answerMarks(core)
+        // Another session put the pick back: no read will show the reject.
+        snap(core, "img_dock", oneRound("img_dock"))
+        verify(!button.enabled, "held")
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "the fallback reads the asset")
+        verify(!button.enabled, "held until the fallback's own read answers")
+        core.respond(open(core, "asset.get")[0].id, oneRound("img_dock"))
+        tryVerify(() => button.enabled, 2000, "the fallback's read ends the hold, whatever it shows")
+        compare(find(panel.bar, "chosenText").text, "Round 2: take 1")
+    }
+
+    function test_another_asset_going_keeps_the_queued_marks() { // spec: APP-145, APP-143
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        keyClick(Qt.Key_P)
+        keyClick(Qt.Key_3)
+        keyClick(Qt.Key_4)
+        compare(markArgs(core).length, 1, "one out")
+        panel.showView({ref: ref("img_gone"), view: "grid"}, false)
+        tryVerify(() => open(core, "asset.get").length === 1, 3000, "the other asset is read")
+        core.respond(open(core, "asset.get")[0].id, Shapes.refusal("asset.unknown", "No asset img_gone in p."))
+        tryVerify(() => panel.detail.gone, 2000)
+        verify(panel.message.text.indexOf("weren't sent") < 0 && panel.message.text.indexOf("wasn't sent") < 0,
+               "nothing dropped: " + panel.message.text)
+        answerMarks(core)
+        compare(markArgs(core).map(a => a.asset_id + ":" + (a.flag || a.rating)), ["img_dock:pick", "img_dock:3", "img_dock:4"])
+    }
+
+    function test_another_assets_mark_holds_nothing() { // spec: APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        panel.settleMs = 50
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        keyClick(Qt.Key_P)
+        panel.showView({ref: ref("img_two"), view: "grid"}, false)
+        tryVerify(() => open(core, "asset.get").length === 1, 3000, "the other asset is read")
+        core.respond(open(core, "asset.get")[0].id, twoRounds("img_two", {1: "pick"}))
+        tryVerify(() => panel.detail.loaded, 3000)
+        answerMarks(core)
+        verify(find(panel.bar, "signoffButton").enabled, "img_dock's mark doesn't hold img_two")
+        wait(200)
+        compare(callsOf(core, "asset.get").length, 2, "and asks no read of img_two")
+    }
+
+    // Rounds 2 to 4 of 12 takes and round 5 of `n5`, then `more` runs.
+    function grownRounds(id, n5, more) {
+        return detailOf(id, [closedRun(), takesRun(r2, "2026-11-20T09:00:00Z", 12), takesRun(r3, "2026-12-01T09:00:00Z", 12),
+                             takesRun(r4, "2026-12-05T09:00:00Z", 12), takesRun(r5, "2026-12-07T09:00:00Z", n5)].concat(more || []))
+    }
+
+    function test_a_take_added_keeps_the_scroll_and_the_cells() { // spec: APP-112, APP-163
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", grownRounds("img_dock", 12))
+        watchUpdates(panel)
+        const grid = panel.grid
+        grid.choose(r4, 3, false)
+        waitForRendering(grid)
+        const y = grid.contentY
+        verify(y > 0)
+        // The rounds made (round 4, the current one, among them).
+        const made = [0, 1, 2, 3].filter(i => !!grid.itemAtIndex(i))
+        verify(made.indexOf(2) >= 0, "round 4 is made: " + made)
+        const roundItems = made.map(i => grid.itemAtIndex(i))
+        // A take added to round 5, then a round added: the rounds keep their delegates and the view
+        // its place. (The cells are made again: the bridge resets the whole `takes` model when its
+        // row count changes, DetailRows::replace's RowsChange::Reset.)
+        snap(core, "img_dock", grownRounds("img_dock", 13))
+        compare(grid.contentY, y, "the scroll stays")
+        verify(made.every((i, k) => grid.itemAtIndex(i) === roundItems[k]), "the same rounds")
+        compare(grid.rounds[3].count, 13)
+        verify(grid.cellOf(r4, 3), "the current cell is made")
+        snap(core, "img_dock", grownRounds("img_dock", 13, [takesRun("r_20261209_0900", "2026-12-09T09:00:00Z", 2)]))
+        compare(grid.contentY, y, "the scroll stays")
+        verify(made.every((i, k) => grid.itemAtIndex(i) === roundItems[k]), "the same rounds")
+        compare(grid.rounds.length, 5)
+        // Scrolled away from the current take by hand: a take landing doesn't pull the view back.
+        grid.contentY = 0
+        snap(core, "img_dock", grownRounds("img_dock", 14, [takesRun("r_20261209_0900", "2026-12-09T09:00:00Z", 2)]))
+        compare(grid.contentY, 0, "the view stays where the user put it")
+        compare(current(panel), [r4, 3])
     }
 
     // ---- states -------------------------------------------------------------------------------

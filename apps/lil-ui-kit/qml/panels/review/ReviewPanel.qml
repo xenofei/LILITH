@@ -38,17 +38,24 @@
 // The queue: the marks go out one at a time, in the order pressed; a key pressed while one is out
 // waits behind it; nothing is dropped or sent twice, and each carries its own asset. What waits is
 // dropped, not sent, when the workspace changes, the connection leaves `ready` (or a call is
-// answered `core.unreachable`) or the shown asset turns gone (its own marks), and the line says how
-// many edits weren't sent. A failed mark shows the core's words in the line. Cells change through
-// the detail's own re-read: nothing is changed ahead of the core. The marks are "settled" when none
-// is out or waiting and, if one landed (or was answered `core.unreachable`: it may have gone
-// through), the detail's `updated()` after it has come (or, should that read have come before the
-// answer, after a re-read the panel asks 3 s later).
+// answered `core.unreachable`) or the shown asset turns gone (the marks queued for that asset only),
+// and the line says how many edits weren't sent. A failed mark shows the core's words in the line.
+// Cells change through the detail's own re-read: nothing is changed ahead of the core.
 //
-// A hold waiting for a re-read (those marks, or a sign-off below) ends only on an `updated()` whose
-// read succeeded: a failed read keeps it, and "Try again" (or the next read) ends it. The detail
-// doesn't read again by itself when the connection comes back, so when it turns `ready` while a
-// hold waits, the panel calls `detail.reload()`.
+// The marks are "settled" when none is out or waiting and, if a mark of the shown asset landed, a
+// read has shown it: the panel keeps the last such mark (a take's flag or rating, or the asset's
+// label), and the hold ends on an `updated()` without `error` whose rows show that value at its
+// place (marks go one at a time, so that read holds the earlier ones too). A read or snapshot older
+// than the mark doesn't end it. Fallback (another session changed the value, or the take is gone):
+// when no such read has come `settleMs` (3 s) after the queue drained, the panel calls
+// `detail.reload()` and the hold ends on the next `updated()` without `error`, whatever it shows. A
+// mark answered `core.unreachable` (it may have gone through) holds until such a read the panel
+// asked. Another asset shown ends the hold; another asset's mark doesn't hold the shown one.
+//
+// Every hold waiting for a re-read (those marks, or a sign-off below) ends only on an `updated()`
+// whose read succeeded: a failed read keeps it, and "Try again" (or the next read) ends it. The
+// detail doesn't read again by itself when the connection comes back, so when it turns `ready`
+// while a hold waits, the panel calls `detail.reload()` (for the marks, a read it asked).
 //
 // Sign-off (SignoffBar) and Override (AutoPickBanner) send `asset.signoff`, one at a time; while
 // one is out both are off and the take keys send nothing. Both are also off until the marks are
@@ -79,6 +86,7 @@ import QtQuick.Layouts
 import Lilith.Core
 import Lilith.UiKit
 import "../../core/CoreCall.js" as CoreCall
+import "TakeRoles.js" as TakeRoles
 
 ScopeKeys {
     id: root
@@ -128,8 +136,18 @@ ScopeKeys {
     // The marks are settled (above); one landed and the detail hasn't been read since.
     property bool _marksSettled: true
     property bool _needRead: false
-    // `<project>/<asset_id>` of the asset shown, kept when it turns gone.
-    property string _shownName
+    // The last mark of the shown asset that landed (its args), or null: only a read the panel
+    // asked ends the hold then. `_readAsked`: the panel asked that read.
+    property var _lastMark: null
+    property bool _readAsked: false
+    // How long after the queue drained the panel waits for a read that shows the last mark.
+    property int settleMs: 3000
+    // `<project>/<asset_id>` of the asset shown (from its ref: so of the asset turning gone, never
+    // of one shown before it), or "".
+    readonly property string _shownName: {
+        const m = /^lil:\/\/[^\/]+\/([^\/]+)\/([^\/]+)$/.exec(_shownAsset)
+        return m ? m[1] + "/" + m[2] : ""
+    }
     // The marks waiting ([args]), the one out (its args, or null), and the workspace they were
     // pressed in.
     property var _queue: []
@@ -340,17 +358,54 @@ ScopeKeys {
         _queue.push(args)
         _queueWorkspace = _workspaceId()
         _marksSettled = false
+        settleTimer.stop()
+        _readAsked = false
         _pump()
     }
 
-    // Settled when nothing is out or waiting and no landed mark waits for a read.
+    // Settled when nothing is out or waiting and no landed mark waits for a read; the fallback's
+    // time runs from the queue drained.
     function _checkSettled() {
         if (_out || _queue.length > 0)
             return
-        if (_needRead)
-            settleTimer.restart()
-        else
+        if (!_needRead)
             _marksSettled = true
+        else if (!settleTimer.running && !_readAsked)
+            settleTimer.start()
+    }
+
+    // The mark's asset is the one shown.
+    function _isShown(args) {
+        const a = _asset()
+        return !!a && a.project === args.project && a.asset_id === args.asset_id
+    }
+
+    // The detail as read shows `_lastMark`'s value at its place.
+    function _showsLastMark() {
+        const m = _lastMark
+        if (!m)
+            return false
+        if ("label" in m)
+            return ((detail.summary || {}).label || null) === (m.label || null)
+        const t = detail.takes
+        for (let i = 0; i < t.rowCount(); ++i) {
+            const ix = t.index(i, 0)
+            if (String(t.data(ix, TakeRoles.role("run_id"))) !== m.run_id || t.data(ix, TakeRoles.role("take")) !== m.take)
+                continue
+            if ("flag" in m)
+                return (t.data(ix, TakeRoles.role("flag")) || "") === (m.flag || "")
+            return Number(t.data(ix, TakeRoles.role("rating"))) === Number(m.rating)
+        }
+        return false
+    }
+
+    // The hold ends (above).
+    function _endMarkHold() {
+        _needRead = false
+        _lastMark = null
+        _readAsked = false
+        settleTimer.stop()
+        _checkSettled()
     }
 
     function _pump() {
@@ -364,19 +419,22 @@ ScopeKeys {
         _out = args
         CoreCall.call(core, "asset.mark", args, {
             owner: root,
-            ok: () => root._answered(null),
-            error: e => root._answered(e || {}),
+            ok: () => root._answered(null, args),
+            error: e => root._answered(e || {}, args),
             pending: p => root._confirm(p)
         })
     }
 
-    function _answered(err) {
+    function _answered(err, args) {
         _out = null
         if (err)
             _say(Core.shownText(String(err.message || err.code || "The core didn't answer."), 200))
-        // Landed, or lost on the way back (it may have gone through): wait for a read.
-        if (!err || err.code === "core.unreachable")
+        // Landed, or lost on the way back (it may have gone through): the shown asset waits for a
+        // read that shows it (or, lost, for a read the panel asks).
+        if ((!err || err.code === "core.unreachable") && _isShown(args)) {
             _needRead = true
+            _lastMark = err ? null : args
+        }
         if (err && err.code === "core.unreachable")
             _drop("the core isn't connected")
         else
@@ -398,10 +456,12 @@ ScopeKeys {
     // A landed mark's read came before its answer: the panel reads the asset again itself.
     Timer {
         id: settleTimer
-        interval: 3000
+        interval: root.settleMs
         onTriggered: {
-            if (root._needRead)
+            if (root._needRead) {
+                root._readAsked = true
                 root.detail.reload()
+            }
         }
     }
 
@@ -410,14 +470,10 @@ ScopeKeys {
         function onUpdated() {
             // A failed read keeps the holds: "Try again" or the next read ends them.
             if (!root.detail.error) {
-                root._needRead = false
                 root._signoffSettling = false
-                settleTimer.stop()
-                root._checkSettled()
+                if (root._needRead && (root._readAsked || root._showsLastMark()))
+                    root._endMarkHold()
             }
-            const s = root.detail.summary || {}
-            if (!root.detail.gone && s.project && s.asset_id)
-                root._shownName = String(s.project) + "/" + String(s.asset_id)
         }
         function onGoneChanged() {
             if (root.detail.gone)
@@ -441,8 +497,11 @@ ScopeKeys {
         function onConnectionChanged() {
             if (!root.connected)
                 root._drop("the core isn't connected")
-            else if (root._needRead || root._signoffSettling)
+            else if (root._needRead || root._signoffSettling) {
+                if (root._needRead)
+                    root._readAsked = true
                 root.detail.reload()
+            }
         }
         function onWorkspaceChanged() {
             if (root._queue.length > 0 && root._workspaceId() !== root._queueWorkspace)
@@ -528,7 +587,11 @@ ScopeKeys {
     }
 
     property string _shownAsset: _assetKey(detail.assetRef)
-    on_ShownAssetChanged: banner.refusal = ""
+    on_ShownAssetChanged: {
+        banner.refusal = ""
+        // Another asset: the hold was for the one before.
+        _endMarkHold()
+    }
 
     Rectangle {
         anchors.fill: parent

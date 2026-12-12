@@ -5,12 +5,15 @@
 // round's cells are that model through a filter on the round's run (a SortFilterProxyModel), so a
 // take's flag, rating, QA and thumbnail follow the detail as it changes. What it keeps of its own is
 // one entry per open round, `rounds` ([{round, run_id, first, count}]: `first` the round's first row
-// in `takes`), the ListView's model, and apart from it `picks` ({run_id: [take]}, each round's takes
-// flagged pick, ascending), both read again on the detail's `updated()` from the roles they need
-// (TakeRoles.js; through `data()`, never `get()`, which would read `thumb` and ask for thumbnails).
-// Each is given anew only when it differs, and a flag, a rating or a pick changes nothing in
-// `rounds`, so such a re-read keeps every round, every cell and the scroll. When the set of rounds
-// really changes, the current take is scrolled into view again.
+// in `takes`), and apart from it `picks` ({run_id: [take]}, each round's takes flagged pick,
+// ascending), both read again on the detail's `updated()` from the roles they need (TakeRoles.js;
+// through `data()`, never `get()`, which would read `thumb` and ask for thumbnails), each given anew
+// only when it differs. The ListView's model is a ListModel of `{round, run_id}` changed in place
+// (a round added, removed or renumbered is one insert, remove or set), so a flag, a rating or a
+// pick keeps every round's delegate, every cell and the scroll, and a take or a round added keeps
+// the rounds' delegates and the scroll (the cells are made again then: the bridge resets the whole
+// `takes` model when its row count changes). The view moves only when the current take was in view
+// and would leave it, or when it vanished.
 //
 // One take is current (`currentRunId`, `currentTake`); there is no selection of several takes
 // (the takes chosen are those flagged pick). The grid is one tab stop (a ListView of rounds, role
@@ -72,7 +75,7 @@ ListView {
     readonly property int _qaRole: TakeRoles.role("qa")
 
     objectName: "roundGrid"
-    model: rounds
+    model: roundModel
     // No round is the ListView's own current item: the current take is the grid's (above).
     currentIndex: -1
     clip: true
@@ -118,8 +121,45 @@ ListView {
 
     // ---- the rounds ---------------------------------------------------------------------------
 
+    // The ListView's rounds, `{round, run_id}`, in `rounds`' order (`_syncModel`).
+    ListModel { id: roundModel }
+
+    // `roundModel` made like `list`, in place: rows of runs gone removed, new runs inserted, round
+    // numbers set; a row that stays keeps its delegate.
+    function _syncModel(list) {
+        const ids = list.map(r => r.run_id)
+        for (let i = 0; i < list.length; ++i) {
+            while (i < roundModel.count && ids.indexOf(roundModel.get(i).run_id) < 0)
+                roundModel.remove(i)
+            if (i < roundModel.count && roundModel.get(i).run_id === list[i].run_id) {
+                if (roundModel.get(i).round !== list[i].round)
+                    roundModel.setProperty(i, "round", list[i].round)
+                continue
+            }
+            for (let k = i + 1; k < roundModel.count; ++k) {
+                if (roundModel.get(k).run_id === list[i].run_id) {
+                    roundModel.remove(k)
+                    break
+                }
+            }
+            roundModel.insert(i, {round: list[i].round, run_id: list[i].run_id})
+        }
+        while (roundModel.count > list.length)
+            roundModel.remove(list.length)
+    }
+
+    // The current cell is made and meets the view.
+    function _currentInView() {
+        const cell = cellOf(currentRunId, currentTake)
+        if (!cell)
+            return false
+        const y = cell.mapToItem(contentItem, 0, 0).y
+        return y + cell.height > contentY && y < contentY + height
+    }
+
     // The open rounds and picks read again from the detail's takes; the current take kept (above).
     function refresh() {
+        const wasInView = _currentInView()
         const m = detail ? detail.takes : null
         const n = m ? m.rowCount() : 0
         const list = []
@@ -145,17 +185,28 @@ ListView {
             picked[id].sort((a, b) => a - b)
         if (JSON.stringify(picked) !== JSON.stringify(picks))
             picks = picked
-        const changed = JSON.stringify(list) !== JSON.stringify(rounds)
-        if (changed)
+        if (JSON.stringify(list) !== JSON.stringify(rounds)) {
             rounds = list
+            _syncModel(list)
+            // The rounds' delegates made now, as a new model would make them.
+            forceLayout()
+        }
         const place = flatOf(currentRunId, currentTake)
-        if (place < 0)
+        const vanished = place < 0
+        if (vanished)
             toFlat(takeCount === 0 ? -1 : Math.min(Math.max(currentPlace, 0), takeCount - 1), true)
         else
             currentPlace = place
         readCurrentQa()
-        if (changed)
+        // The view moves only for a current take that vanished, or was in view and would leave it.
+        if (vanished)
             Qt.callLater(showCurrent)
+        else if (wasInView)
+            Qt.callLater(() => {
+                forceLayout()
+                if (!root._currentInView())
+                    root.showCurrent()
+            })
         Qt.callLater(updateRange)
     }
 
@@ -346,8 +397,11 @@ ListView {
     delegate: Item {
         id: roundItem
 
-        required property var modelData
+        required property int round
+        required property string run_id
         required property int index
+        // This round's entry in `rounds` ({round, run_id, first, count}).
+        readonly property var entry: root.rounds.find(r => r.run_id === run_id) || ({count: 0})
 
         // Where the cells start, under the heading.
         readonly property real cellsTop: cellsGrid.y
@@ -362,7 +416,7 @@ ListView {
             return null
         }
 
-        objectName: "round_" + modelData.round
+        objectName: "round_" + round
         width: ListView.view.width - ListView.view.leftMargin - ListView.view.rightMargin
         height: cellsGrid.y + cellsGrid.height + Theme.spacing
 
@@ -373,8 +427,8 @@ ListView {
             id: heading
             objectName: "roundHeading"
             width: parent.width
-            text: "Round " + roundItem.modelData.round + " · " + roundItem.modelData.count
-                  + (roundItem.modelData.count === 1 ? " take" : " takes")
+            text: "Round " + roundItem.round + " · " + roundItem.entry.count
+                  + (roundItem.entry.count === 1 ? " take" : " takes")
             textFormat: Text.PlainText
             elide: Text.ElideRight
             color: Theme.textMuted
@@ -395,7 +449,7 @@ ListView {
                     filters: [
                         ValueFilter {
                             roleName: "run_id"
-                            value: roundItem.modelData.run_id
+                            value: roundItem.run_id
                         }
                     ]
                 }
