@@ -9,8 +9,8 @@
 //!   `moved` or `unknown`; `""` while not gone), `error` (the last failed read's error body as a
 //!   map; none, which QML reads as `undefined`, once a read is in), `summary` (the header, a
 //!   map), `nextVersions` (`{major, minor, patch}`), `proposedBump` (`minor` or `patch`),
-//!   `autoPick` (the approved version's automatic pick as written, with `version`; null when it
-//!   wasn't picked automatically), and the seven list models `versions`, `takes`, `notes`,
+//!   `autoPick` (the approved version's automatic pick as written, with `version` and the
+//!   sealing run's `run_id`; null when it wasn't picked automatically), and the seven list models `versions`, `takes`, `notes`,
 //!   `timeline`, `uses`, `usedBy` and `files` (`DetailRows`, whose roles are
 //!   [`crate::asset_detail`]'s `*_ROLES`).
 //! - **Invokables:** `notesFor(targetJson)` (the notes shown on a target, `{version, file?}` or

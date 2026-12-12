@@ -1,27 +1,24 @@
 // The automatic pick's banner (CORE-052, APP-112; Appendix H `signed_off.auto_pick`), shown while
 // the approved version was picked automatically (`AssetDetail.autoPick`: that version's sealing
 // run's `signed_off.auto_pick` as written, `{picked, reason, candidates: [{file, gates,
-// vision_score?, vision_reason?}]}`, plus `version`). It gives the version and the reason as the
-// record gives it, then one row per take of the run that sealed the version, with that take's gate
-// results (QaChips: each gate's name and verdict, generically) and its vision score and reason when
-// the record has them; the take picked is marked. Every other take's row has Override, the spec's
-// one click: the panel signs that take off instead, as the next version (`overrideRequested`:
-// `asset.signoff {run_id, takes: [n], overrides: <version>}` with no bump).
+// vision_score?, vision_reason?}]}`, plus `version` and `run_id`, the run it is the record of). It
+// gives the version and the reason as the record gives it, then one row per take of that run, with
+// that take's gate results (QaChips: each gate's name and verdict, generically) and its vision score
+// and reason when the record has them; the take picked is marked. Every other take's row has
+// Override, the spec's one click: the panel signs that take off instead, as the next version
+// (`overrideRequested`: `asset.signoff {run_id: autoPick.run_id, takes: [n], overrides: <version>}`
+// with no bump).
 //
-// Where the rows come from: the record names its candidates by file, and AssetDetail names no run
-// for it, so the sealing run is found in the detail's `takes` model among the closed rounds (a
-// sealed run's takes stay listed there, `open` false, each with its primary's `file`): the run
-// one of whose takes' primary is the record's `picked` file, the newest when several are (names
-// compared as written, else without regard to case). Each of that run's takes is a row, joined to
-// the record's candidate of the same file; a take the record doesn't list has no gate results.
-// When no closed round holds the picked file, the rows are the record's candidates by file name,
-// with no take number and no Override.
+// Where the rows come from: the run's takes in the detail's `takes` model, by `run_id` (a sealed
+// run's takes stay listed there, `open` false, each with its primary's `file`), each joined to the
+// record's candidate of the same file (as written, else without regard to case); a take the record
+// doesn't list has no gate results. When the model has no take of that run, the rows are the
+// record's candidates by file name, with no take number and no Override.
 //
 // Every text from the record (reason, gate names and verdicts, file names) is untrusted: plain
 // text through Core.shownText, single line, elided. A refusal of an Override shows as the bar's
 // does: plain, two lines at most, whole in its tooltip.
 import QtQuick
-import QtQuick.Controls.Basic as QQC
 import Lilith.Core
 import Lilith.UiKit
 
@@ -41,14 +38,14 @@ Rectangle {
     readonly property var autoPick: detail ? detail.autoPick : null
     readonly property string version: autoPick ? Core.shownText(String(autoPick.version || ""), 40) : ""
     readonly property string reason: autoPick ? Core.shownText(String(autoPick.reason === undefined ? "" : autoPick.reason), 200) : ""
-    // The run that sealed the version ("" when it can't be found), and the rows:
+    // The run that sealed the version (`autoPick.run_id`; "" when the model has no take of it, and
+    // so no Override), and the rows:
     // [{take (0 for none), file, picked, gates, score, scoreReason}].
     property string runId
     property var rows: []
 
-    // `takes` roles, numbered from Qt.UserRole (lil_qt TAKE_ROLES): run_id, round, open, take, file.
+    // `takes` roles, numbered from Qt.UserRole (lil_qt TAKE_ROLES): run_id, take, file.
     readonly property int _runIdRole: Qt.UserRole
-    readonly property int _openRole: Qt.UserRole + 2
     readonly property int _takeRole: Qt.UserRole + 3
     readonly property int _fileRole: Qt.UserRole + 4
 
@@ -73,25 +70,14 @@ Rectangle {
         const list = pick.candidates
         const candidates = list && typeof list === "object" && typeof list.length === "number"
                            ? Array.from(list).filter(c => c && typeof c === "object") : []
-        // The closed rounds' takes, by run, in the model's order (oldest round first).
+        // The takes of the run the record is of, in the model's order.
+        const run = typeof pick.run_id === "string" ? pick.run_id : ""
         const m = detail.takes
-        const runs = []
-        for (let i = 0; i < m.rowCount(); ++i) {
+        const takes = []
+        for (let i = 0; run !== "" && i < m.rowCount(); ++i) {
             const ix = m.index(i, 0)
-            if (m.data(ix, _openRole))
-                continue
-            const run = String(m.data(ix, _runIdRole))
-            let r = runs.length > 0 && runs[runs.length - 1].run_id === run ? runs[runs.length - 1] : null
-            if (!r) {
-                r = {run_id: run, takes: []}
-                runs.push(r)
-            }
-            r.takes.push({take: m.data(ix, _takeRole), file: String(m.data(ix, _fileRole))})
-        }
-        let sealing = null
-        for (const r of runs) {
-            if (picked !== "" && r.takes.some(t => sameFile(t.file, picked)))
-                sealing = r
+            if (String(m.data(ix, _runIdRole)) === run)
+                takes.push({take: m.data(ix, _takeRole), file: String(m.data(ix, _fileRole))})
         }
         const row = (take, file, c) => ({
             take: take,
@@ -101,9 +87,9 @@ Rectangle {
             score: c && typeof c.vision_score === "number" ? String(c.vision_score) : "",
             scoreReason: c && c.vision_reason !== undefined ? Core.shownText(String(c.vision_reason), 200) : ""
         })
-        if (sealing) {
-            runId = sealing.run_id
-            rows = sealing.takes.map(t => row(t.take, t.file, candidates.find(c => sameFile(String(c.file), t.file))))
+        if (takes.length > 0) {
+            runId = run
+            rows = takes.map(t => row(t.take, t.file, candidates.find(c => sameFile(String(c.file), t.file))))
         } else {
             runId = ""
             rows = candidates.map(c => row(0, String(c.file), c))
@@ -209,6 +195,7 @@ Rectangle {
         }
 
         Text {
+            id: overrideText
             objectName: "overrideRefusal"
             readonly property string toolTipText: root.refusal
             width: parent.width
@@ -224,9 +211,10 @@ Rectangle {
             Accessible.name: "Not signed off: " + root.refusal
 
             HoverHandler { id: refusalHover }
-            QQC.ToolTip.visible: refusalHover.hovered && truncated
-            QQC.ToolTip.text: toolTipText
-            QQC.ToolTip.delay: 500
+            PlainToolTip {
+                visible: refusalHover.hovered && overrideText.truncated
+                text: overrideText.toolTipText
+            }
         }
     }
 }

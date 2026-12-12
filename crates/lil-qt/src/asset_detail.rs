@@ -677,9 +677,9 @@ pub struct Detail {
     runs: Vec<CandidateRun>,
     /// Each run's `qa`, by run id.
     qa: HashMap<String, QaIndex>,
-    /// Each run's `signed_off.auto_pick` as written, with the version it signed, in the
-    /// manifest's order.
-    auto_picks: Vec<(String, Value)>,
+    /// Each run's `signed_off.auto_pick` as written, with the version it signed and the run's
+    /// id, in the manifest's order (a run without a string `run_id` gives none).
+    auto_picks: Vec<(String, String, Value)>,
     notes: Vec<StoredNote>,
     status_log: Vec<Value>,
     uses: Vec<Value>,
@@ -771,8 +771,9 @@ impl Detail {
                 .and_then(|s| s.get("version"))
                 .and_then(Value::as_str);
             let pick = signed.and_then(|s| s.get("auto_pick"));
-            if let (Some(version), Some(pick)) = (version, pick) {
-                auto_picks.push((version.to_string(), pick.clone()));
+            let run_id = raw.get("run_id").and_then(Value::as_str);
+            if let (Some(version), Some(run_id), Some(pick)) = (version, run_id, pick) {
+                auto_picks.push((version.to_string(), run_id.to_string(), pick.clone()));
             }
         }
         let runs = read_runs(&project, &asset_id, raw_runs);
@@ -848,7 +849,8 @@ impl Detail {
     }
 
     /// The approved version's automatic pick (CORE-052): its run's `signed_off.auto_pick`, as
-    /// written, with `version`; null when that version wasn't picked automatically.
+    /// written, with `version` and the run's `run_id`; null when that version wasn't picked
+    /// automatically.
     pub fn auto_pick(&self) -> Value {
         let Some(approved) = self.summary.get("approved_version").and_then(Value::as_str) else {
             return Value::Null;
@@ -856,11 +858,12 @@ impl Detail {
         let pick = self
             .auto_picks
             .iter()
-            .find(|(v, p)| v == approved && p.is_object())
-            .map(|(_, p)| p.clone());
+            .find(|(v, _, p)| v == approved && p.is_object())
+            .map(|(_, run, p)| (run.clone(), p.clone()));
         match pick {
-            Some(Value::Object(mut m)) => {
+            Some((run, Value::Object(mut m))) => {
                 m.insert("version".into(), Value::from(approved));
+                m.insert("run_id".into(), Value::from(run));
                 Value::Object(m)
             }
             _ => Value::Null,
@@ -1897,7 +1900,8 @@ mod tests {
         assert_eq!(
             d.auto_pick(),
             json!({"picked": "b.png", "reason": "lowest_seed",
-                   "candidates": [{"file": "b.png", "gates": {}}], "version": "1.1.0"})
+                   "candidates": [{"file": "b.png", "gates": {}}], "version": "1.1.0",
+                   "run_id": "r_20261115_0900"})
         );
         assert_eq!(d.next_versions()["minor"], json!("1.2.0"));
         assert_eq!(d.proposed_bump(), "minor");
@@ -1927,6 +1931,41 @@ mod tests {
             d.file_rows().values[1],
             [json!("v1.1.0/b.png"), json!("cloud_only")]
         );
+    }
+
+    #[test] // spec: CORE-052, APP-112
+    fn the_auto_pick_names_its_own_run() {
+        // Two closed runs hold a file named as the pick; the older sealed 1.1.0 automatically,
+        // the newer was signed off by hand as 1.0.1 and isn't the approved version's.
+        let run = |id: &str, created: &str, signed: Value| {
+            json!({"run_id": id, "path": format!("candidates/{id}/"), "status": "selected",
+                   "created": created, "target_version": "1.1.0",
+                   "files": [{"path": format!("candidates/{id}/b.png"), "role": "candidate",
+                              "take": 1, "primary": true, "sha256": SHA_B}],
+                   "selected": ["b.png"], "signed_off": signed})
+        };
+        let pick = json!({"picked": "b.png", "reason": "lowest_seed",
+                          "candidates": [{"file": "b.png", "gates": {"size": "pass"}}]});
+        let runs = json!([
+            run(
+                "r_20261115_0900",
+                "2026-11-15T09:00:00Z",
+                json!({"by": "auto", "date": "2026-11-15", "version": "1.1.0", "auto_pick": pick})
+            ),
+            run(
+                "r_20261120_0900",
+                "2026-11-20T09:00:00Z",
+                json!({"by": "user", "date": "2026-11-20", "version": "1.0.1"})
+            )
+        ]);
+        let d = Detail::from_get(&get(json!({"candidate_runs": runs.clone()})));
+        assert_eq!(d.auto_pick()["run_id"], json!("r_20261115_0900"));
+        assert_eq!(d.auto_pick()["version"], json!("1.1.0"));
+        // A run without a string `run_id` gives no pick: Override couldn't name its run.
+        let mut runs = runs;
+        runs[0]["run_id"] = json!(7);
+        let d = Detail::from_get(&get(json!({"candidate_runs": runs})));
+        assert_eq!(d.auto_pick(), Value::Null);
     }
     #[test] // spec: CORE-180, APP-165
     fn notes_on_a_version_list_every_file() {

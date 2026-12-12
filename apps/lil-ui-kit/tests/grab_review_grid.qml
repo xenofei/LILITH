@@ -2,10 +2,10 @@
 // offscreen, saved as <grab dir>/review-grid.png (LIL_GRAB_DIR, else CMake's build/<preset>/grabs)
 // for the reviewer, on FakeCore's scripted answers: the panel alone at the shell's 1280 x 800 on an
 // asset whose approved version was picked automatically (the banner, its sealing round's three takes
-// with their gate results and Override), two open rounds with flags, ratings and QA chips, the
-// keyboard's ring on a take, and the sign-off bar with two picks in one round and the other round
-// kept open. Every thumbnail is one fixture PNG. The grab must have its window's size and not be one
-// flat colour.
+// with their gate results and Override), two open rounds with flags, ratings and QA chips (one
+// take with more checks than its two lines hold, so "+N"), the keyboard's ring on a take, and the
+// sign-off bar with two picks in one round and the other round kept open. Every thumbnail is one
+// fixture PNG. The grab must have its window's size and not be one flat colour.
 import QtQuick
 import QtTest
 import Lilith.Core
@@ -92,7 +92,8 @@ TestCase {
                 f(r3, "wing_3.png", {take: 3, primary: true, flag: "reject"}),
                 f(r3, "wing_4.png", {take: 4, primary: true, flag: "pick", rating: 5}),
                 f(r3, "wing_5.png", {take: 5, primary: true, rating: 3})
-            ], {qa: {"wing_1.png": {size: "pass", seams: "pass"}, "wing_3.png": {size: "fail"},
+            ], {qa: {"wing_1.png": {size: "pass", seams: "pass", palette: "pass", sharpness: "fail",
+                                    silhouette: "pass", vision_score: 0.82}, "wing_3.png": {size: "fail"},
                      "wing_4.png": {size: "pass", vision_score: 0.9}}}),
             Shapes.candidateRun(r4, "open", "2026-12-05T09:00:00Z", [
                 f(r4, "tail_1.png", {take: 1, primary: true, rating: 1}),

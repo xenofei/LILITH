@@ -279,6 +279,37 @@ TestCase {
         compare(find(chip, "qaChipText").textFormat, Text.PlainText)
     }
 
+    function test_qa_chips_that_dont_fit_show_how_many_more() { // spec: P4c-R25, APP-156
+        const core = makeCore()
+        const panel = makePanel(core)
+        // Take 1: nine checks, more than two lines of a 160 px cell hold; take 3: two, which fit.
+        const many = {}
+        for (let i = 1; i <= 9; ++i)
+            many["check_" + i] = i % 2 ? "pass" : "fail"
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {}, {},
+                                                     {qa: {"t1.png": many, "t3.png": {size: "pass", seams: "fail"}}}))
+        const cell = cellNamed(panel, 2, 1)
+        const chips = find(cell, "qaChips")
+        const shown = chipTexts(cell)
+        verify(shown.length > 0 && shown.length < 9, "some chips show: " + shown.length)
+        const more = find(cell, "qaMore")
+        verify(more && more.visible, "the last place says how many more")
+        compare(find(more, "qaMoreText").text, "+" + (9 - shown.length))
+        compare(more.Accessible.name, (9 - shown.length) + " more QA checks")
+        // Every chip and the "+N" stay inside the two lines.
+        for (const c of findAll(chips, "qaChip").concat([more]))
+            verify(c.y + c.height <= chips.height + 0.5, "inside the two lines: " + c.y)
+        // The cell's description and tooltip list every check with its verdict, in plain text.
+        const all = Object.keys(many).sort().map(k => k + ": " + many[k]).join("; ")
+        compare(cell.Accessible.description, "QA " + all)
+        compare(cell.toolTipText, "QA " + all)
+        // Take 3's chips fit: no "+N".
+        const fits = cellNamed(panel, 2, 3)
+        compare(chipTexts(fits).sort(), ["seams: fail", "size: pass"])
+        verify(!find(fits, "qaMore").visible, "no +N when they fit")
+        compare(fits.Accessible.description, "QA seams: fail; size: pass")
+    }
+
     function test_no_qa_block_no_chips() { // spec: P4c-R25
         const core = makeCore()
         const panel = makePanel(core)
@@ -654,7 +685,8 @@ TestCase {
 
     // ---- the automatic pick -------------------------------------------------------------------
 
-    // Version 1.1.0, signed off automatically from round 2's take 2 (of three), round 3 open.
+    // Version 1.1.0, signed off automatically from round 2's take 2 (of three), round 3 open; a
+    // later run (round 4), signed off by hand, holds files of the same names (t1.png to t3.png).
     function autoPicked(id, candidates, reason) {
         const r2files = ["t1.png", "t2.png", "t3.png"].map((n, i) => Shapes.runFile(r2, n, {take: i + 1, primary: true}))
         const sealed = Shapes.candidateRun(r2, "selected", "2026-11-20T09:00:00Z", r2files, {
@@ -663,7 +695,11 @@ TestCase {
                                                    {file: "t1.png", gates: {size: "pass", seams: "fail"}},
                                                    {file: "t2.png", gates: {size: "pass", seams: "pass"}},
                                                    {file: "t3.png", gates: {size: "pass", seams: "pass"}}])}})
-        return detailOf(id, [closedRun(), sealed, takesRun(r3, "2026-12-01T09:00:00Z", 2)],
+        const later = "r_20261203_0900"
+        const twin = Shapes.candidateRun(later, "selected", "2026-12-03T09:00:00Z",
+                                         ["t1.png", "t2.png", "t3.png"].map((n, i) => Shapes.runFile(later, n, {take: i + 1, primary: true})),
+                                         {selected: ["t1.png"], signed_off: {by: "user", date: "2026-12-03", version: "1.0.1", takes: [1]}})
+        return detailOf(id, [closedRun(), sealed, takesRun(r3, "2026-12-01T09:00:00Z", 2), twin],
                         {version: "1.1.0", approved_version: "1.1.0"})
     }
 
@@ -683,7 +719,9 @@ TestCase {
         const override = find(rows[2], "overrideButton")
         compare(override.Accessible.name, "Override: sign off take 3 instead")
         mouseClick(override)
-        // The core's proposed version: no bump.
+        // The run the record names (`autoPick.run_id`), not the later one with the same file
+        // names; the core's proposed version: no bump.
+        compare(lastArgs(core, "asset.signoff").run_id, r2, "the record's own run")
         compare(lastArgs(core, "asset.signoff"), {project: "p", asset_id: "img_dock", run_id: r2, takes: [3], overrides: "1.1.0",
                                                    review_view: "grid"})
         verify(!override.enabled, "off while it is out")

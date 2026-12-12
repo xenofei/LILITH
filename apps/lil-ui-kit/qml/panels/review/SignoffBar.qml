@@ -15,7 +15,6 @@
 // A refusal (`refusal`, the core's words through Core.shownText) shows plain, two lines at most,
 // whole in its tooltip; the panel clears it at the next sign-off or another asset.
 import QtQuick
-import QtQuick.Controls.Basic as QQC
 import Lilith.Core
 import Lilith.UiKit
 
@@ -260,9 +259,10 @@ Rectangle {
             Accessible.name: "Not signed off: " + root.refusal
 
             HoverHandler { id: refusalHover }
-            QQC.ToolTip.visible: refusalHover.hovered && truncated
-            QQC.ToolTip.text: toolTipText
-            QQC.ToolTip.delay: 500
+            PlainToolTip {
+                visible: refusalHover.hovered && refusalText.truncated
+                text: refusalText.toolTipText
+            }
         }
     }
 }

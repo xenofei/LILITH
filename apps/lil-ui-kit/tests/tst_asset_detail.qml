@@ -188,6 +188,7 @@ TestCase {
         compare(detail.proposedBump, "minor")
         compare(detail.autoPick.reason, "lowest_seed")
         compare(detail.autoPick.version, "1.1.0")
+        compare(detail.autoPick.run_id, "r_20261115_0900")
 
         // Every model's roles, by the keys of get(row).
         const keys = m => Object.keys(m.get(0)).sort()
