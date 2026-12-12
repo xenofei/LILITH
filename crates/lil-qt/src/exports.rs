@@ -50,6 +50,9 @@ pub const EAGER_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_URI_LIST: usize = 1024 * 1024;
 /// The temporary copies' suffix (`.<name>.<n>.lil-tmp` in the entry's folder).
 const TMP_SUFFIX: &str = ".lil-tmp";
+/// The temporary copy's sharing while it is written: `FILE_SHARE_READ | FILE_SHARE_DELETE`, so no
+/// other program writes to it, and it can still be renamed into place.
+const SHARE_READ_DELETE: u32 = 0x1 | 0x4;
 /// A temporary file younger than this may be a copy under way: [`evict`] leaves it.
 const TMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// How much of a file is read at a time while it is hashed.
@@ -309,12 +312,16 @@ fn stamp_of(path: &Path) -> Option<Stamp> {
 }
 
 /// Copies `src` (a file of the workspace at `workspace`) to its entry under the exports folder
-/// `root`: the signed-off bytes (`sha256`) or nothing. An entry is reused as it is when this run
-/// wrote or hashed it and its length and modified time are unchanged since; any other entry is
-/// hashed, and reused when it matches. Otherwise the source is copied through
-/// [`copy_checked`] to a temporary name in the entry's folder (unlocked) and renamed into place,
-/// replacing the entry; it isn't read-only. A `root` inside the workspace is refused. The path is
-/// in use for the rest of the run.
+/// `root`: the signed-off bytes (`sha256`) or nothing. A `root` inside the workspace is refused,
+/// and so is an entry folder that is a reparse point or lies in the workspace (a link planted in
+/// the exports folder). An entry with more than one name is never reused: that name is removed and
+/// the entry written fresh. Otherwise an entry is reused as it is when this run wrote or hashed it
+/// and its length and modified time are unchanged since; any other entry is hashed, and reused
+/// when it matches. Else the source is copied through [`copy_checked`] to a temporary name in the
+/// entry's folder (unlocked) and renamed into place while its handle is still open, replacing the
+/// entry; the stamp is the handle's, and the copy isn't read-only. A rename that fails while an
+/// entry that hashes right is there (another export of the same file won the race) answers that
+/// entry. The path is in use for the rest of the run.
 pub fn materialize(
     src: &Path,
     workspace: &Path,
@@ -323,41 +330,66 @@ pub fn materialize(
     name: &str,
 ) -> Result<PathBuf, Failure> {
     let dest = export_path(root, sha256, name).map_err(Failure::Other)?;
-    if compare_key(root).starts_with(&compare_key(workspace)) {
-        return Err(Failure::Other(invalid(
-            "the exports folder is inside the workspace",
-        )));
+    let in_workspace = || Failure::Other(invalid("the exports folder is inside the workspace"));
+    let workspace_key = compare_key(workspace);
+    if compare_key(root).starts_with(&workspace_key) {
+        return Err(in_workspace());
+    }
+    // In use from here, so `evict` leaves its folder.
+    cache().handed.insert(dest.clone());
+    let folder = dest.parent().unwrap_or(root);
+    std::fs::create_dir_all(folder).map_err(Failure::Other)?;
+    let planted = std::fs::symlink_metadata(folder).map_or(true, |m| reparse(&m));
+    if planted || compare_key(folder).starts_with(&workspace_key) {
+        return Err(in_workspace());
     }
     let started = Instant::now();
+    let shared = lil_platform::fs::links(&dest).is_ok_and(|n| n > 1);
+    if shared {
+        // Only this name goes: the file's other names (a sealed file's) are left as they are.
+        let _ = std::fs::remove_file(&dest);
+    }
     let known = {
-        let mut cache = cache();
-        cache.handed.insert(dest.clone());
         let now = stamp_of(&dest);
-        cache.stamps.get(&dest).copied().filter(|s| now == Some(*s))
+        cache()
+            .stamps
+            .get(&dest)
+            .copied()
+            .filter(|s| now == Some(*s))
     };
-    let (bytes, reused) = if let Some((len, _)) = known {
+    let (bytes, reused) = if let Some((len, _)) = known.filter(|_| !shared) {
         (len, true)
     } else if let Some(stamp) = hashed_entry(&dest, sha256) {
         cache().stamps.insert(dest.clone(), stamp);
         (stamp.0, true)
     } else {
-        let folder = dest.parent().unwrap_or(root);
-        std::fs::create_dir_all(folder).map_err(Failure::Other)?;
         let tmp = folder.join(format!(
             ".{name}.{}{TMP_SUFFIX}",
             SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
-        let len = copy_checked(src, &tmp, sha256)?;
-        let mut cache = cache();
-        if let Err(e) = std::fs::rename(&tmp, &dest) {
-            drop(cache);
+        let (out, len) = copy_checked(src, &tmp, sha256)?;
+        // Renamed while its handle is open (no other program can write to it), and stamped from
+        // that handle.
+        let placed = (|| {
+            let mut cache = cache();
+            std::fs::rename(&tmp, &dest)?;
+            let meta = out.metadata()?;
+            cache
+                .stamps
+                .insert(dest.clone(), (meta.len(), meta.modified()?));
+            io::Result::Ok(())
+        })();
+        drop(out);
+        if let Err(e) = placed {
             let _ = std::fs::remove_file(&tmp);
-            return Err(Failure::Other(e));
+            let Some(stamp) = hashed_entry(&dest, sha256) else {
+                return Err(Failure::Other(e));
+            };
+            cache().stamps.insert(dest.clone(), stamp);
+            (stamp.0, true)
+        } else {
+            (len, false)
         }
-        if let Some(stamp) = stamp_of(&dest) {
-            cache.stamps.insert(dest.clone(), stamp);
-        }
-        (len, false)
     };
     log_event(
         "export_made",
@@ -366,9 +398,13 @@ pub fn materialize(
     Ok(dest)
 }
 
-/// The stamp of the entry `dest` when it is a regular file whose bytes hash to `sha256`.
+/// The stamp of the entry `dest` when it is a regular file with one name whose bytes hash to
+/// `sha256`.
 fn hashed_entry(dest: &Path, sha256: &str) -> Option<Stamp> {
     stamp_of(dest)?;
+    if lil_platform::fs::links(dest).ok()? != 1 {
+        return None;
+    }
     let mut file = open_checked(dest).ok()?;
     let meta = file.metadata().ok()?;
     let stamp = (meta.len(), meta.modified().ok()?);
@@ -419,12 +455,16 @@ fn hash_through(
 }
 
 /// Copies `src` into the new file `tmp` through one handle of `src` ([`open_checked`]), hashing
-/// as it goes. Bytes that don't hash to `sha256` are `Changed`; on any failure `tmp` is removed.
-fn copy_checked(src: &Path, tmp: &Path, sha256: &str) -> Result<u64, Failure> {
+/// as it goes, and gives `tmp`'s handle, still open (no other program may write to it while it
+/// is, [`SHARE_READ_DELETE`]), and the length. Bytes that don't hash to `sha256` are `Changed`; on
+/// any failure `tmp` is removed.
+fn copy_checked(src: &Path, tmp: &Path, sha256: &str) -> Result<(File, u64), Failure> {
+    use std::os::windows::fs::OpenOptionsExt;
     let mut file = open_checked(src)?;
     let mut out = File::options()
         .write(true)
         .create_new(true)
+        .share_mode(SHARE_READ_DELETE)
         .open(tmp)
         .map_err(Failure::Other)?;
     #[cfg(test)]
@@ -437,23 +477,25 @@ fn copy_checked(src: &Path, tmp: &Path, sha256: &str) -> Result<u64, Failure> {
         }
         Ok(())
     });
-    drop(out);
     let failure = match streamed {
-        Ok((hash, len)) if hash == sha256 => return Ok(len),
+        Ok((hash, len)) if hash == sha256 => return Ok((out, len)),
         Ok(_) => Failure::Why(WhyNot::Changed),
         Err(e) => Failure::Other(e),
     };
+    drop(out);
     let _ = std::fs::remove_file(tmp);
     Err(failure)
 }
 
-/// The whole file, read once through [`open_checked`]; bytes that don't hash to `sha256` are
-/// `Changed`.
-fn read_checked(src: &Path, sha256: &str) -> Result<Vec<u8>, Failure> {
+/// The whole file, read once through [`open_checked`] and hashed; its bytes when `keep` (else
+/// none kept). Bytes that don't hash to `sha256` are `Changed`.
+fn read_checked(src: &Path, sha256: &str, keep: bool) -> Result<Vec<u8>, Failure> {
     let mut file = open_checked(src)?;
     let mut bytes = Vec::new();
     let (hash, _) = hash_through(&mut file, |piece| {
-        bytes.extend_from_slice(piece);
+        if keep {
+            bytes.extend_from_slice(piece);
+        }
         Ok(())
     })
     .map_err(Failure::Other)?;
@@ -657,8 +699,9 @@ impl Failure {
 }
 
 /// Prepares `job` (off the GUI thread): the exports folder (made when it isn't there), the
-/// source's place and attributes, its length, the exact bytes when offered (read once and hashed;
-/// never for a file over 64 MiB, which is offered as a file), and the copy at once when [`eager`].
+/// source's place and attributes, its length, its hash (every file up to 64 MiB; the exact bytes
+/// are kept when offered, never for a file over 64 MiB, which is offered as a file), and the copy
+/// at once when [`eager`] (which hashes it).
 pub fn prepare(job: &Job) -> Result<Prepared, Failure> {
     if job.exports.is_empty() || std::fs::create_dir_all(&job.exports).is_err() {
         return Err(Failure::Why(WhyNot::NoFolder));
@@ -684,10 +727,13 @@ pub fn prepare(job: &Job) -> Result<Prepared, Failure> {
     let eager = eager(len);
     let mut offers = offers(&job.media_kind, &name);
     offers.png &= !eager;
-    let png = if offers.png {
-        Some(read_checked(&src, &job.sha256)?)
-    } else {
+    // Every file up to 64 MiB is hashed now, so a changed one is refused at Copy; a larger one is
+    // hashed by its copy, below.
+    let png = if eager {
         None
+    } else {
+        let bytes = read_checked(&src, &job.sha256, offers.png)?;
+        offers.png.then_some(bytes)
     };
     let workspace = PathBuf::from(&job.root);
     if eager {
@@ -1355,11 +1401,26 @@ mod tests {
             why(prepare(&job(ws.path(), exports.path(), "a.png", &wrong))),
             WhyNot::Changed
         );
-        // The lazy copy, when a program asks for the file.
-        let (ws, _src) = workspace("a.glb", b"glTF edited since");
-        let p = prepare(&job(ws.path(), exports.path(), "a.glb", &wrong)).unwrap();
+        // Any other kind up to 64 MiB, hashed at prepare too (a JPEG, a text file).
+        for name in ["a.jpg", "notes.txt"] {
+            let (ws, _src) = workspace(name, b"edited since");
+            assert_eq!(
+                why(prepare(&job(ws.path(), exports.path(), name, &wrong))),
+                WhyNot::Changed,
+                "{name}"
+            );
+        }
+        // The lazy copy, when a program asks for the file: still the last word.
+        let bytes = b"glTF as signed off";
+        let (ws, src) = workspace("a.glb", bytes);
+        let p = prepare(&job(ws.path(), exports.path(), "a.glb", &sha_of(bytes))).unwrap();
+        std::fs::write(&src, b"glTF edited since").unwrap();
         assert_eq!(why(export(&p.token)), WhyNot::Changed);
         assert_eq!(export_file(&p.token), "");
+        assert_eq!(
+            tree(&exports.path().join(sha_of(bytes))),
+            Vec::<String>::new()
+        );
         // The eager copy of a file over 64 MiB.
         let (ws, src) = workspace("big.glb", b"");
         std::fs::File::options()
@@ -1376,6 +1437,176 @@ mod tests {
             tree(&exports.path().join(&wrong)),
             Vec::<String>::new(),
             "nothing is left"
+        );
+    }
+
+    #[test] // spec: APP-070
+    fn materialize_checks_the_handle_it_copies_through() {
+        let bytes = b"offline";
+        let (ws, src) = workspace("a.png", bytes);
+        let exports = tempfile::tempdir().unwrap();
+        // Gone offline after every earlier check: the handle's attributes refuse it.
+        set_attributes(&src, 0x1000 | 0x80);
+        let r = materialize(&src, ws.path(), exports.path(), &sha_of(bytes), "a.png");
+        set_attributes(&src, 0x80);
+        assert_eq!(why(r), WhyNot::Cloud);
+        assert_eq!(
+            tree(&exports.path().join(sha_of(bytes))),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test] // spec: APP-070
+    fn the_temporary_file_can_t_be_written_by_another_program() {
+        let bytes = vec![5u8; 3 * 1024 * 1024];
+        let sha = sha_of(&bytes);
+        let (ws, src) = workspace("held.png", &bytes);
+        let exports = tempfile::tempdir().unwrap();
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        *PAUSE.lock().unwrap() = Some(Pause {
+            name: "held.png".into(),
+            reached: reached_tx,
+            go: go_rx,
+        });
+        let (wsp, root, sha2) = (
+            ws.path().to_path_buf(),
+            exports.path().to_path_buf(),
+            sha.clone(),
+        );
+        let s2 = src.clone();
+        let copy = std::thread::spawn(move || materialize(&s2, &wsp, &root, &sha2, "held.png"));
+        let tmp = reached
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the copy began");
+        let other = std::fs::OpenOptions::new().write(true).open(&tmp);
+        go.send(()).unwrap();
+        let made = copy.join().unwrap().unwrap();
+        assert_eq!(
+            other.map(|_| ()).map_err(|e| e.raw_os_error()),
+            Err(Some(32)),
+            "another handle can't write it"
+        );
+        assert_eq!(std::fs::read(&made).unwrap(), bytes);
+        // The stamp recorded is the handle's: held now with no sharing (so it can't be opened to
+        // be hashed), the entry is still known unchanged and reused.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&made)
+            .unwrap();
+        let again = materialize(&src, ws.path(), exports.path(), &sha, "held.png");
+        drop(lock);
+        assert_eq!(again.unwrap(), made);
+    }
+
+    #[test] // spec: APP-070
+    fn a_planted_link_never_makes_the_export_the_workspace_s_file() {
+        let bytes = b"sealed bytes";
+        let sha = sha_of(bytes);
+        let (ws, src) = workspace("a.png", bytes);
+        let version = src.parent().unwrap().to_path_buf();
+        let refused = |r: Result<PathBuf, Failure>| other_kind(r) == io::ErrorKind::InvalidInput;
+        // The entry folder a junction to the version's folder: the entry would be the sealed file.
+        let one = tempfile::tempdir().unwrap();
+        lil_platform::fs::create_junction(&one.path().join(&sha), &version).unwrap();
+        assert!(refused(materialize(
+            &src,
+            ws.path(),
+            one.path(),
+            &sha,
+            "a.png"
+        )));
+        // A junction to an empty folder in the workspace: nothing is written there.
+        let two = tempfile::tempdir().unwrap();
+        let cache = ws.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        lil_platform::fs::create_junction(&two.path().join(&sha), &cache).unwrap();
+        assert!(refused(materialize(
+            &src,
+            ws.path(),
+            two.path(),
+            &sha,
+            "a.png"
+        )));
+        assert_eq!(tree(&cache), Vec::<String>::new());
+        // A junction anywhere else: refused as well, and nothing is written where it points.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let four = tempfile::tempdir().unwrap();
+        lil_platform::fs::create_junction(&four.path().join(&sha), elsewhere.path()).unwrap();
+        assert!(refused(materialize(
+            &src,
+            ws.path(),
+            four.path(),
+            &sha,
+            "a.png"
+        )));
+        assert_eq!(tree(elsewhere.path()), Vec::<String>::new());
+        // A hard link to the (read-only) sealed file planted as the entry: never reused; its
+        // name is removed and the entry written fresh, with one name.
+        lil_platform::fs::set_readonly(&src, true).unwrap();
+        let three = tempfile::tempdir().unwrap();
+        let entry = three.path().join(&sha).join("a.png");
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        std::fs::hard_link(&src, &entry).unwrap();
+        assert_eq!(lil_platform::fs::links(&src).unwrap(), 2);
+        let made = materialize(&src, ws.path(), three.path(), &sha, "a.png").unwrap();
+        assert_eq!(made, entry);
+        assert_eq!(
+            lil_platform::fs::links(&entry).unwrap(),
+            1,
+            "the entry has one name"
+        );
+        assert_eq!(
+            lil_platform::fs::links(&src).unwrap(),
+            1,
+            "the sealed file is down to one"
+        );
+        assert_eq!(std::fs::read(&src).unwrap(), bytes);
+        assert!(readonly(&src), "the sealed file keeps its mark");
+        assert!(!readonly(&entry));
+        lil_platform::fs::set_readonly(&src, false).unwrap();
+    }
+
+    #[test] // spec: APP-070
+    fn a_lost_race_answers_the_good_entry() {
+        let bytes = vec![9u8; 3 * 1024 * 1024];
+        let sha = sha_of(&bytes);
+        let (ws, src) = workspace("race.png", &bytes);
+        let exports = tempfile::tempdir().unwrap();
+        let (reached_tx, reached) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel();
+        *PAUSE.lock().unwrap() = Some(Pause {
+            name: "race.png".into(),
+            reached: reached_tx,
+            go: go_rx,
+        });
+        let (s2, wsp, root, sha2) = (
+            src.clone(),
+            ws.path().to_path_buf(),
+            exports.path().to_path_buf(),
+            sha.clone(),
+        );
+        let first = std::thread::spawn(move || materialize(&s2, &wsp, &root, &sha2, "race.png"));
+        reached
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first copy began");
+        // The second export of the same hash finishes first, and a program reads its entry with
+        // no delete sharing, so the first one's rename fails.
+        let made = materialize(&src, ws.path(), exports.path(), &sha, "race.png").unwrap();
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1)
+            .open(&made)
+            .unwrap();
+        go.send(()).unwrap();
+        let answer = first.join().unwrap();
+        drop(reader);
+        assert_eq!(answer.unwrap(), made, "the good entry is the answer");
+        assert_eq!(
+            tree(&exports.path().join(&sha)),
+            ["race.png"],
+            "no temporary file is left"
         );
     }
 

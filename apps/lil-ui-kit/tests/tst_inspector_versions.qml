@@ -1629,6 +1629,27 @@ TestCase {
         Exports.dir = ""
     }
 
+    // "Copying…" is taken back only while the line still shows it: a message said meanwhile stays.
+    function test_copying_is_taken_back_only_while_it_shows() { // spec: APP-068
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const a = actions(panel)
+        let copyOut = null
+        for (let i = 0; i < a.data.length; ++i)
+            if (a.data[i] && typeof a.data[i].unsaid === "function")
+                copyOut = a.data[i]
+        verify(copyOut, "the area's CopyOut")
+        copyOut.said("Copying…", false)
+        compare(line(panel).text, "Copying…")
+        copyOut.unsaid("Copying…")
+        compare(line(panel).text, "", "taken back while it shows")
+        copyOut.said("Copying…", false)
+        a.say("Another message.", false)
+        copyOut.unsaid("Copying…")
+        compare(line(panel).text, "Another message.", "a message said meanwhile stays")
+    }
+
     function test_a11y() { // spec: APP-156
         const core = makeCore()
         const host = makePanel(core)

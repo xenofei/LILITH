@@ -515,6 +515,16 @@ pub fn link_count(file: &File) -> io::Result<u32> {
     Ok(standard.NumberOfLinks)
 }
 
+/// How many hard links (names) `path` has, through an attribute-only open (see
+/// `open_attributes`; a link at `path` is not followed), so it answers even while another program
+/// holds the file with no sharing.
+///
+/// # Errors
+/// `path` can't be opened for its attributes, or Windows can't say.
+pub fn links(path: &Path) -> io::Result<u32> {
+    link_count(&open_attributes(path)?)
+}
+
 /// Where an open file really is, once every link on the way has been followed
 /// (`GetFinalPathNameByHandleW`): `\\?\C:\…`, or `\\?\UNC\server\share\…` on a share.
 ///

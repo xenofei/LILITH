@@ -1417,6 +1417,26 @@ TestCase {
         Exports.dir = ""
     }
 
+    // "Copying…" is taken back only while the line still shows it: a message said meanwhile stays.
+    function test_copying_is_taken_back_only_while_it_shows() { // spec: APP-068
+        const core = makeCore()
+        const panel = makePanel(core)
+        loadPanel(core, panel, plain(2), true)
+        let copyOut = null
+        for (let i = 0; i < panel.data.length; ++i)
+            if (panel.data[i] && typeof panel.data[i].unsaid === "function")
+                copyOut = panel.data[i]
+        verify(copyOut, "the panel's CopyOut")
+        copyOut.said("Copying…", false)
+        compare(line(panel), "Copying…")
+        copyOut.unsaid("Copying…")
+        compare(line(panel), "", "taken back while it shows")
+        copyOut.said("Copying…", false)
+        panel.sources.message = "Another message."
+        copyOut.unsaid("Copying…")
+        compare(line(panel), "Another message.", "a message said meanwhile stays")
+    }
+
     // A mouse drag on a tile drags that tile's asset (selected alone first) and doesn't scroll the
     // grid; a click, Ctrl+click, Shift+click and a right click still do what they did.
     function test_a_mouse_drag_on_a_tile_drags_its_asset() { // spec: APP-070, APP-147

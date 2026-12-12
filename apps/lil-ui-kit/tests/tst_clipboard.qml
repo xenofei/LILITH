@@ -68,6 +68,18 @@ TestCase {
     }
 
     SignalSpy {
+        id: unsaidSpy
+        signalName: "unsaid"
+    }
+
+    Component {
+        id: unsaidSpyComponent
+        SignalSpy {
+            signalName: "unsaid"
+        }
+    }
+
+    SignalSpy {
         id: copiedSpy
         target: Clipboard
         signalName: "copied"
@@ -86,12 +98,14 @@ TestCase {
         Clipboard.runDrags = false
         Clipboard.testButtonDown = true
         saidSpy.clear()
+        unsaidSpy.clear()
         copiedSpy.clear()
         dragSpy.clear()
     }
 
     function cleanup() {
         saidSpy.target = null
+        unsaidSpy.target = null
         Exports.dir = ""
         Clipboard.testButtonDown = true
         Thumbs.core = null
@@ -109,14 +123,17 @@ TestCase {
     function makeCopyOut(core) {
         const c = createTemporaryObject(copyOutComponent, tc, {core: core})
         saidSpy.target = c
+        unsaidSpy.target = c
         return c
     }
 
-    // Another CopyOut on the same core (the other panel's), with a spy on what it says.
+    // Another CopyOut on the same core (the other panel's), with spies on what it says and takes
+    // back.
     function makeOther(core) {
         const c = createTemporaryObject(copyOutComponent, tc, {core: core})
         const spy = createTemporaryObject(spyComponent, tc, {target: c})
-        return {out: c, said: () => spy.signalArguments.map(a => a[0])}
+        const back = createTemporaryObject(unsaidSpyComponent, tc, {target: c})
+        return {out: c, said: () => spy.signalArguments.map(a => a[0]), unsaid: () => back.signalArguments.map(a => a[0])}
     }
 
     function sealedFile(id, inside) {
@@ -181,6 +198,11 @@ TestCase {
 
     function said() {
         return saidSpy.signalArguments.map(a => a[0])
+    }
+
+    // What the CopyOut took back off the line (only while the line still shows it).
+    function unsaid() {
+        return unsaidSpy.signalArguments.map(a => a[0])
     }
 
     // A whole Copy of `inside`, the render answered with `render` ("ready", "icon") when one is
@@ -273,6 +295,45 @@ TestCase {
         verify(Clipboard.serial === before + 1, "only the start's claim")
     }
 
+    // Ruling 4 of the re-review: every file up to 64 MiB is hashed at Copy and at the start of a
+    // drag, whatever its kind, so a hand-edited one is refused then and never "Copied.".
+    function test_a_hand_edited_file_of_any_kind_is_refused_at_copy_data() {
+        return [{tag: "jpeg", inside: "a.jpg", render: "ready"}, {tag: "text", inside: "notes.md", render: ""}]
+    }
+
+    function test_a_hand_edited_file_of_any_kind_is_refused_at_copy(data) { // spec: APP-070
+        const core = makeCore()
+        const out = makeCopyOut(core)
+        const file = seal("a1", data.inside)
+        const signedOff = hashOf("a1", data.inside)
+        verify(TestFiles.writeSized(file, 100), "edited by hand since")
+        const changed = Exports.whyNot("changed")
+        verify(changed !== "")
+        const before = Clipboard.formats()
+        const serial = Clipboard.serial
+        out.copy(item("a1"))
+        answerVersion(core, "a1", data.inside, signedOff)
+        if (data.render !== "") {
+            tryVerify(() => largeRequests(core).length > 0, 3000)
+            core.answerThumbs({[renderPath("a1", data.inside)]: {state: "ready", sha256: thumbSha, file: pngFile}})
+        }
+        tryVerify(() => !out.busy, 5000)
+        compare(said(), data.render !== "" ? ["Copying…", changed] : [changed])
+        compare(saidSpy.signalArguments[saidSpy.count - 1][1], true, "a warning")
+        compare(copiedSpy.count, 0, "nothing placed")
+        compare(Clipboard.formats(), before, "the clipboard is untouched")
+        verify(Clipboard.serial === serial + 1, "only the start's claim")
+
+        // The same at the start of a drag: no drag runs.
+        saidSpy.clear()
+        out.drag(item("a1"), "")
+        answerVersion(core, "a1", data.inside, signedOff)
+        tryVerify(() => !out.busy, 5000)
+        compare(said(), [changed])
+        compare(dragSpy.count, 0, "no drag")
+        compare(TestFiles.list(exportsDir + "/" + signedOff), [], "nothing left")
+    }
+
     // ---- the large render ---------------------------------------------------------------------
 
     function test_copy_waits_for_the_large_render() { // spec: APP-068, P4c-R35
@@ -346,6 +407,18 @@ TestCase {
         compare(Clipboard.lastDragActions(), 0)
         compare(said(), ["The file is ready. Drag it again."])
         compare(TestFiles.size(exported("big", "a.glb")), 65 * 1024 * 1024, "copied at once")
+
+        // The same eager drag with the button down: it runs, and ends saying nothing more.
+        saidSpy.clear()
+        dragSpy.clear()
+        Clipboard.testButtonDown = true
+        out.drag(item("big"), "")
+        answerVersion(core, "big", "a.glb")
+        tryVerify(() => !out.busy, 10000)
+        compare(dragSpy.count, 1)
+        compare(Clipboard.lastDragActions(), Qt.CopyAction, "the drag ran")
+        compare(said(), [], "a drag that ran says nothing")
+        Clipboard.testButtonDown = false
 
         // A small file with the button up: no drag, nothing said.
         saidSpy.clear()
@@ -522,8 +595,10 @@ TestCase {
         wait(200)
         verify(Clipboard.serial <= serial + 1, "nothing placed")
         compare(copiedSpy.count, 0)
-        compare(said(), ["Copying…", ""], "the line cleared, nothing said")
+        compare(said(), ["Copying…"], "nothing more said")
+        compare(unsaid(), ["Copying…"], "\"Copying…\" taken back")
         saidSpy.clear()
+        unsaidSpy.clear()
 
         // The connection lost while the version is read: the answer sets nothing either.
         core.workspace = {id: "ws1", path: root}
@@ -585,7 +660,8 @@ TestCase {
         wait(300)
         verify(holds().indexOf("/p/a2@") > 0, "still the newer one's")
         compare(copiedSpy.count, 1)
-        compare(said(), ["Copying…", ""], "its line cleared, nothing said")
+        compare(said(), ["Copying…"], "nothing more said")
+        compare(unsaid(), ["Copying…"], "its \"Copying…\" taken back")
     }
 
     function test_copy_reference_during_a_copy_s_wait_ends_the_copy() { // spec: APP-068
@@ -604,20 +680,24 @@ TestCase {
         compare(text(Clipboard.clipboardBytes("text/plain")), "lil://0123456789abcdef/p/a9")
         verify(said().indexOf("Copied.") < 0, "\"Copied.\" is never said")
         compare(copiedSpy.count, 0)
+        compare(unsaid(), ["Copying…"], "its \"Copying…\" taken back")
 
         // The same from this panel's own Copy reference.
         saidSpy.clear()
+        unsaidSpy.clear()
         Thumbs.forget(renderPath("a1", "a.jpg"))
         out.copy(item("a1"))
         answerVersion(core, "a1", "a.jpg")
         tryVerify(() => largeRequests(core).length === 2, 3000)
         compare(said(), ["Copying…"])
         out.copyReference(["lil://0123456789abcdef/p/a8"])
-        compare(said(), ["Copying…", "", "Copied the reference."])
+        compare(unsaid(), ["Copying…"])
+        compare(said(), ["Copying…", "Copied the reference."])
         compare(core.answerThumbs({[renderPath("a1", "a.jpg")]: {state: "ready", sha256: thumbSha, file: pngFile}}), 1)
         wait(300)
         compare(text(Clipboard.clipboardBytes("text/plain")), "lil://0123456789abcdef/p/a8")
-        compare(said(), ["Copying…", "", "Copied the reference."])
+        compare(said(), ["Copying…", "Copied the reference."])
+        compare(unsaid(), ["Copying…"])
     }
 
     function test_a_drag_during_a_copy_s_wait_ends_the_copy() { // spec: APP-068

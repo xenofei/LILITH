@@ -373,6 +373,11 @@ Column {
         id: copyOut
         core: area.panel.core
         onSaid: (words, warning) => area.say(words, warning)
+        // Taken back only while the line still shows it.
+        onUnsaid: words => {
+            if (area._line === words)
+                area.say("", false)
+        }
     }
 
     Component.onCompleted: refresh()

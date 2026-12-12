@@ -1679,6 +1679,11 @@ ScopeKeys {
         id: copyOut
         core: root.core
         onSaid: (words, warning) => root._say(words)
+        // Taken back only while the line still shows it.
+        onUnsaid: words => {
+            if (sourceList.message === words)
+                root._say("")
+        }
     }
 
     function _addToCollection(id) {

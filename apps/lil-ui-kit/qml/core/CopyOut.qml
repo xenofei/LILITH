@@ -1,7 +1,8 @@
 // CopyOut: Copy, drag-out and Copy reference of an asset's approved version (APP-068 to APP-070;
 // P4c-R19, P4c-R35; Appendix J "Clipboard and drag-out"). The browser and the Inspector each hold
 // one; it owns the whole sequence, so neither panel repeats it, and it shows nothing itself: what
-// it has to say comes out of `said(words, warning)`.
+// it has to say comes out of `said(words, warning)`, and `unsaid(words)` takes back words it said
+// earlier (the panel's line drops them only while it still shows them).
 //
 //   copy(item)              Copy: the sealed version's primary file on the clipboard.
 //   drag(item, dragImage)   drag-out of the same, with the file `dragImage` (the tile's own
@@ -28,9 +29,10 @@
 // replaces the one out from its start. Each start takes `Clipboard.serial` (a Copy or a drag by
 // `Clipboard.cancel()`, which also drops a request still decoding); a request whose serial is no
 // longer the latest is replaced, and its later answers set nothing and say nothing (a "Copying…"
-// it said is cleared). Every answer is also dropped when the workspace isn't the one the request
-// started in, or the connection was lost meanwhile. `busy` is true from the start to the last
-// answer. Values read out of a core answer or a row are copied before the next asynchronous step.
+// it said is taken back with `unsaid`, so a message another action said meanwhile stays). Every
+// answer is also dropped when the workspace isn't the one the request started in, or the
+// connection was lost meanwhile. `busy` is true from the start to the last answer. Values read
+// out of a core answer or a row are copied before the next asynchronous step.
 //
 // Copy reference needs no core call and works for an asset with nothing sealed: "Copied the
 // reference." or "Copied N references.".
@@ -46,6 +48,7 @@ QtObject {
     readonly property bool busy: _busy
 
     signal said(string words, bool warning)
+    signal unsaid(string words)
 
     property bool _busy: false
     property int _serial: 0
@@ -100,10 +103,12 @@ QtObject {
         _ticket = 0
         _renderPath = ""
         _job = null
-        const cleared = _copying && words === ""
+        const shown = _copying
         _copying = false
-        if (words !== "" || cleared)
+        if (words !== "")
             said(words, warning)
+        else if (shown)
+            unsaid("Copying…")
     }
 
     // `Clipboard`'s serial moved by this CopyOut: what it holds now is the latest.
