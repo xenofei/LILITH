@@ -1889,6 +1889,21 @@ TestCase {
         compare(panel.selection.refs, [target])
     }
 
+    function test_show_asset_before_the_panel_is_shown_shows_it_at_once() { // spec: APP-145, APP-019
+        const core = makeCore()
+        const all = plain(30)
+        const panel = makePanel(core, false)
+        const target = ref(all[7].asset_id) + "@1.0.0"
+        panel.showAsset(target, false)
+        compare(panel.selection.active, target, "the Inspector shows it at once, the unlisted way")
+        wait(100)
+        compare(core.calls.filter(c => c.name === "assets.query").length, 0, "nothing read before shown")
+        panel.shown = true
+        loadPanel(core, panel, all)
+        tryVerify(() => panel.grid.currentIndex === 7, 2000, "the grid selects it once the list is in")
+        compare(panel.selection.refs, [ref(all[7].asset_id)])
+    }
+
     function test_the_source_a_waiting_show_asset_waits_for_keeps_it_shown() { // spec: APP-145
         const core = makeCore({project: ""})
         const all = plain(30)

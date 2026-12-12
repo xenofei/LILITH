@@ -22,12 +22,18 @@
 //! from this PC: a UNC path or a network drive is refused unread, and so is a file whose final
 //! path, once opened, isn't on a local drive.
 //!
+//! A drive path, as the argument or as an `open/` target, is held to the same rule (LT-06): its
+//! volume must be local and, when the file can be opened, so must its final path and that path's
+//! volume ("LILITH opens files from this PC only."). A path inside a registered workspace's
+//! folder (`suite.toml`) is exempt, since a workspace may live on a network or mapped drive: the
+//! core's `ref.resolve` judges it. A `lil://` ref and a relative path get no check here.
+//!
 //! Text from a link, a `.lilref`, a target or a title reaches a card only through
 //! [`shown_outside`], which cuts what may be a deny token in every spelling a toast or a URL
 //! decoder produces; a token split by a visible mark or written in fullwidth digits still shows.
 
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use lil_parse::{LilUrl, parse_lil_url, strip_argument};
 use lil_platform::Env;
@@ -506,7 +512,119 @@ fn check_target(target: &str) -> Result<(), String> {
         return Err(not_a_link(target));
     }
     if is_unc_like(target) {
-        return Err("LILITH opens files from this PC only.".to_string());
+        return Err(NOT_LOCAL.to_string());
+    }
+    Ok(())
+}
+
+/// The refusal of a file target elsewhere than on this PC: a share, a mapped drive, or a link
+/// that leads to one (LT-06).
+const NOT_LOCAL: &str = "LILITH opens files from this PC only.";
+
+/// What the probes answered about a drive-path target (LT-06).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Probed {
+    /// The volume of the path (its nearest existing folder) is remote, or can't be told.
+    volume_remote: bool,
+    /// Where the file really is once opened (`lil_platform::fs::final_path`; `""` when Windows
+    /// can't say), or `None` when it doesn't exist or can't be opened.
+    final_path: Option<String>,
+    /// That final path's volume is remote, or can't be told.
+    final_remote: bool,
+}
+
+/// Whether the drive-path target `target` is off this PC (LT-06), from the registered
+/// workspaces' folders and what the probes answer, which are asked only when needed. A target
+/// inside a registered workspace's folder gets no check: the core's `ref.resolve` judges it, and
+/// nothing of it is read here (a workspace may live on a network or mapped drive). Any other is
+/// off this PC when its volume is remote, or when it exists and can be opened and its final path
+/// isn't a drive's of this PC or that path's volume is remote; a file that doesn't exist is
+/// judged by its volume alone.
+fn off_this_pc(target: &str, registered: &[PathBuf], probe: impl FnOnce() -> Probed) -> bool {
+    if registered
+        .iter()
+        .any(|folder| is_inside(target, &folder.to_string_lossy()))
+    {
+        return false;
+    }
+    let p = probe();
+    p.volume_remote
+        || p.final_path
+            .is_some_and(|really| !final_path_is_local(&really) || p.final_remote)
+}
+
+/// Whether the path `target` is the folder `folder` or inside it, judged on their text alone:
+/// `/` read as `\`, ASCII case ignored, a trailing separator ignored, at a component boundary. A
+/// target with a `.` or `..` component, or a `\\?\` or `\\.\` prefix, is never inside.
+fn is_inside(target: &str, folder: &str) -> bool {
+    let norm = |s: &str| {
+        s.replace('/', "\\")
+            .to_ascii_lowercase()
+            .trim_end_matches('\\')
+            .to_string()
+    };
+    let (t, f) = (norm(target), norm(folder));
+    if f.is_empty()
+        || t.starts_with(r"\\?\")
+        || t.starts_with(r"\\.\")
+        || t.split('\\').any(|c| c == "." || c == "..")
+    {
+        return false;
+    }
+    t == f
+        || t.strip_prefix(&f)
+            .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+/// The workspace folders this channel's `suite.toml` registers (`default_workspace` and each
+/// `[[workspaces]]` path); none when the file can't be read or isn't TOML.
+fn registered_workspaces(env: &Env) -> Vec<PathBuf> {
+    std::fs::read_to_string(env.suite_toml_to_read())
+        .map(|text| lil_platform::guard::parse_registered_workspaces(&text))
+        .unwrap_or_default()
+}
+
+/// What the probes answer for `path`: its volume, and when that is local and the file can be
+/// opened, where it really is and that place's volume. A volume that can't be told counts as
+/// remote.
+fn probe(path: &Path) -> Probed {
+    let remote = |p: &Path| lil_platform::fs::volume_info(p).map_or(true, |v| v.remote);
+    if remote(path) {
+        return Probed {
+            volume_remote: true,
+            final_path: None,
+            final_remote: false,
+        };
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return Probed {
+            volume_remote: false,
+            final_path: None,
+            final_remote: false,
+        };
+    };
+    match lil_platform::fs::final_path(&file) {
+        Ok(really) => Probed {
+            volume_remote: false,
+            final_remote: remote(&really),
+            final_path: Some(really.to_string_lossy().into_owned()),
+        },
+        Err(_) => Probed {
+            volume_remote: false,
+            final_path: Some(String::new()),
+            final_remote: false,
+        },
+    }
+}
+
+/// A drive-path target held to the open rules and LT-06's check ([`off_this_pc`]); the
+/// registered workspaces are read only for such a target.
+fn check_drive_target(target: &str, env: &Env) -> Result<(), String> {
+    check_target(target)?;
+    if off_this_pc(target, &registered_workspaces(env), || {
+        probe(Path::new(target))
+    }) {
+        return Err(NOT_LOCAL.to_string());
     }
     Ok(())
 }
@@ -522,16 +640,21 @@ fn classify(arg: &str, env: &Env) -> Result<Opened, String> {
             Ok(LilUrl::Confirm(id)) => Ok(Opened::Confirm(id)),
             Ok(LilUrl::Deny { id, token }) => Ok(Opened::Deny { id, token }),
             Ok(LilUrl::Task(job)) => Ok(Opened::Task(job)),
+            // A drive path also gets LT-06's check; a ref or a relative path is the core's to
+            // resolve inside the workspace.
+            Ok(LilUrl::Open(target)) if is_drive_absolute(&target) => {
+                check_drive_target(&target, env).map(|()| Opened::Target(target))
+            }
             Ok(LilUrl::Open(target)) => check_target(&target).map(|()| Opened::Target(target)),
             Ok(LilUrl::Ref(r)) => Ok(Opened::Ref(r)),
             Err(_) => Err(not_a_link(arg)),
         };
     }
     if is_drive_absolute(arg) {
-        return check_target(arg).map(|()| Opened::Target(arg.to_string()));
+        return check_drive_target(arg, env).map(|()| Opened::Target(arg.to_string()));
     }
     if is_unc_like(arg) {
-        return Err("LILITH opens files from this PC only.".to_string());
+        return Err(NOT_LOCAL.to_string());
     }
     Err(not_a_link(arg))
 }
@@ -1265,6 +1388,155 @@ mod tests {
         ] {
             assert!(!final_path_is_local(not), "{not}");
         }
+    }
+
+    /// What the probes answer for a file of this PC.
+    fn local() -> Probed {
+        Probed {
+            volume_remote: false,
+            final_path: Some(r"\\?\C:\art\crane.png".into()),
+            final_remote: false,
+        }
+    }
+
+    #[test] // spec: APP-020, APP-021
+    fn an_open_target_on_a_mapped_drive_is_refused() {
+        let none: &[PathBuf] = &[];
+        // A mapped drive's volume is remote: refused before the file is opened, whether it
+        // exists or not.
+        let mapped = || Probed {
+            volume_remote: true,
+            final_path: None,
+            final_remote: false,
+        };
+        assert!(off_this_pc(r"Z:\art\crane.png", none, mapped));
+        // A local folder whose link leads to a mapped drive: the opened file's final path names
+        // that drive's letter, and its volume is remote.
+        let behind = || Probed {
+            volume_remote: false,
+            final_path: Some(r"\\?\Z:\art\crane.png".into()),
+            final_remote: true,
+        };
+        assert!(off_this_pc(r"C:\link\crane.png", none, behind));
+        // A file of this PC, and one that doesn't exist on a local volume (its volume alone).
+        assert!(!off_this_pc(r"C:\art\crane.png", none, local));
+        let missing = || Probed {
+            volume_remote: false,
+            final_path: None,
+            final_remote: false,
+        };
+        assert!(!off_this_pc(r"C:\art\gone.png", none, missing));
+        // The words are the open rules' own.
+        assert_eq!(NOT_LOCAL, "LILITH opens files from this PC only.");
+        // Through plan_args, a drive path of this PC passes, as a command line's argument and
+        // as an open/ target.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("crane.png");
+        std::fs::write(&file, b"png").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        assert_eq!(
+            plan(&format!("\"{path}\"")).opened,
+            Some(Opened::Target(path.clone()))
+        );
+        assert_eq!(plan(&b64(&path)).opened, Some(Opened::Target(path)));
+    }
+
+    #[test] // spec: APP-020, APP-021
+    fn an_open_target_on_a_network_path_is_refused() {
+        let none: &[PathBuf] = &[];
+        // A share, as the command line's argument and as an open/ target: refused unread.
+        for p in [
+            plan(r"\\host\share\x.png"),
+            plan(&b64(r"\\host\share\x.png")),
+        ] {
+            assert_eq!(p.opened, None);
+            assert_eq!(p.link_refused.as_deref(), Some(NOT_LOCAL));
+        }
+        // A drive path whose final path is a share (a folder link to it).
+        let share = || Probed {
+            volume_remote: false,
+            final_path: Some(r"\\?\UNC\host\share\x.png".into()),
+            final_remote: true,
+        };
+        assert!(off_this_pc(r"C:\link\x.png", none, share));
+        // A final path that isn't a drive's, whatever its volume says.
+        let odd = || Probed {
+            volume_remote: false,
+            final_path: Some(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\x.png".into()),
+            final_remote: false,
+        };
+        assert!(off_this_pc(r"C:\link\x.png", none, odd));
+        // A ref and a relative path are the core's to resolve: no check.
+        let r = "lil://0123456789abcdef/sketchbook/chr_paper_crane@1.0.0".to_string();
+        assert_eq!(plan(&b64(&r)).opened, Some(Opened::Target(r)));
+        assert_eq!(
+            plan(&b64("projects/x.png")).opened,
+            Some(Opened::Target("projects/x.png".into()))
+        );
+    }
+
+    #[test] // spec: APP-020, APP-021
+    fn a_target_in_a_registered_workspace_is_the_core_s_to_judge() {
+        let registered = [PathBuf::from(r"Z:\ws"), PathBuf::from(r"Y:\other\")];
+        let unprobed = || -> Probed { panic!("a target inside a workspace is never probed") };
+        let remote = || Probed {
+            volume_remote: true,
+            final_path: None,
+            final_remote: false,
+        };
+        // Inside a registered workspace on a remote volume: no check at all.
+        for inside in [
+            r"Z:\ws\projects\sketchbook\a.png",
+            r"z:/WS/projects/a.png",
+            r"Z:\ws",
+            r"Z:\ws\",
+            r"Y:\other\a.png",
+            r"Y:\other",
+        ] {
+            assert!(!off_this_pc(inside, &registered, unprobed), "{inside}");
+        }
+        // The same paths with `.` or `..` in them, a sibling with the same prefix, and a
+        // `\\?\` or `\\.\` spelling are checked, and refused on a remote volume.
+        for outside in [
+            r"Z:\ws\..\elsewhere\a.png",
+            r"Z:\ws\.\a.png",
+            r"Z:\ws\projects\..\..\a.png",
+            r"Z:\ws2\a.png",
+            r"Z:\w",
+            r"\\?\Z:\ws\a.png",
+            r"\\.\Z:\ws\a.png",
+        ] {
+            assert!(off_this_pc(outside, &registered, remote), "{outside}");
+        }
+        // A remote path with no workspace registered is refused; a local one is untouched.
+        assert!(off_this_pc(r"Z:\ws\a.png", &[], remote));
+        assert!(!off_this_pc(r"C:\art\crane.png", &registered, local));
+    }
+
+    #[test] // spec: APP-020, APP-021
+    fn the_registered_workspaces_come_from_suite_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            roaming: dir.path().join("roaming"),
+            local: dir.path().join("local"),
+            user_profile: dir.path().join("profile"),
+        };
+        let env = Env::with_roots(Channel::Dev, roots, "S-1-5-21-1-2-3-1001".to_string());
+        // No file, and a file that isn't TOML: nothing is registered.
+        assert_eq!(registered_workspaces(&env), Vec::<PathBuf>::new());
+        let file = env.suite_toml();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "not [ toml").unwrap();
+        assert_eq!(registered_workspaces(&env), Vec::<PathBuf>::new());
+        std::fs::write(
+            &file,
+            "default_workspace = 'Z:\\ws'\n[[workspaces]]\npath = 'Y:\\other'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            registered_workspaces(&env),
+            [PathBuf::from(r"Z:\ws"), PathBuf::from(r"Y:\other")]
+        );
     }
 
     #[test] // spec: APP-021

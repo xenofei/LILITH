@@ -1,9 +1,11 @@
 // The Asset browser's toolbar (APP-157): the search field, the sort, the thumbnail size (a slider
-// over Theme.tileSizes, APP-038) and the view keys as a hint (G grid, E loupe, C compare, N survey;
-// APP-143; on the Inbox, `inboxKeys`, its own: P keep, X dismiss). The active filters' chips are FilterChips, under it.
+// over Theme.tileSizes, APP-038), the view keys as a hint (G grid, E loupe, C compare, N survey;
+// APP-143; on the Inbox, `inboxKeys`, its own: P keep, X dismiss) and "Open from LILITH…" (APP-010,
+// Appendix J). The active filters' chips are FilterChips, under it.
 //
 // It holds no state of the panel's: the panel gives it `tilePx` and `sortIndex`, and it says what
-// the user asked for (`searchEdited(text)` as typed, `sortChosen(sort)`, `tileSizeChosen(px)`).
+// the user asked for (`searchEdited(text)` as typed, `sortChosen(sort)`, `tileSizeChosen(px)`,
+// `openFromLilith()`).
 // The panel may turn the search or the sort off (`searchOff`, `sortOff`: why, "" while on; the
 // Inbox has neither): the control is disabled, and its accessible description and a tooltip say
 // why.
@@ -38,10 +40,12 @@ Rectangle {
     readonly property alias sortTip: sortTip
     readonly property alias sizeSlider: sizeSlider
     readonly property alias viewKeyHint: viewKeyHint
+    readonly property alias openButton: openButton
 
     signal searchEdited(string text)
     signal sortChosen(var sort)
     signal tileSizeChosen(int px)
+    signal openFromLilith()
 
     implicitHeight: column.implicitHeight + 2 * Theme.spacing
     color: Theme.surface
@@ -69,7 +73,8 @@ Rectangle {
                 LTextField {
                     id: search
                     objectName: "searchField"
-                    width: Math.max(140, Math.min(320, column.width - sortBox.width - sizeRow.width - viewKeyHint.width - 3 * Theme.spacing))
+                    width: Math.max(140, Math.min(320, column.width - sortBox.width - sizeRow.width - viewKeyHint.width
+                                                      - openButton.width - 4 * Theme.spacing))
                     label: "Search assets"
                     placeholderText: "Search"
                     enabled: root.searchOff === ""
@@ -153,6 +158,15 @@ Rectangle {
                 Accessible.role: Accessible.StaticText
                 Accessible.name: root.inboxKeys ? "Inbox keys: P keep, X dismiss"
                                                 : "View keys: G grid, E loupe, C compare, N survey"
+            }
+
+            LButton {
+                id: openButton
+                objectName: "openFromLilithButton"
+                anchors.verticalCenter: parent.verticalCenter
+                text: "Open from LILITH…"
+                Accessible.description: "Finds an asset, a version or a take, or a loose file, and opens it"
+                onClicked: root.openFromLilith()
             }
         }
     }

@@ -32,7 +32,7 @@
            behind it: a job finishes, the line shows, and the time stays. The app back in front: the
            time moves.
        (e) a real second launch, with Home closed: it hands over and exits 0, Home opens, and the
-           Opened card shows the target; a refused link says so there.
+           Inspector's open note shows the target; a refused link says so in Home's Opened card.
   Each step that expects lines prints the count, each line as the app's UI tree names it, the kept
   time, each job's end time and which jobs the core's `since` still lists at that time. A time check
   only passes beside the line count it depends on. When the lines are missing, the check is instead
@@ -769,8 +769,8 @@ try {
     Assert-InStretch
     $second = Start-Process -FilePath $image -ArgumentList @('--intent', 'edit', "lil-$channel`:open/$b64") -WorkingDirectory $root -PassThru
     Check ($second.WaitForExit(30000) -and $second.ExitCode -eq 0) '(e) the second launch hands over and exits 0'
-    [void](Wait-For { Find-Named $target } 15 'the Opened card''s target')
-    Pass '(e) the Opened card shows the target'
+    [void](Wait-For { Find-Named $target } 15 'the open note''s target')
+    Pass '(e) the Inspector''s open note shows the target'
     Check ($null -ne (Find-Named 'Close Home')) '(e) the launch opened Home'
     Assert-InStretch
     $refused = Start-Process -FilePath $image -ArgumentList @('--no-activate', 'lil-test-nope:open/x') -WorkingDirectory $root -PassThru

@@ -59,7 +59,8 @@
 // model says changed. Open requests reach it
 // through the shell's `openPanelOn` (`content[method](arg, focus)`):
 //   showAsset(ref, focus)     one of three ways. Before the list has loaded it waits for it
-//                             (with no source yet, the Inspector shows it meanwhile); the
+//                             (with no source yet, or before the panel has been shown, the
+//                             Inspector shows it the unlisted way meanwhile); the
 //                             keyboard is taken at the call, never when the list comes in. A
 //                             waiting call ends as a search does (below), except that a source
 //                             appearing where there was none is what it waits for.
@@ -126,6 +127,9 @@
 // isn't ready or the source changes. A right click on the Inbox changes nothing (no menu, no
 // selection). Every other key stays inert there.
 //
+// The toolbar's "Open from LILITH…" opens the shared dialog (OpenFromLilithDialog, made the first
+// time); what it gives goes to the shell's openTarget, with the focus.
+//
 // What the shell passes (DockedPanel, ShellWindow.createDock) is declared with a literal default or
 // none, never a binding, and only `core` and `title` are required (setSource's initial properties).
 import QtQuick
@@ -176,6 +180,8 @@ ScopeKeys {
     readonly property Item inboxBar: inboxBarLoader.item
     readonly property Item watchLine: inboxBar ? inboxBar.watchLine : null
     readonly property var keepDialog: _keepDialog
+    // "Open from LILITH" (the toolbar's button), once made (null before).
+    readonly property var openDialog: _openDialog
     // A dismiss is out (its calls go one at a time).
     readonly property bool dismissing: _dismissOut
 
@@ -295,8 +301,10 @@ ScopeKeys {
             grid.forceActiveFocus()
         if (source === "" || !assets.loaded || assets.source !== source) {
             _pendingShow = asked
-            // With no source yet, the Inspector shows it while it waits.
-            if (source === "")
+            // With no source yet, or before the panel has ever been shown (its reads wait for
+            // that), the Inspector shows it the unlisted way at once; the grid still selects it
+            // when the list loads. A shown panel's list is on its way: the call waits for it.
+            if (source === "" || !shown)
                 _showActive(asked)
             return
         }
@@ -1453,6 +1461,30 @@ ScopeKeys {
         }
     }
 
+    // ---- "Open from LILITH" (APP-010) ----
+
+    // The dialog, made at first use, over the window the panel is in now; what it gives is opened
+    // by the shell.
+    property var _openDialog: null
+    function openFromLilith() {
+        if (!_openDialog)
+            _openDialog = openDialogComponent.createObject(root, {parent: root.Window.contentItem})
+        _openDialog.parent = root.Window.contentItem
+        _openDialog.opener = toolbar.openButton
+        _openDialog.open()
+    }
+
+    Component {
+        id: openDialogComponent
+        OpenFromLilithDialog {
+            core: root.core
+            onChosen: refOrPath => {
+                if (root.shell)
+                    root.shell.openTarget({target: refOrPath, intent: "open", focus: true})
+            }
+        }
+    }
+
     // ---- Dismiss ----
 
     property bool _dismissOut: false
@@ -1845,6 +1877,7 @@ ScopeKeys {
         inboxKeys: root.source === "inbox"
         sortOff: root.source === "inbox" ? "The Inbox can't be sorted." : ""
         onSearchEdited: searchWait.restart()
+        onOpenFromLilith: root.openFromLilith()
         onSortChosen: sort => {
             grid.startFresh()
             // By value: the signal hands over a copy of the toolbar's sort (a map, keys in any order).

@@ -890,9 +890,27 @@ FocusScope {
 
     // ---- views --------------------------------------------------------------------------------
 
+    // The open note (Task 20): how the last open request came out (OpenNote's shape, built by
+    // ShellWindow.openTarget), or null. It sits at the top in every mode, above what is shown, and
+    // takes no keyboard focus; the shell, not the note, acts on the request's `focus`.
+    property var opened: null
+    function showOpened(note, focus) {
+        opened = note && typeof note === "object" ? note : null
+    }
+    readonly property real _openNoteSpace: openNote.visible ? openNote.y + openNote.height : 0
+    OpenNote {
+        id: openNote
+        x: Theme.spacing
+        y: Theme.spacing / 2
+        width: Math.max(0, root.width - 2 * Theme.spacing)
+        panel: root
+        onFocusLeft: root._focusView()
+    }
+
     Loader {
         id: assetLoader
         anchors.fill: parent
+        anchors.topMargin: root._openNoteSpace
         active: root.shown && root._assetMade
         visible: root._mode === "asset"
         sourceComponent: assetComponent
@@ -901,6 +919,7 @@ FocusScope {
     Loader {
         id: severalLoader
         anchors.fill: parent
+        anchors.topMargin: root._openNoteSpace
         active: root.shown && root._severalMade
         visible: root._mode === "several"
         sourceComponent: severalComponent
@@ -909,6 +928,7 @@ FocusScope {
     Loader {
         id: inboxLoader
         anchors.fill: parent
+        anchors.topMargin: root._openNoteSpace
         active: root.shown && root._inboxMade
         visible: root._mode === "inbox"
         sourceComponent: inboxComponent
@@ -939,7 +959,7 @@ FocusScope {
         objectName: "nothingSelected"
         visible: root._mode === "none"
         x: Theme.spacing
-        y: Theme.spacing
+        y: Theme.spacing + root._openNoteSpace
         width: Math.max(0, root.width - 2 * Theme.spacing)
         text: "Nothing is selected."
         textFormat: Text.PlainText

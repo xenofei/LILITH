@@ -1,6 +1,7 @@
 // Home (minimal; APP-111, APP-016, P4a-R16, P4a-R21, P4a-R41): the Opened card, "While you were
 // away", the workspace and its projects, the assets by status (each a link to the Asset browser on
-// that status), the open jobs and the recent assets.
+// that status), the open jobs and the recent assets, with "Open from LILITH…" above them (APP-010:
+// the shared dialog, made at first use; what it gives goes to `shell.openTarget`).
 //
 // Reads. There are four kinds, each with at most one read out, so a slow one holds up no other: the
 // jobs, the confirmations, the cards (`projects.list` and `assets.query`) and the counts
@@ -85,6 +86,9 @@ Rectangle {
     readonly property alias statusCounts: statusCounts
     readonly property alias openJobs: openJobs
     readonly property alias recentAssets: recentAssets
+    readonly property alias openFromLilithButton: openFromLilithButton
+    // "Open from LILITH", once made (null before).
+    readonly property var openDialog: _openDialog
     readonly property alias scroller: scroller
     readonly property alias scrollBar: scrollBar
     readonly property alias focusRing: focusRing
@@ -188,6 +192,27 @@ Rectangle {
 
     Accessible.role: Accessible.Pane
     Accessible.name: title
+
+    // "Open from LILITH": the dialog, made at first use, over the window Home is in now; what it
+    // gives is opened by the shell.
+    property var _openDialog: null
+    function openFromLilith() {
+        if (!_openDialog)
+            _openDialog = openDialogComponent.createObject(root, {parent: root.Window.contentItem})
+        _openDialog.parent = root.Window.contentItem
+        _openDialog.opener = openFromLilithButton
+        _openDialog.open()
+    }
+    Component {
+        id: openDialogComponent
+        OpenFromLilithDialog {
+            core: root.core
+            onChosen: refOrPath => {
+                if (root.shell)
+                    root.shell.openTarget({target: refOrPath, intent: "open", focus: true})
+            }
+        }
+    }
 
     // The core as it is now: a signal's handler can run before the bindings on it have moved.
     function connectedNow() {
@@ -992,6 +1017,21 @@ Rectangle {
                         id: openJobs
                         width: parent.width
                         panel: root
+                    }
+
+                    // "Open from LILITH…", at the top right of the recent assets.
+                    Item {
+                        width: parent.width
+                        height: openFromLilithButton.implicitHeight
+
+                        LButton {
+                            id: openFromLilithButton
+                            objectName: "homeOpenFromLilith"
+                            anchors.right: parent.right
+                            text: "Open from LILITH…"
+                            Accessible.description: "Finds an asset, a version or a take, or a loose file, and opens it"
+                            onClicked: root.openFromLilith()
+                        }
                     }
 
                     RecentAssets {

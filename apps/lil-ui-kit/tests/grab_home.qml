@@ -105,7 +105,9 @@ TestCase {
 
     function test_grab_home_away() { // spec: APP-111, P4a-R21
         grab("home-away.png", ws, "2026-10-30T12:00:00Z", fullScene, shell => {
-            shell.handleLaunchJson(JSON.stringify({kind: "target", target: "C:\\art\\crane.png", intent: "edit", focus: false, activate: false}))
+            // A refused link: what Home's Opened card shows since plan 4c (a target goes to the Inspector).
+            shell.handleLaunchJson(JSON.stringify({kind: "refused", message: "This link isn't one LILITH opens: lil-dev:open/@@@",
+                                                   focus: false, activate: false}))
         })
     }
 

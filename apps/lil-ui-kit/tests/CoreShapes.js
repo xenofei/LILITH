@@ -683,3 +683,104 @@ function inUse() {
     r.error.data = {by: "job"}
     return r
 }
+
+// --- Task 20: `ref.resolve` and the refusals of an open request ---
+
+// The codes `ref.resolve` refuses with that the list above lacks (lil_protocol::codes).
+codes["ref.hash_mismatch"] = ["data_conflict", "after_resolve"]
+codes["ref.redirect_broken"] = ["user_fixable", "after_resolve"]
+codes["ref.invalid"] = ["user_fixable", "after_resolve"]
+codes["workspace.required"] = ["user_fixable", "after_resolve"]
+
+// A refusal with its `data` (lil_protocol::outcome::ErrorBody's `data`).
+function refusalWith(code, message, data) {
+    const e = errorBody(code, message)
+    e.data = data
+    return {status: "error", error: e}
+}
+
+// `ref.resolve`'s answer (projects/resolve.rs Resolved; tools/ref_tools.rs): the fields given in
+// `fields`, `read_only` true only for `sealed`, `redirected_from` [] unless given. A field left
+// out is absent, as the core leaves it out.
+function resolved(kind, fields) {
+    return tool(Object.assign({kind: kind, read_only: kind === "sealed", redirected_from: []}, fields || {}))
+}
+
+// `ref.resolve {ref}` of a sealed ref (Resolver::resolve_ref): the ref at the end name with the
+// version's content hash, the project, asset and version, no `file`; `redirected_from` the names
+// before the end, the asked name first; `sha256_ok` true when the ref carried a hash.
+function resolvedSealedRef(ws, project, id, version, redirectedFrom, hashed) {
+    const f = {ref: "lil://" + ws + "/" + project + "/" + id + "@" + version + "#sha256=" + "c".repeat(64),
+               project: project, asset_id: id, version: version, redirected_from: redirectedFrom || []}
+    if (hashed)
+        f.sha256_ok = true
+    return resolved("sealed", f)
+}
+
+// `ref.resolve {path}` of a file in a sealed version folder (Resolver::resolve_path): `file` the
+// workspace-relative path, no redirect followed.
+function resolvedSealedPath(ws, project, id, version, file) {
+    return resolved("sealed", {ref: "lil://" + ws + "/" + project + "/" + id + "@" + version + "#sha256=" + "c".repeat(64),
+                               project: project, asset_id: id, version: version,
+                               file: "projects/" + project + "/assets/" + id + "/v" + version + "/" + file})
+}
+
+// `ref.resolve` of a take's file (a candidate ref, or its path): the candidate ref and `file`.
+function resolvedCandidate(ws, project, id, run, file) {
+    return resolved("candidate", {ref: "lil://" + ws + "/" + project + "/" + id + "@candidate/" + run + "/" + file,
+                                  project: project, asset_id: id,
+                                  file: "projects/" + project + "/assets/" + id + "/candidates/" + run + "/" + file})
+}
+
+// `ref.resolve {path}` of the asset's folder: no ref, no version, no file.
+function resolvedAsset(project, id) {
+    return resolved("asset", {project: project, asset_id: id})
+}
+
+// `ref.resolve {path}` of a file in the Inbox: `file` only.
+function resolvedInbox(file) {
+    return resolved("inbox", {file: file})
+}
+
+// `ref.resolve {path}` of anything else: nothing but the kind.
+function resolvedOutside() {
+    return resolved("outside")
+}
+
+// The refusals, each in the core's words and with its `data` (projects/resolve.rs).
+function hashMismatch(ref, name, version, redirectedFrom) {
+    return refusalWith("ref.hash_mismatch", "The ref names " + name + "@" + version + " with a content hash that version "
+                       + "doesn't have: it was renumbered or its files changed. asset.get lists its versions with their hashes.",
+                       {ref: ref, expected: "a".repeat(64), found: "b".repeat(64), redirected_from: redirectedFrom || []})
+}
+
+function assetTrashed(entryId) {
+    return refusalWith("asset.trashed", "This asset is in the trash (entry " + entryId + "). Restore it with trash.restore.",
+                       {entry_id: entryId})
+}
+
+function assetUnknownName(project, id) {
+    return refusalWith("asset.unknown", "There is no asset `" + id + "` in the project `" + project + "`, no redirect from "
+                       + "it and nothing of it in the trash; assets.query lists the assets there are.",
+                       {project: project, asset_id: id})
+}
+
+function redirectBroken(from, to) {
+    return refusalWith("ref.redirect_broken", "The redirect for " + from + " leads nowhere: " + to + " has no folder and "
+                       + "nothing of it is in the trash.", {chain: [from, to], reason: "target_missing", to: to})
+}
+
+function refInvalid(ref, why) {
+    return refusalWith("ref.invalid", why, {ref: ref})
+}
+
+function redirectsNeedRepair(why) {
+    return refusalWith("manifest.needs_repair", "registry/redirects.yaml needs repair: " + why + ". No ref can be "
+                       + "resolved through it until it is fixed by hand (or taken back from git); project.status lists it.",
+                       {path: "registry/redirects.yaml", why: why})
+}
+
+// `trash.restore`'s answer (tools/trash_tools.rs RestoreResult): the restored path.
+function restored(path) {
+    return tool({path: path})
+}

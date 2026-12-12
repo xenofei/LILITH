@@ -1354,13 +1354,15 @@ TestCase {
         tryVerify(() => !panel.dialogPopup.visible, 2000)
     }
 
-    // Two links before the layout has settled: a target that asks for the focus (Home's, once laid
-    // out) and a confirmation (held until then). The confirmation's dialog ends with the focus.
+    // Two links before the layout has settled: a target that asks for the focus (resolved once laid
+    // out, then the browser's and the Inspector's) and a confirmation (held until then). The
+    // confirmation's dialog ends with the focus, also when the target's answer comes while it is open.
     function test_a_held_confirm_link_keeps_the_focus_over_home_at_settle() { // spec: P4a-R10, P4a-R21
         wait(100)
         const shell = createTemporaryObject(shellComponent, tc)
         verify(shell)
         verify(!shell.layoutSettled)
+        const callsBefore = fake.calls.length
         shell.handleLaunchJson(JSON.stringify({kind: "target", target: "C:\art\crane.png", intent: "open",
                                                focus: true, activate: true}))
         shell.handleLaunchJson(JSON.stringify({kind: "confirm", id: crane.id, focus: true, activate: true}))
@@ -1376,7 +1378,15 @@ TestCase {
         wait(200)
         verify(panel.dialog.denyButton.activeFocus, "and keeps it")
         verify(!shell.docks.home.panelHasFocus, "Home didn't take it")
-        verify(shell.openedCard.visible, "the target is on Home's card all the same")
+        // The target is resolved once the layout has settled; its answer moves no keyboard.
+        const resolve = fake.calls.slice(callsBefore).filter(c => c.name === "ref.resolve")
+        compare(resolve.length, 1, "the target is resolved")
+        // `ref.resolve`'s answer for a file outside the workspace (CoreShapes.resolvedOutside).
+        fake.respond(resolve[0].id, {status: "ok", structured: {kind: "outside", read_only: false, redirected_from: []},
+                                     artifacts: [], summary_text: ""})
+        wait(200)
+        verify(panel.dialog.denyButton.activeFocus, "Deny keeps the focus")
+        compare(shell.docks.inspector.content.opened.kind, "outside", "the target is in the Inspector's note all the same")
         closeDialog(panel)
         shell.destroy()
     }
