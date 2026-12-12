@@ -75,6 +75,32 @@ fn notify_maps_paths_and_ignores_outside_ones() {
     }
 }
 
+#[test] // spec: ARCH-016
+fn notify_judges_an_absolute_path_s_text_first() {
+    let env = TestEnv::new();
+    let ws = env.make_workspace("ws");
+    write_file(&ws.join("Notes").join("A.txt"), b"a");
+    let inside = ws
+        .join("Notes")
+        .join("A.txt")
+        .to_string_lossy()
+        .into_owned();
+    assert!(!inside.starts_with(r"\\"), "{inside}");
+    let given: Vec<String> = [
+        inside.clone(),
+        // A real file inside, spelled with `\\?\`: ignored by its text.
+        format!(r"\\?\{inside}"),
+        // A network path: ignored by its text, with nothing looked up.
+        r"\\server\share\ws\Notes\A.txt".to_string(),
+        "//server/share/ws/Notes/A.txt".to_string(),
+    ]
+    .into_iter()
+    .collect();
+    let (paths, ignored) = notify_paths(&ws, &given);
+    assert_eq!(paths, [p("Notes/A.txt")]);
+    assert_eq!(ignored, given[1..].to_vec());
+}
+
 /// The events published on `topic` so far, replayed from its history.
 async fn published(events: &EventBus, topic: &str) -> Vec<Value> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);

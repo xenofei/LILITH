@@ -182,16 +182,22 @@ pub struct NotifyReport {
 }
 
 /// The workspace paths `watch.notify` was given (ARCH-016): workspace-relative (`/` or `\`
-/// separated) or absolute. An absolute path counts only inside `root` (compared as
-/// `folder_key` compares folders, with the spelling on disk kept); anything outside it, or that
-/// isn't a valid workspace path, is returned as ignored.
+/// separated) or absolute. An absolute path is judged on its text first
+/// (`lil_platform::paths::may_hand_on`, with `root` as the one folder a network path may lie
+/// in), and then counts only inside `root` (compared as `folder_key` compares folders, with the
+/// spelling on disk kept); anything refused or outside it, or that isn't a valid workspace path,
+/// is returned as ignored.
 pub fn notify_paths(root: &Path, given: &[String]) -> (Vec<WsPath>, Vec<String>) {
     let mut paths = Vec::new();
     let mut ignored = Vec::new();
     for raw in given {
         let as_path = Path::new(raw);
         let rel = if as_path.has_root() || as_path.is_absolute() {
-            lil_platform::paths::relative_inside(root, as_path)
+            lil_platform::paths::may_hand_on(raw, lil_platform::fs::drive_kind, || {
+                vec![root.to_path_buf()]
+            })
+            .then(|| lil_platform::paths::relative_inside(root, as_path))
+            .flatten()
         } else {
             Some(raw.replace('\\', "/"))
         };

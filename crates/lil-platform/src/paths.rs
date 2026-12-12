@@ -5,10 +5,107 @@
 //!   own plan-1 ASCII-lowercase normalisation (`env::normalise_for_hash`).
 //! - [`strip_verbatim`] removes the `\\?\` prefix from a path that is shown, keeping its case.
 //! - [`upcase_name`] folds a name the way Windows compares file names without case.
+//! - [`may_hand_on`] judges a path given as text, before anything looks it up.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use windows::Wdk::System::SystemServices::RtlUpcaseUnicodeChar;
+
+use crate::fs::DriveKind;
+
+/// Whether the path `path`, given as text (a caller's, an agent's), may be handed on to whatever
+/// reads the disk: the one rule the app and the core both judge such a path by (APP-020,
+/// APP-021; CORE-146 for `ref.resolve`). It looks at the text alone, before anything is joined,
+/// rebuilt or looked up, and asks only two things: the kind of a drive path's drive
+/// (`drive_kind`, at most once, never for any other path) and the folders a network path may lie
+/// in (`folders`, read only for a network path). In order:
+/// - a `:` anywhere but a drive path's own (`X:` at its start): no, before anything is asked. A
+///   path rebuilt part by part lets a later `X:` part replace what came before it, so
+///   `x\Z:\a.png` would reach drive Z; this also refuses an alternate data stream (`a.png:s`),
+///   a drive-relative path (`Z:a.png`) and `Z:`;
+/// - a drive path (`X:\…`, `X:/…`, an ASCII letter): yes on a fixed, removable, CD-ROM or RAM
+///   disk drive; no on a remote drive, or one whose kind can't be told or that has no volume;
+/// - `\\?\…` and `\\.\…` (either slash): no. Any other network path (`\\host\share\…`, either
+///   slash): yes only inside one of `folders`, by [`is_inside`]'s text comparison;
+/// - anything else: yes only when its first component is a plain name, `.` or `..` (a relative
+///   path); so no for a rooted path with no drive (`\a\b`) and for `\??\…`.
+///
+/// It doesn't follow links: a local junction, or a `subst` drive, that leads to a share is judged
+/// by the drive's kind only. Ref forms (`lil://`, `doc:` and the like) are not paths, and not
+/// this rule's.
+pub fn may_hand_on(
+    path: &str,
+    drive_kind: impl FnOnce(char) -> DriveKind,
+    folders: impl FnOnce() -> Vec<PathBuf>,
+) -> bool {
+    let drive_colon = is_drive_absolute(path).then_some(1);
+    if path
+        .char_indices()
+        .any(|(i, c)| c == ':' && Some(i) != drive_colon)
+    {
+        return false;
+    }
+    if is_drive_absolute(path) {
+        return matches!(
+            drive_kind(char::from(path.as_bytes()[0])),
+            DriveKind::Fixed | DriveKind::Removable | DriveKind::CdRom | DriveKind::RamDisk
+        );
+    }
+    if is_unc_like(path) {
+        let p = path.replace('/', "\\");
+        if p.starts_with(r"\\?\") || p.starts_with(r"\\.\") {
+            return false;
+        }
+        return folders()
+            .iter()
+            .any(|folder| is_inside(path, &folder.to_string_lossy()));
+    }
+    matches!(
+        Path::new(path).components().next(),
+        Some(Component::Normal(_) | Component::CurDir | Component::ParentDir)
+    )
+}
+
+/// `C:\…` or `C:/…`: an ASCII letter, its colon and a separator.
+pub fn is_drive_absolute(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
+/// `\\server\share…`, `//server…`, `\\.\…` or `\\?\…`: not a plain local path.
+pub fn is_unc_like(s: &str) -> bool {
+    s.starts_with("\\\\") || s.starts_with("//") || s.starts_with("\\/") || s.starts_with("/\\")
+}
+
+/// Whether the path `target` is the folder `folder` or inside it, judged on their text alone:
+/// `/` read as `\`, ASCII case ignored, a trailing separator ignored, at a component boundary. A
+/// target with a `.` or `..` component, or a `\\?\` or `\\.\` prefix, is never inside. Only a
+/// folder that names a server and a share (`\\server\share` or deeper) admits anything: a server
+/// alone admits none of its shares, and a folder of `\` or `/` admits nothing.
+fn is_inside(target: &str, folder: &str) -> bool {
+    let norm = |s: &str| {
+        s.replace('/', "\\")
+            .to_ascii_lowercase()
+            .trim_end_matches('\\')
+            .to_string()
+    };
+    let (t, f) = (norm(target), norm(folder));
+    let names_a_share = f.strip_prefix(r"\\").is_some_and(|rest| {
+        let mut names = rest.split('\\');
+        names.next().is_some_and(|server| !server.is_empty())
+            && names.next().is_some_and(|share| !share.is_empty())
+    });
+    if !names_a_share
+        || t.starts_with(r"\\?\")
+        || t.starts_with(r"\\.\")
+        || t.split('\\').any(|c| c == "." || c == "..")
+    {
+        return false;
+    }
+    t == f
+        || t.strip_prefix(&f)
+            .is_some_and(|rest| rest.starts_with('\\'))
+}
 
 /// `name` with every UTF-16 unit replaced by `RtlUpcaseUnicodeChar` of it: the operating
 /// system's uppercase table, one unit to one unit, independent of locale.
@@ -340,6 +437,207 @@ mod tests {
             strip_verbatim(Path::new(r"C:\Plain\Ws")),
             PathBuf::from(r"C:\Plain\Ws")
         );
+    }
+
+    /// [`may_hand_on`] with a drive of `kind` and the folders `folders`.
+    fn judged(path: &str, kind: DriveKind, folders: &[&str]) -> bool {
+        may_hand_on(
+            path,
+            |_| kind,
+            || folders.iter().map(PathBuf::from).collect(),
+        )
+    }
+
+    /// [`may_hand_on`] where neither the drive nor the folders may be asked.
+    fn judged_unasked(path: &str) -> bool {
+        may_hand_on(
+            path,
+            |_| panic!("{path}: no drive is asked"),
+            || panic!("{path}: no folder is read"),
+        )
+    }
+
+    /// A workspace on a share, as the core registers one (also for a mapped drive).
+    const SHARE_WS: &str = r"\\server\share\ws";
+
+    #[test] // spec: APP-020, APP-021, CORE-146
+    fn may_hand_on_judges_text_alone_where_it_can() {
+        // Relative paths: yes, with nothing asked.
+        for relative in [
+            "projects/sketchbook/x.png",
+            r"projects\sketchbook\x.png",
+            "x.png",
+            r"art\a.png",
+            r".\art\a.png",
+            r"..\art\a.png",
+            "@candidate/r_0123456789abcdef/t.png",
+        ] {
+            assert!(judged_unasked(relative), "{relative}");
+        }
+        // Spellings Windows takes as absolute that aren't drive or network paths, a `:` past a
+        // drive path's own, and a drive "letter" that isn't ASCII A to Z: no, with nothing asked.
+        for odd in [
+            r"\??\UNC\host\share\x.png",
+            "/??/UNC/host/share/x.png",
+            r"\??\Z:\x.png",
+            r"\??\unc\HOST\share\x.png",
+            "Z:x.png",
+            "z:x.png",
+            "Z:",
+            r"\\?\UNC\host\share\x.png",
+            "//?/UNC/host/share/x.png",
+            r"\\?\UNC\server\share\ws\a.png",
+            r"\\?\C:\x.png",
+            r"\\.\C:\x.png",
+            r"//./c:/x.png",
+            r"\/?\C:\x.png",
+            r"\a\b",
+            "/a/b",
+            "ab:c.png",
+            r"x\Z:\a.png",
+            r".\Z:\a.png",
+            r"x\Z:a.png",
+            "x/Z:/a.png",
+            r"C:\x\Z:\a.png",
+            r"C:\Z:a.png",
+            "C:/x/../Z:/a.png",
+            r"C:\a.png:stream",
+            r"DOC:\x\Z:\a.png",
+            r"\\server\share\ws\Z:\a.png",
+            r"é:\x.png",
+            r"1:\x.png",
+            "Ω:/x.png",
+            r"::\x.png",
+            // A ref form is the app's to tell; as a path its colon refuses it.
+            "lil://0123456789abcdef/sketchbook/chr_paper_crane",
+            "doc:0123/part",
+        ] {
+            assert!(!judged_unasked(odd), "{odd}");
+        }
+    }
+
+    #[test] // spec: APP-020, APP-021, CORE-146
+    fn may_hand_on_judges_a_drive_path_by_its_drive_s_kind() {
+        // Asked once, for its own letter, and no folder is read.
+        let asked = std::cell::RefCell::new(Vec::new());
+        assert!(may_hand_on(
+            "c:/art/crane.png",
+            |l| {
+                asked.borrow_mut().push(l);
+                DriveKind::Fixed
+            },
+            || panic!("no folder is read for a drive path"),
+        ));
+        assert_eq!(*asked.borrow(), ['c']);
+        for (kind, passes) in [
+            (DriveKind::Fixed, true),
+            (DriveKind::Removable, true),
+            (DriveKind::CdRom, true),
+            (DriveKind::RamDisk, true),
+            (DriveKind::Remote, false),
+            (DriveKind::Unknown, false),
+            (DriveKind::NoRootDir, false),
+        ] {
+            for path in [r"Z:\art\crane.png", "z:/Art/crane.png", r"Z:\ws\..\a.png"] {
+                let count = std::cell::Cell::new(0);
+                let answer = may_hand_on(
+                    path,
+                    |_| {
+                        count.set(count.get() + 1);
+                        kind
+                    },
+                    || panic!("{path}: no folder is read for a drive path"),
+                );
+                assert_eq!(answer, passes, "{path} on {kind:?}");
+                assert_eq!(count.get(), 1, "{path}: the drive is asked once");
+            }
+        }
+        // A mapped drive is refused even when its share holds a folder given: that folder is
+        // known by its network name, and a drive letter's isn't looked up.
+        assert!(!may_hand_on(
+            r"Z:\ws\a.png",
+            |_| DriveKind::Remote,
+            || panic!("no folder is read for a drive path"),
+        ));
+        assert!(!judged(
+            r"Z:\ws\a.png",
+            DriveKind::Remote,
+            &[SHARE_WS, r"Z:\ws"]
+        ));
+    }
+
+    #[test] // spec: APP-020, APP-021, CORE-146
+    fn may_hand_on_admits_a_network_path_only_inside_a_folder_given() {
+        let folders = [SHARE_WS, r"\\server\other\"];
+        for inside in [
+            r"\\server\share\ws\projects\sketchbook\a.png",
+            r"\\Server\SHARE\Ws\projects\a.png",
+            "//server/share/ws/projects/a.png",
+            "//SERVER/Share/WS/a.png",
+            r"\/server\share/ws\a.png",
+            r"\\server\share\ws",
+            r"\\server\share\ws\",
+            "//server/share/ws/",
+            r"\\server\other\a.png",
+        ] {
+            let read = std::cell::Cell::new(0);
+            let answer = may_hand_on(
+                inside,
+                |_| panic!("{inside}: no drive is asked for a network path"),
+                || {
+                    read.set(read.get() + 1);
+                    folders.iter().map(PathBuf::from).collect()
+                },
+            );
+            assert!(answer, "{inside}");
+            assert_eq!(read.get(), 1, "{inside}: the folders are read once");
+        }
+        for outside in [
+            r"\\server\share\ws2\a.png",
+            r"\\server\share\w",
+            r"\\server\share\ws\..\x",
+            r"\\server\share\ws\.\a.png",
+            r"\\server\share\ws\projects\..\..\x.png",
+            "//server/share/ws/../x.png",
+            r"\\other\share\ws\a.png",
+            r"\\host\share\x.png",
+            "//host/share/x.png",
+            r"\/host\share/x.png",
+            r"\\server\share\elsewhere\x.png",
+            "//server/share/x.png",
+        ] {
+            assert!(!judged(outside, DriveKind::Fixed, &folders), "{outside}");
+        }
+        // No folder given: no network path passes.
+        for path in [
+            r"\\server\share\ws\a.png",
+            "//server/share/ws",
+            r"\\host\share\x.png",
+        ] {
+            assert!(!judged(path, DriveKind::Fixed, &[]), "{path}");
+        }
+        // A folder that is only a separator, or a server alone, admits nothing; a share does.
+        for folder in [
+            r"\",
+            "/",
+            r"\\server",
+            r"\\server\",
+            "//server",
+            "//server/",
+            r"\\\server\share",
+            "",
+        ] {
+            assert!(
+                !judged(r"\\server\share\a.png", DriveKind::Fixed, &[folder]),
+                "{folder:?}"
+            );
+        }
+        for folder in [r"\\server\share", r"\\server\share\", "//SERVER/Share"] {
+            assert!(
+                judged(r"\\server\share\a.png", DriveKind::Fixed, &[folder]),
+                "{folder}"
+            );
+        }
     }
 
     /// A junction compares equal to its target: `mklink /J` in a temp folder, run through

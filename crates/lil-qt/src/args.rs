@@ -37,12 +37,13 @@
 //! decoder produces; a token split by a visible mark or written in fullwidth digits still shows.
 
 use std::io::Read as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use lil_parse::{LilUrl, parse_lil_url, strip_argument};
 use lil_platform::Env;
 use lil_platform::desktop::split_first_argument;
 use lil_platform::fs::DriveKind;
+use lil_platform::paths::{is_drive_absolute, is_unc_like, may_hand_on};
 use serde_json::{Value, json};
 
 /// Qt's `applicationName`: the app's folder under the channel's local data folder.
@@ -353,17 +354,6 @@ fn is_confirmation_id(id: &str) -> bool {
     })
 }
 
-/// `C:\…` or `C:/…`.
-fn is_drive_absolute(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
-}
-
-/// `\\server\share…`, `//server…`, `\\.\…` or `\\?\…`: not a plain local path.
-fn is_unc_like(s: &str) -> bool {
-    s.starts_with("\\\\") || s.starts_with("//") || s.starts_with("\\/") || s.starts_with("/\\")
-}
-
 /// A scheme before the first `:`: two or more letters, digits, `+`, `-` or `.`, from a letter.
 fn has_scheme(s: &str) -> bool {
     s.split_once(':').is_some_and(|(scheme, _)| {
@@ -529,16 +519,8 @@ const NOT_LOCAL: &str = "LILITH opens files from this PC only.";
 /// - a ref form, exactly as `ShellWindow.openTarget` tells one from a path: `lil://` or `ww://`
 ///   in any ASCII case (sent as `{ref}`), `@…` or `doc:` as written (never sent): yes. Anything
 ///   else is sent as `{path}` and judged as a path here;
-/// - a path with a `:` anywhere but a drive path's own (`X:` at its start): no, before anything
-///   is asked. The core rebuilds a joined path part by part, and a later `X:` part replaces what
-///   came before it (review H3); this also refuses an alternate data stream (`a.png:s`), which
-///   nothing needs;
-/// - a plain relative path (no prefix, no root): yes, the core resolves it inside the workspace;
-/// - a drive path (`X:\…`, `X:/…`): yes on a fixed, removable, CD-ROM or RAM disk drive; no on a
-///   remote drive, or one whose kind can't be told or that has no volume;
-/// - a network path (`\\host\share\…`, either slash): yes only inside a registered folder
-///   ([`is_inside`]);
-/// - anything else (`\??\…`, `\\?\…`, `\\.\…`, a rooted path with no drive, `Z:x.png`, `Z:`): no.
+/// - a path: by `lil_platform::paths::may_hand_on`, the rule the core judges a path by too, with
+///   the registered folders as the ones a network path may lie in.
 fn on_this_pc(
     target: &str,
     drive_kind: impl FnOnce(char) -> DriveKind,
@@ -553,62 +535,7 @@ fn on_this_pc(
     {
         return true;
     }
-    let drive_colon = is_drive_absolute(target).then_some(1);
-    if target
-        .char_indices()
-        .any(|(i, c)| c == ':' && Some(i) != drive_colon)
-    {
-        return false;
-    }
-    if is_drive_absolute(target) {
-        return matches!(
-            drive_kind(char::from(target.as_bytes()[0])),
-            DriveKind::Fixed | DriveKind::Removable | DriveKind::CdRom | DriveKind::RamDisk
-        );
-    }
-    if is_unc_like(target) {
-        let t = target.replace('/', "\\");
-        if t.starts_with(r"\\?\") || t.starts_with(r"\\.\") {
-            return false;
-        }
-        return registered()
-            .iter()
-            .any(|folder| is_inside(target, &folder.to_string_lossy()));
-    }
-    matches!(
-        Path::new(target).components().next(),
-        Some(Component::Normal(_) | Component::CurDir | Component::ParentDir)
-    )
-}
-
-/// Whether the path `target` is the folder `folder` or inside it, judged on their text alone:
-/// `/` read as `\`, ASCII case ignored, a trailing separator ignored, at a component boundary. A
-/// target with a `.` or `..` component, or a `\\?\` or `\\.\` prefix, is never inside. Only a
-/// folder that names a server and a share (`\\server\share` or deeper) admits anything: a server
-/// alone admits none of its shares (review N3).
-fn is_inside(target: &str, folder: &str) -> bool {
-    let norm = |s: &str| {
-        s.replace('/', "\\")
-            .to_ascii_lowercase()
-            .trim_end_matches('\\')
-            .to_string()
-    };
-    let (t, f) = (norm(target), norm(folder));
-    let names_a_share = f.strip_prefix(r"\\").is_some_and(|rest| {
-        let mut names = rest.split('\\');
-        names.next().is_some_and(|server| !server.is_empty())
-            && names.next().is_some_and(|share| !share.is_empty())
-    });
-    if !names_a_share
-        || t.starts_with(r"\\?\")
-        || t.starts_with(r"\\.\")
-        || t.split('\\').any(|c| c == "." || c == "..")
-    {
-        return false;
-    }
-    t == f
-        || t.strip_prefix(&f)
-            .is_some_and(|rest| rest.starts_with('\\'))
+    may_hand_on(target, drive_kind, registered)
 }
 
 /// The workspace folders this channel's `suite.toml` registers (`default_workspace` and each

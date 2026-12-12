@@ -41,6 +41,20 @@
 //! file), and only a name that would have to follow a redirect gets that error, never a silent
 //! "no redirects". [`Resolver::names_resolving_to`] is then the asset's own name only. `load`
 //! never fails because of the file.
+//!
+//! **A path** given to [`Resolver::resolve_path`] (`ref.resolve {path}`, CORE-146) is judged
+//! in this order:
+//! 1. its text alone, by `lil_platform::paths::may_hand_on` with the workspace's own folder as
+//!    the one a network path may lie in, before anything is joined, rebuilt or looked up. These
+//!    are `outside` by their text: a network path outside the workspace's folder; a drive path
+//!    on a drive that isn't fixed, removable, CD-ROM or RAM disk (a mapped drive too, even one
+//!    that leads to this workspace on a share, which is known by its network spelling); a
+//!    `\\?\` or `\\.\` spelling; a rooted path with no drive (`\a\b`); a drive-relative one
+//!    (`Z:a.png`); a `:` anywhere past a drive path's own (`x\Z:\a.png`, `a.png:stream`);
+//! 2. its names: a relative path is joined to the workspace, and `.` and `..` are resolved by
+//!    name;
+//! 3. its real location, on disk, which must be inside the workspace (a junction or symbolic
+//!    link that leads out is `outside`); only then is the asset's liveness looked at.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
@@ -860,11 +874,12 @@ impl<'a> Resolver<'a> {
     /// or its manifest is `asset`; under `inbox/` it is `inbox`; anything else is `outside`,
     /// with no project or asset fields. A `v<version>/…` of a version the asset doesn't have
     /// is `outside`; the folder's manifest is the one liveness finds (an old file name too).
-    /// Paths compare the Windows way (case-insensitive, either separator, `.` and `..`
-    /// resolved by name after a relative path is joined to the workspace); one whose real
-    /// location is outside the workspace, through `..` or through a junction or symbolic
-    /// link, is `outside`. A path names a place, so no redirect is followed: use
-    /// [`Resolver::without_redirects`].
+    /// In order (module docs, "A path"): the path's text is judged first, then `.` and `..`
+    /// are resolved by name, then its real location is looked up. Paths compare the Windows
+    /// way (case-insensitive, either separator, `.` and `..` resolved by name after a relative
+    /// path is joined to the workspace); one whose real location is outside the workspace,
+    /// through `..` or through a junction or symbolic link, is `outside`. A path names a
+    /// place, so no redirect is followed: use [`Resolver::without_redirects`].
     ///
     /// # Errors
     /// The store's read error of the asset's versions.
@@ -967,15 +982,9 @@ impl<'a> Resolver<'a> {
     /// location is inside it; `None` otherwise (module docs of [`Resolver::resolve_path`]).
     async fn inside(&self, path: &str) -> Option<String> {
         let root = self.store.root().to_path_buf();
-        // A relative path is joined to the workspace first, then `.` and `..` are resolved by
-        // name, so one that climbs out and back in is inside. Whether the result is inside is
-        // decided on its real (canonical) location, which also catches a junction or symbolic
-        // link that leads out.
-        let given = PathBuf::from(path.replace('/', "\\"));
-        let rooted = given
-            .components()
-            .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir));
-        let joined = lexical(&if rooted { given } else { root.join(given) })?;
+        let joined = by_name(&root, path, lil_platform::fs::drive_kind)?;
+        // Whether the result is inside is decided on its real (canonical) location, which also
+        // catches a junction or symbolic link that leads out.
         tokio::task::spawn_blocking(move || lil_platform::paths::relative_inside(&root, &joined))
             .await
             .ok()
@@ -983,12 +992,37 @@ impl<'a> Resolver<'a> {
     }
 }
 
+/// `path` as the workspace at `root` names it, before anything on disk is looked at: `None`
+/// when its text is refused, else joined to `root` when relative, with `.` and `..` resolved by
+/// name ([`lexical`]).
+fn by_name(
+    root: &Path,
+    path: &str,
+    drive_kind: impl FnOnce(char) -> lil_platform::fs::DriveKind,
+) -> Option<PathBuf> {
+    // The text first, before anything is joined or rebuilt: a network path outside the
+    // workspace's own folder, a drive that isn't this PC's, a `\\?\` or `\\.\` spelling and a
+    // `:` past a drive path's own are outside with no lookup.
+    if !lil_platform::paths::may_hand_on(path, drive_kind, || vec![root.to_path_buf()]) {
+        return None;
+    }
+    // A relative path is joined to the workspace first, then `.` and `..` are resolved by name,
+    // so one that climbs out and back in is inside.
+    let given = PathBuf::from(path.replace('/', "\\"));
+    let rooted = given
+        .components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir));
+    lexical(&if rooted { given } else { root.join(given) })
+}
+
 /// `path` with `.` and `..` resolved by name (as Windows does before it looks); `None` when a
-/// `..` climbs above where `path` starts.
+/// `..` climbs above where `path` starts, or when a name holds a `:`.
 fn lexical(path: &Path) -> Option<PathBuf> {
     let mut out: Vec<Component<'_>> = Vec::new();
     for c in path.components() {
         match c {
+            // Collecting the parts would read such a name as a drive, which replaces the path.
+            Component::Normal(name) if name.to_string_lossy().contains(':') => return None,
             Component::CurDir => {}
             Component::ParentDir => match out.last() {
                 Some(Component::Normal(_)) => {
@@ -1000,4 +1034,66 @@ fn lexical(path: &Path) -> Option<PathBuf> {
         }
     }
     Some(out.iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test] // spec: CORE-146
+    fn lexical_refuses_a_name_with_a_colon() {
+        let root = Path::new(r"C:\ws");
+        for given in [
+            r"projects\p\assets\a\v1.0.0\Z:\a.png",
+            r"x\Z:a.png",
+            r"art\a.png:stream",
+        ] {
+            assert_eq!(lexical(&root.join(given)), None, "{given}");
+        }
+        // `.` and `..` are still resolved by name, and a drive path's own colon is its prefix.
+        assert_eq!(
+            lexical(&root.join(r"projects\.\p\..\q\a.png")),
+            Some(PathBuf::from(r"C:\ws\projects\q\a.png"))
+        );
+        assert_eq!(lexical(&root.join(r"..\..\a.png")), None);
+    }
+
+    #[test] // spec: CORE-146
+    fn by_name_judges_the_text_before_resolving_names() {
+        use lil_platform::fs::DriveKind;
+        // A workspace on a share: its text alone is compared, nothing is looked up.
+        let share = Path::new(r"\\server\share\ws");
+        let unasked = |_: char| -> DriveKind { panic!("no drive is asked") };
+        assert_eq!(
+            by_name(share, r"\\server\share\ws\projects\a.png", unasked),
+            Some(PathBuf::from(r"\\server\share\ws\projects\a.png"))
+        );
+        assert_eq!(
+            by_name(share, "projects/a.png", unasked),
+            Some(PathBuf::from(r"\\server\share\ws\projects\a.png"))
+        );
+        // Resolved by name first, these would be inside the folder: the text refuses them.
+        for refused in [
+            r"\\server\share\ws\x\..\a.png",
+            r"\\server\share\ws\.\a.png",
+            r"\\server\share\other\..\ws\a.png",
+            r"\\?\UNC\server\share\ws\a.png",
+            r"\\server\share\elsewhere\x.png",
+            "//server/share/x.png",
+            r"projects\Z:\a.png",
+        ] {
+            assert_eq!(by_name(share, refused, unasked), None, "{refused}");
+        }
+        // A drive path by its drive's kind, also inside a workspace on that drive.
+        let local = Path::new(r"C:\ws");
+        assert_eq!(
+            by_name(local, r"C:\ws\a.png", |_| DriveKind::Fixed),
+            Some(PathBuf::from(r"C:\ws\a.png"))
+        );
+        assert_eq!(by_name(local, r"C:\ws\a.png", |_| DriveKind::Remote), None);
+        assert_eq!(
+            by_name(local, r"x\..\a.png", unasked),
+            Some(PathBuf::from(r"C:\ws\a.png"))
+        );
+    }
 }

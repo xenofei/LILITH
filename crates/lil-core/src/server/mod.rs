@@ -165,9 +165,14 @@ type Canonicalize<'a> = &'a dyn Fn(&std::path::Path) -> std::io::Result<std::pat
 
 /// `path` lexically normalised: under `root` when relative, `/` as `\`, the `\\?\` prefix gone,
 /// `.` and `..` parts applied, each component's trailing dots and spaces stripped as Win32 strips
-/// them. The head (prefix and root) and the names. `None` for a `..` above the head.
+/// them. The head (prefix and root) and the names. `None` for a `..` above the head, and for a
+/// path that [`holds_a_colon`]: rebuilding it part by part would read that part as a drive,
+/// which replaces everything before it.
 fn lexical(root: &std::path::Path, path: &str) -> Option<(std::path::PathBuf, Vec<String>)> {
     use std::path::{Component, PathBuf};
+    if holds_a_colon(path) {
+        return None;
+    }
     let text = path.replace('/', "\\");
     let text = text.strip_prefix(r"\\?\").unwrap_or(&text).to_string();
     let given = PathBuf::from(&text);
@@ -195,6 +200,17 @@ fn lexical(root: &std::path::Path, path: &str) -> Option<(std::path::PathBuf, Ve
         }
     }
     Some((head, parts))
+}
+
+/// Whether `path` holds a `:` anywhere but a drive path's own (`X:\` or `X:/` at its start,
+/// after a `\\?\` prefix): in a later part, as a drive-relative prefix (`Z:x`), or as an
+/// alternate data stream.
+fn holds_a_colon(path: &str) -> bool {
+    let text = path.replace('/', "\\");
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    let drive_colon = lil_platform::paths::is_drive_absolute(text).then_some(1);
+    text.char_indices()
+        .any(|(i, c)| c == ':' && Some(i) != drive_colon)
 }
 
 /// `path` as Windows reaches it ([`lexical`], then the deepest part that exists replaced by
@@ -260,13 +276,17 @@ fn workspace_relative(root: &std::path::Path, held: &std::path::Path) -> Option<
 /// of the workspace at `root`: its plain form ([`lexical`]) or its final form ([`final_form`])
 /// is the folder or lies under it (re-review N-1: a junction inside the folder that leads out of
 /// the workspace still counts by its plain path). Fails closed: `true` when the workspace root,
-/// or a part of the hold path that exists, can't be resolved.
+/// or a part of the hold path that exists, can't be resolved, and `true` with nothing looked up
+/// for a hold path that [`holds_a_colon`] (whichever folder is asked about).
 fn hold_uses_folder(
     root: &std::path::Path,
     folder: &str,
     hold: &str,
     canonicalize: Canonicalize<'_>,
 ) -> bool {
+    if holds_a_colon(hold) {
+        return true;
+    }
     let under = |base: &std::path::Path, path: &std::path::Path| {
         workspace_relative(base, path).is_some_and(|rel| {
             let rel = rel.to_lowercase();
@@ -1598,6 +1618,44 @@ mod tests {
         // A hold on a path where nothing exists: not this workspace's.
         let gone = fake(&[r"Q:\"], &[], None);
         assert!(!hold_uses_folder(root, FOLDER, r"Q:\nowhere\a.lil", &gone));
+    }
+
+    #[test] // spec: CORE-157
+    fn a_hold_with_a_colon_in_a_part_counts_as_a_use_before_any_lookup() {
+        let root = Path::new(ROOT);
+        let never = |at: &Path| -> io::Result<PathBuf> {
+            panic!(
+                "{}: nothing is looked up for a hold with a colon",
+                at.display()
+            )
+        };
+        for hold in [
+            r"projects\p\assets\a\Z:\x.lil",
+            "projects/p/assets/a/Z:/x.lil",
+            r"x\Z:x.lil",
+            r"C:\ws\a.lil:stream",
+            r"\\?\C:\ws\Z:\x.lil",
+            "Z:x.lil",
+        ] {
+            assert_eq!(lexical(root, hold), None, "{hold}");
+            for folder in [FOLDER, "projects/other/assets/chr_other"] {
+                assert!(
+                    hold_uses_folder(root, folder, hold, &never),
+                    "{hold} for {folder}"
+                );
+            }
+        }
+        // A drive path's own colon is no part's: it is looked up as before.
+        let none = fake(&[], &[], None);
+        assert!(hold_uses_folder(
+            root,
+            FOLDER,
+            &format!(r"\\?\C:\ws\{}\a.lil", FOLDER.replace('/', "\\")),
+            &none
+        ));
+        // A `..` above the head is still free, as before.
+        assert_eq!(lexical(root, r"..\..\x.lil"), None);
+        assert!(!hold_uses_folder(root, FOLDER, r"..\..\x.lil", &none));
     }
 
     #[test] // spec: CORE-157
