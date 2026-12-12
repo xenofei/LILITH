@@ -591,9 +591,9 @@ TestCase {
     }
 
     // The panel shown again after it was hidden: the read it makes then answered.
-    function showPanel(host) {
+    function showPanel(host, result) {
         host.panel.visible = true
-        answer(host.core, nextCall(host.core, "asset.get"), Shapes.tool(dockResult()))
+        answer(host.core, nextCall(host.core, "asset.get"), Shapes.tool(result || dockResult()))
         tryVerify(() => host.panel.canWrite && open(host.core, "asset.get").length === 0, 2000, "the read is shown")
         wait(50)
     }
@@ -716,7 +716,7 @@ TestCase {
         trash(3)
         tryVerify(() => !dialog.visible, 2000)
         answer(core, r, Shapes.restoreVersionExists("img_dock", "1.2.0"))
-        tryVerify(() => panel.editError.indexOf("img_dock: Version 1.2.0") === 0, 2000, panel.editError)
+        tryVerify(() => panel.editError.indexOf("img_dock: Version 1.0.0 wasn't restored: Version 1.2.0") === 0, 2000, panel.editError)
         compare(line(panel).text, "")
         // A success while the asset is gone says nothing, then or with the asset back.
         back()
@@ -731,6 +731,270 @@ TestCase {
         compare(panel.editError, "")
         back()
         compare(line(panel).text, "", "nothing with the asset back")
+    }
+
+    // The shell stand-in hides the Inspector when it brings Jobs or Confirmations forward, as the
+    // Default layout's tab group does.
+    function tabGroup(host) {
+        const shell = host.panel.shell
+        const record = shell.openPanelOn
+        shell.openPanelOn = (id, method, arg, focus) => {
+            record(id, method, arg, focus)
+            if (id === "confirmations" || id === "jobs")
+                host.panel.visible = false
+        }
+    }
+
+    function test_answers_while_the_inspector_is_behind() { // spec: APP-145, CORE-177, CORE-157
+        const core = makeCore()
+        const host = makePanel(core)
+        tabGroup(host)
+        const full = dockResult({human_edits: [Shapes.humanEdit("source/a.psd")],
+                                 trust: {"a.png": Shapes.trustRecord("untrusted")},
+                                 repair: Shapes.repairMoved("harbor/img_old", "sketchbook/img_dock"),
+                                 needs_repair: true})
+        const panel = showAsset(host, "img_dock", full)
+        const a = actions(panel)
+        const tab = versionsTab(panel)
+        // A restore answered while the Inspector is behind: the dialog closes, the line says it,
+        // and the new version becomes current once a read lists it.
+        tab.setCurrent(1)
+        const dialog = openRestore(tab)
+        clickItem(dialog.restoreButton)
+        const r = nextCall(core, "asset.restore_version")
+        panel.visible = false
+        answer(core, r, Shapes.restoreResult("sketchbook", "img_dock", "2.0.0", "1.0.0"))
+        tryVerify(() => !dialog.visible, 2000, "the dialog closes")
+        compare(line(panel).text, "Restored version 1.0.0 as version 2.0.0.")
+        const listed = JSON.parse(JSON.stringify(full))
+        listed.versions = listed.versions.concat([{version: "2.0.0", legacy: false,
+                                                   ref: ref("img_dock") + "@2.0.0#sha256=" + "e".repeat(64)}])
+        showPanel(host, listed)
+        compare(tab.currentVersion, "2.0.0", "the new version is current")
+        verify(!dialog.visible, "no second Restore to press")
+        compare(core.calls.filter(x => x.name === "asset.restore_version").length, 1, "one restore sent")
+        // Move to trash: Confirmations comes forward over the Inspector; denied, then expired.
+        const trash = find(a, "trashButton")
+        mouseClick(trash)
+        let t = nextCall(core, "asset.trash")
+        answer(core, t, Shapes.pendingConfirmation("cf_00112233aabbccdd", "rt_1"))
+        tryCompare(line(panel), "text", "Waiting for your confirmation.")
+        verify(!panel.visible, "the Inspector is behind")
+        core.emit("confirmations", "event", {kind: "answered", confirmation: {id: "cf_00112233aabbccdd", state: "denied"}})
+        tryCompare(line(panel), "text", "Not moved to the trash.")
+        verify(trash.enabled, "the buttons are on again")
+        compare(panel.editError, "")
+        showPanel(host, full)
+        compare(line(panel).text, "Not moved to the trash.")
+        verify(line(panel).visible)
+        mouseClick(trash)
+        t = nextCall(core, "asset.trash")
+        answer(core, t, Shapes.pendingConfirmation("cf_00112233aabbccde", "rt_2"))
+        tryVerify(() => !panel.visible, 2000)
+        core.emit("confirmations", "event", {kind: "expired", confirmation: {id: "cf_00112233aabbccde", state: "expired"}})
+        tryCompare(line(panel), "text", "The confirmation ran out: nothing was moved.")
+        verify(trash.enabled)
+        compare(panel.editError, "")
+        showPanel(host, full)
+        // Each other action answered while behind: said on the actions line. (Clicked without
+        // waiting for a frame: nothing changes on screen after the panel is back.)
+        const behind = (button, name, result, words) => {
+            mouseClick(find(a, button))
+            const c = nextCall(core, name)
+            panel.visible = false
+            answer(core, c, result)
+            tryCompare(line(panel), "text", words)
+            compare(panel.editError, "")
+            showPanel(host, full)
+            compare(line(panel).text, words)
+        }
+        behind("deprecateButton", "asset.deprecate", Shapes.deprecated("deprecated"), "Deprecated.")
+        behind("trustButton", "app/asset.trust", Shapes.trustResult(["a.png"]), "Marked 1 file as trusted.")
+        behind("repairButton", "asset.accept_move", Shapes.acceptMoveResult("sketchbook", "img_dock", "harbor/img_old"),
+               "Move accepted.")
+        panel.showTab("versions")
+        const ai = visibleAll(tab, "handEdit")[0].aiButton
+        mouseClick(ai)
+        const c = nextCall(core, "app/asset.ai_edit")
+        panel.visible = false
+        answer(core, c, Shapes.aiEditResult(Shapes.humanEdit("source/a.psd")))
+        tryCompare(line(panel), "text", "Recorded as an AI edit.")
+        compare(panel.editError, "")
+    }
+
+    function test_coming_back_to_a_trash_that_waits() { // spec: CORE-157, APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        let panel = showAsset(host, "img_dock", dockResult())
+        clickItem(find(actions(panel), "trashButton"))
+        answer(core, nextCall(core, "asset.trash"), Shapes.pendingConfirmation("cf_00112233aabbccdd", "rt_1"))
+        tryCompare(line(panel), "text", "Waiting for your confirmation.")
+        panel = showAsset(host, "img_pier", Shapes.assetGetResult("sketchbook", "img_pier"))
+        compare(line(panel).text, "", "not for another asset")
+        panel = showAsset(host, "img_dock", dockResult())
+        compare(line(panel).text, "Waiting for your confirmation.", "said again for the asset it waits for")
+        core.emit("confirmations", "event", {kind: "answered", confirmation: {id: "cf_00112233aabbccdd", state: "denied"}})
+        tryCompare(line(panel), "text", "Not moved to the trash.")
+    }
+
+    // `n` hand edits, the i-th with its own path and sha256.
+    function editsOf(n) {
+        const out = []
+        for (let i = 0; i < n; ++i)
+            out.push(Shapes.humanEdit("source/f" + i + ".png", {sha256: String(i).padStart(64, "0")}))
+        return out
+    }
+
+    function scrollTo(tab, item) {
+        const top = item.mapToItem(tab.contentItem, 0, 0).y
+        tab.contentY = Math.max(0, Math.min(tab.contentHeight - tab.height, top - 10))
+    }
+
+    function test_hand_edits_keep_their_entries() { // spec: APP-113, CORE-034, APP-156; OD-10
+        const core = makeCore()
+        const host = makePanel(core)
+        let edits = editsOf(52)
+        const panel = showAsset(host, "img_dock", dockResult({human_edits: edits}))
+        const tab = versionsTab(panel)
+        // Over 50: a new entry under the keyboard; Space sends the focused entry's own values.
+        let shown = visibleAll(tab, "handEdit")
+        compare(shown[3].pathText, "source/f48.png")
+        const b = shown[3].aiButton
+        b.forceActiveFocus(Qt.TabFocusReason)
+        edits = edits.concat([Shapes.humanEdit("source/new.png", {sha256: "9".repeat(64)})])
+        reread(host, "img_dock", dockResult({human_edits: edits}))
+        shown = visibleAll(tab, "handEdit")
+        compare(shown.length, 50)
+        compare(shown[0].pathText, "source/new.png")
+        verify(b.activeFocus, "the keyboard stays on the button: " + host.activeFocusItem)
+        verify(shown[4].aiButton === b, "the button stays with its entry")
+        compare(shown[4].pathText, "source/f48.png")
+        keyClick(Qt.Key_Space)
+        let c = nextCall(core, "app/asset.ai_edit")
+        compare(c.args.path, "source/f48.png")
+        compare(c.args.sha256, "48".padStart(64, "0"))
+        answer(core, c, Shapes.aiEditResult(edits[48]))
+        tryVerify(() => !actions(panel).busy, 2000)
+        // A new entry between a mouse press and its release: the pressed entry's values.
+        shown = visibleAll(tab, "handEdit")
+        const pressed = shown[1]
+        compare(pressed.pathText, "source/f51.png")
+        scrollTo(tab, pressed.aiButton)
+        waitForRendering(pressed.aiButton)
+        mousePress(pressed.aiButton)
+        edits = edits.concat([Shapes.humanEdit("source/newer.png", {sha256: "8".repeat(64)})])
+        reread(host, "img_dock", dockResult({human_edits: edits}))
+        verify(visibleAll(tab, "handEdit")[2] === pressed, "the pressed entry keeps its place in the list")
+        mouseRelease(pressed.aiButton)
+        c = nextCall(core, "app/asset.ai_edit")
+        compare(c.args.path, "source/f51.png")
+        compare(c.args.sha256, "51".padStart(64, "0"))
+        answer(core, c, Shapes.aiEditResult(edits[51]))
+        tryVerify(() => !actions(panel).busy, 2000)
+        // An entry no longer listed at the click: nothing is sent, and the line says so.
+        const old = visibleAll(tab, "handEdit")[49]
+        const key = old.key
+        const edit = JSON.parse(JSON.stringify(old.edit))
+        reread(host, "img_dock", dockResult({human_edits: edits.slice(10)}))
+        verify(visibleAll(tab, "handEdit").every(e => e.key !== key), "it went from the list")
+        const before = core.calls.length
+        tab.markAiEdit(key, edit)
+        compare(core.calls.length, before, "nothing is sent")
+        compare(line(panel).text, "That hand edit isn't listed any more.")
+        // Under 50: a new entry keeps the keyboard on the button.
+        edits = editsOf(4)
+        reread(host, "img_dock", dockResult({human_edits: edits}))
+        shown = visibleAll(tab, "handEdit")
+        const held = shown[1].aiButton
+        held.forceActiveFocus(Qt.TabFocusReason)
+        reread(host, "img_dock", dockResult({human_edits: edits.concat([Shapes.humanEdit("source/new.png",
+                                                                                          {sha256: "9".repeat(64)})])}))
+        wait(50)
+        shown = visibleAll(tab, "handEdit")
+        compare(shown.length, 5)
+        verify(held.activeFocus, "the keyboard stays on the button: " + host.activeFocusItem)
+        verify(shown[2].aiButton === held, "the same button")
+        compare(shown[2].pathText, "source/f2.png")
+    }
+
+    function test_restore_follows_can_write_and_one_send_at_a_time() { // spec: CORE-177, APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const tab = versionsTab(panel)
+        tab.setCurrent(1)
+        const dialog = openRestore(tab)
+        // The panel can't write (shown again, its read not in yet): Restore is off and says why.
+        panel.visible = false
+        panel.visible = true
+        tryVerify(() => !panel.canWrite, 2000, "no write before the read lands")
+        verify(dialog.visible)
+        verify(panel.writeBlock !== "", panel.writeBlock)
+        verify(!dialog.restoreButton.enabled, "Restore is off")
+        compare(dialog.restoreButton.Accessible.description, panel.writeBlock)
+        compare(dialog.errorItem.text, panel.writeBlock)
+        verify(dialog.errorItem.visible)
+        answer(core, nextCall(core, "asset.get"), Shapes.tool(dockResult()))
+        tryVerify(() => panel.canWrite && dialog.restoreButton.enabled, 2000, "on again")
+        compare(dialog.errorItem.text, "")
+        // Two sends in the same turn, the area's and the tab's: the second sends nothing and the
+        // dialog says why.
+        actions(panel).toggleDeprecated()
+        tab.restore("1.0.0", "minor")
+        compare(core.calls.filter(x => x.name === "asset.deprecate").length, 1)
+        compare(core.calls.filter(x => x.name === "asset.restore_version").length, 0, "one action at a time")
+        compare(dialog.error, "Waiting for the answer to the last action.")
+        answer(core, nextCall(core, "asset.deprecate"), Shapes.deprecated("deprecated"))
+        tryVerify(() => dialog.restoreButton.enabled, 2000)
+        // A restore failure for an asset no longer shown names the version asked.
+        clickItem(dialog.restoreButton)
+        const r = nextCall(core, "asset.restore_version")
+        showAsset(host, "img_pier", Shapes.assetGetResult("sketchbook", "img_pier"))
+        tryVerify(() => !dialog.visible, 2000)
+        answer(core, r, Shapes.restoreVersionExists("img_dock", "1.2.0"))
+        tryCompare(line(panel), "text", "img_dock: Version 1.0.0 wasn't restored: Version 1.2.0 of `img_dock` has a "
+                                        + "folder already (`v1.2.0/`); confirm another bump.")
+    }
+
+    Component {
+        id: otherWindowComponent
+        // A window of its own (no transient parent), so taking the focus makes the panel's inactive.
+        Window {
+            transientParent: null
+            width: 120
+            height: 80
+            visible: true
+        }
+    }
+
+    function test_no_keyboard_given_while_the_window_is_not_active() { // spec: APP-156
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult({repair: Shapes.repairMoved("harbor/img_old", "sketchbook/img_dock"),
+                                                              needs_repair: true}))
+        const a = actions(panel)
+        const repair = find(a, "repairButton")
+        const deprecate = find(a, "deprecateButton")
+        // Accept move from the keyboard; a re-read takes the button away while the call is out, so
+        // at the answer the keyboard would go to the next button, Deprecate.
+        repair.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        const c = nextCall(core, "asset.accept_move")
+        reread(host, "img_dock", dockResult())
+        verify(!repair.visible)
+        // Stands in for a snapshot taken as the window lost the focus (no focus item then), the
+        // one case where the focus item alone doesn't tell.
+        a._movedTo = null
+        const other = createTemporaryObject(otherWindowComponent, tc)
+        other.requestActivate()
+        tryVerify(() => other.active && !host.active && host.activeFocusItem === null, 5000, "another window is active")
+        answer(core, c, Shapes.acceptMoveResult("sketchbook", "img_dock", "harbor/img_old"))
+        tryVerify(() => !a.busy, 2000)
+        wait(50)
+        host.requestActivate()
+        tryVerify(() => host.active, 5000)
+        wait(50)
+        verify(!deprecate.activeFocus, "nothing was given while the window wasn't active: " + host.activeFocusItem)
     }
 
     function test_restore_text_says_open_takes_stay_open() { // spec: CORE-177; OD-18
@@ -873,7 +1137,7 @@ TestCase {
         keyClick(Qt.Key_Escape)
         tryVerify(() => !dialog.visible, 2000)
         answer(core, c, Shapes.restoreVersionExists("img_dock", "1.2.0"))
-        tryCompare(line(panel), "text", "Version 1.0.0 wasn't restored: Version 1.2.0 of `img_dock` has a folder already "
+        tryCompare(line(panel), "text", "img_dock: Version 1.0.0 wasn't restored: Version 1.2.0 of `img_dock` has a folder already "
                                         + "(`v1.2.0/`); confirm another bump.")
         compare(dialog.error, "")
         // While it is out, "Restore as new version" is off: the dialog can't be opened again for
@@ -1071,12 +1335,19 @@ TestCase {
         compare(visibleAll(a, "trustPath").map(t => t.text), ["x.png"])
         reread(host, "img_dock", dockResult({human_edits: edits}))
         verify(!block.visible, "no block with nothing untrusted")
+        // A null record is skipped, as the core skips it; a missing or bad state is untrusted.
+        reread(host, "img_dock", dockResult({human_edits: edits,
+                                             trust: {"n.png": null, "x.png": {sources: []},
+                                                     "z.png": Object.assign(Shapes.trustRecord("untrusted"), {state: "odd"})}}))
+        compare(find(a, "trustHeading").text, "2 files are untrusted")
+        compare(visibleAll(a, "trustPath").map(t => t.text), ["x.png", "z.png"])
+        reread(host, "img_dock", dockResult({human_edits: edits}))
         // The hand edits, newest first, who and when.
         const tab = versionsTab(panel)
         const entries = visibleAll(tab, "handEdit")
         compare(entries.map(e => e.pathText), ["source/tether.psd", "source/agent.psd", "source/mine.psd",
                                                "source/claimed.psd", "source/old.psd"])
-        compare(entries.map(e => e.whoText), ["Edit by tether, 2026-11-05", "AI edit, 2026-11-20", "Edit by you, 2026-11-03",
+        compare(entries.map(e => e.whoText), ["Edit by the assistant, 2026-11-05", "AI edit, 2026-11-20", "Edit by you, 2026-11-03",
                                               "AI edit, relabelled x-not-a-time, 2026-11-02", "Hand edit, 2026-11-01"])
         // "This was an AI edit" only on an entry with no actor and not relabelled.
         compare(entries.map(e => !!e.aiButton && e.aiButton.visible), [false, false, false, false, true])
@@ -1099,6 +1370,13 @@ TestCase {
         reread(host, "img_dock", dockResult({human_edits: [Shapes.humanEdit("source/r.psd", {relabelled: {utc: "z"}})]}))
         compare(visibleAll(tab, "handEdit").length, 1)
         verify(!visibleAll(tab, "handEdit")[0].aiButton.visible, "a relabelled entry offers no button")
+        // Who, in the signer rows' words; anything else as plain text.
+        reread(host, "img_dock", dockResult({human_edits: [
+            Shapes.humanEdit("source/p.psd", {date: "2026-11-06", actor: {kind: "assistant"}}),
+            Shapes.humanEdit("source/q.psd", {date: "2026-11-07", actor: {kind: "cli"}}),
+            Shapes.humanEdit("source/r.psd", {date: "2026-11-08", actor: {kind: "robot"}})]}))
+        compare(visibleAll(tab, "handEdit").map(e => e.whoText),
+                ["Edit by robot, 2026-11-08", "Edit by the command line, 2026-11-07", "Edit by the assistant, 2026-11-06"])
         // None: one line. Over 50: the newest 50 and how many more.
         reread(host, "img_dock", dockResult())
         compare(visibleAll(tab, "handEdit").length, 0)

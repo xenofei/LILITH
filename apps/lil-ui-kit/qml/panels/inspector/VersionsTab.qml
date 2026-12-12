@@ -17,8 +17,12 @@
 // A cloud-only version offers neither, and says why.
 //
 // Hand edits: `summary.human_edits`, newest first, at most 50: the file, who (a hand edit, an AI
-// edit and when it was relabelled, or who else), and the date. "This was an AI edit" on a hand
-// edit nobody relabelled records it as one (`app/asset.ai_edit`), at once: it can't be undone.
+// edit and when it was relabelled, or who else, in the signer rows' words), and the date. Each
+// shown entry keeps its delegate by its key (`editKey`): a re-read that adds, removes or reorders
+// entries moves the others and leaves the keyboard or a press on their buttons. "This was an AI
+// edit" on a hand edit nobody relabelled records it as one (`app/asset.ai_edit`, the path and
+// sha256 of its own entry), at once: it can't be undone; an entry no longer listed at the click
+// sends nothing and says so (`markAiEdit`).
 //
 // When the asset goes (trash, moved, unknown) or a later read of it fails, the last rows stay
 // shown: the bridge empties its list for a gone asset, so the rows are copied once, as it starts
@@ -165,9 +169,17 @@ Flickable {
             const edits = s.human_edits && typeof s.human_edits === "object"
                           ? JSON.parse(JSON.stringify(Array.from(s.human_edits))) : []
             handEditsTotal = edits.length
+            // Keyed oldest first, so a new entry the same as an older one takes the next number.
+            const seen = {}
+            const keyed = edits.map(e => {
+                const base = editKey(e)
+                seen[base] = (seen[base] || 0) + 1
+                return {key: base + "\n" + seen[base], json: JSON.stringify(e)}
+            })
             const shown = edits.slice(Math.max(0, edits.length - maxHandEdits)).reverse()
             if (JSON.stringify(shown) !== JSON.stringify(handEdits))
                 handEdits = shown
+            _syncEdits(keyed.slice(Math.max(0, keyed.length - maxHandEdits)).reverse())
         }
         _sync()
         _selectRestored()
@@ -189,6 +201,51 @@ Flickable {
         _kept = true
     }
 
+    // A hand edit's key: its file, its hashes and its date.
+    function editKey(e) {
+        return [e.path, e.sha256, e.previous_sha256, e.date]
+               .map(v => v === undefined || v === null ? "" : String(v)).join("\n")
+    }
+
+    // The shown entries' rows to `rows` ([{key, json}], newest first): a row kept by its key keeps
+    // its delegate.
+    function _syncEdits(rows) {
+        const m = handEditRows
+        const keys = rows.map(r => r.key)
+        for (let i = m.count - 1; i >= 0; --i) {
+            if (keys.indexOf(m.get(i).key) < 0)
+                m.remove(i)
+        }
+        for (let i = 0; i < rows.length; ++i) {
+            let at = -1
+            for (let j = i; j < m.count && at < 0; ++j) {
+                if (m.get(j).key === rows[i].key)
+                    at = j
+            }
+            if (at < 0) {
+                m.insert(i, rows[i])
+                continue
+            }
+            if (at !== i)
+                m.move(at, i, 1)
+            if (m.get(i).json !== rows[i].json)
+                m.setProperty(i, "json", rows[i].json)
+        }
+    }
+
+    // "This was an AI edit" for the entry `key` (`edit`, its values as its button shows them).
+    function markAiEdit(key, edit) {
+        let listed = false
+        for (let i = 0; i < handEditRows.count && !listed; ++i)
+            listed = handEditRows.get(i).key === key
+        if (!listed) {
+            panel.actions.say("That hand edit isn't listed any more.", true)
+            return
+        }
+        panel.actions.run("app/asset.ai_edit", {path: String(edit.path), sha256: String(edit.sha256 || "")},
+                          {ok: () => "Recorded as an AI edit."})
+    }
+
     // Who signed a version off, in words.
     function signerWords(by) {
         const words = {user: "you", assistant: "the assistant", "claude-code": "Claude Code", cli: "the command line",
@@ -204,10 +261,11 @@ Flickable {
             who = "Hand edit"
         else if (actor.kind === "claude_code")
             who = "AI edit" + (e.relabelled ? ", relabelled " + panel.when(e.relabelled.utc) : "")
-        else if (actor.kind === "owner")
-            who = "Edit by you"
-        else
-            who = "Edit by " + panel.idWords(actor.kind, 60)
+        else {
+            // The signer rows' words (the Attribution mapping: `assistant` is `tether`).
+            const words = {owner: "you", tether: "the assistant", assistant: "the assistant", cli: "the command line"}
+            who = "Edit by " + (words[actor.kind] || panel.idWords(actor.kind, 60))
+        }
         return who + (e.date ? ", " + panel.shownText(e.date, 40) : "")
     }
 
@@ -290,12 +348,16 @@ Flickable {
         return list.visible && list.count > 0 ? give(list) : false
     }
 
-    // Sends the restore; its answer goes to the dialog it came from while that is still open.
+    // Sends the restore; its answer goes to the dialog it came from while that is still open. Not
+    // sent: the dialog says why.
     function restore(version, bump) {
         const serial = restoreDialog.serial
         const into = () => restoreDialog.visible && restoreDialog.serial === serial
         const shown = panel.shownText(version, 40)
-        panel.actions.run("asset.restore_version", {version: version, bump: bump}, {
+        const n = panel.nameOf(panel.assetRef)
+        // Said away from the dialog: the version asked named.
+        const late = words => "Version " + shown + " wasn't restored: " + words
+        const sent = panel.actions.run("asset.restore_version", {version: version, bump: bump}, {
             ok: r => {
                 const s = r || {}
                 _selectAfter = String(s.version || "")
@@ -311,16 +373,24 @@ Flickable {
                     restoreDialog.error = words
                     return true
                 }
-                panel.actions.say("Version " + shown + " wasn't restored: " + words, true)
+                panel.actions.say(panel.shownText(n ? n.asset_id : "", 100) + ": " + late(words), true)
                 return true
-            }
+            },
+            late: late
         })
+        if (!sent)
+            restoreDialog.error = panel.actions.blockText || "It wasn't sent."
     }
 
     Component.onCompleted: refresh()
 
     ListModel {
         id: keptRows
+    }
+
+    // The hand edits shown, newest first: {key, json} (the entry as JSON).
+    ListModel {
+        id: handEditRows
     }
 
     Connections {
@@ -588,14 +658,15 @@ Flickable {
         }
 
         Repeater {
-            // By index: a delegate reads its entry from the list, so a re-read that changes an
-            // entry in place (a relabel) shows.
+            // By key (`handEditRows`): a delegate stays with its entry; a relabel changes its
+            // values in place.
             id: handEditItems
-            model: tab.handEdits.length
+            model: handEditRows
             delegate: Column {
                 id: entry
-                required property int index
-                readonly property var edit: tab.handEdits[index] || ({})
+                required property string key
+                required property string json
+                readonly property var edit: JSON.parse(json)
                 readonly property string pathText: tab.panel.shownText(edit.path, 300)
                 readonly property string whoText: tab.editWho(edit)
                 readonly property bool canRelabel: !edit.actor && !edit.relabelled
@@ -636,10 +707,7 @@ Flickable {
                     Accessible.name: "This was an AI edit: " + entry.pathText
                     Accessible.description: (block !== "" ? block + " " : "")
                                             + "Records this edit as an AI edit, at once. This can't be undone."
-                    onClicked: tab.panel.actions.run("app/asset.ai_edit",
-                                                     {path: String(entry.edit.path),
-                                                      sha256: String(entry.edit.sha256 || "")},
-                                                     {ok: () => "Recorded as an AI edit."})
+                    onClicked: tab.markAiEdit(entry.key, entry.edit)
                 }
             }
         }
@@ -675,6 +743,8 @@ Flickable {
         objectName: "restoreDialog"
         core: tab.panel.core
         busy: !!tab.panel.actions && tab.panel.actions.busy
+        canWrite: tab.panel.canWrite
+        writeBlock: tab.panel.writeBlock
         // Followed while it is open: a re-read updates the versions each bump gives.
         approved: tab.approved
         nextVersions: tab.panel.detail.nextVersions

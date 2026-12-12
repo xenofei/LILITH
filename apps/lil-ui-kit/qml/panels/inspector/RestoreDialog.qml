@@ -3,8 +3,10 @@
 // version (one of major, minor or patch, minor at each open; each shows the version it gives when
 // the asset has an approved version), "Restore" and "Cancel". It sends nothing itself:
 // `restoreRequested(version, bump)` asks the tab, which sends `asset.restore_version`. While a call
-// is out (`busy`) its controls are off. A refusal's words go in `error` and it stays open; the tab
-// closes it on success. Escape and "Cancel" close it, and the keyboard goes back to the item that
+// is out (`busy`) its controls are off. "Restore" follows `canWrite` too: while the panel can't
+// write it is off, and the panel's reason (`writeBlock`) is its accessible description and the
+// dialog's line. A refusal's words, or why a restore wasn't sent, go in `error` and it stays open;
+// the tab closes it on success. Escape and "Cancel" close it, and the keyboard goes back to the item that
 // had it when it opened.
 //
 // `openFor(parentItem, version)` opens it, put in `parentItem` (the window's content item) and
@@ -28,6 +30,9 @@ T.Popup {
     property var nextVersions: null
     property string bump: "minor"
     property bool busy: false
+    // The panel can write, and why not in words.
+    property bool canWrite: true
+    property string writeBlock
     // The last refusal's words, or "".
     property string error
     readonly property int serial: _serial
@@ -171,7 +176,7 @@ T.Popup {
                 objectName: "restoreError"
                 visible: text !== ""
                 width: parent.width
-                text: dialog.error
+                text: !dialog.canWrite && dialog.writeBlock !== "" ? dialog.writeBlock : dialog.error
                 textFormat: Text.PlainText
                 color: Theme.warning
                 font.pixelSize: Theme.fontSize
@@ -191,7 +196,8 @@ T.Popup {
                     text: "Restore"
                     primary: true
                     requiresCore: true
-                    enabled: !dialog.busy
+                    enabled: !dialog.busy && dialog.canWrite
+                    Accessible.description: !dialog.canWrite ? dialog.writeBlock : ""
                     onClicked: {
                         dialog.error = ""
                         dialog.restoreRequested(dialog.version, dialog.bump)

@@ -18,16 +18,19 @@
 // CoreCall.appCall. One call at a time: while one is out `busy` is true and `run` sends nothing.
 // A tool's pending confirmation opens the Confirmations panel on it and the call waits for the
 // answer ("Waiting for your confirmation."); an `app/` method's ends it, a failure. The answer:
-//   - for the asset still shown: `on.ok(result)` gives the line's words (the tool's `structured`,
-//     or the method's result itself); a failure's words are `on.words[code]`, else the connection
-//     sentence for `core.unreachable`, else the core's message as shown; `on.failed(error, words)`
-//     may say them itself (true) instead of the line, in the warning colour;
-//   - for another asset (the shown one changed meanwhile), or for the asset shown while it is gone:
-//     a success says nothing; a failure is said with the asset's id ("img_dock: <words>") on the
-//     actions line while the area is shown (in asset mode, under every tab), else in the panel's
-//     `editError` (for a gone asset, on the Info tab).
-// The line is cleared when the asset shown changes and when it goes. Nothing is queued or sent
-// later.
+//   - for the asset the Inspector holds (the same asset, in asset mode, not gone), whether the
+//     panel is in front, behind another tab or hidden: `on.ok(result)` gives the line's words (the
+//     tool's `structured`, or the method's result itself); a failure's words are `on.words[code]`,
+//     else the connection sentence for `core.unreachable`, else the core's message as shown;
+//     `on.failed(error, words)` may say them itself (true) instead of the line, in the warning
+//     colour;
+//   - for another asset (the one held changed meanwhile), or for the asset held while it is gone:
+//     a success says nothing; a failure is said with the asset's id ("img_dock: <words>", the
+//     words `on.late(words)` when given) on the actions line while an asset is held and not gone
+//     (`held`), else in the panel's `editError` (for a gone asset, on the Info tab).
+// The line is cleared when the asset held changes and when it goes; coming back to an asset whose
+// call still waits for its confirmation says "Waiting for your confirmation." again. Nothing is
+// queued or sent later. Only the keyboard (below) looks at what is visible.
 //
 // The keyboard (APP-156), by a snapshot, with nothing on the window's focus changes: when an
 // action is sent from a control of the asset view that has the keyboard, that control is kept,
@@ -66,8 +69,9 @@ Column {
     // The untrusted files, in the record's order.
     readonly property var untrusted: {
         const t = _summary.trust && typeof _summary.trust === "object" ? _summary.trust : {}
-        // As the core reads them: any record that isn't trusted (a malformed one included).
-        return Object.keys(t).filter(p => !t[p] || t[p].state !== "trusted")
+        // As the core reads them: a null record is skipped; any other that isn't trusted (a missing
+        // or bad state included) counts.
+        return Object.keys(t).filter(p => t[p] !== null && !(t[p] && t[p].state === "trusted"))
     }
     readonly property bool deprecated: _summary.status === "deprecated"
     // Why the buttons are off, in words, or "" when they are on.
@@ -82,6 +86,8 @@ Column {
     property bool _warning: false
     property var _summary: ({})
     property string _summaryKey
+    // The key of the asset the call out is for.
+    property string _outKey
     // The snapshot (see the header): the control the call out was sent from, whether it showed the
     // focus ring, and where Qt put the keyboard after the send (null too when it put it nowhere).
     property Item _sender: null
@@ -92,8 +98,11 @@ Column {
     // This area's buttons, top to bottom.
     readonly property var buttons: [repairButton, trustButton, deprecateButton, trashButton]
 
+    // An asset is held and not gone: what the area shows and where a line goes, seen or not.
+    readonly property bool held: panel.mode === "asset" && !panel.detail.gone
+
     objectName: "inspectorActionsArea"
-    visible: panel.mode === "asset" && !panel.detail.gone
+    visible: held
     height: visible ? implicitHeight : 0
     spacing: Theme.spacing / 2
     topPadding: Theme.spacing / 2
@@ -112,8 +121,9 @@ Column {
             return false
         const key = panel.keyOf(panel.assetRef)
         const params = Object.assign({project: n.project, asset_id: n.asset_id}, args || {})
-        // The asset still shown, with the area (it isn't while the asset is gone).
-        const here = () => panel.keyOf(panel.assetRef) === key && area.visible
+        // The asset still held, and not gone; never what is visible.
+        const here = () => panel.keyOf(panel.assetRef) === key && held
+        _outKey = key
         const w = area.Window.window
         const f = w ? w.activeFocusItem : null
         _sender = _isControl(f) ? f : null
@@ -142,8 +152,8 @@ Column {
             const words = (h.words && h.words[e.code]) || (e.code === "core.unreachable" ? unreachableText
                           : panel.shownText(e.message || e.code || "", 300))
             if (!here()) {
-                const said = panel.shownText(n.asset_id, 100) + ": " + words
-                if (panel.mode === "asset" && area.visible)
+                const said = panel.shownText(n.asset_id, 100) + ": " + (h.late ? h.late(words) : words)
+                if (held)
                     say(said, true)
                 else
                     panel.editError = said
@@ -344,7 +354,8 @@ Column {
         target: area.panel
         function onAssetRefChanged() {
             area._forget()
-            area.say("", false)
+            const waits = area._waiting && area._outKey === area.panel.keyOf(area.panel.assetRef)
+            area.say(waits ? "Waiting for your confirmation." : "", false)
             area.refresh()
         }
         function onVisibleChanged() {
