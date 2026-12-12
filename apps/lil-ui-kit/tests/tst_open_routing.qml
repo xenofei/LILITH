@@ -1005,11 +1005,48 @@ TestCase {
         review.setAsCurrentTab()
         review.focusPanel()
         tryVerify(() => review.panelHasFocus, 2000, "Review has the keyboard")
+        // The real panel: the keyboard is on an item inside it, and it shows the lamp.
+        const held = shell.activeFocusItem
+        verify(insideOf(held, review.content), "the keyboard is inside the Review panel")
+        tryCompare(review.content.detail, "assetRef", lamp)
         agentEvent(sealed)
         answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
         compare(inspector(shell).keyOf(b.selection.active), lamp, "the selection Review shows is kept")
+        compare(review.content.detail.assetRef, lamp, "Review still shows the lamp")
         verify(review.panelHasFocus, "Review keeps the keyboard")
+        verify(shell.activeFocusItem === held, "on the same item")
         compare(noteOf(shell).keptText, "Your selection was kept.")
+    }
+
+    function insideOf(item, ancestor) {
+        for (let p = item; p; p = p.parent) {
+            if (p === ancestor)
+                return true
+        }
+        return false
+    }
+
+    function test_a_late_answer_leaves_the_keyboard_in_review() { // spec: APP-019, P4a-R21
+        const shell = makeShell()
+        const b = showBrowser(shell)
+        focusHome(shell)
+        fake.applyState({connection: "connecting"})
+        launch(shell, {kind: "ref", target: sealed})
+        // The user goes on into Review while the request is out.
+        const review = shell.docks.review
+        if (!review.isOpen)
+            review.open()
+        review.setAsCurrentTab()
+        review.focusPanel()
+        tryVerify(() => review.panelHasFocus, 2000, "Review has the keyboard")
+        const held = shell.activeFocusItem
+        verify(insideOf(held, review.content), "the keyboard is inside the Review panel")
+        fake.applyState({connection: "ready"})
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        compare(inspector(shell).keyOf(b.selection.active), key, "a person's request selects the asset")
+        wait(50)
+        verify(shell.activeFocusItem === held, "the keyboard stays in Review")
+        verify(!b.grid.activeFocus)
     }
 
     function test_an_agents_event_selects_when_you_work_elsewhere() { // spec: APP-019, APP-065
@@ -1149,6 +1186,23 @@ TestCase {
         keyClick(Qt.Key_3)
         wait(50)
         compare(marks().length, before, "the digit goes into the field")
+    }
+
+    function test_a_late_answer_never_takes_the_keyboard_from_a_combo_box() { // spec: APP-019
+        const shell = makeShell()
+        const b = showBrowser(shell)
+        const box = findChild(b.toolbar, "sortBox")
+        verify(box, "the sort box")
+        box.forceActiveFocus()
+        verify(box.activeFocus)
+        fake.applyState({connection: "connecting"})
+        launch(shell, {kind: "ref", target: sealed})
+        fake.applyState({connection: "ready"})
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        compare(inspector(shell).keyOf(b.selection.active), key, "the asset is selected")
+        wait(50)
+        verify(box.activeFocus, "the combo box keeps the keyboard: a letter typed there chooses an entry")
+        verify(!b.grid.activeFocus)
     }
 
     function test_the_focus_rule_reads_the_last_focus_while_another_window_is_active() { // spec: APP-019

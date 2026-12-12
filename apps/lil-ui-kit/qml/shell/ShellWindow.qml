@@ -63,13 +63,14 @@
 // was none and there is none); the user may have gone on while it was out (audit M1, as task links
 // do, P4a-R21). The app's focus item is that of whichever of its windows is active (the main window
 // or a panel floated in its own), else the last one it knew (_focusItem). Nor is the keyboard ever
-// taken from a text entry (audit re-check R2). An agent's asset never moves the selection while
+// taken from a text entry or a combo box (audit re-check R2, R4). An agent's asset never moves the selection while
 // the app's focus item is in the Asset browser, the Inspector or Review (their keys and fields act
 // on the selection, audit M2): the note alone shows it, with "Your selection was kept." and "Show
 // in browser" (showKeptInBrowser). Every other outcome is the note alone. Each request that ends
 // writes one log line with its outcome's kind or code only ("open request: sealed"), never a
 // target, ref, path or name.
 import QtQuick
+import QtQuick.Templates as T
 import com.kdab.dockwidgets 2.0 as KDDW
 import Lilith.Core
 import Lilith.Shim
@@ -1023,8 +1024,11 @@ Window {
         return r.focus && OpenPrompts.count === 0 && item === (r.focusFrom || null) && !_isTextEntry(item)
     }
 
+    // A text input that isn't read-only, or a combo box (it chooses by the letter typed): the items
+    // ScopeKeys leaves their keys to.
     function _isTextEntry(item) {
-        return !!item && (item instanceof TextInput || item instanceof TextEdit) && !item.readOnly
+        return !!item && ((item instanceof TextInput || item instanceof TextEdit) && !item.readOnly
+                          || item instanceof T.ComboBox)
     }
 
     // The app's focus item: that of whichever of its windows is active (the main window or a panel's
