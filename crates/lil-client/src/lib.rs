@@ -276,6 +276,10 @@ pub enum ClientError {
     /// has no current connection (it is switching workspace, reconnecting, or ended). Safe to
     /// make again once the session is [`session::SessionState::Ready`].
     NotConnected,
+    /// A bound call of a [`session::Session`] that was refused before anything was sent: the
+    /// connection it would have gone out on is in another workspace than the one it was made
+    /// for (`session` module docs, "Calls").
+    WorkspaceChanged,
 }
 
 impl fmt::Display for ClientError {
@@ -430,6 +434,9 @@ impl fmt::Display for ClientError {
             ClientError::Closed => f.write_str("The LILITH core closed the connection."),
             ClientError::NotConnected => f.write_str(
                 "The LILITH core is not connected right now; nothing was sent. Try again once it is.",
+            ),
+            ClientError::WorkspaceChanged => f.write_str(
+                "The session's workspace changed before this was sent; nothing was sent.",
             ),
         }
     }

@@ -326,6 +326,20 @@ impl Probe {
         self.on_gui(move |core| core.last_seq(&topic))
     }
 
+    /// `Core.setWorkspace(id)`, which must succeed: its hello, once `Core.workspace` shows it
+    /// too. A call is bound to the workspace that property shows, and the hello's answer can
+    /// come before the state that sets it.
+    fn switch_to(&mut self, id: &str) -> Value {
+        let ws = QString::from(id);
+        let request = self.on_gui(move |core| core.set_workspace(&ws).to_string());
+        let hello = self.finished(&request);
+        poll("the workspace property", || {
+            let shown = self.on_gui(|core| workspace_id(&core));
+            (shown.as_deref() == Some(id)).then_some(())
+        });
+        hello
+    }
+
     /// The first signal (seen before, or within [`DEADLINE`]) that `pred` accepts, taken.
     fn wait_for(&mut self, what: &str, pred: impl Fn(&Seen) -> bool) -> Seen {
         if let Some(i) = self.seen.iter().position(&pred) {
@@ -942,11 +956,8 @@ fn after_set_default_the_old_session_is_refused_until_a_new_hello() {
                 }
             }
 
-            let ws = QString::from(new_id.as_str());
-            let id = rig
-                .probe
-                .on_gui(move |core| core.set_workspace(&ws).to_string());
-            assert_eq!(rig.probe.finished(&id)["workspace"]["id"], new_id.as_str());
+            let hello = rig.probe.switch_to(&new_id);
+            assert_eq!(hello["workspace"]["id"], new_id.as_str());
             let id = rig.probe.call("test.echo", json!({"text": "new"}));
             assert_eq!(rig.probe.finished(&id)["structured"]["text"], "new");
             let id = rig.probe.app_call("app/set_context", json!({}));
@@ -1631,11 +1642,8 @@ fn home_s_reads_leave_the_hint_alone() {
             served = env.make_workspace("home");
             env.register_workspace(&served, true);
         });
-        let ws = QString::from(rig.env.workspace_id(&served).as_str());
-        let id = rig
-            .probe
-            .on_gui(move |core| core.set_workspace(&ws).to_string());
-        rig.probe.finished(&id);
+        let served_id = rig.env.workspace_id(&served);
+        rig.probe.switch_to(&served_id);
         for project in ["lantern", "harbor"] {
             let id = rig.probe.call(
                 "project.create",
@@ -1697,11 +1705,8 @@ fn the_card_lists_what_finished_after_the_kept_time() {
             served = env.make_workspace("home");
             env.register_workspace(&served, true);
         });
-        let ws = QString::from(rig.env.workspace_id(&served).as_str());
-        let id = rig
-            .probe
-            .on_gui(move |core| core.set_workspace(&ws).to_string());
-        rig.probe.finished(&id);
+        let served_id = rig.env.workspace_id(&served);
+        rig.probe.switch_to(&served_id);
         let finish = |rig: &mut Rig| {
             let id = rig.probe.call("test.job", json!({"lane": "cpu"}));
             let job = rig.probe.finished(&id)["structured"]["job"]["job_id"]
@@ -1773,11 +1778,8 @@ fn counts_read_after_set_context_answer_for_its_project() {
                 served = env.make_workspace("home");
                 env.register_workspace(&served, true);
             });
-            let ws = QString::from(rig.env.workspace_id(&served).as_str());
-            let id = rig
-                .probe
-                .on_gui(move |core| core.set_workspace(&ws).to_string());
-            rig.probe.finished(&id);
+            let served_id = rig.env.workspace_id(&served);
+            rig.probe.switch_to(&served_id);
             for project in ["lantern", "harbor"] {
                 let id = rig.probe.call(
                     "project.create",
@@ -1809,11 +1811,8 @@ fn home_s_reads_have_the_shapes_home_reads() {
             served = env.make_workspace("home");
             env.register_workspace(&served, true);
         });
-        let ws = QString::from(rig.env.workspace_id(&served).as_str());
-        let id = rig
-            .probe
-            .on_gui(move |core| core.set_workspace(&ws).to_string());
-        rig.probe.finished(&id);
+        let served_id = rig.env.workspace_id(&served);
+        rig.probe.switch_to(&served_id);
 
         let id = rig.probe.call(
             "project.create",

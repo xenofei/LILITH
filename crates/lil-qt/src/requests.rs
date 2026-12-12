@@ -12,6 +12,10 @@
 //! errors keep their code; a core that can't be reached is `core.unreachable` (ruling P3-R25,
 //! as `lil-mcp` reports it), with the client's plain-language message; a protocol fault is
 //! `params.invalid` or `core.bug` ([`lil_client::protocol_fault_body`]), never `core.unreachable`.
+//! A call refused because the session's workspace changed before it was sent is
+//! `core.unreachable` too: nothing was sent, and the panels' queues stop on that code.
+//!
+//! [`ShownWorkspace`] is the workspace each `Core.call` and `Core.appCall` is bound to.
 //!
 //! Qt-free: the bridge's `Core` owns one, on the GUI thread.
 
@@ -93,6 +97,31 @@ impl<T> Requests<T> {
     }
 }
 
+/// The workspace QML sees: the id of `Core.workspace` as last applied on the GUI thread, `None`
+/// while it shows no workspace, as it does before the first session state. Each `Core.call` and
+/// `Core.appCall` is bound to it (`qt::runtime` module docs, "Bound calls").
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShownWorkspace(Option<String>);
+
+impl ShownWorkspace {
+    /// Applies a session state's workspace as `Core` applies it to its property: `None` (a state
+    /// that carries none, such as `connecting`) leaves it; `Some` is the hello's workspace as
+    /// JSON, `None` inside for no workspace.
+    pub fn apply(&mut self, workspace: Option<Option<&str>>) {
+        if let Some(json) = workspace {
+            self.0 = json.and_then(|json| {
+                let info: serde_json::Value = serde_json::from_str(json).ok()?;
+                info["id"].as_str().map(str::to_string)
+            });
+        }
+    }
+
+    /// The id, `None` for no workspace.
+    pub fn id(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
 /// The error result for a call the core couldn't take or finish (module docs). `trace_id` is
 /// the call's.
 pub fn client_error(e: &ClientError, trace_id: &str) -> ErrorBody {
@@ -113,6 +142,11 @@ pub fn client_error(e: &ClientError, trace_id: &str) -> ErrorBody {
         ClientError::Closed => ErrorBody::new(
             &CORE_UNREACHABLE,
             "The connection to the core closed while the call was under way. It may have run.",
+            trace_id,
+        ),
+        ClientError::WorkspaceChanged => ErrorBody::new(
+            &CORE_UNREACHABLE,
+            "The workspace changed before this was sent, so nothing was sent.",
             trace_id,
         ),
         ClientError::Protocol(fault) => lil_client::protocol_fault_body(fault, trace_id),
@@ -174,6 +208,38 @@ mod tests {
         );
         assert_eq!(e.code, "protocol.incompatible");
         assert_eq!(e.data, Some(json!({"core_protocol": "2.0"})));
+    }
+
+    /// A call refused because the session's workspace changed is `core.unreachable`, the code
+    /// the panels' queues stop on, and says that nothing was sent.
+    #[test] // spec: APP-028, ARCH-030
+    fn a_call_for_a_workspace_the_session_left_is_core_unreachable() {
+        let e = client_error(&ClientError::WorkspaceChanged, "tr_0000000000000001");
+        assert_eq!(e.code, "core.unreachable");
+        assert_eq!(
+            e.message,
+            "The workspace changed before this was sent, so nothing was sent."
+        );
+        assert_eq!(e.trace_id, "tr_0000000000000001");
+    }
+
+    /// The workspace a call is bound to follows `Core.workspace`: none before the first state,
+    /// the hello's id once a state carries it, kept by a state that carries none (`connecting`),
+    /// and none again for a hello without a workspace.
+    #[test] // spec: APP-028, ARCH-030
+    fn the_shown_workspace_follows_the_workspace_property() {
+        let mut shown = ShownWorkspace::default();
+        assert_eq!(shown.id(), None, "before the first state");
+        shown.apply(None);
+        assert_eq!(shown.id(), None);
+        shown.apply(Some(Some(r#"{"id":"0123456789abcdef","path":"C:\\ws"}"#)));
+        assert_eq!(shown.id(), Some("0123456789abcdef"));
+        shown.apply(None);
+        assert_eq!(shown.id(), Some("0123456789abcdef"), "kept by `connecting`");
+        shown.apply(Some(Some(r#"{"id":"00000000000000aa","path":"D:\\b"}"#)));
+        assert_eq!(shown.id(), Some("00000000000000aa"));
+        shown.apply(Some(None));
+        assert_eq!(shown.id(), None, "a hello without a workspace");
     }
 
     /// PROTO-3: a protocol fault isn't an unreachable core, and the same request would only be

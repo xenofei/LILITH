@@ -100,6 +100,14 @@
 //!   [`ClientError::Closed`]: it may have been sent, and may have run, so it is not safe to
 //!   make again. Only `NotConnected` is. After a switch the new connection is in
 //!   another workspace, whose idempotency scope knows nothing of the old call.
+//! - **Bound calls** ([`Session::call_tool_in`], [`Session::app_call_in`]) also name the
+//!   workspace they were made for, and go out only on a connection whose own hello names it
+//!   (none, for a call made without a workspace); on any other they are
+//!   [`ClientError::WorkspaceChanged`], and nothing was sent. An app switches workspace with a
+//!   new hello (ARCH-030) and its view of the workspace can lag the switch, while the tools name
+//!   a project and an asset id, never a workspace: a write made for the old workspace would
+//!   otherwise run in the new one. The check reads the very connection the call is sent on, so
+//!   a reconnect to the same workspace takes the call.
 //! - **Switching workspace** (P4a-R34) is a new connection whose hello names the workspace. It
 //!   replaces the current one only once the core accepted it, and it never changes
 //!   `suite.toml`'s default.
@@ -304,6 +312,33 @@ impl Session {
         self.client()?.app_call(method, params).await
     }
 
+    /// [`Session::call_tool`], bound to the workspace `workspace` (module docs, "Bound calls"):
+    /// the id the hello of the connection it goes out on must name, `None` for a connection
+    /// without a workspace. On a connection in any other workspace it is
+    /// [`ClientError::WorkspaceChanged`], and nothing was sent.
+    pub async fn call_tool_in(
+        &self,
+        workspace: Option<&str>,
+        name: &str,
+        args: serde_json::Map<String, Value>,
+        key: Option<String>,
+        trace_id: Option<String>,
+    ) -> Result<Outcome<ToolOutput>, ClientError> {
+        self.client_in(workspace)?
+            .call_tool_traced(name, args, key, trace_id)
+            .await
+    }
+
+    /// [`Session::app_call`], bound to the workspace `workspace` as [`Session::call_tool_in`] is.
+    pub async fn app_call_in(
+        &self,
+        workspace: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<Outcome<Value>, ClientError> {
+        self.client_in(workspace)?.app_call(method, params).await
+    }
+
     /// Adds `topics` (live events only). Without a connection, or while the first
     /// `lil/subscribe` of one being set up is under way, they are subscribed on it, and this
     /// returns once it has its turn. A name that isn't a topic is
@@ -500,6 +535,16 @@ impl Session {
         lock(&self.shared.client)
             .clone()
             .ok_or(ClientError::NotConnected)
+    }
+
+    /// The current connection, if its own hello names `workspace` (`None`: no workspace).
+    fn client_in(&self, workspace: Option<&str>) -> Result<Arc<Client>, ClientError> {
+        let client = self.client()?;
+        let named = client.hello().workspace.as_ref().map(|w| w.id.as_str());
+        if named != workspace {
+            return Err(ClientError::WorkspaceChanged);
+        }
+        Ok(client)
     }
 }
 
@@ -1237,6 +1282,12 @@ mod tests {
                 .collect();
             self.reply(request, &Outcome::Ok(UnsubscribeResult { topics }))
                 .await;
+        }
+
+        /// Answers the next request, which must be `method`, with `result`.
+        async fn answer<T: serde::Serialize>(&mut self, method: &str, result: T) {
+            let request = self.request(method).await;
+            self.reply(&request, &Outcome::Ok(result)).await;
         }
 
         /// Whether the session sends nothing for `within` (a failure only shows as a request).
@@ -2454,6 +2505,262 @@ mod tests {
             assert!(matches!(end, Ok(Ok(None))), "{end:?}");
             session.close().await;
             drop(new);
+        });
+    }
+
+    /// The workspace a switch leaves, and the one it goes to.
+    const WS_OLD: &str = "00000000000000aa";
+    const WS_NEW: &str = "0123456789abcdef";
+    /// How long a fake core waits to be sure that nothing was sent.
+    const QUIET: Duration = Duration::from_millis(300);
+
+    fn tool_output() -> ToolOutput {
+        ToolOutput {
+            structured: json!({}),
+            artifacts: Vec::new(),
+            summary_text: String::new(),
+        }
+    }
+
+    /// A tool call bound to `workspace`; [`ClientError::Timeout`] when it isn't over within
+    /// [`PROMPT`] (one that was sent and is never answered).
+    async fn bound_tool(
+        session: &Session,
+        workspace: Option<&str>,
+    ) -> Result<Outcome<ToolOutput>, ClientError> {
+        let call = session.call_tool_in(workspace, "test.echo", serde_json::Map::new(), None, None);
+        bounded(PROMPT, call).await
+    }
+
+    /// An app call bound to `workspace`, as [`bound_tool`].
+    async fn bound_app(
+        session: &Session,
+        workspace: Option<&str>,
+    ) -> Result<Outcome<Value>, ClientError> {
+        let call = session.app_call_in(workspace, "app/confirmations.list", json!({}));
+        bounded(PROMPT, call).await
+    }
+
+    /// A session ready on a fake core whose hello is `hello`, subscribed to `test:r`.
+    async fn ready_on(
+        cfg: ClientConfig,
+        server: NamedPipeServer,
+        hello: HelloResult,
+    ) -> (Session, FakeCore) {
+        let session = Session::start(cfg, vec!["test:r".to_string()]);
+        let mut state = session.state();
+        let mut fake = FakeCore::accept_with(server, hello).await;
+        fake.subscribed("test:r", 0).await;
+        wait_until(&mut state, |s| matches!(s, SessionState::Ready(_))).await;
+        (session, fake)
+    }
+
+    /// A call made for the old workspace while a switch's connection is current but not yet
+    /// `Ready` (QML can still show the old workspace then) is refused before anything is sent,
+    /// tool call and app call alike. Unbound calls go out on the current connection as before,
+    /// and a call bound to the new workspace goes out too.
+    #[test] // spec: ARCH-030, APP-034
+    fn a_call_bound_to_the_old_workspace_never_reaches_the_switch_s_connection() {
+        let env = lil_testkit::TestEnv::new();
+        let mut cfg = fake_config(&env);
+        cfg.workspace = WS_OLD.to_string();
+        let pipe = env.env.pipe_name();
+        current_thread().block_on(async {
+            let server = lil_platform::pipe::create_instance(&pipe, true).expect("the pipe");
+            let (session, old) =
+                ready_on(cfg, server, hello_in("c_0000000000000001", WS_OLD)).await;
+
+            let server = lil_platform::pipe::create_instance(&pipe, false).expect("the pipe");
+            let switch = session.set_workspace(WS_NEW);
+            let during = async {
+                let hello = hello_in("c_0000000000000001", WS_NEW);
+                let mut new = FakeCore::accept_with(server, hello).await;
+                let first = new.request("lil/subscribe").await;
+                // A topic added now holds the setup once the connection is current: its
+                // catch-up subscribe waits for an answer.
+                session
+                    .subscribe(vec!["test:x".to_string()])
+                    .await
+                    .expect("subscribe");
+                new.reply_subscribed(&first, &[("test:r", 0)]).await;
+                let held = new.request("lil/subscribe").await;
+                assert!(lock(&session.shared.client).is_some(), "not current yet");
+                assert_eq!(*session.state().borrow(), SessionState::Connecting);
+
+                let tool = bound_tool(&session, Some(WS_OLD)).await;
+                assert!(
+                    matches!(tool, Err(ClientError::WorkspaceChanged)),
+                    "{tool:?}"
+                );
+                let app = bound_app(&session, Some(WS_OLD)).await;
+                assert!(matches!(app, Err(ClientError::WorkspaceChanged)), "{app:?}");
+                assert!(
+                    new.quiet_for(QUIET).await,
+                    "a refused call reached the core"
+                );
+
+                // Unbound, as before: on the current connection, whatever its workspace.
+                let (tool, ()) = tokio::join!(
+                    session.call_tool("test.echo", serde_json::Map::new(), None, None),
+                    new.answer("tools/call", tool_output())
+                );
+                assert!(matches!(tool, Ok(Outcome::Ok(_))), "{tool:?}");
+                let (app, ()) = tokio::join!(
+                    session.app_call("app/confirmations.list", json!({})),
+                    new.answer("app/confirmations.list", json!({}))
+                );
+                assert!(matches!(app, Ok(Outcome::Ok(_))), "{app:?}");
+                // Bound to the workspace the connection is in: it goes out.
+                let (tool, ()) = tokio::join!(
+                    bound_tool(&session, Some(WS_NEW)),
+                    new.answer("tools/call", tool_output())
+                );
+                assert!(matches!(tool, Ok(Outcome::Ok(_))), "{tool:?}");
+
+                new.reply_subscribed(&held, &[("test:x", 0)]).await;
+                new
+            };
+            let (switched, new) = tokio::join!(switch, during);
+            switched.expect("set_workspace");
+            session.close().await;
+            drop((old, new));
+        });
+    }
+
+    /// Once the switch is `Ready`, a call made for the old workspace is still refused before
+    /// anything is sent; one made for the new workspace goes out.
+    #[test] // spec: ARCH-030, APP-034
+    fn after_a_switch_only_a_call_bound_to_the_new_workspace_goes_out() {
+        let env = lil_testkit::TestEnv::new();
+        let mut cfg = fake_config(&env);
+        cfg.workspace = WS_OLD.to_string();
+        let pipe = env.env.pipe_name();
+        current_thread().block_on(async {
+            let server = lil_platform::pipe::create_instance(&pipe, true).expect("the pipe");
+            let (session, old) =
+                ready_on(cfg, server, hello_in("c_0000000000000001", WS_OLD)).await;
+            let server = lil_platform::pipe::create_instance(&pipe, false).expect("the pipe");
+            let switch = session.set_workspace(WS_NEW);
+            let during = async {
+                let hello = hello_in("c_0000000000000001", WS_NEW);
+                let mut new = FakeCore::accept_with(server, hello).await;
+                new.subscribed("test:r", 0).await;
+                new
+            };
+            let (switched, mut new) = tokio::join!(switch, during);
+            switched.expect("set_workspace");
+            assert!(matches!(&*session.state().borrow(), SessionState::Ready(_)));
+
+            let tool = bound_tool(&session, Some(WS_OLD)).await;
+            assert!(
+                matches!(tool, Err(ClientError::WorkspaceChanged)),
+                "{tool:?}"
+            );
+            let app = bound_app(&session, Some(WS_OLD)).await;
+            assert!(matches!(app, Err(ClientError::WorkspaceChanged)), "{app:?}");
+            assert!(
+                new.quiet_for(QUIET).await,
+                "a refused call reached the core"
+            );
+
+            let (tool, ()) = tokio::join!(
+                bound_tool(&session, Some(WS_NEW)),
+                new.answer("tools/call", tool_output())
+            );
+            assert!(matches!(tool, Ok(Outcome::Ok(_))), "{tool:?}");
+            let (app, ()) = tokio::join!(
+                bound_app(&session, Some(WS_NEW)),
+                new.answer("app/confirmations.list", json!({}))
+            );
+            assert!(matches!(app, Ok(Outcome::Ok(_))), "{app:?}");
+            session.close().await;
+            drop((old, new));
+        });
+    }
+
+    /// "No workspace" is a workspace like any other: a call bound to none goes out on a
+    /// connection without one, and is refused on one with a workspace; a call bound to a
+    /// workspace is refused on a connection without one.
+    #[test] // spec: ARCH-030
+    fn no_workspace_matches_only_a_connection_without_one() {
+        let env = lil_testkit::TestEnv::new();
+        let cfg = fake_config(&env);
+        let pipe = env.env.pipe_name();
+        current_thread().block_on(async {
+            let server = lil_platform::pipe::create_instance(&pipe, true).expect("the pipe");
+            let (session, mut none) =
+                ready_on(cfg, server, hello_result("c_0000000000000001")).await;
+            let (tool, ()) = tokio::join!(
+                bound_tool(&session, None),
+                none.answer("tools/call", tool_output())
+            );
+            assert!(matches!(tool, Ok(Outcome::Ok(_))), "{tool:?}");
+            let tool = bound_tool(&session, Some(WS_NEW)).await;
+            assert!(
+                matches!(tool, Err(ClientError::WorkspaceChanged)),
+                "{tool:?}"
+            );
+            assert!(
+                none.quiet_for(QUIET).await,
+                "a refused call reached the core"
+            );
+
+            let server = lil_platform::pipe::create_instance(&pipe, false).expect("the pipe");
+            let switch = session.set_workspace(WS_NEW);
+            let during = async {
+                let hello = hello_in("c_0000000000000001", WS_NEW);
+                let mut new = FakeCore::accept_with(server, hello).await;
+                new.subscribed("test:r", 0).await;
+                new
+            };
+            let (switched, mut new) = tokio::join!(switch, during);
+            switched.expect("set_workspace");
+            let tool = bound_tool(&session, None).await;
+            assert!(
+                matches!(tool, Err(ClientError::WorkspaceChanged)),
+                "{tool:?}"
+            );
+            let app = bound_app(&session, None).await;
+            assert!(matches!(app, Err(ClientError::WorkspaceChanged)), "{app:?}");
+            assert!(
+                new.quiet_for(QUIET).await,
+                "a refused call reached the core"
+            );
+            session.close().await;
+            drop((none, new));
+        });
+    }
+
+    /// A call is bound to a workspace, not to a connection: after a lost connection and a
+    /// reconnect to the same workspace, a call bound to it goes out.
+    #[test] // spec: ARCH-100, ARCH-030
+    fn a_reconnect_to_the_same_workspace_takes_its_bound_calls() {
+        let env = lil_testkit::TestEnv::new();
+        let mut cfg = fake_config(&env);
+        cfg.workspace = WS_OLD.to_string();
+        let pipe = env.env.pipe_name();
+        current_thread().block_on(async {
+            let server = lil_platform::pipe::create_instance(&pipe, true).expect("the pipe");
+            let (session, fake) =
+                ready_on(cfg, server, hello_in("c_0000000000000001", WS_OLD)).await;
+            let mut state = session.state();
+            let next = lil_platform::pipe::create_instance(&pipe, false).expect("the pipe");
+            drop(fake);
+            wait_until(&mut state, |s| {
+                matches!(s, SessionState::Reconnecting { .. })
+            })
+            .await;
+            let mut fake =
+                FakeCore::accept_with(next, hello_in("c_0000000000000001", WS_OLD)).await;
+            fake.subscribed("test:r", 0).await;
+            wait_until(&mut state, |s| matches!(s, SessionState::Ready(_))).await;
+            let (tool, ()) = tokio::join!(
+                bound_tool(&session, Some(WS_OLD)),
+                fake.answer("tools/call", tool_output())
+            );
+            assert!(matches!(tool, Ok(Outcome::Ok(_))), "{tool:?}");
+            session.close().await;
+            drop(fake);
         });
     }
 }
