@@ -10,14 +10,19 @@
 // view. Each cell is a ZoomView at the large sizes (`quality: true`), with no zoom (`interactive:
 // false`) and no tab stop, and under it the take, its flag and its rating as the Grid's cell words
 // them. Survey is one tab stop, a list named "Survey of round N" whose cells are list items named as
-// the Grid's cells. Plain Left and Right move the active cell by one, Up and Down by a row, Home and
-// End to the first and the last; a click makes a cell active. The active cell has the accent ring.
+// the Grid's cells, the active one with ", active" after its name. Plain Left and Right move the
+// active cell by one, Up and Down by a row, Home and End to the first and the last (Survey's own
+// keys: it takes every navigation key, modified ones doing nothing, so the GridView's own navigation
+// never moves its current item); a click makes a cell active. The active cell has a
+// ring, in the focus colour while Survey has the keyboard and muted otherwise, as the Grid's cell.
 //
 // The active cell's take is the Grid's current take: a cell made active makes its take current, so
 // the panel's take keys act on it with `review_view: "survey"`; when the Grid's current take moves
 // to another cell's take, that cell becomes active; to a take not in the set, Survey writes the
-// active cell's take back. When the active cell leaves, the one that followed it becomes active, or
-// the last.
+// active cell's take back. Shift+P and Shift+X (APP-143): the panel sends the mark for the active
+// take, then calls `step(1)`: the next cell of the set becomes active (the last cell stays), so the
+// Grid never leaves the set and Survey never changes round by them. When the active cell leaves,
+// the one that followed it becomes active, or the last.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -95,6 +100,12 @@ FocusScope {
         const grid = panel.grid
         if (!(grid.currentRunId === c.run_id && grid.currentTake === c.take))
             grid.choose(c.run_id, c.take, false)
+    }
+
+    // The cell `by` on from the active one becomes active, within the set (the Shift forms, above).
+    function step(by) {
+        if (cells.count > 0)
+            activate(Math.max(0, Math.min(cells.count - 1, activeIndex + by)))
     }
 
     // The set of the Grid's current round (above).
@@ -201,6 +212,8 @@ FocusScope {
         focus: true
         activeFocusOnTab: true
         interactive: false
+        // On, so the walk takes the cells as the list's rows; every navigation key is Survey's own
+        // (below), so the GridView's own navigation never moves `currentIndex`.
         keyNavigationEnabled: true
         clip: true
         model: cells
@@ -212,8 +225,14 @@ FocusScope {
         Accessible.name: "Survey of round " + root._round
 
         Keys.onPressed: event => {
-            if ((event.modifiers & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) !== 0)
+            const navigation = [Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End,
+                                Qt.Key_PageUp, Qt.Key_PageDown].indexOf(event.key) >= 0
+            if ((event.modifiers & (Qt.ShiftModifier | Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) !== 0) {
+                // A modified navigation key moves nothing (no review key uses one).
+                if (navigation)
+                    event.accepted = true
                 return
+            }
             const n = cells.count
             const i = root.activeIndex
             const cols = root.columns
@@ -225,6 +244,8 @@ FocusScope {
             case Qt.Key_Down: to = i + cols; break
             case Qt.Key_Home: to = 0; break
             case Qt.Key_End: to = n - 1; break
+            case Qt.Key_PageUp:
+            case Qt.Key_PageDown: break
             default: return
             }
             event.accepted = true
@@ -252,7 +273,7 @@ FocusScope {
             Accessible.role: Accessible.ListItem
             Accessible.name: "Round " + root._round + ", take " + take + ", "
                              + (flag === "pick" ? "picked" : flag === "reject" ? "rejected" : "not flagged") + ", "
-                             + (rating > 0 ? "rated " + rating + " of 5" : "not rated")
+                             + (rating > 0 ? "rated " + rating + " of 5" : "not rated") + (active ? ", active" : "")
 
             TapHandler {
                 onTapped: {
@@ -267,7 +288,7 @@ FocusScope {
                 anchors.margins: -3
                 visible: cell.active
                 color: "transparent"
-                border.color: Theme.accent
+                border.color: list.activeFocus ? Theme.focus : Theme.textMuted
                 border.width: Theme.focusWidth
                 radius: Theme.radius
             }

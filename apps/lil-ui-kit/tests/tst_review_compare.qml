@@ -569,6 +569,33 @@ TestCase {
         tryCompare(find(panel, "currentQaLine"), "text", "")
     }
 
+    // B active and stepped (Next take, Right, Left): the mark goes to the take B shows.
+    function test_b_stepped_while_active_marks_the_take_b_shows() { // spec: APP-141, APP-143
+        const core = makeCore()
+        const panel = makePanel(core)
+        const cmp = compareOn(core, panel, "img_dock")
+        mouseClick(cmp.zoomB)
+        compare(cmp.activeSide, "b")
+        const markB = (how) => {
+            keyClick(Qt.Key_P)
+            answerMarks(core)
+            const m = markArgs(core).pop()
+            compare([m.run_id, m.take], shown(cmp.shownB), how + ": the mark is for B's take")
+            compare(m.review_view, "compare")
+        }
+        mouseClick(find(cmp, "compareNext"))
+        compare(shown(cmp.shownB), [r2, 3])
+        compare(cmp.activeSide, "b")
+        markB("Next take")
+        mouseClick(cmp.zoomB)
+        keyClick(Qt.Key_Right)
+        compare(shown(cmp.shownB), [r2, 4])
+        markB("Right")
+        keyClick(Qt.Key_Left)
+        compare(shown(cmp.shownB), [r2, 3])
+        markB("Left")
+    }
+
     function test_signoff_from_the_bar_sends_review_view_compare() { // spec: APP-141, CORE-176
         const core = makeCore()
         const panel = makePanel(core)
@@ -817,6 +844,11 @@ TestCase {
         panel.selection.active = ref("img_two")
         panel.selection.selectionChanged()
         verify(!panel.versionsMode, "another asset drops it")
+        panel.selection.active = ref("img_dock")
+        panel.selection.selectionChanged()
+        verify(!panel.versionsMode, "and the first asset shown again doesn't bring it back")
+        panel.selection.active = ref("img_two")
+        panel.selection.selectionChanged()
         // Dropped when the asset is gone.
         tryVerify(() => open(core, "asset.get").length === 1, 3000)
         core.respond(open(core, "asset.get")[0].id, sealedAndOpen("img_two"))

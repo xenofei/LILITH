@@ -340,9 +340,11 @@ TestCase {
         }
         const ring = () => findAll(survey.list, "surveyActiveRing")
         compare(ring().length, 1, "one active ring")
-        compare(String(ring()[0].border.color), String(Theme.accent))
-        // A click makes a cell active, and gives Survey the keyboard.
+        // The focus colour while Survey has the keyboard, muted otherwise (as the Grid's cell).
+        compare(String(ring()[0].border.color), String(Theme.focus))
         tc.host.outside.forceActiveFocus()
+        compare(String(ring()[0].border.color), String(Theme.textMuted))
+        // A click makes a cell active, and gives Survey the keyboard.
         const cell = findAll(survey.list, "surveyCell").find(c => c.take === 5)
         mouseClick(cell)
         compare(survey.activeIndex, 4)
@@ -351,9 +353,89 @@ TestCase {
         // The Grid's current take moved elsewhere in the set: the active cell follows.
         panel.grid.choose(r2, 2, false)
         tryCompare(survey, "activeIndex", 1)
-        // Shift with an arrow is no move of Survey's.
+        // Shift with an arrow is no move of Survey's, nor of the list's own current item.
         keyClick(Qt.Key_Right, Qt.ShiftModifier)
+        keyClick(Qt.Key_Down, Qt.ShiftModifier)
         compare(survey.activeIndex, 1)
+        compare(survey.list.currentIndex, survey.activeIndex)
+    }
+
+    // ---- the Shift forms (APP-143): the flag, then the next cell of the set ---------------------
+
+    function test_shift_p_steps_over_a_gap() { // spec: APP-142, APP-143
+        const core = makeCore()
+        const panel = makePanel(core)
+        const survey = surveyOn(core, panel, "img_dock", rounds("img_dock", 4))
+        // Take 2 rejected and gone from the set.
+        keyClick(Qt.Key_Right)
+        keyClick(Qt.Key_X)
+        answerMarks(core)
+        snapshot(core, "img_dock", rounds("img_dock", 4, {2: "reject"}))
+        tryCompare(survey.list, "count", 3)
+        keyClick(Qt.Key_Home)
+        compare(survey.activeTake, {run_id: r2, take: 1})
+        keyClick(Qt.Key_P, Qt.ShiftModifier)
+        compare(markArgs(core).pop(), {project: "p", asset_id: "img_dock", run_id: r2, take: 1, flag: "pick", review_view: "survey"},
+                "the mark is for the take that was active")
+        wait(50)
+        compare(survey.activeTake, {run_id: r2, take: 3}, "the next cell of the set, over the gap")
+        compare(current(panel), [r2, 3], "the Grid's current take follows the active cell")
+        compare(survey.list.Accessible.name, "Survey of round 2")
+    }
+
+    function test_shift_x_on_the_last_cell_stays_in_the_round() { // spec: APP-142, APP-143
+        const core = makeCore()
+        const panel = makePanel(core)
+        const survey = surveyOn(core, panel, "img_dock", rounds("img_dock", 4))
+        keyClick(Qt.Key_End)
+        keyClick(Qt.Key_X, Qt.ShiftModifier)
+        compare(markArgs(core).pop(), {project: "p", asset_id: "img_dock", run_id: r2, take: 4, flag: "reject", review_view: "survey"},
+                "the mark is for the take that was active")
+        wait(50)
+        compare(survey.activeTake, {run_id: r2, take: 4}, "the last cell stays active")
+        compare(current(panel), [r2, 4], "the Grid stays in the round")
+        compare(survey.list.Accessible.name, "Survey of round 2")
+        compare(cells(panel), takesOf(r2, [1, 2, 3, 4]), "still there before the re-read")
+        answerMarks(core)
+        snapshot(core, "img_dock", rounds("img_dock", 4, {4: "reject"}))
+        tryCompare(survey.list, "count", 3)
+        compare(survey.activeTake, {run_id: r2, take: 3}, "the cell left: the last is active")
+        compare(current(panel), [r2, 3])
+        compare(survey.list.Accessible.name, "Survey of round 2", "the same round")
+    }
+
+    // ---- the keyboard goes to the view shown --------------------------------------------------
+
+    function test_the_keyboard_goes_to_the_view_shown() { // spec: APP-143, APP-156
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", rounds("img_dock", 4))
+        tryVerify(() => panel.grid.activeFocus, 2000)
+        const keys = {G: Qt.Key_G, E: Qt.Key_E, C: Qt.Key_C, N: Qt.Key_N}
+        const inView = {
+            G: () => panel.grid.activeFocus,
+            E: () => !!panel.loupe && panel.loupe.activeFocus,
+            C: () => !!panel.compare && panel.compare.activeFocus,
+            N: () => !!panel.survey && panel.survey.list.activeFocus
+        }
+        for (const a of Object.keys(keys)) {
+            for (const b of Object.keys(keys)) {
+                if (a === b)
+                    continue
+                keyClick(keys[a])
+                tryVerify(inView[a], 2000, a + " (before " + b + ")")
+                keyClick(keys[b])
+                tryVerify(inView[b], 2000, a + " then " + b)
+            }
+        }
+        // C then N: an arrow moves Survey's active cell.
+        keyClick(Qt.Key_C)
+        tryVerify(inView.C, 2000)
+        keyClick(Qt.Key_N)
+        tryVerify(inView.N, 2000)
+        const at = panel.survey.activeIndex
+        keyClick(Qt.Key_Right)
+        compare(panel.survey.activeIndex, at + 1, "Right moves the active cell")
     }
 
     // ---- X ------------------------------------------------------------------------------------
@@ -385,7 +467,7 @@ TestCase {
         compare(markArgs(core).slice(-2).map(a => a.review_view), ["survey", "survey"])
         snapshot(core, "img_dock", rounds("img_dock", 4, {2: "reject", 3: "pick"}, {3: 4}))
         tryVerify(() => findAll(survey.list, "surveyCell").find(c => c.take === 3).Accessible.name
-                        === "Round 2, take 3, picked, rated 4 of 5", 2000, "the cell's words")
+                        === "Round 2, take 3, picked, rated 4 of 5, active", 2000, "the cell's words")
         const c3 = findAll(survey.list, "surveyCell").find(c => c.take === 3)
         compare(find(c3, "surveyLabel").text, "Take 3  ★★★★")
         verify(find(c3, "surveyFlag").visible)
@@ -517,12 +599,30 @@ TestCase {
         verify(chain.indexOf(list) >= 0, "Survey is a tab stop")
         const c3 = findAll(list, "surveyCell").find(c => c.take === 3)
         compare(LilShim.accessibleOf(c3).role, Accessible.ListItem)
-        compare(LilShim.accessibleOf(c3).name, "Round 2, take 3, picked, rated 4 of 5")
+        compare(LilShim.accessibleOf(c3).name, "Round 2, take 3, picked, rated 4 of 5", "not active")
         for (const p of findAll(list, "surveyPicture"))
             verify(chain.indexOf(p) < 0, "a cell's picture is no tab stop")
-        // One tab stop: Tab leaves Survey.
+        // The active cell says so, one cell only, and it moves with the active cell.
+        const activeNames = () => findAll(list, "surveyCell").map(c => LilShim.accessibleOf(c).name).filter(n => n.endsWith(", active"))
+        compare(activeNames(), ["Round 2, take 1, not flagged, not rated, active"])
+        keyClick(Qt.Key_Right)
+        keyClick(Qt.Key_Right)
+        compare(activeNames(), ["Round 2, take 3, picked, rated 4 of 5, active"])
+        // One tab stop: one Tab from the tab stop before it lands in the list (or, with none before
+        // it in the panel, Shift+Tab from the one after), and one Tab leaves it.
+        const at = chain.indexOf(list)
+        verify(at + 1 < chain.length, "a tab stop after Survey")
+        if (at > 0) {
+            chain[at - 1].forceActiveFocus(Qt.TabFocusReason)
+            keyClick(Qt.Key_Tab)
+            verify(list.activeFocus, "one Tab from the one before lands in Survey")
+        }
+        list.forceActiveFocus(Qt.TabFocusReason)
         keyClick(Qt.Key_Tab)
-        verify(!findAll(list, "surveyCell").some(c => c.activeFocus))
+        verify(!list.activeFocus, "one Tab leaves Survey")
+        verify(chain[at + 1].activeFocus, "for the next tab stop")
+        keyClick(Qt.Key_Backtab)
+        verify(list.activeFocus, "Shift+Tab comes back to Survey")
         // Nothing left.
         snapshot(core, "img_nine", rounds("img_nine", 9, {1: "reject", 2: "reject", 3: "reject", 4: "reject", 5: "reject",
                                                           6: "reject", 7: "reject", 8: "reject", 9: "reject"}))

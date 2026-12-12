@@ -47,7 +47,9 @@
 // Keys (P4c-R16): the panel's root is a ScopeKeys (scope "browser_review"), so a key reaches it only
 // through the focus chain and never while text is typed. On the current take (RoundGrid): P, X, U
 // flag it pick, reject or clear (`flag: null`); Shift+P and Shift+X flag it and move to the next
-// take at once (across a round's end; the last take stays); 0 to 5 rate it (0 clears). Each is
+// take at once (across a round's end; the last take stays; in Survey, to the next cell of its set,
+// the last cell staying, so the grid follows Survey's active cell and never leaves the set); 0 to 5
+// rate it (0 clears). Each is
 // `asset.mark {project, asset_id, run_id, take, flag | rating, review_view}`, `review_view` the view
 // shown ("grid", "loupe", "compare" or "survey"; "grid" during Grid's quick look). Compare's active
 // side and Survey's active cell are the grid's current take, so the keys act on them. 6 to 9 set
@@ -314,11 +316,15 @@ ScopeKeys {
             _takeKeyboard()
     }
 
-    // The view shown takes the keyboard: Compare, Survey or the Loupe when it is made, else the grid
-    // when it shows, else the panel. `back` (Sign off or Override turned off while it had the
-    // keyboard): only a view shown that hasn't the keyboard takes it.
+    // The view shown takes the keyboard: the item of the view `shownView` names (Compare, Survey or
+    // the Loupe) when it is made, else the grid when it shows, else the panel. By `shownView`, not by
+    // which Loader still has an item: while one view replaces another both can. `back` (Sign off or
+    // Override turned off while it had the keyboard): only a view shown that hasn't the keyboard
+    // takes it.
     function _takeKeyboard(back) {
-        const view = compareLoader.item || surveyLoader.item || loupeLoader.item || (grid.visible ? grid : null)
+        const made = shownView === "compare" ? compareLoader.item : shownView === "survey" ? surveyLoader.item
+                   : shownView === "loupe" ? loupeLoader.item : null
+        const view = made || (grid.visible ? grid : null)
         if (back && (!view || view.activeFocus))
             return
         if (!view)
@@ -454,7 +460,12 @@ ScopeKeys {
         if (!t)
             return
         _send(Object.assign(t, {flag: flag, review_view: shownView}))
-        if (next)
+        if (!next)
+            return
+        // In Survey, the next cell of its set (APP-143); elsewhere, the grid's next take.
+        if (shownView === "survey" && survey)
+            survey.step(1)
+        else
             grid.move(1)
     }
 
