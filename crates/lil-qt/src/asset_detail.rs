@@ -71,8 +71,9 @@ pub const VERSION_ROLES: [&str; 8] = [
     "cloud_only",
     "display_path",
 ];
-/// `takes`' roles, by round, then take.
-pub const TAKE_ROLES: [&str; 10] = [
+/// `takes`' roles, by round, then take. `display_path` is the workspace-relative path of the
+/// picture the take shows ([`TakeRow::thumb_path`]); reading it asks for no thumbnail.
+pub const TAKE_ROLES: [&str; 11] = [
     "run_id",
     "round",
     "open",
@@ -83,6 +84,7 @@ pub const TAKE_ROLES: [&str; 10] = [
     "rating",
     "thumb",
     "qa",
+    "display_path",
 ];
 /// The index of `thumb` in [`TAKE_ROLES`]: its value comes from the thumbnail client.
 pub const TAKE_THUMB_ROLE: usize = 8;
@@ -479,6 +481,7 @@ impl TakeRow {
             Value::from(self.rating),
             Value::from(self.thumb_path.as_str()),
             self.qa.clone(),
+            Value::from(self.thumb_path.as_str()),
         ]
     }
 
@@ -1438,6 +1441,49 @@ mod tests {
                 size
             })
         );
+    }
+
+    #[test] // spec: APP-038, APP-161
+    fn a_takes_display_path_is_the_picture_it_shows() {
+        let d = Detail::from_get(&get(json!({})));
+        let takes = d.take_rows();
+        let open: Vec<&TakeRow> = takes
+            .iter()
+            .filter(|t| t.run_id == "r_20261201_0900")
+            .collect();
+        let at = TAKE_ROLES
+            .iter()
+            .position(|r| *r == "display_path")
+            .expect("a display_path role");
+        assert_eq!(at, 10, "the role is added at the end");
+        // Take 1's primary (x.exr) has no renderer: its preview is the picture.
+        assert_eq!(
+            open[0].values()[at],
+            json!("projects/sketchbook/assets/img_dock/candidates/r_20261201_0900/x_prev.png")
+        );
+        // Take 2 has no preview: its primary is.
+        assert_eq!(
+            open[1].values()[at],
+            json!("projects/sketchbook/assets/img_dock/candidates/r_20261201_0900/y.png")
+        );
+        assert_eq!(open[1].values().len(), TAKE_ROLES.len());
+        // The other roles keep their numbers.
+        assert_eq!(
+            TAKE_ROLES[..10],
+            [
+                "run_id",
+                "round",
+                "open",
+                "take",
+                "file",
+                "media_kind",
+                "flag",
+                "rating",
+                "thumb",
+                "qa"
+            ]
+        );
+        assert_eq!(TAKE_ROLES[TAKE_THUMB_ROLE], "thumb");
     }
 
     #[test] // spec: APP-161, APP-163

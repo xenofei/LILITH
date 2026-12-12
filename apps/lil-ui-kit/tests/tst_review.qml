@@ -498,17 +498,18 @@ TestCase {
         const panel = makePanel(core)
         showAsset(core, panel, "img_dock", twoRounds("img_dock"))
         focusGrid(panel)
-        for (const [key, view] of [[Qt.Key_E, "loupe"], [Qt.Key_C, "compare"], [Qt.Key_N, "survey"], [Qt.Key_G, "grid"]]) {
+        // Grid and Loupe are built: E shows Loupe; C and N, not built yet, show the grid; the asset
+        // stays.
+        for (const [key, view, shown] of [[Qt.Key_E, "loupe", "loupe"], [Qt.Key_C, "compare", "grid"],
+                                          [Qt.Key_N, "survey", "grid"], [Qt.Key_G, "grid", "grid"]]) {
             keyClick(key)
             compare(panel.view, view)
-            // Only the Grid view is built: it stays shown, and the asset stays.
-            compare(panel.shownView, "grid")
+            compare(panel.shownView, shown)
             compare(panel.detail.assetRef, ref("img_dock"))
         }
         compare(markArgs(core).length, 0)
-        // Quick look and the note keys stay unhandled here (Tasks 22 and 24).
+        // The note keys stay unhandled here (Task 24); Space is quick look (Task 22, tst_review_loupe).
         keyClick(Qt.Key_A)
-        keyClick(Qt.Key_Space)
         compare(core.calls.filter(c => c.name !== "asset.get" && c.name !== "app/thumbs.request").length, 0)
     }
 
@@ -1050,7 +1051,7 @@ TestCase {
         const row = 1 // round 2's take 1 (round 1's file is row 0)
         const g = m.get(row)
         compare(Object.keys(g).sort(), TakeRoles.names.slice().sort())
-        compare(TakeRoles.names.length, 10)
+        compare(TakeRoles.names.length, 11)
         for (const name of TakeRoles.names) {
             if (name === "thumb")
                 continue
@@ -1786,9 +1787,9 @@ TestCase {
         const outside = tc.host.outside
         outside.forceActiveFocus()
         tryVerify(() => !panel.activeFocus, 2000, "the keyboard is outside Review")
-        panel.showView({ref: ref("img_dock"), view: "loupe"}, true)
+        panel.showView({ref: ref("img_dock"), view: "compare"}, true)
         compare(panel.detail.assetRef, ref("img_dock"))
-        compare(panel.view, "loupe")
+        compare(panel.view, "compare")
         compare(panel.shownView, "grid", "a view not built yet shows the grid")
         tryVerify(() => panel.activeFocus, 2000, "the panel takes the keyboard")
         tryVerify(() => open(core, "asset.get").length === 1, 3000)
@@ -1797,9 +1798,9 @@ TestCase {
         // Anything else changes nothing.
         panel.showView({ref: ref("img_two"), view: "filmstrip"}, false)
         compare(panel.detail.assetRef, ref("img_dock"))
-        compare(panel.view, "loupe")
+        compare(panel.view, "compare")
         panel.showView(null, true)
-        compare(panel.view, "loupe")
+        compare(panel.view, "compare")
         // Without focus the keyboard stays where it is.
         outside.forceActiveFocus()
         panel.showView({ref: ref("img_dock"), view: "survey"}, false)

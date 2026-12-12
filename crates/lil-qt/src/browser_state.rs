@@ -3,8 +3,8 @@
 //! `{"version": 1, "sources": {"<source key>": {"filters", "sort", "tile_px"}}, "last_source", "loupe"}`.
 //!
 //! Each browser source keeps its own filters, sort and thumbnail size; `last_source` is the one
-//! shown last; `loupe` is the Loupe's Speed / Quality setting, owned by the Settings entry (this
-//! module only keeps it). A source key is `project:<slug>`, `collection:<id>`, `all` or `inbox`
+//! shown last; `loupe` is the Loupe's Speed / Quality setting, owned by the Settings entry, which
+//! writes it alone through [`save_loupe`] (the browser's own write keeps it). A source key is `project:<slug>`, `collection:<id>`, `all` or `inbox`
 //! ([`is_source_key`]).
 //!
 //! The file is read key by key: a `sources` entry under a key that isn't a source key, or that isn't
@@ -246,6 +246,29 @@ pub fn save_sources(dir: &Path, update: &Value) -> io::Result<()> {
     save(dir, &state)
 }
 
+/// Writes the Loupe's Speed / Quality setting (P4c-R27), `quality` or `speed`, to `browser.json`
+/// in `dir`, changing that key alone: the browser's sources, its last source and every key this
+/// build doesn't know stay as they are.
+///
+/// # Errors
+/// Why it wasn't written: `value` isn't `quality` or `speed`, the file is there and couldn't be
+/// read (the write would replace what it holds with nothing), or the write failed.
+pub fn save_loupe(dir: &Path, value: &str) -> io::Result<()> {
+    if value != "quality" && value != "speed" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{value:?} isn't a loupe setting (quality or speed)"),
+        ));
+    }
+    let Some(mut state) = read(dir) else {
+        return Err(io::Error::other(
+            "the browser state couldn't be read, so it isn't written over",
+        ));
+    };
+    state.loupe = Some(value.to_string());
+    save(dir, &state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,6 +455,72 @@ mod tests {
         assert!(state.sources.is_empty());
         assert_eq!(state.last_source.as_deref(), Some("all"));
         assert_eq!(state.other["zoom_hint"], json!(3));
+    }
+
+    #[test] // spec: APP-038
+    fn the_loupe_setting_is_written_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("apps").join("image");
+        // No file yet: one is made holding the setting.
+        save_loupe(&dir, "speed").unwrap();
+        assert_eq!(
+            file(&dir),
+            json!({"version": 1, "sources": {}, "last_source": null, "loupe": "speed"})
+        );
+
+        // The browser's sources, its last source and a key this build doesn't know stay.
+        std::fs::write(
+            dir.join(BROWSER_FILE),
+            json!({"version": 1, "loupe": "speed", "zoom_hint": 3, "last_source": "project:q",
+                   "sources": {"project:q": {"filters": {"tags": ["sea"]}, "sort": null, "tile_px": 96,
+                                             "later": {"x": 1}}}})
+            .to_string(),
+        )
+        .unwrap();
+        save_loupe(&dir, "quality").unwrap();
+        assert_eq!(
+            file(&dir),
+            json!({"version": 1, "loupe": "quality", "zoom_hint": 3, "last_source": "project:q",
+                   "sources": {"project:q": {"filters": {"tags": ["sea"]}, "sort": null, "tile_px": 96,
+                                             "later": {"x": 1}}}})
+        );
+        save_loupe(&dir, "speed").unwrap();
+        assert_eq!(load(&dir).loupe.as_deref(), Some("speed"));
+        assert_eq!(load(&dir).sources["project:q"].tile_px, 96);
+    }
+
+    #[test] // spec: APP-038
+    fn a_loupe_setting_that_isnt_quality_or_speed_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        save_loupe(dir, "quality").unwrap();
+        let before = std::fs::read(dir.join(BROWSER_FILE)).unwrap();
+        for value in ["fast", "", "Speed", "QUALITY", " speed"] {
+            let e = save_loupe(dir, value).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{value:?}");
+            assert_eq!(
+                e.to_string(),
+                format!("{value:?} isn't a loupe setting (quality or speed)")
+            );
+        }
+        assert_eq!(
+            std::fs::read(dir.join(BROWSER_FILE)).unwrap(),
+            before,
+            "nothing written"
+        );
+    }
+
+    #[test] // spec: APP-038
+    fn the_loupe_setting_never_writes_over_a_file_it_cant_read() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        std::fs::create_dir_all(dir.join(BROWSER_FILE)).unwrap();
+        let e = save_loupe(dir, "speed").unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "the browser state couldn't be read, so it isn't written over"
+        );
+        assert!(dir.join(BROWSER_FILE).is_dir(), "left as it was");
     }
 
     #[test] // spec: APP-157

@@ -4,7 +4,7 @@
 // `thumb` and so asks for thumbnails); tst_review checks each name against the row `get()` gives,
 // so a reorder in the bridge fails a test.
 
-var names = ["run_id", "round", "open", "take", "file", "media_kind", "flag", "rating", "thumb", "qa"]
+var names = ["run_id", "round", "open", "take", "file", "media_kind", "flag", "rating", "thumb", "qa", "display_path"]
 
 // The role number of `name`.
 function role(name) {

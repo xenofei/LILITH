@@ -43,6 +43,10 @@
 //!   `setBrowserState(dir, json)`: writes `{"sources", "last_source"}` to it, keeping `loupe` and
 //!   every key this build doesn't know ([`crate::browser_state::save_sources`]); empty, or why it
 //!   couldn't.
+//! - `loupeQuality(dir)`: the Loupe's Speed / Quality setting in `browser.json` (P4c-R27),
+//!   `"quality"` or `"speed"`; `"quality"` for any other text kept, no file, or no `dir`.
+//!   `setLoupeQuality(dir, value)`: writes that key alone ([`crate::browser_state::save_loupe`]);
+//!   empty, or why it couldn't.
 
 use core::pin::Pin;
 use std::path::{Path, PathBuf};
@@ -145,6 +149,12 @@ pub mod qobject {
 
         #[qinvokable]
         fn set_browser_state(self: &ShellState, dir: &QString, state_json: &QString) -> QString;
+
+        #[qinvokable]
+        fn loupe_quality(self: &ShellState, dir: &QString) -> QString;
+
+        #[qinvokable]
+        fn set_loupe_quality(self: &ShellState, dir: &QString, value: &QString) -> QString;
     }
 
     #[namespace = "lil_qt"]
@@ -391,6 +401,34 @@ impl qobject::ShellState {
             Ok(()) => QString::default(),
             Err(e) => {
                 tracing::warn!(error = %e, "the browser's state wasn't saved");
+                QString::from(&e.to_string())
+            }
+        }
+    }
+
+    fn loupe_quality(&self, dir: &QString) -> QString {
+        let dir = dir.to_string();
+        let kept = if dir.is_empty() {
+            None
+        } else {
+            crate::browser_state::load(Path::new(&dir)).loupe
+        };
+        QString::from(if kept.as_deref() == Some("speed") {
+            "speed"
+        } else {
+            "quality"
+        })
+    }
+
+    fn set_loupe_quality(&self, dir: &QString, value: &QString) -> QString {
+        let dir = dir.to_string();
+        if dir.is_empty() {
+            return QString::from("no state folder");
+        }
+        match crate::browser_state::save_loupe(Path::new(&dir), &value.to_string()) {
+            Ok(()) => QString::default(),
+            Err(e) => {
+                tracing::warn!(error = %e, "the loupe setting wasn't saved");
                 QString::from(&e.to_string())
             }
         }

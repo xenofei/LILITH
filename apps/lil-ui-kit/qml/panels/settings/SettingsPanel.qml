@@ -1,6 +1,9 @@
-// The Settings panel (APP-146, APP-022, ARCH-127, CORE-160; P4a-R26, P4a-R36): a switch per
-// notification category, "Quiet while fullscreen", fullscreen auto-pause, keep-awake, and the
-// notification path with "Set up".
+// The Settings panel (APP-146, APP-022, ARCH-127, CORE-160, APP-038; P4a-R26, P4a-R36, P4c-R27): a
+// switch per notification category, "Quiet while fullscreen", fullscreen auto-pause, keep-awake,
+// the notification path with "Set up", and the Loupe's Speed / Quality setting (LoupeQuality).
+//
+// The Loupe's setting is the app's own (browser.json in `stateDir`): it is read each time the panel
+// is shown and works without the core. The rest is the core's:
 //
 // Everything it shows is the core's word. `settings` holds `desktop.get`'s last answer; each switch
 // sends one key (`app/desktop.set`) and shows the answer, never its own guess. While a set of a switch
@@ -33,6 +36,8 @@ Rectangle {
 
     required property var core
     required property string title
+    // The app's state folder (Panels.js wantsStateDir), for the Loupe's setting; "" for none.
+    property string stateDir: ""
 
     // The setup bridge: SetupBridge, or a test's fake.
     property var setup: SetupBridge
@@ -100,6 +105,7 @@ Rectangle {
     readonly property alias desktopToggles: desktopToggles
     readonly property alias pathCard: pathCard
     readonly property alias scroller: scroller
+    readonly property alias loupeQuality: loupeQuality
 
     color: Theme.surface
 
@@ -126,6 +132,11 @@ Rectangle {
             }
             root.shown = root.isOnScreen
         }
+    }
+
+    onShownChanged: {
+        if (shown)
+            loupeQuality.read()
     }
 
     // The core's word on every switch but those waiting for their own answer; with `onlyId`, on
@@ -425,11 +436,12 @@ Rectangle {
             readonly property real togglesHeight: notificationToggles.visible ? notificationToggles.height + gap : 0
             readonly property real desktopHeight: desktopToggles.visible ? desktopToggles.height + gap : 0
             readonly property real pathHeight: pathCard.height + gap
+            readonly property real loupeHeight: loupeQuality.height + gap
             readonly property real rightX: scroller.wide && notificationToggles.visible ? columnWidth + gap : 0
 
             width: scroller.width
-            height: scroller.wide ? Math.max(togglesHeight, desktopHeight + pathHeight)
-                                  : togglesHeight + desktopHeight + pathHeight
+            height: scroller.wide ? Math.max(togglesHeight, desktopHeight + pathHeight + loupeHeight)
+                                  : togglesHeight + desktopHeight + pathHeight + loupeHeight
 
             NotificationSetup {
                 id: pathCard
@@ -471,6 +483,15 @@ Rectangle {
                 setsOut: root.setsOut
                 live: root.fresh
                 onFlip: (id, on, label) => root.flip(id, on, label)
+            }
+
+            // The app's own setting: after the others, in both layouts.
+            LoupeQuality {
+                id: loupeQuality
+                x: content.rightX
+                y: content.desktopHeight + content.pathHeight + (scroller.wide ? 0 : content.togglesHeight)
+                width: content.columnWidth
+                stateDir: root.stateDir
             }
         }
     }

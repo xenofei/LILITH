@@ -919,7 +919,10 @@ TestCase {
         focusGrid(panel)
         keyPress(Qt.Key_Space)
         verify(panel.quickLook.open)
-        compare(walk.report(panel, stackButtons), [])
+        // Its picture (a ZoomView) is skipped: it shows only while Space is held with the keyboard on
+        // the grid, so it is no tab stop, and its wheel and drag have no keys by design (Task 22).
+        compare(walk.report(panel, item => stackButtons(item) || item.objectName === "quickLookPicture"), [])
+        verify(LilShim.accessibleOf(find(panel.quickLook, "quickLookPicture")).name.indexOf("a0") === 0, "named")
         keyRelease(Qt.Key_Space)
     }
 

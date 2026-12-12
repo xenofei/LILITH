@@ -2,10 +2,13 @@
 // closes when Space is let go (ScopeKeys' `released`, which also comes when the keyboard leaves the
 // panel). BrowserPanel opens and closes it.
 //
-// The picture comes from the thumbnail service (P4c-R14, Appendix J "Thumbnails in the panels"):
-// at Quality (the default; `loupe` is the Settings entry browser.json will keep), the smallest of
-// the fixed large sizes, 1024, 2048 and 4096, that covers the panel at the screen's scale; at Speed,
-// the 512 tier scaled. The asset is read through the panel's one AssetDetail (APP-147), which
+// The picture comes from the thumbnail service (P4c-R14, Appendix J "Thumbnails in the panels"), in
+// a ZoomView (`quickLookPicture`) that fills the panel's width: at Quality (the default; `loupe` is
+// the Settings entry kept in browser.json, which BrowserPanel reads each time quick look opens), the
+// smallest of the fixed large sizes, 1024, 2048 and 4096, that covers the panel at the screen's
+// scale, and larger as it is zoomed; at Speed, the 512 tier scaled. It opens at fit each time; the
+// wheel and a drag work while Space is held; it has no keys of its own (the grid keeps the
+// keyboard). The asset is read through the panel's one AssetDetail (APP-147), which
 // follows it only while quick look shows; until that read is in, and whenever the detail follows
 // another asset (`detail.assetRef`, by asset), the list's row says what it shows.
 // An Inbox item shows from its row alone (it is no asset). A failed read says so, with "Try again"
@@ -33,11 +36,6 @@ Rectangle {
     readonly property string shownName: !row ? "" : Core.shownText(row.name !== "" ? row.name : row.asset_id, 200)
     readonly property string status: Core.shownText(summary ? String(summary.status || "") : row ? row.status : "", 60)
     readonly property string version: Core.shownText(summary ? String(summary.approved_version || "") : row ? row.approved_version : "", 40)
-    // The large size asked for at Quality: the smallest that covers the panel.
-    readonly property int largePx: {
-        const need = Math.max(width, height) * Screen.devicePixelRatio
-        return need <= 1024 ? 1024 : need <= 2048 ? 2048 : 4096
-    }
     readonly property bool failed: detailIsMine && !!detail.error && !detail.loaded
 
     visible: open
@@ -47,15 +45,19 @@ Rectangle {
     Accessible.role: Accessible.Pane
     Accessible.name: open ? "Quick look of " + shownName : "Quick look"
 
-    ThumbImage {
+    ZoomView {
         id: picture
         objectName: "quickLookPicture"
-        anchors.fill: parent
-        anchors.margins: Theme.spacing
-        anchors.bottomMargin: caption.height + 2 * Theme.spacing
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.bottom: caption.top
+        anchors.bottomMargin: Theme.spacing
+        activeFocusOnTab: false
         path: root.open ? root.path : ""
-        largePx: root.loupe === "quality" ? root.largePx : 0
-        tier: root.loupe === "quality" ? 0 : 512
+        name: root.shownName
+        mediaKind: root.row && root.row.media_kind ? String(root.row.media_kind) : "other"
+        quality: root.loupe !== "speed"
     }
 
     Column {

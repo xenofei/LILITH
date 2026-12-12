@@ -1,5 +1,6 @@
-// The Settings panel (APP-146, APP-022, ARCH-127, CORE-160; P4a-R26, P4a-R36) on FakeCore's scripted
-// answers, shaped as the core's (CoreShapes.js), and a fake of the setup bridge: nothing here writes.
+// The Settings panel (APP-146, APP-022, ARCH-127, CORE-160, APP-038; P4a-R26, P4a-R36, P4c-R27) on
+// FakeCore's scripted answers, shaped as the core's (CoreShapes.js), and a fake of the setup bridge:
+// nothing here writes, but the Loupe's setting, into a folder made for the test.
 import QtQuick
 import QtTest
 import Lilith.Core
@@ -51,6 +52,7 @@ TestCase {
             required property var setup
             property var opened: []
             property bool opens: true
+            property string stateDir: ""
             readonly property alias panel: settings
             width: 1280
             height: 800
@@ -63,6 +65,7 @@ TestCase {
                 core: host.core
                 title: "Settings"
                 setup: host.setup
+                stateDir: host.stateDir
                 openExternally: url => {
                     host.opened = host.opened.concat([url])
                     return host.opens
@@ -93,8 +96,9 @@ TestCase {
         return fakeSetupComponent.createObject(tc, over || {})
     }
 
-    function makeHost(core, setup) {
-        const host = createTemporaryObject(panelComponent, tc, {core: core, setup: setup || makeSetup()})
+    function makeHost(core, setup, stateDir) {
+        const host = createTemporaryObject(panelComponent, tc, {core: core, setup: setup || makeSetup(),
+                                                                stateDir: stateDir || ""})
         verify(host && host.panel, "SettingsPanel created")
         return host
     }
@@ -1221,6 +1225,108 @@ TestCase {
         verify(panel.pathCard.windowsButton.visible)
         compare(walk.report(panel), [])
         verify(walk.interactiveCount(panel) >= 11, String(walk.interactiveCount(panel)))
+        // With the Loupe's setting working.
+        const other = makeHost(makeCore(), null, stateWith("speed"))
+        tryVerify(() => other.panel.shown, 5000)
+        compare(walk.report(other.panel), [])
+        verify(walk.tabChain(other.panel).indexOf(other.panel.loupeQuality.choice) >= 0, "the choice is a tab stop")
+    }
+
+    // ---- the Loupe's setting (P4c-R27) ---------------------------------------------------------
+
+    function findNamed(item, name) {
+        if (!item)
+            return null
+        if (item.objectName === name)
+            return item
+        for (let i = 0; i < item.children.length; ++i) {
+            const f = findNamed(item.children[i], name)
+            if (f)
+                return f
+        }
+        return null
+    }
+
+    // A state folder holding browser.json with the browser's keys (as the browser writes them, and
+    // one this build doesn't know) and `loupe`.
+    function stateWith(loupe) {
+        const dir = TestFiles.newDir("settings-loupe")
+        const file = {version: 1, sources: {"project:p": {filters: {kind: ["image"]}, sort: "name", tile_px: 200,
+                                                          zoom_hint: 160}},
+                      last_source: "project:p", later_key: [1, 2]}
+        if (loupe !== undefined)
+            file.loupe = loupe
+        verify(TestFiles.write(dir + "/browser.json", JSON.stringify(file)))
+        return dir
+    }
+
+    function test_the_loupe_setting_shows_what_is_stored() { // spec: APP-038, P4c-R27
+        const card = dir => {
+            const host = makeHost(makeCore(), null, dir)
+            tryVerify(() => host.panel.shown, 5000, "shown")
+            return host.panel.loupeQuality
+        }
+        let c = card(stateWith("speed"))
+        compare(c.title, "Large previews")
+        compare(c.choice.currentText, "Speed")
+        compare(c.choice.Accessible.name, "Loupe and quick look")
+        compare(findNamed(c, "loupeQualityLine").text, "Scales the preview: faster, and softer when zoomed.")
+        c = card(stateWith())
+        compare(c.choice.currentText, "Quality", "no key: Quality")
+        compare(findNamed(c, "loupeQualityLine").text, "Renders a larger picture as you zoom in.")
+        c = card(stateWith("fast"))
+        compare(c.choice.currentText, "Quality", "another text: Quality")
+        c = card(TestFiles.newDir("settings-loupe-none"))
+        compare(c.choice.currentText, "Quality", "no file: Quality")
+        verify(c.choice.enabled)
+        // No state folder: off, and said.
+        c = card("")
+        verify(!c.choice.enabled)
+        compare(findNamed(c, "loupeQualityLine").text, "Not available here.")
+    }
+
+    function test_a_loupe_change_writes_only_its_key() { // spec: APP-038, P4c-R27
+        const dir = stateWith()
+        const before = JSON.parse(TestFiles.read(dir + "/browser.json"))
+        const host = makeHost(makeCore(), null, dir)
+        tryVerify(() => host.panel.shown, 5000)
+        verify(!host.panel.fresh, "no answer from the core")
+        const c = host.panel.loupeQuality
+        c.choice.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Down)
+        compare(c.choice.currentText, "Speed")
+        tryCompare(findNamed(c, "loupeQualityLine"), "text", "Scales the preview: faster, and softer when zoomed.")
+        const after = JSON.parse(TestFiles.read(dir + "/browser.json"))
+        compare(after.loupe, "speed", "written at once")
+        delete after.loupe
+        compare(JSON.stringify(after), JSON.stringify(before), "the browser's keys as they were")
+        keyClick(Qt.Key_Up)
+        compare(JSON.parse(TestFiles.read(dir + "/browser.json")).loupe, "quality")
+        // Read again when the panel is shown again.
+        compare(ShellState.setLoupeQuality(dir, "speed"), "")
+        host.panel.visible = false
+        tryVerify(() => !host.panel.shown, 5000)
+        host.panel.visible = true
+        tryVerify(() => host.panel.shown, 5000)
+        compare(c.choice.currentText, "Speed", "read when shown")
+    }
+
+    function test_a_refused_loupe_change_says_so_and_goes_back() { // spec: APP-038, P4c-R27
+        // A folder whose browser.json can't be read (a folder in its place): not written over.
+        const dir = TestFiles.newDir("settings-loupe-bad")
+        verify(TestFiles.mkpath(dir + "/browser.json"))
+        const host = makeHost(makeCore(), null, dir)
+        tryVerify(() => host.panel.shown, 5000)
+        const c = host.panel.loupeQuality
+        compare(c.choice.currentText, "Quality")
+        c.choice.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Down)
+        const refusal = findNamed(c, "loupeQualityRefusal")
+        tryVerify(() => refusal.visible, 2000, "the refusal shows")
+        compare(refusal.text, "Not saved: the browser state couldn't be read, so it isn't written over")
+        compare(refusal.textFormat, Text.PlainText)
+        compare(c.choice.currentText, "Quality", "the choice goes back")
+        compare(findNamed(c, "loupeQualityLine").text, "Renders a larger picture as you zoom in.")
     }
 
     function test_float_and_redock_keeps_settings_state() { // spec: ARCH-116

@@ -158,7 +158,7 @@ ScopeKeys {
     property var filters: ({})
     property int sortIndex: 0
     // "quality" or "speed": the Loupe and quick look setting (P4c-R27), read from browser.json at
-    // first show (the Settings entry writes it).
+    // first show and each time quick look opens (the Settings entry writes it).
     property string loupe: "quality"
     // The wait before browser.json is written after a change (ms). A test may lower it.
     property int stateWriteMs: 1000
@@ -743,6 +743,8 @@ ScopeKeys {
                   : grid.currentRef !== "" ? grid.currentRef : grid.selectedRefs()[0] || ""
         if (ref === "" || assets.rowOf(ref) < 0)
             return
+        if (stateDir !== "")
+            loupe = ShellState.loupeQuality(stateDir)
         quickLookRef = ref
     }
 

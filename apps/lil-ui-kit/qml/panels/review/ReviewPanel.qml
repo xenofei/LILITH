@@ -1,6 +1,6 @@
 // Review (APP-112, APP-161, APP-163; Appendix J "Review"): one asset's open rounds and their takes,
-// culled with the keys, and signed off. This task builds its Grid view (RoundGrid); Loupe, Compare
-// and Survey come with Tasks 22 and 23, the notes with Task 24.
+// culled with the keys, and signed off. Its Grid view (RoundGrid) and its Loupe (LoupeView) are
+// built; Compare and Survey come with Task 23, the notes with Task 24.
 //
 // The asset: the panel's one AssetDetail (`detail`), active only while the panel is shown and
 // visible, so a panel that isn't shown holds no `asset:` subscription. Its `assetRef` is the last
@@ -10,28 +10,40 @@
 // a time (RoundGrid, AutoPickBanner) follows the detail's `updated()`.
 //
 // Views: `view` is what was asked (`grid`, `loupe`, `compare` or `survey`), `shownView` what is
-// shown: `view` when `views` lists it, else `grid`. Only the Grid view is built, so `views` is
-// ["grid"]; a later task adds its name there and an item shown while `shownView` names it.
+// shown: `view` when `views` lists it, else `grid`. Grid and Loupe are built, so `views` is
+// ["grid", "loupe"]; a later task adds its name there and an item shown while `shownView` names it
+// (in the middle Item, beside the grid and the Loupe's Loader), and `_takeKeyboard()` gives it the
+// keyboard.
 //   showView({ref, view}, focus)   sets the asset (when `ref` names one) and stores `view`; any other
 //                                  `view` changes nothing (a warning says so). With `focus` the
-//                                  panel takes the keyboard (the grid, once it shows). As the
-//                                  Asset browser's setFilter.
+//                                  panel takes the keyboard (the grid or the Loupe's picture, once
+//                                  it shows). As the Asset browser's setFilter.
 //   compareVersions(arg, focus)    Task 23's; does nothing yet.
 // While the keyboard is inside the panel it writes the shell Selection's `scope`: "grid" while the
-// Grid view is shown (Tasks 22 and 23 write "active" for theirs), then `selectionChanged()`. It
-// writes no other field.
+// Grid view is shown, "active" while another is, then `selectionChanged()`. It writes no other
+// field.
+//
+// Loupe (LoupeView, made only while shown): the current take large, with the filmstrip of its round;
+// it shows the grid's current take and moves it through the grid, so both views always agree. With
+// no open round and an approved version, it shows the version's display file ("Version 1.1.0").
+// The Speed / Quality setting (P4c-R27, ShellState.loupeQuality) is read each time Loupe or Grid's
+// quick look opens.
 //
 // Keys (P4c-R16): the panel's root is a ScopeKeys (scope "browser_review"), so a key reaches it only
 // through the focus chain and never while text is typed. On the current take (RoundGrid): P, X, U
 // flag it pick, reject or clear (`flag: null`); Shift+P and Shift+X flag it and move to the next
 // take at once (across a round's end; the last take stays); 0 to 5 rate it (0 clears). Each is
-// `asset.mark {project, asset_id, run_id, take, flag | rating, review_view: "grid"}`. 6 to 9 set
+// `asset.mark {project, asset_id, run_id, take, flag | rating, review_view}`, `review_view` the view
+// shown ("grid" or "loupe"; "grid" during Grid's quick look). 6 to 9 set
 // the shown asset's label (a take has none), as the browser sends it for one asset:
 // `asset.mark {project, asset_id, label}`. B puts the shown asset in the quick collection or takes
 // it out: it reads the quick collection (`collections.list`), then sends one `collection.save`
 // (`add` the asset's `<project>/<asset_id>`, or `remove` every stored name that leads to it); a
 // second B while that is out sends nothing. G, E, C and N call showView's path for the shown asset.
-// Space (quick look), A and Shift+A (notes) are for Tasks 22 and 24. With no asset, a gone asset,
+// Space (APP-143's quick look): in Grid, while it is held, the current take fills the panel's middle
+// in a ZoomView at fit (no filmstrip, no line); it goes on release or when the keyboard leaves
+// (ScopeKeys' `released`); the grid keeps the keyboard and the current take. In Loupe, or with no
+// take, it does nothing. A and Shift+A (notes) are for Task 24. With no asset, a gone asset,
 // no open round or no current take, the take keys send nothing; while a sign-off is out they send
 // nothing and the line says so.
 //
@@ -84,8 +96,8 @@
 // the grid takes it; when no open round is left (the grid hidden), the keyboard stays in the panel
 // (its focus scope), so its keys keep working.
 //
-// While the grid has the keyboard, the current take's QA checks show in one line above the message
-// line ("Round 2, take 3 · QA seams: fail; size: pass"), elided, the whole text its accessible
+// While the grid or the Loupe has the keyboard, the current take's QA checks show in one line above
+// the message line ("Round 2, take 3 · QA seams: fail; size: pass"), elided, the whole text its accessible
 // description.
 //
 // States, in words: no asset; reading; nothing to review; gone (trashed, moved, unknown: nothing
@@ -106,7 +118,7 @@ ScopeKeys {
 
     required property var core
     required property string title
-    // The app's state folder (Panels.js wantsStateDir); Review keeps nothing there yet.
+    // The app's state folder (Panels.js wantsStateDir): the Loupe's setting is read there.
     property string stateDir
     // True from the first time the panel is on the screen, then for good (P4c-R18).
     property bool shown
@@ -117,7 +129,7 @@ ScopeKeys {
 
     // The view asked, and the view shown (above).
     property string view: "grid"
-    readonly property var views: ["grid"]
+    readonly property var views: ["grid", "loupe"]
     readonly property string shownView: views.indexOf(view) >= 0 ? view : "grid"
 
     readonly property alias detail: detail
@@ -125,6 +137,10 @@ ScopeKeys {
     readonly property alias banner: banner
     readonly property alias bar: bar
     readonly property alias message: message
+    // The Loupe (LoupeView) while it is shown, else null; Grid's quick look (a ZoomView) while Space
+    // is held, else null.
+    readonly property var loupe: loupeLoader.item
+    readonly property var quickLook: quickLookLoader.item
 
     readonly property bool connected: !!core && core.connection === "ready"
     readonly property bool hasAsset: detail.assetRef !== ""
@@ -178,6 +194,14 @@ ScopeKeys {
     property string _queueWorkspace
     // B's read and save are out.
     property bool _quickOut: false
+    // Space is held in Grid (quick look).
+    property bool _quickLook: false
+    // The current take as Loupe and quick look show it: {run_id, round, take, count, path, file,
+    // media_kind, flag, rating}, read from the takes model; null for none.
+    property var _current: null
+    // The approved version's display file, for Loupe with no open round: {path, media_kind,
+    // version}, a JSON copy at `updated()` (values read out of `detail.summary` are live); or null.
+    property var _sealed: null
 
     scope: "browser_review"
     bindings: JSON.parse(ShellState.shortcuts())
@@ -186,6 +210,10 @@ ScopeKeys {
     Accessible.name: title
 
     onAction: name => _key(name)
+    onReleased: name => {
+        if (name === "view.quick_look")
+            _quickLook = false
+    }
     onActiveFocusChanged: _writeScope()
     onShownViewChanged: _writeScope()
     onSelectionChanged: {
@@ -245,10 +273,61 @@ ScopeKeys {
     }
 
     function _takeKeyboard() {
-        if (grid.visible)
+        if (loupeLoader.item)
+            loupeLoader.item.takeKeyboard()
+        else if (grid.visible)
             grid.forceActiveFocus(Qt.OtherFocusReason)
         else
             root.forceActiveFocus(Qt.OtherFocusReason)
+    }
+
+    // The Speed / Quality setting, read now (Loupe and quick look read it each time they open).
+    function _readQuality() {
+        return ShellState.loupeQuality(stateDir) !== "speed"
+    }
+
+    // The current take read from the takes model (above), given anew only when it differs.
+    function _readCurrent() {
+        let next = null
+        const f = grid.flatOf(grid.currentRunId, grid.currentTake)
+        const at = f >= 0 ? grid.placeOf(f) : null
+        if (at && detail.takes) {
+            const r = grid.rounds[at.index]
+            const t = detail.takes
+            const ix = t.index(r.first + at.pos, 0)
+            const get = name => t.data(ix, TakeRoles.role(name))
+            next = {run_id: r.run_id, round: r.round, take: grid.currentTake, count: r.count,
+                    path: String(get("display_path") || ""), file: String(get("file") || ""),
+                    media_kind: String(get("media_kind") || "other"), flag: String(get("flag") || ""),
+                    rating: Number(get("rating") || 0)}
+        }
+        if (JSON.stringify(next) !== JSON.stringify(_current))
+            _current = next
+    }
+
+    function _readSealed() {
+        const s = detail.summary || {}
+        const d = s.display || null
+        const next = d && d.path && s.approved_version
+            ? {path: String(d.path), media_kind: String(d.media_kind || "other"), version: String(s.approved_version)}
+            : null
+        if (JSON.stringify(next) !== JSON.stringify(_sealed))
+            _sealed = next
+    }
+
+    // Read once the grid has its rounds and current take. A timer of its own, not Qt.callLater,
+    // whose shared batch would run the grid's range update before the panel's layout settles.
+    Timer {
+        id: readCurrentLater
+        interval: 0
+        onTriggered: root._readCurrent()
+    }
+
+    Connections {
+        target: root.grid
+        function onCurrentRunIdChanged() { readCurrentLater.restart() }
+        function onCurrentTakeChanged() { readCurrentLater.restart() }
+        function onRoundsChanged() { readCurrentLater.restart() }
     }
 
     function _writeScope() {
@@ -276,6 +355,10 @@ ScopeKeys {
         case "flag.pick_next": return _flag("pick", true)
         case "flag.reject_next": return _flag("reject", true)
         case "quick.toggle": return _quickToggle()
+        case "view.quick_look":
+            if (shownView === "grid" && hasOpenRound && grid.currentTake > 0)
+                _quickLook = true
+            return
         }
         const rate = /^rate\.([0-5])$/.exec(name)
         if (rate)
@@ -309,7 +392,7 @@ ScopeKeys {
         const t = _take()
         if (!t)
             return
-        _send(Object.assign(t, {flag: flag, review_view: "grid"}))
+        _send(Object.assign(t, {flag: flag, review_view: shownView}))
         if (next)
             grid.move(1)
     }
@@ -317,7 +400,7 @@ ScopeKeys {
     function _rate(n) {
         const t = _take()
         if (t)
-            _send(Object.assign(t, {rating: n, review_view: "grid"}))
+            _send(Object.assign(t, {rating: n, review_view: shownView}))
     }
 
     function _label(label) {
@@ -568,6 +651,17 @@ ScopeKeys {
         }
     }
 
+    // What Loupe and quick look show follows each good read.
+    Connections {
+        target: root.detail
+        function onUpdated() {
+            if (root.detail.error)
+                return
+            root._readSealed()
+            readCurrentLater.restart()
+        }
+    }
+
     // A call waits for a confirmation: the shared dialog shows it (the Confirmations panel).
     function _confirm(p) {
         if (p && typeof p.confirmation_id === "string" && shell && typeof shell.openPanelOn === "function")
@@ -614,7 +708,7 @@ ScopeKeys {
         if (!_mayDecide())
             return
         _startSignoff(Object.assign(_asset(), {run_id: String(runId), takes: Array.from(takes).map(Number), bump: String(bump),
-                                               keep_runs: Array.from(keepRuns).map(String), review_view: "grid"}), bar)
+                                               keep_runs: Array.from(keepRuns).map(String), review_view: shownView}), bar)
     }
 
     // Every other open round is kept open (pinned): an Override rejects none.
@@ -623,7 +717,7 @@ ScopeKeys {
             return
         const keep = grid.rounds.map(r => r.run_id).filter(id => id !== String(runId))
         _startSignoff(Object.assign(_asset(), {run_id: String(runId), takes: [Number(take)], overrides: String(version),
-                                               keep_runs: keep, review_view: "grid"}), banner)
+                                               keep_runs: keep, review_view: shownView}), banner)
     }
 
     // `place` (the bar or the banner) shows a refusal, while the call's asset is still the one shown.
@@ -714,6 +808,7 @@ ScopeKeys {
     property string _shownAsset: _assetKey(detail.assetRef)
     on_ShownAssetChanged: {
         banner.refusal = ""
+        _sealed = null
         // Another asset: the holds were for the one before.
         _endMarkHold()
         _endSignoffHold()
@@ -798,6 +893,51 @@ ScopeKeys {
                 }
             }
 
+            // Loupe, made only while it is shown; it takes the keyboard when it comes while the
+            // panel has it (as the grid does).
+            Loader {
+                id: loupeLoader
+                objectName: "loupeLoader"
+                anchors.fill: parent
+                active: root.readable && root.shownView === "loupe" && (root.hasOpenRound || !!root._sealed)
+                sourceComponent: LoupeView {
+                    detail: root.detail
+                    grid: root.grid
+                    current: root.hasOpenRound ? root._current : null
+                    sealed: root.hasOpenRound ? null : root._sealed
+                    assetKey: root._shownAsset
+                    quality: root._readQuality()
+                }
+                onLoaded: {
+                    if (root.activeFocus)
+                        root._takeKeyboard()
+                }
+            }
+
+            // Grid's quick look: the current take at fit while Space is held.
+            Loader {
+                id: quickLookLoader
+                objectName: "reviewQuickLookLoader"
+                anchors.fill: parent
+                z: 1
+                active: root._quickLook && root.shownView === "grid" && root.hasOpenRound && !!root._current
+                sourceComponent: Rectangle {
+                    color: Theme.bg
+                    Accessible.role: Accessible.Pane
+                    Accessible.name: "Quick look of round " + (root._current ? root._current.round + ", take " + root._current.take : "")
+
+                    ZoomView {
+                        objectName: "reviewQuickLookPicture"
+                        anchors.fill: parent
+                        activeFocusOnTab: false
+                        path: root._current ? root._current.path : ""
+                        name: root._current ? Core.shownText(root._current.file, 200) : ""
+                        mediaKind: root._current ? root._current.media_kind : "other"
+                        quality: root._readQuality()
+                    }
+                }
+            }
+
             Text {
                 objectName: "reviewState"
                 anchors.centerIn: parent
@@ -817,7 +957,7 @@ ScopeKeys {
                 objectName: "nothingToReview"
                 anchors.centerIn: parent
                 width: Math.min(parent.width - 2 * Theme.spacing, 480)
-                visible: root.readable && root.grid.rounds.length === 0
+                visible: root.readable && root.grid.rounds.length === 0 && !loupeLoader.active
                 text: "Nothing to review. This asset has no open takes."
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
@@ -834,7 +974,8 @@ ScopeKeys {
             objectName: "currentQaLine"
             Layout.fillWidth: true
             visible: text !== ""
-            text: root.grid.activeFocus && root.grid.visible && root.grid.currentQaText !== ""
+            text: ((root.grid.activeFocus && root.grid.visible) || (!!root.loupe && root.loupe.activeFocus && root.hasOpenRound))
+                  && root.grid.currentQaText !== ""
                   ? "Round " + root.grid.currentRound + ", take " + root.grid.currentTake + " · QA " + root.grid.currentQaText
                   : ""
             textFormat: Text.PlainText

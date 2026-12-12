@@ -194,8 +194,8 @@ TestCase {
         const keys = m => Object.keys(m.get(0)).sort()
         compare(keys(detail.versions), ["cloud_only", "date", "display_path", "legacy", "ref", "restored_from",
                                         "signed_off_by", "version"])
-        compare(keys(detail.takes), ["file", "flag", "media_kind", "open", "qa", "rating", "round", "run_id", "take",
-                                     "thumb"])
+        compare(keys(detail.takes), ["display_path", "file", "flag", "media_kind", "open", "qa", "rating", "round",
+                                     "run_id", "take", "thumb"])
         compare(keys(detail.timeline), ["by", "from", "to", "utc"])
         compare(keys(detail.uses), ["ref", "resolved_ref", "role", "state"])
         compare(keys(detail.usedBy), ["kind", "ref"])
