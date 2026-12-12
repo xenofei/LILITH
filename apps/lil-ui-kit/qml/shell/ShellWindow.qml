@@ -59,14 +59,16 @@
 // both are visible afterwards and the keyboard is in the browser's grid; without it nothing takes
 // the keyboard and no panel is put over the one in use; nor while a confirmation is open (P4a-R10),
 // whatever the request asked. A person's request takes the keyboard only if the focus stayed: the
-// window's focus item when its answer comes is the one it was when the request was accepted (or
-// there was none and there is none); the user may have gone on while it was out (audit M1, as task
-// links do, P4a-R21). An agent's asset never moves the selection while the window's focus item is
-// in the Asset browser, the Inspector or Review (their keys and fields act on the selection, audit
-// M2): the note alone shows it, with "Your selection was kept." and "Show in browser"
-// (showKeptInBrowser). Every other outcome is the note alone. Each request that ends writes
-// one log line with its outcome's kind or code only ("open request: sealed"), never a target, ref,
-// path or name.
+// app's focus item when its answer comes is the one it was when the request was accepted (or there
+// was none and there is none); the user may have gone on while it was out (audit M1, as task links
+// do, P4a-R21). The app's focus item is that of whichever of its windows is active (the main window
+// or a panel floated in its own), else the last one it knew (_focusItem). Nor is the keyboard ever
+// taken from a text entry (audit re-check R2). An agent's asset never moves the selection while
+// the app's focus item is in the Asset browser, the Inspector or Review (their keys and fields act
+// on the selection, audit M2): the note alone shows it, with "Your selection was kept." and "Show
+// in browser" (showKeptInBrowser). Every other outcome is the note alone. Each request that ends
+// writes one log line with its outcome's kind or code only ("open request: sealed"), never a
+// target, ref, path or name.
 import QtQuick
 import com.kdab.dockwidgets 2.0 as KDDW
 import Lilith.Core
@@ -227,12 +229,26 @@ Window {
     property var _openLostNote: null
     // An `open_requests` event waiting behind the request out (or a person's waiting one).
     property var _openNext: null
-    // The window's focus item as it was last: Qt says none while the window isn't active, and gives
-    // that item the keyboard back when it is again.
+    // The app's focus item as it was last, in the main window or a panel's floating window: Qt says
+    // none for a window that isn't active, and gives that item the keyboard back when it is again.
     property Item _lastFocusItem: null
-    onActiveFocusItemChanged: {
-        if (activeFocusItem)
-            _lastFocusItem = activeFocusItem
+    onActiveFocusItemChanged: _noteFocus(root)
+    function _noteFocus(win) {
+        if (win && win.activeFocusItem)
+            _lastFocusItem = win.activeFocusItem
+    }
+
+    // Each dock's window, the main one or a floating one, tells _noteFocus of its focus item.
+    Component {
+        id: focusWatchComponent
+        Connections {
+            required property Item dock
+            target: dock && dock.content ? dock.content.Window.window : null
+            ignoreUnknownSignals: true
+            function onActiveFocusItemChanged() {
+                root._noteFocus(target)
+            }
+        }
     }
     readonly property string _openWorkspace: core && core.workspace ? String(core.workspace.id) : ""
     readonly property bool _openConnected: !!core && core.connection === "ready"
@@ -502,6 +518,7 @@ Window {
         if (content && "selection" in content)
             content.selection = root.selection
         dock.isOpenChanged.connect(() => root.panelOpenChanged(dock))
+        focusWatchComponent.createObject(root, {dock: dock})
         return dock
     }
 
@@ -999,22 +1016,35 @@ Window {
     }
 
     // The request's `focus`, unless a confirmation is open now (then nothing moves the keyboard,
-    // P4a-R10), or unless the focus didn't stay: the user has moved it since the request was
-    // accepted (audit M1).
+    // P4a-R10), unless the focus didn't stay: the user has moved it since the request was accepted
+    // (audit M1), and never from a text entry, whoever asked (audit re-check R2).
     function _openFocus(r) {
-        return r.focus && OpenPrompts.count === 0 && _focusItem() === (r.focusFrom || null)
+        const item = _focusItem()
+        return r.focus && OpenPrompts.count === 0 && item === (r.focusFrom || null) && !_isTextEntry(item)
     }
 
-    // The window's focus item: Qt's, or while the window isn't active (Qt then says none) the one it
-    // had last, which gets the keyboard back. The window's content item counts as none.
+    function _isTextEntry(item) {
+        return !!item && (item instanceof TextInput || item instanceof TextEdit) && !item.readOnly
+    }
+
+    // The app's focus item: that of whichever of its windows is active (the main window or a panel's
+    // floating one), else, while none is active, the one it had last, which gets the keyboard back.
+    // Both are _lastFocusItem: a window that isn't active has no focus item (Qt says none, offscreen
+    // too, even for the main window while a floating window it owns is active and so reads as
+    // active itself), so the last one any window gave is the active window's. A window's content
+    // item, and a floating window's own root item, count as none.
     function _focusItem() {
-        const item = activeFocusItem || _lastFocusItem
-        return item && item !== contentItem ? item : null
+        const item = _lastFocusItem
+        if (!item)
+            return null
+        const own = item.Window.window
+        if (own && (item === own.contentItem || (own !== root && item.parent === own.contentItem)))
+            return null
+        return item
     }
 
-    // Whether the user works where the selection acts: the window's focus item in the Asset browser,
-    // the Inspector or Review (their keys and fields act on the selection), or one of them holding
-    // the keyboard in a window of its own.
+    // Whether the user works where the selection acts: the app's focus item in the Asset browser,
+    // the Inspector or Review (their keys and fields act on the selection), docked or floating.
     function _selectionInUse() {
         const item = _focusItem()
         return ["browser", "inspector", "review"].some(id => {
@@ -1022,8 +1052,6 @@ Window {
             const holder = dock && dock.content ? dock.content.parent : null
             if (!holder)
                 return false
-            if (dock.panelHasFocus)
-                return true
             for (let p = item; p; p = p.parent) {
                 if (p === holder)
                     return true

@@ -926,7 +926,7 @@ TestCase {
     function test_a_late_answer_takes_a_focus_that_stayed() { // spec: APP-019
         const shell = makeShell()
         const b = showBrowser(shell)
-        b.toolbar.searchField.forceActiveFocus()
+        focusHome(shell)
         fake.applyState({connection: "connecting"})
         launch(shell, {kind: "ref", target: sealed})
         fake.applyState({connection: "ready"})
@@ -1073,6 +1073,132 @@ TestCase {
         verify(clean(note.shownTarget), note.shownTarget)
         verify(clean(note.outcomeText), note.outcomeText)
         verify(clean(find(note, "openNoteTarget").Accessible.name))
+    }
+
+    // ---- the focus rule across the app's windows, and text entries (audit re-check R1 to R3) ----
+
+    Component {
+        id: otherWindow
+        Window {
+            width: 50
+            height: 50
+            visible: true
+        }
+    }
+
+    // Another top-level window active: the shell's own focus item is then none (offscreen too).
+    function activateOther(shell) {
+        const other = createTemporaryObject(otherWindow, null)
+        other.requestActivate()
+        tryVerify(() => other.active && !shell.active, 3000, "another window is active")
+        return other
+    }
+
+    // The browser in a window of its own, its list read; that window active.
+    function floatBrowser(shell) {
+        shell.docks.browser.isFloating = true
+        tryVerify(() => browser(shell).Window.window && browser(shell).Window.window !== shell
+                  && browser(shell).Window.window.visible, 5000, "the browser floats")
+        const b = showBrowser(shell)
+        const win = b.Window.window
+        tryVerify(() => win.active, 3000, "its window is active")
+        return b
+    }
+
+    function test_a_late_answer_leaves_a_floated_panels_focus() { // spec: APP-019, P4a-R21
+        const shell = makeShell()
+        const b = floatBrowser(shell)
+        focusHome(shell)
+        launch(shell, {kind: "ref", target: sealed})
+        tryVerify(() => resolves().length === 1, 2000)
+        // The user goes into the floated browser's search field.
+        const win = b.Window.window
+        win.requestActivate()
+        tryVerify(() => win.active, 3000)
+        b.toolbar.searchField.forceActiveFocus()
+        tryVerify(() => b.toolbar.searchField.activeFocus, 2000)
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        compare(inspector(shell).keyOf(b.selection.active), key, "the asset is selected")
+        wait(50)
+        verify(b.toolbar.searchField.activeFocus, "the search field keeps the keyboard")
+        verify(!b.grid.activeFocus)
+        const before = marks().length
+        keyClick(Qt.Key_3)
+        wait(50)
+        compare(marks().length, before, "the digit marks nothing")
+    }
+
+    function test_a_late_answer_never_takes_the_keyboard_from_a_text_entry() { // spec: APP-019
+        const shell = makeShell()
+        const b = showBrowser(shell)
+        const field = b.toolbar.searchField
+        field.forceActiveFocus()
+        verify(field.activeFocus)
+        fake.applyState({connection: "connecting"})
+        launch(shell, {kind: "ref", target: sealed})
+        // The user types on in the same field: the focus stayed, but it is a text entry.
+        keyClick(Qt.Key_A)
+        keyClick(Qt.Key_B)
+        fake.applyState({connection: "ready"})
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        compare(inspector(shell).keyOf(b.selection.active), key, "the asset is selected")
+        compare(inspector(shell).opened.key, key, "and shown with its note")
+        wait(50)
+        verify(field.activeFocus, "the field keeps the keyboard")
+        const before = marks().length
+        keyClick(Qt.Key_3)
+        wait(50)
+        compare(marks().length, before, "the digit goes into the field")
+    }
+
+    function test_the_focus_rule_reads_the_last_focus_while_another_window_is_active() { // spec: APP-019
+        const shell = makeShell()
+        tryVerify(() => fake.subscriberCount("open_requests:image") === 1, 2000)
+        const b = showBrowser(shell)
+        // A1: accepted with Home holding the keyboard; answered while another window is active,
+        // where the shell's focus item reads none. The last one is still Home's: the focus stayed.
+        const holder = focusHome(shell)
+        launch(shell, {kind: "ref", target: sealed})
+        tryVerify(() => resolves().length === 1, 2000)
+        const other = activateOther(shell)
+        compare(shell.activeFocusItem, null, "Qt says none while the window isn't active")
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        compare(inspector(shell).keyOf(b.selection.active), key)
+        shell.requestActivate()
+        tryVerify(() => shell.active, 3000)
+        tryVerify(() => b.grid.activeFocus, 2000, "the grid has the keyboard once the window is active again")
+        // A2: the grid holds the keyboard on the lamp; an agent's event while another window is
+        // active keeps the selection.
+        b.grid.selectRow(b.assets.rowOf(lamp), "only")
+        tryVerify(() => b.grid.currentRef === lamp && b.grid.activeFocus, 2000)
+        const other2 = activateOther(shell)
+        agentEvent(sealed)
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        compare(inspector(shell).keyOf(b.selection.active), lamp, "the selection is kept")
+        compare(noteOf(shell).keptText, "Your selection was kept.")
+        shell.requestActivate()
+        tryVerify(() => shell.active && b.grid.activeFocus, 3000, "the grid again, on the lamp")
+        compare(b.grid.currentRef, lamp)
+    }
+
+    function test_an_agents_event_keeps_the_selection_in_a_floated_browser() { // spec: APP-019
+        const shell = makeShell()
+        tryVerify(() => fake.subscriberCount("open_requests:image") === 1, 2000)
+        const b = floatBrowser(shell)
+        // Home's the main window's last focus; the user then works in the floated browser's grid.
+        focusHome(shell)
+        const win = b.Window.window
+        win.requestActivate()
+        tryVerify(() => win.active, 3000)
+        b.grid.selectRow(b.assets.rowOf(lamp), "only")
+        b.grid.forceActiveFocus()
+        tryVerify(() => b.grid.currentRef === lamp && b.grid.activeFocus, 2000)
+        agentEvent(sealed)
+        answerResolve(Shapes.resolvedSealedRef(wsId, "sketchbook", "chr_paper_crane", "1.0.0", [], true))
+        compare(inspector(shell).keyOf(b.selection.active), lamp, "the selection is kept")
+        compare(b.grid.currentRef, lamp)
+        verify(b.grid.activeFocus)
+        compare(noteOf(shell).keptText, "Your selection was kept.")
     }
 
     // ---- the queue, the case of a ref, the log line (audit L1, L3, L4) ------------------------
