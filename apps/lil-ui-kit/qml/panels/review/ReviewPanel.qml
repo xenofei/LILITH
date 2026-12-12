@@ -1117,8 +1117,8 @@ ScopeKeys {
             Layout.fillWidth: true
             visible: text !== ""
             text: ((root.grid.activeFocus && root.grid.visible) || (!!root.loupe && root.loupe.activeFocus && root.hasOpenRound)
-                   || (!!root.compare && root.compare.activeFocus && !!root.compare.activeTake)
-                   || (!!root.survey && root.survey.activeFocus && root.survey.activeIndex >= 0))
+                   || (!!root.compare && root.compare.activeFocus && root._isCurrent(root.compare.activeTake))
+                   || (!!root.survey && root.survey.activeFocus && root._isCurrent(root.survey.activeTake)))
                   && root.grid.currentQaText !== ""
                   ? "Round " + root.grid.currentRound + ", take " + root.grid.currentTake + " · QA " + root.grid.currentQaText
                   : ""
