@@ -15,6 +15,7 @@ fn main() {
         .file("src/qt/money_text.rs")
         .file("src/qt/hardware.rs")
         .file("src/qt/job_text.rs")
+        .file("src/qt/inbox_count.rs")
         .file("src/qt/live_jobs_model.rs")
         .file("src/qt/boot.rs")
         .cpp_file("src/qt/launch_sink.cpp")
@@ -24,5 +25,8 @@ fn main() {
         .qt_module("Gui")
         .qt_module("Quick")
         .file("src/qt/setup_bridge.rs")
+        .file("src/qt/thumb_client.rs")
+        .file("src/qt/asset_list_model.rs")
+        .file("src/qt/asset_detail.rs")
         .build();
 }

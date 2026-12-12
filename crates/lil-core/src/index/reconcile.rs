@@ -21,10 +21,14 @@
 //! 4. Anything else is hashed through `probe.open_read`, and the identity is taken again: the
 //!    digest counts only when size, last write and ChangeTime are unchanged. An unstable read,
 //!    or a read that fails with error 32 or 33, parks the path: its row is kept as it was.
+//!    A watcher batch re-checks every parked path at no cost; the background tick re-checks
+//!    one when due, 1, 2, 4, 8 and 16 s apart ([`Index::retry_parked_due`]), and after those
+//!    five (about 31 s) drops it: the next full rescan finds it by its changed identity.
 //!
 //! **Manifests** (`projects/<p>/assets/<a>/<name>.manifest.json`) are parsed into `assets`
 //! (with the marks and the tile fields: `runs_waiting`, `external`, `working_doc`, `display`
-//! from [`lil_schema::display_file`], `last_change` from the newest status-log entry),
+//! from [`lil_schema::display_file`], `last_change` from the newest status-log entry, and the
+//! region notes' `open_notes` and `notes_any` from [`lil_schema::notes`], CORE-180),
 //! `asset_tags`, `take_marks` (the takes of every run not trashed, P4b-R40), `edges`,
 //! `assets_fts` and `expected`. The folder is authoritative: one that doesn't parse,
 //! or whose `asset_id` or `project` disagrees with its folder, is `needs_repair` and its asset
@@ -38,8 +42,8 @@
 //! every manifest is looked at, and its results written, before any other file.
 //!
 //! **Removed files:** a file the suite still expects on disk (a manifest, a file in its
-//! manifest's `hashes`, a file of an `open` run without `trashed_utc`) keeps its row and last
-//! SHA-256 as `missing`; every other row of a removed file is deleted.
+//! manifest's `hashes`, a file of an open run: no status, or `open`, and not trashed) keeps its
+//! row and last SHA-256 as `missing`; every other row of a removed file is deleted.
 //!
 //! Rows are written compare-and-set: a reconcile's result for a file is dropped when the row
 //! changed after the reconcile read it (a store write in between wins).
@@ -65,7 +69,7 @@ use sha2::{Digest as _, Sha256};
 use super::{
     AssetRow, FileKind, FileRow, FileState, Index, IndexError, Mismatch, OnDisk, PARKED_MAX,
     ParkedPath, ReconcileOrder, ReconcileReport, Scope, asset_folder_on_disk, asset_of, kind_of,
-    lock, repair, sql,
+    lock, parked_gap, repair, sql,
 };
 use crate::store::{ChangeKind, StoreEvent, WsPath, lfs_pointer_oid, path_key};
 
@@ -777,6 +781,10 @@ struct Fields {
     label: Option<&'static str>,
     /// Open runs, not trashed.
     runs_waiting: u32,
+    /// The counted open region notes ([`lil_schema::notes::open_count`]).
+    open_notes: u32,
+    /// A counted region note, open or resolved ([`lil_schema::notes::any_counted`]).
+    notes_any: bool,
     external: bool,
     working_doc: bool,
     /// JSON `{path, sha256, media_kind}`, `path` workspace-relative.
@@ -886,8 +894,7 @@ fn parse_manifest(rel: &WsPath, bytes: &[u8], last_write: i64) -> Option<Parsed>
     let runs_waiting = view
         .candidate_runs
         .iter()
-        .filter(live)
-        .filter(|run| run.status.as_deref() == Some("open"))
+        .filter(|run| run.is_open())
         .count();
     let takes: Vec<TakeMark> = view
         .candidate_runs
@@ -904,6 +911,10 @@ fn parse_manifest(rel: &WsPath, bytes: &[u8], last_write: i64) -> Option<Parsed>
             })
         })
         .collect();
+    // The notes module's own reading of which notes count, each read building its lookup
+    // once, so this stays linear in the asset's notes.
+    let open_notes = lil_schema::notes::open_count(&manifest);
+    let notes_any = lil_schema::notes::any_counted(&manifest);
     let display = display_file(&manifest).map(|d| {
         serde_json::json!({
             "path": format!("{base}/{}", d.path),
@@ -930,7 +941,7 @@ fn parse_manifest(rel: &WsPath, bytes: &[u8], last_write: i64) -> Option<Parsed>
         );
     }
     for run in &view.candidate_runs {
-        let open = run.status.as_deref() == Some("open") && run.trashed_utc.is_none();
+        let open = run.is_open();
         for file in &run.files {
             let path = format!("{base}/{}", file.path);
             let key = path_key(&path);
@@ -953,7 +964,15 @@ fn parse_manifest(rel: &WsPath, bytes: &[u8], last_write: i64) -> Option<Parsed>
     expected.sort_by(|a, b| a.key.cmp(&b.key));
 
     let mut body = vec![asset_id.clone(), project.clone()];
-    for key in ["type", "status", "name", "title", "notes", "description"] {
+    for key in [
+        "type",
+        "status",
+        "name",
+        "title",
+        "notes",
+        "notes_text",
+        "description",
+    ] {
         if let Some(text) = string(map, key) {
             body.push(text);
         }
@@ -982,6 +1001,8 @@ fn parse_manifest(rel: &WsPath, bytes: &[u8], last_write: i64) -> Option<Parsed>
             rating: marks.rating,
             label: marks.label.map(lil_schema::Label::as_str),
             runs_waiting: u32::try_from(runs_waiting).unwrap_or(u32::MAX),
+            open_notes: u32::try_from(open_notes).unwrap_or(u32::MAX),
+            notes_any,
             external: !view.external.is_empty(),
             working_doc: view.has_working_doc,
             display,
@@ -1117,9 +1138,10 @@ fn upsert_asset(tx: &Transaction<'_>, parsed: &Parsed) -> rusqlite::Result<()> {
             "INSERT INTO assets (project, asset_id, asset_type, status, version, approved_version,
                  manifest, creation_uuid, updated, needs_repair, rating, label, runs_waiting,
                  external, working_doc, display, last_change, manifest_project,
-                 manifest_asset_id, manifest_parses, folder_key, run_keys, versions)
+                 manifest_asset_id, manifest_parses, folder_key, run_keys, versions, open_notes,
+                 notes_any)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23)
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
              ON CONFLICT (project, asset_id) DO UPDATE SET
                  asset_type = excluded.asset_type, status = excluded.status,
                  version = excluded.version, approved_version = excluded.approved_version,
@@ -1132,7 +1154,8 @@ fn upsert_asset(tx: &Transaction<'_>, parsed: &Parsed) -> rusqlite::Result<()> {
                  manifest_asset_id = excluded.manifest_asset_id,
                  manifest_parses = excluded.manifest_parses, folder_key = excluded.folder_key,
                  run_keys = excluded.run_keys,
-                 versions = excluded.versions
+                 versions = excluded.versions, open_notes = excluded.open_notes,
+                 notes_any = excluded.notes_any
              RETURNING id",
         )?
         .query_row(
@@ -1160,6 +1183,8 @@ fn upsert_asset(tx: &Transaction<'_>, parsed: &Parsed) -> rusqlite::Result<()> {
                 folder_key(parsed),
                 fields.run_keys,
                 fields.versions,
+                i64::from(fields.open_notes),
+                i64::from(fields.notes_any),
             ],
             |r| r.get(0),
         )?;
@@ -1258,6 +1283,8 @@ fn repair_input(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetRow> {
         rating: 0,
         label: None,
         runs_waiting: 0,
+        open_notes: 0,
+        notes_any: false,
         external: false,
         working_doc: false,
         display: None,
@@ -1770,9 +1797,12 @@ async fn look(
                 report.parked.push(w.rel.clone());
                 let mut parked = lock(&index.parked);
                 if parked.contains_key(&w.key) || parked.len() < PARKED_MAX {
-                    parked.entry(w.key.clone()).or_insert(ParkedPath {
+                    // A path parked again keeps its count and due time: only the tick's
+                    // re-checks move them (`Index::retry_parked_due`).
+                    parked.entry(w.key.clone()).or_insert_with(|| ParkedPath {
                         path: w.rel.clone(),
                         retries: 0,
+                        due: index.clock.monotonic() + parked_gap(0),
                     });
                 } else {
                     tracing::warn!(path = %w.rel, "too many parked files; the next rescan looks at this one");
@@ -2299,23 +2329,39 @@ pub(super) async fn apply_events(index: &Index, events: &[StoreEvent]) -> Result
         .zip(rows.iter().map(|r| r.last_write))
         .filter(|(p, _)| kind_of(p) == FileKind::Manifest)
         .collect();
-    let parsed: Vec<Parsed> = if manifests.is_empty() {
-        Vec::new()
+    // A manifest whose bytes can't be read again (error 32 or 33: an antivirus scan or a sync
+    // client holding the new file) isn't recorded as indexed: its row is left out of this
+    // change and the scoped rescan below reads it, parking a held read and retrying it as the
+    // walk does. Bytes read that don't parse are a `Parsed` with no fields, as before.
+    let (parsed, unread): (Vec<Parsed>, Vec<(WsPath, std::io::Error)>) = if manifests.is_empty() {
+        (Vec::new(), Vec::new())
     } else {
         blocking(move || {
-            manifests
+            let mut parsed = Vec::new();
+            let mut unread = Vec::new();
+            for (rel, last_write) in manifests
                 .into_iter()
                 .filter(|(rel, _)| is_folder_manifest(&root, rel))
-                .filter_map(|(rel, last_write)| {
-                    let mut file = probe.open_read(&rel.abs(&root)).ok()?;
+            {
+                let read = probe.open_read(&rel.abs(&root)).and_then(|mut file| {
                     let mut bytes = Vec::new();
-                    file.read_to_end(&mut bytes).ok()?;
-                    parse_manifest(&rel, &bytes, last_write)
-                })
-                .collect()
+                    file.read_to_end(&mut bytes).map(|_| bytes)
+                });
+                match read {
+                    Ok(bytes) => parsed.extend(parse_manifest(&rel, &bytes, last_write)),
+                    Err(e) => unread.push((rel, e)),
+                }
+            }
+            (parsed, unread)
         })
         .await?
     };
+    for (rel, error) in unread {
+        tracing::warn!(path = %rel, error = %error, "a manifest the store wrote can't be read again; the rescan retries it");
+        let key = path_key(rel.as_str());
+        rows.retain(|r| r.key != key);
+        rescan.push(rel);
+    }
     for p in &parsed {
         let key = path_key(p.manifest.as_str());
         if let Some(row) = rows.iter_mut().find(|r| r.key == key) {

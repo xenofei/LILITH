@@ -592,10 +592,10 @@ TestCase {
         for (const id of newPanels)
             compare(shell.docks[id].content.shown, false, id + " isn't shown before the window is")
         // Each takes the state folder when its entry asks for it and the panel declares it; plan 4a's
-        // Jobs and Settings ask, and declare none yet.
-        for (const id of ["home", "browser", "review"])
+        // Settings asks, and declares none yet.
+        for (const id of ["home", "browser", "review", "jobs"])
             compare(shell.docks[id].content.stateDir, dir, id + "'s stateDir")
-        for (const id of ["jobs", "settings", "inspector", "libraries"])
+        for (const id of ["settings", "inspector", "libraries"])
             verify(!("stateDir" in shell.docks[id].content), id + " declares no stateDir")
         showShell(shell)
         // The Default layout: the Inspector is its area's front tab; the Asset browser and Review are

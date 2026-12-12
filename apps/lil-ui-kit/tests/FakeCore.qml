@@ -10,6 +10,9 @@
 //                           the same, through the bridge's event step (previews), as Core's are
 //   jobsListAnswer(args, jobs, lanes)
 //                           `jobs.list`'s answer, as the real core gives it, over the live `jobs`
+//   answerThumbs(views)     answers the open `app/thumbs.request` calls, as the real core does
+//   assetsQueryAnswer(args, assets)
+//                           `assets.query`'s answer, paged as the real core pages it, over `assets`
 // As Core does, a tool call's pending confirmation keeps the request open (unless the caller
 // cancels it), and an answer to it on the `confirmations` topic resends the call once with its
 // retry token (recorded in `resends`, answered again with respond(id, ...)) or settles it with
@@ -133,7 +136,17 @@ QtObject {
                 laneRank(a) - laneRank(b) || Number(placeless(a)) - Number(placeless(b))
                 || (a.queue_position || 0) - (b.queue_position || 0))
         } else {
-            listed = sorted.filter(j => !args.status || j.status === args.status)
+            // `status` (a name, a list, or "finished"; the substatuses `interrupted` and
+            // `interrupted_unknown` match too), `origin` (a surface or a list) and `kind`, all
+            // together, as JobFilter reads them.
+            const finished = ["succeeded", "failed", "cancelled", "interrupted", "interrupted_unknown"]
+            const names = [].concat(args.status === undefined ? [] : args.status)
+                            .reduce((all, n) => all.concat(n === "finished" ? finished : [n]), [])
+            const origins = [].concat(args.origin === undefined ? [] : args.origin)
+            listed = sorted.filter(j => (args.status === undefined || names.indexOf(j.status) >= 0
+                                         || (!!j.substatus && names.indexOf(j.substatus) >= 0))
+                                        && (args.origin === undefined || origins.indexOf((j.origin || {}).surface) >= 0)
+                                        && (args.kind === undefined || j.kind === args.kind))
                            .sort((a, b) => String(b.created).localeCompare(String(a.created)))
         }
         const at = args.cursor ? Number(args.cursor.slice(1)) : 0
@@ -142,6 +155,68 @@ QtObject {
         return {status: "ok", artifacts: [], summary_text: "",
                 structured: {jobs: listed.slice(at, at + size), next_cursor: more ? "c" + (at + size) : null,
                              lanes: lanes || []}}
+    }
+
+    // `assets.query`'s wire outcome for `args` over `assets` (pipeline/detail.rs AssetSummary, in the
+    // order the core sorts them), as the real core answers it (asset_read_tools.rs): `project`
+    // filters, and `deprecated` is `show` unless it is `hide` or `only`; `collection` and the other
+    // filters are the test's to apply to `assets`. Pages of `args.limit` (default 200), with a cursor
+    // of its own; `total` counts every match; `facets: true` adds `facets` (status and type counted
+    // over the matches, the rest empty) and `tags_more`.
+    function assetsQueryAnswer(args, assets) {
+        const deprecated = args.deprecated || "show"
+        const listed = assets.filter(a => (!args.project || a.project === args.project)
+                                          && (deprecated === "show" || (deprecated === "only") === (a.status === "deprecated")))
+        const at = args.cursor ? Number(args.cursor.slice(1)) : 0
+        const size = args.limit || 200
+        const more = at + size < listed.length
+        const structured = {assets: listed.slice(at, at + size), next_cursor: more ? "c" + (at + size) : null,
+                            total: listed.length}
+        if (args.facets) {
+            // Each value as the assets hold it: a null stays null.
+            const counts = key => {
+                const n = []
+                for (const a of listed) {
+                    const v = a[key] === undefined ? null : a[key]
+                    const c = n.find(e => e.value === v)
+                    if (c)
+                        c.count += 1
+                    else
+                        n.push({value: v, count: 1})
+                }
+                return n
+            }
+            structured.facets = {status: counts("status"), type: counts("type"), tags: [], rating: [], label: [], flag: []}
+            structured.tags_more = false
+        }
+        return {status: "ok", artifacts: [], summary_text: "", structured: structured}
+    }
+
+    // Answers every open `app/thumbs.request` whose items `views` all names, as the real core
+    // does (Appendix H "Thumbnails"): each item is views[path] ({state, sha256?, media_kind?,
+    // file?}) at the request's px, round(tier × scale) at most 2048, or large_px. Returns how
+    // many requests it answered.
+    function answerThumbs(views) {
+        let answered = 0
+        for (const c of calls) {
+            if (c.kind !== "appCall" || c.name !== "app/thumbs.request" || !(c.id in _open))
+                continue
+            const items = c.args.items || []
+            if (!items.every(i => i.path in views))
+                continue
+            const px = c.args.large_px || Math.min(2048, Math.round(c.args.tier * (c.args.scale || 1)))
+            const thumbs = items.map(i => {
+                const v = views[i.path]
+                const view = {path: i.path, sha256: v.sha256 || null, media_kind: v.media_kind || "image",
+                              renderer: v.state === "icon" ? "icon@1" : "image@1", state: v.state, px: px}
+                if (v.file)
+                    view.file = v.file
+                return view
+            })
+            respond(c.id, {status: "ok", thumbs: thumbs})
+            answered++
+        }
+        return answered
     }
 
     function respond(id, outcome) {

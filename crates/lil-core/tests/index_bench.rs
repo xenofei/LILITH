@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lil_core::events::EventBus;
-use lil_core::index::{AssetQuery, Choice, Index, Scope};
+use lil_core::index::{AssetQuery, Choice, Index, NotesFilter, Scope};
 use lil_core::state::StateRegistry;
 use lil_core::store::FailPoints;
 use lil_core::workspace::{WorkspaceHub, WorkspaceRef};
@@ -181,7 +181,7 @@ fn test_cap_s() -> f64 {
 
 // ---------------------------------------------------------------------------------------------
 // The facet query (APP-138, CORE-042; P4b-R10, P4b-R23): `assets.query {limit: 200, facets:
-// true}`, the page and its six disjunctive facet counts in one read transaction.
+// true}`, the page and its seven disjunctive facet counts in one read transaction.
 // ---------------------------------------------------------------------------------------------
 
 /// A small deterministic generator (xorshift64*), so every run builds the same workspace.
@@ -238,8 +238,10 @@ const LABELS: [&str; 5] = ["red", "yellow", "green", "blue", "purple"];
 /// `assets` assets in ten projects, manifests only (as `docs/spikes/12-browse-core.md` S0.3
 /// spreads them): the ten statuses and eight types unevenly, three tags each from 200, ratings
 /// 0-5, a label on a third, and 1-3 runs of four takes each (about 10 % of takes picked and 5 %
-/// rejected, about 30 % of runs open and 10 % trashed). The runs' folders aren't on disk, as on
-/// a fresh clone.
+/// rejected, about 30 % of runs open and 10 % trashed), and region notes on about 30 % of the
+/// assets: one to three on the first run's takes, about a third of them resolved, counted where
+/// that run is open (CORE-180). The notes come from a generator of their own, so every other
+/// value is as before they were added. The runs' folders aren't on disk, as on a fresh clone.
 fn facet_workspace(env: &TestEnv, assets: usize) -> PathBuf {
     let ws = env.root().join("ws-facets");
     make_dir(&ws);
@@ -251,6 +253,7 @@ fn facet_workspace(env: &TestEnv, assets: usize) -> PathBuf {
             .unwrap_or_else(|| ws.to_string_lossy().into_owned()),
     );
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ assets as u64);
+    let mut notes_rng = Rng(0x2545_f491_4f6c_dd1d ^ assets as u64);
     for i in 0..assets {
         let project = format!("project-{:02}", rng.below(10));
         // Ids out of order, so the page's sort isn't the walk's order.
@@ -305,6 +308,25 @@ fn facet_workspace(env: &TestEnv, assets: usize) -> PathBuf {
         if rng.below(3) == 0 {
             manifest["label"] = json!(LABELS[rng.below(5) as usize]);
         }
+        if notes_rng.below(10) < 3 {
+            let notes: Vec<serde_json::Value> = (1..=1 + notes_rng.below(3))
+                .map(|n| {
+                    let resolved = notes_rng.below(3) == 0;
+                    let mut note = json!({"id": format!("n_{n:08x}"),
+                        "target": {"run_id": "r_0", "file": format!("take_{n}.png")},
+                        "text": format!("note {n}"),
+                        "state": if resolved { "resolved" } else { "open" },
+                        "by": {"kind": "owner"}, "utc": "2026-10-01T00:00:00Z"});
+                    if resolved {
+                        note["resolved"] =
+                            json!({"by": {"kind": "owner"}, "utc": "2026-10-02T00:00:00Z"});
+                    }
+                    note
+                })
+                .collect();
+            manifest["notes_seq"] = json!(notes.len());
+            manifest["notes"] = json!(notes);
+        }
         let dir: PathBuf = ["projects", &project, "assets", &asset]
             .iter()
             .fold(ws.clone(), |p, c| p.join(c));
@@ -316,24 +338,25 @@ fn facet_workspace(env: &TestEnv, assets: usize) -> PathBuf {
     ws
 }
 
-/// The two filter sets measured: none (the opening view), and five filters, so every facet
+/// The two filter sets measured: none (the opening view), and six filters, so every facet
 /// has its own WHERE (`status` any of 2, `tags` any of 2, `label` red or none, `rating_min` 2,
-/// `flag` pick).
+/// `flag` pick, `notes` open).
 fn facet_queries() -> [(&'static str, AssetQuery); 2] {
     let base = AssetQuery {
         limit: 200,
         facets: true,
         ..AssetQuery::default()
     };
-    let five = AssetQuery {
+    let six = AssetQuery {
         status: Some(Choice::AnyOf(vec!["approved".into(), "in_review".into()])),
         tags: Some(vec!["tag007".into(), "tag042".into()]),
         label: Some(vec![Some(Label::Red), None]),
         rating_min: Some(2),
         flag: Some(vec![Flag::Pick]),
+        notes: Some(NotesFilter::Open),
         ..base.clone()
     };
-    [("none", base), ("five filters", five)]
+    [("none", base), ("six filters", six)]
 }
 
 /// The 95th percentile (nearest rank) of `ms`.
@@ -363,16 +386,19 @@ async fn facet_bench(assets: usize, budget_key: &str) {
         }
         let mut ms = Vec::with_capacity(100);
         let mut total = 0;
+        let mut open_notes = 0;
         for _ in 0..100 {
             let started = Instant::now();
             let page = index.assets(q.clone()).await.unwrap();
             ms.push(started.elapsed().as_secs_f64() * 1000.0);
-            assert!(page.facets.is_some());
+            let facets = page.facets.expect("the facets");
+            open_notes = facets.notes.first().map_or(0, |f| f.count);
             total = page.total;
         }
         let p = p95(ms);
         println!(
-            "assets.query with facets, {assets} assets, {name}: p95 {p:.1} ms ({total} match)"
+            "assets.query with facets, {assets} assets, {name}: p95 {p:.1} ms ({total} match; \
+             {open_notes} with a counted open note over the other filters)"
         );
         worst = worst.max(p);
     }

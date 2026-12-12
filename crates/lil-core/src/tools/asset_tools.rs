@@ -44,7 +44,9 @@
 //! - **`asset.import`, `link_external`**: each file is hashed where it is and recorded in
 //!   `external: [{path, sha256}]` with a manifest edit; nothing is copied and no run is
 //!   started; a `planned` asset goes `in_progress`. `ref` is the asset's ref without a
-//!   version; `handoff.refs` is empty.
+//!   version; `handoff.refs` is empty. The edit that makes the asset's manifest publishes
+//!   `{kind: "created"}` on its topic, before its `{kind: "manifest"}`; a copy import's
+//!   `created` comes from the Record stage (`pipeline::apply_record`).
 //! - **`asset.collect`** re-hashes each external file (a difference is `ref.hash_mismatch`),
 //!   copies them in as a candidate run like `copy`, and removes `external` (the other keys
 //!   keep their order). An agent's or a script's collect of a file named like Claude Code's
@@ -80,6 +82,16 @@
 //!   `signed_off.overrides_auto_pick`, which replaces the run's record of the automatic
 //!   sign-off. After an override the automatic record lives in that version's snapshot
 //!   (`asset.get_version`).
+//! - **Region notes at sign-off** (CORE-180; Appendix J "Sign-off and maintenance"; P4c-R7,
+//!   P4c-R10): `plan_signoff_with` moves the notes of every file the seal takes (the chosen
+//!   files and the derived files sealed with them) to the version in the same manifest edit
+//!   (all three sealing paths: a plain sign-off, a restore, and a retried restore that adopts
+//!   its leftover run, go through it). The seal's `manifest.snapshot.json` is the
+//!   planned manifest without `notes` and `notes_seq` (`lil_schema::notes::without_notes`).
+//!   Once the sign-off is recorded, `{kind: "notes_changed", change: "updated", open_notes}`
+//!   (no `id`) goes out on the asset's topic and, with `asset_id`, on `project:<slug>` when the
+//!   edit moved a note or changed the asset's count of open notes, before a restore's
+//!   `restored` and the pick log's lines.
 //! - **`asset.restore_version`** (CORE-177; Appendix H): under one hold of the asset's version
 //!   lock, in four steps. 1. The pre-flight, before anything is staged or written: the
 //!   version's snapshot must parse (`manifest.needs_repair`; none for a legacy version); its
@@ -102,14 +114,25 @@
 //!   carries `{code: "restored", ref: "<asset_id>@<version>"}`, the trust records go on to the
 //!   new version's paths as every sign-off carries them, and once the Record stage has recorded
 //!   the sign-off (`RecordSlot::after`; never when it fails)
-//!   `{kind: "restored", version, restored_from}` goes out on the asset's topic. As with any
-//!   sign-off without `keep_runs`, the other open runs for the new version are rejected. An
-//!   unknown version is `asset.unknown`. A restore writes no pick-log line. A restore whose
-//!   Record stage failed leaves its run open with a sealed, unrecorded `v<target>/`: a retry of
-//!   the same restore adopts that run and signs it off as its target (the seal adopts the
-//!   folder, ruling Q31) instead of making a new run, keeping the `restored` reason and event.
-//!   The run can also be finished with `asset.signoff`, but that sign-off is a plain one: no
-//!   `restored` reason in the status log and no `restored` event.
+//!   `{kind: "restored", version, restored_from}` goes out on the asset's topic. Unlike a plain
+//!   sign-off, a restore leaves the asset's other open runs exactly as they are, neither
+//!   rejected nor pinned (`OtherRuns::Leave`, in the dry run and the sign-off alike); a run
+//!   left open signs off later by the usual rule. An unknown version is `asset.unknown`. A
+//!   restore writes no pick-log line. A restore whose Record stage failed leaves its run open
+//!   with a sealed, unrecorded `v<target>/`: a retry of the same restore adopts that run and
+//!   signs it off as its target (the seal adopts the folder, ruling Q31) instead of making a
+//!   new run, keeping the `restored` reason and event. It adopts the run only while its target
+//!   is above the approved version; once a later sign-off has passed it, the retry makes a new
+//!   run as any restore does, and the leftover run stays open with its unrecorded folder (an
+//!   orphan). The run can also be finished with `asset.signoff`, but only when the version that
+//!   sign-off plans is the run's target: no `bump`, and the asset's `version` not above the
+//!   approved version unless it is that target (an open run started before the failed restore
+//!   leaves it at that run's own target). Otherwise the sign-off fails as for a passed leftover;
+//!   a retry of the restore always works. That sign-off is a plain one: no `restored` reason in
+//!   the status log and no `restored` event, and, like any plain sign-off, it rejects the other
+//!   open runs for its version (pinning those in `keep_runs`). A leftover that a later sign-off has
+//!   passed can no longer be signed off (its files are in the unrecorded folder); it goes away
+//!   when a plain sign-off of another run rejects it.
 //! - **`asset.request_signoff`** moves the status to `in_review` (CORE-053) with a manifest
 //!   edit; an asset already `in_review` is left as it is, and an `approved`, `exported` or
 //!   `released` asset with an open (kept) run takes `CandidateRun` first (ruling Q23). It is not a Record branch, so it
@@ -157,7 +180,8 @@
 //!   holds the asset's version lock around its writes. `accept_move` records the redirect with
 //!   `by` and `actor` the caller's (`pipeline::status_by`, `pipeline::actor_of`), and
 //!   publishes `{kind: "moved", from, to}` (names `<project>/<asset_id>`) on the asset's topic
-//!   at its new name, on `project:<slug>`, and on the old project's topic when that differs.
+//!   at its old name (not announced on `workspace`, [`crate::events::EventBus::publish_unannounced`]), then at
+//!   its new name, on `project:<slug>`, and on the old project's topic when that differs.
 //!   `make_independent` publishes `{kind: "manifest"}` on the asset's topic. Neither runs by
 //!   itself: no reconcile, watch event or restart changes a moved or copied asset.
 //!
@@ -199,6 +223,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lil_protocol::app::{ConfirmFacts, TouchAccess};
@@ -226,7 +251,7 @@ use super::services::{AssetServices, InUse};
 use super::stages::ConfirmInput;
 use super::workspace_tools::WORKSPACE_MODULE;
 use crate::pipeline::record::trust_key;
-use crate::pipeline::signoff::{file_named, top_level_file};
+use crate::pipeline::signoff::{OtherRuns, file_named, top_level_file};
 use crate::pipeline::{
     Chosen, HandOff, RecordBranch, RecordPlan, RecordSlot, SignedOffBy, SignoffRecord, actor_of,
     add_restored_run, apply_record, asset_topic, chosen_files, merge_warnings, plan_signoff_with,
@@ -271,8 +296,9 @@ const SIGNOFF_DESCRIPTION: &str = "Sign off files of an open candidate run, name
 const RESTORE_DESCRIPTION: &str = "Restore an older sealed version as the asset's next \
     version: its files, companions and source/ are copied (the old version is not changed) \
     into a new candidate run and signed off through the normal sign-off, as a new version that \
-    records restored_from. bump (major, minor, patch) defaults to minor. The result's ref \
-    carries the new version's content hash.";
+    records restored_from. Unlike asset.signoff, a restore neither rejects nor pins the \
+    asset's other open runs: they stay open. bump (major, minor, patch) defaults to minor. The \
+    result's ref carries the new version's content hash.";
 
 const MARK_DESCRIPTION: &str = "Set an asset's marks: tags (replaces them) or add_tags and \
     remove_tags (compared without regard to case), rating (0-5, 0 unrated) and label (red, \
@@ -338,11 +364,13 @@ struct ImportArgs {
     include_instruction_files: Option<bool>,
 }
 
-/// A file `asset.import` left out, and why (`instruction_surface`; CORE-040).
+/// A file `asset.import` left out, and why (`instruction_surface`; CORE-040). Its name came
+/// from the files dropped in, so it is untrusted data, always tagged (ARCH-060).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 struct LeftOut {
     name: String,
     reason: String,
+    untrusted: bool,
 }
 
 /// An imported or collected file: its name, which is untrusted data (ARCH-060).
@@ -508,7 +536,7 @@ impl From<FlagArg> for Flag {
 
 /// A present field, `null` included: `Some(None)` for `null`, `Some(Some(v))` for a value (an
 /// absent field is `None` through `#[serde(default)]`).
-fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -651,27 +679,27 @@ struct PinResult {
 // ---------------------------------------------------------------------------------------------
 
 /// The asset a call works on.
-struct Asset {
+pub(crate) struct Asset {
     open: Arc<OpenWorkspace>,
-    project: String,
-    asset_id: String,
+    pub(crate) project: String,
+    pub(crate) asset_id: String,
     /// `projects/<project>/assets/<asset_id>`.
     dir: WsPath,
     /// `<dir>/<asset_id>.manifest.json`.
-    manifest: WsPath,
+    pub(crate) manifest: WsPath,
 }
 
 impl Asset {
-    fn store(&self) -> &Arc<Store> {
+    pub(crate) fn store(&self) -> &Arc<Store> {
         &self.open.store
     }
 
-    fn topic(&self) -> String {
+    pub(crate) fn topic(&self) -> String {
         asset_topic(&self.open.ws.id, &self.project, &self.asset_id)
     }
 }
 
-fn invalid(ctx: &CallCtx, why: String) -> ErrorBody {
+pub(crate) fn invalid(ctx: &CallCtx, why: String) -> ErrorBody {
     ErrorBody::new(&PARAMS_INVALID, why, ctx.trace_id.clone())
 }
 
@@ -680,7 +708,7 @@ fn traced(ctx: &CallCtx, mut e: ErrorBody) -> ErrorBody {
     e
 }
 
-fn unknown_asset(ctx: &CallCtx, a: &Asset) -> ErrorBody {
+pub(crate) fn unknown_asset(ctx: &CallCtx, a: &Asset) -> ErrorBody {
     ErrorBody::new(
         &ASSET_UNKNOWN,
         format!(
@@ -711,7 +739,7 @@ pub(crate) fn validate_ids(ctx: &CallCtx, project: &str, asset_id: &str) -> Resu
     Ok(())
 }
 
-async fn asset_of(
+pub(crate) async fn asset_of(
     ctx: &CallCtx,
     project: Option<String>,
     asset_id: &str,
@@ -739,7 +767,10 @@ async fn asset_of(
 
 /// The manifest at `rel`, parsed; `None` when there is none. One that doesn't parse is
 /// `manifest.needs_repair`.
-async fn read_manifest(store: &Store, rel: &WsPath) -> Result<Option<Manifest>, StoreError> {
+pub(crate) async fn read_manifest(
+    store: &Store,
+    rel: &WsPath,
+) -> Result<Option<Manifest>, StoreError> {
     let Some(bytes) = store.read(rel).await? else {
         return Ok(None);
     };
@@ -1191,6 +1222,7 @@ fn instruction_files(
         kept.left_out.push(LeftOut {
             name,
             reason: "instruction_surface".to_string(),
+            untrusted: true,
         });
     }
     if kept.files.is_empty() {
@@ -1375,12 +1407,18 @@ async fn link_external(
     let by = status_by(&ctx.session.caller);
     let utc = lil_schema::time::rfc3339(store.now_utc());
     let rel = a.manifest.clone();
+    // Whether the edit, as last applied, made the manifest: the store may apply it again on a
+    // manifest another writer made in between, which clears it.
+    let created = AtomicBool::new(false);
+    let made = &created;
     let edit = move |m: &mut Manifest| {
+        made.store(false, Ordering::SeqCst);
         if damaged(m) {
             return Err(StoreError::NeedsRepair(rel.clone()));
         }
         if m.get("asset_id").is_none() {
             *m = Manifest::new(&project, &asset_id, &asset_type, &uuid);
+            made.store(true, Ordering::SeqCst);
         }
         let mut list = match m.get("external") {
             None | Some(Value::Null) => Vec::new(),
@@ -1413,6 +1451,9 @@ async fn link_external(
         .edit_manifest(&a.manifest, &edit, who)
         .await
         .map_err(error)?;
+    if created.load(Ordering::SeqCst) {
+        ctx.events.publish(&a.topic(), json!({"kind": "created"}));
+    }
     ctx.events.publish(&a.topic(), json!({"kind": "manifest"}));
     let names: Vec<String> = files.iter().map(|(_, n)| n.clone()).collect();
     let summary = format!(
@@ -1643,8 +1684,28 @@ async fn signoff(
         overrides,
         restored_from: None,
         at: None,
+        ..Default::default()
     };
     signoff_locked(ctx, services, a, guard, chosen, call, record).await
+}
+
+/// `m` with the sealed files' `v<version>/` keys (`sealed_files`: path and bare hex) added to
+/// its `hashes`, keeping a key it has: the Record stage's plan moves a derived file's notes only
+/// when the version holds the file (CORE-180). A `hashes` that isn't an object is left for the
+/// plan to refuse.
+fn with_sealed_keys(mut m: Manifest, sealed_files: &[(String, String)]) -> Manifest {
+    let mut hashes = match m.get("hashes") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(h)) => h.clone(),
+        Some(_) => return m,
+    };
+    for (path, hex) in sealed_files {
+        hashes
+            .entry(path.clone())
+            .or_insert_with(|| Value::from(hash_value(hex)));
+    }
+    m.set("hashes", Value::Object(hashes));
+    m
 }
 
 /// `asset.signoff` from the version lock on (module docs), `guard` holding it: the Record
@@ -1764,7 +1825,8 @@ async fn signoff_locked(
                 version,
                 run_id: run.run_id.clone(),
                 files: run.selected.clone(),
-                snapshot: planned.clone(),
+                // P4c-R10: the version's snapshot holds no region notes and no `notes_seq`.
+                snapshot: lil_schema::notes::without_notes(&planned),
                 expected,
             },
             Writer::of(&ctx.session.caller),
@@ -1808,9 +1870,13 @@ async fn signoff_locked(
         run.run_id.clone(),
         args.keep_runs.clone(),
     );
+    // P4c-R7: the asset's count of open notes after the edit, when the sign-off moved a note or
+    // changed the count (the last run of the edit is the one recorded).
+    let notes_changed: Arc<std::sync::Mutex<Option<usize>>> = Arc::default();
+    let notes_seen = notes_changed.clone();
     let edit: ManifestEdit = Arc::new(move |m: &mut Manifest| {
         let (mut out, again) = plan_signoff_with(
-            &with_recorded(m, &run_id, &filled),
+            &with_sealed_keys(with_recorded(m, &run_id, &filled), &sealed_files),
             &run_id,
             &chosen,
             bump,
@@ -1876,6 +1942,12 @@ async fn signoff_locked(
                 }
             }
         }
+        let open_after = lil_schema::notes::open_count(&out);
+        let changed =
+            m.get("notes") != out.get("notes") || lil_schema::notes::open_count(m) != open_after;
+        *notes_seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = changed.then_some(open_after);
         *m = out;
         Ok(())
     });
@@ -1887,6 +1959,25 @@ async fn signoff_locked(
         sha256: Some(sealed.content_hash.clone()),
     }
     .to_string();
+    // Once the sign-off is recorded: `notes_changed` without an `id` on both topics when it
+    // moved a note or changed the count (P4c-R7; Appendix J "Sign-off and maintenance").
+    {
+        let (events, topic) = (ctx.events.clone(), a.topic());
+        let (project, asset_id) = (a.project.clone(), a.asset_id.clone());
+        ctx.record.after(Box::pin(async move {
+            let open = *notes_changed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(open_notes) = open {
+                let event = json!({"kind": "notes_changed", "change": "updated",
+                                   "open_notes": open_notes});
+                events.publish(&topic, event.clone());
+                let mut on_project = event;
+                on_project["asset_id"] = json!(asset_id);
+                events.publish(&format!("project:{project}"), on_project);
+            }
+        }));
+    }
     if !pick_lines.is_empty() {
         // The sealed files are in `v<version>/` by then. The work holds a copy of the call
         // without its record slot, which holds the work.
@@ -1901,7 +1992,11 @@ async fn signoff_locked(
         let mut later = ctx.clone();
         later.record = Arc::new(RecordSlot::new());
         let thumbs = services.thumbs.get().cloned();
+        let earlier = ctx.record.take_after();
         ctx.record.after(Box::pin(async move {
+            if let Some(earlier) = earlier {
+                earlier.await;
+            }
             for (line, thumb) in lines {
                 let sha = line.sha256.clone();
                 let at = thumb.as_ref().zip(sha.as_deref());
@@ -2082,7 +2177,9 @@ async fn stage_restore(
 
 /// The open run a failed restore of `from` left (CORE-177): `restored_from` is `from`, and
 /// its `target_version` has a sealed folder that nothing records (not the approved version,
-/// no run's sign-off, no override). Its id and that version.
+/// no run's sign-off, no override) and is above the approved version, so adopting it never
+/// moves the approved version back (a leftover at or below it is left as it is, and the
+/// restore makes a new run). Its id and that version.
 fn leftover_restore(
     m: &Manifest,
     from: Version,
@@ -2102,11 +2199,14 @@ fn leftover_restore(
     };
     view.candidate_runs
         .iter()
-        .filter(|r| matches!(r.status.as_deref(), None | Some("open")) && r.trashed_utc.is_none())
+        .filter(|r| r.is_open())
         .filter(|r| r.restored_from == Some(from))
         .find_map(|r| {
             let target = r.target_version?;
-            (versions.iter().any(|v| v.version == target) && !recorded(target))
+            let above = view
+                .approved_version
+                .is_none_or(|approved| target > approved);
+            (above && versions.iter().any(|v| v.version == target) && !recorded(target))
                 .then(|| (r.run_id.clone(), target))
         })
 }
@@ -2228,6 +2328,7 @@ async fn restore_version(
             overrides: None,
             restored_from: Some(from),
             at: Some(target),
+            other_runs: OtherRuns::Leave,
         };
         let call = SignoffCall {
             run_id,
@@ -2269,6 +2370,7 @@ async fn restore_version(
         overrides: None,
         restored_from: Some(from),
         at: Some(version),
+        other_runs: OtherRuns::Leave,
     };
     // The sign-off as a dry run: status, version and empty-choice refusals, nothing written.
     let mut planned = m.clone();
@@ -2720,7 +2822,7 @@ fn apply_mark(m: &mut Manifest, req: &MarkRequest) -> Result<Applied, ErrorBody>
                     "",
                 ));
             };
-            if !matches!(run.status.as_deref(), None | Some("open")) || run.trashed_utc.is_some() {
+            if !run.is_open() {
                 return Err(ErrorBody::new(
                     &STATUS_INVALID_TRANSITION,
                     "This run is closed: its marks don't change after sign-off.",
@@ -2915,6 +3017,12 @@ async fn accept_move(
     let warnings = takeover_warnings(&a).await;
     let (from, to) = (name_of(&done.from), name_of(&done.to));
     let event = json!({"kind": "moved", "from": from, "to": to});
+    // The old name's topic hears it first, unannounced: a panel following the old name learns
+    // where it went, and `workspace` hears of the move once, for the new name (Appendix J).
+    ctx.events.publish_unannounced(
+        &asset_topic(&a.open.ws.id, &done.from.0, &done.from.1),
+        event.clone(),
+    );
     ctx.events.publish(&a.topic(), event.clone());
     ctx.events
         .publish(&format!("project:{}", done.to.0), event.clone());

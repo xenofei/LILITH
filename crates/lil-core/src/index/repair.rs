@@ -338,6 +338,8 @@ mod tests {
             rating: 0,
             label: None,
             runs_waiting: 0,
+            open_notes: 0,
+            notes_any: false,
             external: false,
             working_doc: false,
             display: None,

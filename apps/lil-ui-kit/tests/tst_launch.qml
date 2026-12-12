@@ -1,8 +1,9 @@
 // A launch through lil-image's own path to the shell (APP-014, P4a-R21; review I-5): this process
 // claims the app's pipe as main.cpp's step 3b does (on a test channel of its own), a second
 // launch (this runner started again with --forward-launch) hands its arguments over and exits 0,
-// and the bridge's router, launch sink and the shell's handleLaunchJson show it in the Opened
-// card. After the instance's end, a launch is the instance itself.
+// and the bridge's router, launch sink and the shell's handleLaunchJson show its target in the
+// Inspector's open note (Task 20), and a refused link in the Opened card. After the instance's
+// end, a launch is the instance itself.
 import QtQuick
 import QtTest
 import Lilith.UiKit
@@ -41,7 +42,20 @@ TestCase {
         return "lil-" + TestFiles.env("LIL_CHANNEL") + ":open/" + b64
     }
 
-    function test_a_second_launch_reaches_the_opened_card() { // spec: APP-013, APP-014, P4a-R21
+    function find(item, name) {
+        if (!item)
+            return null
+        if (item.objectName === name)
+            return item
+        for (let i = 0; i < item.children.length; ++i) {
+            const f = find(item.children[i], name)
+            if (f)
+                return f
+        }
+        return null
+    }
+
+    function test_a_second_launch_reaches_the_shell() { // spec: APP-013, APP-014, P4a-R21
         verify(TestLaunch.useTestChannel(), "a test channel")
         compare(TestLaunch.claim(""), -1, "this process is the instance")
         const shell = createTemporaryObject(shellComponent, tc)
@@ -52,11 +66,15 @@ TestCase {
         wait(200)
         compare(fakeShim.activations.length, 0)
         verify(!shell.openedCard.visible)
+        const inspector = shell.docks.inspector.content
+        const note = find(inspector, "openNote")
+        verify(!note.visible)
         compare(TestLaunch.secondLaunch("--intent edit " + openUrl("C:\\art\\crane.png")), 0,
                 "the second launch hands over and exits 0")
-        tryVerify(() => shell.openedCard.visible, 5000, "the Opened card shows the launch")
-        compare(shell.openedCard.targetText, "C:\\art\\crane.png")
-        compare(shell.openedCard.intentText, "Edit")
+        tryVerify(() => note.visible, 5000, "the Inspector's note shows the launch")
+        compare(inspector.opened.target, "C:\\art\\crane.png")
+        compare(note.intentText, "Intent: Edit")
+        verify(!shell.openedCard.visible, "not the card")
         compare(fakeShim.activations.length, 1)
         verify(fakeShim.activations[0].window === shell && fakeShim.activations[0].takeFocus,
                "the window comes forward")

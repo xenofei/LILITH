@@ -339,6 +339,88 @@ TestCase {
         verify(!card.rowRepeater.itemAt(1).rightToLeftLine.visible)
     }
 
+    // A tool's facts (asset.trash's ConfirmFacts) come from the workspace: each value is shown as
+    // the arguments are, set apart from the words around it, as plain text.
+    function test_facts_are_plain_text_set_apart() { // spec: APP-115, P4a-R8; Appendix H "Trash an asset"
+        const before = TestFiles.networkRequests()
+        const markup = '<b>x</b><img src="http://127.0.0.1:9/f.png">'
+        const panel = makePanel([Shapes.view({id: "cf_00000000000000b1", tool: "asset.trash",
+                                              facts: {dependents: ["p/a\u202Eb", markup, "p/c, p/d"], dependents_total: 3,
+                                                      versions: ["1.0.0\u0007"], locked: ["projects/p/\u202Ez.png"],
+                                                      locked_total: 1}})])
+        const card = panel.cardRepeater.itemAt(0)
+        compare(card.factRows.map(f => f.key), ["dependents", "versions", "locked"])
+        const dependents = card.factItems.itemAt(0)
+        compare(dependents.objectName, "factDependents")
+        compare(dependents.headingItem.text, "\u200EUsed by 3 assets:")
+        compare(dependents.headingItem.textFormat, Text.PlainText)
+        // One value per line, set apart: a value with ", " in it is one value.
+        compare(dependents.valueItems.count, 3)
+        const value = i => dependents.valueItems.itemAt(i)
+        compare(value(0).text, "\u200E\u2068p/a\u27E8U+202E\u27E9b\u2069")
+        compare(value(0).Accessible.name, "p/a\u27E8U+202E\u27E9b")
+        compare(value(1).text, "\u200E\u2068" + markup + "\u2069")
+        compare(value(1).textFormat, Text.PlainText)
+        compare(value(2).Accessible.name, "p/c, p/d")
+        verify(!dependents.moreItem.visible)
+        const versions = card.factItems.itemAt(1)
+        compare(plain(versions.headingItem.text), "Sealed versions:")
+        compare(plain(versions.valueItems.itemAt(0).text), "\u20681.0.0\u27E8U+0007\u27E9\u2069")
+        const locked = card.factItems.itemAt(2)
+        compare(plain(locked.headingItem.text), "This asset holds 1 locked file:")
+        verify(Qt.colorEqual(locked.headingItem.color, Theme.warning), "the locked files warn")
+        compare(plain(locked.valueItems.itemAt(0).text), "\u2068projects/p/\u27E8U+202E\u27E9z.png\u2069")
+        for (let g = 0; g < 3; ++g) {
+            const group = card.factItems.itemAt(g)
+            for (let i = 0; i < group.valueItems.count; ++i)
+                verify(group.valueItems.itemAt(i).text.indexOf("\u202E") < 0, "no raw override")
+        }
+        // In the dialog too: the same component.
+        openDialog(panel, "cf_00000000000000b1")
+        compare(panel.dialog.card.factRows.length, 3)
+        wait(200)
+        compare(TestFiles.networkRequests(), before, "markup loads nothing")
+    }
+
+    // A long list stays a short card: at most ten values of a list, then how many more.
+    function test_facts_are_capped() { // spec: APP-115; Appendix H "Trash an asset"
+        const many = []
+        for (let i = 0; i < 10000; ++i)
+            many.push("p/asset_" + i)
+        const versions = []
+        for (let i = 0; i < 30; ++i)
+            versions.push("1.0." + i)
+        const panel = makePanel([Shapes.view({id: "cf_00000000000000b5", tool: "asset.trash",
+                                              facts: {dependents: many, dependents_total: 12000, versions: versions}})])
+        const card = panel.cardRepeater.itemAt(0)
+        const dependents = card.factItems.itemAt(0)
+        compare(plain(dependents.headingItem.text), "Used by 12000 assets:")
+        compare(dependents.valueItems.count, 10)
+        compare(plain(dependents.valueItems.itemAt(9).text), "\u2068p/asset_9\u2069")
+        verify(dependents.moreItem.visible)
+        compare(plain(dependents.moreItem.text), "and 11990 more", "from the total the core gives")
+        const shown = card.factItems.itemAt(1)
+        compare(shown.valueItems.count, 10)
+        compare(plain(shown.moreItem.text), "and 20 more", "from the list's length")
+    }
+
+    function test_no_facts_no_lines() { // spec: APP-115; Appendix H "Trash an asset"
+        const panel = makePanel([Shapes.view({id: "cf_00000000000000b2", tool: "asset.trash",
+                                              facts: {dependents: [], dependents_total: 0, versions: []}}),
+                                 Shapes.view({id: "cf_00000000000000b3"}),
+                                 Shapes.view({id: "cf_00000000000000b4", tool: "asset.trash",
+                                              facts: {dependents: ["p/a"], dependents_total: 1}})])
+        compare(panel.cardRepeater.count, 3)
+        const keys = i => panel.cardRepeater.itemAt(i).factRows.map(f => f.key)
+        compare(keys(0), [], "empty lists: nothing")
+        compare(keys(1), [], "no facts: nothing")
+        compare(keys(2), ["dependents"], "a missing field: nothing for it")
+        const group = panel.cardRepeater.itemAt(2).factItems.itemAt(0)
+        compare(plain(group.headingItem.text), "Used by 1 asset:")
+        compare(plain(group.valueItems.itemAt(0).text), "\u2068p/a\u2069")
+        compare(walk.report(panel), [])
+    }
+
     function test_the_queue_has_a_limit() { // spec: P4a-R10
         const panel = makePanel([crane])
         openDialog(panel, crane.id)
@@ -1272,13 +1354,15 @@ TestCase {
         tryVerify(() => !panel.dialogPopup.visible, 2000)
     }
 
-    // Two links before the layout has settled: a target that asks for the focus (Home's, once laid
-    // out) and a confirmation (held until then). The confirmation's dialog ends with the focus.
+    // Two links before the layout has settled: a target that asks for the focus (resolved once laid
+    // out, then the browser's and the Inspector's) and a confirmation (held until then). The
+    // confirmation's dialog ends with the focus, also when the target's answer comes while it is open.
     function test_a_held_confirm_link_keeps_the_focus_over_home_at_settle() { // spec: P4a-R10, P4a-R21
         wait(100)
         const shell = createTemporaryObject(shellComponent, tc)
         verify(shell)
         verify(!shell.layoutSettled)
+        const callsBefore = fake.calls.length
         shell.handleLaunchJson(JSON.stringify({kind: "target", target: "C:\art\crane.png", intent: "open",
                                                focus: true, activate: true}))
         shell.handleLaunchJson(JSON.stringify({kind: "confirm", id: crane.id, focus: true, activate: true}))
@@ -1294,7 +1378,15 @@ TestCase {
         wait(200)
         verify(panel.dialog.denyButton.activeFocus, "and keeps it")
         verify(!shell.docks.home.panelHasFocus, "Home didn't take it")
-        verify(shell.openedCard.visible, "the target is on Home's card all the same")
+        // The target is resolved once the layout has settled; its answer moves no keyboard.
+        const resolve = fake.calls.slice(callsBefore).filter(c => c.name === "ref.resolve")
+        compare(resolve.length, 1, "the target is resolved")
+        // `ref.resolve`'s answer for a file outside the workspace (CoreShapes.resolvedOutside).
+        fake.respond(resolve[0].id, {status: "ok", structured: {kind: "outside", read_only: false, redirected_from: []},
+                                     artifacts: [], summary_text: ""})
+        wait(200)
+        verify(panel.dialog.denyButton.activeFocus, "Deny keeps the focus")
+        compare(shell.docks.inspector.content.opened.kind, "outside", "the target is in the Inspector's note all the same")
         closeDialog(panel)
         shell.destroy()
     }

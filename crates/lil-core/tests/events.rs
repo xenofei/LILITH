@@ -436,7 +436,7 @@ fn asset_and_project_topics_carry_kinds_and_snapshots() {
         Some("topics-3"),
     );
     let mut kinds = Vec::new();
-    while kinds.len() < 6 {
+    while kinds.len() < 7 {
         let e = next_event(&mut pipe);
         kinds.push((
             e.topic.clone(),
@@ -452,7 +452,7 @@ fn asset_and_project_topics_carry_kinds_and_snapshots() {
     };
     assert_eq!(
         on(&asset),
-        ["candidate_run", "version_sealed", "manifest"],
+        ["created", "candidate_run", "version_sealed", "manifest"],
         "{kinds:?}"
     );
     assert_eq!(

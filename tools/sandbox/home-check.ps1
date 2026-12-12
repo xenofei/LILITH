@@ -31,8 +31,9 @@
        (f) another program's window in front (a small window of this script's), with Home on screen
            behind it: a job finishes, the line shows, and the time stays. The app back in front: the
            time moves.
-       (e) a real second launch, with Home closed: it hands over and exits 0, Home opens, and the
-           Opened card shows the target; a refused link says so there.
+       (e) a real second launch, with Home closed: it hands over and exits 0, the Inspector comes to
+           the front of its tabs and its open note shows the target. A refused link, launched the
+           same way (activated): Home opens and its Opened card says the link was refused.
   Each step that expects lines prints the count, each line as the app's UI tree names it, the kept
   time, each job's end time and which jobs the core's `since` still lists at that time. A time check
   only passes beside the line count it depends on. When the lines are missing, the check is instead
@@ -769,14 +770,20 @@ try {
     Assert-InStretch
     $second = Start-Process -FilePath $image -ArgumentList @('--intent', 'edit', "lil-$channel`:open/$b64") -WorkingDirectory $root -PassThru
     Check ($second.WaitForExit(30000) -and $second.ExitCode -eq 0) '(e) the second launch hands over and exits 0'
-    [void](Wait-For { Find-Named $target } 15 'the Opened card''s target')
-    Pass '(e) the Opened card shows the target'
-    Check ($null -ne (Find-Named 'Close Home')) '(e) the launch opened Home'
+    [void](Wait-For { Find-Named $target } 15 'the open note''s target')
+    Pass '(e) the Inspector''s open note shows the target'
+    # The launch asked for the focus: the Inspector is in front of its tabs (its title bar's close
+    # control is named after the tab in front, DockTitleBar.qml).
+    Check ($null -ne (Find-Named 'Close Inspector')) '(e) the launch brought the Inspector to the front'
+    Check ($null -eq (Find-Named 'Close Home')) '(e) and left Home closed'
     Assert-InStretch
-    $refused = Start-Process -FilePath $image -ArgumentList @('--no-activate', 'lil-test-nope:open/x') -WorkingDirectory $root -PassThru
+    # Activated, as the target's: with --no-activate it would leave Home closed while the Inspector
+    # holds the keyboard (APP-065), and the card would show nowhere.
+    $refused = Start-Process -FilePath $image -ArgumentList @('lil-test-nope:open/x') -WorkingDirectory $root -PassThru
     Check ($refused.WaitForExit(30000) -and $refused.ExitCode -eq 0) '(e) a refused link''s launch hands over and exits 0'
     [void](Wait-For { Find-NameStarting "This link isn't one LILITH opens" } 15 'the refusal')
     Pass '(e) the card says the link was refused'
+    Check ($null -ne (Find-Named 'Close Home')) '(e) the refused link opened Home'
 } catch {
     Fail "the Home check stopped: $_"
     try {

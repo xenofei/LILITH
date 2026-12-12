@@ -10,6 +10,9 @@ Rectangle {
     property string name
     // "info", "warning", "danger" or "ok".
     property string kind: "info"
+    // Text.ElideNone (the default): the text is drawn whole, whatever the badge's width. Another
+    // mode cuts it to the badge's width less its padding.
+    property int elide: Text.ElideNone
 
     implicitWidth: Math.max(label.implicitWidth + 12, implicitHeight)
     implicitHeight: label.implicitHeight + 4
@@ -24,6 +27,8 @@ Rectangle {
     Text {
         id: label
         anchors.centerIn: parent
+        width: root.elide === Text.ElideNone ? implicitWidth : Math.max(0, root.width - 12)
+        elide: root.elide
         text: root.text
         textFormat: Text.PlainText
         color: Theme.bg

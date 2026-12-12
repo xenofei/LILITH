@@ -1960,11 +1960,12 @@ async fn a_given_up_parked_read_drops_its_reporter() {
     let held = HandleHolder::hold(&core.path(CANDIDATE), Share::None);
     // The report parks the read and re-checks it once.
     core.watch().notify(vec![p(CANDIDATE)], Some(agent())).await;
-    // Each later report re-checks it, until the index gives up.
-    write_file(&core.path("notes/unrelated.txt"), b"unrelated");
-    for _ in 1..lil_core::index::PARKED_RETRIES {
+    // The background tick re-checks it when due, until the index gives up (a batch's
+    // re-checks don't count). Times far apart: every re-check is due.
+    let parked = core.open.index.now();
+    for k in 1..=lil_core::index::PARKED_RETRIES {
         core.watch()
-            .notify(vec![p("notes/unrelated.txt")], None)
+            .retry_parked_due(parked + Duration::from_secs(100 * u64::from(k)))
             .await;
     }
     held.release();

@@ -2,10 +2,12 @@
 // In copy a candidate is a take (APP-163). The core lists only the statuses that have assets, so one
 // it leaves out reads 0. It needs a workspace (APP-016).
 //
-// Each bucket is a link (P4c-R36): it opens the Asset browser on that status, through the shell's
-// `openPanelOn("browser", "setFilter", {field: "status", value}, true)`, where `field` is the
-// `assets.query` argument and `value` the status as the core spells it. Without a shell (the panel
-// outside one) a link does nothing.
+// Each bucket is a link (P4c-R36): it opens the Asset browser on that status in the project the
+// counts are for, through the shell's
+// `openPanelOn("browser", "setFilter", {field: "status", value, source: "project:<slug>"}, true)`,
+// where `field` is the `assets.query` argument, `value` the status as the core spells it and
+// `source` the browser source of `statusProject` (the browser stays on the source it shows when a
+// call names none). Without a shell (the panel outside one) a link does nothing.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -51,8 +53,12 @@ LCard {
 
     // Opens the Asset browser on `status`.
     function open(status) {
-        if (panel.shell)
-            panel.shell.openPanelOn("browser", "setFilter", {field: "status", value: status}, true)
+        if (!panel.shell)
+            return
+        const arg = {field: "status", value: status}
+        if (panel.statusProject !== "")
+            arg.source = "project:" + panel.statusProject
+        panel.shell.openPanelOn("browser", "setFilter", arg, true)
     }
 
     title: panel.statusProject !== "" ? "Assets in " + panel.shown(projectName) : "Assets by status"

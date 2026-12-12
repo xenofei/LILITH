@@ -10,12 +10,15 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use lil_client::ClientConfig;
 use lil_protocol::CallerKind;
 
+pub mod asset_detail;
+pub mod asset_list_model;
 pub mod boot;
 pub mod bundle_export;
 pub mod confirm_input;
 pub mod core_object;
 pub mod csv_export;
 pub mod hardware;
+pub mod inbox_count;
 pub mod job_text;
 pub mod json_list_model;
 pub mod layout;
@@ -24,6 +27,7 @@ pub mod money_text;
 pub mod preview_feed;
 pub mod runtime;
 pub mod setup_bridge;
+pub mod thumb_client;
 
 #[cxx_qt::bridge]
 pub mod ffi {

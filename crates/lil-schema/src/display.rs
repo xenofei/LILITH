@@ -195,7 +195,7 @@ pub fn display_file(m: &Manifest) -> Option<DisplayFile> {
     let newest = view
         .candidate_runs
         .iter()
-        .filter(|r| r.status.as_deref() == Some("open") && r.trashed_utc.is_none())
+        .filter(|r| r.is_open())
         .filter(|r| !takes_of(r).is_empty())
         .fold(None::<&CandidateRun>, |best, r| match best {
             Some(b) if b.created > r.created => Some(b),

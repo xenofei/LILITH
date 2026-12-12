@@ -24,6 +24,21 @@ const codes = {
     "caller.not_allowed": ["declined", "never"],
     "params.invalid": ["user_fixable", "after_resolve"],
     "core.bug": ["bug", "never"],
+    "asset.unknown": ["user_fixable", "after_resolve"],
+    "asset.trashed": ["user_fixable", "after_resolve"],
+    "collection.unknown": ["user_fixable", "after_resolve"],
+    "collection.name_taken": ["data_conflict", "after_resolve"],
+    "trash.unknown": ["user_fixable", "after_resolve"],
+    "trash.restore_conflict": ["data_conflict", "after_resolve"],
+    "status.invalid_transition": ["user_fixable", "after_resolve"],
+    "asset.in_use": ["data_conflict", "after_resolve"],
+    "inbox.unknown": ["user_fixable", "after_resolve"],
+    "store.hash_conflict": ["data_conflict", "after_resolve"],
+    "version.exists": ["data_conflict", "after_resolve"],
+    "repair.not_needed": ["user_fixable", "never"],
+    "manifest.needs_repair": ["user_fixable", "after_resolve"],
+    "confirm.denied": ["declined", "never"],
+    "confirm.expired": ["cancelled", "after_resolve"],
 }
 
 function errorBody(code, message) {
@@ -169,6 +184,157 @@ function assetsPage(rows) {
     return tool({assets: rows, next_cursor: null, total: rows.length})
 }
 
+// pipeline/detail.rs AssetSummary with every field, as `assets.query` lists it and `asset.get`
+// flattens it into its detail (`open_notes` is left out until the core gives it): `display` is
+// {path (workspace-relative), sha256, media_kind}, `last_change` the newest status-log entry
+// {to, by (lil_schema StatusBy), utc}, `repair` {kind, from?, to?, other?}.
+function assetSummary(project, id, over) {
+    return Object.assign({ref: "lil://0123456789abcdef/" + project + "/" + id, project: project, asset_id: id,
+                          type: "image", status: "draft", version: null, approved_version: null,
+                          updated: "2026-12-01T00:00:00Z", needs_repair: false, tags: [], rating: 0, label: null,
+                          runs_waiting: 0, external: false, working_doc: false,
+                          display: {path: "projects/" + project + "/assets/" + id + "/" + id + ".png",
+                                    sha256: "a".repeat(64), media_kind: "image"},
+                          last_change: {to: "draft", by: "user", utc: "2026-12-01T00:00:00Z"}, repair: null},
+                         over || {})
+}
+
+// `asset.get`'s structured result (pipeline/detail.rs AssetDetail): the summary flattened, with
+// `external` the manifest's list.
+function assetDetail(summary, over) {
+    return Object.assign({}, summary, {versions: [], next_versions: {major: "1.0.0", minor: "1.0.0", patch: "1.0.0"},
+                                       proposed_bump: "minor", candidate_runs: [], human_edits: [],
+                                       external: summary.external ? [{path: "x"}] : [], status_log: [], trust: {},
+                                       files: [], uses: [], used_by: []}, over || {})
+}
+
+// inbox/entry.rs InboxEntry, as `inbox.list` lists it: a copied entry (with `sha256`), or with
+// `over` a refused one (`sha256: null, refused`).
+function inboxEntry(importId, name, over) {
+    return Object.assign({import_id: importId, source: "comfyui_output", name: name, original: "C:/ComfyUI/output/" + name,
+                          untrusted: true, sha256: "b".repeat(64), size: 1234, detected_utc: "2026-12-01T00:00:00Z",
+                          media_kind: "image", metadata: {prompt: "a cat", seed: 7, untrusted: true},
+                          metadata_state: "read", state: "new", state_utc: "2026-12-01T00:00:00Z"}, over || {})
+}
+
+// `inbox.list`'s structured result (inbox/tools.rs).
+function inboxPage(entries, cursor) {
+    return tool({entries: entries, next_cursor: cursor || null, watch: {state: "on"}})
+}
+
+// `inbox.list`'s structured result with its watch (inbox/tools.rs ListResult and WatchView:
+// `{entries, next_cursor, watch: {state: "off" | "seeding" | "on", folder?}}`, `folder` left out
+// when there is none).
+function inboxListPage(entries, cursor, watch) {
+    return tool({entries: entries, next_cursor: cursor || null, watch: watch || {state: "off"}})
+}
+
+// `inbox.keep`'s answer for an entry it imported: asset.import's result (tools/asset_tools.rs
+// ImportResult: `{ref, run_id?, handoff: {unlocks, made_stale, refs}, files: [{name, untrusted}],
+// warnings, left_out?}`, `ref` the candidate ref of its file).
+function inboxKept(ref, name, warnings) {
+    return tool({ref: ref, run_id: "r_20261211_0900", handoff: {unlocks: [], made_stale: [], refs: [ref]},
+                 files: [{name: name, untrusted: true}], warnings: warnings || []})
+}
+
+// `inbox.keep`'s answer for an entry kept already (inbox/tools.rs keep: `{ref, kept_as}`, both its
+// `kept_as`).
+function inboxAlreadyKept(keptAs) {
+    return tool({ref: keptAs, kept_as: keptAs})
+}
+
+// `inbox.dismiss`'s (inbox/tools.rs DismissResult: `{dismissed}`).
+function inboxDismissed(ids) {
+    return tool({dismissed: ids})
+}
+
+// The `inbox` topic (inbox/mod.rs, the module docs and set_watch; watch.rs and tools.rs publish):
+// `{kind: "new" | "kept" | "dismissed", import_id}`, and `{kind: "watching", state}`.
+function inboxEvent(kind, importId) {
+    return {kind: kind, import_id: importId}
+}
+
+function watchingEvent(state) {
+    return {kind: "watching", state: state}
+}
+
+// inbox/tools.rs `unknown`: an import_id with no entry.
+function inboxUnknown() {
+    return refusal("inbox.unknown", "There is no inbox entry with this import_id; inbox.list lists them.")
+}
+
+// inbox/tools.rs keep: a copy that isn't the bytes its entry records is store.hash_conflict, with
+// StoreError::Changed's words (store/write.rs, Display) and data `{path, expected, found}`.
+function inboxHashConflict(path) {
+    const r = refusal("store.hash_conflict", "`" + path + "` changed outside LILITH since the suite recorded it, so it "
+                      + "was not used; start a new run with the changed file, or put the recorded one back")
+    r.error.data = {path: path, expected: "b".repeat(64), found: "c".repeat(64)}
+    return r
+}
+
+// `projects.list`'s structured result (tools/project_tools.rs, module docs' table: `{projects:
+// [{project, name, status, assets}]}`).
+function projectsList(rows) {
+    return tool({projects: rows})
+}
+
+// tools/collection_tools.rs CollectionView, as `collections.list` lists it: `{id, name, kind:
+// "search" | "collection", builtin?: "quick", rule? | refs?: [{ref, state, to?}]}`. The quick
+// collection is the nil UUID (pipeline/collections.rs QUICK_COLLECTION_ID), listed first.
+const quickId = "00000000-0000-0000-0000-000000000000"
+
+function quickCollection(refs) {
+    return {id: quickId, name: "Quick collection", kind: "collection", builtin: "quick", refs: refs || []}
+}
+
+function collection(id, name, refs) {
+    return {id: id, name: name, kind: "collection", refs: refs || []}
+}
+
+function savedSearch(id, name, rule) {
+    return {id: id, name: name, kind: "search", rule: rule || {}}
+}
+
+// `collections.list`'s structured result (collection_tools.rs ListResult).
+function collectionsList(rows) {
+    return tool({collections: rows})
+}
+
+// `collection.save`'s (collection_tools.rs SaveResult): `{collection, replaced_entry_id?}`.
+function collectionSaved(view, replacedEntryId) {
+    const s = {collection: view}
+    if (replacedEntryId)
+        s.replaced_entry_id = replacedEntryId
+    return tool(s)
+}
+
+// `collection.delete`'s (collection_tools.rs module docs' table: `{entry_id}`).
+function collectionDeleted(entryId) {
+    return tool({entry_id: entryId})
+}
+
+// `trash.restore`'s (tools/trash_tools.rs RestoreResult: `{path, warnings?}`); a collection's
+// restore answers registry/collections.yaml's path (restore_collection).
+function trashRestored() {
+    return tool({path: "registry/collections.yaml"})
+}
+
+// The `workspace` topic's collection event (collection_tools.rs, trash_tools.rs
+// restore_collection): `{kind: "collection", id, previous?, replaced_entry_id?}`.
+function collectionEvent(id, previous, replacedEntryId) {
+    const e = {kind: "collection", id: id}
+    if (previous)
+        e.previous = previous
+    if (replacedEntryId)
+        e.replaced_entry_id = replacedEntryId
+    return e
+}
+
+// The core's words for a name in use (pipeline/collections.rs name_taken).
+function nameTaken(name) {
+    return refusal("collection.name_taken", "A saved search or collection is already called " + name + ".")
+}
+
 // lil_protocol::app::ConfirmationView, and `app/confirmations.list`'s answer.
 function confirmation(id, tool, created, over) {
     return Object.assign({id: id, tool: tool, arguments: {}, caller_kind: "mcp", covers: ["confirm"], state: "pending",
@@ -204,4 +370,417 @@ function setupReport(over) {
     return Object.assign({app_missing: null, stopped: false, shortcut: {state: "written"}, scheme: {state: "written"},
                           notification_path: {toasts: "ready", shortcut: "ok", handlers: "ok"},
                           reread_error: null}, over || {})
+}
+
+// `asset.get`'s structured result for one asset (pipeline/detail.rs AssetDetail: the summary
+// flattened, the manifest's lists as written), with `over` merged in. Its runs: 1.0.0's, with no
+// `take` fields; 1.1.0's, picked automatically and restored from 1.0.0; and an open one whose
+// take 1 is an EXR shown through its preview. `notes` is Appendix J's list (none here).
+function assetGetResult(project, id, over) {
+    const ws = "lil://0123456789abcdef/" + project + "/" + id
+    const a = "a".repeat(64), b = "b".repeat(64)
+    const run = (runId, status, created, target, files, extra) =>
+        Object.assign({run_id: runId, path: "candidates/" + runId + "/", status: status, created: created,
+                       target_version: target, files: files, selected: null, signed_off: null}, extra || {})
+    const file = (runId, name, extra) =>
+        Object.assign({path: "candidates/" + runId + "/" + name, role: "candidate", sha256: a}, extra || {})
+    return Object.assign({
+        ref: ws + "@1.1.0", project: project, asset_id: id, type: "image", status: "approved", version: "1.1.0",
+        approved_version: "1.1.0", updated: "2026-12-01T10:00:00Z", needs_repair: false, tags: [], rating: 3,
+        label: null, runs_waiting: 1, working_doc: false,
+        display: {path: "projects/" + project + "/assets/" + id + "/v1.1.0/b.png", sha256: b, media_kind: "image"},
+        last_change: {to: "approved", by: "user", utc: "2026-12-01T10:00:00Z"}, repair: null,
+        versions: [{version: "1.0.0", ref: ws + "@1.0.0#sha256=" + a, legacy: false},
+                   {version: "1.1.0", ref: ws + "@1.1.0#sha256=" + b, legacy: false}],
+        next_versions: {major: "2.0.0", minor: "1.2.0", patch: "1.1.1"}, proposed_bump: "minor",
+        candidate_runs: [
+            run("r_20261101_0900", "selected", "2026-11-01T09:00:00Z", "1.0.0", [file("r_20261101_0900", "a.png")],
+                {selected: ["a.png"], signed_off: {by: "user", date: "2026-11-01", version: "1.0.0"}}),
+            run("r_20261115_0900", "selected", "2026-11-15T09:00:00Z", "1.1.0",
+                [file("r_20261115_0900", "b.png", {sha256: b})],
+                {selected: ["b.png"], restored_from: "1.0.0",
+                 signed_off: {by: "auto", date: "2026-11-15", version: "1.1.0",
+                              auto_pick: {picked: "b.png", reason: "lowest_seed",
+                                          candidates: [{file: "b.png", gates: {}}]}}}),
+            run("r_20261201_0900", "open", "2026-12-01T09:00:00Z", "1.2.0", [
+                file("r_20261201_0900", "x.exr", {take: 1, primary: true, flag: "pick", rating: 4}),
+                file("r_20261201_0900", "x_prev.png", {role: "preview", take: 1, from: "x.exr", sha256: b}),
+                file("r_20261201_0900", "y.png", {take: 2, primary: true, sha256: b})],
+                {qa: {"y.png": {size: "pass", vision_score: 0.8}}})],
+        human_edits: [], external: [],
+        status_log: [{from: "planned", to: "draft", by: "core", utc: "2026-11-01T09:00:00Z"},
+                     {from: "draft", to: "approved", by: "user", utc: "2026-11-01T09:05:00Z"}],
+        trust: {},
+        files: [{path: "v1.0.0/a.png", state: "ok"}, {path: "v1.1.0/b.png", state: "ok"}],
+        uses: [{ref: project + "/img_sea@1.0.0", role: "reference", resolved: null,
+                error: errorBody("asset.trashed", "The asset is in the trash.")}],
+        used_by: [{ref: project + "/img_port", kind: "input"}]
+    }, over || {})
+}
+
+// `asset.get_version`'s structured result (asset_read_tools.rs VersionDetail).
+function versionDetail(project, id, version) {
+    return {version: version, ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version,
+            files: [{path: "projects/" + project + "/assets/" + id + "/v" + version + "/a.png", sha256: "a".repeat(64),
+                     media_kind: "image", primary: true}],
+            companions: [], recipe: {}, inputs: {}, signed_off: {by: "user", date: "2026-11-01", version: version},
+            trust: {}}
+}
+
+// `asset.mark`'s structured result (tools/asset_tools.rs MarkResult: `{tags, rating, label,
+// take?: {run_id, take, flag, rating}}`; `label` and a take's `flag` null for none).
+function markResult(rating, label, take) {
+    const s = {tags: [], rating: rating || 0, label: label || null}
+    if (take)
+        s.take = take
+    return tool(s)
+}
+
+// `asset.deprecate`'s (tools/asset_tools.rs StatusResult: `{status}`).
+function deprecated(status) {
+    return tool({status: status})
+}
+
+// `asset.trash`'s (tools/asset_tools.rs TrashResult: `{entry_id, dependents: [<project>/<asset_id>]}`).
+function trashed(entryId, dependents) {
+    return tool({entry_id: entryId, dependents: dependents || []})
+}
+
+// A call that waits for a confirmation (lil_protocol::outcome::PendingConfirmation:
+// `{confirmation_id, retry_token, expires_at, covers}`); `asset.trash` asks every caller.
+function pendingConfirmation(id, token) {
+    return {status: "pending_confirmation", confirmation_id: id, retry_token: token,
+            expires_at: "2026-12-31T00:00:00Z", covers: ["confirm"]}
+}
+
+// The `workspace` topic's mirror of an asset's event (events.rs asset_changed:
+// `{kind: "asset_changed", project, asset_id, change}`).
+function assetChanged(project, id, change) {
+    return {kind: "asset_changed", project: project, asset_id: id, change: change}
+}
+
+// The refusal of a take's mark on a closed run (tools/asset_tools.rs mark_request).
+function runClosed() {
+    return refusal("status.invalid_transition", "This run is closed: its marks don't change after sign-off.")
+}
+
+// What AssetListModel.get(row) gives for an AssetSummary, and so what the browser writes in
+// Selection.rows (crates/lil-qt/src/asset_list.rs, Row::from_summary and Row::to_json): every role
+// but `thumb`, a missing text as "", `repair` as `repair_kind`, `last_change` as `last_change_by`,
+// `display` as `display_path` and `media_kind`, the Inbox roles empty.
+function listRow(summary) {
+    const text = v => typeof v === "string" ? v : ""
+    const display = summary.display || {}
+    const external = summary.external
+    return {ref: summary.ref, project: summary.project, asset_id: summary.asset_id, type: text(summary.type),
+            status: text(summary.status), approved_version: text(summary.approved_version),
+            runs_waiting: summary.runs_waiting || 0, working_doc: !!summary.working_doc,
+            external: Array.isArray(external) ? external.length > 0 : external === true,
+            needs_repair: !!summary.needs_repair, repair_kind: summary.repair ? text(summary.repair.kind) : "",
+            tags: (summary.tags || []).filter(t => typeof t === "string"), rating: summary.rating || 0,
+            label: text(summary.label), open_notes: summary.open_notes || 0,
+            deprecated: summary.status === "deprecated",
+            last_change_by: summary.last_change ? text(summary.last_change.by) : "",
+            display_path: text(display.path), media_kind: text(display.media_kind), untrusted: false,
+            name: "", size: 0, detected_utc: "", inbox_state: "", refused: "", kept_as: "", metadata: ""}
+}
+
+// The same for an `inbox.list` entry (Row::from_inbox): `ref` is the import id, `asset_id` the
+// name, `display_path` the copy (none for a refused entry), `metadata` the object as JSON text.
+function inboxListRow(entry) {
+    const text = v => typeof v === "string" ? v : ""
+    const copied = !!entry.sha256 && !entry.refused
+    return {ref: entry.import_id, project: "", asset_id: text(entry.name), type: "", status: "", approved_version: "",
+            runs_waiting: 0, working_doc: false, external: false, needs_repair: false, repair_kind: "", tags: [],
+            rating: 0, label: "", open_notes: 0, deprecated: false, last_change_by: "",
+            display_path: copied ? "inbox/" + entry.import_id + "/" + entry.name : "", media_kind: text(entry.media_kind),
+            untrusted: true, name: text(entry.name), size: entry.size || 0, detected_utc: text(entry.detected_utc),
+            inbox_state: text(entry.state), refused: text(entry.refused), kept_as: text(entry.kept_as),
+            metadata: entry.metadata && typeof entry.metadata === "object" ? JSON.stringify(entry.metadata) : ""}
+}
+
+// `asset.mark`'s structured result for asset-level marks with their tags (tools/asset_tools.rs MarkResult):
+// `label` null for none.
+function markResultWithTags(tags, rating, label) {
+    return tool({tags: tags, rating: rating, label: label === undefined ? null : label})
+}
+
+// `inbox.dismiss`'s structured result (inbox/tools.rs DismissResult): the ids now dismissed.
+function dismissResult(ids) {
+    return tool({dismissed: ids})
+}
+
+// projects::Resolved for a link to a sealed version (projects/resolve.rs resolve_link): the ref
+// where the asset is now, with the version's content hash.
+function resolvedSealed(project, id, version) {
+    return {kind: "sealed", ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version + "#sha256=" + "c".repeat(64),
+            project: project, asset_id: id, version: version, read_only: true, redirected_from: []}
+}
+
+// projects::Resolved for a link that followed a rename (projects/resolve.rs resolve_link, through
+// the redirects): the place the asset is now, `redirected_from` the names followed, the asked
+// name first.
+function resolvedRedirected(fromProject, fromId, project, id, version) {
+    return {kind: "sealed", ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version + "#sha256=" + "c".repeat(64),
+            project: project, asset_id: id, version: version, read_only: true,
+            redirected_from: [fromProject + "/" + fromId, project + "/" + id], sha256_ok: true}
+}
+
+// A `candidate_runs` entry as `asset.get` returns it (the manifest's run as written; Appendix H
+// "Manifest fields"): `{run_id, path, status, created, target_version, files, selected, signed_off}`,
+// with `extra` merged in (`qa`: workspace-format I5, keyed by file name, then check id).
+function candidateRun(runId, status, created, files, extra) {
+    return Object.assign({run_id: runId, path: "candidates/" + runId + "/", status: status, created: created,
+                          target_version: "1.2.0", files: files, selected: null, signed_off: null}, extra || {})
+}
+
+// A run's `files[]` entry (Appendix H "Manifest fields": `take?`, `primary?`, `flag?`, `rating?`,
+// `from?` beside `path`, `role` and `sha256`), with `extra` merged in.
+function runFile(runId, name, extra) {
+    return Object.assign({path: "candidates/" + runId + "/" + name, role: "candidate", sha256: "a".repeat(64)},
+                         extra || {})
+}
+
+// `signed_off.auto_pick` (Appendix H; lil_schema takes.rs AutoPick: `{picked, reason: "vision_score" |
+// "lowest_seed", candidates: [{file, gates: {<name>: "pass" | "fail"}, vision_score?, vision_reason?}]}`).
+function autoPick(picked, reason, candidates) {
+    return {picked: picked, reason: reason, candidates: candidates}
+}
+
+// `asset.signoff`'s answer (tools/asset_tools.rs SignoffResult: `{ref, version, handoff, warnings}`;
+// its `handoff` is pipeline/record.rs HandOff `{unlocks, made_stale, refs}`, `refs` the version's ref).
+function signedOff(ref, version) {
+    return tool({ref: ref, version: version, handoff: {unlocks: [], made_stale: [], refs: [ref]}, warnings: []})
+}
+
+// The refusal of a sign-off whose version is taken (pipeline/signoff.rs plan_signoff_with).
+function versionExists(version, assetId) {
+    return refusal("version.exists", "Version " + version + " of `" + assetId + "` is signed off already; confirm another bump.")
+}
+
+// ---- Task 19: versions and the Inspector's actions --------------------------------------------
+
+// An `asset.get` `versions` entry (pipeline/detail.rs VersionEntry) for a legacy version: no
+// snapshot and no run signed off as it (CORE-033), so the bridge's row has no date and no signer.
+function legacyVersion(project, id, version) {
+    return {version: version, ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version + "#sha256=" + "d".repeat(64),
+            legacy: true}
+}
+
+// The same for a legacy version holding a cloud-only file (ruling Q32): `cloud_only: true`, and its
+// ref has no `#sha256`.
+function cloudOnlyVersion(project, id, version) {
+    return {version: version, ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version, legacy: true,
+            cloud_only: true}
+}
+
+// `asset.restore_version`'s structured result (tools/asset_tools.rs RestoreResult: `{ref, version,
+// restored_from, handoff: HandOff {unlocks, made_stale, refs}, warnings}`).
+function restoreResult(project, id, version, from, warnings) {
+    return tool({ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version + "#sha256=" + "e".repeat(64),
+                 version: version, restored_from: from, handoff: {unlocks: [], made_stale: [], refs: []},
+                 warnings: warnings || []})
+}
+
+// `asset.accept_move`'s (tools/asset_tools.rs AcceptMoveResult: `{project, asset_id, redirect:
+// {from, to}, warnings}`, the redirect's names `<project>/<asset_id>`).
+function acceptMoveResult(project, id, from) {
+    return tool({project: project, asset_id: id, redirect: {from: from, to: project + "/" + id}, warnings: []})
+}
+
+// `asset.make_independent`'s (tools/asset_tools.rs MakeIndependentResult: `{creation_uuid}`).
+function madeIndependent() {
+    return tool({creation_uuid: "0f1e2d3c-4b5a-4968-8778-695a4b3c2d1e"})
+}
+
+// `app/asset.trust`'s answer (lil_protocol::app::AssetTrustResult: `{trusted: [path]}`).
+function trustResult(paths) {
+    return app({trusted: paths})
+}
+
+// A `human_edits` entry as the core writes it (watch/mod.rs human_edit: `{path (asset-relative),
+// sha256, previous_sha256, date (YYYY-MM-DD)}`, `actor` for an agent edit; lil_schema HumanEdit),
+// with `over` merged in (`actor: {kind}`, `relabelled: {utc}`).
+function humanEdit(path, over) {
+    return Object.assign({path: path, sha256: "f".repeat(64), previous_sha256: "a".repeat(64), date: "2026-11-20"},
+                         over || {})
+}
+
+// `app/asset.ai_edit`'s answer (lil_protocol::app::AiEditResult: `{human_edit}`, the entry as the
+// manifest now holds it: `actor: {kind: "claude_code"}` and `relabelled: {utc}` set,
+// lil_schema manifest.rs set_human_edit_actor).
+function aiEditResult(edit) {
+    return app({human_edit: Object.assign({}, edit, {actor: {kind: "claude_code"},
+                                                     relabelled: {utc: "2026-12-05T10:00:00Z"}})})
+}
+
+// A `trust` record (lil_schema attribution.rs TrustRecord: `{state, sources: [{kind, ref}],
+// marked_trusted?: {utc}}`).
+function trustRecord(state) {
+    const r = {state: state, sources: [{kind: "import", ref: "import:2026-11-20"}]}
+    if (state === "trusted")
+        r.marked_trusted = {utc: "2026-11-21T00:00:00Z"}
+    return r
+}
+
+// `repair` in AssetSummary (index/repair.rs's wire forms): `moved {from, to}`, `copy {other}`,
+// `duplicate_uuid {other}`, `invalid` (no other field); names are `<project>/<asset_id>`.
+function repairMoved(from, to) {
+    return {kind: "moved", from: from, to: to}
+}
+
+function repairCopy(other) {
+    return {kind: "copy", other: other}
+}
+
+function repairDuplicate(other) {
+    return {kind: "duplicate_uuid", other: other}
+}
+
+function repairInvalid() {
+    return {kind: "invalid"}
+}
+
+// `asset.trash`'s confirmation facts (lil_protocol::app::ConfirmFacts: `{dependents (at most 50),
+// dependents_total, versions, locked?, locked_total?}`, `locked` and `locked_total` left out when
+// there are none).
+function trashFacts(dependents, total, versions, locked, lockedTotal) {
+    const f = {dependents: dependents, dependents_total: total, versions: versions}
+    if (locked && locked.length > 0) {
+        f.locked = locked
+        f.locked_total = lockedTotal
+    }
+    return f
+}
+
+// The core's refusals with its own words: `version.exists` (asset_tools.rs restore_version),
+// `repair.not_needed` (projects/repair.rs, REPAIR_NOT_NEEDED_MESSAGE then the reason),
+// `store.hash_conflict` (asset_tools.rs restore_files), `manifest.needs_repair` (store/write.rs
+// StoreError::NeedsRepair), `asset.in_use` (ASSET_IN_USE_MESSAGE, `data {by}`).
+function restoreVersionExists(id, version) {
+    return refusal("version.exists", "Version " + version + " of `" + id + "` has a folder already (`v" + version
+                   + "/`); confirm another bump.")
+}
+
+function repairNotNeeded() {
+    return refusal("repair.not_needed", "This asset doesn't need that repair. asset.accept_move accepts a folder "
+                   + "moved outside the suite (project.status lists them under moved).")
+}
+
+function hashConflict(project, id, version) {
+    return refusal("store.hash_conflict", "`projects/" + project + "/assets/" + id + "/v" + version + "/a.png` "
+                   + "can't be read: the sealed version " + version + " was changed outside LILITH, so it can't be "
+                   + "restored as it was.")
+}
+
+function needsRepair(project, id, version) {
+    return refusal("manifest.needs_repair", "`projects/" + project + "/assets/" + id + "/v" + version
+                   + "/manifest.snapshot.json` needs repair: it can't be edited as a manifest, so it was left as it is")
+}
+
+function inUse() {
+    const r = refusal("asset.in_use", "This asset is in use by a job, a sign-off or an open document. Try again when that is done.")
+    r.error.data = {by: "job"}
+    return r
+}
+
+// --- Task 20: `ref.resolve` and the refusals of an open request ---
+
+// The codes `ref.resolve` refuses with that the list above lacks (lil_protocol::codes).
+codes["ref.hash_mismatch"] = ["data_conflict", "after_resolve"]
+codes["ref.redirect_broken"] = ["user_fixable", "after_resolve"]
+codes["ref.invalid"] = ["user_fixable", "after_resolve"]
+codes["workspace.required"] = ["user_fixable", "after_resolve"]
+
+// A refusal with its `data` (lil_protocol::outcome::ErrorBody's `data`).
+function refusalWith(code, message, data) {
+    const e = errorBody(code, message)
+    e.data = data
+    return {status: "error", error: e}
+}
+
+// `ref.resolve`'s answer (projects/resolve.rs Resolved; tools/ref_tools.rs): the fields given in
+// `fields`, `read_only` true only for `sealed`, `redirected_from` [] unless given. A field left
+// out is absent, as the core leaves it out.
+function resolved(kind, fields) {
+    return tool(Object.assign({kind: kind, read_only: kind === "sealed", redirected_from: []}, fields || {}))
+}
+
+// `ref.resolve {ref}` of a sealed ref (Resolver::resolve_ref): the ref at the end name with the
+// version's content hash, the project, asset and version, no `file`; `redirected_from` the names
+// before the end, the asked name first; `sha256_ok` true when the ref carried a hash.
+function resolvedSealedRef(ws, project, id, version, redirectedFrom, hashed) {
+    const f = {ref: "lil://" + ws + "/" + project + "/" + id + "@" + version + "#sha256=" + "c".repeat(64),
+               project: project, asset_id: id, version: version, redirected_from: redirectedFrom || []}
+    if (hashed)
+        f.sha256_ok = true
+    return resolved("sealed", f)
+}
+
+// `ref.resolve {path}` of a file in a sealed version folder (Resolver::resolve_path): `file` the
+// workspace-relative path, no redirect followed.
+function resolvedSealedPath(ws, project, id, version, file) {
+    return resolved("sealed", {ref: "lil://" + ws + "/" + project + "/" + id + "@" + version + "#sha256=" + "c".repeat(64),
+                               project: project, asset_id: id, version: version,
+                               file: "projects/" + project + "/assets/" + id + "/v" + version + "/" + file})
+}
+
+// `ref.resolve` of a take's file (a candidate ref, or its path): the candidate ref and `file`.
+function resolvedCandidate(ws, project, id, run, file) {
+    return resolved("candidate", {ref: "lil://" + ws + "/" + project + "/" + id + "@candidate/" + run + "/" + file,
+                                  project: project, asset_id: id,
+                                  file: "projects/" + project + "/assets/" + id + "/candidates/" + run + "/" + file})
+}
+
+// `ref.resolve {path}` of the asset's folder: no ref, no version, no file.
+function resolvedAsset(project, id) {
+    return resolved("asset", {project: project, asset_id: id})
+}
+
+// `ref.resolve {path}` of a file in the Inbox: `file` only.
+function resolvedInbox(file) {
+    return resolved("inbox", {file: file})
+}
+
+// `ref.resolve {path}` of anything else: nothing but the kind.
+function resolvedOutside() {
+    return resolved("outside")
+}
+
+// The refusals, each in the core's words and with its `data` (projects/resolve.rs).
+function hashMismatch(ref, name, version, redirectedFrom) {
+    return refusalWith("ref.hash_mismatch", "The ref names " + name + "@" + version + " with a content hash that version "
+                       + "doesn't have: it was renumbered or its files changed. asset.get lists its versions with their hashes.",
+                       {ref: ref, expected: "a".repeat(64), found: "b".repeat(64), redirected_from: redirectedFrom || []})
+}
+
+function assetTrashed(entryId) {
+    return refusalWith("asset.trashed", "This asset is in the trash (entry " + entryId + "). Restore it with trash.restore.",
+                       {entry_id: entryId})
+}
+
+function assetUnknownName(project, id) {
+    return refusalWith("asset.unknown", "There is no asset `" + id + "` in the project `" + project + "`, no redirect from "
+                       + "it and nothing of it in the trash; assets.query lists the assets there are.",
+                       {project: project, asset_id: id})
+}
+
+function redirectBroken(from, to) {
+    return refusalWith("ref.redirect_broken", "The redirect for " + from + " leads nowhere: " + to + " has no folder and "
+                       + "nothing of it is in the trash.", {chain: [from, to], reason: "target_missing", to: to})
+}
+
+function refInvalid(ref, why) {
+    return refusalWith("ref.invalid", why, {ref: ref})
+}
+
+function redirectsNeedRepair(why) {
+    return refusalWith("manifest.needs_repair", "registry/redirects.yaml needs repair: " + why + ". No ref can be "
+                       + "resolved through it until it is fixed by hand (or taken back from git); project.status lists it.",
+                       {path: "registry/redirects.yaml", why: why})
+}
+
+// `trash.restore`'s answer (tools/trash_tools.rs RestoreResult): the restored path.
+function restored(path) {
+    return tool({path: path})
 }

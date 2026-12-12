@@ -1,6 +1,7 @@
 //! The snapshot providers of the live topics (ARCH-044, ARCH-032; Appendix E "Topics"):
 //! [`AssetSnapshots`] for `asset:lil://<workspace id>/<project>/<asset_id>`, whose snapshot is
-//! the `asset.get` result (`pipeline::asset_detail`), and [`ProjectSnapshots`] for
+//! the `asset.get` result (`pipeline::asset_detail`), its region `notes` included, each with
+//! `counted` and the untrusted tag (CORE-180; Appendix J), and [`ProjectSnapshots`] for
 //! `project:<slug>`, whose snapshot is the `project.status` result
 //! (`projects::project_status`). They are in `tools`, not `pipeline` (CORE-010).
 //!

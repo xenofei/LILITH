@@ -66,6 +66,7 @@ fn ws_ref(ws: &Path) -> WorkspaceRef {
 struct Fx {
     dispatcher: Dispatcher,
     hub: Arc<WorkspaceHub>,
+    events: Arc<lil_core::events::EventBus>,
     ws: WorkspaceRef,
     _states: Arc<StateRegistry>,
 }
@@ -122,7 +123,7 @@ fn fx_full(
         reg,
         PipelineHooks::plan2(),
         states.clone(),
-        events,
+        events.clone(),
         hub.clone(),
         ids,
         clock,
@@ -131,6 +132,7 @@ fn fx_full(
     Fx {
         dispatcher,
         hub,
+        events,
         ws: ws_ref(ws),
         _states: states,
     }
@@ -1533,4 +1535,121 @@ fn graph_reports_cycles() {
             vec![n("s", "z")],
         ]
     );
+}
+
+/// `(topic, data)` of the events that reach `rx`, in order, through the next `status` on
+/// `project:sketchbook`.
+async fn through_project_status(
+    rx: &mut tokio::sync::mpsc::Receiver<String>,
+) -> Vec<(String, Value)> {
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    let mut seen: Vec<(String, Value)> = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        while let Ok(line) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            let (t, d) = (v["params"]["topic"].as_str().unwrap(), &v["params"]["data"]);
+            // `workspace` carries other news too (the watcher's report of the outside write).
+            if t == "workspace" && (d["kind"] != "asset_changed" || d["asset_id"] == "env_arch") {
+                continue;
+            }
+            seen.push((t.to_string(), d.clone()));
+            if t == "project:sketchbook" && d["kind"] == "status" {
+                return seen;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no project status within {DEADLINE:?}: {seen:#?}");
+}
+
+#[tokio::test] // spec: ARCH-032, CORE-055
+async fn set_status_announces_each_asset_whose_status_it_changed() {
+    let env = TestEnv::new();
+    let ws = workspace(&env, |ws| {
+        let put = |asset: &str, bytes: Vec<u8>| {
+            write_file(&file(ws, &manifest_rel("sketchbook", asset)), &bytes);
+        };
+        put(
+            "env_arch",
+            approved("env_arch", "approved", json!([]), json!([])),
+        );
+        // Both go stale.
+        put(
+            "chr_golem",
+            approved("chr_golem", "approved", input("env_arch@1.0.0"), json!([])),
+        );
+        put(
+            "chr_troll",
+            approved("chr_troll", "exported", input("env_arch@1.0.0"), json!([])),
+        );
+        // Pinned: its status doesn't change.
+        put(
+            "chr_imp",
+            approved(
+                "chr_imp",
+                "approved",
+                input("env_arch@1.0.0"),
+                json!([{"ref": "env_arch@1.0.0", "reason": "keeps the arch", "by": "user", "date": "2026-10-01"}]),
+            ),
+        );
+    });
+    let fx = fx_with(&env, &ws, None);
+    let set = |status: &str| json!({"project": "sketchbook", "status": status});
+    fx.ok("s_1", "project.set_status", set("archived")).await;
+    let mut newer: Value = read_manifest(&ws, "sketchbook", "env_arch");
+    newer["approved_version"] = json!("1.1.0");
+    newer["version"] = json!("1.1.0");
+    write_file(
+        &file(&ws, &manifest_rel("sketchbook", "env_arch")),
+        &serde_json::to_vec_pretty(&newer).unwrap(),
+    );
+
+    let ws_id = fx.ws.id.clone();
+    let topic = |asset: &str| format!("asset:lil://{ws_id}/sketchbook/{asset}");
+    // Not env_arch's: its manifest was just written from outside, which the watcher reports.
+    let mut topics: Vec<String> = ["chr_golem", "chr_troll", "chr_imp"]
+        .iter()
+        .map(|a| topic(a))
+        .collect();
+    topics.extend(["workspace".to_string(), "project:sketchbook".to_string()]);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    fx.events.attach(5, tx);
+    fx.events.subscribe(5, &topics, &Default::default()).await;
+    let restored = fx.ok("s_1", "project.set_status", set("active")).await;
+    assert_eq!(
+        restored["stale"].as_array().map(Vec::len),
+        Some(2),
+        "{restored}"
+    );
+    let seen = through_project_status(&mut rx).await;
+    let stale = json!({"kind": "status", "status": "stale"});
+    let changed = |asset: &str| {
+        json!({"kind": "asset_changed", "project": "sketchbook", "asset_id": asset,
+               "change": "status"})
+    };
+    assert_eq!(
+        seen,
+        [
+            (topic("chr_golem"), stale.clone()),
+            ("workspace".to_string(), changed("chr_golem")),
+            (topic("chr_troll"), stale),
+            ("workspace".to_string(), changed("chr_troll")),
+            (
+                "project:sketchbook".to_string(),
+                json!({"kind": "status", "status": "active"})
+            ),
+        ]
+    );
+
+    // A check that changes nothing announces no asset.
+    fx.ok("s_1", "project.set_status", set("active")).await;
+    assert_eq!(
+        through_project_status(&mut rx).await,
+        [(
+            "project:sketchbook".to_string(),
+            json!({"kind": "status", "status": "active"})
+        )]
+    );
+    fx.shutdown().await;
+    assert_removed(env);
 }

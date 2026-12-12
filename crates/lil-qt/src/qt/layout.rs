@@ -32,6 +32,17 @@
 //! - `recordFirstStart(dir)`: from now on it isn't ([`crate::app_state::record_first_start`]): never
 //!   replaces a file. A record that can't be created is logged, and the next start offers again; one
 //!   created but cut short leaves a `state.json`, so it counts as a start that has happened.
+//! - `personalResourcesDir()`: the personal resources folder, `<data dir>\resources` (APP-078), as
+//!   the core finds it from the same process environment ([`lil_platform::Env::from_process`]), so a
+//!   test channel's folder is the core's too; empty when this process can't tell its LILITH folders.
+//! - `clearedBefore(dir, workspace)`: the Jobs panel's "Clear inactive" time in that workspace
+//!   (RFC 3339), empty when none ([`crate::jobs_state::cleared_before`]);
+//!   `setClearedBefore(dir, workspace, utc)`: writes it to `jobs.json`; empty, or why it couldn't.
+//! - `browserState(dir)`: the Asset browser's `browser.json` as `{"sources", "last_source",
+//!   "loupe"}` ([`crate::browser_state::load`]); nothing kept with no `dir`.
+//!   `setBrowserState(dir, json)`: writes `{"sources", "last_source"}` to it, keeping `loupe` and
+//!   every key this build doesn't know ([`crate::browser_state::save_sources`]); empty, or why it
+//!   couldn't.
 
 use core::pin::Pin;
 use std::path::{Path, PathBuf};
@@ -114,6 +125,26 @@ pub mod qobject {
 
         #[qinvokable]
         fn record_first_start(self: &ShellState, dir: &QString);
+
+        #[qinvokable]
+        fn personal_resources_dir(self: &ShellState) -> QString;
+
+        #[qinvokable]
+        fn cleared_before(self: &ShellState, dir: &QString, workspace: &QString) -> QString;
+
+        #[qinvokable]
+        fn set_cleared_before(
+            self: &ShellState,
+            dir: &QString,
+            workspace: &QString,
+            utc: &QString,
+        ) -> QString;
+
+        #[qinvokable]
+        fn browser_state(self: &ShellState, dir: &QString) -> QString;
+
+        #[qinvokable]
+        fn set_browser_state(self: &ShellState, dir: &QString, state_json: &QString) -> QString;
     }
 
     #[namespace = "lil_qt"]
@@ -304,6 +335,77 @@ impl qobject::ShellState {
         }
         if let Err(e) = crate::app_state::record_first_start(Path::new(&dir)) {
             tracing::warn!(kind = ?e.kind(), "the app's first start couldn't be recorded");
+        }
+    }
+
+    fn personal_resources_dir(&self) -> QString {
+        QString::from(&personal_resources_dir())
+    }
+
+    fn cleared_before(&self, dir: &QString, workspace: &QString) -> QString {
+        let dir = dir.to_string();
+        if dir.is_empty() {
+            return QString::default();
+        }
+        crate::jobs_state::cleared_before(Path::new(&dir), &workspace.to_string())
+            .map_or_else(QString::default, |utc| QString::from(&utc))
+    }
+
+    fn set_cleared_before(&self, dir: &QString, workspace: &QString, utc: &QString) -> QString {
+        let dir = dir.to_string();
+        if dir.is_empty() {
+            return QString::from("no state folder");
+        }
+        match crate::jobs_state::set_cleared_before(
+            Path::new(&dir),
+            &workspace.to_string(),
+            &utc.to_string(),
+        ) {
+            Ok(()) => QString::default(),
+            Err(e) => {
+                tracing::warn!(error = %e, "the jobs' cleared time wasn't saved");
+                QString::from(&e.to_string())
+            }
+        }
+    }
+
+    fn browser_state(&self, dir: &QString) -> QString {
+        let dir = dir.to_string();
+        let state = if dir.is_empty() {
+            crate::browser_state::BrowserState::default()
+        } else {
+            crate::browser_state::load(Path::new(&dir))
+        };
+        qs(state.to_json())
+    }
+
+    fn set_browser_state(&self, dir: &QString, state_json: &QString) -> QString {
+        let dir = dir.to_string();
+        if dir.is_empty() {
+            return QString::from("no state folder");
+        }
+        let saved = serde_json::from_str::<serde_json::Value>(&state_json.to_string())
+            .map_err(std::io::Error::other)
+            .and_then(|update| crate::browser_state::save_sources(Path::new(&dir), &update));
+        match saved {
+            Ok(()) => QString::default(),
+            Err(e) => {
+                tracing::warn!(error = %e, "the browser's state wasn't saved");
+                QString::from(&e.to_string())
+            }
+        }
+    }
+}
+
+/// The personal resources folder: the core's `Personal` root, `<data dir>\resources`
+/// (lil-core's server and tool registry join `resources` to [`lil_platform::Env::data_dir`]);
+/// empty when this process can't tell its LILITH folders.
+fn personal_resources_dir() -> String {
+    match lil_platform::Env::from_process() {
+        Ok(env) => env.data_dir().join("resources").display().to_string(),
+        Err(e) => {
+            tracing::warn!(error = %e, "no LILITH folders: the personal resources can't be shown");
+            String::new()
         }
     }
 }

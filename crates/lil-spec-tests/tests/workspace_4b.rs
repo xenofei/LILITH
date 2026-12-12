@@ -144,7 +144,7 @@ fn agents_cannot_write_instruction_files() {
     );
     assert_eq!(
         imported["left_out"],
-        json!([{"name": "CLAUDE.md", "reason": "instruction_surface"}]),
+        json!([{"name": "CLAUDE.md", "reason": "instruction_surface", "untrusted": true}]),
         "{imported}"
     );
     let names: Vec<&str> = imported["files"]

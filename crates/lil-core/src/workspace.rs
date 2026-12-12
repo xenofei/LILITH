@@ -848,12 +848,25 @@ pub const VERIFY_BATCH: usize = 200;
 /// them. The task holds only weak references to the index and the watcher and the `shut` flag,
 /// so it never keeps a closed workspace alive.
 fn spawn_verify_ticks(open: &Arc<OpenWorkspace>) {
-    let (index, shut, path) = (
-        Arc::downgrade(&open.index),
+    spawn_index_ticks(
+        &open.index,
+        open.watch.as_ref(),
         open.shut.clone(),
         open.ws.path.clone(),
     );
-    let watch = open.watch.as_ref().map(Arc::downgrade);
+}
+
+/// `spawn_verify_ticks`' task on `index`, with the watcher `watch` when there is one, until
+/// `shut` is set or the index is dropped; `path` names the workspace in the log. Public so a
+/// test drives the tick on an index of its own.
+pub fn spawn_index_ticks(
+    index: &Arc<Index>,
+    watch: Option<&Arc<Watcher>>,
+    shut: Arc<AtomicBool>,
+    path: PathBuf,
+) {
+    let index = Arc::downgrade(index);
+    let watch = watch.map(Arc::downgrade);
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(VERIFY_PERIOD);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -873,6 +886,22 @@ fn spawn_verify_ticks(open: &Arc<OpenWorkspace>) {
                     tracing::debug!(workspace = %path.display(), error = %e, "the workspace still can't be indexed");
                 }
                 continue;
+            }
+            // Parked paths (a read a store write's re-read or a rescan couldn't take) are
+            // re-checked when due, 1, 2, 4, 8 and 16 s apart, so a hold that ends is caught
+            // without another file event or a watcher (audit M-1); through the watcher when
+            // there is one, which decides what the re-check found, as after a batch. Nothing
+            // runs while no parked path is due.
+            let now = index.now();
+            if index.parked_due(now) {
+                match watch.as_ref().and_then(std::sync::Weak::upgrade) {
+                    Some(watch) => watch.retry_parked_due(now).await,
+                    None => {
+                        if let Err(e) = index.retry_parked_due(now).await {
+                            tracing::warn!(workspace = %path.display(), error = %e, "parked paths couldn't be re-checked");
+                        }
+                    }
+                }
             }
             match index.verify_pending(VERIFY_BATCH).await {
                 Ok(mismatches) => {

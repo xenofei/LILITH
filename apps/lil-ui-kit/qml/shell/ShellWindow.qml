@@ -27,16 +27,50 @@
 // Selection (APP-145): one Selection the shell owns, handed to every panel that declares
 // `selection` (createDock), as `shell` is.
 //
-// Open requests (APP-014, APP-020, APP-065, P4a-R21; the block marked "Open requests" below):
-// a launch (handleLaunchJson, from main.cpp: this start's own, then each one a second launch
-// forwards) and each `open_requests:image` event. A target, raw ref or `.lilref` shows in Home's
-// Opened card, and a refused link's message there, with Home opened and brought to the front, or
-// with no `focus` only where that covers no panel holding the keyboard (showWithoutFocus); `task` opens Jobs on that job (`shownJob`, and
+// Open requests (APP-014, APP-019, APP-020, APP-065, P4a-R21; the block marked "Open requests"
+// below): a launch (handleLaunchJson, from main.cpp: this start's own, then each one a second
+// launch forwards) and each `open_requests:image` event. A target, raw ref or `.lilref`, and an
+// agent's request, go through openTarget (Task 20): the core resolves it (`ref.resolve`), the Asset
+// browser selects the asset (`showAsset`) and the Inspector shows it with a note on how it was
+// opened (`showOpened`, OpenNote). A refused link's message shows in Home's Opened card, with Home
+// opened and brought to the front, or with no `focus` only where that covers no panel holding the
+// keyboard (showWithoutFocus); `task` opens Jobs on that job (`shownJob`, and
 // the panel's showJob(id) when it has one); `confirm` opens Confirmations on that confirmation
 // (`shownConfirmation`, and the panel's showConfirmation(id)). The window comes forward through
 // `shim.activate(window, focus)` (LilShim; the tests pass a fake): an agent's request, or a launch
 // with --no-activate, only flashes the taskbar button.
+//
+// openTarget({target, title?, intent, focus, agent?}): a target starting `lil://` (or the legacy
+// `ww://`) is resolved as `{ref}`; one starting `@` or `doc:` isn't something `ref.resolve` takes,
+// and the note says "LILITH can't show this target yet."; anything else is resolved as `{path}`.
+// One request at a time: a request made while the core isn't ready (or the layout hasn't settled)
+// waits ("Waiting for the core…") and is sent once when it is. A person's request (a link, the
+// dialog, another app's `open_requests` event, which asks for the focus) replaces whatever waits
+// or is out, and an older answer is dropped; an agent's event (`agent`: one without the focus)
+// never does: it waits behind the request out or a person's waiting one, only the newest such
+// event kept, and goes when that ends. One out or waiting when the workspace changes is
+// dropped ("The workspace changed before this could be opened."), one out when the connection is
+// lost too ("The connection was lost before this could be opened."), and none is ever sent twice.
+// A sealed, candidate or asset answer goes to the browser's showAsset and then to the Inspector's
+// note. `ref.hash_mismatch` resolves its `data.ref` once more without the hash (the name it gives
+// is the one asked, before any redirect): the asset of that answer is shown with the note "This
+// file changed since the link was made."; a refusal of it leaves the note without an asset. The
+// note keeps the workspace it was made in and is cleared when another one comes. With `focus`
+// both are visible afterwards and the keyboard is in the browser's grid; without it nothing takes
+// the keyboard and no panel is put over the one in use; nor while a confirmation is open (P4a-R10),
+// whatever the request asked. A person's request takes the keyboard only if the focus stayed: the
+// app's focus item when its answer comes is the one it was when the request was accepted (or there
+// was none and there is none); the user may have gone on while it was out (audit M1, as task links
+// do, P4a-R21). The app's focus item is that of whichever of its windows is active (the main window
+// or a panel floated in its own), else the last one it knew (_focusItem). Nor is the keyboard ever
+// taken from a text entry or a combo box (audit re-check R2, R4). An agent's asset never moves the selection while
+// the app's focus item is in the Asset browser, the Inspector or Review (their keys and fields act
+// on the selection, audit M2): the note alone shows it, with "Your selection was kept." and "Show
+// in browser" (showKeptInBrowser). Every other outcome is the note alone. Each request that ends
+// writes one log line with its outcome's kind or code only ("open request: sealed"), never a
+// target, ref, path or name.
 import QtQuick
+import QtQuick.Templates as T
 import com.kdab.dockwidgets 2.0 as KDDW
 import Lilith.Core
 import Lilith.Shim
@@ -120,10 +154,18 @@ Window {
         }
     }
 
+    // Thumbnails (Task 11): the core serves its default workspace, so another one forgets every
+    // thumbnail held (P4c-R31): a new session workspace, or the `workspace` topic's
+    // `default_changed` (thumbnails are served from the new default before any new hello).
+    // Thumbs.core is set at start.
+    readonly property string _thumbsWorkspace: core && core.workspace ? String(core.workspace.id) : ""
+    on_ThumbsWorkspaceChanged: Thumbs.reset()
+    property var _thumbsDefault: null
+
     // --- Open requests (Task 19) ---
     // The shim the window is activated through: LilShim, or a test's fake.
     property var shim: LilShim
-    // Home's Opened card: Home is loaded with the shell, open or not.
+    // Home's Opened card, for a refused link: Home is loaded with the shell, open or not.
     property Item openedCard: null
     property alias instanceBanner: instanceBanner
     // The job a `task` link last opened Jobs on, and the confirmation a `confirm` link last
@@ -176,6 +218,87 @@ Window {
         function onCountChanged() {
             root._runHeldLaunches()
         }
+    }
+
+    // openTarget's state (Task 20): the request waiting for the core ({target, title, intent,
+    // focus, agent, focusFrom}) and the workspace it was made in; the one out ({request, workspace, call}); the
+    // workspace of the one the connection lost, with the note that says so, while it is shown.
+    property var _openWaiting: null
+    property string _openWaitingWorkspace
+    property var _openOut: null
+    property string _openLostWorkspace
+    property var _openLostNote: null
+    // An `open_requests` event waiting behind the request out (or a person's waiting one).
+    property var _openNext: null
+    // The app's focus item as it was last, in the main window or a panel's floating window: Qt says
+    // none for a window that isn't active, and gives that item the keyboard back when it is again.
+    property Item _lastFocusItem: null
+    onActiveFocusItemChanged: _noteFocus(root)
+    function _noteFocus(win) {
+        if (win && win.activeFocusItem)
+            _lastFocusItem = win.activeFocusItem
+    }
+
+    // Each dock's window, the main one or a floating one, tells _noteFocus of its focus item.
+    Component {
+        id: focusWatchComponent
+        Connections {
+            required property Item dock
+            target: dock && dock.content ? dock.content.Window.window : null
+            ignoreUnknownSignals: true
+            function onActiveFocusItemChanged() {
+                root._noteFocus(target)
+            }
+        }
+    }
+    readonly property string _openWorkspace: core && core.workspace ? String(core.workspace.id) : ""
+    readonly property bool _openConnected: !!core && core.connection === "ready"
+    readonly property bool _openReady: _openConnected && layoutSettled
+    on_OpenReadyChanged: {
+        if (_openReady && _openWaiting) {
+            const r = _openWaiting
+            _openWaiting = null
+            _sendOpen(r)
+        }
+    }
+    on_OpenConnectedChanged: {
+        if (_openConnected || !_openOut)
+            return
+        const out = _openOut
+        _openOut = null
+        out.call.cancel()
+        _openLost(out.request, out.workspace)
+        _openKeepNext(out.workspace)
+    }
+    on_OpenWorkspaceChanged: {
+        const ws = _openWorkspace
+        if (ws === "")
+            return
+        _openNext = null
+        const changed = r => _openEnded(r, {state: "failed", message: "The workspace changed before this could be opened."},
+                                        "workspace_changed")
+        if (_openOut && _openOut.workspace !== ws) {
+            const out = _openOut
+            _openOut = null
+            out.call.cancel()
+            changed(out.request)
+        }
+        if (_openWaiting && _openWaitingWorkspace !== "" && _openWaitingWorkspace !== ws) {
+            const r = _openWaiting
+            _openWaiting = null
+            changed(r)
+        }
+        // The connection was lost on the way to another workspace: the note says so.
+        const insp = docks.inspector ? docks.inspector.content : null
+        if (_openLostNote && insp && insp.opened === _openLostNote && _openLostWorkspace !== ws) {
+            const n = Object.assign({}, _openLostNote, {message: "The workspace changed before this could be opened."})
+            _openLostNote = null
+            insp.showOpened(Object.assign(n, {workspace: ws}), false)
+        }
+        // A note of another workspace, or of none, goes (its asset, its trash entry, are that
+        // workspace's).
+        if (insp && insp.opened && insp.opened.workspace !== ws)
+            insp.showOpened(null, false)
     }
     // --- end of open requests ---
 
@@ -337,6 +460,7 @@ Window {
 
     Component.onCompleted: {
         LilShim.applyPalette(Theme.palette)
+        Thumbs.core = core
         for (const panel of Panels.all)
             createDock(panel.id)
         openedCard = docks.home.content.openedCard
@@ -347,6 +471,11 @@ Window {
             _openRequests = CoreCall.subscribe(core, "open_requests:image", root, onOpenRequest)
         if (core)
             _eventLogSubscriptions = eventLogTopics.map(topic => CoreCall.subscribe(core, topic, root))
+        if (core)
+            _thumbsDefault = CoreCall.subscribe(core, "workspace", root, (kind, seq, data) => {
+                if (kind === "event" && data && data.kind === "default_changed")
+                    Thumbs.reset()
+            })
     }
 
     // KDDockWidgets keeps a dock (and its unique name) after its QML item goes, so the shell
@@ -358,6 +487,10 @@ Window {
             _openRequests.unsubscribe()
         for (const subscription of _eventLogSubscriptions)
             subscription.unsubscribe()
+        if (_thumbsDefault)
+            _thumbsDefault.unsubscribe()
+        if (Thumbs.core === core)
+            Thumbs.core = null
         for (const id in docks) {
             if (docks[id])
                 docks[id].deleteDockWidgetLater()
@@ -386,6 +519,7 @@ Window {
         if (content && "selection" in content)
             content.selection = root.selection
         dock.isOpenChanged.connect(() => root.panelOpenChanged(dock))
+        focusWatchComponent.createObject(root, {dock: dock})
         return dock
     }
 
@@ -723,8 +857,8 @@ Window {
         if (launch.activate !== false)
             shim.activate(root, focus)
         if (launch.kind === "target" || launch.kind === "ref" || launch.kind === "lilref") {
-            openedCard.show(launch)
-            showOpenedCard(focus)
+            openTarget({target: launch.target, title: launch.title, intent: launch.intent, focus: focus,
+                        agent: launch.agent === true})
         } else if (launch.kind === "refused") {
             openedCard.showRefused(launch.message || "")
             showOpenedCard(focus)
@@ -760,12 +894,309 @@ Window {
         return !!view && view.state === "pending"
     }
 
-    // An `open_requests:image` event: {target, intent, focus} (APP-063, APP-065).
+    // An `open_requests:image` event: {target, intent, focus} (APP-063, APP-065). The core asks
+    // for the focus only for another app's request, a person's: that one is a person's here too.
     function onOpenRequest(kind, seq, data) {
         if (kind !== "event" || !data || typeof data.target !== "string")
             return
         handleLaunch({kind: "target", target: data.target, intent: data.intent,
-                      focus: data.focus === true, activate: true})
+                      focus: data.focus === true, activate: true, agent: data.focus !== true})
+    }
+
+    // An open request (Task 20; the rules are in the header): {target, title?, intent, focus}.
+    function openTarget(request) {
+        const q = request && typeof request === "object" ? request : {}
+        const r = {target: q.target === undefined || q.target === null ? "" : String(q.target),
+                   title: typeof q.title === "string" ? q.title : "",
+                   intent: typeof q.intent === "string" && q.intent !== "" ? q.intent : "open",
+                   focus: q.focus === true,
+                   agent: q.agent === true}
+        // An event never replaces the request out or a person's waiting one: it waits behind it,
+        // the newest only.
+        if (r.agent && (_openOut || (_openWaiting && !_openWaiting.agent))) {
+            _openNext = r
+            return
+        }
+        // Anything else wins: what waits or is out is dropped, and its answer with it.
+        _openDropPending()
+        // Where the keyboard is as it is accepted (also as a held request is replayed).
+        r.focusFrom = _focusItem()
+        // What is a ref and what a path: the same rule as lil_qt::args::on_this_pc (`@` and
+        // `doc:` as written, `lil://` and `ww://` in any case in _sendOpen, anything else a path);
+        // change both together.
+        if (r.target.startsWith("@") || r.target.startsWith("doc:")) {
+            _openEnded(r, {state: "failed", message: "LILITH can't show this target yet."}, "not_resolvable")
+            return
+        }
+        if (!_openReady) {
+            _openWaiting = r
+            _openWaitingWorkspace = _openWorkspace
+            _openNoteOnly(_openNote(r, {state: "resolving", message: "Waiting for the core…"}))
+            return
+        }
+        _sendOpen(r)
+    }
+
+    // What waits or is out is dropped, and its answer with it.
+    function _openDropPending() {
+        _openNext = null
+        _openWaiting = null
+        if (_openOut) {
+            const out = _openOut
+            _openOut = null
+            out.call.cancel()
+        }
+        _openLostNote = null
+    }
+
+    // The event behind a request the connection lost was never sent: it waits for the core, stamped
+    // with that request's workspace.
+    function _openKeepNext(workspace) {
+        if (!_openNext)
+            return
+        _openWaiting = _openNext
+        _openWaitingWorkspace = workspace
+        _openNext = null
+    }
+
+    function _sendOpen(r) {
+        _openNoteOnly(_openNote(r, {state: "resolving", message: "Opening…"}))
+        const asRef = /^(lil|ww):\/\//i.test(r.target)
+        _openCall(r, asRef ? {ref: r.target} : {path: r.target}, s => _openResolved(r, s), e => _openRefused(r, e))
+    }
+
+    // One `ref.resolve` for request `r` (the one out): `ok` with its result, `refused` with a refusal;
+    // then the event waiting behind it, if any, goes. A lost core reads as a lost connection, and the
+    // event behind waits for the core (audit L1: the session is gone whatever the connection says
+    // yet).
+    function _openCall(r, args, ok, refused) {
+        const out = {request: r, workspace: _openWorkspace, call: null}
+        _openOut = out
+        out.call = CoreCall.call(core, "ref.resolve", args, {
+            owner: root,
+            ok: result => {
+                if (root._openOut !== out)
+                    return
+                root._openOut = null
+                ok(result && result.structured ? result.structured : {})
+                root._openNextGo()
+            },
+            error: e => {
+                if (root._openOut !== out)
+                    return
+                root._openOut = null
+                if (e && e.code === "core.unreachable") {
+                    root._openLost(r, out.workspace)
+                    root._openKeepNext(out.workspace)
+                    return
+                }
+                refused(e || {})
+                root._openNextGo()
+            }
+        })
+    }
+
+    // The event that waited behind the request that just ended.
+    function _openNextGo() {
+        if (_openOut || !_openNext)
+            return
+        const r = _openNext
+        _openNext = null
+        openTarget(r)
+    }
+
+    // The note for request `r`, with `fields`.
+    function _openNote(r, fields) {
+        return Object.assign({target: r.target, title: r.title, intent: r.intent, workspace: _openWorkspace}, fields)
+    }
+
+    // `lil://<ws>/<project>/<asset_id>` of a ref, or "".
+    function _openKeyOf(ref) {
+        const m = /^(?:lil|ww):\/\/([^\/]+)\/([^\/@#]+)\/([^\/@#]+)/.exec(String(ref || ""))
+        return m ? "lil://" + m[1] + "/" + m[2] + "/" + m[3] : ""
+    }
+
+    // The request's `focus`, unless a confirmation is open now (then nothing moves the keyboard,
+    // P4a-R10), unless the focus didn't stay: the user has moved it since the request was accepted
+    // (audit M1), and never from a text entry, whoever asked (audit re-check R2).
+    function _openFocus(r) {
+        const item = _focusItem()
+        return r.focus && OpenPrompts.count === 0 && item === (r.focusFrom || null) && !_isTextEntry(item)
+    }
+
+    // A text input that isn't read-only, or a combo box (it chooses by the letter typed): the items
+    // ScopeKeys leaves their keys to.
+    function _isTextEntry(item) {
+        return !!item && ((item instanceof TextInput || item instanceof TextEdit) && !item.readOnly
+                          || item instanceof T.ComboBox)
+    }
+
+    // The app's focus item: that of whichever of its windows is active (the main window or a panel's
+    // floating one), else, while none is active, the one it had last, which gets the keyboard back.
+    // Both are _lastFocusItem: a window that isn't active has no focus item (Qt says none, offscreen
+    // too, even for the main window while a floating window it owns is active and so reads as
+    // active itself), so the last one any window gave is the active window's. A window's content
+    // item, and a floating window's own root item, count as none.
+    function _focusItem() {
+        const item = _lastFocusItem
+        if (!item)
+            return null
+        const own = item.Window.window
+        if (own && (item === own.contentItem || (own !== root && item.parent === own.contentItem)))
+            return null
+        return item
+    }
+
+    // Whether the user works where the selection acts: the app's focus item in the Asset browser,
+    // the Inspector or Review (their keys and fields act on the selection), docked or floating.
+    function _selectionInUse() {
+        const item = _focusItem()
+        return ["browser", "inspector", "review"].some(id => {
+            const dock = docks[id]
+            const holder = dock && dock.content ? dock.content.parent : null
+            if (!holder)
+                return false
+            for (let p = item; p; p = p.parent) {
+                if (p === holder)
+                    return true
+            }
+            return false
+        })
+    }
+
+    // The asset `ref` of request `r`'s answer: selected and shown with the note `fields`. An agent's
+    // never moves the selection under a user who works where it acts (audit M2): then the note
+    // alone, without an asset (it stays until dismissed or replaced), saying the selection was kept.
+    function _openAsset(r, ref, fields) {
+        if (r.agent && _selectionInUse()) {
+            const kept = Object.assign({}, fields, {selectionKept: true, keptRef: ref})
+            delete kept.key
+            _openNoteOnly(_openNote(r, kept))
+            return
+        }
+        _openShowAsset(ref, _openNote(r, fields), _openFocus(r))
+    }
+
+    // "Show in browser" on a note whose selection was kept: what a person's request for its target
+    // does now. What waits or is out is dropped, the asset is selected and shown, and the keyboard
+    // goes to the grid as a button press may (not while a confirmation is open).
+    function showKeptInBrowser(note) {
+        if (!note || !note.keptRef || note.workspace !== _openWorkspace)
+            return
+        _openDropPending()
+        const n = Object.assign({}, note, {key: _openKeyOf(note.keptRef)})
+        delete n.keptRef
+        delete n.selectionKept
+        _openShowAsset(note.keptRef, n, OpenPrompts.count === 0)
+    }
+
+    function _openResolved(r, s) {
+        const kind = String(s.kind || "")
+        const fields = {state: "shown", kind: kind}
+        if (s.file)
+            fields.file = String(s.file)
+        if (kind === "sealed" || kind === "candidate" || kind === "asset") {
+            const ref = typeof s.ref === "string" && s.ref !== "" ? s.ref
+                      : s.project && s.asset_id ? "lil://" + _openWorkspace + "/" + s.project + "/" + s.asset_id : ""
+            if (s.version)
+                fields.version = String(s.version)
+            fields.readOnly = s.read_only === true
+            fields.redirectedFrom = Array.isArray(s.redirected_from) ? s.redirected_from.map(String) : []
+            fields.key = _openKeyOf(ref)
+            _openAsset(r, ref, fields)
+        } else {
+            _openShowNote(_openNote(r, fields), _openFocus(r))
+        }
+        _openLog(kind)
+    }
+
+    function _openRefused(r, e) {
+        const code = String(e.code || "")
+        const data = e.data && typeof e.data === "object" ? e.data : {}
+        const fields = {state: "failed", code: code, message: String(e.message || code)}
+        if (code === "ref.hash_mismatch" && typeof data.ref === "string" && _openKeyOf(data.ref) !== "") {
+            // `data.ref` is the name as asked: resolved once more without its hash, its answer is
+            // the asset to show (through any redirect), with the note that the file changed.
+            const plain = data.ref.replace(/#.*$/, "")
+            _openCall(r, {ref: plain}, s => _openMismatchResolved(r, fields, s), () => {
+                _openShowNote(_openNote(r, fields), _openFocus(r))
+                _openLog(code)
+            })
+            return
+        }
+        if (code === "asset.trashed" && typeof data.entry_id === "string")
+            fields.entryId = data.entry_id
+        _openShowNote(_openNote(r, fields), _openFocus(r))
+        _openLog(code)
+    }
+
+    // A hash mismatch's second answer: its asset with the note, or the note alone.
+    function _openMismatchResolved(r, fields, s) {
+        const kind = String(s.kind || "")
+        const ref = typeof s.ref === "string" ? s.ref : ""
+        if ((kind === "sealed" || kind === "candidate" || kind === "asset") && _openKeyOf(ref) !== "") {
+            fields.state = "shown"
+            fields.key = _openKeyOf(ref)
+            fields.redirectedFrom = Array.isArray(s.redirected_from) ? s.redirected_from.map(String) : []
+            _openAsset(r, ref, fields)
+        } else {
+            _openShowNote(_openNote(r, fields), _openFocus(r))
+        }
+        _openLog(fields.code)
+    }
+
+    function _openLost(r, workspace) {
+        const note = _openNote(r, {state: "failed", message: "The connection was lost before this could be opened."})
+        _openShowNote(note, false)
+        _openLostWorkspace = workspace
+        _openLostNote = note
+        _openLog("connection_lost")
+    }
+
+    // A request that ended without being resolved: its note, and the log line.
+    function _openEnded(r, fields, what) {
+        _openShowNote(_openNote(r, fields), _openFocus(r))
+        _openLog(what)
+    }
+
+    // The note in the Inspector, nothing moved.
+    function _openNoteOnly(note) {
+        const insp = docks.inspector ? docks.inspector.content : null
+        if (insp && typeof insp.showOpened === "function")
+            insp.showOpened(note, false)
+    }
+
+    // The note in the Inspector, shown as openPanelOn shows a panel (no panel moves before the
+    // layout has settled).
+    function _openShowNote(note, focus) {
+        if (layoutSettled)
+            openPanelOn("inspector", "showOpened", note, focus)
+        else
+            _openNoteOnly(note)
+    }
+
+    // The asset `ref` selected in the browser, then the note in the Inspector. With `focus` both
+    // are visible afterwards (the Inspector first, unless it shares the browser's tabs) and the
+    // keyboard is in the browser's grid.
+    function _openShowAsset(ref, note, focus) {
+        const insp = docks.inspector
+        const browser = docks.browser
+        if (focus && insp && browser) {
+            if (!insp.isOpen)
+                insp.open()
+            if (!browser.isOpen || insp.tabHolder() !== browser.tabHolder())
+                insp.setAsCurrentTab()
+        }
+        openPanelOn("browser", "showAsset", ref, focus)
+        openPanelOn("inspector", "showOpened", note, false)
+    }
+
+    // The desktop test's line: the outcome's kind or code, nothing of the request; `openOutcome`
+    // keeps the last one.
+    property string openOutcome
+    function _openLog(what) {
+        openOutcome = what !== "" ? what : "unknown"
+        console.info("open request: " + openOutcome)
     }
 
     // Brings Home, and so the Opened card, to the front. The Default layout that is still waiting

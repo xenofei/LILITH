@@ -403,10 +403,11 @@ async fn record_runs_after_meter_and_applies_the_plan_in_write_order() {
     let m = fx.manifest(KITE);
     assert_eq!(m["candidate_runs"][0]["run_id"], run.as_str());
     assert!(read_text(&fx.path("projects/sketchbook/progress.md")).contains(&run));
-    // Events go out last: the asset's candidate run, then the project's progress.
+    // Events go out last: the new asset's `created`, its candidate run, then the project's
+    // progress.
     let deadline = tokio::time::Instant::now() + DEADLINE;
     let mut seen = Vec::new();
-    while seen.len() < 2 && tokio::time::Instant::now() < deadline {
+    while seen.len() < 3 && tokio::time::Instant::now() < deadline {
         seen.extend(drain_events(&mut rx));
         tokio::task::yield_now().await;
     }
@@ -422,11 +423,12 @@ async fn record_runs_after_meter_and_applies_the_plan_in_write_order() {
     assert_eq!(
         kinds,
         [
+            (topic.clone(), "created".to_string()),
             (topic.clone(), "candidate_run".to_string()),
             ("project:sketchbook".to_string(), "progress".to_string()),
         ]
     );
-    assert_eq!(seen[0]["data"]["run_id"], run.as_str());
+    assert_eq!(seen[1]["data"]["run_id"], run.as_str());
     // A read tool leaves no plan.
     fx.ok(
         "asset.get",

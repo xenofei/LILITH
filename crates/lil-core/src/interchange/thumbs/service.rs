@@ -34,7 +34,9 @@
 //!    of the bytes read (`fsops::write_workspace_local_file`, which refuses to write through
 //!    anything but a plain file). When that hash differs from the expected one (or from the
 //!    one step 1 read), the answer is `pending`, the index is asked to re-check the file (the
-//!    watcher's `lil notify` path), and the result is announced. Any failure, a passed
+//!    watcher's `lil notify` path), and the result is announced with `expected_sha256`, the
+//!    hash the job's waiters were given: a waiter answered `pending` before the job ended
+//!    waits under that hash, and asks again when it hears it. Any failure, a passed
 //!    deadline among them, gives the `icon@1` state, never an error; a late result is
 //!    discarded. A decode past its deadline gives its permit back at once (P4b-R36) but keeps
 //!    its capacity slot until its thread ends, so running plus abandoned decodes never pass
@@ -55,7 +57,10 @@
 //! **Waiting.** `app/thumbs.request` waits for its jobs up to [`INLINE_WAIT`] in all; an item
 //! not done by then answers `pending` with its hash (waiting on for step 1 if needed), and its
 //! result is published on topic `thumbs` as `{kind: "ready", sha256, renderer, px, file}` or
-//! `{kind: "icon", sha256, media_kind}` once it comes. `ensure` waits for its job.
+//! `{kind: "icon", sha256, media_kind}` once it comes, with `expected_sha256` too when the
+//! bytes read had another hash than the one the job's `pending` answers were given (and only
+//! then).
+//! `ensure` waits for its job.
 //!
 //! **Touches.** A hit sets the entry's last write to the core's clock (at most once a day per
 //! entry, `fsops::touch_workspace_local_file`), so "untouched for 7 days" counts use.
@@ -228,9 +233,10 @@ struct Outcome {
     state: &'static str,
     renderer: String,
     file: Option<PathBuf>,
-    /// The bytes read had another hash than the expected one: the answer is `pending`, and
-    /// the result is published anyway.
-    mismatch: bool,
+    /// The bytes read had another hash than the expected one: the hash the job's waiters were
+    /// given (`expected_sha256` on its event). The answer is `pending`, and the result is
+    /// published anyway.
+    mismatch: Option<String>,
     /// For the `thumbs` event (the job's path is every waiter's path).
     media_kind: String,
     px: u32,
@@ -239,7 +245,7 @@ struct Outcome {
 impl Outcome {
     /// What the item `mine` (its `pending` state) is answered.
     fn answer(&self, mine: &ThumbState) -> ThumbState {
-        if self.mismatch {
+        if self.mismatch.is_some() {
             ThumbState {
                 sha256: self.sha256.clone(),
                 state: "pending".to_string(),
@@ -669,7 +675,7 @@ impl ThumbService {
                 .hit(&job.local, &sha, job.renderer.as_ref(), job.px)
                 .await
             {
-                return self.ready_outcome(&job, sha, entry, false);
+                return self.ready_outcome(&job, sha, entry, None);
             }
             known = Some(sha);
         }
@@ -756,9 +762,9 @@ impl ThumbService {
                 }
             }
         };
-        let mismatch = known.as_ref().is_some_and(|k| *k != sha);
-        if mismatch {
-            tracing::info!(path = %job.path, expected = ?known, read = %sha, "a file's bytes differ from the hash expected; the index re-checks it");
+        let mismatch = known.filter(|k| *k != sha);
+        if let Some(expected) = &mismatch {
+            tracing::info!(path = %job.path, expected = %expected, read = %sha, "a file's bytes differ from the hash expected; the index re-checks it");
             recheck(job.open.clone(), job.ws_path.clone());
         }
         match file {
@@ -776,13 +782,19 @@ impl ThumbService {
             state: "icon",
             renderer: self.icon_label(),
             file: None,
-            mismatch: false,
+            mismatch: None,
             media_kind: media_kind_of(&job.path).as_str().to_string(),
             px: job.px,
         }
     }
 
-    fn ready_outcome(&self, job: &Job, sha256: String, file: PathBuf, mismatch: bool) -> Outcome {
+    fn ready_outcome(
+        &self,
+        job: &Job,
+        sha256: String,
+        file: PathBuf,
+        mismatch: Option<String>,
+    ) -> Outcome {
         Outcome {
             sha256: Some(sha256),
             state: "ready",
@@ -800,7 +812,7 @@ impl ThumbService {
         let announce = {
             let mut slot = lock(&inflight.slot);
             slot.outcome = Some(outcome.clone());
-            slot.announce || outcome.mismatch
+            slot.announce || outcome.mismatch.is_some()
         };
         {
             let mut map = lock(&self.inflight);
@@ -814,7 +826,7 @@ impl ThumbService {
         inflight.done.notify_waiters();
         if announce {
             let o = &outcome;
-            let data = match &o.file {
+            let mut data = match &o.file {
                 Some(file) if o.state == "ready" => json!({
                     "kind": "ready",
                     "sha256": o.sha256,
@@ -828,6 +840,10 @@ impl ThumbService {
                     "media_kind": o.media_kind,
                 }),
             };
+            if let Some(expected) = &o.mismatch {
+                // The hash a waiter answered `pending` before the job ended waits under.
+                data["expected_sha256"] = json!(expected);
+            }
             self.events.publish(THUMBS_TOPIC, data);
         }
     }
