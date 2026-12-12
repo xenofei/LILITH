@@ -5,8 +5,10 @@
 // is no list of known checks. No map, or an empty one: no chips and no room taken.
 //
 // With `maxLines` set, the chips take that many lines at most and none is cut off silently: when
-// they don't all fit, as many as fit show and the last place says how many more ("+3"); `allText`
-// lists every check, for the holder's tooltip and accessible description.
+// they don't all fit, as many as fit show and the last place says how many more ("+3"). The chips
+// are placed in one pass that stops when the lines are full, so a block of thousands of checks
+// costs what the shown chips cost. `allText` lists the checks for the holder's tooltip and
+// accessible description: the first 50 (`textCap`), then "and N more".
 //
 // The ids and values are untrusted text: through Core.shownText, single line, elided inside the
 // chip, which is never wider than the chips' own width. "pass" and "fail" are tinted; any other
@@ -30,8 +32,11 @@ Flow {
             return []
         return Object.keys(q).map(k => ({id: Core.shownText(String(k), 80), value: root.valueText(q[k])}))
     }
-    // "QA size: pass; seams: fail": every check, or "" for none.
-    readonly property string allText: checks.length > 0 ? "QA " + checks.map(c => c.id + ": " + c.value).join("; ") : ""
+    // "QA size: pass; seams: fail": the first `textCap` checks, then "and N more"; "" for none.
+    readonly property int textCap: 50
+    readonly property string allText: checks.length === 0 ? ""
+        : "QA " + checks.slice(0, textCap).map(c => c.id + ": " + c.value).join("; ")
+          + (checks.length > textCap ? "; and " + (checks.length - textCap) + " more" : "")
     // How many chips show; the rest are counted by the "+N" chip.
     readonly property int shownCount: fitting(checks, width, maxLines)
     readonly property int hiddenCount: checks.length - shownCount
@@ -44,37 +49,50 @@ Flow {
         return Core.shownText(String(s), 80)
     }
 
+    // How many chip widths were measured, in `measured.count` (a test reads it: one pass, not one
+    // per try). A field of a map, not a property: counting inside `shownCount`'s binding must not
+    // change what that binding reads.
+    readonly property var measured: ({count: 0})
+
     function chipWidth(text, width) {
+        ++measured.count
         return Math.min(Math.ceil(measure.advanceWidth(text)) + 2 * chipPadding, width)
     }
 
-    // The lines that chips of `widths` take, as the Flow places them, in `width`.
-    function linesFor(widths, width) {
-        let lines = 1
-        let x = 0
-        for (const w of widths) {
-            if (x > 0 && x + w > width) {
-                ++lines
-                x = 0
-            }
-            x += w + spacing
-        }
-        return lines
-    }
-
     // How many of `list` show in `lines` lines of `width`, a "+N" chip after them when not all do.
+    // One pass, as the Flow places them: chips go on while they fit; at the first that would open
+    // a line past the last, `withMore` makes room for "+N".
     function fitting(list, width, lines) {
         if (lines <= 0 || width <= 0 || list.length === 0)
             return list.length
-        const widths = list.map(c => chipWidth(c.id + ": " + c.value, width))
-        if (linesFor(widths, width) <= lines)
-            return list.length
-        for (let n = list.length - 1; n > 0; --n) {
-            const more = chipWidth("+" + (list.length - n), width)
-            if (linesFor(widths.slice(0, n).concat([more]), width) <= lines)
-                return n
+        let line = 1
+        let x = 0
+        // Where each chip on the current line starts.
+        let starts = []
+        for (let i = 0; i < list.length; ++i) {
+            const w = chipWidth(list[i].id + ": " + list[i].value, width)
+            if (x > 0 && x + w > width) {
+                if (line === lines)
+                    return withMore(i, starts, x, list.length, width)
+                ++line
+                x = 0
+                starts = []
+            }
+            starts.push(x)
+            x += w + spacing
         }
-        return 0
+        return list.length
+    }
+
+    // `n` chips placed, those on the last line starting at `starts` and ending at `x`: the last
+    // line's chips are taken back from the end until "+N" fits after them.
+    function withMore(n, starts, x, total, width) {
+        for (;;) {
+            if (x === 0 || x + chipWidth("+" + (total - n), width) <= width)
+                return n
+            x = starts.pop()
+            --n
+        }
     }
 
     spacing: 4

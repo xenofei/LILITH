@@ -8,9 +8,11 @@
 //     stays while the asset stays); the arrow keys, Space, Return and the mouse change it, and a
 //     letter or digit typed while it has the keyboard changes nothing (no type-ahead to "Patch"
 //     from a P meant as a pick);
-//   - "Keep these rounds open": one check box per other open round, unchecked at first; a checked
-//     round is "pinned" (it goes in `keep_runs`); the words say that an open round that isn't kept
-//     is rejected at sign-off;
+//   - one check box per other open round, unchecked at first; a checked round is "pinned" (it goes
+//     in `keep_runs`); the words: "Other open rounds for this version are rejected at sign-off
+//     unless you keep them." The boxes are a model kept in place (RunRows.sync), so a take landing
+//     or a round opening keeps each box, its tick and its keyboard; a round that closed loses its
+//     box;
 //   - Sign off asks the panel (`signOff(runId, takes, bump, keepRuns)`, the takes ascending): it is
 //     on when exactly one open round holds picks, the core is ready, the asset isn't gone, no
 //     sign-off is out or settling (`busy`) and the panel's own edits have landed (`waiting`: the bar
@@ -22,6 +24,7 @@
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
+import "RunRows.js" as RunRows
 
 Rectangle {
     id: root
@@ -66,8 +69,15 @@ Rectangle {
         refusal = ""
     }
     onBumpChanged: bumpChoice.currentIndex = bumps.indexOf(bump)
+    onOtherRoundsChanged: RunRows.sync(keepModel, otherRounds)
+    Component.onCompleted: {
+        _nameBumps()
+        RunRows.sync(keepModel, otherRounds)
+    }
+
+    // The other open rounds, `{round, run_id}`, for the keep boxes.
+    ListModel { id: keepModel }
     onNextVersionsChanged: _nameBumps()
-    Component.onCompleted: _nameBumps()
 
     // "Minor: 1.2.0": each bump with the version it gives.
     function _nameBumps() {
@@ -239,7 +249,7 @@ Rectangle {
                 objectName: "keepNote"
                 width: parent.width
                 elide: Text.ElideRight
-                text: "Keep these rounds open: an open round that isn't kept is rejected at sign-off."
+                text: "Other open rounds for this version are rejected at sign-off unless you keep them."
                 textFormat: Text.PlainText
                 color: Theme.textMuted
                 font.pixelSize: Theme.fontSize
@@ -247,15 +257,16 @@ Rectangle {
 
             Repeater {
                 id: keepRepeater
-                model: root.otherRounds
+                model: keepModel
                 delegate: LCheckBox {
-                    required property var modelData
-                    objectName: "keepRound_" + modelData.run_id
+                    required property int round
+                    required property string run_id
+                    objectName: "keepRound_" + run_id
                     requiresCore: true
                     enabled: !root.busy && !root.gone
-                    checked: !!root.kept[modelData.run_id]
-                    text: "Round " + modelData.round + (checked ? " (pinned)" : "")
-                    onToggled: root.setKept(modelData.run_id, checked)
+                    checked: !!root.kept[run_id]
+                    text: "Round " + round + (checked ? " (pinned)" : "")
+                    onToggled: root.setKept(run_id, checked)
                 }
             }
         }

@@ -35,7 +35,8 @@ TestCase {
         id: fakeComponent
         FakeCore {
             project: "p"
-            workspace: ({id: "ws1", path: "D:/art/harbor"})
+            // The id the refs name (`ws`): a ref's first segment is its workspace's id.
+            workspace: ({id: "0123456789abcdef", path: "D:/art/harbor"})
         }
     }
 
@@ -89,6 +90,11 @@ TestCase {
     Component {
         id: tipComponent
         PlainToolTip {}
+    }
+
+    Component {
+        id: chipsComponent
+        QaChips {}
     }
 
     // The last panel's window.
@@ -541,14 +547,18 @@ TestCase {
         keyClick(Qt.Key_1)
         keyClick(Qt.Key_2)
         compare(markArgs(core).length, 1)
-        core.applyState({connection: "reconnecting"})
+        // The real order: `connecting`, then `ready`. The same workspace: the reason stays.
+        core.applyState({connection: "connecting"})
         compare(panel.message.text, "2 edits weren't sent: the core isn't connected.")
         core.applyState({connection: "ready"})
+        compare(panel.message.text, "2 edits weren't sent: the core isn't connected.")
         core.respond(open(core, "asset.mark")[0].id, Shapes.markResult(0, null))
         compare(markArgs(core).length, 1, "the dropped edits are never sent")
-        // A change of workspace drops them too.
+        // `ready` names another workspace: the same count, the reason is the switch.
         keyClick(Qt.Key_P)
         keyClick(Qt.Key_4)
+        core.applyState({connection: "connecting"})
+        compare(panel.message.text, "1 edit wasn't sent: the core isn't connected.")
         core.applyState({connection: "ready", workspace: {id: "ws2", path: "D:/art/quay"}})
         compare(panel.message.text, "1 edit wasn't sent: the workspace changed.")
     }
@@ -662,7 +672,7 @@ TestCase {
                   JSON.parse(JSON.stringify(twoRounds("img_dock", {2: "pick"}).structured)))
         tryVerify(() => button.enabled, 2000, "one round holds picks")
         compare(find(bar, "signoffHint").text, "")
-        compare(find(bar, "keepNote").text, "Keep these rounds open: an open round that isn't kept is rejected at sign-off.")
+        compare(find(bar, "keepNote").text, "Other open rounds for this version are rejected at sign-off unless you keep them.")
         verify(!find(bar, "keepRound_" + r2), "the round signed off isn't offered")
         // Another asset: the proposed bump again, and nothing kept.
         waitForItemPolished(find(bar, "keepRound_" + r3).parent)
@@ -745,7 +755,7 @@ TestCase {
         showAsset(core, panel, "img_dock", autoPicked("img_dock"))
         const banner = panel.banner
         verify(banner.visible)
-        compare(find(banner, "autoPickTitle").text, "Version 1.1.0 was picked automatically. Reason: lowest_seed")
+        compare(find(banner, "autoPickTitle").text, "Version 1.1.0 was picked automatically. Reason: lowest seed")
         // One row per take of the run that sealed it, with its gate results; the picked one marked.
         const rows = findAll(banner, "autoPickRow")
         compare(rows.map(r => r.take), [1, 2, 3])
@@ -1066,6 +1076,10 @@ TestCase {
         verify(!button.enabled, "off until the next read")
         tryVerify(() => open(core, "asset.get").length === 1, 2000, "the panel reads the asset again")
         compare(callsOf(core, "asset.get").length, 2)
+        // That read can't show a lost sign-off: the panel reads once more, and that read ends it.
+        core.respond(open(core, "asset.get")[0].id, twoRounds("img_dock", {3: "pick"}))
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "the panel reads once more")
+        verify(!button.enabled)
         core.respond(open(core, "asset.get")[0].id, twoRounds("img_dock", {3: "pick"}))
         tryVerify(() => button.enabled, 2000, "on after the read")
         compare(find(panel.bar, "chosenText").text, "Round 2: take 3")
@@ -1086,6 +1100,9 @@ TestCase {
         verify(!button.enabled, "off: the mark may have gone through")
         tryVerify(() => open(core, "asset.get").length === 1, 2000, "the panel reads the asset again")
         compare(callsOf(core, "asset.get").length, 2)
+        core.respond(open(core, "asset.get")[0].id, twoRounds("img_dock", {1: "reject", 2: "pick"}))
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "the panel reads once more")
+        verify(!button.enabled)
         core.respond(open(core, "asset.get")[0].id, twoRounds("img_dock", {1: "reject", 2: "pick"}))
         tryVerify(() => button.enabled, 2000, "on after the read")
         compare(find(panel.bar, "chosenText").text, "Round 2: take 2")
@@ -1120,6 +1137,8 @@ TestCase {
         waitForItemPolished(find(panel, "reviewTryAgain").parent.parent)
         mouseClick(find(panel, "reviewTryAgain"))
         tryVerify(() => open(core, "asset.get").length === 1, 2000, "Try again reads")
+        core.respond(open(core, "asset.get")[0].id, twoRounds("img_dock", {1: "pick"}))
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "the panel reads once more")
         core.respond(open(core, "asset.get")[0].id, twoRounds("img_dock", {1: "pick"}))
         tryVerify(() => button.enabled, 2000, "on after a read that succeeded")
     }
@@ -1230,8 +1249,12 @@ TestCase {
         verify(!button.enabled, "held")
         tryVerify(() => open(core, "asset.get").length === 1, 2000, "the fallback reads the asset")
         verify(!button.enabled, "held until the fallback's own read answers")
+        // It doesn't show the reject, and might have started before the asking: one read more.
         core.respond(open(core, "asset.get")[0].id, oneRound("img_dock"))
-        tryVerify(() => button.enabled, 2000, "the fallback's read ends the hold, whatever it shows")
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "the panel reads once more")
+        verify(!button.enabled)
+        core.respond(open(core, "asset.get")[0].id, oneRound("img_dock"))
+        tryVerify(() => button.enabled, 2000, "the read after the asking ends the hold, whatever it shows")
         compare(find(panel.bar, "chosenText").text, "Round 2: take 1")
     }
 
@@ -1341,12 +1364,236 @@ TestCase {
             tryVerify(() => open(core, "asset.get").length === 1, 2000, "the fallback reads the asset")
             verify(panel.bar.busy && panel.banner.busy, "held until the fallback's own read answers")
             core.respond(open(core, "asset.get")[0].id, before())
-            tryVerify(() => !panel.bar.busy && !panel.banner.busy, 2000, "the fallback's read ends the hold")
+            tryVerify(() => open(core, "asset.get").length === 1, 2000, "the panel reads once more")
+            verify(panel.bar.busy && panel.banner.busy)
+            core.respond(open(core, "asset.get")[0].id, before())
+            tryVerify(() => !panel.bar.busy && !panel.banner.busy, 2000, "the read after the asking ends the hold")
         } else {
             snap(core, "img_dock", approved(before(), "1.2.0"))
             verify(!panel.bar.busy && !panel.banner.busy, "the read that shows the sign-off ends the hold")
         }
         compare(signoffArgs(core).length, 1)
+    }
+
+    // ---- fix round 4 --------------------------------------------------------------------------
+
+    // M1, the auditor's P1: a read out; Shift+X on take 1, P and U on take 2; the old read answers.
+    function test_the_hold_needs_every_landed_mark() { // spec: CORE-027, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", oneRound("img_dock"))
+        watchUpdates(panel)
+        const bar = panel.bar
+        const button = find(bar, "signoffButton")
+        core.emit("asset:" + ref("img_dock"), "event", {kind: "manifest"})
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "a read is out")
+        focusGrid(panel)
+        compare(current(panel), [r2, 1])
+        keyClick(Qt.Key_X, Qt.ShiftModifier)
+        keyClick(Qt.Key_P)
+        keyClick(Qt.Key_U)
+        answerMarks(core)
+        compare(markArgs(core).map(a => a.take + ":" + a.flag), ["1:reject", "2:pick", "2:null"])
+        // The old read: take 1 picked, take 2 unflagged (U's value, but not Shift+X's).
+        const before = tc.updates
+        core.respond(open(core, "asset.get")[0].id, oneRound("img_dock"))
+        tryVerify(() => tc.updates > before, 2000, "the old read is in")
+        wait(0)
+        verify(bar.waiting, "the old read shows only the last mark: still held")
+        verify(!button.enabled)
+        mouseClick(button)
+        compare(signoffArgs(core).length, 0, "nothing sent")
+        snap(core, "img_dock", oneRound("img_dock", {1: "reject"}))
+        verify(!bar.waiting, "the read that shows every mark ends the hold")
+        compare(find(bar, "chosenText").text, "No take is picked yet.")
+        compare(signoffArgs(core).length, 0)
+    }
+
+    function test_the_hold_needs_the_rating_and_the_label() { // spec: CORE-027, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", oneRound("img_dock"))
+        watchUpdates(panel)
+        const bar = panel.bar
+        focusGrid(panel)
+        keyClick(Qt.Key_3)
+        keyClick(Qt.Key_6)
+        answerMarks(core)
+        // The label shows, the rating not yet: held.
+        snap(core, "img_dock", oneRound("img_dock", undefined, undefined, {label: "red"}))
+        verify(bar.waiting, "the rating isn't shown yet")
+        verify(!find(bar, "signoffButton").enabled)
+        snap(core, "img_dock", oneRound("img_dock", undefined, {1: 3}, {label: "red"}))
+        verify(!bar.waiting, "both shown")
+        verify(find(bar, "signoffButton").enabled)
+    }
+
+    // L1, the auditor's P2: the fallback asks while a read is out; that read is older.
+    function test_an_asked_read_must_start_after_the_asking() { // spec: CORE-027, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        panel.settleMs = 100
+        showAsset(core, panel, "img_dock", oneRound("img_dock"))
+        watchUpdates(panel)
+        const bar = panel.bar
+        core.emit("asset:" + ref("img_dock"), "event", {kind: "manifest"})
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "a read is out")
+        focusGrid(panel)
+        keyClick(Qt.Key_U)
+        answerMarks(core)
+        // The fallback fires while that read is out: the detail starts no second one.
+        wait(400)
+        compare(callsOf(core, "asset.get").length, 2, "no read started by the fallback")
+        core.respond(open(core, "asset.get")[0].id, oneRound("img_dock"))
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "the panel reads once more")
+        verify(bar.waiting, "the older read doesn't end the hold")
+        verify(!find(bar, "signoffButton").enabled)
+        core.respond(open(core, "asset.get")[0].id, oneRound("img_dock"))
+        tryVerify(() => !bar.waiting, 2000, "the read after it ends the hold")
+    }
+
+    // N4's case: a mark that changes nothing; no event; the fallback's one read shows it.
+    function test_the_fallback_ends_with_one_read_when_none_was_out() { // spec: CORE-027
+        const core = makeCore()
+        const panel = makePanel(core)
+        panel.settleMs = 100
+        showAsset(core, panel, "img_dock", oneRound("img_dock"))
+        watchUpdates(panel)
+        focusGrid(panel)
+        keyClick(Qt.Key_Right)
+        keyClick(Qt.Key_U)
+        answerMarks(core)
+        verify(panel.bar.waiting)
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "the fallback reads the asset")
+        core.respond(open(core, "asset.get")[0].id, oneRound("img_dock"))
+        tryVerify(() => !panel.bar.waiting, 2000, "that read shows the mark")
+        wait(200)
+        compare(callsOf(core, "asset.get").length, 2, "one read")
+    }
+
+    // M2: chips placed in one pass; at most 50 checks measured and joined.
+    function test_qa_chips_are_linear_and_capped() { // spec: P4c-R25, APP-156
+        const qaOf = n => {
+            const q = {}
+            for (let i = 1; i <= n; ++i)
+                q["check_" + String(i).padStart(4, "0")] = i % 2 ? "pass" : "fail"
+            return q
+        }
+        const a = createTemporaryObject(chipsComponent, tc, {width: 160, maxLines: 2, qa: qaOf(200)})
+        const m200 = a.measured.count
+        const b = createTemporaryObject(chipsComponent, tc, {width: 160, maxLines: 2, qa: qaOf(2000)})
+        const m2000 = b.measured.count
+        console.log("QA chips measured: 200 checks " + m200 + ", 2000 checks " + m2000)
+        verify(m200 <= 2 * 200, "linear for 200: " + m200)
+        verify(m2000 <= 10 * Math.max(m200, 1), "linear for 2000: " + m2000)
+        verify(b.hiddenCount > 0 && b.shownCount + b.hiddenCount === 2000)
+        // The words: the first 50 checks, then how many more.
+        const c = createTemporaryObject(chipsComponent, tc, {width: 160, maxLines: 2, qa: qaOf(60)})
+        verify(c.allText.indexOf("check_0050: fail") > 0 && c.allText.indexOf("check_0051") < 0, c.allText.slice(-60))
+        verify(c.allText.endsWith("and 10 more"), c.allText.slice(-30))
+        const d = createTemporaryObject(chipsComponent, tc, {width: 160, maxLines: 2, qa: qaOf(50)})
+        verify(!d.allText.endsWith("more"), "50 checks: all of them")
+    }
+
+    function test_the_qa_line_is_capped() { // spec: APP-156, P4c-R25
+        const core = makeCore()
+        const panel = makePanel(core)
+        const q = {}
+        for (let i = 1; i <= 60; ++i)
+            q["check_" + String(i).padStart(2, "0")] = "pass"
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {}, {}, {qa: {"t1.png": q}}))
+        focusGrid(panel)
+        const line = find(panel, "currentQaLine")
+        verify(line.text.indexOf("check_50: pass") > 0 && line.text.indexOf("check_51") < 0)
+        verify(line.text.endsWith("and 10 more"), line.text.slice(-30))
+        compare(line.Accessible.description, line.text)
+    }
+
+    // L3, the auditor's P6: the keep boxes stay through a take landing and a round opening.
+    function test_the_keep_boxes_stay_in_place() { // spec: APP-156, APP-112
+        const core = makeCore()
+        const panel = makePanel(core)
+        const r4 = "r_20261205_0900"
+        const state = (n3, more) => detailOf("img_dock", [closedRun(), takesRun(r2, "2026-11-20T09:00:00Z", 4, {1: "pick"}),
+                                                          takesRun(r3, "2026-12-01T09:00:00Z", n3)].concat(more || []))
+        showAsset(core, panel, "img_dock", state(2))
+        watchUpdates(panel)
+        const box = find(panel.bar, "keepRound_" + r3)
+        verify(box && box.visible)
+        box.forceActiveFocus(Qt.TabFocusReason)
+        tryVerify(() => box.activeFocus, 2000)
+        keyClick(Qt.Key_Space)
+        verify(box.checked)
+        snap(core, "img_dock", state(3))
+        verify(find(panel.bar, "keepRound_" + r3) === box, "the same box after a take landed")
+        verify(box.activeFocus, "it keeps the keyboard")
+        verify(box.checked, "and stays checked")
+        snap(core, "img_dock", state(3, [takesRun(r4, "2026-12-05T09:00:00Z", 1)]))
+        verify(find(panel.bar, "keepRound_" + r3) === box, "the same box after another round opened")
+        verify(box.activeFocus && box.checked)
+        verify(find(panel.bar, "keepRound_" + r4))
+        // Round 3 closes: its box goes.
+        snap(core, "img_dock", detailOf("img_dock", [closedRun(), takesRun(r2, "2026-11-20T09:00:00Z", 4, {1: "pick"}),
+                                                     takesRun(r4, "2026-12-05T09:00:00Z", 1)]))
+        verify(!find(panel.bar, "keepRound_" + r3), "the closed round's box is gone")
+        verify(find(panel.bar, "keepRound_" + r4))
+    }
+
+    // L2, in part: a cell makes its tooltip only when needed.
+    function test_a_cell_makes_its_tooltip_when_needed() { // spec: APP-038, APP-156
+        const core = makeCore()
+        const panel = makePanel(core)
+        mouseMove(panel, panel.width - 2, panel.height - 2)
+        const qa = {"t1.png": {size: "pass"}, "t2.png": {size: "pass"}, "t3.png": {size: "fail"}, "t4.png": {size: "pass"}}
+        showAsset(core, panel, "img_dock", twoRounds("img_dock", {}, {}, {qa: qa}))
+        const made = () => cells(panel).filter(c => !!find(c, "takeTipLoader").item)
+        // The grid has the keyboard: only the current cell made one.
+        verify(panel.grid.activeFocus)
+        compare(current(panel), [r2, 1])
+        compare(made().length, 1, "one tooltip made, of " + cells(panel).length + " cells")
+        verify(made()[0] === cellNamed(panel, 2, 1))
+        // The current cell moves: so does the tooltip.
+        keyClick(Qt.Key_Right)
+        tryVerify(() => made().length === 1 && made()[0] === cellNamed(panel, 2, 2), 2000, "made for the new current cell")
+        // The pointer on another cell makes its own.
+        const other = cellNamed(panel, 2, 4)
+        mouseMove(other, other.width / 2, other.height / 2)
+        tryVerify(() => !!find(other, "takeTipLoader").item, 2000, "made on hover")
+        compare(made().length, 2)
+        mouseMove(panel, panel.width - 2, panel.height - 2)
+        tryVerify(() => !find(other, "takeTipLoader").item, 2000, "and let go after")
+    }
+
+    // N1 (b): a ref of another workspace is no asset.
+    function test_an_asset_of_another_workspace_is_no_asset() { // spec: APP-145, APP-034
+        const core = makeCore({workspace: {id: "0123456789abcdef", path: "D:/art/quay"}})
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        compare(callsOf(core, "asset.get").length, 1)
+        core.applyState({connection: "connecting"})
+        core.applyState({connection: "ready", workspace: {id: "fedcba9876543210", path: "D:/art/other"}})
+        tryVerify(() => find(panel, "reviewState").text === "Select an asset in the Asset browser to review its takes.",
+                  2000, find(panel, "reviewState").text)
+        verify(!panel.hasAsset)
+        wait(100)
+        compare(callsOf(core, "asset.get").length, 1, "the old ref isn't read in the new workspace")
+    }
+
+    // N5: the last open round closes; the keyboard stays in the panel and its keys work.
+    function test_the_keyboard_stays_in_the_panel_when_the_last_round_closes() { // spec: APP-156
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", oneRound("img_dock"))
+        watchUpdates(panel)
+        focusGrid(panel)
+        mouseClick(find(panel.bar, "signoffButton"))
+        core.respond(open(core, "asset.signoff")[0].id, Shapes.signedOff(ref("img_dock") + "@1.2.0", "1.2.0"))
+        // The run is sealed: no open round left.
+        snap(core, "img_dock", approved(detailOf("img_dock", [closedRun()]), "1.2.0"))
+        verify(!panel.grid.visible)
+        tryVerify(() => panel.activeFocus, 2000, "the keyboard is in the panel")
+        keyClick(Qt.Key_6)
+        compare(lastArgs(core, "asset.mark"), {project: "p", asset_id: "img_dock", label: "red"})
     }
 
     // ---- states -------------------------------------------------------------------------------
@@ -1527,6 +1774,7 @@ TestCase {
         answer.structured.candidate_runs[2] = takesRun(r3, "2026-12-01T09:00:00Z", 2, {}, {},
                                                        {qa: {"t1.png": {[long]: "<i>pass</i>\u202E" + "v".repeat(2000)}}})
         showAsset(core, panel, "img_dock", answer)
+        watchUpdates(panel)
         const texts = findAll(panel, "qaChipText")
         verify(texts.length >= 2, "the chips show: " + texts.length)
         for (const t of texts) {
@@ -1543,18 +1791,72 @@ TestCase {
         verify(title.text.indexOf("<b>x</b>") >= 0)
         verify(title.width <= panel.banner.width)
         compare(title.elide, Text.ElideRight)
+        // The QA line, while the grid has the keyboard on that take.
+        panel.grid.choose(r3, 1, true)
+        const line = find(panel, "currentQaLine")
+        compare(line.textFormat, Text.PlainText)
+        verify(line.text.indexOf("\u202E") < 0 && line.text.indexOf("<b>bold</b>") >= 0, line.text.slice(0, 60))
+        compare(line.elide, Text.ElideRight)
+        verify(line.width <= panel.width)
+        // A mark refused with hostile words: the message line.
+        keyClick(Qt.Key_P)
+        core.respond(open(core, "asset.mark")[0].id, Shapes.refusal("params.invalid", "<b>no</b>\u202E" + "m".repeat(2000)))
+        const msg = panel.message
+        compare(msg.textFormat, Text.PlainText)
+        verify(msg.text.indexOf("\u202E") < 0 && msg.text.indexOf("<b>no</b>") === 0, msg.text.slice(0, 40))
+        waitForItemPolished(msg.parent)
+        verify(msg.text.length < 400 && msg.width <= panel.width, "cut: " + msg.text.length + ", " + msg.width)
+        // An Override refused with hostile words: the banner's refusal; a sign-off's: the bar's.
+        mouseClick(find(findAll(panel.banner, "autoPickRow")[0], "overrideButton"))
+        core.respond(open(core, "asset.signoff")[0].id, Shapes.refusal("params.invalid", "<i>o</i>\u202E" + "o".repeat(3000)))
+        const over = find(panel.banner, "overrideRefusal")
+        compare(over.textFormat, Text.PlainText)
+        verify(over.text.indexOf("\u202E") < 0 && over.text.indexOf("<i>o</i>") === 0)
+        compare(over.maximumLineCount, 2)
+        snap(core, "img_dock", (() => { const a = autoPicked("img_dock", cands, "x");
+                                        a.structured.candidate_runs[2] = takesRun(r3, "2026-12-01T09:00:00Z", 2, {1: "pick"});
+                                        return a })())
+        mouseClick(find(panel.bar, "signoffButton"))
+        core.respond(open(core, "asset.signoff")[0].id, Shapes.refusal("params.invalid", "<u>s</u>\u202E" + "s".repeat(3000)))
+        const bar = find(panel.bar, "signoffRefusal")
+        compare(bar.textFormat, Text.PlainText)
+        verify(bar.text.indexOf("\u202E") < 0 && bar.text.indexOf("<u>s</u>") === 0)
+        compare(bar.maximumLineCount, 2)
+        verify(bar.width <= panel.bar.width)
         // Nothing was loaded from the markup.
         compare(core.calls.filter(c => JSON.stringify(c.args).indexOf("example.invalid") >= 0).length, 0)
     }
 
+    function test_a_hostile_file_name_in_a_banner_row() { // spec: APP-156, ARCH-060
+        const core = makeCore()
+        const panel = makePanel(core)
+        const name = "<b>f</b>\u202E" + "n".repeat(2000) + ".png"
+        const cands = [{file: name, gates: {size: "pass"}}, {file: "t2.png", gates: {}}]
+        const answer = autoPicked("img_dock", cands, "x")
+        // The sealing run lists no takes: the rows are the record's candidates by file name.
+        answer.structured.candidate_runs[1].files = []
+        showAsset(core, panel, "img_dock", answer)
+        const rows = findAll(panel.banner, "autoPickRow")
+        compare(rows.length, 2)
+        const label = find(rows[0], "autoPickRowLabel")
+        compare(label.textFormat, Text.PlainText)
+        verify(label.text.indexOf("\u202E") < 0 && label.text.indexOf("<b>f</b>") === 0, label.text.slice(0, 40))
+        compare(label.elide, Text.ElideRight)
+        verify(label.width < 400)
+    }
+
     // ---- the first paint ----------------------------------------------------------------------
 
-    function test_first_paint_of_500_takes_in_10_rounds() { // spec: APP-038, P4c-R14
+    function test_first_paint_of_500_takes_in_10_rounds_data() {
+        return [{tag: "10 rounds of 50", rounds: 10, takes: 50}, {tag: "1 round of 500", rounds: 1, takes: 500}]
+    }
+
+    function test_first_paint_of_500_takes_in_10_rounds(data) { // spec: APP-038, P4c-R14
         const core = makeCore()
         const panel = makePanel(core)
         const runs = [closedRun()]
-        for (let r = 0; r < 10; ++r)
-            runs.push(takesRun("r_202612" + String(r + 10) + "_0900", "2026-12-" + String(r + 10) + "T09:00:00Z", 50))
+        for (let r = 0; r < data.rounds; ++r)
+            runs.push(takesRun("r_202612" + String(r + 10) + "_0900", "2026-12-" + String(r + 10) + "T09:00:00Z", data.takes))
         const answer = detailOf("img_big", runs)
         panel.showView({ref: ref("img_big"), view: "grid"}, true)
         tryVerify(() => open(core, "asset.get").length === 1, 3000)
@@ -1563,7 +1865,7 @@ TestCase {
         tryVerify(() => cells(panel).length > 0, 5000, "cells show")
         waitForRendering(panel)
         const ms = Date.now() - start
-        compare(headings(panel)[0], "Round 2 · 50 takes")
+        compare(headings(panel)[0], "Round 2 · " + data.takes + " takes")
         wait(100)
         const asked = core.calls.filter(c => c.kind === "appCall" && c.name === "app/thumbs.request")
                                 .reduce((n, c) => n + (c.args.items || []).length, 0)
@@ -1571,7 +1873,7 @@ TestCase {
             const p = c.mapToItem(panel.grid, 0, 0)
             return p.y < panel.grid.height && p.y + c.height > 0
         }).length
-        console.log("Review first paint, 500 takes in 10 rounds: " + ms + " ms; cells made " + cells(panel).length
+        console.log("Review first paint, " + data.tag + ": " + ms + " ms; cells made " + cells(panel).length
                     + ", in view " + inView + ", thumbnails asked " + asked)
         verify(asked > 0, "the cells in view ask")
         verify(asked <= inView, "only the cells in view ask: " + asked + " of " + inView)

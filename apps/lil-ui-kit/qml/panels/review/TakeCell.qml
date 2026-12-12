@@ -5,10 +5,12 @@
 // The thumbnail is the model's `thumb` (the row asks only while it is in the view RoundGrid names
 // with `visibleRange`, at RoundGrid's tier); a rejected take is dimmed. Its QA chips take two
 // lines at most, the last place saying how many more when they don't fit ("+3"); every check with
-// its verdict is in the cell's tooltip and accessible description ("QA size: pass; seams: fail"),
-// as plain text. A click makes it the current take (RoundGrid.choose) and gives the grid the
-// keyboard. It is a row of the grid for a screen reader: role Row, named "Round 2, take 3, picked,
-// rated 4 of 5". It is no tab stop: the grid is.
+// its verdict is in the cell's tooltip and accessible description ("QA size: pass; seams: fail";
+// the first 50, then "and N more"), as plain text. The tooltip is made only when it is needed:
+// while the pointer is on the cell, or the cell is current while the grid has the keyboard. A click
+// makes it the current take (RoundGrid.choose) and gives the grid the keyboard. It is a row of the
+// grid for a screen reader: role Row, named "Round 2, take 3, picked, rated 4 of 5". It is no tab
+// stop: the grid is.
 import QtQuick
 import Lilith.UiKit
 
@@ -48,9 +50,15 @@ Item {
     Accessible.description: toolTipText
 
     HoverHandler { id: cellHover }
-    PlainToolTip {
-        visible: cellHover.hovered && root.toolTipText !== ""
-        text: root.toolTipText
+    Loader {
+        objectName: "takeTipLoader"
+        anchors.fill: parent
+        readonly property bool wanted: cellHover.hovered || (root.isCurrent && !!root.grid && root.grid.activeFocus)
+        active: wanted && root.toolTipText !== ""
+        sourceComponent: PlainToolTip {
+            visible: true
+            text: root.toolTipText
+        }
     }
 
     TapHandler {

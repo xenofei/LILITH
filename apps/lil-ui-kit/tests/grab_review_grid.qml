@@ -29,7 +29,7 @@ TestCase {
         id: fakeComponent
         FakeCore {
             project: "harbor"
-            workspace: ({id: "ws1", path: "D:/art/harbor"})
+            workspace: ({id: "0123456789abcdef", path: "D:/art/harbor"})
         }
     }
 

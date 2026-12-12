@@ -2,10 +2,11 @@
 // the approved version was picked automatically (`AssetDetail.autoPick`: that version's sealing
 // run's `signed_off.auto_pick` as written, `{picked, reason, candidates: [{file, gates,
 // vision_score?, vision_reason?}]}`, plus `version` and `run_id`, the run it is the record of). It
-// gives the version and the reason as the record gives it, then one row per take of that run, with
-// that take's gate results (QaChips: each gate's name and verdict, generically) and its vision score
-// and reason when the record has them; the take picked is marked. Every other take's row has
-// Override, the spec's one click: the panel signs that take off instead, as the next version
+// gives the version and the reason as the record gives it (its underscores as spaces), then one row
+// per take of that run, with that take's gate results (QaChips: each gate's name and verdict,
+// generically) and its vision score and reason when the record has them; the take picked is marked.
+// Every other take's row has Override, the spec's one click: the panel signs that take off instead,
+// as the next version
 // (`overrideRequested`: `asset.signoff {run_id: autoPick.run_id, takes: [n], overrides: <version>,
 // keep_runs}` with no bump). Override never rejects a round: the panel sends every other open round
 // in `keep_runs`, and the banner says "Open rounds stay open." while the asset has one. Override is
@@ -46,7 +47,8 @@ Rectangle {
 
     readonly property var autoPick: detail ? detail.autoPick : null
     readonly property string version: autoPick ? Core.shownText(String(autoPick.version || ""), 40) : ""
-    readonly property string reason: autoPick ? Core.shownText(String(autoPick.reason === undefined ? "" : autoPick.reason), 200) : ""
+    // The record's reason id with its underscores as spaces ("lowest_seed" reads "lowest seed").
+    readonly property string reason: autoPick ? Core.shownText(String(autoPick.reason === undefined ? "" : autoPick.reason), 200).replace(/_/g, " ") : ""
     // The run that sealed the version (`autoPick.run_id`; "" when the model has no take of it, and
     // so no Override), and the rows:
     // [{take (0 for none), file, picked, gates, score, scoreReason}].
@@ -164,6 +166,7 @@ Rectangle {
 
                 Text {
                     id: rowLabel
+                    objectName: "autoPickRowLabel"
                     width: 180
                     anchors.verticalCenter: parent.verticalCenter
                     text: (pickRow.take > 0 ? "Take " + pickRow.take : pickRow.modelData.file)

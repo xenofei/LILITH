@@ -23,8 +23,8 @@
 // re-read by its run and number; when it has gone, the take at the place it had in the order (kept
 // as `currentPlace`, never worked out again from old offsets against new rows; the last when there
 // are fewer) is current; with no open round there is none. The current cell is scrolled into view.
-// `currentQaText` is the current take's QA checks ("seams: fail; size: pass", plain), for the
-// panel's QA line.
+// `currentQaText` is the current take's QA checks ("seams: fail; size: pass", plain; the first 50,
+// then "and N more"), for the panel's QA line.
 //
 // Thumbnails (P4c-R14): a cell shows the tier nearest above its picture's size (`tier`); only the
 // cells in view ask, through `detail.takes.visibleRange(first, last, tier, scalePct)` over the rows
@@ -35,6 +35,7 @@ import QtQml.Models
 import Lilith.Core
 import Lilith.UiKit
 import "TakeRoles.js" as TakeRoles
+import "RunRows.js" as RunRows
 
 ListView {
     id: root
@@ -121,32 +122,8 @@ ListView {
 
     // ---- the rounds ---------------------------------------------------------------------------
 
-    // The ListView's rounds, `{round, run_id}`, in `rounds`' order (`_syncModel`).
+    // The ListView's rounds, `{round, run_id}`, in `rounds`' order (RunRows.sync).
     ListModel { id: roundModel }
-
-    // `roundModel` made like `list`, in place: rows of runs gone removed, new runs inserted, round
-    // numbers set; a row that stays keeps its delegate.
-    function _syncModel(list) {
-        const ids = list.map(r => r.run_id)
-        for (let i = 0; i < list.length; ++i) {
-            while (i < roundModel.count && ids.indexOf(roundModel.get(i).run_id) < 0)
-                roundModel.remove(i)
-            if (i < roundModel.count && roundModel.get(i).run_id === list[i].run_id) {
-                if (roundModel.get(i).round !== list[i].round)
-                    roundModel.setProperty(i, "round", list[i].round)
-                continue
-            }
-            for (let k = i + 1; k < roundModel.count; ++k) {
-                if (roundModel.get(k).run_id === list[i].run_id) {
-                    roundModel.remove(k)
-                    break
-                }
-            }
-            roundModel.insert(i, {round: list[i].round, run_id: list[i].run_id})
-        }
-        while (roundModel.count > list.length)
-            roundModel.remove(list.length)
-    }
 
     // The current cell is made and meets the view.
     function _currentInView() {
@@ -187,7 +164,7 @@ ListView {
             picks = picked
         if (JSON.stringify(list) !== JSON.stringify(rounds)) {
             rounds = list
-            _syncModel(list)
+            RunRows.sync(roundModel, list)
             // The rounds' delegates made now, as a new model would make them.
             forceLayout()
         }
@@ -215,10 +192,11 @@ ListView {
         const f = flatOf(currentRunId, currentTake)
         const at = f >= 0 ? placeOf(f) : null
         const q = at ? detail.takes.data(detail.takes.index(rounds[at.index].first + at.pos, 0), _qaRole) : null
-        currentQaText = q && typeof q === "object"
-                ? Object.keys(q).map(k => Core.shownText(String(k), 80) + ": "
-                                     + Core.shownText(typeof q[k] === "string" ? q[k] : JSON.stringify(q[k]), 80)).join("; ")
-                : ""
+        // The first 50 checks, then how many more (as QaChips.allText).
+        const keys = q && typeof q === "object" ? Object.keys(q) : []
+        currentQaText = keys.slice(0, 50).map(k => Core.shownText(String(k), 80) + ": "
+                                          + Core.shownText(typeof q[k] === "string" ? q[k] : JSON.stringify(q[k]), 80)).join("; ")
+                        + (keys.length > 50 ? "; and " + (keys.length - 50) + " more" : "")
     }
 
     // The take at `row` of `takes`.

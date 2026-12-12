@@ -39,18 +39,25 @@
 // waits behind it; nothing is dropped or sent twice, and each carries its own asset. What waits is
 // dropped, not sent, when the workspace changes, the connection leaves `ready` (or a call is
 // answered `core.unreachable`) or the shown asset turns gone (the marks queued for that asset only),
-// and the line says how many edits weren't sent. A failed mark shows the core's words in the line.
+// and the line says how many edits weren't sent; dropped because the connection went, when the
+// next workspace is another one, the line's reason becomes "the workspace changed" (the count
+// stays). A failed mark shows the core's words in the line. An asset ref of another workspace than
+// the session's is no asset: the panel shows "select an asset" and reads nothing under it.
 // Cells change through the detail's own re-read: nothing is changed ahead of the core.
 //
-// The marks are "settled" when none is out or waiting and, if a mark of the shown asset landed, a
-// read has shown it: the panel keeps the last such mark (a take's flag or rating, or the asset's
-// label), and the hold ends on an `updated()` without `error` whose rows show that value at its
-// place (marks go one at a time, so that read holds the earlier ones too). A read or snapshot older
-// than the mark doesn't end it. Fallback (another session changed the value, or the take is gone):
-// when no such read has come `settleMs` (3 s) after the queue drained, the panel calls
-// `detail.reload()` and the hold ends on the next `updated()` without `error`, whatever it shows. A
-// mark answered `core.unreachable` (it may have gone through) holds until such a read the panel
-// asked. Another asset shown ends the hold; another asset's mark doesn't hold the shown one.
+// The marks are "settled" when none is out or waiting and, if marks of the shown asset landed, a
+// read has shown them: while the hold is on, the panel keeps the last value of every place a mark
+// landed on (a take's flag, a take's rating, the asset's label; a later mark at the same place
+// overwrites), and the hold ends on an `updated()` without `error` that shows every one of them;
+// the places are forgotten when the hold ends. A read or snapshot older than a mark doesn't end it.
+// Fallback (another session changed a value, or the take is gone): when no such read has come
+// `settleMs` (3 s) after the queue drained, the panel calls `detail.reload()`. The detail starts no
+// read while one is out, and doesn't say whether it started one, so a read the panel asked ends a
+// hold whatever it shows only if it started after the asking: the first good `updated()` after the
+// asking that doesn't show the values calls `detail.reload()` once more, and the next good
+// `updated()` ends the hold. A mark answered `core.unreachable` (it may have gone through) holds
+// until such a read. Another asset shown ends the hold; another asset's mark doesn't hold the
+// shown one.
 //
 // Every hold waiting for a re-read (those marks, or a sign-off below) ends only on an `updated()`
 // whose read succeeded: a failed read keeps it, and "Try again" (or the next read) ends it. The
@@ -64,8 +71,9 @@
 // summary has the answered version as `approved_version` (a sign-off and an Override both make
 // the version they answer the approved one; the run's open state isn't used, as an Override's run
 // was closed before it). Fallback as for the marks: `settleMs` after the answer with no such read,
-// the panel calls `detail.reload()` and the next good `updated()` ends the hold. A connection lost
-// before the answer holds until a read the panel asked (reconnect or fallback). Override sends every other open round in `keep_runs`: it never rejects
+// the panel calls `detail.reload()`, and a read after the asking ends the hold (the two steps
+// above). A connection lost before the answer holds until such a read (reconnect or fallback).
+// Override sends every other open round in `keep_runs`: it never rejects
 // a round. Your own sign-off asks no confirmation (ARCH-052); a call that waited for one would show
 // the shared dialog, as the browser's trash does. Success: the line says "Signed off as version
 // <version>." and the detail's re-read changes the panel. A refusal: the core's words in the bar
@@ -73,7 +81,8 @@
 // line, the asset named ("Signed off img_dock as version 1.2.0.", "img_dock wasn't signed off:
 // …"). A connection lost before the answer: "The connection was lost before the answer came: the
 // sign-off may have gone through." When Sign off or Override turns off while it has the keyboard,
-// the grid takes it.
+// the grid takes it; when no open round is left (the grid hidden), the keyboard stays in the panel
+// (its focus scope), so its keys keep working.
 //
 // While the grid has the keyboard, the current take's QA checks show in one line above the message
 // line ("Round 2, take 3 · QA seams: fail; size: pass"), elided, the whole text its accessible
@@ -119,6 +128,8 @@ ScopeKeys {
 
     readonly property bool connected: !!core && core.connection === "ready"
     readonly property bool hasAsset: detail.assetRef !== ""
+    // `_assetRef` when it is of the session's workspace (or that isn't known yet), else "".
+    readonly property string _refHere: _inWorkspace(_assetRef) ? _assetRef : ""
     // The asset is read and not gone: what is shown can be written to.
     readonly property bool readable: hasAsset && detail.loaded && !detail.gone
     readonly property bool hasOpenRound: readable && grid.rounds.length > 0
@@ -136,18 +147,22 @@ ScopeKeys {
     property string _lastActive
     property bool _signoffOut: false
     // After a sign-off's success, or a connection lost before its answer: off until a read shows
-    // it (above). `_signedVersion`: the version answered ("" when lost); `_signoffReadAsked`: the
-    // panel asked a read for this hold.
+    // it (above). `_signedVersion`: the version answered ("" when lost); `_signoffAsk`: 0, or 1
+    // after the panel asked a read for this hold, 2 after it asked once more (above).
     property bool _signoffSettling: false
     property string _signedVersion
-    property bool _signoffReadAsked: false
+    property int _signoffAsk: 0
     // The marks are settled (above); one landed and the detail hasn't been read since.
     property bool _marksSettled: true
     property bool _needRead: false
-    // The last mark of the shown asset that landed (its args), or null: only a read the panel
-    // asked ends the hold then. `_readAsked`: the panel asked that read.
-    property var _lastMark: null
-    property bool _readAsked: false
+    // The places the shown asset's landed marks hold, key -> the mark's args (`_placeOf`); a mark
+    // lost on the way (`_lostMark`) holds until a read the panel asked. `_readAsk`: 0, or 1 after
+    // the panel asked a read, 2 after it asked once more (above).
+    property var _heldMarks: ({})
+    property bool _lostMark: false
+    property int _readAsk: 0
+    // Marks dropped because the connection went: how many, their workspace, and the line said.
+    property var _connectionDrop: null
     // How long after the queue drained the panel waits for a read that shows the last mark.
     property int settleMs: 3000
     // `<project>/<asset_id>` of the asset shown (from its ref: so of the asset turning gone, never
@@ -188,6 +203,12 @@ ScopeKeys {
     // `lil://<workspace>/<project>/<asset_id>`, with or without `@<version>` and `#…`.
     function _isAssetRef(ref) {
         return /^lil:\/\/[^\/@#]+\/[^\/@#]+\/[^\/@#]+(@[^\/#]*)?(#.*)?$/.test(ref)
+    }
+
+    function _inWorkspace(ref) {
+        const id = _workspaceId()
+        const m = /^lil:\/\/([^\/@#]+)\//.exec(String(ref || ""))
+        return id === "" || !m || m[1] === id
     }
 
     function _assetKey(ref) {
@@ -367,7 +388,7 @@ ScopeKeys {
         _queueWorkspace = _workspaceId()
         _marksSettled = false
         settleTimer.stop()
-        _readAsked = false
+        _readAsk = 0
         _pump()
     }
 
@@ -378,7 +399,7 @@ ScopeKeys {
             return
         if (!_needRead)
             _marksSettled = true
-        else if (!settleTimer.running && !_readAsked)
+        else if (!settleTimer.running && _readAsk === 0)
             settleTimer.start()
     }
 
@@ -388,32 +409,49 @@ ScopeKeys {
         return !!a && a.project === args.project && a.asset_id === args.asset_id
     }
 
-    // The detail as read shows `_lastMark`'s value at its place.
-    function _showsLastMark() {
-        const m = _lastMark
-        if (!m)
+    // The place a mark writes: "label", or "<run_id>#<take>#flag" / "#rating".
+    function _placeOf(m) {
+        return "label" in m ? "label" : m.run_id + "#" + m.take + ("flag" in m ? "#flag" : "#rating")
+    }
+
+    // The detail as read shows every held place's value.
+    function _showsHeldMarks() {
+        const keys = Object.keys(_heldMarks)
+        if (_lostMark || keys.length === 0)
             return false
-        if ("label" in m)
-            return ((detail.summary || {}).label || null) === (m.label || null)
         const t = detail.takes
-        for (let i = 0; i < t.rowCount(); ++i) {
-            const ix = t.index(i, 0)
-            if (String(t.data(ix, TakeRoles.role("run_id"))) !== m.run_id || t.data(ix, TakeRoles.role("take")) !== m.take)
-                continue
-            if ("flag" in m)
-                return (t.data(ix, TakeRoles.role("flag")) || "") === (m.flag || "")
-            return Number(t.data(ix, TakeRoles.role("rating"))) === Number(m.rating)
-        }
-        return false
+        return keys.every(k => {
+            const m = _heldMarks[k]
+            if (k === "label")
+                return ((detail.summary || {}).label || null) === (m.label || null)
+            for (let i = 0; i < t.rowCount(); ++i) {
+                const ix = t.index(i, 0)
+                if (String(t.data(ix, TakeRoles.role("run_id"))) !== m.run_id || t.data(ix, TakeRoles.role("take")) !== m.take)
+                    continue
+                if ("flag" in m)
+                    return (t.data(ix, TakeRoles.role("flag")) || "") === (m.flag || "")
+                return Number(t.data(ix, TakeRoles.role("rating"))) === Number(m.rating)
+            }
+            return false
+        })
     }
 
     // The hold ends (above).
     function _endMarkHold() {
         _needRead = false
-        _lastMark = null
-        _readAsked = false
+        _heldMarks = {}
+        _lostMark = false
+        _readAsk = 0
         settleTimer.stop()
         _checkSettled()
+    }
+
+    // A good `updated()` for a hold (above): "end" when it ends, "again" when the panel asked and
+    // asks once more, "" when it waits on.
+    function _holdStep(shows, ask) {
+        if (shows || ask === 2)
+            return "end"
+        return ask === 1 ? "again" : ""
     }
 
     function _pump() {
@@ -441,7 +479,10 @@ ScopeKeys {
         // read that shows it (or, lost, for a read the panel asks).
         if ((!err || err.code === "core.unreachable") && _isShown(args)) {
             _needRead = true
-            _lastMark = err ? null : args
+            if (err)
+                _lostMark = true
+            else
+                _heldMarks[_placeOf(args)] = args
         }
         if (err && err.code === "core.unreachable")
             _drop("the core isn't connected")
@@ -457,8 +498,22 @@ ScopeKeys {
         if (n === 0)
             return
         _queue = keep
-        _say((n === 1 ? "1 edit wasn't sent: " : n + " edits weren't sent: ") + why + ".")
+        const line = (n === 1 ? "1 edit wasn't sent: " : n + " edits weren't sent: ") + why + "."
+        _say(line)
+        _connectionDrop = why === "the core isn't connected" ? {n: n, workspace: _queueWorkspace, line: line} : null
         _checkSettled()
+    }
+
+    // Marks dropped because the connection went: when the workspace is now another one, the line
+    // (if it still says that) says why in those words; the count stays.
+    function _connectionDropSeen() {
+        const d = _connectionDrop
+        const now = _workspaceId()
+        if (!d || now === "")
+            return
+        if (now !== d.workspace && message.text === d.line)
+            _say((d.n === 1 ? "1 edit wasn't sent: " : d.n + " edits weren't sent: ") + "the workspace changed.")
+        _connectionDrop = null
     }
 
     // A landed mark's read came before its answer: the panel reads the asset again itself.
@@ -467,7 +522,7 @@ ScopeKeys {
         interval: root.settleMs
         onTriggered: {
             if (root._needRead) {
-                root._readAsked = true
+                root._readAsk = 1
                 root.detail.reload()
             }
         }
@@ -477,12 +532,29 @@ ScopeKeys {
         target: root.detail
         function onUpdated() {
             // A failed read keeps the holds: "Try again" or the next read ends them.
-            if (!root.detail.error) {
-                if (root._signoffSettling && (root._signoffReadAsked || root._showsSignoff()))
+            if (root.detail.error)
+                return
+            let again = false
+            if (root._signoffSettling) {
+                const step = root._holdStep(root._showsSignoff(), root._signoffAsk)
+                if (step === "end")
                     root._endSignoffHold()
-                if (root._needRead && (root._readAsked || root._showsLastMark()))
-                    root._endMarkHold()
+                else if (step === "again") {
+                    root._signoffAsk = 2
+                    again = true
+                }
             }
+            if (root._needRead) {
+                const step = root._holdStep(root._showsHeldMarks(), root._readAsk)
+                if (step === "end")
+                    root._endMarkHold()
+                else if (step === "again") {
+                    root._readAsk = 2
+                    again = true
+                }
+            }
+            if (again)
+                root.detail.reload()
         }
         function onGoneChanged() {
             if (root.detail.gone)
@@ -504,19 +576,24 @@ ScopeKeys {
         target: root.core
         ignoreUnknownSignals: true
         function onConnectionChanged() {
-            if (!root.connected)
+            if (!root.connected) {
                 root._drop("the core isn't connected")
-            else if (root._needRead || root._signoffSettling) {
+                return
+            }
+            root._connectionDropSeen()
+            if (root._needRead || root._signoffSettling) {
                 if (root._needRead)
-                    root._readAsked = true
+                    root._readAsk = 1
                 if (root._signoffSettling)
-                    root._signoffReadAsked = true
+                    root._signoffAsk = 1
                 root.detail.reload()
             }
         }
         function onWorkspaceChanged() {
             if (root._queue.length > 0 && root._workspaceId() !== root._queueWorkspace)
                 root._drop("the workspace changed")
+            else if (root.connected)
+                root._connectionDropSeen()
         }
     }
 
@@ -584,7 +661,7 @@ ScopeKeys {
     function _holdSignoff(version) {
         _signoffSettling = true
         _signedVersion = version
-        _signoffReadAsked = false
+        _signoffAsk = 0
         signoffTimer.restart()
     }
 
@@ -595,7 +672,7 @@ ScopeKeys {
     function _endSignoffHold() {
         _signoffSettling = false
         _signedVersion = ""
-        _signoffReadAsked = false
+        _signoffAsk = 0
         signoffTimer.stop()
     }
 
@@ -605,7 +682,7 @@ ScopeKeys {
         interval: root.settleMs
         onTriggered: {
             if (root._signoffSettling) {
-                root._signoffReadAsked = true
+                root._signoffAsk = 1
                 root.detail.reload()
             }
         }
@@ -625,7 +702,7 @@ ScopeKeys {
         id: detail
         core: root.core
         active: root.shown && root.visible
-        assetRef: root._assetRef
+        assetRef: root._refHere
     }
 
     property string _shownAsset: _assetKey(detail.assetRef)
