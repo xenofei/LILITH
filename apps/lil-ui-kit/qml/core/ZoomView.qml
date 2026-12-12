@@ -29,9 +29,12 @@
 // `default property alias overlay`: children land in an item that always has pictureRect's place
 // and size, above the picture, so a child at `x: 0.25 * parent.width` stays on the same picture
 // point at any zoom and pan. It is hidden unless pictureState is "ready". Its children get hover
-// and their own presses, whatever handler takes them (a MouseArea or a TapHandler): a press that
-// lands on a visible child never taps the view (it takes no keyboard and counts toward no double
-// click) and a drag begun there never pans it. The wheel over a child still zooms the view.
+// and their own presses, whatever handler takes them (a MouseArea, a TapHandler or a DragHandler):
+// a press that lands on a direct child that is visible and enabled never taps the view (it takes
+// no keyboard and counts toward no double click), and the view's drag takes no grab for it, so a
+// pin's own DragHandler drags the pin and the view pans nothing. A child counts by its own shape
+// (contains()), so a full-size layer would take every press: put pins in the overlay directly, and
+// give a decorative child `enabled: false`. The wheel and a pinch over a child still zoom the view.
 //
 // Fit and full size: at zoom 1 the whole picture shows, as large as fits the view. The only cap is
 // the original's own pixels, when the original is known (a render smaller than the box asked is
@@ -63,7 +66,8 @@
 // client's time-out, or a PNG that fails to load, the kind's icon with "No preview for this kind of
 // file" under it, and no zoom, pan or overlay. Once a picture shows, an icon or timed-out answer
 // for a larger size of the same file keeps it; an icon answer once the file changed (the size
-// shown no longer answers the render shown) replaces it with the icon.
+// shown no longer answers the render shown) replaces it with the icon, and the size shown is the
+// one asked from then, so the changed file's fresh render of it shows when it comes.
 //
 // Pointer: the wheel zooms about the pointer (one notch × 1.25), a pinch about its centre, a drag
 // pans, a double click switches between fit and full about the pointer; the picture point under
@@ -74,9 +78,10 @@
 // handlers sit in one child item, `zoomPointer`, below the picture and the overlay. Keys, only
 // while it has the keyboard and `interactive`: + and = zoom in, - out (about the middle, × 1.25),
 // Shift with an arrow pans by a tenth of the view, Return or Enter switches between fit and full.
-// Any other key goes on to what holds the view. A click gives it the keyboard when it is a tab stop
-// (activeFocusOnTab, the default; quick look sets it off: it has no keys) and `interactive` (off,
-// a click doesn't either).
+// Where fit is full (a Speed render scaled up to fill), Return, the double click and the press
+// action do nothing. Any other key goes on to what holds the view. A click gives it the keyboard
+// when it is a tab stop (activeFocusOnTab, the default; quick look sets it off: it has no keys) and
+// `interactive` (off, a click doesn't either).
 //
 // `follows`: while set, this view shows the other's centreX, centreY and zoom (clamped to its own
 // picture), and a gesture, key or function call on it moves the one it follows, so both move
@@ -91,9 +96,11 @@
 //
 // Accessibility (APP-156): one tab stop with the focus ring, role Graphic, named "<name>, 50%"
 // ("<name>, fit" at fit; "<name>, loading" while pending; "<name>: no preview for this kind of
-// file" for the icon), its keys in the description; as a tab stop, its increase and decrease
-// actions zoom and its press action switches fit and full. A view that is no tab stop
-// (activeFocusOnTab false) exposes no action; its role and name stay.
+// file" for the icon), its keys in the description; as a tab stop that is interactive, its
+// increase and decrease actions zoom and its press action switches fit and full. Where fit is full
+// the press action isn't listed and the description leaves the switch out. A view that is no tab
+// stop (activeFocusOnTab false) or isn't interactive exposes no action, and one that isn't
+// interactive has no description; its role and name stay.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -169,24 +176,58 @@ Item {
                    : _state === "pending" ? name + ", loading"
                    : _state === "ready" ? name + ", " + (atFit ? "fit" : percent + "%")
                    : name
-    Accessible.description: "Plus and minus zoom in and out, Shift with an arrow pans, Return switches between fit and 100%; "
-                            + "the wheel zooms, a drag pans, a double click switches between fit and 100%."
+    Accessible.description: !interactive ? ""
+                            : _switchOff ? "Plus and minus zoom in and out, Shift with an arrow pans; the wheel zooms, a drag pans."
+                            : "Plus and minus zoom in and out, Shift with an arrow pans, Return switches between fit and 100%; "
+                              + "the wheel zooms, a drag pans, a double click switches between fit and 100%."
     Accessible.focusable: true
 
-    // The actions, only while it is a tab stop: an item the keyboard can't reach offers none.
-    Connections {
-        target: root.activeFocusOnTab ? root.Accessible : null
-        function onIncreaseAction() {
-            if (root._state === "ready")
-                root.zoomAbout(root.width / 2, root.height / 2, 1.25)
+    // Fit is full (a Speed render scaled up to fill): there is nothing to switch to.
+    readonly property bool _switchOff: atFit && atFull
+
+    // The actions, only while it is a tab stop and interactive: an item the keyboard can't reach,
+    // or that takes no input, offers none; the press action, only while there is a switch. An
+    // action is listed while its signal has a handler, and a QML handler (Connections, on...)
+    // stays counted once connected, so they are connected and disconnected from script.
+    readonly property bool _zoomActionsOn: activeFocusOnTab && interactive
+    readonly property bool _pressActionOn: _zoomActionsOn && !_switchOff
+    property bool _zoomActionsHeld: false
+    property bool _pressActionHeld: false
+    on_ZoomActionsOnChanged: _offerActions()
+    on_PressActionOnChanged: _offerActions()
+
+    function _offerActions() {
+        if (_zoomActionsOn !== _zoomActionsHeld) {
+            if (_zoomActionsOn) {
+                root.Accessible.increaseAction.connect(_increase)
+                root.Accessible.decreaseAction.connect(_decrease)
+            } else {
+                root.Accessible.increaseAction.disconnect(_increase)
+                root.Accessible.decreaseAction.disconnect(_decrease)
+            }
+            _zoomActionsHeld = _zoomActionsOn
         }
-        function onDecreaseAction() {
-            if (root._state === "ready")
-                root.zoomAbout(root.width / 2, root.height / 2, 1 / 1.25)
+        if (_pressActionOn !== _pressActionHeld) {
+            if (_pressActionOn)
+                root.Accessible.pressAction.connect(_press)
+            else
+                root.Accessible.pressAction.disconnect(_press)
+            _pressActionHeld = _pressActionOn
         }
-        function onPressAction() {
-            root._toggle(root.width / 2, root.height / 2)
-        }
+    }
+
+    function _increase() {
+        if (_state === "ready")
+            zoomAbout(width / 2, height / 2, 1.25)
+    }
+
+    function _decrease() {
+        if (_state === "ready")
+            zoomAbout(width / 2, height / 2, 1 / 1.25)
+    }
+
+    function _press() {
+        _toggle(width / 2, height / 2)
     }
 
     // ---- the view -------------------------------------------------------------------------------
@@ -314,9 +355,9 @@ Item {
         return Qt.point(r.x + fx * r.width, r.y + fy * r.height)
     }
 
-    // Fit and full, about view point (x, y).
+    // Fit and full, about view point (x, y); nothing where fit is full.
     function _toggle(x, y) {
-        if (_state !== "ready")
+        if (_state !== "ready" || _switchOff)
             return
         zoomAbout(x, y, (atFull ? 1 : zoomAtFull) / zoom)
     }
@@ -383,6 +424,10 @@ Item {
             return
         }
         if (state === "icon" && _front && _fileChanged()) {
+            // The size shown is the one asked from now (a step-up's icon says nothing of it), so a
+            // fresh render of it shows when it comes (after a step-up's icon, _fileChanged asked it).
+            if (quality)
+                _largePx = _front.box
             _drop()
             _state = "icon"
             _setOwn(0.5, 0.5, 1)
@@ -485,6 +530,7 @@ Item {
     }
     Component.onCompleted: {
         _complete = true
+        _offerActions()
         _restart()
     }
 
@@ -499,14 +545,22 @@ Item {
 
     // ---- the pointer and the keys ---------------------------------------------------------------
 
-    // Whether view point (x, y) is on a visible child of the overlay (a note pin): its press is the
-    // child's.
+    // Whether view point (x, y) is on a visible, enabled direct child of the overlay (a note pin):
+    // its press is the child's.
     function _onOverlayChild(x, y) {
         if (!overlayItem.visible)
             return false
-        const p = overlayItem.mapFromItem(root, x, y)
-        return overlayItem.childAt(p.x, p.y) !== null
+        const kids = overlayItem.children
+        for (let i = 0; i < kids.length; ++i) {
+            const c = kids[i]
+            if (c.visible && c.enabled && c.contains(c.mapFromItem(root, x, y)))
+                return true
+        }
+        return false
     }
+
+    // The press now began on an overlay child: the view's drag stays off until it is released.
+    property bool _pressOnChild: false
 
     // A second tap within the double-click interval, near the first, switches fit and full. Timed
     // by the clock rather than TapHandler's tapCount, which reads the events' own timestamps (a test's
@@ -534,24 +588,26 @@ Item {
             onScaleChanged: delta => root.zoomAbout(pinch.centroid.position.x, pinch.centroid.position.y, delta)
         }
 
-        // It takes no drag from an item that has the press (a pin's MouseArea), and a drag begun on
-        // an overlay child (a pin's TapHandler) pans nothing. A drag cancels a first click.
+        // Notes where each press begins (it only watches: a passive grab, kept to the release).
+        PointHandler {
+            target: null
+            enabled: root.interactive
+            onActiveChanged: root._pressOnChild = active && root._onOverlayChild(point.pressPosition.x, point.pressPosition.y)
+        }
+
+        // It takes no drag from an item that has the press (a pin's MouseArea), and none at all for
+        // a press begun on an overlay child (it is off until the release), so a pin's own
+        // DragHandler has it. A drag cancels a first click.
         DragHandler {
             id: drag
-            property bool fromOverlay: false
             target: null
             grabPermissions: PointerHandler.CanTakeOverFromHandlersOfDifferentType | PointerHandler.ApprovesTakeOverByAnything
-            enabled: root.interactive && root._state === "ready"
+            enabled: root.interactive && root._state === "ready" && !root._pressOnChild
             onActiveChanged: {
-                if (!active)
-                    return
-                root._lastTapMs = 0
-                fromOverlay = root._onOverlayChild(centroid.pressPosition.x, centroid.pressPosition.y)
+                if (active)
+                    root._lastTapMs = 0
             }
-            onTranslationChanged: delta => {
-                if (!drag.fromOverlay)
-                    root.panBy(delta.x, delta.y)
-            }
+            onTranslationChanged: delta => root.panBy(delta.x, delta.y)
         }
 
         TapHandler {

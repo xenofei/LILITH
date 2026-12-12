@@ -14,7 +14,7 @@
 // compare one spot across takes; another asset, or opening Loupe again, starts at fit. The line:
 // "Round 2, take 3 of 4 · picked · rated 4 of 5", then "Fit" and "100%" and the zoom ("Fit", or
 // "150%"; under Speed, 100% is one pixel of the 512-tier render and never below fit, and the
-// percent counts screen pixels per pixel of that render). A sealed version (`sealed`: no open round, an approved version) shows its display file
+// percent counts screen pixels per pixel of that render; "100%" is off where fit is full). A sealed version (`sealed`: no open round, an approved version) shows its display file
 // with the line "Version 1.1.0" and no filmstrip.
 //
 // Task 24's note pins go in `zoomView`'s overlay (children of the ZoomView are placed in picture
@@ -152,8 +152,12 @@ FocusScope {
             LButton {
                 objectName: "loupeFull"
                 text: "100%"
-                enabled: zoom.pictureState === "ready"
+                // Off where fit is full (a Speed render scaled up to fill): nothing to switch to.
+                enabled: zoom.pictureState === "ready" && !(zoom.atFit && zoom.atFull)
                 onClicked: zoom.showFull()
+                // Turned off by its own press (from past fit back to fit at Speed): the picture
+                // takes the keyboard.
+                onActiveFocusChanged: if (!activeFocus && !enabled) root.takeKeyboard()
             }
 
             Text {

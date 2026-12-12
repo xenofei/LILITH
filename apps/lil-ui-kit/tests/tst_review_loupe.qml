@@ -544,14 +544,13 @@ TestCase {
         verify(Math.abs(r.height - zoom.height) < 1e-6 || Math.abs(r.width - zoom.width) < 1e-6,
                "fills the view: " + r.width + " x " + r.height + " in " + zoom.width + " x " + zoom.height)
         verify(fitWidth > speedBox / Screen.devicePixelRatio, "larger than the render's own pixels")
-        // Full is one pixel of that render, never below fit: here fit itself, so 100% stays at fit.
+        // Full is one pixel of that render, never below fit: here fit itself, so "100%" is off.
         verify(zoom.atFit && zoom.atFull)
         const percent = find(panel.loupe, "loupePercent")
+        const full = find(panel.loupe, "loupeFull")
         compare(percent.text, "Fit")
-        mouseClick(find(panel.loupe, "loupeFull"))
-        verify(zoom.atFit, "100% at Speed: fit")
-        compare(percent.text, "Fit")
-        // Zoomed, the line reads screen pixels per render pixel.
+        verify(!full.enabled, "100% is off where fit is full")
+        // Zoomed, the line reads screen pixels per render pixel, and "100%" is on.
         zoom.forceActiveFocus()
         keyClick(Qt.Key_Plus)
         const want = Math.round(fitWidth / speedBox * 1.25 * Screen.devicePixelRatio * 100)
@@ -559,6 +558,16 @@ TestCase {
         compare(percent.text, want + "%")
         console.log("Loupe at Speed: fit is " + Math.round(fitWidth / speedBox * Screen.devicePixelRatio * 100)
                     + "% of the 512-tier render; one + reads " + percent.text)
+        verify(full.enabled, "100% is on past fit")
+        // "100%" by key: back to fit, the button turns off, and the picture takes the keyboard.
+        full.forceActiveFocus()
+        keyClick(Qt.Key_Space)
+        verify(zoom.atFit && zoom.atFull, "100% at Speed: fit")
+        compare(percent.text, "Fit")
+        verify(!full.enabled)
+        tryVerify(() => zoom.activeFocus, 2000, "the picture has the keyboard")
+        keyClick(Qt.Key_Plus)
+        verify(!zoom.atFit)
         mouseClick(find(panel.loupe, "loupeFit"))
         verify(zoom.atFit)
         compare(percent.text, "Fit")

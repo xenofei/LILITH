@@ -7,9 +7,12 @@
 // a drag between), the sizes asked (1024, 2048 and 4096 under Quality, the 512 tier under Speed;
 // the first ask by the last shape shown; never smaller than one shown), the 150 ms rest, a render
 // smaller than its box, the smaller render kept while a larger one loads and while a changed file's
-// new render loads, an icon after a change and for a larger size, the icon state, the keys (and the
-// keys it passes on), two views bound and unlinked (one level), the overlay in picture coordinates
-// and its children's presses, a hidden view and one with no size, the accessibility walk.
+// new render loads, an icon after a change and for a larger size (and the fresh render after a
+// step-up's icon), the icon state, the keys (and the keys it passes on), two views bound and
+// unlinked (one level; a follower hidden and shown), the overlay in picture coordinates and its
+// children's presses (a pin's own drag; only visible, enabled children), a hidden view and one with
+// no size, no switch where fit is full, the actions (none while not interactive), the
+// accessibility walk.
 // test_speed_fills_the_view_at_fit is also run at screen scales 1.25 and 2 (by hand, with the
 // offscreen platform's configfile).
 import QtQuick
@@ -131,6 +134,51 @@ TestCase {
                 TapHandler {
                     onTapped: tv.clicks++
                 }
+            }
+        }
+    }
+
+    // A pin dragged by its own DragHandler (Task 24's pins may be). It declares a property, as a
+    // pin's handler well may: that makes it a type of its own, which the view's DragHandler may take
+    // a drag over from (from one of its very own type it may not), so only the view keeping off the
+    // press leaves the drag to the pin.
+    Component {
+        id: dragPinComponent
+        ZoomView {
+            width: 800
+            height: 600
+            name: "t1.png"
+            property alias pin: dragPin
+            Rectangle {
+                id: dragPin
+                x: 0.25 * parent.width - width / 2
+                y: 0.75 * parent.height - height / 2
+                width: 30
+                height: 30
+                color: "red"
+                DragHandler {
+                    property int drags: 0
+                    onActiveChanged: if (active) drags++
+                }
+            }
+        }
+    }
+
+    // An overlay child with no handler (a note region drawn).
+    Component {
+        id: barePinComponent
+        ZoomView {
+            width: 800
+            height: 600
+            name: "t1.png"
+            property alias pin: barePin
+            Rectangle {
+                id: barePin
+                x: 0.25 * parent.width - width / 2
+                y: 0.75 * parent.height - height / 2
+                width: 30
+                height: 30
+                color: "red"
             }
         }
     }
@@ -692,6 +740,29 @@ TestCase {
         verify(view.atFit)
     }
 
+    function test_a_step_up_icon_after_a_change_shows_the_fresh_render() { // spec: APP-038, P4c-R14
+        const core = fakeCore()
+        const view = readyView(core)
+        // 1024 shows; zoomed, 2048 is out.
+        view.zoomAbout(400, 300, 2.2)
+        tryVerify(() => openRequests(core).some(c => c.args.large_px === 2048), 1000, "2048 asked")
+        // The file changed in place: 2048 asked again, and it comes back as the icon.
+        const n = requests(core).length
+        Thumbs.forget(path)
+        tryVerify(() => requests(core).length > n, 2000, "asked again")
+        answer(core, path, 2048, "", "icon")
+        tryCompare(view, "pictureState", "icon", 2000)
+        const since = () => requests(core).slice(n).map(c => c.args.large_px)
+        tryVerify(() => since().length >= 2, 2000, "the size shown asked again")
+        compare(since(), [2048, 1024])
+        // That size's fresh render comes back: it shows.
+        compare(answer(core, path, 1024, png.n1024), 1)
+        tryVerify(() => view.pictureState === "ready" && front(view) !== null
+                        && String(front(view).source).indexOf("n1024") > 0, 5000, "the fresh render shows")
+        verify(view.atFit)
+        compare(view.largePx, 1024)
+    }
+
     function test_an_icon_or_time_out_for_a_larger_size_keeps_the_smaller() { // spec: APP-038, P4c-R14
         const core = fakeCore()
         const view = readyView(core)
@@ -872,6 +943,30 @@ TestCase {
         compare([c.centreX, c.centreY, c.zoom], cWas, "c doesn't follow b")
     }
 
+    function test_a_follower_hidden_and_shown_keeps_following() { // spec: APP-141, APP-038
+        const core = fakeCore()
+        const a = readyView(core)
+        const b = createTemporaryObject(viewComponent, win.contentItem, {path: path2})
+        tryVerify(() => openRequests(core).some(c => c.args.items[0].path === path2))
+        answer(core, path2, 1024, png.q1024)
+        tryCompare(b, "pictureState", "ready", 5000)
+        b.follows = a
+        a.zoomAbout(300, 200, 2.5)
+        compare([b.centreX, b.centreY, b.zoom], [a.centreX, a.centreY, a.zoom])
+        const kept = [b.centreX, b.centreY, b.zoom]
+        // Hidden while its leader moves, then shown: it shows the leader's view, not the one it had.
+        b.visible = false
+        a.panBy(-60, 40)
+        a.zoomAbout(500, 300, 1.3)
+        verify(a.zoom !== kept[2])
+        b.visible = true
+        tryCompare(b, "pictureState", "ready", 5000)
+        compare([b.centreX, b.centreY, b.zoom], [a.centreX, a.centreY, a.zoom], "it keeps following")
+        // And it still moves with it.
+        a.panBy(30, -20)
+        compare([b.centreX, b.centreY, b.zoom], [a.centreX, a.centreY, a.zoom])
+    }
+
     // ---- the overlay -----------------------------------------------------------------------------
 
     function test_overlay_in_picture_coordinates() { // spec: APP-165
@@ -943,6 +1038,66 @@ TestCase {
             view.destroy()
             wait(0)
         }
+    }
+
+    function test_a_pins_own_drag_is_the_pins() { // spec: APP-165, APP-038
+        const core = fakeCore()
+        const view = createTemporaryObject(dragPinComponent, win.contentItem, {path: path})
+        tryVerify(() => openRequests(core).length > 0)
+        answer(core, path, 1024, png.r1024)
+        tryCompare(view, "pictureState", "ready", 5000)
+        view.zoomAbout(400, 300, 1.5)
+        verify(view.interactive)
+        const centre = () => view.pin.mapToItem(view, view.pin.width / 2, view.pin.height / 2)
+        // The pin's own DragHandler drags it; the view doesn't move.
+        let c = centre()
+        const pinWas = [view.pin.x, view.pin.y]
+        const was = [view.centreX, view.centreY, view.zoom]
+        mouseDrag(view, c.x, c.y, 80, 60)
+        near(view.pin.x - pinWas[0], 80, 1, "the pin moved across")
+        near(view.pin.y - pinWas[1], 60, 1, "the pin moved down")
+        compare([view.centreX, view.centreY, view.zoom], was, "the view's centre and zoom stay")
+        // Disabled, the pin takes no press: the drag pans the view.
+        view.pin.enabled = false
+        c = centre()
+        const pinAt = [view.pin.x, view.pin.y]
+        mouseDrag(view, c.x, c.y, 80, 60)
+        verify(view.centreX !== was[0] && view.centreY !== was[1], "a disabled pin: the drag pans")
+        compare([view.pin.x, view.pin.y], pinAt, "the disabled pin isn't dragged")
+        // Hidden, the same.
+        view.setView(was[0], was[1], was[2])
+        view.pin.enabled = true
+        view.pin.visible = false
+        c = centre()
+        mouseDrag(view, c.x, c.y, 80, 60)
+        verify(view.centreX !== was[0] && view.centreY !== was[1], "a hidden pin: the drag pans")
+    }
+
+    function test_an_overlay_child_takes_the_press_only_while_enabled() { // spec: APP-165, APP-038
+        const core = fakeCore()
+        const view = createTemporaryObject(barePinComponent, win.contentItem, {path: path})
+        tryVerify(() => openRequests(core).length > 0)
+        answer(core, path, 1024, png.r1024)
+        tryCompare(view, "pictureState", "ready", 5000)
+        view.zoomAbout(400, 300, 1.5)
+        const c = view.pin.mapToItem(view, view.pin.width / 2, view.pin.height / 2)
+        const was = [view.centreX, view.centreY, view.zoom]
+        // Visible and enabled, with no handler: no tap (no keyboard, no double click), no pan.
+        win.contentItem.forceActiveFocus()
+        mouseClick(view, c.x, c.y)
+        verify(!view.activeFocus, "a click on the child gives no keyboard")
+        mouseDoubleClickSequence(view, c.x, c.y)
+        wait(50)
+        compare([view.centreX, view.centreY, view.zoom], was, "a double click on the child: no switch")
+        mouseDrag(view, c.x, c.y, 80, 60)
+        compare([view.centreX, view.centreY, view.zoom], was, "a drag from the child: no pan")
+        // Disabled: the press is the view's.
+        view.pin.enabled = false
+        wait(Qt.styleHints.mouseDoubleClickInterval + 50)
+        mouseClick(view, c.x, c.y)
+        verify(view.activeFocus, "a disabled child: the click gives the keyboard")
+        mouseDrag(view, c.x, c.y, 80, 60)
+        verify(view.centreX !== was[0], "a disabled child: the drag pans")
     }
 
     // ---- cost ------------------------------------------------------------------------------------
@@ -1078,5 +1233,68 @@ TestCase {
         const cell = createTemporaryObject(viewComponent, win.contentItem, {path: path, interactive: false})
         tryCompare(cell, "pictureState", "ready", 5000)
         compare(walk.report(cell), [])
+    }
+
+    function test_a_view_that_isnt_interactive_offers_no_actions() { // spec: APP-156, APP-038
+        const core = fakeCore()
+        const view = readyView(core, {interactive: false})
+        verify(view.activeFocusOnTab, "a tab stop")
+        const others = item => LilShim.accessibleOf(item).actions.filter(n => n.replace(/\s/g, "") !== "SetFocus")
+        compare(others(view), [], "no actions")
+        view.Accessible.increaseAction()
+        verify(view.atFit, "the increase action doesn't zoom it")
+        compare(view.Accessible.description, "", "no input in the description")
+        compare(LilShim.accessibleOf(view).name, "t1.png, fit")
+        // Interactive again: they return.
+        view.interactive = true
+        compare(others(view).sort(), ["Decrease", "Increase", "Press"])
+        verify(view.Accessible.description.indexOf("Return") >= 0)
+        view.Accessible.increaseAction()
+        near(view.zoom, 1.25, 1e-6, "the increase action zooms")
+        // Off again (a note being drawn): gone again.
+        view.interactive = false
+        compare(others(view), [], "no actions once more")
+        view.Accessible.increaseAction()
+        near(view.zoom, 1.25, 1e-6, "the increase action doesn't zoom it")
+        compare(view.Accessible.description, "")
+    }
+
+    function test_no_switch_where_fit_is_full() { // spec: APP-038, APP-156, P4c-R14
+        // Under Speed the 512-tier render is scaled up to fill the view: fit and full at once.
+        const core = fakeCore()
+        const view = createTemporaryObject(viewComponent, win.contentItem, {path: path, quality: false})
+        tryVerify(() => openRequests(core).length === 1, 2000, "the 512 tier asked")
+        compare(answer(core, path, speedBox(), speedPng()), 1)
+        tryCompare(view, "pictureState", "ready", 5000)
+        verify(view.atFit && view.atFull, "fit is full")
+        const others = item => LilShim.accessibleOf(item).actions.filter(n => n.replace(/\s/g, "") !== "SetFocus")
+        const state = () => [view.centreX, view.centreY, view.zoom]
+        const was = state()
+        // Nothing offers the switch.
+        compare(others(view).sort(), ["Decrease", "Increase"], "no press action")
+        verify(view.Accessible.description.indexOf("Return") < 0, "no Return: " + view.Accessible.description)
+        verify(view.Accessible.description.indexOf("double click") < 0, "no double click")
+        verify(view.Accessible.description.indexOf("Plus and minus") >= 0, "the zoom keys stay")
+        compare(view.Accessible.name, "t1.png, fit")
+        // And nothing switches.
+        view.forceActiveFocus()
+        keyClick(Qt.Key_Return)
+        compare(state(), was, "Return")
+        mouseDoubleClickSequence(view, 400, 300)
+        wait(50)
+        compare(state(), was, "a double click")
+        view.Accessible.pressAction()
+        compare(state(), was, "the press action")
+        // After one +, the switch works again.
+        view.forceActiveFocus()
+        keyClick(Qt.Key_Plus)
+        near(view.zoom, 1.25, 1e-6, "+ zooms")
+        compare(others(view).sort(), ["Decrease", "Increase", "Press"])
+        verify(view.Accessible.description.indexOf("Return") >= 0)
+        keyClick(Qt.Key_Return)
+        verify(view.atFit && view.atFull, "Return switches to full, here fit")
+        keyClick(Qt.Key_Plus)
+        view.Accessible.pressAction()
+        verify(view.atFull, "the press action switches")
     }
 }
