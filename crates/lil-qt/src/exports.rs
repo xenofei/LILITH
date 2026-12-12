@@ -429,6 +429,10 @@ fn hashed_entry(dest: &Path, sha256: &str) -> Option<Stamp> {
     }
     let mut file = open_checked(dest).ok()?;
     let meta = file.metadata().ok()?;
+    // A read-only entry is never handed out, also when it couldn't be removed.
+    if meta.permissions().readonly() {
+        return None;
+    }
     let stamp = (meta.len(), meta.modified().ok()?);
     let (hash, _) = hash_through(&mut file, |_| Ok(())).ok()?;
     (hash == sha256).then_some(stamp)
@@ -546,8 +550,9 @@ fn closing() -> bool {
 /// [`check_source`]'s), judged by its own attributes, following nothing: the first name surrogate
 /// (a junction, a symbolic link, a mount point; or a tag that can't be read) is `Changed`, and
 /// nothing at or below it is opened, listed or canonicalised. A folder with a cloud-files tag is
-/// an ordinary folder; a part that isn't there is left to the later checks. The workspace root and
-/// everything above it aren't judged: the owner chose them.
+/// an ordinary folder; a part that isn't there is left to the later checks, and one whose
+/// attributes can't be read for another reason is `Changed`. The workspace root and everything
+/// above it aren't judged: the owner chose them.
 fn inside_workspace(src: &Path, workspace: &Path) -> Result<(), WhyNot> {
     const REPARSE_POINT: u32 = 0x400;
     let Some(folders) = src.parent().and_then(|p| p.strip_prefix(workspace).ok()) else {
@@ -556,8 +561,11 @@ fn inside_workspace(src: &Path, workspace: &Path) -> Result<(), WhyNot> {
     let mut folder = workspace.to_path_buf();
     for part in folders {
         folder.push(part);
-        let Ok(attributes) = lil_platform::fs::attributes(&folder) else {
-            return Ok(());
+        let attributes = match lil_platform::fs::attributes(&folder) {
+            Ok(attributes) => attributes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            // Not readable, so not known to be no link: refused, not passed on to be followed.
+            Err(_) => return Err(WhyNot::Changed),
         };
         if attributes & REPARSE_POINT != 0
             && lil_platform::fs::reparse_tag(&folder)
@@ -1784,6 +1792,22 @@ mod tests {
         let again = materialize(&src, ws.path(), exports.path(), &sha, "a.png").unwrap();
         assert!(!readonly(&again));
         assert_eq!(std::fs::read(&again).unwrap(), bytes);
+        // Marked, and held by another program so that it can't be removed or replaced: a failure,
+        // never the read-only entry.
+        lil_platform::fs::set_readonly(&again, true).unwrap();
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            File::options()
+                .read(true)
+                .share_mode(1)
+                .open(&again)
+                .unwrap()
+        };
+        assert!(materialize(&src, ws.path(), exports.path(), &sha, "a.png").is_err());
+        drop(held);
+        let leftovers = std::fs::read_dir(entry.parent().unwrap()).unwrap().count();
+        assert_eq!(leftovers, 1, "no temporary copy is left beside the entry");
+        lil_platform::fs::set_readonly(&again, false).unwrap();
     }
 
     #[test] // spec: APP-070
