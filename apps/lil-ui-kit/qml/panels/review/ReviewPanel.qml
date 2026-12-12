@@ -25,7 +25,8 @@
 //                                  the panel takes the keyboard as with showView. A request whose
 //                                  `ref` isn't an asset of this workspace, or whose `versions` isn't
 //                                  a list of two strings, is ignored with one warning naming no
-//                                  value. The request waits for the asset's read; it is dropped by a
+//                                  value. The same asset and the same two versions again change
+//                                  nothing. The request waits for the asset's read; it is dropped by a
 //                                  workspace change, another asset shown (the selection or
 //                                  showView), the asset gone, or any showView (G, E, C, N too).
 // Versions mode (`versionsMode`) is on while the request names the asset shown: Compare shows the two
@@ -63,8 +64,9 @@
 // (ScopeKeys' `released`); the grid keeps the keyboard and the current take. In Loupe, or with no
 // take, it does nothing. A and Shift+A (notes) are for Task 24. With no asset, a gone asset,
 // no open round or no current take, the take keys send nothing; nor, silently, while the view shown
-// shows no active take (Survey with no cell left, Compare whose active side shows no take); while a
-// sign-off is out they send nothing and the line says so.
+// shows no active take (Survey with no cell left, Compare whose active side shows no take), or one
+// that isn't yet the grid's current take (a key handled before the view settles); while a sign-off
+// is out they send nothing and the line says so.
 //
 // The queue: the marks go out one at a time, in the order pressed; a key pressed while one is out
 // waits behind it; nothing is dropped or sent twice, and each carries its own asset. What waits is
@@ -309,11 +311,16 @@ ScopeKeys {
             console.warn("Review: compareVersions needs an asset of this workspace and two versions, so it is ignored.")
             return
         }
+        // The same asset and the same two versions again: the request stands, so Compare keeps its
+        // active side and the keyboard.
+        const same = !!_versionsAsk && _versionsAsk.key === _assetKey(ref)
+                     && _versionsAsk.versions[0] === list[0] && _versionsAsk.versions[1] === list[1]
         if (_assetKey(ref) !== _assetKey(_assetRef))
             _assetRef = ref
         root.view = "compare"
         // After the asset changed, so its change doesn't drop the request.
-        _versionsAsk = {ref: ref, key: _assetKey(ref), versions: list}
+        if (!same)
+            _versionsAsk = {ref: ref, key: _assetKey(ref), versions: list}
         if (focus)
             _takeKeyboard()
     }
@@ -445,15 +452,22 @@ ScopeKeys {
         return s.project && s.asset_id ? {project: String(s.project), asset_id: String(s.asset_id)} : null
     }
 
-    // A take key acts only on a take the view shows as active: Survey with no cell left, or Compare
-    // whose active side shows no take, has none (the grid's current take is then shown nowhere, or
-    // on the side that isn't active).
+    // A take key acts only on a take the view shows as active, and only while that take is the
+    // Grid's current take: Survey with no cell left, or Compare whose active side shows no take, has
+    // none (the grid's current take is then shown nowhere, or on the side that isn't active); and
+    // between a change of the Grid or the detail and the view's deferred settle the two can differ.
+    // A key then does nothing, silently.
     function _viewShowsActiveTake() {
         if (shownView === "survey")
-            return !!survey && survey.activeIndex >= 0
+            return !!survey && _isCurrent(survey.activeTake)
         if (shownView === "compare")
-            return !!compare && !!compare.activeTake
+            return !!compare && _isCurrent(compare.activeTake)
         return true
+    }
+
+    // `t` ({run_id, take} or null) is the Grid's current take.
+    function _isCurrent(t) {
+        return !!t && t.run_id === grid.currentRunId && t.take === grid.currentTake
     }
 
     // The current take's {project, asset_id, run_id, take}, or null when the take keys send nothing.

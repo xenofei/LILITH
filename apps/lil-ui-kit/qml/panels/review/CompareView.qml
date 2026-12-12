@@ -14,7 +14,8 @@
 // (wrapping) that isn't the other slot's, or none.
 //
 // Of two sealed versions (`versions` [a, b], the panel's versions mode): A shows version a, B version
-// b, each its row's `display_path` in the detail's versions model; "Version 1.2.0" above each.
+// b, each its row's `display_path` in the detail's versions model, of the asset's display media kind
+// (the detail summary's; the rows carry none); "Version 1.2.0" above each.
 // "Read-only" shows in the row, Next version replaces Next take, and the Grid's current take is never
 // touched. A version not in the model: "Version X isn't in this asset."; one with no display file:
 // "No picture is recorded for version X." (a cloud-only file is the ZoomView's icon).
@@ -22,10 +23,12 @@
 // The row: "Side by side" / "Stacked" (the panel's `compareStacked`), "Link zoom" (the panel's
 // `compareLinked`: B follows A, the ZoomView's own `follows`), Swap, Next take (Next version), Fit and
 // 100% (on the active side; linked, the other follows). Next take puts the next take of the order
-// into B, skipping A's and wrapping; plain Right does the same, plain Left goes back. Swap exchanges
-// the two slots' contents; each picture keeps its own view (kept before the swap and set again with
-// setView once the picture is ready; linked, A keeps the one view and B follows it); the active side
-// stays the same side, so its new take becomes the Grid's current take.
+// into B, skipping A's and wrapping; plain Right does the same, plain Left goes back; while it is off
+// it says why ("No other take to show.") as its description and tooltip. Swap exchanges the two
+// slots' contents; each picture keeps its own view (kept before the swap and set again with setView
+// once the picture is ready, unless that slot's take changes first; linked, A keeps the one view and
+// B follows it); the active side stays the same side, so its new take becomes the Grid's current
+// take.
 //
 // For the notes (Task 24): `zoomA`, `zoomB` (objectNames `comparePictureA`, `comparePictureB`),
 // `activeSide` ("a" or "b"), `shownA`, `shownB` ({run_id, take}, {version} or null), `activeTake`.
@@ -65,7 +68,8 @@ FocusScope {
     // Each slot's last place in the takes' order, to find the next take when its own is gone.
     property int _placeA: -1
     property int _placeB: -1
-    // The view each picture keeps across a swap, {cx, cy, z}, until its new picture is ready.
+    // The view each picture keeps across a swap, {cx, cy, z}, until its new picture is ready; dropped
+    // when that slot's take or version changes for any other reason (Next take, a re-read, _reset).
     property var _keepA: null
     property var _keepB: null
 
@@ -77,6 +81,10 @@ FocusScope {
     // take keys act only on this take.
     readonly property var activeTake: versionsMode ? null : activeSide === "b" ? shownB : shownA
     readonly property bool _canStep: { _rev; return versionsMode ? _versionStep(1) !== null : _takeStep(1) !== null }
+    // Why Next take (Next version) is off, or "" while it is on.
+    readonly property string _nextOff: _canStep ? "" : versionsMode ? "No other version to show." : "No other take to show."
+    // Its tooltip, for the tests.
+    readonly property alias nextTip: nextTip
 
     objectName: "compareView"
 
@@ -104,8 +112,10 @@ FocusScope {
             const path = String(m.data(m.index(row, 0), versionRole("display_path")) || "")
             if (path === "")
                 return Object.assign(none, {line: line, words: "No picture is recorded for version " + v + "."})
+            // The versions rows carry no kind: the asset's display file's, for the placeholder and icon.
+            const d = (panel.detail.summary || {}).display
             return {line: line, words: "", path: path, name: Core.shownText(path.substring(path.lastIndexOf("/") + 1), 200),
-                    kind: "image"}
+                    kind: d && d.media_kind ? String(d.media_kind) : "other"}
         }
         if (!s)
             return Object.assign(none, {words: "There is no other take to compare."})
@@ -221,6 +231,7 @@ FocusScope {
         if (!s)
             return
         shownB = s
+        _keepB = null
         _keepPlaces()
         _syncGrid()
     }
@@ -283,6 +294,8 @@ FocusScope {
             return
         const grid = panel.grid
         const list = _order()
+        const wasA = shownA
+        const wasB = shownB
         let replacedActive = false
         if (shownA && _indexIn(list, shownA) < 0) {
             shownA = _nextFrom(list, _placeA, shownB)
@@ -304,6 +317,11 @@ FocusScope {
         }
         if (activeSide === "b" && !shownB)
             activeSide = "a"
+        // A slot whose take changed here drops the view kept for the one before.
+        if (!_same(wasA, shownA))
+            _keepA = null
+        if (!_same(wasB, shownB))
+            _keepB = null
         _keepPlaces()
         const current = {run_id: grid.currentRunId, take: grid.currentTake}
         const active = activeSide === "b" ? shownB : shownA
@@ -398,11 +416,31 @@ FocusScope {
             onClicked: root.swap()
         }
 
-        LButton {
-            objectName: "compareNext"
-            text: root.versionsMode ? "Next version" : "Next take"
-            enabled: root._canStep
-            onClicked: root.next(1)
+        // Off, it says why, as its description and a tooltip (a hover handler outside the button: a
+        // disabled button gets no hover).
+        Item {
+            implicitWidth: nextButton.implicitWidth
+            implicitHeight: nextButton.implicitHeight
+
+            HoverHandler {
+                id: nextHover
+            }
+
+            LButton {
+                id: nextButton
+                objectName: "compareNext"
+                anchors.fill: parent
+                text: root.versionsMode ? "Next version" : "Next take"
+                enabled: root._canStep
+                Accessible.description: root._nextOff
+                onClicked: root.next(1)
+            }
+
+            PlainToolTip {
+                id: nextTip
+                visible: nextHover.hovered && root._nextOff !== ""
+                text: root._nextOff
+            }
         }
 
         LButton {

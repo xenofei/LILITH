@@ -4,11 +4,11 @@
 // filling in; the layouts by count; plain arrows, Home, End and a click moving the active cell,
 // which is the Grid's current take; X (and Shift+X) rejecting the active take with
 // `review_view: "survey"`, the cell leaving on the detail's re-read and not at the key press, the
-// active cell after it; the last cell leaving; a take rejected from outside leaving; sign-off from
-// the bar; the large sizes only, one each, none of 4096 at 1280 x 800, nothing while Survey isn't
-// shown; the accessibility walk. The panel runs in a window of its own at the shell's 1280 x 800,
-// on FakeCore and the core's own shapes (CoreShapes.js), with the real Thumbs answered with PNGs
-// made here.
+// active cell after it; a key before the view settles after a re-read marking nothing; the last
+// cell leaving; a take rejected from outside leaving; sign-off from the bar; the large sizes only,
+// one each, none of 4096 at 1280 x 800, nothing while Survey isn't shown; the accessibility walk.
+// The panel runs in a window of its own at the shell's 1280 x 800, on FakeCore and the core's own
+// shapes (CoreShapes.js), with the real Thumbs answered with PNGs made here.
 import QtQuick
 import QtTest
 import Lilith.Core
@@ -402,6 +402,41 @@ TestCase {
         compare(survey.activeTake, {run_id: r2, take: 3}, "the cell left: the last is active")
         compare(current(panel), [r2, 3])
         compare(survey.list.Accessible.name, "Survey of round 2", "the same round")
+    }
+
+    // A take key handled before Survey settles (both already queued while the GUI thread was busy;
+    // sent here from a handler of the re-read) acts only on the take the view shows as active, which
+    // is the Grid's current take: else it does nothing.
+    function test_a_key_before_the_settle_after_a_reread() { // spec: APP-142, APP-143
+        const core = makeCore()
+        const panel = makePanel(core)
+        const survey = surveyOn(core, panel, "img_dock", rounds("img_dock", 4))
+        keyClick(Qt.Key_Right)
+        compare(survey.activeTake, {run_id: r2, take: 2})
+        // A re-read closes the set's round; P comes in that same pass.
+        let sent = false
+        const onRead = () => {
+            if (sent)
+                return
+            sent = true
+            panel._key("flag.pick")
+        }
+        panel.detail.updated.connect(onRead)
+        try {
+            snapshot(core, "img_dock", detailOf("img_dock", [closedRun(), takesRun(r2, "2026-11-20T09:00:00Z", 4, {}, {}, "rejected"),
+                                                             takesRun(r3, "2026-12-01T09:00:00Z", 2)]))
+            tryVerify(() => sent, 2000)
+        } finally {
+            panel.detail.updated.disconnect(onRead)
+        }
+        tryVerify(() => survey.list.Accessible.name === "Survey of round 3", 2000, "the set made again")
+        wait(50)
+        compare(markArgs(core).length, 0, "nothing marked: the take then current wasn't in the set shown")
+        // Settled: the same key acts on the take shown as active.
+        const active = survey.activeTake
+        compare(active.run_id, r3)
+        keyClick(Qt.Key_P)
+        compare(markArgs(core).pop(), {project: "p", asset_id: "img_dock", run_id: r3, take: active.take, flag: "pick", review_view: "survey"})
     }
 
     // ---- an empty Survey ----------------------------------------------------------------------

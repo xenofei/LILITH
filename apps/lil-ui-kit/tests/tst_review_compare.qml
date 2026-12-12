@@ -2,14 +2,16 @@
 // P4c-R16, P4c-R37; Appendix J "Review", "Shortcut map", "Thumbnails in the panels"): two pictures
 // in two ZoomViews, side by side or stacked (the switch lasts for the session); linked zoom, unlink
 // and link again, and a follower moving alone while the first picture isn't ready; Swap keeping
-// each picture's view; Next take (and plain Right and Left) skipping the first slot's take and
-// wrapping; the first two takes, and one take only; the active side made the Grid's current take,
-// so the culling keys act on it with `review_view: "compare"`, and Shift+P moving no slot; a slot
-// whose take is gone; the large sizes only, also at Speed; two sealed versions from the Inspector
-// (`compareVersions`): waiting for the read, another asset, dropped by a workspace change, the
-// asset gone or showView; no mark, no sign-off bar, no banner and the Grid's current take untouched
-// on an asset that also has an open round; Next version skipping cloud-only rows and wrapping;
-// the three slot sentences; a hostile request; C leaving versions mode; nothing of Compare while
+// each picture's view, and a kept view going with its picture; Next take (and plain Right and
+// Left) skipping the first slot's take and wrapping, and saying why when it is off; the first two
+// takes, and one take only; the active side made the Grid's current take, so the culling keys act
+// on it with `review_view: "compare"`, Shift+P moving no slot, and a key before the view settles
+// marking nothing else; a slot whose take is gone; the large sizes only, also at Speed; two sealed
+// versions from the Inspector (`compareVersions`): waiting for the read, another asset, dropped by
+// a workspace change, the asset gone or showView, the same request again changing nothing; no
+// mark, no sign-off, no banner and the Grid's current take untouched on an asset that also has an
+// open round; Next version skipping cloud-only rows and wrapping; the asset's own media kind; the
+// three slot sentences; a hostile request; C leaving versions mode; nothing of Compare while
 // the Grid shows; the versions' role numbers; the accessibility walk. The panel runs in a window
 // of its own at the shell's 1280 x 800, on FakeCore and the core's own shapes (CoreShapes.js),
 // with the real Thumbs answered with PNGs made here.
@@ -456,6 +458,29 @@ TestCase {
         near(viewOf(B), v, "and B follows it")
     }
 
+    function test_a_kept_view_goes_with_its_picture() { // spec: APP-141
+        const core = makeCore()
+        const panel = makePanel(core)
+        const cmp = compareOn(core, panel, "img_dock")
+        const B = cmp.zoomB
+        // Unlinked, A zoomed in.
+        mouseClick(find(cmp, "compareLink"))
+        cmp.zoomA.zoomAbout(300, 200, 2)
+        wait(200)
+        // Next take, then Swap within the ZoomView's rest (B's picture waits for it), then Next take
+        // before B's swapped picture is ready: the take Next take brings comes up at fit, not in the
+        // view kept for A's picture.
+        cmp.next(1)
+        cmp.swap()
+        compare(shown(cmp.shownB), [r2, 1])
+        compare(B.pictureState, "pending")
+        cmp.next(1)
+        compare(shown(cmp.shownB), [r2, 2])
+        waitPictures(core, cmp)
+        compare(B.path, takePath("img_dock", r2, "t2.png"))
+        verify(B.atFit, "at fit: " + JSON.stringify(viewOf(B)))
+    }
+
     function test_next_take_wraps() { // spec: APP-141
         const core = makeCore()
         const panel = makePanel(core)
@@ -522,6 +547,10 @@ TestCase {
         verify(words.visible)
         compare(words.text, "There is no other take to compare.")
         verify(!find(cmp, "compareNext").enabled, "Next take is off")
+        compare([find(cmp, "compareNext").Accessible.description, cmp.nextTip.text],
+                ["No other take to show.", "No other take to show."], "and says why")
+        mouseMove(find(cmp, "compareNext"))
+        tryVerify(() => cmp.nextTip.visible, 2000, "the tooltip, under the pointer")
         verify(!find(cmp, "compareSwap").enabled, "Swap is off")
         cmp.next(1)
         compare(cmp.shownB, null)
@@ -701,6 +730,77 @@ TestCase {
         }
     }
 
+    // A take key handled before Compare settles (both already queued while the GUI thread was busy;
+    // sent here from a handler of the change) acts only on the take the view shows as active, which
+    // is the Grid's current take: else it does nothing.
+    function test_a_key_before_the_settle_after_shift_p() { // spec: APP-141, APP-143
+        const core = makeCore()
+        const panel = makePanel(core)
+        const cmp = compareOn(core, panel, "img_dock")
+        cmp.next(1)
+        compare(shown(cmp.shownB), [r2, 3])
+        tryVerify(() => cmp.zoomA.activeFocus)
+        // Shift+P picks A's take and moves the Grid on, to take 2 (in neither slot); X comes in that
+        // same pass.
+        let sent = false
+        const onMove = () => {
+            if (sent)
+                return
+            sent = true
+            panel._key("flag.reject")
+        }
+        panel.grid.currentTakeChanged.connect(onMove)
+        try {
+            keyClick(Qt.Key_P, Qt.ShiftModifier)
+        } finally {
+            panel.grid.currentTakeChanged.disconnect(onMove)
+        }
+        verify(sent, "X came before the settle")
+        answerMarks(core)
+        tryCompare(panel.grid, "currentTake", 1)
+        wait(50)
+        compare(markArgs(core).map(m => [m.run_id, m.take, m.flag]), [[r2, 1, "pick"]], "the pick for A's take, nothing else")
+        // Settled: the same key acts on the take shown as active.
+        keyClick(Qt.Key_X)
+        compare(markArgs(core).pop(), {project: "p", asset_id: "img_dock", run_id: r2, take: 1, flag: "reject", review_view: "compare"})
+    }
+
+    function test_a_key_before_the_settle_after_a_reread() { // spec: APP-141, APP-143
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        panel.grid.choose(r3, 1, false)
+        keyClick(Qt.Key_C)
+        tryVerify(() => !!panel.compare && panel.compare.zoomA.activeFocus, 2000)
+        const cmp = panel.compare
+        compare(shown(cmp.shownA), [r3, 1])
+        compare(shown(cmp.shownB), [r3, 2])
+        // A re-read closes A's round; P comes in that same pass.
+        let sent = false
+        const onRead = () => {
+            if (sent)
+                return
+            sent = true
+            panel._key("flag.pick")
+        }
+        panel.detail.updated.connect(onRead)
+        try {
+            core.emit("asset:" + ref("img_dock"), "snapshot", JSON.parse(JSON.stringify(
+                detailOf("img_dock", [closedRun(), takesRun(r2, "2026-11-20T09:00:00Z", 4, {3: "pick"}, {3: 4}),
+                                      takesRun(r3, "2026-12-01T09:00:00Z", 2, {}, {}, {}, null, "rejected")]).structured)))
+            tryVerify(() => sent, 2000)
+        } finally {
+            panel.detail.updated.disconnect(onRead)
+        }
+        tryVerify(() => !!cmp.shownA && cmp.shownA.run_id === r2, 2000, "A moved to a take still there")
+        wait(50)
+        compare(markArgs(core).length, 0, "nothing marked: the take then current was shown nowhere")
+        // Settled: the same key acts on the take shown as active.
+        compare(shown(cmp.shownA), [r2, 1])
+        keyClick(Qt.Key_P)
+        compare(markArgs(core).pop(), {project: "p", asset_id: "img_dock", run_id: r2, take: 1, flag: "pick", review_view: "compare"})
+    }
+
     function test_a_slot_whose_take_is_gone() { // spec: APP-141
         const core = makeCore()
         const panel = makePanel(core)
@@ -742,6 +842,8 @@ TestCase {
                "both pictures at a large size: " + JSON.stringify(large))
         // Versions mode alike.
         panel.compareVersions({ref: ref("img_dock"), versions: ["1.0.0", "1.0.0"]}, false)
+        tryVerify(() => thumbAsks(core).some(a => a.large_px && a.items.some(i => i.path === versionPath("img_dock", "1.0.0", "a.png"))),
+                  2000, "the version's picture asked at a large size")
         wait(300)
         verify(!thumbAsks(core).some(a => a.tier === 512), "no 512-tier request in versions mode")
     }
@@ -789,6 +891,11 @@ TestCase {
         compare(markArgs(core).length, 0, "nothing marked")
         compare(current(panel), before, "the Grid's current take untouched")
         compare(panel.message.text, "", "and nothing said")
+        // Nor do the bar's sign-off and the banner's Override, reached from their own signals.
+        panel.bar.signOff(r3, [1], "minor", [])
+        panel.banner.overrideRequested(r3, 1, "1.1.0")
+        wait(50)
+        compare(callsOf(core, "asset.signoff").length, 0, "no sign-off in versions mode")
         // 6 to 9 and B act on the asset, as everywhere.
         keyClick(Qt.Key_6)
         answerMarks(core)
@@ -846,6 +953,7 @@ TestCase {
         compare(callsOf(core, "asset.get").length, gets, "the same asset")
         compare(panel.compare.lineA, "Version 1.1.0")
         // Dropped by a workspace change.
+        // Not pinned: the shown asset's change drops it first, so the panel's own drop goes unseen.
         panel.compareVersions({ref: ref("img_two"), versions: ["1.0.0", "1.1.0"]}, false)
         verify(panel.versionsMode)
         core.applyState({connection: "connecting"})
@@ -881,6 +989,31 @@ TestCase {
         verify(!panel.versionsMode, "dropped when the asset is gone")
     }
 
+    function test_the_same_compare_versions_again_changes_nothing() { // spec: APP-113, APP-141
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", sealedAndOpen("img_dock"))
+        panel.compareVersions({ref: ref("img_dock"), versions: ["1.1.0", "1.0.0"]}, true)
+        tryVerify(() => !!panel.compare && panel.compare.zoomA.activeFocus, 2000)
+        const cmp = panel.compare
+        mouseClick(cmp.zoomB)
+        compare(cmp.activeSide, "b")
+        verify(cmp.zoomB.activeFocus)
+        // The same asset (also under a ref with a version) and the same two versions: B stays active
+        // and keeps the keyboard.
+        for (const [r, focus] of [[ref("img_dock"), true], [ref("img_dock"), false], [ref("img_dock") + "@1.1.0", true]]) {
+            panel.compareVersions({ref: r, versions: ["1.1.0", "1.0.0"]}, focus)
+            compare(cmp.activeSide, "b", r + ", focus " + focus)
+            verify(cmp.zoomB.activeFocus, "the keyboard stays: " + r + ", focus " + focus)
+        }
+        verify(panel.compare === cmp, "the same Compare")
+        // Another pair starts anew, A active.
+        panel.compareVersions({ref: ref("img_dock"), versions: ["1.0.0", "1.1.0"]}, true)
+        compare(shown(cmp.shownA), ["1.0.0"])
+        compare(cmp.activeSide, "a")
+        verify(cmp.zoomA.activeFocus)
+    }
+
     // Model (newest first): 1.1.0, 1.0.5 (cloud-only), 1.0.0, 0.9.0 (legacy, no picture).
     function fourVersions(id) {
         return sealedAndOpen(id, [Shapes.legacyVersion("p", id, "0.9.0"),
@@ -898,6 +1031,7 @@ TestCase {
         const cmp = panel.compare
         const next = find(cmp, "compareNext")
         verify(next.enabled)
+        compare(next.Accessible.description, "", "no reason while it is on")
         mouseClick(next)
         compare(shown(cmp.shownB), ["0.9.0"])
         mouseClick(next)
@@ -914,6 +1048,8 @@ TestCase {
         panel.compareVersions({ref: ref("img_two"), versions: ["1.1.0", "1.0.0"]}, false)
         tryVerify(() => !!panel.compare)
         verify(!find(panel.compare, "compareNext").enabled, "off: no other version")
+        compare([find(panel.compare, "compareNext").Accessible.description, panel.compare.nextTip.text],
+                ["No other version to show.", "No other version to show."], "and says why")
     }
 
     function test_the_three_slot_texts() { // spec: APP-141, APP-113, ARCH-060
@@ -950,6 +1086,32 @@ TestCase {
         verify(w.text.length < 80, "cut: " + w.text.length)
         compare(find(panel.compare, "compareLineB").textFormat, Text.PlainText)
         verify(panel.compare.lineB.indexOf("\u202E") < 0)
+    }
+
+    // The core's own asset with sounds in place of pictures (a.wav, b.wav), sealed, no open round.
+    function sealedSounds(id) {
+        const all = JSON.parse(JSON.stringify(Shapes.assetGetResult("p", id)).replace(/\.png"/g, ".wav\""))
+        all.display.media_kind = "audio"
+        return Shapes.tool(Object.assign(all, {candidate_runs: all.candidate_runs.slice(0, 2), runs_waiting: 0}))
+    }
+
+    function test_versions_show_the_assets_kind() { // spec: APP-141, APP-113, P4c-R37
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "snd_bell", sealedSounds("snd_bell"))
+        panel.compareVersions({ref: ref("snd_bell"), versions: ["1.1.0", "1.0.0"]}, false)
+        tryVerify(() => !!panel.compare, 2000)
+        const cmp = panel.compare
+        compare([cmp.zoomA.path, cmp.zoomB.path], [versionPath("snd_bell", "1.1.0", "b.wav"), versionPath("snd_bell", "1.0.0", "a.wav")])
+        compare([cmp.zoomA.mediaKind, cmp.zoomB.mediaKind], ["audio", "audio"], "the asset's kind, for the placeholder")
+        // The service answers the icon: the kind's own.
+        tryVerify(() => {
+            for (const c of open(core, "app/thumbs.request"))
+                core.respond(c.id, {status: "ok", thumbs: (c.args.items || []).map(i => ({path: i.path, sha256: sha, media_kind: "audio",
+                                                                                         renderer: "icon@1", state: "icon", px: c.args.large_px}))})
+            return cmp.zoomA.pictureState === "icon" && cmp.zoomB.pictureState === "icon"
+        }, 5000, "both show the icon")
+        compare(find(cmp.zoomA, "zoomNoPreview").children[0].kind, "audio")
     }
 
     function test_a_hostile_request_is_ignored() { // spec: APP-113, ARCH-060
