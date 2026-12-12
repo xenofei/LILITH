@@ -22,16 +22,24 @@
 //     or the method's result itself); a failure's words are `on.words[code]`, else the connection
 //     sentence for `core.unreachable`, else the core's message as shown; `on.failed(error, words)`
 //     may say them itself (true) instead of the line, in the warning colour;
-//   - for another asset (the shown one changed meanwhile): a success says nothing; a failure is
-//     said with the asset's id ("img_dock: <words>") on the actions line while the area is shown
-//     (in asset mode, under every tab), else in the panel's `editError`.
-// The line is cleared when the asset shown changes. Nothing is queued or sent later.
+//   - for another asset (the shown one changed meanwhile), or for the asset shown while it is gone:
+//     a success says nothing; a failure is said with the asset's id ("img_dock: <words>") on the
+//     actions line while the area is shown (in asset mode, under every tab), else in the panel's
+//     `editError` (for a gone asset, on the Info tab).
+// The line is cleared when the asset shown changes and when it goes. Nothing is queued or sent
+// later.
 //
-// The keyboard (APP-156): a control of the asset view that had the keyboard when it was turned
-// off or hidden (a button while its call is out, a button a re-read takes away, the area when the
-// asset goes) gets it back once the answer or the re-read is in, when it is still shown and on;
-// else the next control that is on: of this area (`buttons`), or the tab's (its `focusAfter`);
-// else the tab row. A keyboard the user moved elsewhere meanwhile is left where it is.
+// The keyboard (APP-156), by a snapshot, with nothing on the window's focus changes: when an
+// action is sent from a control of the asset view that has the keyboard, that control is kept,
+// and, one `Qt.callLater` later, where Qt put the keyboard when the control turned off
+// (`_movedTo`). At the answer the keyboard is given back only if the panel is visible, its window
+// is active and the window's focus item is still `_movedTo`: to the control when it is shown and
+// on, else the next control that is on of this area (`buttons`), or of the tab (its
+// `focusAfter`), else the tab row. In every other case it is left where it is. The snapshot is
+// forgotten at the answer, when the asset shown changes and when the panel hides. A re-read that
+// takes away or turns off the control with the keyboard (`keepFocus`, this area's and the
+// Versions tab's) gives it on by the same order and the same conditions, decided as the re-read
+// is applied (the focus item is then the one Qt has just put it on).
 //
 // It reads `detail.summary` when the detail's `updated()` comes, and nothing else: no timer and no
 // subscription of its own.
@@ -74,12 +82,12 @@ Column {
     property bool _warning: false
     property var _summary: ({})
     property string _summaryKey
-    // The control of the asset view that last had the keyboard (see the header), or null.
-    property Item _lastFocus: null
-    // Whether it showed the focus ring (the keyboard put it there).
-    property bool _lastVisual: false
-    // Where the keyboard was sent when that control turned off or went (Qt moves it on), or null.
+    // The snapshot (see the header): the control the call out was sent from, whether it showed the
+    // focus ring, and where Qt put the keyboard after the send (null too when it put it nowhere).
+    property Item _sender: null
+    property bool _ring: false
     property Item _movedTo: null
+    property int _sends: 0
 
     // This area's buttons, top to bottom.
     readonly property var buttons: [repairButton, trustButton, deprecateButton, trashButton]
@@ -104,16 +112,28 @@ Column {
             return false
         const key = panel.keyOf(panel.assetRef)
         const params = Object.assign({project: n.project, asset_id: n.asset_id}, args || {})
-        const here = () => panel.keyOf(panel.assetRef) === key
+        // The asset still shown, with the area (it isn't while the asset is gone).
+        const here = () => panel.keyOf(panel.assetRef) === key && area.visible
+        const w = area.Window.window
+        const f = w ? w.activeFocusItem : null
+        _sender = _isControl(f) ? f : null
+        _ring = !!_sender && f.visualFocus === true
+        _movedTo = null
+        const send = ++_sends
         _busy = true
         _waiting = false
         say("", false)
+        if (_sender)
+            Qt.callLater(() => {
+                if (_sends === send)
+                    _movedTo = w.activeFocusItem
+            })
         const ok = result => {
             _busy = false
             _waiting = false
             if (here())
                 say(h.ok ? h.ok(result) : "", false)
-            restoreFocus()
+            _giveBack()
         }
         const failed = error => {
             _busy = false
@@ -130,7 +150,7 @@ Column {
             } else if (!(h.failed && h.failed(e, words))) {
                 say(words, true)
             }
-            restoreFocus()
+            _giveBack()
         }
         if (name.indexOf("app/") === 0) {
             CoreCall.appCall(panel.core, name, params, {
@@ -189,28 +209,52 @@ Column {
         return true
     }
 
-    // A control of the asset view, as `_lastFocus` keeps it.
+    // A control of the asset view.
     function _isControl(item) {
         return !!item && !!panel.assetView && _holds(panel.assetView, item) && item !== panel.assetView
                && (item.activeFocusOnTab === true || typeof item.focusPolicy === "number")
     }
 
-    // The keyboard back where it was, or to the next control that is on (see the header).
-    function restoreFocus() {
+    // The panel is visible and its window active: the keyboard may be given.
+    function _mayGive() {
         const w = area.Window.window
-        const last = _lastFocus
-        if (!w || !last || panel.mode !== "asset")
-            return
-        const now = w.activeFocusItem
-        if (now === last && _usable(last)) {
-            _movedTo = null
-            return
-        }
-        // Moved elsewhere by the user: left there.
-        if (now && now !== w.contentItem && now !== last && now !== _movedTo && !_holds(now, last))
-            return
+        return !!w && panel.visible && w.active
+    }
+
+    function _forget() {
+        _sender = null
+        _ring = false
         _movedTo = null
-        const reason = _lastVisual ? Qt.TabFocusReason : Qt.OtherFocusReason
+        ++_sends
+    }
+
+    // At an answer: the keyboard back to the sending control or on (see the header), only if it is
+    // still where Qt put it after the send.
+    function _giveBack() {
+        const sender = _sender
+        const moved = _movedTo
+        const ring = _ring
+        _forget()
+        if (sender && _mayGive() && area.Window.window.activeFocusItem === moved)
+            _giveTo(sender, ring)
+    }
+
+    // Runs `change` (a re-read applied); when it takes away or turns off the control of the asset
+    // view that had the keyboard, the keyboard goes on from it (see the header). Qt has moved it
+    // by the time `change` returns, so the focus item is the one Qt put it on.
+    function keepFocus(change) {
+        const w = area.Window.window
+        const f = w ? w.activeFocusItem : null
+        const held = _isControl(f) ? f : null
+        const ring = !!held && held.visualFocus === true
+        change()
+        if (held && !_usable(held) && _mayGive())
+            _giveTo(held, ring)
+    }
+
+    // The keyboard to `last` when it is shown and on, else the next control that is on.
+    function _giveTo(last, ring) {
+        const reason = ring ? Qt.TabFocusReason : Qt.OtherFocusReason
         if (_usable(last)) {
             last.forceActiveFocus(reason)
             return
@@ -288,40 +332,24 @@ Column {
     Connections {
         target: area.panel.detail
         function onUpdated() {
-            area.refresh()
-            // After every handler of the read: the tab's rows are drawn by then.
-            Qt.callLater(area.restoreFocus)
+            area.keepFocus(area.refresh)
         }
-    }
-
-    onVisibleChanged: Qt.callLater(area.restoreFocus)
-
-    Connections {
-        target: area.Window.window
-        function onActiveFocusItemChanged() {
-            const f = area.Window.window.activeFocusItem
-            const last = area._lastFocus
-            // Moved on by Qt from a control that turned off or went: not the user's move.
-            if (last && f !== last && !area._usable(last) && area._movedTo === null) {
-                area._movedTo = f
-                return
-            }
-            if (area._isControl(f)) {
-                area._lastFocus = f
-                area._lastVisual = f.visualFocus === true
-                area._movedTo = null
-            } else if (!f || (f !== area.Window.window.contentItem && !area._holds(f, area._lastFocus))) {
-                area._lastFocus = null
-                area._movedTo = null
-            }
+        function onGoneChanged() {
+            if (area.panel.detail.gone)
+                area.say("", false)
         }
     }
 
     Connections {
         target: area.panel
         function onAssetRefChanged() {
+            area._forget()
             area.say("", false)
             area.refresh()
+        }
+        function onVisibleChanged() {
+            if (!area.panel.visible)
+                area._forget()
         }
     }
 

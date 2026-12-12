@@ -27,9 +27,9 @@
 // and the keyboard stays in the panel. Every button here is off while another action is out.
 // Workspace text is plain text, cut and elided.
 //
-// The keyboard after an action (APP-156): the actions area gives it back (InspectorActions); when
-// the control that had it is gone or off, `focusAfter(item)` gives it to the section's next
-// button, else the version list.
+// The keyboard after an action or a re-read (APP-156): the actions area gives it back or on
+// (InspectorActions, its `keepFocus` around this tab's `refresh`); when the control that had it is
+// gone or off, `focusAfter(item)` gives it to the section's next button, else the version list.
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.Core
@@ -333,7 +333,11 @@ Flickable {
     Connections {
         target: tab.panel.detail
         function onUpdated() {
-            tab.refresh()
+            // A button the re-read takes away hands the keyboard on (InspectorActions.keepFocus).
+            if (tab.panel.actions)
+                tab.panel.actions.keepFocus(tab.refresh)
+            else
+                tab.refresh()
         }
     }
 

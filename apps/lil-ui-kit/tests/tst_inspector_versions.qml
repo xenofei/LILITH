@@ -39,10 +39,18 @@ TestCase {
             id: host
             required property var core
             readonly property alias panel: panel
+            readonly property alias outside: outside
             width: 420
             height: 900
             visible: true
             color: Theme.bg
+
+            // A field of the window outside the panel.
+            TextInput {
+                id: outside
+                width: 100
+                height: 20
+            }
 
             InspectorPanel {
                 id: panel
@@ -580,6 +588,149 @@ TestCase {
                                                                                          relabelled: {utc: "y"}}),
                                                            relabelled[1]]}))
         tryVerify(() => tab.list.activeFocus, 2000, "the version list")
+    }
+
+    // The panel shown again after it was hidden: the read it makes then answered.
+    function showPanel(host) {
+        host.panel.visible = true
+        answer(host.core, nextCall(host.core, "asset.get"), Shapes.tool(dockResult()))
+        tryVerify(() => host.panel.canWrite && open(host.core, "asset.get").length === 0, 2000, "the read is shown")
+        wait(50)
+    }
+
+    function test_the_keyboard_left_where_the_user_put_it() { // spec: APP-156
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const tab = versionsTab(panel)
+        const deprecate = find(actions(panel), "deprecateButton")
+        const tabRow = find(panel.assetView, "inspectorTabs")
+        // The keyboard on the tab row, the panel hidden, a field outside takes the keyboard, the
+        // panel shown again: it stays in the field.
+        panel.focusTabs()
+        tryVerify(() => isInside(host.activeFocusItem, tabRow), 2000, "on the tab row")
+        panel.visible = false
+        host.outside.forceActiveFocus()
+        keyClick(Qt.Key_E)
+        showPanel(host)
+        verify(host.outside.activeFocus, "the keyboard stays in the field: " + host.activeFocusItem)
+        keyClick(Qt.Key_F)
+        compare(host.outside.text, "ef")
+        // The same with an action out, answered once the panel is back.
+        host.outside.text = ""
+        deprecate.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        let c = nextCall(core, "asset.deprecate")
+        panel.visible = false
+        host.outside.forceActiveFocus()
+        showPanel(host)
+        verify(host.outside.activeFocus, "in the field with the panel back: " + host.activeFocusItem)
+        answer(core, c, Shapes.deprecated("deprecated"))
+        tryVerify(() => deprecate.enabled, 2000)
+        wait(50)
+        verify(host.outside.activeFocus, "in the field after the answer: " + host.activeFocusItem)
+        // An answer while the panel is hidden, the field taking the keyboard after it or before:
+        // the keyboard stays in the field, the panel shown again or not.
+        deprecate.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        c = nextCall(core, "asset.deprecate")
+        panel.visible = false
+        answer(core, c, Shapes.deprecated("deprecated"))
+        tryVerify(() => deprecate.enabled, 2000)
+        wait(50)
+        host.outside.forceActiveFocus()
+        showPanel(host)
+        verify(host.outside.activeFocus, "in the field: " + host.activeFocusItem)
+        deprecate.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        c = nextCall(core, "asset.deprecate")
+        panel.visible = false
+        host.outside.forceActiveFocus()
+        answer(core, c, Shapes.deprecated("deprecated"))
+        tryVerify(() => deprecate.enabled, 2000)
+        wait(50)
+        verify(host.outside.activeFocus, "the answer while hidden leaves the field: " + host.activeFocusItem)
+        showPanel(host)
+        verify(host.outside.activeFocus, "in the field: " + host.activeFocusItem)
+        keyClick(Qt.Key_G)
+        compare(host.outside.text, "g")
+        // Moved by the user to another control of the Inspector while a call is out: left there.
+        deprecate.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        c = nextCall(core, "asset.deprecate")
+        tab.list.forceActiveFocus(Qt.TabFocusReason)
+        answer(core, c, Shapes.deprecated("deprecated"))
+        tryVerify(() => deprecate.enabled, 2000)
+        wait(50)
+        verify(tab.list.activeFocus, "left on the version list: " + host.activeFocusItem)
+        // The plain case: back on the button.
+        deprecate.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Return)
+        answer(core, nextCall(core, "asset.deprecate"), Shapes.deprecated("deprecated"))
+        tryVerify(() => deprecate.activeFocus, 2000, "back on Deprecate")
+    }
+
+    function test_an_answer_while_the_asset_is_gone() { // spec: APP-145; Review Focus 4
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult())
+        const a = actions(panel)
+        const deprecate = find(a, "deprecateButton")
+        const refusal = Shapes.refusal("status.invalid_transition", "That status change isn't allowed.")
+        const trash = n => {
+            core.emit("asset:" + ref("img_dock"), "event", {kind: "trashed", entry_id: "te_001122334455667" + n})
+            tryVerify(() => panel.detail.gone, 2000, "the asset is gone")
+        }
+        const back = () => {
+            reread(host, "img_dock", dockResult())
+            tryVerify(() => !panel.detail.gone && panel.canWrite && a.visible, 2000, "the asset is back")
+        }
+        // The line is cleared when the asset goes, and doesn't come back with it.
+        clickItem(deprecate)
+        answer(core, nextCall(core, "asset.deprecate"), Shapes.deprecated("deprecated"))
+        tryCompare(line(panel), "text", "Deprecated.")
+        trash(1)
+        compare(line(panel).text, "", "cleared when the asset goes")
+        back()
+        compare(line(panel).text, "", "no old line with the asset back")
+        // A failure that comes while the asset is gone: the panel's line, the asset named; it is
+        // read on the Info tab.
+        const tab = versionsTab(panel)
+        clickItem(deprecate)
+        const c = nextCall(core, "asset.deprecate")
+        trash(2)
+        answer(core, c, refusal)
+        tryCompare(panel, "editError", "img_dock: That status change isn't allowed.")
+        compare(line(panel).text, "")
+        panel.showTab("info")
+        tryVerify(() => visibleAll(panel.assetView, "editError").length === 1, 2000, "the Info tab's line is shown")
+        compare(visibleAll(panel.assetView, "editError")[0].text, "img_dock: That status change isn't allowed.")
+        // A restore out when the asset goes: the dialog closes, and its failure goes there too.
+        back()
+        panel.editError = ""
+        panel.showTab("versions")
+        tab.setCurrent(1)
+        const dialog = openRestore(tab)
+        clickItem(dialog.restoreButton)
+        const r = nextCall(core, "asset.restore_version")
+        trash(3)
+        tryVerify(() => !dialog.visible, 2000)
+        answer(core, r, Shapes.restoreVersionExists("img_dock", "1.2.0"))
+        tryVerify(() => panel.editError.indexOf("img_dock: Version 1.2.0") === 0, 2000, panel.editError)
+        compare(line(panel).text, "")
+        // A success while the asset is gone says nothing, then or with the asset back.
+        back()
+        panel.editError = ""
+        clickItem(deprecate)
+        const d = nextCall(core, "asset.deprecate")
+        trash(4)
+        answer(core, d, Shapes.deprecated("deprecated"))
+        tryVerify(() => deprecate.enabled || !a.busy, 2000)
+        wait(50)
+        compare(line(panel).text, "")
+        compare(panel.editError, "")
+        back()
+        compare(line(panel).text, "", "nothing with the asset back")
     }
 
     function test_restore_text_says_open_takes_stay_open() { // spec: CORE-177; OD-18
