@@ -4,8 +4,9 @@
 // core's shapes: the panel alone at a side dock's width. The states: the Versions tab with a
 // version restored from another, a legacy and a cloud-only version and two hand edits (one that
 // can be marked as an AI edit), over the actions area with a repair block and the trust block;
-// and the same with the restore dialog open. Each grab must have its window's size and not be one
-// flat colour.
+// and the same with the restore dialog open; and the confirmation card of the asset's trash with its
+// facts (the dependents, the sealed versions, the locked files). Each grab must have its window's
+// size and not be one flat colour.
 import QtQuick
 import QtTest
 import Lilith.Core
@@ -54,6 +55,29 @@ TestCase {
                 anchors.fill: parent
                 core: host.core
                 title: "Inspector"
+            }
+        }
+    }
+
+    // The trash confirmation's card alone, at the same width.
+    Component {
+        id: cardHostComponent
+        Window {
+            id: cardHost
+            required property var core
+            required property var view
+            width: 360
+            height: 520
+            visible: true
+            color: Theme.bg
+
+            ConfirmationCard {
+                x: Theme.spacing
+                y: Theme.spacing
+                width: cardHost.width - 2 * Theme.spacing
+                core: cardHost.core
+                confirmationId: cardHost.view.id
+                view: cardHost.view
             }
         }
     }
@@ -166,6 +190,21 @@ TestCase {
         tryVerify(() => tab.list.count === 4, 2000)
         tab.setCurrent(1)
         save(host, core, "versions")
+    }
+
+    function test_grab_trash_confirmation() { // spec: CORE-157, APP-115; Appendix H "Trash an asset"
+        const core = createTemporaryObject(fakeComponent, tc)
+        const dependents = []
+        for (let i = 0; i < 12; ++i)
+            dependents.push("harbor/scene_quay_" + (i + 1))
+        const view = Shapes.confirmation("cf_00112233aabbccdd", "asset.trash", "2026-12-05T10:00:00Z", {
+            caller_kind: "ui:image", arguments: {project: "harbor", asset_id: "chr_paper_crane"},
+            expires_at: new Date(Date.now() + 9 * 60 * 1000).toISOString(),
+            facts: Shapes.trashFacts(dependents, 14, ["0.1.0", "0.2.0", "1.0.0", "1.1.0"],
+                                     ["projects/harbor/assets/chr_paper_crane/v1.1.0/crane_b.png"], 1)})
+        const host = createTemporaryObject(cardHostComponent, tc, {core: core, view: view})
+        tryVerify(() => host.visible && host.width === 360, 5000)
+        save(host, core, "trash-confirmation")
     }
 
     function test_grab_restore_dialog() { // spec: CORE-177

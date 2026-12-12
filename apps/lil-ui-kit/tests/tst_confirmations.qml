@@ -345,25 +345,63 @@ TestCase {
         const before = TestFiles.networkRequests()
         const markup = '<b>x</b><img src="http://127.0.0.1:9/f.png">'
         const panel = makePanel([Shapes.view({id: "cf_00000000000000b1", tool: "asset.trash",
-                                              facts: {dependents: ["p/a‮b", markup], dependents_total: 2,
-                                                      versions: ["1.0.0\u0007"], locked: ["projects/p/‮z.png"],
+                                              facts: {dependents: ["p/a\u202Eb", markup, "p/c, p/d"], dependents_total: 3,
+                                                      versions: ["1.0.0\u0007"], locked: ["projects/p/\u202Ez.png"],
                                                       locked_total: 1}})])
         const card = panel.cardRepeater.itemAt(0)
         compare(card.factRows.map(f => f.key), ["dependents", "versions", "locked"])
         const dependents = card.factItems.itemAt(0)
         compare(dependents.objectName, "factDependents")
-        compare(dependents.textFormat, Text.PlainText)
-        compare(dependents.text, "‎Used by 2 assets: ⁨p/a⟨U+202E⟩b⁩, ⁨" + markup + "⁩")
-        compare(dependents.Accessible.name, "Used by 2 assets: p/a⟨U+202E⟩b, " + markup)
-        compare(plain(card.factItems.itemAt(1).text), "Sealed versions: ⁨1.0.0⟨U+0007⟩⁩")
-        compare(plain(card.factItems.itemAt(2).text), "Locked files: ⁨projects/p/⟨U+202E⟩z.png⁩")
-        for (let i = 0; i < 3; ++i)
-            verify(card.factItems.itemAt(i).text.indexOf("‮") < 0, "no raw override")
+        compare(dependents.headingItem.text, "\u200EUsed by 3 assets:")
+        compare(dependents.headingItem.textFormat, Text.PlainText)
+        // One value per line, set apart: a value with ", " in it is one value.
+        compare(dependents.valueItems.count, 3)
+        const value = i => dependents.valueItems.itemAt(i)
+        compare(value(0).text, "\u200E\u2068p/a\u27E8U+202E\u27E9b\u2069")
+        compare(value(0).Accessible.name, "p/a\u27E8U+202E\u27E9b")
+        compare(value(1).text, "\u200E\u2068" + markup + "\u2069")
+        compare(value(1).textFormat, Text.PlainText)
+        compare(value(2).Accessible.name, "p/c, p/d")
+        verify(!dependents.moreItem.visible)
+        const versions = card.factItems.itemAt(1)
+        compare(plain(versions.headingItem.text), "Sealed versions:")
+        compare(plain(versions.valueItems.itemAt(0).text), "\u20681.0.0\u27E8U+0007\u27E9\u2069")
+        const locked = card.factItems.itemAt(2)
+        compare(plain(locked.headingItem.text), "This asset holds 1 locked file:")
+        verify(Qt.colorEqual(locked.headingItem.color, Theme.warning), "the locked files warn")
+        compare(plain(locked.valueItems.itemAt(0).text), "\u2068projects/p/\u27E8U+202E\u27E9z.png\u2069")
+        for (let g = 0; g < 3; ++g) {
+            const group = card.factItems.itemAt(g)
+            for (let i = 0; i < group.valueItems.count; ++i)
+                verify(group.valueItems.itemAt(i).text.indexOf("\u202E") < 0, "no raw override")
+        }
         // In the dialog too: the same component.
         openDialog(panel, "cf_00000000000000b1")
         compare(panel.dialog.card.factRows.length, 3)
         wait(200)
         compare(TestFiles.networkRequests(), before, "markup loads nothing")
+    }
+
+    // A long list stays a short card: at most ten values of a list, then how many more.
+    function test_facts_are_capped() { // spec: APP-115; Appendix H "Trash an asset"
+        const many = []
+        for (let i = 0; i < 10000; ++i)
+            many.push("p/asset_" + i)
+        const versions = []
+        for (let i = 0; i < 30; ++i)
+            versions.push("1.0." + i)
+        const panel = makePanel([Shapes.view({id: "cf_00000000000000b5", tool: "asset.trash",
+                                              facts: {dependents: many, dependents_total: 12000, versions: versions}})])
+        const card = panel.cardRepeater.itemAt(0)
+        const dependents = card.factItems.itemAt(0)
+        compare(plain(dependents.headingItem.text), "Used by 12000 assets:")
+        compare(dependents.valueItems.count, 10)
+        compare(plain(dependents.valueItems.itemAt(9).text), "\u2068p/asset_9\u2069")
+        verify(dependents.moreItem.visible)
+        compare(plain(dependents.moreItem.text), "and 11990 more", "from the total the core gives")
+        const shown = card.factItems.itemAt(1)
+        compare(shown.valueItems.count, 10)
+        compare(plain(shown.moreItem.text), "and 20 more", "from the list's length")
     }
 
     function test_no_facts_no_lines() { // spec: APP-115; Appendix H "Trash an asset"
@@ -377,7 +415,9 @@ TestCase {
         compare(keys(0), [], "empty lists: nothing")
         compare(keys(1), [], "no facts: nothing")
         compare(keys(2), ["dependents"], "a missing field: nothing for it")
-        compare(plain(panel.cardRepeater.itemAt(2).factItems.itemAt(0).text), "Used by 1 asset: ⁨p/a⁩")
+        const group = panel.cardRepeater.itemAt(2).factItems.itemAt(0)
+        compare(plain(group.headingItem.text), "Used by 1 asset:")
+        compare(plain(group.valueItems.itemAt(0).text), "\u2068p/a\u2069")
         compare(walk.report(panel), [])
     }
 

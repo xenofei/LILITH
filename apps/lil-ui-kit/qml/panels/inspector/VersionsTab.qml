@@ -23,7 +23,13 @@
 // When the asset goes (trash, moved, unknown) or a later read of it fails, the last rows stay
 // shown: the bridge empties its list for a gone asset, so the rows are copied once, as it starts
 // to (`keptRows`), and shown from there until a read of an asset lands. Nothing then writes or
-// opens. Workspace text is plain text, cut and elided.
+// opens: an open Compare menu or restore dialog closes, as it does when another asset is shown,
+// and the keyboard stays in the panel. Every button here is off while another action is out.
+// Workspace text is plain text, cut and elided.
+//
+// The keyboard after an action (APP-156): the actions area gives it back (InspectorActions); when
+// the control that had it is gone or off, `focusAfter(item)` gives it to the section's next
+// button, else the version list.
 pragma ComponentBehavior: Bound
 import QtQuick
 import Lilith.Core
@@ -214,7 +220,7 @@ Flickable {
     }
 
     function compareWith(other) {
-        if (panel.shell)
+        if (panel.shell && !panel.detail.gone)
             panel.shell.openPanelOn("review", "compareVersions",
                                     {ref: panel.keyOf(panel.assetRef), versions: [_menuFrom, other]}, true)
     }
@@ -222,7 +228,66 @@ Flickable {
     function openRestore() {
         if (!restoreButton.enabled || !_current)
             return
-        restoreDialog.openFor(tab.Window.window.contentItem, _current.version, approved, panel.detail.nextVersions)
+        restoreDialog.openFor(tab.Window.window.contentItem, _current.version)
+    }
+
+    // Closes the menu and the dialog; when one was open, the keyboard stays in the panel.
+    function _closePopups() {
+        const open = compareMenu.visible || restoreDialog.visible
+        compareMenu.close()
+        restoreDialog.close()
+        if (open)
+            Qt.callLater(tab._focusInPanel)
+    }
+
+    function _inside(item, ancestor) {
+        for (let p = item; p; p = p.parent) {
+            if (p === ancestor)
+                return true
+        }
+        return false
+    }
+
+    function _focusInPanel() {
+        const w = tab.Window.window
+        const f = w ? w.activeFocusItem : null
+        if (f && _inside(f, panel) && f.visible && f.enabled)
+            return
+        panel.focusTabs()
+    }
+
+    // The keyboard to the control after `item` (a control of this tab that went or turned off):
+    // the section's next button that is on, else the version list. False when none takes it.
+    function focusAfter(item) {
+        const usable = b => !!b && b.visible && b.enabled
+        const give = b => {
+            b.forceActiveFocus(Qt.TabFocusReason)
+            return true
+        }
+        const n = handEditItems.count
+        let at = -1
+        for (let i = 0; i < n && at < 0; ++i) {
+            const e = handEditItems.itemAt(i)
+            if (e && e.aiButton === item)
+                at = i
+        }
+        if (at >= 0) {
+            for (let i = at + 1; i < n; ++i) {
+                const b = handEditItems.itemAt(i).aiButton
+                if (usable(b))
+                    return give(b)
+            }
+            for (let i = at - 1; i >= 0; --i) {
+                const b = handEditItems.itemAt(i).aiButton
+                if (usable(b))
+                    return give(b)
+            }
+        } else if (item === compareButton || item === restoreButton) {
+            const other = item === compareButton ? restoreButton : compareButton
+            if (usable(other))
+                return give(other)
+        }
+        return list.visible && list.count > 0 ? give(list) : false
     }
 
     // Sends the restore; its answer goes to the dialog it came from while that is still open.
@@ -282,8 +347,15 @@ Flickable {
     Connections {
         target: tab.panel
         function onAssetRefChanged() {
-            compareMenu.close()
-            restoreDialog.close()
+            tab._closePopups()
+        }
+    }
+
+    Connections {
+        target: tab.panel.detail
+        function onGoneChanged() {
+            if (tab.panel.detail.gone)
+                tab._closePopups()
         }
     }
 
@@ -394,6 +466,7 @@ Flickable {
                 width: list.width
                 height: rowColumn.implicitHeight + Theme.spacing / 2
                 Accessible.role: Accessible.ListItem
+                Accessible.selected: isCurrent
                 Accessible.name: [titleText].concat(lines.map(l => l.replace(/\.$/, "")))
                                  .concat(approved ? ["Approved"] : []).join(", ")
 
@@ -481,8 +554,10 @@ Flickable {
                 objectName: "restoreButton"
                 text: "Restore as new version"
                 requiresCore: true
-                enabled: tab.panel.canWrite && !!tab.current && !tab.current.cloud_only
-                Accessible.description: !tab.panel.canWrite ? tab.panel.writeBlock
+                readonly property bool busy: !!tab.panel.actions && tab.panel.actions.busy
+                enabled: tab.panel.canWrite && !busy && !!tab.current && !tab.current.cloud_only
+                Accessible.description: !tab.panel.canWrite || busy
+                                        ? (tab.panel.actions ? tab.panel.actions.blockText : tab.panel.writeBlock)
                                       : enabled ? "Seals a copy of this version as a new version" : versionNote.text
                 onClicked: tab.openRestore()
             }
@@ -511,6 +586,7 @@ Flickable {
         Repeater {
             // By index: a delegate reads its entry from the list, so a re-read that changes an
             // entry in place (a relabel) shows.
+            id: handEditItems
             model: tab.handEdits.length
             delegate: Column {
                 id: entry
@@ -595,6 +671,9 @@ Flickable {
         objectName: "restoreDialog"
         core: tab.panel.core
         busy: !!tab.panel.actions && tab.panel.actions.busy
+        // Followed while it is open: a re-read updates the versions each bump gives.
+        approved: tab.approved
+        nextVersions: tab.panel.detail.nextVersions
         onRestoreRequested: (version, bump) => tab.restore(version, bump)
     }
 }

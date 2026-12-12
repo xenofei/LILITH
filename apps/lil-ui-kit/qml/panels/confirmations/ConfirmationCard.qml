@@ -4,7 +4,10 @@
 // continuation mark and its key stands apart, so a value can't pass for another argument, and a value
 // that isn't all shown says so. No list of files: until a tool declares its paths, the exact arguments
 // are what is true. A tool's own facts (`facts`, the workspace's: asset.trash's dependents, sealed
-// versions and locked files) go under the facts line, each value set apart as the arguments are.
+// versions and locked files) go under the facts line: each list under its heading ("Used by N
+// assets:", "Sealed versions:", "This asset holds N locked files:" in the warning colour, the core's
+// words), at most `factsShown` values, one per line and set apart as the arguments are, then "and N
+// more" (from the core's total where it gives one, else from the list's length).
 // Children go under the facts (the panel's button).
 import QtQuick
 import Lilith.Core
@@ -39,27 +42,32 @@ LCard {
     readonly property alias rowRepeater: rowRepeater
     readonly property alias factItems: factItems
 
-    // The tool's facts as shown: [{key, name, text}], none for an empty or missing list.
+    // The most values of each facts list shown.
+    readonly property int factsShown: 10
+    // The tool's facts as shown: [{key, name, heading, warn, values: [text], more}], none for an
+    // empty or missing list.
     readonly property var factRows: {
         const f = view && view.facts ? view.facts : null
         if (!f)
             return []
         const rows = []
-        const list = (key, name, label, given, total) => {
+        const list = (key, name, heading, warn, given, total) => {
             // A list given to the card as a property comes as a list-like, not an Array.
-            const values = given !== null && typeof given === "object" ? Array.from(given) : []
-            if (values.length === 0)
+            const length = given !== null && typeof given === "object" ? Number(given.length) || 0 : 0
+            if (length === 0)
                 return
-            const n = Number(total) > values.length ? Number(total) : values.length
-            const more = n - values.length
-            rows.push({key: key, name: name,
-                       text: Words.ltr(label(n) + values.map(v => Words.isolate(_shown(v, 200))).join(", ")
-                                       + (more > 0 ? " and " + more + " more" : ""))})
+            const values = []
+            for (let i = 0; i < Math.min(length, factsShown); ++i)
+                values.push(Words.ltr(Words.isolate(_shown(given[i], 200))))
+            const n = Number(total) > length ? Number(total) : length
+            rows.push({key: key, name: name, heading: Words.ltr(heading(n)), warn: warn, values: values,
+                       more: n > values.length ? "and " + (n - values.length) + " more" : ""})
         }
-        list("dependents", "factDependents", n => "Used by " + n + (n === 1 ? " asset: " : " assets: "),
+        list("dependents", "factDependents", n => "Used by " + n + (n === 1 ? " asset:" : " assets:"), false,
              f.dependents, f.dependents_total)
-        list("versions", "factVersions", () => "Sealed versions: ", f.versions, 0)
-        list("locked", "factLocked", () => "Locked files: ", f.locked, f.locked_total)
+        list("versions", "factVersions", () => "Sealed versions:", false, f.versions, 0)
+        list("locked", "factLocked", n => "This asset holds " + n + (n === 1 ? " locked file:" : " locked files:"), true,
+             f.locked, f.locked_total)
         return rows
     }
 
@@ -104,17 +112,56 @@ LCard {
         Repeater {
             id: factItems
             model: root.factRows
-            delegate: Text {
+            delegate: Column {
+                id: group
                 required property var modelData
+                readonly property alias headingItem: heading
+                readonly property alias valueItems: values
+                readonly property alias moreItem: more
                 objectName: modelData.name
                 width: facts.width
-                text: modelData.text
-                textFormat: Text.PlainText
-                color: Theme.text
-                font.pixelSize: Theme.fontSize
-                wrapMode: Text.WrapAnywhere
-                Accessible.role: Accessible.StaticText
-                Accessible.name: Words.spoken(text)
+
+                Text {
+                    id: heading
+                    width: group.width
+                    text: group.modelData.heading
+                    textFormat: Text.PlainText
+                    color: group.modelData.warn ? Theme.warning : Theme.text
+                    font.pixelSize: Theme.fontSize
+                    wrapMode: Text.Wrap
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: Words.spoken(text)
+                }
+
+                Repeater {
+                    id: values
+                    model: group.modelData.values
+                    delegate: Text {
+                        required property string modelData
+                        x: Theme.spacing
+                        width: group.width - x
+                        text: modelData
+                        textFormat: Text.PlainText
+                        color: Theme.text
+                        font.pixelSize: Theme.fontSize
+                        wrapMode: Text.WrapAnywhere
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: Words.spoken(text)
+                    }
+                }
+
+                Text {
+                    id: more
+                    x: Theme.spacing
+                    width: group.width - x
+                    visible: text !== ""
+                    text: group.modelData.more
+                    textFormat: Text.PlainText
+                    color: Theme.textMuted
+                    font.pixelSize: Theme.fontSize
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                }
             }
         }
 

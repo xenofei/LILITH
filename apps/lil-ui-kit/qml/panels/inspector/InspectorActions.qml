@@ -22,9 +22,16 @@
 //     or the method's result itself); a failure's words are `on.words[code]`, else the connection
 //     sentence for `core.unreachable`, else the core's message as shown; `on.failed(error, words)`
 //     may say them itself (true) instead of the line, in the warning colour;
-//   - for another asset (the shown one changed meanwhile): a success says nothing; a failure goes
-//     to the panel's `editError` with the asset's id.
+//   - for another asset (the shown one changed meanwhile): a success says nothing; a failure is
+//     said with the asset's id ("img_dock: <words>") on the actions line while the area is shown
+//     (in asset mode, under every tab), else in the panel's `editError`.
 // The line is cleared when the asset shown changes. Nothing is queued or sent later.
+//
+// The keyboard (APP-156): a control of the asset view that had the keyboard when it was turned
+// off or hidden (a button while its call is out, a button a re-read takes away, the area when the
+// asset goes) gets it back once the answer or the re-read is in, when it is still shown and on;
+// else the next control that is on: of this area (`buttons`), or the tab's (its `focusAfter`);
+// else the tab row. A keyboard the user moved elsewhere meanwhile is left where it is.
 //
 // It reads `detail.summary` when the detail's `updated()` comes, and nothing else: no timer and no
 // subscription of its own.
@@ -51,7 +58,8 @@ Column {
     // The untrusted files, in the record's order.
     readonly property var untrusted: {
         const t = _summary.trust && typeof _summary.trust === "object" ? _summary.trust : {}
-        return Object.keys(t).filter(p => t[p] && t[p].state === "untrusted")
+        // As the core reads them: any record that isn't trusted (a malformed one included).
+        return Object.keys(t).filter(p => !t[p] || t[p].state !== "trusted")
     }
     readonly property bool deprecated: _summary.status === "deprecated"
     // Why the buttons are off, in words, or "" when they are on.
@@ -66,6 +74,15 @@ Column {
     property bool _warning: false
     property var _summary: ({})
     property string _summaryKey
+    // The control of the asset view that last had the keyboard (see the header), or null.
+    property Item _lastFocus: null
+    // Whether it showed the focus ring (the keyboard put it there).
+    property bool _lastVisual: false
+    // Where the keyboard was sent when that control turned off or went (Qt moves it on), or null.
+    property Item _movedTo: null
+
+    // This area's buttons, top to bottom.
+    readonly property var buttons: [repairButton, trustButton, deprecateButton, trashButton]
 
     objectName: "inspectorActionsArea"
     visible: panel.mode === "asset" && !panel.detail.gone
@@ -96,6 +113,7 @@ Column {
             _waiting = false
             if (here())
                 say(h.ok ? h.ok(result) : "", false)
+            restoreFocus()
         }
         const failed = error => {
             _busy = false
@@ -104,12 +122,15 @@ Column {
             const words = (h.words && h.words[e.code]) || (e.code === "core.unreachable" ? unreachableText
                           : panel.shownText(e.message || e.code || "", 300))
             if (!here()) {
-                panel.editError = panel.shownText(n.asset_id, 100) + ": " + words
-                return
+                const said = panel.shownText(n.asset_id, 100) + ": " + words
+                if (panel.mode === "asset" && area.visible)
+                    say(said, true)
+                else
+                    panel.editError = said
+            } else if (!(h.failed && h.failed(e, words))) {
+                say(words, true)
             }
-            if (h.failed && h.failed(e, words))
-                return
-            say(words, true)
+            restoreFocus()
         }
         if (name.indexOf("app/") === 0) {
             CoreCall.appCall(panel.core, name, params, {
@@ -148,6 +169,69 @@ Column {
             _summary = ({})
             _summaryKey = ""
         }
+    }
+
+    function _holds(container, item) {
+        for (let p = item; p; p = p.parent) {
+            if (p === container)
+                return true
+        }
+        return false
+    }
+
+    function _usable(item) {
+        if (!item || !item.visible || !item.enabled)
+            return false
+        for (let p = item.parent; p; p = p.parent) {
+            if (!p.visible)
+                return false
+        }
+        return true
+    }
+
+    // A control of the asset view, as `_lastFocus` keeps it.
+    function _isControl(item) {
+        return !!item && !!panel.assetView && _holds(panel.assetView, item) && item !== panel.assetView
+               && (item.activeFocusOnTab === true || typeof item.focusPolicy === "number")
+    }
+
+    // The keyboard back where it was, or to the next control that is on (see the header).
+    function restoreFocus() {
+        const w = area.Window.window
+        const last = _lastFocus
+        if (!w || !last || panel.mode !== "asset")
+            return
+        const now = w.activeFocusItem
+        if (now === last && _usable(last)) {
+            _movedTo = null
+            return
+        }
+        // Moved elsewhere by the user: left there.
+        if (now && now !== w.contentItem && now !== last && now !== _movedTo && !_holds(now, last))
+            return
+        _movedTo = null
+        const reason = _lastVisual ? Qt.TabFocusReason : Qt.OtherFocusReason
+        if (_usable(last)) {
+            last.forceActiveFocus(reason)
+            return
+        }
+        const at = buttons.indexOf(last)
+        if (at >= 0 && area.visible) {
+            const order = buttons.slice(at + 1).concat(buttons.slice(0, at).reverse())
+            const next = order.find(b => _usable(b))
+            if (next) {
+                next.forceActiveFocus(reason)
+                return
+            }
+        }
+        for (let p = last.parent; p; p = p.parent) {
+            if (typeof p.focusAfter === "function") {
+                if (p.focusAfter(last))
+                    return
+                break
+            }
+        }
+        panel.focusTabs()
     }
 
     // The repair block's words.
@@ -205,6 +289,31 @@ Column {
         target: area.panel.detail
         function onUpdated() {
             area.refresh()
+            // After every handler of the read: the tab's rows are drawn by then.
+            Qt.callLater(area.restoreFocus)
+        }
+    }
+
+    onVisibleChanged: Qt.callLater(area.restoreFocus)
+
+    Connections {
+        target: area.Window.window
+        function onActiveFocusItemChanged() {
+            const f = area.Window.window.activeFocusItem
+            const last = area._lastFocus
+            // Moved on by Qt from a control that turned off or went: not the user's move.
+            if (last && f !== last && !area._usable(last) && area._movedTo === null) {
+                area._movedTo = f
+                return
+            }
+            if (area._isControl(f)) {
+                area._lastFocus = f
+                area._lastVisual = f.visualFocus === true
+                area._movedTo = null
+            } else if (!f || (f !== area.Window.window.contentItem && !area._holds(f, area._lastFocus))) {
+                area._lastFocus = null
+                area._movedTo = null
+            }
         }
     }
 
@@ -247,6 +356,7 @@ Column {
         }
 
         Action {
+            id: repairButton
             objectName: "repairButton"
             visible: !!area.repair && ["moved", "copy", "duplicate_uuid"].indexOf(area.repair.kind) >= 0
             text: area.repair && area.repair.kind === "moved" ? "Accept move" : "Make independent copy"
@@ -289,6 +399,7 @@ Column {
         }
 
         Action {
+            id: trustButton
             objectName: "trustButton"
             text: "Mark as trusted"
             onClicked: area.markTrusted()
@@ -300,12 +411,14 @@ Column {
         spacing: Theme.spacing / 2
 
         Action {
+            id: deprecateButton
             objectName: "deprecateButton"
             text: area.deprecated ? "Undo deprecate" : "Deprecate"
             onClicked: area.toggleDeprecated()
         }
 
         Action {
+            id: trashButton
             objectName: "trashButton"
             text: "Move to trash"
             onClicked: area.trash()

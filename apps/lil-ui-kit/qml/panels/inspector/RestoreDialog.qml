@@ -7,8 +7,9 @@
 // closes it on success. Escape and "Cancel" close it, and the keyboard goes back to the item that
 // had it when it opened.
 //
-// `openFor(parentItem, version, approved, nextVersions)` opens it, put in `parentItem` (the
-// window's content item) and centred there; `serial` rises at each open, so an answer to a call
+// `openFor(parentItem, version)` opens it, put in `parentItem` (the window's content item) and
+// centred there; `approved` and `nextVersions` are bound by the tab, so the preview follows a
+// re-read while it is open (the chosen bump stays chosen); `serial` rises at each open, so an answer to a call
 // sent from an earlier open can be told apart. Its controls are in a popup: `core` is where their
 // `requiresCore` finds the core (CoreGate.js).
 import QtQuick
@@ -45,11 +46,9 @@ T.Popup {
     // The item that had the focus when it opened (PopupFocus.js).
     property var _focus: null
 
-    function openFor(parentItem, version, approved, nextVersions) {
+    function openFor(parentItem, version) {
         parent = parentItem
         dialog.version = version
-        dialog.approved = approved || ""
-        dialog.nextVersions = nextVersions
         bump = "minor"
         error = ""
         _serial += 1
