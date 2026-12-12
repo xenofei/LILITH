@@ -360,6 +360,27 @@ TestCase {
         mouseClick(button)
         tryVerify(() => open(core, "asset.signoff").length === 1, 2000)
         compare(open(core, "asset.signoff")[0].args.review_view, "loupe")
+
+        // Override from the banner while Loupe shows: an automatic pick sealed 1.1.0 from round 2's
+        // take 2; round 3 is open.
+        const core2 = makeCore()
+        const panel2 = makePanel(core2)
+        const r2files = ["t1.png", "t2.png", "t3.png"].map((n, i) => Shapes.runFile(r2, n, {take: i + 1, primary: true}))
+        const sealedRun = Shapes.candidateRun(r2, "selected", "2026-11-20T09:00:00Z", r2files, {
+            selected: ["t2.png"], signed_off: {by: "auto", date: "2026-11-20", version: "1.1.0", takes: [2],
+                                               auto_pick: Shapes.autoPick("t2.png", "lowest_seed", [
+                                                   {file: "t1.png", gates: {size: "pass"}},
+                                                   {file: "t2.png", gates: {size: "pass"}},
+                                                   {file: "t3.png", gates: {size: "pass"}}])}})
+        loupeOn(core2, panel2, "img_dock", detailOf("img_dock", [closedRun(), sealedRun, takesRun(r3, "2026-12-01T09:00:00Z", 2)],
+                                                    {version: "1.1.0", approved_version: "1.1.0"}))
+        verify(panel2.banner.visible, "the banner stays above the Loupe")
+        waitForItemPolished(panel2.banner)
+        const override = find(findAll(panel2.banner, "autoPickRow")[2], "overrideButton")
+        tryVerify(() => override.enabled, 2000)
+        mouseClick(override)
+        tryVerify(() => open(core2, "asset.signoff").length === 1, 2000, "Override sent")
+        compare(open(core2, "asset.signoff")[0].args.review_view, "loupe")
     }
 
     function test_left_right_move_through_the_filmstrip() { // spec: APP-112, APP-163
