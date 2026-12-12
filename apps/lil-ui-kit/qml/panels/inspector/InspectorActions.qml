@@ -6,11 +6,16 @@
 //     for a copy or a shared identity; a manifest that needs repair by hand has no button;
 //   - the trust block, when files are untrusted: how many, the first three, "Mark as trusted"
 //     (`app/asset.trust`, which marks them all);
-//   - one row of buttons: "Deprecate" or "Undo deprecate" (`asset.deprecate`), "Move to trash"
-//     (`asset.trash`, which asks for a confirmation);
+//   - one row of buttons: "Copy" and "Copy reference" (APP-068, APP-069: the approved version's
+//     file, and the asset's ref as text, through CopyOut; they write nothing, so they aren't sent
+//     through `run` and the busy and confirmation states don't turn them off: Copy is on while an
+//     asset with an approved version is held, the core is ready and no copy is out, and says why
+//     when there is no approved version; Copy reference is on while an asset is held), then
+//     "Deprecate" or "Undo deprecate" (`asset.deprecate`), "Move to trash" (`asset.trash`, which
+//     asks for a confirmation);
 //   - the actions line (objectName "actionLine"): what the last action came to, plain text.
-// While the asset is gone it shows nothing (height 0). Every button is off while a write can't be
-// made (`panel.canWrite`, `requiresCore`) or a call is out, and says why.
+// While the asset is gone it shows nothing (height 0). Every button that writes is off while a
+// write can't be made (`panel.canWrite`, `requiresCore`) or a call is out, and says why.
 //
 // `run(name, args, on)` is the one way an Inspector action is sent, the Versions tab's included
 // (through `panel.actions`): the call names the asset shown when it is made, `{project, asset_id}`
@@ -95,8 +100,13 @@ Column {
     property Item _movedTo: null
     property int _sends: 0
 
-    // This area's buttons, top to bottom.
-    readonly property var buttons: [repairButton, trustButton, deprecateButton, trashButton]
+    // This area's buttons: those that write, top to bottom, then the two that copy (last, so the
+    // keyboard leaving a write button goes to the next write button first).
+    readonly property var buttons: [repairButton, trustButton, deprecateButton, trashButton, copyButton,
+                                    copyReferenceButton]
+    readonly property alias copyOut: copyOut
+    // The approved version of the asset read, or "".
+    readonly property string approvedVersion: typeof _summary.approved_version === "string" ? _summary.approved_version : ""
 
     // An asset is held and not gone: what the area shows and where a line goes, seen or not.
     readonly property bool held: panel.mode === "asset" && !panel.detail.gone
@@ -193,7 +203,8 @@ Column {
         if (d.loaded && !d.gone && d.error === undefined) {
             // A copy of what is used: the summary's values read through to the detail's current one.
             const s = d.summary && typeof d.summary === "object" ? d.summary : {}
-            _summary = JSON.parse(JSON.stringify({status: s.status, repair: s.repair, trust: s.trust}))
+            _summary = JSON.parse(JSON.stringify({status: s.status, repair: s.repair, trust: s.trust, type: s.type,
+                                                  approved_version: s.approved_version, display: s.display}))
             _summaryKey = key
         } else if (_summaryKey !== key) {
             _summary = ({})
@@ -337,6 +348,33 @@ Column {
                                         "confirm.expired": "The confirmation ran out: nothing was moved."}})
     }
 
+    // What CopyOut copies: the asset shown, its approved version.
+    function _copyItem() {
+        const n = panel.nameOf(panel.assetRef)
+        if (!n)
+            return null
+        const display = _summary.display && typeof _summary.display === "object" ? _summary.display : {}
+        return {ref: panel.assetRef, project: n.project, asset_id: n.asset_id, type: String(_summary.type || ""),
+                version: approvedVersion, thumb: typeof display.path === "string" ? display.path : ""}
+    }
+
+    function copy() {
+        const it = _copyItem()
+        if (it)
+            keepFocus(() => copyOut.copy(it))
+    }
+
+    function copyReference() {
+        if (panel.assetRef !== "")
+            copyOut.copyReference([panel.assetRef])
+    }
+
+    CopyOut {
+        id: copyOut
+        core: area.panel.core
+        onSaid: (words, warning) => area.say(words, warning)
+    }
+
     Component.onCompleted: refresh()
 
     Connections {
@@ -448,6 +486,24 @@ Column {
     Flow {
         width: area.width
         spacing: Theme.spacing / 2
+
+        LButton {
+            id: copyButton
+            objectName: "copyButton"
+            text: "Copy"
+            requiresCore: true
+            enabled: area.held && area.approvedVersion !== "" && !copyOut.busy
+            Accessible.description: area.approvedVersion === "" ? Exports.whyNot("unsealed") : ""
+            onClicked: area.copy()
+        }
+
+        LButton {
+            id: copyReferenceButton
+            objectName: "copyReferenceButton"
+            text: "Copy reference"
+            enabled: area.held
+            onClicked: area.copyReference()
+        }
 
         Action {
             id: deprecateButton

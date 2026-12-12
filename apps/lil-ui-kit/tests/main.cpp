@@ -1,6 +1,7 @@
 // The Qt Quick Test runner for apps/lil-ui-kit/tests (QA-068). CTest runs each tst_*.qml in its
 // own process (`-input <file>`), under QT_QPA_PLATFORM=offscreen (the qml and grabs presets).
 #include "lilshim/DockFactory.h"
+#include "lilshim/ExportSink.h"
 #include "lilshim/Fonts.h"
 #include "lilshim/PreviewProvider.h"
 
@@ -271,6 +272,9 @@ public:
     }
 
     Q_INVOKABLE qint64 size(const QString &path) const { return QFileInfo(path).size(); }
+
+    // Copies a file (tst_clipboard's sealed fixture into its workspace); false when it didn't.
+    Q_INVOKABLE bool copy(const QString &from, const QString &to) const { return QFile::copy(from, to); }
 
     // This runner again, on the QML file at `url`, with `LIL_CLOSE_DIR` set to `dir`: its exit code,
     // once the whole process has ended.
@@ -559,6 +563,14 @@ private:
     }
 };
 
+// The export sink, as lil-image sets it (tst_clipboard's lazy file URL).
+QString toExport(const QString &token)
+{
+    const QByteArray utf8 = token.toUtf8();
+    const rust::String path = lil_qt::export_file(rust::Str(utf8.constData(), size_t(utf8.size())));
+    return QString::fromUtf8(path.data(), qsizetype(path.size()));
+}
+
 class Setup : public QObject
 {
     Q_OBJECT
@@ -574,6 +586,7 @@ public slots:
         KDDockWidgets::initFrontend(KDDockWidgets::FrontendType::QtQuick);
         lilshim::DockFactory::install();
         lil_qt::setPreviewSink(&lilshim::putPreviewFrame, &lilshim::dropPreviewFrame);
+        lilshim::setExportSink(&toExport);
         // tst_real_core (crates/lil-qt/tests/qml_real_core.rs starts this runner as lil-image.exe,
         // beside a test channel's lil-core.exe): the Core singleton connects to that channel's core
         // as lil-image's does, before the QML engine makes it. No other test sets this.

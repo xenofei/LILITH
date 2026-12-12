@@ -28,5 +28,6 @@ fn main() {
         .file("src/qt/thumb_client.rs")
         .file("src/qt/asset_list_model.rs")
         .file("src/qt/asset_detail.rs")
+        .file("src/qt/exports_bridge.rs")
         .build();
 }

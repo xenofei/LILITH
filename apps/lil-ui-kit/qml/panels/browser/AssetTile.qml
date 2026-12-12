@@ -155,6 +155,19 @@ Item {
         }
     }
 
+    // A left-button mouse drag past the drag distance drags this tile's asset out (the grid's
+    // tileDragStarted); the tap above gives way to it.
+    DragHandler {
+        objectName: "tileDrag"
+        target: null
+        acceptedDevices: PointerDevice.Mouse
+        acceptedButtons: Qt.LeftButton
+        onActiveChanged: {
+            if (active && tile.grid)
+                tile.grid.tileDragStarted(tile.index, tile)
+        }
+    }
+
     Rectangle {
         id: frame
         objectName: "picture"

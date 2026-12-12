@@ -4,9 +4,9 @@
 // 6 to 9, on the selected assets, one call each, through one queue of at most 8 unanswered calls;
 // one summary line for a batch with failures; B and the quick collection; E, C and N opening
 // Review; nothing while text is typed; the Inbox taking none of them; the menu (Open in Review,
-// Add to collection, Copy, Copy reference, Deprecate or its undo, Move to trash) by state; names
-// and the core's words as plain text; the Inspector's rows after a batch; and the accessibility
-// walk. The panel runs in a window of its own at the shell's 1280 x 800, on FakeCore and the
+// Add to collection, Copy, Copy reference, Deprecate or its undo, Move to trash) by state; Copy,
+// Copy reference and a mouse drag on a tile or a take (APP-068 to APP-070); names and the core's
+// words as plain text; the Inspector's rows after a batch; and the accessibility walk. The panel runs in a window of its own at the shell's 1280 x 800, on FakeCore and the
 // core's own shapes (CoreShapes.js).
 import QtQuick
 import QtTest
@@ -87,6 +87,7 @@ TestCase {
 
     function cleanup() {
         Thumbs.core = null
+        Exports.dir = ""
         selectionSpy.target = null
         actedSpy.target = null
     }
@@ -1379,6 +1380,114 @@ TestCase {
         closeMenu(panel)
     }
 
+    // ---- Copy, Copy reference and drag-out (APP-068 to APP-070) -------------------------------
+
+    // A left-button mouse drag from (`x`, `y`) in `item` by (`dx`, `dy`), in steps.
+    function dragBy(item, x, y, dx, dy, modifiers) {
+        mousePress(item, x, y, Qt.LeftButton, modifiers || Qt.NoModifier)
+        const steps = 8
+        for (let i = 1; i <= steps; ++i) {
+            mouseMove(item, x + dx * i / steps, y + dy * i / steps, -1, Qt.LeftButton)
+            wait(10)
+        }
+        mouseRelease(item, x + dx, y + dy, Qt.LeftButton, modifiers || Qt.NoModifier)
+    }
+
+    function test_menu_copy_and_copy_reference() { // spec: APP-068, APP-069
+        const core = makeCore()
+        Exports.dir = TestFiles.newDir("exports")
+        const all = [Shapes.assetSummary("p", "s0000", {approved_version: "1.2.0"})].concat(plain(2))
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, true)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        let menu = menuAtCurrent(panel)
+        compare(entries(menu)[2], "Copy", "one asset with an approved version")
+        menu.copyItem.triggered()
+        tryVerify(() => !menu.visible, 2000)
+        compare(callsOf(core, "asset.get_version").map(c => c.args), [{project: "p", asset_id: "s0000", version: "1.2.0"}],
+                "the approved version is read")
+
+        select(panel, [0, 2])
+        menu = menuAtCurrent(panel)
+        menu.copyReferenceItem.triggered()
+        tryVerify(() => !menu.visible, 2000)
+        compare(line(panel), "Copied 2 references.")
+        compare(Clipboard.formats(), ["text/plain"])
+        Exports.dir = ""
+    }
+
+    // A mouse drag on a tile drags that tile's asset (selected alone first) and doesn't scroll the
+    // grid; a click, Ctrl+click, Shift+click and a right click still do what they did.
+    function test_a_mouse_drag_on_a_tile_drags_its_asset() { // spec: APP-070, APP-147
+        const core = makeCore()
+        Exports.dir = TestFiles.newDir("exports")
+        Clipboard.runDrags = false
+        const s = (id, over) => Shapes.assetSummary("p", id, over)
+        const all = plain(60).map((a, i) => i === 13 ? s("s0013", {approved_version: "1.0.0"}) : a)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, true)
+        const g = panel.grid
+        focusGrid(panel)
+        verify(g.contentHeight > g.height * 2, "the grid scrolls")
+        g.contentY = g.cellHeight
+        g.selectRow(0, "only")
+        const y0 = g.contentY
+        const tile = g.itemAtIndex(13)
+        verify(tile, "the tile is made")
+        const d = Qt.styleHints.startDragDistance
+        dragBy(tile, tile.width / 2, tile.height / 3, 0, -(d * 4 + 20))
+        compare(g.contentY, y0, "the grid didn't flick")
+        compare(g.selectedRefs(), [ref("s0013")], "the dragged tile is selected alone")
+        tryVerify(() => callsOf(core, "asset.get_version").length === 1, 2000, "its approved version is read")
+        compare(lastArgs(core, "asset.get_version"), {project: "p", asset_id: "s0013", version: "1.0.0"})
+
+        // A tile with nothing signed off: its words on the line, nothing asked.
+        const other = g.itemAtIndex(14)
+        dragBy(other, other.width / 2, other.height / 3, d * 3 + 10, 0)
+        compare(g.selectedRefs(), [ref("a0014")])
+        tryCompare(panel.sources, "message", "Nothing is signed off yet.")
+        compare(callsOf(core, "asset.get_version").length, 1)
+        compare(g.contentY, y0)
+
+        // Clicks are as they were.
+        const t12 = g.itemAtIndex(12)
+        mouseClick(t12, t12.width / 2, t12.height / 3)
+        compare(g.selectedRefs(), [ref("a0012")], "a click selects")
+        mouseClick(tile, tile.width / 2, tile.height / 3, Qt.LeftButton, Qt.ControlModifier)
+        compare(g.selectedRefs(), [ref("a0012"), ref("s0013")], "Ctrl+click adds")
+        mouseClick(other, other.width / 2, other.height / 3, Qt.LeftButton, Qt.ShiftModifier)
+        compare(g.selectedRefs().length, 2, "Shift+click selects the range from the anchor")
+        verify(g.isSelected(ref("a0014")))
+        mouseClick(t12, t12.width / 2, t12.height / 3, Qt.RightButton)
+        tryVerify(() => panel.assetMenu && panel.assetMenu.opened, 2000, "a right click opens the menu")
+        closeMenu(panel)
+        compare(g.contentY, y0)
+        Exports.dir = ""
+    }
+
+    // A drag on a take starts nothing: it says a take can't be copied.
+    function test_a_drag_on_a_take_says_why() { // spec: APP-068, APP-070
+        const core = makeCore()
+        Exports.dir = TestFiles.newDir("exports")
+        Clipboard.runDrags = false
+        const all = [Shapes.assetSummary("p", "hero", {runs_waiting: 1, approved_version: "1.0.0"})].concat(plain(5))
+        const panel = makePanel(core)
+        loadPanel(core, panel, all, true)
+        focusGrid(panel)
+        openStack(core, panel, 0, "hero", 2, false)
+        const take2 = panel.takeStack.itemForTake(2)
+        verify(take2, "take 2")
+        const d = Qt.styleHints.startDragDistance
+        dragBy(take2, take2.width / 2, take2.height / 3, 0, d * 3 + 10)
+        tryCompare(panel.sources, "message", "A take can't be copied. Sign it off first.")
+        compare(callsOf(core, "asset.get_version").length, 0, "nothing dragged")
+        compare(panel.grid.selectedRefs(), [ref("hero")], "the selection stays")
+        verify(panel.takeStack.open, "the stack stays open")
+        compare(panel.takeStack.currentTake, 1, "the drag isn't a tap")
+        Exports.dir = ""
+    }
+
     // A right click on a take is the stack's asset's: the menu is for it, the selection stays, the
     // stack stays open, and the tile under the take gets nothing.
     function test_a_right_click_on_a_take_is_the_stacks_asset() { // spec: APP-147, APP-156
@@ -1475,8 +1584,8 @@ TestCase {
         // Collections not read yet: the submenu says so and offers nothing.
         panel.grid.selectRow(0, "only")
         let menu = menuAtCurrent(panel)
-        compare(entries(menu), ["Open in Review", "Add to collection", "Copy (off)", "Copy reference (off)",
-                                "Deprecate", "Move to trash"], "one asset")
+        compare(entries(menu), ["Open in Review", "Add to collection", "Copy (off)", "Copy reference",
+                                "Deprecate", "Move to trash"], "one asset, nothing signed off")
         compare(entries(menu.collectionsMenu), ["The collections aren't read yet. (off)"])
         closeMenu(panel)
 
@@ -1490,7 +1599,7 @@ TestCase {
         // Several, none deprecated.
         select(panel, [0, 1])
         menu = menuAtCurrent(panel)
-        compare(entries(menu), ["Open in Review", "Add to collection", "Copy (off)", "Copy reference (off)",
+        compare(entries(menu), ["Open in Review", "Add to collection", "Copy (off)", "Copy reference",
                                 "Deprecate", "Move to trash"], "several")
         closeMenu(panel)
 
@@ -1520,8 +1629,8 @@ TestCase {
         // Not connected: every entry that writes is off.
         core.connection = "connecting"
         menu = menuAtCurrent(panel)
-        compare(entries(menu), ["Open in Review", "Add to collection", "Copy (off)", "Copy reference (off)",
-                                "Deprecate (off)", "Move to trash (off)"])
+        compare(entries(menu), ["Open in Review", "Add to collection", "Copy (off)", "Copy reference",
+                                "Deprecate (off)", "Move to trash (off)"], "Copy reference needs no core")
         compare(entries(menu.collectionsMenu), ["Quick collection (off)", "Moodboard (off)"])
         closeMenu(panel)
         core.connection = "ready"

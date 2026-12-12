@@ -2,7 +2,8 @@
 // the menu moves to it with Up and Down, and Enter, Return or Space triggers it (`triggered()`, the
 // template's). A checkable entry shows a check mark, and when any entry of its menu is checkable,
 // every entry leaves room for the mark, so their texts line up. Its core is its menu's (LMenu's
-// `core`).
+// `core`). An entry that is off with a `reason` shows it under its text, in the muted colour, and
+// it is its accessible description.
 import QtQuick
 import QtQuick.Templates as T
 import Lilith.UiKit
@@ -15,6 +16,9 @@ T.MenuItem {
     // found are in CoreGate.js. Later panels mark their actions with this.
     property bool requiresCore: false
     property var core: null
+    // Why it is off, in words ("" for none): shown only while it is off.
+    property string reason
+    readonly property bool _reasonShown: !control.enabled && control.reason !== ""
     // A binding of its own, not the default `true`. `enabled` reads the effective value, so a gate
     // that takes over under a disabled parent would otherwise save `false` as this control's own,
     // and restore it for good. It must read a property: one with no dependency doesn't survive.
@@ -31,7 +35,8 @@ T.MenuItem {
     implicitWidth: Math.max(implicitBackgroundWidth + leftInset + rightInset,
                             implicitContentWidth + leftPadding + rightPadding)
     implicitHeight: Math.max(implicitBackgroundHeight + topInset + bottomInset,
-                             implicitContentHeight + topPadding + bottomPadding,
+                             implicitContentHeight + (_reasonShown ? reasonLine.implicitHeight : 0)
+                             + topPadding + bottomPadding,
                              implicitIndicatorHeight + topPadding + bottomPadding)
     padding: Theme.spacing / 2
     leftPadding: Theme.spacing
@@ -54,6 +59,7 @@ T.MenuItem {
     }
 
     Accessible.name: text
+    Accessible.description: _reasonShown ? reason : ""
 
     indicator: Text {
         x: control.leftPadding
@@ -72,7 +78,23 @@ T.MenuItem {
         font: control.font
         color: control.enabled ? Theme.text : Theme.textMuted
         elide: Text.ElideRight
-        verticalAlignment: Text.AlignVCenter
+        verticalAlignment: control._reasonShown ? Text.AlignTop : Text.AlignVCenter
+
+        // The reason, under the text.
+        Text {
+            id: reasonLine
+            objectName: "menuItemReason"
+            visible: control._reasonShown
+            x: parent.leftPadding
+            y: parent.height - height
+            width: parent.width - parent.leftPadding
+            text: control.reason
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            color: Theme.textMuted
+            font.pixelSize: Theme.fontSize - 1
+            font.family: control.font.family
+        }
     }
 
     background: Rectangle {

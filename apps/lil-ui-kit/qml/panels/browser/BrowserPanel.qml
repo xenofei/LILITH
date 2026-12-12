@@ -176,6 +176,7 @@ ScopeKeys {
     readonly property alias chips: chips
     readonly property alias leftColumn: leftColumn
     readonly property alias sourceNoticeLine: sourceNoticeLine
+    readonly property alias copyOut: copyOut
     // The Inbox bar and its watch line, null off the Inbox; "Save to project", null until first used.
     readonly property Item inboxBar: inboxBarLoader.item
     readonly property Item watchLine: inboxBar ? inboxBar.watchLine : null
@@ -776,6 +777,11 @@ ScopeKeys {
     // reads it), when the rows of the assets it changed are read again: an answered asset waits,
     // by its ref, until the list re-reads its row, a later batch's answer on it for the same key
     // comes, or the list is read afresh; one whose row already shows the answer doesn't wait.
+
+    // Copy, Copy reference and drag-out (APP-068 to APP-070): the menu's Copy (one asset, its
+    // approved version) and Copy reference (the selection's refs), and a mouse drag on a tile (that
+    // tile's asset; one on a take says why it can't), all through CopyOut, whose words go on the
+    // message line. No key copies (Ctrl+C is the text fields').
 
     // The most per-asset calls out unanswered at a time.
     readonly property int editsAtOnce: 8
@@ -1643,6 +1649,38 @@ ScopeKeys {
         _send("asset.trash", _menuItems(), null)
     }
 
+    // What CopyOut copies of the row `m` (an AssetListModel.get map): its approved version.
+    function _copyItem(ref, m) {
+        return {ref: ref, project: String(m.project), asset_id: String(m.asset_id), type: String(m.type || ""),
+                version: String(m.approved_version || ""), thumb: String(m.display_path || "")}
+    }
+
+    function _copy() {
+        const items = _menuItems()
+        if (items.length === 1)
+            copyOut.copy(_copyItem(items[0].ref, items[0].row))
+    }
+
+    function _copyReference() {
+        copyOut.copyReference(_menuItems().map(it => it.ref))
+    }
+
+    // The grid's tileDragged: the tile's asset, with its thumbnail as the drag image.
+    function _dragTile(row, tile) {
+        const m = assets.get(row)
+        const ref = grid.refAt(row)
+        if (!m || !m.asset_id || ref === "")
+            return
+        const t = tile ? tile.thumb : null
+        copyOut.drag(_copyItem(ref, m), tile, t && t.state === "ready" ? String(t.url) : "")
+    }
+
+    CopyOut {
+        id: copyOut
+        core: root.core
+        onSaid: (words, warning) => root._say(words)
+    }
+
     function _addToCollection(id) {
         // B's rule: only the assets not in it yet are added (a moved one is in under its `to`).
         const c = sourceList.collections.find(c => c.id === id)
@@ -1667,6 +1705,8 @@ ScopeKeys {
             onCollectionChosen: id => root._addToCollection(id)
             onDeprecateChosen: deprecated => root._deprecate(deprecated)
             onTrashChosen: root._trash()
+            onCopyChosen: root._copy()
+            onCopyReferenceChosen: root._copyReference()
         }
     }
 
@@ -2088,6 +2128,8 @@ ScopeKeys {
         Component.onCompleted: refusedWords = root.refusedWords
         onSelectionEdited: root.writeSelection()
         onMenuRequested: (row, x, y) => root.openAssetMenu(row, x, y)
+        onTileDragged: (row, tile) => root._dragTile(row, tile)
+        onTakeDragged: root._say(Exports.whyNot("take"))
         // The user acting on the grid ends a showAsset search (the grid's own changes don't), and
         // the act at once replaces an asset shown the unlisted way (nothing is written otherwise).
         onUserActed: {

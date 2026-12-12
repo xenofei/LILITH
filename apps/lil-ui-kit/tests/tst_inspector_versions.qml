@@ -1,5 +1,5 @@
 // The Inspector's Versions tab and its actions area (APP-113, CORE-177, CORE-154, CORE-157,
-// CORE-170, APP-039, ARCH-060, CORE-034; Appendix H "Moved and copied folders", "Restore as new
+// CORE-170, APP-039, ARCH-060, CORE-034, APP-068, APP-069; Appendix H "Moved and copied folders", "Restore as new
 // version and version detail", "Trash an asset", "Deprecation", "Attribution", "Trust"; OD-10),
 // on FakeCore's answers in the core's own shapes (CoreShapes.js), with a shell that records the
 // open requests (ShellScene.shellStub). The panel runs in a window of its own.
@@ -1579,6 +1579,54 @@ TestCase {
             verify(String(r.Accessible.name).indexOf("\u202E") < 0)
         wait(300)
         compare(TestFiles.networkRequests(), before, "nothing loaded the <img>")
+    }
+
+    // Copy and Copy reference (APP-068, APP-069): first in the row of buttons; they write nothing,
+    // so a call out doesn't turn them off; Copy copies the approved version, and says why it is off
+    // when there is none.
+    function test_copy_buttons() { // spec: APP-068, APP-069
+        const core = makeCore()
+        const host = makePanel(core)
+        Exports.dir = TestFiles.newDir("exports")
+        const panel = showAsset(host, "img_dock", dockResult())
+        const a = actions(panel)
+        const copy = find(a, "copyButton")
+        const copyRef = find(a, "copyReferenceButton")
+        const deprecate = find(a, "deprecateButton")
+        verify(copy && copyRef, "the two buttons")
+        compare(copy.parent, deprecate.parent, "in the row of buttons")
+        verify(copy.x < copyRef.x && copyRef.x < deprecate.x, "first in it")
+        verify(copy.enabled && copyRef.enabled)
+        compare(copy.Accessible.description, "")
+
+        // A write out: the write buttons wait, the copy buttons don't.
+        deprecate.clicked()
+        const c = nextCall(core, "asset.deprecate")
+        verify(!deprecate.enabled)
+        verify(copy.enabled && copyRef.enabled, "not gated by a write out")
+
+        // (The Versions tab reads versions with asset.get_version too: the copy's is the one after.)
+        const before = core.calls.length
+        copy.clicked()
+        let read = null
+        tryVerify(() => (read = core.calls.slice(before).find(c => c.name === "asset.get_version") || null) !== null, 2000)
+        compare(read.args, {project: "sketchbook", asset_id: "img_dock", version: "1.1.0"}, "the approved version")
+        verify(!copy.enabled, "off while the copy is out")
+        answer(core, read, Shapes.refusal("asset.unknown", "`img_dock` has no version 1.1.0; asset.get lists its versions."))
+        tryVerify(() => copy.enabled, 2000)
+        compare(line(panel).text, Core.shownText("`img_dock` has no version 1.1.0; asset.get lists its versions.", 300))
+        answer(core, c, Shapes.deprecated("deprecated"))
+
+        copyRef.clicked()
+        compare(line(panel).text, "Copied the reference.")
+        compare(Clipboard.formats(), ["text/plain"])
+
+        // Nothing signed off: Copy is off, and says why; Copy reference still works.
+        reread(host, "img_dock", dockResult({approved_version: null, status: "draft"}))
+        verify(!copy.enabled)
+        compare(copy.Accessible.description, "Nothing is signed off yet.")
+        verify(copyRef.enabled)
+        Exports.dir = ""
     }
 
     function test_a11y() { // spec: APP-156

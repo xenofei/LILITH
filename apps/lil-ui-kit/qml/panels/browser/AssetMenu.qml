@@ -5,7 +5,10 @@
 //   Add to collection    a submenu: the quick collection first, then each collection (a saved
 //                        search has a rule, not a list, so none is offered); before the
 //                        collections are read it says so and offers nothing.
-//   Copy, Copy reference present and off: a later task fills them in.
+//   Copy                 the selected asset's approved version's file (APP-068): one asset at a
+//                        time, with an approved version; off otherwise, the reason under it.
+//   Copy reference       the selected assets' refs as text, one per line (APP-069): needs no
+//                        core, so it is on whenever an asset is selected.
 //   Deprecate            for the selected assets not deprecated yet; when every one is, its undo,
 //                        "Undo deprecate", for all of them.
 //   Move to trash        each selected asset (each asks for a confirmation, CORE-157).
@@ -54,6 +57,13 @@ LMenu {
     // `deprecated`: true to deprecate, false to undo it.
     signal deprecateChosen(bool deprecated)
     signal trashChosen()
+    signal copyChosen()
+    signal copyReferenceChosen()
+
+    // Why Copy is off, in words: several selected, or nothing signed off yet; "" when it is on.
+    // (The menu never opens on a take: a right click on the open stack opens it on its asset.)
+    readonly property string copyReason: rows.length > 1 ? Exports.whyNot("several")
+        : rows.length === 1 && !(rows[0] && rows[0].approved_version) ? Exports.whyNot("unsealed") : ""
 
     title: "Asset"
 
@@ -110,14 +120,18 @@ LMenu {
         id: copy
         objectName: "menuCopy"
         text: "Copy"
-        enabled: false
+        requiresCore: true
+        enabled: root.rows.length === 1 && root.copyReason === ""
+        reason: root.copyReason
+        onTriggered: root.copyChosen()
     }
 
     LMenuItem {
         id: copyReference
         objectName: "menuCopyReference"
         text: "Copy reference"
-        enabled: false
+        enabled: root.refs.length > 0
+        onTriggered: root.copyReferenceChosen()
     }
 
     LMenuItem {

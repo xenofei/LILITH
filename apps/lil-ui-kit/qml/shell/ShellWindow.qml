@@ -461,6 +461,10 @@ Window {
     Component.onCompleted: {
         LilShim.applyPalette(Theme.palette)
         Thumbs.core = core
+        // Copy's exports folder (APP-070), none without a state folder; then, once, the entries
+        // older than 7 days go, sparing the files the clipboard names now.
+        Exports.dir = stateDir !== "" ? stateDir + "/exports" : ""
+        Exports.cleanUp(Clipboard.clipboardBytes("text/uri-list"))
         for (const panel of Panels.all)
             createDock(panel.id)
         openedCard = docks.home.content.openedCard

@@ -784,3 +784,25 @@ function redirectsNeedRepair(why) {
 function restored(path) {
     return tool({path: path})
 }
+
+// Task 25: `asset.get_version`'s answer as the core builds it (crates/lil-core/src/tools/
+// asset_read_tools.rs, VersionDetail and its `files`, VersionFile): `ref` is the sealed ref with the
+// version's content hash (lil_schema refs.rs, AssetRef::Sealed's Display), `files[].path` is
+// asset-relative, `v<version>/<path in the version>` (`format!("{prefix}{inside}")`), `sha256` is
+// null when it isn't recorded and the file can't be read, `primary` is true for a file the sign-off
+// chose and not as a companion; `recipe` is null without a snapshot's, `inputs` a list, `signed_off`
+// the run's (manifest "signed_off" {by, date, version}). (versionDetail above names its file by a
+// workspace-relative path, which the core never gives.)
+function sealedVersion(project, id, version, files) {
+    return tool({version: version, ref: "lil://0123456789abcdef/" + project + "/" + id + "@" + version + "#sha256=" + "e".repeat(64),
+                 files: files, companions: [], recipe: null, inputs: [],
+                 signed_off: {by: "user", date: "2026-11-01", version: version}, trust: {}})
+}
+
+// One of its `files` (VersionFile): `media_kind` as lil_schema display.rs media_kind_of names it by
+// the extension (png and jpg: "image"; glb: "model_3d").
+function versionFile(version, inside, sha256, primary) {
+    const ext = inside.split(".").pop().toLowerCase()
+    const kind = ["png", "jpg", "jpeg", "webp", "psd"].indexOf(ext) >= 0 ? "image" : ext === "glb" ? "model_3d" : "other"
+    return {path: "v" + version + "/" + inside, sha256: sha256, media_kind: kind, primary: primary}
+}

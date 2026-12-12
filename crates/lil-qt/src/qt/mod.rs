@@ -17,6 +17,7 @@ pub mod bundle_export;
 pub mod confirm_input;
 pub mod core_object;
 pub mod csv_export;
+pub mod exports_bridge;
 pub mod hardware;
 pub mod inbox_count;
 pub mod job_text;
@@ -49,6 +50,11 @@ pub mod ffi {
         /// `csv::CLOSE_WAIT`, then tells them to stop (`csv::Writes::wait`), and logs what became
         /// of them. No panel's destruction can do this: the shell's docks outlive the event loop.
         fn wait_for_exports();
+
+        /// The exported copy behind a Copy's or a drag's token (`exports::export_file`), made
+        /// now if it wasn't yet; "" on a failure. The shim's export sink calls it where Qt asks
+        /// for the file URL (`lilshim::setExportSink`).
+        fn export_file(token: &str) -> String;
 
         /// `main.cpp` measured `first_frame` or `interactive` (APP-136): `Core.startTimes`.
         fn note_start_time(what: &str, ms: f64);
@@ -163,6 +169,10 @@ fn wait_for_exports() {
              doctor writes again"
         );
     }
+}
+
+fn export_file(token: &str) -> String {
+    crate::exports::export_file(token)
 }
 
 fn note_start_time(what: &str, ms: f64) {

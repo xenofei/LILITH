@@ -56,6 +56,10 @@
 //! The Inspector's and Review's asset: [`asset_detail`] (one asset's versions, rounds and takes,
 //! notes, timeline, links and files, APP-145, APP-161), served to QML by the bridge's
 //! `AssetDetail`.
+//!
+//! Copy and drag-out: [`exports`] (the payload, the exports folder's copies and their eviction,
+//! APP-068 to APP-070, P4c-R19, P4c-R35), served to QML by the bridge's `Exports` singleton and
+//! to the shim's clipboard by `export_file`.
 
 #[cfg(feature = "qt")]
 extern crate cxx_qt_lib;
@@ -73,6 +77,7 @@ pub mod browser_state;
 pub mod confirm_text;
 pub mod counts;
 pub mod csv;
+pub mod exports;
 pub mod format;
 pub mod inbox_count;
 pub mod jobs_state;

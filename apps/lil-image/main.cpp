@@ -56,6 +56,7 @@
 // run), which the deploy check plants on PATH and in the current folder.
 #include "lilshim/Activation.h"
 #include "lilshim/DockFactory.h"
+#include "lilshim/ExportSink.h"
 #include "lilshim/Fonts.h"
 #include "lilshim/LogBridge.h"
 #include "lilshim/PreviewProvider.h"
@@ -137,6 +138,13 @@ QString fromRust(const rust::String &s)
 void toAppLog(const char *line, qsizetype size)
 {
     lil_qt::log_line(rust::Str(line, size_t(size)));
+}
+
+// The export sink: the exported copy behind a Copy's or a drag's token (lil_qt::export_file).
+QString toExport(const QString &token)
+{
+    const QByteArray utf8 = token.toUtf8();
+    return fromRust(lil_qt::export_file(rust::Str(utf8.constData(), size_t(utf8.size()))));
 }
 
 QString graphicsApiName(QQuickWindow *window)
@@ -229,6 +237,8 @@ int main(int, char **)
     // Live previews (APP-031): the bridge's frames go to the shim's provider, before the session
     // starts.
     lil_qt::setPreviewSink(&lilshim::putPreviewFrame, &lilshim::dropPreviewFrame);
+    // Copy and drag-out (APP-070): the lazy file URL's copy is made by lil_qt.
+    lilshim::setExportSink(&toExport);
 
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("lilpreview"), new lilshim::PreviewProvider);

@@ -19,7 +19,13 @@
 // Mouse: a click selects the tile alone, Ctrl+click adds or removes it, Shift+click selects the
 // range from the anchor; a click on a tile's stack button opens or closes its stack; a click on a
 // take makes it current, and a click elsewhere on the open stack (its round label) or on another
-// tile closes it. Hovering a tile shows its tooltip (one for the grid), whose last line is
+// tile closes it. A left-button mouse drag on a tile, past the platform's drag distance, drags that
+// tile's asset out (`tileDragged`; the panel's CopyOut does the rest): a tile not selected is
+// selected alone first, and only the pressed tile's asset is dragged. One on a take of the open
+// stack drags nothing (`takeDragged`; a take can't be copied). A mouse drag doesn't flick the grid
+// (`acceptedButtons: Qt.NoButton`): the wheel, the scroll bar, the keys and touch still scroll it.
+// With `menuless` (the Inbox) a drag does nothing. Hovering a tile shows its tooltip (one for the
+// grid), whose last line is
 // the status log's `by`; it is read again when the model says its row changed, and let go when
 // rows are removed or the list is reset.
 //
@@ -101,6 +107,9 @@ GridView {
     // or the Menu key or Shift+F10 at the current tile. A tile not selected is selected alone
     // first; on a selected one the selection stays.
     signal menuRequested(int row, real x, real y)
+    // A mouse drag began on the tile `tile` at `row` (now selected), or on a take of the open stack.
+    signal tileDragged(int row, var tile)
+    signal takeDragged()
 
     cellWidth: tilePx + 2 * Theme.spacing
     cellHeight: tilePx + 2 * Theme.spacing + 2 * Theme.fontSize + 10
@@ -108,6 +117,8 @@ GridView {
     cacheBuffer: 0
     clip: true
     boundsBehavior: Flickable.StopAtBounds
+    // A mouse drag is a drag-out, not a flick.
+    acceptedButtons: Qt.NoButton
     activeFocusOnTab: true
     keyNavigationEnabled: true
     currentIndex: -1
@@ -381,6 +392,19 @@ GridView {
         const item = itemAtIndex(row)
         const p = item ? item.mapToItem(grid, pos.x, pos.y) : Qt.point(0, 0)
         askMenu(row, p.x, p.y)
+    }
+
+    // A tile's DragHandler became active: the tile's asset is dragged, as a tap acts first.
+    function tileDragStarted(row, tile) {
+        if (menuless || row < 0 || row >= count)
+            return
+        userActed()
+        forceActiveFocus(Qt.MouseFocusReason)
+        if (expandedRef !== "" && refAt(row) !== expandedRef)
+            closeStack()
+        if (!isSelected(refAt(row)))
+            selectRow(row, "only")
+        tileDragged(row, tile)
     }
 
     // The menu asked for at `row` (at `x`, `y` in the grid), as a tap acts: userActed first.
@@ -698,6 +722,19 @@ GridView {
                     stack.currentIndex = i
                 else
                     grid.closeStack()
+            }
+        }
+
+        // A mouse drag on a take drags nothing: it says why. (A take's own TapHandler gives way.)
+        DragHandler {
+            objectName: "takeDrag"
+            target: null
+            acceptedDevices: PointerDevice.Mouse
+            acceptedButtons: Qt.LeftButton
+            enabled: !grid.menuless
+            onActiveChanged: {
+                if (active && stack.indexAt(centroid.pressPosition.x, centroid.pressPosition.y) >= 0)
+                    grid.takeDragged()
             }
         }
     }

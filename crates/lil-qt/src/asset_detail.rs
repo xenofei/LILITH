@@ -426,6 +426,15 @@ pub enum ThumbWant {
     Fixed(Value),
 }
 
+/// The workspace-relative path of an asset's file: `projects/<project>/assets/<asset_id>/<path>`,
+/// `asset_relative` with `/` separators and no leading `./` (the exports' source file is formed
+/// by this rule too, `exports::source_path`).
+pub fn workspace_path(project: &str, asset_id: &str, asset_relative: &str) -> String {
+    let path = asset_relative.replace('\\', "/");
+    let path = path.trim_start_matches("./");
+    format!("projects/{project}/assets/{asset_id}/{path}")
+}
+
 /// A thumbnail value that asks nothing, in `Thumbs.request`'s shape.
 pub fn thumb_value(state: &str, media_kind: &str) -> Value {
     json!({"state": state, "url": "", "px": 0, "mediaKind": media_kind})
@@ -957,11 +966,9 @@ impl Detail {
         out
     }
 
-    /// `projects/<project>/assets/<asset_id>/<path>`.
+    /// [`workspace_path`] of this asset.
     fn workspace_path(&self, asset_relative: &str) -> String {
-        let path = asset_relative.replace('\\', "/");
-        let path = path.trim_start_matches("./");
-        format!("projects/{}/assets/{}/{path}", self.project, self.asset_id)
+        workspace_path(&self.project, &self.asset_id, asset_relative)
     }
 
     /// The run signed off as `version`.
