@@ -1058,6 +1058,49 @@ mod tests {
         assert_eq!(lexical(&root.join(r"..\..\a.png")), None);
     }
 
+    /// `lil_platform::paths::is_device_name` (the text rule's) and `lil_schema`'s reserved names
+    /// (`WsPath`'s) are two lists, in two crates that don't depend on each other: they agree on
+    /// these names. Text only: no name here is handed to anything that touches the disk.
+    #[test] // spec: CORE-146
+    fn device_names_agree_with_the_schema_s_reserved_names() {
+        use lil_platform::paths::is_device_name;
+        use lil_schema::paths::{PathProblem, check_component};
+        let schema_reserved =
+            |name: &str| matches!(check_component(name), Err(PathProblem::Reserved(_)));
+        let mut both: Vec<String> = ["CON", "prn", "Aux", "NUL", "nul.txt", "NUL .txt"]
+            .map(String::from)
+            .to_vec();
+        for port in ["COM", "lpt"] {
+            for n in [
+                "1", "2", "3", "4", "5", "6", "7", "8", "9", "\u{b9}", "\u{b2}", "\u{b3}",
+            ] {
+                both.push(format!("{port}{n}"));
+                both.push(format!("{port}{n}.log"));
+            }
+        }
+        for name in &both {
+            assert!(is_device_name(name), "{name}");
+            assert!(schema_reserved(name), "{name}");
+        }
+        for name in [
+            "console.png",
+            "nullable",
+            "COM10",
+            "lpt",
+            "CONIN",
+            "prn1.png",
+            "a.png",
+        ] {
+            assert!(!is_device_name(name), "{name}");
+            assert!(!schema_reserved(name), "{name}");
+        }
+        // The text rule's list is the wider one: these the schema doesn't reserve.
+        for name in ["COM0", "lpt0.txt", "CONIN$", "conout$"] {
+            assert!(is_device_name(name), "{name}");
+            assert!(!schema_reserved(name), "{name}");
+        }
+    }
+
     #[test] // spec: CORE-146
     fn by_name_judges_the_text_before_resolving_names() {
         use lil_platform::fs::DriveKind;

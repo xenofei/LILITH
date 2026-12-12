@@ -93,8 +93,8 @@ fn notify_judges_an_absolute_path_s_text_first() {
         // A real file inside, spelled with `\\?\`: ignored by its text.
         format!(r"\\?\{inside}"),
         // A network path: ignored by its text, with nothing looked up.
-        r"\\server\share\ws\Notes\A.txt".to_string(),
-        "//server/share/ws/Notes/A.txt".to_string(),
+        r"\\server.invalid\share\ws\Notes\A.txt".to_string(),
+        "//server.invalid/share/ws/Notes/A.txt".to_string(),
     ]
     .into_iter()
     .collect();

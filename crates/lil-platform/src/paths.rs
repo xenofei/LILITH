@@ -23,6 +23,10 @@ use crate::fs::DriveKind;
 ///   path rebuilt part by part lets a later `X:` part replace what came before it, so
 ///   `x\Z:\a.png` would reach drive Z; this also refuses an alternate data stream (`a.png:s`),
 ///   a drive-relative path (`Z:a.png`) and `Z:`;
+/// - a part that is a reserved device name ([`is_device_name`]: `CON`, `NUL`, `LPT1`,
+///   `com1.txt`, `aux .png`, `CONIN$`, …): no, before anything is asked, in a relative path or a
+///   drive path alike. Windows opens the device for such a name, and a port may be redirected
+///   to a network printer;
 /// - a drive path (`X:\…`, `X:/…`, an ASCII letter): yes on a fixed, removable, CD-ROM or RAM
 ///   disk drive; no on a remote drive, or one whose kind can't be told or that has no volume;
 /// - `\\?\…` and `\\.\…` (either slash): no. Any other network path (`\\host\share\…`, either
@@ -45,6 +49,9 @@ pub fn may_hand_on(
     {
         return false;
     }
+    if path.split(['\\', '/']).any(is_device_name) {
+        return false;
+    }
     if is_drive_absolute(path) {
         return matches!(
             drive_kind(char::from(path.as_bytes()[0])),
@@ -64,6 +71,45 @@ pub fn may_hand_on(
         Path::new(path).components().next(),
         Some(Component::Normal(_) | Component::CurDir | Component::ParentDir)
     )
+}
+
+/// Whether the path part `part` names a reserved DOS device: its text up to the first `.`, with
+/// trailing spaces and dots dropped, compared without case, is `CON`, `PRN`, `AUX`, `NUL`,
+/// `COM0` to `COM9`, `LPT0` to `LPT9`, `COM¹` to `COM³`, `LPT¹` to `LPT³`, `CONIN$` or
+/// `CONOUT$`. So `NUL.`, `nul.tar.gz` and `aux .png` are devices; `console.png`, `COM10` and
+/// `nullable` are not.
+pub fn is_device_name(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    stem.strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "0" | "1"
+                    | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "\u{b9}"
+                    | "\u{b2}"
+                    | "\u{b3}"
+            )
+        })
 }
 
 /// `C:\…` or `C:/…`: an ASCII letter, its colon and a separator.
@@ -510,11 +556,73 @@ mod tests {
             r"1:\x.png",
             "Ω:/x.png",
             r"::\x.png",
+            // `\\.\` with no colon: refused by its prefix, not by the colon rule.
+            r"\\.\pipe\x",
+            r"\\.\GLOBALROOT\Device\x",
+            r"\\.\UNC\server.invalid\share\x",
+            "//./UNC/server.invalid/share/x",
             // A ref form is the app's to tell; as a path its colon refuses it.
             "lil://0123456789abcdef/sketchbook/chr_paper_crane",
             "doc:0123/part",
         ] {
             assert!(!judged_unasked(odd), "{odd}");
+        }
+    }
+
+    #[test] // spec: APP-020, APP-021, CORE-146
+    fn may_hand_on_refuses_a_device_name_in_any_part() {
+        // Refused before anything is asked, in a relative path or a drive path alike.
+        for device in [
+            "CON",
+            "nul",
+            "LPT1",
+            "com1.txt",
+            "NUL.",
+            "aux .png",
+            r"projects\LPT1",
+            "projects/sketchbook/prn.png",
+            r"C:\x\LPT1",
+            r"C:\CON",
+            "C:/x/Com9/a.png",
+            "CONIN$",
+            "conout$.txt",
+            "COM0",
+            "lpt0.log",
+            "COM\u{b9}",
+            "lpt\u{b3}.png",
+            r"\\server\share\ws\NUL",
+        ] {
+            assert!(device.split(['\\', '/']).any(is_device_name), "{device}");
+            assert!(!judged_unasked(device), "{device}");
+        }
+        // Names that only look like one pass, as far as the rest of the rule allows.
+        for name in [
+            "console.png",
+            r"nullable\a.png",
+            "COM10",
+            "lpt.png",
+            "CONIN",
+            "com",
+        ] {
+            assert!(judged_unasked(name), "{name}");
+        }
+        assert!(judged(r"C:\x\prn1.png", DriveKind::Fixed, &[]));
+        assert!(judged(r"C:\x\LPT10\a.png", DriveKind::Fixed, &[]));
+    }
+
+    #[test] // spec: APP-020, APP-021, CORE-146
+    fn is_inside_refuses_a_device_namespace_target() {
+        // Even under a folder spelled the same way: `\\.\` is never a share.
+        for (target, folder) in [
+            (r"\\.\pipe\x", r"\\.\pipe"),
+            (r"\\.\GLOBALROOT\Device\x", r"\\.\GLOBALROOT\Device"),
+            (
+                r"\\.\UNC\server.invalid\share\x",
+                r"\\.\UNC\server.invalid\share",
+            ),
+        ] {
+            assert!(!is_inside(target, folder), "{target} in {folder}");
+            assert!(!judged(target, DriveKind::Fixed, &[folder]), "{target}");
         }
     }
 

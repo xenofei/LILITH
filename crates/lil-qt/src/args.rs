@@ -606,6 +606,11 @@ fn final_path_is_local(path: &str) -> bool {
 /// Reads a `.lilref` file: local only, a regular file of at most 4 KiB, UTF-8, and one
 /// `lil_schema::parse_lilref` accepts.
 fn lilref(arg: &str) -> Result<Opened, String> {
+    lilref_on(arg, lil_platform::fs::drive_kind)
+}
+
+/// [`lilref`], with the kind of the path's drive from `drive_kind`.
+fn lilref_on(arg: &str, drive_kind: impl FnOnce(char) -> DriveKind) -> Result<Opened, String> {
     if is_unc_like(arg) {
         return Err(LILREF_NOT_LOCAL.to_string());
     }
@@ -613,6 +618,14 @@ fn lilref(arg: &str) -> Result<Opened, String> {
         return Err("LILITH opens a .lilref file by its full path.".to_string());
     }
     check_target(arg)?;
+    // The drive's kind first (`GetDriveTypeW` on its root alone), before anything touches the
+    // path: a mapped network drive, or one whose kind can't be told, is refused at once.
+    if !matches!(
+        drive_kind(char::from(arg.as_bytes()[0])),
+        DriveKind::Fixed | DriveKind::Removable | DriveKind::CdRom | DriveKind::RamDisk
+    ) {
+        return Err(LILREF_NOT_LOCAL.to_string());
+    }
     let path = Path::new(arg);
     let unreadable = || "LILITH couldn't read this .lilref file.".to_string();
     // A mapped network drive is a network share too, and a volume that can't be told is taken
@@ -1027,6 +1040,27 @@ mod tests {
         assert_eq!(
             p.link_refused.as_deref(),
             Some("LILITH opens a .lilref file by its full path.")
+        );
+    }
+
+    #[test] // spec: APP-021, QA-050
+    fn a_lilref_s_drive_is_judged_before_the_path_is_touched() {
+        // A letter that names no volume here: were it touched, the answer would be that the
+        // file can't be read. The kind given decides first, asked once for its own letter.
+        let path = format!(r"{}:\nowhere\x.lilref", free_letter());
+        for kind in [DriveKind::Remote, DriveKind::Unknown, DriveKind::NoRootDir] {
+            let mut asked = Vec::new();
+            let answer = lilref_on(&path, |l| {
+                asked.push(l);
+                kind
+            });
+            assert_eq!(answer, Err(LILREF_NOT_LOCAL.to_string()), "{kind:?}");
+            assert_eq!(asked, [char::from(path.as_bytes()[0])], "{kind:?}");
+        }
+        // A local kind lets it on to the volume checks, which can't read it.
+        assert_eq!(
+            lilref_on(&path, |_| DriveKind::Fixed),
+            Err("LILITH couldn't read this .lilref file.".to_string())
         );
     }
 

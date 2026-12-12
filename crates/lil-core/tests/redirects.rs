@@ -1178,8 +1178,8 @@ async fn resolve_path_judges_a_path_s_text_before_the_disk() {
         sealed[2..].to_string(),
         // Network paths outside the workspace's folder: answered by their text, so nothing is
         // looked up on the network (`may_hand_on`'s table shows the folders are all it reads).
-        r"\\server\share\elsewhere\x.png".to_string(),
-        "//server/share/x.png".to_string(),
+        r"\\server.invalid\share\elsewhere\x.png".to_string(),
+        "//server.invalid/share/x.png".to_string(),
     ] {
         let r = resolve(path(&outside)).await;
         assert_eq!(
