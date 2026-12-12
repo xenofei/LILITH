@@ -75,6 +75,8 @@ fn notify_maps_paths_and_ignores_outside_ones() {
     }
 }
 
+// The rule's place before `relative_inside` rests on reading: the mutation that swaps them would
+// hand a network path to `canonicalize`, so it isn't run.
 #[test] // spec: ARCH-016
 fn notify_judges_an_absolute_path_s_text_first() {
     let env = TestEnv::new();

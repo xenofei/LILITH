@@ -1157,6 +1157,11 @@ async fn resolve_path_judges_a_path_s_text_before_the_disk() {
     // The real file resolves as itself.
     assert_eq!(resolve(path(&sealed)).await["kind"], "sealed");
     let drive = &sealed[..1];
+    // Only the `\\?\` row proves that the rule runs before the disk: the disk would find that
+    // file. The `:stream` row is also refused by `lexical`'s colon answer when the rule is
+    // skipped for it, and the other rows would be `outside` after a lookup too: they pin the
+    // answer only. `by_name_judges_the_text_before_resolving_names` (`resolve.rs`) is the proof
+    // of the order.
     for outside in [
         // The same real file spelled with `\\?\`: the disk would find it, the text refuses it.
         format!(r"\\?\{sealed}"),

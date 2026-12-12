@@ -67,12 +67,14 @@ pub fn may_hand_on(
 }
 
 /// `C:\…` or `C:/…`: an ASCII letter, its colon and a separator.
+/// A spelling test only, not a safety check: [`may_hand_on`] is what judges a path.
 pub fn is_drive_absolute(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
 }
 
 /// `\\server\share…`, `//server…`, `\\.\…` or `\\?\…`: not a plain local path.
+/// A spelling test only, not a safety check: [`may_hand_on`] is what judges a path.
 pub fn is_unc_like(s: &str) -> bool {
     s.starts_with("\\\\") || s.starts_with("//") || s.starts_with("\\/") || s.starts_with("/\\")
 }

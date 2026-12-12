@@ -1645,12 +1645,19 @@ mod tests {
                 );
             }
         }
-        // A drive path's own colon is no part's: it is looked up as before.
+        // A drive path's own colon is no part's, also after `\\?\`: it is looked up as before,
+        // so it counts for its own folder and not for another asset's.
         let none = fake(&[], &[], None);
         assert!(hold_uses_folder(
             root,
             FOLDER,
             &format!(r"\\?\C:\ws\{}\a.lil", FOLDER.replace('/', "\\")),
+            &none
+        ));
+        assert!(!hold_uses_folder(
+            root,
+            FOLDER,
+            r"\\?\C:\ws\projects\sketchbook\assets\chr_other\a.lil",
             &none
         ));
         // A `..` above the head is still free, as before.
