@@ -37,8 +37,9 @@
 //!   move, in the same order (P4b-R34): (1) appends the redirect `<p>/<old id>` →
 //!   `<p>/<to>`, unless the newest redirect from the old id already leads there, or old refs to
 //!   the old id already reach a live asset with another creation UUID (FR1, the accept-move
-//!   chain check [`old_refs`]: then no redirect is written and the asset is restored all the
-//!   same); (2) renames
+//!   chain check [`old_refs`]) or a live folder of this asset at another place, such as a copy
+//!   put back at the old name (plan 4c follow-up): then no redirect is written and the asset is
+//!   restored all the same; (2) renames
 //!   the manifest file to `<to>.manifest.json`; (3) sets the manifest's `asset_id` to `to`
 //!   (only while it is still the old id). Each step is skipped when done. The folder moves
 //!   first, so a crash at any point after it leaves an asset whose manifest names its old place:
@@ -430,9 +431,12 @@ fn changed(rel: &WsPath) -> StoreError {
 /// redirect never sends one asset's refs to another; rulings T8 A-H1, A-RM2, A-R2M1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OldRefs {
-    /// Nowhere that matters: no live asset, a loop or a missing end, or this very folder or
-    /// an asset with its creation UUID.
+    /// Nowhere that matters: no live asset, a loop or a missing end, or this very folder.
     Free,
+    /// A live asset at another folder with this folder's creation UUID, such as a copy of this
+    /// very asset put back at the old name: its name. An accepted move takes the refs over as
+    /// from [`OldRefs::Free`]; a restore under another name leaves them to it (no redirect).
+    SameAsset(Name),
     /// An asset in the trash: its entry.
     Trashed(String),
     /// A live asset that isn't known to be this one (its creation UUID differs, or either has
@@ -478,10 +482,12 @@ pub async fn old_refs(
                 (end_uuid.as_deref(), uuid),
                 (Some(end), Some(here)) if end == here
             );
-            Ok(if !same_folder && !same_asset {
-                OldRefs::Elsewhere((end.project, end.asset_id))
-            } else {
+            Ok(if same_folder {
                 OldRefs::Free
+            } else if same_asset {
+                OldRefs::SameAsset((end.project, end.asset_id))
+            } else {
+                OldRefs::Elsewhere((end.project, end.asset_id))
             })
         }
     }
@@ -492,8 +498,9 @@ pub async fn old_refs(
 pub struct RestoredAs {
     /// Whether this call appended `<p>/<old>` → `<p>/<to>`.
     pub redirect_written: bool,
-    /// The live asset with another creation UUID that old refs keep reaching, when the redirect
-    /// was left out for it (FR1).
+    /// The live asset that old refs keep reaching, when the redirect was left out for it: one
+    /// with another creation UUID (FR1), or one with this asset's own at another folder, such as
+    /// a copy put back at the old name (plan 4c follow-up).
     pub kept_by: Option<Name>,
 }
 
@@ -706,7 +713,9 @@ pub async fn restored_as(
         found
     };
     // (1) The redirect, under the old name's lock, as an accepted move appends it, unless old
-    // refs to the old name already reach another live asset (FR1, the accept-move check).
+    // refs to the old name already reach another live asset (FR1, the accept-move check) or a
+    // live folder of this asset itself, such as a copy put back at the old name: that folder
+    // keeps them (plan 4c follow-up).
     let mut kept_by = None;
     let written = {
         let from_lock = store.redirect_from_lock(&from.0, &from.1);
@@ -717,7 +726,7 @@ pub async fn restored_as(
         }
         let present = resolver.newest_from(&from.0, &from.1).map(|r| &r.to) == Some(&to);
         if !present
-            && let OldRefs::Elsewhere(end) =
+            && let OldRefs::Elsewhere(end) | OldRefs::SameAsset(end) =
                 old_refs(index, &resolver, &from, &to, uuid.as_deref()).await?
         {
             kept_by = Some(end);
