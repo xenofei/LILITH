@@ -12,7 +12,7 @@ Early. The M0 spikes are done, and plans 1 to 4c of the [roadmap](docs/superpowe
 
 The shell's panels:
 
-- **Home:** the workspace and its projects, recent assets and loose files, assets by status, open jobs, and what finished while you were away.
+- **Home:** the workspace and its projects, recent assets (loose files come with plan 5), assets by status, open jobs, and what finished while you were away.
 - **Asset browser:** the assets of a project, a collection, a saved search, every project or the Inbox, as a grid of tiles with filters, marks and culling keys.
 - **Inspector:** the selected asset's details, versions, region notes and links, and its actions.
 - **Review:** a round's takes in a grid, Loupe, Compare and Survey, with region notes and sign-off.
