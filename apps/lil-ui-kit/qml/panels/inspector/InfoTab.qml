@@ -365,7 +365,7 @@ Flickable {
                     objectName: "ratingLink"
                     visible: tab.rating > 0
                     anchors.verticalCenter: parent.verticalCenter
-                    text: tab.rating + (tab.rating === 1 ? " star or more" : " stars or more")
+                    text: tab.rating + " or more"
                     Accessible.name: "Rating " + text
                     Accessible.description: "Shows the assets rated " + tab.rating + " or more in the Asset browser"
                     onClicked: tab.panel.filter("rating_min", tab.rating)

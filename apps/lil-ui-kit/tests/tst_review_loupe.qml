@@ -455,7 +455,7 @@ TestCase {
         compare(strip.Accessible.name, "Takes of round 2")
         tryVerify(() => findAll(strip, "filmCell").length === 4, 2000, "round 2's four takes")
         const names = findAll(strip, "filmCell").map(c => c.Accessible.name)
-        compare(names, ["Take 1", "Take 2", "Take 3, pick, 4 stars", "Take 4"])
+        compare(names, ["Take 1", "Take 2", "Take 3, pick, rated 4 of 5", "Take 4"])
         compare(findAll(strip, "filmCell")[0].Accessible.role, Accessible.ListItem)
         // The filmstrip asks the 96 tier of each take's picture, never the grid's tier.
         tryVerify(() => thumbAsks(core).some(a => a.tier === 96), 2000)

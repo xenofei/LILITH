@@ -117,7 +117,7 @@ ListView {
 
         Accessible.role: Accessible.ListItem
         Accessible.name: "Take " + take + (flag === "pick" || flag === "reject" ? ", " + flag : "")
-                         + (rating > 0 ? ", " + rating + (rating === 1 ? " star" : " stars") : "")
+                         + (rating > 0 ? ", rated " + rating + " of 5" : "")
 
         TapHandler {
             gesturePolicy: TapHandler.WithinBounds
