@@ -189,10 +189,16 @@ impl NoteTarget {
     }
 
     /// A stored target, leniently: `{run_id, file}` with two strings, else `{version, file?}`
-    /// with a version that parses; anything else is `None`.
+    /// with a version that parses; anything else is `None`, a `file` that isn't text among
+    /// them (it names no file, and is never read as the whole version).
     fn read(value: &Value) -> Option<NoteTarget> {
         let s = |k: &str| value.get(k).and_then(Value::as_str);
-        if let (Some(run_id), Some(file)) = (s("run_id"), s("file")) {
+        let file = match value.get("file") {
+            None => None,
+            Some(Value::String(file)) => Some(file.as_str()),
+            Some(_) => return None,
+        };
+        if let (Some(run_id), Some(file)) = (s("run_id"), file) {
             return Some(NoteTarget::File {
                 run_id: run_id.to_string(),
                 file: file.to_string(),
@@ -201,7 +207,7 @@ impl NoteTarget {
         let version = s("version")?.parse().ok()?;
         Some(NoteTarget::Version {
             version,
-            file: s("file").map(str::to_string),
+            file: file.map(str::to_string),
         })
     }
 }
@@ -1469,6 +1475,31 @@ mod tests {
             new(on_file(OPEN, "f.png"), "x")
         )));
         assert_eq!(m, before);
+    }
+
+    /// Plan 4c follow-up, row 34 (N3): a stored target whose `file` isn't text is no target,
+    /// never a note on the whole version.
+    #[test] // spec: CORE-180
+    fn a_target_whose_file_isnt_text_is_no_target() {
+        for file in [
+            json!(5),
+            json!(null),
+            json!(["a.png"]),
+            json!({"path": "a.png"}),
+        ] {
+            let stored = json!({"version": "1.0.0", "file": file});
+            assert_eq!(NoteTarget::read(&stored), None, "{stored}");
+            let stored = json!({"run_id": OPEN, "file": file});
+            assert_eq!(NoteTarget::read(&stored), None, "{stored}");
+        }
+        assert_eq!(
+            NoteTarget::read(&json!({"version": "1.0.0"})),
+            Some(on_version(None))
+        );
+        assert_eq!(
+            NoteTarget::read(&json!({"version": "1.0.0", "file": "a.png"})),
+            Some(on_version(Some("a.png")))
+        );
     }
 
     #[test] // spec: CORE-180
