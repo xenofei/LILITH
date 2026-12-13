@@ -12,9 +12,10 @@
 // "ready", "icon" or "pending".
 //
 // In a grid, the model asks instead: a delegate sets `thumb` to the model's `thumb` role (the map
-// Thumbs.request returns, {state, url, px, mediaKind}), and the item then shows that, asks Thumbs
-// for nothing and doesn't follow Thumbs.changed, so an answer for many tiles isn't handled by
-// every tile. Left undefined (a single picture: the Inspector, the Loupe), it asks for itself.
+// Thumbs.request returns, {state, url, px, mediaKind, originalWidth, originalHeight, late}), and
+// the item then shows that, asks Thumbs for nothing and doesn't follow Thumbs.changed, so an
+// answer for many tiles isn't handled by every tile. Left undefined (a single picture: the
+// Inspector, the Loupe), it asks for itself.
 //
 // Role Graphic, named after the file and what it shows ("Thumbnail of crane.png"). It is not a tab
 // stop of its own: the tile or the viewer holding it has the focus.
@@ -40,9 +41,10 @@ Item {
     property alias image: image
     property alias icon: kindIcon
 
-    // What it shows: `thumb`, or Thumbs' answer, {state, url, px, mediaKind}.
+    // What it shows: `thumb`, or Thumbs' answer, {state, url, px, mediaKind, originalWidth,
+    // originalHeight, late}.
     readonly property var _thumb: thumb != null ? thumb : _asked
-    property var _asked: ({state: "pending", url: "", px: 0, mediaKind: "other"})
+    property var _asked: ({state: "pending", url: "", px: 0, mediaKind: "other", originalWidth: 0, originalHeight: 0, late: false})
     property bool _complete: false
     // The file's name, as shown (P4a-R8): it is workspace text.
     readonly property string _name: Core.shownText(path.substring(path.lastIndexOf("/") + 1), 200)
@@ -58,7 +60,7 @@ Item {
     function _refresh() {
         if (!_complete || thumb != null)
             return
-        _asked = path === "" ? {state: "pending", url: "", px: 0, mediaKind: "other"}
+        _asked = path === "" ? {state: "pending", url: "", px: 0, mediaKind: "other", originalWidth: 0, originalHeight: 0, late: false}
                : largePx > 0 ? Thumbs.requestLarge(path, largePx)
                : Thumbs.request(path, tier, scalePct)
     }

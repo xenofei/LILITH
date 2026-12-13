@@ -233,7 +233,7 @@ TestCase {
         compare(t.size, 0)
         compare(t.inbox_state, "")
         // Outside the visible rows no thumbnail is asked: a placeholder of the file's kind.
-        compare(t.thumb, {state: "pending", url: "", px: 0, mediaKind: "video"})
+        compare(t.thumb, {state: "pending", url: "", px: 0, mediaKind: "video", originalWidth: 0, originalHeight: 0, late: false})
         // A row without a display file shows an icon, never a thumbnail.
         const o = view.objectAt(1)
         verify(o.deprecated)

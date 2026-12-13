@@ -437,9 +437,10 @@ pub fn workspace_path(project: &str, asset_id: &str, asset_relative: &str) -> St
     format!("projects/{project}/assets/{asset_id}/{path}")
 }
 
-/// A thumbnail value that asks nothing, in `Thumbs.request`'s shape.
+/// A thumbnail value that asks nothing, in `Thumbs.request`'s shape
+/// ([`crate::thumbs::thumb_map`]).
 pub fn thumb_value(state: &str, media_kind: &str) -> Value {
-    json!({"state": state, "url": "", "px": 0, "mediaKind": media_kind})
+    crate::thumbs::thumb_map(state, "", 0, media_kind, None, false)
 }
 
 /// One take, as the `takes` model shows it.

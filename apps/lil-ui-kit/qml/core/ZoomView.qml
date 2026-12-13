@@ -45,10 +45,14 @@
 // screen pixel: the 4096 render, or the original when it is smaller (P4c-R14); under Speed, one
 // pixel of the 512-tier render, so a 512-tier render of a larger picture is scaled up to fit and
 // full is never below fit (zoomAtFull is at least 1; at fit both atFit and atFull hold when the
-// render is scaled up). The answer doesn't carry the picture's size, so it is read from the loaded
-// PNG (Image's implicit size, no sourceSize set): a render whose long side is smaller than the box
-// asked is the original, nothing larger is asked for that path, and its long side is what full
-// means; a view at full when a render shows otherwise stays at full.
+// render is scaled up). Under Quality a large answer names the original's size (`originalWidth`,
+// `originalHeight`): from the first answer, full is that size, scaled down to fit a 4096 box when
+// it is larger, and no box above the smallest of 1024, 2048 and 4096 that holds its long side is
+// asked. A named size is used only when both sides are 1 to 16384 and its shape agrees with the
+// render's within one pixel on the render's short side. Without one, the size is read from the
+// loaded PNG (Image's implicit size, no sourceSize set): a render whose long side is smaller than
+// the box asked is the original, nothing larger is asked for that path, and its long side is what
+// full means; else 4096 is assumed. A view at full when a render shows otherwise stays at full.
 //
 // Sizes asked: under Quality, the smallest of 1024, 2048 and 4096 that covers the picture's long
 // side on screen in device pixels, never smaller than one already asked for the path, capped at
@@ -59,7 +63,11 @@
 // only. A new `path` asks at once when the path before it was empty or was set at least the rest
 // (150 ms) ago; one that comes sooner asks nothing at once and asks once the path has rested (the
 // placeholder shows meanwhile), so a held key asks for where it starts and where it stops, also
-// before the first picture has come (Speed alike). A change of the screen's scale restarts the rest.
+// before the first picture has come (Speed alike). Such a path first looks up what the thumbnail
+// client already holds of the size it would ask (Thumbs.held / heldLarge, which ask nothing) and
+// shows it at once when it is a ready answer; the ask still follows the rest. While a path waits,
+// a change of the view's size doesn't push the wait back, and the size asked when it ends is the
+// size needed then. A change of the screen's scale restarts the rest.
 // Changing `quality` or `path` starts again from fit. Hidden and shown again with the same path,
 // the view first asks the size it showed and comes back where it was (centre and zoom) once the
 // picture is ready. A smaller render stays while a larger one loads, and while a changed file's
@@ -72,7 +80,9 @@
 // file" under it, and no zoom, pan or overlay. Once a picture shows, an icon or timed-out answer
 // for a larger size of the same file keeps it; an icon answer once the file changed (the size
 // shown no longer answers the render shown) replaces it with the icon, and the size shown is the
-// one asked from then, so the changed file's fresh render of it shows when it comes.
+// one asked from then, so the changed file's fresh render of it shows when it comes. A timed-out
+// answer (`late`: the client's fallback icon, provisional) never replaces a picture shown: the
+// view keeps it until a real answer comes.
 //
 // Pointer: the wheel zooms about the pointer (one notch × 1.25), a pinch about its centre, a drag
 // pans, a double click switches between fit and full about the pointer; the picture point under
@@ -440,6 +450,7 @@ Item {
         if (afterRest && _active) {
             _askAfterRest = true
             rest.restart()
+            _showHeld()
         } else {
             _ask()
         }
@@ -451,6 +462,14 @@ Item {
         _answered(quality ? Thumbs.requestLarge(path, _largePx) : Thumbs.request(path, 512, _scalePct))
     }
 
+    // A quick path: what the client already holds of the size it would ask, taken at once when it
+    // is a ready answer; a look-up asks nothing (the ask follows the rest).
+    function _showHeld() {
+        const a = quality ? Thumbs.heldLarge(path, _largePx) : Thumbs.held(path, 512, _scalePct)
+        if (a && String(a.state) === "ready" && !a.late)
+            _answered(a)
+    }
+
     // Thumbs' answer for the size wanted now.
     function _answered(a) {
         const state = a ? String(a.state) : "pending"
@@ -459,8 +478,17 @@ Item {
             const box = Number(a.px)
             if (!(_front && String(_front.source) === url) && String(_back.source) !== url) {
                 _back.box = box
+                _back.originalW = Number(a.originalWidth) || 0
+                _back.originalH = Number(a.originalHeight) || 0
                 _back.source = url
             }
+            return
+        }
+        // The client's fallback icon is provisional: a picture shown stays, waiting for a real
+        // answer; with none, it shows as an icon does.
+        if (state === "icon" && a.late) {
+            if (!_front && String(_back.source) === "")
+                _state = "icon"
             return
         }
         if (state === "icon" && _front && _fileChanged()) {
@@ -492,15 +520,19 @@ Item {
     function _stepUp() {
         if (!_active || !quality || _original)
             return
-        const want = _cover(_need())
+        // Never a box larger than the one that holds the full size (a named original's long side).
+        let want = _cover(_need())
+        if (_fullW > 0)
+            want = Math.min(want, _cover(Math.max(_fullW, _fullH)))
         if (want > _largePx) {
             _largePx = want
             _ask()
         }
     }
 
+    // A path waiting for its rest keeps that wait's deadline.
     function _sized() {
-        if (_active && quality && !_original)
+        if (_active && quality && !_original && !_askAfterRest)
             rest.restart()
     }
 
@@ -510,6 +542,10 @@ Item {
         onTriggered: {
             if (root._askAfterRest) {
                 root._askAfterRest = false
+                // The size needed now (the view may have changed size while it waited), never
+                // smaller than a held render it shows.
+                if (root.quality)
+                    root._largePx = Math.max(root._front ? root._front.box : 0, root._cover(root._need()))
                 root._ask()
             } else {
                 root._stepUp()
@@ -530,11 +566,19 @@ Item {
         const wasFull = atFull
         const long = Math.max(rw, rh)
         const original = long < image.box
-        const k = quality && !original ? 4096 / long : 1
+        const named = quality && _agrees(image.originalW, image.originalH, rw, rh)
         const old = _front
         _original = original
-        _fullW = rw * k
-        _fullH = rh * k
+        if (named) {
+            // The original's size, scaled down to fit a 4096 box when it is larger.
+            const s = Math.min(1, 4096 / Math.max(image.originalW, image.originalH))
+            _fullW = image.originalW * s
+            _fullH = image.originalH * s
+        } else {
+            const k = quality && !original ? 4096 / long : 1
+            _fullW = rw * k
+            _fullH = rh * k
+        }
         _lastShape = rw / rh
         _front = image
         if (old)
@@ -551,6 +595,14 @@ Item {
         else
             _setOwn(centreX, centreY, wasFull ? zoomAtFull : zoom)
         _sized()
+    }
+
+    // Whether a named original (ow x oh) may be used for a render of rw x rh: both sides 1 to
+    // 16384, and its shape the render's within one pixel on the render's short side.
+    function _agrees(ow, oh, rw, rh) {
+        if (!(ow >= 1 && oh >= 1 && ow <= 16384 && oh <= 16384))
+            return false
+        return rw >= rh ? Math.abs(rw * oh / ow - rh) <= 1 : Math.abs(rh * ow / oh - rw) <= 1
     }
 
     function _failed(image) {
@@ -745,8 +797,10 @@ Item {
 
     Image {
         id: imageA
-        // The box this render was asked at.
+        // The box this render was asked at, and the original's size its answer named (0: none).
         property int box: 0
+        property int originalW: 0
+        property int originalH: 0
         x: root.pictureRect.x
         y: root.pictureRect.y
         width: root.pictureRect.width
@@ -766,6 +820,8 @@ Item {
     Image {
         id: imageB
         property int box: 0
+        property int originalW: 0
+        property int originalH: 0
         x: root.pictureRect.x
         y: root.pictureRect.y
         width: root.pictureRect.width

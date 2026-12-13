@@ -291,6 +291,69 @@ TestCase {
         compare(other.thumbState, "icon")
     }
 
+    // ---- the map: seven keys in every state (Task 32) --------------------------------------------
+
+    readonly property var mapKeys: ["late", "mediaKind", "originalHeight", "originalWidth", "px", "state", "url"]
+
+    function keysOf(m) {
+        return Object.keys(m).sort()
+    }
+
+    function test_the_map_has_seven_keys_in_every_state() { // spec: APP-038
+        Thumbs.fallbackMs = 300
+        const core = fakeCore()
+        const big = "projects/p/assets/a/v1.0.0/big.png"
+        const clip = "projects/p/assets/a/v1.0.0/clip.mp4"
+        const never = "projects/p/assets/a/v1.0.0/never.png"
+        // Pending.
+        const pending = Thumbs.requestLarge(big, 1024)
+        compare(keysOf(pending), mapKeys)
+        compare([pending.state, pending.originalWidth, pending.originalHeight, pending.late], ["pending", 0, 0, false])
+        Thumbs.request(clip, 96, 100)
+        Thumbs.requestLarge(never, 2048)
+        tryVerify(() => requests(core).length === 3, 2000, "three sizes, three requests")
+        // Ready, a large answer naming the original; a tier answer of the same file names none.
+        core.answerThumbs({[big]: {state: "ready", sha256: sha, file: pngFile, original: {w: 3000, h: 1500}}})
+        const ready = Thumbs.requestLarge(big, 1024)
+        compare(keysOf(ready), mapKeys)
+        compare([ready.state, ready.url, ready.px, ready.mediaKind, ready.originalWidth, ready.originalHeight, ready.late],
+                ["ready", pngUrl.toString(), 1024, "image", 3000, 1500, false])
+        // A real icon: not late.
+        core.answerThumbs({[clip]: {state: "icon", sha256: sha, media_kind: "video"}})
+        const icon = Thumbs.request(clip, 96, 100)
+        compare(keysOf(icon), mapKeys)
+        compare([icon.state, icon.mediaKind, icon.originalWidth, icon.late], ["icon", "video", 0, false])
+        // Late: the fallback icon, until an answer settles it.
+        tryVerify(() => Thumbs.heldLarge(never, 2048).late === true, 5000, "late at the fallback")
+        const late = Thumbs.heldLarge(never, 2048)
+        compare(keysOf(late), mapKeys)
+        compare([late.state, late.mediaKind, late.originalWidth, late.late], ["icon", "image", 0, true])
+        core.answerThumbs({[never]: {state: "ready", sha256: sha, file: pngFile, original: {w: 4000, h: 2000}}})
+        const settled = Thumbs.heldLarge(never, 2048)
+        compare([settled.state, settled.originalWidth, settled.originalHeight, settled.late], ["ready", 4000, 2000, false])
+        // A ThumbImage's own default map has the seven keys too.
+        const empty = createTemporaryObject(thumbComponent, win.contentItem, {path: "", tier: 96, scalePct: 100})
+        compare(keysOf(empty._thumb), mapKeys)
+    }
+
+    function test_a_look_up_asks_nothing() { // spec: APP-038
+        const core = fakeCore()
+        const path = "projects/p/assets/a/v1.0.0/unseen.png"
+        for (const held of [Thumbs.held(path, 256, 100), Thumbs.heldLarge(path, 1024), Thumbs.heldLarge(path, 4096)]) {
+            compare(keysOf(held), mapKeys)
+            compare([held.state, held.url, held.px, held.mediaKind, held.originalWidth, held.originalHeight, held.late],
+                    ["none", "", 0, "", 0, 0, false])
+        }
+        wait(100)
+        compare(requests(core).length, 0, "a look-up never reaches the core")
+        // And it doesn't make the key: it is still asked once, when it is wanted.
+        compare(Thumbs.request(path, 256, 100).state, "pending")
+        tryVerify(() => requests(core).length === 1)
+        compare(Thumbs.held(path, 256, 100).state, "pending", "a look-up of a key out")
+        wait(100)
+        compare(requests(core).length, 1, "nothing more asked")
+    }
+
     function test_a_key_queued_while_disconnected_waits_for_the_connection() { // spec: APP-038
         Thumbs.fallbackMs = 300
         const core = fakeCore()

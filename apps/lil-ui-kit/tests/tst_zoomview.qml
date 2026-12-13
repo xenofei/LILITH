@@ -185,6 +185,16 @@ TestCase {
         }
     }
 
+    // A 1600 x 1000 view (the audit's sequence for a named original).
+    Component {
+        id: bigComponent
+        ZoomView {
+            width: 1600
+            height: 1000
+            name: "big.png"
+        }
+    }
+
     // A wide view (1600 x 500), where a picture's shape decides the size it needs.
     Component {
         id: wideComponent
@@ -219,6 +229,8 @@ TestCase {
         makePng("r4096", 4096, 2731)
         makePng("w1024", 1024, 256)
         makePng("w2048", 2048, 512)
+        makePng("o1024", 1024, 512)
+        makePng("tall2048", 1024, 2048)
     }
 
     // The smallest of the fixed large sizes that covers `px` device pixels.
@@ -266,8 +278,9 @@ TestCase {
     }
 
     // Answers the open requests for `p` at box `px` (large_px, or tier × scale) ready with `file`, or
-    // with `state` ("icon", "pending"). Returns how many.
-    function answer(core, p, px, file, state) {
+    // with `state` ("icon", "pending"); a ready answer names `original` ({w, h}) when given. Returns
+    // how many.
+    function answer(core, p, px, file, state, original) {
         let n = 0
         for (const c of openRequests(core)) {
             const box = c.args.large_px || Math.min(2048, Math.round(c.args.tier * (c.args.scale || 1)))
@@ -278,6 +291,8 @@ TestCase {
                           state: st, px: box}
             if (st === "ready")
                 view.file = file
+            if (st === "ready" && original)
+                view.original = original
             core.respond(c.id, {status: "ok", thumbs: [view]})
             ++n
         }
@@ -1486,5 +1501,201 @@ TestCase {
         // Before any picture, by the view's own long side.
         const fresh = createTemporaryObject(viewComponent, win.contentItem, {path: ""})
         near(fresh._needAt(2), 1600, 1e-6)
+    }
+    // ---- the original's size, a late answer, the quick path's look-up, the wait (Task 32) --------
+
+    // A view of `p` answered at its first box with the 1024 x 512 render, naming `original`.
+    function namedView(core, p, original) {
+        const view = createTemporaryObject(viewComponent, win.contentItem, {path: p})
+        const box = cover(800 * dpr)
+        tryVerify(() => openRequests(core).some(c => c.args.items[0].path === p), 2000, "asked " + p)
+        compare(answer(core, p, box, png.o1024, "", original), 1)
+        tryCompare(view, "pictureState", "ready", 5000)
+        return view
+    }
+
+    // Whether one of the view's two images holds the PNG named `name` (shown or loading).
+    function holds(view, name) {
+        return view.children.some(c => String(c).startsWith("QQuickImage") && String(c.source).indexOf(name) > 0)
+    }
+
+    function test_a_named_original_is_full_from_the_first_answer() { // spec: APP-038, P4c-R14
+        const core = fakeCore()
+        const of = p => requests(core).filter(c => c.args.items[0].path === p).map(c => c.args.large_px)
+        // The audit's sequence: a tall picture first, so the next path's first ask covers the long
+        // side that shape has at fit (1000 px in a 1600 x 1000 view).
+        const view = createTemporaryObject(bigComponent, win.contentItem, {path: path})
+        const first = cover(1600 * dpr)
+        tryVerify(() => of(path).length === 1, 2000, "asked")
+        compare(answer(core, path, first, png.tall2048), 1)
+        tryCompare(view, "pictureState", "ready", 5000)
+        wait(200)
+        const box = cover(1000 * dpr)
+        view.path = path2
+        tryVerify(() => of(path2).length === 1, 2000, "the next asked")
+        compare(of(path2), [box], "by the last shape")
+        // A 1024 x 512 original, its answer naming its size.
+        compare(answer(core, path2, box, png.o1024, "", {w: 1024, h: 512}), 1)
+        tryVerify(() => view.pictureState === "ready" && holds(view, "o1024") && front(view) !== null
+                        && String(front(view).source).indexOf("o1024") > 0, 5000, "the original shows")
+        // At its own size from the first answer, never more than a screen pixel a picture pixel.
+        const fit = Math.min(1600 / 1024, 1000 / 512, 1 / dpr)
+        near(view.pictureRect.width, 1024 * fit, 1e-6, "its own size")
+        near(view.zoomAtFull, Math.max(1, 1 / (dpr * fit)), 1e-6, "zoomAtFull")
+        view.showFull()
+        verify(view.atFull)
+        compare(view.percent, 100, "100% is exact")
+        // And no box it can't use: zoomed to the end, nothing larger than the one that holds it.
+        view.zoom = 1000
+        wait(400)
+        compare(of(path2), [box], "nothing larger asked")
+    }
+
+    function test_a_named_original_sets_full_and_the_largest_box() { // spec: APP-038, P4c-R14
+        const core = fakeCore()
+        const of = p => requests(core).filter(c => c.args.items[0].path === p).map(c => c.args.large_px)
+        // 3000 x 1500, answered at 1024: full is 3000 x 1500, and "100%" asks 4096.
+        const big = namedView(core, path, {w: 3000, h: 1500})
+        near(big.pictureRect.width, 800, 1e-6, "fit")
+        near(big.zoomAtFull, 3000 / (800 * dpr), 1e-6, "full is the original's")
+        big.showFull()
+        near(big.pictureRect.width, 3000 / dpr, 1e-6)
+        near(big.pictureRect.height, 1500 / dpr, 1e-6)
+        compare(big.percent, 100)
+        tryVerify(() => of(path).indexOf(4096) >= 0, 2000, "100% asks 4096")
+        // 8000 x 4000: full is that, scaled down to fit a 4096 box.
+        const huge = namedView(core, path2, {w: 8000, h: 4000})
+        near(huge.zoomAtFull, 4096 / (800 * dpr), 1e-6, "4096 x 2048")
+        huge.showFull()
+        near(huge.pictureRect.width, 4096 / dpr, 1e-6)
+        near(huge.pictureRect.height, 2048 / dpr, 1e-6)
+        // 2000 x 1000: zoomed to the end, 2048 holds it; 4096 is never asked.
+        const mid = namedView(core, path3, {w: 2000, h: 1000})
+        mid.zoom = 1000
+        tryVerify(() => of(path3).indexOf(2048) >= 0, 2000, "2048 asked")
+        wait(300)
+        compare(of(path3).indexOf(4096), -1, "no box it can't use")
+        // A size that disagrees with the render's shape, 0 x 0, or past 16384 is ignored: 4096 is
+        // assumed, as for an answer naming none.
+        const odd = [{w: 3000, h: 3000}, {w: 0, h: 0}, {w: 20000, h: 10}]
+        for (let i = 0; i < odd.length; ++i) {
+            const v = namedView(core, "projects/p/assets/img_dock/candidates/r_1/odd" + i + ".png", odd[i])
+            near(v.zoomAtFull, 4096 / (800 * dpr), 1e-6, "ignored: " + JSON.stringify(odd[i]))
+            near(v.pictureRect.width, 800, 1e-6)
+        }
+    }
+
+    function test_a_late_answer_keeps_the_picture_until_a_real_one() { // spec: APP-038, P4c-R14
+        Thumbs.fallbackMs = 300
+        const core = fakeCore()
+        const view = readyView(core)
+        const old = front(view)
+        // The file changed in place: asked again, and no answer comes in time (the client's
+        // fallback icon, provisional).
+        Thumbs.forget(path)
+        tryVerify(() => openRequests(core).length === 1, 2000, "asked again")
+        compare(answer(core, path, 1024, "", "pending"), 1)
+        tryVerify(() => Thumbs.heldLarge(path, 1024).late === true, 5000, "late")
+        wait(50)
+        compare(view.pictureState, "ready", "the picture stays")
+        compare(front(view), old)
+        verify(String(old.source).indexOf("r1024") > 0)
+        // The real answer replaces it.
+        core.emit("thumbs", "event", {kind: "ready", sha256: sha, renderer: "image@2", px: 1024, file: png.n1024})
+        tryVerify(() => view.pictureState === "ready" && front(view) !== null
+                        && String(front(view).source).indexOf("n1024") > 0, 5000, "the real answer shows")
+        // With no picture to keep, a late answer shows the icon.
+        const fresh = createTemporaryObject(viewComponent, win.contentItem, {path: path2})
+        tryVerify(() => openRequests(core).some(c => c.args.items[0].path === path2), 2000)
+        tryCompare(fresh, "pictureState", "icon", 5000)
+        verify(findChild(fresh, "zoomNoPreviewText").visible)
+    }
+
+    function test_quick_paths_show_what_the_client_holds() { // spec: APP-038, P4c-R14
+        const core = fakeCore()
+        const box = cover(800 * dpr)
+        // The client already holds two takes at the size the view asks (another view showed them).
+        Thumbs.requestLarge(path2, box)
+        Thumbs.requestLarge(path3, box)
+        tryVerify(() => openRequests(core).length > 0, 2000)
+        core.answerThumbs({[path2]: {state: "ready", sha256: sha, file: png.r1024},
+                           [path3]: {state: "ready", sha256: "d".repeat(64), file: png.n1024}})
+        compare(Thumbs.heldLarge(path3, box).state, "ready")
+        const n = requests(core).length
+        const view = createTemporaryObject(viewComponent, win.contentItem, {path: ""})
+        view.path = path
+        const t = Date.now()
+        view.path = path2
+        verify(view._askAfterRest, "a quick path")
+        // Taken at once (no event has run since, so the rest can't have ended).
+        verify(holds(view, "r1024"), "the second take's picture at once")
+        tryVerify(() => view.pictureState === "ready" && String(front(view).source).indexOf("r1024") > 0, 5000,
+                  "the second take shows")
+        view.path = path3
+        if (!view._askAfterRest)
+            console.log("ZoomView: a stall (" + (Date.now() - t) + " ms) made the third path not a quick one")
+        verify(holds(view, "n1024"), "the third take's picture at once")
+        tryVerify(() => view.pictureState === "ready" && String(front(view).source).indexOf("n1024") > 0, 5000,
+                  "the third take shows")
+        wait(300)
+        compare(requests(core).length, n + 1, "only the first path reached the core")
+    }
+
+    function test_quick_paths_over_uncached_takes_ask_for_the_first_and_the_last() { // spec: APP-038, P4c-R14
+        const core = fakeCore()
+        const asked = n0 => requests(core).slice(n0).reduce((l, c) => l.concat(c.args.items.map(i => i.path)), [])
+        const view = createTemporaryObject(viewComponent, win.contentItem, {path: ""})
+        view.path = path
+        view.path = path2
+        view.path = path3
+        verify(view._askAfterRest)
+        compare(view.pictureState, "pending", "the placeholder")
+        tryVerify(() => asked(0).length === 2, 2000, "the last asked once rested")
+        wait(300)
+        compare(asked(0), [path, path3], "two in all")
+        compare(requests(core).length, 2)
+        // A held answer that is no picture changes nothing on a quick path: a real icon waits for
+        // the rest like an unknown path.
+        const icon = "projects/p/assets/img_dock/candidates/r_1/clip.mp4"
+        const box = cover(800 * dpr)
+        Thumbs.requestLarge(icon, box)
+        tryVerify(() => openRequests(core).some(c => c.args.items[0].path === icon), 2000)
+        compare(answer(core, icon, box, "", "icon"), 1)
+        compare(Thumbs.heldLarge(icon, box).state, "icon")
+        const other = createTemporaryObject(viewComponent, win.contentItem, {path: ""})
+        other.path = path4
+        other.path = icon
+        verify(other._askAfterRest)
+        compare(other.pictureState, "pending", "a held icon isn't taken at once")
+        tryCompare(other, "pictureState", "icon", 2000)
+    }
+
+    function test_a_resize_while_a_path_waits_doesnt_push_the_ask_back() { // spec: APP-038, P4c-R14
+        const core = fakeCore()
+        const of = p => requests(core).filter(c => c.args.items.some(i => i.path === p))
+        const view = createTemporaryObject(viewComponent, win.contentItem, {path: ""})
+        view.path = path
+        view.path = path2
+        const t0 = Date.now()
+        verify(view._askAfterRest, "the second path waits for the rest")
+        // Five width changes 100 ms apart, the first at once. Nothing shows, so the size needed is
+        // the view's long side: 2048 at each of these widths at scale 1, 1024 at the start.
+        let askedAt = 0
+        let widthThen = 0
+        for (let i = 0; i < 5; ++i) {
+            view.width = 1100 + 100 * i
+            for (let k = 0; k < 5; ++k) {
+                wait(20)
+                if (!askedAt && !view._askAfterRest) {
+                    askedAt = Date.now() - t0
+                    widthThen = view.width
+                }
+            }
+        }
+        verify(askedAt > 0 && askedAt <= 400, "asked " + askedAt + " ms after the wait began")
+        tryVerify(() => of(path2).length === 1, 2000, "the request went out")
+        compare(of(path2)[0].args.large_px, cover(widthThen * dpr), "the size needed when it was asked")
+        if (dpr === 1)
+            compare(of(path2)[0].args.large_px, 2048, "not the 1024 of the width the wait began at")
     }
 }

@@ -8,13 +8,20 @@
 //!   pending before it shows its icon, [`FALLBACK_MS`] by default). `fallbackMs` is a test seam:
 //!   product QML never sets it, only `tst_thumb_image` does.
 //! - **`request(path, tier, scalePct)`** and **`requestLarge(path, px)`** answer the known state
-//!   at once, as a map `{state, url, px, mediaKind}`: `state` is `ready` (`url` is the PNG's
-//!   `file:` URL, `px` its size), `icon` (`mediaKind` names the icon) or `pending`; `mediaKind`
-//!   is always set (by the path's extension until the core names it). A thumbnail not known yet is
-//!   asked for in the next frame's batch. QML never passes a bare pixel size: 768 is 384 at 200 %,
-//!   and no large size. A refused size (another tier, a scale outside 100 to 400, another large
-//!   size) answers the icon, and so does a path the core would refuse. A model's `thumb` role
-//!   holds the same map ([`want_variant`]).
+//!   at once, as a map of seven keys, always present (`crate::thumbs::thumb_map`): `state` is
+//!   `ready` (`url` is the PNG's `file:` URL, `px` its size), `icon` (`mediaKind` names the icon)
+//!   or `pending`; `mediaKind` is always set (by the path's extension until the core names it);
+//!   `originalWidth` and `originalHeight` are the original picture's pixel size a `ready` answer
+//!   above 512 px named (0 when not known); `late` is true while the key shows its fallback icon
+//!   (no answer within the fallback, or a failed batch) and no answer has settled it: `state` is
+//!   then `icon` too, so a reader that ignores `late` behaves as before. A thumbnail not known yet
+//!   is asked for in the next frame's batch. QML never passes a bare pixel size: 768 is 384 at
+//!   200 %, and no large size. A refused size (another tier, a scale outside 100 to 400, another
+//!   large size) answers the icon, and so does a path the core would refuse. A model's `thumb`
+//!   role holds the same map ([`want_variant`]).
+//! - **`held(path, tier, scalePct)`** and **`heldLarge(path, px)`**: the same map for what the
+//!   client already holds of that key, or `state: "none"` (every other key empty) for a key it
+//!   doesn't hold. A look-up only: it never asks the core, queues nothing and starts no timer.
 //! - **`changed(path)`**: a thumbnail of `path` changed; ask again.
 //! - **`forget(path)`**: forgets every size of `path` (its file changed in place), so the next
 //!   request asks the core again; `changed(path)` follows.
@@ -43,8 +50,7 @@ use std::time::Instant;
 
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QString, QVariant};
-use lil_schema::display::media_kind_of;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::core_object::qobject::json_variant;
 use super::json_list_model::qobject::{
@@ -52,6 +58,7 @@ use super::json_list_model::qobject::{
 };
 use crate::thumbs::{
     FALLBACK_MS, Listener, ListenerId, ThumbClient, ThumbKey, ThumbSize, ThumbState, notify,
+    state_map,
 };
 
 /// The topic the core announces finished thumbnails on.
@@ -86,6 +93,14 @@ pub mod qobject {
         /// `path` at a large size (1024, 2048 or 4096).
         #[qinvokable]
         fn request_large(self: Pin<&mut Thumbs>, path: &QString, px: i32) -> QVariant;
+
+        /// What the client holds of `path` at `tier` and `scale_pct`; asks nothing.
+        #[qinvokable]
+        fn held(self: &Thumbs, path: &QString, tier: i32, scale_pct: i32) -> QVariant;
+
+        /// What the client holds of `path` at a large size; asks nothing.
+        #[qinvokable]
+        fn held_large(self: &Thumbs, path: &QString, px: i32) -> QVariant;
 
         /// Forgets every thumbnail.
         #[qinvokable]
@@ -179,8 +194,8 @@ pub fn want(key: ThumbKey) -> ThumbState {
 /// [`want`]`(key)` as QML reads it: the map `Thumbs.request` returns (module docs), for a
 /// model's `thumb` role and `ThumbImage.thumb`.
 pub fn want_variant(key: ThumbKey) -> QVariant {
-    let path = key.path.clone();
-    state_variant(&path, &want(key))
+    let state = want(key.clone());
+    shown(&lock(shared()), &key, Some(&state))
 }
 
 /// Adds a listener to the client (module docs).
@@ -270,20 +285,10 @@ impl cxx_qt::Initialize for Thumbs {
     }
 }
 
-/// A state as QML reads it (module docs).
-fn state_variant(path: &str, state: &ThumbState) -> QVariant {
-    let by_name = media_kind_of(path).as_str();
-    let value = match state {
-        ThumbState::Ready { url, px } => {
-            json!({"state": "ready", "url": url, "px": px, "mediaKind": by_name})
-        }
-        ThumbState::Icon { media_kind } => {
-            json!({"state": "icon", "url": "", "px": 0, "mediaKind": media_kind})
-        }
-        ThumbState::Pending => {
-            json!({"state": "pending", "url": "", "px": 0, "mediaKind": by_name})
-        }
-    };
+/// `state` of `key` as QML reads it (module docs), with the original's size and the late mark
+/// `client` holds for it; `None` (a look-up of a key not held) is `state: "none"`.
+fn shown(client: &ThumbClient, key: &ThumbKey, state: Option<&ThumbState>) -> QVariant {
+    let value = state_map(&key.path, state, client.original(key), client.late(key));
     json_variant(&value.to_string())
 }
 
@@ -350,17 +355,45 @@ impl qobject::Thumbs {
         self.ask(path, ThumbSize::Large(u32::try_from(px).unwrap_or(0)))
     }
 
-    fn ask(self: Pin<&mut Self>, path: &QString, size: ThumbSize) -> QVariant {
-        let path = path.to_string();
+    pub fn held(&self, path: &QString, tier: i32, scale_pct: i32) -> QVariant {
+        let size = ThumbSize::Tier {
+            tier: u16::try_from(tier).unwrap_or(0),
+            scale_pct: u16::try_from(scale_pct).unwrap_or(0),
+        };
+        Self::look_up(path, size)
+    }
+
+    pub fn held_large(&self, path: &QString, px: i32) -> QVariant {
+        Self::look_up(path, ThumbSize::Large(u32::try_from(px).unwrap_or(0)))
+    }
+
+    /// What the client holds of `path` at `size`, through `ThumbClient::peek` only: never
+    /// `want`, so nothing is queued, scheduled or sent.
+    fn look_up(path: &QString, size: ThumbSize) -> QVariant {
         let key = ThumbKey {
-            path: path.clone(),
+            path: path.to_string(),
             size,
         };
-        let state = lock(shared()).want(key);
+        let client = lock(shared());
+        let state = client.peek(&key);
+        shown(&client, &key, state.as_ref())
+    }
+
+    fn ask(self: Pin<&mut Self>, path: &QString, size: ThumbSize) -> QVariant {
+        let key = ThumbKey {
+            path: path.to_string(),
+            size,
+        };
+        let (state, value) = {
+            let mut client = lock(shared());
+            let state = client.want(key.clone());
+            let value = shown(&client, &key, Some(&state));
+            (state, value)
+        };
         if state == ThumbState::Pending {
             self.reschedule();
         }
-        state_variant(&path, &state)
+        value
     }
 
     /// Wakes the timer in `delay_ms` at the latest.

@@ -194,8 +194,9 @@ QtObject {
 
     // Answers every open `app/thumbs.request` whose items `views` all names, as the real core
     // does (Appendix H "Thumbnails"): each item is views[path] ({state, sha256?, media_kind?,
-    // file?}) at the request's px, round(tier × scale) at most 2048, or large_px. Returns how
-    // many requests it answered.
+    // file?, original?: {w, h}}) at the request's px, round(tier × scale) at most 2048, or
+    // large_px; `original` only on a `ready` item above 512 px, as the core. Returns how many
+    // requests it answered.
     function answerThumbs(views) {
         let answered = 0
         for (const c of calls) {
@@ -211,6 +212,8 @@ QtObject {
                               renderer: v.state === "icon" ? "icon@1" : "image@1", state: v.state, px: px}
                 if (v.file)
                     view.file = v.file
+                if (v.original && v.state === "ready" && px > 512)
+                    view.original = v.original
                 return view
             })
             respond(c.id, {status: "ok", thumbs: thumbs})

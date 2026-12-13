@@ -66,6 +66,20 @@
 //!   whose state changed (each once a call); [`notify`] hands them to the listeners after the
 //!   client's mutex is released, so a listener may call the client, and a listener unlistened
 //!   during a notification isn't called after that.
+//! - **The original's size** ([`ThumbClient::original`]): a key settled `ready` keeps the
+//!   `original` (`{w, h}`) its answer or event named (a large answer's, Appendix H), beside its
+//!   state; an event held early keeps it until it is matched, and an answer or event without it
+//!   clears an older one. Any other state names none.
+//! - **Late** ([`ThumbClient::late`]): a key is late while it shows its fallback icon (the
+//!   fallback, or a failed batch) and no answer or event has settled it. A real `icon`, a
+//!   `ready`, a refused path and a key still `pending` are not late; a late key settled later
+//!   stops being late, and its listeners are told as for any change.
+//! - **Look-ups** ([`ThumbClient::peek`]): what the client holds of a key, or `None`, without
+//!   wanting it: no entry is made, nothing is queued, no deadline starts, no listener is told.
+//! - **The map** ([`thumb_map`], [`state_map`]): what QML reads of a key, the same seven keys
+//!   everywhere (`Thumbs.request`, `Thumbs.held`, a model's `thumb` role): `state`, `url`, `px`,
+//!   `mediaKind`, `originalWidth` and `originalHeight` (0 when not known) and `late`. A late key
+//!   still says `state: "icon"`, so a reader that ignores `late` behaves as before.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -187,6 +201,9 @@ struct Entry {
     /// How many times it was asked again in this wait because of `expected_sha256`
     /// ([`ASK_AGAIN_MAX`]).
     asked_again: usize,
+    /// The original's pixel size its `ready` answer or event named; `None` until then, and for
+    /// one that named none (module docs, "The original's size").
+    original: Option<(u32, u32)>,
 }
 
 impl Entry {
@@ -199,7 +216,28 @@ impl Entry {
             _ => ThumbState::Pending,
         }
     }
+
+    /// It shows its fallback icon and nothing has settled it (module docs, "Late").
+    fn late(&self) -> bool {
+        self.fell_back && !matches!(self.phase, Phase::Done(_))
+    }
 }
+
+/// The original's pixel size an answer or event names, `original: {w, h}`.
+fn original_of(value: &Value) -> Option<(u32, u32)> {
+    let original = value.get("original")?;
+    let side = |name: &str| {
+        original
+            .get(name)
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+    };
+    Some((side("w")?, side("h")?))
+}
+
+/// What a held event settles: the state (`None`: an `icon` event without a media kind) and the
+/// original's size a `ready` event named.
+type EarlyState = (Option<ThumbState>, Option<(u32, u32)>);
 
 /// An event held for a key still out: its hash, and its px (`None` for an `icon` event).
 type EarlyAt = (String, Option<u32>);
@@ -233,8 +271,8 @@ pub struct ThumbClient {
     /// How many keys are out (asked, not answered).
     out: usize,
     /// The events heard while a key was out (module docs), and the order they came in; `None`
-    /// is an `icon` event without a media kind.
-    early: HashMap<EarlyAt, Option<ThumbState>>,
+    /// is an `icon` event without a media kind; with the original's size a `ready` event named.
+    early: HashMap<EarlyAt, EarlyState>,
     /// The expected hashes of the events with `expected_sha256` heard while a key was out, each
     /// with the last batch serial handed out when it was heard (set again: the newer serial).
     marks: HashMap<String, u64>,
@@ -301,10 +339,30 @@ impl ThumbClient {
                 fell_back: false,
                 media_kind,
                 asked_again: 0,
+                original: None,
             },
         );
         self.queue.push_back(key);
         ThumbState::Pending
+    }
+
+    /// What `key` shows now when the client holds it, `None` when it doesn't: a pure read. It
+    /// creates no entry, queues nothing, starts no timer, tells no listener and changes no
+    /// entry (module docs, "Look-ups").
+    pub fn peek(&self, key: &ThumbKey) -> Option<ThumbState> {
+        self.entries.get(key).map(Entry::state)
+    }
+
+    /// The original's pixel size the `ready` answer or event of `key` named; `None` for a key
+    /// not held, not `ready`, or whose answer named none.
+    pub fn original(&self, key: &ThumbKey) -> Option<(u32, u32)> {
+        self.entries.get(key).and_then(|e| e.original)
+    }
+
+    /// Whether `key` is late: it shows its fallback icon (the fallback, or a failed batch) and no
+    /// answer or event has settled it yet (module docs, "Late").
+    pub fn late(&self, key: &ThumbKey) -> bool {
+        self.entries.get(key).is_some_and(Entry::late)
     }
 
     /// Whether keys wait to be asked for.
@@ -335,6 +393,16 @@ impl ThumbClient {
         }
     }
 
+    /// Settles `key` with `state` and the original's size its answer or event named (kept only
+    /// for `ready`; an answer without one clears an older one).
+    fn settle(&mut self, key: &ThumbKey, state: ThumbState, original: Option<(u32, u32)>) {
+        let ready = matches!(state, ThumbState::Ready { .. });
+        self.set_phase(key, Phase::Done(state));
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.original = original.filter(|_| ready);
+        }
+    }
+
     /// Sets `key`'s fallback deadline, keeping the deadlines in step.
     fn set_deadline(&mut self, key: &ThumbKey, at: Option<u64>) {
         let Some(entry) = self.entries.get_mut(key) else {
@@ -350,7 +418,7 @@ impl ThumbClient {
     }
 
     /// Holds an event heard while a key is out (module docs).
-    fn hold_early(&mut self, at: EarlyAt, state: Option<ThumbState>) {
+    fn hold_early(&mut self, at: EarlyAt, state: EarlyState) {
         if self.out == 0 {
             return;
         }
@@ -550,26 +618,33 @@ impl ThumbClient {
                 }
                 let own_kind = entry.media_kind.clone();
                 let settled = match (state, file) {
-                    ("ready", Some(file)) => Some(ThumbState::Ready {
-                        url: file_url(file),
-                        px,
-                    }),
+                    ("ready", Some(file)) => Some((
+                        ThumbState::Ready {
+                            url: file_url(file),
+                            px,
+                        },
+                        original_of(item),
+                    )),
                     // Its event may have come first.
                     ("pending", _) => sha.and_then(|sha| {
-                        let early = self
+                        let (early, original) = self
                             .early
                             .get(&(sha.to_string(), Some(px)))
                             .or_else(|| self.early.get(&(sha.to_string(), None)))?;
-                        Some(early.clone().unwrap_or(ThumbState::Icon {
+                        let state = early.clone().unwrap_or(ThumbState::Icon {
                             media_kind: own_kind.clone(),
-                        }))
+                        });
+                        Some((state, *original))
                     }),
-                    _ => Some(ThumbState::Icon {
-                        media_kind: own_kind,
-                    }),
+                    _ => Some((
+                        ThumbState::Icon {
+                            media_kind: own_kind,
+                        },
+                        None,
+                    )),
                 };
-                if let Some(settled) = settled {
-                    self.set_phase(&key, Phase::Done(settled));
+                if let Some((settled, original)) = settled {
+                    self.settle(&key, settled, original);
                     changed.push(key);
                     continue;
                 }
@@ -612,6 +687,7 @@ impl ThumbClient {
             self.ask_again(expected);
             self.hold_mark(expected);
         }
+        let original = original_of(event);
         let (answered, state): (Vec<(String, u32)>, Option<ThumbState>) =
             match event.get("kind").and_then(Value::as_str) {
                 Some("ready") => {
@@ -626,7 +702,7 @@ impl ThumbClient {
                     };
                     let url = file_url(file);
                     let state = ThumbState::Ready { url, px };
-                    self.hold_early((sha.to_string(), Some(px)), Some(state.clone()));
+                    self.hold_early((sha.to_string(), Some(px)), (Some(state.clone()), original));
                     (vec![(sha.to_string(), px)], Some(state))
                 }
                 Some("icon") => {
@@ -641,7 +717,7 @@ impl ThumbClient {
                             media_kind: kind.to_string(),
                         }
                     });
-                    self.hold_early((sha.to_string(), None), state.clone());
+                    self.hold_early((sha.to_string(), None), (state.clone(), None));
                     (sizes, state)
                 }
                 _ => return changed,
@@ -657,7 +733,7 @@ impl ThumbClient {
                 let settled = state.clone().unwrap_or_else(|| ThumbState::Icon {
                     media_kind: entry.media_kind.clone(),
                 });
-                self.set_phase(&key, Phase::Done(settled));
+                self.settle(&key, settled, original);
                 changed.push(key);
             }
         }
@@ -791,6 +867,41 @@ pub fn notify(client: &Mutex<ThumbClient>, changed: &[ThumbKey]) {
         if lock(client).listening(id) {
             listener(changed);
         }
+    }
+}
+
+/// The map QML reads of a thumbnail (`Thumbs.request`, `Thumbs.held`, a model's `thumb` role):
+/// always these seven keys (module docs, "The map").
+pub fn thumb_map(
+    state: &str,
+    url: &str,
+    px: u32,
+    media_kind: &str,
+    original: Option<(u32, u32)>,
+    late: bool,
+) -> Value {
+    let (width, height) = original.unwrap_or((0, 0));
+    json!({"state": state, "url": url, "px": px, "mediaKind": media_kind,
+           "originalWidth": width, "originalHeight": height, "late": late})
+}
+
+/// [`thumb_map`] of what the client says of a key of `path`: its state (`None`, a look-up of a
+/// key not held: `state: "none"`, every other key empty), the original's size its answer named,
+/// and whether it is late. `mediaKind` is the path's by its extension unless an icon names one.
+pub fn state_map(
+    path: &str,
+    state: Option<&ThumbState>,
+    original: Option<(u32, u32)>,
+    late: bool,
+) -> Value {
+    let by_name = media_kind_of(path).as_str();
+    match state {
+        Some(ThumbState::Ready { url, px }) => {
+            thumb_map("ready", url, *px, by_name, original, late)
+        }
+        Some(ThumbState::Icon { media_kind }) => thumb_map("icon", "", 0, media_kind, None, late),
+        Some(ThumbState::Pending) => thumb_map("pending", "", 0, by_name, None, late),
+        None => thumb_map("none", "", 0, "", None, false),
     }
 }
 
@@ -2469,5 +2580,238 @@ mod tests {
         assert_eq!(file_url(r"\\host\share\a.png"), "file://host/share/a.png");
         assert_eq!(file_url(r"\\?\C:\cache\a.png"), "file:///C:/cache/a.png");
         assert_eq!(file_url("/var/cache/a.png"), "file:///var/cache/a.png");
+    }
+
+    fn large(path: &str, px: u32) -> ThumbKey {
+        ThumbKey {
+            path: path.to_string(),
+            size: ThumbSize::Large(px),
+        }
+    }
+
+    /// `view` with the original's size.
+    fn view_of(path: &str, px: u32, sha: &str, file: &str, (w, h): (u32, u32)) -> Value {
+        let mut v = view(path, px, "ready", Some(sha), Some(file));
+        v["original"] = json!({"w": w, "h": h});
+        v
+    }
+
+    /// `ready_event` with the original's size.
+    fn ready_event_of(sha: &str, px: u32, file: &str, (w, h): (u32, u32)) -> Value {
+        let mut e = ready_event(sha, px, file);
+        e["original"] = json!({"w": w, "h": h});
+        e
+    }
+
+    /// Task 32: the original's size an answer or an event names reaches its key; an event held
+    /// early keeps it until its `pending` answer matches it.
+    #[test] // spec: APP-038
+    fn an_answers_and_an_events_original_reach_the_key() {
+        let mut client = ThumbClient::new();
+        let (a, b, c) = (
+            large("p/a.png", 1024),
+            large("p/b.png", 1024),
+            large("p/c.png", 1024),
+        );
+        let s = asked(&mut client, &[a.clone(), b.clone(), c.clone()]);
+        // c's event comes before its `pending` answer.
+        let early = ready_event_of(SHA_B, 1024, "C:/cache/thumbs/c.png", (300, 200));
+        assert!(client.on_event(&early).is_empty());
+        let changed = client.on_answer(
+            s,
+            &answer(vec![
+                view_of(
+                    "p/a.png",
+                    1024,
+                    SHA_A,
+                    "C:/cache/thumbs/a.png",
+                    (3000, 1500),
+                ),
+                view("p/b.png", 1024, "pending", Some(SHA_A), None),
+                view("p/c.png", 1024, "pending", Some(SHA_B), None),
+            ]),
+            0,
+        );
+        assert_eq!(changed, [a.clone(), c.clone()]);
+        assert_eq!(client.original(&a), Some((3000, 1500)), "from the answer");
+        assert_eq!(client.original(&c), Some((300, 200)), "held early");
+        assert_eq!(client.original(&b), None, "pending");
+        let event = ready_event_of(SHA_A, 1024, "C:/cache/thumbs/b.png", (1024, 512));
+        assert_eq!(client.on_event(&event), std::slice::from_ref(&b));
+        assert_eq!(client.original(&b), Some((1024, 512)), "from the event");
+    }
+
+    /// Task 32: an answer without the original's size leaves none: the key asked again after a
+    /// forget, answered without one, holds none.
+    #[test] // spec: APP-038
+    fn a_later_answer_without_an_original_clears_it() {
+        let mut client = ThumbClient::new();
+        let a = large("p/a.png", 2048);
+        let s = asked(&mut client, std::slice::from_ref(&a));
+        let file = "C:/cache/thumbs/a.png";
+        client.on_answer(
+            s,
+            &answer(vec![view_of("p/a.png", 2048, SHA_A, file, (4000, 3000))]),
+            0,
+        );
+        assert_eq!(client.original(&a), Some((4000, 3000)));
+        client.forget("p/a.png");
+        assert_eq!(client.original(&a), None, "forgotten");
+        let s = asked(&mut client, std::slice::from_ref(&a));
+        client.on_answer(
+            s,
+            &answer(vec![view(
+                "p/a.png",
+                2048,
+                "ready",
+                Some(SHA_B),
+                Some(file),
+            )]),
+            1,
+        );
+        assert!(matches!(client.peek(&a), Some(ThumbState::Ready { .. })));
+        assert_eq!(client.original(&a), None, "the new answer names none");
+    }
+
+    /// Task 32: a key is late while it shows its fallback icon (the fallback, a failed batch) and
+    /// nothing settled it; a real `icon` answer, a pending key and a refused path aren't. A late
+    /// key settled later stops being late, and its listeners are told.
+    #[test] // spec: APP-038
+    fn late_is_the_fallback_icon_until_an_answer_settles_it() {
+        let mut client = ThumbClient::new();
+        let (timed, real, failed) = (
+            large("p/t.png", 1024),
+            large("p/r.png", 1024),
+            large("p/f.png", 1024),
+        );
+        let s = asked(&mut client, &[timed.clone(), real.clone()]);
+        assert!(!client.late(&timed), "pending is not late");
+        client.on_answer(
+            s,
+            &answer(vec![view("p/r.png", 1024, "icon", Some(SHA_B), None)]),
+            0,
+        );
+        assert!(matches!(client.peek(&real), Some(ThumbState::Icon { .. })));
+        assert!(!client.late(&real), "a real icon is not late");
+        assert_eq!(client.tick(FALLBACK_MS), std::slice::from_ref(&timed));
+        assert!(matches!(client.peek(&timed), Some(ThumbState::Icon { .. })));
+        assert!(client.late(&timed), "the fallback is late");
+        let s = asked(&mut client, std::slice::from_ref(&failed));
+        client.on_failed(s);
+        assert!(client.late(&failed), "a failed batch is late");
+        assert_eq!(
+            client.want(large("../out.png", 1024)),
+            ThumbState::Icon {
+                media_kind: "image".into()
+            }
+        );
+        assert!(!client.late(&large("../out.png", 1024)), "a refused path");
+
+        // Settled late: no longer late, and the listener hears it.
+        let client = Mutex::new(client);
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let into = heard.clone();
+        lock(&client).listen(Box::new(move |keys: &[ThumbKey]| {
+            into.lock().unwrap().extend_from_slice(keys);
+        }));
+        // `timed` was never answered: its batch's answer settles it.
+        let changed = lock(&client).on_answer(
+            1,
+            &answer(vec![view_of(
+                "p/t.png",
+                1024,
+                SHA_A,
+                "C:/cache/thumbs/t.png",
+                (64, 64),
+            )]),
+            FALLBACK_MS + 1,
+        );
+        notify(&client, &changed);
+        assert!(!lock(&client).late(&timed), "settled");
+        assert_eq!(lock(&client).original(&timed), Some((64, 64)));
+        assert_eq!(*heard.lock().unwrap(), [timed]);
+    }
+
+    /// Ruling 17a: a look-up of a key not held answers `None` and changes nothing: no entry, no
+    /// queued key, no deadline.
+    #[test] // spec: APP-038
+    fn peek_of_an_unknown_key_changes_nothing() {
+        let mut client = ThumbClient::new();
+        let known = large("p/k.png", 1024);
+        client.want(known.clone());
+        let (entries, queued, sizes) =
+            (client.entries.len(), client.queue.len(), client.sizes.len());
+        assert_eq!(client.peek(&large("p/u.png", 2048)), None);
+        assert_eq!(client.peek(&tier("p/u.png", 96)), None);
+        assert_eq!(client.entries.len(), entries);
+        assert_eq!(client.queue.len(), queued);
+        assert_eq!(client.sizes.len(), sizes, "no size is added");
+        assert_eq!(client.next_deadline(), None);
+        assert_eq!(
+            client.take_batch(0).len(),
+            1,
+            "only the key wanted is asked"
+        );
+    }
+
+    /// Ruling 17a: a look-up of a ready key answers its state (and its original stays readable);
+    /// of a pending key, `Pending`, queueing nothing more.
+    #[test] // spec: APP-038
+    fn peek_answers_what_the_client_holds() {
+        let mut client = ThumbClient::new();
+        let (ready, pending) = (large("p/r.png", 1024), large("p/p.png", 1024));
+        let s = asked(&mut client, &[ready.clone(), pending.clone()]);
+        client.on_answer(
+            s,
+            &answer(vec![
+                view_of("p/r.png", 1024, SHA_A, "C:/cache/thumbs/r.png", (800, 600)),
+                view("p/p.png", 1024, "pending", Some(SHA_B), None),
+            ]),
+            0,
+        );
+        assert_eq!(
+            client.peek(&ready),
+            Some(ThumbState::Ready {
+                url: "file:///C:/cache/thumbs/r.png".into(),
+                px: 1024
+            })
+        );
+        assert_eq!(client.original(&ready), Some((800, 600)));
+        assert_eq!(client.peek(&pending), Some(ThumbState::Pending));
+        assert!(!client.has_queued(), "a look-up asks nothing");
+        assert!(client.take_batch(1).is_empty());
+    }
+
+    /// Task 32: the map QML reads has the same seven keys for every state, and `none` for a
+    /// look-up of a key not held.
+    #[test] // spec: APP-038
+    fn the_map_has_seven_keys_in_every_state() {
+        let ready = ThumbState::Ready {
+            url: "file:///C:/a.png".into(),
+            px: 1024,
+        };
+        assert_eq!(
+            state_map("p/a.png", Some(&ready), Some((300, 200)), false),
+            json!({"state": "ready", "url": "file:///C:/a.png", "px": 1024, "mediaKind": "image",
+                   "originalWidth": 300, "originalHeight": 200, "late": false})
+        );
+        let icon = ThumbState::Icon {
+            media_kind: "video".into(),
+        };
+        assert_eq!(
+            state_map("p/a.png", Some(&icon), None, true),
+            json!({"state": "icon", "url": "", "px": 0, "mediaKind": "video",
+                   "originalWidth": 0, "originalHeight": 0, "late": true})
+        );
+        assert_eq!(
+            state_map("p/a.png", Some(&ThumbState::Pending), None, false),
+            json!({"state": "pending", "url": "", "px": 0, "mediaKind": "image",
+                   "originalWidth": 0, "originalHeight": 0, "late": false})
+        );
+        assert_eq!(
+            state_map("p/a.png", None, None, false),
+            json!({"state": "none", "url": "", "px": 0, "mediaKind": "",
+                   "originalWidth": 0, "originalHeight": 0, "late": false})
+        );
     }
 }

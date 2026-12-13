@@ -507,9 +507,10 @@ pub enum ThumbWant {
     Fixed(Value),
 }
 
-/// The thumbnail value `{state, url, px, mediaKind}` of a state that asks nothing.
+/// The thumbnail value of a state that asks nothing: `Thumbs.request`'s seven keys
+/// ([`crate::thumbs::thumb_map`]), with no URL, size or original.
 pub fn thumb_value(state: &str, media_kind: &str) -> Value {
-    json!({"state": state, "url": "", "px": 0, "mediaKind": media_kind})
+    crate::thumbs::thumb_map(state, "", 0, media_kind, None, false)
 }
 
 /// A request for the bridge to send: `tool` with `args`, answered to the call that has `serial`.
