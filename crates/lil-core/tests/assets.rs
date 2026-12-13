@@ -6924,6 +6924,22 @@ async fn a_leftovers_plain_signoff_as_its_target_adopts_the_folder() {
     fx.shutdown().await;
 }
 
+/// `asset.get_version` of the same unrecorded `v1.2.0/` is `asset.unknown`, as `asset.get` and
+/// a restore answer; a recorded version still reads.
+#[tokio::test] // spec: CORE-177, CORE-038
+async fn get_version_refuses_an_unrecorded_sealed_folder() {
+    let fp = lil_core::store::FailPoints::none();
+    let fx = Fx::build_with(|_| {}, |_| Arc::new(SystemProbe), fp.clone());
+    a_failed_restore(&fx, &fp).await;
+    let args = |v: &str| json!({"project": "sketchbook", "asset_id": KITE, "version": v});
+    let e = fx.err("asset.get_version", args("1.2.0")).await;
+    assert_eq!(e.code, "asset.unknown", "{e:?}");
+    assert!(e.message.contains("has no version 1.2.0"), "{}", e.message);
+    let read = fx.ok("asset.get_version", args("1.1.0")).await;
+    assert_eq!(read["version"], "1.1.0", "{read}");
+    fx.shutdown().await;
+}
+
 /// A sealed `v1.2.0/` that the manifest doesn't record (the seal of a restore whose Record stage
 /// failed) is no version: `asset.get` doesn't list it, and `asset.restore_version` of it is
 /// `asset.unknown`, also once a later approval would make it restorable as the next version.

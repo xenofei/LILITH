@@ -3411,7 +3411,10 @@ async fn a_restore_beside_a_same_uuid_copy_tells_the_old_name_nothing() {
 /// Plan 4c follow-up (Row 31): a restore under another name beside a live folder at the old
 /// name that holds the asset's own creation UUID (a copy put back after the trash) writes no
 /// redirect from the old name: old refs keep reaching that folder, the result's warning says
-/// so, and the old name's topic gets no `moved`.
+/// no redirect was added (without naming the old name as where they keep reaching), and the
+/// old name's topic gets no `moved`. The rule is meant to be wider than this case: a live
+/// asset with the same creation UUID that old refs reach through a redirect chain is the same
+/// asset still live, and keeps them too (`OldRefs::SameAsset`).
 #[tokio::test] // spec: ARCH-125, CORE-037
 async fn a_restore_beside_a_same_uuid_folder_writes_no_redirect() {
     let (fx, _fake) = AssetFx::faked(|_| {}).await;
@@ -3438,8 +3441,7 @@ async fn a_restore_beside_a_same_uuid_folder_writes_no_redirect() {
     assert_eq!(
         restored["warnings"],
         json!([format!(
-            "Old refs to {P4}/{CRANE} keep reaching {P4}/{CRANE}; no redirect was added for the \
-             restored asset."
+            "No redirect from {P4}/{CRANE} was added for the restored asset."
         )]),
         "{restored}"
     );
