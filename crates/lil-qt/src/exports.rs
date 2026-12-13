@@ -624,15 +624,19 @@ fn skipped(e: &io::Error) {
 /// Removes each entry of `root` whose folder's modified time is more than [`MAX_AGE`] before
 /// `now` (never by the file's time, which is the source's), sparing an entry with a file in
 /// `in_use` or handed out in this run, and every temporary file ([`temporary_shaped`]) more than
-/// a day old (a younger one may be a copy under way). Anything in `root` that isn't an entry's
+/// a day old (a younger one may be a copy under way) that isn't itself in use or handed out (a
+/// sealed file may be named like one). Anything in `root` that isn't an entry's
 /// shape (a folder named by 64 hex digits) is left alone, and no link is followed. What can't be
 /// removed is logged and passed over. It returns how many entries and temporary files it removed.
 pub fn evict(root: &Path, now: SystemTime, in_use: &[PathBuf]) -> io::Result<usize> {
     let cache = cache();
+    // Each file in use and its entry's folder (an entry's folder is a name in `root`, its files a
+    // level below, so the two kinds of key never meet).
     let busy: HashSet<String> = in_use
         .iter()
         .chain(cache.handed.iter())
-        .filter_map(|p| p.parent().map(same_key))
+        .flat_map(|p| [Some(same_key(p)), p.parent().map(same_key)])
+        .flatten()
         .collect();
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
@@ -687,6 +691,7 @@ pub fn evict(root: &Path, now: SystemTime, in_use: &[PathBuf]) -> io::Result<usi
                 && m.is_file()
                 && !reparse(&m)
                 && older(m.modified(), TMP_MAX_AGE)
+                && !busy.contains(&same_key(&f.path()))
             {
                 match std::fs::remove_file(f.path()) {
                     Ok(()) => removed += 1,
@@ -2249,6 +2254,32 @@ mod tests {
         let fresh = tempfile::tempdir().unwrap();
         let made = materialize(&src, ws.path(), fresh.path(), &sha_of(b"z"), "c.png").unwrap();
         assert_eq!(evict(fresh.path(), days(30), &[]).unwrap(), 0);
+        assert!(made.exists());
+    }
+
+    #[test] // spec: APP-070
+    fn a_temporary_shaped_file_in_use_is_never_evicted() {
+        // A sealed file may itself be named like a temporary copy: its entry's file is then
+        // temporary-shaped, and it is in use like any other.
+        let exports = tempfile::tempdir().unwrap();
+        let entry = exports.path().join(SHA);
+        let used = entry.join(format!(".a.png.7{TMP_SUFFIX}"));
+        let leftover = entry.join(format!(".b.png.8{TMP_SUFFIX}"));
+        write(&used, b"x");
+        write(&leftover, b"x");
+        assert_eq!(
+            evict(exports.path(), days(2), std::slice::from_ref(&used)).unwrap(),
+            1
+        );
+        assert!(used.exists(), "named in use: kept");
+        assert!(!leftover.exists(), "a leftover beside it still goes");
+
+        // Handed out by materialize in this run: in use too.
+        let name = format!(".c.png.9{TMP_SUFFIX}");
+        let (ws, src) = workspace(&name, b"z");
+        let fresh = tempfile::tempdir().unwrap();
+        let made = materialize(&src, ws.path(), fresh.path(), &sha_of(b"z"), &name).unwrap();
+        assert_eq!(evict(fresh.path(), days(2), &[]).unwrap(), 0);
         assert!(made.exists());
     }
 
