@@ -2413,7 +2413,7 @@ fn paths_outside_the_workspace_are_params_invalid() {
         "projects/../../outside.png",
         r"C:\outside.png",
         "/outside.png",
-        r"\\server\share\x.png",
+        r"\\server.invalid\share\x.png",
         "",
     ] {
         let result = call(&mut app, json!({"items": [{"path": bad}], "tier": 96}));
