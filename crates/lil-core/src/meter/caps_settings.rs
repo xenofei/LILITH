@@ -224,6 +224,70 @@ impl CapsSettings {
             || self.is_invalid(&provider_cap(provider))
     }
 
+    /// The value of the cap `name` (`monthly`, `per_call_max` or `provider:<id>`).
+    pub fn cap(&self, name: &str) -> Option<Money> {
+        match name {
+            MONTHLY => self.monthly,
+            PER_CALL_MAX => self.per_call_max,
+            _ => name
+                .strip_prefix("provider:")
+                .and_then(|p| self.provider_monthly.get(p).copied()),
+        }
+    }
+
+    fn set_cap(&mut self, name: &str, m: Money) {
+        match name {
+            MONTHLY => self.monthly = Some(m),
+            PER_CALL_MAX => self.per_call_max = Some(m),
+            _ => {
+                if let Some(p) = name.strip_prefix("provider:") {
+                    self.provider_monthly.insert(p.to_string(), m);
+                }
+            }
+        }
+    }
+
+    /// These settings (the file's) under the caps last set through `app/caps.set` (`set`: each
+    /// cap's name, amount and currency; no amount for a cap cleared), on the local `date`
+    /// (CORE-008): a file value counts only when it is tighter (lower, or a cap where `set` has
+    /// none), and an invalid one still fails closed. A set cap whose file value is missing or
+    /// looser keeps its set value and is named in the second list. A set cap in another
+    /// currency than the display one is converted at its rate on `date`; without one it is
+    /// invalid (it fails closed).
+    pub fn under(
+        mut self,
+        set: &[(String, Option<Money>, String)],
+        date: &str,
+    ) -> (Self, Vec<String>) {
+        let mut outside = Vec::new();
+        for (name, amount, currency) in set {
+            let Some(amount) = amount else {
+                continue;
+            };
+            if self.is_invalid(name) {
+                continue;
+            }
+            let stored = if currency == self.display.as_str() {
+                Some(*amount)
+            } else {
+                Currency::parse(currency)
+                    .ok()
+                    .and_then(|c| self.rate(&c, date))
+                    .map(|r| amount.convert(&r))
+            };
+            let Some(stored) = stored else {
+                tracing::warn!(cap = %name, currency = %currency, "a cap set in another currency has no rate to the display currency; it counts as exceeded");
+                self.invalid.push(name.clone());
+                continue;
+            };
+            if self.cap(name).is_none_or(|file| file > stored) {
+                self.set_cap(name, stored);
+                outside.push(name.clone());
+            }
+        }
+        (self, outside)
+    }
+
     /// The rate of `currency` on the local `date` (`YYYY-MM-DD`): the newest dated on or before
     /// it, if any. The display currency has none (it is 1).
     pub fn rate(&self, currency: &Currency, date: &str) -> Option<Rate> {

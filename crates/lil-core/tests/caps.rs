@@ -1561,6 +1561,99 @@ async fn legacy_usd_keys_read_only_when_display_is_usd() {
     assert_eq!(both.row("monthly").await.limit, "5");
 }
 
+// ---------------------------------------------------------------------------------------------
+// The caps last set live in the suite state.db (plan 4c follow-up, CORE-008).
+// ---------------------------------------------------------------------------------------------
+
+/// Sets the monthly cap to `amount` through `app/caps.set`.
+async fn set_monthly(rig: &Rig, amount: &str) {
+    rig.caps
+        .set(
+            &app(),
+            CapsSetParams {
+                monthly: Some(Some(amount.into())),
+                ..CapsSetParams::default()
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// Removes a file as an outside program would (past the store).
+#[allow(clippy::disallowed_methods)]
+fn remove_by_hand(path: &Path) {
+    std::fs::remove_file(path).unwrap();
+}
+
+/// The `changed_outside` events among `events`.
+fn outside(events: &[Value]) -> Vec<&Value> {
+    events
+        .iter()
+        .filter(|e| e["kind"] == "changed_outside")
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")] // spec: CORE-008, ARCH-056
+async fn a_deleted_suite_toml_keeps_the_caps_last_set() {
+    let rig = Rig::new("[money]\ndisplay_currency = \"USD\"\n");
+    set_monthly(&rig, "1").await;
+    let watch = rig.watch_caps().await;
+    remove_by_hand(&rig.env.env.suite_toml());
+    assert!(
+        matches!(rig.reserve("2", "c_1").await, ReserveOutcome::NeedsCap(_)),
+        "a reservation over the cap last set is refused"
+    );
+    assert_eq!(rig.row("monthly").await.limit, "1");
+    let events = watch.events(&rig).await;
+    let said = outside(&events);
+    assert_eq!(said.len(), 1, "once per change, not per read: {events:?}");
+    assert_eq!(*said[0], json!({"kind": "changed_outside"}));
+}
+
+#[tokio::test(flavor = "multi_thread")] // spec: CORE-008, ARCH-056
+async fn a_looser_suite_toml_keeps_the_cap_last_set_and_says_so_once() {
+    let rig = Rig::new(MONTHLY_10);
+    set_monthly(&rig, "1").await;
+    let watch = rig.watch_caps().await;
+    let file = rig.env.env.suite_toml();
+    lil_testkit::files::write_file(&file, MONTHLY_10.as_bytes());
+    assert!(matches!(
+        rig.reserve("2", "c_1").await,
+        ReserveOutcome::NeedsCap(_)
+    ));
+    assert!(matches!(
+        rig.caps.check(&usd("2")).await.unwrap(),
+        CapCheck::Exceeds(_)
+    ));
+    assert_eq!(rig.row("monthly").await.limit, "1");
+    assert_eq!(outside(&watch.events(&rig).await).len(), 1);
+    // Back in line, then loosened again: a new change, said again.
+    lil_testkit::files::write_file(&file, MONTHLY_1.as_bytes());
+    assert_eq!(rig.row("monthly").await.limit, "1");
+    lil_testkit::files::write_file(&file, MONTHLY_10.as_bytes());
+    assert_eq!(rig.row("monthly").await.limit, "1");
+    assert_eq!(outside(&watch.events(&rig).await).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")] // spec: CORE-008, ARCH-056
+async fn a_tighter_suite_toml_wins_over_the_caps_last_set() {
+    let rig = Rig::new(MONTHLY_10);
+    set_monthly(&rig, "10").await;
+    let watch = rig.watch_caps().await;
+    lil_testkit::files::write_file(
+        &rig.env.env.suite_toml(),
+        b"[money]\ndisplay_currency = \"USD\"\n[caps]\nmonthly = \"1\"\n\
+          [caps.provider_monthly]\nfakeprov = \"0.5\"\n",
+    );
+    assert_eq!(rig.row("monthly").await.limit, "1");
+    let CapCheck::Exceeds(hits) = rig.caps.check(&usd("0.75")).await.unwrap() else {
+        panic!("a cap the store has none for counts");
+    };
+    let caps: Vec<&str> = hits.iter().map(|h| h.cap.as_str()).collect();
+    assert_eq!(caps, ["provider:fakeprov"]);
+    assert!(outside(&watch.events(&rig).await).is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-008, ARCH-056
 async fn caps_set_needs_a_verified_ui_session_and_keeps_comments() {
     let text = "# my caps, set by hand\n[money]\ndisplay_currency = \"USD\"\n\
