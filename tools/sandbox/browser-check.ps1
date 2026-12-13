@@ -15,10 +15,11 @@
      this script. Then the deployed lil-image on that channel, driven through UI Automation and real
      keys and clicks, which go only to the app's window while it is in front and under the point.
      The steps, each a line of the plan this script prints first:
-       grabs of the Asset browser, the Inspector, Review and Libraries (each a PNG of the main window,
-       which must not be one flat colour);
+       grabs of the Asset browser, the Inspector, Review and Libraries (each a PNG of the window that
+       holds the panel, which must not be one flat colour; Libraries opens as a floating window of its
+       own, so that window is grabbed, then closed before the browser steps);
        the Asset browser's context menu opened once with the Menu key and once with Shift+F10, counting
-       the menus that opened (one each);
+       UI Automation's MenuOpened events (one each, so a menu opened twice counts twice);
        a press on another control while that menu is open: the menu closes and the keyboard is on the
        control pressed;
        Space held for quick look, then another window in front: the quick look ends with the hold;
@@ -32,8 +33,11 @@
      -GrabDir. Exit 0 only when every check passed and the cleanup was complete.
   Every `lil` call is limited to 30 s (sandbox-common.ps1's Invoke-LilTimed), and no input or wait goes
   on past the pop-up's cap less 30 s.
+  An absence (a menu, the delete question or quick look gone) is proved by sandbox-common.ps1's
+  Assert-Gone: three whole walks, each of which must see the top bar.
   -DryRun prints the plan and runs the self-tests (the input guards, the flat-colour check, the fixture
-  pictures) with no pop-up, no core, no window and no input: it starts nothing.
+  pictures, the menu-open counter's build) with no pop-up, no core, no window and no input: it starts
+  nothing.
 #>
 param(
     # The repository whose build/dev/deploy is checked: by default this script's own.
@@ -68,10 +72,11 @@ $plan = @(
     'Asset browser (Ctrl+7) on Harbor: grab 1-browser.png, not one flat colour',
     'Inspector (Ctrl+8) with lantern selected: grab 2-inspector.png, not one flat colour',
     'Review (Ctrl+9) of lantern: grab 3-review.png, not one flat colour',
-    'Libraries (Ctrl+0) with Tidepool chosen: grab 4-libraries.png, not one flat colour',
-    'Libraries: Delete pressed from the keyboard; the delete question has Cancel on the keyboard; grab 5-libraries-delete.png (its focus ring); Escape closes it and gives the keyboard back to Delete',
-    'Asset browser: the Menu key on the current tile opens one context menu (the count is printed); Escape closes it',
-    'Asset browser: Shift+F10 on the current tile opens one context menu (the count is printed); Escape closes it',
+    'Libraries (Ctrl+0) with Tidepool chosen: grab 4-libraries.png of the window Libraries is in (floating or docked: printed), not one flat colour',
+    'Libraries: Delete pressed from the keyboard; the delete question has Cancel on the keyboard; grab 5-libraries-delete.png of the window the question is in (its focus ring); Escape closes it and gives the keyboard back to Delete',
+    'Libraries'' floating window closed (when it floats), so it covers nothing in the browser steps',
+    'Asset browser: the Menu key on the current tile opens one context menu (MenuOpened events counted and printed); Escape closes it',
+    'Asset browser: Shift+F10 on the current tile opens one context menu (MenuOpened events counted and printed); Escape closes it',
     'Asset browser: with the context menu open, a click on the search field closes the menu and leaves the keyboard on the search field',
     'Asset browser: Space held on lantern opens quick look; another window in front ends the hold, so quick look is gone',
     'another window in front, then the app back: the keyboard is on the tile it was on',
@@ -87,7 +92,8 @@ $left = @(
     'a screen reader on Compare''s active side and Survey''s cells (Narrator, by ear)',
     'the focus ring of a popup opened from the keyboard, beyond the delete question''s grab (by eye)',
     'home-check.ps1''s step (e), desktop_open_routes_to_inspector, desktop_copy_pastes_png and desktop_clipboard: their own scripts and the Sandbox runner',
-    'spike 13 section 8''s drag measurements and the copy-never-move check: the spike''s own script'
+    'spike 13 section 8''s drag measurements and the copy-never-move check: the spike''s own script',
+    'T26 R2: Libraries'' keyboard after a switch or a deletion while the window is inactive (no step here changes Libraries while another window is in front)'
 )
 function Write-Plan {
     $i = 0
@@ -314,6 +320,41 @@ function Click-Element($e) {
     [LilBrowserCheck.Win]::mouse_event(4, 0, 0, 0, [System.UIntPtr]::Zero)
     Start-Sleep -Milliseconds 400
 }
+# UI Automation's MenuOpened events of one process, counted between Start and Stop. The handler runs on
+# UI Automation's own thread, so it is C#, not a script block.
+function Add-MenuCounter {
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+    if ('LilBrowserCheck.MenuOpens' -as [type]) { return }
+    $refs = @([System.Windows.Automation.Automation].Assembly.Location, [System.Windows.Automation.TreeScope].Assembly.Location,
+              [System.Windows.Rect].Assembly.Location, 'System.Threading', 'System.Runtime')
+    Add-Type -ReferencedAssemblies $refs -TypeDefinition @'
+using System.Threading;
+using System.Windows.Automation;
+namespace LilBrowserCheck {
+    public static class MenuOpens {
+        static int count;
+        static int pid;
+        static AutomationEventHandler handler;
+        public static void Start(int processId) {
+            count = 0;
+            pid = processId;
+            handler = (sender, e) => {
+                try {
+                    var el = sender as AutomationElement;
+                    if (el != null && el.Current.ProcessId == pid) Interlocked.Increment(ref count);
+                } catch { }
+            };
+            Automation.AddAutomationEventHandler(AutomationElement.MenuOpenedEvent, AutomationElement.RootElement,
+                                                 TreeScope.Subtree, handler);
+        }
+        public static int Stop() {
+            Automation.RemoveAutomationEventHandler(AutomationElement.MenuOpenedEvent, AutomationElement.RootElement, handler);
+            return Interlocked.CompareExchange(ref count, 0, 0);
+        }
+    }
+}
+'@
+}
 
 if ($DryRun) {
     Write-Plan
@@ -327,6 +368,8 @@ if ($DryRun) {
         Assert-ChannelFree
         Pass 'dry run: the test channel isn''t taken'
         Test-FlatCheck
+        Add-MenuCounter
+        Check ([bool]('LilBrowserCheck.MenuOpens' -as [type])) 'dry run: the menu-open counter builds'
         foreach ($i in 1..4) { New-FixturePng (Join-Path $root "pictures\take$i.png") $i }
         Check ((@(Get-ChildItem (Join-Path $root 'pictures') -Filter 'take*.png')).Count -eq 4) 'dry run: the four fixture pictures are written'
         Check (Test-Path -LiteralPath $lil) "dry run: $lil is deployed"
@@ -365,6 +408,7 @@ Start-Sleep -Seconds 10
 # Physical pixels for UI Automation's rectangles, the cursor and the grabs alike.
 [void][LilBrowserCheck.Win]::SetProcessDPIAware()
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
+Add-MenuCounter
 $AE = [System.Windows.Automation.AutomationElement]
 $TS = [System.Windows.Automation.TreeScope]
 $CT = [System.Windows.Automation.ControlType]
@@ -389,12 +433,26 @@ function Find-NameStarting([string]$prefix, $type = $null) {
     }
     return $null
 }
-# How many of the app's elements are named exactly `name`: each open context menu has one "Open in
-# Review" entry, so this counts the menus.
-function Count-Named([string]$name) {
-    $n = 0
-    foreach ($w in App-Windows) { $n += @(Retry-Walk { $w.FindAll($TS::Descendants, (Prop $AE::NameProperty $name)) }).Count }
-    return $n
+# The top-level window that holds `e`: its ancestor whose parent is the desktop.
+function Top-Window($e) {
+    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+    $cur = $e
+    while ($true) {
+        $parent = $walker.GetParent($cur)
+        if ($null -eq $parent -or [System.Windows.Automation.Automation]::Compare($parent, $AE::RootElement)) { return $cur }
+        $cur = $parent
+    }
+}
+# The app's context menus opened by `press`: MenuOpened events in the second after it, so the same
+# menu opened twice counts twice. Checked with whether a menu is shown: a menu shown with no event
+# means the platform raised none, and the count can't be read.
+function Check-MenuOpens([string]$key, [scriptblock]$press) {
+    [LilBrowserCheck.MenuOpens]::Start($script:app.Id)
+    try { & $press; Start-Sleep -Milliseconds 1000 } finally { $n = [LilBrowserCheck.MenuOpens]::Stop() }
+    $shown = $null -ne (Find-NameStarting 'Open in Review' $CT::MenuItem)
+    Write-Host "$key`: $n MenuOpened event(s), a menu shown: $shown"
+    if ($n -eq 0 -and $shown) { Fail "$key opened a menu, but no MenuOpened event came, so the count can't be read (the owner's look)"; return }
+    Check ($n -eq 1 -and $shown) "$key opens one context menu ($n opened)"
 }
 # The name of the element with the keyboard, when it is the app's ('' otherwise).
 function Get-FocusName {
@@ -436,11 +494,14 @@ function Show-Cover {
         if ((Get-Date) -gt $end) { $form.Close(); throw 'the check''s own window didn''t get the front in 240 s' }
     }
 }
-# The main window as the app draws it (PrintWindow with PW_RENDERFULLCONTENT, so the pop-up on top
-# isn't in it), saved as `name` in -GrabDir; it must not be one flat colour.
-function Save-Grab([string]$name) {
+# A window as the app draws it (PrintWindow with PW_RENDERFULLCONTENT, so the pop-up on top isn't in
+# it): `window`, a top-level window of the app's, by default the main window. Saved as `name` in
+# -GrabDir; it must not be one flat colour.
+function Save-Grab([string]$name, $window = $null) {
     Assert-InStretch
-    $hwnd = [System.IntPtr]$script:main.Current.NativeWindowHandle
+    if (-not $window) { $window = $script:main }
+    $hwnd = [System.IntPtr]$window.Current.NativeWindowHandle
+    if ($hwnd -eq [System.IntPtr]::Zero) { Fail "grab ${name}: the window has no handle"; return }
     $r = [LilBrowserCheck.Win+RECT]::new()
     [void][LilBrowserCheck.Win]::GetWindowRect($hwnd, [ref]$r)
     $bmp = [System.Drawing.Bitmap]::new([Math]::Max(1, $r.Right - $r.Left), [Math]::Max(1, $r.Bottom - $r.Top))
@@ -475,6 +536,7 @@ $VK_APPS = 0x5D
 
 $script:app = $null
 $script:main = $null
+$script:libraries = $null
 try {
     Enter-TestChannel
     Assert-ChannelFree
@@ -524,9 +586,14 @@ try {
     }
     Step 'Libraries' {
         Send-Keys '^0'
-        Click-Element (Wait-For { Find-NameStarting 'Tidepool' } 15 'the Tidepool swatch')
+        $tidepool = Wait-For { Find-NameStarting 'Tidepool' } 15 'the Tidepool swatch'
+        Click-Element $tidepool
         Start-Sleep -Seconds 1
-        Save-Grab '4-libraries.png'
+        # Libraries has no dock area of its own, so Ctrl+0 opens it floating: grab its window.
+        $script:libraries = Top-Window $tidepool
+        $floating = $script:libraries.Current.NativeWindowHandle -ne $script:main.Current.NativeWindowHandle
+        Write-Host "Libraries is $(if ($floating) { 'a floating window of its own' } else { 'docked in the main window' }); the grab is of that window"
+        Save-Grab '4-libraries.png' $script:libraries
     }
     Step 'Libraries: the delete question from the keyboard' {
         $delete = Wait-For { Find-NameStarting 'Delete' $CT::Button } 10 'the Delete button'
@@ -534,45 +601,48 @@ try {
         $delete.SetFocus()
         Start-Sleep -Milliseconds 300
         Send-Keys ' '
-        [void](Wait-For { Find-NameStarting 'Delete a resource' } 10 'the delete question')
+        $question = Wait-For { Find-NameStarting 'Delete a resource' } 10 'the delete question'
         Start-Sleep -Milliseconds 500
         $focus = Get-FocusName
         Check ($focus -eq 'Cancel') "the delete question opens with the keyboard on Cancel (on '$focus')"
-        Save-Grab '5-libraries-delete.png'
+        Save-Grab '5-libraries-delete.png' (Top-Window $question)
         Send-Keys '{ESC}'
         Start-Sleep -Milliseconds 500
-        Check (-not (Find-NameStarting 'Delete a resource')) 'Escape closes the delete question'
+        Assert-Gone 'Delete a resource' 'Escape closes the delete question'
         $focus = Get-FocusName
         Check ($focus -eq 'Delete') "the keyboard goes back to Delete (on '$focus')"
+    }
+    Step 'Libraries out of the way of the browser steps' {
+        $h = if ($script:libraries) { $script:libraries.Current.NativeWindowHandle } else { 0 }
+        if ($h -ne 0 -and $h -ne $script:main.Current.NativeWindowHandle) {
+            $wp = $null
+            if (-not $script:libraries.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$wp)) { throw 'the Libraries window has no Close' }
+            $wp.Close()
+            [void](Wait-For { if (-not (@(App-Windows) | Where-Object { try { $_.Current.NativeWindowHandle -eq $h } catch { $false } })) { $true } } 10 'the Libraries window to close')
+            Pass 'the floating Libraries window is closed'
+        }
+        Show-App
     }
     Step 'Asset browser: the context menu from the keyboard' {
         Send-Keys '^7'
         Click-Element (Wait-For { Find-NameStarting 'lantern' $CT::Row } 10 'the lantern tile')
-        Press-Key $VK_APPS
-        Start-Sleep -Milliseconds 800
-        $n = Count-Named 'Open in Review'
-        Write-Host "the Menu key opened $n menu(s)"
-        Check ($n -eq 1) "the Menu key opens one context menu ($n)"
+        Check-MenuOpens 'the Menu key' { Press-Key $VK_APPS }
         Send-Keys '{ESC}'
         Start-Sleep -Milliseconds 500
-        Check ((Count-Named 'Open in Review') -eq 0) 'Escape closes it'
-        Send-Keys '+{F10}'
-        Start-Sleep -Milliseconds 800
-        $n = Count-Named 'Open in Review'
-        Write-Host "Shift+F10 opened $n menu(s)"
-        Check ($n -eq 1) "Shift+F10 opens one context menu ($n)"
+        Assert-Gone 'Open in Review' 'Escape closes the menu the Menu key opened' -Exact
+        Check-MenuOpens 'Shift+F10' { Send-Keys '+{F10}' }
         Send-Keys '{ESC}'
         Start-Sleep -Milliseconds 500
-        Check ((Count-Named 'Open in Review') -eq 0) 'Escape closes it'
+        Assert-Gone 'Open in Review' 'Escape closes the menu Shift+F10 opened' -Exact
     }
     Step 'Asset browser: a press on another control while the menu is open' {
         Click-Element (Wait-For { Find-NameStarting 'lantern' $CT::Row } 10 'the lantern tile')
         Press-Key $VK_APPS
-        [void](Wait-For { if ((Count-Named 'Open in Review') -gt 0) { $true } } 5 'the context menu')
+        [void](Wait-For { Find-NameStarting 'Open in Review' $CT::MenuItem } 5 'the context menu')
         $search = Wait-For { Find-NameStarting 'Search assets' } 10 'the search field'
         Click-Element $search
         Start-Sleep -Milliseconds 500
-        Check ((Count-Named 'Open in Review') -eq 0) 'the press closes the menu'
+        Assert-Gone 'Open in Review' 'the press closes the menu' -Exact
         $focus = Get-FocusName
         Check ($focus -like 'Search assets*') "the keyboard is on the control pressed (on '$focus')"
     }
@@ -586,7 +656,7 @@ try {
             Pass 'Space held opens quick look'
             $cover = Show-Cover
             Start-Sleep -Seconds 1
-            Check (-not (Find-NameStarting 'Quick look of')) 'another window in front ends the hold: quick look is gone'
+            Assert-Gone 'Quick look of' 'another window in front ends the hold: quick look is gone'
         } finally {
             # The release goes whatever window is in front: a key left down would be worse.
             [LilBrowserCheck.Win]::keybd_event($VK_SPACE, 0, 2, [System.UIntPtr]::Zero)
@@ -594,7 +664,7 @@ try {
         }
         Show-App
         Start-Sleep -Milliseconds 500
-        Check (-not (Find-NameStarting 'Quick look of')) 'back in front, quick look stays closed'
+        Assert-Gone 'Quick look of' 'back in front, quick look stays closed'
     }
     Step 'the keyboard after another window and back' {
         Click-Element (Wait-For { Find-NameStarting 'lantern' $CT::Row } 10 'the lantern tile')
