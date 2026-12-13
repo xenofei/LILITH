@@ -287,9 +287,15 @@ pub enum Target {
 }
 
 impl Target {
-    /// `{version, file?}` or `{run_id, file}`; `None` for anything else.
+    /// `{version, file?}` or `{run_id, file}`; `None` for anything else, a `file` that isn't
+    /// text among them (as the core reads a stored target: it names no file, and is never the
+    /// whole version).
     pub fn parse(v: &Value) -> Option<Target> {
-        let file = v.get("file").and_then(Value::as_str).map(str::to_string);
+        let file = match v.get("file") {
+            None => None,
+            Some(Value::String(file)) => Some(file.clone()),
+            Some(_) => return None,
+        };
         if let Some(version) = v.get("version").and_then(Value::as_str) {
             return Some(Target::Version {
                 version: version.parse().ok()?,
@@ -2116,6 +2122,43 @@ mod tests {
                 &json!(""),
                 &json!("y.png")
             ]
+        );
+    }
+
+    /// Plan 4c follow-up review M-2 (row 34): a stored target whose `file` isn't text (`null`
+    /// included) is no target here either, as the core reads it: no pin on the version's
+    /// display file, none carried to a later version.
+    #[test] // spec: CORE-180, APP-165
+    fn a_note_whose_file_isnt_text_is_pinned_nowhere() {
+        for file in [json!(5), json!(null)] {
+            assert_eq!(
+                Target::parse(&json!({"version": "1.0.0", "file": file})),
+                None
+            );
+            let notes = json!([note(
+                "n_00000001",
+                json!({"version": "1.0.0", "file": file}),
+                "open",
+                json!({})
+            )]);
+            let d = Detail::from_get(&get(json!({"notes": notes})));
+            for version in ["1.0.0", "1.1.0"] {
+                for target in [
+                    json!({"version": version}),
+                    json!({"version": version, "file": ""}),
+                ] {
+                    let pins = d.notes_for(&Target::parse(&target).unwrap()).len();
+                    assert_eq!(pins, 0, "file {file}, {target}");
+                }
+            }
+        }
+        // Text still names a file.
+        assert_eq!(
+            Target::parse(&json!({"version": "1.0.0", "file": "a.png"})),
+            Some(Target::Version {
+                version: "1.0.0".parse().unwrap(),
+                file: Some("a.png".into())
+            })
         );
     }
 

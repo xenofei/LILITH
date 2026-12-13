@@ -264,8 +264,32 @@ fn events_since_from_another_instance_starts_at_zero() {
         "{line}"
     );
 
+    // Review L-2: the same instance keeps the cursors, so a script passing its own instance
+    // back gets only what came after them.
+    let emit = env.lil(&["call", "test.emit", "{\"topic\":\"a\",\"data\":{\"n\":2}}"]);
+    assert_eq!(emit.code, 0, "{emit:?}");
+    let mut same = Spawned::new(env.lil_spawn(&[
+        "events",
+        "--follow",
+        "--topic",
+        "test:a",
+        "--instance",
+        &instance,
+        "--since",
+        "test:a=1",
+    ]));
+    let line = same.next_line();
+    let event: EventParams = serde_json::from_str(&line)
+        .unwrap_or_else(|e| panic!("not an EventParams line ({e}): {line}"));
+    assert_eq!(
+        (event.seq, event.kind, event.data["n"].clone()),
+        (2, EventKind::Event, serde_json::json!(2)),
+        "{line}"
+    );
+
     let stop = env.lil(&["core", "stop"]);
     assert_eq!(stop.code, 0, "{stop:?}");
+    assert_eq!(same.wait(), 0);
     assert_eq!(events.wait(), 0);
     // Written before the first event, so the drain has it by now.
     let stderr = events.child.stderr_so_far();

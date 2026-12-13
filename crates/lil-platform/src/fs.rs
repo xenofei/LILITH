@@ -119,7 +119,10 @@ fn handle(file: &File) -> HANDLE {
 /// handle must have write access (`GENERIC_WRITE`).
 pub fn flush(file: &File) -> io::Result<()> {
     // SAFETY: the handle is open for as long as `file` is borrowed.
-    unsafe { FlushFileBuffers(handle(file)) }.map_err(|e| io_error(&e))
+    unsafe { FlushFileBuffers(handle(file)) }.map_err(|e| io_error(&e))?;
+    #[cfg(test)]
+    FLUSHES.with(|n| n.set(n.get() + 1));
+    Ok(())
 }
 
 /// The flags of every `ReplaceFileW` call: `REPLACEFILE_IGNORE_MERGE_ERRORS |
@@ -176,6 +179,13 @@ pub fn move_new(from: &Path, to: &Path) -> io::Result<()> {
 /// (`std::fs::copy` would): the copy fails with error 80 or 183. A flush that fails fails the
 /// call, and the copy it made is removed, so a caller never records a copy that may not be on
 /// disk. Windows block-clones the copy where the volume can (Dev Drive).
+///
+/// Another program may hold the fresh copy without write sharing (a scanner, an indexer): the
+/// flush and the removal are then tried again after the pauses of [`COPY_SHARE_PAUSES`]. When
+/// the flush failed and the copy still can't be removed, the error is `io::ErrorKind::Other`
+/// with no Windows code ([`RetryClass::Other`]), naming the copy left behind: a caller's retry
+/// on sharing violations doesn't try again (it would meet the copy as an existing target), and
+/// it never reads as a name clash.
 pub fn copy_new(from: &Path, to: &Path) -> io::Result<u64> {
     let source = wide(from)?;
     let target = wide(to)?;
@@ -196,17 +206,57 @@ pub fn copy_new(from: &Path, to: &Path) -> io::Result<u64> {
         )
     }
     .map_err(|e| io_error(&e))?;
-    if let Err(e) = flush_copy(to) {
-        let _ = open_exclusive(to).and_then(ExclusiveFile::delete);
-        return Err(e);
-    }
+    finish_copy(to)?;
     Ok(std::fs::metadata(long_path(to))?.len())
+}
+
+/// The pauses before each new try of a [`copy_new`]'s flush or removal that met a sharing
+/// violation ([`RetryClass::SharingViolation`]): 310 ms in all, then the last error.
+pub const COPY_SHARE_PAUSES: [std::time::Duration; 5] = [
+    std::time::Duration::from_millis(10),
+    std::time::Duration::from_millis(20),
+    std::time::Duration::from_millis(40),
+    std::time::Duration::from_millis(80),
+    std::time::Duration::from_millis(160),
+];
+
+/// `op`, tried again after each of [`COPY_SHARE_PAUSES`] while it fails with a sharing
+/// violation; then its last error.
+fn retry_shared<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut pauses = COPY_SHARE_PAUSES.iter();
+    loop {
+        match op() {
+            Err(e) if classify(&e) == RetryClass::SharingViolation => match pauses.next() {
+                Some(pause) => std::thread::sleep(*pause),
+                None => return Err(e),
+            },
+            done => return done,
+        }
+    }
+}
+
+/// [`copy_new`]'s step after `CopyFile2`: flushes the new copy `to`, or removes it and returns
+/// why (see [`copy_new`] for the copy that can't be removed).
+fn finish_copy(to: &Path) -> io::Result<()> {
+    let Err(e) = retry_shared(|| flush_copy(to)) else {
+        return Ok(());
+    };
+    match retry_shared(|| open_exclusive(to).and_then(ExclusiveFile::delete)) {
+        Ok(()) => Err(e),
+        Err(gone) if gone.kind() == io::ErrorKind::NotFound => Err(e),
+        Err(kept) => Err(io::Error::other(format!(
+            "the copy {} couldn't be flushed ({e}) nor removed ({kept}), so it is left there",
+            to.display()
+        ))),
+    }
 }
 
 #[cfg(test)]
 thread_local! {
     /// Tests only: the flush of every [`copy_new`] on this thread fails with error 112.
     static FAIL_COPY_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tests only: the flushes [`flush`] made on this thread.
+    static FLUSHES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// [`flush`] of the new copy `to`, through a handle opened for writing. `CopyFile2` copies the
@@ -1492,11 +1542,84 @@ mod tests {
         let (from, to) = (dir.path().join("a.png"), dir.path().join("b.png"));
         std::fs::write(&from, b"sealed").unwrap();
         set_readonly(&from, true).unwrap();
+        let flushes = FLUSHES.with(std::cell::Cell::get);
         assert_eq!(copy_new(&from, &to).unwrap(), 6);
+        assert_eq!(
+            FLUSHES.with(std::cell::Cell::get),
+            flushes + 1,
+            "the copy is flushed"
+        );
         assert_ne!(attributes(&to).unwrap() & FILE_ATTRIBUTE_READONLY.0, 0);
         assert_eq!(std::fs::read(&to).unwrap(), b"sealed");
         set_readonly(&from, false).unwrap();
         set_readonly(&to, false).unwrap();
+    }
+
+    /// Review M-1: a sharing violation (32, 33) is tried again after each of
+    /// `COPY_SHARE_PAUSES`, and no more; any other error at once.
+    #[test] // spec: ARCH-074
+    fn a_sharing_violation_is_tried_again_a_bounded_number_of_times() {
+        let mut tries = 0;
+        let err = retry_shared(|| -> io::Result<()> {
+            tries += 1;
+            Err(io::Error::from_raw_os_error(32))
+        })
+        .unwrap_err();
+        assert_eq!(
+            (tries, err.raw_os_error()),
+            (COPY_SHARE_PAUSES.len() + 1, Some(32))
+        );
+        let mut tries = 0;
+        retry_shared(|| {
+            tries += 1;
+            if tries < 3 {
+                Err(io::Error::from_raw_os_error(33))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(tries, 3);
+        let mut tries = 0;
+        let err = retry_shared(|| -> io::Result<()> {
+            tries += 1;
+            Err(io::Error::from_raw_os_error(5))
+        })
+        .unwrap_err();
+        assert_eq!((tries, err.raw_os_error()), (1, Some(5)));
+    }
+
+    /// Review M-1: another program holds the fresh copy without write sharing (a scanner's
+    /// read handle), so neither the flush nor the removal can open it. After the bounded tries
+    /// the caller gets an error with no Windows code that names the copy left there: not a
+    /// sharing violation that `fs_retry` would try again (meeting the copy as an existing
+    /// target), and not a name clash.
+    #[test] // spec: ARCH-074
+    fn a_held_fresh_copy_is_named_as_left_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("b.png");
+        std::fs::write(&to, b"copied").unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&to)
+            .unwrap();
+        let err = finish_copy(&to).unwrap_err();
+        assert_eq!(
+            (err.kind(), err.raw_os_error(), classify(&err)),
+            (io::ErrorKind::Other, None, RetryClass::Other),
+            "{err}"
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("b.png") && text.contains("left there"),
+            "{text}"
+        );
+        assert!(to.exists(), "the copy is still there");
+        drop(held);
+        let flushes = FLUSHES.with(std::cell::Cell::get);
+        finish_copy(&to).unwrap();
+        assert_eq!(FLUSHES.with(std::cell::Cell::get), flushes + 1);
     }
 
     #[test] // spec: ARCH-074
