@@ -1,0 +1,643 @@
+<#
+.SYNOPSIS
+  The hands-off look at plan 4c's panels in the deployed lil-image, against a test-channel core:
+    pwsh -NoProfile -File tools/sandbox/browser-check.ps1 [-DryRun]
+
+.DESCRIPTION
+  What only a real window can show (plan 4c, Task 29). The offscreen tests and grabs prove the rules;
+  this saves grabs of the real window for the owner's look (taste only) and checks what the real
+  platform decides: menus opened from the keyboard, focus after a popup or a window switch, and a held
+  key when the window goes inactive.
+  1. The hands-off pop-up (tools/sandbox/hands-off.ps1: 10 s of warning, then a countdown).
+  2. A test channel under a new temporary root (LIL_CHANNEL=test-browsercheck, LIL_TEST_ROOT) and a
+     fixture workspace made through `lil`: project "Harbor", asset "lantern" (one round of three takes),
+     asset "buoy" (one take, signed off as a version) and a swatch "Tidepool". The pictures are made by
+     this script. Then the deployed lil-image on that channel, driven through UI Automation and real
+     keys and clicks, which go only to the app's window while it is in front and under the point.
+     The steps, each a line of the plan this script prints first:
+       grabs of the Asset browser, the Inspector, Review and Libraries (each a PNG of the main window,
+       which must not be one flat colour);
+       the Asset browser's context menu opened once with the Menu key and once with Shift+F10, counting
+       the menus that opened (one each);
+       a press on another control while that menu is open: the menu closes and the keyboard is on the
+       control pressed;
+       Space held for quick look, then another window in front: the quick look ends with the hold;
+       Libraries' delete question opened from the keyboard: Cancel has the keyboard (a grab shows its
+       focus ring), and Escape gives the keyboard back to Delete;
+       another window in front and the app back: the keyboard is on the control it was on;
+       the core stopped with thumbnails in view: the tiles stay, the top bar says so (a grab), and the
+       app gets a core back.
+  3. lil-image is closed, the test cores stopped (only PIDs recorded here), the test channel's registry
+     keys, temporary root and Qt cache folder removed, and the pop-up told it is done. The grabs stay in
+     -GrabDir. Exit 0 only when every check passed and the cleanup was complete.
+  Every `lil` call is limited to 30 s (sandbox-common.ps1's Invoke-LilTimed), and no input or wait goes
+  on past the pop-up's cap less 30 s.
+  -DryRun prints the plan and runs the self-tests (the input guards, the flat-colour check, the fixture
+  pictures) with no pop-up, no core, no window and no input: it starts nothing.
+#>
+param(
+    # The repository whose build/dev/deploy is checked: by default this script's own.
+    [string]$Repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path,
+    [string]$Deploy = '',
+    # Where the grabs go: by default build\dev\browser-check.
+    [string]$GrabDir = '',
+    # Where a failed run leaves the app's logs: by default build\dev\browser-check\diag.
+    [string]$DiagDir = '',
+    [switch]$DryRun
+)
+$ErrorActionPreference = 'Stop'
+if (-not $Deploy) { $Deploy = Join-Path $Repo 'build\dev\deploy' }
+if (-not $GrabDir) { $GrabDir = Join-Path $Repo 'build\dev\browser-check' }
+if (-not $DiagDir) { $DiagDir = Join-Path $GrabDir 'diag' }
+$lil = Join-Path $Deploy 'lil.exe'
+$image = Join-Path $Deploy 'lil-image.exe'
+$results = [System.Collections.Generic.List[string]]::new()
+$failures = [System.Collections.Generic.List[string]]::new()
+function Pass([string]$what) { $what = Hide-Paths $what; $results.Add("PASS $what"); Write-Host "PASS $what" }
+function Fail([string]$what) { $what = Hide-Paths $what; $failures.Add($what); $results.Add("FAIL $what"); Write-Host "FAIL $what" }
+function Check([bool]$ok, [string]$what) { if ($ok) { Pass $what } else { Fail $what } }
+# Invoke-LilTimed, the stretch's deadline, Retry-Walk, Hide-Paths and the masked log copy.
+. (Join-Path $PSScriptRoot 'sandbox-common.ps1')
+Add-Type -AssemblyName System.Drawing
+
+# --- The plan ------------------------------------------------------------------------------------
+$plan = @(
+    'the hands-off pop-up: 10 s of warning, then about 4 minutes',
+    'a test channel under a new temporary root; the fixture workspace through lil: project Harbor, asset lantern (one round of three takes), asset buoy (version 1), swatch Tidepool',
+    'lil-image starts on the test channel; the top bar says the core is connected',
+    'Asset browser (Ctrl+7) on Harbor: grab 1-browser.png, not one flat colour',
+    'Inspector (Ctrl+8) with lantern selected: grab 2-inspector.png, not one flat colour',
+    'Review (Ctrl+9) of lantern: grab 3-review.png, not one flat colour',
+    'Libraries (Ctrl+0) with Tidepool chosen: grab 4-libraries.png, not one flat colour',
+    'Libraries: Delete pressed from the keyboard; the delete question has Cancel on the keyboard; grab 5-libraries-delete.png (its focus ring); Escape closes it and gives the keyboard back to Delete',
+    'Asset browser: the Menu key on the current tile opens one context menu (the count is printed); Escape closes it',
+    'Asset browser: Shift+F10 on the current tile opens one context menu (the count is printed); Escape closes it',
+    'Asset browser: with the context menu open, a click on the search field closes the menu and leaves the keyboard on the search field',
+    'Asset browser: Space held on lantern opens quick look; another window in front ends the hold, so quick look is gone',
+    'another window in front, then the app back: the keyboard is on the tile it was on',
+    'the core stopped with the thumbnails in view: the tiles stay, the top bar says the core is gone; grab 6-browser-core-stopped.png; the app gets a core back within 60 s',
+    'cleanup: lil-image closed, the test cores stopped, the channel''s keys, root and Qt cache removed; the pop-up told it is done'
+)
+$left = @(
+    'whether a floating panel latches "shown" while the app starts minimised (nothing outside the app can read it)',
+    'whether one frame at the top is painted between a grid reset and the queued restore (one frame: no grab can be timed to it)',
+    'the Jobs panel''s batch rule while scrolling a real long queue (the fixture has no batch of real jobs)',
+    'Escape or Cancel after a cancelled "Loose file..." (a system file dialog: this script sends it no input)',
+    'Tab with nothing shown in the Inspector (no key clears the selection without other effects)',
+    'a screen reader on Compare''s active side and Survey''s cells (Narrator, by ear)',
+    'the focus ring of a popup opened from the keyboard, beyond the delete question''s grab (by eye)',
+    'home-check.ps1''s step (e), desktop_open_routes_to_inspector, desktop_copy_pastes_png and desktop_clipboard: their own scripts and the Sandbox runner',
+    'spike 13 section 8''s drag measurements and the copy-never-move check: the spike''s own script'
+)
+function Write-Plan {
+    $i = 0
+    foreach ($p in $plan) { ++$i; Write-Host ("PLAN {0,2}. {1}" -f $i, $p) }
+    foreach ($l in $left) { Write-Host "LEFT for the owner's look: $l" }
+}
+
+# --- The test channel ------------------------------------------------------------------------
+$channel = 'test-browsercheck'
+$root = Join-Path ([IO.Path]::GetTempPath()) ("lil-browsercheck-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$corePids = [System.Collections.Generic.HashSet[int]]::new()
+function Enter-TestChannel {
+    # First, before anything that can throw: every `lil` from here on is on the test channel.
+    $env:LIL_CHANNEL = $channel
+    $env:LIL_TEST_ROOT = $root
+    New-Item -ItemType Directory $root | Out-Null
+    foreach ($s in 'roaming', 'local', 'profile', 'places', 'pictures') { New-Item -ItemType Directory (Join-Path $root $s) | Out-Null }
+    Set-Location -LiteralPath $root
+}
+function Invoke-Lil([string[]]$a) {
+    $r = Invoke-LilTimed $a
+    if ($r.ExitCode -ne 0) { throw "lil $(($a | Select-Object -First 2) -join ' ') exited $($r.ExitCode): $($r.Output -join ' ')" }
+    return ($r.Output -join "`n")
+}
+function Invoke-Tool([string]$tool, [hashtable]$arguments) {
+    return (Invoke-Lil @('call', $tool, ($arguments | ConvertTo-Json -Compress -Depth 8)) | ConvertFrom-Json -DateKind String)
+}
+# The running test core's PID, from its own hello (recorded), or 0 with none.
+function Get-CorePid {
+    $r = Invoke-LilTimed @('--no-start', 'status')
+    if ($r.ExitCode -ne 0) { return 0 }
+    $m = [regex]::Match(($r.Output -join "`n"), 'pid (\d+), channel (\S+?)\)')
+    if (-not $m.Success -or $m.Groups[2].Value -notlike '*browsercheck*') { return 0 }
+    $id = [int]$m.Groups[1].Value
+    [void]$corePids.Add($id)
+    return $id
+}
+function Test-OurCore([int]$id) {
+    $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+    return ($p -and $p.ProcessName -eq 'lil-core' -and $p.Path -and $p.Path.StartsWith($Deploy, [StringComparison]::OrdinalIgnoreCase))
+}
+function Exit-TestChannel {
+    if ($env:LIL_CHANNEL -ne $channel) { Write-Host 'the test channel was never entered: nothing to clean up'; return }
+    if (-not $DryRun) {
+        try { [void](Get-CorePid) } catch { }
+        try { [void](Invoke-LilTimed @('core', 'stop', '--timeout-secs', '20')) } catch { }
+        Start-Sleep -Milliseconds 500
+        foreach ($id in $corePids) {
+            if (Test-OurCore $id) { Write-Host "stopping the test core, pid $id"; Stop-Process -Id $id -Force }
+        }
+    }
+    try { Set-Location -LiteralPath $Repo } catch { }
+    Remove-Item Env:LIL_CHANNEL, Env:LIL_TEST_ROOT -ErrorAction SilentlyContinue
+    if (-not $DryRun) {
+        $capitalised = $channel.Substring(0, 1).ToUpperInvariant() + $channel.Substring(1)
+        $keys = "HKCU:\Software\LILITH-$channel", "HKCU:\Software\Classes\lil-$channel",
+                "HKCU:\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\LILITH.Suite.$capitalised"
+        foreach ($k in $keys) {
+            if (Test-Path $k) { try { Remove-Item -Recurse -Force $k } catch { Write-Host "note: $_" } }
+            if (Test-Path $k) { Fail "cleanup: $k is still there" }
+        }
+    }
+    for ($i = 0; $i -lt 20 -and (Test-Path -LiteralPath $root); ++$i) {
+        try { Remove-Item -Recurse -Force -LiteralPath $root } catch { Start-Sleep -Milliseconds 500 }
+    }
+    if (Test-Path -LiteralPath $root) { Fail "cleanup: $root is still there" }
+    if (-not $DryRun) {
+        # Qt's qmlcache goes to the channel's own folder under the real local data folder.
+        $cache = Join-Path $env:LOCALAPPDATA "LILITH-$channel"
+        for ($i = 0; $i -lt 20 -and (Test-Path -LiteralPath $cache); ++$i) {
+            try { Remove-Item -Recurse -Force -LiteralPath $cache } catch { Start-Sleep -Milliseconds 500 }
+        }
+        if (Test-Path -LiteralPath $cache) { Fail "cleanup: $cache is still there" }
+        foreach ($id in $corePids) {
+            $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+            if ((Test-OurCore $id) -and -not $p.WaitForExit(5000)) { Fail "cleanup: the test core, pid $id, is still running" }
+        }
+        Assert-PipeFree $channel
+    }
+}
+# Refuses a channel already taken (a core or an app serves it, or a lil-image from this deploy runs),
+# before anything can stop or change what runs on it.
+function Assert-ChannelFree {
+    $taken = ''
+    if ((Get-ChannelPipes $channel).Count -gt 0) { $taken = 'a core or an app already serves it' }
+    $apps = @(Get-Process -Name 'lil-image' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($Deploy, [StringComparison]::OrdinalIgnoreCase) })
+    if ($apps.Count -gt 0) { $taken = "a lil-image from this deploy runs (pid $($apps[0].Id))" }
+    if ($taken) {
+        Set-Location -LiteralPath $Repo
+        Remove-Item Env:LIL_CHANNEL, Env:LIL_TEST_ROOT -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force -LiteralPath $root -ErrorAction SilentlyContinue
+        throw "refused: the test channel is taken: $taken"
+    }
+}
+
+# --- Pictures: the fixture's, and the flat-colour check ------------------------------------------
+# A picture of the fixture: a diagonal gradient with a few discs, different for each `seed`.
+function New-FixturePng([string]$path, [int]$seed) {
+    $bmp = [System.Drawing.Bitmap]::new(640, 480)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    try {
+        $hue = ($seed * 67) % 360
+        $a = [System.Drawing.Color]::FromArgb(255, (40 + $hue / 2) % 256, 60, 140)
+        $b = [System.Drawing.Color]::FromArgb(255, 230, (90 + $hue) % 256, 70)
+        $brush = [System.Drawing.Drawing2D.LinearGradientBrush]::new([System.Drawing.Point]::new(0, 0), [System.Drawing.Point]::new(640, 480), $a, $b)
+        $g.FillRectangle($brush, 0, 0, 640, 480)
+        $brush.Dispose()
+        for ($i = 0; $i -lt 3 + $seed; ++$i) {
+            $disc = [System.Drawing.SolidBrush]::new([System.Drawing.Color]::FromArgb(200, 250, 250, 230 - 30 * $i))
+            $g.FillEllipse($disc, 60 + 110 * $i, 120 + 40 * (($i + $seed) % 3), 90, 90)
+            $disc.Dispose()
+        }
+    } finally { $g.Dispose() }
+    $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+    $bmp.Dispose()
+}
+# How many colours a grid of samples over the picture finds (every 8th pixel each way).
+function Get-SampledColours([System.Drawing.Bitmap]$bmp) {
+    $seen = [System.Collections.Generic.HashSet[int]]::new()
+    for ($y = 0; $y -lt $bmp.Height; $y += 8) {
+        for ($x = 0; $x -lt $bmp.Width; $x += 8) { [void]$seen.Add($bmp.GetPixel($x, $y).ToArgb()) }
+    }
+    return $seen.Count
+}
+# Not one flat colour: at least 8 colours among the samples (a blank window with a caret has fewer).
+function Test-NotFlat([System.Drawing.Bitmap]$bmp) { return ((Get-SampledColours $bmp) -ge 8) }
+function Test-FlatCheck {
+    $flat = [System.Drawing.Bitmap]::new(320, 200)
+    $g = [System.Drawing.Graphics]::FromImage($flat)
+    $g.Clear([System.Drawing.Color]::FromArgb(255, 30, 30, 34))
+    $g.Dispose()
+    Check (-not (Test-NotFlat $flat)) 'self-test: one flat colour reads as flat'
+    $flat.SetPixel(8, 8, [System.Drawing.Color]::White)
+    Check (-not (Test-NotFlat $flat)) 'self-test: a flat picture with one odd pixel still reads as flat'
+    $flat.Dispose()
+    $png = Join-Path $root 'pictures\self-test.png'
+    New-FixturePng $png 1
+    $pic = [System.Drawing.Bitmap]::new($png)
+    $n = Get-SampledColours $pic
+    $pic.Dispose()
+    Check ($n -ge 8) "self-test: a fixture picture is not flat ($n colours sampled)"
+}
+
+# --- Windows and input ---------------------------------------------------------------------------
+if (-not ('LilBrowserCheck.Win' -as [type])) {
+    Add-Type -Namespace LilBrowserCheck -Name Win -MemberDefinition @'
+public struct POINT { public int X; public int Y; }
+public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+[DllImport("user32.dll")] public static extern System.IntPtr WindowFromPoint(POINT point);
+[DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr hwnd);
+[DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr hwnd, out uint processId);
+[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+[DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, System.UIntPtr extra);
+[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);
+[DllImport("user32.dll")] public static extern bool GetWindowRect(System.IntPtr hwnd, out RECT rect);
+[DllImport("user32.dll")] public static extern bool PrintWindow(System.IntPtr hwnd, System.IntPtr hdc, uint flags);
+[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+'@
+}
+function Get-WindowProcessId([System.IntPtr]$hwnd) {
+    [uint32]$owner = 0
+    [void][LilBrowserCheck.Win]::GetWindowThreadProcessId($hwnd, [ref]$owner)
+    return [int]$owner
+}
+function Assert-AppInFront {
+    Assert-InStretch
+    for ($i = 0; $i -lt 5; ++$i) {
+        if ((Get-WindowProcessId ([LilBrowserCheck.Win]::GetForegroundWindow())) -eq $script:app.Id) { return }
+        Start-Sleep -Milliseconds 200
+    }
+    throw 'no input sent: another program''s window is in front'
+}
+function Assert-AppAt([int]$x, [int]$y) {
+    Assert-InStretch
+    $point = [LilBrowserCheck.Win+POINT]::new()
+    $point.X = $x
+    $point.Y = $y
+    if ((Get-WindowProcessId ([LilBrowserCheck.Win]::WindowFromPoint($point))) -ne $script:app.Id) {
+        throw "no input sent: another program's window is at $x,$y"
+    }
+}
+# The guards, with no input: a process that owns no window is never in front or under a point, and
+# past the stretch's deadline they stop before looking.
+function Self-Test {
+    $script:app = [pscustomobject]@{ Id = -1 }
+    $refused = 0
+    try { Assert-AppInFront } catch { if ("$_" -like 'no input sent*') { ++$refused } }
+    try { Assert-AppAt 0 0 } catch { if ("$_" -like 'no input sent*') { ++$refused } }
+    $script:stopAt = [DateTime]::UtcNow.AddSeconds(-1)
+    $late = 0
+    foreach ($guard in { Assert-AppInFront }, { Assert-AppAt 0 0 }, { Send-Keys '{ESC}' }, { Press-Key 0x5D }) {
+        try { & $guard } catch { if ("$_" -like "out of the stretch's time*") { ++$late } }
+    }
+    $script:stopAt = $null
+    $script:app = $null
+    Check ($refused -eq 2) "self-test: the guards refuse a window that isn't the app's ($refused of 2)"
+    Check ($late -eq 4) "self-test: past the stretch's deadline no input goes ($late of 4)"
+}
+# Keys through SendKeys, to the app only, while it is in front.
+function Send-Keys([string]$keys) {
+    Assert-AppInFront
+    [System.Windows.Forms.SendKeys]::SendWait($keys)
+    Start-Sleep -Milliseconds 300
+}
+# One key's press and release (a virtual-key code SendKeys has no name for, such as the Menu key).
+function Press-Key([byte]$vk) {
+    Assert-AppInFront
+    [LilBrowserCheck.Win]::keybd_event($vk, 0, 0, [System.UIntPtr]::Zero)
+    [LilBrowserCheck.Win]::keybd_event($vk, 0, 2, [System.UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 300
+}
+# A real click at an element's centre, with the app in front and under the point.
+function Click-Element($e) {
+    $r = $e.Current.BoundingRectangle
+    $x = [int]($r.X + $r.Width / 2)
+    $y = [int]($r.Y + $r.Height / 2)
+    Assert-AppInFront
+    Assert-AppAt $x $y
+    [void][LilBrowserCheck.Win]::SetCursorPos($x, $y)
+    Start-Sleep -Milliseconds 100
+    Assert-AppAt $x $y
+    [LilBrowserCheck.Win]::mouse_event(2, 0, 0, 0, [System.UIntPtr]::Zero)
+    [LilBrowserCheck.Win]::mouse_event(4, 0, 0, 0, [System.UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 400
+}
+
+if ($DryRun) {
+    Write-Plan
+    # This deploy's core and app processes: what a dry run must not add to. (Other checkouts' are theirs.)
+    $ours = { @(Get-Process -Name 'lil-core', 'lil-image' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($Deploy, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { $_.Id }) }
+    $before = & $ours
+    Add-Type -AssemblyName System.Windows.Forms
+    Self-Test
+    try {
+        Enter-TestChannel
+        Assert-ChannelFree
+        Pass 'dry run: the test channel isn''t taken'
+        Test-FlatCheck
+        foreach ($i in 1..4) { New-FixturePng (Join-Path $root "pictures\take$i.png") $i }
+        Check ((@(Get-ChildItem (Join-Path $root 'pictures') -Filter 'take*.png')).Count -eq 4) 'dry run: the four fixture pictures are written'
+        Check (Test-Path -LiteralPath $lil) "dry run: $lil is deployed"
+        Check (Test-Path -LiteralPath $image) "dry run: $image is deployed"
+        Check (Test-Path -LiteralPath (Join-Path $Repo 'tools\sandbox\hands-off.ps1')) 'dry run: the hands-off pop-up is there'
+    } catch { Fail "dry run: $_" } finally {
+        try { Exit-TestChannel } catch { Fail "cleanup: $_" }
+    }
+    $after = @(& $ours | Where-Object { $before -notcontains $_ })
+    Check ($after.Count -eq 0) "dry run: no core and no app was started ($($after.Count) new)"
+    Write-Host ("{0} passed, {1} failed" -f ($results.Count - $failures.Count), $failures.Count)
+    exit ([int]($failures.Count -gt 0))
+}
+
+# --- 1. The pop-up -------------------------------------------------------------------------------
+Write-Plan
+$state = Join-Path ([IO.Path]::GetTempPath()) ("lil-browsercheck-{0}.state" -f $PID)
+$capSec = 600
+$psi = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+foreach ($a in '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $Repo 'tools\sandbox\hands-off.ps1'),
+               '-What', 'looks at the Asset browser, the Inspector, Review and Libraries', '-WarnSec', '10', '-RunSec', '240',
+               '-CapSec', [string]$capSec, '-StateFile', $state, '-ParentPid', ([string]$PID)) { $psi.ArgumentList.Add($a) }
+$psi.UseShellExecute = $false
+$psi.CreateNoWindow = $true
+[void][System.Diagnostics.Process]::Start($psi)
+$deadline = (Get-Date).AddSeconds(30)
+while (-not (Test-Path -LiteralPath "$state.shown")) {
+    if (Test-Path -LiteralPath "$state.error") { throw "the hands-off pop-up failed: $(Get-Content -Raw "$state.error")" }
+    if ((Get-Date) -gt $deadline) { throw 'the hands-off pop-up was not on screen within 30 s, so nothing ran' }
+    Start-Sleep -Milliseconds 250
+}
+Start-Stretch $capSec
+Start-Sleep -Seconds 10
+
+# --- 2. The check --------------------------------------------------------------------------------
+# Physical pixels for UI Automation's rectangles, the cursor and the grabs alike.
+[void][LilBrowserCheck.Win]::SetProcessDPIAware()
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
+$AE = [System.Windows.Automation.AutomationElement]
+$TS = [System.Windows.Automation.TreeScope]
+$CT = [System.Windows.Automation.ControlType]
+function Prop($p, $v) { [System.Windows.Automation.PropertyCondition]::new($p, $v) }
+function And($a, $b) { [System.Windows.Automation.AndCondition]::new($a, $b) }
+function Wait-For([scriptblock]$find, [int]$sec, [string]$what) {
+    $end = (Get-Date).AddSeconds($sec)
+    while ((Get-Date) -lt $end) {
+        Assert-InStretch
+        $e = & $find
+        if ($e) { return $e }
+        Start-Sleep -Milliseconds 200
+    }
+    throw "timed out after $sec s waiting for $what"
+}
+function App-Windows { @($AE::RootElement.FindAll($TS::Children, (Prop $AE::ProcessIdProperty $script:app.Id))) }
+function Find-NameStarting([string]$prefix, $type = $null) {
+    foreach ($w in App-Windows) {
+        $cond = if ($type) { Prop $AE::ControlTypeProperty $type } else { [System.Windows.Automation.Condition]::TrueCondition }
+        $all = Retry-Walk { $w.FindAll($TS::Descendants, $cond) }
+        foreach ($e in $all) { try { if ($e.Current.Name.StartsWith($prefix)) { return $e } } catch { } }
+    }
+    return $null
+}
+# How many of the app's elements are named exactly `name`: each open context menu has one "Open in
+# Review" entry, so this counts the menus.
+function Count-Named([string]$name) {
+    $n = 0
+    foreach ($w in App-Windows) { $n += @(Retry-Walk { $w.FindAll($TS::Descendants, (Prop $AE::NameProperty $name)) }).Count }
+    return $n
+}
+# The name of the element with the keyboard, when it is the app's ('' otherwise).
+function Get-FocusName {
+    try {
+        $f = $AE::FocusedElement
+        if ($f -and $f.Current.ProcessId -eq $script:app.Id) { return $f.Current.Name }
+    } catch { }
+    return ''
+}
+function Show-App {
+    $hwnd = [System.IntPtr]$script:main.Current.NativeWindowHandle
+    $end = (Get-Date).AddSeconds(240)
+    while ($true) {
+        Assert-InStretch
+        [void][LilBrowserCheck.Win]::SetForegroundWindow($hwnd)
+        Start-Sleep -Milliseconds 800
+        if ((Get-WindowProcessId ([LilBrowserCheck.Win]::GetForegroundWindow())) -eq $script:app.Id) { return }
+        if ((Get-Date) -gt $end) { throw 'the window didn''t get the front in 240 s' }
+        Start-Sleep -Seconds 1
+    }
+}
+# A window of this script's, in front: what another program would be.
+function Show-Cover {
+    Assert-InStretch
+    $form = [System.Windows.Forms.Form]::new()
+    $form.Text = 'browser-check: another program'
+    $form.Width = 320
+    $form.Height = 120
+    $form.Show()
+    $end = (Get-Date).AddSeconds(240)
+    while ($true) {
+        try { Assert-InStretch } catch { $form.Close(); $form.Dispose(); throw }
+        [System.Windows.Forms.Application]::DoEvents()
+        $form.Activate()
+        [void][LilBrowserCheck.Win]::SetForegroundWindow($form.Handle)
+        Start-Sleep -Milliseconds 500
+        [System.Windows.Forms.Application]::DoEvents()
+        if ([LilBrowserCheck.Win]::GetForegroundWindow() -eq $form.Handle) { return $form }
+        if ((Get-Date) -gt $end) { $form.Close(); throw 'the check''s own window didn''t get the front in 240 s' }
+    }
+}
+# The main window as the app draws it (PrintWindow with PW_RENDERFULLCONTENT, so the pop-up on top
+# isn't in it), saved as `name` in -GrabDir; it must not be one flat colour.
+function Save-Grab([string]$name) {
+    Assert-InStretch
+    $hwnd = [System.IntPtr]$script:main.Current.NativeWindowHandle
+    $r = [LilBrowserCheck.Win+RECT]::new()
+    [void][LilBrowserCheck.Win]::GetWindowRect($hwnd, [ref]$r)
+    $bmp = [System.Drawing.Bitmap]::new([Math]::Max(1, $r.Right - $r.Left), [Math]::Max(1, $r.Bottom - $r.Top))
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $hdc = $g.GetHdc()
+    $ok = [LilBrowserCheck.Win]::PrintWindow($hwnd, $hdc, 2)
+    $g.ReleaseHdc($hdc)
+    $g.Dispose()
+    New-Item -ItemType Directory -Force $GrabDir | Out-Null
+    $path = Join-Path $GrabDir $name
+    $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+    $colours = Get-SampledColours $bmp
+    $bmp.Dispose()
+    Check ($ok -and $colours -ge 8) "grab $name saved, not one flat colour ($colours colours sampled)"
+}
+# A step that fails alone: the run goes on to the next, except past the stretch's time.
+function Step([string]$what, [scriptblock]$body) {
+    Write-Host "-- $what"
+    try { & $body } catch { Rethrow-Stretch $_; Fail "$what stopped: $_" }
+}
+function Close-App {
+    if ($script:app -and -not $script:app.HasExited) {
+        try {
+            $wp = $null
+            if ($script:main -and $script:main.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$wp)) { $wp.Close() }
+            if (-not $script:app.WaitForExit(10000)) { Stop-Process -Id $script:app.Id -Force }
+        } catch { Stop-Process -Id $script:app.Id -Force -ErrorAction SilentlyContinue }
+    }
+}
+$VK_SPACE = 0x20
+$VK_APPS = 0x5D
+
+$script:app = $null
+$script:main = $null
+try {
+    Enter-TestChannel
+    Assert-ChannelFree
+    # The fixture, through lil.
+    $ws = Join-Path $root 'places\atelier'
+    [void](Invoke-Lil @('workspace', 'init', $ws, '--default'))
+    [void](Get-CorePid)
+    [void](Invoke-Tool 'project.create' @{ project = 'harbor'; name = 'Harbor' })
+    foreach ($i in 1..4) { New-FixturePng (Join-Path $root "pictures\take$i.png") $i }
+    $takes = @(1..3 | ForEach-Object { Join-Path $root "pictures\take$_.png" })
+    [void](Invoke-Tool 'asset.import' @{ project = 'harbor'; asset_id = 'lantern'; type = 'image'; files = $takes; mode = 'copy' })
+    $buoy = Invoke-Tool 'asset.import' @{ project = 'harbor'; asset_id = 'buoy'; type = 'image'; files = @((Join-Path $root 'pictures\take4.png')); mode = 'copy' }
+    Step 'fixture: buoy signed off as a version' {
+        $sealed = Invoke-Tool 'asset.signoff' @{ project = 'harbor'; asset_id = 'buoy'; run_id = $buoy.structured.run_id; takes = @(1) }
+        Check ([bool]$sealed.structured.version) "fixture: buoy is version $($sealed.structured.version)"
+    }
+    Step 'fixture: swatch Tidepool' {
+        [void](Invoke-Tool 'resource.save' @{ kind = 'swatch'; id = 'tidepool'; name = 'Tidepool'; data = @{ colour = '#2f6f8f' }; scope = 'workspace' })
+        Pass 'fixture: swatch Tidepool saved'
+    }
+
+    Assert-InStretch
+    $script:app = Start-Process -FilePath $image -WorkingDirectory $root -PassThru
+    $script:main = Wait-For { $AE::RootElement.FindFirst($TS::Children, (And (Prop $AE::ProcessIdProperty $script:app.Id) (Prop $AE::ControlTypeProperty $CT::Window))) } 40 'the lil-image window'
+    Show-App
+    [void](Wait-For { Find-NameStarting 'Core connection: Connected' } 40 'the connection')
+    Pass 'lil-image is connected to the test core'
+
+    Step 'Asset browser' {
+        Send-Keys '^7'
+        $harbor = Wait-For { Find-NameStarting 'Harbor' $CT::ListItem } 15 'the Harbor source'
+        Click-Element $harbor
+        [void](Wait-For { Find-NameStarting 'lantern' $CT::Row } 15 'the lantern tile')
+        Start-Sleep -Seconds 3
+        Save-Grab '1-browser.png'
+    }
+    Step 'Inspector' {
+        Click-Element (Wait-For { Find-NameStarting 'lantern' $CT::Row } 10 'the lantern tile')
+        Send-Keys '^8'
+        Start-Sleep -Seconds 2
+        Save-Grab '2-inspector.png'
+    }
+    Step 'Review' {
+        Send-Keys '^9'
+        Start-Sleep -Seconds 3
+        Save-Grab '3-review.png'
+    }
+    Step 'Libraries' {
+        Send-Keys '^0'
+        Click-Element (Wait-For { Find-NameStarting 'Tidepool' } 15 'the Tidepool swatch')
+        Start-Sleep -Seconds 1
+        Save-Grab '4-libraries.png'
+    }
+    Step 'Libraries: the delete question from the keyboard' {
+        $delete = Wait-For { Find-NameStarting 'Delete' $CT::Button } 10 'the Delete button'
+        Assert-AppInFront
+        $delete.SetFocus()
+        Start-Sleep -Milliseconds 300
+        Send-Keys ' '
+        [void](Wait-For { Find-NameStarting 'Delete a resource' } 10 'the delete question')
+        Start-Sleep -Milliseconds 500
+        $focus = Get-FocusName
+        Check ($focus -eq 'Cancel') "the delete question opens with the keyboard on Cancel (on '$focus')"
+        Save-Grab '5-libraries-delete.png'
+        Send-Keys '{ESC}'
+        Start-Sleep -Milliseconds 500
+        Check (-not (Find-NameStarting 'Delete a resource')) 'Escape closes the delete question'
+        $focus = Get-FocusName
+        Check ($focus -eq 'Delete') "the keyboard goes back to Delete (on '$focus')"
+    }
+    Step 'Asset browser: the context menu from the keyboard' {
+        Send-Keys '^7'
+        Click-Element (Wait-For { Find-NameStarting 'lantern' $CT::Row } 10 'the lantern tile')
+        Press-Key $VK_APPS
+        Start-Sleep -Milliseconds 800
+        $n = Count-Named 'Open in Review'
+        Write-Host "the Menu key opened $n menu(s)"
+        Check ($n -eq 1) "the Menu key opens one context menu ($n)"
+        Send-Keys '{ESC}'
+        Start-Sleep -Milliseconds 500
+        Check ((Count-Named 'Open in Review') -eq 0) 'Escape closes it'
+        Send-Keys '+{F10}'
+        Start-Sleep -Milliseconds 800
+        $n = Count-Named 'Open in Review'
+        Write-Host "Shift+F10 opened $n menu(s)"
+        Check ($n -eq 1) "Shift+F10 opens one context menu ($n)"
+        Send-Keys '{ESC}'
+        Start-Sleep -Milliseconds 500
+        Check ((Count-Named 'Open in Review') -eq 0) 'Escape closes it'
+    }
+    Step 'Asset browser: a press on another control while the menu is open' {
+        Click-Element (Wait-For { Find-NameStarting 'lantern' $CT::Row } 10 'the lantern tile')
+        Press-Key $VK_APPS
+        [void](Wait-For { if ((Count-Named 'Open in Review') -gt 0) { $true } } 5 'the context menu')
+        $search = Wait-For { Find-NameStarting 'Search assets' } 10 'the search field'
+        Click-Element $search
+        Start-Sleep -Milliseconds 500
+        Check ((Count-Named 'Open in Review') -eq 0) 'the press closes the menu'
+        $focus = Get-FocusName
+        Check ($focus -like 'Search assets*') "the keyboard is on the control pressed (on '$focus')"
+    }
+    Step 'Asset browser: Space held, then another window in front' {
+        Click-Element (Wait-For { Find-NameStarting 'lantern' $CT::Row } 10 'the lantern tile')
+        Assert-AppInFront
+        [LilBrowserCheck.Win]::keybd_event($VK_SPACE, 0, 0, [System.UIntPtr]::Zero)
+        $cover = $null
+        try {
+            [void](Wait-For { Find-NameStarting 'Quick look of' } 5 'quick look')
+            Pass 'Space held opens quick look'
+            $cover = Show-Cover
+            Start-Sleep -Seconds 1
+            Check (-not (Find-NameStarting 'Quick look of')) 'another window in front ends the hold: quick look is gone'
+        } finally {
+            # The release goes whatever window is in front: a key left down would be worse.
+            [LilBrowserCheck.Win]::keybd_event($VK_SPACE, 0, 2, [System.UIntPtr]::Zero)
+            if ($cover) { $cover.Close(); $cover.Dispose() }
+        }
+        Show-App
+        Start-Sleep -Milliseconds 500
+        Check (-not (Find-NameStarting 'Quick look of')) 'back in front, quick look stays closed'
+    }
+    Step 'the keyboard after another window and back' {
+        Click-Element (Wait-For { Find-NameStarting 'lantern' $CT::Row } 10 'the lantern tile')
+        $before = Get-FocusName
+        $cover = Show-Cover
+        Start-Sleep -Seconds 1
+        $cover.Close()
+        $cover.Dispose()
+        Show-App
+        Start-Sleep -Milliseconds 800
+        $after = Get-FocusName
+        Check ($before -ne '' -and $after -eq $before) "the keyboard comes back to the control it was on ('$before', now '$after')"
+    }
+    Step 'the core stopped with the thumbnails in view' {
+        Show-App
+        Send-Keys '^7'
+        [void](Wait-For { Find-NameStarting 'lantern' $CT::Row } 10 'the lantern tile')
+        $first = Get-CorePid
+        [void](Invoke-LilTimed @('core', 'stop', '--timeout-secs', '20'))
+        $gone = Wait-For { $e = Find-NameStarting 'Core connection: '; if ($e -and -not $e.Current.Name.StartsWith('Core connection: Connected')) { $e } } 30 'the top bar to say the core is gone'
+        Write-Host "the top bar: $($gone.Current.Name)"
+        Pass 'the top bar says the core is gone'
+        Check ($null -ne (Find-NameStarting 'lantern' $CT::Row)) 'the tiles stay'
+        Save-Grab '6-browser-core-stopped.png'
+        [void](Wait-For { Find-NameStarting 'Core connection: Connected' } 60 'a core back')
+        $second = Get-CorePid
+        Check ($second -gt 0 -and $second -ne $first) "the app gets a core back (pid $first, then $second)"
+    }
+} catch {
+    Fail "the browser check stopped: $_"
+    try {
+        $logs = Join-Path $root "local\LILITH-$channel\logs"
+        if (Test-Path -LiteralPath $logs) { Copy-MaskedLogs $logs (Join-Path $DiagDir "failure-$script:runStamp-logs") }
+        Write-Host "diagnostics in $(Hide-Paths $DiagDir)"
+    } catch { Write-Host "the diagnostics weren't saved: $_" }
+} finally {
+    try { Close-App } catch { Fail "cleanup: closing lil-image: $_" }
+    try { Exit-TestChannel } catch { Fail "cleanup: $_" }
+    try { Set-Content -LiteralPath $state -Value 'done' } catch { Write-Host "note: the pop-up wasn't told: $_" }
+}
+
+Write-Host ''
+$results | ForEach-Object { Write-Host $_ }
+Write-Host "grabs in $(Hide-Paths $GrabDir)"
+Write-Host ("{0} passed, {1} failed" -f ($results.Count - $failures.Count), $failures.Count)
+exit ([int]($failures.Count -gt 0))
