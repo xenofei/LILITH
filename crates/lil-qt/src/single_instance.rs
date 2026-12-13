@@ -1403,7 +1403,7 @@ mod tests {
             ],
             vec![
                 "--no-activate".to_string(),
-                "lil-dev:task/j_0123456789abcdef".to_string(),
+                "lil-test-0123456789abcdef:task/j_0123456789abcdef".to_string(),
             ],
             vec![],
         ];
@@ -1416,8 +1416,10 @@ mod tests {
             Ok(1)
         });
         assert_eq!(started, 3);
+        // A test channel, not dev: another test in this process may have armed the test
+        // guard, which refuses a dev or stable `Env` (`cargo test --lib` runs in one process).
         let env = lil_platform::Env::with_roots(
-            lil_platform::Channel::Dev,
+            lil_platform::Channel::Test("0123456789abcdef".to_string()),
             lil_platform::Roots {
                 roaming: PathBuf::from(r"C:\R"),
                 local: PathBuf::from(r"C:\L"),
