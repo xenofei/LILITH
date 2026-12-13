@@ -254,17 +254,17 @@ The payload is a `QVariantList` of one `QUrl`, offered for `text/uri-list`.
   - The setting is the offscreen bench's, where `gui_stall_p99_ms` is gated. It is untested with the desktop's render thread.
   - Reuse's extra cost is per-frame rendering of the reused tiles on the software backend: render p50 15.69 against 10.41 ms at 96 px (28.01 against 13.77 ms at four times the rate). It is not delegate work, since the tile has no state to reset on reuse. With the desktop's threaded render loop that work leaves the GUI thread, and reuse's saving (fewer tiles made) might then win.
   - The cache buffer adds a screen of tiles to every frame's work.
-  - **Limits.** The margin is thin: p99 12.67 against 16 ms at 96 px, with a tile lighter than Task 10's (no rating, label, marks, dimming or tooltip). Tasks 10 and 11 keep Qt's default `maximumFlickVelocity`, 2,500 px/s, which is 24 % above the rate tested (2,019 px/s) and was not measured; at four times the rate p99 is 25.98 ms.
+  - **Limits.** The margin is thin: p99 12.67 against 16 ms at 96 px, with a tile lighter than Task 14's (no rating, label, marks, dimming or tooltip). Task 14 keeps Qt's default `maximumFlickVelocity`, 2,500 px/s, which is 24 % above the rate tested (2,019 px/s) and was not measured; at four times the rate p99 is 25.98 ms.
   - The heartbeat's lateness reads a block as up to one period (4 ms) short, and the gate can pass while frames are dropped: at the chosen 96 px setting the frame interval's p99 is 21.75 ms against a lateness p99 of 12.67.
   - Task 14's `bench_gui_stalls` flick runs with the real tile at the kept velocity cap. If that crosses 16 ms, the cap is lowered or these settings are measured again.
-  - Tasks 10 and 11 set these two values; a later change re-measures with this spike.
+  - Task 14 sets these two values; a later change re-measures with this spike.
 - **P4c-R23 (S0.1): the measure fits under the app's share in the 1280 × 800 window; the owner decided how it is pinned.**
   - In the 1280 × 800 offscreen window at the chosen settings, p95 is 50.62 ms at 96 px (56.49 ms in a second run).
   - Two figures are over the 70 ms stop line: p95 87.05 ms at a setting not chosen (96 px, reuse off, `cacheBuffer` one screen; 154 tiles made inside the span), and p95 161.42 ms with 200 tiles in view (a 2240 × 1340 window at the chosen settings; mostly tile creation, choose p50 86.8 of 130.2 ms, which stays on the GUI thread on the desktop too). The owner was asked how the first-page budget is pinned before Task 14.
   - **Decided by the owner on 2026-12-04:** `asset_browser_first_page_10000_ms` (90 ms) is gated at the 1280 × 800 offscreen screen with the smallest tiles (96 px), and the bench names the tiles in view (here 66 in view, 77 made). The bench also prints, ungated, the time with 200 tiles in view. A large maximised window is a known limit, at about 0.83 ms a tile.
   - Task 14 pins it with the grid filling the panel and 20 timed runs in one process after one untimed run, as here: the run-order step in §5 means fewer runs, or a process per run, would report a different p95.
   - The cost is about 0.83 ms a tile in view ((161.4 − 50.6) / (200 − 66)), so 90 ms is reached at roughly 110 tiles in view.
-  - The spike's tile is lighter than the real one: Task 10's tile adds the rating and label under the picture, the marks, dimming and the tooltip. Task 14's own tile will cost more.
+  - The spike's tile is lighter than the real one: Task 14's tile adds the rating and label under the picture, the marks, dimming and the tooltip, so it will cost more.
 - **Global Constraints (S0.1): the JSON parse stays on the GUI thread.** A 200-row page parses in 0.25 ms at p95.
 - **APP-038, P4c-R14 (S0.3): thumbnails are `Image { asynchronous: true; sourceSize }` on `file:` URLs, with no backend setting.**
 - **P4c-R16, APP-143 (S0.4): `ScopeKeys` on the panel root works inside a KDDW dock as P4c-R16 says.**
