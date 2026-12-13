@@ -239,7 +239,8 @@ fn bare_name(path: &str) -> &str {
 /// manifest doesn't have; `params.invalid` for no chosen file or take;
 /// `manifest.needs_repair` for a chosen file record
 /// without a `sha256` (the caller hashes a pre-2b run's files first) or a `hashes` that isn't
-/// an object; `version.exists` when a run was already signed off as the version;
+/// an object; `version.exists` when a run was already signed off as the version, or when the
+/// version is not above `approved_version` (whatever set it: a restore's `at` included);
 /// `status.invalid_transition` when the asset's status can't take a sign-off.
 pub fn plan_signoff(
     m: &Manifest,
@@ -520,6 +521,21 @@ pub fn plan_signoff_with(
             _ => approved.bump(Bump::Minor),
         },
     };
+    // A sign-off never seals at or below the approved version (plan 4c follow-up): an older
+    // version comes back only through a restore, which seals a new version above it.
+    if let Some(approved) = view.approved_version
+        && version <= approved
+    {
+        return Err(fail(
+            &VERSION_EXISTS,
+            format!(
+                "The run `{run_id}` would be signed off as {version}, which is not above `{}`'s \
+                 approved version {approved}: a sign-off seals only a version above it. To bring \
+                 an older version back, restore it with asset.restore_version.",
+                view.asset_id
+            ),
+        ));
+    }
     let taken = view.approved_version == Some(version)
         || view
             .candidate_runs
@@ -1187,6 +1203,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(v, Version::new(1, 1, 0));
+    }
+
+    /// Plan 4c follow-up (Row 30): a sign-off whose version is not above the approved version
+    /// is refused, naming the run and pointing at a restore, whatever set the version; one above
+    /// it still plans.
+    #[test] // spec: CORE-027, CORE-177
+    fn a_signoff_never_seals_at_or_below_the_approved_version() {
+        let mut m = manifest();
+        m.set("approved_version", json!("2.0.0"));
+        m.set("version", json!("2.0.0"));
+        m.set("status", json!("approved"));
+        let cli = SignedOffBy::caller(&CallerKind::Cli);
+        let at = |v: Version| SignoffRecord {
+            at: Some(v),
+            ..Default::default()
+        };
+        let plan = |record: &SignoffRecord| {
+            plan_signoff_with(&m, "r_2", &files(&["b.png"]), None, &[], &cli, record, 0)
+        };
+        for v in [Version::new(1, 2, 0), Version::new(2, 0, 0)] {
+            let e = plan(&at(v)).unwrap_err();
+            assert_eq!(e.code, "version.exists", "{v}: {e:?}");
+            assert!(
+                e.message.contains("`r_2`")
+                    && e.message.contains(&format!("{v}"))
+                    && e.message.contains("not above")
+                    && e.message.contains("asset.restore_version"),
+                "{v}: {}",
+                e.message
+            );
+        }
+        let (_, v) = plan(&at(Version::new(2, 1, 0))).unwrap();
+        assert_eq!(v, Version::new(2, 1, 0));
     }
 
     #[test] // spec: CORE-032, CORE-048 (ruling Q23)
