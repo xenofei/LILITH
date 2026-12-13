@@ -171,9 +171,11 @@ pub fn move_new(from: &Path, to: &Path) -> io::Result<()> {
     .map_err(|e| io_error(&e))
 }
 
-/// `CopyFile2(COPY_FILE_FAIL_IF_EXISTS)`: copies `from` to a new file `to` and returns the
-/// copied file's size. An existing `to` is never overwritten (`std::fs::copy` would): the copy
-/// fails with error 80 or 183. Windows block-clones the copy where the volume can (Dev Drive).
+/// `CopyFile2(COPY_FILE_FAIL_IF_EXISTS)`: copies `from` to a new file `to`, flushes it
+/// ([`flush`]) and returns the copied file's size. An existing `to` is never overwritten
+/// (`std::fs::copy` would): the copy fails with error 80 or 183. A flush that fails fails the
+/// call, and the copy it made is removed, so a caller never records a copy that may not be on
+/// disk. Windows block-clones the copy where the volume can (Dev Drive).
 pub fn copy_new(from: &Path, to: &Path) -> io::Result<u64> {
     let source = wide(from)?;
     let target = wide(to)?;
@@ -194,7 +196,43 @@ pub fn copy_new(from: &Path, to: &Path) -> io::Result<u64> {
         )
     }
     .map_err(|e| io_error(&e))?;
+    if let Err(e) = flush_copy(to) {
+        let _ = open_exclusive(to).and_then(ExclusiveFile::delete);
+        return Err(e);
+    }
     Ok(std::fs::metadata(long_path(to))?.len())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the flush of every [`copy_new`] on this thread fails with error 112.
+    static FAIL_COPY_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`flush`] of the new copy `to`, through a handle opened for writing. `CopyFile2` copies the
+/// read-only attribute, and no handle opens a read-only file for writing: such a copy is made
+/// writable for the flush, then read-only again.
+fn flush_copy(to: &Path) -> io::Result<()> {
+    let read_only = attributes(to)? & FILE_ATTRIBUTE_READONLY.0 != 0;
+    if read_only {
+        set_readonly(to, false)?;
+    }
+    let flushed = OpenOptions::new()
+        .write(true)
+        .open(long_path(to))
+        .and_then(|file| {
+            #[cfg(test)]
+            if FAIL_COPY_FLUSH.with(std::cell::Cell::get) {
+                return Err(io::Error::from_raw_os_error(112));
+            }
+            flush(&file)
+        });
+    let restored = if read_only {
+        set_readonly(to, true)
+    } else {
+        Ok(())
+    };
+    flushed.and(restored)
 }
 
 /// Sets or clears `FILE_ATTRIBUTE_READONLY`, keeping every other attribute.
@@ -1423,6 +1461,42 @@ mod tests {
             .delete()
             .expect("a read-only file is deleted too");
         assert!(!path.exists());
+    }
+
+    /// Plan 4c follow-up 1.2: a copy is flushed before `copy_new` returns, so a caller never
+    /// records one that may not be on disk; a flush that fails fails the call, and the copy it
+    /// made is removed.
+    #[test] // spec: ARCH-074
+    fn a_copy_whose_flush_fails_errs_and_leaves_no_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("a.png"), dir.path().join("b.png"));
+        std::fs::write(&from, b"0123456789").unwrap();
+        FAIL_COPY_FLUSH.with(|f| f.set(true));
+        let err = copy_new(&from, &to);
+        FAIL_COPY_FLUSH.with(|f| f.set(false));
+        assert_eq!(err.unwrap_err().raw_os_error(), Some(112));
+        assert!(!to.exists(), "the copy is removed");
+        assert_eq!(
+            std::fs::read(&from).unwrap(),
+            b"0123456789",
+            "the source stays"
+        );
+        assert_eq!(copy_new(&from, &to).unwrap(), 10, "then it copies again");
+    }
+
+    /// `CopyFile2` copies the read-only attribute (a sealed version's file, CORE-177's restore):
+    /// the copy is still flushed, and stays read-only.
+    #[test] // spec: ARCH-074
+    fn a_copy_of_a_read_only_file_is_flushed_and_stays_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("a.png"), dir.path().join("b.png"));
+        std::fs::write(&from, b"sealed").unwrap();
+        set_readonly(&from, true).unwrap();
+        assert_eq!(copy_new(&from, &to).unwrap(), 6);
+        assert_ne!(attributes(&to).unwrap() & FILE_ATTRIBUTE_READONLY.0, 0);
+        assert_eq!(std::fs::read(&to).unwrap(), b"sealed");
+        set_readonly(&from, false).unwrap();
+        set_readonly(&to, false).unwrap();
     }
 
     #[test] // spec: ARCH-074
