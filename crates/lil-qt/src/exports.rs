@@ -317,8 +317,8 @@ fn stamp_of(path: &Path) -> Option<Stamp> {
 
 /// Copies `src` (a file of the workspace at `workspace`) to its entry under the exports folder
 /// `root`: the signed-off bytes (`sha256`) or nothing. A `root` inside the workspace is refused,
-/// and so is an entry folder that is a reparse point or lies in the workspace (a link planted in
-/// the exports folder). An entry with more than one name is never reused: that name is removed and
+/// and so is an entry folder that is a reparse point (looked at before the folder is made, and
+/// again after) or lies in the workspace (a link planted in the exports folder). An entry with more than one name is never reused: that name is removed and
 /// the entry written fresh. Otherwise an entry is reused as it is when this run wrote or hashed it
 /// and its length and modified time are unchanged since; any other entry is hashed, and reused
 /// when it matches. Else the source is copied through [`copy_checked`] to a temporary name in the
@@ -356,6 +356,11 @@ fn materialize_with(
     // In use from here, so `evict` leaves its folder.
     cache().handed.insert(dest.clone());
     let folder = dest.parent().unwrap_or(root);
+    // A link planted as the entry's folder is refused before anything is made through it (making
+    // the folder would follow it to ask whether it is one); and again once it is made.
+    if std::fs::symlink_metadata(folder).is_ok_and(|m| reparse(&m)) {
+        return Err(in_workspace());
+    }
     std::fs::create_dir_all(folder).map_err(Failure::Other)?;
     let planted = std::fs::symlink_metadata(folder).map_or(true, |m| reparse(&m));
     if planted || compare_key(folder).starts_with(&workspace_key) {
@@ -1694,6 +1699,35 @@ mod tests {
         assert!(readonly(&src), "the sealed file keeps its mark");
         assert!(!readonly(&entry));
         lil_platform::fs::set_readonly(&src, false).unwrap();
+    }
+
+    #[test] // spec: APP-070
+    fn a_junction_planted_as_the_entry_folder_is_refused_before_it_is_followed() {
+        let bytes = b"sealed bytes";
+        let sha = sha_of(bytes);
+        let (ws, src) = workspace("a.png", bytes);
+        let away = tempfile::tempdir().unwrap();
+        // To a folder that isn't there: following it to ask whether it is a folder would answer
+        // that something else is in the way; refused as planted, and nothing is made where it
+        // points.
+        let gone = away.path().join("gone");
+        let exports = tempfile::tempdir().unwrap();
+        lil_platform::fs::create_junction(&exports.path().join(&sha), &gone).unwrap();
+        assert_eq!(
+            other_kind(materialize(&src, ws.path(), exports.path(), &sha, "a.png")),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!gone.exists(), "nothing is made behind the junction");
+        // To a folder that is there: refused the same way, and the folder is left as it was.
+        let there = away.path().join("there");
+        std::fs::create_dir(&there).unwrap();
+        let exports = tempfile::tempdir().unwrap();
+        lil_platform::fs::create_junction(&exports.path().join(&sha), &there).unwrap();
+        assert_eq!(
+            other_kind(materialize(&src, ws.path(), exports.path(), &sha, "a.png")),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(tree(&there), Vec::<String>::new());
     }
 
     #[test] // spec: APP-070
