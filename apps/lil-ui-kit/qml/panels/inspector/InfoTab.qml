@@ -28,6 +28,7 @@ import QtQuick
 import Lilith.Core
 import Lilith.UiKit
 import "InspectorScroll.js" as Scroll
+import "../../core/StatusWords.js" as StatusWords
 
 Flickable {
     id: tab
@@ -85,7 +86,7 @@ Flickable {
         _set("label", typeof s.label === "string" ? s.label : "")
         _set("timeline", panel.rowsOf(d.timeline).map(e => ({
             from: String(e.from || ""), to: String(e.to || ""),
-            fromText: panel.idWords(e.from), toText: panel.idWords(e.to),
+            fromText: StatusWords.word(e.from, panel.shownText), toText: StatusWords.word(e.to, panel.shownText),
             who: "by " + panel.shownText(e.by, 80) + ", " + panel.when(e.utc)
         })))
         _set("fields", fieldsFor(preset, s, d))
@@ -107,7 +108,7 @@ Flickable {
             s.project ? {field: "project", value: String(s.project)} : null, "Shows this project in the Asset browser")
         add("type", "Type", s.type ? panel.idWords(s.type) : "None",
             s.type ? {field: "type", value: String(s.type)} : null, "Shows the assets of this type in the Asset browser")
-        add("status", "Status", s.status ? panel.idWords(s.status) : "None",
+        add("status", "Status", s.status ? StatusWords.word(s.status, panel.shownText) : "None",
             s.status ? {field: "status", value: String(s.status)} : null,
             "Shows the assets with this status in the Asset browser")
         if (which === "generation") {
@@ -175,7 +176,7 @@ Flickable {
             add("used_by", "Used by", String(d.usedBy.rowCount()))
             const lc = s.last_change && typeof s.last_change === "object" ? s.last_change : null
             if (lc && lc.to)
-                add("last_change", "Last status change", panel.idWords(lc.to), {field: "status", value: String(lc.to)},
+                add("last_change", "Last status change", StatusWords.word(lc.to, panel.shownText), {field: "status", value: String(lc.to)},
                     "Shows the assets with this status in the Asset browser",
                     "by " + panel.shownText(lc.by, 40) + ", " + panel.when(lc.utc))
             else

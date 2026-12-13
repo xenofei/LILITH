@@ -20,6 +20,7 @@ import QtQuick
 import Lilith.Core
 import Lilith.UiKit
 import "InspectorScroll.js" as Scroll
+import "../../core/StatusWords.js" as StatusWords
 
 FocusScope {
     id: view
@@ -49,7 +50,7 @@ FocusScope {
             {field: "project", value: String(shared.project.value)}, "Shows this project in the Asset browser")
         add("type", "Type", shared.type, shared.type.value !== "" ? panel.idWords(shared.type.value) : "None",
             {field: "type", value: String(shared.type.value)}, "Shows the assets of this type in the Asset browser")
-        add("status", "Status", shared.status, shared.status.value !== "" ? panel.idWords(shared.status.value) : "None",
+        add("status", "Status", shared.status, shared.status.value !== "" ? StatusWords.word(shared.status.value, panel.shownText) : "None",
             {field: "status", value: String(shared.status.value)}, "Shows the assets with this status in the Asset browser")
         add("approved_version", "Version", shared.approved_version,
             shared.approved_version.value !== "" ? panel.shownText(shared.approved_version.value, 40) : "None sealed yet", null)

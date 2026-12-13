@@ -387,8 +387,8 @@ TestCase {
         // The status log, newest first, as a timeline of plain text.
         const entries = visibleAll(info(panel), "timelineEntry")
         compare(entries.length, 2)
-        verify(entries[0].change.indexOf("draft") >= 0 && entries[0].change.indexOf("approved") >= 0, entries[0].change)
-        verify(entries[1].change.indexOf("planned") >= 0, entries[1].change)
+        verify(entries[0].change.indexOf("draft") >= 0 && entries[0].change.indexOf("Approved") >= 0, entries[0].change)
+        verify(entries[1].change.indexOf("Planned") >= 0, entries[1].change)
     }
 
     function test_filter_link_sets_the_browsers_filter() { // spec: APP-145, APP-157; P4c-R36
