@@ -26,9 +26,6 @@ constexpr int kDragImagePx = 128;
 constexpr Qt::DropActions kDragActions = Qt::CopyAction;
 constexpr Qt::DropAction kDragDefault = Qt::CopyAction;
 
-// The live bridge, read on the GUI thread only (a decode's answer finds it gone after a quit).
-QPointer<ClipboardBridge> s_live;
-
 // A local path from a `file:` URL or a path; "" for anything else.
 QString localFile(const QVariant &v)
 {
@@ -128,7 +125,6 @@ QMimeData *build(const QVariantMap &payload, const QImage &bitmap)
 
 ClipboardBridge::ClipboardBridge(QObject *parent) : QObject(parent)
 {
-    s_live = this;
 }
 
 ClipboardBridge::~ClipboardBridge() = default;
@@ -169,14 +165,17 @@ void ClipboardBridge::start(bool isDrag, const QVariantMap &payload)
     m_payload = payload;
     const QString bitmapFile = localFile(payload.value(QStringLiteral("bitmapFile")));
     const QString dragImageFile = isDrag ? localFile(payload.value(QStringLiteral("dragImageFile"))) : QString();
-    QThreadPool::globalInstance()->start([serial, bitmapFile, dragImageFile] {
+    // The decode answers this bridge, and only while it lives: the guard is read on the GUI
+    // thread only (after a quit, or with the engine that made it gone, it is null).
+    const QPointer<ClipboardBridge> self(this);
+    QThreadPool::globalInstance()->start([self, serial, bitmapFile, dragImageFile] {
         const QImage bitmap = decodePng(bitmapFile);
         QImage dragImage = decodePng(dragImageFile);
         if (!dragImage.isNull() && (dragImage.width() > kDragImagePx || dragImage.height() > kDragImagePx))
             dragImage = dragImage.scaled(kDragImagePx, kDragImagePx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        QMetaObject::invokeMethod(QCoreApplication::instance(), [serial, bitmap, dragImage] {
-            if (ClipboardBridge *live = s_live.data())
-                live->decoded(serial, bitmap, dragImage);
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [self, serial, bitmap, dragImage] {
+            if (ClipboardBridge *bridge = self.data())
+                bridge->decoded(serial, bitmap, dragImage);
         }, Qt::QueuedConnection);
     });
 }
