@@ -13,8 +13,8 @@
 //!   (`<project>/<asset_id>`, kept on the row; an Inbox row by its `import_id`), so one asset is
 //!   one row whatever its `ref` (which names the approved version, and changes when one is
 //!   sealed). [`AssetList::row_of`] finds a row by a ref the same way: by the asset the ref
-//!   names, whatever version (an Inbox row by its `import_id`); a ref that doesn't parse finds
-//!   none. An Inbox row has `ref` = `import_id`, `asset_id` = the entry's name,
+//!   names, whatever version, when the row's `ref` names the same workspace (an Inbox row by its
+//!   `import_id`); a ref that doesn't parse, or names no workspace, finds none. An Inbox row has `ref` = `import_id`, `asset_id` = the entry's name,
 //!   `untrusted: true` and no marks.
 //! - **Loads** ([`AssetList::start`]) read their pages aside, from the first, while the rows
 //!   shown stay as they are, and swap them in as one reset ([`Change::reset`]) once the anchor
@@ -724,6 +724,12 @@ fn key_of_ref(r: &str) -> Option<String> {
     (!project.is_empty() && !asset_id.is_empty()).then(|| format!("{project}/{asset_id}"))
 }
 
+/// The workspace part of a ref, `lil://<ws>/…`; none when it is empty or there is no ref.
+fn workspace_of_ref(r: &str) -> Option<&str> {
+    let ws = r.strip_prefix(lil_schema::SCHEME)?.split('/').next()?;
+    (!ws.is_empty()).then_some(ws)
+}
+
 impl AssetList {
     /// An empty list of `source` with `filters` (an object of `assets.query` filters; anything
     /// else counts as none) and `sort` (`{field, dir}`; anything else is the core's default).
@@ -795,9 +801,9 @@ impl AssetList {
         self.rows.get(at).map(|r| &**r)
     }
 
-    /// The row of the asset ref `r` names, whatever version it names (an Inbox row: the one whose
-    /// `import_id` is `r`); none for a ref that doesn't parse. Inside a removal batch, the row it
-    /// has now, between runs too.
+    /// The row of the asset ref `r` names, whatever version it names, in the workspace it names
+    /// (an Inbox row: the one whose `import_id` is `r`); none for a ref that doesn't parse or
+    /// names no workspace. Inside a removal batch, the row it has now, between runs too.
     pub fn row_of(&self, r: &str) -> Option<usize> {
         let at = if self.source == Source::Inbox {
             *self.by_key.get(r)?
@@ -805,7 +811,12 @@ impl AssetList {
             *self.by_key.get(&key_of_ref(r)?)?
         };
         let removed = &self.batch_removed[..self.batch_applied];
-        Some(at - removed.partition_point(|&p| p < at))
+        let row = at - removed.partition_point(|&p| p < at);
+        if self.source == Source::Inbox {
+            return Some(row);
+        }
+        let ws = workspace_of_ref(r)?;
+        (workspace_of_ref(&self.row(row)?.r#ref) == Some(ws)).then_some(row)
     }
 
     /// One past the last row in view (`visibleRange`); none when no view has said. A reload stops
@@ -2181,6 +2192,32 @@ mod tests {
         ] {
             assert_eq!(list.row_of(bad), None, "{bad}");
         }
+    }
+
+    /// Branch audit L-1 (R4-N4): a ref finds its row only in its own workspace; a ref with no
+    /// workspace part finds none.
+    #[test]
+    fn row_of_counts_the_refs_workspace() {
+        const OTHER: &str = "lil://fedcba9876543210";
+        let list = three_pages();
+        assert_eq!(list.row_of(&format!("{WS}/p/b1")), Some(3));
+        assert_eq!(list.row_of(&format!("{OTHER}/p/b1")), None);
+        assert_eq!(list.row_of(&format!("{OTHER}/p/b1@1.0.0#notes")), None);
+        assert_eq!(list.row_of("lil:///p/b1"), None, "no workspace part");
+        // A list of the other workspace's rows: its refs find them, this one's don't.
+        let mut list = AssetList::new(Source::Project("p".into()), json!({}), Value::Null);
+        let ask = list.start(0, None);
+        let rows = named("a", 0..2)
+            .into_iter()
+            .map(|mut row| {
+                let r = row["ref"].as_str().expect("ref").replacen(WS, OTHER, 1);
+                row["ref"] = json!(r);
+                row
+            })
+            .collect();
+        land(&mut list, &ask, &page(rows, None, 2));
+        assert_eq!(list.row_of(&format!("{OTHER}/p/a1")), Some(1));
+        assert_eq!(list.row_of(&format!("{WS}/p/a1")), None);
     }
 
     #[test]

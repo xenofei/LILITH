@@ -1241,9 +1241,11 @@ ScopeKeys {
             if (root._dismissOut && sourceList.workspaceId() !== root._dismissWorkspace)
                 root._dropDismiss("the workspace changed", true)
             // Another workspace (not a reconnect to the same): the selection goes, as at a source
-            // change, so nothing of the old workspace is offered to the Inspector, Review or a key.
+            // change, so nothing of the old workspace is offered to the Inspector, Review or a key;
+            // so does a showAsset waiting or searching (its ref names the old workspace).
             if (sourceList.workspaceId() !== root._selectionWorkspace) {
                 root._selectionWorkspace = sourceList.workspaceId()
+                root._endSeek()
                 root._unlistedRef = ""
                 root.quickLookRef = ""
                 grid.closeStack()

@@ -19,8 +19,8 @@
 //!   and no load started after it is in, or the last page failed).
 //! - **Invokables:** `reload()`, `get(row)` (every role but `thumb`, as a map; null past the end),
 //!   `rowOf(ref)` (the row of the asset `ref` names, whatever version it names, so a ref from
-//!   before a seal still finds it; an Inbox row by its `import_id`; -1 when not listed or not a
-//!   ref; inside a removal batch, in `rowsAboutToBeRemoved` and `rowsRemoved`, the row the asset
+//!   before a seal still finds it, in the workspace it names; an Inbox row by its `import_id`;
+//!   -1 when not listed, not a ref or of another workspace; inside a removal batch, in `rowsAboutToBeRemoved` and `rowsRemoved`, the row the asset
 //!   has as the rows stand then, the runs before already removed) and
 //!   `visibleRange(first, last, tier, scalePct)` (the rows in view and the thumbnail tier and
 //!   scale their tiles use, kept as given: rows that come later inside it ask theirs, and every

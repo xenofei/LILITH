@@ -1883,6 +1883,45 @@ TestCase {
         verify(seen.indexOf(target) < 0, "Selection.active never named it: " + JSON.stringify(seen))
     }
 
+    // Branch audit L-1: a showAsset of workspace 1's asset, searching or waiting for the list,
+    // ends when the session switches to workspace 2, whose list holds an asset with the same
+    // project and asset id: nothing is selected, and the old ref finds no row.
+    function test_a_show_asset_ends_at_a_switch_to_another_workspace_data() {
+        return [{tag: "searching", n: 1000, loaded: true}, {tag: "waiting for the list", n: 10, loaded: false}]
+    }
+
+    function test_a_show_asset_ends_at_a_switch_to_another_workspace(data) { // spec: APP-145
+        const ws2 = "lil://fedcba9876543210/"
+        const core = makeCore()
+        const panel = makePanel(core)
+        if (data.loaded)
+            loadPanel(core, panel, plain(data.n))
+        else
+            tryVerify(() => open(core, "assets.query").length > 0, 5000, "a query is out")
+        const target = ref("zz_target")
+        panel.showAsset(target, false)
+        compare(data.loaded ? panel._seekRef : panel._pendingShow, target, "the show is under way")
+        const seen = []
+        panel.selection.activeChanged.connect(() => seen.push(panel.selection.active))
+        core.applyState({connection: "connecting"})
+        core.applyState({connection: "ready", workspace: {id: "fedcba9876543210", path: "D:/art/other"}})
+        // The new connection's snapshot of the topic followed: the list reloads.
+        core.emit("workspace", "snapshot", {})
+        const other = plain(data.n).map(a => Object.assign(a, {ref: ws2 + "p/" + a.asset_id}))
+        other.splice(3, 0, Shapes.assetSummary("p", "zz_target", {ref: ws2 + "p/zz_target"}))
+        answerUntil(core, other, () => panel.assets.loaded && panel.grid.refAt(0).startsWith(ws2)
+                                       && panel.grid.count >= Math.min(200, other.length), "workspace 2's list")
+        wait(300)
+        answerQueries(core, other)
+        compare(panel.assets.rowOf(ws2 + "p/zz_target"), 3, "workspace 2's ref finds its row")
+        compare(panel.assets.rowOf(target), -1, "workspace 1's ref finds none")
+        compare(panel._seekRef, "", "the search ended")
+        compare(panel._pendingShow, "", "the waiting show ended")
+        compare(panel.selection.refs, [], "nothing selected")
+        verify(!panel.selection.active, "Selection.active names nothing: " + panel.selection.active)
+        verify(seen.indexOf(ws2 + "p/zz_target") < 0, "never workspace 2's asset: " + JSON.stringify(seen))
+    }
+
     function test_a_waiting_show_asset_is_shown_when_a_source_appears() { // spec: APP-145
         const core = makeCore({project: ""})
         const all = plain(30)
