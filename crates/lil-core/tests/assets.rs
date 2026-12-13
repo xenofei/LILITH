@@ -6818,7 +6818,8 @@ fn the_restored_run(m: &Value) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Plan 4c follow-up (Row 30): a sealed folder the manifest doesn't record is no version.
+// Plan 4c follow-up (Row 30): a run whose files went into an unrecorded seal signs off only as
+// that seal's version, and a sealed folder the manifest doesn't record is no version.
 // ---------------------------------------------------------------------------------------------
 
 /// [`kite_versions`], then a restore of 1.0.0 whose Record stage fails (a stray `v1.2.0/` key in
@@ -6865,6 +6866,62 @@ async fn restore_major(fx: &Fx) {
     args["bump"] = json!("major");
     let r = fx.ok("asset.restore_version", args).await;
     assert_eq!(r["version"], "2.0.0", "{r}");
+}
+
+/// The pin (Row 30 (ii)): a plain `asset.signoff` with `bump: major` of the run a failed restore left, after
+/// a later approval (2.0.0), is refused before anything is sealed with an answer that names the
+/// run and its unrecorded folder and is not to be retried as it is: no new folder, the manifest
+/// and every file as they were.
+#[tokio::test] // spec: CORE-027, CORE-177, CORE-038
+async fn a_stale_leftovers_plain_signoff_is_refused_and_seals_nothing() {
+    let fp = lil_core::store::FailPoints::none();
+    let fx = Fx::build_with(|_| {}, |_| Arc::new(SystemProbe), fp.clone());
+    let leftover = a_failed_restore(&fx, &fp).await;
+    restore_major(&fx).await;
+    let m = fx.manifest(KITE);
+    assert_eq!(run_of(&m, &leftover)["status"], "open", "{m}");
+    let before = (m, tree(&fx.path(KITE_DIR)));
+
+    let e = fx
+        .err(
+            "asset.signoff",
+            json!({"project": "sketchbook", "asset_id": KITE, "run_id": leftover,
+                   "takes": [1], "bump": "major"}),
+        )
+        .await;
+    assert_eq!(e.code, "version.exists", "{e:?}");
+    assert_eq!(e.retry, lil_protocol::RetryPolicy::AfterResolve, "{e:?}");
+    assert!(
+        e.message.contains(&format!("`{leftover}`"))
+            && e.message.contains(&format!("`{KITE_DIR}/v1.2.0/`")),
+        "{}",
+        e.message
+    );
+    assert_eq!((fx.manifest(KITE), tree(&fx.path(KITE_DIR))), before);
+    assert!(!fx.path(&format!("{KITE_DIR}/v3.0.0")).exists());
+    fx.shutdown().await;
+}
+
+/// The other side of the pin: a plain `asset.signoff` of that leftover as its own target (no
+/// `bump`, nothing approved past it yet) is not refused: the seal adopts the unrecorded folder
+/// (ruling Q31) and the sign-off is recorded as 1.2.0.
+#[tokio::test] // spec: CORE-027, CORE-038
+async fn a_leftovers_plain_signoff_as_its_target_adopts_the_folder() {
+    let fp = lil_core::store::FailPoints::none();
+    let fx = Fx::build_with(|_| {}, |_| Arc::new(SystemProbe), fp.clone());
+    let leftover = a_failed_restore(&fx, &fp).await;
+    let signed = fx
+        .ok(
+            "asset.signoff",
+            json!({"project": "sketchbook", "asset_id": KITE, "run_id": leftover,
+                   "takes": [1]}),
+        )
+        .await;
+    assert_eq!(signed["version"], "1.2.0", "{signed}");
+    let m = fx.manifest(KITE);
+    assert_eq!(m["approved_version"], "1.2.0", "{m}");
+    assert_eq!(run_of(&m, &leftover)["status"], "selected", "{m}");
+    fx.shutdown().await;
 }
 
 /// A sealed `v1.2.0/` that the manifest doesn't record (the seal of a restore whose Record stage

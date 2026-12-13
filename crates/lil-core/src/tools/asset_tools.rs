@@ -127,11 +127,13 @@
 //!   orphan). The run can also be finished with `asset.signoff`, but only when the version that
 //!   sign-off plans is the run's target: no `bump`, and the asset's `version` not above the
 //!   approved version unless it is that target (an open run started before the failed restore
-//!   leaves it at that run's own target). Otherwise the sign-off fails as for a passed leftover;
-//!   a retry of the restore always works. That sign-off is a plain one: no `restored` reason in
+//!   leaves it at that run's own target). Otherwise the sign-off is refused before anything is
+//!   sealed (`version.exists`, naming the run and its unrecorded folder), as for a passed
+//!   leftover; a retry of the restore always works. That sign-off is a plain one: no `restored` reason in
 //!   the status log and no `restored` event, and, like any plain sign-off, it rejects the other
 //!   open runs for its version (pinning those in `keep_runs`). A leftover that a later sign-off has
-//!   passed can no longer be signed off (its files are in the unrecorded folder); it goes away
+//!   passed can no longer be signed off (its files are in the unrecorded folder: `version.exists`,
+//!   naming the run and the folder, retry after resolving); it goes away
 //!   when a plain sign-off of another run rejects it.
 //! - **`asset.request_signoff`** moves the status to `in_review` (CORE-053) with a manifest
 //!   edit; an asset already `in_review` is left as it is, and an `approved`, `exported` or
@@ -1708,6 +1710,45 @@ fn with_sealed_keys(mut m: Manifest, sealed_files: &[(String, String)]) -> Manif
     m
 }
 
+/// A chosen file of `run` is missing from its run folder: when a seal already took the run's
+/// files into `v<target_version>/`, a folder the manifest records nowhere (a sign-off whose
+/// Record stage failed), and this sign-off plans another `version`, it can never seal them, so
+/// it is refused before anything is sealed (`version.exists`, naming the run and the folder;
+/// plan 4c follow-up). A sign-off as that very version goes on: the seal adopts the folder
+/// (ruling Q31). Anything else missing is the seal's to report.
+async fn refuse_unrecorded_seal(
+    ctx: &CallCtx,
+    a: &Asset,
+    run: &CandidateRun,
+    version: Version,
+) -> Result<(), ErrorBody> {
+    let Some(target) = run.target_version.filter(|t| *t != version) else {
+        return Ok(());
+    };
+    let versions = a
+        .store()
+        .versions(&a.project, &a.asset_id)
+        .await
+        .map_err(|e| e.to_error(&ctx.trace_id))?;
+    let Some(sealed) = versions
+        .iter()
+        .find(|v| v.version == target && v.unrecorded)
+    else {
+        return Ok(());
+    };
+    Err(ErrorBody::new(
+        &VERSION_EXISTS,
+        format!(
+            "The run `{}` can't be signed off as {version}: a sign-off that was never recorded \
+             sealed its files into `{}/`, so they are no longer in the run folder. That folder \
+             is no version of `{}`; to bring an older version back, restore it with \
+             asset.restore_version.",
+            run.run_id, sealed.dir, a.asset_id
+        ),
+        ctx.trace_id.clone(),
+    ))
+}
+
 /// `asset.signoff` from the version lock on (module docs), `guard` holding it: the Record
 /// stage drops it.
 async fn signoff_locked(
@@ -1784,6 +1825,7 @@ async fn signoff_locked(
     // edited outside the suite is refused here (the fast path), and the seal checks again in
     // its sealing folder, so a save that lands in between is never sealed either.
     let mut expected = BTreeMap::new();
+    let mut missing = false;
     for name in &run.selected {
         // `plan_signoff` checked each name; a name without a record at the top of the run
         // folder is refused before anything moves, never skipped.
@@ -1804,17 +1846,22 @@ async fn signoff_locked(
             .dir
             .join(&format!("candidates/{}/{name}", run.run_id))
             .map_err(error)?;
-        // A missing file is the seal's to report.
-        if let Some(found) = store.hash(&rel).await.map_err(error)?
-            && found != hex
-        {
-            return Err(error(StoreError::Changed {
-                path: rel,
-                expected: hex,
-                found,
-            }));
+        // A missing file is the seal's to report, after the check below.
+        match store.hash(&rel).await.map_err(error)? {
+            Some(found) if found != hex => {
+                return Err(error(StoreError::Changed {
+                    path: rel,
+                    expected: hex,
+                    found,
+                }));
+            }
+            Some(_) => {}
+            None => missing = true,
         }
         expected.insert(name.clone(), hex);
+    }
+    if missing {
+        refuse_unrecorded_seal(ctx, &a, &run, version).await?;
     }
     let sealed = store
         .seal(
