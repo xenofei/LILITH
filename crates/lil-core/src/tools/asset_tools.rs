@@ -2281,7 +2281,9 @@ async fn restore_version(
         .versions(&a.project, &a.asset_id)
         .await
         .map_err(error)?;
-    let Some(old) = versions.iter().find(|v| v.version == from) else {
+    // A sealed folder the manifest records nowhere is no version to restore. The list keeps
+    // it for the rest: a leftover's target and a taken folder are found on disk.
+    let Some(old) = versions.iter().find(|v| v.version == from && !v.unrecorded) else {
         return Err(ErrorBody::new(
             &ASSET_UNKNOWN,
             format!(

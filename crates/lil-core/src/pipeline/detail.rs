@@ -357,6 +357,8 @@ pub async fn asset_detail(
         .await
         .map_err(|e| e.to_error(""))?
         .into_iter()
+        // A sealed folder the manifest records nowhere is an orphan, not a version.
+        .filter(|v| !v.unrecorded)
         .map(|v| VersionEntry {
             version: v.version.to_string(),
             r#ref: AssetRef::Sealed {

@@ -159,6 +159,11 @@ pub struct VersionDir {
     pub content_hash: Option<String>,
     /// A legacy version holds a cloud-only file, so its content hash isn't known.
     pub cloud_only: bool,
+    /// A sealed folder (it holds a `manifest.snapshot.json`) whose version the manifest records
+    /// nowhere: not `approved_version`, no run's `signed_off.version`, no override's version. A
+    /// seal whose Record stage never ran or failed left it; [`Store::orphans`] lists it, and it
+    /// is no version of the asset (`asset.get` doesn't list it, a restore of it is refused).
+    pub unrecorded: bool,
 }
 
 /// One file or folder to put in the sealing folder.
@@ -1167,6 +1172,7 @@ impl Store {
                 legacy: !has_snapshot && !signed,
                 content_hash,
                 cloud_only,
+                unrecorded: has_snapshot && !signed && view.approved_version != Some(version),
             });
         }
         found.sort_by_key(|v| v.version);

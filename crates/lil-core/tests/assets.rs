@@ -6816,3 +6816,89 @@ fn the_restored_run(m: &Value) -> String {
     assert_eq!(restored.len(), 1, "{m}");
     restored[0]["run_id"].as_str().unwrap().to_string()
 }
+
+// ---------------------------------------------------------------------------------------------
+// Plan 4c follow-up (Row 30): a sealed folder the manifest doesn't record is no version.
+// ---------------------------------------------------------------------------------------------
+
+/// [`kite_versions`], then a restore of 1.0.0 whose Record stage fails (a stray `v1.2.0/` key in
+/// `hashes` after the seal, taken out again after): its run is left open, targeting 1.2.0, and
+/// its sealed `v1.2.0/` is recorded nowhere. Returns that run's id.
+async fn a_failed_restore(fx: &Fx, fp: &lil_core::store::FailPoints) -> String {
+    kite_versions(fx).await;
+    let manifest = manifest_file(&fx.ws, KITE);
+    let armed = std::sync::atomic::AtomicBool::new(true);
+    fp.on(
+        "store.after_seal",
+        Box::new(move || {
+            if armed.swap(false, Ordering::SeqCst) {
+                let mut m = read_json(&manifest);
+                m["hashes"]["v1.2.0/stray.png"] = json!(format!("sha256:{}", "0".repeat(64)));
+                write_file(
+                    &manifest,
+                    serde_json::to_string_pretty(&m).unwrap().as_bytes(),
+                );
+            }
+            Ok(())
+        }),
+    );
+    let e = fx.err("asset.restore_version", restore_args("1.0.0")).await;
+    assert_eq!(e.code, "store.hash_conflict", "{e:?}");
+    edit_manifest(&fx.ws, KITE, |m| {
+        m["hashes"]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("v1.2.0/stray.png");
+    });
+    let m = fx.manifest(KITE);
+    let leftover = the_restored_run(&m);
+    assert_eq!(run_of(&m, &leftover)["status"], "open", "{m}");
+    assert_eq!(run_of(&m, &leftover)["target_version"], "1.2.0", "{m}");
+    assert_eq!(m["approved_version"], "1.1.0", "{m}");
+    assert!(fx.path(&format!("{KITE_DIR}/v1.2.0")).is_dir());
+    leftover
+}
+
+/// A restore of 1.1.0 as a major version: 2.0.0.
+async fn restore_major(fx: &Fx) {
+    let mut args = restore_args("1.1.0");
+    args["bump"] = json!("major");
+    let r = fx.ok("asset.restore_version", args).await;
+    assert_eq!(r["version"], "2.0.0", "{r}");
+}
+
+/// A sealed `v1.2.0/` that the manifest doesn't record (the seal of a restore whose Record stage
+/// failed) is no version: `asset.get` doesn't list it, and `asset.restore_version` of it is
+/// `asset.unknown`, also once a later approval would make it restorable as the next version.
+/// The folder stays, listed as an orphan.
+#[tokio::test] // spec: CORE-177, CORE-038
+async fn an_unrecorded_sealed_folder_is_neither_listed_nor_restorable() {
+    let fp = lil_core::store::FailPoints::none();
+    let fx = Fx::build_with(|_| {}, |_| Arc::new(SystemProbe), fp.clone());
+    a_failed_restore(&fx, &fp).await;
+    let listed = |detail: &Value| -> Vec<String> {
+        detail["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["version"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let get = json!({"project": "sketchbook", "asset_id": KITE});
+    let detail = fx.ok("asset.get", get.clone()).await;
+    assert_eq!(listed(&detail), ["1.0.0", "1.1.0"], "{detail}");
+
+    restore_major(&fx).await;
+    let detail = fx.ok("asset.get", get).await;
+    assert_eq!(listed(&detail), ["1.0.0", "1.1.0", "2.0.0"], "{detail}");
+    let before = fx.manifest(KITE);
+    let e = fx.err("asset.restore_version", restore_args("1.2.0")).await;
+    assert_eq!(e.code, "asset.unknown", "{e:?}");
+    assert!(e.message.contains("has no version 1.2.0"), "{}", e.message);
+    assert_eq!(fx.manifest(KITE), before);
+    assert!(!fx.path(&format!("{KITE_DIR}/v2.1.0")).exists());
+    let orphans = fx.open().await.store.orphans().await.unwrap();
+    let orphans: Vec<&str> = orphans.iter().map(WsPath::as_str).collect();
+    assert_eq!(orphans, [format!("{KITE_DIR}/v1.2.0")]);
+    fx.shutdown().await;
+}
