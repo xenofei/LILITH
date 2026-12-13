@@ -1341,7 +1341,7 @@ TestCase {
         answer(core, c, Shapes.deprecated("deprecated"))
         tryCompare(line(panel), "text", "Deprecated.")
         reread(host, "img_dock", dockResult({status: "deprecated"}))
-        compare(find(panel.assetView, "headerStatus").text.indexOf("deprecated") >= 0, true, "the header changes")
+        compare(find(panel.assetView, "headerStatus").text.indexOf("Deprecated") >= 0, true, "the header changes")
         compare(button.text, "Undo deprecate")
         clickItem(button)
         const u = nextCall(core, "asset.deprecate")

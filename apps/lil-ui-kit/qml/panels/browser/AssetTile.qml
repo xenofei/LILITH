@@ -21,6 +21,7 @@
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
+import "../../core/StatusWords.js" as StatusWords
 
 Item {
     id: tile
@@ -79,7 +80,7 @@ Item {
 
     // What is shown, as shown.
     readonly property string shownName: Core.shownText(name !== "" ? name : asset_id, 200)
-    readonly property string shownStatus: Core.shownText(status.replace(/_/g, " "), 60)
+    readonly property string shownStatus: StatusWords.word(status, Core.shownText)
     readonly property string shownVersion: Core.shownText(approved_version, 40)
     // A refused Inbox item's reason in words (the panel's, through the grid).
     readonly property string refusedText: refused === "" ? ""

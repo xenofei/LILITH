@@ -3,6 +3,7 @@
 // is the recent loose files instead (APP-016), which plan 5 fills.
 import QtQuick
 import Lilith.UiKit
+import "../../core/StatusWords.js" as StatusWords
 
 LCard {
     id: root
@@ -23,10 +24,7 @@ LCard {
     readonly property alias noteText: noteText
 
     function statusWord(status) {
-        const known = {planned: "Planned", in_progress: "In progress", candidate: "Take waiting", in_review: "In review",
-                       approved: "Approved", exported: "Exported", released: "Released", stale: "Stale",
-                       blocked: "Blocked", deprecated: "Deprecated"}
-        return !status ? "" : Object.prototype.hasOwnProperty.call(known, status) ? known[status] : panel.shown(status)
+        return StatusWords.word(status, panel.shown)
     }
 
     title: panel.noWorkspace ? "Recent loose files" : "Recent assets"

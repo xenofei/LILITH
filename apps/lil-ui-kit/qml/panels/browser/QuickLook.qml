@@ -16,6 +16,7 @@
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
+import "../../core/StatusWords.js" as StatusWords
 
 Rectangle {
     id: root
@@ -72,7 +73,7 @@ Rectangle {
             objectName: "quickLookName"
             width: parent.width
             text: root.shownName + (root.row && root.row.untrusted ? " (untrusted Inbox item)"
-                                    : (root.status !== "" ? " · " + root.status.replace(/_/g, " ") : "")
+                                    : (root.status !== "" ? " · " + StatusWords.word(root.status, Core.shownText) : "")
                                       + (root.version !== "" ? " · version " + root.version : ""))
             textFormat: Text.PlainText
             elide: Text.ElideRight

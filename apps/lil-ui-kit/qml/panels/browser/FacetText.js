@@ -4,6 +4,7 @@
 // value goes through `shown` (the caller's Core.shownText: untrusted text, Appendix J "Asset
 // browser").
 .pragma library
+.import "../../core/StatusWords.js" as StatusWords
 
 // The facets' names, by argument.
 const fieldNames = {status: "Status", type: "Type", tags: "Tag", rating_min: "Rating", label: "Label",
@@ -28,7 +29,7 @@ function values(value) {
 // A value as shown in a facet row and a chip.
 function valueText(field, value, shown) {
     if (field === "status")
-        return shown(String(value).replace(/_/g, " "), 60)
+        return StatusWords.word(value, shown)
     if (field === "label")
         return labelNames[value] || shown(String(value), 60)
     if (field === "flag")
@@ -38,7 +39,7 @@ function valueText(field, value, shown) {
     return shown(String(value), 60)
 }
 
-// A chip's text: "Status: approved", "Has open notes", "Show deprecated".
+// A chip's text: "Status: Approved", "Has open notes", "Show deprecated".
 function chipText(field, value, shown) {
     if (field === "notes" && value === "open")
         return "Has open notes"
@@ -47,7 +48,7 @@ function chipText(field, value, shown) {
     return (fieldNames[field] || shown(String(field), 40)) + ": " + valueText(field, value, shown)
 }
 
-// A chip's accessible name: what pressing it removes ("Remove filter: Status approved").
+// A chip's accessible name: what pressing it removes ("Remove filter: Status Approved").
 function chipName(field, value, shown) {
     if ((field === "notes" && value === "open") || (field === "deprecated" && value === "show"))
         return "Remove filter: " + chipText(field, value, shown)

@@ -105,6 +105,7 @@ import Lilith.UiKit
 import "../hardware/HardwareFormat.js" as Format
 import "InspectorScroll.js" as Scroll
 import "../../core/Refs.js" as Refs
+import "../../core/StatusWords.js" as StatusWords
 
 FocusScope {
     id: root
@@ -903,7 +904,7 @@ FocusScope {
             if (s && typeof s.asset_id === "string" && s.asset_id !== "") {
                 const display = s.display && typeof s.display === "object" ? s.display : null
                 root._header = {name: root.shownText(s.asset_id, 200), ref: root.shownText(s.ref || root._assetRef, 300),
-                                type: root.idWords(s.type || "", 60), status: root.idWords(s.status || "", 60),
+                                type: root.idWords(s.type || "", 60), status: StatusWords.word(s.status || "", root.shownText),
                                 path: display && typeof display.path === "string" ? display.path : "",
                                 mediaKind: display && display.media_kind ? String(display.media_kind) : "other"}
             }

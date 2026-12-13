@@ -321,21 +321,21 @@ TestCase {
         loadPanel(core, panel, all, all.length)
 
         const approved = tileOf(panel, "approved")
-        compare(shownItem(approved, "statusBadge").text, "approved")
+        compare(shownItem(approved, "statusBadge").text, "Approved")
         compare(shownItem(approved, "versionBadge").text, "v1.4.0")
         verify(!shownItem(approved, "runsBadge") && !shownItem(approved, "notesBadge"), "no counters")
         verify(!shownItem(approved, "untrustedBadge"), "an asset isn't untrusted")
-        verify(approved.Accessible.name.indexOf("approved, version 1.4.0") >= 0, approved.Accessible.name)
+        verify(approved.Accessible.name.indexOf("Approved, version 1.4.0") >= 0, approved.Accessible.name)
         compare(approved.opacity, 1)
 
         const review = tileOf(panel, "in_review")
-        compare(shownItem(review, "statusBadge").text, "in review")
+        compare(shownItem(review, "statusBadge").text, "In review")
         compare(shownItem(review, "runsBadge").text, "2")
         compare(shownItem(review, "runsBadge").Accessible.name, "2 rounds waiting")
         verify(shownItem(review, "stackButton"), "a tile with rounds waiting has its stack button")
 
         verify(shownItem(tileOf(panel, "stale"), "markStale"), "stale is marked")
-        compare(shownItem(tileOf(panel, "stale"), "statusBadge").text, "stale")
+        compare(shownItem(tileOf(panel, "stale"), "statusBadge").text, "Stale")
         verify(shownItem(tileOf(panel, "blocked"), "markBlocked"), "blocked is marked")
         verify(shownItem(tileOf(panel, "working"), "markWorkingDoc"), "a working document is marked")
         verify(shownItem(tileOf(panel, "linked"), "markExternal"), "a linked outside file is marked")
@@ -954,7 +954,7 @@ TestCase {
         verify(tip.width > 0 && tip.height > 0, "a size: " + tip.width + " x " + tip.height)
         verify(tip.background.width > 0 && tip.background.height > 0, "its frame")
         verify(inPanel(), "inside the panel")
-        compare(tipLines(tip).map(t => t.text), ["approved", "approved · version 1.4.0", "Status set by agent"])
+        compare(tipLines(tip).map(t => t.text), ["approved", "Approved · version 1.4.0", "Status set by agent"])
         verify(tipLines(tip).every(t => t.visible && t.height > 0 && !t.truncated), "three lines drawn, nothing cut")
         // A long `by` is cut inside a bounded width.
         g.hoveredIndex = panel.assets.rowOf(ref("long"))
@@ -984,7 +984,7 @@ TestCase {
         core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: all[3].asset_id, change: "status"})
         tryVerify(() => open(core, "asset.get").length === 1, 2000, "re-read")
         answerGets(core, Shapes.tool(Shapes.assetDetail(Shapes.assetSummary("p", all[3].asset_id, {status: "approved"}))))
-        tryVerify(() => tip.text.indexOf("\napproved") > 0, 2000, tip.text)
+        tryVerify(() => tip.text.indexOf("\nApproved") > 0, 2000, tip.text)
         // A row removed: no tooltip is kept on a row number.
         core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: all[1].asset_id, change: "trashed"})
         tryVerify(() => g.count === 11, 2000, "removed")
@@ -2056,6 +2056,25 @@ TestCase {
         wait(100)
         compare(panel.selection.refs, [])
         compare(panel.selection.active, "")
+    }
+
+    // A candidate is a take waiting (APP-163, the glossary's take): the tile's badge, its accessible
+    // name and the filter's chip say so; the filter keeps the status id.
+    function test_a_candidate_reads_as_a_take_waiting() { // spec: APP-147, APP-157, APP-163
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "take", {status: "candidate", runs_waiting: 1})]
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        const tile = tileOf(panel, "take")
+        compare(shownItem(tile, "statusBadge").text, "Take waiting")
+        verify(tile.Accessible.name.indexOf(", Take waiting") > 0, tile.Accessible.name)
+        verify(tile.Accessible.name.indexOf("candidate") < 0, tile.Accessible.name)
+        panel.setFilter({field: "status", value: "candidate"}, false)
+        const chip = () => find(panel.chips, "filterChip_status_0")
+        tryVerify(() => chip() !== null, 2000, "the chip")
+        compare(chip().text, "Status: Take waiting")
+        compare(chip().Accessible.name, "Remove filter: Status Take waiting")
+        verify(JSON.stringify(panel.filters.status).indexOf("\"candidate\"") >= 0, JSON.stringify(panel.filters))
     }
 
     function test_long_status_and_version_badges_stay_inside_their_tile_data() {

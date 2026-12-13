@@ -823,9 +823,9 @@ TestCase {
         panel.setFilters({status: ["approved", "draft"], tags: ["sea"], notes: "open", deprecated: "show", text: "x"})
         const chip = name => find(panel.chips, name)
         tryVerify(() => chip("filterChip_status_1") !== null, 2000)
-        compare(chip("filterChip_status_0").text, "Status: approved")
+        compare(chip("filterChip_status_0").text, "Status: Approved")
         compare(chip("filterChip_status_0").Accessible.role, Accessible.Button)
-        compare(chip("filterChip_status_0").Accessible.name, "Remove filter: Status approved")
+        compare(chip("filterChip_status_0").Accessible.name, "Remove filter: Status Approved")
         compare(chip("filterChip_status_1").Accessible.name, "Remove filter: Status draft")
         compare(chip("filterChip_tags_0").Accessible.name, "Remove filter: Tag sea")
         compare(chip("filterChip_notes_0").text, "Has open notes")
@@ -1278,7 +1278,7 @@ TestCase {
         compare(sourceRow(panel, "collection:" + Shapes.quickId).Accessible.name, "Quick collection, quick collection")
         const approved = facetRow(panel, "status|approved")
         compare(approved.Accessible.role, Accessible.ListItem)
-        compare(approved.Accessible.name, "Status approved, 5")
+        compare(approved.Accessible.name, "Status Approved, 5")
         verify(approved.Accessible.checked && approved.Accessible.checkable)
         // The dialog.
         const dialog = panel.sources.dialog

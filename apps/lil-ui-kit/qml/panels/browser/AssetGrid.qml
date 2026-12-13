@@ -49,6 +49,7 @@ import QtQuick.Templates as T
 import Lilith.Core
 import Lilith.UiKit
 import "../../core/Refs.js" as Refs
+import "../../core/StatusWords.js" as StatusWords
 
 GridView {
     id: grid
@@ -795,7 +796,7 @@ GridView {
                                              + (typeof grid.refusedWords === "function" ? grid.refusedWords(row.refused)
                                                                                          : Core.shownText(row.refused, 60))
                                            : "\nInbox item (untrusted)")
-            const lines = [name, Core.shownText(row.status.replace(/_/g, " "), 60)
+            const lines = [name, StatusWords.word(row.status, Core.shownText)
                                  + (row.approved_version !== "" ? " · version " + Core.shownText(row.approved_version, 40) : "")]
             if (row.last_change_by !== "")
                 lines.push("Status set by " + Core.shownText(row.last_change_by, 80))

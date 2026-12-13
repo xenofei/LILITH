@@ -268,7 +268,7 @@ TestCase {
         tryVerify(() => {
             const row = ref()
             const t = row >= 0 ? panel.grid.itemAtIndex(row) : null
-            return t && t.status === "in_review" && find(t, i => i.objectName === "statusBadge").text === "in review"
+            return t && t.status === "in_review" && find(t, i => i.objectName === "statusBadge").text === "In review"
         }, 15000, "the badge says in review")
         panel.assets.modelReset.disconnect(counted)
         compare(resets, 0, "updated in place, no reload")
