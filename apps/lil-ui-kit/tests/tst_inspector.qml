@@ -391,6 +391,23 @@ TestCase {
         verify(entries[1].change.indexOf("Planned") >= 0, entries[1].change)
     }
 
+    // A candidate is a take waiting (APP-163): the Info tab's Status and Last status change rows, and
+    // the Status row of several selected.
+    function test_a_candidate_reads_as_a_take_waiting() { // spec: APP-145, APP-163
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = showAsset(host, "img_dock", dockResult({status: "candidate",
+                                                              last_change: {to: "candidate", by: "user", utc: "2026-12-01T10:00:00Z"}}))
+        compare(field(panel, "status").valueText, "Take waiting")
+        const was = info(panel).preset
+        usePreset(panel, "usage")
+        compare(field(panel, "last_change").valueText, "Take waiting")
+        usePreset(panel, was)
+        select(panel, [row("img_a", {status: "candidate"}), row("img_b", {status: "candidate"})])
+        tryVerify(() => panel.severalView !== null && panel.shared !== null && panel.shared.count === 2, 2000)
+        compare(find(panel.severalView, "shared_status").valueText, "Take waiting")
+    }
+
     function test_filter_link_sets_the_browsers_filter() { // spec: APP-145, APP-157; P4c-R36
         const core = makeCore()
         const host = makePanel(core)

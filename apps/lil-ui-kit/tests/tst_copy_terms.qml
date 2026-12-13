@@ -102,7 +102,8 @@ TestCase {
             if (/[A-Za-z0-9_$]/.test(c)) {
                 let j = i
                 while (j < n && /[A-Za-z0-9_$]/.test(src[j])) ++j
-                prev = regexAfter.indexOf(src.slice(i, j)) >= 0 ? "" : "a"
+                // After a `.` a word is a property, never a keyword.
+                prev = prev !== "." && regexAfter.indexOf(src.slice(i, j)) >= 0 ? "" : "a"
                 i = j
                 continue
             }
@@ -168,6 +169,8 @@ TestCase {
                 ["2:Approval"], "a regular expression after `return`")
         compare(literals("const half = total / 2; const t = \"Pins\"").map(l => l.text), ["Pins"],
                 "a division after a name stays a division")
+        compare(literals("return panel.of / 2 ? \"No candidates yet.\" : \"\"").map(l => l.text), ["No candidates yet.", ""],
+                "a property named like a keyword is a name")
     }
 
     function test_the_kit_copy_avoids_the_glossarys_avoided_words() { // spec: APP-163, APP-164, APP-165

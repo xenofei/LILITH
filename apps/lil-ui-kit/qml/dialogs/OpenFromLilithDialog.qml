@@ -27,6 +27,7 @@ import QtQuick.Templates as T
 import QtQml.Models
 import Lilith.Core
 import Lilith.UiKit
+import "../core/StatusWords.js" as StatusWords
 
 T.Popup {
     id: root
@@ -364,7 +365,7 @@ T.Popup {
                 required property int index
                 readonly property string nameText: root.shown(modelData.asset_id, 80)
                 readonly property string whereText: root.shown(modelData.project, 60) + " · "
-                                                    + root.shown(modelData.type, 40) + " · " + root.shown(modelData.status, 40)
+                                                    + root.shown(modelData.type, 40) + " · " + StatusWords.word(modelData.status, root.shown, 40)
 
                 width: ListView.view.width
                 height: rowText.implicitHeight + Theme.spacing

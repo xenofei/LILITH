@@ -343,18 +343,23 @@ TestCase {
         tryVerify(() => OpenPrompts.count === base, 2000, "let go when its opener goes")
     }
 
-    function test_a11y() { // spec: APP-156
+    function test_a11y() { // spec: APP-156, APP-163
         const core = makeCore()
         const panel = makePanel(core)
         const d = openDialog(panel)
         const all = sample()
+        all[1].status = "candidate"
         loaded(core, d, all, 4)
         tryVerify(() => open(core, "asset.get").length === 1, 2000)
         answerGets(core)
         tryVerify(() => d.choices.length === 4, 2000)
         compare(walk.report(d.contentItem), [])
         compare(d.resultList.Accessible.role, Accessible.List)
-        compare(d.resultList.itemAtIndex(0).Accessible.name, "chr_crane, p · image · approved")
+        compare(d.resultList.itemAtIndex(0).Accessible.name, "chr_crane, p · image · Approved")
+        // A candidate is a take waiting (APP-163), in the row's text and its name alike.
+        const take = d.resultList.itemAtIndex(1)
+        compare(take.Accessible.name, "chr_lamp, p · audio · Take waiting")
+        compare(take.children[0].text, "chr_lamp   p · audio · Take waiting")
         // The tab chain: search, type, list, version or take, Loose file…, Cancel, Open.
         d.searchField.forceActiveFocus()
         const order = [d.typeBox, d.resultList, d.choiceBox, d.looseButton, d.cancelButton, d.openButton]

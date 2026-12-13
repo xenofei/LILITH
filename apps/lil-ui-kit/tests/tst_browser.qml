@@ -2069,6 +2069,12 @@ TestCase {
         compare(shownItem(tile, "statusBadge").text, "Take waiting")
         verify(tile.Accessible.name.indexOf(", Take waiting") > 0, tile.Accessible.name)
         verify(tile.Accessible.name.indexOf("candidate") < 0, tile.Accessible.name)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        keyPress(Qt.Key_Space)
+        const qlName = find(panel.quickLook, "quickLookName").text
+        keyRelease(Qt.Key_Space)
+        verify(qlName.indexOf(" · Take waiting") > 0, "quick look: " + qlName)
         panel.setFilter({field: "status", value: "candidate"}, false)
         const chip = () => find(panel.chips, "filterChip_status_0")
         tryVerify(() => chip() !== null, 2000, "the chip")
