@@ -46,6 +46,8 @@ Item {
     readonly property var _thumb: thumb != null ? thumb : _asked
     property var _asked: ({state: "pending", url: "", px: 0, mediaKind: "other", originalWidth: 0, originalHeight: 0, late: false})
     property bool _complete: false
+    // The path whose cached PNG failed to load once: forgotten and asked for again (below).
+    property string _healed
     // The file's name, as shown (P4a-R8): it is workspace text.
     readonly property string _name: Core.shownText(path.substring(path.lastIndexOf("/") + 1), 200)
 
@@ -101,6 +103,15 @@ Item {
         asynchronous: true
         sourceSize: Qt.size(root._thumb.px, root._thumb.px)
         fillMode: Image.PreserveAspectFit
+        // A ready PNG that can't be read (the cache's clean-up removed it): Thumbs forgets the
+        // path once, so it is asked for again (by this item, or by the model feeding it); a
+        // second failure for the same path shows the icon.
+        onStatusChanged: {
+            if (status === Image.Error && root.thumbState === "ready" && root._healed !== root.path) {
+                root._healed = root.path
+                Thumbs.forget(root.path)
+            }
+        }
     }
 
     // No picture, or its PNG can't be read (the cache's clean-up removed it).

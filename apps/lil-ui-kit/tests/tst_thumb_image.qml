@@ -431,6 +431,35 @@ TestCase {
         compare(thumb.thumbState, "ready")
     }
 
+    // Branch audit N-1: a ready thumbnail whose cached PNG has gone (the cache's clean-up removed
+    // it) is forgotten and asked for again, once; a second failure for the same path shows the icon.
+    function test_a_gone_cached_file_is_asked_for_again_once() { // spec: APP-038
+        const core = fakeCore()
+        const goneFile = pngFile.replace(/crane_b\.png$/, "crane_gone.png")
+        const goneUrl = pngUrl.toString().replace(/crane_b\.png$/, "crane_gone.png")
+        const thumb = createTemporaryObject(thumbComponent, win.contentItem, {path: cranePath, tier: 256, scalePct: 100})
+        tryVerify(() => requests(core).length === 1)
+        core.answerThumbs({[cranePath]: {state: "ready", sha256: sha, file: goneFile}})
+        tryVerify(() => requests(core).length === 2, 5000, "asked again after the first failure")
+        compare(thumb.thumbState, "pending")
+        verify(!thumb.icon.visible)
+        core.answerThumbs({[cranePath]: {state: "ready", sha256: sha, file: goneFile}})
+        compare(thumb.thumbState, "ready")
+        tryCompare(thumb.image, "status", Image.Error)
+        verify(thumb.icon.visible, "the icon after the second failure")
+        wait(200)
+        compare(requests(core).length, 2, "not asked a third time")
+
+        // A grid's tile (fed its thumb) forgets its path the same way: its model asks again.
+        const other = "projects/sketchbook/assets/chr_paper_crane/v1.0.0/crane_a.png"
+        compare(Thumbs.request(other, 256, 100).state, "pending")
+        const fed = createTemporaryObject(thumbComponent, win.contentItem,
+                                          {path: other, tier: 256, scalePct: 100,
+                                           thumb: {state: "ready", url: goneUrl, px: 256, mediaKind: "image"}})
+        tryCompare(fed.image, "status", Image.Error)
+        tryVerify(() => Thumbs.held(other, 256, 100).state === "none", 2000, "the path is forgotten")
+    }
+
     function test_a11y() { // spec: APP-156
         const core = fakeCore()
         const thumb = createTemporaryObject(thumbComponent, win.contentItem, {path: cranePath, tier: 256, scalePct: 100})
