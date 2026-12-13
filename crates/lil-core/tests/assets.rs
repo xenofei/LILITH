@@ -4469,6 +4469,20 @@ async fn auto_signed_kite(fx: &Fx) -> String {
         .await;
     let run = r["run_id"].as_str().unwrap().to_string();
     fx.signoff(KITE, &run, &["a.png"], json!({})).await;
+    // The watcher records the snapshot edit below in `human_edits` a moment later and then
+    // publishes `human_edit` on the kite's topic: follow it from before the edit. Reading the
+    // manifest in a loop instead can meet the moment the core replaces it (no file there).
+    const WATCHER_CLIENT: u64 = 13;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    fx.events.attach(WATCHER_CLIENT, tx);
+    let topic = format!("asset:lil://{}/sketchbook/{KITE}", fx.ws_id());
+    fx.events
+        .subscribe(
+            WATCHER_CLIENT,
+            std::slice::from_ref(&topic),
+            &Default::default(),
+        )
+        .await;
     let auto = |m: &mut Value| {
         let signed = &mut run_mut(m, &run)["signed_off"];
         signed["by"] = json!("auto");
@@ -4482,20 +4496,32 @@ async fn auto_signed_kite(fx: &Fx) -> String {
     edit_manifest(&fx.ws, KITE, auto);
     // An automatic sign-off writes the same record into its version's snapshot.
     edit_snapshot(fx, "1.0.0", auto);
-    // The watcher records that edit in `human_edits` a moment later: wait for it, so no test
-    // sees the manifest change under it.
+    // Wait until the watcher has recorded that edit (its `human_edit` comes after the manifest
+    // edit is written), so no test sees the manifest change under it.
     let snapshot = "v1.0.0/manifest.snapshot.json";
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !fx.manifest(KITE)["human_edits"]
-        .as_array()
-        .is_some_and(|edits| edits.iter().any(|e| e["path"] == snapshot))
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the watcher never recorded the snapshot edit"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let line = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("the watcher never recorded the snapshot edit")
+            .expect("the event channel stays open");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        let data = &v["params"]["data"];
+        if v["params"]["topic"] == topic.as_str()
+            && data["kind"] == "human_edit"
+            && data["path"] == snapshot
+        {
+            break;
+        }
     }
+    fx.events.unsubscribe(WATCHER_CLIENT, &[topic]);
+    let m = fx.manifest(KITE);
+    assert!(
+        m["human_edits"]
+            .as_array()
+            .is_some_and(|edits| edits.iter().any(|e| e["path"] == snapshot)),
+        "{m}"
+    );
     run
 }
 
