@@ -31,9 +31,12 @@ TestCase {
     }
 
     // The string literals of a QML or JS source, outside comments: [{line, text}]. A `/` where an
-    // operand starts begins a regular expression, which is skipped, so a quote inside one isn't
-    // read as a string.
+    // operand starts (after an operator, or after a keyword such as `return`) begins a regular
+    // expression, which is skipped, so a quote inside one isn't read as a string. An escape is
+    // read as what it stands for, so "\nCandidates" is two words.
     function literals(src) {
+        const regexAfter = ["return", "typeof", "case", "in", "of", "throw", "else", "void", "delete", "new",
+                            "await", "yield"]
         const out = []
         let line = 1
         let i = 0
@@ -59,7 +62,20 @@ TestCase {
                 let text = ""
                 let j = i + 1
                 while (j < n && src[j] !== c) {
-                    if (src[j] === "\\") { text += src[j + 1] || ""; j += 2; continue }
+                    if (src[j] === "\\") {
+                        const e = src[j + 1] || ""
+                        const hex = e === "u" ? /^[0-9A-Fa-f]{4}/.exec(src.slice(j + 2, j + 6))
+                                  : e === "x" ? /^[0-9A-Fa-f]{2}/.exec(src.slice(j + 2, j + 4)) : null
+                        if (hex) {
+                            text += String.fromCharCode(parseInt(hex[0], 16))
+                            j += 2 + hex[0].length
+                            continue
+                        }
+                        if (e === "\n") ++line
+                        text += /[nrtbfv0]/.test(e) ? " " : e
+                        j += 2
+                        continue
+                    }
                     if (src[j] === "\n") ++line
                     text += src[j]
                     ++j
@@ -81,6 +97,13 @@ TestCase {
                 }
                 i = j + 1
                 prev = "/"
+                continue
+            }
+            if (/[A-Za-z0-9_$]/.test(c)) {
+                let j = i
+                while (j < n && /[A-Za-z0-9_$]/.test(src[j])) ++j
+                prev = regexAfter.indexOf(src.slice(i, j)) >= 0 ? "" : "a"
+                i = j
                 continue
             }
             if (c !== " " && c !== "\t" && c !== "\r")
@@ -137,6 +160,14 @@ TestCase {
                               + "const r = /\"candidate\"/g\nname: 'Approval'\n")
         compare(lits.map(l => l.line + ":" + l.text), ["2:Take 1", "4:Approval"],
                 "comments and regular expressions are skipped")
+        compare(literals("text: \"No assets yet.\\nCandidates wait.\"").map(l => hitsIn(l.text)), [["candidates"]],
+                "an escape doesn't join two words")
+        compare(literals("text: \"Wait\\u2026candidate\"").map(l => hitsIn(l.text)), [["candidate"]],
+                "nor does a \\u escape")
+        compare(literals("function q(s) { return /\"/.test(s) }\nname: \"Approval\"\n").map(l => l.line + ":" + l.text),
+                ["2:Approval"], "a regular expression after `return`")
+        compare(literals("const half = total / 2; const t = \"Pins\"").map(l => l.text), ["Pins"],
+                "a division after a name stays a division")
     }
 
     function test_the_kit_copy_avoids_the_glossarys_avoided_words() { // spec: APP-163, APP-164, APP-165
