@@ -1,16 +1,30 @@
-//! `lil events --follow --topic <t>… [--since <topic>=<seq>]…` (ARCH-016, ARCH-032): one
-//! `EventParams` JSON object per line, flushed per line, until the core goes away (exit 0).
+//! `lil events --follow --topic <t>… [--since <topic>=<seq>]… [--instance <id>]` (ARCH-016,
+//! ARCH-032): one `EventParams` JSON object per line, flushed per line, until the core goes away
+//! (exit 0). First, `instance: <id>` of the core's hello on stderr; a `--instance` other than it
+//! (a restarted core) starts every `--since` cursor at 0.
 
 use std::collections::BTreeMap;
 use std::io;
 
 use super::{EXIT_OK, Exit, GlobalArgs, UnknownCwdWorkspace, cannot_run, connect, print_line};
 
-pub(super) fn run(global: &GlobalArgs, topics: Vec<String>, since: &[String]) -> Result<i32, Exit> {
-    let since = cursors(&topics, since).map_err(cannot_run)?;
+pub(super) fn run(
+    global: &GlobalArgs,
+    topics: Vec<String>,
+    since: &[String],
+    instance: Option<&str>,
+) -> Result<i32, Exit> {
+    let mut since = cursors(&topics, since).map_err(cannot_run)?;
     let Some(client) = connect(global, UnknownCwdWorkspace::Fail)? else {
         return Ok(EXIT_OK);
     };
+    // On stderr, so stdout stays one event per line: a script keeps it for its next `--instance`.
+    let current = &client.hello().instance_id;
+    eprintln!("instance: {current}");
+    if instance.is_some_and(|i| i != current) {
+        // Another instance (the core restarted): its sequence numbers began again at 0.
+        since.values_mut().for_each(|seq| *seq = 0);
+    }
     let events = client.subscribe(topics, since).map_err(cannot_run)?;
     for event in events {
         let line = serde_json::to_string(&event)

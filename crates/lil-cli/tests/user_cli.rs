@@ -231,6 +231,51 @@ fn events_follow_prints_ndjson() {
     assert_eq!(events.wait(), 0);
 }
 
+/// Plan 4c follow-up 1.7: `lil events` names the core's instance on stderr, and a cursor kept
+/// from another instance (a restarted core, whose sequence numbers began again) starts at 0, so
+/// the new instance's first events aren't skipped.
+#[test] // spec: ARCH-016, ARCH-032
+fn events_since_from_another_instance_starts_at_zero() {
+    let env = TestEnv::new();
+    let emit = env.lil(&["call", "test.emit", "{\"topic\":\"a\",\"data\":{\"n\":1}}"]);
+    assert_eq!(emit.code, 0, "{emit:?}");
+    let status = env.lil(&["status", "--json"]);
+    let instance = stdout_json(&status)["hello"]["instance_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no instance_id: {status:?}"))
+        .to_string();
+
+    let mut events = Spawned::new(env.lil_spawn(&[
+        "events",
+        "--follow",
+        "--topic",
+        "test:a",
+        "--instance",
+        "other",
+        "--since",
+        "test:a=5",
+    ]));
+    let line = events.next_line();
+    let event: EventParams = serde_json::from_str(&line)
+        .unwrap_or_else(|e| panic!("not an EventParams line ({e}): {line}"));
+    assert_eq!(
+        (event.seq, event.kind, event.data["n"].clone()),
+        (1, EventKind::Event, serde_json::json!(1)),
+        "{line}"
+    );
+
+    let stop = env.lil(&["core", "stop"]);
+    assert_eq!(stop.code, 0, "{stop:?}");
+    assert_eq!(events.wait(), 0);
+    // Written before the first event, so the drain has it by now.
+    let stderr = events.child.stderr_so_far();
+    assert_eq!(
+        stderr.lines().next(),
+        Some(format!("instance: {instance}").as_str()),
+        "{stderr}"
+    );
+}
+
 #[test] // spec: ARCH-030
 fn workspace_flag_selects_registered_default() {
     let env = TestEnv::with_label("Ünïcödé space");
