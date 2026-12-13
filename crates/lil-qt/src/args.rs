@@ -1770,6 +1770,7 @@ mod tests {
     }
 
     #[test] // spec: APP-021
+    #[ignore = "reaches this PC's own admin share; run by hand"]
     fn a_lilref_behind_a_folder_link_to_a_share_is_refused() {
         // A folder symbolic link needs Developer Mode or the privilege, and a share of this PC
         // an account allowed to reach it: without them the case is skipped, and
