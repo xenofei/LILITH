@@ -209,7 +209,7 @@ QtObject {
             const thumbs = items.map(i => {
                 const v = views[i.path]
                 const view = {path: i.path, sha256: v.sha256 || null, media_kind: v.media_kind || "image",
-                              renderer: v.state === "icon" ? "icon@1" : "image@1", state: v.state, px: px}
+                              renderer: v.state === "icon" ? "icon@1" : "image@2", state: v.state, px: px}
                 if (v.file)
                     view.file = v.file
                 if (v.original && v.state === "ready" && px > 512)

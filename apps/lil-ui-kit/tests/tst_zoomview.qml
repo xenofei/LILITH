@@ -14,7 +14,8 @@
 // no size, no switch where fit is full, the actions (none while not interactive), the
 // description of a view that is no tab stop, a quick run of paths (the first and the last asked),
 // a known original zoomed past full, a follower whose leader isn't ready or is shown again, the
-// size asked first after a show, the need at another screen scale, the accessibility walk.
+// size asked first after a show (capped by an original it knew), the need at another screen scale,
+// the accessibility walk.
 // test_speed_fills_the_view_at_fit is also run at screen scales 1.25 and 2 (by hand, with the
 // offscreen platform's configfile).
 import QtQuick
@@ -287,7 +288,7 @@ TestCase {
             if (box !== px || !(c.args.items || []).some(i => i.path === p))
                 continue
             const st = state || "ready"
-            const view = {path: p, sha256: sha, media_kind: "image", renderer: st === "icon" ? "icon@1" : "image@1",
+            const view = {path: p, sha256: sha, media_kind: "image", renderer: st === "icon" ? "icon@1" : "image@2",
                           state: st, px: box}
             if (st === "ready")
                 view.file = file
@@ -1490,6 +1491,48 @@ TestCase {
         verify(!requests(core).slice(n).some(c => c.args.large_px === 1024), "no 1024 asked")
     }
 
+    function test_a_view_shown_again_asks_no_box_above_an_original_it_knew() { // spec: APP-038, P4c-R14
+        const core = fakeCore()
+        const of = p => requests(core).filter(c => c.args.items[0].path === p).map(c => c.args.large_px)
+        // A tall picture first, then a 1024 x 512 original whose answer names its size: the last
+        // shape is now 2:1, so after a hide the need at fit is the view's width (1600 px).
+        const view = createTemporaryObject(bigComponent, win.contentItem, {path: path})
+        tryVerify(() => of(path).length === 1, 2000, "asked")
+        compare(answer(core, path, cover(1600 * dpr), png.tall2048), 1)
+        tryCompare(view, "pictureState", "ready", 5000)
+        wait(200)
+        const box = cover(1000 * dpr)
+        view.path = path2
+        tryVerify(() => of(path2).length === 1, 2000, "the next asked")
+        compare(answer(core, path2, box, png.o1024, "", {w: 1024, h: 512}), 1)
+        tryVerify(() => view.pictureState === "ready" && front(view) !== null
+                        && String(front(view).source).indexOf("o1024") > 0, 5000, "the original shows")
+        wait(300)
+        compare(of(path2), [box], "before the hide")
+        view.visible = false
+        view.visible = true
+        compare(view.largePx, box, "the first ask after the show holds the original")
+        tryCompare(view, "pictureState", "ready", 5000)
+        wait(300)
+        compare(of(path2), [box], "nothing new asked after the show")
+    }
+
+    function test_a_view_shown_again_asks_by_its_need_when_the_original_wasnt_known() { // spec: APP-038, P4c-R14
+        const core = fakeCore()
+        // The 1024 render of a 3000 x 2000 picture names nothing: full is taken as 4096.
+        const view = readyView(core)
+        wait(300)
+        view.visible = false
+        // Larger while hidden: the 3:2 shape at fit is now 1500 px wide.
+        view.width = 1600
+        view.height = 1000
+        const n = requests(core).length
+        view.visible = true
+        compare(view.largePx, cover(1500 * dpr), "by the view's need")
+        tryVerify(() => requests(core).length > n, 2000, "asked")
+        compare(requests(core)[n].args.large_px, cover(1500 * dpr), "the first ask after the show")
+    }
+
     function test_the_need_follows_the_screen_scale() { // spec: APP-038, P4c-R14
         // Offscreen can't change the scale: the need the scale handler works out again, at two
         // scales (the handler itself is checked by reading).
@@ -1577,8 +1620,9 @@ TestCase {
         compare(of(path3).indexOf(4096), -1, "no box it can't use")
         // A size that disagrees with the render's shape, 0 x 0, or past 16384 is ignored: 4096 is
         // assumed, as for an answer naming none.
-        // 1000 x 503 predicts a short side of 515.07 for the 1024 px render: 3 px off.
-        const odd = [{w: 3000, h: 3000}, {w: 0, h: 0}, {w: 20000, h: 10}, {w: 1000, h: 503}]
+        // 1000 x 503 predicts a short side of 515.07 for the 1024 px render: 3 px off. 512 x 256 has
+        // the render's shape but is smaller than the 1024 x 512 render (a render is never scaled up).
+        const odd = [{w: 3000, h: 3000}, {w: 0, h: 0}, {w: 20000, h: 10}, {w: 1000, h: 503}, {w: 512, h: 256}]
         for (let i = 0; i < odd.length; ++i) {
             const v = namedView(core, "projects/p/assets/img_dock/candidates/r_1/odd" + i + ".png", odd[i])
             near(v.zoomAtFull, 4096 / (800 * dpr), 1e-6, "ignored: " + JSON.stringify(odd[i]))
@@ -1588,6 +1632,11 @@ TestCase {
         // scaled to 1024 is 512.5 tall, rounded to 512 or 513 by the encoder), so it is used.
         const edge = namedView(core, "projects/p/assets/img_dock/candidates/r_1/edge.png", {w: 2050, h: 1026})
         near(edge.zoomAtFull, 2050 / (800 * dpr), 1e-6, "used: 2050 x 1026")
+        // The render's own size, and one a pixel smaller on the long side, are used.
+        const same = namedView(core, "projects/p/assets/img_dock/candidates/r_1/same.png", {w: 1024, h: 512})
+        near(same.zoomAtFull, Math.max(1, 1024 / (800 * dpr)), 1e-6, "used: 1024 x 512")
+        const less = namedView(core, "projects/p/assets/img_dock/candidates/r_1/less.png", {w: 1023, h: 512})
+        near(less.zoomAtFull, Math.max(1, 1023 / (800 * dpr)), 1e-6, "used: 1023 x 512")
     }
 
     function test_a_late_answer_keeps_the_picture_until_a_real_one() { // spec: APP-038, P4c-R14
@@ -1691,6 +1740,9 @@ TestCase {
         view.path = path
         view.path = path2
         verify(view._askAfterRest, "a quick path")
+        // The client's picture is taken at once (no event has run since): a broken look-up fails
+        // here, so the skip below is only ever a slow machine.
+        verify(holds(view, name), name + ": the client's picture taken at once")
         tryVerify(() => view.pictureState === "ready" && front(view) !== null
                         && String(front(view).source).indexOf(name) > 0, 2000, name + " shows")
         if (!view._askAfterRest)

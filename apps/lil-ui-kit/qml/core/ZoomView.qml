@@ -48,8 +48,9 @@
 // render is scaled up). Under Quality a large answer names the original's size (`originalWidth`,
 // `originalHeight`): from the first answer, full is that size, scaled down to fit a 4096 box when
 // it is larger, and no box above the smallest of 1024, 2048 and 4096 that holds its long side is
-// asked. A named size is used only when both sides are 1 to 16384 and its shape agrees with the
-// render's within one pixel on the render's short side. Without one, the size is read from the
+// asked. A named size is used only when both sides are 1 to 16384, its long side is at least the
+// render's less a pixel (a render is never scaled up), and its shape agrees with the render's
+// within one pixel on the render's short side. Without one, the size is read from the
 // loaded PNG (Image's implicit size, no sourceSize set): a render whose long side is smaller than
 // the box asked is the original, nothing larger is asked for that path, and its long side is what
 // full means; else 4096 is assumed. A view at full when a render shows otherwise stays at full.
@@ -71,11 +72,12 @@
 // screen's scale restarts the rest; during a path's wait it leaves the wait alone, and the size
 // is worked out when the wait ends.
 // Changing `quality` or `path` starts again from fit. Hidden and shown again with the same path,
-// the view first asks the size it showed and comes back where it was (centre and zoom) once the
-// picture is ready. A smaller render stays while a larger one loads, and while a changed file's
-// new render loads: two images, the new one shown only when it is ready; the view (in fractions)
-// doesn't move at the swap. A view with no path, not visible, or with no width or height, asks
-// for nothing and holds no image.
+// the view first asks the size it showed (more when it now needs more, but no box above the one
+// that holds the original when it knew the original's size) and comes back where it was (centre
+// and zoom) once the picture is ready. A smaller render stays while a larger one loads, and while
+// a changed file's new render loads: two images, the new one shown only when it is ready; the view
+// (in fractions) doesn't move at the swap. A view with no path, not visible, or with no width or
+// height, asks for nothing and holds no image.
 //
 // Nothing to show: pending with nothing yet, the placeholder ThumbImage shows; an icon answer, the
 // client's time-out, or a PNG that fails to load, the kind's icon with "No preview for this kind of
@@ -176,8 +178,9 @@ Item {
     // The shape (width / height) of the last picture this view showed, 0 before the first: a new
     // path's first ask covers the long side that shape has at fit.
     property real _lastShape: 0
-    // The view kept while the view was hidden, {path, cx, cy, z, px (the size shown)}, restored
-    // when the same path's picture is ready again; null otherwise.
+    // The view kept while the view was hidden, {path, cx, cy, z, px (the size shown), fw, fh (the
+    // full size when it was known, else 0)}, restored when the same path's picture is ready again;
+    // null otherwise.
     property var _hiddenView: null
     // When `path` was last set to a path (Date.now(); 0 after an empty one), and whether the first
     // ask waits for the rest.
@@ -439,7 +442,8 @@ Item {
 
     // From nothing: no image, at fit, and (active) the first answer asked for: at once, or with
     // `afterRest` once the view has rested (a path that came sooner than the rest after the one
-    // before). Shown again with the same path, the first ask is the size it showed.
+    // before). Shown again with the same path, the first ask is at least the size it showed, and
+    // no larger than the box that holds the original when its size was known.
     function _restart(afterRest) {
         if (!_complete)
             return
@@ -447,8 +451,11 @@ Item {
         _askAfterRest = false
         _state = _active ? "pending" : "none"
         _setOwn(0.5, 0.5, 1)
-        const shown = _hiddenView && _hiddenView.path === path ? _hiddenView.px : 0
-        _largePx = _active && quality ? Math.max(shown, _cover(_need())) : 0
+        const kept = _hiddenView && _hiddenView.path === path ? _hiddenView : null
+        let want = _cover(_need())
+        if (kept && kept.fw > 0)
+            want = Math.min(want, _cover(Math.max(kept.fw, kept.fh)))
+        _largePx = _active && quality ? Math.max(kept ? kept.px : 0, want) : 0
         if (afterRest && _active) {
             _askAfterRest = true
             rest.restart()
@@ -610,9 +617,12 @@ Item {
     }
 
     // Whether a named original (ow x oh) may be used for a render of rw x rh: both sides 1 to
-    // 16384, and its shape the render's within one pixel on the render's short side.
+    // 16384, its long side at least the render's within a pixel (a render is never scaled up), and
+    // its shape the render's within one pixel on the render's short side.
     function _agrees(ow, oh, rw, rh) {
         if (!(ow >= 1 && oh >= 1 && ow <= 16384 && oh <= 16384))
+            return false
+        if (Math.max(ow, oh) < Math.max(rw, rh) - 1)
             return false
         return rw >= rh ? Math.abs(rw * oh / ow - rh) <= 1 : Math.abs(rh * ow / oh - rw) <= 1
     }
@@ -639,10 +649,15 @@ Item {
         _hiddenView = null
         _restart()
     }
-    // Hidden (or no size): the view is kept, with the size shown, for the same path's next show.
+    // Hidden (or no size): the view is kept, with the size shown and the full size when it is known
+    // (a named original, or a render that is the original), for the same path's next show.
     on_ActiveChanged: {
-        if (!_active && _state === "ready")
-            _hiddenView = {path: path, cx: centreX, cy: centreY, z: zoom, px: quality && _front ? _front.box : 0}
+        if (!_active && _state === "ready") {
+            const known = quality && _front && (_original || _agrees(_front.originalW, _front.originalH,
+                                                                      _front.implicitWidth, _front.implicitHeight))
+            _hiddenView = {path: path, cx: centreX, cy: centreY, z: zoom, px: quality && _front ? _front.box : 0,
+                           fw: known ? _fullW : 0, fh: known ? _fullH : 0}
+        }
         _restart()
     }
     Component.onCompleted: {
