@@ -76,7 +76,12 @@ jobs:
 
       - uses: taiki-e/install-action@e407f7bafb71fd004bc5c2da3032e5470cbb6ef0 # v2.87.24
         with:
-          tool: cargo-nextest@0.9.146,cargo-deny@0.20.2,cargo-audit@0.22.2
+          tool: cargo-nextest@0.9.146,cargo-deny@0.20.2
+
+      # cargo-audit ships for Windows only as a .zip, and the runner image has no `unzip`:
+      # build it from crates.io at the pinned version instead.
+      - name: install cargo-audit
+        run: cargo install --locked cargo-audit@0.22.2
 
       # ---- the every-push tier ----
       - name: rustfmt
