@@ -102,6 +102,10 @@ QtObject {
     // signalling last. A QML property signals as it is set, so here the fields it depends on are
     // set first. `state` is {connection, coreProtocol?, workspace?, unavailable?}; `workspace` left
     // out stays as it is, as for every state but `ready`.
+    // The gap: the real Core (crates/lil-qt/src/qt/core_object.rs, `apply`) stores every field,
+    // `connection` included, before any signal, so a handler of another field's signal there sees
+    // the new `connection`. Here each assignment signals at once, so a handler that fires before
+    // `connection` is assigned (`onWorkspaceChanged`, say) sees the old value.
     function applyState(state) {
         if (state.coreProtocol !== undefined)
             coreProtocol = state.coreProtocol
