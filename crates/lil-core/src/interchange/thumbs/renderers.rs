@@ -1,15 +1,17 @@
-//! The renderer registry (APP-038; Appendix H "Thumbnails"; P4b-R12): `image@1` draws PNG,
+//! The renderer registry (APP-038; Appendix H "Thumbnails"; P4b-R12): `image@2` draws PNG,
 //! JPEG and WebP files; `icon@1` draws nothing (the app draws the media kind's icon, never a
 //! decode error).
 //!
-//! `image@1` decodes untrusted bytes, so before any decoder is made it checks, in this order
+//! `image@2` decodes untrusted bytes, so before any decoder is made it checks, in this order
 //! (PF-32): the file's size (at most [`MAX_FILE_BYTES`]), its magic bytes (a PNG, JPEG or WebP
 //! signature, whatever the extension says), then the dimensions in its header, read here by
 //! hand from the bytes already in memory (at most [`MAX_SIDE`] a side and [`MAX_PIXELS`]), and
 //! for a JPEG its integrity ([`jpeg_complete`]). Only then does the `image` crate decode, with
 //! its strict [`MAX_SIDE`] limit and the best-effort allocation limit of [`alloc_limit`]. The
 //! decoded image is scaled with Lanczos3 so its long side is the requested size (never up),
-//! and encoded as PNG.
+//! and encoded as PNG with one `tEXt` chunk right after its `IHDR`, keyword `lilith:original`,
+//! text `<width>x<height>`: the original's stored size from its header ([`original_chunk`];
+//! Task 32, which made it version 2), read back by [`png_original`].
 
 use std::io::Cursor;
 use std::sync::Arc;
@@ -18,11 +20,11 @@ use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 use lil_schema::MediaKind;
 
-/// `image@1`'s id.
+/// `image@2`'s id.
 pub const IMAGE: &str = "image";
 /// `icon@1`'s id.
 pub const ICON: &str = "icon";
-/// The extensions `image@1` decodes; `lil_schema::display::renderable` says the same.
+/// The extensions `image@2` decodes; `lil_schema::display::renderable` says the same.
 pub const DECODED_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 
 /// A file larger than this isn't read for a render (256 MiB).
@@ -84,7 +86,7 @@ pub trait Renderer: Send + Sync {
     fn render(&self, bytes: &[u8], px: u32) -> Result<Vec<u8>, RenderError>;
 }
 
-/// `image@1`: PNG, JPEG and WebP (module docs).
+/// `image@2`: PNG, JPEG and WebP (module docs).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ImageRenderer;
 
@@ -94,7 +96,7 @@ impl Renderer for ImageRenderer {
     }
 
     fn version(&self) -> u32 {
-        1
+        2
     }
 
     fn renders(&self, kind: MediaKind) -> bool {
@@ -128,12 +130,12 @@ impl Renderer for IconRenderer {
     }
 }
 
-/// Plan 4b's registry: `image@1`, then `icon@1`.
+/// Plan 4b's registry: `image@2`, then `icon@1`.
 pub fn default_renderers() -> Vec<Arc<dyn Renderer>> {
     vec![Arc::new(ImageRenderer), Arc::new(IconRenderer)]
 }
 
-/// The image formats `image@1` decodes, as their magic bytes tell them.
+/// The image formats `image@2` decodes, as their magic bytes tell them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sniffed {
     Png,
@@ -371,7 +373,124 @@ pub fn check_header(width: u32, height: u32) -> Result<(), RenderError> {
     Ok(())
 }
 
-/// `image@1`'s render (module docs): the guards in order, then the decode under the `image`
+/// The PNG `tEXt` keyword under which `image@2` records the original's pixel size.
+pub const ORIGINAL_KEYWORD: &[u8] = b"lilith:original";
+/// How many of a PNG's first bytes [`png_original`] reads.
+pub const ORIGINAL_SCAN_BYTES: usize = 1024;
+/// How many chunks [`png_original`] looks at, at most.
+const ORIGINAL_SCAN_CHUNKS: usize = 8;
+/// A PNG's signature.
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+/// Where a PNG's `IHDR` ends: the signature (8), then its length (4), type (4), 13 bytes of data
+/// and CRC (4).
+const AFTER_IHDR: usize = 33;
+
+/// The CRC-32 a PNG chunk carries (ISO 3309), over its type and data. Table-less: it runs on a
+/// few dozen bytes.
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// The chunk `image@2` records the original's pixel size in: `tEXt`, keyword
+/// [`ORIGINAL_KEYWORD`], text `<width>x<height>` in decimal.
+pub fn original_chunk(width: u32, height: u32) -> Vec<u8> {
+    let mut body = b"tEXt".to_vec();
+    body.extend_from_slice(ORIGINAL_KEYWORD);
+    body.push(0);
+    body.extend_from_slice(format!("{width}x{height}").as_bytes());
+    // A keyword, a NUL and two numbers of at most 10 digits: it fits.
+    let len = u32::try_from(body.len() - 4).unwrap_or(u32::MAX);
+    let mut out = len.to_be_bytes().to_vec();
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&crc32(&body).to_be_bytes());
+    out
+}
+
+/// `png` with [`original_chunk`] right after its `IHDR`, so before its first `IDAT`; the
+/// pixels are unchanged.
+///
+/// # Errors
+/// [`RenderError::Decode`] when `png` doesn't start with its signature and `IHDR`.
+fn with_original(png: &[u8], width: u32, height: u32) -> Result<Vec<u8>, RenderError> {
+    if !png.starts_with(PNG_SIGNATURE)
+        || png.get(12..16) != Some(b"IHDR".as_slice())
+        || png.len() < AFTER_IHDR
+    {
+        return Err(RenderError::Decode(
+            "the encoder wrote no IHDR first".to_string(),
+        ));
+    }
+    let chunk = original_chunk(width, height);
+    let mut out = Vec::with_capacity(png.len() + chunk.len());
+    out.extend_from_slice(&png[..AFTER_IHDR]);
+    out.extend_from_slice(&chunk);
+    out.extend_from_slice(&png[AFTER_IHDR..]);
+    Ok(out)
+}
+
+/// The original's pixel size a PNG records ([`original_chunk`]), read from its first bytes: the
+/// chunks from offset 8 are walked until the first `IDAT`, at most [`ORIGINAL_SCAN_CHUNKS`] of
+/// them and within the first [`ORIGINAL_SCAN_BYTES`]. The first `tEXt` chunk with the keyword
+/// decides: `Some` only when it is whole within those bytes, its CRC holds, and its text is two
+/// numbers of 1 to [`MAX_SIDE`] in ASCII digits around one `x`. Nothing is allocated, whatever
+/// length a chunk claims; anything else is `None`.
+pub fn png_original(bytes: &[u8]) -> Option<(u32, u32)> {
+    let window = bytes.get(..ORIGINAL_SCAN_BYTES).unwrap_or(bytes);
+    if !window.starts_with(PNG_SIGNATURE) {
+        return None;
+    }
+    let mut at = PNG_SIGNATURE.len();
+    for _ in 0..ORIGINAL_SCAN_CHUNKS {
+        let len = usize::try_from(be32(window, at)?).ok()?;
+        let kind = window.get(at + 4..at + 8)?;
+        if kind == b"IDAT" {
+            return None;
+        }
+        let data_end = (at + 8).checked_add(len)?;
+        if kind == b"tEXt" {
+            let data = window.get(at + 8..data_end)?;
+            if let Some(text) = data
+                .strip_prefix(ORIGINAL_KEYWORD)
+                .and_then(|rest| rest.strip_prefix(b"\0".as_slice()))
+            {
+                let crc = be32(window, data_end)?;
+                return (crc == crc32(window.get(at + 4..data_end)?))
+                    .then(|| original_text(text))
+                    .flatten();
+            }
+        }
+        at = data_end.checked_add(4)?;
+    }
+    None
+}
+
+/// `<width>x<height>`: ASCII digits only around one `x`, each 1 to [`MAX_SIDE`].
+fn original_text(text: &[u8]) -> Option<(u32, u32)> {
+    let side = |digits: &[u8]| -> Option<u32> {
+        if digits.is_empty() || digits.len() > 5 || !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let n = digits
+            .iter()
+            .fold(0u32, |n, d| n * 10 + u32::from(d - b'0'));
+        (1..=MAX_SIDE).contains(&n).then_some(n)
+    };
+    let x = text.iter().position(|&b| b == b'x')?;
+    Some((side(&text[..x])?, side(&text[x + 1..])?))
+}
+
+/// `image@2`'s render (module docs): the guards in order, then the decode under the `image`
 /// crate's limits, the Lanczos3 scale and the PNG encode.
 ///
 /// # Errors
@@ -418,5 +537,6 @@ pub fn render_image(bytes: &[u8], px: u32) -> Result<Vec<u8>, RenderError> {
     image
         .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
         .map_err(|e| RenderError::Decode(e.to_string()))?;
-    Ok(png)
+    // 4. The original's size from its header (as stored: no EXIF rotation, as the picture).
+    with_original(&png, width, height)
 }

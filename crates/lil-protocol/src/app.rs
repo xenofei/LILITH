@@ -486,6 +486,17 @@ pub struct ThumbView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     pub px: u32,
+    /// The original picture's pixel size: only on a `ready` item above 512 px whose cache entry
+    /// records it; absent otherwise, never `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<ThumbOriginal>,
+}
+
+/// An original picture's pixel size, `{w, h}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ThumbOriginal {
+    pub w: u32,
+    pub h: u32,
 }
 
 /// `app/thumbs.request` result.
@@ -672,6 +683,7 @@ mod tests {
                 state,
                 file: None,
                 px: 96,
+                original: None,
             };
             let wire_json = serde_json::to_value(&view).unwrap();
             assert_eq!(wire_json["state"], wire);
@@ -694,6 +706,33 @@ mod tests {
                 "{bad:?} is no state"
             );
         }
+    }
+
+    #[test] // spec: APP-038, ARCH-029
+    fn thumb_view_original_is_absent_or_both_sides() {
+        let mut view = ThumbView {
+            path: "projects/p/assets/a/x.png".into(),
+            sha256: Some("c".repeat(64)),
+            media_kind: "image".into(),
+            renderer: "image@2".into(),
+            state: ThumbStateWire::Ready,
+            file: Some("C:/thumbs/cc/x.png".into()),
+            px: 1024,
+            original: None,
+        };
+        let wire_json = serde_json::to_value(&view).unwrap();
+        assert!(wire_json.get("original").is_none(), "absent, not null");
+        assert_eq!(
+            serde_json::from_value::<ThumbView>(wire_json).unwrap(),
+            view
+        );
+        view.original = Some(ThumbOriginal { w: 3000, h: 1500 });
+        let wire_json = serde_json::to_value(&view).unwrap();
+        assert_eq!(wire_json["original"], json!({"w": 3000, "h": 1500}));
+        assert_eq!(
+            serde_json::from_value::<ThumbView>(wire_json).unwrap(),
+            view
+        );
     }
 
     #[test] // spec: APP-043, CORE-111

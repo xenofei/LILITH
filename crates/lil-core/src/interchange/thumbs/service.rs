@@ -7,7 +7,7 @@
 //! (`Env::workspace_local_dir_for_canonical`, ARCH-097) holds the cache.
 //!
 //! **One item.** The media kind comes from the extension; a kind without a renderer of its
-//! own, or an image `image@1` doesn't decode (a `.gif`), gets `icon@1`. The expected hash is
+//! own, or an image `image@2` doesn't decode (a `.gif`), gets `icon@1`. The expected hash is
 //! the index's for the path (`app/thumbs.request`) or the caller's (`ensure`). A known hash
 //! whose cache entry is a plain file is `ready` at once, without reading the file (a hit; it
 //! counts as a touch, below); an `icon@1` item with a known hash is `icon` at once. A cache
@@ -62,6 +62,14 @@
 //! then).
 //! `ensure` waits for its job.
 //!
+//! **The original's size** (Task 32): a `ready` answer, and the `ready` event, above 512 px
+//! ([`THUMB_ORIGINAL_ABOVE`]: a `large_px` request, or a tier at a high scale; one render serves
+//! both) carry `original: (width, height)`, read from the cache **entry** (the PNG about to be
+//! written, or the entry found: its `lilith:original` chunk, [`png_original`]), never from the
+//! source: the plan-time hit reads the entry's first bytes on the thread that stats it, so the
+//! common hit still never opens the source. An entry without the chunk names none; a tier at
+//! 512 px or less, an `icon` and a `pending` item never carry it.
+//!
 //! **Touches.** A hit sets the entry's last write to the core's clock (at most once a day per
 //! entry, `fsops::touch_workspace_local_file`), so "untouched for 7 days" counts use.
 //!
@@ -70,7 +78,9 @@
 //! first reconcile, then every 24 h on the core's clock, skipped while the index rebuilds; an
 //! entry whose hash neither the index's files (unverified rows included) nor a [`LiveSource`]
 //! (the inbox, Task 18) hold, and that was untouched for more than [`KEEP_UNTOUCHED`] on the
-//! core's clock, is removed through `fsops::remove_workspace_local_file`.
+//! core's clock, is removed through `fsops::remove_workspace_local_file`; so is an entry
+//! untouched as long whose renderer is registered at a higher version than the entry's (an
+//! `image@1` entry once `image@2` draws), whatever its hash.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
@@ -91,7 +101,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::cache::{Entry, KEEP_UNTOUCHED, entry_path, is_sha256, list_entries};
-use super::renderers::{ICON, MAX_FILE_BYTES, Renderer, default_renderers};
+use super::renderers::{
+    ICON, MAX_FILE_BYTES, ORIGINAL_SCAN_BYTES, Renderer, default_renderers, png_original,
+};
 
 /// The longest wait between two clean-up tries while the default workspace can't be opened.
 pub const CLEAN_UP_BACKOFF_MAX: Duration = Duration::from_secs(60);
@@ -113,7 +125,7 @@ enum Pass {
 use crate::events::EventBus;
 use crate::index::{FileState, Scope};
 use crate::store::{WsPath, fsops, path_key};
-use crate::tools::{ThumbState, Thumbnails};
+use crate::tools::{THUMB_ORIGINAL_ABOVE, ThumbState, Thumbnails};
 use crate::workspace::{OpenWorkspace, WorkspaceHub};
 
 /// Each decode's deadline (P4b-R36): after it the item answers `icon` and its permit is
@@ -240,16 +252,21 @@ struct Outcome {
     /// For the `thumbs` event (the job's path is every waiter's path).
     media_kind: String,
     px: u32,
+    /// The original's pixel size its entry records: only for a `ready` result above
+    /// [`THUMB_ORIGINAL_ABOVE`], read from the PNG written or the entry found.
+    original: Option<(u32, u32)>,
 }
 
 impl Outcome {
-    /// What the item `mine` (its `pending` state) is answered.
+    /// What the item `mine` (its `pending` state) is answered. `original` is named here: left
+    /// out, it would be the `pending` row's, none.
     fn answer(&self, mine: &ThumbState) -> ThumbState {
         if self.mismatch.is_some() {
             ThumbState {
                 sha256: self.sha256.clone(),
                 state: "pending".to_string(),
                 file: None,
+                original: None,
                 ..mine.clone()
             }
         } else {
@@ -258,10 +275,31 @@ impl Outcome {
                 state: self.state.to_string(),
                 renderer: self.renderer.clone(),
                 file: self.file.clone(),
+                original: if self.state == "ready" {
+                    self.original
+                } else {
+                    None
+                },
                 ..mine.clone()
             }
         }
     }
+}
+
+/// Whether an answer at `px` names the original's size (Appendix H "Thumbnails").
+fn names_original(px: u32) -> bool {
+    px > THUMB_ORIGINAL_ABOVE
+}
+
+/// The original's pixel size the cache entry `entry` records, read from its first
+/// [`ORIGINAL_SCAN_BYTES`] (never from the source file). On a blocking thread.
+fn entry_original(entry: &Path) -> Option<(u32, u32)> {
+    let file = std::fs::File::open(lil_platform::fs::long_path(entry)).ok()?;
+    let mut head = Vec::with_capacity(ORIGINAL_SCAN_BYTES);
+    file.take(ORIGINAL_SCAN_BYTES as u64)
+        .read_to_end(&mut head)
+        .ok()?;
+    png_original(&head)
 }
 
 /// What [`wait_for`] saw.
@@ -277,8 +315,9 @@ enum Work {
     Unreadable,
     /// No image: the hash of the bytes read.
     Icon(String),
-    /// The cache already has the entry of the hash read (a plain file).
-    Cached(String, PathBuf),
+    /// The cache already has the entry of the hash read (a plain file), and the original's
+    /// size it records when the size is named at this px.
+    Cached(String, PathBuf, Option<(u32, u32)>),
     /// The rendered PNG of the bytes of this hash.
     Rendered(String, Vec<u8>),
     /// Over the size guard with a known hash: never read.
@@ -353,7 +392,7 @@ impl ThumbService {
     }
 
     /// The renderer that draws `name`: the first registered one other than `icon@1` that
-    /// renders its kind, for a file `image@1` decodes (`lil_schema::display::renderable`);
+    /// renders its kind, for a file `image@2` decodes (`lil_schema::display::renderable`);
     /// else `icon@1`.
     fn renderer_for(&self, name: &str) -> Option<Arc<dyn Renderer>> {
         let kind = media_kind_of(name);
@@ -410,14 +449,16 @@ impl ThumbService {
 
     /// The cache entry of `sha256` drawn by `renderer` at `px` when it is a plain file (a link or
     /// anything else there is a miss), touched if it was last written more than
-    /// [`TOUCH_EVERY`] ago on the core's clock. On a blocking thread.
+    /// [`TOUCH_EVERY`] ago on the core's clock, with the original's size the entry records when
+    /// an answer at `px` names it ([`names_original`]; read from the entry, never the source).
+    /// On a blocking thread.
     async fn hit(
         &self,
         local: &Path,
         sha256: &str,
         renderer: &dyn Renderer,
         px: u32,
-    ) -> Option<PathBuf> {
+    ) -> Option<(PathBuf, Option<(u32, u32)>)> {
         self.look(None, local, Some(sha256), renderer, px).await.1
     }
 
@@ -430,9 +471,10 @@ impl ThumbService {
         sha256: Option<&str>,
         renderer: &dyn Renderer,
         px: u32,
-    ) -> (Option<u64>, Option<PathBuf>) {
+    ) -> (Option<u64>, Option<(PathBuf, Option<(u32, u32)>)>) {
         let entry = sha256.map(|sha| entry_path(local, sha, renderer.id(), renderer.version(), px));
         let (dir, now) = (local.to_path_buf(), self.hub.clock().utc_now());
+        let named = names_original(px);
         tokio::task::spawn_blocking(move || {
             let size = abs.and_then(|abs| std::fs::metadata(abs).ok()).map(|m| m.len());
             let hit = entry.and_then(|entry| {
@@ -444,7 +486,8 @@ impl ThumbService {
                 {
                     tracing::debug!(file = %entry.display(), error = %e, "a thumbnail cache hit could not be touched");
                 }
-                Some(entry)
+                let original = if named { entry_original(&entry) } else { None };
+                Some((entry, original))
             });
             (size, hit)
         })
@@ -462,6 +505,7 @@ impl ThumbService {
             state: "icon".to_string(),
             file: None,
             px,
+            original: None,
         }
     }
 
@@ -491,6 +535,7 @@ impl ThumbService {
                     Waited::Done(outcome) => outcome.answer(&pending),
                     Waited::Pending(sha) => ThumbState {
                         sha256: Some(sha),
+                        original: None,
                         ..pending
                     },
                 },
@@ -547,7 +592,7 @@ impl ThumbService {
             return Plan::Done(self.icon(path, expected, px));
         }
         if let Some(sha) = &expected
-            && let Some(entry) = hit
+            && let Some((entry, original)) = hit
         {
             return Plan::Done(ThumbState {
                 path: path.to_string(),
@@ -557,6 +602,7 @@ impl ThumbService {
                 state: "ready".to_string(),
                 file: Some(entry),
                 px,
+                original,
             });
         }
         // One job per workspace, path, renderer and size (I1): never shared across paths.
@@ -575,6 +621,7 @@ impl ThumbService {
             state: "pending".to_string(),
             file: None,
             px,
+            original: None,
         };
         let (inflight, start) = {
             let mut map = lock(&self.inflight);
@@ -671,11 +718,11 @@ impl ThumbService {
                 // It grew past the guard since the plan read its size.
                 return self.icon_outcome(&job, Some(sha));
             }
-            if let Some(entry) = self
+            if let Some((entry, original)) = self
                 .hit(&job.local, &sha, job.renderer.as_ref(), job.px)
                 .await
             {
-                return self.ready_outcome(&job, sha, entry, None);
+                return self.ready_outcome(&job, sha, entry, None, original);
             }
             known = Some(sha);
         }
@@ -733,13 +780,19 @@ impl ThumbService {
                 return self.icon_outcome(&job, known);
             }
         };
-        let (sha, file) = match work {
+        let (sha, file, original) = match work {
             // Announced under the hash its waiters were given (M-3).
             Work::Unreadable => return self.icon_outcome(&job, known),
             Work::Oversized => return self.icon_outcome(&job, known),
-            Work::Icon(sha) => (sha, None),
-            Work::Cached(sha, entry) => (sha, Some(entry)),
+            Work::Icon(sha) => (sha, None, None),
+            Work::Cached(sha, entry, original) => (sha, Some(entry), original),
             Work::Rendered(sha, png) => {
+                // From the PNG about to be written, never the source.
+                let original = if names_original(job.px) {
+                    png_original(&png)
+                } else {
+                    None
+                };
                 let entry = entry_path(
                     &job.local,
                     &sha,
@@ -754,10 +807,10 @@ impl ThumbService {
                 .await
                 .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
                 match written {
-                    Ok(()) => (sha, Some(entry)),
+                    Ok(()) => (sha, Some(entry), original),
                     Err(e) => {
                         tracing::warn!(path = %job.path, error = %e, "a thumbnail could not be written to the cache; the item gets the icon");
-                        (sha, None)
+                        (sha, None, None)
                     }
                 }
             }
@@ -768,7 +821,7 @@ impl ThumbService {
             recheck(job.open.clone(), job.ws_path.clone());
         }
         match file {
-            Some(entry) => self.ready_outcome(&job, sha, entry, mismatch),
+            Some(entry) => self.ready_outcome(&job, sha, entry, mismatch, original),
             None => Outcome {
                 mismatch,
                 ..self.icon_outcome(&job, Some(sha))
@@ -785,6 +838,7 @@ impl ThumbService {
             mismatch: None,
             media_kind: media_kind_of(&job.path).as_str().to_string(),
             px: job.px,
+            original: None,
         }
     }
 
@@ -794,6 +848,7 @@ impl ThumbService {
         sha256: String,
         file: PathBuf,
         mismatch: Option<String>,
+        original: Option<(u32, u32)>,
     ) -> Outcome {
         Outcome {
             sha256: Some(sha256),
@@ -803,6 +858,7 @@ impl ThumbService {
             mismatch,
             media_kind: media_kind_of(&job.path).as_str().to_string(),
             px: job.px,
+            original,
         }
     }
 
@@ -840,6 +896,10 @@ impl ThumbService {
                     "media_kind": o.media_kind,
                 }),
             };
+            if let (Some((w, h)), "ready") = (o.original, data["kind"].as_str().unwrap_or("")) {
+                // The answer's rule: a `ready` result above 512 px whose entry records it.
+                data["original"] = json!({"w": w, "h": h});
+            }
             if let Some(expected) = &o.mismatch {
                 // The hash a waiter answered `pending` before the job ended waits under.
                 data["expected_sha256"] = json!(expected);
@@ -865,17 +925,26 @@ impl ThumbService {
         remove_entries(&local, doomed).await
     }
 
-    /// The entries clean-up removes: a hash `live` doesn't hold, last written more than
-    /// [`KEEP_UNTOUCHED`] ago on the core's clock (one written "later" than now is kept).
+    /// The entries clean-up removes, of those last written more than [`KEEP_UNTOUCHED`] ago on
+    /// the core's clock (one written "later" than now is kept): a hash `live` doesn't hold, or
+    /// a registered renderer's entry at a lower version than the renderer's own (an `image@1`
+    /// entry once `image@2` draws), live or not. An unknown renderer's entry, or one of a higher
+    /// version, is judged by its hash alone. A hit touches its entry, so a current entry in use
+    /// never ages out.
     fn doomed(&self, entries: Vec<Entry>, live: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
         let now = self.hub.clock().utc_now();
+        let stale = |e: &Entry| {
+            self.renderers
+                .iter()
+                .find(|r| r.id() == e.renderer)
+                .is_some_and(|r| e.version.is_some_and(|v| v < r.version()))
+        };
         entries
             .into_iter()
             .filter(|e| {
-                !live(&e.sha256)
-                    && now
-                        .duration_since(e.modified)
-                        .is_ok_and(|age| age > KEEP_UNTOUCHED)
+                now.duration_since(e.modified)
+                    .is_ok_and(|age| age > KEEP_UNTOUCHED)
+                    && (!live(&e.sha256) || stale(e))
             })
             .map(|e| e.path)
             .collect()
@@ -1326,7 +1395,12 @@ fn work(i: &Inputs<'_>, stop: &Stop) -> Work {
     let renderer = i.renderer;
     let entry = entry_path(i.local, &sha, renderer.id(), renderer.version(), i.px);
     if plain_file(&entry).is_some() {
-        return Work::Cached(sha, entry);
+        let original = if names_original(i.px) {
+            entry_original(&entry)
+        } else {
+            None
+        };
+        return Work::Cached(sha, entry, original);
     }
     if let Some(slow) = i.slow {
         // The test override's wait, in short steps so a stop ends it.

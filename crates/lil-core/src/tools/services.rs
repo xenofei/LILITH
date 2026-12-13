@@ -69,7 +69,8 @@ pub trait ResourceIds: Send + Sync {
 }
 
 /// One thumbnail's state (Appendix H "Thumbnails"): `state` is `ready`, `pending` or `icon`;
-/// `file` is the cached PNG.
+/// `file` is the cached PNG; `original` the original picture's pixel size `(width, height)`,
+/// only for a `ready` item above 512 px whose cache entry records it ([`THUMB_ORIGINAL_ABOVE`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThumbState {
     pub path: String,
@@ -79,7 +80,12 @@ pub struct ThumbState {
     pub state: String,
     pub file: Option<PathBuf>,
     pub px: u32,
+    pub original: Option<(u32, u32)>,
 }
+
+/// A `ready` answer names the original's size only above this size (a `large_px` request, or a
+/// tier at a high scale: one render serves both, so the size decides).
+pub const THUMB_ORIGINAL_ABOVE: u32 = 512;
 
 /// The fixed thumbnail tiers in px at scale 1 (APP-038).
 pub const THUMB_TIERS: [u32; 5] = [96, 160, 256, 384, 512];

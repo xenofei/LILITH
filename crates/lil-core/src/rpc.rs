@@ -1383,6 +1383,7 @@ fn thumb_view(s: ThumbState, trace_id: &str) -> Result<app::ThumbView, ErrorBody
         state,
         file: s.file.map(|f| f.to_string_lossy().into_owned()),
         px: s.px,
+        original: s.original.map(|(w, h)| app::ThumbOriginal { w, h }),
     })
 }
 
@@ -1425,6 +1426,7 @@ mod tests {
             state: state.into(),
             file: (state == "ready").then(|| PathBuf::from(r"C:\local\thumbs\ab\x.png")),
             px: 96,
+            original: None,
         }
     }
 

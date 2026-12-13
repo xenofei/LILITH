@@ -68,6 +68,10 @@ pub fn parse_entry(name: &str) -> Option<&str> {
 pub struct Entry {
     pub path: PathBuf,
     pub sha256: String,
+    /// The renderer id its name holds (`image`, `icon`).
+    pub renderer: String,
+    /// The renderer version its name holds; `None` when it doesn't fit a `u32`.
+    pub version: Option<u32>,
     /// Its last write.
     pub modified: SystemTime,
 }
@@ -113,9 +117,17 @@ pub fn list_entries(local_dir: &Path) -> Vec<Entry> {
             let Ok(modified) = meta.modified() else {
                 continue;
             };
+            // `parse_entry` read `<sha256>.<id>@<version>.`: the second part is there.
+            let (renderer, version) = name
+                .split('.')
+                .nth(1)
+                .and_then(|label| label.split_once('@'))
+                .unwrap_or_default();
             out.push(Entry {
                 path: file.path(),
                 sha256: sha.to_string(),
+                renderer: renderer.to_string(),
+                version: version.parse().ok(),
                 modified,
             });
         }
