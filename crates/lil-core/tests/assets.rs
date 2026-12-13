@@ -81,6 +81,15 @@ impl lil_core::inbox::EngineOutput for NoEngine {
     }
 }
 
+/// An owned engine whose output folder is the one given.
+struct EngineOutputAt(PathBuf);
+
+impl lil_core::tools::OutputFolder for EngineOutputAt {
+    fn owned_output(&self) -> Option<PathBuf> {
+        Some(self.0.clone())
+    }
+}
+
 /// An in-process core's dispatcher over a copy of the fixture workspace.
 struct Fx {
     dispatcher: Dispatcher,
@@ -160,6 +169,12 @@ impl Fx {
             lil_core::watch::WatchConfig::default(),
         );
         let gates = Arc::new(TestGates::new());
+        // The outside files (`Fx::outside`) lie in the engine's output folder, so an agent may
+        // import them (CORE-029).
+        let services = lil_core::tools::AssetServices::unwired();
+        let _ = services
+            .engine_output
+            .set(Arc::new(EngineOutputAt(env.root().join("import-src"))));
         let mut reg = core_registry(
             true,
             &gates,
@@ -168,7 +183,7 @@ impl Fx {
             &env.env,
             &probe,
             Arc::default(),
-            &lil_core::tools::AssetServices::unwired(),
+            &services,
         );
         // `inbox.keep`, over an inbox with no engine (nothing is watched).
         let inbox = lil_core::inbox::Inbox::new(
@@ -1244,6 +1259,195 @@ async fn import_refuses_link_and_cloud_only_sources() {
         }
     }
     assert!(!fx.path(KITE_DIR).exists());
+    fx.shutdown().await;
+}
+
+/// The real probe, except that it panics when it is asked about a network path: no disk call
+/// may reach one.
+#[derive(Debug)]
+struct NoShareProbe;
+
+impl NoShareProbe {
+    fn local(path: &Path) -> &Path {
+        let text = path.to_string_lossy();
+        assert!(
+            !lil_platform::paths::is_unc_like(&text),
+            "a network path was looked up: {text}"
+        );
+        path
+    }
+}
+
+impl Probe for NoShareProbe {
+    fn identity(&self, path: &Path) -> std::io::Result<lil_platform::fs::FileIdentity> {
+        SystemProbe.identity(NoShareProbe::local(path))
+    }
+
+    fn volume_info(&self, path: &Path) -> std::io::Result<lil_platform::fs::VolumeInfo> {
+        SystemProbe.volume_info(NoShareProbe::local(path))
+    }
+
+    fn open_read(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        SystemProbe.open_read(NoShareProbe::local(path))
+    }
+
+    fn long_name(&self, path: &Path) -> std::io::Result<PathBuf> {
+        SystemProbe.long_name(NoShareProbe::local(path))
+    }
+
+    fn reparse_tag(&self, path: &Path) -> std::io::Result<Option<u32>> {
+        SystemProbe.reparse_tag(NoShareProbe::local(path))
+    }
+
+    fn read_dir(&self, dir: &Path) -> std::io::Result<std::fs::ReadDir> {
+        SystemProbe.read_dir(NoShareProbe::local(dir))
+    }
+}
+
+/// A share path that names no real host.
+const SHARE_FILE: &str = r"\\server.invalid\share\x.png";
+
+/// `outcome` is `store.path_invalid` for `path`, refused by the agents' rule, with nothing
+/// asked.
+fn refused_for_an_agent(outcome: Outcome<ToolOutput>, path: &str, what: &str) {
+    let Outcome::Error { error } = outcome else {
+        panic!("{what}: {outcome:?}");
+    };
+    assert_eq!(error.code, "store.path_invalid", "{what}: {error:?}");
+    let data = error.data.clone().expect("data");
+    assert_eq!(data["path"], path, "{what}: {error:?}");
+    assert!(
+        data["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("an agent imports only from")),
+        "{what}: {error:?}"
+    );
+}
+
+/// An agent's import of a share path is refused by its text alone: nothing looks it up (the
+/// probe panics on any network path) and nothing is asked. The same for a share path an
+/// asset's `external` records, which `asset.collect` would hash.
+#[tokio::test] // spec: CORE-029, ARCH-060
+async fn an_agents_import_of_a_share_path_is_refused_on_its_text() {
+    let fx = Fx::build(
+        |ws| {
+            write_file(
+                &file(
+                    ws,
+                    "projects/sketchbook/assets/prop_shared/prop_shared.manifest.json",
+                ),
+                format!(
+                    r#"{{"asset_id": "prop_shared", "project": "sketchbook", "type": "image",
+  "status": "in_progress", "external": [{{"path": {}, "sha256": "{}"}}]}}
+"#,
+                    json!(SHARE_FILE),
+                    sha256_bytes(b"shared")
+                )
+                .as_bytes(),
+            );
+        },
+        |_| Arc::new(NoShareProbe),
+    );
+    for caller in [CallerKind::Mcp, CallerKind::Assistant] {
+        for mode in ["copy", "link_external"] {
+            let got = fx
+                .call_as(
+                    caller.clone(),
+                    true,
+                    "asset.import",
+                    json!({"project": "sketchbook", "asset_id": KITE, "type": "image",
+                           "files": [SHARE_FILE], "mode": mode}),
+                )
+                .await;
+            refused_for_an_agent(got, SHARE_FILE, &format!("{caller:?} {mode}"));
+        }
+        let got = fx
+            .call_as(
+                caller.clone(),
+                true,
+                "asset.collect",
+                json!({"project": "sketchbook", "asset_id": "prop_shared"}),
+            )
+            .await;
+        refused_for_an_agent(got, SHARE_FILE, &format!("{caller:?} collect"));
+    }
+    assert!(!fx.path(KITE_DIR).exists());
+    fx.shutdown().await;
+}
+
+/// A local path outside the workspace and the engine's output folder is refused for an agent
+/// by its text, as is one that climbs out of the workspace with `..`.
+#[tokio::test] // spec: CORE-029
+async fn an_agents_import_from_outside_the_registered_folders_is_refused() {
+    let fx = Fx::new();
+    let elsewhere = fx.env.root().join("elsewhere").join("kite.png");
+    write_file(&elsewhere, b"kite");
+    let climbing = format!(r"{}\..\elsewhere\kite.png", fx.ws.display());
+    for path in [elsewhere.to_string_lossy().into_owned(), climbing] {
+        for caller in [CallerKind::Mcp, CallerKind::Assistant] {
+            let got = fx
+                .call_as(
+                    caller.clone(),
+                    true,
+                    "asset.import",
+                    json!({"project": "sketchbook", "asset_id": KITE, "type": "image",
+                           "files": [path], "mode": "copy"}),
+                )
+                .await;
+            refused_for_an_agent(got, &path, &format!("{caller:?} {path}"));
+        }
+    }
+    assert!(!fx.path(KITE_DIR).exists());
+    fx.shutdown().await;
+}
+
+/// An agent imports from inside the workspace (its `inbox/` here) and from the owned engine's
+/// output folder.
+#[tokio::test] // spec: CORE-029
+async fn an_agents_import_from_the_registered_folders_is_accepted() {
+    let fx = Fx::new();
+    let inbox = fx.ws_ref.path.join("inbox").join("agent").join("kite.png");
+    write_file(&inbox, b"kite from the inbox");
+    let output = fx.outside("lamp.png", b"lamp from the engine");
+    for (asset, path) in [("prop_from_inbox", &inbox), ("prop_from_output", &output)] {
+        let got = fx
+            .call_as(
+                CallerKind::Mcp,
+                true,
+                "asset.import",
+                json!({"project": "sketchbook", "asset_id": asset, "type": "image",
+                       "files": [path.to_string_lossy()], "mode": "copy"}),
+            )
+            .await;
+        let Outcome::Ok(out) = got else {
+            panic!("{asset}: {got:?}");
+        };
+        assert!(out.structured["run_id"].is_string(), "{asset}: {out:?}");
+    }
+    fx.shutdown().await;
+}
+
+/// Your import from the app, and a script's, take a file from anywhere, as before.
+#[tokio::test] // spec: CORE-029
+async fn your_import_from_anywhere_is_unchanged() {
+    let fx = Fx::new();
+    let elsewhere = fx.env.root().join("elsewhere").join("kite.png");
+    write_file(&elsewhere, b"kite");
+    for (caller, asset) in [(app(), "prop_yours"), (CallerKind::Cli, "prop_scripts")] {
+        let got = fx
+            .call_as(
+                caller.clone(),
+                true,
+                "asset.import",
+                json!({"project": "sketchbook", "asset_id": asset, "type": "image",
+                       "files": [elsewhere.to_string_lossy()], "mode": "copy"}),
+            )
+            .await;
+        let Outcome::Ok(out) = got else {
+            panic!("{caller:?}: {got:?}");
+        };
+        assert!(out.structured["run_id"].is_string(), "{caller:?}: {out:?}");
+    }
     fx.shutdown().await;
 }
 

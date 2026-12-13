@@ -47,6 +47,11 @@
 //!   version; `handoff.refs` is empty. The edit that makes the asset's manifest publishes
 //!   `{kind: "created"}` on its topic, before its `{kind: "manifest"}`; a copy import's
 //!   `created` comes from the Record stage (`pipeline::apply_record`).
+//! - **An agent's paths** (CORE-029): from a caller that isn't `ui:*` or `cli`, every path
+//!   `asset.import` is given and every `external` path `asset.collect` re-hashes must lie inside
+//!   the workspace (its `inbox/` with it) or the owned engine's output folder, judged on its
+//!   text before anything looks it up (`lil_platform::paths::may_hand_on` with those folders);
+//!   any other path, a network path among them, is `store.path_invalid`, with no pop-up.
 //! - **`asset.collect`** re-hashes each external file (a difference is `ref.hash_mismatch`),
 //!   copies them in as a candidate run like `copy`, and removes `external` (the other keys
 //!   keep their order). An agent's or a script's collect of a file named like Claude Code's
@@ -234,7 +239,7 @@ use lil_protocol::codes::{
     MANIFEST_NEEDS_REPAIR, PARAMS_INVALID, REF_HASH_MISMATCH, REF_INVALID, STATE_UNAVAILABLE,
     STATUS_INVALID_TRANSITION, STORE_HASH_CONFLICT, VERSION_EXISTS, WORKSPACE_REQUIRED,
 };
-use lil_protocol::{AgentHint, EffectClass, ErrorBody, Fix, UiAction};
+use lil_protocol::{AgentHint, CallerKind, EffectClass, ErrorBody, Fix, UiAction};
 use lil_schema::{
     AssetRef, Bump, CandidateRun, Flag, Label, LinkRef, Manifest, SCHEME, Status, StatusEvent,
     Take, TrustRecord, TrustSource, TrustSourceKind, TrustState, Version, YamlEdit, bare_sha256,
@@ -803,14 +808,30 @@ fn workspace_name(ctx: &CallCtx, path: &Path) -> Result<String, ErrorBody> {
 }
 
 /// The sources named by `paths` (absolute), with their workspace names, which must differ
-/// (without regard to case).
-fn sources(ctx: &CallCtx, paths: &[String]) -> Result<Vec<(PathBuf, String)>, ErrorBody> {
+/// (without regard to case). From an agent (a caller that isn't `ui:*` or `cli`), each path is
+/// judged on its text first, before anything looks it up ([`agent_may_import`], CORE-029).
+fn sources(
+    ctx: &CallCtx,
+    services: &AssetServices,
+    a: &Asset,
+    paths: &[String],
+) -> Result<Vec<(PathBuf, String)>, ErrorBody> {
     if paths.is_empty() {
         return Err(invalid(ctx, "files lists at least one file".to_string()));
     }
+    let agent = !matches!(ctx.session.caller, CallerKind::Ui(_) | CallerKind::Cli);
     let mut seen = BTreeSet::new();
     let mut found = Vec::with_capacity(paths.len());
     for p in paths {
+        if agent && !agent_may_import(p, services, a) {
+            return Err(StoreError::PathInvalid {
+                path: p.clone(),
+                why: "an agent imports only from the workspace, its inbox or the owned \
+                      engine's output folder, judged by the path's text; import it from the app"
+                    .to_string(),
+            }
+            .to_error(&ctx.trace_id));
+        }
         let path = PathBuf::from(p);
         if !path.is_absolute() {
             return Err(invalid(
@@ -828,6 +849,38 @@ fn sources(ctx: &CallCtx, paths: &[String]) -> Result<Vec<(PathBuf, String)>, Er
         found.push((path, name));
     }
     Ok(found)
+}
+
+/// Whether an agent may import from `path`, on its text alone (CORE-029, owner decisions
+/// 2026-12-12): it must lie inside the workspace (its `inbox/` with it) or the owned engine's
+/// output folder. `lil_platform::paths::may_hand_on` judges the spelling and admits a network
+/// path only inside those folders; a local path must also be inside one of them by its text
+/// (ASCII case ignored, `/` read as `\`, no `.` or `..` part). Only a drive path's drive is
+/// asked about; nothing is opened.
+fn agent_may_import(path: &str, services: &AssetServices, a: &Asset) -> bool {
+    let mut folders = vec![a.open.ws.path.clone()];
+    folders.extend(
+        services
+            .engine_output
+            .get()
+            .and_then(|output| output.owned_output()),
+    );
+    let norm = |s: &str| {
+        s.replace('/', "\\")
+            .to_ascii_lowercase()
+            .trim_end_matches('\\')
+            .to_string()
+    };
+    let target = norm(path);
+    let inside = !target.split('\\').any(|c| c == "." || c == "..")
+        && folders.iter().any(|folder| {
+            let folder = norm(&folder.to_string_lossy());
+            target
+                .strip_prefix(&folder)
+                .is_some_and(|rest| rest.starts_with('\\'))
+        });
+    inside
+        && lil_platform::paths::may_hand_on(path, lil_platform::fs::drive_kind, || folders.clone())
 }
 
 fn untrusted(names: &[String]) -> Vec<NamedFile> {
@@ -1041,13 +1094,17 @@ async fn stage_candidate_run(
 // The tools.
 // ---------------------------------------------------------------------------------------------
 
-async fn import(ctx: &CallCtx, args: ImportArgs) -> Result<(ImportResult, String), ErrorBody> {
+async fn import(
+    ctx: &CallCtx,
+    services: &AssetServices,
+    args: ImportArgs,
+) -> Result<(ImportResult, String), ErrorBody> {
     let a = asset_of(ctx, args.project, &args.asset_id).await?;
     let asset_type = args.asset_type.trim();
     if asset_type.is_empty() || asset_type.chars().any(char::is_control) {
         return Err(invalid(ctx, "type is one non-empty line".to_string()));
     }
-    let files = sources(ctx, &args.files)?;
+    let files = sources(ctx, services, &a, &args.files)?;
     let who = Writer::of(&ctx.session.caller);
     let include = args.include_instruction_files == Some(true);
     let Kept {
@@ -1476,7 +1533,11 @@ async fn link_external(
     ))
 }
 
-async fn collect(ctx: &CallCtx, args: AssetArgs) -> Result<(CollectResult, String), ErrorBody> {
+async fn collect(
+    ctx: &CallCtx,
+    services: &AssetServices,
+    args: AssetArgs,
+) -> Result<(CollectResult, String), ErrorBody> {
     let a = asset_of(ctx, args.project, &args.asset_id).await?;
     let error = |e: StoreError| e.to_error(&ctx.trace_id);
     let Some(m) = read_manifest(a.store(), &a.manifest).await.map_err(error)? else {
@@ -1490,7 +1551,7 @@ async fn collect(ctx: &CallCtx, args: AssetArgs) -> Result<(CollectResult, Strin
         ));
     }
     let paths: Vec<String> = view.external.iter().map(|e| e.path.clone()).collect();
-    let files = sources(ctx, &paths)?;
+    let files = sources(ctx, services, &a, &paths)?;
     // CORE-040 (P4b-R29): the copies are the caller's writes, checked before anything is
     // staged and named as the file in the asset's folder.
     let who = Writer::of(&ctx.session.caller);
@@ -3762,19 +3823,27 @@ fn names_file(m: &Manifest, path: &str) -> bool {
 /// late-bound asset services (P4b-R32): `asset.trash` checks its asset's use through them, and
 /// `asset.mark` and `asset.signoff` give the pick log their `thumbs` (CORE-176).
 pub fn register_asset_tools(reg: &mut Registry, services: &AssetServices) {
+    let importing = services.clone();
     reg.register(typed_tool(
         "asset.import",
         IMPORT_DESCRIPTION,
         EffectClass::Write,
         WORKSPACE_MODULE,
-        |ctx, args: ImportArgs| Box::pin(import(ctx, args)),
+        move |ctx, args: ImportArgs| {
+            let services = importing.clone();
+            Box::pin(async move { import(ctx, &services, args).await })
+        },
     ));
+    let collecting = services.clone();
     reg.register(typed_tool(
         "asset.collect",
         COLLECT_DESCRIPTION,
         EffectClass::Write,
         WORKSPACE_MODULE,
-        |ctx, args: AssetArgs| Box::pin(collect(ctx, args)),
+        move |ctx, args: AssetArgs| {
+            let services = collecting.clone();
+            Box::pin(async move { collect(ctx, &services, args).await })
+        },
     ));
     let signing = services.clone();
     reg.register(typed_tool(

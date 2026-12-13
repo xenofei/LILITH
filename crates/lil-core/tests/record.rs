@@ -71,6 +71,15 @@ impl Log {
     }
 }
 
+/// An owned engine whose output folder is the one given.
+struct EngineOutputAt(PathBuf);
+
+impl lil_core::tools::OutputFolder for EngineOutputAt {
+    fn owned_output(&self) -> Option<PathBuf> {
+        Some(self.0.clone())
+    }
+}
+
 struct Fx {
     dispatcher: Dispatcher,
     hub: Arc<WorkspaceHub>,
@@ -146,6 +155,12 @@ impl Fx {
             lil_core::watch::WatchConfig::default(),
         );
         let gates = Arc::new(TestGates::new());
+        // The outside files (`Fx::outside`) lie in the engine's output folder, so an agent may
+        // import them (CORE-029).
+        let services = lil_core::tools::AssetServices::unwired();
+        let _ = services
+            .engine_output
+            .set(Arc::new(EngineOutputAt(env.root().join("import-src"))));
         let reg = core_registry(
             true,
             &gates,
@@ -154,7 +169,7 @@ impl Fx {
             &env.env,
             &probe,
             Arc::default(),
-            &lil_core::tools::AssetServices::unwired(),
+            &services,
         );
         let lifecycle =
             lil_core::Lifecycle::new(clock.clone(), lil_core::lifecycle::IDLE_EXIT_AFTER);

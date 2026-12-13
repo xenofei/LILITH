@@ -648,6 +648,10 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     // The engines need the jobs, which the dispatcher builds: their tools find them here.
     let engine_slot = EnginesSlot::default();
     register_engine_tools(&mut registry, &engine_slot);
+    // An agent may import from the owned engine's output folder (CORE-029).
+    let _ = asset_services
+        .engine_output
+        .set(Arc::new(EnginesOutput(engine_slot.clone())));
     // The ComfyUI inbox (CORE-179, P4b-R32): its tools here, before the dispatcher; it learns
     // the owned engine's output folder from the engines' slot, filled below.
     let inbox = Inbox::new(
@@ -1220,6 +1224,12 @@ impl EngineOutput for EnginesOutput {
         let config = engines.comfy_config()?;
         let root = config.root.as_ref()?;
         Some(comfy_output_folder(root, &config.extra_args))
+    }
+}
+
+impl crate::tools::OutputFolder for EnginesOutput {
+    fn owned_output(&self) -> Option<std::path::PathBuf> {
+        EngineOutput::owned_output(self)
     }
 }
 
