@@ -66,8 +66,10 @@
 // before the first picture has come (Speed alike). Such a path first looks up what the thumbnail
 // client already holds of the size it would ask (Thumbs.held / heldLarge, which ask nothing) and
 // shows it at once when it is a ready answer; the ask still follows the rest. While a path waits,
-// a change of the view's size doesn't push the wait back, and the size asked when it ends is the
-// size needed then. A change of the screen's scale restarts the rest.
+// a change of the view's size doesn't push the wait back, and the size asked when it ends is
+// worked out then, by the step-up's rule (a held render shown meanwhile counts). A change of the
+// screen's scale restarts the rest; during a path's wait it leaves the wait alone, and the size
+// is worked out when the wait ends.
 // Changing `quality` or `path` starts again from fit. Hidden and shown again with the same path,
 // the view first asks the size it showed and comes back where it was (centre and zoom) once the
 // picture is ready. A smaller render stays while a larger one loads, and while a changed file's
@@ -463,7 +465,8 @@ Item {
     }
 
     // A quick path: what the client already holds of the size it would ask, taken at once when it
-    // is a ready answer; a look-up asks nothing (the ask follows the rest).
+    // is a ready answer; a look-up asks nothing (the ask follows the rest). (A held `ready` is never
+    // late today: a key is late only while unsettled, and then it says `icon`.)
     function _showHeld() {
         const a = quality ? Thumbs.heldLarge(path, _largePx) : Thumbs.held(path, 512, _scalePct)
         if (a && String(a.state) === "ready" && !a.late)
@@ -516,14 +519,23 @@ Item {
         return !(a && String(a.state) === "ready" && String(a.url) === String(_front.source))
     }
 
-    // The view rested (or the view's size changed): a larger size when the picture needs it.
-    function _stepUp() {
-        if (!_active || !quality || _original)
-            return
-        // Never a box larger than the one that holds the full size (a named original's long side).
+    // The box to ask now, under Quality: while a render shows and it is the original, its own box;
+    // otherwise the cover of what is needed, never larger than the box that holds the full size
+    // once that is known (a named original's long side), and never below the box of a render shown.
+    function _boxNow() {
+        if (_front && _original)
+            return _front.box
         let want = _cover(_need())
         if (_fullW > 0)
             want = Math.min(want, _cover(Math.max(_fullW, _fullH)))
+        return _front ? Math.max(want, _front.box) : want
+    }
+
+    // The view rested (or the view's size changed): a larger size when the picture needs it.
+    function _stepUp() {
+        if (!_active || !quality)
+            return
+        const want = _boxNow()
         if (want > _largePx) {
             _largePx = want
             _ask()
@@ -542,10 +554,10 @@ Item {
         onTriggered: {
             if (root._askAfterRest) {
                 root._askAfterRest = false
-                // The size needed now (the view may have changed size while it waited), never
-                // smaller than a held render it shows.
+                // The box needed now (the view may have changed size, or a held render shown
+                // meanwhile been zoomed), by the step-up's rule.
                 if (root.quality)
-                    root._largePx = Math.max(root._front ? root._front.box : 0, root._cover(root._need()))
+                    root._largePx = root._boxNow()
                 root._ask()
             } else {
                 root._stepUp()

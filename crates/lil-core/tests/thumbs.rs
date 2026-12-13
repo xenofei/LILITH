@@ -2696,8 +2696,9 @@ async fn next_ready_at(rx: &mut mpsc::Receiver<String>, sha256: &str, px: u32) -
 
 /// Task 32: a `ready` answer above 512 px names the original's pixel size, read from the cache
 /// entry, for an original smaller than its box, exactly its box and larger: on the miss, on the
-/// hit that follows (after step 1's hash, and at plan time with a known hash), and in the event
-/// of a `pending` item. A tier of the same file names none, miss and hit, answer and event.
+/// hit that follows (after step 1's hash, and at plan time with a known hash), for a twin path, in
+/// the event of a job that finds its entry already written, and in the event of a `pending` item.
+/// A tier of the same file names none, miss and hit, answer and event.
 #[tokio::test(flavor = "multi_thread")] // spec: APP-038
 async fn a_large_answer_names_the_originals_size() {
     let r = Rig::new(fast());
@@ -2730,6 +2731,29 @@ async fn a_large_answer_names_the_originals_size() {
         let planned = waiting.ensure(&ws_path(&shown), Some(&sha), 1024).await;
         assert_ready_at(&r.local(), &planned, &sha, 1024);
         assert_eq!(planned.original, Some((w, h)), "the plan-time hit");
+        // A second unindexed path of the same bytes: the hit after step 1's hash.
+        let twin = work(&format!("twin{i}.png"));
+        r.put(&twin, &bytes);
+        let twin_hit = waiting.request(&[item(&twin)], 1024).await;
+        assert_ready_at(&r.local(), &twin_hit[0], &sha, 1024);
+        assert_eq!(
+            twin_hit[0].original,
+            Some((w, h)),
+            "the twin: {:?}",
+            twin_hit[0]
+        );
+        // The job that finds the entry its bytes already have (the hash it was given is stale,
+        // so no hit came first): its event names the size.
+        let stale = "e".repeat(64);
+        let found = waiting.ensure(&ws_path(&shown), Some(&stale), 1024).await;
+        assert_eq!(found.state, "pending", "a stale hash: {found:?}");
+        let ready = loop {
+            let ready = next_ready_at(&mut rx, &sha, 1024).await;
+            if ready["expected_sha256"] == stale.as_str() {
+                break ready;
+            }
+        };
+        assert_eq!(ready["original"], size, "the entry found: {ready}");
         // A tier of the same file names none, miss and hit.
         for _ in 0..2 {
             let tier = waiting.request(&[item(&shown)], 512).await;
@@ -2880,6 +2904,15 @@ fn the_original_reader_takes_only_a_well_formed_chunk() {
     claims_2_gib.extend_from_slice(b"tEXtlilith:original\x0010x10");
     claims_2_gib.extend_from_slice(&[0u8; 64]);
     let other_text = chunk(b"tEXt", b"Software\0a picture tool");
+    // The bounds: the first 1024 bytes and 8 chunks (counting `IHDR`). The text chunk is 36
+    // bytes; after the signature and `IHDR` (33 bytes), a filler of `n` data bytes takes 12 + n.
+    let filler = |n: usize| chunk(b"flLr", &vec![0u8; n]);
+    let after_filler = |n: usize| png_with(&[filler(n), original_text("1024x512"), idat.clone()]);
+    let nth = |fillers: usize| {
+        let mut chunks = vec![chunk(b"flLr", &[]); fillers];
+        chunks.push(original_text("1024x512"));
+        png_with(&chunks)
+    };
     let max = format!("{MAX_SIDE}x1");
     let over = format!("{}x1", MAX_SIDE + 1);
     // (what, the bytes, what the reader says)
@@ -2916,10 +2949,20 @@ fn the_original_reader_takes_only_a_well_formed_chunk() {
         ("cut inside the chunk", good[..33 + 20].to_vec(), None),
         (
             "two chunks: the first wins",
-            png_with(&[original_text("10x20"), original_text("30x40"), idat]),
+            png_with(&[original_text("10x20"), original_text("30x40"), idat.clone()]),
             Some((10, 20)),
         ),
         ("not a PNG", b"GIF89a".to_vec(), None),
+        (
+            "inside the first 1024 bytes",
+            after_filler(900),
+            Some((1024, 512)),
+        ),
+        ("ending at byte 1024", after_filler(943), Some((1024, 512))),
+        ("straddling byte 1024", after_filler(960), None),
+        ("past byte 1024", after_filler(1000), None),
+        ("the 8th chunk", nth(6), Some((1024, 512))),
+        ("the 9th chunk", nth(7), None),
     ];
     for (name, bytes, want) in cases {
         let (got, largest) = largest_allocation(|| png_original(&bytes));

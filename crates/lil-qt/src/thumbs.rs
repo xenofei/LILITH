@@ -2641,10 +2641,11 @@ mod tests {
         assert_eq!(client.original(&b), Some((1024, 512)), "from the event");
     }
 
-    /// Task 32: an answer without the original's size leaves none: the key asked again after a
-    /// forget, answered without one, holds none.
+    /// Task 32: `forget` drops a key's original with the key, so the key asked again and answered
+    /// without one holds none. (Only a settled key holds an original, and it leaves that state
+    /// only through `forget` or `reset`, which remove it: an answer never meets an older size.)
     #[test] // spec: APP-038
-    fn a_later_answer_without_an_original_clears_it() {
+    fn forget_drops_the_original_with_the_key() {
         let mut client = ThumbClient::new();
         let a = large("p/a.png", 2048);
         let s = asked(&mut client, std::slice::from_ref(&a));
@@ -2732,7 +2733,7 @@ mod tests {
         assert_eq!(*heard.lock().unwrap(), [timed]);
     }
 
-    /// Ruling 17a: a look-up of a key not held answers `None` and changes nothing: no entry, no
+    /// Task 32: a look-up of a key not held answers `None` and changes nothing: no entry, no
     /// queued key, no deadline.
     #[test] // spec: APP-038
     fn peek_of_an_unknown_key_changes_nothing() {
@@ -2754,7 +2755,7 @@ mod tests {
         );
     }
 
-    /// Ruling 17a: a look-up of a ready key answers its state (and its original stays readable);
+    /// Task 32: a look-up of a ready key answers its state (and its original stays readable);
     /// of a pending key, `Pending`, queueing nothing more.
     #[test] // spec: APP-038
     fn peek_answers_what_the_client_holds() {
