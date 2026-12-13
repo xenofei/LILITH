@@ -108,13 +108,18 @@ pub struct ShownWorkspace(Option<String>);
 impl ShownWorkspace {
     /// Applies a session state's workspace as `Core` applies it to its property: `None` (a state
     /// that carries none, such as `connecting`) leaves it; `Some` is the hello's workspace as
-    /// JSON, `None` inside for no workspace.
+    /// JSON, `None` inside for no workspace. When the id changes, the Copy and drag tokens of the
+    /// workspace left are forgotten ([`crate::exports::forget_tokens`]).
     pub fn apply(&mut self, workspace: Option<Option<&str>>) {
         if let Some(json) = workspace {
-            self.0 = json.and_then(|json| {
+            let id = json.and_then(|json| {
                 let info: serde_json::Value = serde_json::from_str(json).ok()?;
                 info["id"].as_str().map(str::to_string)
             });
+            if id != self.0 {
+                crate::exports::forget_tokens();
+            }
+            self.0 = id;
         }
     }
 

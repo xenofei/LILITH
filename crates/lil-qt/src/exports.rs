@@ -25,7 +25,7 @@
 //! - **Prepared files** ([`prepare`], [`export_file`]): the bridge prepares a Copy or a drag off
 //!   the GUI thread and gets a token; the shim's lazy file URL asks [`export_file`] by that token
 //!   when a program wants the file, and the copy is made then (at once for a file over 64 MiB,
-//!   [`eager`]).
+//!   [`eager`]). The tokens are forgotten when the workspace changes ([`forget_tokens`]).
 //!
 //! Log lines name no path, file name or hash: `export_made {ms, bytes, reused}` and
 //! `export_failed {why}`.
@@ -892,6 +892,13 @@ struct Token {
 
 static TOKENS: Mutex<Option<HashMap<String, Token>>> = Mutex::new(None);
 static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+/// Forgets every token handed out so far: the workspace QML shows changed
+/// ([`crate::requests::ShownWorkspace::apply`]), and a file of the workspace left is no longer
+/// exported. A forgotten token is answered as an unknown one.
+pub fn forget_tokens() {
+    *tokens() = None;
+}
 
 /// The path of the exported copy behind `token`, made now when it wasn't made at prepare; "" on
 /// any failure (one `export_failed` line) and for a token never handed out in this run.
@@ -2494,6 +2501,41 @@ mod tests {
             Err(Failure::Other(_))
         ));
         assert!(prepare(&base).is_ok());
+    }
+
+    #[test] // spec: APP-070
+    fn a_token_made_in_one_workspace_is_refused_after_a_switch() {
+        let bytes = b"made in the first workspace";
+        let sha = sha_of(bytes);
+        let (ws, _src) = workspace("a.png", bytes);
+        let exports = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            r#"{"id":"00000000000000aa","path":"C:\\a"}"#,
+            r#"{"id":"00000000000000bb","path":"C:\\b"}"#,
+        );
+        // `Core` applies each session state's workspace here, on the GUI thread.
+        let mut shown = crate::requests::ShownWorkspace::default();
+        shown.apply(Some(Some(a)));
+        let p = prepare(&job(ws.path(), exports.path(), "a.png", &sha)).unwrap();
+        // A state that carries no workspace, or the same one again (a reconnect): kept.
+        shown.apply(None);
+        shown.apply(Some(Some(a)));
+        assert_ne!(export_file(&p.token), "");
+        // Another workspace: refused with what an unknown token gets.
+        shown.apply(Some(Some(b)));
+        logged();
+        assert_eq!(export_file(&p.token), "");
+        let refused = logged();
+        assert_eq!(export_file("x0000000000000000"), "");
+        assert_eq!(refused, logged());
+        assert_eq!(
+            refused,
+            [("export_failed".to_string(), json!({"why": "NotFound"}))]
+        );
+        // So is one made before a hello with no workspace.
+        let p = prepare(&job(ws.path(), exports.path(), "a.png", &sha)).unwrap();
+        shown.apply(Some(None));
+        assert_eq!(export_file(&p.token), "");
     }
 
     #[test] // spec: APP-070
