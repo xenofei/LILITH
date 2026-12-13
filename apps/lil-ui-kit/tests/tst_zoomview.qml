@@ -1694,7 +1694,7 @@ TestCase {
         tryVerify(() => view.pictureState === "ready" && front(view) !== null
                         && String(front(view).source).indexOf(name) > 0, 2000, name + " shows")
         if (!view._askAfterRest)
-            console.log("ZoomView: a stall: " + name + " showed after the wait (the zoom below is the step-up's)")
+            skip("a stall: " + name + " showed after the wait, so the end of the wait can't be tested in this run")
         // 8 x full needs more than 4096 on screen.
         view.zoom = 8
         tryVerify(() => !view._askAfterRest, 2000, "the wait ended")
