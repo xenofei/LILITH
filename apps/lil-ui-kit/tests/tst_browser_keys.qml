@@ -551,11 +551,11 @@ TestCase {
         const out = open(core, "asset.mark")
         compare(out.length, 8)
         for (const c of out)
-            core.respond(c.id, Shapes.refusal("core.unreachable", "The LILITH core closed the connection."))
+            core.respond(c.id, {status: "error", error: Shapes.unreachable("closed")})
         compare(core.connection, "ready", "the connection still reads ready")
         compare(callsOf(core, "asset.mark").length, 8, "nothing more sent")
         compare(panel._queue.length, 0, "the queue is dropped")
-        compare(line(panel), "12 edits weren't sent and 8 weren't changed: The LILITH core closed the connection.")
+        compare(line(panel), "12 edits weren't sent and 8 weren't changed: The connection to the core closed while the call was under way. It may have run.")
     }
 
     // The same with the trash's lane holding calls: the lane is dropped too.
@@ -577,11 +577,11 @@ TestCase {
         panel.grid.selectRow(12, "range")
         keyClick(Qt.Key_4)
         compare(open(core, "asset.mark").length, 8, "eight marks out, two queued")
-        core.respond(trash[0].id, Shapes.refusal("core.unreachable", "The LILITH core closed the connection."))
+        core.respond(trash[0].id, {status: "error", error: Shapes.unreachable("closed")})
         compare(callsOf(core, "asset.trash").length, 1, "no other trash sent")
         compare(panel._trashQueue.length, 0, "the lane is dropped")
         compare(panel._queue.length, 0, "and the queue")
-        compare(line(panel), "2 edits weren't sent and 1 wasn't changed: The LILITH core closed the connection.")
+        compare(line(panel), "2 edits weren't sent and 1 wasn't changed: The connection to the core closed while the call was under way. It may have run.")
         answerMarks(core, Shapes.markResult(4))
         compare(callsOf(core, "asset.mark").length, 8, "no queued mark sent")
     }
@@ -904,11 +904,11 @@ TestCase {
         compare(line(panel), "4 edits weren't sent: the core isn't connected.")
         const out = open(core, "asset.mark")
         for (const c of out.slice(0, 7))
-            core.respond(c.id, Shapes.refusal("core.unreachable", "The core went away."))
+            core.respond(c.id, {status: "error", error: Shapes.unreachable("closed")})
         compare(line(panel), "4 edits weren't sent: the core isn't connected.", "nothing more before its last call out")
-        core.respond(out[7].id, Shapes.refusal("core.unreachable", "The core went away."))
+        core.respond(out[7].id, {status: "error", error: Shapes.unreachable("closed")})
         compare(callsOf(core, "asset.mark").length, 32, "nothing more sent")
-        compare(line(panel), "4 edits weren't sent and 8 weren't changed: The core went away.",
+        compare(line(panel), "4 edits weren't sent and 8 weren't changed: The connection to the core closed while the call was under way. It may have run.",
                 "the dropped batch says what failed too")
 
         // While not connected, a key sends nothing.
@@ -1274,7 +1274,7 @@ TestCase {
         // The connection goes: the lane is emptied, and the line counts it.
         core.connection = "connecting"
         compare(line(panel), "8 edits weren't sent: the core isn't connected.")
-        core.respond(open(core, "asset.trash")[0].id, Shapes.refusal("core.unreachable", "The core went away."))
+        core.respond(open(core, "asset.trash")[0].id, {status: "error", error: Shapes.unreachable("closed")})
         compare(callsOf(core, "asset.trash").length, 2, "nothing more sent")
     }
 
