@@ -636,9 +636,8 @@ async fn reconcile_hashes_only_changed_files() {
 }
 
 /// Files an outside program left under names the store refuses to write (`COM0.png`, a
-/// console device's `CONIN$`) don't fail the reconcile: the other files are indexed. Today
-/// the reconcile indexes them as ordinary files too; it has no "invalid" report (plan 4c
-/// follow-up 3, concern 5).
+/// console device's `CONIN$`) don't fail the reconcile: they stay indexed, and the report
+/// names them in `invalid_names` (plan 4c follow-up 3, concern 5; Appendix E).
 #[tokio::test] // spec: CORE-041
 async fn reconcile_carries_on_past_a_reserved_file_name() {
     let fx = fx();
@@ -658,6 +657,8 @@ async fn reconcile_carries_on_past_a_reserved_file_name() {
     assert_eq!(report.hashed, 3, "{report:?}");
     assert_eq!(report.changed.len(), 3, "{report:?}");
     assert!(report.changed.contains(&p("notes/a.txt")), "{report:?}");
+    let invalid: Vec<&str> = report.invalid_names.iter().map(WsPath::as_str).collect();
+    assert_eq!(invalid, ["notes/COM0.png", "notes/CONIN$"], "{report:?}");
     let a = index.files_of_path(&p("notes/a.txt")).await.unwrap();
     assert_eq!(a.and_then(|r| r.sha256), Some(sha256_bytes(b"a")));
     let hashes = index.file_hashes().await.unwrap();

@@ -385,6 +385,10 @@ pub struct ReconcileReport {
     pub needs_repair: Vec<WsPath>,
     /// Unstable or locked reads, re-checked later.
     pub parked: Vec<WsPath>,
+    /// Files on disk with a name `WsPath` refuses (a reserved Windows name such as
+    /// `COM0.png` or `CONIN$`; Appendix E): still indexed, but no tool can sign them off or
+    /// rename them. Each is logged once per index.
+    pub invalid_names: Vec<WsPath>,
 }
 
 /// A file whose bytes differ from the hash its manifest records.
@@ -530,6 +534,9 @@ pub struct Index {
     /// rebuild replays them in its own transaction so none is lost; a reconcile re-applies
     /// their removals to the conflict copies it writes (`None` otherwise).
     cold_log: Arc<Mutex<Option<Vec<reconcile::StoreChanges>>>>,
+    /// The keys of the files whose refused names (`ReconcileReport::invalid_names`) are
+    /// already in the core log.
+    invalid_logged: Mutex<HashSet<String>>,
     closed: Arc<AtomicBool>,
 }
 
@@ -594,6 +601,7 @@ impl Index {
             mismatched: Mutex::new(HashMap::new()),
             verify_from: Mutex::new(String::new()),
             cold_log: Arc::new(Mutex::new(None)),
+            invalid_logged: Mutex::new(HashSet::new()),
             closed: Arc::new(AtomicBool::new(false)),
         })
     }

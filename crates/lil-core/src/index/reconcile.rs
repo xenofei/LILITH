@@ -61,6 +61,7 @@ use lil_platform::names::{
     BAK_MARKER, CONFLICT_MARKER, LEGACY_BAK_MARKER, LEGACY_CONFLICT_MARKER, LEGACY_TMP_MARKER,
     TMP_MARKER, is_workspace_dir,
 };
+use lil_schema::paths::check_component;
 use lil_schema::{LinkRef, Manifest, display_file, fold_tag, takes_of};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
@@ -1974,6 +1975,7 @@ pub(super) async fn run(
             .await?
             .map_err(|e| IndexError::Io(format!("the workspace can't be listed: {e}")))?
     };
+    invalid_names(index, &files, &mut report);
 
     let mut judge = Judge {
         probe: index.probe.clone(),
@@ -2103,10 +2105,31 @@ pub(super) async fn run(
     report.parked.sort();
     report.cloud_only.sort();
     report.needs_repair.sort();
+    report.invalid_names.sort();
     if whole {
         *scan = Some(started);
     }
     Ok(report)
+}
+
+/// Names in `report.invalid_names` the walked files with a component `WsPath` refuses (a
+/// reserved Windows name such as `COM0.png` or `CONIN$`, Appendix E), logging each file once
+/// per index. They are indexed like any other file.
+fn invalid_names(index: &Index, files: &[Walked], report: &mut ReconcileReport) {
+    for w in files {
+        if !w
+            .rel
+            .as_str()
+            .split('/')
+            .any(|c| check_component(c).is_err())
+        {
+            continue;
+        }
+        report.invalid_names.push(w.rel.clone());
+        if lock(&index.invalid_logged).insert(w.key.clone()) {
+            tracing::warn!(path = %w.rel, "a file has a name LILITH can't sign off or rename; rename it outside LILITH, or trash its asset");
+        }
+    }
 }
 
 /// The run's last transaction: a cold rebuild clears the tables, writes every row (asset rows
