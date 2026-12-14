@@ -357,7 +357,9 @@ fn materialize_with(
     cache().handed.insert(dest.clone());
     let folder = dest.parent().unwrap_or(root);
     // A link planted as the entry's folder is refused before anything is made through it (making
-    // the folder would follow it to ask whether it is one); and again once it is made.
+    // the folder would follow it to ask whether it is one); and again once it is made. Only the
+    // entry's folder is checked: the exports folder `root` is the app's own state folder, so it
+    // isn't (a link there, such as a state folder moved with a junction, is followed).
     if std::fs::symlink_metadata(folder).is_ok_and(|m| reparse(&m)) {
         return Err(in_workspace());
     }

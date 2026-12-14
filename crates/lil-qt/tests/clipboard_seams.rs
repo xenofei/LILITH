@@ -27,21 +27,23 @@ fn sources(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) {
 }
 
 /// Whether `text` writes `runDrags`: an assignment (`runDrags =`, not `==`), a binding
-/// (`runDrags:`), or the property named as text (`"runDrags"`, as `Binding` or `setProperty`
-/// would).
+/// (`runDrags:` not after a `.`, as in `PropertyChanges`; `Clipboard.runDrags :` is a read in a
+/// `?:`), or the property named as text (`"runDrags"`, as `Binding` or `setProperty` would).
 fn writes_run_drags(text: &str) -> bool {
     text.match_indices("runDrags").any(|(at, word)| {
         let before = text[..at].chars().next_back();
         let after = text[at + word.len()..].trim_start();
         matches!(before, Some('"' | '\''))
             || (after.starts_with('=') && !after.starts_with("=="))
-            || after.starts_with(':')
+            || (after.starts_with(':') && before != Some('.'))
     })
 }
 
 /// What `text`, the file `rel`, does that it may not.
 fn misuses(rel: &str, text: &str) -> Vec<String> {
     let mut found = Vec::new();
+    // Known limit: only the literal call is matched, not a spaced (`Clipboard.cancel ()`),
+    // bracketed (`Clipboard["cancel"]()`), split or aliased one.
     if text.contains("Clipboard.cancel(") && rel != "core/CopyOut.qml" {
         found.push(format!("{rel} calls Clipboard.cancel()"));
     }
@@ -72,7 +74,7 @@ fn the_scan_tells_a_misuse_from_other_cancels_and_reads() {
     assert!(
         misuses(
             "panels/a/A.qml",
-            "_call.cancel()\nif (Clipboard.runDrags === true) {}"
+            "_call.cancel()\nif (Clipboard.runDrags === true) {}\nconst d = live ? Clipboard.runDrags : false"
         )
         .is_empty()
     );
@@ -84,6 +86,7 @@ fn the_scan_tells_a_misuse_from_other_cancels_and_reads() {
     for write in [
         "Clipboard.runDrags = false",
         "Clipboard.runDrags=true",
+        "PropertyChanges { target: Clipboard; runDrags: false }",
         "Binding { target: Clipboard; property: \"runDrags\"; value: false }",
         "Clipboard.setProperty('runDrags', false)",
     ] {
