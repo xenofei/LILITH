@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lil_protocol::{EventKind, EventParams, Outcome, ToolOutput};
-use lil_testkit::{CoreFixture, LilChild, LilOutput, RawPipe, TestEnv, ensure_built, sha256_file};
+use lil_testkit::{
+    CoreFixture, LilChild, LilOutput, RawPipe, TestApp, TestEnv, ensure_built, sha256_file,
+};
 use serde_json::Value;
 
 /// A failure deadline only, never a measurement (QA-031).
@@ -334,6 +336,44 @@ fn workspace_flag_selects_registered_default() {
     let out = env.lil(&["status", "--workspace", plain.to_str().unwrap()]);
     assert_eq!(out.code, 2, "{out:?}");
     assert!(out.stderr.contains("lilith.yaml"), "{out:?}");
+}
+
+/// `lil core stop` on a core with running work (ARCH-023): with nothing that can answer it
+/// can't run (exit 2) and says why; with the app open it says the confirmation waits in LILITH
+/// and exits 4 at once. The core keeps serving either way.
+#[test] // spec: ARCH-023
+fn core_stop_on_a_busy_core_asks_for_a_confirmation() {
+    let env = TestEnv::new();
+    let _core = CoreFixture::start(&env);
+    let mut pipe = RawPipe::connect(&env);
+    let hello = pipe.hello(serde_json::json!({"workspace": "none"}));
+    assert_eq!(hello["result"]["status"], "ok", "{hello}");
+    let job = pipe.tool_ok(
+        "test.job",
+        serde_json::json!({"lane": "cpu", "gated": true}),
+        Some("gated"),
+    );
+    let job_id = job["job"]["job_id"].as_str().expect("a job id").to_string();
+
+    let stop = env.lil(&["core", "stop"]);
+    assert_eq!(stop.code, 2, "{stop:?}");
+    assert!(stop.stderr.contains("needs your confirmation"), "{stop:?}");
+
+    let _app = TestApp::start(&env, None, &[]);
+    let stop = env.lil(&["core", "stop"]);
+    assert_eq!(stop.code, 4, "{stop:?}");
+    assert_eq!(
+        stop.stdout.trim(),
+        "lil core stop is waiting for your confirmation in LILITH; the core stops once you approve it",
+        "{stop:?}"
+    );
+    // The core keeps serving.
+    pipe.tool_ok("test.echo", serde_json::json!({"text": "still here"}), None);
+    pipe.tool_ok(
+        "test.job_release",
+        serde_json::json!({"job_id": job_id}),
+        Some("release"),
+    );
 }
 
 #[test] // spec: ARCH-030, ARCH-016
