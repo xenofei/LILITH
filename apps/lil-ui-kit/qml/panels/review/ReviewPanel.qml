@@ -134,8 +134,10 @@
 // Grid show none). `notePinsShown` (true at start, not kept across a restart) hides and shows them
 // in both; Shift+A (`notes.toggle_pins`) toggles it in any view and the line says "Note pins
 // hidden." or "Note pins shown.". `selectedNoteId` is the note selected here; a click on a pin
-// selects it and the Inspector's Notes list (`shell.openPanelOn("inspector", "showNote", {ref, id},
-// false)`, the keyboard staying here).
+// selects it, and the Inspector's Notes list (`shell.openPanelOn("inspector", "showNote", {ref, id},
+// false)`, the keyboard staying here) when the Inspector shows this asset (its `assetRef`, read
+// through `shell.docks.inspector.content`). When it shows another asset or none, nothing is sent
+// and the line says "The Inspector shows another asset.".
 // A (`note.add`) acts on the picture the keyboard is on (`_noteSpot()`, not `_take()`): the Loupe's
 // take `{run_id, file}` or sealed version `{version}`, or Compare's active side, a take or a
 // version (versions mode too), named from what that side shows. In the Grid or Survey it sends
@@ -798,11 +800,18 @@ ScopeKeys {
             zoom.forceActiveFocus(Qt.OtherFocusReason)
     }
 
-    // A click on a note pin: selected here and in the Inspector's Notes list.
+    // A click on a note pin: selected here, and in the Inspector's Notes list when the Inspector
+    // shows this asset; otherwise nothing is sent, so no ask waits there to fire later (above).
     function notePicked(id) {
         selectedNoteId = String(id)
-        if (shell && typeof shell.openPanelOn === "function" && _shownAsset !== "")
-            shell.openPanelOn("inspector", "showNote", {ref: _shownAsset, id: String(id)}, false)
+        if (!shell || typeof shell.openPanelOn !== "function" || _shownAsset === "")
+            return
+        const insp = shell.docks && shell.docks.inspector ? shell.docks.inspector.content : null
+        if (!insp || _assetKey(insp.assetRef) !== _shownAsset) {
+            _say("The Inspector shows another asset.")
+            return
+        }
+        shell.openPanelOn("inspector", "showNote", {ref: _shownAsset, id: String(id)}, false)
     }
 
     // The Inspector's "Show on the picture" (above).

@@ -833,7 +833,9 @@ TestCase {
         mouseRelease(circle, circle.width / 2 + 90, circle.height / 2 + 60)
         compare([zoom.centreX, zoom.centreY], before, "a press on a pin doesn't pan")
         compare(pinOf(zoom, "n_0000000a").modelData.region, {kind: "point", x: 0.5, y: 0.5}, "nor moves the note")
-        // A click on a pin selects the note here and in the Inspector, the keyboard staying.
+        // A click on a pin selects the note here and in the Inspector (which shows this asset),
+        // the keyboard staying.
+        panel.shell.docks = {inspector: {content: {assetRef: ref("img_dock")}}}
         const c2 = find(pinOf(zoom, "n_0000000a"), "notePinCircle")
         mouseClick(c2, c2.width / 2, c2.height / 2)
         tryCompare(panel, "selectedNoteId", "n_0000000a")
@@ -859,6 +861,52 @@ TestCase {
         tryVerify(() => tipObj.visible, 3000, "the tooltip shows")
         compare(tipObj.text, "Darken the <b>sky</b>\nyou")
         compare(tipObj.contentItem.textFormat, Text.PlainText, "plain text")
+    }
+
+    // Second audit F-5: a pin clicked in Review on an asset the Inspector isn't showing (Review
+    // shows one the browser's selection doesn't name) sends the Inspector nothing, so no ask waits
+    // to fire later, and Review's line says so.
+    function test_a_pin_on_an_asset_the_inspector_isnt_showing_says_so() { // spec: APP-165
+        const core = makeCore()
+        const panel = makeReview(core)
+        const take = {run_id: r2, file: "t1.png"}
+        const zoom = loupeOn(core, panel, "img_dock", withTakes("img_dock", [
+            note(10, take, {region: {kind: "point", x: 0.5, y: 0.5}}),
+            note(11, take, {region: {kind: "point", x: 0.2, y: 0.2}})]))
+        tryVerify(() => pins(zoom).length === 2, 2000)
+        const insp = makeInspector(core)
+        panel.shell.docks = {inspector: {content: insp}}
+        const toInspector = () => panel.shell.calls.filter(c => c.id === "inspector")
+        const click = id => {
+            const c = find(pinOf(zoom, id), "notePinCircle")
+            mouseClick(c, c.width / 2, c.height / 2)
+        }
+        // The Inspector shows another asset.
+        select(insp, "img_two")
+        compare(insp.assetRef, ref("img_two"))
+        click("n_0000000a")
+        tryCompare(panel, "selectedNoteId", "n_0000000a")
+        compare(panel.message.text, "The Inspector shows another asset.")
+        compare(toInspector().length, 0, "nothing sent to the Inspector")
+        verify(!insp._noteAsk, "no ask waits there")
+        // Nor fires later, when that asset is selected.
+        select(insp, "img_dock")
+        verify(!insp._noteAsk)
+        // It shows Review's asset: the note is sent, as before.
+        click("n_0000000b")
+        tryCompare(panel, "selectedNoteId", "n_0000000b")
+        compare(toInspector(), [{id: "inspector", method: "showNote", arg: {ref: ref("img_dock"), id: "n_0000000b"},
+                                 focus: false}])
+        // It shows nothing (several selected): the line again, nothing sent.
+        insp.selection.refs = [ref("img_dock"), ref("img_two")]
+        insp.selection.active = ""
+        insp.selection.selectionChanged()
+        compare(insp.assetRef, "")
+        panel.message.say("")
+        click("n_0000000a")
+        tryCompare(panel, "selectedNoteId", "n_0000000a")
+        compare(panel.message.text, "The Inspector shows another asset.")
+        compare(toInspector().length, 1)
     }
 
     // The PlainToolTip of a pin's circle (a QtObject in its data, not one of its children).
