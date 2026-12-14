@@ -6015,6 +6015,46 @@ async fn owner_restore_of_a_version_holding_an_instruction_file_succeeds() {
     fx.shutdown().await;
 }
 
+/// An agent's `workspace.create` and `workspace.set_default` of a share (or a `\\?\` spelling,
+/// or a stray `:`) are refused on the path's text: `store.path_invalid`, nothing registered.
+/// Before the rule, the share was looked up and the refusal was `workspace.path_invalid` (it
+/// can't be created or opened).
+#[tokio::test] // spec: CORE-007, ARCH-090
+async fn an_agent_can_t_register_a_workspace_on_a_share() {
+    let fx = Fx::new();
+    let registry = std::fs::read(fx.env.env.suite_toml()).unwrap();
+    for caller in [CallerKind::Mcp, CallerKind::Assistant] {
+        for (tool, path) in [
+            ("workspace.create", r"\\server.invalid\share\ws"),
+            ("workspace.set_default", r"\\server.invalid\share\ws"),
+            ("workspace.create", "//server.invalid/share/ws"),
+            ("workspace.set_default", r"\\?\UNC\server.invalid\share\ws"),
+            (
+                "workspace.create",
+                r"C:\edges\.claude::$INDEX_ALLOCATION\rules",
+            ),
+        ] {
+            let got = fx
+                .call_as(caller.clone(), false, tool, json!({"path": path}))
+                .await;
+            let Outcome::Error { error } = got else {
+                panic!("{caller:?} {tool} {path}: {got:?}");
+            };
+            assert_eq!(
+                error.code, "store.path_invalid",
+                "{caller:?} {tool} {path}: {error:?}"
+            );
+            assert_eq!(
+                error.data.as_ref().map(|d| d["path"].clone()),
+                Some(json!(path)),
+                "{caller:?} {tool} {path}: {error:?}"
+            );
+        }
+    }
+    assert_eq!(std::fs::read(fx.env.env.suite_toml()).unwrap(), registry);
+    fx.shutdown().await;
+}
+
 /// `got` is `workspace.path_invalid` for a folder under an instruction name, naming `path`.
 fn assert_instruction_folder_refused(got: Outcome<ToolOutput>, path: &Path, what: &str) {
     let Outcome::Error { error } = got else {
@@ -6098,10 +6138,10 @@ async fn workspace_tools_refuse_a_folder_under_an_instruction_name_for_every_cal
     fx.shutdown().await;
 }
 
-/// `workspace.create` at `<root>\edges\<tail>` from an agent is refused as `instruction_surface`
+/// `workspace.create` at `<root>\edges\<tail>` from `caller` is refused as `instruction_surface`
 /// before anything is made: the fail point after the folder's creation is never reached, `edges`
 /// stays absent, and the registry unchanged (fix round 2, M-1; audit L-3).
-async fn refused_as_given_leaving_nothing(tail: &str) {
+async fn refused_as_given_leaving_nothing(caller: CallerKind, tail: &str) {
     let created = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fp = lil_core::store::FailPoints::none();
     let seen = created.clone();
@@ -6117,12 +6157,7 @@ async fn refused_as_given_leaving_nothing(tail: &str) {
     let registry = std::fs::read(fx.env.env.suite_toml()).unwrap();
     let path = format!(r"{}\{tail}", base.display());
     let got = fx
-        .call_as(
-            CallerKind::Mcp,
-            false,
-            "workspace.create",
-            json!({"path": path}),
-        )
+        .call_as(caller, false, "workspace.create", json!({"path": path}))
         .await;
     assert_instruction_folder_refused(got, Path::new(&path), tail);
     assert!(
@@ -6137,19 +6172,21 @@ async fn refused_as_given_leaving_nothing(tail: &str) {
 /// Win32 opens `.claude ` (a trailing space) as `.claude`.
 #[tokio::test] // spec: CORE-040
 async fn workspace_create_refuses_a_trailing_space_spelling_leaving_nothing() {
-    refused_as_given_leaving_nothing(r".claude \rules").await;
+    refused_as_given_leaving_nothing(CallerKind::Mcp, r".claude \rules").await;
 }
 
 /// Win32 opens `.claude.` (a trailing dot) as `.claude`.
 #[tokio::test] // spec: CORE-040
 async fn workspace_create_refuses_a_trailing_dot_spelling_leaving_nothing() {
-    refused_as_given_leaving_nothing(r".claude.\rules").await;
+    refused_as_given_leaving_nothing(CallerKind::Mcp, r".claude.\rules").await;
 }
 
-/// `.claude::$INDEX_ALLOCATION` is the folder `.claude` itself (its index stream).
+/// `.claude::$INDEX_ALLOCATION` is the folder `.claude` itself (its index stream). An agent's
+/// stray `:` is refused on its text before this check (`an_agent_can_t_register_a_workspace_on_a_share`);
+/// `lil` reaches it.
 #[tokio::test] // spec: CORE-040
 async fn workspace_create_refuses_a_stream_suffix_spelling_leaving_nothing() {
-    refused_as_given_leaving_nothing(r".claude::$INDEX_ALLOCATION\rules").await;
+    refused_as_given_leaving_nothing(CallerKind::Cli, r".claude::$INDEX_ALLOCATION\rules").await;
 }
 
 /// The 8.3 form of an existing `.claude`, with two folders below it that don't exist yet: only
