@@ -3643,7 +3643,7 @@ This appendix records the workspace-data names, algorithms and tables that plan 
   - no component may be a reserved Windows name (`CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`, `LPT0`–`LPT9`, and `COM¹`–`COM³`/`LPT¹`–`LPT³`), whatever its case and extension, nor `CONIN$` or `CONOUT$` as the whole component (whatever its case, with trailing spaces and dots ignored: `conin$.png` is fine);
   - no component may end in a dot or a space, contain `<>:"\|?*` or a control character, or be `.` or `..`;
   - every component is at most 255 characters;
-  - a file already on disk whose name breaks one of these component rules stays indexed, and the reconcile names it in its report's `invalid_names` and logs it once, but LILITH can't sign it off or rename it: rename it outside LILITH, or trash the asset (plan 4c follow-up 3);
+  - a file already on disk whose path breaks one of these rules (a reserved name, a path over 180 characters) stays indexed, and the reconcile names it in its report's `invalid_names` and logs it once, but LILITH can't sign it off or rename it: rename it outside LILITH, or trash the asset (plan 4c follow-up 3);
   - absolute paths of 247 UTF-16 code units or more go to Windows with the `\\?\` (or `\\?\UNC\`) prefix, after they are made absolute with `\` separators and no `.` or `..` components. The suite doesn't depend on the `LongPathsEnabled` opt-in.
 - **Store write algorithm** (ARCH-074; ARCH-074 clarification):
   1. Check the path.

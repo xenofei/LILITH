@@ -385,9 +385,9 @@ pub struct ReconcileReport {
     pub needs_repair: Vec<WsPath>,
     /// Unstable or locked reads, re-checked later.
     pub parked: Vec<WsPath>,
-    /// Files on disk with a name `WsPath` refuses (a reserved Windows name such as
-    /// `COM0.png` or `CONIN$`; Appendix E): still indexed, but no tool can sign them off or
-    /// rename them. Each is logged once per index.
+    /// Files on disk whose path `WsPath` refuses (a reserved Windows name such as `COM0.png`
+    /// or `CONIN$`, or a path over the budget; Appendix E): still indexed, but no tool can
+    /// sign them off or rename them. Each is logged once per index.
     pub invalid_names: Vec<WsPath>,
 }
 

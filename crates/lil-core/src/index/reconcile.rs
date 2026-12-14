@@ -61,8 +61,7 @@ use lil_platform::names::{
     BAK_MARKER, CONFLICT_MARKER, LEGACY_BAK_MARKER, LEGACY_CONFLICT_MARKER, LEGACY_TMP_MARKER,
     TMP_MARKER, is_workspace_dir,
 };
-use lil_schema::paths::check_component;
-use lil_schema::{LinkRef, Manifest, display_file, fold_tag, takes_of};
+use lil_schema::{LinkRef, Manifest, check_rel_path, display_file, fold_tag, takes_of};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -2112,17 +2111,12 @@ pub(super) async fn run(
     Ok(report)
 }
 
-/// Names in `report.invalid_names` the walked files with a component `WsPath` refuses (a
-/// reserved Windows name such as `COM0.png` or `CONIN$`, Appendix E), logging each file once
-/// per index. They are indexed like any other file.
+/// Names in `report.invalid_names` the walked files whose path `WsPath` refuses (a reserved
+/// Windows name such as `COM0.png` or `CONIN$`, or a path over the budget; Appendix E),
+/// logging each file once per index. They are indexed like any other file.
 fn invalid_names(index: &Index, files: &[Walked], report: &mut ReconcileReport) {
     for w in files {
-        if !w
-            .rel
-            .as_str()
-            .split('/')
-            .any(|c| check_component(c).is_err())
-        {
+        if check_rel_path(w.rel.as_str()).is_ok() {
             continue;
         }
         report.invalid_names.push(w.rel.clone());
