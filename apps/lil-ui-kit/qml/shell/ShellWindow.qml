@@ -768,6 +768,22 @@ Window {
         return b ? b.keys : ""
     }
 
+    // One check, 1 s after showPanel brought a panel to the front: a warning when it still isn't shown.
+    Component {
+        id: shownCheck
+        Timer {
+            property var dock
+            interval: 1000
+            running: true
+            onTriggered: {
+                if (dock && !dock.shown)
+                    console.warn("panel_not_shown: " + dock.uniqueName + " isn't shown 1 s after it was brought to the front: "
+                                 + dock.onScreenTerms())
+                destroy()
+            }
+        }
+    }
+
     function showPanel(id) {
         const dock = docks[id]
         if (!dock)
@@ -775,6 +791,9 @@ Window {
         if (!dock.isOpen)
             dock.open()
         dock.raise()
+        // Still not shown a second later: the log says which term of the dock's on-screen test held it.
+        if (!dock.shown)
+            shownCheck.createObject(root, {dock: dock})
         // A dialog the panel holds keeps the keyboard (P4a-R10).
         const content = dock.content
         if (!(content && content.dialogPopup && content.dialogPopup.visible))
