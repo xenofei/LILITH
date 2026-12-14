@@ -1104,6 +1104,11 @@ async fn resend(
             match ready.as_deref() {
                 Some(ws) if ws == workspace => break,
                 Some(_) => {
+                    // An attempt sent it, and it may have run: not "it wasn't sent again"
+                    // (review L-3).
+                    if closed {
+                        return Err(ClientError::Closed);
+                    }
                     let PendingStep::Settle(v) = left_workspace(trace) else {
                         unreachable!()
                     };
@@ -1727,6 +1732,38 @@ mod tests {
             let (sent, request) = tokio::join!(sent, fake.answer("tools/call", tool_output()));
             assert!(matches!(sent, Ok(Outcome::Ok(_))), "{sent:?}");
             assert_eq!(request["params"]["idempotency_key"], "ik_1", "{request}");
+        });
+    }
+
+    /// Review L-3: a resend whose attempt ended `Closed` (it was sent, and may have run), when the
+    /// next connection is in another workspace, ends `Closed`, never "it wasn't sent again".
+    #[test] // spec: APP-029, ARCH-030
+    fn a_resend_closed_then_out_of_its_workspace_stays_closed() {
+        let env = lil_testkit::TestEnv::new();
+        current_thread().block_on(async {
+            let (shared, mut fake, _posted) = on_fake_core(&env, WS_NEW).await;
+            let session = shared.session().expect("a session");
+            let next =
+                lil_platform::pipe::create_instance(&env.env.pipe_name(), false).expect("the pipe");
+            let args = Map::new();
+            let sent = resend(
+                session,
+                "test.echo",
+                &args,
+                "ik_1",
+                "tr_1",
+                WS_NEW,
+                Some(WS_NEW),
+            );
+            let core = async move {
+                // The resend goes out, and the connection closes before its answer.
+                fake.request("tools/call").await;
+                drop(fake);
+                // The next connection is in another workspace.
+                FakeCore::accept(next, WS_OLD).await
+            };
+            let (sent, _next) = tokio::join!(tokio::time::timeout(PROMPT, sent), core);
+            assert!(matches!(sent, Ok(Err(ClientError::Closed))), "{sent:?}");
         });
     }
 
