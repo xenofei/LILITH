@@ -67,7 +67,10 @@ public:
             if (msg->wParam != VK_F10 || !m_menuFromKey)
                 return false;
             m_menuFromKey = false;
-            *result = 0;
+            // A posted key message comes with no result pointer: QEventDispatcherWin32::processEvents
+            // passes 0 (writing through it crashed the app in browser-check run 7).
+            if (result)
+                *result = 0;
             return true;
         default:
             return false;

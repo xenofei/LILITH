@@ -554,6 +554,9 @@ public:
     // dispatcher's filters, which see a posted key message before it is dispatched and a sent
     // WM_CONTEXTMENU in the window procedure): whether a filter took it, so that neither Qt nor
     // DefWindowProc gets it. Nothing is dispatched. `lParam` -1 is a keyboard WM_CONTEXTMENU's.
+    // A key message comes with no result pointer, as QEventDispatcherWin32::processEvents gives
+    // it (qeventdispatcher_win.cpp: filterNativeEvent(..., &msg, 0)); a sent message with one, as
+    // QWindowsContext::filterNativeEvent gives it.
     Q_INVOKABLE bool nativeMessage(QObject *window, int message, int wParam, int lParam) const
     {
         auto *w = qobject_cast<QWindow *>(window);
@@ -564,7 +567,9 @@ public:
         msg.lParam = LPARAM(lParam);
         qintptr result = 0;
         QAbstractEventDispatcher *dispatcher = QAbstractEventDispatcher::instance();
-        return dispatcher && dispatcher->filterNativeEvent(QByteArrayLiteral("windows_generic_MSG"), &msg, &result);
+        const bool posted = message >= WM_KEYFIRST && message <= WM_KEYLAST;
+        return dispatcher
+               && dispatcher->filterNativeEvent(QByteArrayLiteral("windows_generic_MSG"), &msg, posted ? nullptr : &result);
     }
 
     // Posts a move, a press and a release to a hidden window of this thread. Nothing shows, and
