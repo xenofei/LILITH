@@ -25,9 +25,8 @@
 // InboxItemView at the first Inbox item) and kept; a tab other than Info is made when it is first
 // shown. Nothing here runs a timer.
 //
-// The tabs: `tabs` lists them in the owner's order, Info, Versions, Notes, Links (OD-16): Info,
-// Versions (VersionsTab) and Links are built; Task 24 inserts {key: "notes", ...} before Links, one
-// entry. A tab's file is loaded with `panel` (this panel) as its one initial property. The actions
+// The tabs: `tabs` lists them in the owner's order, Info, Versions, Notes (NotesTab), Links (OD-16).
+// A tab's file is loaded with `panel` (this panel) as its one initial property. The actions
 // area under the tabs (`actionsArea`, objectName "inspectorActions") holds InspectorActions
 // (`actions`): the repair and trust blocks, Deprecate and Move to trash, and the one helper every
 // Inspector action is sent through (`actions.run`), the Versions tab's included.
@@ -161,6 +160,7 @@ FocusScope {
     readonly property var tabs: [
         {key: "info", title: "Info", source: "InfoTab.qml"},
         {key: "versions", title: "Versions", source: "VersionsTab.qml"},
+        {key: "notes", title: "Notes", source: "NotesTab.qml"},
         {key: "links", title: "Links", source: "LinksTab.qml"}
     ]
 
@@ -410,6 +410,53 @@ FocusScope {
     // The tab `key`'s item, or null while it isn't made.
     function tabPage(key) {
         return assetView ? assetView.page(key) : null
+    }
+
+    // ---- notes --------------------------------------------------------------------------------
+
+    // A showNote waiting for its asset to be shown and read: {key, id, focus, workspace}, or null.
+    property var _noteAsk: null
+
+    // Review's pin click and the Notes list's hand-off (APP-165): the Notes tab opens on note `id`
+    // of asset `ref` (an asset ref of this workspace; anything else is one warning and nothing
+    // more). With that asset shown and read, the tab selects the row (NotesTab.showNote), the
+    // filter moving to All when needed, and takes the keyboard only with `focus`. Otherwise the
+    // ask waits for it, and is dropped when another asset is shown or the workspace changes.
+    function showNote(arg, focus) {
+        const ref = arg && arg.ref !== undefined && arg.ref !== null ? String(arg.ref) : ""
+        const id = arg ? arg.id : undefined
+        if (keyOf(ref) === "" || !Refs.ofWorkspace(ref, _workspaceId()) || typeof id !== "string" || id === "") {
+            console.warn("Inspector: showNote needs an asset of this workspace and a note's id, so it is ignored.")
+            return
+        }
+        _noteAsk = {key: keyOf(ref), id: id, focus: !!focus, workspace: _workspaceId()}
+        _actOnNoteAsk()
+    }
+
+    function _actOnNoteAsk() {
+        const ask = _noteAsk
+        if (!ask)
+            return
+        if (ask.workspace !== _workspaceId()) {
+            _noteAsk = null
+            return
+        }
+        if (_mode !== "asset" || keyOf(_assetRef) !== ask.key || _landed !== ask.key)
+            return
+        _noteAsk = null
+        showTab("notes")
+        const page = tabPage("notes")
+        if (page)
+            page.showNote(ask.id, ask.focus)
+    }
+
+    on_LandedChanged: _actOnNoteAsk()
+    // Another asset shown than the one asked for drops the ask.
+    on_AssetRefChanged: {
+        if (_noteAsk && _assetRef !== "" && keyOf(_assetRef) !== _noteAsk.key)
+            _noteAsk = null
+        else
+            _actOnNoteAsk()
     }
 
     // The keyboard to the tab row's shown tab.
@@ -760,6 +807,7 @@ FocusScope {
         }
         function onWorkspaceChanged() {
             const id = root._workspaceId()
+            root._actOnNoteAsk()
             root._drop(job => job.workspace !== id, "the workspace changed")
             // Dropped as a lost connection on the way to another workspace: it changed.
             if (root._unsentShown && id !== root._unsentWorkspace && root._unsentWhy !== "the workspace changed") {

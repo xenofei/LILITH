@@ -970,6 +970,26 @@ TestCase {
         verify(inPanel(), "inside the panel at the bottom")
     }
 
+    // A note added: the core sends `notes_changed` on the asset's topic and `asset_changed` on
+    // `workspace`; the tile's re-read brings the new count to its badge. (The "Has open notes"
+    // facet's count isn't checked: FakeCore's facets answer has no `notes`.)
+    function test_a_note_added_updates_the_tile_badge() { // spec: APP-165, APP-147
+        const core = makeCore()
+        const all = [Shapes.assetSummary("p", "hero", {open_notes: 1})].concat(plain(3))
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        compare(shownItem(tileOf(panel, "hero"), "notesBadge").text, "1")
+        core.emit("asset:" + ref("hero"), "event", {kind: "notes_changed", id: "n_00000002", change: "added"})
+        core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: "hero", change: "notes_changed"})
+        tryVerify(() => open(core, "asset.get").length === 1, 2000, "the tile is read again")
+        answerGets(core, Shapes.tool(Shapes.assetDetail(Shapes.assetSummary("p", "hero", {open_notes: 2}))))
+        tryVerify(() => {
+            const b = shownItem(tileOf(panel, "hero"), "notesBadge")
+            return !!b && b.text === "2"
+        }, 2000, "the badge says 2")
+        compare(shownItem(tileOf(panel, "hero"), "notesBadge").Accessible.name, "2 open notes")
+    }
+
     function test_the_tooltip_follows_its_row() { // spec: APP-147
         const core = makeCore()
         const all = plain(12)

@@ -1,6 +1,6 @@
 // Review (APP-112, APP-161, APP-163; Appendix J "Review"): one asset's open rounds and their takes,
 // culled with the keys, and signed off. Its Grid view (RoundGrid), Loupe (LoupeView), Compare
-// (CompareView) and Survey (SurveyView) are built; the notes come with Task 24.
+// (CompareView) and Survey (SurveyView) are built, and region notes (below).
 //
 // The asset: the panel's one AssetDetail (`detail`), active only while the panel is shown and
 // visible, so a panel that isn't shown holds no `asset:` subscription. Its `assetRef` is the last
@@ -62,7 +62,7 @@
 // Space (APP-143's quick look): in Grid, while it is held, the current take fills the panel's middle
 // in a ZoomView at fit (no filmstrip, no line); it goes on release or when the keyboard leaves
 // (ScopeKeys' `released`); the grid keeps the keyboard and the current take. In Loupe, or with no
-// take, it does nothing. A and Shift+A (notes) are for Task 24. With no asset, a gone asset,
+// take, it does nothing. A and Shift+A are the notes' (below). With no asset, a gone asset,
 // no open round or no current take, the take keys send nothing; nor, silently, while the view shown
 // shows no active take (Survey with no cell left, Compare whose active side shows no take), or one
 // that isn't yet the grid's current take (a key handled before the view settles); while a sign-off
@@ -127,6 +127,45 @@
 // that writes is offered); a failed read (the core's words and "Try again"; what is shown is
 // kept); not connected (everything that writes is off).
 //
+// Region notes (APP-165; P4c-R8, P4c-R9; Appendix J "Notes in Review and the Inspector"): the Loupe
+// and each side of Compare show the notes on their picture as note pins (NotePins; Survey and the
+// Grid show none). `notePinsShown` (true at start, not kept across a restart) hides and shows them
+// in both; Shift+A (`notes.toggle_pins`) toggles it in any view and the line says "Note pins
+// hidden." or "Note pins shown.". `selectedNoteId` is the note selected here; a click on a pin
+// selects it and the Inspector's Notes list (`shell.openPanelOn("inspector", "showNote", {ref, id},
+// false)`, the keyboard staying here).
+// A (`note.add`) acts on the picture the keyboard is on (`_noteSpot()`, not `_take()`): the Loupe's
+// take `{run_id, file}` or sealed version `{version}`, or Compare's active side, a take or a
+// version (versions mode too), named from what that side shows. In the Grid or Survey it sends
+// nothing and says "Open the Loupe or Compare to add a note."; with no picture shown (a sentence,
+// one loading or not ready) "There is no picture to add a note to."; with the core not connected,
+// the panel's offline line. A sign-off out doesn't stop a note. Otherwise the pins turn on and a
+// NoteEditor is placed in that ZoomView's overlay, the view's `interactive` off until it goes, and
+// the line says how to place it. Saving sends one `note.add {project, asset_id, target, region?,
+// text}` directly (not through the marks' queue), only while the asset's ref is of the workspace
+// shown and the core is connected; the editor stays busy until the answer: a success closes it (the
+// pin comes with the re-read `notes_changed` causes), an error keeps it open with its reason in one
+// line (`note.limit`, `params.invalid`, `caller.not_allowed` in words of their own, any other the
+// words the panel shows for a failed call). Saved, cancelled (Esc) or ended, the view is
+// interactive again; saved or cancelled, the picture takes the keyboard. When the picture under it
+// changes (another asset, take, side or view, the workspace, the picture no longer ready, the panel
+// hidden), placing and typing end, and when text had been typed (and no save is out) the line
+// says "The note wasn't saved: the picture changed."; the keyboard the editor held goes to the
+// view shown.
+//   showNote({ref, id}, focus)     the Inspector's "Show on the picture": validated as
+//                                  compareVersions (an asset of this workspace, `id` a string;
+//                                  else one warning). It shows that asset and waits for its read
+//                                  (dropped by a workspace change, another asset shown, or the
+//                                  asset gone). The note on a take of an open round: the Loupe on
+//                                  that take; on a version (its own, or carried forward) with no
+//                                  open round, when the approved version's picture shows it: the
+//                                  Loupe on the approved version. Then the pins turn on and the
+//                                  note is selected; with no region the line says "This note is
+//                                  on the whole picture.". Anything else changes nothing and says
+//                                  "Review can't show that note's picture here."; an id the asset
+//                                  doesn't hold, "That note is gone.". With `focus` the view takes
+//                                  the keyboard.
+//
 // What the shell passes (DockedPanel, ShellWindow.createDock) is declared with a literal default or
 // none, never a binding, and only `core` and `title` are required.
 import QtQuick
@@ -134,6 +173,7 @@ import QtQuick.Layouts
 import Lilith.Core
 import Lilith.UiKit
 import "../../core/CoreCall.js" as CoreCall
+import "../../core/Refs.js" as Refs
 import "TakeRoles.js" as TakeRoles
 
 ScopeKeys {
@@ -157,6 +197,9 @@ ScopeKeys {
     // Compare's layout (stacked: A above B) and its link, for the session (above).
     property bool compareStacked: false
     property bool compareLinked: true
+    // The note pins (above): shown in Loupe and Compare, and the note selected here.
+    property bool notePinsShown: true
+    property string selectedNoteId
     // Compare of two sealed versions (above): the request remembered, {ref, key, versions: [a, b]},
     // or null; versions mode is on while it names the asset shown.
     property var _versionsAsk: null
@@ -235,6 +278,17 @@ ScopeKeys {
     // The approved version's display file, for Loupe with no open round: {path, media_kind,
     // version}, a JSON copy at `updated()` (values read out of `detail.summary` are live); or null.
     property var _sealed: null
+    // The note being placed or typed (above): its editor and view (null once gone), its target
+    // and the place it was started on, and whether text was typed and a save is out.
+    property Item noteEditor: null
+    property Item _noteZoom: null
+    property var _noteTarget: null
+    property string _noteKey
+    property string _noteAsset
+    property string _noteWorkspace
+    property bool _noteSaving: false
+    // A showNote waiting for its asset's read: {key, id, focus, workspace}, or null.
+    property var _noteAsk: null
 
     scope: "browser_review"
     bindings: JSON.parse(ShellState.shortcuts())
@@ -435,6 +489,8 @@ ScopeKeys {
             if (shownView === "grid" && hasOpenRound && grid.currentTake > 0)
                 _quickLook = true
             return
+        case "note.add": return _addNote()
+        case "notes.toggle_pins": return _togglePins()
         }
         const rate = /^rate\.([0-5])$/.exec(name)
         if (rate)
@@ -564,6 +620,267 @@ ScopeKeys {
                 })
             }
         })
+    }
+
+    // ---- notes --------------------------------------------------------------------------------
+
+    readonly property string _offlineText: "The core isn't connected: nothing here can be changed until it is."
+
+    // What A would put a note on: {target, zoom} (`target` a take's {run_id, file} or a version's
+    // {version}), or {why} when there is nothing. From what the view shows, never `_take()`.
+    function _noteSpot() {
+        const none = {why: "There is no picture to add a note to."}
+        if (!visible)
+            return none
+        if (shownView === "loupe") {
+            const l = loupe
+            if (!l || l.zoomView.pictureState !== "ready")
+                return none
+            const t = l.current ? {run_id: String(l.current.run_id), file: String(l.current.file)}
+                    : l.sealed ? {version: String(l.sealed.version)} : null
+            return t ? {target: t, zoom: l.zoomView} : none
+        }
+        if (shownView === "compare") {
+            const c = compare
+            if (!c)
+                return none
+            const side = c.activeSide === "b" ? c.shownB : c.shownA
+            const z = c.activeZoom
+            if (!side || z.pictureState !== "ready")
+                return none
+            if (c.versionsMode)
+                return {target: {version: String(side.version)}, zoom: z}
+            const t = readTake(side.run_id, side.take)
+            return t && t.file !== "" ? {target: {run_id: String(t.run_id), file: String(t.file)}, zoom: z} : none
+        }
+        return {why: "Open the Loupe or Compare to add a note."}
+    }
+
+    // What the picture under a note is now, followed while one is placed or typed.
+    readonly property var _noteSpotNow: {
+        const s = _noteSpot()
+        return {target: s.target ? JSON.stringify(s.target) : "", zoom: s.zoom || null, asset: _shownAsset,
+                workspace: _workspaceId(), shown: visible}
+    }
+    on_NoteSpotNowChanged: _checkNoteSpot()
+
+    function _checkNoteSpot() {
+        if (!noteEditor && !_noteZoom)
+            return
+        const s = _noteSpotNow
+        if (s.target !== _noteKey || s.zoom !== _noteZoom || s.asset !== _noteAsset || s.workspace !== _noteWorkspace
+                || !s.shown || !noteEditor)
+            _endNote("changed")
+    }
+
+    function _togglePins() {
+        notePinsShown = !notePinsShown
+        _say(notePinsShown ? "Note pins shown." : "Note pins hidden.")
+    }
+
+    // The overlay of ZoomView `zoom` (its default `overlay`'s item).
+    function _overlayOf(zoom) {
+        for (let i = 0; i < zoom.children.length; ++i) {
+            if (zoom.children[i].objectName === "zoomOverlay")
+                return zoom.children[i]
+        }
+        return null
+    }
+
+    function _addNote() {
+        if (noteEditor)
+            return
+        const spot = _noteSpot()
+        if (!spot.target) {
+            _say(spot.why)
+            return
+        }
+        if (!connected || !_asset()) {
+            _say(!connected ? _offlineText : stateText !== "" ? stateText : "There is no picture to add a note to.")
+            return
+        }
+        const overlay = _overlayOf(spot.zoom)
+        if (!overlay)
+            return
+        notePinsShown = true
+        _noteTarget = spot.target
+        _noteKey = JSON.stringify(spot.target)
+        _noteAsset = _shownAsset
+        _noteWorkspace = _workspaceId()
+        _noteSaving = false
+        _noteZoom = spot.zoom
+        spot.zoom.interactive = false
+        noteEditor = noteEditorComponent.createObject(overlay, {zoom: spot.zoom})
+        noteEditor.forceActiveFocus(Qt.OtherFocusReason)
+        _say(_placingText)
+    }
+
+    readonly property string _placingText: "Click for a point, or drag for a rectangle. Return: the whole picture. Esc cancels."
+
+    // The note typed is sent (above).
+    function _saveNote(text) {
+        const editor = noteEditor
+        if (!editor || _noteSaving)
+            return
+        const a = _asset()
+        if (!connected || !a || !Refs.ofWorkspace(detail.assetRef, _workspaceId()) || _shownAsset !== _noteAsset) {
+            editor.error = _offlineText
+            return
+        }
+        const args = Object.assign(a, {target: _noteTarget})
+        if (editor.region)
+            args.region = editor.region
+        args.text = text
+        _noteSaving = true
+        editor.busy = true
+        editor.error = ""
+        const failed = e => {
+            if (root.noteEditor !== editor)
+                return
+            root._noteSaving = false
+            editor.busy = false
+            const code = e ? e.code : ""
+            editor.error = code === "note.limit" ? "This asset already has 500 notes. Delete one to add another."
+                         : code === "params.invalid" ? "This picture can't take a note any more."
+                         : code === "caller.not_allowed" ? "LILITH didn't allow this."
+                         : Core.shownText(String(e && (e.message || e.code) ? (e.message || e.code) : "The core didn't answer."), 200)
+        }
+        CoreCall.call(core, "note.add", args, {
+            owner: root,
+            ok: () => {
+                if (root.noteEditor === editor)
+                    root._endNote("saved")
+            },
+            error: failed,
+            pending: p => root._confirm(p)
+        })
+    }
+
+    // The note's editor goes (`why` "saved", "cancelled" or "changed"; above).
+    function _endNote(why) {
+        const editor = noteEditor
+        const zoom = _noteZoom
+        const typed = !!editor && editor.text.trim() !== ""
+        const hadKeyboard = !!editor && editor.activeFocus
+        const saving = _noteSaving
+        noteEditor = null
+        _noteZoom = null
+        _noteTarget = null
+        _noteKey = ""
+        _noteSaving = false
+        if (zoom)
+            zoom.interactive = true
+        if (editor)
+            editor.destroy()
+        // The placing line goes with the editor; any other line stays.
+        if (message.text === _placingText)
+            _say("")
+        if (why === "changed") {
+            if (typed && !saving)
+                _say("The note wasn't saved: the picture changed.")
+            // The keyboard it held goes to the view shown now.
+            if (hadKeyboard && visible)
+                Qt.callLater(root._takeKeyboard)
+            return
+        }
+        if (zoom && zoom.visible)
+            zoom.forceActiveFocus(Qt.OtherFocusReason)
+    }
+
+    // A click on a note pin: selected here and in the Inspector's Notes list.
+    function notePicked(id) {
+        selectedNoteId = String(id)
+        if (shell && typeof shell.openPanelOn === "function" && _shownAsset !== "")
+            shell.openPanelOn("inspector", "showNote", {ref: _shownAsset, id: String(id)}, false)
+    }
+
+    // The Inspector's "Show on the picture" (above).
+    function showNote(arg, focus) {
+        const ref = arg && arg.ref !== undefined && arg.ref !== null ? String(arg.ref) : ""
+        const id = arg ? arg.id : undefined
+        if (!_isAssetRef(ref) || !Refs.ofWorkspace(ref, _workspaceId()) || typeof id !== "string" || id === "") {
+            console.warn("Review: showNote needs an asset of this workspace and a note's id, so it is ignored.")
+            return
+        }
+        if (_assetKey(ref) !== _assetKey(_assetRef))
+            _assetRef = ref
+        // After the asset changed, so its change doesn't drop the ask.
+        _noteAsk = {key: _assetKey(ref), id: id, focus: !!focus, workspace: _workspaceId()}
+        noteAskLater.restart()
+    }
+
+    // The take of run `runId` whose file is `file` (without regard to case) in an open round, or 0.
+    function _openTakeOf(runId, file) {
+        const r = grid.rounds.find(x => x.run_id === runId)
+        if (!r || !detail.takes)
+            return 0
+        const t = detail.takes
+        const want = String(file).toLowerCase()
+        for (let p = 0; p < r.count; ++p) {
+            const ix = t.index(r.first + p, 0)
+            if (String(t.data(ix, TakeRoles.role("file")) || "").toLowerCase() === want)
+                return Number(t.data(ix, TakeRoles.role("take")))
+        }
+        return 0
+    }
+
+    // A showNote whose asset is read (above).
+    function _actOnNoteAsk() {
+        const ask = _noteAsk
+        if (!ask || ask.key !== _shownAsset || !detail.loaded || detail.gone || detail.error)
+            return
+        _noteAsk = null
+        _readSealed()
+        const m = detail.notes
+        let n = null
+        for (let i = 0; i < m.rowCount() && !n; ++i) {
+            const row = m.get(i)
+            if (row && row.id === ask.id)
+                n = row
+        }
+        if (!n) {
+            _say("That note is gone.")
+            return
+        }
+        let shown = false
+        if (n.run_id) {
+            const take = _openTakeOf(n.run_id, n.file)
+            if (take > 0) {
+                grid.choose(n.run_id, take, false)
+                shown = true
+            }
+        } else if (n.version && !hasOpenRound && _sealed) {
+            const on = Array.from(detail.notesFor(JSON.stringify({version: _sealed.version, file: ""})))
+            shown = on.some(x => x.id === n.id)
+        }
+        if (!shown) {
+            _say("Review can't show that note's picture here.")
+            return
+        }
+        showView({ref: _assetRef, view: "loupe"}, ask.focus)
+        notePinsShown = true
+        selectedNoteId = n.id
+        if (!n.region)
+            _say("This note is on the whole picture.")
+    }
+
+    // After every handler of the read has run (the grid's rounds, the sealed version).
+    Timer {
+        id: noteAskLater
+        interval: 0
+        onTriggered: root._actOnNoteAsk()
+    }
+
+    Component {
+        id: noteEditorComponent
+        NoteEditor {
+            onCancelled: root._endNote("cancelled")
+            onSaveRequested: text => root._saveNote(text)
+            onPlaced: {
+                if (root.message.text === root._placingText)
+                    root._say("")
+            }
+        }
     }
 
     // ---- the queue ----------------------------------------------------------------------------
@@ -754,6 +1071,7 @@ ScopeKeys {
         function onGoneChanged() {
             if (root.detail.gone) {
                 root._versionsAsk = null
+                root._noteAsk = null
                 root._drop("the asset is gone", root._shownName)
             }
         }
@@ -767,6 +1085,8 @@ ScopeKeys {
                 return
             root._readSealed()
             readCurrentLater.restart()
+            if (root._noteAsk)
+                noteAskLater.restart()
         }
     }
 
@@ -800,6 +1120,8 @@ ScopeKeys {
         function onWorkspaceChanged() {
             if (root._versionsAsk && !root._inWorkspace(root._versionsAsk.ref))
                 root._versionsAsk = null
+            if (root._noteAsk && root._noteAsk.workspace !== root._workspaceId())
+                root._noteAsk = null
             if (root._queue.length > 0 && root._workspaceId() !== root._queueWorkspace)
                 root._drop("the workspace changed")
             else if (root.connected)
@@ -918,6 +1240,9 @@ ScopeKeys {
         _sealed = null
         if (_versionsAsk && _versionsAsk.key !== _shownAsset)
             _versionsAsk = null
+        if (_noteAsk && _noteAsk.key !== _shownAsset)
+            _noteAsk = null
+        selectedNoteId = ""
         // Another asset: the holds were for the one before.
         _endMarkHold()
         _endSignoffHold()
@@ -1016,6 +1341,9 @@ ScopeKeys {
                     sealed: root.hasOpenRound ? null : root._sealed
                     assetKey: root._shownAsset
                     quality: root._readQuality()
+                    notePinsShown: root.notePinsShown
+                    selectedNoteId: root.selectedNoteId
+                    onNotePicked: id => root.notePicked(id)
                 }
                 onLoaded: {
                     if (root.activeFocus)

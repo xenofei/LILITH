@@ -279,7 +279,7 @@ TestCase {
         const core = makeCore()
         const host = makePanel(core)
         const panel = showAsset(host, "img_dock", dockResult())
-        compare(panel.tabs.map(t => t.title), ["Info", "Versions", "Links"])
+        compare(panel.tabs.map(t => t.title), ["Info", "Versions", "Notes", "Links"])
         const tab = versionsTab(panel)
         compare(tab.objectName, "versionsTab")
         const r = rows(tab)

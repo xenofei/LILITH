@@ -32,6 +32,11 @@
 //
 // For the notes (Task 24): `zoomA`, `zoomB` (objectNames `comparePictureA`, `comparePictureB`),
 // `activeSide` ("a" or "b"), `shownA`, `shownB` ({run_id, take}, {version} or null), `activeTake`.
+// Note pins (APP-165): each side shows NotePins of the notes on what it shows (`notesA`, `notesB`:
+// `panel.detail.notesFor` of a take's {run_id, file}, the file through `panel.readTake`, or of a
+// version's {version, file: ""}; none while a side shows a sentence), read again at each settle
+// (after every `updated()`) and when what it shows changes. The panel's `notePinsShown` and
+// `selectedNoteId` hold for both; a click on a pin is `panel.notePicked(id)`.
 import QtQuick
 import QtQuick.Layouts
 import Lilith.Core
@@ -75,6 +80,9 @@ FocusScope {
 
     readonly property var infoA: { _rev; return _info(shownA) }
     readonly property var infoB: { _rev; return _info(shownB) }
+    // The notes on each side's picture (above).
+    readonly property var notesA: { _rev; return _notesOf(shownA, infoA) }
+    readonly property var notesB: { _rev; return _notesOf(shownB, infoB) }
     readonly property ZoomView activeZoom: activeSide === "b" ? zoomB : zoomA
     // The active side's take ({run_id, take}), or null: in versions mode, or while the active side
     // shows no take (B made active while it says "There is no other take to compare."). The panel's
@@ -123,6 +131,20 @@ FocusScope {
         if (!t)
             return none
         return {line: panel.takeLine(t), words: "", path: t.path, name: Core.shownText(t.file, 200), kind: t.media_kind}
+    }
+
+    // The notes on a side's picture: none while it shows a sentence.
+    function _notesOf(s, info) {
+        if (!panel || !s || !info || info.path === "")
+            return []
+        let target = null
+        if (versionsMode) {
+            target = {version: String(s.version), file: ""}
+        } else {
+            const t = panel.readTake(s.run_id, s.take)
+            target = t ? {run_id: String(t.run_id), file: String(t.file)} : null
+        }
+        return target ? Array.from(panel.detail.notesFor(JSON.stringify(target))) : []
     }
 
     // ---- takes --------------------------------------------------------------------------------
@@ -501,6 +523,14 @@ FocusScope {
                 name: root.infoA.name
                 mediaKind: root.infoA.kind
                 onActiveFocusChanged: if (activeFocus) root._activate("a")
+
+                NotePins {
+                    notes: root.notesA
+                    selectedId: root.panel ? root.panel.selectedNoteId : ""
+                    shown: !root.panel || root.panel.notePinsShown
+                    interactive: zoomA.interactive
+                    onPicked: id => root.panel.notePicked(id)
+                }
             }
         }
 
@@ -524,6 +554,14 @@ FocusScope {
                 name: root.infoB.name
                 mediaKind: root.infoB.kind
                 onActiveFocusChanged: if (activeFocus) root._activate("b")
+
+                NotePins {
+                    notes: root.notesB
+                    selectedId: root.panel ? root.panel.selectedNoteId : ""
+                    shown: !root.panel || root.panel.notePinsShown
+                    interactive: zoomB.interactive
+                    onPicked: id => root.panel.notePicked(id)
+                }
             }
         }
     }

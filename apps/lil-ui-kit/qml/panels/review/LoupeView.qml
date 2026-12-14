@@ -18,8 +18,11 @@
 // percent counts screen pixels per pixel of that render; "100%" is off where fit is full). A sealed version (`sealed`: no open round, an approved version) shows its display file
 // with the line "Version 1.1.0" and no filmstrip.
 //
-// Task 24's note pins go in `zoomView`'s overlay (children of the ZoomView are placed in picture
-// coordinates).
+// Note pins (APP-165): the notes on the picture shown (`notes`: `detail.notesFor` of the take,
+// `{run_id, file}`, or of the sealed version, `{version, file: ""}`), read again at each
+// `updated()` and whenever the picture changes, as NotePins in `zoomView`'s overlay; open and
+// resolved notes alike. `notePinsShown` and `selectedNoteId` are the panel's; a click on a pin is
+// `notePicked(id)`. While a note is placed (the view not `interactive`) the pins take no press.
 import QtQuick
 import QtQuick.Layouts
 import Lilith.Core
@@ -40,6 +43,17 @@ FocusScope {
     property string assetKey
     // Quality (the default) or Speed.
     property bool quality: true
+    // The panel's note pins: shown or hidden (Shift+A), and the selected note's id.
+    property bool notePinsShown: true
+    property string selectedNoteId
+
+    signal notePicked(string id)
+
+    // The picture's notes (above), and what they are read for: a take's {run_id, file}, the
+    // sealed version's {version, file: ""}, or null.
+    readonly property var noteTarget: current ? {run_id: String(current.run_id), file: String(current.file)}
+                                    : sealed ? {version: String(sealed.version), file: ""} : null
+    property var notes: []
 
     readonly property alias zoomView: zoom
     readonly property alias filmstrip: strip
@@ -109,7 +123,21 @@ FocusScope {
     }
 
     onPathChanged: _follow()
-    Component.onCompleted: _follow()
+    Component.onCompleted: {
+        _follow()
+        _readNotes()
+    }
+
+    function _readNotes() {
+        notes = detail && noteTarget ? Array.from(detail.notesFor(JSON.stringify(noteTarget))) : []
+    }
+
+    onNoteTargetChanged: _readNotes()
+
+    Connections {
+        target: root.detail
+        function onUpdated() { root._readNotes() }
+    }
 
     Connections {
         target: zoom
@@ -186,6 +214,14 @@ FocusScope {
             name: root.fileName
             mediaKind: root.current ? root.current.media_kind : root.sealed ? root.sealed.media_kind : "other"
             quality: root.quality
+
+            NotePins {
+                notes: root.notes
+                selectedId: root.selectedNoteId
+                shown: root.notePinsShown
+                interactive: zoom.interactive
+                onPicked: id => root.notePicked(id)
+            }
         }
 
         Filmstrip {
