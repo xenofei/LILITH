@@ -30,6 +30,8 @@
 // this.", `note.limit` "This asset already has 500 notes. Delete one to add another.".
 // A re-read (an agent adds a note, say) makes the rows and the filter's tabs again: an edit goes on
 // with the text as typed (`editDraft`), and the keyboard goes back to where it was (`focusAfter`).
+// When the row being edited leaves the list shown (resolved or reopened meanwhile), the filter
+// moves to All and the edit goes on.
 //
 // `showNote(id, focus)` (InspectorPanel.showNote): the row is made current, the filter moving to
 // All when the note isn't in the list shown, and scrolled into view; with `focus` the list takes
@@ -113,6 +115,10 @@ Flickable {
 
     // The current row again from `currentId`: the first row when it is gone.
     function _sync() {
+        // The row being edited left the list shown (an agent resolved or reopened it): the filter
+        // moves to All, as showNote does, so the edit and its draft stay on that row.
+        if (editingId !== "" && indexOfId(editingId) < 0 && allNotes.some(n => n.id === editingId))
+            filter = "all"
         let i = indexOfId(currentId)
         if (i < 0 && rows.length > 0) {
             i = 0

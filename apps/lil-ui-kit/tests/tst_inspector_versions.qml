@@ -978,6 +978,25 @@ TestCase {
         compare(shown[2].pathText, "source/f2.png")
     }
 
+    function test_a_reread_that_takes_the_held_button_gives_the_list() { // spec: APP-156
+        const core = makeCore()
+        const host = makePanel(core)
+        const edits = editsOf(3)
+        const panel = showAsset(host, "img_dock", dockResult({human_edits: edits}))
+        const tab = versionsTab(panel)
+        const entry = visibleAll(tab, "handEdit")[1]
+        const path = entry.pathText
+        const held = entry.aiButton
+        held.forceActiveFocus(Qt.TabFocusReason)
+        verify(held.activeFocus)
+        // The re-read takes that entry away, its button with it (out of the tree).
+        reread(host, "img_dock", dockResult({human_edits: edits.filter(e => e.path !== path)}))
+        compare(visibleAll(tab, "handEdit").length, 2)
+        verify(visibleAll(tab, "handEdit").every(e => e.pathText !== path))
+        tryVerify(() => tab.list.activeFocus, 2000,
+                  "the version list (the tab's focusAfter), not the tab row: " + host.activeFocusItem)
+    }
+
     function test_restore_follows_can_write_and_one_send_at_a_time() { // spec: CORE-177, APP-145
         const core = makeCore()
         const host = makePanel(core)

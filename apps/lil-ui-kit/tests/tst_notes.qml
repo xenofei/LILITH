@@ -1128,6 +1128,33 @@ TestCase {
         compare(nextCall(core, "note.update").args.text, "Darken the sky!")
     }
 
+    function test_an_edited_row_resolved_meanwhile_stays_in_the_list() { // spec: APP-165, APP-156
+        const core = makeCore()
+        const insp = makeInspector(core)
+        const other = note(11, {version: "1.1.0"}, {text: "Other"})
+        inspect(core, insp, "img_dock", twoVersions("img_dock", [note(10, {version: "1.1.0"}, {text: "Darken"}), other]))
+        const tab = notesTab(insp)
+        compare(tab.filter, "open")
+        tryCompare(tab.list, "count", 2)
+        tab.editButton.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => !!find(rowAt(tab, 0), "noteEditField") && find(rowAt(tab, 0), "noteEditField").activeFocus, 2000)
+        keyClicks(" the sky")
+        // An agent resolves note 10: the Open filter would hide the row being edited.
+        notesChanged(core, insp, "img_dock", twoVersions("img_dock", [
+            note(10, {version: "1.1.0"}, {text: "Darken", state: "resolved"}), other]))
+        compare(tab.filter, "all", "the filter moves to All")
+        compare(tab.editingId, "n_0000000a")
+        compare(tab.currentId, "n_0000000a")
+        const field = find(tab.list.currentItem, "noteEditField")
+        verify(!!field, "the row is still being edited")
+        compare(field.text, "Darken the sky", "with the text typed")
+        tryVerify(() => field.activeFocus, 2000, "and the keyboard")
+        keyClicks("!")
+        keyClick(Qt.Key_Return)
+        compare(nextCall(core, "note.update").args, {project: "p", asset_id: "img_dock", id: "n_0000000a", text: "Darken the sky!"})
+    }
+
     function test_the_delete_question_survives_a_re_read() { // spec: APP-165, APP-156
         const core = makeCore()
         const insp = makeInspector(core)

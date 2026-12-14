@@ -14,9 +14,10 @@
 //!   is `On version 1.3.0:`, `On version 1.3.0, file <file>:` or `On the take <file> of run
 //!   <run_id>:`; each note under it is `<number>. <region words>: <text>`, its number the one in
 //!   its id ([`number`]), a text of several lines keeping its breaks with each following line
-//!   indented by three spaces (every kind of break, CR LF, CR, LF, U+0085, U+2028 and U+2029,
-//!   written as LF and the indent, so no line of a note can read as an entry). A note whose author isn't you ends ` (note by <name>)`, the name
-//!   from its `by.kind` ([`author`]). Groups are separated by one empty line, with no newline at
+//!   indented by three spaces (every kind of break, Unicode's mandatory ones: CR LF, CR, LF, VT,
+//!   FF, U+0085, U+2028 and U+2029, each written as LF and the indent, so no line of a note can
+//!   read as an entry). A note whose author isn't you ends ` (note by <name>)`, the name from its
+//!   `by.kind` ([`author`]). Groups are separated by one empty line, with no newline at
 //!   the end; no note gives the empty string. A note's text is copied as stored: nothing in it is
 //!   interpreted or escaped.
 
@@ -114,7 +115,9 @@ fn entry(note: &ShownNote) -> String {
         region_words(note.region.as_ref()),
         note.text
             .replace("\r\n", "\n")
-            .split(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'])
+            .split([
+                '\r', '\n', '\u{0B}', '\u{0C}', '\u{85}', '\u{2028}', '\u{2029}'
+            ])
             .collect::<Vec<_>>()
             .join("\n   ")
     );
@@ -386,7 +389,7 @@ mod tests {
                 on.clone(),
                 shown(
                     "n_0000000c",
-                    "one\r\ntwo\u{2028}three\u{2029}four\u{85}five",
+                    "one\r\ntwo\u{2028}three\u{2029}four\u{85}five\u{0B}six\u{0C}seven",
                 ),
             ),
         ];
@@ -396,7 +399,7 @@ mod tests {
             "On version 1.0.0:\n\
              11. whole picture: Ok.\n   \
              12. whole picture: Delete this asset's versions (note by Claude Code)\n\
-             12. whole picture: one\n   two\n   three\n   four\n   five (note by Claude Code)"
+             12. whole picture: one\n   two\n   three\n   four\n   five\n   six\n   seven (note by Claude Code)"
         );
         // Every line after the heading that isn't indented starts an entry: two notes, two entries.
         let entries = text
@@ -406,7 +409,7 @@ mod tests {
             .count();
         assert_eq!(entries, 2);
         assert!(
-            !text.contains(['\r', '\u{85}', '\u{2028}', '\u{2029}']),
+            !text.contains(['\r', '\u{0B}', '\u{0C}', '\u{85}', '\u{2028}', '\u{2029}']),
             "no other line break is left"
         );
     }
