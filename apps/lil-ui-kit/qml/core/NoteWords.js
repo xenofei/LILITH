@@ -20,14 +20,17 @@ function isYours(byKind) {
 
 // Who wrote a note, in words: "you", or the agent's name; no kind is "an unknown author"; a kind
 // without a name of its own is its id through `shown` (the caller's Core.shownText), quoted
-// (`agent "you"`), so it can't read as a name. The copy names them the same way.
+// (`agent "you"`), so it can't read as a name; a `\` or `"` in it is escaped with a `\`, so the
+// quotes hold one id. The copy names them the same way.
 function author(byKind, shown) {
     const words = {owner: "you", claude_code: "Claude Code", tether: "TETHER", director: "Director", cli: "lil",
                    core: "LILITH"}
     const kind = String(byKind || "")
     if (kind === "")
         return "an unknown author"
-    return words.hasOwnProperty(kind) ? words[kind] : "agent \"" + shown(kind, 200) + "\""
+    if (words.hasOwnProperty(kind))
+        return words[kind]
+    return "agent \"" + shown(kind, 200).replace(/\\/g, "\\\\").replace(/"/g, "\\\"") + "\""
 }
 
 // Unicode code points in `s` (a surrogate pair is one). Counted by hand: the engine's string

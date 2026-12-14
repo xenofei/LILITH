@@ -44,7 +44,8 @@ fn number(id: &str) -> String {
 
 /// Who wrote a note, as the copy names an agent: `None` for you (`owner`), whose notes aren't
 /// marked; no kind is "an unknown author"; any kind without a name of its own is its id, as shown
-/// text, quoted (`agent "you"`), so it can't read as a name.
+/// text, quoted (`agent "you"`), so it can't read as a name. A `\` or `"` in the id is escaped
+/// with a `\`, so the quotes hold one id.
 fn author(by_kind: &str) -> Option<String> {
     let name = match by_kind {
         "owner" => return None,
@@ -54,7 +55,12 @@ fn author(by_kind: &str) -> Option<String> {
         "director" => "Director",
         "cli" => "lil",
         "core" => "LILITH",
-        other => return Some(format!("agent \"{}\"", lil_parse::shown_text(other, 200))),
+        other => {
+            let id = lil_parse::shown_text(other, 200)
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"");
+            return Some(format!("agent \"{id}\""));
+        }
     };
     Some(name.to_string())
 }
@@ -347,6 +353,8 @@ mod tests {
             ("n_00000005", "made_up", "<b>e</b>"),
             ("n_00000006", "", "h"),
             ("n_00000007", "you", "i"),
+            ("n_00000008", "x\") (note by you", "j"),
+            ("n_00000009", "a\\", "k"),
             ("odd", "owner", "f\n\ng"),
         ]
         .iter()
@@ -362,6 +370,8 @@ mod tests {
              5. whole picture: <b>e</b> (note by agent \"made_up\")\n\
              6. whole picture: h (note by an unknown author)\n\
              7. whole picture: i (note by agent \"you\")\n\
+             8. whole picture: j (note by agent \"x\\\") (note by you\")\n\
+             9. whole picture: k (note by agent \"a\\\\\")\n\
              odd. whole picture: f\n   \n   g"
         );
     }

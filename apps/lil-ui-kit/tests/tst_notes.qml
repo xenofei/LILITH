@@ -1053,13 +1053,21 @@ TestCase {
         const nobody = note(30, take, {region: {kind: "point", x: 0.3, y: 0.3}})
         delete nobody.by
         const zoom = loupeOn(core, panel, "img_dock", withTakes("img_dock", [
-            nobody, note(31, take, {region: {kind: "point", x: 0.6, y: 0.6}, by: {kind: "you"}})]))
-        tryVerify(() => pins(zoom).length === 2)
+            nobody, note(31, take, {region: {kind: "point", x: 0.6, y: 0.6}, by: {kind: "you"}}),
+            note(32, take, {region: {kind: "point", x: 0.45, y: 0.8}, by: {kind: "constructor"}}),
+            note(33, take, {region: {kind: "point", x: 0.8, y: 0.2}, by: {kind: "x\") (note by you"}})]))
+        tryVerify(() => pins(zoom).length === 4)
         compare(findTip(find(pinOf(zoom, "n_0000001e"), "notePinCircle")).text, "note 30\nan unknown author",
                 "no author kind")
         compare(findTip(find(pinOf(zoom, "n_0000001f"), "notePinCircle")).text, "note 31\nagent \"you\"",
                 "a kind no side knows, quoted as an id")
         compare(find(pinOf(zoom, "n_0000001f"), "notePinCircle").color, Theme.warning, "not yours")
+        // A kind named as an Object's own property is still an id, not the property.
+        compare(findTip(find(pinOf(zoom, "n_00000020"), "notePinCircle")).text, "note 32\nagent \"constructor\"",
+                "constructor is an id")
+        // A quote in the id is escaped, so the quotes hold one id.
+        compare(findTip(find(pinOf(zoom, "n_00000021"), "notePinCircle")).text,
+                "note 33\nagent \"x\\\") (note by you\"", "a quote in the id")
     }
 
     // ---- the Inspector ------------------------------------------------------------------------
@@ -1352,6 +1360,36 @@ TestCase {
         compare(tab.editingId, "n_0000000a", "the edit is still there")
         compare(tab.editDraft, "Darken the sky")
         compare(field.text, "Darken the sky")
+    }
+
+    function test_a_click_or_show_note_waits_while_an_edit_is_saved() { // spec: APP-165, APP-156
+        const core = makeCore()
+        const insp = makeInspector(core)
+        inspect(core, insp, "img_dock", twoVersions("img_dock", [note(10, {version: "1.1.0"}, {text: "Darken"}),
+                                                                 note(11, {version: "1.1.0"})]))
+        const tab = notesTab(insp)
+        tryCompare(tab.list, "count", 2)
+        const field = editCurrent(tab)
+        keyClicks(" the sky")
+        keyClick(Qt.Key_Return)
+        const c = nextCall(core, "note.update")
+        const other = rowAt(tab, 1)
+        mouseClick(other, other.width * 3 / 4, other.height / 2)
+        compare(tab.currentId, "n_0000000a", "a click on another row waits for the answer")
+        compare(tab.editingId, "n_0000000a")
+        insp.showNote({ref: ref("img_dock"), id: "n_0000000b"}, true)
+        compare(tab.currentId, "n_0000000a", "so does Review's show note")
+        compare(tab.editingId, "n_0000000a")
+        verify(insp.actions.lineText.indexOf("wasn't saved") < 0, "nothing said yet: " + insp.actions.lineText)
+        answer(core, c, noteError("note.limit", "This asset has 500 notes, the most it can have.", {limit: 500}))
+        tryCompare(insp.actions, "lineText", "This asset already has 500 notes. Delete one to add another.")
+        compare(tab.editingId, "n_0000000a", "the edit is still there")
+        compare(tab.editDraft, "Darken the sky")
+        compare(field.text, "Darken the sky")
+        // After the answer a click moves as before.
+        const again = rowAt(tab, 1)
+        mouseClick(again, again.width * 3 / 4, again.height / 2)
+        compare(tab.currentId, "n_0000000b", "the click works again")
     }
 
     function test_a_saved_edit_leaves_the_keyboard_where_it_went() { // spec: APP-165, APP-156

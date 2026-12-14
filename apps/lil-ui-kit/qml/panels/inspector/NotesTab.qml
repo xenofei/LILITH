@@ -32,10 +32,11 @@
 // A re-read (an agent adds a note, say) makes the rows and the filter's tabs again: an edit goes on
 // with the text as typed (`editDraft`), and the keyboard goes back to where it was (`focusAfter`).
 // When the row being edited leaves the list shown (resolved or reopened meanwhile), the filter
-// moves to All and the edit goes on. While the edit's save is out, Esc and the list's keys wait
-// for the answer; a success ends the edit, the keyboard going to the list only if the field still
-// has it. An edit whose text was changed that ends any other way (another row made current, by
-// the owner or another panel; the note deleted meanwhile) says "Note N's edit wasn't saved.".
+// moves to All and the edit goes on. While the edit's save is out, Esc, the list's keys, a click on
+// another row and a showNote of another note wait for the answer (do nothing), so a failure finds
+// the edit and its text; a success ends the edit, the keyboard going to the list only if the field
+// still has it. An edit whose text was changed that ends any other way (another row made current,
+// by the owner or another panel; the note deleted meanwhile) says "Note N's edit wasn't saved.".
 //
 // `showNote(id, focus)` (InspectorPanel.showNote): the row is made current, the filter moving to
 // All when the note isn't in the list shown, and scrolled into view; with `focus` the list takes
@@ -100,7 +101,8 @@ Flickable {
         editingId = ""
     }
 
-    // A save of the edit is out: Esc and the list's keys wait for the answer.
+    // A save of the edit is out: Esc, the list's keys, a click on another row and showNote wait
+    // for the answer.
     readonly property bool _editSaving: editingId !== "" && !!panel.actions && panel.actions.busy
 
     readonly property alias list: list
@@ -128,9 +130,12 @@ Flickable {
         return rows.findIndex(n => n.id === id)
     }
 
-    // Makes row `i` current; false when there is none.
+    // Makes row `i` current; false when there is none, or while the edit's save is out (another
+    // row waits for the answer).
     function setCurrent(i) {
         if (i < 0 || i >= rows.length)
+            return false
+        if (_editSaving && rows[i].id !== editingId)
             return false
         if (rows[i].id !== currentId) {
             editingId = ""
@@ -190,8 +195,11 @@ Flickable {
         }
     }
 
-    // InspectorPanel.showNote (above).
+    // InspectorPanel.showNote (above). Another note while the edit's save is out: nothing, as the
+    // list's keys.
     function showNote(id, focus) {
+        if (_editSaving && id !== editingId)
+            return
         if (!allNotes.some(n => n.id === id)) {
             panel.actions.say("That note is gone.", true)
             return
@@ -573,8 +581,8 @@ Flickable {
                 MouseArea {
                     anchors.fill: parent
                     onClicked: {
-                        tab.setCurrent(row.index)
-                        list.forceActiveFocus(Qt.MouseFocusReason)
+                        if (tab.setCurrent(row.index))
+                            list.forceActiveFocus(Qt.MouseFocusReason)
                     }
                 }
 
