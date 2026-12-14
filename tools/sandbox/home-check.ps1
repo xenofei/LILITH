@@ -256,6 +256,7 @@ public struct POINT { public int X; public int Y; }
 [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, System.UIntPtr extra);
 [DllImport("user32.dll")] public static extern System.IntPtr GetAncestor(System.IntPtr hwnd, uint flags);
 [DllImport("user32.dll")] public static extern System.IntPtr GetWindow(System.IntPtr hwnd, uint cmd);
+[DllImport("user32.dll")] public static extern System.IntPtr GetDesktopWindow();
 '@
 }
 # Real input only ever goes to this app: anything else in front or at the point, and the check fails
@@ -285,10 +286,12 @@ function Assert-AppAt([int]$x, [int]$y, [System.IntPtr]$hwnd = [System.IntPtr]::
     $point = [LilHomeCheck.Win+POINT]::new()
     $point.X = $x
     $point.Y = $y
-    $under = Get-RootWindow ([LilHomeCheck.Win]::WindowFromPoint($point))
-    if ((Get-WindowProcessId $under) -ne $script:app.Id) {
+    # The process of the window that is hit, which gets the press; then that window's top-level window.
+    $hit = [LilHomeCheck.Win]::WindowFromPoint($point)
+    if ((Get-WindowProcessId $hit) -ne $script:app.Id) {
         throw "no press sent: another program's window is at $x,$y"
     }
+    $under = Get-RootWindow $hit
     if ($hwnd -eq [System.IntPtr]::Zero -and $script:main) { $hwnd = [System.IntPtr]$script:main.Current.NativeWindowHandle }
     if ($hwnd -eq [System.IntPtr]::Zero -or $under -ne (Get-RootWindow $hwnd)) {
         throw "no press sent: another window of the app's is at $x,$y, not the one meant"
@@ -298,10 +301,14 @@ function Assert-AppAt([int]$x, [int]$y, [System.IntPtr]$hwnd = [System.IntPtr]::
 # window for the one meant.
 function Test-ClickGuard {
     $point = [LilHomeCheck.Win+POINT]::new()
-    $under = Get-RootWindow ([LilHomeCheck.Win]::WindowFromPoint($point))
+    $hit = [LilHomeCheck.Win]::WindowFromPoint($point)
+    $under = Get-RootWindow $hit
     if ($under -eq [System.IntPtr]::Zero) { Fail 'self-test: no window at 0,0 to try the click guard on'; return }
-    $other = [LilHomeCheck.Win]::GetWindow($under, 2)
-    $script:app = [pscustomobject]@{ Id = (Get-WindowProcessId $under) }
+    # Any other top-level window, from the top of the z-order: the one under 0,0 may be the bottom.
+    $other = [LilHomeCheck.Win]::GetWindow([LilHomeCheck.Win]::GetDesktopWindow(), 5)
+    if ($other -eq $under) { $other = [LilHomeCheck.Win]::GetWindow($other, 2) }
+    if ($other -eq [System.IntPtr]::Zero) { Fail 'self-test: no other top-level window to try the click guard on'; return }
+    $script:app = [pscustomobject]@{ Id = (Get-WindowProcessId $hit) }
     $verdicts = @()
     foreach ($meant in $under, $other) {
         try { Assert-AppAt 0 0 $meant; $verdicts += 'sent' } catch { $verdicts += if ("$_" -like 'no press sent: another window of the app*') { 'refused' } else { "$_" } }

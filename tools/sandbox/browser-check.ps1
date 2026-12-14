@@ -289,10 +289,15 @@ function Assert-AppInFront {
 # window. Another window of the app's own (the floating Libraries window over the grid) is refused too.
 function Assert-AppAt([int]$x, [int]$y, [System.IntPtr]$hwnd = [System.IntPtr]::Zero) {
     Assert-InStretch
-    $under = Get-RootWindowAt $x $y
-    if ((Get-WindowProcessId $under) -ne $script:app.Id) {
+    $point = [LilBrowserCheck.Win+POINT]::new()
+    $point.X = $x
+    $point.Y = $y
+    # The process of the window that is hit, which gets the click; then that window's top-level window.
+    $hit = [LilBrowserCheck.Win]::WindowFromPoint($point)
+    if ((Get-WindowProcessId $hit) -ne $script:app.Id) {
         throw "no input sent: another program's window is at $x,$y"
     }
+    $under = Get-RootWindow $hit
     if ($hwnd -eq [System.IntPtr]::Zero -and $script:main) { $hwnd = [System.IntPtr]$script:main.Current.NativeWindowHandle }
     if ($hwnd -eq [System.IntPtr]::Zero -or $under -ne (Get-RootWindow $hwnd)) {
         throw "no input sent: another window of the app's is at $x,$y, not the one meant"
@@ -332,16 +337,75 @@ function Test-WindowHelpers {
     Check ((Get-RootWindow $top) -eq $top) 'self-test: a top-level window is its own root'
     Check (-not $W::IsWindowVisible([System.IntPtr]::Zero)) 'self-test: IsWindowVisible reads no window as not visible'
     # The click guard: the process at the point is "the app's", but the window meant is another one.
-    $under = Get-RootWindowAt 0 0
+    $origin = [LilBrowserCheck.Win+POINT]::new()
+    $hit = $W::WindowFromPoint($origin)
+    $under = Get-RootWindow $hit
     if ($under -eq [System.IntPtr]::Zero) { Fail 'self-test: no window at 0,0 to try the click guard on'; return }
     $other = if ($top -ne $under) { $top } else { $W::GetWindow($top, 2) }
-    $script:app = [pscustomobject]@{ Id = (Get-WindowProcessId $under) }
+    if ($other -eq [System.IntPtr]::Zero) { Fail 'self-test: no other top-level window to try the click guard on'; return }
+    $script:app = [pscustomobject]@{ Id = (Get-WindowProcessId $hit) }
     $verdicts = @()
     foreach ($meant in $under, $other) {
         try { Assert-AppAt 0 0 $meant; $verdicts += 'sent' } catch { $verdicts += if ("$_" -like 'no input sent: another window of the app*') { 'refused' } else { "$_" } }
     }
     $script:app = $null
     Check ($verdicts[0] -eq 'sent' -and $verdicts[1] -eq 'refused') "self-test: the click guard takes only the window meant, not another of the same process ($($verdicts -join ', '))"
+    Test-WindowLookups
+}
+# Top-Window and Assert-FocusOnTile, with no input and no window of this script's: Top-Window on a
+# child window that shows at its centre gives its top-level window (as the floating Libraries window
+# is found from Tidepool), and the focus check takes the tile and the grid and nothing else.
+function Test-WindowLookups {
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $W = [LilBrowserCheck.Win]
+    $top = $W::GetWindow($W::GetDesktopWindow(), 5)
+    $child = [System.IntPtr]::Zero
+    for ($i = 0; $i -lt 1000 -and $top -ne [System.IntPtr]::Zero -and $child -eq [System.IntPtr]::Zero; ++$i) {
+        if ($W::IsWindowVisible($top)) {
+            for ($c = $W::GetWindow($top, 5); $c -ne [System.IntPtr]::Zero; $c = $W::GetWindow($c, 2)) {
+                $r = [LilBrowserCheck.Win+RECT]::new()
+                if (-not $W::IsWindowVisible($c) -or -not $W::GetWindowRect($c, [ref]$r) -or $r.Right - $r.Left -lt 4 -or $r.Bottom - $r.Top -lt 4) { continue }
+                $hit = Get-RootWindowAt ([int](($r.Left + $r.Right) / 2)) ([int](($r.Top + $r.Bottom) / 2))
+                if ($hit -eq $top) { $child = $c; break }
+            }
+        }
+        if ($child -eq [System.IntPtr]::Zero) { $top = $W::GetWindow($top, 2) }
+    }
+    if ($child -eq [System.IntPtr]::Zero) {
+        Fail 'self-test: no child window shows at its centre to try Top-Window on'
+    } else {
+        $script:app = [pscustomobject]@{ Id = (Get-WindowProcessId $top) }
+        $found = [System.IntPtr]::Zero
+        try { $found = [System.IntPtr](Top-Window ([System.Windows.Automation.AutomationElement]::FromHandle($child))).Current.NativeWindowHandle } catch { Write-Host "Top-Window: $_" }
+        $script:app = $null
+        Check ($found -eq $top) "self-test: Top-Window gives a child window's top-level window, from Win32 ($found, the top-level window $top)"
+    }
+    # Get-FocusName, stood in for here: Assert-FocusOnTile calls this scope's.
+    $verdicts = foreach ($stubbed in 'lantern, current', 'Assets', 'Cancel') {
+        function Get-FocusName { $stubbed }
+        try { Assert-FocusOnTile; 'goes on' } catch { if ("$_" -like "the keyboard isn't on the lantern tile*") { 'stops' } else { "$_" } }
+    }
+    Check (($verdicts -join ', ') -eq 'goes on, goes on, stops') "self-test: a step needing the tile goes on with the tile or the grid, and stops on another control ($($verdicts -join ', '))"
+}
+# The top-level window that shows `e`, from Win32: the window at the element's centre, then its root.
+# Not UI Automation's tree, where an owned window (a floating dock) sits under its owner.
+function Top-Window($e) {
+    $r = $e.Current.BoundingRectangle
+    $x = [int]($r.X + $r.Width / 2)
+    $y = [int]($r.Y + $r.Height / 2)
+    $root = Get-RootWindowAt $x $y
+    if ($root -eq [System.IntPtr]::Zero -or (Get-WindowProcessId $root) -ne $script:app.Id) {
+        throw "the window at $x,$y (the centre of '$($e.Current.Name)') isn't the app's"
+    }
+    return [System.Windows.Automation.AutomationElement]::FromHandle($root)
+}
+# A step whose reading needs the keyboard on the lantern tile (or on the grid that holds it) fails here,
+# before its cover window, when it isn't: a stray window then shows as what it is.
+function Assert-FocusOnTile {
+    $focus = Get-FocusName
+    if ($focus -notlike 'lantern*' -and $focus -ne 'Assets') {
+        throw "the keyboard isn't on the lantern tile (on '$focus'), so the step stopped before its cover window"
+    }
 }
 # Keys through SendKeys, to the app only, while it is in front.
 function Send-Keys([string]$keys) {
@@ -415,6 +479,8 @@ if ($DryRun) {
     $ours = { @(Get-Process -Name 'lil-core', 'lil-image' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($Deploy, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { $_.Id }) }
     $before = & $ours
     Add-Type -AssemblyName System.Windows.Forms
+    # Physical pixels for UI Automation's rectangles and WindowFromPoint alike, as in the real run.
+    [void][LilBrowserCheck.Win]::SetProcessDPIAware()
     Self-Test
     try {
         Enter-TestChannel
@@ -485,26 +551,6 @@ function Find-NameStarting([string]$prefix, $type = $null) {
         foreach ($e in $all) { try { if ($e.Current.Name.StartsWith($prefix)) { return $e } } catch { } }
     }
     return $null
-}
-# The top-level window that shows `e`, from Win32: the window at the element's centre, then its root.
-# Not UI Automation's tree, where an owned window (a floating dock) sits under its owner.
-function Top-Window($e) {
-    $r = $e.Current.BoundingRectangle
-    $x = [int]($r.X + $r.Width / 2)
-    $y = [int]($r.Y + $r.Height / 2)
-    $root = Get-RootWindowAt $x $y
-    if ($root -eq [System.IntPtr]::Zero -or (Get-WindowProcessId $root) -ne $script:app.Id) {
-        throw "the window at $x,$y (the centre of '$($e.Current.Name)') isn't the app's"
-    }
-    return $AE::FromHandle($root)
-}
-# A step whose reading needs the keyboard on the lantern tile (or on the grid that holds it) fails here,
-# before its cover window, when it isn't: a stray window then shows as what it is.
-function Assert-FocusOnTile {
-    $focus = Get-FocusName
-    if ($focus -notlike 'lantern*' -and $focus -ne 'Assets') {
-        throw "the keyboard isn't on the lantern tile (on '$focus'), so the step stopped before its cover window"
-    }
 }
 # The app's context menus opened by `press`: MenuOpened events in the second after it, so the same
 # menu opened twice counts twice. Checked with whether a menu is shown: a menu shown with no event
@@ -677,6 +723,8 @@ try {
         Check ($focus -eq 'Delete') "the keyboard goes back to Delete (on '$focus')"
     }
     Step 'Libraries out of the way of the browser steps' {
+        # The Libraries step may have stopped before it found the window: find it here.
+        if (-not $script:libraries) { try { $script:libraries = Top-Window (Find-NameStarting 'Tidepool') } catch { } }
         $h = if ($script:libraries) { $script:libraries.Current.NativeWindowHandle } else { 0 }
         if ($h -ne 0 -and $h -ne $script:main.Current.NativeWindowHandle) {
             $wp = $null

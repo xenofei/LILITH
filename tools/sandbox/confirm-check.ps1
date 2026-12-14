@@ -262,6 +262,7 @@ public struct POINT { public int X; public int Y; }
 [DllImport("user32.dll")] public static extern System.IntPtr SetThreadDpiAwarenessContext(System.IntPtr context);
 [DllImport("user32.dll")] public static extern System.IntPtr GetAncestor(System.IntPtr hwnd, uint flags);
 [DllImport("user32.dll")] public static extern System.IntPtr GetWindow(System.IntPtr hwnd, uint cmd);
+[DllImport("user32.dll")] public static extern System.IntPtr GetDesktopWindow();
 [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
 [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern System.IntPtr GetWindowLongPtr(System.IntPtr hwnd, int index);
 [DllImport("user32.dll", SetLastError = true)] public static extern bool GetLayeredWindowAttributes(System.IntPtr hwnd, out uint key, out byte alpha, out uint flags);
@@ -356,10 +357,12 @@ function Assert-AppAt([int]$x, [int]$y, [System.IntPtr]$hwnd = [System.IntPtr]::
     $point = [LilConfirmCheck.Win+POINT]::new()
     $point.X = $x
     $point.Y = $y
-    $under = Get-RootWindow ([LilConfirmCheck.Win]::WindowFromPoint($point))
-    if ((Get-WindowProcessId $under) -ne $script:app.Id) {
+    # The process of the window that is hit, which gets the input; then that window's top-level window.
+    $hit = [LilConfirmCheck.Win]::WindowFromPoint($point)
+    if ((Get-WindowProcessId $hit) -ne $script:app.Id) {
         throw "no input sent: another program's window is at $x,$y"
     }
+    $under = Get-RootWindow $hit
     if ($hwnd -eq [System.IntPtr]::Zero -and $script:main) { $hwnd = [System.IntPtr]$script:main.Current.NativeWindowHandle }
     if ($hwnd -eq [System.IntPtr]::Zero -or $under -ne (Get-RootWindow $hwnd)) {
         throw "no input sent: another window of the app's is at $x,$y, not the one meant"
@@ -369,10 +372,14 @@ function Assert-AppAt([int]$x, [int]$y, [System.IntPtr]$hwnd = [System.IntPtr]::
 # window for the one meant.
 function Test-ClickGuard {
     $point = [LilConfirmCheck.Win+POINT]::new()
-    $under = Get-RootWindow ([LilConfirmCheck.Win]::WindowFromPoint($point))
+    $hit = [LilConfirmCheck.Win]::WindowFromPoint($point)
+    $under = Get-RootWindow $hit
     if ($under -eq [System.IntPtr]::Zero) { Fail 'self-test: no window at 0,0 to try the click guard on'; return }
-    $other = [LilConfirmCheck.Win]::GetWindow($under, 2)
-    $script:app = [pscustomobject]@{ Id = (Get-WindowProcessId $under) }
+    # Any other top-level window, from the top of the z-order: the one under 0,0 may be the bottom.
+    $other = [LilConfirmCheck.Win]::GetWindow([LilConfirmCheck.Win]::GetDesktopWindow(), 5)
+    if ($other -eq $under) { $other = [LilConfirmCheck.Win]::GetWindow($other, 2) }
+    if ($other -eq [System.IntPtr]::Zero) { Fail 'self-test: no other top-level window to try the click guard on'; return }
+    $script:app = [pscustomobject]@{ Id = (Get-WindowProcessId $hit) }
     $verdicts = @()
     foreach ($meant in $under, $other) {
         try { Assert-AppAt 0 0 $meant; $verdicts += 'sent' } catch { $verdicts += if ("$_" -like 'no input sent: another window of the app*') { 'refused' } else { "$_" } }
