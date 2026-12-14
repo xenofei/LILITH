@@ -25,6 +25,7 @@
 
 #include <QAccessible>
 #include <QAccessibleActionInterface>
+#include <QAbstractEventDispatcher>
 #include <QContextMenuEvent>
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -547,6 +548,23 @@ public:
     {
         QContextMenuEvent event(QContextMenuEvent::Keyboard, QPoint(0, 0), QPoint(0, 0), Qt::ShiftModifier);
         QCoreApplication::sendEvent(window, &event);
+    }
+
+    // One Windows message to `window`, as the app's native event filters see it (the event
+    // dispatcher's filters, which see a posted key message before it is dispatched and a sent
+    // WM_CONTEXTMENU in the window procedure): whether a filter took it, so that neither Qt nor
+    // DefWindowProc gets it. Nothing is dispatched. `lParam` -1 is a keyboard WM_CONTEXTMENU's.
+    Q_INVOKABLE bool nativeMessage(QObject *window, int message, int wParam, int lParam) const
+    {
+        auto *w = qobject_cast<QWindow *>(window);
+        MSG msg{};
+        msg.hwnd = w ? reinterpret_cast<HWND>(w->winId()) : nullptr;
+        msg.message = UINT(message);
+        msg.wParam = WPARAM(wParam);
+        msg.lParam = LPARAM(lParam);
+        qintptr result = 0;
+        QAbstractEventDispatcher *dispatcher = QAbstractEventDispatcher::instance();
+        return dispatcher && dispatcher->filterNativeEvent(QByteArrayLiteral("windows_generic_MSG"), &msg, &result);
     }
 
     // Posts a move, a press and a release to a hidden window of this thread. Nothing shows, and

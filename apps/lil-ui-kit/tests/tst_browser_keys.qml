@@ -1423,6 +1423,41 @@ TestCase {
         closeMenu(panel)
     }
 
+    // The real Shift+F10 on Windows, message by message: Shift's press; F10's press, which Qt leaves
+    // to DefWindowProc (no shortcut asks for Shift+F10) and DefWindowProc answers with a keyboard
+    // WM_CONTEXTMENU, which opens the menu; then F10's release, which Qt also leaves to DefWindowProc
+    // (it kept no record of the press): DefWindowProc would take it as F10 pressed and released and
+    // send SC_KEYMENU, putting the window in menu mode, which eats the next Escape (browser-check
+    // run 6). So that release goes no further; then Shift's release, and Escape closes the menu.
+    function test_shift_f10_then_escape_closes_the_menu() { // spec: APP-156, APP-147
+        const WM_KEYDOWN = 0x100, WM_KEYUP = 0x101, WM_SYSKEYDOWN = 0x104, WM_SYSKEYUP = 0x105
+        const WM_CONTEXTMENU = 0x7b, VK_SHIFT = 0x10, VK_F10 = 0x79
+        const core = makeCore()
+        const panel = makePanel(core)
+        loadPanel(core, panel, plain(4), true)
+        focusGrid(panel)
+        panel.grid.selectRow(2, "only")
+        menuSpy.target = panel.grid
+        menuSpy.clear()
+        const w = panel.Window.window
+        verify(!TestInput.nativeMessage(w, WM_KEYDOWN, VK_SHIFT, 0), "Shift's press goes on")
+        verify(!TestInput.nativeMessage(w, WM_SYSKEYDOWN, VK_F10, 0), "F10's press goes on")
+        verify(!TestInput.nativeMessage(w, WM_CONTEXTMENU, 0, -1), "the keyboard WM_CONTEXTMENU goes on")
+        TestInput.keyboardContextMenu(w)
+        tryVerify(() => panel.assetMenu && panel.assetMenu.opened, 2000, "the keyboard context menu event opens it")
+        verify(TestInput.nativeMessage(w, WM_SYSKEYUP, VK_F10, 0),
+               "F10's release after the menu it opened goes no further (no SC_KEYMENU, no menu mode)")
+        verify(!TestInput.nativeMessage(w, WM_KEYUP, VK_SHIFT, 0), "Shift's release goes on")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !panel.assetMenu.visible, 2000, "Escape closes the menu")
+        compare(menuSpy.count, 1, "one menu")
+        // F10 alone, and the Menu key, are left as they were: their releases go on.
+        verify(!TestInput.nativeMessage(w, WM_SYSKEYDOWN, VK_F10, 0), "F10's press goes on")
+        verify(!TestInput.nativeMessage(w, WM_SYSKEYUP, VK_F10, 0), "F10's release with no menu goes on")
+        verify(!TestInput.nativeMessage(w, WM_KEYDOWN, 0x5d, 0), "the Menu key's press goes on")
+        verify(!TestInput.nativeMessage(w, WM_KEYUP, 0x5d, 0), "the Menu key's release goes on")
+    }
+
     // ---- Copy, Copy reference and drag-out (APP-068 to APP-070) -------------------------------
 
     // A left-button mouse drag from (`x`, `y`) in `item` by (`dx`, `dy`), in steps.
