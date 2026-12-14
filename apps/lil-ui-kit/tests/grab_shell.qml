@@ -1,8 +1,9 @@
 // grab_shell: the shell's Default layout, offscreen, saved as <grab dir>/shell-default.png
 // (LIL_GRAB_DIR, else CMake's build/<preset>/grabs) for the reviewer. The grab must have the
-// window's size and not be one flat colour.
+// window's size and not be one flat colour. And every open dock's panel paints its own background.
 import QtQuick
 import QtTest
+import Lilith.Shim
 import Lilith.UiKit
 
 TestCase {
@@ -59,5 +60,49 @@ TestCase {
         verify(TestFiles.mkpath(dir))
         img.save(dir + "/shell-default.png")
         verify(TestFiles.list(dir).indexOf("shell-default.png") >= 0, "saved in " + dir)
+    }
+
+    // Where a panel is read, when not at its content's centre in Theme.surface: a panel that paints
+    // something else there on purpose. `corner`: 4 px in from the content's bottom-left corner.
+    // Hardware's own background is Theme.bg, with its cards on it (HardwarePanel.qml).
+    readonly property var backgroundProbes: ({hardware: {corner: true, colour: Theme.bg}})
+
+    // A shell's docks outlive it by a moment, and the next shell's docks take the same names.
+    function init() {
+        tryVerify(() => {
+            const kddw = JSON.parse(DockLayout.serialize())
+            return DockLayout.mainWindows().length === 0
+                   && !(Array.isArray(kddw.allDockWidgets) && kddw.allDockWidgets.length > 0)
+        }, 5000, "the earlier shell's docks are gone")
+    }
+
+    function test_every_open_dock_paints_its_background() { // spec: APP-001, APP-012
+        // KDDockWidgets' own dock under a panel is a plain white Rectangle: a panel that paints no
+        // background of its own shows white. Each open dock in turn in front of its tabs, its pixel is
+        // the theme's.
+        const shell = createTemporaryObject(shellComponent, tc)
+        shell.visible = true
+        tryVerify(() => shell.layoutSettled, 5000, "the docks are laid out")
+        const open = shell.openPanels()
+        verify(open.length >= 4, open.length + " open docks")
+        const dpr = shell.devicePixelRatio
+        const wrong = []
+        for (const dock of open) {
+            const id = dock.uniqueName
+            verify(!dock.isFloating, id + " is docked in the Default layout")
+            dock.setAsCurrentTab()
+            tryVerify(() => dock.content && dock.content.visible && dock.content.width > 0, 5000, id + " is in front")
+            wait(100)
+            const c = dock.content
+            const probe = backgroundProbes[id] || {}
+            const at = probe.corner ? c.mapToItem(shell.contentItem, 4, c.height - 4)
+                                    : c.mapToItem(shell.contentItem, c.width / 2, c.height / 2)
+            const img = grabImage(shell.contentItem)
+            const pixel = img.pixel(Math.floor(at.x * dpr), Math.floor(at.y * dpr))
+            const want = probe.colour || Theme.surface
+            if (!Qt.colorEqual(pixel, want))
+                wrong.push(id + " is " + pixel + " at " + Math.round(at.x) + "," + Math.round(at.y) + ", not " + want)
+        }
+        compare(wrong.join("; "), "", "every open dock paints its own background")
     }
 }

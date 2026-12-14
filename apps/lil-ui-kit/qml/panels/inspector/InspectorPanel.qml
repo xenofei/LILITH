@@ -938,6 +938,12 @@ FocusScope {
             _start(queue.shift())
     }
 
+    // The panel paints its own background, as every panel does: the dock under it is white.
+    Rectangle {
+        anchors.fill: parent
+        color: Theme.surface
+    }
+
     // ---- the one asset ------------------------------------------------------------------------
 
     AssetDetail {
