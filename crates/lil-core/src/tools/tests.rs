@@ -796,6 +796,26 @@ fn tool_with(name: &str, description: String, module: &str) -> Arc<dyn Tool> {
     tool
 }
 
+/// `ref.resolve` and `watch.notify` tell an agent which spellings are outside by their text, so
+/// it doesn't retry them in another form.
+#[test] // spec: ARCH-125, ARCH-103
+fn the_path_tools_say_which_spellings_are_outside() {
+    let env = TestEnv::new();
+    let states = Arc::new(StateRegistry::open(&env.env, no_fatal()).unwrap());
+    let reg = registry_for(&env, true, &Arc::new(TestGates::new()), &states);
+    for name in ["ref.resolve", "watch.notify"] {
+        let tool = reg.get(name).unwrap();
+        let description = &tool.descriptor().description;
+        assert!(
+            description.contains("outside by their text"),
+            "{name}: {description}"
+        );
+        for spelling in [r"\\?\", r"\\.\", "mapped network drive", "device name"] {
+            assert!(description.contains(spelling), "{name}: {spelling}");
+        }
+    }
+}
+
 #[test] // spec: ARCH-037
 fn descriptors_use_json_schema_2020_12_and_fit_2000_chars() {
     let env = TestEnv::new();
