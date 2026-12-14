@@ -537,8 +537,18 @@ pub struct Index {
     /// The keys of the files whose refused names (`ReconcileReport::invalid_names`) are
     /// already in the core log.
     invalid_logged: Mutex<HashSet<String>>,
+    /// Given the manifests each reconcile or rebuild found new or changed (`set_manifest_hook`).
+    manifest_hook: Mutex<Option<ManifestHook>>,
     closed: Arc<AtomicBool>,
 }
+
+/// Given, outside the scan lock, the manifests a reconcile or rebuild found new or changed:
+/// the workspace names their old trust records' sources (`Store::name_trust_refs`, plan 4c
+/// follow-up 3). A whole-workspace run waits for its future before it settles
+/// [`Index::ready`], so the read tools see the named records; a scoped run spawns it. The
+/// future must never wait on the index or on a lock a caller of the index may hold.
+pub type ManifestHook =
+    Arc<dyn Fn(Vec<WsPath>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 impl std::fmt::Debug for Index {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -602,6 +612,7 @@ impl Index {
             verify_from: Mutex::new(String::new()),
             cold_log: Arc::new(Mutex::new(None)),
             invalid_logged: Mutex::new(HashSet::new()),
+            manifest_hook: Mutex::new(None),
             closed: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -621,6 +632,34 @@ impl Index {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Sets the hook each reconcile and rebuild hands its new or changed manifests to.
+    pub fn set_manifest_hook(&self, hook: ManifestHook) {
+        *lock(&self.manifest_hook) = Some(hook);
+    }
+
+    /// Hands the manifests among `done`'s changed files to the manifest hook, if one is set:
+    /// waited for after a whole-workspace run, spawned after a scoped one.
+    async fn changed_manifests(&self, done: &Result<ReconcileReport, IndexError>, whole: bool) {
+        let Ok(report) = done else {
+            return;
+        };
+        let manifests: Vec<WsPath> = report
+            .changed
+            .iter()
+            .filter(|path| kind_of(path) == FileKind::Manifest)
+            .cloned()
+            .collect();
+        let hook = lock(&self.manifest_hook).clone();
+        let Some(hook) = hook.filter(|_| !manifests.is_empty()) else {
+            return;
+        };
+        if whole {
+            hook(manifests).await;
+        } else {
+            tokio::spawn(hook(manifests));
+        }
     }
 
     /// Whether the first reconcile must be a cold rebuild: the index is new, was rebuilt at
@@ -747,6 +786,8 @@ impl Index {
         let whole = scope == Scope::All;
         let mut scan = self.scan.lock().await;
         let done = reconcile::run(self, &mut scan, scope, order, reconcile::Mode::Warm).await;
+        drop(scan);
+        self.changed_manifests(&done, whole).await;
         if whole {
             self.settle(&done);
         }
@@ -769,6 +810,8 @@ impl Index {
             reconcile::Mode::Cold,
         )
         .await;
+        drop(scan);
+        self.changed_manifests(&done, true).await;
         self.settle(&done);
         done
     }

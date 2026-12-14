@@ -636,6 +636,24 @@ impl WorkspaceHub {
         // 6a. Old trust records' sources by file name, once per workspace.
         if access == Access::ReadWrite {
             self.name_trust_refs(ws, &state, &store, &index).await;
+            // A manifest that comes in later is named when a reconcile indexes it. The index may
+            // wait for this, so it never waits on a version lock: a busy manifest is named in
+            // the background.
+            let weak = Arc::downgrade(&store);
+            index.set_manifest_hook(Arc::new(move |manifests| {
+                let weak = weak.clone();
+                Box::pin(async move {
+                    let Some(store) = weak.upgrade() else {
+                        return;
+                    };
+                    let done = store.name_trust_refs(&manifests, false).await;
+                    if !done.busy.is_empty() {
+                        tokio::spawn(async move {
+                            store.name_trust_refs(&done.busy, true).await;
+                        });
+                    }
+                })
+            }));
         }
         // 7.
         let watch = (access == Access::ReadWrite).then(|| self.start_watcher(ws, &store, &index));
@@ -700,7 +718,7 @@ impl WorkspaceHub {
                 return;
             }
         };
-        let done = store.name_trust_refs(&manifests).await;
+        let done = store.name_trust_refs(&manifests, true).await;
         tracing::info!(
             workspace = %ws.path.display(),
             named = done.named.len(),

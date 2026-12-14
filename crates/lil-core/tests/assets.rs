@@ -2211,7 +2211,8 @@ async fn used_by_lists_depth_one_edges() {
 async fn asset_get_has_uses_status_log_and_trust() {
     let trust = json!({"v1.0.0/crane_b.png": {
         "state": "untrusted",
-        "sources": [{"kind": "import", "ref": "C:/outside/crane_b.png"}],
+        // A bare name: an old full path would be renamed when the open's index is built.
+        "sources": [{"kind": "import", "ref": "crane_b.png"}],
     }});
     let fx = Fx::with(|ws| {
         edit_manifest(ws, "chr_paper_crane", |m| {

@@ -6,7 +6,9 @@
 //! before the first reconcile, and renames each such source to its file name, adding `sha256`
 //! where the manifest records the file's hash (`lil_schema::Manifest::name_trust_refs`). The
 //! `done_once` row that ends the step for good is the open's to write (`workspace`), and only
-//! once no manifest was skipped.
+//! once no manifest was skipped. A manifest that comes in later (restored from the trash,
+//! pulled, added while the core was stopped) is named when a reconcile or rebuild finds it new
+//! or changed (`Index::set_manifest_hook`). Sealed snapshots are never touched.
 
 use lil_schema::Manifest;
 
@@ -21,6 +23,16 @@ pub struct NamedTrustRefs {
     /// The manifests that couldn't be read, don't parse or couldn't be written: the step
     /// runs again at the next open.
     pub skipped: Vec<WsPath>,
+    /// Without `wait`: the manifests to name whose asset's version lock was held, left for a
+    /// call that waits.
+    pub busy: Vec<WsPath>,
+}
+
+/// What [`Store::name_trust_refs`] did to one manifest.
+enum Named {
+    Written,
+    Unchanged,
+    Busy,
 }
 
 impl Store {
@@ -28,13 +40,17 @@ impl Store {
     /// with such a record is edited through [`Store::edit_manifest`] (atomic, with the usual
     /// backup) under its asset's version lock; one with nothing to change isn't written, and
     /// one that is gone is passed over. A manifest that can't be read, doesn't parse or can't
-    /// be written is skipped and named in the core log; the others go on.
-    pub async fn name_trust_refs(&self, manifests: &[WsPath]) -> NamedTrustRefs {
+    /// be written is skipped and named in the core log; the others go on. Without `wait`, a
+    /// manifest whose version lock is held is left in `busy` instead of waited for: the
+    /// index's whole-workspace runs wait for this call, and a tool may hold that lock while it
+    /// waits for the index.
+    pub async fn name_trust_refs(&self, manifests: &[WsPath], wait: bool) -> NamedTrustRefs {
         let mut done = NamedTrustRefs::default();
         for rel in manifests {
-            match self.name_trust_refs_in(rel).await {
-                Ok(true) => done.named.push(rel.clone()),
-                Ok(false) => {}
+            match self.name_trust_refs_in(rel, wait).await {
+                Ok(Named::Written) => done.named.push(rel.clone()),
+                Ok(Named::Unchanged) => {}
+                Ok(Named::Busy) => done.busy.push(rel.clone()),
                 Err(e) => {
                     tracing::warn!(manifest = %rel, error = %e, "an old trust record's source can't be named; the next open tries again");
                     done.skipped.push(rel.clone());
@@ -44,10 +60,10 @@ impl Store {
         done
     }
 
-    /// [`Store::name_trust_refs`] for one manifest: whether it was written.
-    async fn name_trust_refs_in(&self, rel: &WsPath) -> Result<bool, StoreError> {
+    /// [`Store::name_trust_refs`] for one manifest.
+    async fn name_trust_refs_in(&self, rel: &WsPath, wait: bool) -> Result<Named, StoreError> {
         let Some(bytes) = self.read(rel).await? else {
-            return Ok(false);
+            return Ok(Named::Unchanged);
         };
         let mut m = std::str::from_utf8(&bytes)
             .ok()
@@ -55,7 +71,7 @@ impl Store {
             .map(|(m, _)| m)
             .ok_or_else(|| StoreError::NeedsRepair(rel.clone()))?;
         if !m.name_trust_refs() {
-            return Ok(false);
+            return Ok(Named::Unchanged);
         }
         // `projects/<project>/assets/<asset_id>/<file>`: the asset's version lock.
         let parts: Vec<&str> = rel.as_str().split('/').collect();
@@ -65,8 +81,12 @@ impl Store {
             }
             _ => None,
         };
-        let _guard = match &lock {
-            Some(lock) => Some(lock.lock().await),
+        let _guard = match lock {
+            Some(lock) if wait => Some(lock.lock_owned().await),
+            Some(lock) => match lock.try_lock_owned() {
+                Ok(guard) => Some(guard),
+                Err(_) => return Ok(Named::Busy),
+            },
             None => None,
         };
         self.edit_manifest(
@@ -79,6 +99,6 @@ impl Store {
         )
         .await?;
         tracing::info!(manifest = %rel, "old trust records name their sources by file name");
-        Ok(true)
+        Ok(Named::Written)
     }
 }

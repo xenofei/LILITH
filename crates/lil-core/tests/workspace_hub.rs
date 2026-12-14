@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lil_core::events::EventBus;
+use lil_core::index::Scope;
 use lil_core::state::{IdemBegin, StateDb, StateRegistry, StateScope, WORKSPACE_MIGRATIONS};
 use lil_core::store::{Expect, FailPoints, StoreError, Writer, WsPath, fsops};
 use lil_core::workspace::{Access, WorkspaceHub, WorkspaceRef};
@@ -916,10 +917,9 @@ fn open_once(env: &TestEnv, ws: &WorkspaceRef, rt: &tokio::runtime::Runtime) -> 
     done
 }
 
-/// An old full-path record is named at the first open with a built index (the first open of a
-/// new workspace builds it, and the step waits): the source's file name and the hash from
-/// `hashes`. The marker is set then, and a later open writes nothing: same bytes, same last
-/// write.
+/// An old full-path record in a manifest the index already holds is named by the one-time
+/// pass at the first open: the source's file name and the hash from `hashes`. The marker is
+/// set then, and a later open writes nothing: same bytes, same last write.
 #[test] // spec: ARCH-060
 fn an_old_full_path_trust_record_is_named_once_at_open() {
     let env = TestEnv::new();
@@ -927,11 +927,16 @@ fn an_old_full_path_trust_record_is_named_once_at_open() {
     let file = manifest_file(&ws, "kite");
     write_file(&file, &old_trust_manifest("kite"));
     let rt = runtime();
-
-    assert!(
-        !open_once(&env, &ws, &rt),
-        "a new index knows no manifest yet"
-    );
+    // The workspace as an older build left it: its index built, the manifest unchanged since,
+    // so no reconcile finds it new and only the one-time pass can name it.
+    let db = env
+        .env
+        .workspace_local_dir_for_canonical(&ws.path)
+        .unwrap()
+        .join("index.db");
+    let index = lil_core::index::Index::open(&db, &ws.path, Arc::new(SystemProbe)).unwrap();
+    rt.block_on(index.rebuild()).unwrap();
+    index.close();
     assert_eq!(std::fs::read(&file).unwrap(), old_trust_manifest("kite"));
 
     assert!(open_once(&env, &ws, &rt), "the pass skipped nothing");
@@ -1008,4 +1013,47 @@ fn the_trust_record_pass_leaves_a_sealed_snapshot_as_it_was() {
         std::fs::metadata(&snapshot).unwrap().modified().unwrap(),
         written
     );
+}
+
+/// A manifest that comes in after the one-time pass (restored from the trash, pulled from an
+/// older build, added while the core was stopped) is named when a reconcile indexes it: the
+/// reconcile hands each new or changed manifest to the same naming, in the background.
+#[test] // spec: ARCH-060
+fn a_manifest_that_comes_in_after_the_pass_is_named_at_reconcile() {
+    let env = TestEnv::new();
+    let ws = workspace_ref(&env.make_workspace("alpha"));
+    let rt = runtime();
+    assert!(!open_once(&env, &ws, &rt));
+    assert!(
+        open_once(&env, &ws, &rt),
+        "the pass ran and its marker is set"
+    );
+
+    let states = registry(&env.env);
+    let (hub, _) = hub(&env.env, &states);
+    let open = rt.block_on(hub.open(&ws)).expect("the workspace opens");
+    rt.block_on(open.index.ready());
+    let file = manifest_file(&ws, "kite");
+    write_file(&file, &old_trust_manifest("kite"));
+    rt.block_on(open.index.reconcile(Scope::All)).unwrap();
+    let named = rt.block_on(async {
+        for _ in 0..200 {
+            let m: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            if m["trust"]["v1.0.0/kite.png"]["sources"][0]["ref"] == "kite.png" {
+                return Some(m);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        None
+    });
+    let m = named.expect("the new manifest's record is named");
+    assert_eq!(
+        m["trust"],
+        json!({"v1.0.0/kite.png": {"state": "untrusted",
+            "sources": [{"kind": "import", "ref": "kite.png"}], "sha256": KITE_HEX}}),
+        "{m}"
+    );
+    drop(open);
+    rt.block_on(hub.close_all());
+    states.close();
 }
