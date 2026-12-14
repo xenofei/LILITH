@@ -46,8 +46,9 @@
 // `focusAfter`), else the tab row. In every other case it is left where it is. The snapshot is
 // forgotten at the answer, when the asset shown changes and when the panel hides. A re-read that
 // takes away or turns off the control with the keyboard (`keepFocus`, this area's and the
-// Versions tab's) gives it on by the same order and the same conditions, decided as the re-read
-// is applied (the focus item is then the one Qt has just put it on).
+// Versions and Notes tabs') gives it on by the same order and the same conditions, decided as the
+// re-read is applied (the focus item is then the one Qt has just put it on; the tab is found
+// before, as a control made again is out of the tree by then).
 //
 // It reads `detail.summary` when the detail's `updated()` comes, and nothing else: no timer and no
 // subscription of its own.
@@ -268,13 +269,25 @@ Column {
         const f = w ? w.activeFocusItem : null
         const held = _isControl(f) ? f : null
         const ring = !!held && held.visualFocus === true
+        // Its tab, found before the re-read: a control the re-read makes again is out of the tree.
+        const owner = held ? _focusOwner(held) : null
         change()
         if (held && !_usable(held) && _mayGive())
-            _giveTo(held, ring)
+            _giveTo(held, ring, owner)
     }
 
-    // The keyboard to `last` when it is shown and on, else the next control that is on.
-    function _giveTo(last, ring) {
+    // The nearest item above `item` with a `focusAfter`, or null.
+    function _focusOwner(item) {
+        for (let p = item.parent; p; p = p.parent) {
+            if (typeof p.focusAfter === "function")
+                return p
+        }
+        return null
+    }
+
+    // The keyboard to `last` when it is shown and on, else the next control that is on (`owner`:
+    // the tab with `focusAfter` that held `last`, when known).
+    function _giveTo(last, ring, owner) {
         const reason = ring ? Qt.TabFocusReason : Qt.OtherFocusReason
         if (_usable(last)) {
             last.forceActiveFocus(reason)
@@ -289,13 +302,9 @@ Column {
                 return
             }
         }
-        for (let p = last.parent; p; p = p.parent) {
-            if (typeof p.focusAfter === "function") {
-                if (p.focusAfter(last))
-                    return
-                break
-            }
-        }
+        const p = owner || _focusOwner(last)
+        if (p && p.focusAfter(last))
+            return
         panel.focusTabs()
     }
 

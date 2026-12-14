@@ -146,7 +146,9 @@
 // shown and the core is connected; the editor stays busy until the answer: a success closes it (the
 // pin comes with the re-read `notes_changed` causes), an error keeps it open with its reason in one
 // line (`note.limit`, `params.invalid`, `caller.not_allowed` in words of their own, any other the
-// words the panel shows for a failed call). Saved, cancelled (Esc) or ended, the view is
+// words the panel shows for a failed call); an error that comes after the editor has gone (its
+// picture changed while the save was out) says "The note wasn't saved: " and the core's message on
+// the line. Esc does nothing while the save is out. Saved, cancelled (Esc) or ended, the view is
 // interactive again; saved or cancelled, the picture takes the keyboard. When the picture under it
 // changes (another asset, take, side or view, the workspace, the picture no longer ready, the panel
 // hidden), placing and typing end, and when text had been typed (and no save is out) the line
@@ -735,15 +737,19 @@ ScopeKeys {
         editor.busy = true
         editor.error = ""
         const failed = e => {
-            if (root.noteEditor !== editor)
+            const message = Core.shownText(String(e && (e.message || e.code) ? (e.message || e.code) : "The core didn't answer."), 200)
+            // The editor went while the save was out (its picture changed): the line says so.
+            if (root.noteEditor !== editor) {
+                root._say("The note wasn't saved: " + message)
                 return
+            }
             root._noteSaving = false
             editor.busy = false
             const code = e ? e.code : ""
             editor.error = code === "note.limit" ? "This asset already has 500 notes. Delete one to add another."
                          : code === "params.invalid" ? "This picture can't take a note any more."
                          : code === "caller.not_allowed" ? "LILITH didn't allow this."
-                         : Core.shownText(String(e && (e.message || e.code) ? (e.message || e.code) : "The core didn't answer."), 200)
+                         : message
         }
         CoreCall.call(core, "note.add", args, {
             owner: root,

@@ -524,7 +524,8 @@ TestCase {
             compare(panel.detail.assetRef, ref("img_dock"))
         }
         compare(markArgs(core).length, 0)
-        // The note keys stay unhandled here (Task 24); Space is quick look (Task 22, tst_review_loupe).
+        // A in the Grid adds no note and sends nothing: only the Loupe and Compare take one (Task 24,
+        // tst_notes); Space is quick look (Task 22, tst_review_loupe).
         keyClick(Qt.Key_A)
         compare(core.calls.filter(c => c.name !== "asset.get" && c.name !== "app/thumbs.request").length, 0)
     }

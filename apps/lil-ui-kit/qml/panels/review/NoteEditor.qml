@@ -5,7 +5,8 @@
 // saved, cancelled, or its picture changes.
 //
 // Placing (`phase` "placing", the cross cursor): a click places a point; a drag longer than the
-// platform's drag threshold places a rectangle (any direction; `x`, `y` its top-left corner);
+// platform's drag threshold places a rectangle (any direction; `x`, `y` its top-left corner; one
+// released back within the threshold of its press is a point);
 // both clamped into the picture, every number 0 to 1 with `x + w` and `y + h` at most 1 (rounded
 // to a millionth, which keeps the sums exact). Return or Enter with nothing placed is a note on
 // the whole picture (`region` null), the keyboard's way. Esc cancels. Once placed, the place is
@@ -16,7 +17,8 @@
 // Esc cancels, asking nothing. The counter is the text's length as the core counts it (code
 // points of the trimmed text, NoteWords.length) against 2,000; an empty text or one over 2,000
 // can't be saved (Enter does nothing; over, the counter is in the error colour). While `busy` (the
-// call is out) nothing is saved again; `error` is a failed call's reason, in one line. No key
+// call is out) nothing is saved again and Esc does nothing (the editor stays until the answer);
+// `error` is a failed call's reason, in one line. No key
 // leaves the editor while it is open: the field keeps its own keys (ScopeKeys ignores keys while
 // an editable text has the keyboard), and what it doesn't take stops here, so no panel, culling
 // or note key fires while a note is placed or typed.
@@ -110,8 +112,10 @@ FocusScope {
     }
 
     Keys.onPressed: event => {
-        if (event.key === Qt.Key_Escape)
-            cancelled()
+        if (event.key === Qt.Key_Escape) {
+            if (!busy)
+                cancelled()
+        }
         else if (phase === "placing" && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter))
             place(null)
         event.accepted = true
@@ -141,8 +145,11 @@ FocusScope {
             if (dragging)
                 editor._drag = editor.rectOf(from.x, from.y, mouse.x, mouse.y)
         }
+        // Released within the drag threshold of the press (a click, or a drag brought back): a
+        // point.
         onReleased: mouse => {
-            editor.place(dragging ? editor.rectOf(from.x, from.y, mouse.x, mouse.y) : editor.pointAt(mouse.x, mouse.y))
+            const far = Math.hypot(mouse.x - from.x, mouse.y - from.y) > Qt.styleHints.startDragDistance
+            editor.place(dragging && far ? editor.rectOf(from.x, from.y, mouse.x, mouse.y) : editor.pointAt(mouse.x, mouse.y))
         }
         onCanceled: {
             dragging = false
@@ -254,7 +261,8 @@ FocusScope {
                             editor.save()
                         } else if (event.key === Qt.Key_Escape) {
                             event.accepted = true
-                            editor.cancelled()
+                            if (!editor.busy)
+                                editor.cancelled()
                         }
                     }
                 }

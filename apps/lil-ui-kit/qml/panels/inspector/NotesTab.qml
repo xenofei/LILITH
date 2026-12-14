@@ -20,14 +20,16 @@
 // `note.update {id, text}`, Shift+Enter starts a new line, Esc leaves it, the counter counts code
 // points of the trimmed text against 2,000 and an empty or longer text isn't saved); "Delete",
 // which first asks in the row, "Delete this note?" with Delete and Keep (Keep has the keyboard
-// first), and then sends `note.remove {id}`; "Show on the picture" (Review shows the note:
-// `shell.openPanelOn("review", "showNote", {ref, id}, true)`). Then "Copy open notes as
+// first; Esc keeps too), and then sends `note.remove {id}`; "Show on the picture" (Review shows
+// the note: `shell.openPanelOn("review", "showNote", {ref, id}, true)`). Then "Copy open notes as
 // instructions", off while the asset has no open note that counts: it copies
 // `detail.openNotesText()` and says "Copied N notes." (N the notes the text holds; "1 note").
 // Every write goes through the actions area's one helper (`panel.actions.run`), so it is off with
 // the panel's reason while the panel can't write or another action is out; its errors are said on
 // the actions line: `note.unknown` "That note is gone.", `caller.not_allowed` "LILITH didn't allow
 // this.", `note.limit` "This asset already has 500 notes. Delete one to add another.".
+// A re-read (an agent adds a note, say) makes the rows and the filter's tabs again: an edit goes on
+// with the text as typed (`editDraft`), and the keyboard goes back to where it was (`focusAfter`).
 //
 // `showNote(id, focus)` (InspectorPanel.showNote): the row is made current, the filter moving to
 // All when the note isn't in the list shown, and scrolled into view; with `focus` the list takes
@@ -65,6 +67,10 @@ Flickable {
     // The row whose text is being edited, and the row that asks before a delete ("" for none).
     property string editingId
     property string confirmingId
+    // The text being edited, as typed: a re-read makes the rows again, and the field made again
+    // starts from it. The stored text when editing starts; "" when it ends.
+    property string editDraft
+    onEditingIdChanged: editDraft = editingId !== "" && _current && _current.id === editingId ? _current.text : ""
 
     readonly property alias list: list
     readonly property alias filterTabs: filterTabs
@@ -174,13 +180,15 @@ Flickable {
         return NoteWords.author(n.by_kind, panel.shownText)
     }
 
-    // Round and take of run `runId`'s file `file` in the takes list, or null.
+    // Round and take of run `runId`'s file `file` in the takes list, or null. The file's name
+    // matches in any case, as Review's showNote finds the take.
     function takeOf(runId, file) {
         const t = panel.detail.takes
         const n = t ? t.rowCount() : 0
         for (let i = 0; i < n; ++i) {
             const ix = t.index(i, 0)
-            if (String(t.data(ix, TakeRoles.role("run_id"))) === runId && String(t.data(ix, TakeRoles.role("file"))) === file)
+            if (String(t.data(ix, TakeRoles.role("run_id"))) === runId
+                    && String(t.data(ix, TakeRoles.role("file")) || "").toLowerCase() === String(file).toLowerCase())
                 return {round: Number(t.data(ix, TakeRoles.role("round"))), take: Number(t.data(ix, TakeRoles.role("take")))}
         }
         return null
@@ -286,6 +294,47 @@ Flickable {
         _run("note.remove", {id: id}, "Note " + numberOf(n) + " deleted.")
     }
 
+    // ---- the keyboard after a re-read -----------------------------------------------------------
+
+    // A re-read makes the rows again, and new counts make the filter's tabs again, so the control
+    // with the keyboard can go. `focusAfter(item)` (InspectorActions' keepFocus) gives the keyboard
+    // back to where it was: the row's edit field made again (the cursor at the end), Keep or Delete
+    // of the row's question made again, the filter's current tab, else the list. False when none
+    // takes it. `_filterHeld`: the filter tab that had the keyboard as the re-read came, or null.
+    property Item _filterHeld: null
+
+    function _inside(item, ancestor) {
+        for (let p = item; p; p = p.parent) {
+            if (p === ancestor)
+                return true
+        }
+        return false
+    }
+
+    function focusAfter(item) {
+        const usable = b => !!b && b.visible && b.enabled
+        const give = (b, reason) => {
+            b.forceActiveFocus(reason === undefined ? Qt.TabFocusReason : reason)
+            return true
+        }
+        const name = item ? item.objectName : ""
+        const row = list.currentItem
+        if (row && name === "noteEditField" && usable(row.editField)) {
+            row.editField.cursorPosition = row.editField.length
+            return give(row.editField, Qt.OtherFocusReason)
+        }
+        if (row && name === "noteKeep" && usable(row.questionKeep))
+            return give(row.questionKeep)
+        if (row && name === "noteConfirmDelete" && usable(row.questionDelete))
+            return give(row.questionDelete)
+        if (item && item === _filterHeld) {
+            const t = filterTabs.itemAt(filters.indexOf(filter))
+            if (usable(t))
+                return give(t)
+        }
+        return list.visible && list.count > 0 ? give(list) : false
+    }
+
     function showOnPicture() {
         if (_current && panel.shell && !panel.detail.gone)
             panel.shell.openPanelOn("review", "showNote", {ref: panel.keyOf(panel.assetRef), id: _current.id}, true)
@@ -312,6 +361,10 @@ Flickable {
     Connections {
         target: tab.panel.detail
         function onUpdated() {
+            // A filter tab with the keyboard is made again when the counts change (focusAfter).
+            const w = tab.Window.window
+            const f = w ? w.activeFocusItem : null
+            tab._filterHeld = f && tab._inside(f, tab.filterTabs) ? f : null
             if (tab.panel.actions)
                 tab.panel.actions.keepFocus(tab.refresh)
             else
@@ -446,6 +499,10 @@ Flickable {
                 readonly property string placeText: tab.placeOf(note)
                 readonly property bool editing: tab.editingId !== "" && tab.editingId === note.id
                 readonly property bool confirming: tab.confirmingId !== "" && tab.confirmingId === note.id
+                // The edit field and the question's buttons while shown, else null (focusAfter).
+                readonly property Item editField: editLoader.item ? editLoader.item.field : null
+                readonly property Item questionKeep: askLoader.item ? askLoader.item.keepButton : null
+                readonly property Item questionDelete: askLoader.item ? askLoader.item.confirmButton : null
 
                 objectName: "noteRow_" + note.id
                 width: list.width
@@ -500,17 +557,18 @@ Flickable {
                     }
 
                     Loader {
+                        id: editLoader
                         active: row.editing
                         visible: active
                         width: rowColumn.width
                         sourceComponent: Column {
+                            readonly property alias field: editField
                             spacing: Theme.spacing / 4
 
                             QQC.TextArea {
                                 id: editField
                                 objectName: "noteEditField"
                                 width: rowColumn.width
-                                text: row.note.text
                                 activeFocusOnTab: true
                                 readOnly: tab.panel.actions && tab.panel.actions.busy
                                 textFormat: TextEdit.PlainText
@@ -528,9 +586,16 @@ Flickable {
                                     border.color: editField.activeFocus ? Theme.focus : Theme.textMuted
                                     border.width: editField.activeFocus ? Theme.focusWidth : 1
                                 }
+                                // The draft (above), so a field made again by a re-read goes on
+                                // with what was typed.
                                 Component.onCompleted: {
+                                    text = tab.editDraft
                                     cursorPosition = length
                                     forceActiveFocus(Qt.OtherFocusReason)
+                                }
+                                onTextChanged: {
+                                    if (tab.editingId === row.note.id)
+                                        tab.editDraft = text
                                 }
                                 Keys.onPressed: event => {
                                     if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
@@ -579,13 +644,20 @@ Flickable {
                         elide: Text.ElideMiddle
                     }
 
-                    // Asked in the row before a delete.
+                    // Asked in the row before a delete. Esc keeps the note, as Keep does.
                     Loader {
+                        id: askLoader
                         active: row.confirming
                         visible: active
                         width: rowColumn.width
                         sourceComponent: Flow {
+                            readonly property alias keepButton: keepButton
+                            readonly property alias confirmButton: confirmButton
                             spacing: Theme.spacing / 2
+                            Keys.onEscapePressed: event => {
+                                event.accepted = true
+                                tab.keep()
+                            }
 
                             Text {
                                 height: keepButton.height
@@ -599,6 +671,7 @@ Flickable {
                             }
 
                             LButton {
+                                id: confirmButton
                                 objectName: "noteConfirmDelete"
                                 text: "Delete"
                                 requiresCore: true

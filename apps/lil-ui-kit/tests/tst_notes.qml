@@ -626,6 +626,108 @@ TestCase {
         compare(callsOf(core, "note.add").length, 0, "nothing sent in another workspace")
     }
 
+    function test_esc_while_a_save_is_out_does_nothing() { // spec: APP-165
+        const core = makeCore()
+        const panel = makeReview(core)
+        const zoom = loupeOn(core, panel, "img_dock", withTakes("img_dock"))
+        tryVerify(() => zoom.activeFocus, 2000)
+        const editor = startNote(panel)
+        keyClick(Qt.Key_Return)
+        keyClicks("Keep this")
+        keyClick(Qt.Key_Return)
+        const add = nextCall(core, "note.add")
+        verify(editor.busy)
+        keyClick(Qt.Key_Escape)
+        verify(panel.noteEditor === editor, "the editor stays while the save is out")
+        verify(editor.busy)
+        verify(!zoom.interactive)
+        answer(core, add, Shapes.tool({id: "n_00000001", open_notes: 1}))
+        tryVerify(() => !panel.noteEditor, 2000, "the answer closes it")
+        verify(zoom.interactive)
+    }
+
+    function test_a_save_that_fails_after_the_picture_changed_says_so() { // spec: APP-165
+        const core = makeCore()
+        const panel = makeReview(core)
+        const zoom = loupeOn(core, panel, "img_dock", withTakes("img_dock"))
+        tryVerify(() => zoom.activeFocus, 2000)
+        startNote(panel)
+        keyClick(Qt.Key_Return)
+        keyClicks("Sky")
+        keyClick(Qt.Key_Return)
+        const add = nextCall(core, "note.add")
+        panel.grid.move(1)
+        tryVerify(() => !panel.noteEditor, 2000, "another take ends it")
+        compare(panel.message.text, "", "nothing said while the save may still succeed")
+        answer(core, add, noteError("note.limit", "This asset has 500 notes, the most it can have.", {limit: 500}))
+        tryCompare(panel.message, "text", "The note wasn't saved: This asset has 500 notes, the most it can have.")
+    }
+
+    function test_a_drag_back_to_its_press_is_a_point() { // spec: APP-165, P4c-R8
+        const core = makeCore()
+        const panel = makeReview(core)
+        const zoom = loupeOn(core, panel, "img_dock", withTakes("img_dock"))
+        tryVerify(() => zoom.activeFocus, 2000)
+        const editor = startNote(panel)
+        const w = editor.width, h = editor.height
+        const far = Qt.styleHints.startDragDistance * 4
+        mousePress(editor, w / 2, h / 2)
+        for (let i = 1; i <= 4; ++i)
+            mouseMove(editor, w / 2 + far * i / 4, h / 2 + far * i / 4, 10, Qt.LeftButton)
+        for (let i = 3; i >= 0; --i)
+            mouseMove(editor, w / 2 + far * i / 4, h / 2 + far * i / 4, 10, Qt.LeftButton)
+        mouseRelease(editor, w / 2, h / 2)
+        compare(editor.region.kind, "point", "not a rectangle of no size: " + JSON.stringify(editor.region))
+        near(editor.region.x, 0.5, "x")
+        near(editor.region.y, 0.5, "y")
+    }
+
+    function test_a_on_compare_side_b() { // spec: APP-165, P4c-R8
+        // Takes: side B's take.
+        const core = makeCore()
+        const panel = makeReview(core)
+        showAsset(core, panel, "img_dock", withTakes("img_dock"))
+        panel.showView({ref: ref("img_dock"), view: "compare"}, true)
+        tryVerify(() => !!panel.compare)
+        const cmp = panel.compare
+        tryVerify(() => {
+            answerThumbs(core)
+            return cmp.zoomA.pictureState === "ready" && cmp.zoomB.pictureState === "ready"
+        }, 5000)
+        cmp.zoomB.forceActiveFocus(Qt.TabFocusReason)
+        tryCompare(cmp, "activeSide", "b")
+        tryVerify(() => {
+            answerThumbs(core)
+            return cmp.zoomB.pictureState === "ready" && cmp.zoomB.activeFocus
+        }, 3000)
+        const e = startNote(panel)
+        compare(e.parent, overlayOf(cmp.zoomB), "on side B's picture")
+        clickAt(e, 0.5, 0.5)
+        keyClicks("On B")
+        keyClick(Qt.Key_Return)
+        compare(nextCall(core, "note.add").args.target, {run_id: r2, file: "t2.png"}, "side B's take")
+
+        // Versions: side B's version.
+        const core2 = makeCore()
+        const panel2 = makeReview(core2)
+        showAsset(core2, panel2, "img_dock", twoVersions("img_dock"))
+        panel2.compareVersions({ref: ref("img_dock"), versions: ["1.1.0", "1.0.0"]}, true)
+        tryVerify(() => !!panel2.compare)
+        const cmp2 = panel2.compare
+        tryVerify(() => {
+            answerThumbs(core2)
+            return cmp2.zoomA.pictureState === "ready" && cmp2.zoomB.pictureState === "ready"
+        }, 5000)
+        cmp2.zoomB.forceActiveFocus(Qt.TabFocusReason)
+        tryCompare(cmp2, "activeSide", "b")
+        const e2 = startNote(panel2)
+        compare(e2.parent, overlayOf(cmp2.zoomB))
+        keyClick(Qt.Key_Return)
+        keyClicks("Older")
+        keyClick(Qt.Key_Return)
+        compare(nextCall(core2, "note.add").args.target, {version: "1.0.0"}, "side B's version")
+    }
+
     // ---- the pins -----------------------------------------------------------------------------
 
     function test_pins_follow_zoom_and_pan() { // spec: APP-165, P4c-R9
@@ -998,6 +1100,105 @@ TestCase {
         tab.stateButton.forceActiveFocus(Qt.TabFocusReason)
         keyClick(Qt.Key_Space)
         compare(nextCall(core, "note.update").args.state, "open")
+    }
+
+    function test_an_edit_survives_a_re_read() { // spec: APP-165, APP-156
+        const core = makeCore()
+        const insp = makeInspector(core)
+        const darken = note(10, {version: "1.1.0"}, {text: "Darken"})
+        inspect(core, insp, "img_dock", twoVersions("img_dock", [darken]))
+        const tab = notesTab(insp)
+        tryCompare(tab.list, "count", 1)
+        tab.editButton.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => !!find(rowAt(tab, 0), "noteEditField") && find(rowAt(tab, 0), "noteEditField").activeFocus, 2000)
+        keyClicks(" the sky")
+        const before = find(rowAt(tab, 0), "noteEditField")
+        // An agent's note comes meanwhile: the rows are made again.
+        notesChanged(core, insp, "img_dock", twoVersions("img_dock", [darken, note(11, {version: "1.1.0"}, {by: {kind: "claude_code"}})]))
+        tryCompare(tab.list, "count", 2)
+        compare(tab.editingId, "n_0000000a")
+        const field = find(rowAt(tab, 0), "noteEditField")
+        verify(field !== before, "the field is made again")
+        compare(field.text, "Darken the sky", "the typed text stays")
+        tryVerify(() => field.activeFocus, 2000, "the field keeps the keyboard")
+        keyClicks("!")
+        compare(field.text, "Darken the sky!", "typing goes on at the end")
+        keyClick(Qt.Key_Return)
+        compare(nextCall(core, "note.update").args.text, "Darken the sky!")
+    }
+
+    function test_the_delete_question_survives_a_re_read() { // spec: APP-165, APP-156
+        const core = makeCore()
+        const insp = makeInspector(core)
+        const darken = note(10, {version: "1.1.0"}, {text: "Darken"})
+        inspect(core, insp, "img_dock", twoVersions("img_dock", [darken]))
+        const tab = notesTab(insp)
+        tryCompare(tab.list, "count", 1)
+        tab.deleteButton.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => !!find(rowAt(tab, 0), "noteKeep") && find(rowAt(tab, 0), "noteKeep").activeFocus, 2000)
+        keyClick(Qt.Key_Tab, Qt.ShiftModifier)
+        verify(find(rowAt(tab, 0), "noteConfirmDelete").activeFocus, "Delete has the keyboard")
+        // A re-read that keeps the row.
+        notesChanged(core, insp, "img_dock", twoVersions("img_dock", [darken, note(11, {version: "1.1.0"})]))
+        tryCompare(tab.list, "count", 2)
+        compare(tab.confirmingId, "n_0000000a")
+        tryVerify(() => find(rowAt(tab, 0), "noteConfirmDelete").activeFocus, 2000, "Delete still has the keyboard")
+        // Keep alike.
+        keyClick(Qt.Key_Tab)
+        verify(find(rowAt(tab, 0), "noteKeep").activeFocus)
+        notesChanged(core, insp, "img_dock", twoVersions("img_dock", [darken]))
+        tryCompare(tab.list, "count", 1)
+        tryVerify(() => find(rowAt(tab, 0), "noteKeep").activeFocus, 2000, "Keep still has the keyboard")
+        compare(callsOf(core, "note.remove").length, 0)
+    }
+
+    function test_esc_on_the_delete_question_keeps_the_note() { // spec: APP-165, APP-156
+        const core = makeCore()
+        const insp = makeInspector(core)
+        inspect(core, insp, "img_dock", twoVersions("img_dock", [note(10, {version: "1.1.0"})]))
+        const tab = notesTab(insp)
+        tryCompare(tab.list, "count", 1)
+        tab.deleteButton.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        tryVerify(() => !!find(rowAt(tab, 0), "noteKeep") && find(rowAt(tab, 0), "noteKeep").activeFocus, 2000)
+        keyClick(Qt.Key_Escape)
+        compare(tab.confirmingId, "", "the question goes")
+        tryVerify(() => tab.deleteButton.activeFocus, 2000, "the keyboard where Keep puts it")
+        // From Delete of the question too.
+        keyClick(Qt.Key_Space)
+        tryVerify(() => !!find(rowAt(tab, 0), "noteKeep") && find(rowAt(tab, 0), "noteKeep").activeFocus, 2000)
+        keyClick(Qt.Key_Tab, Qt.ShiftModifier)
+        verify(find(rowAt(tab, 0), "noteConfirmDelete").activeFocus)
+        keyClick(Qt.Key_Escape)
+        compare(tab.confirmingId, "")
+        tryVerify(() => tab.deleteButton.activeFocus, 2000)
+        wait(20)
+        compare(callsOf(core, "note.remove").length, 0, "nothing deleted")
+        compare(tab.list.count, 1)
+    }
+
+    function test_the_filter_keeps_the_keyboard_when_counts_change() { // spec: APP-165, APP-156
+        const core = makeCore()
+        const insp = makeInspector(core)
+        const darken = note(10, {version: "1.1.0"})
+        inspect(core, insp, "img_dock", twoVersions("img_dock", [darken]))
+        const tab = notesTab(insp)
+        tab.filterTabs.itemAt(0).forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Right)
+        compare(tab.filter, "resolved")
+        verify(tab.filterTabs.itemAt(1).activeFocus)
+        // New counts make the filter's tabs again.
+        notesChanged(core, insp, "img_dock", twoVersions("img_dock", [darken, note(11, {version: "1.1.0"})]))
+        tryCompare(tab.filterTabs, "titles", ["Open (2)", "Resolved (0)", "All (2)"])
+        tryVerify(() => !!tab.filterTabs.itemAt(1) && tab.filterTabs.itemAt(1).activeFocus, 2000,
+                  "the filter's current tab has the keyboard")
+        compare(tab.filter, "resolved")
+        keyClick(Qt.Key_Right)
+        compare(tab.filter, "all", "Right moves to the next filter")
+        verify(tab.filterTabs.itemAt(2).activeFocus)
+        verify(tab.visible, "the Notes tab stays shown")
     }
 
     function test_empty_lists_say_so() { // spec: APP-165
