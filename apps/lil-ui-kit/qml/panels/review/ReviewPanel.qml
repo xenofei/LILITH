@@ -76,7 +76,8 @@
 // the connection went, when the next workspace is another one, the line's reason becomes the
 // workspace's change (the count stays). A failed mark shows the core's words in the line; one
 // answered `core.unreachable` says, by its `data.reason`, that it wasn't applied or may not have
-// been. An asset ref of another workspace than
+// been, in the line of the drop the lost connection made (after a fast reconnect too). An asset
+// ref of another workspace than
 // the session's is no asset: the panel shows "select an asset" and reads nothing under it.
 // Cells change through the detail's own re-read: nothing is changed ahead of the core.
 //
@@ -1028,7 +1029,8 @@ ScopeKeys {
     // What waits (of asset `name` only, when given) is dropped, not sent; the line says how many.
     // `answered`, the BatchWords outcome of a mark answered `core.unreachable`, is in the same line:
     // one not sent counts with the dropped ones; one that may have run is its own sentence. While
-    // the connection is down, the line of the drop it made (still shown) is added to, not replaced.
+    // the drop the connection made is kept (the connection down, or its lost mark unanswered after
+    // a fast reconnect), its line (still shown) is added to, not replaced.
     function _drop(why, name, answered) {
         const keep = name ? _queue.filter(a => a.project + "/" + a.asset_id !== name) : []
         const n = _queue.length - keep.length
@@ -1036,7 +1038,7 @@ ScopeKeys {
             return
         _queue = keep
         const d = _connectionDrop
-        const prev = answered && !connected && d && message.text === d.line ? d : null
+        const prev = answered && d && message.text === d.line ? d : null
         const unsent = n + (prev ? prev.n : 0) + (answered && answered.kind === "unsent" ? 1 : 0)
         const maybe = (prev ? prev.maybe : 0) + (answered && answered.kind === "unknown" ? 1 : 0)
         const maybeWhy = answered && answered.kind === "unknown" ? answered.why : prev ? prev.maybeWhy : ""
@@ -1044,22 +1046,29 @@ ScopeKeys {
         const line = BatchWords.join([BatchWords.notDone(unsent, _edits, "applied", reason),
                                       BatchWords.mayNot(maybe, _edits, "applied", maybeWhy)])
         _say(line)
-        _connectionDrop = reason === BatchWords.reason("not_connected")
+        // Kept while the connection is down; once it is back, `ready` has been seen already.
+        _connectionDrop = reason === BatchWords.reason("not_connected") && !connected
             ? {n: unsent, maybe: maybe, maybeWhy: maybeWhy, why: reason, workspace: _queueWorkspace, line: line} : null
         _checkSettled()
     }
 
     // Marks dropped because the connection went: when the workspace is now another one, the line
-    // (if it still says that) says why in those words; the count stays.
+    // (if it still says that) says why in those words; the count stays. While the mark lost with
+    // the connection is unanswered, the drop is kept, so its answer still adds to that line.
     function _connectionDropSeen() {
         const d = _connectionDrop
         const now = _workspaceId()
         if (!d || now === "")
             return
-        if (now !== d.workspace && message.text === d.line)
-            _say(BatchWords.join([BatchWords.notDone(d.n, _edits, "applied", BatchWords.reason("workspace_changed")),
-                                  BatchWords.mayNot(d.maybe, _edits, "applied", d.maybeWhy)]))
-        _connectionDrop = null
+        let kept = d
+        if (now !== d.workspace && message.text === d.line) {
+            const why = BatchWords.reason("workspace_changed")
+            const line = BatchWords.join([BatchWords.notDone(d.n, _edits, "applied", why),
+                                          BatchWords.mayNot(d.maybe, _edits, "applied", d.maybeWhy)])
+            _say(line)
+            kept = {n: d.n, maybe: d.maybe, maybeWhy: d.maybeWhy, why: why, workspace: now, line: line}
+        }
+        _connectionDrop = _out ? kept : null
     }
 
     // A landed mark's read came before its answer: the panel reads the asset again itself.

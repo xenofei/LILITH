@@ -617,7 +617,14 @@ TestCase {
                 {tag: "closed", kind: "closed", first: false,
                  line: "2 edits weren't applied: " + NC + " 1 edit may not have been applied: " + CL},
                 {tag: "closed, after the connection went", kind: "closed", first: true,
-                 line: "2 edits weren't applied: " + NC + " 1 edit may not have been applied: " + CL}]
+                 line: "2 edits weren't applied: " + NC + " 1 edit may not have been applied: " + CL},
+                // RR-L1: a fast reconnect's `ready` comes before the answer.
+                {tag: "closed, after a reconnect to the same workspace", kind: "closed", first: true,
+                 ready: {connection: "ready"},
+                 line: "2 edits weren't applied: " + NC + " 1 edit may not have been applied: " + CL},
+                {tag: "closed, after a reconnect to another workspace", kind: "closed", first: true,
+                 ready: {connection: "ready", workspace: {id: "ws2", path: "D:/art/quay"}},
+                 line: "2 edits weren't applied: the workspace changed, so nothing was sent. 1 edit may not have been applied: " + CL}]
     }
 
     function test_an_unreachable_mark_and_the_dropped_queue_are_one_line(data) { // spec: APP-143, APP-028
@@ -631,6 +638,8 @@ TestCase {
         compare(markArgs(core).length, 1, "one out, two waiting")
         if (data.first)
             core.applyState({connection: "connecting"})
+        if (data.ready)
+            core.applyState(data.ready)
         core.respond(open(core, "asset.mark")[0].id, {status: "error", error: Shapes.unreachable(data.kind)})
         compare(panel.message.text, data.line)
         compare(markArgs(core).length, 1, "nothing more is sent")
