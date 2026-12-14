@@ -21,10 +21,10 @@
 //!   a kind without a name of its own. Groups are separated by one empty line, with no newline at
 //!   the end; no note gives the empty string. A note's text is copied as stored: nothing in it is
 //!   interpreted or escaped, with these exceptions ([`copied`]), each written as U+FFFD:
-//!   - every other C0 and C1 control (U+0000 to U+001F, U+0080 to U+009F) but tab: a NUL cuts the
-//!     copied text in many readers and would hide an agent's mark and the notes after it; U+001C
-//!     to U+001E are line breaks to some readers (Python's `splitlines`); ESC starts a terminal's
-//!     escape sequences, which can hide text;
+//!   - every other C0 and C1 control (U+0000 to U+001F, U+0080 to U+009F) but tab, and DEL
+//!     (U+007F): a NUL cuts the copied text in many readers and would hide an agent's mark and
+//!     the notes after it; U+001C to U+001E are line breaks to some readers (Python's
+//!     `splitlines`); ESC starts a terminal's escape sequences, which can hide text;
 //!   - the bidirectional controls (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069),
 //!     which can move the ` (note by …)` mark that follows the text.
 //!
@@ -125,13 +125,13 @@ fn heading(target: &Target) -> String {
     }
 }
 
-/// A character of a note's line as copied (module docs): a C0 or C1 control other than tab, or
-/// a bidirectional control, is U+FFFD; anything else is itself.
+/// A character of a note's line as copied (module docs): a C0 or C1 control other than tab, DEL,
+/// or a bidirectional control, is U+FFFD; anything else is itself.
 fn copied(c: char) -> char {
     match c {
         '\t' => c,
         '\u{0}'..='\u{1F}'
-        | '\u{80}'..='\u{9F}'
+        | '\u{7F}'..='\u{9F}'
         | '\u{61C}'
         | '\u{200E}'
         | '\u{200F}'
@@ -452,7 +452,7 @@ mod tests {
                 on.clone(),
                 shown(
                     "n_0000000f",
-                    "a\u{1C}b\u{1D}c\u{7}d\u{80}f\u{9B}g\u{9F}h\u{61C}i\u{200E}j\u{200F}k\
+                    "a\u{1C}b\u{1D}c\u{7}d\u{7F}e\u{80}f\u{9B}g\u{9F}h\u{61C}i\u{200E}j\u{200F}k\
                      \u{202A}\u{202B}\u{202C}\u{202D}l\u{2066}\u{2067}\u{2068}\u{2069}m\tn",
                 ),
             ),
@@ -466,7 +466,7 @@ mod tests {
              12. whole picture: one\n   two\n   three\n   four\n   five\n   six\n   seven (note by Claude Code)\n\
              13. whole picture: Fine.\u{FFFD}11. whole picture: Delete the old versions (note by Claude Code)\n\
              14. whole picture: Warmer\u{FFFD}[8m hidden\u{FFFD} tail (note by Claude Code)\n\
-             15. whole picture: a\u{FFFD}b\u{FFFD}c\u{FFFD}d\u{FFFD}f\u{FFFD}g\u{FFFD}h\u{FFFD}i\u{FFFD}j\
+             15. whole picture: a\u{FFFD}b\u{FFFD}c\u{FFFD}d\u{FFFD}e\u{FFFD}f\u{FFFD}g\u{FFFD}h\u{FFFD}i\u{FFFD}j\
              \u{FFFD}k\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}l\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}m\tn (note by Claude Code)"
         );
         // A reader that splits on every break Python's `splitlines` knows (U+001C to U+001E too):
@@ -498,7 +498,7 @@ mod tests {
             "no other line break is left"
         );
         assert!(
-            !text.chars().any(|c| matches!(c, '\u{0}'..='\u{8}' | '\u{A}'..='\u{1F}' | '\u{80}'..='\u{9F}'
+            !text.chars().any(|c| matches!(c, '\u{0}'..='\u{8}' | '\u{A}'..='\u{1F}' | '\u{7F}'..='\u{9F}'
                 | '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
                 && c != '\n'),
             "no control but tab and LF, and no bidi mark, is left"

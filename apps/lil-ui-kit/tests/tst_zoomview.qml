@@ -866,6 +866,18 @@ TestCase {
         tryVerify(() => openRequests(core).some(c => c.args.items[0].path === p2), 5000, "asked again")
         compare(answer(core, p2, 1024, png.r1024), 1)
         tryCompare(healed, "pictureState", "ready", 5000)
+
+        // Asked again, an ask that never answers ends in the client's time-out: No preview, not
+        // pending for good.
+        Thumbs.fallbackMs = 300
+        const p3 = "projects/p/z.png"
+        const silent = createTemporaryObject(viewComponent, win.contentItem, {path: p3})
+        tryVerify(() => openRequests(core).some(c => c.args.items[0].path === p3))
+        compare(answer(core, p3, 1024, gone), 1)
+        tryVerify(() => openRequests(core).some(c => c.args.items[0].path === p3), 5000, "asked again")
+        compare(silent.pictureState, "pending")
+        tryCompare(silent, "pictureState", "icon", 3000)
+        verify(findChild(silent, "zoomNoPreviewText").visible)
     }
 
     // ---- the keys --------------------------------------------------------------------------------

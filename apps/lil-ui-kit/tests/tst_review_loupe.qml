@@ -593,6 +593,10 @@ TestCase {
         keyClick(Qt.Key_Right)
         tryCompare(zoom, "path", takePath("img_dock", r2, "t2.png"))
         waitPicture(core, panel)
+        // Full is the original the answer names (1024 x 683), not a size guessed from the render:
+        // at box 1024 the render's long side is the box, so only the named original says so.
+        verify(Math.abs(zoom.pictureRect.width / zoom.zoom * zoom.zoomAtFull - 1024 / dpr) < 1e-6,
+               "full is the named original's: " + zoom.pictureRect.width / zoom.zoom * zoom.zoomAtFull)
         keyClick(Qt.Key_Right)
         tryCompare(zoom, "path", takePath("img_dock", r2, "t3.png"))
         waitPicture(core, panel)
