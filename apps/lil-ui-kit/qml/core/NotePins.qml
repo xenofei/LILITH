@@ -23,9 +23,12 @@
 // line, who wrote it, as plain text. A press on a pin is the pin's: the view doesn't pan, and a
 // drag moves nothing. The pins are no tab stops and are hidden from the accessibility tree:
 // everything they do is done from the Inspector's Notes list.
+// The pins are kept by note id (NoteRows): new notes leave the pins of the notes that didn't
+// change as they are, and only a changed note's pin is drawn again.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
+import "NoteRows.js" as NoteRows
 import "NoteWords.js" as NoteWords
 
 Repeater {
@@ -41,12 +44,20 @@ Repeater {
     // The circle's size on screen: room for two digits.
     readonly property real pinSize: Theme.spacing * 3 - Theme.focusWidth
 
-    model: shown ? Array.from(notes || []).filter(n => !!n && !!n.region && typeof n.region === "object") : []
+    // The notes with a pin, while shown.
+    readonly property var _pinned: shown ? Array.from(notes || []).filter(n => !!n && !!n.region && typeof n.region === "object") : []
+    on_PinnedChanged: NoteRows.sync(pinModel, _pinned)
+    Component.onCompleted: NoteRows.sync(pinModel, _pinned)
+
+    model: ListModel {
+        id: pinModel
+    }
 
     delegate: Item {
         id: pin
 
-        required property var modelData
+        required property string json
+        readonly property var modelData: JSON.parse(json)
 
         readonly property var region: modelData.region
         readonly property bool isRect: region.kind === "rect"
