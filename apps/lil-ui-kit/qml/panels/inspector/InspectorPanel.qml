@@ -72,7 +72,9 @@
 // The line is brought up to date when the dropped batch's last call settles. That line isn't under
 // the generation rule (a workspace change clears the selection, and the user must still be told):
 // it stays until the next edit. N's reason becomes the workspace's change when the workspace that
-// comes next isn't the dropped batches' own (a real switch goes through "connecting" first), and a dropped batch's answers that come after it leave the next edit's line alone. A
+// comes next isn't the dropped batches' own (a real switch goes through "connecting" first); once
+// the connection is ready again in their own, the reason stays through a later switch. A dropped
+// batch's answers that come after it leave the next edit's line alone. A
 // dropped batch's answers merge nothing into another workspace's records, and its failures show no
 // line of their own.
 //
@@ -256,6 +258,9 @@ FocusScope {
     // Rises with each edit: a dropped batch counts toward the line only while it is unchanged.
     property int _unsentRound: 0
     property bool _unsentShown: false
+    // The line's changes were dropped on a lost connection and no `ready` has come since: a later
+    // workspace change says it changed. Once the connection is ready, the line keeps its reason.
+    property bool _unsentLost: false
     // A shared pass was skipped while the panel was hidden.
     property bool _passOwed: false
     // Each view, made once it is first needed.
@@ -788,6 +793,7 @@ FocusScope {
             _unsentWhy = why
             _unsentWorkspace = where
             _unsentShown = true
+            _unsentLost = true
             editError = _unsentText()
         }
         for (const job of ended)
@@ -801,6 +807,9 @@ FocusScope {
             if (root.core.connection !== "ready") {
                 root._session += 1
                 root._drop(job => job.session !== root._session, BatchWords.reason("not_connected"))
+            } else {
+                // Ready again (in another workspace, its change has relabelled the line first).
+                root._unsentLost = false
             }
         }
         function onWorkspaceChanged() {
@@ -809,7 +818,7 @@ FocusScope {
             const changed = BatchWords.reason("workspace_changed")
             root._drop(job => job.workspace !== id, changed)
             // Dropped as a lost connection on the way to another workspace: it changed.
-            if (root._unsentShown && id !== root._unsentWorkspace && root._unsentWhy !== changed) {
+            if (root._unsentLost && root._unsentShown && id !== root._unsentWorkspace && root._unsentWhy !== changed) {
                 root._unsentWhy = changed
                 root.editError = root._unsentText()
             }

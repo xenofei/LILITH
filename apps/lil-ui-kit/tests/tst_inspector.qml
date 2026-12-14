@@ -971,6 +971,29 @@ TestCase {
         compare(panel.editError, "12 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes may not have been applied: the connection closed while it was under way; it may have run.")
     }
 
+    // L-3: an outage, a reconnect to the same workspace, then a later switch with no edit between:
+    // the line keeps the reason it was written with.
+    function test_a_switch_after_a_reconnect_keeps_the_outages_reason() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        const said = "12 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes may not have been applied: the connection closed while it was under way; it may have run."
+        select(panel, rowsOf("img_a", 20))
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 20, 2000)
+        find(panel.severalView, "ratingStars").rate(4)
+        const out = open(core, "asset.mark")
+        core.applyState({connection: "reconnecting"})
+        compare(panel.editError, said)
+        core.applyState({connection: "ready", workspace: {id: "0123456789abcdef", path: "D:/art/harbor"}})
+        for (const c of out)
+            answer(core, c, ({status: "error", error: Shapes.unreachable("closed")}))
+        compare(panel.editError, said)
+        // Later, a real switch to another workspace.
+        core.applyState({connection: "connecting"})
+        core.applyState({connection: "ready", workspace: {id: "fedcba9876543210", path: "D:/art/other"}})
+        compare(panel.editError, said, "the outage's reason stays")
+    }
+
     // The not-sent line stays over an Inbox item and shows there (audit R25).
     function test_inbox_view_shows_the_not_sent_line() { // spec: APP-145
         const core = makeCore()
