@@ -600,6 +600,7 @@ Item {
             _fullH = rh * k
         }
         _lastShape = rw / rh
+        _healed = ""
         _front = image
         if (old)
             old.source = ""
@@ -628,7 +629,8 @@ Item {
         return rw >= rh ? Math.abs(rw * oh / ow - rh) <= 1 : Math.abs(rh * ow / oh - rw) <= 1
     }
 
-    // The path whose ready PNG failed to load and was forgotten once (as ThumbImage's).
+    // The path whose ready PNG failed to load and was forgotten once (as ThumbImage's); cleared
+    // when the path changes or a picture shows, so a later loss is asked again once more.
     property string _healed
 
     // A ready PNG that can't be read (the cache's clean-up removed it): the first failure of a path
@@ -651,6 +653,7 @@ Item {
     // (whether or not a picture has come yet: a slow first render is when each ask costs most).
     onPathChanged: {
         _hiddenView = null
+        _healed = ""
         const now = Date.now()
         const quick = _pathMs > 0 && now - _pathMs < rest.interval
         _pathMs = path === "" ? 0 : now

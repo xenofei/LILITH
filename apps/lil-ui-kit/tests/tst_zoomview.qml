@@ -866,6 +866,24 @@ TestCase {
         tryVerify(() => openRequests(core).some(c => c.args.items[0].path === p2), 5000, "asked again")
         compare(answer(core, p2, 1024, png.r1024), 1)
         tryCompare(healed, "pictureState", "ready", 5000)
+        // Healed, a later loss of the same path is asked again once more (the review's L-1): its
+        // file rewritten, the re-render gone too.
+        const asked2 = () => requests(core).filter(c => c.args.items[0].path === p2).length
+        const before = asked2()
+        Thumbs.forget(p2)
+        tryVerify(() => asked2() === before + 1, 2000, "asked for the changed file")
+        compare(answer(core, p2, 1024, gone), 1)
+        tryVerify(() => asked2() === before + 2, 5000, "a second loss is asked again once")
+        compare(answer(core, p2, 1024, png.r1024), 1)
+        compare(healed.pictureState, "ready")
+
+        // Another path, then the lost one again: its next failure is asked again once.
+        const lostAsks = asked().length
+        lost.path = "projects/p/w.png"
+        wait(200)
+        lost.path = p
+        tryVerify(() => asked().length === lostAsks + 1, 5000, "the path shown again is asked again after its failure")
+        compare(lost.pictureState, "pending")
 
         // Asked again, an ask that never answers ends in the client's time-out: No preview, not
         // pending for good.

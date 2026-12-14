@@ -450,6 +450,21 @@ TestCase {
         wait(200)
         compare(requests(core).length, 2, "not asked a third time")
 
+        // Healed, a later loss of the same path is asked again once more (the review's L-1).
+        const again = "projects/sketchbook/assets/chr_paper_crane/v1.0.0/crane_c.png"
+        const asks = () => requests(core).filter(c => c.args.items.some(i => i.path === again)).length
+        const healed = createTemporaryObject(thumbComponent, win.contentItem, {path: again, tier: 256, scalePct: 100})
+        tryVerify(() => asks() === 1)
+        core.answerThumbs({[again]: {state: "ready", sha256: sha, file: goneFile}})
+        tryVerify(() => asks() === 2, 5000, "asked again after the first loss")
+        core.answerThumbs({[again]: {state: "ready", sha256: sha, file: pngFile}})
+        tryCompare(healed.image, "status", Image.Ready, 5000)
+        Thumbs.forget(again)
+        tryVerify(() => asks() === 3, 2000, "asked for the changed file")
+        core.answerThumbs({[again]: {state: "ready", sha256: sha, file: goneFile}})
+        tryVerify(() => asks() === 4, 5000, "a second loss is asked again once")
+        verify(!healed.icon.visible)
+
         // A grid's tile (fed its thumb) forgets its path the same way: its model asks again.
         const other = "projects/sketchbook/assets/chr_paper_crane/v1.0.0/crane_a.png"
         compare(Thumbs.request(other, 256, 100).state, "pending")

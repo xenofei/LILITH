@@ -105,8 +105,11 @@ Item {
         fillMode: Image.PreserveAspectFit
         // A ready PNG that can't be read (the cache's clean-up removed it): Thumbs forgets the
         // path once, so it is asked for again (by this item, or by the model feeding it); a
-        // second failure for the same path shows the icon.
+        // second failure for the same path shows the icon. A PNG that loads clears that, so a later
+        // loss is asked again once more.
         onStatusChanged: {
+            if (status === Image.Ready)
+                root._healed = ""
             if (status === Image.Error && root.thumbState === "ready" && root._healed !== root.path) {
                 root._healed = root.path
                 Thumbs.forget(root.path)
