@@ -625,6 +625,12 @@ TestCase {
                 {tag: "closed, after a reconnect to another workspace", kind: "closed", first: true,
                  ready: {connection: "ready", workspace: {id: "ws2", path: "D:/art/quay"}},
                  line: "2 edits weren't applied: the workspace changed, so nothing was sent. 1 edit may not have been applied: " + CL},
+                // Review L-1: after a reconnect to the same workspace, a later switch while the
+                // answer is still out doesn't reword the outage's line.
+                {tag: "closed, after a reconnect to the same workspace and a later switch", kind: "closed", first: true,
+                 ready: {connection: "ready"},
+                 then: [{connection: "connecting"}, {connection: "ready", workspace: {id: "ws2", path: "D:/art/quay"}}],
+                 line: "2 edits weren't applied: " + NC + " 1 edit may not have been applied: " + CL},
                 // Review M-1: the answer comes while the connection still reads `ready` (lil-client
                 // closes the calls before it sets the state); then a reconnect to another workspace.
                 {tag: "closed while still ready, then a reconnect to another workspace", kind: "closed", first: false,
@@ -645,6 +651,8 @@ TestCase {
             core.applyState({connection: "connecting"})
         if (data.ready)
             core.applyState(data.ready)
+        for (const state of data.then || [])
+            core.applyState(state)
         core.respond(open(core, "asset.mark")[0].id, {status: "error", error: Shapes.unreachable(data.kind)})
         for (const state of data.after || [])
             core.applyState(state)

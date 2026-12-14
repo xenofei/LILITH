@@ -263,7 +263,7 @@ ScopeKeys {
     property int _readAsk: 0
     // Marks dropped because the connection went: how many, their workspace, and the line said.
     // ({n, maybe, maybeWhy, why, workspace, line}: the counts and reason of that line; `down`:
-    // made while the connection was down.)
+    // made while the connection was down; `seen`: a `ready` has been seen since.)
     property var _connectionDrop: null
     readonly property var _edits: ["edit", "edits"]
     // How long after the queue drained the panel waits for a read that shows the last mark.
@@ -1068,14 +1068,15 @@ ScopeKeys {
         if (!d || now === "")
             return
         let kept = d
-        if (now !== d.workspace && message.text === d.line) {
+        if (!d.seen && now !== d.workspace && message.text === d.line) {
             const why = BatchWords.reason("workspace_changed")
             const line = BatchWords.join([BatchWords.notDone(d.n, _edits, "applied", why),
                                           BatchWords.mayNot(d.maybe, _edits, "applied", d.maybeWhy)])
             _say(line)
             kept = {n: d.n, maybe: d.maybe, maybeWhy: d.maybeWhy, why: why, workspace: now, line: line, down: d.down}
         }
-        _connectionDrop = _out ? kept : null
+        // Kept, it is `seen` (review L-1): a later switch, the answer still out, leaves the line.
+        _connectionDrop = _out ? Object.assign({}, kept, {seen: true}) : null
     }
 
     // A landed mark's read came before its answer: the panel reads the asset again itself.
