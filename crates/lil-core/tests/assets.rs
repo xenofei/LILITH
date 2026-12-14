@@ -1383,7 +1383,16 @@ async fn an_agents_import_from_outside_the_registered_folders_is_refused() {
     let elsewhere = fx.env.root().join("elsewhere").join("kite.png");
     write_file(&elsewhere, b"kite");
     let climbing = format!(r"{}\..\elsewhere\kite.png", fx.ws.display());
-    for path in [elsewhere.to_string_lossy().into_owned(), climbing] {
+    // Folders whose names start with the workspace's: outside, though the text begins alike.
+    let siblings = ["-sibling", "evil"].map(|suffix| {
+        let path = PathBuf::from(format!(r"{}{suffix}\kite.png", fx.ws.display()));
+        write_file(&path, b"kite");
+        path.to_string_lossy().into_owned()
+    });
+    for path in [elsewhere.to_string_lossy().into_owned(), climbing]
+        .into_iter()
+        .chain(siblings)
+    {
         for caller in [CallerKind::Mcp, CallerKind::Assistant] {
             let got = fx
                 .call_as(
