@@ -979,3 +979,33 @@ fn a_broken_manifest_is_skipped_and_the_marker_stays_unset() {
         b"{\"asset_id\": \"broken\", \"trust\": "
     );
 }
+
+/// A sealed version's snapshot keeps the trust refs it was sealed with: the pass renames the
+/// live manifest only, and leaves `v<version>/manifest.snapshot.json` byte for byte.
+#[test] // spec: ARCH-060
+fn the_trust_record_pass_leaves_a_sealed_snapshot_as_it_was() {
+    let env = TestEnv::new();
+    let ws = workspace_ref(&env.make_workspace("alpha"));
+    let file = manifest_file(&ws, "kite");
+    let snapshot = file.with_file_name("v1.0.0").join("manifest.snapshot.json");
+    write_file(&file, &old_trust_manifest("kite"));
+    write_file(&snapshot, &old_trust_manifest("kite"));
+    let written = std::fs::metadata(&snapshot).unwrap().modified().unwrap();
+    let rt = runtime();
+
+    assert!(!open_once(&env, &ws, &rt));
+    assert!(open_once(&env, &ws, &rt));
+    let m: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        m["trust"]["v1.0.0/kite.png"]["sources"][0]["ref"], "kite.png",
+        "{m}"
+    );
+    assert_eq!(
+        std::fs::read(&snapshot).unwrap(),
+        old_trust_manifest("kite")
+    );
+    assert_eq!(
+        std::fs::metadata(&snapshot).unwrap().modified().unwrap(),
+        written
+    );
+}
