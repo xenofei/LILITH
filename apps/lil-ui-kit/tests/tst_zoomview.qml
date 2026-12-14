@@ -836,12 +836,36 @@ TestCase {
         tryCompare(late, "pictureState", "icon", 3000)
         compare(late.Accessible.name, "late.png: no preview for this kind of file")
         verify(findChild(late, "zoomNoPreviewText").visible)
+    }
 
-        // A PNG that can't be loaded is the icon too.
-        const lost = createTemporaryObject(viewComponent, win.contentItem, {path: "projects/p/x.png"})
-        tryVerify(() => openRequests(core).some(c => c.args.items[0].path === "projects/p/x.png"))
-        answer(core, "projects/p/x.png", 1024, png.r1024.replace("r1024", "gone"))
+    // Second audit N-1: a ready PNG that can't be loaded (the cache's clean-up removed it) is
+    // forgotten and asked for again, once, as ThumbImage does; a second failure for the same path is
+    // the icon.
+    function test_a_gone_cached_file_is_asked_for_again_once() { // spec: APP-038
+        const core = fakeCore()
+        const p = "projects/p/x.png"
+        const gone = png.r1024.replace("r1024", "gone")
+        const asked = () => requests(core).filter(c => c.args.items[0].path === p)
+        const lost = createTemporaryObject(viewComponent, win.contentItem, {path: p})
+        tryVerify(() => asked().length === 1)
+        compare(answer(core, p, 1024, gone), 1)
+        tryVerify(() => asked().length === 2, 5000, "asked again after the first failure")
+        compare(lost.pictureState, "pending")
+        verify(!findChild(lost, "zoomNoPreviewText").visible)
+        compare(answer(core, p, 1024, gone), 1)
         tryCompare(lost, "pictureState", "icon", 5000)
+        verify(findChild(lost, "zoomNoPreviewText").visible, "No preview after the second failure")
+        wait(200)
+        compare(asked().length, 2, "not asked a third time")
+
+        // Asked again, a PNG that loads shows.
+        const p2 = "projects/p/y.png"
+        const healed = createTemporaryObject(viewComponent, win.contentItem, {path: p2})
+        tryVerify(() => openRequests(core).some(c => c.args.items[0].path === p2))
+        compare(answer(core, p2, 1024, gone), 1)
+        tryVerify(() => openRequests(core).some(c => c.args.items[0].path === p2), 5000, "asked again")
+        compare(answer(core, p2, 1024, png.r1024), 1)
+        tryCompare(healed, "pictureState", "ready", 5000)
     }
 
     // ---- the keys --------------------------------------------------------------------------------

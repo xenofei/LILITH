@@ -80,13 +80,14 @@
 // height, asks for nothing and holds no image.
 //
 // Nothing to show: pending with nothing yet, the placeholder ThumbImage shows; an icon answer, the
-// client's time-out, or a PNG that fails to load, the kind's icon with "No preview for this kind of
-// file" under it, and no zoom, pan or overlay. Once a picture shows, an icon or timed-out answer
-// for a larger size of the same file keeps it; an icon answer once the file changed (the size
-// shown no longer answers the render shown) replaces it with the icon, and the size shown is the
-// one asked from then, so the changed file's fresh render of it shows when it comes. A timed-out
-// answer (`late`: the client's fallback icon, provisional) never replaces a picture shown: the
-// view keeps it until a real answer comes.
+// client's time-out, or a PNG that fails to load a second time (the first failure of a path forgets
+// it in Thumbs once, so it is asked again, as ThumbImage does), the kind's icon with "No preview for
+// this kind of file" under it, and no zoom, pan or overlay. Once a picture shows, an icon or
+// timed-out answer for a larger size of the same file keeps it; an icon answer once the file
+// changed (the size shown no longer answers the render shown) replaces it with the icon, and the
+// size shown is the one asked from then, so the changed file's fresh render of it shows when it
+// comes. A timed-out answer (`late`: the client's fallback icon, provisional) never replaces a
+// picture shown: the view keeps it until a real answer comes.
 //
 // Pointer: the wheel zooms about the pointer (one notch × 1.25), a pinch about its centre, a drag
 // pans, a double click switches between fit and full about the pointer; the picture point under
@@ -627,10 +628,20 @@ Item {
         return rw >= rh ? Math.abs(rw * oh / ow - rh) <= 1 : Math.abs(rh * ow / oh - rw) <= 1
     }
 
+    // The path whose ready PNG failed to load and was forgotten once (as ThumbImage's).
+    property string _healed
+
+    // A ready PNG that can't be read (the cache's clean-up removed it): the first failure of a path
+    // forgets it in Thumbs once, so `onChanged` asks again; a second failure is the icon.
     function _failed(image) {
         if (image !== _back)
             return
         image.source = ""
+        if (_healed !== path) {
+            _healed = path
+            Thumbs.forget(path)
+            return
+        }
         if (!_front)
             _state = "icon"
     }
