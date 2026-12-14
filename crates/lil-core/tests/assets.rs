@@ -7001,3 +7001,87 @@ async fn an_unrecorded_sealed_folder_is_neither_listed_nor_restorable() {
     assert_eq!(orphans, [format!("{KITE_DIR}/v1.2.0")]);
     fx.shutdown().await;
 }
+
+/// The versions `asset.get` lists in `detail`.
+fn listed_versions(detail: &Value) -> Vec<String> {
+    detail["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["version"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A manifest that doesn't parse records nothing, so no sealed folder counts as unrecorded (as
+/// `Store::orphans` reads it): `asset.get` still lists every version, and `asset.get_version` of
+/// one still answers.
+#[tokio::test] // spec: CORE-038, CORE-177
+async fn a_broken_manifest_leaves_every_sealed_folder_a_version() {
+    let fx = Fx::new();
+    kite_versions(&fx).await;
+    write_file(&manifest_file(&fx.ws, KITE), b"{ not a manifest");
+    let detail = fx
+        .ok(
+            "asset.get",
+            json!({"project": "sketchbook", "asset_id": KITE}),
+        )
+        .await;
+    assert_eq!(listed_versions(&detail), ["1.0.0", "1.1.0"], "{detail}");
+    let read = fx
+        .ok(
+            "asset.get_version",
+            json!({"project": "sketchbook", "asset_id": KITE, "version": "1.0.0"}),
+        )
+        .await;
+    assert_eq!(read["version"], "1.0.0", "{read}");
+    fx.shutdown().await;
+}
+
+/// The approved version stays a version when no run records its sign-off (a hand edit dropped
+/// the run): `asset.get` lists it.
+#[tokio::test] // spec: CORE-038
+async fn the_approved_version_without_its_run_is_still_listed() {
+    let fx = Fx::new();
+    kite_versions(&fx).await;
+    edit_manifest(&fx.ws, KITE, |m| {
+        m["candidate_runs"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|r| r["signed_off"]["version"] != "1.1.0");
+    });
+    let m = fx.manifest(KITE);
+    assert_eq!(m["approved_version"], "1.1.0", "{m}");
+    let detail = fx
+        .ok(
+            "asset.get",
+            json!({"project": "sketchbook", "asset_id": KITE}),
+        )
+        .await;
+    assert_eq!(listed_versions(&detail), ["1.0.0", "1.1.0"], "{detail}");
+    fx.shutdown().await;
+}
+
+/// A sign-off whose chosen file is missing is refused as unrecorded only when its run's target
+/// folder is an unrecorded seal: a run that targets a recorded version (1.1.0, by a hand edit)
+/// gets the seal's own answer for the missing file, not `version.exists`.
+#[tokio::test] // spec: CORE-027, CORE-038
+#[allow(clippy::disallowed_methods)] // the run's file is deleted as an edit outside the suite
+async fn a_missing_file_beside_a_recorded_target_is_not_an_unrecorded_seal() {
+    let fx = Fx::new();
+    kite_versions(&fx).await;
+    let run = fx.import_run(KITE, "kite.png", b"kite three").await;
+    edit_manifest(&fx.ws, KITE, |m| {
+        run_mut(m, &run)["target_version"] = json!("1.1.0");
+    });
+    std::fs::remove_file(fx.path(&format!("{KITE_DIR}/candidates/{run}/kite.png"))).unwrap();
+    let e = fx
+        .err(
+            "asset.signoff",
+            json!({"project": "sketchbook", "asset_id": KITE, "run_id": run,
+                   "files": ["kite.png"], "bump": "patch"}),
+        )
+        .await;
+    assert_eq!(e.code, "store.io", "{e:?}");
+    assert!(!fx.path(&format!("{KITE_DIR}/v1.1.1")).exists());
+    fx.shutdown().await;
+}

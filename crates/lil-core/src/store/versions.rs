@@ -163,6 +163,9 @@ pub struct VersionDir {
     /// nowhere: not `approved_version`, no run's `signed_off.version`, no override's version. A
     /// seal whose Record stage never ran or failed left it; [`Store::orphans`] lists it, and it
     /// is no version of the asset (`asset.get` doesn't list it, a restore of it is refused).
+    /// Never set when the manifest is missing, doesn't parse or can't be read: every sealed
+    /// folder reads as recorded then, as [`Store::orphans`] skips a folder whose manifest
+    /// doesn't parse or can't be read.
     pub unrecorded: bool,
 }
 
@@ -1115,16 +1118,16 @@ impl Store {
     ) -> Result<Vec<VersionDir>, StoreError> {
         let asset = WsPath::parse(&format!("projects/{project}/assets/{asset_id}"))?;
         let manifest = asset.join(&format!("{asset_id}.manifest.json"))?;
-        let view = match self.read(&manifest).await {
+        // Only a manifest that parsed can leave a sealed folder unrecorded (review M-1).
+        let (view, parsed) = match self.read(&manifest).await {
             Ok(Some(bytes)) => std::str::from_utf8(&bytes)
                 .ok()
                 .and_then(|t| Manifest::parse(t).ok())
-                .map(|(m, _)| m.view())
-                .unwrap_or_default(),
-            Ok(None) => ManifestView::default(),
+                .map_or((ManifestView::default(), false), |(m, _)| (m.view(), true)),
+            Ok(None) => (ManifestView::default(), false),
             Err(e) => {
                 tracing::warn!(manifest = %manifest, error = %e, "a manifest can't be read; its versions are read without it");
-                ManifestView::default()
+                (ManifestView::default(), false)
             }
         };
         let dir = asset.abs(self.root());
@@ -1172,7 +1175,10 @@ impl Store {
                 legacy: !has_snapshot && !signed,
                 content_hash,
                 cloud_only,
-                unrecorded: has_snapshot && !signed && view.approved_version != Some(version),
+                unrecorded: parsed
+                    && has_snapshot
+                    && !signed
+                    && view.approved_version != Some(version),
             });
         }
         found.sort_by_key(|v| v.version);
