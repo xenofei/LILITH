@@ -225,11 +225,14 @@ TestCase {
         wait(0)
     }
 
+    // Answers every open thumbnail request ready with a made PNG, as the core does: an answer
+    // above 512 px names the original, the r1024 PNG's size.
     function answerThumbs(core) {
         for (const c of open(core, "app/thumbs.request")) {
             const box = c.args.large_px || Math.min(2048, Math.round(c.args.tier * (c.args.scale || 1)))
-            const thumbs = (c.args.items || []).map(i => ({path: i.path, sha256: sha, media_kind: "image", renderer: "image@1",
-                                                           state: "ready", px: box, file: box <= 512 ? png.t96 : png.r1024}))
+            const thumbs = (c.args.items || []).map(i => Object.assign(
+                {path: i.path, sha256: sha, media_kind: "image", renderer: "image@2", state: "ready", px: box,
+                 file: box <= 512 ? png.t96 : png.r1024}, box > 512 ? {original: {w: 1024, h: 683}} : {}))
             core.respond(c.id, {status: "ok", thumbs: thumbs})
         }
     }
