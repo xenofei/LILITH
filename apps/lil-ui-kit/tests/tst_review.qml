@@ -1623,6 +1623,26 @@ TestCase {
         compare(callsOf(core, "asset.get").length, 1, "the old ref isn't read in the new workspace")
     }
 
+    // N-4: a hello with no workspace shows nothing, as in the Inspector and the browser
+    // (Refs.ofWorkspace): the asset held isn't shown, read or writable; back on its workspace, it is.
+    function test_a_hello_with_no_workspace_shows_nothing() { // spec: APP-145, ARCH-030
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        verify(panel.readable)
+        core.applyState({connection: "connecting"})
+        core.applyState({connection: "ready", workspace: null})
+        tryVerify(() => find(panel, "reviewState").text === "Select an asset in the Asset browser to review its takes.",
+                  2000, find(panel, "reviewState").text)
+        verify(!panel.hasAsset)
+        verify(!panel.readable, "nothing can be written")
+        wait(100)
+        compare(callsOf(core, "asset.get").length, 1, "nothing is read")
+        core.applyState({connection: "ready", workspace: {id: "0123456789abcdef", path: "D:/art/harbor"}})
+        tryVerify(() => panel.hasAsset, 2000, "shown again on its workspace")
+        tryVerify(() => callsOf(core, "asset.get").length === 2, 2000, "and read anew")
+    }
+
     // N5: the last open round closes; the keyboard stays in the panel and its keys work.
     function test_the_keyboard_stays_in_the_panel_when_the_last_round_closes() { // spec: APP-156
         const core = makeCore()

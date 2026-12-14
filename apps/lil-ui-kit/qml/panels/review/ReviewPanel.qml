@@ -226,7 +226,7 @@ ScopeKeys {
 
     readonly property bool connected: !!core && core.connection === "ready"
     readonly property bool hasAsset: detail.assetRef !== ""
-    // `_assetRef` when it is of the session's workspace (or that isn't known yet), else "".
+    // `_assetRef` when it is of the workspace shown, else "" (none shown: "").
     readonly property string _refHere: _inWorkspace(_assetRef) ? _assetRef : ""
     // The asset is read and not gone: what is shown can be written to.
     readonly property bool readable: hasAsset && detail.loaded && !detail.gone
@@ -325,10 +325,9 @@ ScopeKeys {
         return /^lil:\/\/[^\/@#]+\/[^\/@#]+\/[^\/@#]+(@[^\/#]*)?(#.*)?$/.test(ref)
     }
 
+    // Whether `ref` is of the workspace shown (Refs.ofWorkspace): with none shown, no ref is.
     function _inWorkspace(ref) {
-        const id = _workspaceId()
-        const m = /^lil:\/\/([^\/@#]+)\//.exec(String(ref || ""))
-        return id === "" || !m || m[1] === id
+        return Refs.ofWorkspace(ref, _workspaceId())
     }
 
     function _assetKey(ref) {
