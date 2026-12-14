@@ -42,6 +42,9 @@ qt_add_resources(lil-qt-shim lil-fonts
     PREFIX /lilith/fonts
     BASE fonts
     FILES fonts/inter/Inter-Regular.ttf fonts/inter/Inter-Bold.ttf)
+# Plan 4c close-out: Shift+F10, which Windows sends as a keyboard context menu event, as the Menu key
+# (in the DLL; lil-image's main and the QML test runner install it).
+target_sources(lil-qt-shim PRIVATE include/lilshim/ContextMenuKey.h src/ContextMenuKey.cpp)
 # Task 25: KDDockWidgets' version for LilShim.componentVersions (it has no version constant of its
 # own to include); apps/lil-web gives the WebEngine version beside it.
 file(STRINGS ${kddockwidgets_SOURCE_DIR}/version.txt LIL_KDDW_VERSION LIMIT_COUNT 1)

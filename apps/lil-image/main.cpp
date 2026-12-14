@@ -55,6 +55,7 @@
 // search can still find `lil-search-probe.dll` (searched by bare name and mapped as data, never
 // run), which the deploy check plants on PATH and in the current folder.
 #include "lilshim/Activation.h"
+#include "lilshim/ContextMenuKey.h"
 #include "lilshim/DockFactory.h"
 #include "lilshim/ExportSink.h"
 #include "lilshim/Fonts.h"
@@ -233,6 +234,8 @@ int main(int, char **)
 
     KDDockWidgets::initFrontend(KDDockWidgets::FrontendType::QtQuick);
     lilshim::DockFactory::install();
+    // Shift+F10 opens what the Menu key opens (Windows sends it as a context menu event).
+    lilshim::installContextMenuKey();
 
     // Live previews (APP-031): the bridge's frames go to the shim's provider, before the session
     // starts.

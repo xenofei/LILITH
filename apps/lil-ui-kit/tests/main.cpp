@@ -1,5 +1,6 @@
 // The Qt Quick Test runner for apps/lil-ui-kit/tests (QA-068). CTest runs each tst_*.qml in its
 // own process (`-input <file>`), under QT_QPA_PLATFORM=offscreen (the qml and grabs presets).
+#include "lilshim/ContextMenuKey.h"
 #include "lilshim/DockFactory.h"
 #include "lilshim/ExportSink.h"
 #include "lilshim/Fonts.h"
@@ -24,6 +25,7 @@
 
 #include <QAccessible>
 #include <QAccessibleActionInterface>
+#include <QContextMenuEvent>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QKeyEvent>
@@ -537,6 +539,16 @@ public:
         QCoreApplication::sendEvent(window, &event);
     }
 
+    // What Windows' Shift+F10 gives the app: Qt's key mapper doesn't make it a key press (no shortcut
+    // asks for Shift+F10), so DefWindowProc sends WM_CONTEXTMENU, which Qt hands the window as a
+    // keyboard context menu event at (0, 0) (QWindowsContext::handleContextMenuEvent, then
+    // QGuiApplicationPrivate::processContextMenuEvent).
+    Q_INVOKABLE void keyboardContextMenu(QObject *window) const
+    {
+        QContextMenuEvent event(QContextMenuEvent::Keyboard, QPoint(0, 0), QPoint(0, 0), Qt::ShiftModifier);
+        QCoreApplication::sendEvent(window, &event);
+    }
+
     // Posts a move, a press and a release to a hidden window of this thread. Nothing shows, and
     // the event dispatcher takes them as it takes a program's PostMessage to the app's window.
     Q_INVOKABLE bool postClickToHiddenWindow() const
@@ -597,6 +609,7 @@ public slots:
         QStandardPaths::setTestModeEnabled(true);
         KDDockWidgets::initFrontend(KDDockWidgets::FrontendType::QtQuick);
         lilshim::DockFactory::install();
+        lilshim::installContextMenuKey();
         lil_qt::setPreviewSink(&lilshim::putPreviewFrame, &lilshim::dropPreviewFrame);
         lilshim::setExportSink(&toExport);
         // tst_real_core (crates/lil-qt/tests/qml_real_core.rs starts this runner as lil-image.exe,

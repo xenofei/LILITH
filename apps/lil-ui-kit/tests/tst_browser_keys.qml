@@ -85,11 +85,17 @@ TestCase {
         signalName: "userActed"
     }
 
+    SignalSpy {
+        id: menuSpy
+        signalName: "menuRequested"
+    }
+
     function cleanup() {
         Thumbs.core = null
         Exports.dir = ""
         selectionSpy.target = null
         actedSpy.target = null
+        menuSpy.target = null
     }
 
     // ---- helpers ------------------------------------------------------------------------------
@@ -1396,6 +1402,24 @@ TestCase {
         keyClick(Qt.Key_F10, Qt.ShiftModifier)
         tryVerify(() => panel.assetMenu.opened, 2000, "Shift+F10 opens it")
         compare(panel.assetMenu.ref, ref("a0002"))
+        closeMenu(panel)
+    }
+
+    // Windows' Shift+F10 isn't a key press in the app: Qt hands the window a keyboard context menu
+    // event (TestInput.keyboardContextMenu). It opens one menu, at the current tile.
+    function test_shift_f10_as_windows_sends_it_opens_one_menu() { // spec: APP-156, APP-147
+        const core = makeCore()
+        const panel = makePanel(core)
+        loadPanel(core, panel, plain(4), true)
+        focusGrid(panel)
+        panel.grid.selectRow(2, "only")
+        menuSpy.target = panel.grid
+        menuSpy.clear()
+        TestInput.keyboardContextMenu(panel.Window.window)
+        tryVerify(() => panel.assetMenu && panel.assetMenu.opened, 2000, "the keyboard context menu event opens it")
+        compare(panel.assetMenu.ref, ref("a0002"), "at the current tile")
+        wait(200)
+        compare(menuSpy.count, 1, "one menu")
         closeMenu(panel)
     }
 

@@ -709,6 +709,26 @@ TestCase {
         verify(!p.menu.visible, "the Menu key on the tile no longer opens it")
     }
 
+    // Windows' Shift+F10 is a keyboard context menu event at the window's top-left, not a key press
+    // (TestInput.keyboardContextMenu): it opens the menu where the Menu key does, below the tile.
+    function test_menu_from_windows_shift_f10() { // spec: APP-156
+        const p = makePage()
+        focusOn(p.tile)
+        keyClick(Qt.Key_Menu)
+        tryVerify(() => p.menu.opened, 2000, "the Menu key opens it")
+        const below = p.menu.contentItem.parent.mapToItem(p.tile, 0, 0)
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !p.menu.visible, 2000)
+        tryVerify(() => p.tile.activeFocus, 2000)
+        TestInput.keyboardContextMenu(p)
+        tryVerify(() => p.menu.opened, 2000, "the keyboard context menu event opens it")
+        const at = p.menu.contentItem.parent.mapToItem(p.tile, 0, 0)
+        compare(Qt.point(Math.round(at.x), Math.round(at.y)), Qt.point(Math.round(below.x), Math.round(below.y)),
+                "where the Menu key opens it")
+        keyClick(Qt.Key_Escape)
+        tryVerify(() => !p.menu.visible, 2000)
+    }
+
     function test_requires_core_disables_writers() { // spec: APP-034, APP-156
         const core = createTemporaryObject(fakeComponent, tc)
         const p = makePage(core)
