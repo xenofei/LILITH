@@ -1095,11 +1095,13 @@ mod tests {
             assert!(!is_device_name(name), "{name}");
             assert!(!schema_reserved(name), "{name}");
         }
-        // The text rule's list is the wider one: these the schema doesn't reserve.
-        for name in ["COM0", "lpt0.txt", "CONIN$", "conout$"] {
+        // The digit 0 and the console names, as the whole name: both refuse them.
+        for name in ["COM0", "lpt0.txt", "CONIN$", "conout$ ."] {
             assert!(is_device_name(name), "{name}");
-            assert!(!schema_reserved(name), "{name}");
+            assert!(schema_reserved(name), "{name}");
         }
+        assert!(!is_device_name("conin$.png"));
+        assert!(!schema_reserved("conin$.png"));
     }
 
     #[test] // spec: CORE-146

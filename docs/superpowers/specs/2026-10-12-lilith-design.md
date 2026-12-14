@@ -3640,7 +3640,7 @@ This appendix records the workspace-data names, algorithms and tables that plan 
 
 - **Workspace-relative paths** use `/` and are checked before anything is written (CORE-040):
   - at most 180 characters;
-  - no component may be a reserved Windows name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, and `COM¹`–`COM³`/`LPT¹`–`LPT³`), whatever its case and extension;
+  - no component may be a reserved Windows name (`CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`, `LPT0`–`LPT9`, and `COM¹`–`COM³`/`LPT¹`–`LPT³`), whatever its case and extension, nor `CONIN$` or `CONOUT$` as the whole component (whatever its case, with trailing spaces and dots ignored: `conin$.png` is fine);
   - no component may end in a dot or a space, contain `<>:"\|?*` or a control character, or be `.` or `..`;
   - every component is at most 255 characters;
   - absolute paths of 247 UTF-16 code units or more go to Windows with the `\\?\` (or `\\?\UNC\`) prefix, after they are made absolute with `\` separators and no `.` or `..` components. The suite doesn't depend on the `LongPathsEnabled` opt-in.
