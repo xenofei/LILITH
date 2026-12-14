@@ -72,9 +72,11 @@
 // waits behind it; nothing is dropped or sent twice, and each carries its own asset. What waits is
 // dropped, not sent, when the workspace changes, the connection leaves `ready` (or a call is
 // answered `core.unreachable`) or the shown asset turns gone (the marks queued for that asset only),
-// and the line says how many edits weren't sent; dropped because the connection went, when the
-// next workspace is another one, the line's reason becomes "the workspace changed" (the count
-// stays). A failed mark shows the core's words in the line. An asset ref of another workspace than
+// and the line says how many edits weren't applied and why, in BatchWords' words; dropped because
+// the connection went, when the next workspace is another one, the line's reason becomes the
+// workspace's change (the count stays). A failed mark shows the core's words in the line; one
+// answered `core.unreachable` says, by its `data.reason`, that it wasn't applied or may not have
+// been. An asset ref of another workspace than
 // the session's is no asset: the panel shows "select an asset" and reads nothing under it.
 // Cells change through the detail's own re-read: nothing is changed ahead of the core.
 //
@@ -174,8 +176,10 @@ import QtQuick
 import QtQuick.Layouts
 import Lilith.Core
 import Lilith.UiKit
+import "../../core/BatchWords.js" as BatchWords
 import "../../core/CoreCall.js" as CoreCall
 import "../../core/Refs.js" as Refs
+import "../../core/StatusWords.js" as StatusWords
 import "TakeRoles.js" as TakeRoles
 
 ScopeKeys {
@@ -230,9 +234,7 @@ ScopeKeys {
     readonly property bool signoffOut: _signoffOut
 
     readonly property string stateText: !hasAsset ? "Select an asset in the Asset browser to review its takes."
-        : detail.gone ? (detail.goneReason === "trashed" ? "This asset is in the trash, so nothing here can be changed."
-                         : detail.goneReason === "moved" ? "This asset was moved; select it again in the Asset browser to review it there."
-                         : "This asset can't be found; it may have been renamed or removed.")
+        : detail.gone ? StatusWords.gone(detail.goneReason)
         : !detail.loaded && !detail.error ? "Reading the asset…"
         : ""
 
@@ -257,6 +259,7 @@ ScopeKeys {
     property int _readAsk: 0
     // Marks dropped because the connection went: how many, their workspace, and the line said.
     property var _connectionDrop: null
+    readonly property var _edits: ["edit", "edits"]
     // How long after the queue drained the panel waits for a read that shows the last mark.
     property int settleMs: 3000
     // `<project>/<asset_id>` of the asset shown (from its ref: so of the asset turning gone, never
@@ -978,7 +981,7 @@ ScopeKeys {
         if (_out || _queue.length === 0)
             return
         if (!connected) {
-            _drop("the core isn't connected")
+            _drop(BatchWords.reason("not_connected"))
             return
         }
         const args = _queue.shift()
@@ -993,7 +996,12 @@ ScopeKeys {
 
     function _answered(err, args) {
         _out = null
-        if (err)
+        const o = BatchWords.outcome(err, Core.shownText)
+        if (err && o.kind === "unsent")
+            _say(BatchWords.notDone(1, _edits, "applied", o.why))
+        else if (err && o.kind === "unknown")
+            _say(BatchWords.mayNot(1, _edits, "applied", o.why))
+        else if (err)
             _say(Core.shownText(String(err.message || err.code || "The core didn't answer."), 200))
         // Landed, or lost on the way back (it may have gone through): the shown asset waits for a
         // read that shows it (or, lost, for a read the panel asks).
@@ -1005,7 +1013,7 @@ ScopeKeys {
                 _heldMarks[_placeOf(args)] = args
         }
         if (err && err.code === "core.unreachable")
-            _drop("the core isn't connected")
+            _drop(o.kind === "unsent" ? o.why : BatchWords.reason("not_connected"))
         else
             _pump()
         _checkSettled()
@@ -1018,9 +1026,9 @@ ScopeKeys {
         if (n === 0)
             return
         _queue = keep
-        const line = (n === 1 ? "1 edit wasn't sent: " : n + " edits weren't sent: ") + why + "."
+        const line = BatchWords.notDone(n, _edits, "applied", why)
         _say(line)
-        _connectionDrop = why === "the core isn't connected" ? {n: n, workspace: _queueWorkspace, line: line} : null
+        _connectionDrop = why === BatchWords.reason("not_connected") ? {n: n, workspace: _queueWorkspace, line: line} : null
         _checkSettled()
     }
 
@@ -1032,7 +1040,7 @@ ScopeKeys {
         if (!d || now === "")
             return
         if (now !== d.workspace && message.text === d.line)
-            _say((d.n === 1 ? "1 edit wasn't sent: " : d.n + " edits weren't sent: ") + "the workspace changed.")
+            _say(BatchWords.notDone(d.n, _edits, "applied", BatchWords.reason("workspace_changed")))
         _connectionDrop = null
     }
 
@@ -1113,7 +1121,7 @@ ScopeKeys {
         ignoreUnknownSignals: true
         function onConnectionChanged() {
             if (!root.connected) {
-                root._drop("the core isn't connected")
+                root._drop(BatchWords.reason("not_connected"))
                 return
             }
             root._connectionDropSeen()
@@ -1131,7 +1139,7 @@ ScopeKeys {
             if (root._noteAsk && root._noteAsk.workspace !== root._workspaceId())
                 root._noteAsk = null
             if (root._queue.length > 0 && root._workspaceId() !== root._queueWorkspace)
-                root._drop("the workspace changed")
+                root._drop(BatchWords.reason("workspace_changed"))
             else if (root.connected)
                 root._connectionDropSeen()
         }

@@ -13,7 +13,9 @@
 //! as `lil-mcp` reports it), with the client's plain-language message; a protocol fault is
 //! `params.invalid` or `core.bug` ([`lil_client::protocol_fault_body`]), never `core.unreachable`.
 //! A call refused because the session's workspace changed before it was sent is
-//! `core.unreachable` too: nothing was sent, and the panels' queues stop on that code.
+//! `core.unreachable` too: nothing was sent, and the panels' queues stop on that code. These three
+//! bodies carry `data: {sent, reason}` (`not_connected`, `closed`, `workspace_changed`), which the
+//! panels' words choose by, never by the message.
 //!
 //! [`ShownWorkspace`] is the workspace each `Core.call` and `Core.appCall` is bound to.
 //!
@@ -134,24 +136,36 @@ pub fn client_error(e: &ClientError, trace_id: &str) -> ErrorBody {
             }
             error
         }
-        ClientError::NotConnected => ErrorBody::new(
-            &CORE_UNREACHABLE,
+        ClientError::NotConnected => unreachable(
             "The core isn't connected, so nothing was sent. Try again once it is.",
+            false,
+            "not_connected",
             trace_id,
         ),
-        ClientError::Closed => ErrorBody::new(
-            &CORE_UNREACHABLE,
+        ClientError::Closed => unreachable(
             "The connection to the core closed while the call was under way. It may have run.",
+            true,
+            "closed",
             trace_id,
         ),
-        ClientError::WorkspaceChanged => ErrorBody::new(
-            &CORE_UNREACHABLE,
+        ClientError::WorkspaceChanged => unreachable(
             "The workspace changed before this was sent, so nothing was sent.",
+            false,
+            "workspace_changed",
             trace_id,
         ),
         ClientError::Protocol(fault) => lil_client::protocol_fault_body(fault, trace_id),
         other => ErrorBody::new(&CORE_UNREACHABLE, other.to_string(), trace_id),
     }
+}
+
+/// A `core.unreachable` body the bridge makes itself, with `data: {sent, reason}` so a panel can
+/// tell "nothing was sent" (`sent: false`) from "it may have run" (`sent: true`) without reading
+/// the message: `reason` is `not_connected`, `closed` or `workspace_changed`.
+fn unreachable(message: &str, sent: bool, reason: &str, trace_id: &str) -> ErrorBody {
+    let mut error = ErrorBody::new(&CORE_UNREACHABLE, message, trace_id);
+    error.data = Some(json!({ "sent": sent, "reason": reason }));
+    error
 }
 
 #[cfg(test)]
@@ -221,6 +235,42 @@ mod tests {
             "The workspace changed before this was sent, so nothing was sent."
         );
         assert_eq!(e.trace_id, "tr_0000000000000001");
+    }
+
+    /// The bridge's three `core.unreachable` bodies say in `data` whether anything was sent and
+    /// why, beside their unchanged code, category, retry and message.
+    #[test] // spec: APP-028
+    fn the_unreachable_bodies_say_whether_anything_was_sent() {
+        for (e, sent, reason, message) in [
+            (
+                ClientError::NotConnected,
+                false,
+                "not_connected",
+                "The core isn't connected, so nothing was sent. Try again once it is.",
+            ),
+            (
+                ClientError::Closed,
+                true,
+                "closed",
+                "The connection to the core closed while the call was under way. It may have run.",
+            ),
+            (
+                ClientError::WorkspaceChanged,
+                false,
+                "workspace_changed",
+                "The workspace changed before this was sent, so nothing was sent.",
+            ),
+        ] {
+            let body = client_error(&e, "tr_1");
+            assert_eq!(body.code, "core.unreachable", "{reason}");
+            assert_eq!(body.message, message);
+            assert_eq!(body.trace_id, "tr_1");
+            assert_eq!(body.data, Some(json!({"sent": sent, "reason": reason})));
+            let wire = serde_json::to_value(&body).unwrap();
+            assert_eq!(wire["category"], "transient", "{reason}");
+            assert_eq!(wire["retry"], "same_idempotency_key", "{reason}");
+            assert_eq!(wire["data"], json!({"sent": sent, "reason": reason}));
+        }
     }
 
     /// The workspace a call is bound to follows `Core.workspace`: none before the first state,

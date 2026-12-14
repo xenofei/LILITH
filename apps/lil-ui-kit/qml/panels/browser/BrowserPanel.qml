@@ -136,6 +136,7 @@ import QtQuick
 import QtQuick.Controls.Basic as QQC
 import Lilith.Core
 import Lilith.UiKit
+import "../../core/BatchWords.js" as BatchWords
 import "../../core/CoreCall.js" as CoreCall
 import "../../core/Refs.js" as Refs
 
@@ -774,12 +775,17 @@ ScopeKeys {
     // answered (moved, denied, expired or failed); while one waits for its confirmation the queue
     // goes on. The shared dialog shows the confirmation: the shell opens the Confirmations panel
     // on it. What waits, in the queue and the lane, is dropped, not sent, when the workspace
-    // changes or the core isn't ready, and the message line says how many.
+    // changes or the core isn't ready, and the message line says how many, in BatchWords' words:
+    // "4 edits weren't applied: the core isn't connected, so nothing was sent." A drop on a lost
+    // connection that turns out to be a switch to another workspace says "the workspace changed"
+    // instead, once the other workspace is shown.
     //
     // One key press (or menu choice) is one batch: when its last call is answered with failures,
-    // one line says how many of how many weren't changed and the first failure's words (with the
-    // edits a drop took from it: "4 edits weren't sent and 8 weren't changed: ..."); a batch with
-    // none says nothing. A batch of ratings or labels writes the Selection once (the Inspector
+    // one line says what happened to it, a sentence per outcome: the edits not sent and why
+    // (dropped, or answered `core.unreachable` with a reason that says nothing was sent), those
+    // that may not have been applied (answered `core.unreachable` otherwise: by its `data.reason`,
+    // never its message), and how many of how many the core refused, with the first refusal's
+    // words. A batch with no failure says nothing. A batch of ratings or labels writes the Selection once (the Inspector
     // reads it), when the rows of the assets it changed are read again: an answered asset waits,
     // by its ref, until the list re-reads its row, a later batch's answer on it for the same key
     // comes, or the list is read afresh; one whose row already shows the answer doesn't wait.
@@ -810,6 +816,8 @@ ScopeKeys {
     // How many rows the wait has read (for the tests: a change of thumbnails reads none).
     property int _waitRowReads: 0
 
+    readonly property var _edits: ["edit", "edits"]
+    readonly property var _entries: ["entry", "entries"]
     readonly property string _noTakeLine: "A flag goes on a take: press Return on a tile with a round waiting to see its takes."
 
     // The message line (the source list's). While `_sayAfter` is set, the line is said once the
@@ -1029,6 +1037,7 @@ ScopeKeys {
         if (items.length === 0)
             return
         const batch = {total: items.length, answered: 0, unsent: 0, failed: 0, ok: 0, first: "",
+                       notSent: ({}), answeredUnsent: 0, maybe: 0, maybeWhy: "",
                        key: mark ? Object.keys(mark)[0] : "", waiting: 0, told: false, written: false}
         const lane = tool === "asset.trash" ? _trashQueue : _queue
         for (const it of items)
@@ -1045,7 +1054,7 @@ ScopeKeys {
         if (_queue.length === 0 && _trashQueue.length === 0)
             return
         if (!connected) {
-            _drop("the core isn't connected")
+            _drop(BatchWords.reason("not_connected"))
             return
         }
         // In order, but past an asset whose earlier call is out.
@@ -1091,7 +1100,14 @@ ScopeKeys {
             --_out
         const b = e.batch
         ++b.answered
-        if (err) {
+        const o = BatchWords.outcome(err, Core.shownText)
+        if (err && o.kind === "unsent") {
+            b.notSent[o.why] = (b.notSent[o.why] || 0) + 1
+            ++b.answeredUnsent
+        } else if (err && o.kind === "unknown") {
+            ++b.maybe
+            b.maybeWhy = o.why
+        } else if (err) {
             if (++b.failed === 1)
                 b.first = Core.shownText(String(err.message || err.code || "the core didn't answer."), 200)
         } else {
@@ -1102,12 +1118,13 @@ ScopeKeys {
         _ended(b)
         // `core.unreachable` is what a call gets when the core couldn't be used: lil-qt's
         // `client_error` (crates/lil-qt/src/requests.rs) gives it for lil-client's `NotConnected`
-        // (no connection, nothing sent) and `Closed` (the connection was lost or left, a workspace
-        // switch included, while the call was out). Either way the queue's connection is gone, so
-        // what waits is dropped, not sent, whatever `connection` reads yet: lil-client tells the
-        // state apart from the calls' outcomes, in no fixed order.
+        // and `WorkspaceChanged` (nothing sent) and `Closed` (the connection was lost or left, a
+        // workspace switch included, while the call was out). Either way the queue's connection is
+        // gone, so what waits is dropped, not sent, whatever `connection` reads yet: lil-client
+        // tells the state apart from the calls' outcomes, in no fixed order. The drop's reason is
+        // the answer's when it says nothing was sent, else that the core isn't connected.
         if (err && err.code === "core.unreachable")
-            _drop("the core isn't connected")
+            _drop(o.kind === "unsent" ? o.why : BatchWords.reason("not_connected"))
         else
             _pump()
     }
@@ -1119,11 +1136,12 @@ ScopeKeys {
             return
         if (!b.told) {
             b.told = true
-            if (b.failed > 0) {
-                const changed = (b.failed === 1 ? " wasn't" : " weren't") + " changed: " + b.first
-                _say(b.unsent > 0 ? (b.unsent === 1 ? "1 edit wasn't sent" : b.unsent + " edits weren't sent")
-                                    + " and " + b.failed + changed
-                                  : b.failed + " of " + b.total + changed)
+            if (b.failed > 0 || b.maybe > 0 || b.answeredUnsent > 0) {
+                const parts = Object.keys(b.notSent).map(why => BatchWords.notDone(b.notSent[why], _edits, "applied", why))
+                parts.push(BatchWords.mayNot(b.maybe, _edits, "applied", b.maybeWhy))
+                if (b.failed > 0)
+                    parts.push(b.failed + " of " + b.total + (b.failed === 1 ? " wasn't" : " weren't") + " changed: " + b.first)
+                _say(BatchWords.join(parts))
             }
         }
         if (b.key !== "" && b.ok > 0 && b.waiting === 0 && !b.written) {
@@ -1201,13 +1219,15 @@ ScopeKeys {
             return
         _queue = []
         _trashQueue = []
-        for (const e of lost)
+        for (const e of lost) {
             ++e.batch.unsent
+            e.batch.notSent[why] = (e.batch.notSent[why] || 0) + 1
+        }
         const n = lost.length
         if (!after)
             _keepLost()
         _sayAfter = !!after
-        _say((n === 1 ? "1 edit wasn't sent: " : n + " edits weren't sent: ") + why + ".")
+        _say(BatchWords.notDone(n, _edits, "applied", why))
         for (const e of lost)
             _ended(e.batch)
         _sayAfter = false
@@ -1219,27 +1239,30 @@ ScopeKeys {
         function onConnectionChanged() {
             if (!root.connected) {
                 root._closeMenu()
-                root._drop("the core isn't connected")
+                root._drop(BatchWords.reason("not_connected"))
                 root._closeKeep()
-                root._dropDismiss("the core isn't connected", false)
+                root._dropDismiss(BatchWords.reason("not_connected"), false)
             } else {
                 root._lostWorkspace = null
             }
         }
         function onWorkspaceChanged() {
             if (root._lostWorkspace !== null && sourceList.workspaceId() !== root._lostWorkspace) {
+                // What was dropped on the lost connection was dropped by the switch: its reason
+                // (BatchWords' own words) is said as the workspace's change.
                 root._sayAfter = true
-                root._say(root._lostLine)
+                root._say(root._lostLine.split(BatchWords.reason("not_connected"))
+                          .join(BatchWords.reason("workspace_changed")))
                 root._sayAfter = false
             }
             if (sourceList.workspaceId() !== root._menuWorkspace)
                 root._closeMenu()
             if (root._queue.length + root._trashQueue.length > 0 && sourceList.workspaceId() !== root._queueWorkspace)
-                root._drop("the workspace changed", true)
+                root._drop(BatchWords.reason("workspace_changed"), true)
             if (sourceList.workspaceId() !== root._keepWorkspace)
                 root._closeKeep()
             if (root._dismissOut && sourceList.workspaceId() !== root._dismissWorkspace)
-                root._dropDismiss("the workspace changed", true)
+                root._dropDismiss(BatchWords.reason("workspace_changed"), true)
             // Another workspace (not a reconnect to the same): the selection goes, as at a source
             // change, so nothing of the old workspace is offered to the Inspector, Review or a key;
             // so does a showAsset waiting or searching (its ref names the old workspace).
@@ -1576,12 +1599,21 @@ ScopeKeys {
             error: e => {
                 if (serial !== root._dismissSerial)
                     return
-                const n = ids.length + root._dismissQueue.reduce((a, c) => a + c.length, 0)
+                const rest = root._dismissQueue.reduce((a, c) => a + c.length, 0)
                 ++root._dismissSerial
                 root._dismissQueue = []
                 root._dismissOut = false
-                root._say((n === 1 ? "1 wasn't" : n + " weren't") + " dismissed: "
-                          + Core.shownText(String(e && (e.message || e.code) || "the core didn't answer."), 200))
+                // By BatchWords' outcome: nothing sent (all of them, the answer's reason), this
+                // call's may not have been applied (the rest weren't sent: the core isn't
+                // connected), or the core refused it (all of them, its words).
+                const o = BatchWords.outcome(e, Core.shownText)
+                const words = Core.shownText(String(e && (e.message || e.code) || "the core didn't answer."), 200)
+                root._say(o.kind === "unsent" ? BatchWords.notDone(ids.length + rest, root._entries, "dismissed", o.why)
+                          : o.kind === "unknown"
+                            ? BatchWords.join([BatchWords.mayNot(ids.length, root._entries, "dismissed", o.why),
+                                               BatchWords.notDone(rest, root._entries, "dismissed",
+                                                                  BatchWords.reason("not_connected"))])
+                          : BatchWords.notDone(ids.length + rest, root._entries, "dismissed", words.replace(/\.$/, "")))
             }
         })
     }
@@ -1599,7 +1631,7 @@ ScopeKeys {
         if (!after)
             _keepLost()
         _sayAfter = !!after
-        _say((n === 1 ? "1 wasn't" : n + " weren't") + " dismissed: " + why + ".")
+        _say(BatchWords.notDone(n, _entries, "dismissed", why))
         _sayAfter = false
     }
 

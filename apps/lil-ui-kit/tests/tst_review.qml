@@ -567,18 +567,43 @@ TestCase {
         compare(markArgs(core).length, 1)
         // The real order: `connecting`, then `ready`. The same workspace: the reason stays.
         core.applyState({connection: "connecting"})
-        compare(panel.message.text, "2 edits weren't sent: the core isn't connected.")
+        compare(panel.message.text, "2 edits weren't applied: the core isn't connected, so nothing was sent.")
         core.applyState({connection: "ready"})
-        compare(panel.message.text, "2 edits weren't sent: the core isn't connected.")
+        compare(panel.message.text, "2 edits weren't applied: the core isn't connected, so nothing was sent.")
         core.respond(open(core, "asset.mark")[0].id, Shapes.markResult(0, null))
         compare(markArgs(core).length, 1, "the dropped edits are never sent")
         // `ready` names another workspace: the same count, the reason is the switch.
         keyClick(Qt.Key_P)
         keyClick(Qt.Key_4)
         core.applyState({connection: "connecting"})
-        compare(panel.message.text, "1 edit wasn't sent: the core isn't connected.")
+        compare(panel.message.text, "1 edit wasn't applied: the core isn't connected, so nothing was sent.")
         core.applyState({connection: "ready", workspace: {id: "ws2", path: "D:/art/quay"}})
-        compare(panel.message.text, "1 edit wasn't sent: the workspace changed.")
+        compare(panel.message.text, "1 edit wasn't applied: the workspace changed, so nothing was sent.")
+    }
+
+    // L-2: a mark answered `core.unreachable` says, by the answer's `data.reason` and never its
+    // message, that it wasn't applied (nothing was sent) or may not have been (the connection closed,
+    // or no reason given: then the bridge's message is the reason).
+    function test_an_unreachable_mark_says_why_by_its_reason() { // spec: APP-028, APP-143
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        const cases = [
+            [Shapes.unreachable("notConnected"), "1 edit wasn't applied: the core isn't connected, so nothing was sent."],
+            [Shapes.unreachable("workspaceChanged"), "1 edit wasn't applied: the workspace changed, so nothing was sent."],
+            [Shapes.unreachable("closed"),
+             "1 edit may not have been applied: the connection closed while it was under way; it may have run."],
+            [Shapes.errorBody("core.unreachable", "The core is not running."),
+             "1 edit may not have been applied: The core is not running."]
+        ]
+        for (const [error, said] of cases) {
+            keyClick(Qt.Key_P)
+            const out = open(core, "asset.mark")
+            compare(out.length, 1)
+            core.respond(out[0].id, {status: "error", error: error})
+            compare(panel.message.text, said)
+        }
     }
 
     // ---- the grid's keys and pointer ----------------------------------------------------------
@@ -970,8 +995,8 @@ TestCase {
     }
 
     function test_queued_marks_are_dropped_when_the_asset_goes_data() {
-        return [{tag: "two queued", keys: [Qt.Key_3, Qt.Key_4], line: "2 edits weren't sent: the asset is gone."},
-                {tag: "one queued", keys: [Qt.Key_3], line: "1 edit wasn't sent: the asset is gone."}]
+        return [{tag: "two queued", keys: [Qt.Key_3, Qt.Key_4], line: "2 edits weren't applied: the asset is gone."},
+                {tag: "one queued", keys: [Qt.Key_3], line: "1 edit wasn't applied: the asset is gone."}]
     }
 
     function test_queued_marks_are_dropped_when_the_asset_goes(data) { // spec: APP-145, APP-143
@@ -1289,7 +1314,7 @@ TestCase {
         tryVerify(() => open(core, "asset.get").length === 1, 3000, "the other asset is read")
         core.respond(open(core, "asset.get")[0].id, Shapes.refusal("asset.unknown", "No asset img_gone in p."))
         tryVerify(() => panel.detail.gone, 2000)
-        verify(panel.message.text.indexOf("weren't sent") < 0 && panel.message.text.indexOf("wasn't sent") < 0,
+        verify(panel.message.text.indexOf("weren't applied") < 0 && panel.message.text.indexOf("wasn't applied") < 0,
                "nothing dropped: " + panel.message.text)
         answerMarks(core)
         compare(markArgs(core).map(a => a.asset_id + ":" + (a.flag || a.rating)), ["img_dock:pick", "img_dock:3", "img_dock:4"])
@@ -1838,7 +1863,7 @@ TestCase {
         // Trashed.
         core.emit("asset:" + ref("img_dock"), "event", {kind: "trashed", entry_id: "t_1"})
         tryVerify(() => panel.detail.gone, 2000)
-        compare(find(panel, "reviewState").text, "This asset is in the trash, so nothing here can be changed.")
+        compare(find(panel, "reviewState").text, "This asset is in the trash.")
         verify(!panel.bar.visible, "no bar")
         verify(!panel.banner.visible, "no Override")
         keyClick(Qt.Key_P)
@@ -1851,7 +1876,7 @@ TestCase {
         showAsset(core, panel, "img_two", twoRounds("img_two"))
         core.emit("asset:" + ref("img_two"), "event", {kind: "moved", from: "p/img_two", to: "q/img_two"})
         tryVerify(() => panel.detail.gone, 2000)
-        compare(find(panel, "reviewState").text, "This asset was moved; select it again in the Asset browser to review it there.")
+        compare(find(panel, "reviewState").text, "This asset was renamed or moved; select it again in the Asset browser.")
         // Unknown.
         panel.showView({ref: ref("img_gone"), view: "grid"}, false)
         tryVerify(() => open(core, "asset.get").length === 1, 3000)

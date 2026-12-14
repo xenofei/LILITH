@@ -555,7 +555,7 @@ TestCase {
         compare(core.connection, "ready", "the connection still reads ready")
         compare(callsOf(core, "asset.mark").length, 8, "nothing more sent")
         compare(panel._queue.length, 0, "the queue is dropped")
-        compare(line(panel), "12 edits weren't sent and 8 weren't changed: The connection to the core closed while the call was under way. It may have run.")
+        compare(line(panel), "12 edits weren't applied: the core isn't connected, so nothing was sent. 8 edits may not have been applied: the connection closed while it was under way; it may have run.")
     }
 
     // The same with the trash's lane holding calls: the lane is dropped too.
@@ -581,7 +581,7 @@ TestCase {
         compare(callsOf(core, "asset.trash").length, 1, "no other trash sent")
         compare(panel._trashQueue.length, 0, "the lane is dropped")
         compare(panel._queue.length, 0, "and the queue")
-        compare(line(panel), "2 edits weren't sent and 1 wasn't changed: The connection to the core closed while the call was under way. It may have run.")
+        compare(line(panel), "2 edits weren't applied: the core isn't connected, so nothing was sent. 1 edit may not have been applied: the connection closed while it was under way; it may have run.")
         answerMarks(core, Shapes.markResult(4))
         compare(callsOf(core, "asset.mark").length, 8, "no queued mark sent")
     }
@@ -901,30 +901,30 @@ TestCase {
         keyClick(Qt.Key_1)
         compare(open(core, "asset.mark").length, 8)
         core.connection = "connecting"
-        compare(line(panel), "4 edits weren't sent: the core isn't connected.")
+        compare(line(panel), "4 edits weren't applied: the core isn't connected, so nothing was sent.")
         const out = open(core, "asset.mark")
         for (const c of out.slice(0, 7))
             core.respond(c.id, {status: "error", error: Shapes.unreachable("closed")})
-        compare(line(panel), "4 edits weren't sent: the core isn't connected.", "nothing more before its last call out")
+        compare(line(panel), "4 edits weren't applied: the core isn't connected, so nothing was sent.", "nothing more before its last call out")
         core.respond(out[7].id, {status: "error", error: Shapes.unreachable("closed")})
         compare(callsOf(core, "asset.mark").length, 32, "nothing more sent")
-        compare(line(panel), "4 edits weren't sent and 8 weren't changed: The connection to the core closed while the call was under way. It may have run.",
+        compare(line(panel), "4 edits weren't applied: the core isn't connected, so nothing was sent. 8 edits may not have been applied: the connection closed while it was under way; it may have run.",
                 "the dropped batch says what failed too")
 
         // While not connected, a key sends nothing.
         keyClick(Qt.Key_2)
         compare(callsOf(core, "asset.mark").length, 32)
-        compare(line(panel), "12 edits weren't sent: the core isn't connected.")
+        compare(line(panel), "12 edits weren't applied: the core isn't connected, so nothing was sent.")
 
         // The workspace changed: the same.
         core.connection = "ready"
         keyClick(Qt.Key_3)
         compare(open(core, "asset.mark").length, 8)
         core.workspace = {id: "fedcba9876543210", path: "D:/art/quay"}
-        tryCompare(panel.sources, "message", "4 edits weren't sent: the workspace changed.", 1000,
+        tryCompare(panel.sources, "message", "4 edits weren't applied: the workspace changed, so nothing was sent.", 1000,
                    "said after the change's handlers")
         wait(20)
-        compare(line(panel), "4 edits weren't sent: the workspace changed.", "and it stays")
+        compare(line(panel), "4 edits weren't applied: the workspace changed, so nothing was sent.", "and it stays")
         for (const c of open(core, "asset.mark"))
             core.respond(c.id, Shapes.markResult(3))
         compare(callsOf(core, "asset.mark").length, 40)
@@ -942,10 +942,10 @@ TestCase {
         keyClick(Qt.Key_4)
         compare(open(core, "asset.mark").length, 8)
         core.workspace = {id: "ws3", path: "D:/art/dock"}
-        tryCompare(panel.sources, "message", "4 edits weren't sent: the workspace changed.", 1000,
+        tryCompare(panel.sources, "message", "4 edits weren't applied: the workspace changed, so nothing was sent.", 1000,
                    "said after the change's handlers, in this order too")
         wait(20)
-        compare(line(panel), "4 edits weren't sent: the workspace changed.", "and it stays")
+        compare(line(panel), "4 edits weren't applied: the workspace changed, so nothing was sent.", "and it stays")
         compare(panel._queue.length, 0)
     }
 
@@ -963,12 +963,12 @@ TestCase {
         keyClick(Qt.Key_4)
         compare(open(core, "asset.mark").length, 8)
         core.applyState({connection: "connecting"})
-        compare(line(panel), "4 edits weren't sent: the core isn't connected.")
+        compare(line(panel), "4 edits weren't applied: the core isn't connected, so nothing was sent.")
         core.applyState({connection: "ready", workspace: {id: "ws2", path: "D:/art/quay"}})
-        tryCompare(panel.sources, "message", "4 edits weren't sent: the core isn't connected.", 1000,
-                   "said again once the new workspace is shown")
+        tryCompare(panel.sources, "message", "4 edits weren't applied: the workspace changed, so nothing was sent.", 1000,
+                   "said again once the new workspace is shown, as the workspace's change")
         wait(20)
-        compare(line(panel), "4 edits weren't sent: the core isn't connected.", "and it stays")
+        compare(line(panel), "4 edits weren't applied: the workspace changed, so nothing was sent.", "and it stays")
     }
 
     function test_a_batch_writes_the_selection_once() { // spec: APP-145, APP-143
@@ -1131,7 +1131,7 @@ TestCase {
         core.respond(out[1].id, Shapes.refusal("asset.unknown", "No such asset."))
         compare(line(panel), "", "not ended: a0000's 5 is still to go")
         core.connection = "connecting"
-        compare(line(panel), "1 edit wasn't sent and 1 wasn't changed: No such asset.", "it ends at the drop")
+        compare(line(panel), "1 edit wasn't applied: the core isn't connected, so nothing was sent. 1 of 3 wasn't changed: No such asset.", "it ends at the drop")
         tryCompare(selectionSpy, "count", 1, 2000, "and writes")
     }
 
@@ -1273,7 +1273,7 @@ TestCase {
 
         // The connection goes: the lane is emptied, and the line counts it.
         core.connection = "connecting"
-        compare(line(panel), "8 edits weren't sent: the core isn't connected.")
+        compare(line(panel), "8 edits weren't applied: the core isn't connected, so nothing was sent.")
         core.respond(open(core, "asset.trash")[0].id, {status: "error", error: Shapes.unreachable("closed")})
         compare(callsOf(core, "asset.trash").length, 2, "nothing more sent")
     }

@@ -60,16 +60,18 @@
 // sent unless the connection is "ready" on the batch's workspace and session. A call answered with
 // a connection failure (`core.unreachable`) stops its own batch and the batches waiting in its
 // session at once, as a lost connection does: the answer can come before the change of
-// `core.connection` does. The line then says how
-// many changes weren't sent and how many may not have been applied (the dropped batches' calls out
-// at the change), and why: "N changes weren't sent and M may not have been applied: the connection
-// was lost." (or "the workspace changed"; one half alone when the other is 0). A call out that is
-// answered afterwards with anything but a connection failure (`core.unreachable`, which the session
-// gives for both NotConnected and Closed) counts as applied and comes off M; the line is brought
-// up to date when the dropped batch's last call settles. That line isn't under the generation rule
-// (a workspace change clears the selection, and the user must still be told): it stays until the
-// next edit. Its reason becomes "the workspace changed" when the workspace that comes next isn't
-// the dropped batches' own (a real switch goes through "connecting" first), and a dropped batch's answers that come after it leave the next edit's line alone. A
+// `core.connection` does. The line then says, in BatchWords' words, how
+// many changes weren't applied and why, and how many may not have been applied (the dropped
+// batches' calls out at the change): "N changes weren't applied: the core isn't connected, so
+// nothing was sent. M changes may not have been applied: the connection closed while it was under
+// way; it may have run." (one sentence alone when the other count is 0). A call out that is
+// answered afterwards with anything but a connection failure counts as applied (or refused) and
+// comes off M; one answered `core.unreachable` whose `data.reason` says nothing was sent moves from
+// M to N; one with no reason the bridge names stays in M with the bridge's message as its reason.
+// The line is brought up to date when the dropped batch's last call settles. That line isn't under
+// the generation rule (a workspace change clears the selection, and the user must still be told):
+// it stays until the next edit. N's reason becomes the workspace's change when the workspace that
+// comes next isn't the dropped batches' own (a real switch goes through "connecting" first), and a dropped batch's answers that come after it leave the next edit's line alone. A
 // dropped batch's answers merge nothing into another workspace's records, and its failures show no
 // line of their own.
 //
@@ -103,6 +105,7 @@ import Lilith.Core
 import Lilith.UiKit
 import "../hardware/HardwareFormat.js" as Format
 import "InspectorScroll.js" as Scroll
+import "../../core/BatchWords.js" as BatchWords
 import "../../core/Refs.js" as Refs
 import "../../core/StatusWords.js" as StatusWords
 
@@ -170,10 +173,7 @@ FocusScope {
                                      : _mode === "asset" && _scope === "active" ? "Applies to the active item"
                                      : ""
     // Why the shown asset is gone, in words, or "".
-    readonly property string goneText: !detail.gone ? ""
-                                     : detail.goneReason === "trashed" ? "This asset is in the trash."
-                                     : detail.goneReason === "moved" ? "This asset was renamed or moved."
-                                     : "This asset no longer exists."
+    readonly property string goneText: !detail.gone ? "" : StatusWords.gone(detail.goneReason)
     // Why an edit can't be made now, in words, or "" when it can.
     readonly property string writeBlock: {
         if (!connected)
@@ -248,6 +248,8 @@ FocusScope {
     // The calls out of the dropped batches that may not have been applied, and why they were dropped.
     property int _maybe: 0
     property string _unsentWhy
+    property string _maybeWhy: BatchWords.reason("closed")
+    readonly property var _changes: ["change", "changes"]
     // The workspace of the batches the line is about.
     property string _unsentWorkspace
     // Rises with each edit: a dropped batch counts toward the line only while it is unchanged.
@@ -699,6 +701,7 @@ FocusScope {
         editError = ""
         _unsent = 0
         _maybe = 0
+        _maybeWhy = BatchWords.reason("closed")
         _unsentRound += 1
         _unsentShown = false
         const job = {field: field, args: args, targets: targets, next: 0, out: 0, failed: 0, firstError: "",
@@ -739,14 +742,8 @@ FocusScope {
 
     // The line about what wasn't sent and what may not have been applied, or "" when there is none.
     function _unsentText() {
-        const n = _unsent
-        const m = _maybe
-        const sent = n === 1 ? "1 change wasn't sent" : n + " changes weren't sent"
-        const head = n > 0 && m > 0 ? sent + " and " + m + " may not have been applied"
-                   : n > 0 ? sent
-                   : m === 1 ? "1 change may not have been applied"
-                   : m > 0 ? m + " changes may not have been applied" : ""
-        return head === "" ? "" : head + ": " + _unsentWhy + "."
+        return BatchWords.join([BatchWords.notDone(_unsent, _changes, "applied", _unsentWhy),
+                                BatchWords.mayNot(_maybe, _changes, "applied", _maybeWhy)])
     }
 
     // Stops every batch that `stale(job)` names: a running one sends no more (it ends when its calls
@@ -802,16 +799,17 @@ FocusScope {
         function onConnectionChanged() {
             if (root.core.connection !== "ready") {
                 root._session += 1
-                root._drop(job => job.session !== root._session, "the connection was lost")
+                root._drop(job => job.session !== root._session, BatchWords.reason("not_connected"))
             }
         }
         function onWorkspaceChanged() {
             const id = root._workspaceId()
             root._actOnNoteAsk()
-            root._drop(job => job.workspace !== id, "the workspace changed")
+            const changed = BatchWords.reason("workspace_changed")
+            root._drop(job => job.workspace !== id, changed)
             // Dropped as a lost connection on the way to another workspace: it changed.
-            if (root._unsentShown && id !== root._unsentWorkspace && root._unsentWhy !== "the workspace changed") {
-                root._unsentWhy = "the workspace changed"
+            if (root._unsentShown && id !== root._unsentWorkspace && root._unsentWhy !== changed) {
+                root._unsentWhy = changed
                 root.editError = root._unsentText()
             }
         }
@@ -820,7 +818,7 @@ FocusScope {
     function _pump(job) {
         if (!_canSend(job) && job.next < job.targets.length) {
             // Not on the connection or workspace it was made for: nothing more goes.
-            _drop(j => j === job, _workspaceId() !== job.workspace ? "the workspace changed" : "the connection was lost")
+            _drop(j => j === job, BatchWords.reason(_workspaceId() !== job.workspace ? "workspace_changed" : "not_connected"))
             return
         }
         while (job.out < editsAtOnce && job.next < job.targets.length) {
@@ -843,15 +841,24 @@ FocusScope {
         // A connection failure stops the batch and the batches waiting in its session, whatever
         // `core.connection` reads yet. Dropped while this call is still counted out, so it is among
         // those that may not have been applied.
+        const o = BatchWords.outcome(error, shownText)
         if (!job.dropped && error && error.code === "core.unreachable") {
             _drop(j => j === job || (j !== _running[j.field] && j.session === job.session),
-                  "the connection was lost")
+                  o.kind === "unsent" ? o.why : BatchWords.reason("not_connected"))
         }
         job.out -= 1
-        // A call out when its batch was dropped, answered with anything but a connection failure:
-        // applied (or refused), so not among those that may not have been.
-        if (job.dropped && job.round === _unsentRound && !(error && error.code === "core.unreachable"))
-            _maybe -= 1
+        // A call out when its batch was dropped: answered with anything but a connection failure,
+        // applied (or refused), so not among those that may not have been; answered that nothing
+        // was sent, among those not applied; otherwise it may not have been, for the answer's reason.
+        if (job.dropped && job.round === _unsentRound) {
+            if (o.kind === "unknown") {
+                _maybeWhy = o.why
+            } else {
+                _maybe -= 1
+                if (o.kind === "unsent")
+                    _unsent += 1
+            }
+        }
         if (error) {
             job.failed += 1
             if (job.firstError === "")

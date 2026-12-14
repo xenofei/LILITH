@@ -764,16 +764,16 @@ TestCase {
         // maybe not applied.
         const inFlight = open(core, "asset.mark")
         core.applyState({connection: "reconnecting"})
-        compare(panel.editError, "16 changes weren't sent and 8 may not have been applied: the connection was lost.")
+        compare(panel.editError, "16 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes may not have been applied: the connection closed while it was under way; it may have run.")
         verify(find(view, "editError").visible)
         // Back on the same workspace before the calls out settle; then they fail, as the session
         // fails them: none of the dropped ones goes.
         core.applyState({connection: "ready"})
         for (const c of inFlight)
-            answer(core, c, Shapes.refusal("core.unreachable", "Not connected."))
+            answer(core, c, ({status: "error", error: Shapes.unreachable("closed")}))
         wait(50)
         compare(marksMade(core).length, 8, "nothing more is sent, after the reconnect either")
-        compare(panel.editError, "16 changes weren't sent and 8 may not have been applied: the connection was lost.")
+        compare(panel.editError, "16 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes may not have been applied: the connection closed while it was under way; it may have run.")
         compare(panel.editProgress, "")
         // A new edit works, and clears the line.
         find(view, "ratingStars").rate(3)
@@ -788,7 +788,7 @@ TestCase {
         tryVerify(() => panel.shared && panel.shared.count === 9, 2000)
         find(view, "ratingStars").rate(4)
         core.applyState({connection: "closed"})
-        compare(panel.editError, "1 change wasn't sent and 8 may not have been applied: the connection was lost.")
+        compare(panel.editError, "1 change wasn't applied: the core isn't connected, so nothing was sent. 8 changes may not have been applied: the connection closed while it was under way; it may have run.")
     }
 
     // The calls out when the connection goes: an answer that isn't a connection failure counts as
@@ -797,8 +797,8 @@ TestCase {
         const core = makeCore()
         const host = makePanel(core)
         const panel = host.panel
-        const lost = " may not have been applied: the connection was lost."
-        const unreachable = () => Shapes.refusal("core.unreachable", "The connection to the core closed while the call was under way. It may have run.")
+        const lost = " may not have been applied: the connection closed while it was under way; it may have run."
+        const unreachable = () => ({status: "error", error: Shapes.unreachable("closed")})
         const rated = c => Shapes.markResultWithTags([], c.args.rating || 0)
         select(panel, rowsOf("img_a", 12))
         tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 12, 2000)
@@ -809,13 +809,13 @@ TestCase {
         let out = open(core, "asset.mark")
         compare(out.length, 8)
         core.applyState({connection: "reconnecting"})
-        compare(panel.editError, "16 changes weren't sent and 8" + lost)
+        compare(panel.editError, "16 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes" + lost)
         for (let i = 0; i < 3; ++i)
             answer(core, out[i], rated(out[i]))
-        compare(panel.editError, "16 changes weren't sent and 8" + lost, "brought up to date when the last call settles")
+        compare(panel.editError, "16 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes" + lost, "brought up to date when the last call settles")
         for (let i = 3; i < 8; ++i)
             answer(core, out[i], unreachable())
-        compare(panel.editError, "16 changes weren't sent and 5" + lost)
+        compare(panel.editError, "16 changes weren't applied: the core isn't connected, so nothing was sent. 5 changes" + lost)
         // All 8 answered normally: only the first half.
         core.applyState({connection: "ready"})
         stars().rate(3)
@@ -823,10 +823,10 @@ TestCase {
         out = open(core, "asset.mark")
         compare(out.length, 8)
         core.applyState({connection: "reconnecting"})
-        compare(panel.editError, "4 changes weren't sent and 8" + lost)
+        compare(panel.editError, "4 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes" + lost)
         for (const c of out)
             answer(core, c, rated(c))
-        compare(panel.editError, "4 changes weren't sent: the connection was lost.")
+        compare(panel.editError, "4 changes weren't applied: the core isn't connected, so nothing was sent.")
         // Nothing left unsent: only the second half; 1 in the singular; none at all: no line.
         core.applyState({connection: "ready"})
         select(panel, rowsOf("img_b", 8))
@@ -871,13 +871,13 @@ TestCase {
         const labels = open(core, "asset.mark").filter(c => c.args.label === "red")
         compare(labels.length, 8)
         core.applyState({connection: "reconnecting"})
-        compare(panel.editError, "4 changes weren't sent and 8" + lost)
+        compare(panel.editError, "4 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes" + lost)
         for (const c of old)
             answer(core, c, rated(c))
-        compare(panel.editError, "4 changes weren't sent and 8" + lost, "the older batch's answers don't count")
+        compare(panel.editError, "4 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes" + lost, "the older batch's answers don't count")
         for (const c of labels)
             answer(core, c, unreachable())
-        compare(panel.editError, "4 changes weren't sent and 8" + lost)
+        compare(panel.editError, "4 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes" + lost)
     }
 
     // A connection failure can be answered before QML sees the connection go (audit R-M1): the
@@ -894,16 +894,16 @@ TestCase {
         const out = open(core, "asset.mark")
         compare(out.length, 8)
         compare(core.connection, "ready")
-        answer(core, out[0], Shapes.refusal("core.unreachable", "The connection to the core closed while the call was under way. It may have run."))
+        answer(core, out[0], ({status: "error", error: Shapes.unreachable("closed")}))
         compare(core.connection, "ready", "QML still reads the connection as ready")
         compare(marksMade(core).length, 8, "nothing more is sent after a connection failure")
-        compare(panel.editError, "32 changes weren't sent and 8 may not have been applied: the connection was lost.")
+        compare(panel.editError, "32 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes may not have been applied: the connection closed while it was under way; it may have run.")
         // The rest answer normally: still nothing sent; they come off M.
         for (let i = 1; i < 8; ++i)
             answer(core, out[i], Shapes.markResultWithTags([], 4))
         wait(50)
         compare(marksMade(core).length, 8, "an ordinary answer after it sends nothing either")
-        compare(panel.editError, "32 changes weren't sent and 1 may not have been applied: the connection was lost.")
+        compare(panel.editError, "32 changes weren't applied: the core isn't connected, so nothing was sent. 1 change may not have been applied: the connection closed while it was under way; it may have run.")
         compare(panel.editProgress, "")
         // An ordinary refusal is a failure of its own: the batch goes on.
         select(panel, rowsOf("img_b", 12))
@@ -925,19 +925,19 @@ TestCase {
         const core = makeCore()
         const host = makePanel(core)
         const panel = host.panel
-        const unreachable = () => Shapes.refusal("core.unreachable", "The connection to the core closed while the call was under way. It may have run.")
+        const unreachable = () => ({status: "error", error: Shapes.unreachable("closed")})
         select(panel, rowsOf("img_a", 20))
         tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 20, 2000)
         find(panel.severalView, "ratingStars").rate(4)
         let out = open(core, "asset.mark")
         core.applyState({connection: "connecting"})
-        compare(panel.editError, "12 changes weren't sent and 8 may not have been applied: the connection was lost.")
+        compare(panel.editError, "12 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes may not have been applied: the connection closed while it was under way; it may have run.")
         core.applyState({connection: "ready", workspace: {id: "fedcba9876543210", path: "D:/art/other"}})
-        compare(panel.editError, "12 changes weren't sent and 8 may not have been applied: the workspace changed.")
+        compare(panel.editError, "12 changes weren't applied: the workspace changed, so nothing was sent. 8 changes may not have been applied: the connection closed while it was under way; it may have run.")
         for (const c of out)
             answer(core, c, unreachable())
         compare(marksMade(core).length, 8)
-        compare(panel.editError, "12 changes weren't sent and 8 may not have been applied: the workspace changed.")
+        compare(panel.editError, "12 changes weren't applied: the workspace changed, so nothing was sent. 8 changes may not have been applied: the connection closed while it was under way; it may have run.")
         // A reconnect to the same workspace (a new object, the same id): the reason stays.
         select(panel, inOther(rowsOf("img_b", 20)))
         tryVerify(() => panel.shared && panel.shared.count === 20, 2000)
@@ -949,7 +949,7 @@ TestCase {
         for (const c of out)
             answer(core, c, unreachable())
         compare(marksMade(core).length, 16)
-        compare(panel.editError, "12 changes weren't sent and 8 may not have been applied: the connection was lost.")
+        compare(panel.editError, "12 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes may not have been applied: the connection closed while it was under way; it may have run.")
     }
 
     // The not-sent line stays over an Inbox item and shows there (audit R25).
@@ -961,7 +961,7 @@ TestCase {
         tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 12, 2000)
         find(panel.severalView, "ratingStars").rate(4)
         core.applyState({connection: "reconnecting"})
-        const said = "4 changes weren't sent and 8 may not have been applied: the connection was lost."
+        const said = "4 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes may not have been applied: the connection closed while it was under way; it may have run."
         compare(panel.editError, said)
         const rows = [Shapes.inboxListRow(Shapes.inboxEntry("in_0000000000000001", "first.png"))]
         select(panel, rows, {source: "inbox"})
@@ -997,10 +997,10 @@ TestCase {
         select(panel, [])
         compare(panel.mode, "none")
         compare(marksMade(core).length, 8, "nothing more is sent after the workspace changed")
-        compare(panel.editError, "12 changes weren't sent and 8 may not have been applied: the workspace changed.")
+        compare(panel.editError, "12 changes weren't applied: the workspace changed, so nothing was sent. 8 changes may not have been applied: the connection closed while it was under way; it may have run.")
         const lines = visibleAll(panel, "editError")
         compare(lines.length, 1, "the line shows with nothing selected")
-        compare(lines[0].text, "12 changes weren't sent and 8 may not have been applied: the workspace changed.")
+        compare(lines[0].text, "12 changes weren't applied: the workspace changed, so nothing was sent. 8 changes may not have been applied: the connection closed while it was under way; it may have run.")
         // The same names selected there: the old workspace's answers merge nothing.
         select(panel, inOther(rows.slice(0, 8)))
         tryVerify(() => panel.shared && panel.shared.count === 8, 2000)
@@ -1010,7 +1010,7 @@ TestCase {
         compare(marksMade(core).length, 8, "still nothing more")
         compare(JSON.stringify(panel.confirmed), "{}", "no answer of the old workspace is kept")
         compare(panel.shared.rating.value, 2)
-        compare(panel.editError, "12 changes weren't sent: the workspace changed.", "the 8 out were applied (on the old workspace)")
+        compare(panel.editError, "12 changes weren't applied: the workspace changed, so nothing was sent.", "the 8 out were applied (on the old workspace)")
         // A new edit on the new workspace goes.
         find(panel.severalView, "ratingStars").rate(3)
         compare(open(core, "asset.mark").length, 8)
@@ -2051,17 +2051,17 @@ TestCase {
         tryVerify(() => panel.detail.loaded && !panel.detail.gone, 2000)
         core.emit("asset:" + ref("img_pier"), "event", {kind: "moved", from: "sketchbook/img_pier", to: "harbor/img_pier"})
         tryVerify(() => panel.detail.gone, 2000)
-        compare(find(panel.assetView, "inspectorState").text, "This asset was renamed or moved.")
+        compare(find(panel.assetView, "inspectorState").text, "This asset was renamed or moved; select it again in the Asset browser.")
         compare(find(panel.assetView, "headerName").text, "img_pier")
-        checkWritesOff(info(panel), "This asset was renamed or moved.")
+        checkWritesOff(info(panel), "This asset was renamed or moved; select it again in the Asset browser.")
         // No longer exists: a read that answers asset.unknown.
         select(panel, [row("img_lost")])
         get = nextCall(core, "asset.get")
         answer(core, get, Shapes.refusal("asset.unknown", "No asset sketchbook/img_lost."))
         tryVerify(() => panel.detail.gone, 2000)
-        compare(find(panel.assetView, "inspectorState").text, "This asset no longer exists.")
+        compare(find(panel.assetView, "inspectorState").text, "This asset can't be found; it may have been renamed or removed.")
         compare(find(panel.assetView, "headerName").text, "img_lost", "the name from the ref")
-        checkWritesOff(info(panel), "This asset no longer exists.")
+        checkWritesOff(info(panel), "This asset can't be found; it may have been renamed or removed.")
         compare(walk.report(panel), [])
     }
 

@@ -52,17 +52,18 @@ function refusal(code, message) {
 
 // The bridge's three `core.unreachable` bodies (crates/lil-qt/src/requests.rs, client_error), by
 // kind: `closed` (the connection closed while the call was out), `workspaceChanged` and
-// `notConnected` (nothing was sent).
-const unreachableMessages = {
-    closed: "The connection to the core closed while the call was under way. It may have run.",
-    workspaceChanged: "The workspace changed before this was sent, so nothing was sent.",
-    notConnected: "The core isn't connected, so nothing was sent. Try again once it is.",
+// `notConnected` (nothing was sent), each with its `data: {sent, reason}`.
+const unreachableBodies = {
+    closed: ["The connection to the core closed while the call was under way. It may have run.", true, "closed"],
+    workspaceChanged: ["The workspace changed before this was sent, so nothing was sent.", false, "workspace_changed"],
+    notConnected: ["The core isn't connected, so nothing was sent. Try again once it is.", false, "not_connected"],
 }
 
 function unreachable(kind) {
-    if (!(kind in unreachableMessages))
+    if (!(kind in unreachableBodies))
         throw new Error("unreachable: no such kind " + kind)
-    return errorBody("core.unreachable", unreachableMessages[kind])
+    const b = unreachableBodies[kind]
+    return Object.assign(errorBody("core.unreachable", b[0]), {data: {sent: b[1], reason: b[2]}})
 }
 
 // crates/lil-core/src/jobs/mod.rs JobSummary: its required fields, and the origin a panel's job has.

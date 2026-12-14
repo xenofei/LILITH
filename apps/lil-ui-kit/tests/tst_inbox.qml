@@ -551,7 +551,7 @@ TestCase {
         compare(calls.length, 1, "Shift+X dismisses as X does")
         core.respond(calls[0].id, Shapes.refusal("store.io", "The disk is full."))
         compare(open(core, "inbox.dismiss").length, 0, "the rest isn't sent")
-        compare(line(panel), "1100 weren't dismissed: The disk is full.", "the call that failed and the rest")
+        compare(line(panel), "1100 entries weren't dismissed: The disk is full.", "the call that failed and the rest")
 
         // The button does what X does.
         mouseClick(find(panel.inboxBar, "inboxDismiss"))
@@ -561,7 +561,7 @@ TestCase {
 
         // The connection lost: what wasn't sent is dropped, and said.
         core.applyState({connection: "reconnecting"})
-        tryVerify(() => line(panel) === "600 weren't dismissed: the core isn't connected.", 2000)
+        tryVerify(() => line(panel) === "600 entries weren't dismissed: the core isn't connected, so nothing was sent.", 2000)
         core.respond(calls[0].id, Shapes.inboxDismissed(calls[0].args.import_ids))
         compare(open(core, "inbox.dismiss").length, 0, "nothing more is sent")
         core.applyState({connection: "ready"})
@@ -577,7 +577,7 @@ TestCase {
         calls = open(core, "inbox.dismiss")
         compare(calls.length, 1)
         core.workspace = {id: "ws2", path: "D:/art/quay"}
-        tryVerify(() => line(panel) === "600 weren't dismissed: the workspace changed.", 2000)
+        tryVerify(() => line(panel) === "600 entries weren't dismissed: the workspace changed, so nothing was sent.", 2000)
         core.respond(calls[0].id, Shapes.inboxDismissed(calls[0].args.import_ids))
         compare(open(core, "inbox.dismiss").length, 0, "nothing more is sent")
     }
@@ -1558,10 +1558,10 @@ TestCase {
         keyClick(Qt.Key_X)
         compare(open(core, "inbox.dismiss").length, 1)
         switchWorkspace(core, "ws2")
-        tryCompare(panel.sources, "message", "600 weren't dismissed: the core isn't connected.", 1000,
-                   "said again once the new workspace is shown")
+        tryCompare(panel.sources, "message", "600 entries weren't dismissed: the workspace changed, so nothing was sent.", 1000,
+                   "said again once the new workspace is shown, as the workspace's change")
         wait(20)
-        compare(line(panel), "600 weren't dismissed: the core isn't connected.", "and it stays")
+        compare(line(panel), "600 entries weren't dismissed: the workspace changed, so nothing was sent.", "and it stays")
         // A reconnect to the same workspace afterwards doesn't say it again.
         panel.sources.message = ""
         core.applyState({connection: "reconnecting"})
