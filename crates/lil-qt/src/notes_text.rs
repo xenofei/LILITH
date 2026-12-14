@@ -17,9 +17,11 @@
 //!   indented by three spaces (every kind of break, Unicode's mandatory ones: CR LF, CR, LF, VT,
 //!   FF, U+0085, U+2028 and U+2029, each written as LF and the indent, so no line of a note can
 //!   read as an entry). A note whose author isn't you ends ` (note by <name>)`, the name from its
-//!   `by.kind` ([`author`]). Groups are separated by one empty line, with no newline at
+//!   `by.kind` ([`author`]): an agent's name, `an unknown author` for no kind, `agent "<id>"` for
+//!   a kind without a name of its own. Groups are separated by one empty line, with no newline at
 //!   the end; no note gives the empty string. A note's text is copied as stored: nothing in it is
-//!   interpreted or escaped.
+//!   interpreted or escaped, with one exception: U+0000 is written as U+FFFD, since a NUL cuts the
+//!   copied text in many readers and would hide an agent's mark and the notes after it.
 
 use crate::asset_detail::{Region, ShownNote, Target};
 
@@ -41,16 +43,18 @@ fn number(id: &str) -> String {
 }
 
 /// Who wrote a note, as the copy names an agent: `None` for you (`owner`), whose notes aren't
-/// marked; any kind without a name of its own is its id, as shown text.
+/// marked; no kind is "an unknown author"; any kind without a name of its own is its id, as shown
+/// text, quoted (`agent "you"`), so it can't read as a name.
 fn author(by_kind: &str) -> Option<String> {
     let name = match by_kind {
         "owner" => return None,
+        "" => "an unknown author",
         "claude_code" => "Claude Code",
         "tether" => "TETHER",
         "director" => "Director",
         "cli" => "lil",
         "core" => "LILITH",
-        other => return Some(lil_parse::shown_text(other, 200)),
+        other => return Some(format!("agent \"{}\"", lil_parse::shown_text(other, 200))),
     };
     Some(name.to_string())
 }
@@ -114,6 +118,7 @@ fn entry(note: &ShownNote) -> String {
         number(&note.id),
         region_words(note.region.as_ref()),
         note.text
+            .replace('\0', "\u{FFFD}")
             .replace("\r\n", "\n")
             .split([
                 '\r', '\n', '\u{0B}', '\u{0C}', '\u{85}', '\u{2028}', '\u{2029}'
@@ -340,6 +345,8 @@ mod tests {
             ("n_00000003", "cli", "c"),
             ("n_00000004", "core", "d"),
             ("n_00000005", "made_up", "<b>e</b>"),
+            ("n_00000006", "", "h"),
+            ("n_00000007", "you", "i"),
             ("odd", "owner", "f\n\ng"),
         ]
         .iter()
@@ -352,7 +359,9 @@ mod tests {
              2. whole picture: b (note by Director)\n\
              3. whole picture: c (note by lil)\n\
              4. whole picture: d (note by LILITH)\n\
-             5. whole picture: <b>e</b> (note by made_up)\n\
+             5. whole picture: <b>e</b> (note by agent \"made_up\")\n\
+             6. whole picture: h (note by an unknown author)\n\
+             7. whole picture: i (note by agent \"you\")\n\
              odd. whole picture: f\n   \n   g"
         );
     }
@@ -412,5 +421,47 @@ mod tests {
             !text.contains(['\r', '\u{0B}', '\u{0C}', '\u{85}', '\u{2028}', '\u{2029}']),
             "no other line break is left"
         );
+    }
+
+    #[test] // spec: APP-165
+    fn a_nul_is_copied_as_the_replacement_character() {
+        let shown = |id: &str, by: &str, text: &str| ShownNote {
+            id: id.into(),
+            text: text.into(),
+            state: "open".into(),
+            by_kind: by.into(),
+            untrusted: by != "owner",
+            counted: true,
+            region: None,
+            from_version: None,
+            file: None,
+            version: None,
+            run_id: None,
+            utc: String::new(),
+        };
+        let on = |v: &str| Target::Version {
+            version: v.parse().unwrap(),
+            file: None,
+        };
+        let notes = vec![
+            (
+                on("1.1.0"),
+                shown("n_0000000a", "claude_code", "Looks fine\0"),
+            ),
+            (on("1.1.0"), shown("n_0000000b", "owner", "Eleven")),
+            (on("1.0.0"), shown("n_0000000c", "owner", "Twel\0ve")),
+        ];
+        let text = instructions_text(&notes);
+        // A NUL cuts the text in many readers: the agent's mark and the notes after it stay.
+        assert_eq!(
+            text,
+            "On version 1.1.0:\n\
+             10. whole picture: Looks fine\u{FFFD} (note by Claude Code)\n\
+             11. whole picture: Eleven\n\
+             \n\
+             On version 1.0.0:\n\
+             12. whole picture: Twel\u{FFFD}ve"
+        );
+        assert!(!text.contains('\0'));
     }
 }

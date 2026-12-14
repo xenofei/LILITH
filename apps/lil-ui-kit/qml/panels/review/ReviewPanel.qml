@@ -149,11 +149,11 @@
 // words the panel shows for a failed call); an error that comes after the editor has gone (its
 // picture changed while the save was out) says "The note wasn't saved: " and the core's message on
 // the line. Esc does nothing while the save is out. Saved, cancelled (Esc) or ended, the view is
-// interactive again; saved or cancelled, the picture takes the keyboard. When the picture under it
-// changes (another asset, take, side or view, the workspace, the picture no longer ready, the panel
-// hidden), placing and typing end, and when text had been typed (and no save is out) the line
-// says "The note wasn't saved: the picture changed."; the keyboard the editor held goes to the
-// view shown.
+// interactive again; cancelled, or saved while the editor still has the keyboard, the picture
+// takes it. When the picture under it changes (another asset, take, side or view, the workspace,
+// the picture no longer ready, the panel hidden), placing and typing end, and when text had been
+// typed (and no save is out) the line says "The note wasn't saved: the picture changed."; the
+// keyboard the editor held goes to the view shown.
 //   showNote({ref, id}, focus)     the Inspector's "Show on the picture": validated as
 //                                  compareVersions (an asset of this workspace, `id` a string;
 //                                  else one warning). It shows that asset and waits for its read
@@ -789,7 +789,9 @@ ScopeKeys {
                 Qt.callLater(root._takeKeyboard)
             return
         }
-        if (zoom && zoom.visible)
+        // Saved: only if the editor still had the keyboard (it may have moved on while the save
+        // was out).
+        if (zoom && zoom.visible && (why !== "saved" || hadKeyboard))
             zoom.forceActiveFocus(Qt.OtherFocusReason)
     }
 

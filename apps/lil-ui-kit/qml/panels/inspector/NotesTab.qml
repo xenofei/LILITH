@@ -10,7 +10,8 @@
 // description), who wrote it, "Open" or "Resolved", and where it is: `v1.3.0`, or `from v1.3.0`
 // while it is open and that version isn't the approved one (it carries forward), with the file's
 // name after it when it has one; a take's note "Round R, take T" while the takes list holds that
-// run and file, else the file's name and "closed round"; then "not counted" when it doesn't count.
+// run and file in an open round, else the file's name and "closed round"; then "not counted" when
+// it doesn't count.
 // One row is current: the first at first, kept by its id across a re-read and a filter change, the
 // first again when it is gone. The list is one tab stop; Up, Down, Home and End move the current
 // row, and a click makes a row current.
@@ -31,7 +32,10 @@
 // A re-read (an agent adds a note, say) makes the rows and the filter's tabs again: an edit goes on
 // with the text as typed (`editDraft`), and the keyboard goes back to where it was (`focusAfter`).
 // When the row being edited leaves the list shown (resolved or reopened meanwhile), the filter
-// moves to All and the edit goes on.
+// moves to All and the edit goes on. While the edit's save is out, Esc and the list's keys wait
+// for the answer; a success ends the edit, the keyboard going to the list only if the field still
+// has it. An edit whose text was changed that ends any other way (another row made current, by
+// the owner or another panel; the note deleted meanwhile) says "Note N's edit wasn't saved.".
 //
 // `showNote(id, focus)` (InspectorPanel.showNote): the row is made current, the filter moving to
 // All when the note isn't in the list shown, and scrolled into view; with `focus` the list takes
@@ -72,7 +76,32 @@ Flickable {
     // The text being edited, as typed: a re-read makes the rows again, and the field made again
     // starts from it. The stored text when editing starts; "" when it ends.
     property string editDraft
-    onEditingIdChanged: editDraft = editingId !== "" && _current && _current.id === editingId ? _current.text : ""
+    // The note whose edit the draft holds, its stored text when the edit started, and whether the
+    // edit is ending by Enter (saved) or Esc. An edit with a changed draft that ends any other way
+    // (another row made current, by the owner or another panel; the note deleted meanwhile) says
+    // so on the actions line. Another asset shown says nothing: the line belongs to that asset.
+    property string _editOf
+    property string _editFrom
+    property bool _editLeft: false
+    onEditingIdChanged: {
+        if (_editOf !== "" && _editOf !== editingId && !_editLeft && editDraft !== _editFrom && panel.actions)
+            panel.actions.say("Note " + NoteWords.number(_editOf) + "'s edit wasn't saved.", true)
+        _editLeft = false
+        _editOf = editingId
+        editDraft = editingId !== "" && _current && _current.id === editingId ? _current.text : ""
+        _editFrom = editDraft
+    }
+
+    // The edit ends by Enter (its save answered) or Esc: nothing to say.
+    function _endEdit() {
+        if (editingId === "")
+            return
+        _editLeft = true
+        editingId = ""
+    }
+
+    // A save of the edit is out: Esc and the list's keys wait for the answer.
+    readonly property bool _editSaving: editingId !== "" && !!panel.actions && panel.actions.busy
 
     readonly property alias list: list
     readonly property alias filterTabs: filterTabs
@@ -186,14 +215,15 @@ Flickable {
         return NoteWords.author(n.by_kind, panel.shownText)
     }
 
-    // Round and take of run `runId`'s file `file` in the takes list, or null. The file's name
-    // matches in any case, as Review's showNote finds the take.
+    // Round and take of run `runId`'s file `file` in the takes list while that round is open, or
+    // null (a closed round's take reads as a file of a closed round). The file's name matches in
+    // any case, as Review's showNote finds the take.
     function takeOf(runId, file) {
         const t = panel.detail.takes
         const n = t ? t.rowCount() : 0
         for (let i = 0; i < n; ++i) {
             const ix = t.index(i, 0)
-            if (String(t.data(ix, TakeRoles.role("run_id"))) === runId
+            if (t.data(ix, TakeRoles.role("open")) === true && String(t.data(ix, TakeRoles.role("run_id"))) === runId
                     && String(t.data(ix, TakeRoles.role("file")) || "").toLowerCase() === String(file).toLowerCase())
                 return {round: Number(t.data(ix, TakeRoles.role("round"))), take: Number(t.data(ix, TakeRoles.role("take")))}
         }
@@ -254,9 +284,12 @@ Flickable {
         editingId = _current.id
     }
 
-    // The row's field (above) leaves: the keyboard back to the list.
+    // The row's field (above) leaves (Esc): the keyboard back to the list. Not while its save is
+    // out.
     function leaveEdit() {
-        editingId = ""
+        if (_editSaving)
+            return
+        _endEdit()
         list.forceActiveFocus(Qt.OtherFocusReason)
     }
 
@@ -266,9 +299,15 @@ Flickable {
         if (!n || count < 1 || count > NoteWords.maxLength)
             return
         const sent = panel.actions.run("note.update", {id: id, text: text.trim()}, {
+            // The edit ends; the keyboard goes to the list only if the field still has it.
             ok: () => {
-                if (tab.editingId === id)
-                    tab.leaveEdit()
+                if (tab.editingId === id) {
+                    const row = tab.list.currentItem
+                    const had = !!row && !!row.editField && row.editField.activeFocus
+                    tab._endEdit()
+                    if (had)
+                        tab.list.forceActiveFocus(Qt.OtherFocusReason)
+                }
                 return "Note " + tab.numberOf(n) + " changed."
             },
             words: _words
@@ -381,7 +420,7 @@ Flickable {
     Connections {
         target: tab.panel
         function onAssetRefChanged() {
-            tab.editingId = ""
+            tab._endEdit()
             tab.confirmingId = ""
             tab.currentId = ""
             tab.refresh()
@@ -474,6 +513,11 @@ Flickable {
             Accessible.name: "Notes"
 
             Keys.onPressed: event => {
+                const nav = [Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End].indexOf(event.key) >= 0
+                if (nav && tab._editSaving) {
+                    event.accepted = true
+                    return
+                }
                 const n = tab.rows.length
                 const at = tab.indexOfId(tab.currentId)
                 let to = -1

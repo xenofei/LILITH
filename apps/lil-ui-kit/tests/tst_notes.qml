@@ -646,6 +646,27 @@ TestCase {
         verify(zoom.interactive)
     }
 
+    function test_a_saved_note_leaves_the_keyboard_where_it_went() { // spec: APP-165, APP-156
+        const core = makeCore()
+        const panel = makeReview(core)
+        const zoom = loupeOn(core, panel, "img_dock", withTakes("img_dock"))
+        tryVerify(() => zoom.activeFocus, 2000)
+        startNote(panel)
+        keyClick(Qt.Key_Return)
+        keyClicks("Sky")
+        keyClick(Qt.Key_Return)
+        const add = nextCall(core, "note.add")
+        // The owner moves the keyboard to the Loupe's Fit button before the answer.
+        const fit = find(panel.loupe, "loupeFit")
+        fit.forceActiveFocus(Qt.TabFocusReason)
+        verify(fit.activeFocus)
+        answer(core, add, Shapes.tool({id: "n_00000001", open_notes: 1}))
+        tryVerify(() => !panel.noteEditor, 2000, "the answer closes the editor")
+        wait(20)
+        verify(fit.activeFocus, "the keyboard stays on Fit")
+        verify(!zoom.activeFocus)
+    }
+
     function test_a_save_that_fails_after_the_picture_changed_says_so() { // spec: APP-165
         const core = makeCore()
         const panel = makeReview(core)
@@ -942,9 +963,21 @@ TestCase {
         const zoom = loupeOn(core, panel, "img_dock", withTakes("img_dock"))
         tryVerify(() => zoom.activeFocus, 2000)
         const editor = startNote(panel)
-        keyClick(Qt.Key_Return)
         const before = [panel.grid.currentRunId, panel.grid.currentTake]
-        for (const k of [Qt.Key_A, Qt.Key_P, Qt.Key_X, Qt.Key_U, Qt.Key_5, Qt.Key_Space, Qt.Key_N, Qt.Key_G])
+        const keys = [Qt.Key_A, Qt.Key_P, Qt.Key_X, Qt.Key_U, Qt.Key_5, Qt.Key_Space, Qt.Key_N, Qt.Key_G]
+        // While placing, before the place is given: the editor keeps every key.
+        for (const k of keys)
+            keyClick(k)
+        keyClick(Qt.Key_A, Qt.ShiftModifier)
+        wait(50)
+        compare(callsOf(core, "asset.mark").length, 0, "no culling key while placing")
+        compare(panel.shownView, "loupe", "no view key while placing")
+        compare([panel.grid.currentRunId, panel.grid.currentTake], before)
+        verify(panel.notePinsShown, "no note key while placing")
+        verify(panel.noteEditor === editor, "the same editor, placing")
+        compare(editor.phase, "placing")
+        keyClick(Qt.Key_Return)
+        for (const k of keys)
             keyClick(k)
         keyClick(Qt.Key_A, Qt.ShiftModifier)
         wait(50)
@@ -974,7 +1007,7 @@ TestCase {
         compare(tip.contentItem.textFormat, Text.PlainText)
         compare(findTip(find(pinOf(zoom, "n_0000000b"), "notePinCircle")).text, "x".repeat(300) + "…\nyou",
                 "the first 300 characters, then an ellipsis")
-        compare(findTip(find(pinOf(zoom, "n_0000000c"), "notePinCircle")).text, "note 12\n<i>bot</i>", "an unknown author by its id")
+        compare(findTip(find(pinOf(zoom, "n_0000000c"), "notePinCircle")).text, "note 12\nagent \"<i>bot</i>\"", "an unknown author by its id")
         compare(find(pinOf(zoom, "n_0000000a"), "notePinNumber").textFormat, Text.PlainText)
         compare(findTip(find(pinOf(zoom, "n_0000000d"), "notePinCircle")).text, "line one\nline two\nyou",
                 "line breaks kept, other control characters taken out")
@@ -999,6 +1032,22 @@ TestCase {
         compare(find(rowAt(tab, 3), "noteText").text, "line one\nline two")
         compare(tab.width, width, "the panel doesn't widen")
         verify(tab.list.width <= insp.width)
+    }
+
+    function test_unknown_authors_are_named() { // spec: APP-165, P4c-R9
+        const core = makeCore()
+        const panel = makeReview(core)
+        const take = {run_id: r2, file: "t1.png"}
+        const nobody = note(30, take, {region: {kind: "point", x: 0.3, y: 0.3}})
+        delete nobody.by
+        const zoom = loupeOn(core, panel, "img_dock", withTakes("img_dock", [
+            nobody, note(31, take, {region: {kind: "point", x: 0.6, y: 0.6}, by: {kind: "you"}})]))
+        tryVerify(() => pins(zoom).length === 2)
+        compare(findTip(find(pinOf(zoom, "n_0000001e"), "notePinCircle")).text, "note 30\nan unknown author",
+                "no author kind")
+        compare(findTip(find(pinOf(zoom, "n_0000001f"), "notePinCircle")).text, "note 31\nagent \"you\"",
+                "a kind no side knows, quoted as an id")
+        compare(find(pinOf(zoom, "n_0000001f"), "notePinCircle").color, Theme.warning, "not yours")
     }
 
     // ---- the Inspector ------------------------------------------------------------------------
@@ -1204,6 +1253,121 @@ TestCase {
         wait(20)
         compare(callsOf(core, "note.remove").length, 0, "nothing deleted")
         compare(tab.list.count, 1)
+    }
+
+    // Edit on the current row, from the keyboard: the field, once it has the keyboard.
+    function editCurrent(tab) {
+        tab.editButton.forceActiveFocus(Qt.TabFocusReason)
+        keyClick(Qt.Key_Space)
+        const field = () => tab.list.currentItem ? find(tab.list.currentItem, "noteEditField") : null
+        tryVerify(() => !!field() && field().activeFocus, 2000, "the edit field has the keyboard")
+        return field()
+    }
+
+    function test_a_closed_rounds_take_reads_as_closed() { // spec: APP-165
+        const core = makeCore()
+        const insp = makeInspector(core)
+        // r1 is a closed round of the takes list; r2 is open.
+        inspect(core, insp, "img_dock", withTakes("img_dock", [note(16, {run_id: r1, file: "a.png"}),
+                                                               note(17, {run_id: r2, file: "t2.png"})]))
+        const tab = notesTab(insp)
+        tab.setFilter("all")
+        tryCompare(tab.list, "count", 2)
+        compare(find(rowAt(tab, 0), "notePlace").text, "a.png, closed round, not counted")
+        verify(/^Round \d+, take 2$/.test(find(rowAt(tab, 1), "notePlace").text), find(rowAt(tab, 1), "notePlace").text)
+    }
+
+    function test_an_edit_ended_by_another_panel_says_so() { // spec: APP-165, APP-156
+        const core = makeCore()
+        const insp = makeInspector(core)
+        inspect(core, insp, "img_dock", twoVersions("img_dock", [note(10, {version: "1.1.0"}, {text: "Darken"}),
+                                                                 note(11, {version: "1.1.0"})]))
+        const tab = notesTab(insp)
+        tryCompare(tab.list, "count", 2)
+        // Esc, and an edit with nothing typed, end silently.
+        editCurrent(tab)
+        keyClicks(" more")
+        keyClick(Qt.Key_Escape)
+        compare(tab.editingId, "")
+        compare(insp.actions.lineText, "", "Esc says nothing")
+        editCurrent(tab)
+        insp.showNote({ref: ref("img_dock"), id: "n_0000000b"}, false)
+        compare(tab.editingId, "")
+        compare(insp.actions.lineText, "", "nothing typed: nothing said")
+        // A pin's click in Review moves the current row while text is typed.
+        tab.setCurrent(0)
+        editCurrent(tab)
+        keyClicks(" the sky")
+        insp.showNote({ref: ref("img_dock"), id: "n_0000000b"}, false)
+        compare(tab.currentId, "n_0000000b")
+        compare(tab.editingId, "")
+        compare(insp.actions.lineText, "Note 10's edit wasn't saved.")
+        compare(callsOf(core, "note.update").length, 0)
+    }
+
+    function test_an_edit_whose_note_an_agent_deletes_says_so() { // spec: APP-165
+        const core = makeCore()
+        const insp = makeInspector(core)
+        const eleven = note(11, {version: "1.1.0"})
+        inspect(core, insp, "img_dock", twoVersions("img_dock", [note(10, {version: "1.1.0"}, {text: "Darken"}), eleven]))
+        const tab = notesTab(insp)
+        tryCompare(tab.list, "count", 2)
+        editCurrent(tab)
+        keyClicks(" the sky")
+        notesChanged(core, insp, "img_dock", twoVersions("img_dock", [eleven]))
+        compare(tab.editingId, "")
+        compare(insp.actions.lineText, "Note 10's edit wasn't saved.")
+    }
+
+    function test_keys_wait_while_an_edit_is_saved() { // spec: APP-165, APP-156
+        const core = makeCore()
+        const insp = makeInspector(core)
+        inspect(core, insp, "img_dock", twoVersions("img_dock", [note(10, {version: "1.1.0"}, {text: "Darken"}),
+                                                                 note(11, {version: "1.1.0"})]))
+        const tab = notesTab(insp)
+        tryCompare(tab.list, "count", 2)
+        const field = editCurrent(tab)
+        keyClicks(" the sky")
+        keyClick(Qt.Key_Return)
+        const c = nextCall(core, "note.update")
+        keyClick(Qt.Key_Escape)
+        compare(tab.editingId, "n_0000000a", "Esc waits for the answer")
+        keyClick(Qt.Key_Down)
+        compare(tab.currentId, "n_0000000a", "Down waits for the answer")
+        compare(tab.editingId, "n_0000000a")
+        answer(core, c, noteError("note.limit", "This asset has 500 notes, the most it can have.", {limit: 500}))
+        tryCompare(insp.actions, "lineText", "This asset already has 500 notes. Delete one to add another.")
+        compare(tab.editingId, "n_0000000a", "the edit is still there")
+        compare(tab.editDraft, "Darken the sky")
+        compare(field.text, "Darken the sky")
+    }
+
+    function test_a_saved_edit_leaves_the_keyboard_where_it_went() { // spec: APP-165, APP-156
+        const core = makeCore()
+        const insp = makeInspector(core)
+        inspect(core, insp, "img_dock", twoVersions("img_dock", [note(10, {version: "1.1.0"}, {text: "Darken"})]))
+        const tab = notesTab(insp)
+        tryCompare(tab.list, "count", 1)
+        // The field still has the keyboard at the answer: the list takes it.
+        editCurrent(tab)
+        keyClicks("!")
+        keyClick(Qt.Key_Return)
+        answer(core, nextCall(core, "note.update"), Shapes.tool({note: {}, open_notes: 1}))
+        tryCompare(tab, "editingId", "")
+        tryVerify(() => tab.list.activeFocus, 2000, "the list")
+        // The keyboard moved on before the answer: it stays there.
+        editCurrent(tab)
+        keyClicks("?")
+        keyClick(Qt.Key_Return)
+        const c = nextCall(core, "note.update")
+        insp.focusTabs()
+        const away = insp.Window.window.activeFocusItem
+        verify(!!away && away !== tab.list, "moved away: " + away)
+        answer(core, c, Shapes.tool({note: {}, open_notes: 1}))
+        tryCompare(tab, "editingId", "", 2000, "the edit ends")
+        wait(20)
+        verify(away.activeFocus, "the keyboard stays where it went: " + insp.Window.window.activeFocusItem)
+        compare(insp.actions.lineText, "Note 10 changed.")
     }
 
     function test_the_filter_keeps_the_keyboard_when_counts_change() { // spec: APP-165, APP-156
