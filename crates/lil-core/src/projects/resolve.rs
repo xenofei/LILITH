@@ -781,7 +781,8 @@ impl<'a> Resolver<'a> {
     }
 
     /// `Some(content hash)` of `name`'s version `version` (`Some(None)` when it isn't known),
-    /// `None` when there is no such version.
+    /// `None` when there is no such version: a sealed folder the manifest records nowhere is
+    /// none (review L-2).
     async fn content_hash(
         &self,
         name: &Name,
@@ -793,7 +794,7 @@ impl<'a> Resolver<'a> {
             .await
             .map_err(|e| e.to_error(""))?
             .into_iter()
-            .find(|v| v.version == version)
+            .find(|v| v.version == version && !v.unrecorded)
             .map(|v| v.content_hash))
     }
 

@@ -5460,3 +5460,20 @@ async fn to_is_refused_for_a_replaced_list() {
     assert_eq!(entry["refs"][0]["ref"], crane.as_str(), "{entry}");
     fx.shutdown().await;
 }
+
+/// Review L-1: a sealed folder the manifest records nowhere (an unrecorded seal) is no version,
+/// so `asset.trash`'s confirmation leaves it out of `facts.versions`.
+#[tokio::test] // spec: CORE-157, CORE-038
+async fn asset_trash_facts_leave_out_an_unrecorded_sealed_folder() {
+    let (fx, _fake) = AssetFx::faked(lamp_uses_crane).await;
+    let stray = asset_path(&fx.ws, CRANE).join("v1.2.0");
+    write_file(&stray.join("manifest.snapshot.json"), b"{}");
+    write_file(&stray.join("crane_b.png"), b"sealed, never recorded");
+    let p = pending_of(
+        &fx.call_as(&fx.app(), "asset.trash", trash_args(CRANE), Some(&tkey()))
+            .await,
+    );
+    let facts = &fx.pending_view(&p.confirmation_id).await["facts"];
+    assert_eq!(facts["versions"], json!(["1.0.0"]), "{facts}");
+    fx.shutdown().await;
+}

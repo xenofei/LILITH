@@ -3405,6 +3405,8 @@ async fn trash_facts(
         .await
         .map_err(|e| e.to_error(""))?
         .into_iter()
+        // A sealed folder the manifest records nowhere is an orphan, not a version (review L-1).
+        .filter(|v| !v.unrecorded)
         .map(|v| v.version.to_string())
         .collect();
     Ok(Some(ConfirmFacts {

@@ -7085,3 +7085,18 @@ async fn a_missing_file_beside_a_recorded_target_is_not_an_unrecorded_seal() {
     assert!(!fx.path(&format!("{KITE_DIR}/v1.1.1")).exists());
     fx.shutdown().await;
 }
+
+/// Review L-2: `ref.resolve` of the unrecorded `v1.2.0/` a failed restore left is
+/// `asset.unknown`, as `asset.get_version` answers; a recorded version still resolves.
+#[tokio::test] // spec: CORE-177, CORE-038
+async fn ref_resolve_refuses_an_unrecorded_sealed_folder() {
+    let fp = lil_core::store::FailPoints::none();
+    let fx = Fx::build_with(|_| {}, |_| Arc::new(SystemProbe), fp.clone());
+    a_failed_restore(&fx, &fp).await;
+    let at = |v: &str| json!({"ref": format!("lil://{}/sketchbook/{KITE}@{v}", fx.ws_id())});
+    let e = fx.err("ref.resolve", at("1.2.0")).await;
+    assert_eq!(e.code, "asset.unknown", "{e:?}");
+    let r = fx.ok("ref.resolve", at("1.1.0")).await;
+    assert_eq!(r["kind"], "sealed", "{r}");
+    fx.shutdown().await;
+}
