@@ -30,15 +30,20 @@
        another window in front and the app back: the keyboard is on the control it was on;
        the core stopped with thumbnails in view: the tiles stay, the top bar says so (a grab), and the
        app gets a core back.
-  3. lil-image is closed, the test cores stopped (only PIDs recorded here), the test channel's registry
-     keys, temporary root and Qt cache folder removed, and the pop-up told it is done. The grabs stay in
-     -GrabDir. Exit 0 only when every check passed and the cleanup was complete.
+     Each Ctrl+7 is checked: the Asset browser's tab must be the one in front within 5 s, or the tab is
+     clicked, and a line says which. The steps that need the lantern tile are skipped, one line each
+     and no input, when the Asset browser never listed it.
+  3. lil-image is closed; on any failure the app's and the core's logs are then copied, masked, to
+     -DiagDir\failure-<stamp>-logs. Then the test cores are stopped (only PIDs recorded here), the test
+     channel's registry keys, temporary root and Qt cache folder removed, and the pop-up told it is
+     done. The grabs stay in -GrabDir. Exit 0 only when every check passed and the cleanup was complete.
   Every `lil` call is limited to 30 s (sandbox-common.ps1's Invoke-LilTimed), and no input or wait goes
   on past the pop-up's cap less 30 s.
   An absence (a menu, the delete question or quick look gone) is proved by sandbox-common.ps1's
   Assert-Gone: three whole walks, each of which must see the top bar.
   -DryRun prints the plan and runs the self-tests (the input guards, the Win32 window helpers on
-  windows already there, the flat-colour check, the fixture pictures, the menu-open counter's build)
+  windows already there, the flat-colour check, the fixture pictures, the menu-open counter's build,
+  the lantern tile's gate, the failure log copy and Ctrl+7's fallback decision)
   with no pop-up, no core, no window and no input: it starts nothing.
 #>
 param(
@@ -71,7 +76,8 @@ $plan = @(
     'the hands-off pop-up: 10 s of warning, then about 4 minutes',
     'a test channel under a new temporary root; the fixture workspace through lil: project Harbor, asset lantern (one round of three takes), asset buoy (version 1), swatch Tidepool',
     'lil-image starts on the test channel; the top bar says the core is connected',
-    'Asset browser (Ctrl+7) on Harbor: grab 1-browser.png, not one flat colour',
+    'Asset browser (Ctrl+7, or a click on its tab when Ctrl+7 does not bring it to the front: printed) on Harbor: grab 1-browser.png, not one flat colour; on a timeout for Harbor, the selected tab and the source rows UI Automation sees are printed',
+    'the steps that need the lantern tile (Inspector, the context menu, the press on another control, Space held, the keyboard after another window) are skipped, one line each and no input, when the Asset browser never listed it',
     'Inspector (Ctrl+8) with lantern selected: grab 2-inspector.png, not one flat colour',
     'Review (Ctrl+9) of lantern: grab 3-review.png, not one flat colour',
     'Libraries (Ctrl+0) with Tidepool chosen: grab 4-libraries.png of the window Libraries is in (floating or docked: printed), not one flat colour',
@@ -83,6 +89,7 @@ $plan = @(
     'Asset browser: Space held on lantern opens quick look; another window in front ends the hold, so quick look is gone',
     'another window in front, then the app back: the keyboard is on the tile it was on',
     'the core stopped with the thumbnails in view: the tiles stay, the top bar says the core is gone; grab 6-browser-core-stopped.png; the app gets a core back within 60 s',
+    'on any failure: the app''s and the core''s logs copied, masked, to build\dev\browser-check\diag\failure-<stamp>-logs (its path printed)',
     'cleanup: lil-image closed, the test cores stopped, the channel''s keys, root and Qt cache removed; the pop-up told it is done'
 )
 $left = @(
@@ -473,6 +480,94 @@ namespace LilBrowserCheck {
 '@
 }
 
+# --- The lantern tile's gate, the failure logs and Ctrl+7's fallback ---------------------------
+# Whether the Asset browser has listed the lantern tile: the steps that need it are skipped without it.
+$script:tileSeen = $false
+# A step that needs the lantern tile: when the tile was never seen, one line and no input.
+function Step-NeedsTile([string]$what, [scriptblock]$body) {
+    if (-not $script:tileSeen) { Fail "$what skipped: the lantern tile was never seen"; return }
+    Step $what $body
+}
+# Where a failed run's logs go: a folder of this run's under `diag`.
+function Get-FailureLogsDir([string]$diag) { Join-Path $diag "failure-$script:runStamp-logs" }
+# A path under the repository as a path from it; any other path masked.
+function Get-RepoRelative([string]$path) {
+    $full = [IO.Path]::GetFullPath($path)
+    $base = $Repo.TrimEnd('\') + '\'
+    if ($full.StartsWith($base, [StringComparison]::OrdinalIgnoreCase)) { return $full.Substring($base.Length) }
+    return (Hide-Paths $full)
+}
+# When `failed` steps failed, the logs in `logs` (the app's and the core's: one folder) copied, masked,
+# into a folder of this run's under `diag`, whose path is printed; the folder, or $null with no copy.
+function Save-FailureLogs([int]$failed, [string]$logs, [string]$diag) {
+    if ($failed -le 0) { return $null }
+    if (-not (Test-Path -LiteralPath $logs)) { Write-Host "no logs to keep: $(Hide-Paths $logs) isn't there"; return $null }
+    $to = Get-FailureLogsDir $diag
+    Copy-MaskedLogs $logs $to
+    Write-Host "the app's and the core's logs, masked, in $(Get-RepoRelative $to)"
+    return $to
+}
+# Show-Browser's decision once Ctrl+7's wait is over: whether the Asset browser's tab must be clicked,
+# from the names of the tabs selected (one per dock area).
+function Test-NeedsTabClick([string[]]$selected) {
+    return (-not (@($selected) | Where-Object { $_ -like 'Asset browser*' }))
+}
+# The gate, with Fail and Step stood in for in a scope of its own (not this one, whose Check needs the
+# real Fail): a step needing the tile is one "skipped" line and runs nothing when the tile was never
+# seen, and runs as a step when it was.
+function Test-TileGate {
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $verdicts = foreach ($seen in $false, $true) {
+        $lines.Clear()
+        $script:tileSeen = $seen
+        & {
+            function Fail([string]$what) { $lines.Add("FAIL $what") }
+            function Step([string]$what, [scriptblock]$body) { $lines.Add("step $what"); & $body }
+            Step-NeedsTile 'Inspector' { $lines.Add('input sent') }
+        }
+        $lines -join ' / '
+    }
+    $script:tileSeen = $false
+    Check ($verdicts[0] -eq 'FAIL Inspector skipped: the lantern tile was never seen' -and $verdicts[1] -eq 'step Inspector / input sent') "self-test: a step needing the lantern tile is one skipped line and sends nothing when the tile was never seen, and runs when it was ($($verdicts -join '; '))"
+}
+# Ctrl+7's fallback decision on stubbed selected tabs: no click with the Asset browser's tab in front,
+# a click with another tab or none.
+function Test-BrowserFallback {
+    $verdicts = foreach ($stubbed in @('Asset browser'), @('Inspector', 'Asset browser'), @('Review'), @()) {
+        if (Test-NeedsTabClick $stubbed) { 'click' } else { 'none' }
+    }
+    Check (($verdicts -join ', ') -eq 'none, none, click, click') "self-test: Ctrl+7's fallback clicks the Asset browser's tab only when it isn't the selected tab ($($verdicts -join ', '))"
+}
+# The failure log copy, under the temporary root (Write-Host stood in for around it): with no failure
+# nothing is copied; with one the copy is in this run's folder under the diag folder given, masked; a
+# missing log folder is one plain line. And -DiagDir's folder for it is build\dev\browser-check\diag.
+function Test-FailureLogs {
+    $said = [System.Collections.Generic.List[string]]::new()
+    $quiet = {
+        param([int]$failed, [string]$logs, [string]$diag)
+        function Write-Host([string]$line) { $said.Add($line) }
+        Save-FailureLogs $failed $logs $diag
+    }
+    $relative = Get-RepoRelative (Get-FailureLogsDir $DiagDir)
+    Check ($relative -match '^build\\dev\\browser-check\\diag\\failure-\d{8}-\d{6}-logs$') "self-test: a failed run's logs go under build\dev\browser-check\diag\ ($relative)"
+    $logs = Join-Path $root "local\LILITH-$channel\logs"
+    New-Item -ItemType Directory -Force $logs | Out-Null
+    $line = "{""msg"":""tool call ok"",""path"":""$($root.Replace('\', '\\'))\\places\\atelier"",""home"":""$($env:USERPROFILE.Replace('\', '\\'))""}"
+    [IO.File]::WriteAllText((Join-Path $logs 'lil-core.log'), $line)
+    $diag = Join-Path $root 'diag'
+    $none = & $quiet 0 $logs $diag
+    Check ($null -eq $none -and -not (Test-Path -LiteralPath $diag)) 'self-test: a run with no failures copies no logs'
+    $to = & $quiet 1 $logs $diag
+    $copied = if ($to) { Join-Path $to 'lil-core.log' } else { '' }
+    $text = if ($copied -and (Test-Path -LiteralPath $copied)) { [IO.File]::ReadAllText($copied) } else { '' }
+    $masked = $text -and $text.Contains('<root>') -and $text.Contains('%USERPROFILE%') -and
+              $text.IndexOf($root.Replace('\', '\\'), [StringComparison]::OrdinalIgnoreCase) -lt 0 -and
+              $text.IndexOf($env:USERPROFILE.Replace('\', '\\'), [StringComparison]::OrdinalIgnoreCase) -lt 0
+    Check ($to -eq (Get-FailureLogsDir $diag) -and $masked) "self-test: a failed run's logs are copied into this run's folder under the diag folder, masked ($(if ($masked) { 'masked' } else { 'not masked' }))"
+    $missing = & $quiet 1 (Join-Path $root 'no-logs') $diag
+    Check ($null -eq $missing -and ($said | Where-Object { $_ -like 'no logs to keep: *' }).Count -eq 1) "self-test: with no logs to copy, one plain line says so ($($said.Count) line(s))"
+}
+
 if ($DryRun) {
     Write-Plan
     # This deploy's core and app processes: what a dry run must not add to. (Other checkouts' are theirs.)
@@ -482,11 +577,14 @@ if ($DryRun) {
     # Physical pixels for UI Automation's rectangles and WindowFromPoint alike, as in the real run.
     [void][LilBrowserCheck.Win]::SetProcessDPIAware()
     Self-Test
+    Test-TileGate
+    Test-BrowserFallback
     try {
         Enter-TestChannel
         Assert-ChannelFree
         Pass 'dry run: the test channel isn''t taken'
         Test-FlatCheck
+        Test-FailureLogs
         Add-MenuCounter
         Check ([bool]('LilBrowserCheck.MenuOpens' -as [type])) 'dry run: the menu-open counter builds'
         foreach ($i in 1..4) { New-FixturePng (Join-Path $root "pictures\take$i.png") $i }
@@ -551,6 +649,60 @@ function Find-NameStarting([string]$prefix, $type = $null) {
         foreach ($e in $all) { try { if ($e.Current.Name.StartsWith($prefix)) { return $e } } catch { } }
     }
     return $null
+}
+# The names of the app's selected tabs (a dock area's tab in front is selected: DockTabBar's
+# Accessible.selected), as UI Automation's SelectionItem pattern reads them.
+function Get-SelectedTabs {
+    $names = [System.Collections.Generic.List[string]]::new()
+    foreach ($w in App-Windows) {
+        $tabs = Retry-Walk { $w.FindAll($TS::Descendants, (Prop $AE::ControlTypeProperty $CT::TabItem)) }
+        foreach ($t in $tabs) {
+            try {
+                $sel = $null
+                if ($t.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sel) -and $sel.Current.IsSelected) { $names.Add($t.Current.Name) }
+            } catch { }
+        }
+    }
+    return ,$names.ToArray()
+}
+# The selected tabs once the Asset browser's is among them, or as they are after `sec` seconds.
+function Wait-BrowserTab([int]$sec) {
+    $end = (Get-Date).AddSeconds($sec)
+    while ($true) {
+        Assert-InStretch
+        $selected = Get-SelectedTabs
+        if (-not (Test-NeedsTabClick $selected) -or (Get-Date) -gt $end) { return ,$selected }
+        Start-Sleep -Milliseconds 200
+    }
+}
+# Ctrl+7, then the Asset browser's tab must be the one in front within 5 s. If it isn't, that is said,
+# and its tab is clicked (with Click-Element's guards), so the steps after it don't depend on the
+# shortcut. A Check line says which brought it to the front.
+function Show-Browser {
+    $before = Get-SelectedTabs
+    Send-Keys '^7'
+    $selected = Wait-BrowserTab 5
+    if (-not (Test-NeedsTabClick $selected)) {
+        Pass "the Asset browser is in front by Ctrl+7 (selected before: $(if ($before.Count) { $before -join ', ' } else { 'none' }))"
+        return
+    }
+    Write-Host "Ctrl+7 didn't bring the Asset browser to the front; clicking its tab"
+    Click-Element (Wait-For { Find-NameStarting 'Asset browser' $CT::TabItem } 5 'the Asset browser tab')
+    $selected = Wait-BrowserTab 5
+    Check (-not (Test-NeedsTabClick $selected)) "the Asset browser is in front by a click on its tab, not by Ctrl+7 (selected: $(if ($selected.Count) { $selected -join ', ' } else { 'none' }))"
+}
+# What UI Automation sees when the Harbor source doesn't come: the selected tabs and the names of the
+# source rows under "Sources", at most 10.
+function Write-SourcesSeen {
+    try {
+        $selected = Get-SelectedTabs
+        Write-Host "on the Harbor timeout, the selected tab(s): $(if ($selected.Count) { $selected -join ', ' } else { 'none' })"
+        $list = Find-NameStarting 'Sources' $CT::List
+        if (-not $list) { Write-Host 'on the Harbor timeout, UI Automation sees no "Sources" list'; return }
+        $rows = @(Retry-Walk { $list.FindAll($TS::Descendants, (Prop $AE::ControlTypeProperty $CT::ListItem)) })
+        $names = @($rows | Select-Object -First 10 | ForEach-Object { try { $_.Current.Name } catch { '?' } })
+        Write-Host "on the Harbor timeout, the source rows UI Automation sees ($($rows.Count)): $(if ($names.Count) { $names -join ' | ' } else { 'none' })"
+    } catch { Rethrow-Stretch $_; Write-Host "on the Harbor timeout, UI Automation couldn't be read: $_" }
 }
 # The app's context menus opened by `press`: MenuOpened events in the second after it, so the same
 # menu opened twice counts twice. Checked with whether a menu is shown: a menu shown with no event
@@ -675,14 +827,19 @@ try {
     Pass 'lil-image is connected to the test core'
 
     Step 'Asset browser' {
-        Send-Keys '^7'
-        $harbor = Wait-For { Find-NameStarting 'Harbor' $CT::ListItem } 15 'the Harbor source'
+        Show-Browser
+        $harbor = try { Wait-For { Find-NameStarting 'Harbor' $CT::ListItem } 15 'the Harbor source' } catch {
+            Rethrow-Stretch $_
+            Write-SourcesSeen
+            throw
+        }
         Click-Element $harbor
         [void](Wait-For { Find-NameStarting 'lantern' $CT::Row } 15 'the lantern tile')
+        $script:tileSeen = $true
         Start-Sleep -Seconds 3
         Save-Grab '1-browser.png'
     }
-    Step 'Inspector' {
+    Step-NeedsTile 'Inspector' {
         Click-Element (Wait-For { Find-NameStarting 'lantern' $CT::Row } 10 'the lantern tile')
         Send-Keys '^8'
         Start-Sleep -Seconds 2
@@ -735,8 +892,8 @@ try {
         }
         Show-App
     }
-    Step 'Asset browser: the context menu from the keyboard' {
-        Send-Keys '^7'
+    Step-NeedsTile 'Asset browser: the context menu from the keyboard' {
+        Show-Browser
         Click-Element (Wait-For { Find-NameStarting 'lantern' $CT::Row } 10 'the lantern tile')
         Check-MenuOpens 'the Menu key' { Press-Key $VK_APPS }
         Send-Keys '{ESC}'
@@ -747,7 +904,7 @@ try {
         Start-Sleep -Milliseconds 500
         Assert-Gone 'Open in Review' 'Escape closes the menu Shift+F10 opened' -Exact
     }
-    Step 'Asset browser: a press on another control while the menu is open' {
+    Step-NeedsTile 'Asset browser: a press on another control while the menu is open' {
         Click-Element (Wait-For { Find-NameStarting 'lantern' $CT::Row } 10 'the lantern tile')
         Press-Key $VK_APPS
         [void](Wait-For { Find-NameStarting 'Open in Review' $CT::MenuItem } 5 'the context menu')
@@ -758,7 +915,7 @@ try {
         $focus = Get-FocusName
         Check ($focus -like 'Search assets*') "the keyboard is on the control pressed (on '$focus')"
     }
-    Step 'Asset browser: Space held, then another window in front' {
+    Step-NeedsTile 'Asset browser: Space held, then another window in front' {
         Click-Element (Wait-For { Find-NameStarting 'lantern' $CT::Row } 10 'the lantern tile')
         Assert-FocusOnTile
         Assert-AppInFront
@@ -779,7 +936,7 @@ try {
         Start-Sleep -Milliseconds 500
         Assert-Gone 'Quick look of' 'back in front, quick look stays closed'
     }
-    Step 'the keyboard after another window and back' {
+    Step-NeedsTile 'the keyboard after another window and back' {
         Click-Element (Wait-For { Find-NameStarting 'lantern' $CT::Row } 10 'the lantern tile')
         Assert-FocusOnTile
         $before = Get-FocusName
@@ -794,7 +951,7 @@ try {
     }
     Step 'the core stopped with the thumbnails in view' {
         Show-App
-        Send-Keys '^7'
+        Show-Browser
         [void](Wait-For { Find-NameStarting 'lantern' $CT::Row } 10 'the lantern tile')
         $first = Get-CorePid
         [void](Invoke-LilTimed @('core', 'stop', '--timeout-secs', '20'))
@@ -809,13 +966,10 @@ try {
     }
 } catch {
     Fail "the browser check stopped: $_"
-    try {
-        $logs = Join-Path $root "local\LILITH-$channel\logs"
-        if (Test-Path -LiteralPath $logs) { Copy-MaskedLogs $logs (Join-Path $DiagDir "failure-$script:runStamp-logs") }
-        Write-Host "diagnostics in $(Hide-Paths $DiagDir)"
-    } catch { Write-Host "the diagnostics weren't saved: $_" }
 } finally {
     try { Close-App } catch { Fail "cleanup: closing lil-image: $_" }
+    # Any failure, a step's or the whole check's: the app's and the core's logs, before the root goes.
+    try { [void](Save-FailureLogs $failures.Count (Join-Path $root "local\LILITH-$channel\logs") $DiagDir) } catch { Write-Host "the diagnostics weren't saved: $_" }
     try { Exit-TestChannel } catch { Fail "cleanup: $_" }
     try { Set-Content -LiteralPath $state -Value 'done' } catch { Write-Host "note: the pop-up wasn't told: $_" }
 }
