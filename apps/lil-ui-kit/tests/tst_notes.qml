@@ -1425,6 +1425,9 @@ TestCase {
         keyClick(Qt.Key_Return)
         const c = nextCall(core, "note.update")
         const other = rowAt(tab, 1)
+        // Each click waits for the tab's layout: while a polish is pending (the list not yet placed
+        // under the filter bar), a click reaches no row at all.
+        verify(waitForPolish(other.Window.window), "the layout is done")
         mouseClick(other, other.width * 3 / 4, other.height / 2)
         compare(tab.currentId, "n_0000000a", "a click on another row waits for the answer")
         compare(tab.editingId, "n_0000000a")
@@ -1439,6 +1442,7 @@ TestCase {
         compare(field.text, "Darken the sky")
         // After the answer a click moves as before.
         const again = rowAt(tab, 1)
+        verify(waitForPolish(again.Window.window), "the layout is done")
         mouseClick(again, again.width * 3 / 4, again.height / 2)
         compare(tab.currentId, "n_0000000b", "the click works again")
     }
