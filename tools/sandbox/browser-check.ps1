@@ -12,7 +12,10 @@
   2. A test channel under a new temporary root (LIL_CHANNEL=test-browsercheck, LIL_TEST_ROOT) and a
      fixture workspace made through `lil`: project "Harbor", asset "lantern" (one round of three takes),
      asset "buoy" (one take, signed off as a version) and a swatch "Tidepool". The pictures are made by
-     this script. Then the deployed lil-image on that channel, driven through UI Automation and real
+     this script. Then the deployed lil-image on that channel, started while a window of this script's
+     holds the front and keeps it (LockSetForegroundWindow, as another program in front would): the
+     app's log must say SetForegroundWindow was refused, and the Asset browser must still read (Harbor
+     listed). The app is then brought to the front and driven through UI Automation and real
      keys and clicks, which go only to the app while it is in front, and a click only when the window
      under the point is the one meant (Win32's top-level window there, so a floating window of the
      app's own is told from the main window).
@@ -21,7 +24,8 @@
        holds the panel, which must not be one flat colour; Libraries opens as a floating window of its
        own, so that window is grabbed, then closed before the browser steps);
        the Asset browser's context menu opened once with the Menu key and once with Shift+F10, counting
-       UI Automation's MenuOpened events (one each, so a menu opened twice counts twice);
+       the menus open in UI Automation's tree after each (exactly one; a Qt Quick menu raises no
+       MenuOpened event);
        a press on another control while that menu is open: the menu closes and the keyboard is on the
        control pressed;
        Space held for quick look, then another window in front: the quick look ends with the hold;
@@ -45,8 +49,9 @@
   An absence (a menu, the delete question or quick look gone) is proved by sandbox-common.ps1's
   Assert-Gone: three whole walks, each of which must see the top bar.
   -DryRun prints the plan and runs the self-tests (the input guards, the Win32 window helpers on
-  windows already there, the flat-colour check, the fixture pictures, the menu-open counter's build,
-  the lantern tile's gate, the failure log copy, Ctrl+7's fallback decision and the Harbor timeout's)
+  windows already there, the flat-colour check, the fixture pictures, the lantern tile's gate, the
+  failure log copy, Ctrl+7's fallback decision, the Harbor timeout's, the front-held start's order and
+  its reading of the refusal line, and the open-menu count's)
   with no pop-up, no core, no window and no input: it starts nothing.
 #>
 param(
@@ -78,8 +83,8 @@ Add-Type -AssemblyName System.Drawing
 $plan = @(
     'the hands-off pop-up: 10 s of warning, then about 4 minutes',
     'a test channel under a new temporary root; the fixture workspace through lil: project Harbor, asset lantern (one round of three takes), asset buoy (version 1), swatch Tidepool',
-    'lil-image starts on the test channel; the top bar says the core is connected',
-    'Asset browser (Ctrl+7, or a click on its tab when Ctrl+7 does not bring it to the front, read from its pane in UI Automation''s tree: printed) on Harbor: grab 1-browser.png, not one flat colour',
+    'lil-image starts on the test channel while a window of the check''s own holds the front and keeps it (the foreground locked, as another program would hold it): the app''s log says SetForegroundWindow was refused; the lock goes, the window closes, the app is brought to the front, and the top bar says the core is connected',
+    'Asset browser (Ctrl+7, or a click on its tab when Ctrl+7 does not bring it to the front, read from its pane in UI Automation''s tree: printed): after that start it still reads, Harbor is listed; on Harbor: grab 1-browser.png, not one flat colour',
     'on a timeout for Harbor: whether the Asset browser is in front and the source rows UI Automation sees are printed; grab 1-browser-timeout.png; whether Windows sees the main window as minimised and in front, printed; the window minimised, restored and brought to the front, then 10 s more for Harbor, and a line says whether it came (if it did, the step still fails and the steps after it run)',
     'the steps that need the lantern tile (Inspector, the context menu, the press on another control, Space held, the keyboard after another window) are skipped, one line each and no input, when the Asset browser never listed it',
     'Inspector (Ctrl+8) with lantern selected: grab 2-inspector.png, not one flat colour',
@@ -87,8 +92,8 @@ $plan = @(
     'Libraries (Ctrl+0) with Tidepool chosen: grab 4-libraries.png of the window Libraries is in (floating or docked: printed), not one flat colour',
     'Libraries: Delete pressed from the keyboard; the delete question has Cancel on the keyboard; grab 5-libraries-delete.png of the window the question is in (its focus ring); Escape closes it and gives the keyboard back to Delete',
     'Libraries'' floating window closed (when it floats), so it covers nothing in the browser steps',
-    'Asset browser: the Menu key on the current tile opens one context menu (MenuOpened events counted and printed); Escape closes it',
-    'Asset browser: Shift+F10 on the current tile opens one context menu (MenuOpened events counted and printed); Escape closes it',
+    'Asset browser: the Menu key on the current tile opens one context menu (the menus open in UI Automation''s tree counted and printed: exactly one); Escape closes it',
+    'Asset browser: Shift+F10 on the current tile opens one context menu (the menus open in UI Automation''s tree counted and printed: exactly one); Escape closes it',
     'Asset browser: with the context menu open, a click on the search field closes the menu and leaves the keyboard on the search field',
     'Asset browser: Space held on lantern opens quick look; another window in front ends the hold, so quick look is gone',
     'another window in front, then the app back: the keyboard is on the tile it was on',
@@ -271,6 +276,7 @@ public struct RECT { public int Left; public int Top; public int Right; public i
 [DllImport("user32.dll")] public static extern System.IntPtr GetDesktopWindow();
 [DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr hwnd);
 [DllImport("user32.dll")] public static extern bool ShowWindowAsync(System.IntPtr hwnd, int cmd);
+[DllImport("user32.dll")] public static extern bool LockSetForegroundWindow(uint code);
 '@
 }
 function Get-WindowProcessId([System.IntPtr]$hwnd) {
@@ -450,42 +456,6 @@ function Click-Element($e, $window = $null) {
     [LilBrowserCheck.Win]::mouse_event(4, 0, 0, 0, [System.UIntPtr]::Zero)
     Start-Sleep -Milliseconds 400
 }
-# UI Automation's MenuOpened events of one process, counted between Start and Stop. The handler runs on
-# UI Automation's own thread, so it is C#, not a script block.
-function Add-MenuCounter {
-    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
-    if ('LilBrowserCheck.MenuOpens' -as [type]) { return }
-    $refs = @([System.Windows.Automation.Automation].Assembly.Location, [System.Windows.Automation.TreeScope].Assembly.Location,
-              [System.Windows.Rect].Assembly.Location, 'System.Threading', 'System.Runtime')
-    Add-Type -ReferencedAssemblies $refs -TypeDefinition @'
-using System.Threading;
-using System.Windows.Automation;
-namespace LilBrowserCheck {
-    public static class MenuOpens {
-        static int count;
-        static int pid;
-        static AutomationEventHandler handler;
-        public static void Start(int processId) {
-            count = 0;
-            pid = processId;
-            handler = (sender, e) => {
-                try {
-                    var el = sender as AutomationElement;
-                    if (el != null && el.Current.ProcessId == pid) Interlocked.Increment(ref count);
-                } catch { }
-            };
-            Automation.AddAutomationEventHandler(AutomationElement.MenuOpenedEvent, AutomationElement.RootElement,
-                                                 TreeScope.Subtree, handler);
-        }
-        public static int Stop() {
-            Automation.RemoveAutomationEventHandler(AutomationElement.MenuOpenedEvent, AutomationElement.RootElement, handler);
-            return Interlocked.CompareExchange(ref count, 0, 0);
-        }
-    }
-}
-'@
-}
-
 # --- The lantern tile's gate, the failure logs and Ctrl+7's fallback ---------------------------
 # Whether the Asset browser has listed the lantern tile: the steps that need it are skipped without it.
 $script:tileSeen = $false
@@ -542,6 +512,33 @@ function Resolve-HarborTimeout($timeout) {
     Fail 'the Harbor source came only after the main window was minimised and restored'
     return $harbor
 }
+# Whether the app's log lines have the line Activation.cpp writes when Windows refuses the app the front.
+function Test-RefusalLogged([string[]]$lines) {
+    return [bool](@($lines) | Where-Object { $_ -like '*SetForegroundWindow was refused*' })
+}
+# Whether exactly one menu is open, from the names of the menus UI Automation's tree has.
+function Test-OneMenuOpen([string[]]$menus) { return (@($menus).Count -eq 1) }
+# lil-image started while a window of this script's holds the front: that window is brought to the
+# front, and the foreground is locked (LockSetForegroundWindow, which only the foreground process may
+# call), so the start can't take it, as when another program is in front; without the lock, a
+# process this script starts while it is in front may take the front. Then the app's log must say the
+# front was refused, within 15 s. The waits pump the window's messages, so Windows never takes it for a
+# hung one. The lock goes and the window closes whatever happens.
+function Start-AppFrontHeld {
+    $cover = Show-Cover
+    $refused = $false
+    try {
+        Lock-Foreground $true
+        try {
+            Start-App
+            try {
+                [void](Wait-For { [System.Windows.Forms.Application]::DoEvents(); if (Test-RefusalLogged (Get-AppLogLines)) { $true } } 15 'the refusal line in the app''s log')
+                $refused = $true
+            } catch { Rethrow-Stretch $_; if ("$_" -notlike 'timed out after*') { throw } }
+        } finally { Lock-Foreground $false }
+    } finally { $cover.Close(); $cover.Dispose() }
+    Check $refused 'lil-image started while a window of the check''s own held the front: the app''s log says SetForegroundWindow was refused'
+}
 # The gate, with Fail and Step stood in for in a scope of its own (not this one, whose Check needs the
 # real Fail): a step needing the tile is one "skipped" line and runs nothing when the tile was never
 # seen, and runs as a step when it was.
@@ -597,6 +594,50 @@ function Test-HarborTimeout {
     )
     Check ($verdicts[0] -eq $want[0] -and $verdicts[1] -eq $want[1]) "self-test: on the Harbor timeout the window is grabbed, read, minimised and restored; Harbor after that fails the step and goes on, no Harbor throws the timeout ($($verdicts -join '; '))"
 }
+# The refusal line read from stubbed log lines, and the open-menu count on stubbed menu names: none,
+# one, and the same menu twice.
+function Test-LogAndMenuDecisions {
+    $refusal = '{"fields":{"message":"SetForegroundWindow was refused: the taskbar button flashes; the front is held by process 1"}}'
+    $took = '{"fields":{"message":"the window took the front"}}'
+    $logs = foreach ($lines in @($refusal), @($took), @()) { if (Test-RefusalLogged $lines) { 'refused' } else { 'not' } }
+    Check (($logs -join ', ') -eq 'refused, not, not') "self-test: the refusal line is found in the app's log, and only it ($($logs -join ', '))"
+    $menus = foreach ($names in @(), @('Asset'), @('Asset', 'Asset')) { if (Test-OneMenuOpen $names) { 'one' } else { 'not one' } }
+    Check (($menus -join ', ') -eq 'not one, one, not one') "self-test: the open-menu count passes exactly one menu ($($menus -join ', '))"
+}
+# The front-held start with the window, the lock, the start, the log and the wait stood in for in a
+# scope of their own: the order; a refusal line is a PASS and none a FAIL; a start that throws still
+# unlocks and closes the window.
+function Test-FrontHeldStart {
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $verdicts = foreach ($case in 'refused', 'took', 'throws') {
+        $lines.Clear()
+        $got = & {
+            function Show-Cover {
+                $c = [pscustomobject]@{}
+                $c | Add-Member ScriptMethod Close { $lines.Add('close') }
+                $c | Add-Member ScriptMethod Dispose { }
+                $lines.Add('cover')
+                return $c
+            }
+            function Lock-Foreground([bool]$on) { $lines.Add($(if ($on) { 'lock' } else { 'unlock' })) }
+            function Start-App { $lines.Add('start'); if ($case -eq 'throws') { throw 'no window' } }
+            function Get-AppLogLines { if ($case -eq 'refused') { @('x SetForegroundWindow was refused: y') } else { @('the window took the front') } }
+            function Wait-For([scriptblock]$find, [int]$sec, [string]$what) {
+                $lines.Add("wait $sec")
+                $e = & $find
+                if ($e) { return $e }
+                throw "timed out after $sec s waiting for $what"
+            }
+            function Check([bool]$ok, [string]$what) { $lines.Add($(if ($ok) { 'PASS' } else { 'FAIL' })) }
+            try { Start-AppFrontHeld; 'done' } catch { "thrown: $_" }
+        }
+        "$got / $($lines -join ' / ')"
+    }
+    $want = @('done / cover / lock / start / wait 15 / unlock / close / PASS',
+              'done / cover / lock / start / wait 15 / unlock / close / FAIL',
+              'thrown: no window / cover / lock / start / unlock / close')
+    Check (($verdicts -join '; ') -eq ($want -join '; ')) "self-test: lil-image starts under the check's own window with the foreground locked, the refusal line passes and its absence fails, and the lock and the window go whatever happens ($($verdicts -join '; '))"
+}
 # The failure log copy, under the temporary root (Write-Host stood in for around it): with no failure
 # nothing is copied; with one the copy is in this run's folder under the diag folder given, masked; a
 # missing log folder is one plain line. And -DiagDir's folder for it is build\dev\browser-check\diag.
@@ -639,14 +680,14 @@ if ($DryRun) {
     Test-TileGate
     Test-BrowserFallback
     Test-HarborTimeout
+    Test-LogAndMenuDecisions
+    Test-FrontHeldStart
     try {
         Enter-TestChannel
         Assert-ChannelFree
         Pass 'dry run: the test channel isn''t taken'
         Test-FlatCheck
         Test-FailureLogs
-        Add-MenuCounter
-        Check ([bool]('LilBrowserCheck.MenuOpens' -as [type])) 'dry run: the menu-open counter builds'
         foreach ($i in 1..4) { New-FixturePng (Join-Path $root "pictures\take$i.png") $i }
         Check ((@(Get-ChildItem (Join-Path $root 'pictures') -Filter 'take*.png')).Count -eq 4) 'dry run: the four fixture pictures are written'
         Check (Test-Path -LiteralPath $lil) "dry run: $lil is deployed"
@@ -685,7 +726,6 @@ Start-Sleep -Seconds 10
 # Physical pixels for UI Automation's rectangles, the cursor and the grabs alike.
 [void][LilBrowserCheck.Win]::SetProcessDPIAware()
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
-Add-MenuCounter
 $AE = [System.Windows.Automation.AutomationElement]
 $TS = [System.Windows.Automation.TreeScope]
 $CT = [System.Windows.Automation.ControlType]
@@ -759,16 +799,24 @@ function Write-SourcesSeen {
         Write-Host "on the Harbor timeout, the source rows UI Automation sees ($($rows.Count)): $(if ($names.Count) { $names -join ' | ' } else { 'none' })"
     } catch { Rethrow-Stretch $_; Write-Host "on the Harbor timeout, UI Automation couldn't be read: $_" }
 }
-# The app's context menus opened by `press`: MenuOpened events in the second after it, so the same
-# menu opened twice counts twice. Checked with whether a menu is shown: a menu shown with no event
-# means the platform raised none, and the count can't be read.
+# The names of the menus open in the app's windows: UI Automation's Menu elements (an LMenu's popup is
+# Accessible.PopupMenu, named by its title). Qt leaves a closed menu, which isn't visible, out of the tree.
+function Get-OpenMenuNames {
+    $names = [System.Collections.Generic.List[string]]::new()
+    foreach ($w in App-Windows) {
+        $menus = Retry-Walk { $w.FindAll($TS::Descendants, (Prop $AE::ControlTypeProperty $CT::Menu)) }
+        foreach ($m in $menus) { try { $names.Add($m.Current.Name) } catch { } }
+    }
+    return ,$names.ToArray()
+}
+# The app's context menus open a second after `press`, counted in UI Automation's tree (a Qt Quick
+# menu raises no MenuOpened event): exactly one must be open.
 function Check-MenuOpens([string]$key, [scriptblock]$press) {
-    [LilBrowserCheck.MenuOpens]::Start($script:app.Id)
-    try { & $press; Start-Sleep -Milliseconds 1000 } finally { $n = [LilBrowserCheck.MenuOpens]::Stop() }
-    $shown = $null -ne (Find-NameStarting 'Open in Review' $CT::MenuItem)
-    Write-Host "$key`: $n MenuOpened event(s), a menu shown: $shown"
-    if ($n -eq 0 -and $shown) { Fail "$key opened a menu, but no MenuOpened event came, so the count can't be read (the owner's look)"; return }
-    Check ($n -eq 1 -and $shown) "$key opens one context menu ($n opened)"
+    & $press
+    Start-Sleep -Milliseconds 1000
+    $menus = Get-OpenMenuNames
+    Write-Host "$key`: $($menus.Count) menu(s) open in UI Automation's tree$(if ($menus.Count) { ': ' + ($menus -join ' | ') })"
+    Check (Test-OneMenuOpen $menus) "$key opens one context menu ($($menus.Count) open)"
 }
 # The name of the element with the keyboard, when it is the app's ('' otherwise).
 function Get-FocusName {
@@ -777,6 +825,24 @@ function Get-FocusName {
         if ($f -and $f.Current.ProcessId -eq $script:app.Id) { return $f.Current.Name }
     } catch { }
     return ''
+}
+# lil-image on the test channel, and its main window once UI Automation sees it (the check's own window
+# pumped meanwhile: Start-AppFrontHeld).
+function Start-App {
+    $script:app = Start-Process -FilePath $image -WorkingDirectory $root -PassThru
+    $script:main = Wait-For { [System.Windows.Forms.Application]::DoEvents(); $AE::RootElement.FindFirst($TS::Children, (And (Prop $AE::ProcessIdProperty $script:app.Id) (Prop $AE::ControlTypeProperty $CT::Window))) } 40 'the lil-image window'
+}
+# The app's log lines so far (lil-image's own log, under the test channel's logs folder).
+function Get-AppLogLines {
+    $logs = Join-Path $root "local\LILITH-$channel\logs"
+    return @(Get-ChildItem -LiteralPath $logs -Filter 'lil-image*.log' -ErrorAction SilentlyContinue | ForEach-Object { Get-Content -LiteralPath $_.FullName })
+}
+# The foreground locked (`on`) or unlocked: LockSetForegroundWindow's LSFW_LOCK and LSFW_UNLOCK. A lock
+# that fails is said; it is never an error.
+function Lock-Foreground([bool]$on) {
+    if (-not [LilBrowserCheck.Win]::LockSetForegroundWindow($(if ($on) { 1 } else { 2 }))) {
+        Write-Host "the foreground wasn't $(if ($on) { 'locked' } else { 'unlocked' }) (LockSetForegroundWindow refused)"
+    }
 }
 # Windows' state of the main window on the Harbor timeout: minimised (IsIconic) and in front or not.
 function Write-MainWindowState {
@@ -894,15 +960,18 @@ try {
     }
 
     Assert-InStretch
-    $script:app = Start-Process -FilePath $image -WorkingDirectory $root -PassThru
-    $script:main = Wait-For { $AE::RootElement.FindFirst($TS::Children, (And (Prop $AE::ProcessIdProperty $script:app.Id) (Prop $AE::ControlTypeProperty $CT::Window))) } 40 'the lil-image window'
+    Start-AppFrontHeld
     Show-App
     [void](Wait-For { Find-NameStarting 'Core connection: Connected' } 40 'the connection')
     Pass 'lil-image is connected to the test core'
 
     Step 'Asset browser' {
         Show-Browser
-        $harbor = try { Wait-For { Find-NameStarting 'Harbor' $CT::ListItem } 15 'the Harbor source' } catch {
+        $harbor = try {
+            $found = Wait-For { Find-NameStarting 'Harbor' $CT::ListItem } 15 'the Harbor source'
+            Pass 'after the start with the front held, the Asset browser reads: Harbor is listed'
+            $found
+        } catch {
             Rethrow-Stretch $_
             Resolve-HarborTimeout $_
         }
