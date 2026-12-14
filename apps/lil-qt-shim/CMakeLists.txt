@@ -45,6 +45,13 @@ qt_add_resources(lil-qt-shim lil-fonts
 # Plan 4c close-out: Shift+F10, which Windows sends as a keyboard context menu event, as the Menu key
 # (in the DLL; lil-image's main and the QML test runner install it).
 target_sources(lil-qt-shim PRIVATE include/lilshim/ContextMenuKey.h src/ContextMenuKey.cpp)
+# Task 38, part 5 (log-only): a 1 s C++ heartbeat that logs when the shell's 1 s QML Timer falls
+# more than 3 s behind it (in the DLL; it reads the render loop, QuickPrivate), and QmlTimerWatch,
+# the same decision on a test's clock (in Lilith.Shim).
+find_package(Qt6 REQUIRED COMPONENTS QuickPrivate)
+target_sources(lil-qt-shim PRIVATE include/lilshim/QmlTimerWatch.h src/QmlTimerWatch.cpp)
+target_link_libraries(lil-qt-shim PRIVATE Qt6::QuickPrivate)
+target_sources(lil-qt-shim-qml PRIVATE src/QmlTimerWatchBridge.h src/QmlTimerWatchBridge.cpp)
 # Task 25: KDDockWidgets' version for LilShim.componentVersions (it has no version constant of its
 # own to include); apps/lil-web gives the WebEngine version beside it.
 file(STRINGS ${kddockwidgets_SOURCE_DIR}/version.txt LIL_KDDW_VERSION LIMIT_COUNT 1)

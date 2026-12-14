@@ -768,6 +768,16 @@ Window {
         return b ? b.keys : ""
     }
 
+    // Task 38, part 5 (log-only): a 1 s QML Timer beat; the app's 1 s C++ heartbeat logs
+    // qml_timer_stall when it falls more than 3 s behind, and qml_timer_resumed when it beats again.
+    Timer {
+        interval: 1000
+        repeat: true
+        running: true
+        triggeredOnStart: true
+        onTriggered: LilShim.qmlTimerBeat(root)
+    }
+
     // One check, 1 s after showPanel brought a panel to the front: a warning when it still isn't shown.
     Component {
         id: shownCheck

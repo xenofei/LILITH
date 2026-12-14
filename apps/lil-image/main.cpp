@@ -61,6 +61,7 @@
 #include "lilshim/Fonts.h"
 #include "lilshim/LogBridge.h"
 #include "lilshim/PreviewProvider.h"
+#include "lilshim/QmlTimerWatch.h"
 #include "lilshim/StallWatchdog.h"
 
 #include "lil_qt/src/qt/boot.cxxqt.h"
@@ -236,6 +237,9 @@ int main(int, char **)
     lilshim::DockFactory::install();
     // Shift+F10 opens what the Menu key opens (Windows sends it as a context menu event).
     lilshim::installContextMenuKey();
+    // Task 38, part 5 (log-only): a 1 s C++ heartbeat that logs qml_timer_stall when the shell's
+    // 1 s QML Timer falls more than 3 s behind it, and qml_timer_resumed when it beats again.
+    lilshim::startQmlTimerWatch();
 
     // Live previews (APP-031): the bridge's frames go to the shim's provider, before the session
     // starts.

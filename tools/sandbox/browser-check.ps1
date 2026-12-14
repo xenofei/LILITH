@@ -40,8 +40,9 @@
      restored and brought to the front; a line says whether Harbor came in 10 s more (if it did, the
      step still fails, and the steps after it run). The steps that need the lantern tile are skipped,
      one line each and no input, when the Asset browser never listed it.
-  3. lil-image is closed; on any failure the app's and the core's logs are then copied, masked, to
-     -DiagDir\failure-<stamp>-logs. Then the test cores are stopped (only PIDs recorded here), the test
+  3. lil-image is closed; the app's and the core's logs are then copied, masked, to
+     -DiagDir\run-<stamp>-logs, on every run, and at the end, passed or failed, their qml_timer_stall
+     and panel_not_shown lines are printed (Task 38, part 5). Then the test cores are stopped (only PIDs recorded here), the test
      channel's registry keys, temporary root and Qt cache folder removed, and the pop-up told it is
      done. The grabs stay in -GrabDir. Exit 0 only when every check passed and the cleanup was complete.
   Every `lil` call is limited to 30 s (sandbox-common.ps1's Invoke-LilTimed), and no input or wait goes
@@ -50,7 +51,7 @@
   Assert-Gone: three whole walks, each of which must see the top bar.
   -DryRun prints the plan and runs the self-tests (the input guards, the Win32 window helpers on
   windows already there, the flat-colour check, the fixture pictures, the lantern tile's gate, the
-  failure log copy, Ctrl+7's fallback decision, the Harbor timeout's, the front-held start's order and
+  log copy and the lines picked from it, Ctrl+7's fallback decision, the Harbor timeout's, the front-held start's order and
   its reading of the refusal line, and the open-menu count's)
   with no pop-up, no core, no window and no input: it starts nothing.
 #>
@@ -60,7 +61,7 @@ param(
     [string]$Deploy = '',
     # Where the grabs go: by default build\dev\browser-check.
     [string]$GrabDir = '',
-    # Where a failed run leaves the app's logs: by default build\dev\browser-check\diag.
+    # Where a run leaves the app's logs: by default build\dev\browser-check\diag.
     [string]$DiagDir = '',
     [switch]$DryRun
 )
@@ -98,7 +99,7 @@ $plan = @(
     'Asset browser: Space held on lantern opens quick look; another window in front ends the hold, so quick look is gone',
     'another window in front, then the app back: the keyboard is on the tile it was on',
     'the core stopped with the thumbnails in view: the tiles stay, the top bar says the core is gone; grab 6-browser-core-stopped.png; the app gets a core back within 60 s',
-    'on any failure: the app''s and the core''s logs copied, masked, to build\dev\browser-check\diag\failure-<stamp>-logs (its path printed)',
+    'every run: the app''s and the core''s logs copied, masked, to build\dev\browser-check\diag\run-<stamp>-logs (its path printed); at the end, passed or failed, their qml_timer_stall and panel_not_shown lines printed',
     'cleanup: lil-image closed, the test cores stopped, the channel''s keys, root and Qt cache removed; the pop-up told it is done'
 )
 $left = @(
@@ -464,8 +465,8 @@ function Step-NeedsTile([string]$what, [scriptblock]$body) {
     if (-not $script:tileSeen) { Fail "$what skipped: the lantern tile was never seen"; return }
     Step $what $body
 }
-# Where a failed run's logs go: a folder of this run's under `diag`.
-function Get-FailureLogsDir([string]$diag) { Join-Path $diag "failure-$script:runStamp-logs" }
+# Where a run's logs go: a folder of this run's under `diag`.
+function Get-RunLogsDir([string]$diag) { Join-Path $diag "run-$script:runStamp-logs" }
 # A path under the repository as a path from it; any other path masked.
 function Get-RepoRelative([string]$path) {
     $full = [IO.Path]::GetFullPath($path)
@@ -473,15 +474,22 @@ function Get-RepoRelative([string]$path) {
     if ($full.StartsWith($base, [StringComparison]::OrdinalIgnoreCase)) { return $full.Substring($base.Length) }
     return (Hide-Paths $full)
 }
-# When `failed` steps failed, the logs in `logs` (the app's and the core's: one folder) copied, masked,
+# Every run, passed or failed: the logs in `logs` (the app's and the core's: one folder) copied, masked,
 # into a folder of this run's under `diag`, whose path is printed; the folder, or $null with no copy.
-function Save-FailureLogs([int]$failed, [string]$logs, [string]$diag) {
-    if ($failed -le 0) { return $null }
+function Save-RunLogs([string]$logs, [string]$diag) {
     if (-not (Test-Path -LiteralPath $logs)) { Write-Host "no logs to keep: $(Hide-Paths $logs) isn't there"; return $null }
-    $to = Get-FailureLogsDir $diag
+    $to = Get-RunLogsDir $diag
     Copy-MaskedLogs $logs $to
     Write-Host "the app's and the core's logs, masked, in $(Get-RepoRelative $to)"
     return $to
+}
+# The lines of the kept logs in `dir` (masked already) that say qml_timer_stall or panel_not_shown
+# (Task 38, part 5), in file order; none when `dir` is $null or isn't there.
+function Get-LogMarks([string]$dir) {
+    if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { return @() }
+    return @(Get-ChildItem -LiteralPath $dir -Recurse -File | Sort-Object FullName | ForEach-Object {
+        [IO.File]::ReadAllLines($_.FullName) | Where-Object { $_.Contains('qml_timer_stall') -or $_.Contains('panel_not_shown') }
+    })
 }
 # Show-Browser's decision once Ctrl+7's wait is over: whether the Asset browser's tab must be clicked,
 # from the names of the panes UI Automation sees. Qt leaves an item that isn't visible out of the tree,
@@ -638,33 +646,39 @@ function Test-FrontHeldStart {
               'thrown: no window / cover / lock / start / unlock / close')
     Check (($verdicts -join '; ') -eq ($want -join '; ')) "self-test: lil-image starts under the check's own window with the foreground locked, the refusal line passes and its absence fails, and the lock and the window go whatever happens ($($verdicts -join '; '))"
 }
-# The failure log copy, under the temporary root (Write-Host stood in for around it): with no failure
-# nothing is copied; with one the copy is in this run's folder under the diag folder given, masked; a
-# missing log folder is one plain line. And -DiagDir's folder for it is build\dev\browser-check\diag.
-function Test-FailureLogs {
+# The run's log copy, under the temporary root (Write-Host stood in for around it): every run's logs are
+# copied into this run's folder under the diag folder given, masked; a missing log folder is one plain
+# line; the qml_timer_stall and panel_not_shown lines are picked from the copy, and none from no copy.
+# And -DiagDir's folder for it is build\dev\browser-check\diag.
+function Test-RunLogs {
     $said = [System.Collections.Generic.List[string]]::new()
     $quiet = {
-        param([int]$failed, [string]$logs, [string]$diag)
+        param([string]$logs, [string]$diag)
         function Write-Host([string]$line) { $said.Add($line) }
-        Save-FailureLogs $failed $logs $diag
+        Save-RunLogs $logs $diag
     }
-    $relative = Get-RepoRelative (Get-FailureLogsDir $DiagDir)
-    Check ($relative -match '^build\\dev\\browser-check\\diag\\failure-\d{8}-\d{6}-logs$') "self-test: a failed run's logs go under build\dev\browser-check\diag\ ($relative)"
+    $relative = Get-RepoRelative (Get-RunLogsDir $DiagDir)
+    Check ($relative -match '^build\\dev\\browser-check\\diag\\run-\d{8}-\d{6}-logs$') "self-test: a run's logs go under build\dev\browser-check\diag\ ($relative)"
     $logs = Join-Path $root "local\LILITH-$channel\logs"
     New-Item -ItemType Directory -Force $logs | Out-Null
     $line = "{""msg"":""tool call ok"",""path"":""$($root.Replace('\', '\\'))\\places\\atelier"",""home"":""$($env:USERPROFILE.Replace('\', '\\'))""}"
     [IO.File]::WriteAllText((Join-Path $logs 'lil-core.log'), $line)
+    $stall = '{"event":"qt_msg","type":"warning","msg":"qml_timer_stall: late_ms=4000 exposed=true active=false"}'
+    $notShown = '{"event":"qt_msg","type":"warning","msg":"panel_not_shown: lil.panel.browser isn''t shown"}'
+    [IO.File]::WriteAllLines((Join-Path $logs 'lil-image.2026-12-14.log'),
+        [string[]]@('{"event":"first_frame"}', $stall, '{"event":"interactive"}', $notShown, '{"msg":"qml_timer_resumed: late_ms=6500"}'))
     $diag = Join-Path $root 'diag'
-    $none = & $quiet 0 $logs $diag
-    Check ($null -eq $none -and -not (Test-Path -LiteralPath $diag)) 'self-test: a run with no failures copies no logs'
-    $to = & $quiet 1 $logs $diag
+    $to = & $quiet $logs $diag
     $copied = if ($to) { Join-Path $to 'lil-core.log' } else { '' }
     $text = if ($copied -and (Test-Path -LiteralPath $copied)) { [IO.File]::ReadAllText($copied) } else { '' }
     $masked = $text -and $text.Contains('<root>') -and $text.Contains('%USERPROFILE%') -and
               $text.IndexOf($root.Replace('\', '\\'), [StringComparison]::OrdinalIgnoreCase) -lt 0 -and
               $text.IndexOf($env:USERPROFILE.Replace('\', '\\'), [StringComparison]::OrdinalIgnoreCase) -lt 0
-    Check ($to -eq (Get-FailureLogsDir $diag) -and $masked) "self-test: a failed run's logs are copied into this run's folder under the diag folder, masked ($(if ($masked) { 'masked' } else { 'not masked' }))"
-    $missing = & $quiet 1 (Join-Path $root 'no-logs') $diag
+    Check ($to -eq (Get-RunLogsDir $diag) -and $masked) "self-test: a run's logs are copied into this run's folder under the diag folder, masked, with no failure ($(if ($masked) { 'masked' } else { 'not masked' }))"
+    $marks = Get-LogMarks $to
+    Check ($marks.Count -eq 2 -and $marks[0] -eq $stall -and $marks[1] -eq $notShown) "self-test: the kept logs' qml_timer_stall and panel_not_shown lines are picked, and only those ($($marks.Count) line(s))"
+    Check ((Get-LogMarks $null).Count -eq 0 -and (Get-LogMarks (Join-Path $root 'no-copy')).Count -eq 0) 'self-test: with no logs kept, no lines are picked'
+    $missing = & $quiet (Join-Path $root 'no-logs') $diag
     Check ($null -eq $missing -and ($said | Where-Object { $_ -like 'no logs to keep: *' }).Count -eq 1) "self-test: with no logs to copy, one plain line says so ($($said.Count) line(s))"
 }
 
@@ -687,7 +701,7 @@ if ($DryRun) {
         Assert-ChannelFree
         Pass 'dry run: the test channel isn''t taken'
         Test-FlatCheck
-        Test-FailureLogs
+        Test-RunLogs
         foreach ($i in 1..4) { New-FixturePng (Join-Path $root "pictures\take$i.png") $i }
         Check ((@(Get-ChildItem (Join-Path $root 'pictures') -Filter 'take*.png')).Count -eq 4) 'dry run: the four fixture pictures are written'
         Check (Test-Path -LiteralPath $lil) "dry run: $lil is deployed"
@@ -1110,8 +1124,8 @@ try {
     Fail "the browser check stopped: $_"
 } finally {
     try { Close-App } catch { Fail "cleanup: closing lil-image: $_" }
-    # Any failure, a step's or the whole check's: the app's and the core's logs, before the root goes.
-    try { [void](Save-FailureLogs $failures.Count (Join-Path $root "local\LILITH-$channel\logs") $DiagDir) } catch { Write-Host "the diagnostics weren't saved: $_" }
+    # Every run, passed or failed: the app's and the core's logs, before the root goes.
+    try { $script:keptLogs = Save-RunLogs (Join-Path $root "local\LILITH-$channel\logs") $DiagDir } catch { Write-Host "the diagnostics weren't saved: $_" }
     try { Exit-TestChannel } catch { Fail "cleanup: $_" }
     try { Set-Content -LiteralPath $state -Value 'done' } catch { Write-Host "note: the pop-up wasn't told: $_" }
 }
@@ -1119,5 +1133,9 @@ try {
 Write-Host ''
 $results | ForEach-Object { Write-Host $_ }
 Write-Host "grabs in $(Hide-Paths $GrabDir)"
+# Task 38, part 5: whether a QML Timer stalled, and whether a panel wasn't shown, passed or failed.
+$marks = Get-LogMarks $script:keptLogs
+Write-Host "the kept logs' qml_timer_stall and panel_not_shown lines: $($marks.Count)"
+$marks | ForEach-Object { Write-Host $_ }
 Write-Host ("{0} passed, {1} failed" -f ($results.Count - $failures.Count), $failures.Count)
 exit ([int]($failures.Count -gt 0))

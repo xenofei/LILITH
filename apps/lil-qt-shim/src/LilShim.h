@@ -52,6 +52,10 @@ public:
     Q_INVOKABLE void startStallWatchdog() const;
     Q_INVOKABLE QVariantMap stallCounts() const;
 
+    // lilshim::qmlTimerBeat: the shell's 1 s QML Timer beat, from `window` (its Window), which
+    // the app's C++ heartbeat compares against (Task 38, part 5; log-only).
+    Q_INVOKABLE void qmlTimerBeat(QObject *window) const;
+
     // What the application font resolves to at `weight` (QFont::Weight: 400 regular, 700
     // bold), through QFontInfo, and the style name of the face file behind it (QRawFont):
     // {family, weight, style}.
