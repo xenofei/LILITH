@@ -1057,3 +1057,43 @@ fn a_manifest_that_comes_in_after_the_pass_is_named_at_reconcile() {
     rt.block_on(hub.close_all());
     states.close();
 }
+
+/// A whole-workspace reconcile never waits on a version lock: with the asset's lock held, it
+/// returns and leaves the manifest as it is; the background naming does it once the lock is
+/// let go. A tool that holds the lock while it waits for the index can't deadlock against it.
+#[test] // spec: ARCH-060
+fn a_whole_reconcile_never_waits_on_a_held_version_lock() {
+    let env = TestEnv::new();
+    let ws = workspace_ref(&env.make_workspace("alpha"));
+    let rt = runtime();
+    let states = registry(&env.env);
+    let (hub, _) = hub(&env.env, &states);
+    let open = rt.block_on(hub.open(&ws)).expect("the workspace opens");
+    rt.block_on(open.index.ready());
+
+    let lock = open.store.version_lock("sketchbook", "kite");
+    let guard = rt.block_on(lock.clone().lock_owned());
+    let file = manifest_file(&ws, "kite");
+    write_file(&file, &old_trust_manifest("kite"));
+    let ran = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), open.index.reconcile(Scope::All)).await
+    });
+    assert!(matches!(ran, Ok(Ok(_))), "the reconcile waited: {ran:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), old_trust_manifest("kite"));
+
+    drop(guard);
+    let named = rt.block_on(async {
+        for _ in 0..200 {
+            let m: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            if m["trust"]["v1.0.0/kite.png"]["sources"][0]["ref"] == "kite.png" {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    });
+    assert!(named, "named once the lock is let go");
+    drop(open);
+    rt.block_on(hub.close_all());
+    states.close();
+}
