@@ -254,6 +254,8 @@ public struct POINT { public int X; public int Y; }
 [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
 [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
 [DllImport("user32.dll")] public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, System.UIntPtr extra);
+[DllImport("user32.dll")] public static extern System.IntPtr GetAncestor(System.IntPtr hwnd, uint flags);
+[DllImport("user32.dll")] public static extern System.IntPtr GetWindow(System.IntPtr hwnd, uint cmd);
 '@
 }
 # Real input only ever goes to this app: anything else in front or at the point, and the check fails
@@ -271,14 +273,41 @@ function Assert-AppInFront {
     }
     throw 'no press sent: another program''s window is in front'
 }
-function Assert-AppAt([int]$x, [int]$y) {
+# The top-level window that holds `hwnd` (GetAncestor's GA_ROOT): a window of its own, owned or not.
+function Get-RootWindow([System.IntPtr]$hwnd) {
+    if ($hwnd -eq [System.IntPtr]::Zero) { return [System.IntPtr]::Zero }
+    return [LilHomeCheck.Win]::GetAncestor($hwnd, 2)
+}
+# The point is the app's, and its top-level window is the one meant: `hwnd`, by default the main
+# window. A floating window of the app's own over the point is refused too.
+function Assert-AppAt([int]$x, [int]$y, [System.IntPtr]$hwnd = [System.IntPtr]::Zero) {
     Assert-InStretch
     $point = [LilHomeCheck.Win+POINT]::new()
     $point.X = $x
     $point.Y = $y
-    if ((Get-WindowProcessId ([LilHomeCheck.Win]::WindowFromPoint($point))) -ne $script:app.Id) {
+    $under = Get-RootWindow ([LilHomeCheck.Win]::WindowFromPoint($point))
+    if ((Get-WindowProcessId $under) -ne $script:app.Id) {
         throw "no press sent: another program's window is at $x,$y"
     }
+    if ($hwnd -eq [System.IntPtr]::Zero -and $script:main) { $hwnd = [System.IntPtr]$script:main.Current.NativeWindowHandle }
+    if ($hwnd -eq [System.IntPtr]::Zero -or $under -ne (Get-RootWindow $hwnd)) {
+        throw "no press sent: another window of the app's is at $x,$y, not the one meant"
+    }
+}
+# The click guard with no input: the window at 0,0 stands in for the app's, and another top-level
+# window for the one meant.
+function Test-ClickGuard {
+    $point = [LilHomeCheck.Win+POINT]::new()
+    $under = Get-RootWindow ([LilHomeCheck.Win]::WindowFromPoint($point))
+    if ($under -eq [System.IntPtr]::Zero) { Fail 'self-test: no window at 0,0 to try the click guard on'; return }
+    $other = [LilHomeCheck.Win]::GetWindow($under, 2)
+    $script:app = [pscustomobject]@{ Id = (Get-WindowProcessId $under) }
+    $verdicts = @()
+    foreach ($meant in $under, $other) {
+        try { Assert-AppAt 0 0 $meant; $verdicts += 'sent' } catch { $verdicts += if ("$_" -like 'no press sent: another window of the app*') { 'refused' } else { "$_" } }
+    }
+    $script:app = $null
+    Check ($verdicts[0] -eq 'sent' -and $verdicts[1] -eq 'refused') "self-test: the click guard takes only the window meant, not another of the same process ($($verdicts -join ', '))"
 }
 # The guards, without any input: a process that owns no window is never in front or under a point.
 function Self-Test {
@@ -298,6 +327,7 @@ function Self-Test {
     Check ($late -eq 2) "self-test: past the stretch's deadline the guards stop ($late of 2)"
     $own = Get-WindowProcessId ([LilHomeCheck.Win]::GetForegroundWindow())
     Check ($own -ge 0) 'self-test: the foreground window''s owner can be read'
+    Test-ClickGuard
 }
 
 if ($DryRun) {

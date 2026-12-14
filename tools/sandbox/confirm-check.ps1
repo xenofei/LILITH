@@ -260,6 +260,8 @@ public struct POINT { public int X; public int Y; }
 [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
 [DllImport("user32.dll", EntryPoint = "SendNotifyMessageW")] public static extern bool SendNotifyMessage(System.IntPtr hwnd, uint msg, System.IntPtr wp, System.IntPtr lp);
 [DllImport("user32.dll")] public static extern System.IntPtr SetThreadDpiAwarenessContext(System.IntPtr context);
+[DllImport("user32.dll")] public static extern System.IntPtr GetAncestor(System.IntPtr hwnd, uint flags);
+[DllImport("user32.dll")] public static extern System.IntPtr GetWindow(System.IntPtr hwnd, uint cmd);
 [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
 [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern System.IntPtr GetWindowLongPtr(System.IntPtr hwnd, int index);
 [DllImport("user32.dll", SetLastError = true)] public static extern bool GetLayeredWindowAttributes(System.IntPtr hwnd, out uint key, out byte alpha, out uint flags);
@@ -342,14 +344,41 @@ function Assert-AppInFront {
     }
     throw 'no input sent: another program''s window is in front'
 }
-function Assert-AppAt([int]$x, [int]$y) {
+# The top-level window that holds `hwnd` (GetAncestor's GA_ROOT): a window of its own, owned or not.
+function Get-RootWindow([System.IntPtr]$hwnd) {
+    if ($hwnd -eq [System.IntPtr]::Zero) { return [System.IntPtr]::Zero }
+    return [LilConfirmCheck.Win]::GetAncestor($hwnd, 2)
+}
+# The point is the app's, and its top-level window is the one meant: `hwnd`, by default the confirm
+# window. Another window of the app's own over the point is refused too.
+function Assert-AppAt([int]$x, [int]$y, [System.IntPtr]$hwnd = [System.IntPtr]::Zero) {
     Assert-InStretch
     $point = [LilConfirmCheck.Win+POINT]::new()
     $point.X = $x
     $point.Y = $y
-    if ((Get-WindowProcessId ([LilConfirmCheck.Win]::WindowFromPoint($point))) -ne $script:app.Id) {
+    $under = Get-RootWindow ([LilConfirmCheck.Win]::WindowFromPoint($point))
+    if ((Get-WindowProcessId $under) -ne $script:app.Id) {
         throw "no input sent: another program's window is at $x,$y"
     }
+    if ($hwnd -eq [System.IntPtr]::Zero -and $script:main) { $hwnd = [System.IntPtr]$script:main.Current.NativeWindowHandle }
+    if ($hwnd -eq [System.IntPtr]::Zero -or $under -ne (Get-RootWindow $hwnd)) {
+        throw "no input sent: another window of the app's is at $x,$y, not the one meant"
+    }
+}
+# The click guard with no input: the window at 0,0 stands in for the app's, and another top-level
+# window for the one meant.
+function Test-ClickGuard {
+    $point = [LilConfirmCheck.Win+POINT]::new()
+    $under = Get-RootWindow ([LilConfirmCheck.Win]::WindowFromPoint($point))
+    if ($under -eq [System.IntPtr]::Zero) { Fail 'self-test: no window at 0,0 to try the click guard on'; return }
+    $other = [LilConfirmCheck.Win]::GetWindow($under, 2)
+    $script:app = [pscustomobject]@{ Id = (Get-WindowProcessId $under) }
+    $verdicts = @()
+    foreach ($meant in $under, $other) {
+        try { Assert-AppAt 0 0 $meant; $verdicts += 'sent' } catch { $verdicts += if ("$_" -like 'no input sent: another window of the app*') { 'refused' } else { "$_" } }
+    }
+    $script:app = $null
+    Check ($verdicts[0] -eq 'sent' -and $verdicts[1] -eq 'refused') "self-test: the click guard takes only the window meant, not another of the same process ($($verdicts -join ', '))"
 }
 function Self-Test {
     $script:app = [pscustomobject]@{ Id = -1 }
@@ -366,6 +395,7 @@ function Self-Test {
     $script:app = $null
     Check ($refused -eq 2) "self-test: the guards refuse a window that isn't the app's ($refused of 2)"
     Check ($late -eq 2) "self-test: past the stretch's deadline the guards stop ($late of 2)"
+    Test-ClickGuard
 }
 function Save-Evidence([string]$what) {
     # Never for a dry run, and never able to mask the failure it records.
