@@ -1260,13 +1260,15 @@ mod tests {
     const HEX: &str = "aaae4dbdb0e697350dac691b26928d34a69061cf320b175c257c103fcaa32766";
 
     /// An old record's full-path `ref` becomes its file name, with the file's hash from
-    /// `hashes` or its run file; a derived record is named but takes no hash; inbox refs, names
-    /// already bare and everything unknown stay; a second pass changes nothing.
+    /// `hashes` or its run file; a derived record is named but takes no hash, though `hashes`
+    /// records its file's; inbox refs, names already bare and everything unknown stay; a second
+    /// pass changes nothing.
     #[test] // spec: ARCH-060
     fn old_full_path_trust_refs_are_named() {
         let other = "b".repeat(64);
         let text = json!({"schema_version": 1, "asset_id": "a", "project": "p",
-            "hashes": {"v1.0.0/kite.png": format!("sha256:{HEX}")},
+            "hashes": {"v1.0.0/kite.png": format!("sha256:{HEX}"),
+                "candidates/r_1/lamp_cut.png": format!("sha256:{HEX}")},
             "candidate_runs": [{"run_id": "r_1", "files": [
                 {"path": "candidates/r_1/lamp.png", "role": "candidate", "sha256": other}]}],
             "trust": {
