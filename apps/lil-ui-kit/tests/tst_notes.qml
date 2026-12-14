@@ -690,7 +690,19 @@ TestCase {
         const zoom = loupeOn(core, panel, "img_dock", withTakes("img_dock"))
         tryVerify(() => zoom.activeFocus, 2000)
         const editor = startNote(panel)
+        // The press and release are given in the editor's size, so the picture and the editor
+        // must have their final place and size first: the same over two polls in a row.
+        let last = ""
+        tryVerify(() => {
+            const p = editor.mapToItem(null, 0, 0)
+            const now = [zoom.pictureState, p.x, p.y, editor.width, editor.height].join()
+            const same = now === last && zoom.pictureState === "ready" && editor.width > 0
+            last = now
+            return same
+        }, 3000, "the picture and the editor are laid out")
         const w = editor.width, h = editor.height
+        // One device pixel, in fractions of the picture.
+        const px = 1 / (Math.min(w, h) * editor.Window.window.devicePixelRatio) + 1e-6
         const far = Qt.styleHints.startDragDistance * 4
         mousePress(editor, w / 2, h / 2)
         for (let i = 1; i <= 4; ++i)
@@ -699,8 +711,8 @@ TestCase {
             mouseMove(editor, w / 2 + far * i / 4, h / 2 + far * i / 4, 10, Qt.LeftButton)
         mouseRelease(editor, w / 2, h / 2)
         compare(editor.region.kind, "point", "not a rectangle of no size: " + JSON.stringify(editor.region))
-        near(editor.region.x, 0.5, "x")
-        near(editor.region.y, 0.5, "y")
+        verify(Math.abs(editor.region.x - 0.5) <= px, "x within a device pixel: " + editor.region.x)
+        verify(Math.abs(editor.region.y - 0.5) <= px, "y within a device pixel: " + editor.region.y)
     }
 
     function test_a_on_compare_side_b() { // spec: APP-165, P4c-R8
