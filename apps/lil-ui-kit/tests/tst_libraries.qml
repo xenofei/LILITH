@@ -860,6 +860,39 @@ TestCase {
         verify(!panel.view.nameField.activeFocus, "not on the hidden field")
     }
 
+    // Review L-4: the real Core signals `workspaceChanged` with every `ready`. A reconnect to the
+    // same workspace ends nothing: the rename, the rows, the selection and Delete's question stay.
+    function test_a_reconnect_to_the_same_workspace_keeps_what_is_open() { // spec: APP-078, APP-082
+        const core = makeCore()
+        const host = shownWith(core, [swatchWs, swatchMine])
+        const panel = host.panel
+        const same = () => ({connection: "ready", workspace: {id: harbor.id, path: harbor.path}})
+        selectRow(core, host, 0)
+        press(panel.view.renameButton)
+        tryVerify(() => panel.view.nameField.activeFocus, 5000)
+        keyClick(Qt.Key_End)
+        keyClick(Qt.Key_X)
+        core.applyState({connection: "connecting"})
+        core.applyState(same())
+        verify(panel.view.editing, "the rename stays open")
+        compare(panel.view.nameField.text, "Sea glassx", "with what was typed")
+        compare(panel.resources.length, 2, "the rows stay")
+        verify(panel.selected !== null, "the row stays selected")
+        answer(core, "resource.list", listAnswer([swatchWs, swatchMine]))
+        answer(core, "resource.get", getAnswer(swatchWs, seaData))
+        tryVerify(() => panel.fresh && panel.detail !== null, 5000)
+        verify(panel.view.editing, "the rename stays open after the reads")
+        press(panel.view.cancelNameButton)
+        tryVerify(() => !panel.view.editing, 5000)
+        press(panel.view.deleteButton)
+        tryVerify(() => panel.deleteDialog.opened, 5000)
+        core.applyState({connection: "connecting"})
+        core.applyState(same())
+        verify(panel.deleteDialog.visible, "Delete's question stays")
+        keyClick(Qt.Key_Escape)
+        compare(calls(core, "resource.delete").length + calls(core, "resource.save").length, 0)
+    }
+
     function test_switch_drops_the_old_workspace_rows() { // spec: APP-078
         const core = makeCore()
         const host = shownWith(core, [swatchWs, swatchSand, swatchMine])

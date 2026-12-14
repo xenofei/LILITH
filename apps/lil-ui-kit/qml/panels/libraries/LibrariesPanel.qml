@@ -25,7 +25,7 @@
 //   integer past 2^53, which would come back changed; the data view says such numbers are rounded.
 // - A change of workspace closes Delete's question and ends a rename, sending nothing, drops the old
 //   workspace's rows at once, and a delete or a rename under way sends and changes nothing for a
-//   workspace other than the one it began in.
+//   workspace other than the one it began in. A reconnect to the same workspace is no change.
 // - A new read of the list keeps an open rename while its resource is still there; a resource that
 //   goes (deleted elsewhere, or missing from the read) closes its question and ends its rename.
 // - A blank name is shown and read out as the id.
@@ -85,6 +85,9 @@ Rectangle {
     property var _deleting: null
     // Counts the changes of workspace: what began before one sends nothing after it.
     property int _workspaceTurn: 0
+    // The workspace's id when last seen ("" for none): the real Core signals `workspaceChanged` with
+    // every `ready`, so only another id is a change (review L-4).
+    property string _workspaceId
     property int _deletingTurn: 0
     property bool _popupCounted: false
 
@@ -144,6 +147,12 @@ Rectangle {
 
     Accessible.role: Accessible.Pane
     Accessible.name: title
+
+    Component.onCompleted: _workspaceId = workspaceId()
+
+    function workspaceId() {
+        return core && core.workspace ? String(core.workspace.id) : ""
+    }
 
     function say(text) {
         Accessible.announce(text)
@@ -470,6 +479,10 @@ Rectangle {
             }
         }
         function onWorkspaceChanged() {
+            const id = root.workspaceId()
+            if (id === root._workspaceId)
+                return
+            root._workspaceId = id
             root._workspaceTurn++
             // What was open for the old workspace ends, sending nothing. If the keyboard was on what
             // goes with the selection, it goes to the list rather than staying on something hidden.
