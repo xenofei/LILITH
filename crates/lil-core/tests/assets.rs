@@ -3351,16 +3351,24 @@ fn untrusted_record(kind: &str, r: &str) -> Value {
     json!({"state": "untrusted", "sources": [{"kind": kind, "ref": r}]})
 }
 
+/// An untrusted record of a file brought in by `kind`: its source's file name `name`, and the
+/// hash of `bytes` (ARCH-060; plan 4c follow-up 3).
+fn brought_in_record(kind: &str, name: &str, bytes: &[u8]) -> Value {
+    json!({"state": "untrusted", "sources": [{"kind": kind, "ref": name}],
+           "sha256": sha256_bytes(bytes)})
+}
+
+/// An import's and a collect's records name the source by file name and hash: no record holds
+/// the folder it came from.
 #[tokio::test] // spec: ARCH-060
 async fn import_and_collect_write_untrusted_records() {
     let fx = Fx::new();
     let run = fx.import_run(KITE, "kite.png", b"kite one").await;
-    let source = fx.env.root().join("import-src").join("kite.png");
     let imported = format!("candidates/{run}/kite.png");
     let m = fx.manifest(KITE);
     assert_eq!(
         m["trust"],
-        json!({ imported.clone(): untrusted_record("import", &source.to_string_lossy()) }),
+        json!({ imported.clone(): brought_in_record("import", "kite.png", b"kite one") }),
         "{m}"
     );
 
@@ -3384,12 +3392,26 @@ async fn import_and_collect_write_untrusted_records() {
     assert_eq!(
         m["trust"],
         json!({
-            imported: untrusted_record("import", &source.to_string_lossy()),
+            imported: brought_in_record("import", "kite.png", b"kite one"),
             format!("candidates/{collected_run}/kite_ext.png"):
-                untrusted_record("collect", &ext.to_string_lossy()),
+                brought_in_record("collect", "kite_ext.png", b"external kite"),
         }),
         "{m}"
     );
+    let folder = fx.env.root().join("import-src");
+    let file = fx.path(&format!(
+        "projects/sketchbook/assets/{KITE}/{KITE}.manifest.json"
+    ));
+    for text in [
+        m["trust"].to_string(),
+        std::fs::read_to_string(file).unwrap(),
+    ] {
+        assert!(!text.contains("import-src"), "{text}");
+        assert!(
+            !text.contains(&*folder.to_string_lossy().replace('\\', "\\\\")),
+            "{text}"
+        );
+    }
     let got = fx
         .ok(
             "asset.get",

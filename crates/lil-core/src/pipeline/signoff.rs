@@ -1554,6 +1554,7 @@ mod tests {
         let untrusted = lil_schema::TrustRecord {
             state: lil_schema::TrustState::Untrusted,
             sources: Vec::new(),
+            sha256: None,
             marked_trusted: None,
         };
         m.set_trust("v1.0.0/a.png", Some(&untrusted));

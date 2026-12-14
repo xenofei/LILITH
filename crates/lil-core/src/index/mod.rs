@@ -1194,6 +1194,25 @@ impl Index {
             .await
     }
 
+    /// The manifest of every asset the index holds, by path: what the open step that names old
+    /// trust records' sources walks (`Store::name_trust_refs`).
+    ///
+    /// # Errors
+    /// [`IndexError::Sql`] when the database fails.
+    pub async fn manifests(&self) -> Result<Vec<WsPath>, IndexError> {
+        self.db
+            .call(move |conn| {
+                let mut stmt = conn
+                    .prepare("SELECT manifest FROM assets ORDER BY manifest")
+                    .map_err(|e| sql(&e))?;
+                stmt.query_map([], |r| r.get::<_, String>(0))
+                    .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+                    .map(|rows| rows.into_iter().map(WsPath::from_disk).collect())
+                    .map_err(|e| sql(&e))
+            })
+            .await
+    }
+
     /// The first sealed or candidate file with the SHA-256 `sha256` (bare hex), a sealed one
     /// first, then by path; not one that is missing, empty, a working document or under a
     /// `source/` folder (CORE-168; Appendix H "Duplicates"): what `asset.import`'s same-bytes

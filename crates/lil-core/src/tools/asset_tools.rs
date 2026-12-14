@@ -29,7 +29,8 @@
 //!   `ref` is the first file's candidate ref, `handoff.refs` every file's.
 //! - **Trust records** (ARCH-060; Appendix H "Trust"; P4b-R28): `copy` and `asset.collect`
 //!   give each run file an `untrusted` record in the same manifest edit, its source
-//!   `{kind: "import" | "collect", ref: <the path it came from>}`. Only `app/asset.trust`
+//!   `{kind: "import" | "collect", ref: <the file name it came in under>}` and the file's
+//!   `sha256`, never the folder it came from. Only `app/asset.trust`
 //!   ([`trust`], from a verified app) clears one; sign-off carries them (`pipeline::signoff`).
 //! - **Same bytes** (CORE-168; Appendix H "Duplicates"): `asset.import`, in either mode, adds
 //!   "same bytes as <ref> (file <n>)" to `warnings` for each file whose SHA-256 a sealed or
@@ -984,15 +985,24 @@ async fn stage_candidate_run(
             "role": "candidate",
             "sha256": sha256,
         }));
+        // An import or collect names its source by file name and hash, never by the folder
+        // it came from (ARCH-060); an inbox keep names the inbox ref.
+        let (r#ref, source_sha256) = match inbox {
+            Some(origin) => (origin.r#ref.clone(), None),
+            None => (
+                source
+                    .file_name()
+                    .map_or_else(|| name.clone(), |n| n.to_string_lossy().into_owned()),
+                Some(sha256.clone()),
+            ),
+        };
         hashes.push(sha256);
         trust.push((
             format!("candidates/{run_id}/{name}"),
             TrustRecord {
                 state: TrustState::Untrusted,
-                sources: vec![TrustSource {
-                    kind,
-                    r#ref: inbox.map_or_else(|| source.display().to_string(), |o| o.r#ref.clone()),
-                }],
+                sources: vec![TrustSource { kind, r#ref }],
+                sha256: source_sha256,
                 marked_trusted: None,
             },
         ));

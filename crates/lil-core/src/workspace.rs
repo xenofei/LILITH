@@ -251,6 +251,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The lock file's name in a workspace data folder (ARCH-028).
 pub const CORE_LOCK: &str = "core.lock";
 
+/// The `done_once` row of the open step that names old trust records' sources by file name
+/// (plan 4c follow-up 3; `Store::name_trust_refs`).
+pub const TRUST_REF_NAMES: &str = "trust_ref_names";
+
 /// `FILE_ATTRIBUTE_DIRECTORY`.
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 /// `ERROR_SHARING_VIOLATION`: a lock file another program holds with delete access.
@@ -497,7 +501,8 @@ impl WorkspaceHub {
     ///    from recovery's walk, so the open walks the tree once before the index's own walk
     ///    (plan-2b Minor 9); read-only, `orphans()` walks it;
     /// 6. the index (`index.db` read-write, in memory read-only), set as the store's change
-    ///    sink;
+    ///    sink; then (read-write only) the one-time naming of old trust records' sources
+    ///    (`Store::name_trust_refs`, [`TRUST_REF_NAMES`]), which never fails the open;
     /// 7. the watcher (read-write only): the fail point `watch.start` comes just before it.
     ///    Where the folder can't be watched, the workspace is served without a folder watch
     ///    and `{kind:"watcher_unavailable", reason}` is published on `workspace`;
@@ -628,6 +633,10 @@ impl WorkspaceHub {
         // 6.
         let index = self.open_index(ws, access).await;
         store.set_sink(index.clone());
+        // 6a. Old trust records' sources by file name, once per workspace.
+        if access == Access::ReadWrite {
+            self.name_trust_refs(ws, &state, &store, &index).await;
+        }
         // 7.
         let watch = (access == Access::ReadWrite).then(|| self.start_watcher(ws, &store, &index));
         // 8.
@@ -657,6 +666,58 @@ impl WorkspaceHub {
         }
         spawn_verify_ticks(&open);
         Ok(open)
+    }
+
+    /// Step 6a: names the sources of old trust records (`Store::name_trust_refs`), once per
+    /// workspace. It does nothing once the `done_once` row [`TRUST_REF_NAMES`] is there, and
+    /// waits for a later open while the index has never been built (a new, rebuilt or
+    /// in-memory index knows no manifest yet). The row is written after a pass that skipped
+    /// no manifest. Nothing here fails the open: a problem is logged and the next open tries
+    /// again.
+    async fn name_trust_refs(
+        &self,
+        ws: &WorkspaceRef,
+        state: &StateDb,
+        store: &Store,
+        index: &Index,
+    ) {
+        match state.done_once(TRUST_REF_NAMES).await {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(workspace = %ws.path.display(), error = %e, "the trust-record step can't read its marker; the next open tries again");
+                return;
+            }
+        }
+        if index.needs_rebuild() {
+            tracing::info!(workspace = %ws.path.display(), "the trust-record step waits for a built index: a later open runs it");
+            return;
+        }
+        let manifests = match index.manifests().await {
+            Ok(manifests) => manifests,
+            Err(e) => {
+                tracing::warn!(workspace = %ws.path.display(), error = %e, "the trust-record step can't list the manifests; the next open tries again");
+                return;
+            }
+        };
+        let done = store.name_trust_refs(&manifests).await;
+        tracing::info!(
+            workspace = %ws.path.display(),
+            named = done.named.len(),
+            skipped = done.skipped.len(),
+            "the trust-record step ran"
+        );
+        if !done.skipped.is_empty() {
+            return;
+        }
+        let now = self
+            .clock
+            .utc_now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        if let Err(e) = state.set_done_once(TRUST_REF_NAMES, now).await {
+            tracing::warn!(workspace = %ws.path.display(), error = %e, "the trust-record step's marker can't be written; the next open runs it again");
+        }
     }
 
     /// The workspace's watcher (step 7): `ReadDirectoryChangesW`, or the no-watcher mode when

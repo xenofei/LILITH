@@ -610,6 +610,39 @@ impl StateDb {
         .await
     }
 
+    /// Whether the one-time pass `name` has finished in this workspace (workspace databases;
+    /// table `done_once`).
+    pub async fn done_once(&self, name: &str) -> Result<bool, StateError> {
+        let name = name.to_string();
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT 1 FROM done_once WHERE name = ?1",
+                params![name],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|row| row.is_some())
+            .map_err(|e| sql_error(&e))
+        })
+        .await
+    }
+
+    /// Records that the one-time pass `name` finished, at `utc` (Unix seconds); a pass already
+    /// recorded keeps its first time.
+    pub async fn set_done_once(&self, name: &str, utc: i64) -> Result<(), StateError> {
+        let name = name.to_string();
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT INTO done_once (name, done_utc) VALUES (?1, ?2)
+                 ON CONFLICT(name) DO NOTHING",
+                params![name, utc],
+            )
+            .map(drop)
+            .map_err(|e| sql_error(&e))
+        })
+        .await
+    }
+
     /// Records (or replaces) the pending replace of `p.path` (write step 5).
     pub async fn set_pending(&self, p: &Pending) -> Result<(), StateError> {
         let p = p.clone();

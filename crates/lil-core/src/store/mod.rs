@@ -34,6 +34,7 @@ pub mod personal;
 pub mod staging;
 pub mod suite_toml;
 pub mod trash;
+pub mod trust_names;
 pub mod versions;
 pub mod write;
 
@@ -54,6 +55,7 @@ pub use trash::{
     ASSET_TRASH_REASON, MaintenanceReport, REJECTED_KEEP_DAYS, RestoreRewrite, TRASH_DIR,
     TRASH_KEEP_DAYS, TrashRecord, parse_rfc3339,
 };
+pub use trust_names::NamedTrustRefs;
 pub use versions::{SNAPSHOT, SealRequest, Sealed, VersionDir};
 pub use write::{
     Access, ChangeKind, ChangeSink, Expect, Pending, Phase, RecoveryReport, RowsFuture, Step,

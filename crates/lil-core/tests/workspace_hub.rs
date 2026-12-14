@@ -866,3 +866,116 @@ fn an_agent_caller_cannot_run_a_doctor_offer() {
     rt.block_on(hub.close_all());
     states.close();
 }
+
+// ---------------------------------------------------------------------------------------------
+// Old trust records named at open (ARCH-060; plan 4c follow-up 3).
+// ---------------------------------------------------------------------------------------------
+
+const KITE_HEX: &str = "aaae4dbdb0e697350dac691b26928d34a69061cf320b175c257c103fcaa32766";
+
+/// The manifest of `asset` in `sketchbook`, with an import record written before follow-up 3:
+/// its source by full path, and the file's hash in `hashes`.
+fn old_trust_manifest(asset: &str) -> Vec<u8> {
+    let m = json!({
+        "schema_version": 1,
+        "asset_id": asset,
+        "project": "sketchbook",
+        "creation_uuid": format!("00000000-0000-4000-8000-{:012x}", asset.len()),
+        "type": "image",
+        "status": "approved",
+        "hashes": {"v1.0.0/kite.png": format!("sha256:{KITE_HEX}")},
+        "trust": {"v1.0.0/kite.png": {"state": "untrusted",
+            "sources": [{"kind": "import", "ref": "C:\\old place\\art\\kite.png"}]}}
+    });
+    (serde_json::to_string_pretty(&m).unwrap() + "\n").into_bytes()
+}
+
+fn manifest_file(ws: &WorkspaceRef, asset: &str) -> PathBuf {
+    ws.path
+        .join("projects")
+        .join("sketchbook")
+        .join("assets")
+        .join(asset)
+        .join(format!("{asset}.manifest.json"))
+}
+
+/// One open of `ws` by a fresh hub, until the index's first run has finished: whether the
+/// trust-record step's marker is set, then the hub is closed again.
+fn open_once(env: &TestEnv, ws: &WorkspaceRef, rt: &tokio::runtime::Runtime) -> bool {
+    let states = registry(&env.env);
+    let (hub, _) = hub(&env.env, &states);
+    let open = rt.block_on(hub.open(ws)).expect("the workspace opens");
+    assert_eq!(open.access, Access::ReadWrite);
+    rt.block_on(open.index.ready());
+    let done = rt
+        .block_on(open.state.done_once(lil_core::workspace::TRUST_REF_NAMES))
+        .unwrap();
+    drop(open);
+    rt.block_on(hub.close_all());
+    states.close();
+    done
+}
+
+/// An old full-path record is named at the first open with a built index (the first open of a
+/// new workspace builds it, and the step waits): the source's file name and the hash from
+/// `hashes`. The marker is set then, and a later open writes nothing: same bytes, same last
+/// write.
+#[test] // spec: ARCH-060
+fn an_old_full_path_trust_record_is_named_once_at_open() {
+    let env = TestEnv::new();
+    let ws = workspace_ref(&env.make_workspace("alpha"));
+    let file = manifest_file(&ws, "kite");
+    write_file(&file, &old_trust_manifest("kite"));
+    let rt = runtime();
+
+    assert!(
+        !open_once(&env, &ws, &rt),
+        "a new index knows no manifest yet"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), old_trust_manifest("kite"));
+
+    assert!(open_once(&env, &ws, &rt), "the pass skipped nothing");
+    let m: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        m["trust"],
+        json!({"v1.0.0/kite.png": {"state": "untrusted",
+            "sources": [{"kind": "import", "ref": "kite.png"}], "sha256": KITE_HEX}}),
+        "{m}"
+    );
+
+    let bytes = std::fs::read(&file).unwrap();
+    let written = std::fs::metadata(&file).unwrap().modified().unwrap();
+    assert!(open_once(&env, &ws, &rt));
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().modified().unwrap(),
+        written
+    );
+}
+
+/// A manifest that doesn't parse is skipped and the others are named; the marker stays unset,
+/// so the next open tries again.
+#[test] // spec: ARCH-060
+fn a_broken_manifest_is_skipped_and_the_marker_stays_unset() {
+    let env = TestEnv::new();
+    let ws = workspace_ref(&env.make_workspace("alpha"));
+    let (kite, broken) = (manifest_file(&ws, "kite"), manifest_file(&ws, "broken"));
+    write_file(&kite, &old_trust_manifest("kite"));
+    write_file(&broken, b"{\"asset_id\": \"broken\", \"trust\": ");
+    let rt = runtime();
+
+    assert!(!open_once(&env, &ws, &rt));
+    assert!(
+        !open_once(&env, &ws, &rt),
+        "a skipped manifest leaves the marker unset"
+    );
+    let m: Value = serde_json::from_slice(&std::fs::read(&kite).unwrap()).unwrap();
+    assert_eq!(
+        m["trust"]["v1.0.0/kite.png"]["sources"][0]["ref"], "kite.png",
+        "{m}"
+    );
+    assert_eq!(
+        std::fs::read(&broken).unwrap(),
+        b"{\"asset_id\": \"broken\", \"trust\": "
+    );
+}
