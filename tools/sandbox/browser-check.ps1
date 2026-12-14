@@ -30,9 +30,12 @@
        another window in front and the app back: the keyboard is on the control it was on;
        the core stopped with thumbnails in view: the tiles stay, the top bar says so (a grab), and the
        app gets a core back.
-     Each Ctrl+7 is checked: the Asset browser's tab must be the one in front within 5 s, or the tab is
-     clicked, and a line says which. The steps that need the lantern tile are skipped, one line each
-     and no input, when the Asset browser never listed it.
+     Each Ctrl+7 is checked: the Asset browser must be in front within 5 s (its pane in UI Automation's
+     tree, which leaves out a tab behind another), or its tab is clicked, and a line says which. On a
+     timeout for Harbor, the main window is grabbed, Windows' state of it printed, and it is minimised,
+     restored and brought to the front; a line says whether Harbor came in 10 s more (if it did, the
+     step still fails, and the steps after it run). The steps that need the lantern tile are skipped,
+     one line each and no input, when the Asset browser never listed it.
   3. lil-image is closed; on any failure the app's and the core's logs are then copied, masked, to
      -DiagDir\failure-<stamp>-logs. Then the test cores are stopped (only PIDs recorded here), the test
      channel's registry keys, temporary root and Qt cache folder removed, and the pop-up told it is
@@ -43,7 +46,7 @@
   Assert-Gone: three whole walks, each of which must see the top bar.
   -DryRun prints the plan and runs the self-tests (the input guards, the Win32 window helpers on
   windows already there, the flat-colour check, the fixture pictures, the menu-open counter's build,
-  the lantern tile's gate, the failure log copy and Ctrl+7's fallback decision)
+  the lantern tile's gate, the failure log copy, Ctrl+7's fallback decision and the Harbor timeout's)
   with no pop-up, no core, no window and no input: it starts nothing.
 #>
 param(
@@ -76,7 +79,8 @@ $plan = @(
     'the hands-off pop-up: 10 s of warning, then about 4 minutes',
     'a test channel under a new temporary root; the fixture workspace through lil: project Harbor, asset lantern (one round of three takes), asset buoy (version 1), swatch Tidepool',
     'lil-image starts on the test channel; the top bar says the core is connected',
-    'Asset browser (Ctrl+7, or a click on its tab when Ctrl+7 does not bring it to the front: printed) on Harbor: grab 1-browser.png, not one flat colour; on a timeout for Harbor, the selected tab and the source rows UI Automation sees are printed',
+    'Asset browser (Ctrl+7, or a click on its tab when Ctrl+7 does not bring it to the front, read from its pane in UI Automation''s tree: printed) on Harbor: grab 1-browser.png, not one flat colour',
+    'on a timeout for Harbor: whether the Asset browser is in front and the source rows UI Automation sees are printed; grab 1-browser-timeout.png; whether Windows sees the main window as minimised and in front, printed; the window minimised, restored and brought to the front, then 10 s more for Harbor, and a line says whether it came (if it did, the step still fails and the steps after it run)',
     'the steps that need the lantern tile (Inspector, the context menu, the press on another control, Space held, the keyboard after another window) are skipped, one line each and no input, when the Asset browser never listed it',
     'Inspector (Ctrl+8) with lantern selected: grab 2-inspector.png, not one flat colour',
     'Review (Ctrl+9) of lantern: grab 3-review.png, not one flat colour',
@@ -265,6 +269,8 @@ public struct RECT { public int Left; public int Top; public int Right; public i
 [DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr hwnd);
 [DllImport("user32.dll")] public static extern System.IntPtr GetWindow(System.IntPtr hwnd, uint cmd);
 [DllImport("user32.dll")] public static extern System.IntPtr GetDesktopWindow();
+[DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr hwnd);
+[DllImport("user32.dll")] public static extern bool ShowWindowAsync(System.IntPtr hwnd, int cmd);
 '@
 }
 function Get-WindowProcessId([System.IntPtr]$hwnd) {
@@ -508,9 +514,33 @@ function Save-FailureLogs([int]$failed, [string]$logs, [string]$diag) {
     return $to
 }
 # Show-Browser's decision once Ctrl+7's wait is over: whether the Asset browser's tab must be clicked,
-# from the names of the tabs selected (one per dock area).
-function Test-NeedsTabClick([string[]]$selected) {
-    return (-not (@($selected) | Where-Object { $_ -like 'Asset browser*' }))
+# from the names of the panes UI Automation sees. Qt leaves an item that isn't visible out of the tree,
+# and a dock behind another tab isn't, so the Asset browser is in front exactly when its pane (BrowserPanel:
+# Accessible.Pane named "Asset browser") is there. (Its tab has the same name, but is a TabItem. A tab's
+# UIA "selected" is Qt's `focused`, not DockTabBar's `selected`, so it can't say which tab is in front.)
+function Test-NeedsTabClick([string[]]$panes) {
+    return (-not (@($panes) | Where-Object { $_ -eq 'Asset browser' }))
+}
+# On the Harbor timeout (`timeout`, the error): what UI Automation sees, a grab, and Windows' state of the
+# main window; then the window minimised, restored and brought to the front, and 10 s more for Harbor.
+# A line says whether Harbor came. If it did, the step fails here but Harbor is handed back, so the
+# steps after it can run; if it didn't, the first timeout is thrown again.
+function Resolve-HarborTimeout($timeout) {
+    Write-SourcesSeen
+    try { Save-Grab '1-browser-timeout.png' } catch { Rethrow-Stretch $_; Write-Host "on the Harbor timeout, the grab wasn't saved: $_" }
+    $harbor = $null
+    try {
+        Write-MainWindowState
+        Restore-MainWindow
+        $harbor = Wait-For { Find-NameStarting 'Harbor' $CT::ListItem } 10 'the Harbor source after the restore'
+    } catch { Rethrow-Stretch $_; if ("$_" -notlike 'timed out after*') { Write-Host "the minimise and restore stopped: $_" } }
+    if (-not $harbor) {
+        Write-Host "after the minimise and restore, the Harbor source still didn't come in 10 s"
+        throw $timeout
+    }
+    Write-Host "after the minimise and restore, the Harbor source came: Qt's state of the main window was out of step with Windows'"
+    Fail 'the Harbor source came only after the main window was minimised and restored'
+    return $harbor
 }
 # The gate, with Fail and Step stood in for in a scope of its own (not this one, whose Check needs the
 # real Fail): a step needing the tile is one "skipped" line and runs nothing when the tile was never
@@ -530,13 +560,42 @@ function Test-TileGate {
     $script:tileSeen = $false
     Check ($verdicts[0] -eq 'FAIL Inspector skipped: the lantern tile was never seen' -and $verdicts[1] -eq 'step Inspector / input sent') "self-test: a step needing the lantern tile is one skipped line and sends nothing when the tile was never seen, and runs when it was ($($verdicts -join '; '))"
 }
-# Ctrl+7's fallback decision on stubbed selected tabs: no click with the Asset browser's tab in front,
-# a click with another tab or none.
+# Ctrl+7's fallback decision on stubbed pane names: no click with the Asset browser's pane in the tree,
+# a click with another pane, a name that only starts the same, or none.
 function Test-BrowserFallback {
-    $verdicts = foreach ($stubbed in @('Asset browser'), @('Inspector', 'Asset browser'), @('Review'), @()) {
+    $verdicts = foreach ($stubbed in @('Asset browser'), @('Inspector', 'Asset browser'), @('Review'), @('Asset browser filters'), @()) {
         if (Test-NeedsTabClick $stubbed) { 'click' } else { 'none' }
     }
-    Check (($verdicts -join ', ') -eq 'none, none, click, click') "self-test: Ctrl+7's fallback clicks the Asset browser's tab only when it isn't the selected tab ($($verdicts -join ', '))"
+    Check (($verdicts -join ', ') -eq 'none, none, click, click, click') "self-test: Ctrl+7's fallback clicks the Asset browser's tab only when its pane isn't in UI Automation's tree ($($verdicts -join ', '))"
+}
+# On the Harbor timeout, with UI Automation, the grab, the window state, the restore and the wait stood
+# in for in a scope of their own: the order of what is done; Harbor after the restore is a failed step
+# that hands Harbor on; no Harbor after it throws the first timeout again.
+function Test-HarborTimeout {
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $verdicts = foreach ($came in $true, $false) {
+        $lines.Clear()
+        $got = & {
+            function Write-SourcesSeen { $lines.Add('sources') }
+            function Save-Grab([string]$name) { $lines.Add("grab $name") }
+            function Write-MainWindowState { $lines.Add('state') }
+            function Restore-MainWindow { $lines.Add('restore') }
+            function Wait-For([scriptblock]$find, [int]$sec, [string]$what) {
+                $lines.Add("wait $sec")
+                if ($came) { return 'Harbor' }
+                throw "timed out after $sec s waiting for $what"
+            }
+            function Fail([string]$what) { $lines.Add("FAIL $what") }
+            function Write-Host([string]$line) { $lines.Add($line) }
+            try { Resolve-HarborTimeout 'timed out after 15 s waiting for the Harbor source' } catch { "thrown: $_" }
+        }
+        "$got / $($lines -join ' / ')"
+    }
+    $want = @(
+        "Harbor / sources / grab 1-browser-timeout.png / state / restore / wait 10 / after the minimise and restore, the Harbor source came: Qt's state of the main window was out of step with Windows' / FAIL the Harbor source came only after the main window was minimised and restored",
+        "thrown: timed out after 15 s waiting for the Harbor source / sources / grab 1-browser-timeout.png / state / restore / wait 10 / after the minimise and restore, the Harbor source still didn't come in 10 s"
+    )
+    Check ($verdicts[0] -eq $want[0] -and $verdicts[1] -eq $want[1]) "self-test: on the Harbor timeout the window is grabbed, read, minimised and restored; Harbor after that fails the step and goes on, no Harbor throws the timeout ($($verdicts -join '; '))"
 }
 # The failure log copy, under the temporary root (Write-Host stood in for around it): with no failure
 # nothing is copied; with one the copy is in this run's folder under the diag folder given, masked; a
@@ -579,6 +638,7 @@ if ($DryRun) {
     Self-Test
     Test-TileGate
     Test-BrowserFallback
+    Test-HarborTimeout
     try {
         Enter-TestChannel
         Assert-ChannelFree
@@ -650,53 +710,48 @@ function Find-NameStarting([string]$prefix, $type = $null) {
     }
     return $null
 }
-# The names of the app's selected tabs (a dock area's tab in front is selected: DockTabBar's
-# Accessible.selected), as UI Automation's SelectionItem pattern reads them.
-function Get-SelectedTabs {
+# The names of the panes UI Automation sees in the app's windows: a panel behind another tab isn't
+# among them (Test-NeedsTabClick).
+function Get-PaneNames {
     $names = [System.Collections.Generic.List[string]]::new()
     foreach ($w in App-Windows) {
-        $tabs = Retry-Walk { $w.FindAll($TS::Descendants, (Prop $AE::ControlTypeProperty $CT::TabItem)) }
-        foreach ($t in $tabs) {
-            try {
-                $sel = $null
-                if ($t.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sel) -and $sel.Current.IsSelected) { $names.Add($t.Current.Name) }
-            } catch { }
-        }
+        $panes = Retry-Walk { $w.FindAll($TS::Descendants, (Prop $AE::ControlTypeProperty $CT::Pane)) }
+        foreach ($p in $panes) { try { $names.Add($p.Current.Name) } catch { } }
     }
     return ,$names.ToArray()
 }
-# The selected tabs once the Asset browser's is among them, or as they are after `sec` seconds.
+function Get-InFront([string[]]$panes) { if (Test-NeedsTabClick $panes) { 'not in front' } else { 'in front' } }
+# The pane names once the Asset browser's pane is among them, or as they are after `sec` seconds.
 function Wait-BrowserTab([int]$sec) {
     $end = (Get-Date).AddSeconds($sec)
     while ($true) {
         Assert-InStretch
-        $selected = Get-SelectedTabs
-        if (-not (Test-NeedsTabClick $selected) -or (Get-Date) -gt $end) { return ,$selected }
+        $panes = Get-PaneNames
+        if (-not (Test-NeedsTabClick $panes) -or (Get-Date) -gt $end) { return ,$panes }
         Start-Sleep -Milliseconds 200
     }
 }
-# Ctrl+7, then the Asset browser's tab must be the one in front within 5 s. If it isn't, that is said,
-# and its tab is clicked (with Click-Element's guards), so the steps after it don't depend on the
-# shortcut. A Check line says which brought it to the front.
+# Ctrl+7, then the Asset browser must be in front (its pane in the tree) within 5 s. If it isn't, that
+# is said, and its tab is clicked (with Click-Element's guards), so the steps after it don't depend on
+# the shortcut. A Check line says which brought it to the front.
 function Show-Browser {
-    $before = Get-SelectedTabs
+    $before = Get-InFront (Get-PaneNames)
     Send-Keys '^7'
-    $selected = Wait-BrowserTab 5
-    if (-not (Test-NeedsTabClick $selected)) {
-        Pass "the Asset browser is in front by Ctrl+7 (selected before: $(if ($before.Count) { $before -join ', ' } else { 'none' }))"
+    $panes = Wait-BrowserTab 5
+    if (-not (Test-NeedsTabClick $panes)) {
+        Pass "the Asset browser is in front by Ctrl+7 (before it: $before)"
         return
     }
     Write-Host "Ctrl+7 didn't bring the Asset browser to the front; clicking its tab"
     Click-Element (Wait-For { Find-NameStarting 'Asset browser' $CT::TabItem } 5 'the Asset browser tab')
-    $selected = Wait-BrowserTab 5
-    Check (-not (Test-NeedsTabClick $selected)) "the Asset browser is in front by a click on its tab, not by Ctrl+7 (selected: $(if ($selected.Count) { $selected -join ', ' } else { 'none' }))"
+    $panes = Wait-BrowserTab 5
+    Check (-not (Test-NeedsTabClick $panes)) "the Asset browser is in front by a click on its tab, not by Ctrl+7 (now: $(Get-InFront $panes))"
 }
-# What UI Automation sees when the Harbor source doesn't come: the selected tabs and the names of the
-# source rows under "Sources", at most 10.
+# What UI Automation sees when the Harbor source doesn't come: whether the Asset browser is in front
+# and the names of the source rows under "Sources", at most 10.
 function Write-SourcesSeen {
     try {
-        $selected = Get-SelectedTabs
-        Write-Host "on the Harbor timeout, the selected tab(s): $(if ($selected.Count) { $selected -join ', ' } else { 'none' })"
+        Write-Host "on the Harbor timeout, the Asset browser is $(Get-InFront (Get-PaneNames))"
         $list = Find-NameStarting 'Sources' $CT::List
         if (-not $list) { Write-Host 'on the Harbor timeout, UI Automation sees no "Sources" list'; return }
         $rows = @(Retry-Walk { $list.FindAll($TS::Descendants, (Prop $AE::ControlTypeProperty $CT::ListItem)) })
@@ -722,6 +777,25 @@ function Get-FocusName {
         if ($f -and $f.Current.ProcessId -eq $script:app.Id) { return $f.Current.Name }
     } catch { }
     return ''
+}
+# Windows' state of the main window on the Harbor timeout: minimised (IsIconic) and in front or not.
+function Write-MainWindowState {
+    $hwnd = [System.IntPtr]$script:main.Current.NativeWindowHandle
+    $iconic = [LilBrowserCheck.Win]::IsIconic($hwnd)
+    $front = (Get-RootWindow ([LilBrowserCheck.Win]::GetForegroundWindow())) -eq $hwnd
+    Write-Host "on the Harbor timeout, Windows sees the main window as $(if ($iconic) { 'minimised' } else { 'not minimised' }) (IsIconic $iconic), and it is $(if ($front) { '' } else { 'not ' })the foreground window"
+}
+# The main window minimised, restored and brought to the front (ShowWindowAsync, so a stuck app can't
+# hold the script; then Show-App). No input.
+function Restore-MainWindow {
+    Assert-InStretch
+    $hwnd = [System.IntPtr]$script:main.Current.NativeWindowHandle
+    [void][LilBrowserCheck.Win]::ShowWindowAsync($hwnd, 6)   # SW_MINIMIZE
+    Start-Sleep -Seconds 1
+    Assert-InStretch
+    [void][LilBrowserCheck.Win]::ShowWindowAsync($hwnd, 9)   # SW_RESTORE
+    Start-Sleep -Seconds 1
+    Show-App
 }
 function Show-App {
     $hwnd = [System.IntPtr]$script:main.Current.NativeWindowHandle
@@ -830,8 +904,7 @@ try {
         Show-Browser
         $harbor = try { Wait-For { Find-NameStarting 'Harbor' $CT::ListItem } 15 'the Harbor source' } catch {
             Rethrow-Stretch $_
-            Write-SourcesSeen
-            throw
+            Resolve-HarborTimeout $_
         }
         Click-Element $harbor
         [void](Wait-For { Find-NameStarting 'lantern' $CT::Row } 15 'the lantern tile')
