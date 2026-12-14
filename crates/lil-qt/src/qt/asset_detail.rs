@@ -15,8 +15,10 @@
 //!   [`crate::asset_detail`]'s `*_ROLES`).
 //! - **Invokables:** `notesFor(targetJson)` (the notes shown on a target, `{version, file?}` or
 //!   `{run_id, file}`, as a list of maps with the `notes` roles' keys; empty for a target that
-//!   doesn't parse), `reload()` (reads the asset again now, while `active`, with a core that is
-//!   ready and an asset; a read out is left to answer, with no second one) and `version(v)` (the
+//!   doesn't parse), `openNotesText()` ("Copy open notes as instructions": the open notes that
+//!   count, as plain text, [`crate::notes_text`]'s; `""` with none), `reload()` (reads the asset
+//!   again now, while `active`, with a core that is ready and an asset; a read out is left to
+//!   answer, with no second one) and `version(v)` (the
 //!   sealed version's `asset.get_version` result as a map, read on demand: null until it is in,
 //!   which `versionRead(v)` says. A failed read is `{error}`. Either is kept, and asking again
 //!   reads nothing, until a reset: a read of the asset that lands (an event's re-read or a
@@ -185,6 +187,10 @@ pub mod qobject {
         /// The notes shown on the target `target_json` (module docs).
         #[qinvokable]
         fn notes_for(self: &AssetDetail, target_json: &QString) -> QVariant;
+
+        /// The asset's open notes that count, as instructions (module docs).
+        #[qinvokable]
+        fn open_notes_text(self: &AssetDetail) -> QString;
 
         /// The sealed version `version`'s detail, read on demand (module docs).
         #[qinvokable]
@@ -1249,6 +1255,12 @@ impl qobject::AssetDetail {
             })
             .unwrap_or_default();
         json_variant(&Value::Array(shown).to_string())
+    }
+
+    pub fn open_notes_text(&self) -> QString {
+        QString::from(
+            crate::notes_text::instructions_text(&self.detail.open_counted_notes()).as_str(),
+        )
     }
 
     /// Reads the asset again now, while shown, with a core that is ready, and an asset; a read

@@ -55,7 +55,8 @@
 //!
 //! The Inspector's and Review's asset: [`asset_detail`] (one asset's versions, rounds and takes,
 //! notes, timeline, links and files, APP-145, APP-161), served to QML by the bridge's
-//! `AssetDetail`.
+//! `AssetDetail`, with [`notes_text`] ("Copy open notes as instructions", APP-165) as its
+//! `openNotesText()`.
 //!
 //! Copy and drag-out: [`exports`] (the payload, the exports folder's copies and their eviction,
 //! APP-068 to APP-070, P4c-R19, P4c-R35), served to QML by the bridge's `Exports` singleton and
@@ -84,6 +85,7 @@ pub mod jobs_state;
 pub mod layout_file;
 pub mod live_jobs;
 pub mod money;
+pub mod notes_text;
 pub mod paging;
 pub mod pointer_gate;
 pub mod preview;
