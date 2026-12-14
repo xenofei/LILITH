@@ -74,7 +74,8 @@
 // answered `core.unreachable`) or the shown asset turns gone (the marks queued for that asset only),
 // and the line says how many edits weren't applied and why, in BatchWords' words; dropped because
 // the connection went, when the next workspace is another one, the line's reason becomes the
-// workspace's change (the count stays). A failed mark shows the core's words in the line; one
+// workspace's change (the count stays). A failed mark says so in BatchWords' words, the core's
+// words its reason ("1 edit wasn't applied: <words>."); one
 // answered `core.unreachable` says, by its `data.reason`, that it wasn't applied or may not have
 // been, in the line of the drop the lost connection made (after a fast reconnect too). An asset
 // ref of another workspace than
@@ -1009,7 +1010,8 @@ ScopeKeys {
         const o = BatchWords.outcome(err, Core.shownText)
         // A connection failure's words go in the drop's one line, below.
         if (err && o.kind === "failed")
-            _say(Core.shownText(String(err.message || err.code || "The core didn't answer."), 200))
+            _say(BatchWords.notDone(1, _edits, "applied",
+                                    Core.shownText(String(err.message || err.code || "The core didn't answer."), 200).replace(/\.$/, "")))
         // Landed, or lost on the way back (it may have gone through): the shown asset waits for a
         // read that shows it (or, lost, for a read the panel asks).
         if ((!err || err.code === "core.unreachable") && _isShown(args)) {

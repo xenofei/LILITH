@@ -38,8 +38,9 @@
 // time; another edit of the same field waits for the batch out. The cap and the queue are per field
 // (rating, label, tags): batches of different fields run side by side, so up to 24 calls can be
 // unanswered at once. A batch that ends well shows nothing
-// more; one with failures sets `editError`: how many of how many failed and the first failure's
-// words from the core, but only while `selectionGeneration` is the one the edit was made under (it
+// more; one with failures sets `editError`, in BatchWords' words: how many changes weren't applied,
+// with the first failure's words from the core ("N changes weren't applied: …"), but only while
+// `selectionGeneration` is the one the edit was made under (it
 // rises when the selected refs, the asset shown or the mode change, and clears the line). The
 // panel keeps the confirmed marks per ref (`confirmed`): a batch gathers its answers and merges
 // them once when it ends, for the refs still selected, with one pass of the several view's values;
@@ -928,9 +929,7 @@ FocusScope {
         // A failure line belongs to the selection the edit was made for; a dropped batch's line is
         // the one that says what wasn't sent.
         if (job.failed > 0 && job.gen === _gen && !job.dropped) {
-            const words = shownText(job.firstError, 300)
-            editError = job.targets.length === 1 ? "The change failed: " + words
-                      : job.failed + " of " + job.targets.length + " changes failed: " + words
+            editError = BatchWords.notDone(job.failed, _changes, "applied", shownText(job.firstError, 300).replace(/\.$/, ""))
         }
         delete _running[job.field]
         const queue = _waiting[job.field] || []

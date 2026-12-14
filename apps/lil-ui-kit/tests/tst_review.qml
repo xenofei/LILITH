@@ -549,7 +549,7 @@ TestCase {
         compare(markArgs(core)[1], {project: "p", asset_id: "img_dock", run_id: r2, take: 1, rating: 3, review_view: "grid"})
         // A failure shows the core's words and the next goes out.
         core.respond(open(core, "asset.mark")[0].id, Shapes.runClosed())
-        compare(panel.message.text, "This run is closed: its marks don't change after sign-off.")
+        compare(panel.message.text, "1 edit wasn't applied: This run is closed: its marks don't change after sign-off.")
         compare(markArgs(core).length, 3)
         compare(markArgs(core)[2].flag, "reject")
         core.respond(open(core, "asset.mark")[0].id, Shapes.markResult(0, null))
@@ -2013,7 +2013,7 @@ TestCase {
         core.respond(open(core, "asset.mark")[0].id, Shapes.refusal("params.invalid", "<b>no</b>\u202E" + "m".repeat(2000)))
         const msg = panel.message
         compare(msg.textFormat, Text.PlainText, "the message line is plain text")
-        verify(msg.text.indexOf("\u202E") < 0 && msg.text.indexOf("<b>no</b>") === 0, "the message line: " + msg.text.slice(0, 40))
+        verify(msg.text.indexOf("\u202E") < 0 && msg.text.indexOf("1 edit wasn't applied: <b>no</b>") === 0, "the message line: " + msg.text.slice(0, 40))
         waitForItemPolished(msg.parent)
         tryVerify(() => msg.text.length < 400 && msg.width <= panel.width, 2000, "cut: " + msg.text.length + ", " + msg.width)
         // An Override refused with hostile words: the banner's refusal; a sign-off's: the bar's.

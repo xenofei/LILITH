@@ -657,7 +657,7 @@ TestCase {
             wait(0)
         }
         tryVerify(() => panel.editError !== "", 2000, "the failure line")
-        compare(panel.editError, "2 of 12 changes failed: The manifest is locked.")
+        compare(panel.editError, "2 changes weren't applied: The manifest is locked.")
         const line = find(panel.severalView, "editError")
         verify(line.visible)
         compare(line.textFormat, Text.PlainText)
@@ -935,7 +935,7 @@ TestCase {
         compare(marksMade(core).length, 17, "a refusal pumps the next target")
         answerMarksWhere(core, () => true, c => Shapes.markResultWithTags([], 3))
         compare(marksMade(core).length, 20)
-        compare(panel.editError, "1 of 12 changes failed: That rating isn't one it takes.")
+        compare(panel.editError, "1 change wasn't applied: That rating isn't one it takes.")
     }
 
     // A real switch goes through "connecting" (no workspace) to "ready" on the other workspace: the
@@ -1084,7 +1084,7 @@ TestCase {
         answerMarksWhere(core, () => true,
                          c => c.args.asset_id === "img_c07" ? Shapes.refusal("store.io", "Locked.") : ok(c))
         compare(panel.editProgress, "")
-        compare(panel.editError, "1 of 20 changes failed: Locked.")
+        compare(panel.editError, "1 change wasn't applied: Locked.")
         verify(find(view, "editError").visible)
         verify(!line.visible)
         // Two batches out (two fields): the line stays until neither is out.
@@ -1227,7 +1227,7 @@ TestCase {
         tryVerify(() => shown.canWrite, 2000, "img_far is read")
         find(info(shown), "ratingStars").rate(2)
         answer(core, nextCall(core, "asset.mark"), Shapes.refusal("store.io", "Locked."))
-        tryVerify(() => shown.editError === "The change failed: Locked.", 2000)
+        tryVerify(() => shown.editError === "1 change wasn't applied: Locked.", 2000)
         const gen = shown.selectionGeneration
         select(shown, listed, {active: ref("img_near")})
         compare(shown.assetRef, ref("img_near"))

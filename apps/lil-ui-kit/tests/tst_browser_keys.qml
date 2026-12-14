@@ -318,7 +318,7 @@ TestCase {
 
         // A refusal shows the core's words (one asset: the same line as for several).
         core.respond(open(core, "asset.mark")[0].id, Shapes.runClosed())
-        compare(line(panel), "1 of 1 wasn't changed: This run is closed: its marks don't change after sign-off.")
+        compare(line(panel), "1 edit wasn't applied: This run is closed: its marks don't change after sign-off.")
 
         // P4c-R8: the stack shows only an open round's takes. Its round signed off since (only
         // sealed runs left), no take shows, so no flag goes out.
@@ -881,7 +881,7 @@ TestCase {
         core.respond(sent[1].id, Shapes.refusal("asset.in_use", "This asset is in use by a job.\nTry again <b>later</b>."))
         compare(line(panel), "", "no line before the batch's last answer")
         core.respond(sent[2].id, Shapes.refusal("store.io", "The disk is full."))
-        compare(line(panel), "2 of 3 weren't changed: This asset is in use by a job.Try again <b>later</b>.",
+        compare(line(panel), "2 edits weren't applied: This asset is in use by a job.Try again <b>later</b>.",
                 "one line: the count and the first failure's words, on one line")
         const text = find(panel.sources, "sourceMessage")
         compare(text.textFormat, Text.PlainText)
@@ -896,7 +896,7 @@ TestCase {
         core.respond(labels[0].id, Shapes.refusal("asset.unknown", "No such asset."))
         core.respond(labels[1].id, Shapes.markResult(5, "red"))
         core.respond(labels[2].id, Shapes.markResult(5, "red"))
-        compare(line(panel), "1 of 3 wasn't changed: No such asset.")
+        compare(line(panel), "1 edit wasn't applied: No such asset.")
     }
 
     function test_at_most_eight_out_and_one_queue() { // spec: APP-143, CORE-152
@@ -1172,7 +1172,7 @@ TestCase {
         const out = open(core, "asset.mark")
         core.respond(out[0].id, Shapes.refusal("asset.unknown", "No such asset."))
         core.respond(out[1].id, Shapes.markResult(4))
-        compare(line(panel), "1 of 2 wasn't changed: No such asset.")
+        compare(line(panel), "1 edit wasn't applied: No such asset.")
         keyClick(Qt.Key_P)
         compare(line(panel), noTake, "a newer line")
         reread(core, ["a0001"], {rating: 4})
@@ -1851,7 +1851,7 @@ TestCase {
         compare(panel.shell.opened.slice(2), [{id: "confirmations", method: "showConfirmation", arg: "cf_2", focus: true}])
         // Denied: one line.
         core.emit("confirmations", "event", Shapes.confirmationEvent("answered", Shapes.confirmation("cf_2", "asset.trash", "2026-12-07T00:00:00Z", {state: "denied"})))
-        compare(line(panel), "1 of 2 wasn't changed: The confirmation was denied.")
+        compare(line(panel), "1 edit wasn't applied: The confirmation was denied.")
         compare(open(core, "asset.trash").length, 0)
     }
 
