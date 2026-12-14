@@ -586,6 +586,24 @@ TestCase {
         compare(callsOf(core, "asset.mark").length, 8, "no queued mark sent")
     }
 
+    // M-3: calls answered that nothing was sent (`notConnected`) count with the dropped ones, never
+    // as refusals: one sentence, one reason.
+    function test_calls_answered_not_sent_count_as_not_applied() { // spec: APP-143, APP-028
+        const core = makeCore()
+        const panel = makePanel(core)
+        loadPanel(core, panel, plain(12))
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(11, "range")
+        keyClick(Qt.Key_4)
+        const out = open(core, "asset.mark")
+        compare(out.length, 8)
+        for (const c of out)
+            core.respond(c.id, {status: "error", error: Shapes.unreachable("notConnected")})
+        compare(callsOf(core, "asset.mark").length, 8, "nothing more sent")
+        compare(line(panel), "12 edits weren't applied: the core isn't connected, so nothing was sent.")
+    }
+
     // Any other failure still sends the next.
     function test_another_failure_still_sends_the_next() { // spec: CORE-157, APP-143
         const core = makeCore()
@@ -1131,7 +1149,7 @@ TestCase {
         core.respond(out[1].id, Shapes.refusal("asset.unknown", "No such asset."))
         compare(line(panel), "", "not ended: a0000's 5 is still to go")
         core.connection = "connecting"
-        compare(line(panel), "1 edit wasn't applied: the core isn't connected, so nothing was sent. 1 of 3 wasn't changed: No such asset.", "it ends at the drop")
+        compare(line(panel), "1 edit wasn't applied: the core isn't connected, so nothing was sent. 1 edit wasn't applied: No such asset.", "it ends at the drop")
         tryCompare(selectionSpy, "count", 1, 2000, "and writes")
     }
 

@@ -160,8 +160,9 @@ pub fn client_error(e: &ClientError, trace_id: &str) -> ErrorBody {
 }
 
 /// A `core.unreachable` body the bridge makes itself, with `data: {sent, reason}` so a panel can
-/// tell "nothing was sent" (`sent: false`) from "it may have run" (`sent: true`) without reading
-/// the message: `reason` is `not_connected`, `closed` or `workspace_changed`.
+/// tell "nothing was sent" (`sent: false`) from "it may have been sent, and may have run"
+/// (`sent: true`: lil-client's `Closed` doesn't know which) without reading the message:
+/// `reason` is `not_connected`, `closed` or `workspace_changed`.
 fn unreachable(message: &str, sent: bool, reason: &str, trace_id: &str) -> ErrorBody {
     let mut error = ErrorBody::new(&CORE_UNREACHABLE, message, trace_id);
     error.data = Some(json!({ "sent": sent, "reason": reason }));

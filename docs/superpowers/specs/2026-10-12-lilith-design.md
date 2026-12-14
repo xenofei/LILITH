@@ -3532,7 +3532,7 @@ This appendix records the protocol names, tables and exit codes that plan 2 impl
   | `caller.not_allowed` | `declined` | `never` | plan 2 |
   | `caller.engine_token_invalid` | `declined` | `never` | plan 2 |
   | `core.draining` | `transient` | `same_idempotency_key` | plan 2 |
-  | `core.unreachable` | `transient` | `same_idempotency_key` | plan 3 (ruling P3-R25): no core could be reached or started; wait, then retry with the same key. The app's bridge also gives it for a call it didn't send, with `data: {sent: false, reason: "not_connected"}` or `{sent: false, reason: "workspace_changed"}`, and for one whose connection closed while it was out, with `data: {sent: true, reason: "closed"}` (plan 4c) |
+  | `core.unreachable` | `transient` | `same_idempotency_key` | plan 3 (ruling P3-R25): no core could be reached or started; wait, then retry with the same key. The app's bridge also gives it for a call it didn't send, with `data: {sent: false, reason: "not_connected"}` or `{sent: false, reason: "workspace_changed"}`, and for one whose connection closed, which may have been sent and may have run, with `data: {sent: true, reason: "closed"}` (plan 4c) |
   | `core.bug` | `bug` | `never` | plan 2 |
   | `state.unavailable` | `transient` | `same_idempotency_key` | plan 2 |
   | `store.busy` | `transient` | `same_idempotency_key` | plan 2b; a target held past the 10 s retry budget |

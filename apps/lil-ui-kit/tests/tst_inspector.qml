@@ -880,6 +880,25 @@ TestCase {
         compare(panel.editError, "4 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes" + lost)
     }
 
+    // M-3: a call out when its batch was dropped, answered that nothing was sent
+    // (`workspaceChanged`), moves from "may not have been applied" to "weren't applied".
+    function test_a_dropped_call_answered_not_sent_wasnt_applied() { // spec: APP-145, APP-028
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        select(panel, rowsOf("img_a", 12))
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 12, 2000)
+        find(panel.severalView, "ratingStars").rate(4)
+        const out = open(core, "asset.mark")
+        compare(out.length, 8)
+        core.applyState({connection: "reconnecting"})
+        compare(panel.editError, "4 changes weren't applied: the core isn't connected, so nothing was sent."
+                                 + " 8 changes may not have been applied: the connection closed while it was under way; it may have run.")
+        for (const c of out)
+            answer(core, c, {status: "error", error: Shapes.unreachable("workspaceChanged")})
+        compare(panel.editError, "12 changes weren't applied: the core isn't connected, so nothing was sent.")
+    }
+
     // A connection failure can be answered before QML sees the connection go (audit R-M1): the
     // answer itself stops its batch, and the batches waiting in that session.
     function test_a_connection_failure_stops_its_batch() { // spec: APP-145

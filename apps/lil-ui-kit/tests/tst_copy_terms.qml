@@ -5,7 +5,7 @@
 // "approval" (a confirmation), "pin" alone (a note pin; "pinned" stays the word for a kept run),
 // "downloads" and "staging" (the Inbox), and "stars" (a rating). A code identifier that holds one
 // of them is in `allowed`, each with its reason. The files that landed after the scan was written
-// (`late`: region notes and the picture view) are checked to be among those read.
+// (`late`: the region notes files) are checked to be among those read.
 import QtQuick
 import QtTest
 import Qt.labs.folderlistmodel
@@ -23,7 +23,7 @@ TestCase {
     })
     // The files that landed after the scan was written, under qml/.
     readonly property var late: ["core/NotePins.qml", "core/NoteWords.js", "panels/inspector/NotesTab.qml",
-                                 "panels/review/NoteEditor.qml", "core/ZoomView.qml", "core/ThumbImage.qml"]
+                                 "panels/review/NoteEditor.qml"]
 
     Component {
         id: folderModel

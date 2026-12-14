@@ -606,6 +606,36 @@ TestCase {
         }
     }
 
+    // M-2: one mark out and two waiting; the answer's outcome and the dropped marks are one line,
+    // whether the answer or the connection's change comes first.
+    function test_an_unreachable_mark_and_the_dropped_queue_are_one_line_data() {
+        const NC = "the core isn't connected, so nothing was sent."
+        const CL = "the connection closed while it was under way; it may have run."
+        return [{tag: "workspace changed", kind: "workspaceChanged", first: false,
+                 line: "3 edits weren't applied: the workspace changed, so nothing was sent."},
+                {tag: "not connected", kind: "notConnected", first: false, line: "3 edits weren't applied: " + NC},
+                {tag: "closed", kind: "closed", first: false,
+                 line: "2 edits weren't applied: " + NC + " 1 edit may not have been applied: " + CL},
+                {tag: "closed, after the connection went", kind: "closed", first: true,
+                 line: "2 edits weren't applied: " + NC + " 1 edit may not have been applied: " + CL}]
+    }
+
+    function test_an_unreachable_mark_and_the_dropped_queue_are_one_line(data) { // spec: APP-143, APP-028
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        keyClick(Qt.Key_P)
+        keyClick(Qt.Key_1)
+        keyClick(Qt.Key_2)
+        compare(markArgs(core).length, 1, "one out, two waiting")
+        if (data.first)
+            core.applyState({connection: "connecting"})
+        core.respond(open(core, "asset.mark")[0].id, {status: "error", error: Shapes.unreachable(data.kind)})
+        compare(panel.message.text, data.line)
+        compare(markArgs(core).length, 1, "nothing more is sent")
+    }
+
     // ---- the grid's keys and pointer ----------------------------------------------------------
 
     function test_grid_moves_across_rounds() { // spec: APP-156, APP-112

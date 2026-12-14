@@ -1543,6 +1543,29 @@ TestCase {
         core.applyState({connection: "ready", workspace: {id: id, path: "D:/art/" + id}})
     }
 
+    // M-3: a dismiss whose connection closed may have run: its entries may not have been
+    // dismissed, and only the rest, never sent, weren't.
+    function test_a_dismiss_that_may_have_run_says_so() { // spec: CORE-179, APP-028
+        const core = makeCore()
+        const panel = makePanel(core)
+        const list = []
+        for (let i = 0; i < 1100; ++i)
+            list.push(entry(i + 1, "out_" + i + ".png"))
+        const w = world({list: list})
+        start(core, panel, w)
+        showInbox(core, panel, w, 1100)
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        panel.grid.selectRow(1099, "range")
+        keyClick(Qt.Key_X)
+        const calls = open(core, "inbox.dismiss")
+        compare(calls.length, 1)
+        core.respond(calls[0].id, {status: "error", error: Shapes.unreachable("closed")})
+        compare(open(core, "inbox.dismiss").length, 0, "the rest isn't sent")
+        compare(line(panel), "500 entries may not have been dismissed: the connection closed while it was under way; it may have run."
+                             + " 600 entries weren't dismissed: the core isn't connected, so nothing was sent.")
+    }
+
     function test_the_count_survives_a_real_switch() { // spec: CORE-179, APP-143
         const core = makeCore()
         const panel = makePanel(core)

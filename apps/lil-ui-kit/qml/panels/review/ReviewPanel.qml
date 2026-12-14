@@ -258,6 +258,7 @@ ScopeKeys {
     property bool _lostMark: false
     property int _readAsk: 0
     // Marks dropped because the connection went: how many, their workspace, and the line said.
+    // ({n, maybe, maybeWhy, why, workspace, line}: the counts and reason of that line.)
     property var _connectionDrop: null
     readonly property var _edits: ["edit", "edits"]
     // How long after the queue drained the panel waits for a read that shows the last mark.
@@ -996,11 +997,8 @@ ScopeKeys {
     function _answered(err, args) {
         _out = null
         const o = BatchWords.outcome(err, Core.shownText)
-        if (err && o.kind === "unsent")
-            _say(BatchWords.notDone(1, _edits, "applied", o.why))
-        else if (err && o.kind === "unknown")
-            _say(BatchWords.mayNot(1, _edits, "applied", o.why))
-        else if (err)
+        // A connection failure's words go in the drop's one line, below.
+        if (err && o.kind === "failed")
             _say(Core.shownText(String(err.message || err.code || "The core didn't answer."), 200))
         // Landed, or lost on the way back (it may have gone through): the shown asset waits for a
         // read that shows it (or, lost, for a read the panel asks).
@@ -1012,22 +1010,33 @@ ScopeKeys {
                 _heldMarks[_placeOf(args)] = args
         }
         if (err && err.code === "core.unreachable")
-            _drop(o.kind === "unsent" ? o.why : BatchWords.reason("not_connected"))
+            _drop(o.kind === "unsent" ? o.why : BatchWords.reason("not_connected"), "", o)
         else
             _pump()
         _checkSettled()
     }
 
     // What waits (of asset `name` only, when given) is dropped, not sent; the line says how many.
-    function _drop(why, name) {
+    // `answered`, the BatchWords outcome of a mark answered `core.unreachable`, is in the same line:
+    // one not sent counts with the dropped ones; one that may have run is its own sentence. While
+    // the connection is down, the line of the drop it made (still shown) is added to, not replaced.
+    function _drop(why, name, answered) {
         const keep = name ? _queue.filter(a => a.project + "/" + a.asset_id !== name) : []
         const n = _queue.length - keep.length
-        if (n === 0)
+        if (n === 0 && !answered)
             return
         _queue = keep
-        const line = BatchWords.notDone(n, _edits, "applied", why)
+        const d = _connectionDrop
+        const prev = answered && !connected && d && message.text === d.line ? d : null
+        const unsent = n + (prev ? prev.n : 0) + (answered && answered.kind === "unsent" ? 1 : 0)
+        const maybe = (prev ? prev.maybe : 0) + (answered && answered.kind === "unknown" ? 1 : 0)
+        const maybeWhy = answered && answered.kind === "unknown" ? answered.why : prev ? prev.maybeWhy : ""
+        const reason = prev && n === 0 && answered.kind !== "unsent" ? prev.why : why
+        const line = BatchWords.join([BatchWords.notDone(unsent, _edits, "applied", reason),
+                                      BatchWords.mayNot(maybe, _edits, "applied", maybeWhy)])
         _say(line)
-        _connectionDrop = why === BatchWords.reason("not_connected") ? {n: n, workspace: _queueWorkspace, line: line} : null
+        _connectionDrop = reason === BatchWords.reason("not_connected")
+            ? {n: unsent, maybe: maybe, maybeWhy: maybeWhy, why: reason, workspace: _queueWorkspace, line: line} : null
         _checkSettled()
     }
 
@@ -1039,7 +1048,8 @@ ScopeKeys {
         if (!d || now === "")
             return
         if (now !== d.workspace && message.text === d.line)
-            _say(BatchWords.notDone(d.n, _edits, "applied", BatchWords.reason("workspace_changed")))
+            _say(BatchWords.join([BatchWords.notDone(d.n, _edits, "applied", BatchWords.reason("workspace_changed")),
+                                  BatchWords.mayNot(d.maybe, _edits, "applied", d.maybeWhy)]))
         _connectionDrop = null
     }
 
