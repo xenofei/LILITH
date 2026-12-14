@@ -309,7 +309,7 @@ pub enum DrainOutcome {
     NotRunning,
     /// The core accepted the drain and its pipe is gone.
     Stopped,
-    /// Draining would stop running work, so the core asked for your confirmation in LILITH
+    /// The core has work, so it asked for your confirmation in LILITH
     /// (ARCH-023): it drains once you approve, and keeps serving until then. Not waited for.
     AwaitsConfirmation,
 }

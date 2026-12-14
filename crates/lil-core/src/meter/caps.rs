@@ -66,7 +66,9 @@
 //!   can't remove them: [`Caps::settings`] takes a file value only when it is tighter (lower,
 //!   or a cap the store has none for), and an invalid one still fails closed. A cap whose file
 //!   value is missing or looser keeps its stored value, and each change of that set of caps is
-//!   published once as `changed_outside`. Caps never set through the app are the file's alone.
+//!   published once as `changed_outside`. A cap stored in another currency than the file's
+//!   display one counts as exceeded until it is set again in the app (it is never converted at
+//!   the file's rates). Until the first `app/caps.set` the caps are the file's alone.
 //! - **Fail closed.** A cap that doesn't parse counts as exceeded; a call whose estimate can't
 //!   be converted to the display currency while a cap applies is `caps.invalid`; a `state.db`
 //!   failure is `state.unavailable`.
@@ -417,6 +419,7 @@ fn hits(
                 estimate: est,
                 currency: s.display.as_str().to_string(),
                 rate: None,
+                set_again: s.is_set_again(MONTHLY),
             });
         }
     }
@@ -435,6 +438,7 @@ fn hits(
                 estimate: est,
                 currency: s.display.as_str().to_string(),
                 rate: None,
+                set_again: s.is_set_again(PER_CALL_MAX),
             });
         }
     }
@@ -445,6 +449,7 @@ fn hits(
         let held = held_total(conn, s, date, period, Some(provider))?;
         let limit = if s.is_invalid(&name) { None } else { limit };
         if limit.is_none_or(|l| over(settled, held, est, l)) {
+            let set_again = s.is_set_again(&name);
             out.push(CapHit {
                 cap: name,
                 limit: limit.unwrap_or(Money::ZERO),
@@ -453,6 +458,7 @@ fn hits(
                 estimate: est,
                 currency: s.display.as_str().to_string(),
                 rate: None,
+                set_again,
             });
         }
     }
@@ -597,7 +603,7 @@ impl Caps {
             })
             .await
             .map_err(|e| state_unavailable(&e))?;
-        let (s, outside) = file.under(&set, &self.today());
+        let (s, outside) = file.under(&set);
         let outside_changed = {
             let mut last = lock(&self.reported_outside);
             let changed = *last != outside;

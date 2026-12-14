@@ -89,9 +89,14 @@ fn wait_until(what: &str, cond: impl Fn() -> bool) {
 /// An in-process core, as [`core`], that also trusts the test binaries' folder for apps
 /// (`lil-test-app.exe`, the `ui:test` app that answers confirmations).
 fn core_with_app(env: &TestEnv) -> CoreThread {
+    core_with_app_on(env, FakeClock::new())
+}
+
+/// [`core_with_app`] on `clock`, which the test keeps to move it.
+fn core_with_app_on(env: &TestEnv, clock: Arc<FakeClock>) -> CoreThread {
     let base = CoreConfig::for_env(env.env.clone()).expect("core config");
     start_in_thread(CoreConfig {
-        clock: FakeClock::new(),
+        clock,
         ids: Arc::new(SeqIds::new()),
         test_parent_pid: None,
         trusted: TrustedDirs {
@@ -162,6 +167,77 @@ fn a_cli_drain_waits_for_a_confirmation() {
     );
     assert_eq!(answered["result"]["status"], "ok", "{answered}");
     wait_until("the approved drain to begin", || lifecycle.is_draining());
+    core.core().test_gates().open(&format!("job:{job}"));
+}
+
+/// Asserts the core doesn't begin to drain within half a second: the end of a confirmation is
+/// handled on its own task, so "not yet" right after it proves nothing.
+fn stays_up(lifecycle: &lil_core::lifecycle::Lifecycle) {
+    let until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < until {
+        assert!(!lifecycle.is_draining(), "the core began to drain");
+        std::thread::sleep(POLL);
+    }
+}
+
+/// A cli `core/drain` on a busy core with the app open: its `pending_confirmation` id.
+fn ask_to_stop(cli: &mut RawPipe) -> String {
+    let drain = cli.call("core/drain", json!({}));
+    assert_eq!(drain["result"]["status"], "pending_confirmation", "{drain}");
+    drain["result"]["confirmation_id"]
+        .as_str()
+        .expect("a confirmation id")
+        .to_string()
+}
+
+#[test] // spec: ARCH-023
+fn a_no_leaves_the_core_running_and_a_new_stop_asks_again() {
+    let env = TestEnv::new();
+    let core = core_with_app(&env);
+    let lifecycle = core.core().lifecycle().clone();
+    let mut cli = connect(&env, json!({}));
+    let job = gated_job(&mut cli);
+    let mut app = TestApp::start(&env, None, &[]);
+    let id = ask_to_stop(&mut cli);
+
+    let answered = app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": id, "answer": "deny"}),
+    );
+    assert_eq!(answered["result"]["status"], "ok", "{answered}");
+    stays_up(&lifecycle);
+    let echo = cli.tool("test.echo", json!({"text": "still here"}), None);
+    assert_eq!(echo["status"], "ok", "the core keeps serving: {echo}");
+    assert_ne!(ask_to_stop(&mut cli), id, "a new stop asks again");
+    core.core().test_gates().open(&format!("job:{job}"));
+}
+
+#[test] // spec: ARCH-023
+fn an_expired_confirmation_leaves_the_core_running() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let core = core_with_app_on(&env, clock.clone());
+    let lifecycle = core.core().lifecycle().clone();
+    let mut cli = connect(&env, json!({}));
+    let job = gated_job(&mut cli);
+    let mut app = TestApp::start(&env, None, &[]);
+    let id = ask_to_stop(&mut cli);
+
+    let lifetime = CoreConfig::for_env(env.env.clone())
+        .expect("core config")
+        .confirm_lifetime;
+    clock.advance(lifetime + Duration::from_secs(60));
+    let answered = app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": id, "answer": "approve"}),
+    );
+    assert_eq!(
+        answered["result"]["error"]["code"], "confirm.expired",
+        "{answered}"
+    );
+    stays_up(&lifecycle);
+    let echo = cli.tool("test.echo", json!({"text": "still here"}), None);
+    assert_eq!(echo["status"], "ok", "the core keeps serving: {echo}");
     core.core().test_gates().open(&format!("job:{job}"));
 }
 

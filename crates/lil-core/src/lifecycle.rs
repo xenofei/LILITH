@@ -355,9 +355,9 @@ impl Lifecycle {
         blockers.iter().any(|b| b.busy())
     }
 
-    /// Whether draining now would stop something (ARCH-023): a blocker that holds drains is
-    /// busy, such as a job queued or running, or an outside render. Pending confirmations don't
-    /// count. Looked at outside the lock.
+    /// Whether the core has work (ARCH-023): a blocker that holds drains is busy, such as a
+    /// job queued or running (not one a restart holds), or an outside prompt being watched.
+    /// Pending confirmations don't count. Looked at outside the lock.
     pub fn has_work(&self) -> bool {
         let blockers = self.shared.lock().blockers.clone();
         blockers.iter().any(|b| b.holds_drain() && b.busy())

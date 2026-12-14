@@ -19,7 +19,7 @@
 //!   else is -32001.
 //! - [`ConnState::Ready`]: the session exists. A second hello is -32600. `core/drain` replies
 //!   `{"status":"ok","draining":true}` and begins a requested drain, at once for a verified
-//!   `ui:*` caller or a core with no work to stop; when draining would stop running work, any
+//!   `ui:*` caller or a core with no work; when the core has work, any
 //!   other caller gets a `pending_confirmation` and the core drains once you approve it, or
 //!   `confirm.unavailable` when no one can be asked (ARCH-023, APP-051). `tools/list` and
 //!   `tools/call` go to the [`Dispatcher`] (the `tools` module; a draining core answers new
@@ -139,8 +139,9 @@ use crate::tools::{Dispatcher, ThumbState, Thumbnails, thumbs_request_px};
 use crate::transport::{ConnCtx, ConnObserver, Router};
 use crate::workspace::{WorkspaceRef, resolve_workspace};
 
-/// The idempotency key of a `core/drain` confirmation: one pending per caller kind.
-const DRAIN_KEY: &str = "core/drain";
+/// The idempotency key of a `core/drain` confirmation: one pending per caller kind. Its
+/// `core:` prefix keeps it apart from the keys clients give their own tool calls.
+const DRAIN_KEY: &str = "core:drain";
 
 /// Where a connection stands in the handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1011,7 +1012,7 @@ impl RpcRouter {
     }
 
     /// `core/drain` (ARCH-023) from `session` (`None`: a refused client of a greater major).
-    /// When draining would stop running work ([`Lifecycle::has_work`]) and the caller is
+    /// When the core has work ([`Lifecycle::has_work`]) and the caller is
     /// neither a verified `ui:*` session nor that greater major, it asks for your confirmation
     /// (`ask_to_drain`) and the core keeps serving. Otherwise it replies
     /// `{"status":"ok","draining":true}`, then begins a requested drain. The reply is queued
@@ -1046,16 +1047,16 @@ impl RpcRouter {
         None
     }
 
-    /// A `core/drain` that would stop running work, from `session` (ARCH-023): a
+    /// A `core/drain` of a core that has work, from `session` (ARCH-023): a
     /// `pending_confirmation` (one per caller kind, under the key [`DRAIN_KEY`]), and the core
     /// drains once you approve it; `confirm.unavailable` when no one can be asked (APP-051).
     async fn ask_to_drain(&self, id: Id, session: &Session) -> Response {
         let trace_id = self.ids.id("t");
         if session.non_interactive || !self.confirm.answerable().await {
-            tracing::info!(caller = %session.caller, trace_id, "core/drain would stop running work, and no one can confirm it; refused");
+            tracing::info!(caller = %session.caller, trace_id, "core/drain while the core has work, and no one can confirm it; refused");
             let error = ErrorBody::new(
                 &codes::CONFIRM_UNAVAILABLE,
-                "Stopping the core now would stop running work, which needs your confirmation, and this session has no way to ask you. Stop it from the LILITH app, or once its work is done.",
+                "The core has work, so stopping it needs your confirmation, and this session has no way to ask you. Stop it from the LILITH app, or once its work is done.",
                 trace_id,
             );
             return outcome::<DrainResult>(id, Outcome::Error { error });

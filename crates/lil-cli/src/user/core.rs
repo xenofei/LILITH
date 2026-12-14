@@ -1,7 +1,7 @@
 //! `lil core stop [--timeout-secs <n>]` (ARCH-023): asks the core to finish its work and exit,
 //! then waits for it. Never starts a core, and names no workspace, so a broken workspace
 //! registry cannot stop it. Prints `core stopped` or `core not running`; with `--no-start` and
-//! no core it prints nothing (ruling P14). A core whose drain would stop running work asks for
+//! no core it prints nothing (ruling P14). A core that has work asks for
 //! your confirmation in LILITH: one line says so and it exits 4 without waiting, as a tool call
 //! that waits for a confirmation does; the core stops once you approve.
 

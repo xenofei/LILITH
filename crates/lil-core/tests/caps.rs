@@ -1654,6 +1654,91 @@ async fn a_tighter_suite_toml_wins_over_the_caps_last_set() {
     assert!(outside(&watch.events(&rig).await).is_empty());
 }
 
+/// The file's display currency changed under a cap set in the app: a rate in the file can't
+/// rescale it. The cap counts as exceeded, the refusal says to set the caps again, and once
+/// they are set again (now in the new currency) they count as set.
+#[tokio::test(flavor = "multi_thread")] // spec: CORE-008, ARCH-056
+async fn a_cap_set_in_another_currency_is_never_rescaled_by_the_files_rate() {
+    let rig = Rig::new("[money]\ndisplay_currency = \"USD\"\n");
+    set_monthly(&rig, "1").await;
+    lil_testkit::files::write_file(
+        &rig.env.env.suite_toml(),
+        b"[money]\ndisplay_currency = \"EUR\"\n\
+          [[money.rates]]\ncurrency = \"USD\"\nin_display = \"1000\"\ndate = \"2026-01-01\"\n",
+    );
+    let eur = external("fakeprov", "2", "EUR", BillingBasis::Payg);
+    assert!(
+        matches!(rig.reserve_est(&eur).await, ReserveOutcome::NeedsCap(_)),
+        "a 2 EUR call passes no cap set at 1 USD"
+    );
+    let CapCheck::Exceeds(hits) = rig.caps.check(&eur).await.unwrap() else {
+        panic!("the cap counts as exceeded");
+    };
+    let refused = lil_core::tools::cap_exceeded("fake.paid", &hits);
+    assert!(
+        refused.message.contains("set your caps again in the app"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(rig.row("monthly").await.invalid, Some(true));
+
+    set_monthly(&rig, "5").await;
+    assert!(matches!(
+        rig.reserve_est(&eur).await,
+        ReserveOutcome::Reserved(_)
+    ));
+}
+
+/// The same with no rate at all: it fails closed (it is never read as the same amount in the
+/// new currency).
+#[tokio::test(flavor = "multi_thread")] // spec: CORE-008, ARCH-056
+async fn a_cap_set_in_another_currency_with_no_rate_counts_as_exceeded() {
+    let rig = Rig::new("[money]\ndisplay_currency = \"USD\"\n");
+    set_monthly(&rig, "5").await;
+    lil_testkit::files::write_file(
+        &rig.env.env.suite_toml(),
+        b"[money]\ndisplay_currency = \"EUR\"\n",
+    );
+    let eur = external("fakeprov", "2", "EUR", BillingBasis::Payg);
+    assert!(matches!(
+        rig.reserve_est(&eur).await,
+        ReserveOutcome::NeedsCap(_)
+    ));
+    assert_eq!(rig.row("monthly").await.invalid, Some(true));
+}
+
+/// A cap invalid in the file keeps the value it was set to when another cap is set in the
+/// app, so deleting the bad line by hand afterwards lifts nothing.
+#[tokio::test(flavor = "multi_thread")] // spec: CORE-008, ARCH-056
+async fn an_invalid_file_cap_keeps_its_stored_value_across_another_caps_set() {
+    let rig = Rig::new("[money]\ndisplay_currency = \"USD\"\n");
+    rig.caps
+        .set(
+            &app(),
+            CapsSetParams {
+                per_call_max: Some(Some("1".into())),
+                ..CapsSetParams::default()
+            },
+        )
+        .await
+        .unwrap();
+    let file = rig.env.env.suite_toml();
+    lil_testkit::files::write_file(
+        &file,
+        b"[money]\ndisplay_currency = \"USD\"\n[caps]\nper_call_max = \"oops\"\n",
+    );
+    set_monthly(&rig, "100").await;
+    lil_testkit::files::write_file(
+        &file,
+        b"[money]\ndisplay_currency = \"USD\"\n[caps]\nmonthly = \"100\"\n",
+    );
+    assert_eq!(rig.row("per_call_max").await.limit, "1");
+    assert!(
+        matches!(rig.reserve("2", "c_1").await, ReserveOutcome::NeedsCap(_)),
+        "the per-call cap set in the app still holds"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-008, ARCH-056
 async fn caps_set_needs_a_verified_ui_session_and_keeps_comments() {
     let text = "# my caps, set by hand\n[money]\ndisplay_currency = \"USD\"\n\

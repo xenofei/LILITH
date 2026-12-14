@@ -552,6 +552,7 @@ async fn a_cap_prompt_after_changed_facts_covers_confirm_too() {
         estimate: Money::parse_decimal("2").unwrap(),
         currency: "USD".into(),
         rate: None,
+        set_again: false,
     }];
     let seen = seal_facts(Some(facts_with(2))).sha256;
     let input = |key: &'static str| ConfirmInput {
@@ -1850,8 +1851,6 @@ fn turning_the_category_off_makes_calls_unavailable_without_an_app() {
     }
 }
 
-/// I2: a reconcile posts a toast for each pending confirmation that has none, and removes a
-/// confirmation toast left in the notification centre whose confirmation isn't pending.
 /// A `core/drain` confirmation an earlier core run left pending is ended as expired when the
 /// core starts: approving it could drain nothing (its waiter died with that run), so it never
 /// keeps the new core up (ARCH-023, plan 4c follow-up). An agent's pending call survives.
@@ -1894,7 +1893,7 @@ async fn an_earlier_runs_drain_confirmation_expires_at_start() {
     };
     let earlier = run();
     let drain = earlier
-        .request(request("core/drain", "core/drain"))
+        .request(request("core:drain", "core/drain"))
         .await
         .unwrap();
     let agent = earlier
@@ -1923,6 +1922,8 @@ async fn an_earlier_runs_drain_confirmation_expires_at_start() {
     );
 }
 
+/// I2: a reconcile posts a toast for each pending confirmation that has none, and removes a
+/// confirmation toast left in the notification centre whose confirmation isn't pending.
 #[tokio::test] // spec: APP-146, APP-022, ARCH-055
 async fn a_reconcile_posts_the_missing_toasts_and_clears_stale_ones() {
     use lil_platform::desktop::{Desktop as _, Toast};
