@@ -13,7 +13,9 @@
      fixture workspace made through `lil`: project "Harbor", asset "lantern" (one round of three takes),
      asset "buoy" (one take, signed off as a version) and a swatch "Tidepool". The pictures are made by
      this script. Then the deployed lil-image on that channel, driven through UI Automation and real
-     keys and clicks, which go only to the app's window while it is in front and under the point.
+     keys and clicks, which go only to the app while it is in front, and a click only when the window
+     under the point is the one meant (Win32's top-level window there, so a floating window of the
+     app's own is told from the main window).
      The steps, each a line of the plan this script prints first:
        grabs of the Asset browser, the Inspector, Review and Libraries (each a PNG of the window that
        holds the panel, which must not be one flat colour; Libraries opens as a floating window of its
@@ -35,9 +37,9 @@
   on past the pop-up's cap less 30 s.
   An absence (a menu, the delete question or quick look gone) is proved by sandbox-common.ps1's
   Assert-Gone: three whole walks, each of which must see the top bar.
-  -DryRun prints the plan and runs the self-tests (the input guards, the flat-colour check, the fixture
-  pictures, the menu-open counter's build) with no pop-up, no core, no window and no input: it starts
-  nothing.
+  -DryRun prints the plan and runs the self-tests (the input guards, the Win32 window helpers on
+  windows already there, the flat-colour check, the fixture pictures, the menu-open counter's build)
+  with no pop-up, no core, no window and no input: it starts nothing.
 #>
 param(
     # The repository whose build/dev/deploy is checked: by default this script's own.
@@ -252,12 +254,28 @@ public struct RECT { public int Left; public int Top; public int Right; public i
 [DllImport("user32.dll")] public static extern bool GetWindowRect(System.IntPtr hwnd, out RECT rect);
 [DllImport("user32.dll")] public static extern bool PrintWindow(System.IntPtr hwnd, System.IntPtr hdc, uint flags);
 [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[DllImport("user32.dll")] public static extern System.IntPtr GetAncestor(System.IntPtr hwnd, uint flags);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr hwnd);
+[DllImport("user32.dll")] public static extern System.IntPtr GetWindow(System.IntPtr hwnd, uint cmd);
+[DllImport("user32.dll")] public static extern System.IntPtr GetDesktopWindow();
 '@
 }
 function Get-WindowProcessId([System.IntPtr]$hwnd) {
     [uint32]$owner = 0
     [void][LilBrowserCheck.Win]::GetWindowThreadProcessId($hwnd, [ref]$owner)
     return [int]$owner
+}
+# The top-level window that holds `hwnd` (GetAncestor's GA_ROOT): a window of its own, owned or not.
+function Get-RootWindow([System.IntPtr]$hwnd) {
+    if ($hwnd -eq [System.IntPtr]::Zero) { return [System.IntPtr]::Zero }
+    return [LilBrowserCheck.Win]::GetAncestor($hwnd, 2)
+}
+# The top-level window under the point, as Win32 sees it (z-order, owned windows over their owner).
+function Get-RootWindowAt([int]$x, [int]$y) {
+    $point = [LilBrowserCheck.Win+POINT]::new()
+    $point.X = $x
+    $point.Y = $y
+    return (Get-RootWindow ([LilBrowserCheck.Win]::WindowFromPoint($point)))
 }
 function Assert-AppInFront {
     Assert-InStretch
@@ -267,13 +285,17 @@ function Assert-AppInFront {
     }
     throw 'no input sent: another program''s window is in front'
 }
-function Assert-AppAt([int]$x, [int]$y) {
+# The point is the app's, and its top-level window is the one meant: `hwnd`, by default the main
+# window. Another window of the app's own (the floating Libraries window over the grid) is refused too.
+function Assert-AppAt([int]$x, [int]$y, [System.IntPtr]$hwnd = [System.IntPtr]::Zero) {
     Assert-InStretch
-    $point = [LilBrowserCheck.Win+POINT]::new()
-    $point.X = $x
-    $point.Y = $y
-    if ((Get-WindowProcessId ([LilBrowserCheck.Win]::WindowFromPoint($point))) -ne $script:app.Id) {
+    $under = Get-RootWindowAt $x $y
+    if ((Get-WindowProcessId $under) -ne $script:app.Id) {
         throw "no input sent: another program's window is at $x,$y"
+    }
+    if ($hwnd -eq [System.IntPtr]::Zero -and $script:main) { $hwnd = [System.IntPtr]$script:main.Current.NativeWindowHandle }
+    if ($hwnd -eq [System.IntPtr]::Zero -or $under -ne (Get-RootWindow $hwnd)) {
+        throw "no input sent: another window of the app's is at $x,$y, not the one meant"
     }
 }
 # The guards, with no input: a process that owns no window is never in front or under a point, and
@@ -292,6 +314,34 @@ function Self-Test {
     $script:app = $null
     Check ($refused -eq 2) "self-test: the guards refuse a window that isn't the app's ($refused of 2)"
     Check ($late -eq 4) "self-test: past the stretch's deadline no input goes ($late of 4)"
+    Test-WindowHelpers
+}
+# The Win32 helpers on windows that are already there (this script has none of its own, and a dry run
+# opens none): a top-level window with a child window, and the window at 0,0 standing in for the app's.
+function Test-WindowHelpers {
+    $W = [LilBrowserCheck.Win]
+    $top = $W::GetWindow($W::GetDesktopWindow(), 5)
+    $child = [System.IntPtr]::Zero
+    for ($i = 0; $i -lt 1000 -and $top -ne [System.IntPtr]::Zero; ++$i) {
+        $child = $W::GetWindow($top, 5)
+        if ($child -ne [System.IntPtr]::Zero) { break }
+        $top = $W::GetWindow($top, 2)
+    }
+    if ($child -eq [System.IntPtr]::Zero) { Fail 'self-test: no top-level window with a child window to try GetAncestor on'; return }
+    Check ((Get-RootWindow $child) -eq $top) 'self-test: GetAncestor(GA_ROOT) climbs from a child window to its top-level window'
+    Check ((Get-RootWindow $top) -eq $top) 'self-test: a top-level window is its own root'
+    Check (-not $W::IsWindowVisible([System.IntPtr]::Zero)) 'self-test: IsWindowVisible reads no window as not visible'
+    # The click guard: the process at the point is "the app's", but the window meant is another one.
+    $under = Get-RootWindowAt 0 0
+    if ($under -eq [System.IntPtr]::Zero) { Fail 'self-test: no window at 0,0 to try the click guard on'; return }
+    $other = if ($top -ne $under) { $top } else { $W::GetWindow($top, 2) }
+    $script:app = [pscustomobject]@{ Id = (Get-WindowProcessId $under) }
+    $verdicts = @()
+    foreach ($meant in $under, $other) {
+        try { Assert-AppAt 0 0 $meant; $verdicts += 'sent' } catch { $verdicts += if ("$_" -like 'no input sent: another window of the app*') { 'refused' } else { "$_" } }
+    }
+    $script:app = $null
+    Check ($verdicts[0] -eq 'sent' -and $verdicts[1] -eq 'refused') "self-test: the click guard takes only the window meant, not another of the same process ($($verdicts -join ', '))"
 }
 # Keys through SendKeys, to the app only, while it is in front.
 function Send-Keys([string]$keys) {
@@ -306,16 +356,19 @@ function Press-Key([byte]$vk) {
     [LilBrowserCheck.Win]::keybd_event($vk, 0, 2, [System.UIntPtr]::Zero)
     Start-Sleep -Milliseconds 300
 }
-# A real click at an element's centre, with the app in front and under the point.
-function Click-Element($e) {
+# A real click at an element's centre, with the app in front and the window meant under the point:
+# `window`, a top-level window of the app's, by default the main window.
+function Click-Element($e, $window = $null) {
     $r = $e.Current.BoundingRectangle
     $x = [int]($r.X + $r.Width / 2)
     $y = [int]($r.Y + $r.Height / 2)
+    if (-not $window) { $window = $script:main }
+    $hwnd = [System.IntPtr]$window.Current.NativeWindowHandle
     Assert-AppInFront
-    Assert-AppAt $x $y
+    Assert-AppAt $x $y $hwnd
     [void][LilBrowserCheck.Win]::SetCursorPos($x, $y)
     Start-Sleep -Milliseconds 100
-    Assert-AppAt $x $y
+    Assert-AppAt $x $y $hwnd
     [LilBrowserCheck.Win]::mouse_event(2, 0, 0, 0, [System.UIntPtr]::Zero)
     [LilBrowserCheck.Win]::mouse_event(4, 0, 0, 0, [System.UIntPtr]::Zero)
     Start-Sleep -Milliseconds 400
@@ -433,14 +486,24 @@ function Find-NameStarting([string]$prefix, $type = $null) {
     }
     return $null
 }
-# The top-level window that holds `e`: its ancestor whose parent is the desktop.
+# The top-level window that shows `e`, from Win32: the window at the element's centre, then its root.
+# Not UI Automation's tree, where an owned window (a floating dock) sits under its owner.
 function Top-Window($e) {
-    $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
-    $cur = $e
-    while ($true) {
-        $parent = $walker.GetParent($cur)
-        if ($null -eq $parent -or [System.Windows.Automation.Automation]::Compare($parent, $AE::RootElement)) { return $cur }
-        $cur = $parent
+    $r = $e.Current.BoundingRectangle
+    $x = [int]($r.X + $r.Width / 2)
+    $y = [int]($r.Y + $r.Height / 2)
+    $root = Get-RootWindowAt $x $y
+    if ($root -eq [System.IntPtr]::Zero -or (Get-WindowProcessId $root) -ne $script:app.Id) {
+        throw "the window at $x,$y (the centre of '$($e.Current.Name)') isn't the app's"
+    }
+    return $AE::FromHandle($root)
+}
+# A step whose reading needs the keyboard on the lantern tile (or on the grid that holds it) fails here,
+# before its cover window, when it isn't: a stray window then shows as what it is.
+function Assert-FocusOnTile {
+    $focus = Get-FocusName
+    if ($focus -notlike 'lantern*' -and $focus -ne 'Assets') {
+        throw "the keyboard isn't on the lantern tile (on '$focus'), so the step stopped before its cover window"
     }
 }
 # The app's context menus opened by `press`: MenuOpened events in the second after it, so the same
@@ -587,10 +650,11 @@ try {
     Step 'Libraries' {
         Send-Keys '^0'
         $tidepool = Wait-For { Find-NameStarting 'Tidepool' } 15 'the Tidepool swatch'
-        Click-Element $tidepool
-        Start-Sleep -Seconds 1
-        # Libraries has no dock area of its own, so Ctrl+0 opens it floating: grab its window.
+        # Libraries has no dock area of its own, so Ctrl+0 opens it floating: the click goes to that
+        # window, and the grab is of it.
         $script:libraries = Top-Window $tidepool
+        Click-Element $tidepool $script:libraries
+        Start-Sleep -Seconds 1
         $floating = $script:libraries.Current.NativeWindowHandle -ne $script:main.Current.NativeWindowHandle
         Write-Host "Libraries is $(if ($floating) { 'a floating window of its own' } else { 'docked in the main window' }); the grab is of that window"
         Save-Grab '4-libraries.png' $script:libraries
@@ -618,7 +682,7 @@ try {
             $wp = $null
             if (-not $script:libraries.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$wp)) { throw 'the Libraries window has no Close' }
             $wp.Close()
-            [void](Wait-For { if (-not (@(App-Windows) | Where-Object { try { $_.Current.NativeWindowHandle -eq $h } catch { $false } })) { $true } } 10 'the Libraries window to close')
+            [void](Wait-For { if (-not [LilBrowserCheck.Win]::IsWindowVisible([System.IntPtr]$h)) { $true } } 10 'the Libraries window to close')
             Pass 'the floating Libraries window is closed'
         }
         Show-App
@@ -648,6 +712,7 @@ try {
     }
     Step 'Asset browser: Space held, then another window in front' {
         Click-Element (Wait-For { Find-NameStarting 'lantern' $CT::Row } 10 'the lantern tile')
+        Assert-FocusOnTile
         Assert-AppInFront
         [LilBrowserCheck.Win]::keybd_event($VK_SPACE, 0, 0, [System.UIntPtr]::Zero)
         $cover = $null
@@ -668,6 +733,7 @@ try {
     }
     Step 'the keyboard after another window and back' {
         Click-Element (Wait-For { Find-NameStarting 'lantern' $CT::Row } 10 'the lantern tile')
+        Assert-FocusOnTile
         $before = Get-FocusName
         $cover = Show-Cover
         Start-Sleep -Seconds 1
