@@ -29,4 +29,7 @@ function sync(model, notes) {
         if (model.get(i).json !== want[i].json)
             model.setProperty(i, "json", want[i].json)
     }
+    // Rows past the answer's (an id an earlier answer repeated, review L-2) go too.
+    if (model.count > want.length)
+        model.remove(want.length, model.count - want.length)
 }
