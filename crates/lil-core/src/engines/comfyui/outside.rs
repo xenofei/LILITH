@@ -11,9 +11,11 @@
 //!   anyone from `/queue`, so it proves nothing). Every other entry is an outside job,
 //!   `running` or `queued`.
 //! - **What they mean.** A busy watch keeps the core from going idle ([`OutsideWatch`] is an
-//!   `IdleBlocker`), but holds no drain: an outside job is not the suite's work to wait for.
-//!   Suite jobs of the engine wait for it (`EngineControl::outside_busy`, the scheduler's
-//!   `Admit::Wait`), and the suite never cancels one (ARCH-069).
+//!   `IdleBlocker`). Of the drains, it holds only a requested one (`core/drain`, ARCH-023),
+//!   while an outside render runs: stopping the engine would kill it. Any other drain is not
+//!   held: an outside job is not the suite's work to wait for. Suite jobs of the engine wait
+//!   for it (`EngineControl::outside_busy`, the scheduler's `Admit::Wait`), and the suite
+//!   never cancels one (ARCH-069).
 //! - **Paid prompts** (ARCH-057, CORE-093; ruling P3-R27). An outside prompt whose graph has
 //!   partner nodes gets exactly one unattributed usage draft (`route: "comfy-partner"`, no
 //!   estimate). It is kept in the suite `state.db` (`outside_paid`) from the moment it is
@@ -30,15 +32,14 @@
 //!   are taken as already known (apart from the open rows of the table).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio_util::sync::CancellationToken;
 
 use super::client::{ComfyClient, QueueEntry, RemoteJob};
 use super::graph::partner_nodes;
-use crate::lifecycle::IdleBlocker;
+use crate::lifecycle::{DrainReason, IdleBlocker, Lifecycle};
 use crate::meter::{Attribution, UsageCtx, UsageDraft, UsageStatus};
 use crate::state::{StateDb, StateError};
 use crate::tools::stages::BillingBasis;
@@ -96,8 +97,8 @@ pub(crate) struct Usage {
 #[derive(Debug, Default)]
 pub struct OutsideWatch {
     state: Mutex<WatchState>,
-    /// Cancelled once the core drains: the watch then holds nothing up.
-    drain: Mutex<Option<CancellationToken>>,
+    /// The core's lifecycle, whose drain reason says what the watch holds up.
+    lifecycle: Mutex<Option<Weak<Lifecycle>>>,
 }
 
 impl OutsideWatch {
@@ -121,18 +122,23 @@ impl OutsideWatch {
         s.running + s.queued > 0
     }
 
-    /// From the moment `drain` is cancelled (the lifecycle's drain token), the watch keeps
-    /// nothing up.
-    pub fn stop_on_drain(&self, drain: CancellationToken) {
-        *self.drain.lock().unwrap_or_else(PoisonError::into_inner) = Some(drain);
+    /// Follows `lifecycle`'s drain: once it drains, the watch holds up a requested drain while
+    /// an outside render runs, and nothing else.
+    pub fn follow_drain(&self, lifecycle: &Arc<Lifecycle>) {
+        *self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(lifecycle));
     }
 
-    fn draining(&self) -> bool {
-        self.drain
+    /// The reason of the core's drain, once one has begun.
+    fn drain_reason(&self) -> Option<DrainReason> {
+        self.lifecycle
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
+            .and_then(Weak::upgrade)
+            .and_then(|l| l.drain_reason())
     }
 
     /// The engine is gone: nothing runs in it any more (its paid prompts stay open). Whether
@@ -380,7 +386,11 @@ impl IdleBlocker for OutsideWatch {
     }
 
     fn busy(&self) -> bool {
-        !self.draining() && self.any()
+        match self.drain_reason() {
+            None => self.any(),
+            Some(DrainReason::Requested) => self.running() > 0,
+            Some(_) => false,
+        }
     }
 }
 

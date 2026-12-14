@@ -11,11 +11,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use lil_core::config::{ParentWatchFault, ParentWatchStep};
+use lil_core::identity::TrustedDirs;
 use lil_core::lifecycle::{DrainReason, ShutdownPhase, ShutdownStep};
 use lil_core::state::StateError;
 use lil_core::{CoreConfig, CoreThread, start, start_in_thread};
 use lil_platform::session_end::SessionEndSim;
-use lil_testkit::{CoreFixture, FakeClock, RawPipe, SeqIds, TestEnv};
+use lil_testkit::{CoreFixture, FakeClock, RawPipe, SeqIds, TestApp, TestEnv, ensure_built};
 use serde_json::{Value, json};
 
 /// Failure deadline for anything the test waits on.
@@ -83,6 +84,103 @@ fn wait_until(what: &str, cond: impl Fn() -> bool) {
         assert!(Instant::now() < deadline, "{what}: not within {DEADLINE:?}");
         std::thread::sleep(POLL);
     }
+}
+
+/// An in-process core, as [`core`], that also trusts the test binaries' folder for apps
+/// (`lil-test-app.exe`, the `ui:test` app that answers confirmations).
+fn core_with_app(env: &TestEnv) -> CoreThread {
+    let base = CoreConfig::for_env(env.env.clone()).expect("core config");
+    start_in_thread(CoreConfig {
+        clock: FakeClock::new(),
+        ids: Arc::new(SeqIds::new()),
+        test_parent_pid: None,
+        trusted: TrustedDirs {
+            app_dirs: vec![ensure_built().dir.clone()],
+            test_app: true,
+            ..base.trusted.clone()
+        },
+        ..base
+    })
+}
+
+/// Submits a gated `test.job` on `pipe`: the core has work until it is released. Its id.
+fn gated_job(pipe: &mut RawPipe) -> String {
+    let job = pipe.tool_ok(
+        "test.job",
+        json!({"lane": "cpu", "gated": true}),
+        Some("gated"),
+    );
+    job["job"]["job_id"].as_str().expect("a job id").to_string()
+}
+
+#[test] // spec: ARCH-023
+fn an_idle_core_drains_at_once_for_cli() {
+    let env = TestEnv::new();
+    let core = core(&env);
+    let lifecycle = core.core().lifecycle().clone();
+    let mut cli = connect(&env, json!({}));
+    let drain = cli.call("core/drain", json!({}));
+    assert_eq!(
+        drain["result"],
+        json!({"status": "ok", "draining": true}),
+        "nothing would stop: {drain}"
+    );
+    assert!(lifecycle.is_draining());
+}
+
+#[test] // spec: ARCH-023, APP-051
+fn a_cli_drain_waits_for_a_confirmation() {
+    let env = TestEnv::new();
+    let core = core_with_app(&env);
+    let lifecycle = core.core().lifecycle().clone();
+    let mut cli = connect(&env, json!({}));
+    let job = gated_job(&mut cli);
+
+    // Nothing can answer yet: the drain is refused and the core keeps serving.
+    let drain = cli.call("core/drain", json!({}));
+    assert_eq!(
+        drain["result"]["error"]["code"], "confirm.unavailable",
+        "{drain}"
+    );
+    assert!(!lifecycle.is_draining());
+
+    let mut app = TestApp::start(&env, None, &[]);
+    let drain = cli.call("core/drain", json!({}));
+    assert_eq!(drain["result"]["status"], "pending_confirmation", "{drain}");
+    assert_eq!(drain["result"]["covers"], json!(["confirm"]), "{drain}");
+    let id = drain["result"]["confirmation_id"]
+        .as_str()
+        .expect("a confirmation id")
+        .to_string();
+    assert!(!lifecycle.is_draining(), "it waits for your answer");
+    let echo = cli.tool("test.echo", json!({"text": "still here"}), None);
+    assert_eq!(echo["status"], "ok", "the core keeps serving: {echo}");
+
+    let answered = app.call(
+        "app/confirmation.answer",
+        json!({"confirmation_id": id, "answer": "approve"}),
+    );
+    assert_eq!(answered["result"]["status"], "ok", "{answered}");
+    wait_until("the approved drain to begin", || lifecycle.is_draining());
+    core.core().test_gates().open(&format!("job:{job}"));
+}
+
+#[test] // spec: ARCH-023
+fn a_busy_core_drains_at_once_for_the_app() {
+    let env = TestEnv::new();
+    let core = core_with_app(&env);
+    let lifecycle = core.core().lifecycle().clone();
+    let mut cli = connect(&env, json!({}));
+    let job = gated_job(&mut cli);
+    let mut app = TestApp::start(&env, None, &[]);
+    let drain = app.call("core/drain", json!({}));
+    assert_eq!(
+        drain["result"],
+        json!({"status": "ok", "draining": true}),
+        "your own app needs no confirmation: {drain}"
+    );
+    assert!(lifecycle.is_draining());
+    core.core().test_gates().open(&format!("job:{job}"));
 }
 
 #[test] // spec: ARCH-021, ARCH-023, ARCH-029, APP-041

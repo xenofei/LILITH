@@ -948,10 +948,10 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     // The auto-pause and keep-awake (CORE-160, ARCH-127).
     let autopause = start_autopause(&desktop_watch, jobs.clone(), desktop_settings.current());
     let keep_awake = start_keep_awake(desktop, jobs.clone(), desktop_settings.current());
-    // Outside ComfyUI jobs keep the core up but hold no drain (ARCH-020, ARCH-069); the poller
-    // runs while the engine is ready.
+    // Outside ComfyUI jobs keep the core up, and a running one holds a requested drain only
+    // (ARCH-020, ARCH-023, ARCH-069); the poller runs while the engine is ready.
     let outside = engines.outside_watch();
-    outside.stop_on_drain(lifecycle.drain_token());
+    outside.follow_drain(&lifecycle);
     lifecycle.add_blocker(outside);
     engines.observe();
     lifecycle.add_blocker(confirm.clone());

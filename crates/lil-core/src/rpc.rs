@@ -18,7 +18,10 @@
 //!   never stops a newer core, ARCH-014). A second hello and `core/prove` are -32600; everything
 //!   else is -32001.
 //! - [`ConnState::Ready`]: the session exists. A second hello is -32600. `core/drain` replies
-//!   `{"status":"ok","draining":true}` and begins a requested drain. `tools/list` and
+//!   `{"status":"ok","draining":true}` and begins a requested drain, at once for a verified
+//!   `ui:*` caller or a core with no work to stop; when draining would stop running work, any
+//!   other caller gets a `pending_confirmation` and the core drains once you approve it, or
+//!   `confirm.unavailable` when no one can be asked (ARCH-023, APP-051). `tools/list` and
 //!   `tools/call` go to the [`Dispatcher`] (the `tools` module; a draining core answers new
 //!   calls with `core.draining`); `lil/subscribe` and `lil/unsubscribe` go to the [`EventBus`];
 //!   `app/*` is refused with `caller.not_allowed` for anyone but a verified `ui:*` caller
@@ -107,12 +110,12 @@ use lil_platform::process::{ProcessHandle, ProcessInfo, ProcessInspector};
 use lil_platform::{Env, IdSource};
 use lil_protocol::app;
 use lil_protocol::{
-    BUILD_ID, CAPABILITIES, CallerKind, CoreInfo, DrainParams, DrainResult, ErrorBody, HelloParams,
-    HelloResult, Id, Negotiation, Outcome, PROTOCOL, ProtocolVersion, ProveParams, ProveResult,
-    Request, Response, RpcError, SubscribeParams, SubscribeResult, ToolCallParams, ToolOutput,
-    ToolsListParams, ToolsListResult, UnsubscribeParams, UnsubscribeResult, WorkspaceInfo, codes,
-    incompatible_refusal, is_valid_topic, method, negotiate, peek_protocol, rpc_code, schema_hash,
-    shared_capabilities,
+    BUILD_ID, CAPABILITIES, CallerKind, CoreInfo, Cover, DrainParams, DrainResult, ErrorBody,
+    HelloParams, HelloResult, Id, NO_WORKSPACE, Negotiation, Outcome, PROTOCOL, ProtocolVersion,
+    ProveParams, ProveResult, Request, Response, RpcError, SubscribeParams, SubscribeResult,
+    ToolCallParams, ToolOutput, ToolsListParams, ToolsListResult, UnsubscribeParams,
+    UnsubscribeResult, WorkspaceInfo, codes, incompatible_refusal, is_valid_topic, method,
+    negotiate, peek_protocol, rpc_code, schema_hash, shared_capabilities,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize as _, Serialize};
@@ -121,7 +124,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::CoreConfig;
 use crate::confirm::{
-    Confirm, ConfirmationRow, ListState, can_answer, has_confirmation_capability,
+    ConfState, Confirm, ConfirmRequest, ConfirmationRow, ListState, can_answer,
+    has_confirmation_capability,
 };
 use crate::desktop::{DesktopSettingsStore, unknown_category};
 use crate::events::EventBus;
@@ -134,6 +138,9 @@ use crate::store::WsPath;
 use crate::tools::{Dispatcher, ThumbState, Thumbnails, thumbs_request_px};
 use crate::transport::{ConnCtx, ConnObserver, Router};
 use crate::workspace::{WorkspaceRef, resolve_workspace};
+
+/// The idempotency key of a `core/drain` confirmation: one pending per caller kind.
+const DRAIN_KEY: &str = "core/drain";
 
 /// Where a connection stands in the handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -462,7 +469,7 @@ impl RpcRouter {
             // The drain direction (ARCH-023, ARCH-014).
             (ConnState::Refused { client_major }, method::DRAIN) => {
                 if client_major > PROTOCOL.major {
-                    return self.drain(conn, id, req.params).await;
+                    return self.drain(conn, id, req.params, None).await;
                 }
                 let trace_id = self.ids.id("t");
                 tracing::info!(
@@ -502,7 +509,9 @@ impl RpcRouter {
                     },
                 }
             }
-            (ConnState::Ready(_), method::DRAIN) => return self.drain(conn, id, req.params).await,
+            (ConnState::Ready(session), method::DRAIN) => {
+                return self.drain(conn, id, req.params, Some(&session)).await;
+            }
             (ConnState::Ready(_), method::SUBSCRIBE) => self.subscribe(conn, id, req.params).await,
             (ConnState::Ready(_), method::UNSUBSCRIBE) => self.unsubscribe(conn, id, req.params),
             (ConnState::Ready(session), m) if m.starts_with(method::APP_PREFIX) => {
@@ -1001,10 +1010,19 @@ impl RpcRouter {
         Some(outcome(id, Outcome::Ok(result)))
     }
 
-    /// `core/drain` (ARCH-023): replies `{"status":"ok","draining":true}`, then begins a
-    /// requested drain. The reply is queued before the drain begins, so it is written before
-    /// the connection closes.
-    async fn drain(&self, conn: &ConnCtx, id: Id, params: Option<Value>) -> Option<Response> {
+    /// `core/drain` (ARCH-023) from `session` (`None`: a refused client of a greater major).
+    /// When draining would stop running work ([`Lifecycle::has_work`]) and the caller is
+    /// neither a verified `ui:*` session nor that greater major, it asks for your confirmation
+    /// (`ask_to_drain`) and the core keeps serving. Otherwise it replies
+    /// `{"status":"ok","draining":true}`, then begins a requested drain. The reply is queued
+    /// before the drain begins, so it is written before the connection closes.
+    async fn drain(
+        &self,
+        conn: &ConnCtx,
+        id: Id,
+        params: Option<Value>,
+        session: Option<&Session>,
+    ) -> Option<Response> {
         if let Err(error) = parse_params::<DrainParams>(params) {
             return Some(Response::Error {
                 id: Some(id),
@@ -1016,10 +1034,68 @@ impl RpcRouter {
             client_pid = conn.client_pid,
             "core/drain"
         );
+        if let Some(session) = session
+            && !matches!(session.caller, CallerKind::Ui(_))
+            && self.lifecycle.has_work()
+        {
+            return Some(self.ask_to_drain(id, session).await);
+        }
         let reply = outcome(id, Outcome::Ok(DrainResult { draining: true }));
         conn.send_response(&reply).await;
         self.lifecycle.begin_drain(DrainReason::Requested);
         None
+    }
+
+    /// A `core/drain` that would stop running work, from `session` (ARCH-023): a
+    /// `pending_confirmation` (one per caller kind, under the key [`DRAIN_KEY`]), and the core
+    /// drains once you approve it; `confirm.unavailable` when no one can be asked (APP-051).
+    async fn ask_to_drain(&self, id: Id, session: &Session) -> Response {
+        let trace_id = self.ids.id("t");
+        if session.non_interactive || !self.confirm.answerable().await {
+            tracing::info!(caller = %session.caller, trace_id, "core/drain would stop running work, and no one can confirm it; refused");
+            let error = ErrorBody::new(
+                &codes::CONFIRM_UNAVAILABLE,
+                "Stopping the core now would stop running work, which needs your confirmation, and this session has no way to ask you. Stop it from the LILITH app, or once its work is done.",
+                trace_id,
+            );
+            return outcome::<DrainResult>(id, Outcome::Error { error });
+        }
+        let request = ConfirmRequest {
+            scope: format!("{}|{NO_WORKSPACE}", session.caller),
+            idem_key: DRAIN_KEY.to_string(),
+            tool: method::DRAIN.to_string(),
+            args_hash: lil_protocol::args_hash(&serde_json::json!({})),
+            arguments: serde_json::json!({}),
+            caller_kind: session.caller.to_string(),
+            session_id: session.id.clone(),
+            project: None,
+            covers: vec![Cover::Confirm],
+            cap: None,
+            files: None,
+            facts: None,
+            facts_sha256: None,
+        };
+        let pending = match self.confirm.request(request).await {
+            Ok(pending) => pending,
+            Err(e) => {
+                tracing::error!(error = %e, trace_id, "core/drain's confirmation could not be stored");
+                let error = ErrorBody::new(
+                    &codes::STATE_UNAVAILABLE,
+                    "The core's state database is not available, so stopping it can't be confirmed; try again.",
+                    trace_id,
+                );
+                return outcome::<DrainResult>(id, Outcome::Error { error });
+            }
+        };
+        let (confirm, lifecycle) = (self.confirm.clone(), self.lifecycle.clone());
+        let confirmation = pending.confirmation_id.clone();
+        tokio::spawn(async move {
+            if confirm.wait_end(&confirmation).await == Some(ConfState::Approved) {
+                tracing::info!(confirmation = %confirmation, "core/drain was approved");
+                lifecycle.begin_drain(DrainReason::Requested);
+            }
+        });
+        outcome::<DrainResult>(id, Outcome::PendingConfirmation(pending))
     }
 
     /// `lil/subscribe` (ARCH-032). The bus is awaited with no connection lock held (its

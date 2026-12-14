@@ -27,7 +27,7 @@ use lil_core::jobs::scheduler::GpuScheduler;
 use lil_core::jobs::{
     JobCaller, JobFilter, JobId, JobStatus, JobSummary, Jobs, Priority, SubmittedSlot,
 };
-use lil_core::lifecycle::IdleBlocker;
+use lil_core::lifecycle::{DrainReason, IDLE_EXIT_AFTER, IdleBlocker, Lifecycle};
 use lil_core::meter::{Attribution, UsageCtx, UsageDraft, UsageSink, UsageStatus};
 use lil_core::state::StateRegistry;
 use lil_core::store::FailPoints;
@@ -39,7 +39,6 @@ use lil_platform::{Clock, IdSource};
 use lil_protocol::CallerKind;
 use lil_testkit::{FakeClock, FakeComfy, SeqIds, TestEnv};
 use serde_json::{Value, json};
-use tokio_util::sync::CancellationToken;
 
 /// How long a test waits for something before it fails (never a pass condition).
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -324,11 +323,19 @@ async fn outside_jobs_block_idle_and_are_never_cancelled() {
         "the outside job was touched: {touched:?}"
     );
     assert!(watch.busy());
-    // A drain is not held by it: an outside job is not the suite's work to wait for.
-    let drain = CancellationToken::new();
-    watch.stop_on_drain(drain.clone());
-    drain.cancel();
-    assert!(!watch.busy(), "an outside job holds no drain");
+    // A requested drain waits for the outside render that runs: stopping the engine would
+    // kill it (plan 4c follow-up). Any other drain is not held by it.
+    let clock: Arc<dyn Clock> = FakeClock::new();
+    let requested = Lifecycle::new(clock.clone(), IDLE_EXIT_AFTER);
+    watch.follow_drain(&requested);
+    requested.begin_drain(DrainReason::Requested);
+    assert!(watch.busy(), "an outside render holds a requested drain");
+    assert!(watch.holds_drain());
+    let session_end = Lifecycle::new(clock, IDLE_EXIT_AFTER);
+    watch.follow_drain(&session_end);
+    session_end.begin_drain(DrainReason::SessionEnd);
+    assert!(!watch.busy(), "an outside job holds no other drain");
+    watch.follow_drain(&requested);
     assert_eq!(watch.running(), 1);
 
     fake.release(&outside);
@@ -342,6 +349,10 @@ async fn outside_jobs_block_idle_and_are_never_cancelled() {
         tokio::time::sleep(POLL).await;
     }
     assert!(!watch.any(), "freed on the next poll after it ended");
+    assert!(
+        !watch.busy(),
+        "the requested drain goes on once the render ended"
+    );
 }
 
 /// Drives the paused runtime until `pred` holds (a task that never stops yielding keeps the

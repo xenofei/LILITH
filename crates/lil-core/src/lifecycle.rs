@@ -355,6 +355,14 @@ impl Lifecycle {
         blockers.iter().any(|b| b.busy())
     }
 
+    /// Whether draining now would stop something (ARCH-023): a blocker that holds drains is
+    /// busy, such as a job queued or running, or an outside render. Pending confirmations don't
+    /// count. Looked at outside the lock.
+    pub fn has_work(&self) -> bool {
+        let blockers = self.shared.lock().blockers.clone();
+        blockers.iter().any(|b| b.holds_drain() && b.busy())
+    }
+
     /// The idle decision, under the lock (module docs).
     fn idle_long_enough(&self, inner: &mut Inner, blocked: bool) -> bool {
         if inner.reason.is_some() {

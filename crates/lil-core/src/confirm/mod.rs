@@ -410,6 +410,8 @@ pub struct Confirm {
     ended: Mutex<Ended>,
     /// The caps: stage 5's cap half and a cap answer's `raise`.
     caps: std::sync::OnceLock<Arc<Caps>>,
+    /// Who waits for a confirmation to end, by id ([`Confirm::wait_end`]).
+    end_waiters: Mutex<HashMap<String, Vec<tokio::sync::oneshot::Sender<ConfState>>>>,
     /// When this core's confirmations started (Unix seconds, the core's clock): an app's
     /// pending confirmation made before it belongs to an earlier core run (re-check RL-1).
     started_utc: i64,
@@ -458,6 +460,7 @@ impl Confirm {
             pending: Mutex::new(HashMap::new()),
             ended: Mutex::new(Ended::default()),
             caps: std::sync::OnceLock::new(),
+            end_waiters: Mutex::new(HashMap::new()),
         })
     }
 
@@ -632,6 +635,30 @@ impl Confirm {
             CONFIRMATIONS_TOPIC,
             json!({"kind": kind, "confirmation": row.view()}),
         );
+        if row.state != ConfState::Pending {
+            for waiter in lock(&self.end_waiters).remove(&row.id).unwrap_or_default() {
+                let _ = waiter.send(row.state);
+            }
+        }
+    }
+
+    /// Waits for the suite database's confirmation `id` to end, and gives the state it ended
+    /// in: for an action taken on your answer itself, not on a retry (`core/drain`, ARCH-023).
+    /// `None` when it can't be read or is unknown.
+    pub async fn wait_end(&self, id: &str) -> Option<ConfState> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        lock(&self.end_waiters)
+            .entry(id.to_string())
+            .or_default()
+            .push(tx);
+        // It may have ended before the waiter was there.
+        let ended = match store::get(self.suite_db(), id).await {
+            Ok(Some(row)) if row.state != ConfState::Pending => Some(row.state),
+            Ok(Some(_)) => return rx.await.ok(),
+            Ok(None) | Err(_) => None,
+        };
+        lock(&self.end_waiters).remove(id);
+        ended
     }
 
     /// The database of the workspace `id` (`"none"`: the suite one), if it is open.
