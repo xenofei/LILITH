@@ -4,7 +4,8 @@
 // `Accessible.name:` and `Accessible.description:`. The words: "candidate" (a take, in copy),
 // "approval" (a confirmation), "pin" alone (a note pin; "pinned" stays the word for a kept run),
 // "downloads" and "staging" (the Inbox), and "stars" (a rating). A code identifier that holds one
-// of them is in `allowed`, each with its reason.
+// of them is in `allowed`, each with its reason. The files that landed after the scan was written
+// (`late`: region notes and the picture view) are checked to be among those read.
 import QtQuick
 import QtTest
 import Qt.labs.folderlistmodel
@@ -20,6 +21,9 @@ TestCase {
         "candidate": "the status and the ref kind as the core spells them, compared in code",
         "@candidate/": "the candidate ref's own syntax, built in code"
     })
+    // The files that landed after the scan was written, under qml/.
+    readonly property var late: ["core/NotePins.qml", "core/NoteWords.js", "panels/inspector/NotesTab.qml",
+                                 "panels/review/NoteEditor.qml", "core/ZoomView.qml", "core/ThumbImage.qml"]
 
     Component {
         id: folderModel
@@ -153,6 +157,8 @@ TestCase {
         compare(hitsIn("the candidate's file"), ["candidate"])
         compare(hitsIn("Waiting for approval"), ["approval"])
         compare(hitsIn("Note pins hidden"), [])
+        compare(hitsIn("Note pin 3"), [], "a region note's marker is a note pin")
+        compare(hitsIn("Pin 3, open"), ["pin"], "a bare pin is still flagged")
         compare(hitsIn("Pins hidden"), ["pins"])
         compare(hitsIn("Pinned run"), [], "\"pinned\" is the word for a kept run")
         compare(hitsIn("3 stars or more"), ["stars"])
@@ -177,6 +183,8 @@ TestCase {
         const root = Qt.resolvedUrl("../qml")
         const files = sources(root)
         verify(files.length > 100, "the scan reads the kit's files (" + files.length + ")")
+        for (const name of late)
+            verify(files.some(f => f.endsWith("/qml/" + name)), "the scan reads " + name)
         const hits = []
         for (const path of files) {
             const src = TestFiles.read(path)
