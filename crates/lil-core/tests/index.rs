@@ -635,6 +635,40 @@ async fn reconcile_hashes_only_changed_files() {
     assert_eq!(rows.and_then(|r| r.sha256), Some(sha256_bytes(b"bigger b")));
 }
 
+/// Files an outside program left under names the store refuses to write (`COM0.png`, a
+/// console device's `CONIN$`) don't fail the reconcile: the other files are indexed. Today
+/// the reconcile indexes them as ordinary files too; it has no "invalid" report (plan 4c
+/// follow-up 3, concern 5).
+#[tokio::test] // spec: CORE-041
+async fn reconcile_carries_on_past_a_reserved_file_name() {
+    let fx = fx();
+    fx.write("notes/a.txt", b"a");
+    fx.write("notes/COM0.png", b"com zero");
+    // `CONIN$` opens the console unless spelled verbatim.
+    let conin = PathBuf::from(format!(
+        r"\\?\{}",
+        fx.file("notes").join("CONIN$").display()
+    ));
+    write_file(&conin, b"console in");
+    let index = fx.open(Arc::new(SystemProbe));
+    let report = index
+        .reconcile(Scope::All)
+        .await
+        .expect("the reconcile carries on");
+    assert_eq!(report.hashed, 3, "{report:?}");
+    assert_eq!(report.changed.len(), 3, "{report:?}");
+    assert!(report.changed.contains(&p("notes/a.txt")), "{report:?}");
+    let a = index.files_of_path(&p("notes/a.txt")).await.unwrap();
+    assert_eq!(a.and_then(|r| r.sha256), Some(sha256_bytes(b"a")));
+    let hashes = index.file_hashes().await.unwrap();
+    for bytes in [b"com zero".as_slice(), b"console in"] {
+        assert!(
+            hashes.contains(&sha256_bytes(bytes)),
+            "indexed as an ordinary file"
+        );
+    }
+}
+
 #[tokio::test] // spec: CORE-041, ARCH-075
 async fn store_writes_feed_the_index_without_rehashing() {
     let fx = fx();
