@@ -631,6 +631,12 @@ TestCase {
                  ready: {connection: "ready"},
                  then: [{connection: "connecting"}, {connection: "ready", workspace: {id: "ws2", path: "D:/art/quay"}}],
                  line: "2 edits weren't applied: " + NC + " 1 edit may not have been applied: " + CL},
+                // The same, with the answer during a second outage: the drop made again with it
+                // keeps the first reconnect's `seen`.
+                {tag: "closed during a second outage, then a switch", kind: "closed", first: true,
+                 ready: {connection: "ready"}, then: [{connection: "connecting"}],
+                 after: [{connection: "ready", workspace: {id: "ws2", path: "D:/art/quay"}}],
+                 line: "2 edits weren't applied: " + NC + " 1 edit may not have been applied: " + CL},
                 // Review M-1: the answer comes while the connection still reads `ready` (lil-client
                 // closes the calls before it sets the state); then a reconnect to another workspace.
                 {tag: "closed while still ready, then a reconnect to another workspace", kind: "closed", first: false,

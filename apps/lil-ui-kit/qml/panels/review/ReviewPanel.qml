@@ -1055,7 +1055,7 @@ ScopeKeys {
         // connection is down, so two answers while `ready` don't add up.
         _connectionDrop = reason === BatchWords.reason("not_connected") && (!connected || !prev)
             ? {n: unsent, maybe: maybe, maybeWhy: maybeWhy, why: reason, workspace: _queueWorkspace, line: line,
-               down: !connected} : null
+               down: !connected, seen: !!(prev && prev.seen)} : null
         _checkSettled()
     }
 
