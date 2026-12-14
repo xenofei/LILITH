@@ -3370,6 +3370,45 @@ fn brought_in_record(kind: &str, name: &str, bytes: &[u8]) -> Value {
 
 /// An import's and a collect's records name the source by file name and hash: no record holds
 /// the folder it came from.
+/// A sign-off never seals a full path: a live manifest that still holds one after the
+/// one-time pass (an older build wrote it, and no reconcile has seen it yet) is named in the
+/// new snapshot and in the live manifest, in the sign-off's own write (ARCH-060; plan 4c
+/// follow-up 3).
+#[tokio::test] // spec: ARCH-060
+async fn a_signoff_never_seals_a_full_path_trust_ref() {
+    let fx = Fx::new();
+    let run = fx.import_run(KITE, "kite.png", b"kite one").await;
+    let open = fx.hub.open(&fx.ws_ref).await.unwrap();
+    open.state
+        .set_done_once(lil_core::workspace::TRUST_REF_NAMES, 0)
+        .await
+        .unwrap();
+    drop(open);
+    let candidate = format!("candidates/{run}/kite.png");
+    let full = r"C:\old place\art\kite.png";
+    edit_manifest(&fx.ws, KITE, |m| {
+        m["trust"][&candidate]["sources"][0]["ref"] = json!(full);
+    });
+    fx.signoff(KITE, &run, &["kite.png"], json!({})).await;
+
+    let snapshot = fx.path(&format!("{KITE_DIR}/v1.0.0/manifest.snapshot.json"));
+    let manifest = fx.path(&format!("{KITE_DIR}/{KITE}.manifest.json"));
+    for path in [snapshot, manifest] {
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("old place"), "{}: {text}", path.display());
+        let m: Value = serde_json::from_str(&text).unwrap();
+        for key in ["v1.0.0/kite.png", candidate.as_str()] {
+            assert_eq!(
+                m["trust"][key]["sources"][0]["ref"],
+                "kite.png",
+                "{}: {m}",
+                path.display()
+            );
+        }
+    }
+    fx.shutdown().await;
+}
+
 #[tokio::test] // spec: ARCH-060
 async fn import_and_collect_write_untrusted_records() {
     let fx = Fx::new();

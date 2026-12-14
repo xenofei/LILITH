@@ -1860,7 +1860,7 @@ async fn signoff_locked(
     let by = SignedOffBy::caller(&ctx.session.caller);
     let now = store.now_utc();
     let bump = args.bump.map(Bump::from);
-    let (planned, version) = plan_signoff_with(
+    let (mut planned, version) = plan_signoff_with(
         &with_recorded(&m, &args.run_id, &filled),
         &args.run_id,
         &chosen,
@@ -1871,6 +1871,10 @@ async fn signoff_locked(
         now,
     )
     .map_err(|e| traced(ctx, e))?;
+    // A new version never carries a full path (ARCH-060): an old trust record the open's pass
+    // and the reconcile's naming missed is named in the snapshot before it is sealed, and in
+    // the live manifest by the edit below.
+    planned.name_trust_refs();
     // The pick log's lines of a sign-off from Review (CORE-176), one per signed take, written
     // after the Record stage records the sign-off.
     let pick_lines = match args.review_view {
@@ -2007,6 +2011,7 @@ async fn signoff_locked(
         if again != version {
             return Err(conflict(&rel));
         }
+        out.name_trust_refs();
         // Ruling Q17: the chosen files are a subset of the sealed ones, with the same hashes;
         // then every sealed file goes into `hashes`, and the `v<version>/` keys must be
         // exactly the sealed files (a stray key there is a conflict).
