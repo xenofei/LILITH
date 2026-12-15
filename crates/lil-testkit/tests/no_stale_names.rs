@@ -180,6 +180,22 @@ const ALLOW: &[Allow] = &[
         why: "the URL grammar's tests refuse legacy `ww://` targets",
         until: "the legacy workspace readers go",
     },
+    // Plan 4c, Tasks 20, 31 and 33: the app reads a legacy `ww://` ref like a `lil://` one (open
+    // routing, the workspace a ref names, the Inspector's ref parts), and its tests say so.
+    Allow {
+        globs: &[
+            "apps/lil-ui-kit/qml/core/Refs.js",
+            "apps/lil-ui-kit/qml/dialogs/OpenFromLilithDialog.qml",
+            "apps/lil-ui-kit/qml/panels/inspector/InspectorPanel.qml",
+            "apps/lil-ui-kit/qml/shell/ShellWindow.qml",
+            "apps/lil-ui-kit/tests/tst_browser_keys.qml",
+            "apps/lil-ui-kit/tests/tst_inspector.qml",
+            "crates/lil-qt/src/args.rs",
+        ],
+        lines_with: &["ww://", "(?:lil|ww)", "(lil|ww)"],
+        why: "the app still reads legacy `ww://` refs from sealed snapshots (R4), as the core does",
+        until: "kept: `ww://` still parses for sealed snapshots (no planned end)",
+    },
     // Plan 3, Global Constraints "Old names", the Task 2 spec row: Appendix F's legacy-name
     // contract (`lil doctor`'s legacy-name rename) and its plugin contract (plugin 1.3 keeps
     // the id, R1), one row per end condition.

@@ -249,10 +249,11 @@ fn workflow_files_parse_and_name_jobs() {
                     "only post-merge-check may write"
                 );
             }
-            // Every job is time-boxed (R22).
+            // Every job is time-boxed (R22; the owner raised the ceiling from 120 to 150 minutes
+            // for pr-ready-rust in 546d1a6b).
             let t = job["timeout-minutes"].as_i64();
             assert!(
-                t.is_some_and(|t| (1..=120).contains(&t)),
+                t.is_some_and(|t| (1..=150).contains(&t)),
                 "{file}/{id}: timeout-minutes {t:?}"
             );
             assert_eq!(s(&job["runs-on"]), "windows-2025", "{file}/{id}: runner");
