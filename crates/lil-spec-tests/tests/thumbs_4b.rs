@@ -120,7 +120,7 @@ fn thumbs_request_returns_ready_or_pending_then_ready() {
     assert!(
         thumb["renderer"]
             .as_str()
-            .is_some_and(|r| matches!(r, "image" | "image@1")),
+            .is_some_and(|r| matches!(r, "image" | "image@2")),
         "{thumb}"
     );
     assert_eq!(thumb["px"], 384, "round(256 x 1.5): {thumb}");
@@ -134,7 +134,7 @@ fn thumbs_request_returns_ready_or_pending_then_ready() {
     assert!(
         ready["renderer"]
             .as_str()
-            .is_some_and(|r| matches!(r, "image" | "image@1")),
+            .is_some_and(|r| matches!(r, "image" | "image@2")),
         "{ready}"
     );
     assert_eq!(ready["px"], 384, "{ready}");

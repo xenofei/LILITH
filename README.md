@@ -8,7 +8,21 @@ LILITH (Latent Image & Likeness Instrumentality Toolchain Hub) is a desktop crea
 
 ## Status
 
-Early. The M0 spikes (toolchain, Qt stack, GPU canvas, ComfyUI measurements) are done, and plan 1 is building the repository foundation: the Cargo workspace with the first Qt-free crates, spec tests, the protected-test merge guard, git hooks and CI. There is no usable app yet.
+Early. The M0 spikes are done, and plans 1 to 4c of the [roadmap](docs/superpowers/plans/2026-10-12-roadmap.md) have built the core, the `lil` command line, the MCP server and the Image app's shell with its shared panels. The canvas and generation come in plans 5 and 6; the first usable build is after plan 6.
+
+The shell's panels:
+
+- **Home:** the workspace and its projects, recent assets (loose files come with plan 5), assets by status, open jobs, and what finished while you were away.
+- **Asset browser:** the assets of a project, a collection, a saved search, every project or the Inbox, as a grid of tiles with filters, marks and culling keys.
+- **Inspector:** the selected asset's details, versions, region notes and links, and its actions.
+- **Review:** a round's takes in a grid, Loupe, Compare and Survey, with region notes and sign-off.
+- **Libraries:** the library resources of the workspace and your own, by kind and scope.
+- **Jobs:** queued, running and finished jobs, with filters and batches.
+- **Confirmations:** the agent calls waiting for your yes or no.
+- **Hardware:** the GPU, its memory and the engines' load, alerts and energy.
+- **Usage & spend:** metered use, costs and spending caps.
+- **Diagnostics:** the core's state, its event log and diagnostics bundles.
+- **Settings** and **Backups** (the backups themselves come with plan 6c).
 
 ## Build and test
 

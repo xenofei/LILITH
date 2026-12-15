@@ -1146,6 +1146,51 @@ async fn resolve_path_maps_sealed_candidate_inbox_and_outside() {
     fx.shutdown().await;
 }
 
+#[tokio::test] // spec: CORE-146
+async fn resolve_path_judges_a_path_s_text_before_the_disk() {
+    let fx = Fx::with(|_| {});
+    let path = |p: &str| json!({ "path": p });
+    let resolve = |p: Value| fx.ok("ref.resolve", p);
+    let sealed = asset_dir(&fx.ws, CRANE).join("v1.0.0").join("crane_b.png");
+    let sealed = sealed.to_string_lossy().into_owned();
+    assert!(lil_platform::paths::is_drive_absolute(&sealed), "{sealed}");
+    // The real file resolves as itself.
+    assert_eq!(resolve(path(&sealed)).await["kind"], "sealed");
+    let drive = &sealed[..1];
+    // Only the `\\?\` row proves that the rule runs before the disk: the disk would find that
+    // file. The `:stream` row is also refused by `lexical`'s colon answer when the rule is
+    // skipped for it, and the other rows would be `outside` after a lookup too: they pin the
+    // answer only. `by_name_judges_the_text_before_resolving_names` (`resolve.rs`) is the proof
+    // of the order.
+    for outside in [
+        // The same real file spelled with `\\?\`: the disk would find it, the text refuses it.
+        format!(r"\\?\{sealed}"),
+        // A later `X:` part, either separator.
+        format!(r"projects\{P}\assets\{CRANE}\v1.0.0\Z:\a.png"),
+        format!("projects/{P}/assets/{CRANE}/v1.0.0/Z:/a.png"),
+        // An alternate data stream of a real file inside.
+        format!("{sealed}:stream"),
+        // Drive-relative, also on the workspace's own drive.
+        "Z:a.png".to_string(),
+        format!("{drive}:projects/{P}/assets/{CRANE}/v1.0.0/crane_b.png"),
+        // Rooted with no drive, also the real file's own path without its drive.
+        format!(r"\projects\{P}\assets\{CRANE}\v1.0.0\crane_b.png"),
+        sealed[2..].to_string(),
+        // Network paths outside the workspace's folder: answered by their text, so nothing is
+        // looked up on the network (`may_hand_on`'s table shows the folders are all it reads).
+        r"\\server.invalid\share\elsewhere\x.png".to_string(),
+        "//server.invalid/share/x.png".to_string(),
+    ] {
+        let r = resolve(path(&outside)).await;
+        assert_eq!(
+            r,
+            json!({"kind": "outside", "read_only": false, "redirected_from": []}),
+            "{outside}"
+        );
+    }
+    fx.shutdown().await;
+}
+
 #[tokio::test] // spec: ARCH-125
 async fn a_redirect_never_blocks_trash_or_removal() {
     let fx = Fx::with(crane_moved);

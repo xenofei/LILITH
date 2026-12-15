@@ -1,6 +1,8 @@
 // The Qt Quick Test runner for apps/lil-ui-kit/tests (QA-068). CTest runs each tst_*.qml in its
 // own process (`-input <file>`), under QT_QPA_PLATFORM=offscreen (the qml and grabs presets).
+#include "lilshim/ContextMenuKey.h"
 #include "lilshim/DockFactory.h"
+#include "lilshim/ExportSink.h"
 #include "lilshim/Fonts.h"
 #include "lilshim/PreviewProvider.h"
 
@@ -23,7 +25,10 @@
 
 #include <QAccessible>
 #include <QAccessibleActionInterface>
+#include <QAbstractEventDispatcher>
+#include <QContextMenuEvent>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QKeyEvent>
 #include <QNetworkAccessManager>
 #include <QNetworkRequest>
@@ -34,6 +39,7 @@
 #include <QProcess>
 #include <QQuickWindow>
 #include <QThread>
+#include <QMutex>
 #include <QTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -195,6 +201,24 @@ private:
 // test of the controls checks that markup in their text loads nothing.
 static std::atomic<int> s_networkRequests{0};
 
+// The messages logged while a test captures them (TestFiles.captureMessages): QtTest can catch a
+// warning but not a `console.info`. Each message still goes on to the handler before (QtTest's).
+static QMutex s_capturedLock;
+static QStringList s_captured;
+static bool s_capturing = false;
+static QtMessageHandler s_handlerBefore = nullptr;
+
+static void captureMessage(QtMsgType type, const QMessageLogContext &context, const QString &message)
+{
+    {
+        QMutexLocker lock(&s_capturedLock);
+        if (s_capturing)
+            s_captured.append(message);
+    }
+    if (s_handlerBefore)
+        s_handlerBefore(type, context, message);
+}
+
 class CountingNam : public QNetworkAccessManager
 {
 public:
@@ -253,6 +277,9 @@ public:
 
     Q_INVOKABLE qint64 size(const QString &path) const { return QFileInfo(path).size(); }
 
+    // Copies a file (tst_clipboard's sealed fixture into its workspace); false when it didn't.
+    Q_INVOKABLE bool copy(const QString &from, const QString &to) const { return QFile::copy(from, to); }
+
     // This runner again, on the QML file at `url`, with `LIL_CLOSE_DIR` set to `dir`: its exit code,
     // once the whole process has ended.
     Q_INVOKABLE int runQml(const QUrl &url, const QString &dir) const
@@ -279,8 +306,36 @@ public:
 
     Q_INVOKABLE bool mkpath(const QString &path) const { return QDir().mkpath(path); }
 
+    // Removes a file the test wrote (tst_real_core's imported picture); true when it is gone.
+    Q_INVOKABLE bool remove(const QString &path) const { return QFile::remove(path) || !QFile::exists(path); }
+
     // How many network requests the QML engine has made so far.
     Q_INVOKABLE int networkRequests() const { return s_networkRequests; }
+
+    // Captures every message logged from now on, until stopCapture (the shell's log lines).
+    Q_INVOKABLE void captureMessages()
+    {
+        QMutexLocker lock(&s_capturedLock);
+        s_captured.clear();
+        s_capturing = true;
+        if (!m_capturing) {
+            m_capturing = true;
+            s_handlerBefore = qInstallMessageHandler(captureMessage);
+        }
+    }
+
+    Q_INVOKABLE QStringList capturedMessages() const
+    {
+        QMutexLocker lock(&s_capturedLock);
+        return s_captured;
+    }
+
+    Q_INVOKABLE void stopCapture()
+    {
+        QMutexLocker lock(&s_capturedLock);
+        s_capturing = false;
+        s_captured.clear();
+    }
 
     // A file's bytes as base64, or "" when it can't be read (the benches' preview frames).
     Q_INVOKABLE QString readBase64(const QString &path) const
@@ -289,6 +344,17 @@ public:
         if (!f.open(QIODevice::ReadOnly))
             return {};
         return QString::fromLatin1(f.readAll().toBase64());
+    }
+
+    // A file's SHA-256 as 64 lower-case hex digits, or "" when it can't be read (tst_clipboard's
+    // sealed files: Copy hands out only bytes with the recorded hash).
+    Q_INVOKABLE QString sha256(const QString &path) const
+    {
+        QFile f(path);
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        if (!f.open(QIODevice::ReadOnly) || !hash.addData(&f))
+            return {};
+        return QString::fromLatin1(hash.result().toHex());
     }
 
     // Runs `program` with `args` in this process's environment and waits for it (at most 120 s):
@@ -309,6 +375,8 @@ public:
 private:
     QTemporaryDir m_root;
     int m_dirs = 0;
+    // The message handler is installed (once; it stays, passing every message on).
+    bool m_capturing = false;
 };
 
 // BenchProbe (a context property): the benches' measures of the GUI thread, as spike 10's shim took
@@ -472,6 +540,38 @@ public:
         QCoreApplication::sendEvent(window, &event);
     }
 
+    // What Windows' Shift+F10 gives the app: Qt's key mapper doesn't make it a key press (no shortcut
+    // asks for Shift+F10), so DefWindowProc sends WM_CONTEXTMENU, which Qt hands the window as a
+    // keyboard context menu event at (0, 0) (QWindowsContext::handleContextMenuEvent, then
+    // QGuiApplicationPrivate::processContextMenuEvent).
+    Q_INVOKABLE void keyboardContextMenu(QObject *window) const
+    {
+        QContextMenuEvent event(QContextMenuEvent::Keyboard, QPoint(0, 0), QPoint(0, 0), Qt::ShiftModifier);
+        QCoreApplication::sendEvent(window, &event);
+    }
+
+    // One Windows message to `window`, as the app's native event filters see it (the event
+    // dispatcher's filters, which see a posted key message before it is dispatched and a sent
+    // WM_CONTEXTMENU in the window procedure): whether a filter took it, so that neither Qt nor
+    // DefWindowProc gets it. Nothing is dispatched. `lParam` -1 is a keyboard WM_CONTEXTMENU's.
+    // A key message comes with no result pointer, as QEventDispatcherWin32::processEvents gives
+    // it (qeventdispatcher_win.cpp: filterNativeEvent(..., &msg, 0)); a sent message with one, as
+    // QWindowsContext::filterNativeEvent gives it.
+    Q_INVOKABLE bool nativeMessage(QObject *window, int message, int wParam, int lParam) const
+    {
+        auto *w = qobject_cast<QWindow *>(window);
+        MSG msg{};
+        msg.hwnd = w ? reinterpret_cast<HWND>(w->winId()) : nullptr;
+        msg.message = UINT(message);
+        msg.wParam = WPARAM(wParam);
+        msg.lParam = LPARAM(lParam);
+        qintptr result = 0;
+        QAbstractEventDispatcher *dispatcher = QAbstractEventDispatcher::instance();
+        const bool posted = message >= WM_KEYFIRST && message <= WM_KEYLAST;
+        return dispatcher
+               && dispatcher->filterNativeEvent(QByteArrayLiteral("windows_generic_MSG"), &msg, posted ? nullptr : &result);
+    }
+
     // Posts a move, a press and a release to a hidden window of this thread. Nothing shows, and
     // the event dispatcher takes them as it takes a program's PostMessage to the app's window.
     Q_INVOKABLE bool postClickToHiddenWindow() const
@@ -510,6 +610,14 @@ private:
     }
 };
 
+// The export sink, as lil-image sets it (tst_clipboard's lazy file URL).
+QString toExport(const QString &token)
+{
+    const QByteArray utf8 = token.toUtf8();
+    const rust::String path = lil_qt::export_file(rust::Str(utf8.constData(), size_t(utf8.size())));
+    return QString::fromUtf8(path.data(), qsizetype(path.size()));
+}
+
 class Setup : public QObject
 {
     Q_OBJECT
@@ -524,7 +632,9 @@ public slots:
         QStandardPaths::setTestModeEnabled(true);
         KDDockWidgets::initFrontend(KDDockWidgets::FrontendType::QtQuick);
         lilshim::DockFactory::install();
+        lilshim::installContextMenuKey();
         lil_qt::setPreviewSink(&lilshim::putPreviewFrame, &lilshim::dropPreviewFrame);
+        lilshim::setExportSink(&toExport);
         // tst_real_core (crates/lil-qt/tests/qml_real_core.rs starts this runner as lil-image.exe,
         // beside a test channel's lil-core.exe): the Core singleton connects to that channel's core
         // as lil-image's does, before the QML engine makes it. No other test sets this.

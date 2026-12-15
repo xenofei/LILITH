@@ -591,11 +591,11 @@ TestCase {
         const shell = makeShell(dir)
         for (const id of newPanels)
             compare(shell.docks[id].content.shown, false, id + " isn't shown before the window is")
-        // Each takes the state folder when its entry asks for it and the panel declares it; plan 4a's
-        // Jobs and Settings ask, and declare none yet.
-        for (const id of ["home", "browser", "review"])
+        // Each takes the state folder when its entry asks for it and the panel declares it (Settings
+        // since it holds the Loupe's setting).
+        for (const id of ["home", "browser", "review", "jobs", "settings"])
             compare(shell.docks[id].content.stateDir, dir, id + "'s stateDir")
-        for (const id of ["jobs", "settings", "inspector", "libraries"])
+        for (const id of ["inspector", "libraries"])
             verify(!("stateDir" in shell.docks[id].content), id + " declares no stateDir")
         showShell(shell)
         // The Default layout: the Inspector is its area's front tab; the Asset browser and Review are
@@ -645,6 +645,35 @@ TestCase {
         shell.showNormal()
         tryVerify(() => shell.visibility !== Window.Minimized, 5000, "the window is restored")
         tryVerify(() => shell.docks.inspector.content.shown, 5000, "the Inspector is shown once it is")
+    }
+
+    // A panel brought to the front that still isn't shown 1 s later is one warning naming each term of
+    // the dock's on-screen test with its value, and whether its settle timer runs (here the window is
+    // minimised, so the Asset browser can't be shown).
+    function test_a_panel_not_shown_after_showPanel_is_one_warning() { // spec: APP-136
+        const shell = makeShell(TestFiles.newDir("not-shown"))
+        shell.showMinimized()
+        tryVerify(() => shell.visibility === Window.Minimized, 5000, "the window is minimised")
+        tryVerify(() => shell.layoutSettled, 5000, "the docks are laid out")
+        ignoreWarning(new RegExp("^panel_not_shown: browser isn't shown 1 s after it was brought to the front: "
+                                 + "isOpen=true item=true item\\.visible=(true|false) width=[\\d.]+ height=[\\d.]+ "
+                                 + "window=true window\\.visible=true window\\.visibility=Minimized "
+                                 + "window\\.active=(true|false) settle\\.running=false$"))
+        failOnWarning(/panel_not_shown/)   // a second one
+        shell.showPanel("browser")
+        wait(1300)   // past the check
+        compare(shell.docks.browser.shown, false, "the Asset browser isn't shown in a minimised window")
+    }
+
+    // A panel brought to the front that is shown writes nothing.
+    function test_a_panel_shown_after_showPanel_writes_nothing() { // spec: APP-136
+        failOnWarning(/panel_not_shown/)
+        const shell = makeShell(TestFiles.newDir("shown-quiet"))
+        showShell(shell)
+        compare(shell.docks.browser.shown, false, "the Asset browser, behind Home, isn't shown yet")
+        shell.showPanel("browser")
+        tryVerify(() => shell.docks.browser.shown, 5000, "the Asset browser is shown")
+        wait(1300)   // past the check
     }
 
     // A panel finds `stateDir` and `shown` already set in its Component.onCompleted, as it finds `core`;

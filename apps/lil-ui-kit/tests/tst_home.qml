@@ -309,7 +309,7 @@ TestCase {
                         > panel.projectsCard.mapToItem(null, 0, panel.projectsCard.height).y)
         wait(50)
         mouseClick(links.itemAt(0))
-        compare(opened, [["browser", "setFilter", {field: "status", value: "planned"}, true]])
+        compare(opened, [["browser", "setFilter", {field: "status", value: "planned", source: "project:sketchbook"}, true]])
         // Each bucket its status, as the core spells it.
         for (let i = 1; i < links.count; ++i)
             mouseClick(links.itemAt(i))
@@ -322,7 +322,7 @@ TestCase {
         keyClick(Qt.Key_Space)
         keyClick(Qt.Key_Return)
         keyClick(Qt.Key_Enter)
-        const inReview = ["browser", "setFilter", {field: "status", value: "in_review"}, true]
+        const inReview = ["browser", "setFilter", {field: "status", value: "in_review", source: "project:sketchbook"}, true]
         compare(opened, [inReview, inReview, inReview])
         compare(walk.report(panel), [])
         // Without a shell (a panel outside it) a link does nothing, and raises no error.
@@ -1063,14 +1063,15 @@ TestCase {
             p = p.parent
         verify(p === home, "inside Home")
         const launch = fields => shell.handleLaunchJson(JSON.stringify(Object.assign({intent: "open", focus: true, activate: true}, fields)))
-        launch({kind: "target", target: "C:\\art\\crane.png"})
+        // A refused link: what the card shows since plan 4c (a target goes to the Inspector).
+        launch({kind: "refused", message: "This link isn't one LILITH opens: a"})
         verify(card.visible, "it shows")
-        compare(card.targetText, "C:\\art\\crane.png")
+        compare(card.message, "This link isn't one LILITH opens: a")
         compare(walk.problems(card), [])
         // Scrolled away, it comes back into view.
         home.scroller.contentHeight = 5000
         home.scroller.contentY = 400
-        launch({kind: "target", target: "C:\\art\\b.png"})
+        launch({kind: "refused", message: "This link isn't one LILITH opens: b"})
         compare(home.scroller.contentY, 0)
         card.dismissButton.clicked()
         verify(!card.visible)
@@ -1085,7 +1086,7 @@ TestCase {
         shell.docks.hardware.focusPanel()
         tryVerify(() => shell.docks.hardware.panelHasFocus, 2000)
         let holder = shell.activeFocusItem
-        launch({kind: "target", target: "C:\\art\\c.png", focus: false})
+        launch({kind: "refused", message: "This link isn't one LILITH opens: c", focus: false})
         tryVerify(() => card.visible && home.visible, 5000, "the card shows with Home in front")
         verify(shell.activeFocusItem === holder, "focus: false moves no focus")
 
@@ -1109,10 +1110,10 @@ TestCase {
         launch({kind: "refused", message: "This link isn't one LILITH opens: y", focus: false})
         tryVerify(() => shell.docks.home.isOpen && card.visible, 5000, "Home opens on the refusal")
         verify(shell.activeFocusItem === holder, "focus: false moves no focus")
-        // With the focus: it goes into Home, the card's buttons the next tab stops.
-        launch({kind: "target", target: "C:\\art\\d.png", focus: true})
+        // With the focus: it goes into Home, the card's button the next tab stop.
+        launch({kind: "refused", message: "This link isn't one LILITH opens: d", focus: true})
         tryVerify(() => shell.docks.home.panelHasFocus, 5000, "the focus goes into Home")
-        verify(shell.activeFocusItem.nextItemInFocusChain(true) === card.copyButton, "and on to the card")
+        verify(shell.activeFocusItem.nextItemInFocusChain(true) === card.dismissButton, "and on to the card")
         shell.destroy()
     }
 
@@ -1120,12 +1121,12 @@ TestCase {
         const core = makeCore()
         const shell = createTemporaryObject(shellComponent, tc, {core: core})
         verify(!shell.visible, "the window hasn't shown")
-        shell.handleLaunchJson(JSON.stringify({kind: "lilref", target: "lil://x", title: "Crane", intent: "open", focus: true,
+        shell.handleLaunchJson(JSON.stringify({kind: "refused", message: "This link isn't one LILITH opens: x", focus: true,
                                                activate: false}))
         shell.visible = true
         tryVerify(() => shell.docks.home.content && shell.docks.home.content.width > 0, 5000)
         tryVerify(() => shell.openedCard.visible, 5000, "the card shows with Home")
-        compare(shell.openedCard.heading, "Crane")
+        compare(shell.openedCard.message, "This link isn't one LILITH opens: x")
         tryVerify(() => shell.docks.home.isOpen && shell.docks.home.content.onScreen, 5000)
         verify(shell.docks.home.content.Window.window === shell, "Home is docked in the window, not floated")
         shell.destroy()
@@ -1139,7 +1140,8 @@ TestCase {
         const panel = dock.content
         const s = awayScene()
         settle(core, panel, s)
-        shell.handleLaunchJson(JSON.stringify({kind: "target", target: "C:\\art\\crane.png", intent: "open", focus: false, activate: false}))
+        shell.handleLaunchJson(JSON.stringify({kind: "refused", message: "This link isn't one LILITH opens: x", focus: false,
+                                               activate: false}))
         verify(panel.awayCard.visible)
         const lines = lineTexts(panel.awayCard)
         const count = n => callsOf(core, n).length
@@ -1148,7 +1150,7 @@ TestCase {
         tryVerify(() => dock.isFloating && panel.Window.window && panel.Window.window !== shell, 5000, "Home floats in its own window")
         verify(dock.content === panel, "the same panel item")
         verify(panel.openedCard.visible)
-        compare(panel.openedCard.targetText, "C:\\art\\crane.png")
+        compare(panel.openedCard.message, "This link isn't one LILITH opens: x")
         compare(lineTexts(panel.awayCard), lines)
         compare(panel.projectsCard.rows.count, 2)
         tryVerify(() => panel.onScreen, 5000, "it is on screen in its own window")
@@ -1156,7 +1158,7 @@ TestCase {
         tryVerify(() => panel.Window.window === shell, 5000, "Home docks back")
         verify(dock.content === panel, "still the same panel item")
         compare(lineTexts(panel.awayCard), lines)
-        compare(panel.openedCard.targetText, "C:\\art\\crane.png")
+        compare(panel.openedCard.message, "This link isn't one LILITH opens: x")
         compare(panel.lastSeen, seen, "the card's time hasn't moved")
         compare([count("projects.list"), count("assets.query"), count("project.status")], reads, "nothing is read again")
         shell.destroy()
@@ -1524,7 +1526,7 @@ TestCase {
         settle(core, panel, awayScene())
         host.requestActivate()
         tryVerify(() => host.active, 3000)
-        panel.openedCard.show({target: "C:\\art\\x.png", intent: "open"})
+        panel.openedCard.showRefused("This link isn't one LILITH opens: x")
         wait(100)
         panel.awayCard.dismissButton.forceActiveFocus()
         keyClick(Qt.Key_Space)
@@ -1539,7 +1541,8 @@ TestCase {
     function test_a_focus_launch_while_the_default_layout_waits_gets_the_focus() { // spec: P4a-R21
         const core = makeCore()
         const shell = createTemporaryObject(shellComponent, tc, {core: core})
-        shell.handleLaunchJson(JSON.stringify({kind: "target", target: "C:\\art\\x.png", intent: "open", focus: true, activate: false}))
+        shell.handleLaunchJson(JSON.stringify({kind: "refused", message: "This link isn't one LILITH opens: x", focus: true,
+                                               activate: false}))
         shell.visible = true
         tryVerify(() => shell.docks.home.content && shell.docks.home.content.onScreen, 5000)
         shell.requestActivate()
@@ -1823,14 +1826,17 @@ TestCase {
         jobs.focusPanel()
         tryVerify(() => jobs.panelHasFocus, 2000, "the keyboard is in Jobs")
         const holder = shell.activeFocusItem
-        // An agent's open request, and a launch with --no-activate.
+        // An agent's open request (the Inspector's note), and a refused launch with --no-activate
+        // (Home's card).
         core.emit("open_requests:image", "event", {target: "C:\\art\\c.png", intent: "open", focus: false})
-        shell.handleLaunchJson(JSON.stringify({kind: "target", target: "C:\\art\\d.png", intent: "open", focus: false, activate: false}))
+        shell.handleLaunchJson(JSON.stringify({kind: "refused", message: "This link isn't one LILITH opens: d", focus: false,
+                                               activate: false}))
         wait(300)
         verify(jobs.content.visible, "Jobs stays in front")
         verify(!home.visible, "Home stays behind it")
         verify(jobs.panelHasFocus && shell.activeFocusItem === holder, "the keys still go to Jobs")
-        compare(card.targetText, "C:\\art\\d.png", "the card is filled")
+        compare(shell.docks.inspector.content.opened.target, "C:\\art\\c.png", "the note is filled")
+        compare(card.message, "This link isn't one LILITH opens: d", "the card is filled")
         // The person brings it up.
         shell.showPanel("home")
         tryVerify(() => home.visible && card.visible, 5000, "and it is there")
@@ -1854,7 +1860,8 @@ TestCase {
         activate(shell)
         // A floating dock's raise activates its window; this platform says so when it is asked.
         failOnWarning(/does not support raise/)
-        shell.handleLaunchJson(JSON.stringify({kind: "target", target: "C:\\art\\d.png", intent: "open", focus: false, activate: false}))
+        shell.handleLaunchJson(JSON.stringify({kind: "refused", message: "This link isn't one LILITH opens: d", focus: false,
+                                               activate: false}))
         wait(200)
         verify(shell.active, "the main window keeps the front")
         verify(shell.openedCard.visible)
@@ -2050,7 +2057,7 @@ TestCase {
         const core = makeCore()
         const panel = makeHome(core, dir)
         settle(core, panel, awayScene({jobs: awayScene().jobs.concat([Shapes.job("j_0000000000000099", "running")])}))
-        panel.openedCard.show({target: "C:\\art\\crane.png", intent: "open"})
+        panel.openedCard.showRefused("This link isn't one LILITH opens: x")
         verify(panel.awayCard.visible && panel.openedCard.visible)
         compare(walk.problems(panel), [])
         // And with no workspace.

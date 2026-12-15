@@ -23,7 +23,8 @@ public:
     // lilshim::isModuleLoaded: whether `dll` is loaded in this process.
     Q_INVOKABLE bool isModuleLoaded(const QString &dll) const;
 
-    // lilshim::showInExplorer: false when it couldn't.
+    // lilshim::showInExplorer: an existing .zip or .json file selected in Explorer; false when it
+    // couldn't.
     Q_INVOKABLE bool showInExplorer(const QString &path) const;
 
     // lilshim::explorerSelectArgument: what showInExplorer would run, for a test that opens no
@@ -50,6 +51,10 @@ public:
     // lilshim::startStallWatchdog and what it has logged: {stalls, stacks} (the bench test).
     Q_INVOKABLE void startStallWatchdog() const;
     Q_INVOKABLE QVariantMap stallCounts() const;
+
+    // lilshim::qmlTimerBeat: the shell's 1 s QML Timer beat, from `window` (its Window), which
+    // the app's C++ heartbeat compares against (Task 38, part 5; log-only).
+    Q_INVOKABLE void qmlTimerBeat(QObject *window) const;
 
     // What the application font resolves to at `weight` (QFont::Weight: 400 regular, 700
     // bold), through QFontInfo, and the style name of the face file behind it (QRawFont):

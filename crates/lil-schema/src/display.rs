@@ -107,10 +107,10 @@ pub fn media_kind_of(name: &str) -> MediaKind {
         .map_or(MediaKind::Other, |(kind, _)| *kind)
 }
 
-/// The extensions the `image@1` renderer decodes (PNG, JPEG, WebP).
+/// The extensions the `image@2` renderer decodes (PNG, JPEG, WebP).
 const RENDERED: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 
-/// Whether a renderer draws this file itself: an `Image` whose extension `image@1` decodes
+/// Whether a renderer draws this file itself: an `Image` whose extension `image@2` decodes
 /// (`png`, `jpg`, `jpeg`, `webp`, compared without regard to case). Other raster formats
 /// (`psd`, `tif`, `exr`, …) are `Image` for icons and facets but aren't rendered, so
 /// [`display_file`] shows their take's `preview` instead. Task 12 pins this against the
@@ -195,7 +195,7 @@ pub fn display_file(m: &Manifest) -> Option<DisplayFile> {
     let newest = view
         .candidate_runs
         .iter()
-        .filter(|r| r.status.as_deref() == Some("open") && r.trashed_utc.is_none())
+        .filter(|r| r.is_open())
         .filter(|r| !takes_of(r).is_empty())
         .fold(None::<&CandidateRun>, |best, r| match best {
             Some(b) if b.created > r.created => Some(b),

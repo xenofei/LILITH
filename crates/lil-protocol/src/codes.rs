@@ -325,6 +325,10 @@ pub const REPAIR_NOT_NEEDED: CodeSpec = spec("repair.not_needed", C::UserFixable
 pub const REPAIR_NOT_NEEDED_MESSAGE: &str = "This asset doesn't need that repair.";
 /// An inbox entry (`import_id`) the inbox doesn't hold (CORE-179).
 pub const INBOX_UNKNOWN: CodeSpec = spec("inbox.unknown", C::UserFixable, R::AfterResolve, false);
+/// A region note `id` the asset's manifest doesn't hold (CORE-180); `data: {id}`.
+pub const NOTE_UNKNOWN: CodeSpec = spec("note.unknown", C::UserFixable, R::AfterResolve, false);
+/// An asset already holds 500 counted region notes (CORE-180, OD-20); `data: {limit: 500}`.
+pub const NOTE_LIMIT: CodeSpec = spec("note.limit", C::UserFixable, R::AfterResolve, false);
 
 /// Every code, in table order.
 pub const ALL: &[&CodeSpec] = &[
@@ -402,6 +406,8 @@ pub const ALL: &[&CodeSpec] = &[
     &COLLECTION_NAME_TAKEN,
     &REPAIR_NOT_NEEDED,
     &INBOX_UNKNOWN,
+    &NOTE_UNKNOWN,
+    &NOTE_LIMIT,
 ];
 
 #[cfg(test)]
@@ -616,6 +622,8 @@ mod tests {
         ),
         ("repair.not_needed", C::UserFixable, R::Never, false),
         ("inbox.unknown", C::UserFixable, R::AfterResolve, false),
+        ("note.unknown", C::UserFixable, R::AfterResolve, false),
+        ("note.limit", C::UserFixable, R::AfterResolve, false),
     ];
 
     /// `^[a-z_]+(\.[a-z_]+)+$`
@@ -629,7 +637,7 @@ mod tests {
 
     #[test] // spec: QA-003, QA-004, QA-005
     fn code_specs_follow_the_table() {
-        assert_eq!(TABLE.len(), 74);
+        assert_eq!(TABLE.len(), 76);
         assert_eq!(ALL.len(), TABLE.len());
         for (spec, (code, category, retry, provisional)) in ALL.iter().zip(TABLE) {
             assert_eq!(spec.code, *code);
@@ -722,6 +730,29 @@ mod tests {
             ASSET_IN_USE_MESSAGE,
             "This asset is in use by a job, a sign-off or an open document. Try again when that is done."
         );
+    }
+
+    /// Plan 4c's two region-note codes (Appendix D): `user_fixable`, `after_resolve`, not
+    /// provisional, at the end of the table in Appendix D's order.
+    #[test] // spec: CORE-180, QA-003
+    fn the_two_note_codes_are_in_the_table() {
+        let want = [
+            ("note.unknown", C::UserFixable, R::AfterResolve),
+            ("note.limit", C::UserFixable, R::AfterResolve),
+        ];
+        for (spec, (code, category, retry)) in [&NOTE_UNKNOWN, &NOTE_LIMIT].iter().zip(want) {
+            assert_eq!(
+                (spec.code, spec.category, spec.retry),
+                (code, category, retry)
+            );
+            assert!(!spec.provisional, "{code}");
+            assert!(ALL.contains(spec), "{code} is in ALL");
+            assert!(
+                TABLE.contains(&(code, category, retry, false)),
+                "{code} is in the table"
+            );
+        }
+        assert_eq!(&ALL[ALL.len() - 2..], &[&NOTE_UNKNOWN, &NOTE_LIMIT]);
     }
 
     /// Plan 4b's `repair.not_needed` (Appendix D; Task 8): `user_fixable`, `never`, with its

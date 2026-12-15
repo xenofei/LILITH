@@ -21,7 +21,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use lil_core::confirm::{
     AgentConfirm, Confirm, ListState, McpConfirmation, NoNotificationPath, UiPresence,
 };
-use lil_core::events::EventBus;
+use lil_core::events::{EventBus, SnapshotProvider};
 use lil_core::identity::TrustedDirs;
 use lil_core::index::Scope as IndexScope;
 use lil_core::session::Session;
@@ -31,7 +31,8 @@ use lil_core::store::{
     Writer, WsPath,
 };
 use lil_core::tools::{
-    AssetServices, AssetUse, Dispatcher, InUse, PipelineHooks, TestGates, core_registry,
+    AssetServices, AssetSnapshots, AssetUse, Dispatcher, InUse, PipelineHooks, TestGates,
+    core_registry,
 };
 use lil_core::workspace::{OpenWorkspace, WorkspaceHub, WorkspaceRef};
 use lil_core::{CoreConfig, Lifecycle, start_in_thread};
@@ -1359,6 +1360,65 @@ async fn rejected_runs_go_to_trash_90_days_after_signoff_unless_pinned() {
     let none = store.maintenance(ws.after_days(1)).await.unwrap();
     assert!(none.runs_trashed.is_empty(), "{none:?}");
     assert!(ws.exists(&format!("{ASSET}/candidates/r_20270110_0802/x.png")));
+}
+
+/// Audit L-4: a rejected, due run whose `trashed_utc` isn't a string (null, a number) reads as
+/// not trashed, so the maintenance trashes it: it then gets the string stamp, and a second pass
+/// changes nothing.
+#[tokio::test(start_paused = true)] // spec: CORE-032, CORE-180
+async fn a_rejected_run_with_a_non_string_trashed_utc_gets_the_stamp_once() {
+    let ws = workspace();
+    let store = ws.store();
+    let run = |id: &str, status: &str, extra: Value| {
+        let mut run = json!({
+            "run_id": id,
+            "path": format!("candidates/{id}/"),
+            "status": status,
+            "created": "2027-01-10T08:00:00Z",
+            "target_version": "1.0.0",
+            "files": [{"path": format!("candidates/{id}/x.png"), "role": "candidate"}],
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            run[k] = v.clone();
+        }
+        run
+    };
+    let manifest = json!({
+        "schema_version": 1,
+        "asset_id": "crane",
+        "project": "sketchbook",
+        "approved_version": "1.0.0",
+        "candidate_runs": [
+            run("r_20270110_0800", "selected", json!({
+                "selected": ["x.png"],
+                "signed_off": {"by": "user", "date": "2027-01-15", "version": "1.0.0"},
+            })),
+            run("r_20270110_0801", "rejected", json!({"trashed_utc": null})),
+            run("r_20270110_0802", "rejected", json!({"trashed_utc": 7})),
+        ],
+    });
+    let text = serde_json::to_string_pretty(&manifest).unwrap() + "\n";
+    write_file(&ws.file(MANIFEST), text.as_bytes());
+    for id in ["r_20270110_0801", "r_20270110_0802"] {
+        write_file(
+            &ws.file(&format!("{ASSET}/candidates/{id}/x.png")),
+            id.as_bytes(),
+        );
+    }
+
+    let first = store.maintenance(ws.after_days(91)).await.unwrap();
+    assert_eq!(first.runs_trashed.len(), 2, "{first:?}");
+    let after = ws.manifest();
+    for i in [1, 2] {
+        assert_eq!(
+            after["candidate_runs"][i]["trashed_utc"],
+            json!("2027-04-16T08:00:00Z"),
+            "{after}"
+        );
+    }
+    let second = store.maintenance(ws.after_days(1)).await.unwrap();
+    assert!(second.runs_trashed.is_empty(), "{second:?}");
+    assert_eq!(ws.manifest(), after, "a second pass changes nothing");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2910,6 +2970,191 @@ async fn refs_and_dependents_see_asset_trashed() {
     fx.shutdown().await;
 }
 
+/// Task 13's audit M2: a read of an asset in the trash, `asset.get` and the `asset:` topic's
+/// snapshot alike, answers `asset.trashed` with the entry's id, as the resolver does; restored,
+/// both answer the asset again; a name never used is `asset.unknown` as before.
+#[tokio::test] // spec: CORE-157, ARCH-125, ARCH-044
+async fn a_read_of_a_trashed_asset_answers_asset_trashed() {
+    let (fx, _fake) = AssetFx::faked(|ws| {
+        write_file(
+            &ws_file(ws, "registry/redirects.yaml"),
+            format!(
+                "redirects:
+  - from: {P4}/chr_old_crane
+    to: {P4}/{CRANE}
+    moved_utc: 2026-11-01T10:00:00Z
+    by: cli
+"
+            )
+            .as_bytes(),
+        );
+    })
+    .await;
+    let snapshots = AssetSnapshots::new(&fx.hub);
+    let topic = |asset: &str| format!("asset:lil://{}/{P4}/{asset}", fx.ws_id());
+    let never = fx.err("asset.get", trash_args("chr_never_named")).await;
+    let never_snapshot = snapshots.snapshot(&topic("chr_never_named")).await;
+    // A read doesn't follow a redirect: the old name is unknown while its target lives.
+    let old = fx.err("asset.get", trash_args("chr_old_crane")).await;
+    assert_eq!(old.code, "asset.unknown", "{old:?}");
+
+    let entry_id = fx.trash_ok(CRANE).await;
+    let e = fx.err("asset.get", trash_args(CRANE)).await;
+    assert_eq!(e.code, "asset.trashed", "{e:?}");
+    assert_eq!(e.data.as_ref().unwrap()["entry_id"], entry_id.as_str());
+    let snapshot = snapshots.snapshot(&topic(CRANE)).await;
+    assert_eq!(snapshot["error"]["code"], "asset.trashed", "{snapshot}");
+    assert_eq!(
+        snapshot["error"]["data"]["entry_id"],
+        entry_id.as_str(),
+        "{snapshot}"
+    );
+    // The old name now ends in the trash, as the resolver answers for it.
+    let old = fx.err("asset.get", trash_args("chr_old_crane")).await;
+    assert_eq!(old.code, "asset.trashed", "{old:?}");
+    assert_eq!(old.data.as_ref().unwrap()["entry_id"], entry_id.as_str());
+
+    fx.ok("trash.restore", json!({ "entry_id": entry_id }))
+        .await;
+    let detail = fx.ok("asset.get", trash_args(CRANE)).await;
+    assert_eq!(detail["asset_id"], CRANE, "{detail}");
+    let snapshot = snapshots.snapshot(&topic(CRANE)).await;
+    assert_eq!(snapshot["asset_id"], CRANE, "{snapshot}");
+
+    // A name never used: `asset.unknown`, the same answer before and after.
+    assert_eq!(never.code, "asset.unknown", "{never:?}");
+    let again = fx.err("asset.get", trash_args("chr_never_named")).await;
+    assert_eq!(
+        (&again.code, &again.message, &again.data),
+        (&never.code, &never.message, &never.data)
+    );
+    assert_eq!(
+        never_snapshot["error"]["code"], "asset.unknown",
+        "{never_snapshot}"
+    );
+    assert_eq!(
+        snapshots.snapshot(&topic("chr_never_named")).await,
+        never_snapshot
+    );
+    fx.shutdown().await;
+}
+
+/// Audit L-1: a read of a name that isn't a valid asset name answers `asset.unknown`, as
+/// before the trashed answer: a trashed sub-folder's path, an upper-case asset id and an
+/// upper-case project, from `asset.get` and from the `asset:` snapshot alike (a sub-folder's
+/// path is no `asset:` topic: its snapshot is `params.invalid`, as it was).
+#[tokio::test] // spec: CORE-157, ARCH-125
+async fn a_read_of_a_name_that_isnt_an_asset_name_answers_asset_unknown() {
+    let (fx, _fake) = AssetFx::faked(|_| {}).await;
+    let open = fx.open().await;
+    let prompts = WsPath::parse(&format!("projects/{P4}/assets/{LAMP}/prompts")).unwrap();
+    open.store.trash(&prompts, "test").await.unwrap();
+    fx.trash_ok(CRANE).await;
+    let snapshots = AssetSnapshots::new(&fx.hub);
+    let upper_crane = CRANE.to_uppercase();
+    let upper_project = P4.to_uppercase();
+    let sub_folder = format!("{LAMP}/prompts");
+    for (project, asset) in [
+        (P4, sub_folder.as_str()),
+        (P4, upper_crane.as_str()),
+        (upper_project.as_str(), CRANE),
+    ] {
+        let e = fx
+            .err("asset.get", json!({"project": project, "asset_id": asset}))
+            .await;
+        assert_eq!(e.code, "asset.unknown", "{project}/{asset}: {e:?}");
+        let topic = format!("asset:lil://{}/{project}/{asset}", fx.ws_id());
+        let snapshot = snapshots.snapshot(&topic).await;
+        // A sub-folder's path isn't an `asset:` topic at all: `params.invalid`, as before.
+        let want = if asset.contains('/') {
+            "params.invalid"
+        } else {
+            "asset.unknown"
+        };
+        assert_eq!(snapshot["error"]["code"], want, "{topic}: {snapshot}");
+    }
+    fx.shutdown().await;
+}
+
+/// Audit L-2: an old name whose redirect leads to a target that is missing (no folder, not in
+/// the trash) answers `ref.redirect_broken` with `data.chain` from `asset.get`, the `asset:`
+/// snapshot and `asset.get_version` alike.
+#[tokio::test] // spec: CORE-157, ARCH-125, CORE-177
+async fn a_read_of_a_name_whose_redirect_leads_nowhere_answers_redirect_broken() {
+    let (fx, _fake) = AssetFx::faked(|ws| {
+        write_file(
+            &ws_file(ws, "registry/redirects.yaml"),
+            format!(
+                "redirects:
+  - from: {P4}/chr_old_kite
+    to: {P4}/chr_never_there
+    moved_utc: 2026-11-01T10:00:00Z
+    by: cli
+"
+            )
+            .as_bytes(),
+        );
+    })
+    .await;
+    let chain = json!([
+        format!("{P4}/chr_old_kite"),
+        format!("{P4}/chr_never_there")
+    ]);
+    let e = fx.err("asset.get", trash_args("chr_old_kite")).await;
+    assert_eq!(e.code, "ref.redirect_broken", "{e:?}");
+    assert_eq!(e.data.as_ref().unwrap()["chain"], chain, "{e:?}");
+    let snapshots = AssetSnapshots::new(&fx.hub);
+    let snapshot = snapshots
+        .snapshot(&format!("asset:lil://{}/{P4}/chr_old_kite", fx.ws_id()))
+        .await;
+    assert_eq!(
+        snapshot["error"]["code"], "ref.redirect_broken",
+        "{snapshot}"
+    );
+    assert_eq!(snapshot["error"]["data"]["chain"], chain, "{snapshot}");
+    let e = fx
+        .err(
+            "asset.get_version",
+            json!({"project": P4, "asset_id": "chr_old_kite", "version": "1.0.0"}),
+        )
+        .await;
+    assert_eq!(e.code, "ref.redirect_broken", "{e:?}");
+    assert_eq!(e.data.as_ref().unwrap()["chain"], chain, "{e:?}");
+    fx.shutdown().await;
+}
+
+/// `asset.get_version` of an asset not found answers as `asset.get` does (item 1's lookup):
+/// `asset.trashed` with the trash entry's id for an asset in the trash, the version again once
+/// it is restored, and `asset.unknown` for a name never used.
+#[tokio::test] // spec: CORE-157, CORE-177
+async fn a_version_read_of_a_trashed_asset_answers_asset_trashed() {
+    let (fx, _fake) = AssetFx::faked(|_| {}).await;
+    let version_args = |asset: &str| json!({"project": P4, "asset_id": asset, "version": "1.0.0"});
+    let before = fx.ok("asset.get_version", version_args(CRANE)).await;
+    assert_eq!(before["version"], "1.0.0", "{before}");
+
+    let entry_id = fx.trash_ok(CRANE).await;
+    let e = fx.err("asset.get_version", version_args(CRANE)).await;
+    assert_eq!(e.code, "asset.trashed", "{e:?}");
+    assert_eq!(
+        e.data.as_ref().unwrap()["entry_id"],
+        entry_id.as_str(),
+        "{e:?}"
+    );
+
+    fx.ok("trash.restore", json!({ "entry_id": entry_id }))
+        .await;
+    let after = fx.ok("asset.get_version", version_args(CRANE)).await;
+    assert_eq!(after, before);
+
+    let never = fx
+        .err("asset.get_version", version_args("chr_never_named"))
+        .await;
+    assert_eq!(never.code, "asset.unknown", "{never:?}");
+    assert_eq!(never.data, None, "{never:?}");
+    fx.shutdown().await;
+}
+
 /// Final review B (M1): a plain `trash.restore` of a whole asset (no `to`, or `to` its own id)
 /// publishes `untrashed` where `asset.trash` published `trashed`: on the asset's topic and on
 /// `project:<p>`.
@@ -2961,6 +3206,205 @@ async fn a_plain_restore_of_a_whole_asset_publishes_untrashed() {
             "{to:?}"
         );
     }
+    fx.shutdown().await;
+}
+
+/// Task 13's review m1: `moved {from, to}` is published on the old name's topic as well as on
+/// the new name's, once each, for an accepted rename and for a restore under another name; the
+/// `workspace` topic's events are as before: one `asset_changed` for the new name.
+#[tokio::test] // spec: CORE-154, CORE-037, ARCH-032
+async fn a_move_is_told_on_the_old_names_topic_too() {
+    for how in ["accept_move", "restore_to"] {
+        let (fx, _fake) = AssetFx::faked(|_| {}).await;
+        let entry_id = if how == "accept_move" {
+            outside_move(&asset_path(&fx.ws, CRANE), &asset_path(&fx.ws, ORIGAMI));
+            fx.reconcile().await;
+            None
+        } else {
+            Some(fx.trash_ok(CRANE).await)
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        fx.events.attach(9, tx);
+        let old = format!("asset:lil://{}/{P4}/{CRANE}", fx.ws_id());
+        let new = format!("asset:lil://{}/{P4}/{ORIGAMI}", fx.ws_id());
+        let workspace = "workspace".to_string();
+        fx.events
+            .subscribe(
+                9,
+                &[old.clone(), new.clone(), workspace.clone()],
+                &Default::default(),
+            )
+            .await;
+        match entry_id {
+            None => {
+                fx.ok("asset.accept_move", trash_args(ORIGAMI)).await;
+            }
+            Some(entry_id) => {
+                fx.ok(
+                    "trash.restore",
+                    json!({"entry_id": entry_id, "to": ORIGAMI}),
+                )
+                .await;
+            }
+        }
+        // A fence after the call: every event it published comes before it.
+        fx.events.publish("workspace", json!({"kind": "fence"}));
+        let mut seen: Vec<(String, Value)> = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while !seen.iter().any(|(_, d)| d["kind"] == "fence") {
+            assert!(tokio::time::Instant::now() < deadline, "{how}: {seen:#?}");
+            while let Ok(line) = rx.try_recv() {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                let topic = v["params"]["topic"].as_str().unwrap().to_string();
+                seen.push((topic, v["params"]["data"].clone()));
+            }
+            tokio::task::yield_now().await;
+        }
+        let moved = json!({"kind": "moved", "from": format!("{P4}/{CRANE}"),
+                           "to": format!("{P4}/{ORIGAMI}")});
+        let on = |t: &str| -> Vec<Value> {
+            seen.iter()
+                .filter(|(topic, d)| topic == t && d["kind"] != "fence")
+                .map(|(_, d)| d.clone())
+                .collect()
+        };
+        assert_eq!(on(&old), std::slice::from_ref(&moved), "{how}: {seen:#?}");
+        assert_eq!(on(&new), std::slice::from_ref(&moved), "{how}: {seen:#?}");
+        assert_eq!(
+            on(&workspace),
+            [
+                json!({"kind": "asset_changed", "project": P4, "asset_id": ORIGAMI,
+                    "change": "moved"})
+            ],
+            "{how}: {seen:#?}"
+        );
+        // The old name's topic first (Appendix J): one connection follows both, so its
+        // events arrive in the order they were published.
+        let at = |t: &str| seen.iter().position(|(topic, d)| topic == t && *d == moved);
+        assert!(
+            at(&old) < at(&new),
+            "{how}: the old name's copy comes first: {seen:#?}"
+        );
+        fx.shutdown().await;
+    }
+}
+
+/// Review I1: a restore under another name while another asset answers to the old name tells
+/// the old name's topic nothing: the live asset there didn't move. The new name's topic and
+/// `workspace` hear of the move as when the old name is free.
+#[tokio::test] // spec: ARCH-032, CORE-037
+async fn a_restore_under_another_name_tells_a_live_old_name_nothing() {
+    let (fx, _fake) = AssetFx::faked(|_| {}).await;
+    let entry_id = fx.trash_ok(CRANE).await;
+    let source = fx.env.root().join("sources").join("new_crane.png");
+    write_file(&source, b"a new crane");
+    fx.ok(
+        "asset.import",
+        json!({"project": P4, "asset_id": CRANE, "type": "image",
+               "files": [source.to_string_lossy()], "mode": "copy"}),
+    )
+    .await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    fx.events.attach(9, tx);
+    let old = format!("asset:lil://{}/{P4}/{CRANE}", fx.ws_id());
+    let new = format!("asset:lil://{}/{P4}/{ORIGAMI}", fx.ws_id());
+    let workspace = "workspace".to_string();
+    fx.events
+        .subscribe(
+            9,
+            &[old.clone(), new.clone(), workspace.clone()],
+            &Default::default(),
+        )
+        .await;
+    fx.ok(
+        "trash.restore",
+        json!({"entry_id": entry_id, "to": ORIGAMI}),
+    )
+    .await;
+    // A fence after the call: every event it published comes before it.
+    fx.events.publish("workspace", json!({"kind": "fence"}));
+    let mut seen: Vec<(String, Value)> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !seen.iter().any(|(_, d)| d["kind"] == "fence") {
+        assert!(tokio::time::Instant::now() < deadline, "{seen:#?}");
+        while let Ok(line) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            let topic = v["params"]["topic"].as_str().unwrap().to_string();
+            seen.push((topic, v["params"]["data"].clone()));
+        }
+        tokio::task::yield_now().await;
+    }
+    let on = |t: &str| -> Vec<Value> {
+        seen.iter()
+            .filter(|(topic, d)| topic == t && d["kind"] != "fence")
+            .map(|(_, d)| d.clone())
+            .collect()
+    };
+    assert!(
+        !on(&old).iter().any(|d| d["kind"] == "moved"),
+        "the live old name was told it moved: {seen:#?}"
+    );
+    let moved = json!({"kind": "moved", "from": format!("{P4}/{CRANE}"),
+                       "to": format!("{P4}/{ORIGAMI}")});
+    assert_eq!(on(&new), std::slice::from_ref(&moved), "{seen:#?}");
+    assert_eq!(
+        on(&workspace),
+        [
+            json!({"kind": "asset_changed", "project": P4, "asset_id": ORIGAMI,
+                "change": "moved"})
+        ],
+        "{seen:#?}"
+    );
+    let live = fx.ok("asset.get", trash_args(CRANE)).await;
+    assert_eq!(live["asset_id"], CRANE, "{live}");
+    fx.shutdown().await;
+}
+
+/// Audit M-2: the same with a copy of the asset itself (same creation UUID) put back at the
+/// old place after the trash: a live asset answers to the old name, so its topic is told
+/// nothing; the new name's topic gets its `moved`.
+#[tokio::test] // spec: ARCH-032, CORE-037
+async fn a_restore_beside_a_same_uuid_copy_tells_the_old_name_nothing() {
+    let (fx, _fake) = AssetFx::faked(|_| {}).await;
+    let aside = fx.env.root().join("aside").join(CRANE);
+    explorer_copy(&asset_path(&fx.ws, CRANE), &aside);
+    let entry_id = fx.trash_ok(CRANE).await;
+    explorer_copy(&aside, &asset_path(&fx.ws, CRANE));
+    fx.reconcile().await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    fx.events.attach(9, tx);
+    let old = format!("asset:lil://{}/{P4}/{CRANE}", fx.ws_id());
+    let new = format!("asset:lil://{}/{P4}/{ORIGAMI}", fx.ws_id());
+    fx.events
+        .subscribe(9, &[old.clone(), new.clone()], &Default::default())
+        .await;
+    fx.ok(
+        "trash.restore",
+        json!({"entry_id": entry_id, "to": ORIGAMI}),
+    )
+    .await;
+    fx.events.publish(&new, json!({"kind": "fence"}));
+    let mut seen: Vec<(String, Value)> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !seen.iter().any(|(_, d)| d["kind"] == "fence") {
+        assert!(tokio::time::Instant::now() < deadline, "{seen:#?}");
+        while let Ok(line) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            let topic = v["params"]["topic"].as_str().unwrap().to_string();
+            seen.push((topic, v["params"]["data"].clone()));
+        }
+        tokio::task::yield_now().await;
+    }
+    let on = |t: &str| -> Vec<Value> {
+        seen.iter()
+            .filter(|(topic, d)| topic == t && d["kind"] != "fence")
+            .map(|(_, d)| d.clone())
+            .collect()
+    };
+    assert_eq!(on(&old), Vec::<Value>::new(), "{seen:#?}");
+    let moved = json!({"kind": "moved", "from": format!("{P4}/{CRANE}"),
+                       "to": format!("{P4}/{ORIGAMI}")});
+    assert_eq!(on(&new), std::slice::from_ref(&moved), "{seen:#?}");
     fx.shutdown().await;
 }
 
@@ -4908,5 +5352,56 @@ async fn redirects_carry_the_actor() {
             entry(ORIGAMI, "chr_crane_two", "assistant", "tether"),
         ]
     );
+    fx.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plan 4c, Task 5: a list a save replaced (CORE-155, Appendix J).
+// ---------------------------------------------------------------------------------------------
+
+/// Appendix J: a list a `collection.save` replaced swaps back by its id, so `to` doesn't apply to
+/// it (`params.invalid`), as for a deleted entry; nothing changes, and the plain restore swaps.
+#[tokio::test] // spec: CORE-155, CORE-037
+async fn to_is_refused_for_a_replaced_list() {
+    let (fx, _fake) = AssetFx::faked(|_| {}).await;
+    let (crane, lamp) = (format!("{P4}/{CRANE}"), format!("{P4}/{LAMP}"));
+    let saved = fx
+        .ok("collection.save", json!({"name": "Picks", "refs": [crane]}))
+        .await;
+    let id = saved["collection"]["id"].as_str().unwrap().to_string();
+    let replaced = fx
+        .ok("collection.save", json!({"id": id, "refs": [lamp]}))
+        .await;
+    let entry_id = replaced["replaced_entry_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no replaced_entry_id: {replaced}"))
+        .to_string();
+    let file = std::fs::read_to_string(ws_file(&fx.ws, "registry/collections.yaml")).unwrap();
+    let e = fx
+        .err(
+            "trash.restore",
+            json!({"entry_id": entry_id, "to": "other"}),
+        )
+        .await;
+    assert_eq!(e.code, "params.invalid", "{e:?}");
+    assert_eq!(
+        std::fs::read_to_string(ws_file(&fx.ws, "registry/collections.yaml")).unwrap(),
+        file,
+        "nothing changed"
+    );
+    let entries = fx.trash_entries().await;
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["reason"], "collection.save", "{entries:?}");
+    let restored = fx.ok("trash.restore", json!({"entry_id": entry_id})).await;
+    assert_eq!(restored["path"], "registry/collections.yaml", "{restored}");
+    let list = fx.ok("collections.list", json!({})).await;
+    let entry = list["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id.as_str())
+        .cloned()
+        .unwrap_or_else(|| panic!("{id} is not listed: {list}"));
+    assert_eq!(entry["refs"][0]["ref"], crane.as_str(), "{entry}");
     fx.shutdown().await;
 }

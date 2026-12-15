@@ -1,5 +1,7 @@
-// grab_open_card: the shell with the Opened card (P4a-R21), offscreen, for the reviewer: a
-// `.lilref` target (<grab dir>/shell-opened.png) and a refused link (shell-opened-refused.png).
+// grab_open_card: the shell on an open request (P4a-R21), offscreen, for the reviewer: a `.lilref`
+// target, which since plan 4c (Task 20) is resolved and shown in the Inspector's note (here while
+// it waits for the core's answer: <grab dir>/shell-opened.png), and a refused link in Home's
+// Opened card (shell-opened-refused.png). grab_open_note has the note's outcomes.
 import QtQuick
 import QtTest
 import Lilith.UiKit
@@ -39,7 +41,10 @@ TestCase {
         tryVerify(() => shell.docks.home.content && shell.docks.home.content.width > 0, 5000)
         shell.handleLaunchJson(JSON.stringify(Object.assign({intent: "open", focus: true, activate: true},
                                                             fields)))
-        tryVerify(() => shell.openedCard.visible, 2000)
+        if (fields.kind === "refused")
+            tryVerify(() => shell.openedCard.visible, 2000)
+        else
+            tryVerify(() => shell.docks.inspector.content.opened !== null, 2000)
         wait(300)
         const img = grabImage(shell.contentItem)
         compare(img.width, Math.round(shell.width * shell.devicePixelRatio))

@@ -2,12 +2,13 @@
 //! CORE-027, CORE-033, CORE-047, ARCH-079).
 //!
 //! - `AssetSummary` is `{ref, project, asset_id, type, status, version, approved_version,
-//!   updated, needs_repair, tags, rating, label, runs_waiting, external, working_doc, display,
-//!   last_change, repair}`; `updated` is the RFC 3339 UTC last write of the manifest as last
-//!   indexed. `ref` names the approved version (`lil://<ws>/<project>/<asset_id>@<version>`),
+//!   updated, needs_repair, tags, rating, label, runs_waiting, open_notes, external, working_doc,
+//!   display, last_change, repair}`; `updated` is the RFC 3339 UTC last write of the manifest as
+//!   last indexed. `ref` names the approved version (`lil://<ws>/<project>/<asset_id>@<version>`),
 //!   or the asset without a version when none is approved. The marks and tile fields come from
 //!   the index (Appendix H "`assets.query`"; APP-147, P4b-R30): `runs_waiting` counts the open
-//!   runs, `display` is `{path, sha256, media_kind}` with a workspace-relative `path`,
+//!   runs, `open_notes` the counted open region notes (CORE-180, P4c-R6), `display` is
+//!   `{path, sha256, media_kind}` with a workspace-relative `path`,
 //!   `last_change` is the newest status-log entry's `{to, by, utc}`, and `repair` is
 //!   `{kind, from?, to?, other?}`.
 //! - `AssetDetail` adds `versions` (from `Store::versions`, with `legacy`, each ref carrying
@@ -16,7 +17,8 @@
 //!   `cloud_only: true`, ruling Q32), `next_versions` (bumps of `approved_version`, or `1.0.0` when there is
 //!   none), `proposed_bump` (`patch` when the open run's `target_version` is the patch bump,
 //!   else `minor`), the manifest's own `candidate_runs`, `human_edits`, `external`,
-//!   `status_log` and `trust` (as written), the index's file states (paths relative to the
+//!   `status_log` and `trust` (as written), `notes` (the region notes, each with `counted` and
+//!   the untrusted tag, CORE-180), the index's file states (paths relative to the
 //!   asset folder), `uses` (the manifest's and its open runs' inputs, `{ref, role, resolved}`;
 //!   APP-148) and `used_by` (depth 1, from the index's edges to the asset and to every name
 //!   that resolves to it through `registry/redirects.yaml`: `{ref: "<project>/<asset_id>",
@@ -34,8 +36,10 @@
 //! from what the index knows.
 
 use lil_protocol::ErrorBody;
-use lil_protocol::codes::{ASSET_UNKNOWN, MANIFEST_NEEDS_REPAIR};
-use lil_schema::{AssetRef, Bump, Manifest, SCHEME, Version};
+use lil_protocol::codes::{
+    ASSET_TRASHED, ASSET_UNKNOWN, MANIFEST_NEEDS_REPAIR, REF_REDIRECT_BROKEN,
+};
+use lil_schema::{AssetRef, Bump, Manifest, SCHEME, Version, is_asset_id, is_slug};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -66,6 +70,8 @@ pub struct AssetSummary {
     pub label: Option<String>,
     /// Open runs.
     pub runs_waiting: u32,
+    /// The counted open region notes, for the tile badge (CORE-180, P4c-R6).
+    pub open_notes: u32,
     /// The asset has a link-external file. Left out of `asset.get`, whose `external` is the
     /// manifest's list (Appendix E), non-empty exactly when this is `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -184,6 +190,10 @@ pub struct AssetDetail {
     pub status_log: Value,
     /// The manifest's `trust`, as written (`{}` when it has none).
     pub trust: Value,
+    /// The manifest's region notes (CORE-180), each as written with `state` as read (`open` or
+    /// `resolved`), plus `counted` and, on a note by anyone but you, `untrusted: true`
+    /// (`lil_schema::notes::listed`); `[]` when it has none.
+    pub notes: Vec<Value>,
     pub files: Vec<FileEntry>,
     /// The manifest's and its open runs' inputs, once each.
     pub uses: Vec<UseEntry>,
@@ -227,6 +237,7 @@ pub fn asset_summary(ws_id: &str, row: &AssetRow) -> AssetSummary {
         rating: row.rating,
         label: row.label.clone(),
         runs_waiting: row.runs_waiting,
+        open_notes: row.open_notes,
         external: Some(row.external),
         working_doc: row.working_doc,
         display: row
@@ -241,12 +252,50 @@ pub fn asset_summary(ws_id: &str, row: &AssetRow) -> AssetSummary {
     }
 }
 
+/// The answer for a name the index holds no asset for (`asset.get`, the snapshot) or the store
+/// has no manifest for (`asset.get_version`): the resolver's answer when it is
+/// `asset.trashed` (with `data.entry_id`) or `ref.redirect_broken`; otherwise `asset.unknown`,
+/// as before, for a name never used, one a redirect leads away from (a read never follows a
+/// redirect), one the index hasn't caught up with, or one that a redirects file that can't be
+/// read leaves unresolved, or a resolution that fails (a trash that can't be listed). A name
+/// that isn't an asset's (a project that isn't a slug, an asset id that isn't one, such as a
+/// sub-folder's path or an upper-case id) is `asset.unknown` without asking the resolver
+/// (audit L-1). Only this miss path loads the resolver. The trace id is empty.
+pub(crate) async fn not_indexed(
+    store: &Store,
+    index: &Index,
+    project: &str,
+    asset_id: &str,
+) -> ErrorBody {
+    let resolved = if is_slug(project) && is_asset_id(asset_id) {
+        match Resolver::load(index, store).await {
+            Ok(resolver) => resolver.resolve_name(project, asset_id).await.err(),
+            Err(e) => Some(e),
+        }
+    } else {
+        None
+    };
+    match resolved {
+        Some(e) if e.code == ASSET_TRASHED.code || e.code == REF_REDIRECT_BROKEN.code => e,
+        _ => ErrorBody::new(
+            &ASSET_UNKNOWN,
+            format!(
+                "There is no asset `{asset_id}` in the project `{project}`; assets.query lists \
+                 the assets there are."
+            ),
+            "",
+        ),
+    }
+}
+
 /// `asset.get` of `projects/<project>/assets/<asset_id>/` in workspace `ws_id`. The errors
 /// carry an empty trace id; the caller sets its own.
 ///
 /// # Errors
-/// `asset.unknown` for an asset the index doesn't have; `manifest.needs_repair` (with
-/// `data.missing`) when its manifest is missing; `store.io` when a read fails.
+/// For an asset the index doesn't have: `asset.trashed` (with `data.entry_id`) when it is in
+/// the trash, `ref.redirect_broken` when its name ends in a broken redirect, else
+/// `asset.unknown`; `manifest.needs_repair` (with `data.missing`) when its manifest is missing;
+/// `store.io` when a read fails.
 pub async fn asset_detail(
     store: &Store,
     index: &Index,
@@ -257,17 +306,10 @@ pub async fn asset_detail(
     let row = index
         .asset(project, asset_id)
         .await
-        .map_err(|e| e.to_error(""))?
-        .ok_or_else(|| {
-            ErrorBody::new(
-                &ASSET_UNKNOWN,
-                format!(
-                    "There is no asset `{asset_id}` in the project `{project}`; assets.query lists \
-                     the assets there are."
-                ),
-                "",
-            )
-        })?;
+        .map_err(|e| e.to_error(""))?;
+    let Some(row) = row else {
+        return Err(not_indexed(store, index, project, asset_id).await);
+    };
     let files = index
         .files_of(project, asset_id)
         .await
@@ -349,12 +391,10 @@ pub async fn asset_detail(
         }
     };
     let patch = approved.map(|v| v.bump(Bump::Patch));
-    let open_run_is_patch = view.candidate_runs.iter().any(|run| {
-        run.status.as_deref() == Some("open")
-            && run.trashed_utc.is_none()
-            && run.target_version.is_some()
-            && run.target_version == patch
-    });
+    let open_run_is_patch = view
+        .candidate_runs
+        .iter()
+        .any(|run| run.is_open() && run.target_version.is_some() && run.target_version == patch);
     let proposed_bump = if open_run_is_patch {
         Bump::Patch
     } else {
@@ -379,7 +419,7 @@ pub async fn asset_detail(
     let run_inputs = view
         .candidate_runs
         .iter()
-        .filter(|run| run.status.as_deref() == Some("open") && run.trashed_utc.is_none())
+        .filter(|run| run.is_open())
         .flat_map(|run| run.inputs.iter().map(|i| (&i.r#ref, &i.role)));
     for (r#ref, role) in view
         .inputs
@@ -445,6 +485,10 @@ pub async fn asset_detail(
         external: list("external"),
         status_log: list("status_log"),
         trust,
+        notes: manifest
+            .as_ref()
+            .map(lil_schema::notes::listed)
+            .unwrap_or_default(),
         files,
         uses,
         used_by,

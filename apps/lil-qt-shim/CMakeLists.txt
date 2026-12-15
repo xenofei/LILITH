@@ -31,6 +31,10 @@ target_include_directories(lil-qt-shim-qml PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/s
 target_sources(lil-qt-shim PRIVATE include/lilshim/StallWatchdog.h src/StallWatchdog.cpp)
 target_sources(lil-qt-shim-qml PRIVATE src/LayoutBridge.h src/LayoutBridge.cpp)
 target_link_libraries(lil-qt-shim-qml PRIVATE Qt6::GuiPrivate KDAB::kddockwidgets)
+# Plan 4c: Copy and drag-out (APP-068 to APP-070): the export sink, which the app's main points at
+# lil_qt's exports (in the DLL), and Clipboard, the MIME data and the drag (in Lilith.Shim).
+target_sources(lil-qt-shim PRIVATE include/lilshim/ExportSink.h src/ExportSink.cpp)
+target_sources(lil-qt-shim-qml PRIVATE src/ClipboardBridge.h src/ClipboardBridge.cpp)
 # Task 18, fix round 2: the bundled UI face (Inter 4.1, OFL-1.1; NOTICE section 7), as a Qt
 # resource of the DLL, and the call that loads it (lilshim::applyThemeFont).
 target_sources(lil-qt-shim PRIVATE include/lilshim/Fonts.h src/Fonts.cpp)
@@ -38,6 +42,16 @@ qt_add_resources(lil-qt-shim lil-fonts
     PREFIX /lilith/fonts
     BASE fonts
     FILES fonts/inter/Inter-Regular.ttf fonts/inter/Inter-Bold.ttf)
+# Plan 4c close-out: Shift+F10, which Windows sends as a keyboard context menu event, as the Menu key
+# (in the DLL; lil-image's main and the QML test runner install it).
+target_sources(lil-qt-shim PRIVATE include/lilshim/ContextMenuKey.h src/ContextMenuKey.cpp)
+# Task 38, part 5 (log-only): a 1 s C++ heartbeat that logs when the shell's 1 s QML Timer falls
+# more than 3 s behind it (in the DLL; it reads the render loop, QuickPrivate), and QmlTimerWatch,
+# the same decision on a test's clock (in Lilith.Shim).
+find_package(Qt6 REQUIRED COMPONENTS QuickPrivate)
+target_sources(lil-qt-shim PRIVATE include/lilshim/QmlTimerWatch.h src/QmlTimerWatch.cpp)
+target_link_libraries(lil-qt-shim PRIVATE Qt6::QuickPrivate)
+target_sources(lil-qt-shim-qml PRIVATE src/QmlTimerWatchBridge.h src/QmlTimerWatchBridge.cpp)
 # Task 25: KDDockWidgets' version for LilShim.componentVersions (it has no version constant of its
 # own to include); apps/lil-web gives the WebEngine version beside it.
 file(STRINGS ${kddockwidgets_SOURCE_DIR}/version.txt LIL_KDDW_VERSION LIMIT_COUNT 1)

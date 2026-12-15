@@ -18,7 +18,7 @@ use lil_platform::desktop::DESKTOP_TEST_ID_PREFIX;
 use lil_platform::guard::require_desktop_group;
 use lil_platform::hello::{OwnerWindow, Raise};
 use lil_platform::{Channel, Env, Roots};
-use lil_testkit::{CoreFixture, TestEnv, ensure_built};
+use lil_testkit::{CoreFixture, TestEnv, ensure_built, version_content_hash_of};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -611,4 +611,59 @@ fn desktop_a_link_started_by_windows_reaches_the_app_as_one_argument() {
         links.len(),
         "one launch each"
     );
+}
+
+/// Whether the app's log holds a line whose message contains `text`.
+fn app_logged(env: &TestEnv, text: &str) -> bool {
+    std::fs::read_dir(env.env.logs_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("lil-image.")
+        })
+        .any(|entry| {
+            std::fs::read_to_string(entry.path())
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .any(|v| {
+                    v["fields"]["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains(text))
+                })
+        })
+}
+
+/// An open link to a sealed version of a fixture workspace reaches the shell, which resolves it
+/// through the core's `ref.resolve` and routes it to the Asset browser and the Inspector (Task
+/// 20). What the Inspector shows can't be read from here (no UI Automation in Rust): the shell's
+/// log line for the outcome, `open request: sealed`, is what this waits for. Sandbox only: it
+/// shows a real window.
+#[test] // spec: APP-019, P4c-R26
+#[ignore = "desktop"]
+fn desktop_open_routes_to_inspector() {
+    require_desktop_group(false);
+    let env = TestEnv::new();
+    let ws = env.copy_fixture_workspace("open");
+    env.register_workspace(&ws, true);
+    let hash =
+        version_content_hash_of(&ws.join(r"projects\sketchbook\assets\chr_paper_crane\v1.0.0"));
+    let sealed = format!(
+        "lil://{}/sketchbook/chr_paper_crane@1.0.0#sha256={hash}",
+        env.workspace_id(&ws)
+    );
+    let deploy = deployed_app().parent().unwrap().to_path_buf();
+    let _core = CoreFixture::start_exe(&env, &deploy.join("lil-core.exe"));
+    let link = lil_parse::open_url(&env.env.activation_scheme(), &sealed);
+
+    let app = Running(start_app(&env, &[link.as_str()]));
+    let pid = app.0.id();
+    wait_until("the app's window", || app_window(pid).is_some());
+    wait_until("the shell's line for a sealed open", || {
+        app_logged(&env, "open request: sealed")
+    });
 }

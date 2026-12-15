@@ -22,7 +22,7 @@ reason = "chrono is unmaintained (informational; no known vulnerability); transi
 # Owner decision 2026-10-24: the one recorded exception to "vulnerabilities are always denied".
 [[advisories.ignore]]
 id = "RUSTSEC-2026-0387"
-reason = "crypto-bigint 0.5.5 timing leaks; transitive via age 0.12.1 -> p256 (p256tag recipients). lil-cli uses only age's scrypt passphrase recipient and identity (crates/lil-cli/src/dev/reviewer.rs), never p256 arithmetic on secrets. The fix is in crypto-bigint 0.7.6, which age 0.12.1 can't use; revisit when age moves to it"
+reason = "crypto-bigint 0.5.5 timing leaks; transitive via age 0.12.1 -> p256 (p256tag recipients). lil-cli uses only age's scrypt passphrase recipient and identity (crates/lil-cli/src/dev/reviewer_key.rs), never p256 arithmetic on secrets. The fix is in crypto-bigint 0.7.6, which age 0.12.1 can't use; revisit when age moves to it"
 
 # Owner decision 2026-11-29: recorded exception, not affected.
 [[advisories.ignore]]

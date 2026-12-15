@@ -129,7 +129,7 @@ TestCase {
         answered = {}
         const core = createTemporaryObject(fakeComponent, tc)
         const w = createTemporaryObject(panelWindow, tc, {core: core})
-        const page = open(core, c => c.name === "jobs.list" && c.args.order === undefined && c.args.status === undefined)
+        const page = open(core, c => c.name === "jobs.list" && c.args.order === undefined && c.args.status === "finished")
         core.respond(page.id, ok({jobs: [], next_cursor: null, lanes: lanes()}))
         core.respond(open(core, c => c.name === "engines.status").id, ok({engines: []}))
         core.respond(open(core, c => c.name === "caps.get").id, ok({display_currency: "USD", period: "2026-10", caps: []}))

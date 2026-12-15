@@ -9,6 +9,7 @@
 //       error: error => ...,      // the error body: {code, category, message, ...}
 //       pending: pending => ...,  // {confirmation_id, retry_token, expires_at, covers}
 //       autoRetry: true,          // the default
+//       raw: true,                // optional: `ok` gets the JSON text as it came, unparsed
 //   })
 //   call.cancel()                 // drops the callbacks (and Core's request); false once settled
 //
@@ -163,7 +164,7 @@ function track(core, id, h, endsAtPending, watcher) {
         if (rid !== id || !close())
             return
         if (h.ok)
-            h.ok(JSON.parse(json), json)
+            h.ok(h.raw ? json : JSON.parse(json), json)
     }
     function onFailed(rid, json) {
         if (rid !== id || !close())

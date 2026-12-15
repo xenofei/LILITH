@@ -26,6 +26,9 @@
 //!   on its confirmation is never sent again: the confirmation stays answerable (the
 //!   Confirmations panel, a notification), and approving it runs nothing; a cancel just after
 //!   an approval can come after the resend reached the core, which then runs the call once.
+//!   A `call` or `appCall` is bound to the workspace `workspace` shows when it is made, and is
+//!   sent only to that workspace: `setWorkspace`'s answer can come before `workspace` shows the
+//!   new one, and a call made in between fails `core.unreachable` with nothing sent.
 //!   QML makes calls through `CoreCall.js`. When a call's owner is destroyed, CoreCall drops its
 //!   callbacks; a call waiting on its confirmation is then detached, not cancelled (APP-029):
 //!   Core keeps the request, an approval still resends it once, and its outcome, signalled to
@@ -69,7 +72,7 @@ use lil_protocol::EventKind;
 use tokio::task::AbortHandle;
 
 use super::runtime::{Delivery, Runtime};
-use crate::requests::{Requests, client_error};
+use crate::requests::{Requests, ShownWorkspace, client_error};
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -199,6 +202,8 @@ pub struct CoreRust {
     core_protocol: QString,
     core_build_id: QString,
     workspace: QVariant,
+    /// The id of `workspace`, which each `call` and `app_call` is bound to.
+    shown_workspace: ShownWorkspace,
     project: QString,
     unavailable: QVariant,
     /// `unavailable` as it came, to tell a change.
@@ -218,6 +223,7 @@ impl Default for CoreRust {
             core_protocol: QString::default(),
             core_build_id: QString::default(),
             workspace: QVariant::default(),
+            shown_workspace: ShownWorkspace::default(),
             project: QString::default(),
             unavailable: qobject::json_variant("null"),
             unavailable_json: "null".to_string(),
@@ -292,6 +298,10 @@ fn apply(mut core: Pin<&mut Core>, batch: Vec<Delivery>) {
                     core.as_mut().rust_mut().core_build_id = build_id;
                 }
                 let workspace_changed = view.workspace.is_some();
+                core.as_mut()
+                    .rust_mut()
+                    .shown_workspace
+                    .apply(view.workspace.as_ref().map(Option::as_deref));
                 if let Some(workspace) = view.workspace {
                     let json = workspace.unwrap_or_else(|| "null".to_string());
                     core.as_mut().rust_mut().workspace = qobject::json_variant(&json);
@@ -421,14 +431,19 @@ impl qobject::Core {
         QString::from(id.as_str())
     }
 
+    /// Bound to the workspace `workspace` shows now, read here on the GUI thread (`runtime`
+    /// module docs, "Bound calls").
     pub fn call(self: Pin<&mut Self>, tool: &QString, args_json: &QString) -> QString {
         let (tool, args) = (tool.to_string(), args_json.to_string());
-        self.request(move |runtime, id| runtime.call(id, tool, &args))
+        let workspace = self.shown_workspace.id().map(str::to_string);
+        self.request(move |runtime, id| runtime.call(id, tool, &args, workspace))
     }
 
+    /// Bound as `call` is.
     pub fn app_call(self: Pin<&mut Self>, method: &QString, params_json: &QString) -> QString {
         let (method, params) = (method.to_string(), params_json.to_string());
-        self.request(move |runtime, id| runtime.app_call(id, method, &params))
+        let workspace = self.shown_workspace.id().map(str::to_string);
+        self.request(move |runtime, id| runtime.app_call(id, method, &params, workspace))
     }
 
     pub fn set_workspace(self: Pin<&mut Self>, ws: &QString) -> QString {

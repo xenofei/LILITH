@@ -138,6 +138,10 @@ TestCase {
     }
 
     function isPage(c) {
+        return c.name === "jobs.list" && c.args.order === undefined && c.args.status === "finished"
+    }
+    // The read of every status each load makes, for the jobs of a status this build doesn't know.
+    function isUnfiltered(c) {
         return c.name === "jobs.list" && c.args.order === undefined && c.args.status === undefined
     }
     function isQueueRead(c) { return c.name === "jobs.list" && c.args.order === "queue" }
@@ -160,6 +164,15 @@ TestCase {
         }
     }
 
+    // Answers a load's read of every status over the store's `jobs`, as the core does.
+    function answerUnfiltered(core, jobs, lanes) {
+        tryVerify(() => openCalls(core, isUnfiltered).length > 0, 3000, "a call: the read of every status")
+        const call = openCalls(core, isUnfiltered)[0]
+        answered[call.id] = true
+        verify(core.respond(call.id, core.jobsListAnswer(call.args, jobs, lanes || [lane()])), "answered every status")
+        return call
+    }
+
     // Answers a live read as the real core does: the running jobs, the queue (`queue` holds every
     // queued job, those the core has dispatched included, which that read leaves out) and the
     // `{status: "queued"}` read, in pages.
@@ -171,14 +184,16 @@ TestCase {
         answerListing(core, isQueuedRead, all, states, "queued")
     }
 
-    // The panel, loaded: the history page, the live read, the engines and the caps. The running
-    // read lists the running jobs of `jobs` unless `running` says otherwise.
+    // The panel, loaded: the history page, the read of every status (over `all`, else `jobs`, as
+    // the core answers it), the live read, the engines and the caps. The running read lists the
+    // running jobs of `jobs` unless `running` says otherwise.
     function load(setup) {
         const s = setup || {}
         const core = createTemporaryObject(fakeComponent, tc, s.workspace ? {workspace: s.workspace} : {})
         const w = createTemporaryObject(panelWindow, tc, {core: core})
         windows.push(w)
         answer(core, isPage, ok({jobs: s.jobs || [], next_cursor: null, lanes: s.lanes || [lane()]}), "page")
+        answerUnfiltered(core, s.all || s.jobs || [], s.lanes)
         answerLive(core, s.running || (s.jobs || []).filter(j => j.status === "running"), s.queue || [], s.lanes)
         answer(core, c => c.name === "engines.status", ok({engines: s.engines || [comfy(0, 0)]}), "engines")
         answer(core, c => c.name === "caps.get", ok(s.caps || {display_currency: "USD", period: "2026-10",
@@ -211,6 +226,21 @@ TestCase {
 
     function button(root, text) {
         return findItem(root, i => i.visible && typeof i.click === "function" && i.text === text)
+    }
+
+    // The live list's header of batch `id` (a BatchHeader that shows), or null.
+    function batchHeader(panel, id) {
+        const kids = panel.liveView.contentItem.children
+        for (let i = 0; i < kids.length; ++i) {
+            if (kids[i].section === id && kids[i].shown === true)
+                return kids[i]
+        }
+        return null
+    }
+
+    // A row's own batch cancel, whatever its count says: none under a header.
+    function rowBatchCancel(r) {
+        return findItem(r, i => i.visible && typeof i.click === "function" && String(i.text).indexOf("Cancel batch") === 0)
     }
 
     // The row of `id`, with its controls in.
@@ -304,9 +334,17 @@ TestCase {
                                queued("j4", 1)],
                         queue: [queued("j2", 0, Object.assign({index: 1}, batch)), queued("j4", 1)]})
         verify(!t.panel.showJob("kept", false), "kept, for its event")
-        verify(!button(row(t.panel, "j4"), "Cancel batch"), "a batch of one has no batch cancel")
-        button(row(t.panel, "j2"), "Cancel batch (2)").click()
+        verify(!rowBatchCancel(row(t.panel, "j4")), "a batch of one has no batch cancel")
+        verify(!batchHeader(t.panel, "b_j4"), "nor a header")
+        // The batch is cancelled from its header; its rows have no cancel of their own.
+        let header = null
+        tryVerify(() => (header = batchHeader(t.panel, "b_9")) !== null, 2000, "the batch's header")
+        compare(header.text, "Batch of 2 jobs")
+        for (const id of ["j1", "j2"])
+            verify(!rowBatchCancel(row(t.panel, id)), id + " under the header has no batch cancel")
+        button(header, "Cancel batch").click()
         compare(answer(t.core, c => c.name === "job.cancel", ok({jobs: []})).args, {batch_id: "b_9"})
+        compare(callsOf(t.core, c => c.name === "job.cancel").length, 1, "one cancel")
         button(row(t.panel, "j4"), "Cancel").click()
         compare(answer(t.core, c => c.name === "job.cancel", ok({job: queued("j4", 1)})).args, {job_id: "j4"})
         button(t.panel, "Cancel all from this app").click()
@@ -1226,7 +1264,11 @@ TestCase {
         for (let i = 0; i < 12; ++i)
             members.push(queued("m" + (100 + i), i, Object.assign({index: i}, batch)))
         const t = load({queue: members})
-        verify(button(row(t.panel, "m100"), "Cancel batch (12)"), "the count it knows")
+        let header = null
+        tryVerify(() => (header = batchHeader(t.panel, "b_9")) !== null, 2000, "the batch's header")
+        compare(header.text, "Batch of 12 jobs", "the count it knows")
+        verify(button(header, "Cancel batch"), "the header's cancel")
+        verify(!rowBatchCancel(row(t.panel, "m100")), "no row cancel under the header")
         const cancelAll = button(t.panel, "Cancel all from this app")
         cancelAll.click()
         answer(t.core, c => c.name === "job.cancel",
@@ -1625,38 +1667,70 @@ TestCase {
         tryVerify(() => button(t.panel, "Cancel all from this app"), 2000, "this app's queued job")
     }
 
-    function test_finished_jobs_past_a_first_page_of_queued_ones() { // spec: APP-114
-        // A batch of 100 queued jobs is newer than every finished job: the first history page
-        // holds none of them, and the panel asks for the next.
+    function test_finished_jobs_behind_a_batch_of_queued_ones_are_on_the_first_page() { // spec: APP-114
+        // A batch of 100 queued jobs is newer than every finished job in the store: the Finished
+        // read (`status: "finished"`) lists the finished ones on its first page, with no walk
+        // through pages of queued jobs.
         const batch = []
         for (let i = 0; i < 100; ++i)
             batch.push(queued("b" + (100 + i), i, {batch_id: "b_big", index: i, created: iso(1000 + i)}))
-        const core = createTemporaryObject(fakeComponent, tc)
-        const w = createTemporaryObject(panelWindow, tc, {core: core})
-        windows.push(w)
-        answer(core, isPage, ok({jobs: batch, next_cursor: "h1", lanes: [lane()]}), "the first page")
-        answerLive(core, [], batch)
-        answer(core, c => c.name === "engines.status", ok({engines: [comfy(0, 0)]}))
-        answer(core, c => c.name === "caps.get", ok({display_currency: "USD", period: "2026-10", caps: []}))
         const failed = job("f1", {status: "failed", substatus: null, created: iso(500000), finished: iso(400000),
                                   estimate: localEstimate,
                                   error: {code: "x", category: "internal", message: "Broke.", trace_id: "t",
                                           retry: "after_resolve"}})
-        const next = answer(core, c => isPage(c) && c.args.cursor === "h1",
-                            ok({jobs: [failed, job("d1", {status: "succeeded", substatus: null,
-                                                          finished: iso(450000)})],
-                                next_cursor: null, lanes: [lane()]}), "the next page")
-        compare(next.args, {limit: 100, cursor: "h1"})
+        const store = batch.concat([failed, job("d1", {status: "succeeded", substatus: null, created: iso(460000),
+                                                         finished: iso(450000)})])
+        const core = createTemporaryObject(fakeComponent, tc)
+        const w = createTemporaryObject(panelWindow, tc, {core: core})
+        windows.push(w)
+        tryVerify(() => openCalls(core, isPage).length > 0, 3000, "the first page")
+        const first = openCalls(core, isPage)[0]
+        compare(first.args, {status: "finished", limit: 100})
+        answered[first.id] = true
+        core.respond(first.id, core.jobsListAnswer(first.args, store, [lane()]))
+        answerUnfiltered(core, store)
+        answerLive(core, [], batch)
+        answer(core, c => c.name === "engines.status", ok({engines: [comfy(0, 0)]}))
+        answer(core, c => c.name === "caps.get", ok({display_currency: "USD", period: "2026-10", caps: []}))
         tryCompare(w.panel.historyView, "count", 2)
         verify(button(row(w.panel, "f1"), "Retry"), "the failed job's Retry is reachable")
         wait(300)
-        verify(!core.calls.some(c => isPage(c) && c.args.cursor !== undefined && c.args.cursor !== "h1"),
-               "no page past the last")
+        compare(core.calls.filter(isPage).length, 1, "one page, no walk")
+    }
+
+    // A job of a status this build doesn't know, not finished, is on no Finished page: each load's
+    // read of every status (the newest 100) brings it to the live list, with no event about it.
+    function test_an_unknown_status_comes_back_on_a_reload() { // spec: APP-114
+        const odd = job("odd", {status: "paused_by_director", substatus: "waiting_quota", created: iso(1000)})
+        const t = load({jobs: [], all: [odd, queued("q0", 0)], queue: [queued("q0", 0)]})
+        const reads = t.core.calls.filter(isUnfiltered)
+        compare(reads.length, 1, "one read of every status")
+        compare(reads[0].args, {limit: 100})
+        tryVerify(() => liveOrder(t.panel).indexOf("odd") >= 0, 2000, JSON.stringify(liveOrder(t.panel)))
+        compare(t.panel.historyView.count, 0, "and it isn't finished")
+        // A reload (a snapshot): no event about it, and it is still there.
+        t.core.emit("jobs", "snapshot", {})
+        answer(t.core, isPage, t.core.jobsListAnswer({status: "finished"}, [odd], [lane()]), "the reload")
+        answerUnfiltered(t.core, [odd, queued("q0", 0)])
+        answerLive(t.core, [], [queued("q0", 0)])
+        tryVerify(() => liveOrder(t.panel).indexOf("odd") >= 0 && liveOrder(t.panel).indexOf("q0") >= 0, 2000,
+                  "after the reload: " + JSON.stringify(liveOrder(t.panel)))
+        wait(200)
+        verify(liveOrder(t.panel).indexOf("odd") >= 0, "it stays: " + JSON.stringify(liveOrder(t.panel)))
+        compare(t.core.calls.filter(isUnfiltered).length, 2, "one more for the reload")
+        // A filter change reloads the Finished list only: no read of every status, and it stays.
+        t.panel.statusFilter = "failed"
+        answer(t.core, c => isPage(c) || (c.name === "jobs.list" && c.args.status === "failed"),
+               t.core.jobsListAnswer({status: "failed"}, [odd], [lane()]), "the filtered reload")
+        wait(200)
+        compare(t.core.calls.filter(isUnfiltered).length, 2, "none for a filter change")
+        verify(liveOrder(t.panel).indexOf("odd") >= 0, "it stays: " + JSON.stringify(liveOrder(t.panel)))
     }
 
     function test_an_unknown_status_stays_live_through_reads() { // spec: APP-114
         const odd = job("odd", {status: "paused_by_director", substatus: "waiting_quota", created: iso(1000)})
-        const t = load({jobs: [odd], queue: [queued("q0", 0)]})
+        // The Finished page holds no job of that status; the read of every status does.
+        const t = load({jobs: [], all: [odd, queued("q0", 0)], queue: [queued("q0", 0)]})
         tryVerify(() => liveOrder(t.panel).indexOf("odd") >= 0, 2000, JSON.stringify(liveOrder(t.panel)))
         // Three reads, each from a new job's event: the job no read can list stays.
         for (let i = 1; i <= 3; ++i) {
@@ -1676,19 +1750,46 @@ TestCase {
         tryCompare(t.panel.historyView, "count", 1)
     }
 
+    // The read of every status answers late, with the job's state from before the event that ended
+    // it: the job stays ended, in the Finished list once and not in the live list.
+    function test_a_late_read_of_every_status_brings_no_ended_job_back() { // spec: APP-114
+        const odd = job("odd", {status: "paused_by_director", substatus: "waiting_quota", created: iso(1000)})
+        const t = load({jobs: [], all: [odd, queued("q0", 0)], queue: [queued("q0", 0)]})
+        tryVerify(() => liveOrder(t.panel).indexOf("odd") >= 0, 2000, JSON.stringify(liveOrder(t.panel)))
+        // A reload: its read of every status is still out when the event that ends the job comes.
+        t.core.emit("jobs", "snapshot", {})
+        answer(t.core, isPage, ok({jobs: [], next_cursor: null, lanes: [lane()]}), "the reload")
+        tryVerify(() => openCalls(t.core, isUnfiltered).length > 0, 3000, "the read of every status")
+        t.core.emit("jobs", "event", {kind: "job", job: job("odd", {status: "cancelled", substatus: null,
+                                                                    finished: iso(), updated: iso()})})
+        tryCompare(t.panel.historyView, "count", 1)
+        tryVerify(() => liveOrder(t.panel).indexOf("odd") < 0, 2000, "the event ends it")
+        answerUnfiltered(t.core, [odd, queued("q0", 0)])
+        answerLive(t.core, [], [queued("q0", 0)])
+        tryVerify(() => t.panel.live.loaded && liveOrder(t.panel).indexOf("q0") >= 0, 2000,
+                  JSON.stringify(liveOrder(t.panel)))
+        wait(200)
+        compare(liveOrder(t.panel), ["q0"], "not live")
+        compare(t.panel.historyView.count, 1, "finished, once")
+        compare(t.panel.historyView.itemAtIndex(0).jobId, "odd")
+    }
+
     function test_a_resync_drops_an_unknown_status_the_core_no_longer_lists() { // spec: APP-114
         const odd = job("odd", {status: "paused_by_director", substatus: "waiting_quota", created: iso(1000)})
-        const t = load({jobs: [odd], queue: [queued("q0", 0)]})
+        // The Finished page holds no job of that status; the read of every status does.
+        const t = load({jobs: [], all: [odd, queued("q0", 0)], queue: [queued("q0", 0)]})
         tryVerify(() => liveOrder(t.panel).indexOf("odd") >= 0, 2000, JSON.stringify(liveOrder(t.panel)))
         // A core restart or a workspace switch: the reload no longer lists the job.
         t.core.emit("jobs", "resync_required", null)
         answer(t.core, isPage, ok({jobs: [], next_cursor: null, lanes: [lane()]}), "the reload")
+        answerUnfiltered(t.core, [queued("q0", 0)])
         answerLive(t.core, [], [queued("q0", 0)])
         tryVerify(() => liveOrder(t.panel).indexOf("odd") < 0, 2000, "gone: " + JSON.stringify(liveOrder(t.panel)))
         compare(liveOrder(t.panel), ["q0"])
         // One the reload still lists comes back.
         t.core.emit("jobs", "resync_required", null)
-        answer(t.core, isPage, ok({jobs: [odd], next_cursor: null, lanes: [lane()]}), "the second reload")
+        answer(t.core, isPage, ok({jobs: [], next_cursor: null, lanes: [lane()]}), "the second reload")
+        answerUnfiltered(t.core, [odd, queued("q0", 0)])
         answerLive(t.core, [], [queued("q0", 0)])
         tryVerify(() => liveOrder(t.panel).indexOf("odd") >= 0, 2000, "back: " + JSON.stringify(liveOrder(t.panel)))
     }

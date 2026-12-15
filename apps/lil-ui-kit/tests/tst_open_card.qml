@@ -1,8 +1,10 @@
 // The shell's open requests (APP-014, APP-020, APP-021, APP-065, P4a-R21): a launch the running
 // instance was handed (ShellWindow.handleLaunch, the JSON of lil_qt::args::launch_json) and an
-// `open_requests:image` event each show their target in the Opened card, or say why a link was
-// refused; a `task` link opens Jobs on that job; and the window is brought forward, or only
-// flashes, through the shim's `activate(window, takeFocus)`, which a fake shim records here.
+// `open_requests:image` event each show their target in the Inspector's open note (Task 20: the
+// shell resolves it, ShellWindow.openTarget; tst_open_routing has the outcomes), and a refused
+// link says why in Home's Opened card; a `task` link opens Jobs on that job; and the window is
+// brought forward, or only flashes, through the shim's `activate(window, takeFocus)`, which a fake
+// shim records here.
 import QtQuick
 import QtTest
 import Lilith.UiKit
@@ -55,6 +57,28 @@ TestCase {
         tryVerify(() => shell.docks.home.content && shell.docks.home.content.onScreen, 5000,
                   "the docks are laid out")
         return shell
+    }
+
+    // The Inspector's open note (OpenNote), and the note itself.
+    function noteOf(shell) {
+        return find(shell.docks.inspector.content, "openNote")
+    }
+
+    function opened(shell) {
+        return shell.docks.inspector.content.opened
+    }
+
+    function find(item, name) {
+        if (!item)
+            return null
+        if (item.objectName === name)
+            return item
+        for (let i = 0; i < item.children.length; ++i) {
+            const f = find(item.children[i], name)
+            if (f)
+                return f
+        }
+        return null
     }
 
     function launch(shell, fields) {
@@ -110,49 +134,51 @@ TestCase {
     function test_shows_the_target_and_its_actions() {
         const shell = makeShell()
         const card = shell.openedCard
-        verify(!card.visible, "no card until something is opened")
+        const note = noteOf(shell)
+        verify(!note.visible, "no note until something is opened")
         launch(shell, {kind: "lilref", target: sealed, title: "Paper crane"})
-        tryVerify(() => card.visible, 2000, "the card shows")
-        compare(card.heading, "Paper crane")
-        compare(card.targetText, sealed)
-        compare(card.intentText, "Open")
-        compare(card.message, "")
-        verify(card.copyButton.visible && card.dismissButton.visible, "Copy and Dismiss")
-        compare(card.copyButton.text, "Copy")
-        compare(card.dismissButton.text, "Dismiss")
-        compare(walk.problems(card), [])
+        tryVerify(() => note.visible, 2000, "the Inspector's note shows")
+        verify(!card.visible, "and not the card")
+        compare(note.heading, "Paper crane")
+        compare(opened(shell).target, sealed)
+        compare(note.intentText, "", "no intent line for Open")
+        verify(note.dismissButton.visible)
+        compare(note.dismissButton.text, "Dismiss")
+        compare(walk.problems(note), [])
         compare(fakeShim.activations.length, 1)
         verify(fakeShim.activations[0].window === shell && fakeShim.activations[0].takeFocus,
                "a launch's window comes forward")
-        // A path, with another intent; the newest replaces the card's target.
+        // A path, with another intent; the newest replaces the note's target.
         launch(shell, {kind: "target", target: "C:\\art\\crane.png", intent: "edit"})
-        compare(card.heading, "Opened")
-        compare(card.targetText, "C:\\art\\crane.png")
-        compare(card.intentText, "Edit")
-        card.dismissButton.clicked()
-        verify(!card.visible, "Dismiss hides the card")
+        compare(note.heading, "Opened")
+        compare(opened(shell).target, "C:\\art\\crane.png")
+        compare(note.intentText, "Intent: Edit")
+        note.dismissButton.clicked()
+        verify(!note.visible, "Dismiss hides the note")
     }
 
     function test_untrusted_text_is_plain_and_marked() { // spec: AI-222, P4a-R8
         const shell = makeShell()
         const card = shell.openedCard
+        const note = noteOf(shell)
         const title = '<b>x</b>​<img src="http://127.0.0.1:9/probe.png">'
         const before = TestFiles.networkRequests()
         launch(shell, {kind: "lilref", target: sealed + "‮", title: title})
-        compare(card.heading, '<b>x</b>⟨U+200B⟩<img src="http://127.0.0.1:9/probe.png">',
+        compare(note.heading, '<b>x</b>⟨U+200B⟩<img src="http://127.0.0.1:9/probe.png">',
                 "the title is shown as written, its zero-width space marked")
-        compare(card.targetText, sealed + "‮", "the target is kept as received")
-        verify(card.shownTarget.endsWith("⟨U+202E⟩"), "and shown with its bidi mark marked: "
-               + card.shownTarget)
+        compare(opened(shell).target, sealed + "‮", "the target is kept as received")
+        verify(note.shownTarget.endsWith("⟨U+202E⟩"), "and shown with its bidi mark marked: "
+               + note.shownTarget)
         launch(shell, {kind: "refused", message: "This link isn't one LILITH opens: a⁦b"})
         compare(card.message, "This link isn't one LILITH opens: a⟨U+2066⟩b")
         wait(300)
         compare(TestFiles.networkRequests(), before, "nothing was loaded")
     }
 
-    function test_no_token_reaches_the_card_however_it_is_spelled() { // spec: P4a-R9
+    function test_no_token_reaches_the_card_or_the_note_however_it_is_spelled() { // spec: P4a-R9
         const shell = makeShell()
         const card = shell.openedCard
+        const note = noteOf(shell)
         const id = "cf_0123456789abcdef"
         const token = "00112233445566778899aabbccddeeff"
         const clean = text => {
@@ -166,21 +192,22 @@ TestCase {
                                "x?t=" + token.slice(0, 16) + "%E2%80%8B" + token.slice(16),
                                "x?t=" + token.slice(0, 16) + "\u00ad" + token.slice(16),
                                "lil-dev:deny%252F" + id + "%252F" + token]) {
-            // A .lilref's title and a target, a target by a launch, an agent's and a refusal.
+            // A .lilref's title and a target, a target by a launch and an agent's, in the note; a
+            // refusal in the card.
             launch(shell, {kind: "lilref", target: spelled, title: "Crane " + spelled})
-            verify(clean(card.heading), card.heading)
-            verify(clean(card.shownTarget), card.shownTarget)
-            compare(card.targetText, spelled, "Copy keeps the target as it came")
+            verify(clean(note.heading), note.heading)
+            verify(clean(note.shownTarget), note.shownTarget)
+            compare(opened(shell).target, spelled, "the note keeps the target as it came")
             launch(shell, {kind: "target", target: spelled})
-            verify(clean(card.shownTarget), card.shownTarget)
+            verify(clean(note.shownTarget), note.shownTarget)
             fake.emit("open_requests:image", "event", {target: spelled, intent: "open", focus: false})
-            verify(clean(card.shownTarget), card.shownTarget)
+            verify(clean(note.shownTarget), note.shownTarget)
             launch(shell, {kind: "refused", message: "This link isn't one LILITH opens: " + spelled})
             verify(clean(card.message), card.message)
         }
         // What holds no token reads as it came.
         launch(shell, {kind: "target", target: "C:\\art\\100%25 crane.png"})
-        compare(card.shownTarget, "C:\\art\\100%25 crane.png")
+        compare(note.shownTarget, "C:\\art\\100%25 crane.png")
     }
 
     function test_refused_link_shows_message() {
@@ -194,8 +221,7 @@ TestCase {
         compare(fake.calls.slice(before), [], "a refused link asks the core nothing")
         tryVerify(() => card.visible, 2000, "the card shows")
         compare(card.message, message)
-        compare(card.targetText, "")
-        verify(!card.copyButton.visible, "nothing to copy")
+        compare(card.heading, "Link refused")
         verify(card.dismissButton.visible)
         compare(fake.calls.slice(before).filter(c => !panelCalls.has(c.name)), [],
                 "nor later, beyond the panels' own re-reads")
@@ -211,11 +237,11 @@ TestCase {
         compare(fakeShim.activations.length, 1)
         verify(fakeShim.activations[0].window === shell)
         compare(fakeShim.activations[0].takeFocus, false)
-        verify(shell.openedCard.visible)
-        // The first launch's window was shown by main.cpp: the card, and no second activation.
+        verify(noteOf(shell).visible)
+        // The first launch's window was shown by main.cpp: the note, and no second activation.
         launch(shell, {kind: "target", target: "C:\\b.png", activate: false})
         compare(fakeShim.activations.length, 1)
-        compare(shell.openedCard.targetText, "C:\\b.png")
+        compare(opened(shell).target, "C:\\b.png")
     }
 
     function test_task_url_opens_jobs_on_that_job() { // spec: P4a-R21
@@ -327,18 +353,25 @@ TestCase {
 
     function test_agent_open_request_never_takes_focus() {
         const shell = makeShell()
+        const from = fake.calls.length
         tryVerify(() => fake.subscriberCount("open_requests:image") === 1, 2000,
                   "the shell follows its open requests")
         fake.emit("open_requests:image", "event", {target: sealed, intent: "open", focus: false})
-        tryVerify(() => shell.openedCard.visible, 2000, "the card shows")
-        compare(shell.openedCard.targetText, sealed)
+        tryVerify(() => noteOf(shell).visible, 2000, "the note shows")
+        compare(opened(shell).target, sealed)
+        verify(!shell.openedCard.visible, "not the card")
         compare(fakeShim.activations.length, 1)
         compare(fakeShim.activations[0].takeFocus, false, "APP-065: the window only flashes")
-        // A person's request (from an app or lil) may bring it forward.
+        // A person's request (from an app or lil) may bring it forward. An event waits behind the
+        // request out (Task 20, fix round 1): the first is answered (`ref.resolve`'s answer for a
+        // file outside the workspace, CoreShapes.resolvedOutside), then the next goes.
+        for (const c of fake.calls.slice(from).filter(c => c.name === "ref.resolve" && fake.cancelled.indexOf(c.id) < 0))
+            fake.respond(c.id, {status: "ok", structured: {kind: "outside", read_only: false, redirected_from: []},
+                                artifacts: [], summary_text: ""})
         fake.emit("open_requests:image", "event", {target: "C:\\x.png", intent: "edit", focus: true})
         compare(fakeShim.activations.length, 2)
         compare(fakeShim.activations[1].takeFocus, true)
-        compare(shell.openedCard.intentText, "Edit")
+        compare(noteOf(shell).intentText, "Intent: Edit")
         // A resync carries no request: nothing happens.
         fake.emit("open_requests:image", "resync_required", {})
         compare(fakeShim.activations.length, 2)

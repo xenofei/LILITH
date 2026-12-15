@@ -50,6 +50,9 @@ pub const NAMES: &[&str] = &[
     "inbox.after_record",
     // After a rescan's check of the inbox's output folder, before it lists the folder.
     "inbox.before_scan",
+    // Plan 4c, Task 5: after `collection.save` put the list it replaces in the trash, before the
+    // YAML edit (and the same in a restore's swap).
+    "collections.after_replace_payload",
 ];
 
 /// Every fail point action, a closed list.
@@ -96,7 +99,7 @@ mod tests {
             "store.between_renames=abort,watch.start=unsupported,store.write_temp=disk_full"
         );
         // Every name and action of the closed lists is accepted.
-        assert_eq!((NAMES.len(), ACTIONS.len()), (30, 5));
+        assert_eq!((NAMES.len(), ACTIONS.len()), (31, 5));
         for name in NAMES {
             for action in ACTIONS {
                 assert_eq!(spec(&[(name, action)]), format!("{name}={action}"));

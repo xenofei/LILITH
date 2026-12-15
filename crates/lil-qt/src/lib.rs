@@ -45,6 +45,22 @@
 //!
 //! Home's Qt-free part: [`away`] (what "While you were away" lists, APP-111), served to QML with
 //! the app's state by `ShellState`.
+//!
+//! The panels' thumbnails: [`thumbs`] (the process's one thumbnail client, APP-038), served to
+//! QML by the bridge's `Thumbs` singleton.
+//!
+//! The Asset browser's list: [`asset_list`] (a browser source's rows, kept live from events,
+//! APP-157), served to QML by the bridge's `AssetListModel`; [`inbox_count`] (the Inbox's count of
+//! new items, read from `inbox.list`'s answer), by its `InboxCount`.
+//!
+//! The Inspector's and Review's asset: [`asset_detail`] (one asset's versions, rounds and takes,
+//! notes, timeline, links and files, APP-145, APP-161), served to QML by the bridge's
+//! `AssetDetail`, with [`notes_text`] ("Copy open notes as instructions", APP-165) as its
+//! `openNotesText()`.
+//!
+//! Copy and drag-out: [`exports`] (the payload, the exports folder's copies and their eviction,
+//! APP-068 to APP-070, P4c-R19, P4c-R35), served to QML by the bridge's `Exports` singleton and
+//! to the shim's clipboard by `export_file`.
 
 #[cfg(feature = "qt")]
 extern crate cxx_qt_lib;
@@ -55,14 +71,21 @@ pub mod qt;
 pub mod answer_gate;
 pub mod app_state;
 pub mod args;
+pub mod asset_detail;
+pub mod asset_list;
 pub mod away;
+pub mod browser_state;
 pub mod confirm_text;
 pub mod counts;
 pub mod csv;
+pub mod exports;
 pub mod format;
+pub mod inbox_count;
+pub mod jobs_state;
 pub mod layout_file;
 pub mod live_jobs;
 pub mod money;
+pub mod notes_text;
 pub mod paging;
 pub mod pointer_gate;
 pub mod preview;
@@ -73,6 +96,7 @@ pub mod setup;
 pub mod shortcuts;
 pub mod single_instance;
 pub mod throttle;
+pub mod thumbs;
 pub mod topics;
 
 pub use args::{

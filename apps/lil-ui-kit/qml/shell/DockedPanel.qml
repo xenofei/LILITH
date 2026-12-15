@@ -65,6 +65,19 @@ KDDW.DockWidget {
             loader.forceActiveFocus(Qt.ShortcutFocusReason)
     }
 
+    // Each term of the loader's on-screen test with its value, and whether the settle timer runs: the
+    // shell's warning when a panel it brought to the front isn't shown (ShellWindow.showPanel).
+    function onScreenTerms() {
+        const item = loader.item
+        const win = loader.Window.window
+        const visibilities = ["Hidden", "AutomaticVisibility", "Windowed", "Minimized", "Maximized", "FullScreen"]
+        return "isOpen=" + root.isOpen + " item=" + (item !== null) + " item.visible=" + (item ? item.visible : false)
+               + " width=" + (item ? item.width : 0) + " height=" + (item ? item.height : 0)
+               + " window=" + (win !== null) + " window.visible=" + (win ? win.visible : false)
+               + " window.visibility=" + (win ? (visibilities[win.visibility] || win.visibility) : "none")
+               + " window.active=" + (win ? win.active : false) + " settle.running=" + settle.running
+    }
+
     function isInside(item, ancestor) {
         for (let p = item; p; p = p.parent) {
             if (p === ancestor)

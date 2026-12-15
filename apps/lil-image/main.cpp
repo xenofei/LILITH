@@ -55,10 +55,13 @@
 // search can still find `lil-search-probe.dll` (searched by bare name and mapped as data, never
 // run), which the deploy check plants on PATH and in the current folder.
 #include "lilshim/Activation.h"
+#include "lilshim/ContextMenuKey.h"
 #include "lilshim/DockFactory.h"
+#include "lilshim/ExportSink.h"
 #include "lilshim/Fonts.h"
 #include "lilshim/LogBridge.h"
 #include "lilshim/PreviewProvider.h"
+#include "lilshim/QmlTimerWatch.h"
 #include "lilshim/StallWatchdog.h"
 
 #include "lil_qt/src/qt/boot.cxxqt.h"
@@ -137,6 +140,13 @@ QString fromRust(const rust::String &s)
 void toAppLog(const char *line, qsizetype size)
 {
     lil_qt::log_line(rust::Str(line, size_t(size)));
+}
+
+// The export sink: the exported copy behind a Copy's or a drag's token (lil_qt::export_file).
+QString toExport(const QString &token)
+{
+    const QByteArray utf8 = token.toUtf8();
+    return fromRust(lil_qt::export_file(rust::Str(utf8.constData(), size_t(utf8.size()))));
 }
 
 QString graphicsApiName(QQuickWindow *window)
@@ -225,10 +235,17 @@ int main(int, char **)
 
     KDDockWidgets::initFrontend(KDDockWidgets::FrontendType::QtQuick);
     lilshim::DockFactory::install();
+    // Shift+F10 opens what the Menu key opens (Windows sends it as a context menu event).
+    lilshim::installContextMenuKey();
+    // Task 38, part 5 (log-only): a 1 s C++ heartbeat that logs qml_timer_stall when the shell's
+    // 1 s QML Timer falls more than 3 s behind it, and qml_timer_resumed when it beats again.
+    lilshim::startQmlTimerWatch();
 
     // Live previews (APP-031): the bridge's frames go to the shim's provider, before the session
     // starts.
     lil_qt::setPreviewSink(&lilshim::putPreviewFrame, &lilshim::dropPreviewFrame);
+    // Copy and drag-out (APP-070): the lazy file URL's copy is made by lil_qt.
+    lilshim::setExportSink(&toExport);
 
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("lilpreview"), new lilshim::PreviewProvider);

@@ -1,5 +1,5 @@
 //! The core's thumbnail service (APP-038; Appendix H "Thumbnails"; P4b-R6, P4b-R12, P4b-R36):
-//! the fixed tiers, the renderer registry (`image@1`, `icon@1`), the content-keyed PNG cache in
+//! the fixed tiers, the renderer registry (`image@2`, `icon@1`), the content-keyed PNG cache in
 //! the per-workspace local data folder, the guards an untrusted file passes before any decode
 //! (the size, the magic bytes, the header's dimensions, a JPEG's integrity), the decode
 //! deadline and the bounded concurrency, the clean-up, and `app/thumbs.request`'s parameter
@@ -20,9 +20,9 @@ use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
 use lil_core::events::EventBus;
 use lil_core::index::Index;
 use lil_core::interchange::thumbs::{
-    DECODED_EXTENSIONS, ICON, ImageRenderer, KEEP_UNTOUCHED, LiveSource, RenderError, Renderer,
-    ThumbOptions, ThumbService, default_permits, default_renderers, entry_name, jpeg_complete,
-    sniff, tier_px,
+    DECODED_EXTENSIONS, ICON, ImageRenderer, KEEP_UNTOUCHED, LiveSource, MAX_SIDE, RenderError,
+    Renderer, ThumbOptions, ThumbService, default_permits, default_renderers, entry_name,
+    jpeg_complete, png_original, render_image, sniff, tier_px,
 };
 use lil_core::state::StateRegistry;
 use lil_core::store::{WsPath, fsops};
@@ -513,12 +513,30 @@ fn age(path: &Path, clock: &FakeClock, age: Duration) {
     file.set_modified(clock.utc_now() - age).unwrap();
 }
 
-/// Plants a cache entry of `sha256` (as a render would have filed it), `old` before now.
+/// Plants a cache entry of `sha256` (as the current `image` renderer would have filed it), `old`
+/// before now.
 fn plant(local: &Path, clock: &FakeClock, sha256: &str, old: Duration) -> PathBuf {
+    plant_as(
+        local,
+        clock,
+        sha256,
+        ("image", ImageRenderer.version(), 96),
+        old,
+    )
+}
+
+/// Plants a cache entry of `sha256` drawn by `renderer@version` at `px`, `old` before now.
+fn plant_as(
+    local: &Path,
+    clock: &FakeClock,
+    sha256: &str,
+    (renderer, version, px): (&str, u32, u32),
+    old: Duration,
+) -> PathBuf {
     let path = local
         .join("thumbs")
         .join(&sha256[..2])
-        .join(entry_name(sha256, "image", 1, 96));
+        .join(entry_name(sha256, renderer, version, px));
     write_file(&path, &picture(4, 4));
     age(&path, clock, old);
     path
@@ -531,16 +549,28 @@ fn fast() -> ThumbOptions {
     }
 }
 
+/// The current `image` renderer's label (`image@2`).
+fn image_label() -> String {
+    format!("image@{}", ImageRenderer.version())
+}
+
+/// `state` is `ready` from the entry of `sha256` at `px` drawn by the `image` renderer its label
+/// names.
 fn assert_ready_at(local: &Path, state: &ThumbState, sha256: &str, px: u32) -> PathBuf {
     assert_eq!(state.state, "ready", "{state:?}");
     assert_eq!(state.sha256.as_deref(), Some(sha256), "{state:?}");
+    let version: u32 = state
+        .renderer
+        .strip_prefix("image@")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("an image renderer: {state:?}"));
     let file = state.file.clone().expect("a ready thumb names its file");
     assert_eq!(
         file,
         local
             .join("thumbs")
             .join(&sha256[..2])
-            .join(entry_name(sha256, "image", 1, px)),
+            .join(entry_name(sha256, "image", version, px)),
         "{state:?}"
     );
     file
@@ -619,13 +649,14 @@ impl Renderer for Counting {
     }
 }
 
-/// `image@1`, but its first render hangs until [`Gated::release`].
+/// `image@1`, but its first render hangs until [`Gated::release`]; counts its renders.
 #[derive(Default)]
 struct Gated {
     first: AtomicBool,
     open: Mutex<bool>,
     opened: Condvar,
     hung_done: AtomicBool,
+    renders: AtomicUsize,
 }
 
 impl Gated {
@@ -646,6 +677,7 @@ impl Renderer for Gated {
         kind == MediaKind::Image
     }
     fn render(&self, bytes: &[u8], px: u32) -> Result<Vec<u8>, RenderError> {
+        self.renders.fetch_add(1, Ordering::SeqCst);
         if !self.first.swap(true, Ordering::SeqCst) {
             let mut open = self.open.lock().unwrap();
             while !*open {
@@ -791,20 +823,20 @@ async fn thumbs_request_returns_ready_or_pending_then_ready() {
         "the index's hash"
     );
     assert_eq!(thumb.media_kind, "image");
-    assert_eq!(thumb.renderer, "image@1");
+    assert_eq!(thumb.renderer, image_label());
     assert_eq!(thumb.px, 384);
     assert!(thumb.file.is_none());
 
     // Announced on `thumbs` as {kind: "ready", sha256, renderer, px, file}.
     let ready = next_event(&mut rx, "ready", &sha).await;
-    assert_eq!(ready["renderer"], "image@1", "{ready}");
+    assert_eq!(ready["renderer"], image_label(), "{ready}");
     assert_eq!(ready["px"], 384, "{ready}");
     let file = PathBuf::from(ready["file"].as_str().expect("a file"));
     let want = r
         .local()
         .join("thumbs")
         .join(&sha[..2])
-        .join(entry_name(&sha, "image", 1, 384));
+        .join(entry_name(&sha, "image", 2, 384));
     assert_eq!(file, want);
     let cached = std::fs::read(&file).unwrap();
     assert_eq!(
@@ -864,7 +896,7 @@ async fn same_bytes_share_one_cache_entry() {
     let a = assert_ready_at(&r.local(), &again[0], &sha, 96);
     let b = assert_ready_at(&r.local(), &again[1], &sha, 96);
     assert_eq!(a, b, "same bytes, one cache entry");
-    assert_eq!(r.entries_of(&sha), [entry_name(&sha, "image", 1, 96)]);
+    assert_eq!(r.entries_of(&sha), [entry_name(&sha, "image", 2, 96)]);
     drop(_open);
     r.shutdown().await;
 }
@@ -878,26 +910,26 @@ async fn cache_key_includes_renderer_version() {
     r.put(path.as_str(), &bytes);
     let _open = r.open().await;
 
-    let v1 = r.thumbs.ensure(&path, None, 96).await;
-    assert_ready_at(&r.local(), &v1, &sha, 96);
-    let v2 = r.service(ThumbOptions {
-        renderers: with_renderer(Arc::new(Versioned(2))),
+    let v2 = r.thumbs.ensure(&path, None, 96).await;
+    assert_ready_at(&r.local(), &v2, &sha, 96);
+    let v3 = r.service(ThumbOptions {
+        renderers: with_renderer(Arc::new(Versioned(3))),
         ..fast()
     });
-    let state = v2.ensure(&path, None, 96).await;
+    let state = v3.ensure(&path, None, 96).await;
     assert_eq!(state.state, "ready", "{state:?}");
-    assert_eq!(state.renderer, "image@2");
+    assert_eq!(state.renderer, "image@3");
     let file = state.file.unwrap();
     assert_eq!(
         file.file_name().unwrap().to_string_lossy(),
-        entry_name(&sha, "image", 2, 96),
+        entry_name(&sha, "image", 3, 96),
         "a new version renders anew, beside the old entry"
     );
     assert_eq!(
         r.entries_of(&sha),
         [
-            entry_name(&sha, "image", 1, 96),
-            entry_name(&sha, "image", 2, 96)
+            entry_name(&sha, "image", 2, 96),
+            entry_name(&sha, "image", 3, 96)
         ]
     );
     drop(_open);
@@ -1245,12 +1277,189 @@ async fn a_changed_file_is_filed_under_the_hash_it_was_read_with() {
     );
     assert_eq!(
         r.entries_of(&new_sha),
-        [entry_name(&new_sha, "image", 1, 96)]
+        [entry_name(&new_sha, "image", 2, 96)]
     );
     // The result is announced under the hash read.
     let ready = next_event(&mut rx, "ready", &new_sha).await;
     assert_eq!(ready["px"], 96, "{ready}");
     drop(_open);
+    r.shutdown().await;
+}
+
+/// What [`answered_then_changed`] leaves: the rig, its renderer, the open workspace, the
+/// `thumbs` events, the item's path and the hash its `pending` answer carried.
+type Changed = (
+    Rig,
+    Arc<Gated>,
+    Arc<OpenWorkspace>,
+    mpsc::Receiver<String>,
+    String,
+    String,
+);
+
+/// An indexed item answered `pending` at 96 px with the index's hash before its job read the
+/// file, whose bytes then become `new`: one decode permit, held by another file's first render
+/// (which hangs until [`Gated::release`]), keeps the item's job from reading meanwhile.
+async fn answered_then_changed(new: &[u8]) -> Changed {
+    answered_then_changed_at("changed_late.png", new).await
+}
+
+/// [`answered_then_changed`] for the work file `name`; one the index doesn't hold is answered
+/// with the hash step 1 read (its hash comes before the decode permit).
+async fn answered_then_changed_at(name: &str, new: &[u8]) -> Changed {
+    let gated = Arc::new(Gated::default());
+    let r = Rig::new(ThumbOptions {
+        renderers: with_renderer(gated.clone()),
+        permits: 1,
+        ..fast()
+    });
+    let old = picture_seeded(48, 48, 31);
+    let old_sha = sha256_bytes(&old);
+    let (path, blocker) = (work(name), work("blocker.png"));
+    r.put(&path, &old);
+    r.put(&blocker, &picture_seeded(48, 48, 32));
+    let open = r.open().await;
+    let rx = listen(&r.events).await;
+    let held = r.thumbs.request(&[item(&blocker)], 96).await;
+    assert_eq!(held[0].state, "pending", "{:?}", held[0]);
+    let until = Instant::now() + DEADLINE;
+    while !gated.first.load(Ordering::SeqCst) {
+        assert!(Instant::now() < until, "the blocker's render never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let states = r.thumbs.request(&[item(&path)], 96).await;
+    assert_eq!(states[0].state, "pending", "{:?}", states[0]);
+    assert_eq!(
+        states[0].sha256.as_deref(),
+        Some(old_sha.as_str()),
+        "the hash expected"
+    );
+    r.put(&path, new);
+    (r, gated, open, rx, path, old_sha)
+}
+
+/// Task 11b: an item answered `pending` before its job read the file is waiting under the hash
+/// it was given; the file changed meanwhile, so the event, under the hash read, also names the
+/// hash that answer carried.
+#[tokio::test(flavor = "multi_thread")] // spec: APP-038
+async fn a_mismatch_event_names_the_hash_that_was_expected() {
+    let new = picture_seeded(48, 48, 33);
+    let new_sha = sha256_bytes(&new);
+    let (r, gated, open, mut rx, _path, old_sha) = answered_then_changed(&new).await;
+    gated.release();
+    let ready = next_event(&mut rx, "ready", &new_sha).await;
+    assert_eq!(ready["expected_sha256"], old_sha.as_str(), "{ready}");
+    assert_eq!(ready["px"], 96, "{ready}");
+    assert_eq!(
+        r.entries_of(&new_sha),
+        [entry_name(&new_sha, "image", 1, 96)]
+    );
+    assert!(r.entries_of(&old_sha).is_empty());
+    drop(open);
+    r.shutdown().await;
+}
+
+/// Review L-2: for a path the index doesn't hold, the waiters are given the hash step 1 read;
+/// the file changes between step 1 and the decode, so the event names that hash as expected.
+/// (`.git` is a folder the index never enters.)
+#[tokio::test(flavor = "multi_thread")] // spec: APP-038
+async fn a_mismatch_after_step_1_names_the_hash_step_1_read() {
+    let new = picture_seeded(48, 48, 36);
+    let new_sha = sha256_bytes(&new);
+    let (r, gated, open, mut rx, path, old_sha) =
+        answered_then_changed_at(".git/changed_late.png", &new).await;
+    assert_eq!(
+        open.index.files_of_path(&ws_path(&path)).await.unwrap(),
+        None,
+        "the index doesn't hold it"
+    );
+    gated.release();
+    let ready = next_event(&mut rx, "ready", &new_sha).await;
+    assert_eq!(ready["expected_sha256"], old_sha.as_str(), "{ready}");
+    drop(open);
+    r.shutdown().await;
+}
+
+/// Task 11b: as `a_mismatch_event_names_the_hash_that_was_expected`, for an `icon` outcome: the
+/// file's new bytes aren't an image.
+#[tokio::test(flavor = "multi_thread")] // spec: APP-038
+async fn a_mismatch_icon_event_names_the_hash_that_was_expected() {
+    let mut exe = b"MZ\x90\0\x03\0\0\0\x04\0\0\0\xff\xff\0\0".to_vec();
+    exe.extend_from_slice(&[0u8; 200]);
+    let new_sha = sha256_bytes(&exe);
+    let (r, gated, open, mut rx, _path, old_sha) = answered_then_changed(&exe).await;
+    gated.release();
+    let icon = next_event(&mut rx, "icon", &new_sha).await;
+    assert_eq!(icon["expected_sha256"], old_sha.as_str(), "{icon}");
+    assert_eq!(icon["media_kind"], "image", "{icon}");
+    drop(open);
+    r.shutdown().await;
+}
+
+/// Task 11b: an ordinary `pending` → `ready` event carries no `expected_sha256` at all.
+#[tokio::test(flavor = "multi_thread")] // spec: APP-038
+async fn an_event_without_a_mismatch_has_no_expected_hash() {
+    let r = Rig::new(ThumbOptions {
+        slow: Some(Duration::from_millis(300)),
+        ..fast()
+    });
+    let bytes = picture(64, 32);
+    let sha = sha256_bytes(&bytes);
+    let path = work("plain.png");
+    r.put(&path, &bytes);
+    let open = r.open().await;
+    let mut rx = listen(&r.events).await;
+    let states = r.thumbs.request(&[item(&path)], 96).await;
+    assert_eq!(states[0].state, "pending", "{:?}", states[0]);
+    let ready = next_event(&mut rx, "ready", &sha).await;
+    assert!(ready.get("expected_sha256").is_none(), "{ready}");
+    drop(open);
+    r.shutdown().await;
+}
+
+/// Task 11b: what a client asking again after a mismatch event gets, without a new render.
+/// Before the index's re-check (the stale hash still expected), the job finds the cache entry
+/// of the hash read: `pending` under that hash, and a matching event. After the re-check,
+/// `ready` at once.
+#[tokio::test(flavor = "multi_thread")] // spec: APP-038
+async fn asking_again_after_a_mismatch_answers_the_new_hash() {
+    let new = picture_seeded(48, 48, 35);
+    let new_sha = sha256_bytes(&new);
+    let (r, gated, open, mut rx, path, old_sha) = answered_then_changed(&new).await;
+    gated.release();
+    let first = next_event(&mut rx, "ready", &new_sha).await;
+    assert_eq!(first["expected_sha256"], old_sha.as_str(), "{first}");
+    let renders = gated.renders.load(Ordering::SeqCst);
+
+    // Before the re-check: the old hash is still the one expected.
+    let state = r.thumbs.ensure(&ws_path(&path), Some(&old_sha), 96).await;
+    assert_eq!(state.state, "pending", "{state:?}");
+    assert_eq!(state.sha256.as_deref(), Some(new_sha.as_str()), "{state:?}");
+    let again = next_event(&mut rx, "ready", &new_sha).await;
+    assert_eq!(again["expected_sha256"], old_sha.as_str(), "{again}");
+    assert_eq!(again["file"], first["file"], "{again}");
+
+    // After the re-check: the index holds the hash read, and the entry is a hit.
+    let until = Instant::now() + DEADLINE;
+    loop {
+        let row = open.index.files_of_path(&ws_path(&path)).await.unwrap();
+        if row.and_then(|row| row.sha256).as_deref() == Some(new_sha.as_str()) {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "the index never re-checked the file"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let states = r.thumbs.request(&[item(&path)], 96).await;
+    assert_ready_at(&r.local(), &states[0], &new_sha, 96);
+    assert_eq!(
+        gated.renders.load(Ordering::SeqCst),
+        renders,
+        "no new render"
+    );
+    drop(open);
     r.shutdown().await;
 }
 
@@ -1515,7 +1724,7 @@ async fn a_junction_at_a_cache_entry_is_a_miss() {
         .local()
         .join("thumbs")
         .join(&sha[..2])
-        .join(entry_name(&sha, "image", 1, 96));
+        .join(entry_name(&sha, "image", 2, 96));
     std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
     lil_platform::fs::create_junction(&entry, &outside).unwrap();
     let _open = r.open().await;
@@ -2204,7 +2413,7 @@ fn paths_outside_the_workspace_are_params_invalid() {
         "projects/../../outside.png",
         r"C:\outside.png",
         "/outside.png",
-        r"\\server\share\x.png",
+        r"\\server.invalid\share\x.png",
         "",
     ] {
         let result = call(&mut app, json!({"items": [{"path": bad}], "tier": 96}));
@@ -2411,7 +2620,7 @@ fn has_renderer_agrees_with_the_registry() {
         .iter()
         .map(|r| format!("{}@{}", r.id(), r.version()))
         .collect();
-    assert_eq!(labels, ["image@1", "icon@1"]);
+    assert_eq!(labels, ["image@2", "icon@1"]);
     for kind in every_kind() {
         let own: Vec<&str> = registry
             .iter()
@@ -2469,4 +2678,324 @@ async fn the_default_workspace_is_resolved_per_call() {
     assert!(cache_files(&r.local(), &sha256_bytes(&second)).is_empty());
     drop(_open);
     r.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Task 32: a large answer names the original's size, recorded in the cache entry.
+// ---------------------------------------------------------------------------------------------
+
+/// The next `thumbs` `ready` event for `sha256` at `px`; others are skipped.
+async fn next_ready_at(rx: &mut mpsc::Receiver<String>, sha256: &str, px: u32) -> Value {
+    loop {
+        let ready = next_event(rx, "ready", sha256).await;
+        if ready["px"] == px {
+            return ready;
+        }
+    }
+}
+
+/// Task 32: a `ready` answer above 512 px names the original's pixel size, read from the cache
+/// entry, for an original smaller than its box, exactly its box and larger: on the miss, on the
+/// hit that follows (after step 1's hash, and at plan time with a known hash), for a twin path, in
+/// the event of a job that finds its entry already written, and in the event of a `pending` item.
+/// A tier of the same file names none, miss and hit, answer and event.
+#[tokio::test(flavor = "multi_thread")] // spec: APP-038
+async fn a_large_answer_names_the_originals_size() {
+    let r = Rig::new(fast());
+    let _open = r.open().await;
+    let mut rx = listen(&r.events).await;
+    let waiting = r.service(ThumbOptions {
+        inline_wait: DEADLINE,
+        ..ThumbOptions::default()
+    });
+    // Every render waits first, and the request doesn't wait at all: `pending`.
+    let slowly = r.service(ThumbOptions {
+        slow: Some(Duration::from_millis(300)),
+        ..fast()
+    });
+    let originals = [(600u32, 300u32), (1024, 512), (3000, 1500)];
+    for (i, (w, h)) in originals.into_iter().enumerate() {
+        let seed = 60 + i as u8;
+        let size = json!({"w": w, "h": h});
+        // The miss, answered within the wait, then the hits.
+        let shown = work(&format!("shown{i}.png"));
+        let bytes = picture_seeded(w, h, seed);
+        let sha = sha256_bytes(&bytes);
+        r.put(&shown, &bytes);
+        let miss = waiting.request(&[item(&shown)], 1024).await;
+        assert_ready_at(&r.local(), &miss[0], &sha, 1024);
+        assert_eq!(miss[0].original, Some((w, h)), "the miss: {:?}", miss[0]);
+        let hit = waiting.request(&[item(&shown)], 1024).await;
+        assert_ready_at(&r.local(), &hit[0], &sha, 1024);
+        assert_eq!(hit[0].original, Some((w, h)), "the hit: {:?}", hit[0]);
+        let planned = waiting.ensure(&ws_path(&shown), Some(&sha), 1024).await;
+        assert_ready_at(&r.local(), &planned, &sha, 1024);
+        assert_eq!(planned.original, Some((w, h)), "the plan-time hit");
+        // A second unindexed path of the same bytes: the hit after step 1's hash.
+        let twin = work(&format!("twin{i}.png"));
+        r.put(&twin, &bytes);
+        let twin_hit = waiting.request(&[item(&twin)], 1024).await;
+        assert_ready_at(&r.local(), &twin_hit[0], &sha, 1024);
+        assert_eq!(
+            twin_hit[0].original,
+            Some((w, h)),
+            "the twin: {:?}",
+            twin_hit[0]
+        );
+        // The job that finds the entry its bytes already have (the hash it was given is stale,
+        // so no hit came first): its event names the size.
+        let stale = "e".repeat(64);
+        let found = waiting.ensure(&ws_path(&shown), Some(&stale), 1024).await;
+        assert_eq!(found.state, "pending", "a stale hash: {found:?}");
+        let ready = loop {
+            let ready = next_ready_at(&mut rx, &sha, 1024).await;
+            if ready["expected_sha256"] == stale.as_str() {
+                break ready;
+            }
+        };
+        assert_eq!(ready["original"], size, "the entry found: {ready}");
+        // A tier of the same file names none, miss and hit.
+        for _ in 0..2 {
+            let tier = waiting.request(&[item(&shown)], 512).await;
+            assert_ready_at(&r.local(), &tier[0], &sha, 512);
+            assert_eq!(tier[0].original, None, "a tier: {:?}", tier[0]);
+        }
+
+        // A pending item's event names it; its `pending` answer doesn't.
+        let later = work(&format!("later{i}.png"));
+        let other = picture_seeded(w, h, seed + 100);
+        let other_sha = sha256_bytes(&other);
+        r.put(&later, &other);
+        let pending = slowly.request(&[item(&later)], 1024).await;
+        assert_eq!(pending[0].state, "pending", "{:?}", pending[0]);
+        assert_eq!(pending[0].original, None, "{:?}", pending[0]);
+        let ready = next_ready_at(&mut rx, &other_sha, 1024).await;
+        assert_eq!(ready["original"], size, "the event: {ready}");
+        // A pending tier item's event names none.
+        let pending = slowly.request(&[item(&later)], 256).await;
+        assert_eq!(pending[0].state, "pending", "{:?}", pending[0]);
+        let ready = next_ready_at(&mut rx, &other_sha, 256).await;
+        assert!(ready.get("original").is_none(), "a tier's event: {ready}");
+    }
+    drop(_open);
+    r.shutdown().await;
+}
+
+/// Task 32: a hit names the size of the cached content, never the source's: with the file
+/// replaced by a picture of another size while the caller still names the old hash, the hit
+/// names the old size and the source is not opened.
+#[tokio::test(flavor = "multi_thread")] // spec: APP-038
+async fn a_hit_names_the_size_its_entry_records_without_opening_the_source() {
+    let probe = Arc::new(TestProbe::default());
+    let r = Rig::with_probe(
+        ThumbOptions {
+            inline_wait: DEADLINE,
+            ..ThumbOptions::default()
+        },
+        true,
+        probe.clone(),
+    );
+    let old = picture(1024, 512);
+    let old_sha = sha256_bytes(&old);
+    let path = ws_path(&work("swapped.png"));
+    r.put(path.as_str(), &old);
+    let _open = r.open().await;
+    let first = r.thumbs.ensure(&path, Some(&old_sha), 1024).await;
+    assert_ready_at(&r.local(), &first, &old_sha, 1024);
+    assert_eq!(first.original, Some((1024, 512)), "{first:?}");
+
+    r.put(path.as_str(), &picture(200, 800));
+    let before = probe.opens_of("swapped.png");
+    let hit = r.thumbs.ensure(&path, Some(&old_sha), 1024).await;
+    assert_ready_at(&r.local(), &hit, &old_sha, 1024);
+    assert_eq!(
+        hit.original,
+        Some((1024, 512)),
+        "the cached content's: {hit:?}"
+    );
+    assert_eq!(
+        probe.opens_of("swapped.png"),
+        before,
+        "the source is never opened"
+    );
+    drop(_open);
+    r.shutdown().await;
+}
+
+/// Task 32: an `image@1` entry is a miss for `image@2` (new names). Clean-up removes an entry
+/// of a registered renderer at a lower version once it is older than 7 days, even of a live
+/// hash; it keeps a younger one, a higher version and an unknown renderer's entry of a live
+/// hash.
+#[tokio::test(flavor = "multi_thread")] // spec: APP-038
+async fn an_image_1_entry_is_a_miss_and_stale_versions_leave_after_7_days() {
+    let r = Rig::new(ThumbOptions {
+        inline_wait: DEADLINE,
+        ..ThumbOptions::default()
+    });
+    let bytes = picture(64, 32);
+    let sha = sha256_bytes(&bytes);
+    let path = ws_path(&work("old.png"));
+    r.put(path.as_str(), &bytes);
+    let _open = r.open().await;
+    let local = r.local();
+    let v1 = plant_as(&local, &r.clock, &sha, ("image", 1, 1024), Duration::ZERO);
+    let state = r.thumbs.ensure(&path, Some(&sha), 1024).await;
+    assert_ready_at(&local, &state, &sha, 1024);
+    assert_eq!(state.renderer, "image@2", "{state:?}");
+    assert_eq!(state.original, Some((64, 32)), "rendered anew: {state:?}");
+    assert_eq!(
+        r.entries_of(&sha),
+        [
+            entry_name(&sha, "image", 1, 1024),
+            entry_name(&sha, "image", 2, 1024)
+        ]
+    );
+
+    let old = KEEP_UNTOUCHED + DAY;
+    let stale = plant_as(&local, &r.clock, &sha, ("image", 1, 96), old);
+    let young = plant_as(&local, &r.clock, &sha, ("image", 1, 256), DAY);
+    let higher = plant_as(&local, &r.clock, &sha, ("image", 3, 96), old);
+    let unknown = plant_as(&local, &r.clock, &sha, ("other", 1, 96), old);
+    let current = plant(&local, &r.clock, &sha, old);
+    assert_eq!(r.thumbs.clean_up(&|_| true, true).await, 1);
+    assert!(!stale.exists(), "a lower version older than 7 days goes");
+    for kept in [&v1, &young, &higher, &unknown, &current] {
+        assert!(kept.exists(), "{} is kept", kept.display());
+    }
+    drop(_open);
+    r.shutdown().await;
+}
+
+/// A PNG of 4 x 4 px: its signature, `IHDR`, `chunks`, `IEND`.
+fn png_with(chunks: &[Vec<u8>]) -> Vec<u8> {
+    let mut ihdr = 4u32.to_be_bytes().to_vec();
+    ihdr.extend_from_slice(&4u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    out.extend(chunk(b"IHDR", &ihdr));
+    for c in chunks {
+        out.extend_from_slice(c);
+    }
+    out.extend(chunk(b"IEND", &[]));
+    out
+}
+
+/// The `tEXt` chunk `lilith:original` with `text`.
+fn original_text(text: &str) -> Vec<u8> {
+    chunk(
+        b"tEXt",
+        &[b"lilith:original\0".as_slice(), text.as_bytes()].concat(),
+    )
+}
+
+/// Task 32: the reader takes only one well-formed `lilith:original` chunk before the first
+/// `IDAT`, both numbers 1 to 16,384 and nothing but ASCII digits around one `x`; it never
+/// allocates from a length the file claims.
+#[test] // spec: APP-038
+fn the_original_reader_takes_only_a_well_formed_chunk() {
+    let idat = chunk(b"IDAT", &[0u8; 8]);
+    let good = png_with(&[original_text("1024x512"), idat.clone()]);
+    let mut bad_crc = good.clone();
+    let crc_at = 33 + 12 + "lilith:original\08x512".len() + 1;
+    bad_crc[crc_at] ^= 0xFF;
+    let mut claims_2_gib = png_with(&[]);
+    claims_2_gib.truncate(33);
+    claims_2_gib.extend_from_slice(&0x8000_0000u32.to_be_bytes());
+    claims_2_gib.extend_from_slice(b"tEXtlilith:original\x0010x10");
+    claims_2_gib.extend_from_slice(&[0u8; 64]);
+    let other_text = chunk(b"tEXt", b"Software\0a picture tool");
+    // The bounds: the first 1024 bytes and 8 chunks (counting `IHDR`). The text chunk is 36
+    // bytes; after the signature and `IHDR` (33 bytes), a filler of `n` data bytes takes 12 + n.
+    let filler = |n: usize| chunk(b"flLr", &vec![0u8; n]);
+    let after_filler = |n: usize| png_with(&[filler(n), original_text("1024x512"), idat.clone()]);
+    let nth = |fillers: usize| {
+        let mut chunks = vec![chunk(b"flLr", &[]); fillers];
+        chunks.push(original_text("1024x512"));
+        png_with(&chunks)
+    };
+    let max = format!("{MAX_SIDE}x1");
+    let over = format!("{}x1", MAX_SIDE + 1);
+    // (what, the bytes, what the reader says)
+    type Case = (&'static str, Vec<u8>, Option<(u32, u32)>);
+    let cases: Vec<Case> = vec![
+        ("the chunk", good.clone(), Some((1024, 512))),
+        (
+            "after another text chunk",
+            png_with(&[other_text, original_text("10x20"), idat.clone()]),
+            Some((10, 20)),
+        ),
+        (
+            "16,384 a side",
+            png_with(&[original_text(&max)]),
+            Some((MAX_SIDE, 1)),
+        ),
+        ("no chunk", png_with(std::slice::from_ref(&idat)), None),
+        (
+            "after IDAT",
+            png_with(&[idat.clone(), original_text("1024x512")]),
+            None,
+        ),
+        ("0x5", png_with(&[original_text("0x5")]), None),
+        ("5x0", png_with(&[original_text("5x0")]), None),
+        ("99999x1", png_with(&[original_text("99999x1")]), None),
+        ("over 16,384", png_with(&[original_text(&over)]), None),
+        ("12x", png_with(&[original_text("12x")]), None),
+        ("x12", png_with(&[original_text("x12")]), None),
+        ("1 2x3", png_with(&[original_text("1 2x3")]), None),
+        ("+1x2", png_with(&[original_text("+1x2")]), None),
+        ("1x2x3", png_with(&[original_text("1x2x3")]), None),
+        ("a bad CRC", bad_crc, None),
+        ("a length of 2 GiB", claims_2_gib, None),
+        ("cut inside the chunk", good[..33 + 20].to_vec(), None),
+        (
+            "two chunks: the first wins",
+            png_with(&[original_text("10x20"), original_text("30x40"), idat.clone()]),
+            Some((10, 20)),
+        ),
+        ("not a PNG", b"GIF89a".to_vec(), None),
+        (
+            "inside the first 1024 bytes",
+            after_filler(900),
+            Some((1024, 512)),
+        ),
+        ("ending at byte 1024", after_filler(943), Some((1024, 512))),
+        ("straddling byte 1024", after_filler(960), None),
+        ("past byte 1024", after_filler(1000), None),
+        ("the 8th chunk", nth(6), Some((1024, 512))),
+        ("the 9th chunk", nth(7), None),
+    ];
+    for (name, bytes, want) in cases {
+        let (got, largest) = largest_allocation(|| png_original(&bytes));
+        assert_eq!(got, want, "{name}");
+        assert!(largest < 64 * 1024, "{name}: allocated {largest} bytes");
+    }
+}
+
+/// Task 32: `image@2` writes one `tEXt` chunk `lilith:original` = `<width>x<height>` of the
+/// original's header right after `IHDR` (before the first `IDAT`); the pixels are those of the
+/// same PNG without it.
+#[test] // spec: APP-038
+fn the_original_chunk_changes_no_pixel() {
+    for ((w, h), px, shown) in [
+        ((300u32, 200u32), 1024, (300, 200)),
+        ((3000, 1500), 1024, (1024, 512)),
+    ] {
+        let png = render_image(&picture(w, h), px).expect("it renders");
+        let text = format!("{w}x{h}");
+        let expected = original_text(&text);
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(&png[33..33 + expected.len()], expected.as_slice(), "{text}");
+        assert_eq!(png_original(&png), Some((w, h)));
+        let mut without = png[..33].to_vec();
+        without.extend_from_slice(&png[33 + expected.len()..]);
+        assert_eq!(png_original(&without), None);
+        let with_chunk = image::load_from_memory(&png)
+            .expect("it decodes")
+            .to_rgba8();
+        let plain = image::load_from_memory(&without)
+            .expect("it decodes")
+            .to_rgba8();
+        assert_eq!(with_chunk.dimensions(), shown, "{text}");
+        assert!(with_chunk == plain, "{text}: the same pixels");
+    }
 }

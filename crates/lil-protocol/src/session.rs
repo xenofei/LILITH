@@ -677,8 +677,10 @@ mod tests {
         // of Task 10 made `ThumbView.state` an enum, `236a874b05714a5a` before. Also unreleased
         // within 1.4: Task 11's owner decision of 2026-11-07 added `ConfirmFacts`' optional
         // `locked: [path]` and `locked_total`, the card's warning for `asset.trash` of an
-        // asset with locked files, `9ec12c38a6b2886a` before.)
-        assert_eq!(h, "bcfd75e2ddd70f2b");
+        // asset with locked files, `9ec12c38a6b2886a` before.) Also unreleased within 1.4:
+        // plan 4c's Task 32 added `ThumbView`'s optional `original: ThumbOriginal` (`{w, h}`, the
+        // original picture's size on a large `ready` answer), `bcfd75e2ddd70f2b` before.
+        assert_eq!(h, "b6dfc9040f795cc9");
     }
 
     #[test] // spec: ARCH-029

@@ -366,8 +366,7 @@ async fn dismiss(
         let now_dismissed = changed
             || entry::read_entry(&open.store, id)
                 .await
-                .ok()
-                .flatten()
+                .map_err(|e| store_error(ctx, &e))?
                 .is_some_and(|(e, _)| e.state == EntryState::Dismissed);
         if changed {
             ctx.events

@@ -28,6 +28,16 @@
 // animation running. The 4 ms heartbeat runs at about 100 Hz under the offscreen platform, and its
 // idle lateness, printed first, is the timer's own floor.
 //
+// Then the grid flick (plan 4c Task 14): the feed stopped, the Asset browser brought to the front
+// over 2,000 assets of 160 px tiles (each thumbnail answered ready with one PNG), and its grid
+// scrolled at a fixed 167 assets a second (spike 13's S0.2 rate; Qt's own flick velocity is left as
+// it is) for FlickS seconds, its pages answered as the view asks for them. Its pass is the Global
+// Constraint's for a scroll (spike 13's S0.2): heartbeat lateness p99 under the budget. Its frame
+// interval is printed, not bounded: every frame of a scroll repaints the whole grid, and offscreen
+// the software renderer does that on the GUI thread, so the interval measures the renderer more than
+// the app (S0.2's chosen setting had a frame interval p99 of 21.75 ms at 96 px with a lateness p99
+// of 12.67 ms).
+//
 // Set LIL_BENCH_MEASURE_S to measure for longer (the run under ComfyUI's load, Task 29 Step 4).
 import QtQuick
 import QtTest
@@ -47,6 +57,11 @@ TestCase {
     readonly property real budgetMs: Number(TestFiles.env("LIL_BUDGET_GUI_STALL_P99_MS"))
     readonly property int measureS: Number(TestFiles.env("LIL_BENCH_MEASURE_S")) || 30
     readonly property int jobCount: 8
+    readonly property int flickS: Math.max(10, Math.round(measureS / 3))
+    readonly property real flickAssetsPerS: 167
+    // One of the spec tests' fixtures, every thumbnail of the flick.
+    readonly property url pngUrl: Qt.resolvedUrl("../../../crates/lil-spec-tests/fixtures/sample-workspace/projects/sketchbook/assets/chr_paper_crane/v1.0.0/crane_b.png")
+    readonly property string pngFile: decodeURIComponent(pngUrl.toString().replace(/^file:\/\/\//, ""))
 
     Component {
         id: fakeComponent
@@ -152,7 +167,15 @@ TestCase {
         const jobs = []
         for (let n = 0; n < jobCount; ++n)
             jobs.push(job(n))
-        const s = ShellScene.scene({jobs: jobs, desktop: Shapes.desktopSettings()})
+        const browserAssets = []
+        for (let i = 0; i < 2000; ++i)
+            browserAssets.push(Shapes.assetSummary("sketchbook", "asset_" + String(i).padStart(4, "0"),
+                                                   {status: i % 3 === 0 ? "approved" : "in_review",
+                                                    approved_version: i % 3 === 0 ? "1.0.0" : null,
+                                                    runs_waiting: i % 3 === 0 ? 0 : 1, open_notes: i % 5 === 0 ? 2 : 0,
+                                                    rating: i % 4, label: i % 2 === 0 ? "blue" : null}))
+        const s = ShellScene.scene({jobs: jobs, desktop: Shapes.desktopSettings(), browserAssets: browserAssets,
+                                    thumbFile: pngFile})
         // Every panel once in front, so each has loaded; then Home, Jobs and Hardware in front.
         for (const id of ["confirmations", "usage", "diagnostics", "settings", "home", "jobs", "hardware"]) {
             shell.docks[id].setAsCurrentTab()
@@ -228,6 +251,37 @@ TestCase {
         wait(200)
         BenchPump.delivered.disconnect(deliver)
 
+        // The grid flick: the browser in front, its first page in, then a fixed scroll rate.
+        const browser = shell.docks.browser
+        browser.setAsCurrentTab()
+        tryVerify(() => {
+            ShellScene.answerOpen(core, answered, s)
+            return browser.content && browser.content.visible && browser.content.grid.count >= 200
+        }, 5000, "the browser is in front with its first page")
+        const grid = browser.content.grid
+        wait(500)
+        ShellScene.answerOpen(core, answered, s)
+        const pxPerMs = flickAssetsPerS / grid.columns * grid.cellHeight / 1000
+        const y0 = grid.contentY
+        let flickStart = 0
+        let flickAnswers = 0
+        const flick = Qt.createQmlObject("import QtQuick; Timer { interval: 8; repeat: true }", tc)
+        flick.triggered.connect(() => {
+            const t = BenchProbe.nowMs()
+            ShellScene.answerOpen(core, answered, s)
+            flickAnswers += BenchProbe.nowMs() - t
+            const end = grid.originY + Math.max(0, grid.contentHeight - grid.height)
+            grid.contentY = Math.min(end, y0 + (BenchProbe.nowMs() - flickStart) * pxPerMs)
+        })
+        BenchProbe.start(shell)
+        flickStart = BenchProbe.nowMs()
+        flick.start()
+        wait(flickS * 1000)
+        flick.stop()
+        const flicked = BenchProbe.stop()
+        flick.destroy()
+        const passed = Math.floor((grid.contentY - y0) / grid.cellHeight) * grid.columns
+
         const ms = v => Number(v).toFixed(2)
         const frameBound = Math.max(budgetMs, idle.frames.p99 + budgetMs / 2)
         console.log("bench: gui stalls, idle: heartbeat lateness p99 " + ms(idle.lateness.p99) + " ms; frame interval p50 "
@@ -250,6 +304,14 @@ TestCase {
         verify(load.lateness.p99 < budgetMs, "heartbeat lateness p99 " + ms(load.lateness.p99) + " ms, budget " + budgetMs)
         verify(load.frames.p99 < frameBound, "frame interval p99 " + ms(load.frames.p99) + " ms, bound " + ms(frameBound))
         verify(panel.rowFor(jobs[0].job_id).progressValue > 0, "the rows took the progress")
+        console.log("bench: gui stalls, the grid flicked " + flickS + " s at " + flickAssetsPerS + " assets a second ("
+                    + grid.columns + " columns of 160 px, " + passed + " assets passed, " + grid.count + " listed): heartbeat lateness p99 "
+                    + ms(flicked.lateness.p99) + " ms, max " + ms(flicked.lateness.max) + " ms over " + flicked.lateness.n
+                    + " beats; frame interval p50 " + ms(flicked.frames.p50) + " ms, p99 " + ms(flicked.frames.p99) + " ms, max "
+                    + ms(flicked.frames.max) + " ms over " + flicked.frames.n + " frames; the fake's answers " + ms(flickAnswers) + " ms")
+        verify(passed >= flickAssetsPerS * flickS * 0.9, "the grid scrolled: " + passed + " assets")
+        verify(flicked.lateness.p99 < budgetMs, "flick: heartbeat lateness p99 " + ms(flicked.lateness.p99) + " ms, budget " + budgetMs)
+        verify(flicked.frames.n > flickS * 10, "flick: frames were drawn: " + flicked.frames.n)
         shell.destroy()
         wait(100)
     }

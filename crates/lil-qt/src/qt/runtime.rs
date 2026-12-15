@@ -17,6 +17,14 @@
 //!   `NotConnected` (nothing sent) or `Closed` (maybe sent) is made again on the next connection
 //!   to that workspace, with the same key, at most [`RESEND_ATTEMPTS`] times in all: the core
 //!   runs a key once. `Core.appCall` and `Core.setWorkspace` are never sent again.
+//! - **Bound calls.** Each `Core.call` and `Core.appCall` is bound to the workspace QML showed
+//!   when it made the call (`Core` reads it on the GUI thread,
+//!   [`ShownWorkspace`](crate::requests::ShownWorkspace)), and goes out only on a connection
+//!   whose hello names that workspace ([`Session::call_tool_in`]). QML can lag the session by an
+//!   answer or a batch at a switch, so a call it made for the workspace it still shows is
+//!   refused before anything is sent, `core.unreachable`, instead of running in the other one.
+//!   The resend is bound to the same workspace as the first send, after the rule above. The
+//!   runtime's own calls (the confirmations snapshot) are not bound.
 //! - **Confirmations.** The session is always subscribed to `confirmations`, which the pending
 //!   calls watch. A `resync_required` on it (a reconnect to another core, an overflow) makes a
 //!   pending call read `app/confirmations.list`, so an answer given while the app was away is
@@ -397,8 +405,15 @@ impl Runtime {
     }
 
     /// `Core.call`: `tools/call` of `tool` with `args_json` (a JSON object, or empty for
-    /// none), its outcome delivered for `id`.
-    pub fn call(&self, id: String, tool: String, args_json: &str) -> Option<AbortHandle> {
+    /// none), its outcome delivered for `id`. It is bound to `workspace`, the workspace QML
+    /// showed (`None`: none; module docs, "Bound calls").
+    pub fn call(
+        &self,
+        id: String,
+        tool: String,
+        args_json: &str,
+        workspace: Option<String>,
+    ) -> Option<AbortHandle> {
         let args = match parse_object(args_json) {
             Ok(args) => args,
             Err(why) => {
@@ -409,13 +424,20 @@ impl Runtime {
         let shared = self.shared().clone();
         Some(
             self.rt()
-                .spawn(tool_call(shared, id, tool, args))
+                .spawn(tool_call(shared, id, tool, args, workspace))
                 .abort_handle(),
         )
     }
 
-    /// `Core.appCall`: the `app/*` method `method` with `params_json`, never sent again.
-    pub fn app_call(&self, id: String, method: String, params_json: &str) -> Option<AbortHandle> {
+    /// `Core.appCall`: the `app/*` method `method` with `params_json`, never sent again, bound
+    /// to `workspace` as [`Runtime::call`] is.
+    pub fn app_call(
+        &self,
+        id: String,
+        method: String,
+        params_json: &str,
+        workspace: Option<String>,
+    ) -> Option<AbortHandle> {
         let params = match parse_object(params_json) {
             Ok(params) => Value::Object(params),
             Err(why) => {
@@ -424,34 +446,11 @@ impl Runtime {
             }
         };
         let shared = self.shared().clone();
-        let task = async move {
-            let trace = lil_client::mint_id("t");
-            let outcome = match shared.session() {
-                Ok(session) => session.app_call(&method, params).await,
-                Err(e) => Err(e),
-            };
-            let delivery = match outcome {
-                Ok(Outcome::Ok(v)) => Delivery::Finished {
-                    id,
-                    json: to_json(&v),
-                },
-                Ok(Outcome::Error { error }) => Delivery::Failed {
-                    id,
-                    json: to_json(&error),
-                },
-                Ok(Outcome::PendingConfirmation(p)) => Delivery::Pending {
-                    id,
-                    json: to_json(&p),
-                    open: false,
-                },
-                Err(e) => Delivery::Failed {
-                    id,
-                    json: to_json(&client_error(&e, &trace)),
-                },
-            };
-            shared.gui.push(delivery);
-        };
-        Some(self.rt().spawn(task).abort_handle())
+        Some(
+            self.rt()
+                .spawn(app_call(shared, id, method, params, workspace))
+                .abort_handle(),
+        )
     }
 
     /// `Core.setWorkspace`: a new hello naming the workspace `ws` (P4a-R34); the hello, or
@@ -751,8 +750,54 @@ async fn pump(
     }
 }
 
-/// One `Core.call`, its automatic retry included (module docs, "Calls").
-async fn tool_call(shared: Arc<Shared>, id: String, tool: String, args: Map<String, Value>) {
+/// One `Core.appCall`, bound to `expected` (module docs, "Bound calls").
+async fn app_call(
+    shared: Arc<Shared>,
+    id: String,
+    method: String,
+    params: Value,
+    expected: Option<String>,
+) {
+    let trace = lil_client::mint_id("t");
+    let outcome = match shared.session() {
+        Ok(session) => {
+            session
+                .app_call_in(expected.as_deref(), &method, params)
+                .await
+        }
+        Err(e) => Err(e),
+    };
+    let delivery = match outcome {
+        Ok(Outcome::Ok(v)) => Delivery::Finished {
+            id,
+            json: to_json(&v),
+        },
+        Ok(Outcome::Error { error }) => Delivery::Failed {
+            id,
+            json: to_json(&error),
+        },
+        Ok(Outcome::PendingConfirmation(p)) => Delivery::Pending {
+            id,
+            json: to_json(&p),
+            open: false,
+        },
+        Err(e) => Delivery::Failed {
+            id,
+            json: to_json(&client_error(&e, &trace)),
+        },
+    };
+    shared.gui.push(delivery);
+}
+
+/// One `Core.call`, bound to `expected` (module docs, "Bound calls"), its automatic retry
+/// included (module docs, "Calls").
+async fn tool_call(
+    shared: Arc<Shared>,
+    id: String,
+    tool: String,
+    args: Map<String, Value>,
+    expected: Option<String>,
+) {
     let key = lil_client::mint_id("ik");
     let trace = lil_client::mint_id("tr");
     tracing::debug!(request = %id, tool, trace_id = %trace, "tools/call");
@@ -768,7 +813,13 @@ async fn tool_call(shared: Arc<Shared>, id: String, tool: String, args: Map<Stri
     let mut confirmations = shared.confirmations.subscribe();
     let workspace = ready_workspace(&session.state().borrow());
     let mut outcome = session
-        .call_tool(&tool, args.clone(), Some(key), Some(trace.clone()))
+        .call_tool_in(
+            expected.as_deref(),
+            &tool,
+            args.clone(),
+            Some(key),
+            Some(trace.clone()),
+        )
         .await;
     let mut resent: BTreeSet<String> = BTreeSet::new();
     loop {
@@ -812,7 +863,16 @@ async fn tool_call(shared: Arc<Shared>, id: String, tool: String, args: Map<Stri
             PendingStep::Resend { retry_token } => {
                 resent.insert(pending.confirmation_id);
                 tracing::info!(request = %id, tool, trace_id = %trace, "the confirmation was approved: the call is sent again with its retry token");
-                outcome = resend(session, &tool, &args, &retry_token, &trace, &workspace).await;
+                outcome = resend(
+                    session,
+                    &tool,
+                    &args,
+                    &retry_token,
+                    &trace,
+                    &workspace,
+                    expected.as_deref(),
+                )
+                .await;
             }
             step @ (PendingStep::Settle(_) | PendingStep::Wait) => {
                 shared.gui.push(settled(id, step, &trace));
@@ -1020,7 +1080,8 @@ async fn snapshot(session: &Session) -> Result<Snapshot, ClientError> {
     Ok((pending, answered))
 }
 
-/// Sends the approved call again with its retry token, in `workspace` only (module docs).
+/// Sends the approved call again with its retry token, in `workspace` only (module docs,
+/// "Calls"), and bound to `expected` as its first send was ("Bound calls").
 async fn resend(
     session: &Session,
     tool: &str,
@@ -1028,6 +1089,7 @@ async fn resend(
     retry_token: &str,
     trace: &str,
     workspace: &str,
+    expected: Option<&str>,
 ) -> Result<Outcome<ToolOutput>, ClientError> {
     let mut state = session.state();
     let mut last = ClientError::NotConnected;
@@ -1053,7 +1115,8 @@ async fn resend(
             }
         }
         match session
-            .call_tool(
+            .call_tool_in(
+                expected,
                 tool,
                 args.clone(),
                 Some(retry_token.to_string()),
@@ -1080,6 +1143,8 @@ async fn resend(
 #[cfg(test)]
 mod tests {
     use lil_protocol::session::{CoreInfo, HelloResult};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::windows::named_pipe::NamedPipeServer;
 
     use super::*;
 
@@ -1324,5 +1389,358 @@ mod tests {
         assert_eq!(parse_object(r#"{"a": 1}"#).unwrap()["a"], 1);
         assert!(parse_object("[1]").is_err());
         assert!(parse_object("{").is_err());
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Bound calls, against a session on a fake core (lil-client's session tests' pattern).
+    // -----------------------------------------------------------------------------------------
+
+    /// The workspace the session left, and the one it is in.
+    const WS_OLD: &str = "00000000000000aa";
+    const WS_NEW: &str = "0123456789abcdef";
+    /// How long the fake core waits to be sure that nothing was sent.
+    const QUIET: Duration = Duration::from_millis(300);
+    /// A failure deadline for a step that must not wait for anything.
+    const PROMPT: Duration = Duration::from_secs(5);
+    /// What a refused call says.
+    const REFUSED: &str = "The workspace changed before this was sent, so nothing was sent.";
+
+    /// A fake core on the session's one connection.
+    struct FakeCore {
+        lines: tokio::io::Lines<BufReader<tokio::io::ReadHalf<NamedPipeServer>>>,
+        write: tokio::io::WriteHalf<NamedPipeServer>,
+    }
+
+    impl FakeCore {
+        /// Accepts the connection: proves itself, answers the hello as a core serving
+        /// `workspace`, and the subscribe of `confirmations`.
+        async fn accept(server: NamedPipeServer, workspace: &str) -> FakeCore {
+            server.connect().await.expect("accept");
+            let (read, write) = tokio::io::split(server);
+            let mut fake = FakeCore {
+                lines: BufReader::new(read).lines(),
+                write,
+            };
+            let prove = fake.request("core/prove").await;
+            let name = prove["params"]["name"].as_str().expect("the event's name");
+            lil_platform::pipe::set_proof_event(name).expect("the proof");
+            let proved = lil_protocol::ProveResult { proved: true };
+            fake.reply(&prove, &Outcome::Ok(proved)).await;
+            let hello = fake.request("core/hello").await;
+            fake.reply(&hello, &Outcome::Ok(hello_in(workspace))).await;
+            let subscribe = fake.request("lil/subscribe").await;
+            let subscribed = lil_protocol::SubscribeResult {
+                topics: vec![lil_protocol::TopicState {
+                    topic: CONFIRMATIONS.into(),
+                    seq: 0,
+                }],
+            };
+            fake.reply(&subscribe, &Outcome::Ok(subscribed)).await;
+            fake
+        }
+
+        /// The next request, which must be `method`; fails the test when none comes within
+        /// [`PROMPT`] (a call that should have gone out was refused).
+        async fn request(&mut self, method: &str) -> Value {
+            let line = tokio::time::timeout(PROMPT, self.lines.next_line())
+                .await
+                .unwrap_or_else(|_| panic!("no {method} reached the core within {PROMPT:?}"))
+                .unwrap()
+                .expect("a request");
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], method, "{request}");
+            request
+        }
+
+        async fn reply<T: serde::Serialize>(&mut self, request: &Value, outcome: &Outcome<T>) {
+            let line = json!({"jsonrpc": "2.0", "id": request["id"], "result": outcome});
+            self.write
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+            self.write.flush().await.unwrap();
+        }
+
+        /// Answers the next request, which must be `method`, with `result`; the request.
+        async fn answer<T: serde::Serialize>(&mut self, method: &str, result: T) -> Value {
+            let request = self.request(method).await;
+            self.reply(&request, &Outcome::Ok(result)).await;
+            request
+        }
+
+        /// Whether the session sends nothing for `within`.
+        async fn quiet_for(&mut self, within: Duration) -> bool {
+            tokio::time::timeout(within, self.lines.next_line())
+                .await
+                .is_err()
+        }
+    }
+
+    fn hello_in(workspace: &str) -> HelloResult {
+        HelloResult {
+            session_id: "s_0000000000000001".into(),
+            instance_id: "c_0000000000000001".into(),
+            protocol: lil_protocol::PROTOCOL.to_string(),
+            build_id: "fake".into(),
+            schema_hash: lil_protocol::schema_hash(),
+            capabilities: vec!["events.v1".into()],
+            caller_kind: "cli".into(),
+            workspace: Some(lil_protocol::WorkspaceInfo {
+                id: workspace.into(),
+                path: r"C:\ws".into(),
+            }),
+            core: CoreInfo {
+                pid: std::process::id(),
+                channel: "test-fake".into(),
+                pipe: "fake".into(),
+            },
+        }
+    }
+
+    fn tool_output() -> ToolOutput {
+        ToolOutput {
+            structured: json!({}),
+            artifacts: Vec::new(),
+            summary_text: String::new(),
+        }
+    }
+
+    /// The runtime's shared state over a session ready on a fake core serving `workspace`,
+    /// and what reaches the GUI.
+    async fn on_fake_core(
+        env: &lil_testkit::TestEnv,
+        workspace: &str,
+    ) -> (Arc<Shared>, FakeCore, Arc<Mutex<Vec<Delivery>>>) {
+        let mut cfg = ClientConfig::for_env(env.env.clone(), lil_protocol::CallerKind::Cli)
+            .expect("a client configuration");
+        cfg.start = lil_client::StartPolicy::NoStart;
+        // The fake core is this process.
+        cfg.server_dirs = vec![lil_platform::process::current_exe_dir().unwrap()];
+        cfg.workspace = workspace.to_string();
+        let server =
+            lil_platform::pipe::create_instance(&env.env.pipe_name(), true).expect("the pipe");
+        let session = Session::start(cfg, vec![CONFIRMATIONS.to_string()]);
+        let mut state = session.state();
+        let ready = async {
+            tokio::time::timeout(
+                PROMPT,
+                state.wait_for(|s| matches!(s, SessionState::Ready(_))),
+            )
+            .await
+            .expect("ready in time")
+            .map(|_| ())
+            .expect("the session ended");
+        };
+        let (fake, ()) = tokio::join!(FakeCore::accept(server, workspace), ready);
+        let posted: Arc<Mutex<Vec<Delivery>>> = Arc::default();
+        let sink = posted.clone();
+        let (edits, _) = mpsc::unbounded_channel();
+        let (forgotten, _) = mpsc::unbounded_channel();
+        let (confirmations, _) = broadcast::channel(CONFIRMATIONS_BUFFER);
+        let shared = Arc::new(Shared {
+            session: Some(session),
+            gui: GuiOut {
+                post: Box::new(move |batch| {
+                    lock(&sink).extend(batch);
+                    Ok(())
+                }),
+                state: Mutex::new(GuiState::default()),
+                more: Notify::new(),
+            },
+            qml_topics: Mutex::new(Topics::new()),
+            edits,
+            forgotten,
+            confirmations,
+        });
+        (shared, fake, posted)
+    }
+
+    /// Everything delivered to the GUI so far, the waiting batch included.
+    fn delivered(shared: &Shared, posted: &Mutex<Vec<Delivery>>) -> Vec<Delivery> {
+        shared.gui.drained();
+        shared.gui.flush();
+        std::mem::take(&mut *lock(posted))
+    }
+
+    /// The code and message of a failure delivered for `id`.
+    fn failure(delivery: &Delivery, id: &str) -> (String, String) {
+        match delivery {
+            Delivery::Failed { id: got, json } if got == id => {
+                let error: Value = serde_json::from_str(json).unwrap();
+                (
+                    error["code"].as_str().unwrap_or_default().to_string(),
+                    error["message"].as_str().unwrap_or_default().to_string(),
+                )
+            }
+            other => panic!("expected {id} to fail, got {other:?}"),
+        }
+    }
+
+    fn current_thread() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// The workspace `Core` captured reaches the session's send: a tool call or an app call made
+    /// for a workspace the session has left fails `core.unreachable`, saying nothing was sent,
+    /// and the core gets nothing; made for the workspace the session is in, each goes out.
+    #[test] // spec: ARCH-030, APP-028
+    fn a_call_made_for_a_workspace_the_session_left_sends_nothing() {
+        let env = lil_testkit::TestEnv::new();
+        current_thread().block_on(async {
+            let (shared, mut fake, posted) = on_fake_core(&env, WS_NEW).await;
+            let old = || Some(WS_OLD.to_string());
+            let call = tool_call(
+                shared.clone(),
+                "rq_1".into(),
+                "test.echo".into(),
+                Map::new(),
+                old(),
+            );
+            tokio::time::timeout(PROMPT, call)
+                .await
+                .expect("the tool call ended at once");
+            let call = app_call(
+                shared.clone(),
+                "rq_2".into(),
+                "app/confirmations.list".into(),
+                json!({}),
+                old(),
+            );
+            tokio::time::timeout(PROMPT, call)
+                .await
+                .expect("the app call ended at once");
+            assert!(
+                fake.quiet_for(QUIET).await,
+                "a refused call reached the core"
+            );
+            let got = delivered(&shared, &posted);
+            assert_eq!(got.len(), 2, "{got:?}");
+            for (delivery, id) in got.iter().zip(["rq_1", "rq_2"]) {
+                let (code, message) = failure(delivery, id);
+                assert_eq!(code, "core.unreachable");
+                assert_eq!(message, REFUSED);
+            }
+
+            let new = || Some(WS_NEW.to_string());
+            let call = tool_call(
+                shared.clone(),
+                "rq_3".into(),
+                "test.echo".into(),
+                Map::new(),
+                new(),
+            );
+            tokio::join!(call, fake.answer("tools/call", tool_output()));
+            let call = app_call(
+                shared.clone(),
+                "rq_4".into(),
+                "app/confirmations.list".into(),
+                json!({}),
+                new(),
+            );
+            tokio::join!(call, fake.answer("app/confirmations.list", json!({})));
+            let got = delivered(&shared, &posted);
+            let finished: Vec<&str> = got
+                .iter()
+                .map(|d| match d {
+                    Delivery::Finished { id, .. } => id.as_str(),
+                    other => panic!("expected an answer, got {other:?}"),
+                })
+                .collect();
+            assert_eq!(finished, ["rq_3", "rq_4"]);
+        });
+    }
+
+    /// The resend after an approval is bound to the workspace of the first send: on a connection
+    /// in another workspace it sends nothing (the session's `Ready` state alone would let it
+    /// through); in the same workspace it goes out with the retry token.
+    #[test] // spec: APP-029, ARCH-030
+    fn the_resend_is_bound_to_the_workspace_of_the_first_send() {
+        let env = lil_testkit::TestEnv::new();
+        current_thread().block_on(async {
+            let (shared, mut fake, _posted) = on_fake_core(&env, WS_NEW).await;
+            let session = shared.session().expect("a session");
+            let args = Map::new();
+            let refused = tokio::time::timeout(
+                PROMPT,
+                resend(
+                    session,
+                    "test.echo",
+                    &args,
+                    "ik_1",
+                    "tr_1",
+                    WS_NEW,
+                    Some(WS_OLD),
+                ),
+            );
+            let (refused, quiet) = tokio::join!(refused, fake.quiet_for(QUIET));
+            assert!(
+                matches!(refused, Ok(Err(ClientError::WorkspaceChanged))),
+                "{refused:?}"
+            );
+            assert!(quiet, "a refused resend reached the core");
+
+            let sent = resend(
+                session,
+                "test.echo",
+                &args,
+                "ik_1",
+                "tr_1",
+                WS_NEW,
+                Some(WS_NEW),
+            );
+            let (sent, request) = tokio::join!(sent, fake.answer("tools/call", tool_output()));
+            assert!(matches!(sent, Ok(Outcome::Ok(_))), "{sent:?}");
+            assert_eq!(request["params"]["idempotency_key"], "ik_1", "{request}");
+        });
+    }
+
+    /// Through `tool_call`: a call made for the workspace the session is in that waits on its
+    /// confirmation is sent again once approved, with its retry token, and its answer closes
+    /// the request.
+    #[test] // spec: APP-029, ARCH-030
+    fn an_approved_call_is_sent_again_in_the_workspace_it_was_made_for() {
+        let env = lil_testkit::TestEnv::new();
+        current_thread().block_on(async {
+            let (shared, mut fake, posted) = on_fake_core(&env, WS_NEW).await;
+            let call = tool_call(
+                shared.clone(),
+                "rq_1".into(),
+                "test.destructive".into(),
+                Map::new(),
+                Some(WS_NEW.to_string()),
+            );
+            let core = async {
+                let first = fake.request("tools/call").await;
+                let pending = lil_protocol::PendingConfirmation {
+                    confirmation_id: "cf_1".into(),
+                    retry_token: "ik_retry".into(),
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                    covers: vec![lil_protocol::Cover::Confirm],
+                };
+                fake.reply(&first, &Outcome::<ToolOutput>::PendingConfirmation(pending))
+                    .await;
+                // The call subscribed to the confirmations before it was sent.
+                let approved = EventParams {
+                    topic: CONFIRMATIONS.into(),
+                    seq: 1,
+                    kind: EventKind::Event,
+                    data: json!({"kind": "answered",
+                                 "confirmation": {"id": "cf_1", "state": "approved"}}),
+                };
+                shared.confirmations.send(approved).expect("the call listens");
+                fake.answer("tools/call", tool_output()).await
+            };
+            let (done, again) = tokio::join!(tokio::time::timeout(PROMPT, call), core);
+            done.expect("the call ended");
+            assert_eq!(again["params"]["idempotency_key"], "ik_retry", "{again}");
+            let got = delivered(&shared, &posted);
+            assert!(
+                matches!(&got[..], [Delivery::Pending { open: true, .. }, Delivery::Finished { id, .. }] if id == "rq_1"),
+                "{got:?}"
+            );
+        });
     }
 }

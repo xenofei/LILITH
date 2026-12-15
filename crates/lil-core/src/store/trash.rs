@@ -1437,11 +1437,12 @@ impl Store {
         dates
     }
 
-    /// Moves the due rejected runs of one asset to the trash and records their `trashed_utc`,
-    /// under the asset's version lock, taken only when a run is due (a first read without it
-    /// decides). A due run whose folder is already in the trash
-    /// (`in_trash` has an entry from that folder: the manifest edit failed, or the core
-    /// stopped, after the move) only gets its `trashed_utc`, the entry's `moved_utc`.
+    /// Moves the due rejected runs of one asset to the trash, records their `trashed_utc` and
+    /// drops their region notes (in the same manifest edit), under the asset's version lock,
+    /// taken only when a run is due (a first read without it decides). A due run whose folder
+    /// is already in the trash (`in_trash` has an entry from that folder: the manifest edit
+    /// failed, or the core stopped, after the move) only gets its `trashed_utc`, the entry's
+    /// `moved_utc`.
     async fn trash_rejected_runs(
         &self,
         project: &str,
@@ -1525,10 +1526,15 @@ impl Store {
                 &|m: &mut Manifest| {
                     for entry in m.runs_mut() {
                         let this = entry.get("run_id").and_then(Value::as_str) == Some(id.as_str());
-                        if this && !entry.contains_key("trashed_utc") {
+                        // A non-string `trashed_utc` reads as not trashed (`is_open`'s rule):
+                        // the run takes the stamp, so it reads as trashed once moved.
+                        if this && entry.get("trashed_utc").and_then(Value::as_str).is_none() {
                             entry.insert("trashed_utc".to_string(), Value::from(stamp.as_str()));
                         }
                     }
+                    // The run's region notes go with its files (CORE-180; Appendix J), with no
+                    // event: they no longer counted.
+                    lil_schema::notes::drop_run_notes(m, &id);
                     Ok(())
                 },
                 Writer::Other,

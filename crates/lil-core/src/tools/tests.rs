@@ -1016,6 +1016,61 @@ fn the_repair_tools_are_pinned() {
     }
 }
 
+/// The plan-4c note rows (CORE-180; Appendix J "Note tools"): `note.add`, `note.update` and
+/// `note.remove` write in `workspace`, with their input properties and nothing else.
+#[test] // spec: CORE-180, CORE-146, CORE-058
+fn the_note_tools_are_pinned() {
+    let env = TestEnv::new();
+    let states = Arc::new(StateRegistry::open(&env.env, no_fatal()).unwrap());
+    let reg = registry_for(&env, false, &Arc::new(TestGates::new()), &states);
+    let row = |name: &str, effect, module: &str| (name.to_string(), effect, module.to_string());
+    let expected = vec![
+        row("note.add", EffectClass::Write, WORKSPACE_MODULE),
+        row("note.remove", EffectClass::Write, WORKSPACE_MODULE),
+        row("note.update", EffectClass::Write, WORKSPACE_MODULE),
+    ];
+    let mut found: Vec<(String, EffectClass, String)> = reg
+        .descriptors()
+        .into_iter()
+        .map(|d| (d.name, d.effect, d.module))
+        .filter(|(name, _, _)| name.starts_with("note."))
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(found, expected);
+
+    for (name, props, required) in [
+        (
+            "note.add",
+            &["project", "asset_id", "target", "region", "text"][..],
+            json!(["asset_id", "target", "text"]),
+        ),
+        (
+            "note.update",
+            &["project", "asset_id", "id", "text", "region", "state"][..],
+            json!(["asset_id", "id"]),
+        ),
+        (
+            "note.remove",
+            &["project", "asset_id", "id"][..],
+            json!(["asset_id", "id"]),
+        ),
+    ] {
+        let d = reg
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == name)
+            .unwrap_or_else(|| panic!("{name} is registered"));
+        let keys: Vec<&String> = d.input_schema["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{name}: {}", d.input_schema))
+            .keys()
+            .collect();
+        assert_eq!(keys, props, "{name}");
+        assert_eq!(d.input_schema["required"], required, "{name}");
+        assert_eq!(d.input_schema["additionalProperties"], false, "{name}");
+    }
+}
+
 /// The plan-4b trash rows (CORE-157, CORE-037; P4b-R9; Appendix H "Trash an asset"):
 /// `asset.trash` is destructive, in `workspace`, takes `{project?, asset_id}`, asks every
 /// caller, touches the asset's folder (`delete`) and has facts; `trash.restore` takes

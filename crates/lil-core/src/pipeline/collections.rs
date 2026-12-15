@@ -35,11 +35,31 @@
 //! unchanged; when the entry is gone (the store failed after its replace), the delete has
 //! committed, and it answers with the trash record and a warning.
 //!
+//! **A replacing save** ([`save`]; plan 4c, CORE-155, Appendix J "`collection.save`"): a save
+//! that sets `refs` or `rule` to something other than the stored entry's puts the stored entry
+//! in the trash first, as `delete` does (a one-entry payload, `original_path`
+//! `registry/collections.yaml`), with the reason `collection.save`, then the fail point
+//! `collections.after_replace_payload`, then the YAML edit; the trash entry's id is returned with
+//! the saved entry. `add`, `remove`, a change of name alone, a save that changes nothing and the
+//! quick collection before its first save (it isn't stored) make no trash entry. A retry after a
+//! failure past the payload reuses it, by the rule `delete` uses (same reason), so one trash
+//! entry is left. When the entry changed in the file since it was read, the save is refused
+//! (`store.hash_conflict`); a save whose edit fails drops the payload it made, as `delete` does,
+//! only while the entry is still in the file (unchanged, or changed by an outside edit the edit
+//! refused): an edit found made answers with a warning, and an entry gone from the file keeps
+//! its payload in the trash.
+//!
 //! **Restore** ([`restore`]) merges the payload's entry back by `id`, appended after the
 //! entries there: refused with `trash.restore_conflict` when its `id` or its name (compared
 //! case-insensitively) is in use, and nothing is replaced. The merge edit is the commit point;
 //! the entry leaves the trash after it, best effort (a failure there is a warning). An entry
 //! already back exactly as it was (a restore cut short after its edit) just leaves the trash.
+//! A replaced list (reason `collection.save`) swaps instead, the one case where a restore
+//! replaces something: the live entry with its `id` goes to the trash the same way (reason
+//! `collection.save`, the fail point `collections.after_replace_payload`, a retry reusing the
+//! copy), then the payload takes its place in the file under that `id`; a name another entry
+//! uses is still `trash.restore_conflict`. With no entry under its `id` any more, it is appended
+//! as a deleted entry is.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,6 +92,10 @@ pub const QUICK_BUILTIN: &str = "quick";
 pub const DELETE_REASON: &str = "collection.delete";
 /// The fail point between a delete's trash payload and its YAML edit.
 pub const AFTER_PAYLOAD: &str = "collections.after_payload";
+/// The trash `reason` of an entry whose `refs` or `rule` a save replaced (CORE-155).
+pub const SAVE_REASON: &str = "collection.save";
+/// The fail point between a replacing save's trash payload and its YAML edit (and a swap's).
+pub const AFTER_REPLACE_PAYLOAD: &str = "collections.after_replace_payload";
 
 /// What an entry holds.
 #[derive(Debug, Clone, PartialEq)]
@@ -396,34 +420,153 @@ fn refusal(refused: &Mutex<Option<ErrorBody>>, e: StoreError) -> ErrorBody {
 pub type Change<'a> =
     dyn Fn(Option<&Collection>) -> Result<Collection, ErrorBody> + Send + Sync + 'a;
 
+/// What a save did.
+#[derive(Debug)]
+pub struct Saved {
+    /// The entry as saved.
+    pub collection: Collection,
+    /// The entry before the save; `None` for a new entry.
+    pub previous: Option<Collection>,
+    /// The trash entry that holds the list the save replaced (module docs); `None` when it
+    /// replaced none.
+    pub replaced_entry_id: Option<String>,
+    /// An error the store reported after the edit had already been made (the save was made).
+    pub warnings: Vec<String>,
+}
+
+/// The `store.hash_conflict` of an entry changed in the file since it was read.
+fn changed_meanwhile() -> StoreError {
+    StoreError::HashConflict {
+        path: collections_path(),
+        backup: None,
+        cloud_only: false,
+        kept: Vec::new(),
+    }
+}
+
+/// The fail point `name`, as the store's I/O error.
+fn fail_point(store: &Store, name: &str) -> Result<(), StoreError> {
+    store.failpoints().hit(name).map_err(|e| StoreError::Io {
+        path: COLLECTIONS_YAML.to_string(),
+        why: e.to_string(),
+    })
+}
+
+/// A trash copy of a replaced list: its record, whether this call made it (else an earlier
+/// attempt's is reused), and its payload's SHA-256.
+struct TrashCopy {
+    record: TrashRecord,
+    made_now: bool,
+    sha256: String,
+}
+
+/// Puts `c` in the trash as a replaced list (reason [`SAVE_REASON`], a one-entry payload as for
+/// a deleted entry), or reuses the copy an earlier attempt left, by the rule [`delete`] uses;
+/// `skip` is a trash entry never reused (the one a restore is restoring).
+async fn trash_replaced(
+    store: &Store,
+    c: &Collection,
+    skip: Option<&str>,
+) -> Result<TrashCopy, StoreError> {
+    let bytes = one_entry_file(c)?;
+    let sha256 = lil_schema::sha256_hex(&bytes);
+    if let Some(record) = earlier_payload(store, SAVE_REASON, &sha256, &bytes, skip).await? {
+        return Ok(TrashCopy {
+            record,
+            made_now: false,
+            sha256,
+        });
+    }
+    let record = store
+        .trash_bytes(
+            &format!("collection-{}.yaml", c.id),
+            &bytes,
+            &collections_path(),
+            SAVE_REASON,
+        )
+        .await?;
+    Ok(TrashCopy {
+        record,
+        made_now: true,
+        sha256,
+    })
+}
+
+/// Drops `copy` when this call made it; a failure there is logged (the copy stays in the trash).
+async fn drop_copy(store: &Store, copy: &TrashCopy) {
+    if copy.made_now
+        && let Err(e) = store
+            .trash_drop_merged(&copy.record.entry_id, &copy.sha256)
+            .await
+    {
+        tracing::warn!(entry = %copy.record.entry_id, error = %e, "a refused replace's trash entry stays");
+    }
+}
+
 /// Saves entry `id` (module docs): `change` makes the new entry from the current one (`None`
 /// for a new entry: `create` must be set, and `id` must be in no entry; else the entry, the
 /// quick collection before its first save included, must exist: `collection.unknown`). The
 /// name is checked to be free (case-insensitively) against every other listed entry
-/// (`collection.name_taken`). Returns the saved entry and the one it replaced.
+/// (`collection.name_taken`). `sets_body`: the call sets `refs` or `rule` (not `add` or
+/// `remove`), so a stored entry whose body it changes goes to the trash first (module docs).
 ///
 /// # Errors
-/// `collection.unknown`; `collection.name_taken`; `change`'s own errors; the file's and the
-/// store's errors.
+/// `collection.unknown`; `collection.name_taken`; `change`'s own errors; `store.hash_conflict`
+/// for a replaced entry changed in the file since it was read; the file's and the store's errors
+/// (`store.io` for the fail point).
 pub async fn save(
     store: &Store,
     id: &str,
     create: bool,
+    sets_body: bool,
     change: &Change<'_>,
-) -> Result<(Collection, Option<Collection>), ErrorBody> {
+) -> Result<Saved, ErrorBody> {
+    let error = |e: StoreError| e.to_error("");
     let lock = store.collections_lock();
     let _held = lock.lock().await;
     // A change that changes nothing never reaches the store's edit, which would create the file
     // for the quick collection before its first save (review M-1).
-    if !create && let Ok(file) = read_collections(store).await {
-        let current = listed(file).into_iter().find(|c| c.id == id);
+    let read = if create {
+        None
+    } else {
+        read_collections(store).await.ok()
+    };
+    if let Some(file) = &read {
+        let current = listed(file.clone()).into_iter().find(|c| c.id == id);
         if let Some(current) = current
             && change(Some(&current)).is_ok_and(|new| new == current)
         {
-            return Ok((current.clone(), Some(current)));
+            return Ok(Saved {
+                collection: current.clone(),
+                previous: Some(current),
+                replaced_entry_id: None,
+                warnings: Vec::new(),
+            });
         }
     }
+    // A replace: the stored entry, when the call sets its body to another one under a free name
+    // (a save refused anyway puts nothing in the trash).
+    let replaced = read.as_ref().and_then(|file| {
+        let stored = file.iter().find(|c| c.id == id)?;
+        let new = change(Some(stored)).ok()?;
+        let key = name_key(&new.name);
+        let free = !listed(file.clone())
+            .iter()
+            .any(|c| c.id != id && name_key(&c.name) == key);
+        (sets_body && new.body != stored.body && free).then(|| stored.clone())
+    });
+    let copy = match &replaced {
+        Some(old) => {
+            let copy = trash_replaced(store, old, None).await.map_err(error)?;
+            // A failure here leaves the old list live and its copy in the trash, as a crash
+            // would; a retry reuses the copy.
+            fail_point(store, AFTER_REPLACE_PAYLOAD).map_err(error)?;
+            Some(copy)
+        }
+        None => None,
+    };
     let refused = Mutex::new(None);
+    let conflict = AtomicBool::new(false);
     let saved = Mutex::new(None);
     let edit = |text: &str| -> Result<String, StoreError> {
         let refuse = |body: ErrorBody| {
@@ -446,6 +589,14 @@ pub async fn save(
         let key = name_key(&new.name);
         if all.iter().any(|c| c.id != id && name_key(&c.name) == key) {
             return Err(refuse(name_taken(&new.name)));
+        }
+        // A replace changes the entry put in the trash, and only that one: an entry changed in
+        // the file since it was read (an outside edit) is never replaced without its copy.
+        let stored = at.map(|i| &file[i]);
+        let replacing = sets_body && stored.is_some_and(|c| c.body != new.body);
+        if (replacing || replaced.is_some()) && stored != replaced.as_ref() {
+            conflict.store(true, Ordering::SeqCst);
+            return Err(changed_meanwhile());
         }
         *saved
             .lock()
@@ -474,27 +625,73 @@ pub async fn save(
             ),
         }
     };
-    store
+    let mut warnings = Vec::new();
+    if let Err(e) = store
         .edit_text(&collections_path(), &edit, Writer::Other)
         .await
-        .map_err(|e| refusal(&refused, e))?;
-    Ok(saved
+    {
+        let Some(copy) = &copy else {
+            return Err(refusal(&refused, e));
+        };
+        // As `delete` (audit H-1): the file is read again before the copy is dropped, and it
+        // goes only while the entry is still in the file: unchanged, or changed by an outside
+        // edit the edit refused. An entry gone from the file keeps its copy (task audit L-1).
+        let was_refused = conflict.load(Ordering::SeqCst)
+            || refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some();
+        let new = saved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(new, _)| new.clone());
+        match read_collections(store).await {
+            Ok(now) => {
+                let live = now.into_iter().find(|c| c.id == id);
+                if was_refused || live.is_none() || live != new {
+                    if live.is_some() && (was_refused || live == replaced) {
+                        drop_copy(store, copy).await;
+                    }
+                    return Err(refusal(&refused, e));
+                }
+                tracing::warn!(entry = %copy.record.entry_id, error = %e, "a replacing save committed though the store reported an error after its edit");
+                warnings.push(format!(
+                    "{COLLECTIONS_YAML} was saved and the list it replaced went to the trash \
+                     (entry {}), but the store reported an error after the edit: {e}",
+                    copy.record.entry_id
+                ));
+            }
+            // The file can't be read now: nothing is dropped, so nothing can be lost.
+            Err(_) => return Err(refusal(&refused, e)),
+        }
+    }
+    let (collection, previous) = saved
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .expect("the edit ran"))
+        .expect("the edit ran");
+    Ok(Saved {
+        collection,
+        previous,
+        replaced_entry_id: copy.map(|c| c.record.entry_id),
+        warnings,
+    })
 }
 
 /// How long an earlier delete's trash entry may be reused by a retry (audit L-1): a day by the
 /// store's clock, so a reused entry never purges much sooner than 30 days after the delete.
 const REUSE_WITHIN_SECS: i64 = 86_400;
 
-/// The trash entry an earlier attempt of this delete left (module docs): same reason, original
-/// path and SHA-256, moved within the last day by the store's clock, and its payload exactly
-/// `bytes` (audit M-1: a record whose payload is missing or different is never reused).
+/// The trash entry an earlier attempt of this delete (or replace) left (module docs): same
+/// reason, original path and SHA-256, moved within the last day by the store's clock, and its
+/// payload exactly `bytes` (audit M-1: a record whose payload is missing or different is never
+/// reused); never `skip`.
 async fn earlier_payload(
     store: &Store,
+    reason: &str,
     sha256: &str,
     bytes: &[u8],
+    skip: Option<&str>,
 ) -> Result<Option<TrashRecord>, StoreError> {
     let now = store.now_utc();
     let mut candidates: Vec<TrashRecord> = store
@@ -502,7 +699,8 @@ async fn earlier_payload(
         .await?
         .into_iter()
         .filter(|r| {
-            r.reason == DELETE_REASON
+            r.reason == reason
+                && Some(r.entry_id.as_str()) != skip
                 && r.original_path == COLLECTIONS_YAML
                 && r.sha256.as_deref() == Some(sha256)
                 && parse_rfc3339(&r.moved_utc)
@@ -551,7 +749,7 @@ pub async fn delete(
     let bytes = one_entry_file(&entry).map_err(error)?;
     let sha256 = lil_schema::sha256_hex(&bytes);
     // A retry after a failure past the payload reuses it (module docs).
-    let earlier = earlier_payload(store, &sha256, &bytes)
+    let earlier = earlier_payload(store, DELETE_REASON, &sha256, &bytes, None)
         .await
         .map_err(error)?;
     let made_now = earlier.is_none();
@@ -634,21 +832,60 @@ pub async fn delete(
     }
 }
 
-/// Restores trash entry `entry_id`, a deleted entry, by merging it back by id (module docs).
-/// Returns the restored entry and the warnings of the steps after the commit (the merge edit):
-/// an entry that couldn't leave the trash is logged and named there, never an error.
+/// What a restore did.
+#[derive(Debug)]
+pub struct Restored {
+    /// The entry back in the file.
+    pub collection: Collection,
+    /// The entry a swap pushed out; `None` when nothing was replaced.
+    pub previous: Option<Collection>,
+    /// The trash entry that holds the entry a swap pushed out; `None` when nothing was replaced.
+    pub replaced_entry_id: Option<String>,
+    /// The warnings of the steps after the commit (an entry that couldn't leave the trash, an
+    /// error the store reported after the edit was made).
+    pub warnings: Vec<String>,
+}
+
+/// `trash.restore_conflict` for the entry `id`, saying `why`.
+fn restore_conflict(id: &str, why: String) -> ErrorBody {
+    let mut e = ErrorBody::new(&TRASH_RESTORE_CONFLICT, why, "");
+    e.data = Some(serde_json::json!({ "path": COLLECTIONS_YAML, "id": id }));
+    e
+}
+
+/// The `trash.restore_conflict` of `back` when another entry of `file` (another `id`) is called
+/// as it is.
+fn name_in_use(file: &[Collection], back: &Collection) -> Option<ErrorBody> {
+    let key = name_key(&back.name);
+    let all = listed(file.to_vec());
+    let c = all
+        .iter()
+        .find(|c| c.id != back.id && name_key(&c.name) == key)?;
+    Some(restore_conflict(
+        &back.id,
+        format!(
+            "A saved search or collection is already called {}, so {} wasn't restored; \
+             rename that one first (collection.save {{id: {}, name}}), then restore again.",
+            c.name, back.name, c.id
+        ),
+    ))
+}
+
+/// Restores trash entry `entry_id` (module docs): a deleted entry merges back by id, a replaced
+/// list (reason [`SAVE_REASON`]) swaps with the entry under its id. Returns what it did; the
+/// warnings are those of the steps after the commit (the edit): an entry that couldn't leave the
+/// trash is logged and named there, never an error.
 ///
 /// # Errors
-/// `trash.unknown`; `trash.restore_conflict` when its id or name is in use; `params.invalid`
-/// when the payload isn't one entry; the file's and the store's errors.
-pub async fn restore(
-    store: &Store,
-    entry_id: &str,
-) -> Result<(Collection, Vec<String>), ErrorBody> {
+/// `trash.unknown`; `trash.restore_conflict` when its name is in use, or its id for a deleted
+/// entry; `store.hash_conflict` when the entry a swap replaces changed in the file since it was
+/// read; `params.invalid` when the payload isn't one entry; the file's and the store's errors
+/// (`store.io` for the fail point).
+pub async fn restore(store: &Store, entry_id: &str) -> Result<Restored, ErrorBody> {
     let error = |e: StoreError| e.to_error("");
     let lock = store.collections_lock();
     let _held = lock.lock().await;
-    let (_record, bytes) = store.trash_payload(entry_id).await.map_err(error)?;
+    let (record, bytes) = store.trash_payload(entry_id).await.map_err(error)?;
     let back = std::str::from_utf8(&bytes)
         .map_err(|_| "it is not UTF-8".to_string())
         .and_then(parse_collections)
@@ -662,35 +899,81 @@ pub async fn restore(
             "The trash entry {entry_id} doesn't hold exactly one saved search or collection."
         ))
     })?;
+    // A replaced list swaps with the entry now under its id (none: it is appended, as a deleted
+    // entry is; the same entry: it is back already, a swap cut short after its edit).
+    let live = if record.reason == SAVE_REASON {
+        let file = read_collections(store).await.map_err(error)?;
+        match file.iter().find(|c| c.id == back.id) {
+            Some(live) if *live != back => {
+                // A name in use refuses before anything goes to the trash.
+                if let Some(e) = name_in_use(&file, &back) {
+                    return Err(e);
+                }
+                Some(live.clone())
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let copy = match &live {
+        Some(live) => {
+            let copy = trash_replaced(store, live, Some(entry_id))
+                .await
+                .map_err(error)?;
+            // As for a save: a failure here leaves the live entry in the file and its copy in the
+            // trash, beside the entry being restored; a retry reuses the copy.
+            fail_point(store, AFTER_REPLACE_PAYLOAD).map_err(error)?;
+            Some(copy)
+        }
+        None => None,
+    };
     let refused = Mutex::new(None);
+    let conflict = AtomicBool::new(false);
     let edit = |text: &str| -> Result<String, StoreError> {
-        let refuse = |why: String| {
-            let mut e = ErrorBody::new(&TRASH_RESTORE_CONFLICT, why, "");
-            e.data = Some(serde_json::json!({ "path": COLLECTIONS_YAML, "id": back.id }));
+        let refuse = |e: ErrorBody| {
             *refused
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
             StoreError::RestoreConflict(collections_path())
         };
         let file = entries_in(text)?;
+        let at = file.iter().position(|c| c.id == back.id);
+        if let Some(live) = &live {
+            // The swap replaces the entry put in the trash, and only that one: an entry changed
+            // in the file since it was read (an outside edit) is never replaced without its copy.
+            let Some(index) = at.filter(|&i| file[i] == *live) else {
+                conflict.store(true, Ordering::SeqCst);
+                return Err(changed_meanwhile());
+            };
+            if let Some(e) = name_in_use(&file, &back) {
+                return Err(refuse(e));
+            }
+            return edited(
+                text,
+                YamlEdit::SetListItem {
+                    path: path(),
+                    index,
+                    entries: yaml_entries(&back)?,
+                },
+            );
+        }
         // Back exactly as it was: a restore cut short after its edit.
         if file.contains(&back) {
             return Ok(text.to_string());
         }
-        if file.iter().any(|c| c.id == back.id) {
-            return Err(refuse(format!(
-                "A saved search or collection with the id {} is in {COLLECTIONS_YAML} already, \
-                 so the entry wasn't restored; nothing was replaced.",
-                back.id
+        if at.is_some() {
+            return Err(refuse(restore_conflict(
+                &back.id,
+                format!(
+                    "A saved search or collection with the id {} is in {COLLECTIONS_YAML} \
+                     already, so the entry wasn't restored; nothing was replaced.",
+                    back.id
+                ),
             )));
         }
-        let key = name_key(&back.name);
-        if let Some(c) = listed(file).iter().find(|c| name_key(&c.name) == key) {
-            return Err(refuse(format!(
-                "A saved search or collection is already called {}, so {} wasn't restored; \
-                 rename that one first (collection.save {{id: {}, name}}), then restore again.",
-                c.name, back.name, c.id
-            )));
+        if let Some(e) = name_in_use(&file, &back) {
+            return Err(refuse(e));
         }
         edited(
             text,
@@ -700,13 +983,44 @@ pub async fn restore(
             },
         )
     };
-    store
+    let mut warnings = Vec::new();
+    if let Err(e) = store
         .edit_text(&collections_path(), &edit, Writer::Other)
         .await
-        .map_err(|e| refusal(&refused, e))?;
-    // The merge edit was the commit point (Appendix E): the entry leaves the trash after it,
-    // best effort.
-    let mut warnings = Vec::new();
+    {
+        let Some(copy) = &copy else {
+            return Err(refusal(&refused, e));
+        };
+        // As a save's: the file is read again before the copy is dropped, and it goes only while
+        // an entry is still under the id: the pushed-out one unchanged, or one changed by an
+        // outside edit the edit refused. An entry gone from the file keeps its copy.
+        let was_refused = conflict.load(Ordering::SeqCst)
+            || refused
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some();
+        match read_collections(store).await {
+            Ok(now) => {
+                let now = now.into_iter().find(|c| c.id == back.id);
+                if was_refused || now.as_ref() != Some(&back) {
+                    if now.is_some() && (was_refused || now == live) {
+                        drop_copy(store, copy).await;
+                    }
+                    return Err(refusal(&refused, e));
+                }
+                tracing::warn!(entry = %entry_id, error = %e, "a swap committed though the store reported an error after its edit");
+                warnings.push(format!(
+                    "{} is back in {COLLECTIONS_YAML} and the list it replaced went to the trash \
+                     (entry {}), but the store reported an error after the edit: {e}",
+                    back.name, copy.record.entry_id
+                ));
+            }
+            // The file can't be read now: nothing is dropped, so nothing can be lost.
+            Err(_) => return Err(refusal(&refused, e)),
+        }
+    }
+    // The edit was the commit point (Appendix E): the entry leaves the trash after it, best
+    // effort.
     if let Err(e) = store
         .trash_drop_merged(entry_id, &lil_schema::sha256_hex(&bytes))
         .await
@@ -718,7 +1032,12 @@ pub async fn restore(
             back.name
         ));
     }
-    Ok((back, warnings))
+    Ok(Restored {
+        collection: back,
+        previous: live,
+        replaced_entry_id: copy.map(|c| c.record.entry_id),
+        warnings,
+    })
 }
 
 /// A ref's state in `collections.list` (Appendix H).

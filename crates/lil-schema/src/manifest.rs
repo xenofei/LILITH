@@ -130,6 +130,22 @@ pub struct CandidateRun {
     pub restored_from: Option<Version>,
 }
 
+impl CandidateRun {
+    /// Whether the run is open: its `status` is absent or `open`, and it isn't trashed. A run
+    /// with no `status` is read as open (I5).
+    pub fn is_open(&self) -> bool {
+        matches!(self.status.as_deref(), None | Some("open")) && self.trashed_utc.is_none()
+    }
+}
+
+/// [`CandidateRun::is_open`] over a raw `candidate_runs` entry, for code that edits the
+/// manifest's JSON: a `status` or `trashed_utc` that isn't a string is read as absent, as the
+/// typed view reads it.
+pub fn run_is_open(run: &Map<String, Value>) -> bool {
+    let text = |key: &str| run.get(key).and_then(Value::as_str);
+    matches!(text("status"), None | Some("open")) && text("trashed_utc").is_none()
+}
+
 /// A `candidate_runs[].inputs` entry: `{ref, role, sections?}`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunInput {
@@ -1785,5 +1801,50 @@ mod tests {
         assert!(!text.replace("\r\n", "").contains('\n'), "CRLF kept");
         let (_, warnings) = Manifest::parse(&text).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test] // spec: CORE-180
+    fn a_run_is_open_when_its_status_is_absent_or_open_and_it_is_not_trashed() {
+        let run_of = |status: Option<Value>, trashed: Option<Value>| {
+            let mut run = json!({"run_id": "r_20261001_0000", "files": []});
+            if let Some(s) = status {
+                run["status"] = s;
+            }
+            if let Some(t) = trashed {
+                run["trashed_utc"] = t;
+            }
+            run
+        };
+        let typed = |run: &Value| {
+            let mut m = Manifest::new("p", "a_one", "image", "u");
+            m.set("candidate_runs", json!([run]));
+            m.view().candidate_runs[0].is_open()
+        };
+        let raw = |run: &Value| run_is_open(run.as_object().unwrap());
+        // The truth table: absent and `open` are open, unless trashed.
+        let when = Some(json!("2026-10-06T00:00:00Z"));
+        for (status, open) in [
+            (None, true),
+            (Some(json!("open")), true),
+            (Some(json!("selected")), false),
+            (Some(json!("rejected")), false),
+            (Some(json!("sideways")), false),
+        ] {
+            let live = run_of(status.clone(), None);
+            assert_eq!(typed(&live), open, "{live}");
+            assert_eq!(raw(&live), open, "{live}");
+            let trashed = run_of(status, when.clone());
+            assert!(!typed(&trashed), "{trashed}");
+            assert!(!raw(&trashed), "{trashed}");
+        }
+        // The raw reading agrees with the typed one on values the view reads as absent too.
+        let statuses = [None, Some(json!(null)), Some(json!(5)), Some(json!("OPEN"))];
+        let trashes = [None, Some(json!(null)), Some(json!(7)), when];
+        for status in &statuses {
+            for trashed in &trashes {
+                let run = run_of(status.clone(), trashed.clone());
+                assert_eq!(raw(&run), typed(&run), "{run}");
+            }
+        }
     }
 }

@@ -22,8 +22,9 @@
 //! 2. notes git activity, which pauses the store's writes (below);
 //! 3. while git works, defers every path to the post-git rescan; otherwise has the index
 //!    reconcile the paths (a folder with its whole subtree, manifests first), re-checks the
-//!    paths parked by unstable or locked reads, and decides every changed, missing or
-//!    needs-repair path;
+//!    paths parked by unstable or locked reads (at no cost to their budget: only the
+//!    workspace's background tick spends it, [`Watcher::retry_parked_due`]), and decides every
+//!    changed, missing or needs-repair path;
 //! 4. marks its fences handled ([`Watcher::fence`]).
 //!
 //! **The suite's own moves are never `missing`.** A removal under an asset whose version lock
@@ -64,9 +65,9 @@
 //!   the file is next decided. A later deferral of the same file without an actor (the
 //!   watcher's own batch) never replaces it, and another report's folder never counts for it.
 //! - Known limits (they count as human; your relabel, `app/asset.ai_edit`, is the way back):
-//!   - the index gives up on a read still unstable after its re-checks (`PARKED_RETRIES`):
-//!     its reporter is dropped right after that re-check, and the later decision of the file
-//!     records no actor;
+//!   - the index gives up on a read still unstable after the background tick's re-checks
+//!     (`PARKED_RETRIES`, about 31 s after it was parked): its reporter is dropped right after
+//!     that re-check, and the later decision of the file records no actor;
 //!   - the reporters of deferred and parked files, and the claim records below, live in memory
 //!     only: a core restart during a git pause, a held version lock or a parked read drops
 //!     them, and those changes are then recorded with no actor.
@@ -181,16 +182,22 @@ pub struct NotifyReport {
 }
 
 /// The workspace paths `watch.notify` was given (ARCH-016): workspace-relative (`/` or `\`
-/// separated) or absolute. An absolute path counts only inside `root` (compared as
-/// `folder_key` compares folders, with the spelling on disk kept); anything outside it, or that
-/// isn't a valid workspace path, is returned as ignored.
+/// separated) or absolute. An absolute path is judged on its text first
+/// (`lil_platform::paths::may_hand_on`, with `root` as the one folder a network path may lie
+/// in), and then counts only inside `root` (compared as `folder_key` compares folders, with the
+/// spelling on disk kept); anything refused or outside it, or that isn't a valid workspace path,
+/// is returned as ignored.
 pub fn notify_paths(root: &Path, given: &[String]) -> (Vec<WsPath>, Vec<String>) {
     let mut paths = Vec::new();
     let mut ignored = Vec::new();
     for raw in given {
         let as_path = Path::new(raw);
         let rel = if as_path.has_root() || as_path.is_absolute() {
-            lil_platform::paths::relative_inside(root, as_path)
+            lil_platform::paths::may_hand_on(raw, lil_platform::fs::drive_kind, || {
+                vec![root.to_path_buf()]
+            })
+            .then(|| lil_platform::paths::relative_inside(root, as_path))
+            .flatten()
         } else {
             Some(raw.replace('\\', "/"))
         };
@@ -509,6 +516,19 @@ impl Watcher {
         }
         s.reconcile_paths(keep, actor.as_ref()).await;
         report
+    }
+
+    /// The background tick's re-check of the index's parked paths due at `now` (the index
+    /// clock's time, [`Index::retry_parked_due`]), decided as after a batch: a hold that ends is
+    /// caught without another file event (audit M-1). Nothing while git works: the post-git
+    /// rescan reads everything.
+    pub async fn retry_parked_due(&self, now: Duration) {
+        let s = &self.shared;
+        let _apply = s.apply.lock().await;
+        if s.git_busy_now() {
+            return;
+        }
+        s.retry_parked(Some(now)).await;
     }
 
     /// Decides what the files the index's verification found different are (CORE-010: the
@@ -928,7 +948,24 @@ impl Shared {
                 }
             }
         }
-        match self.index.retry_parked().await {
+        self.retry_parked(None).await;
+        if let Some(actor) = actor {
+            for path in &paths {
+                self.claim(path, actor).await;
+            }
+        }
+    }
+
+    /// Re-checks the index's parked paths and decides what the re-check found, as for a
+    /// batch: all of them after each batch (`tick` `None`, [`Index::retry_parked`], which
+    /// costs nothing of their budget), or those due at the tick's time
+    /// ([`Index::retry_parked_due`], from [`Watcher::retry_parked_due`]).
+    async fn retry_parked(self: &Arc<Self>, tick: Option<Duration>) {
+        let rechecked = match tick {
+            Some(now) => self.index.retry_parked_due(now).await,
+            None => self.index.retry_parked().await,
+        };
+        match rechecked {
             Ok(report) => {
                 let decided = self.decide_report(&report, &[]).await;
                 self.apply_all(decided).await;
@@ -939,11 +976,6 @@ impl Shared {
                 lock(&self.parked_actors).retain(|key, _| still.contains(key));
             }
             Err(e) => tracing::warn!(error = %e, "parked paths couldn't be re-checked"),
-        }
-        if let Some(actor) = actor {
-            for path in &paths {
-                self.claim(path, actor).await;
-            }
         }
     }
 

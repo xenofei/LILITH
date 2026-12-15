@@ -818,6 +818,48 @@ async fn relative_path_over_180_chars_is_refused_before_any_write() {
     }
 }
 
+/// A `store.path_invalid` for a reason other than an instruction-file name is as it was: its
+/// path in `message` and `data`, no `detail`, nothing marked untrusted (ARCH-060 marks only
+/// the instruction name).
+#[test] // spec: ARCH-060
+fn another_path_invalid_reason_is_as_before() {
+    let over = format!("over/deep/{}.txt", "x".repeat(181 - "over/deep/.txt".len()));
+    for (rel, was) in [
+        (
+            over.as_str(),
+            serde_json::json!({
+                "code": "store.path_invalid",
+                "category": "user_fixable",
+                "message": format!(
+                    "`{over}` can't be written: the path is 181 characters long; the budget is 180"
+                ),
+                "data": {
+                    "path": over,
+                    "why": "the path is 181 characters long; the budget is 180",
+                },
+                "trace_id": null,
+                "retry": "after_resolve",
+            }),
+        ),
+        (
+            "con.txt",
+            serde_json::json!({
+                "code": "store.path_invalid",
+                "category": "user_fixable",
+                "message": "`con.txt` can't be written: `con.txt` is a reserved Windows name",
+                "data": {"path": "con.txt", "why": "`con.txt` is a reserved Windows name"},
+                "trace_id": null,
+                "retry": "after_resolve",
+            }),
+        ),
+    ] {
+        let mut body =
+            serde_json::to_value(WsPath::parse(rel).expect_err(rel).to_error("t")).unwrap();
+        body["trace_id"] = serde_json::Value::Null;
+        assert_eq!(body, was, "{rel}");
+    }
+}
+
 #[tokio::test(start_paused = true)] // spec: CORE-040
 async fn deep_workspace_past_260_chars_writes_through_long_paths() {
     let env = TestEnv::new();

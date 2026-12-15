@@ -1,6 +1,7 @@
 #include "LilShim.h"
 
 #include "lilshim/Activation.h"
+#include "lilshim/QmlTimerWatch.h"
 #include "lilshim/StallWatchdog.h"
 
 #include <QAccessible>
@@ -20,6 +21,11 @@ LilShim::LilShim(QObject *parent)
 void LilShim::activate(QObject *window, bool takeFocus) const
 {
     lilshim::activate(qobject_cast<QWindow *>(window), takeFocus);
+}
+
+void LilShim::qmlTimerBeat(QObject *window) const
+{
+    lilshim::qmlTimerBeat(qobject_cast<QWindow *>(window));
 }
 
 bool LilShim::isModuleLoaded(const QString &dll) const
