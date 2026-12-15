@@ -25,7 +25,7 @@ use lil_core::engines::{EngineState, EngineStatus, Engines};
 use lil_core::events::EventBus;
 use lil_core::jobs::scheduler::GpuScheduler;
 use lil_core::jobs::{
-    JobCaller, JobFilter, JobId, JobStatus, JobSummary, Jobs, Priority, SubmittedSlot,
+    JobCaller, JobFilter, JobId, JobOrigin, JobStatus, JobSummary, Jobs, Priority, SubmittedSlot,
 };
 use lil_core::lifecycle::{DrainReason, IDLE_EXIT_AFTER, IdleBlocker, Lifecycle};
 use lil_core::meter::{Attribution, UsageCtx, UsageDraft, UsageSink, UsageStatus};
@@ -353,6 +353,82 @@ async fn outside_jobs_block_idle_and_are_never_cancelled() {
         !watch.busy(),
         "the requested drain goes on once the render ended"
     );
+}
+
+/// An attached engine that is ready, and the model inventory the core runs for it on its own,
+/// are no work that stopping the core would stop (ARCH-023): `lil core stop` drains at once.
+/// An outside prompt being watched, and a job a tool call queued, are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: ARCH-023, ARCH-069
+async fn an_idle_engine_and_its_own_inventory_are_not_work() {
+    let env = TestEnv::new();
+    let fake = FakeComfy::start();
+    attach(&env, &fake, true);
+    let rig = Rig::new(&env);
+    let lifecycle = Lifecycle::new(FakeClock::new(), IDLE_EXIT_AFTER);
+    lifecycle.add_blocker(rig.jobs.clone());
+    let watch = rig.engines.outside_watch();
+    lifecycle.add_blocker(watch.clone());
+    rig.ready().await;
+    rig.engines.poll_outside().await;
+    assert!(
+        !lifecycle.has_work(),
+        "an attached, ready engine is no work"
+    );
+
+    let outside = fake.add_outside_prompt(true, None);
+    rig.engines.poll_outside().await;
+    assert!(
+        lifecycle.has_work(),
+        "an outside prompt being watched is work"
+    );
+    fake.release(&outside);
+    let deadline = Instant::now() + DEADLINE;
+    while watch.any() {
+        assert!(Instant::now() < deadline, "the outside prompt never ended");
+        tokio::time::sleep(POLL).await;
+        rig.engines.poll_outside().await;
+    }
+    assert!(!lifecycle.has_work(), "an ended outside prompt is no work");
+
+    // The core's own inventory, running while ComfyUI is slow to answer it.
+    fake.hang_http(true);
+    let own = rig
+        .jobs
+        .submit(&rig.caller(), inventory::inventory_spec(1))
+        .await
+        .unwrap()
+        .job_id;
+    let deadline = Instant::now() + DEADLINE;
+    while rig.summary(&own).await.status != JobStatus::Running {
+        assert!(Instant::now() < deadline, "the inventory never ran");
+        tokio::time::sleep(POLL).await;
+    }
+    assert!(
+        rig.jobs.busy(),
+        "the core's own inventory keeps the core up"
+    );
+    assert!(
+        !lifecycle.has_work(),
+        "the core's own inventory is no work to stop"
+    );
+
+    // A job a tool call queued behind it is.
+    let mut tool = rig.caller();
+    tool.origin = Some(JobOrigin {
+        tool: "test.inventory".into(),
+        arguments: json!({}),
+    });
+    let queued = rig
+        .jobs
+        .submit(&tool, inventory::inventory_spec(1))
+        .await
+        .unwrap()
+        .job_id;
+    assert!(lifecycle.has_work(), "a job a tool call queued is work");
+
+    fake.hang_http(false);
+    rig.done(&own).await;
+    rig.done(&queued).await;
 }
 
 /// Drives the paused runtime until `pred` holds (a task that never stops yielding keeps the
