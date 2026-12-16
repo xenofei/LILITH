@@ -23,7 +23,8 @@
 //                device pixel ratio, rounded outward.
 //     windowId   a number per QQuickWindow, the same for the window's lifetime (windowId below).
 //     visibleText  the item's own text when it has a text property, else the text of the
-//                visible Text items inside it, one per line; at most 500 characters.
+//                visible Text items inside it, one per line.
+//     visibleText, props.text and props.selectedText are each cut to 500 characters.
 //   windowId(window)    1, 2, 3… in the order windows are first described, kept on the window
 //                       itself; 0 for no window.
 

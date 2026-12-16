@@ -13,7 +13,7 @@
 
 namespace {
 
-constexpr qsizetype kMaxVisibleText = 500;
+constexpr qsizetype kMaxText = 500;
 // Where a window keeps its id: a dynamic property, so the id lives exactly as long as the window.
 constexpr const char *kWindowIdProperty = "_lilshim_note_window_id";
 
@@ -69,6 +69,19 @@ bool isMasked(const QObject *o)
         && hasProperty(o, "displayText");
 }
 
+// Every text the description carries (visibleText, props.text, props.selectedText) is cut to
+// kMaxText characters, never inside a surrogate pair.
+QString capped(QString text)
+{
+    if (text.size() > kMaxText) {
+        qsizetype cut = kMaxText;
+        if (text.at(cut - 1).isHighSurrogate())
+            --cut;
+        text.truncate(cut);
+    }
+    return text;
+}
+
 QString ownText(const QObject *o)
 {
     return o->property(isMasked(o) ? "displayText" : "text").toString();
@@ -77,7 +90,7 @@ QString ownText(const QObject *o)
 void collectVisibleText(const QQuickItem *item, QStringList *parts, qsizetype *length)
 {
     for (const QQuickItem *child : item->childItems()) {
-        if (*length > kMaxVisibleText)
+        if (*length > kMaxText)
             return;
         if (!child->isVisible())
             continue;
@@ -103,13 +116,7 @@ QString visibleTextOf(const QQuickItem *item)
         collectVisibleText(item, &parts, &length);
         text = parts.join(QLatin1Char('\n'));
     }
-    if (text.size() > kMaxVisibleText) {
-        qsizetype cut = kMaxVisibleText;
-        if (text.at(cut - 1).isHighSurrogate())
-            --cut;
-        text.truncate(cut);
-    }
-    return text;
+    return capped(text);
 }
 
 QVariantMap propsOf(const QQuickItem *item)
@@ -121,11 +128,11 @@ QVariantMap propsOf(const QQuickItem *item)
     if (hasProperty(item, "currentIndex"))
         props.insert(QStringLiteral("currentIndex"), item->property("currentIndex").toInt());
     if (hasProperty(item, "text"))
-        props.insert(QStringLiteral("text"), ownText(item));
+        props.insert(QStringLiteral("text"), capped(ownText(item)));
     if (hasProperty(item, "selectedText") && !isMasked(item)) {
         const QString selected = item->property("selectedText").toString();
         if (!selected.isEmpty())
-            props.insert(QStringLiteral("selectedText"), selected);
+            props.insert(QStringLiteral("selectedText"), capped(selected));
     }
     return props;
 }

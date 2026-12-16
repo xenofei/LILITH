@@ -190,6 +190,17 @@ TestCase {
         verify(JSON.stringify(d).indexOf("s3cret-value") < 0, "the typed text is nowhere in the description")
     }
 
+    function test_every_text_is_capped_at_500_characters() { // spec: QA-091, QA-093
+        const w = openFixture("FixtureText.qml")
+        const long = named(w, "long")
+        compare(long.text.length, 600)
+        long.selectAll()
+        const d = LilShim.describeItem(long)
+        compare(d.visibleText.length, 500)
+        compare(d.props.text.length, 500)
+        compare(d.props.selectedText.length, 500)
+    }
+
     function test_rect_is_in_device_pixels() { // spec: QA-091, QA-093
         const w = openFixture("FixturePlain.qml")
         const box = named(w, "box")
