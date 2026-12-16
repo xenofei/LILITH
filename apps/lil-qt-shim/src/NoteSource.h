@@ -25,6 +25,8 @@
 //     visibleText  the item's own text when it has a text property, else the text of the
 //                visible Text items inside it, one per line.
 //     visibleText, props.text and props.selectedText are each cut to 500 characters.
+//     These strings are raw: the shim doesn't redact them. Task 8 applies ARCH-121's
+//     %USERPROFILE% substitution in Rust when it writes the note.
 //   windowId(window)    1, 2, 3… in the order windows are first described, kept on the window
 //                       itself; 0 for no window.
 
