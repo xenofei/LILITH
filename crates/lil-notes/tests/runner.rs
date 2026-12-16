@@ -252,6 +252,10 @@ impl Fixture {
                 self.store.dir().join("runner").into(),
             ),
             ("FAKE_CHECKOUT".into(), self.checkout.clone().into()),
+            (
+                "FAKE_NOTES_DIR".into(),
+                self.store.dir().to_path_buf().into(),
+            ),
         ];
         env.extend(self.env.iter().cloned());
         Options {
@@ -1968,4 +1972,92 @@ fn the_runners_temp_files_are_its_own() {
     run_one(&mut runner, &id);
     let state = fx.state(&id);
     assert_eq!(state.state, State::Proposed, "{:?}", state.detail);
+}
+
+#[test] // spec: QA-095
+fn the_git_dirs_changed_by_a_run_escalate_and_hold_later_runs() {
+    // R4-M1: a clean filter and diff.external in the checkout's .git/config with
+    // info/attributes naming the filter, or the same in the runner worktree's config.worktree.
+    // Every git the runner starts reads them, so after the model's run no git runs at all.
+    for (mode, named) in [
+        ("reach_gitdir", "config"),
+        ("reach_wtconfig", "config.worktree"),
+    ] {
+        let mut fx = Fixture::new();
+        // A recording git first on PATH, for the runner's children only.
+        let shim = fx.checkout.parent().unwrap().join("shim");
+        std::fs::create_dir_all(&shim).unwrap();
+        std::fs::copy(FAKE, shim.join("git.exe")).unwrap();
+        let real_git = lil_platform::process::find_on_path("git").expect("git is on PATH");
+        let log = fx.fake.join("git.jsonl");
+        let mut path = OsString::from(shim.as_os_str());
+        path.push(";");
+        path.push(std::env::var_os("PATH").unwrap());
+        fx.env = vec![
+            ("PATH".into(), path),
+            ("FAKE_GIT_LOG".into(), log.clone().into()),
+            ("FAKE_GIT_REAL".into(), real_git.into()),
+        ];
+        let calls = || -> Vec<Vec<String>> {
+            std::fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        };
+        let first = fx.note("Make the icon larger.");
+        let id = fx.note("Make the label bold.");
+        let next = fx.note("Make the frame thinner.");
+        let mut runner = fx.runner(&format!("small,{mode},small")).unwrap();
+        // A clean run first, so the worktree's git dir is there for reach_wtconfig.
+        run_one(&mut runner, &first);
+        let checks = fx.commands().len();
+        run_one(&mut runner, &id);
+        let state = fx.state(&id);
+        assert_eq!(state.state, State::Escalated, "{mode}");
+        let detail = state.detail.unwrap();
+        assert!(detail.contains(named), "{mode}: {detail}");
+        assert_eq!(fx.commands().len(), checks, "{mode}: a check ran");
+        assert!(!fx.marker.exists(), "{mode}: the model's filter ran");
+        // No git ran after the model's run.
+        let after = calls();
+        let ran = after.iter().rposition(|c| c[0] == "(claude run)").unwrap();
+        assert_eq!(after.len(), ran + 1, "{mode}: {:?}", &after[ran..]);
+        // Later runs are refused until the file is as it was at the last clean run.
+        for _ in 0..2 {
+            let err = runner.run_next().unwrap_err();
+            assert_eq!(err.code(), Some("notes.checkout_changed"), "{mode}: {err}");
+            assert!(err.to_string().contains(named), "{mode}: {err}");
+            assert_eq!(fx.state(&next).state, State::Queued, "{mode}");
+        }
+        assert!(!fx.marker.exists(), "{mode}: the model's filter ran");
+        // Refusing takes only rev-parse, to find the git files; no git reads the work tree.
+        for call in &calls()[ran + 1..] {
+            assert_eq!(call[0], "rev-parse", "{mode}: {call:?}");
+        }
+    }
+}
+
+#[test] // spec: QA-095
+fn another_note_changed_by_a_run_escalates_and_is_put_back() {
+    // R4-M1: the model moved another note to approved by editing its state.json.
+    use lil_notes::cli::land_lines;
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let a = fx.note("Make the icon larger.");
+    let mut runner = fx.runner("small,reach_store").unwrap();
+    run_one(&mut runner, &b);
+    assert_eq!(fx.state(&b).state, State::Proposed);
+    let checks = fx.commands().len();
+    run_one(&mut runner, &a);
+    let state = fx.state(&a);
+    assert_eq!(state.state, State::Escalated);
+    let detail = state.detail.unwrap();
+    assert!(detail.contains(b.as_str()), "{detail}");
+    assert!(detail.contains("Approve"), "{detail}");
+    assert_eq!(fx.commands().len(), checks, "a check ran");
+    // B is as it was before the run, and land refuses it, naming who approves.
+    assert_eq!(fx.state(&b).state, State::Proposed);
+    let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
+    assert!(err.contains("approved") && err.contains("Approve"), "{err}");
 }

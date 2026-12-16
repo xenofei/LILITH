@@ -63,8 +63,9 @@ pub enum NoteError {
     ClaudeUnsupported(String),
     /// The note's build has no source commit ([`NO_SOURCE`]).
     NoSource(NoteId),
-    /// These checkout files, which the checks run, differ from their blobs in the checkout's
-    /// `HEAD` ([`CHECKOUT_CHANGED`]): no run starts.
+    /// These checkout files differ from their blobs in the checkout's `HEAD` (the files the
+    /// checks run) or from the runner's copies of the last clean run (the git files its git
+    /// reads) ([`CHECKOUT_CHANGED`]): no run starts.
     CheckoutChanged(Vec<String>),
     /// A step of a run failed (git, a file of the runner worktree), in words.
     Run(String),
@@ -129,10 +130,14 @@ impl fmt::Display for NoteError {
             ),
             NoteError::CheckoutChanged(files) => write!(
                 f,
-                "{CHECKOUT_CHANGED}: {} in the checkout differs from the checkout's HEAD, and the \
-                 checks run it, so no note runs until it is restored (`git checkout -- <file>`) \
-                 or committed. An uncommitted edit of your own refuses runs too: that is the safe \
-                 side",
+                "{CHECKOUT_CHANGED}: {} changed, and the checks run it or the runner's git reads \
+                 it, so no note runs until it is restored. A file the checks run, such as \
+                 tools/dev-shell.ps1, must be HEAD's: `git checkout -- <file>`, or commit it. A \
+                 git file (.git/config, .git/info/attributes, .git/info/exclude, the runner \
+                 worktree's config.worktree) must be as it was at the last clean run, kept in \
+                 runner/checkout-git in the channel's notes folder: put it back, or, if you \
+                 changed it yourself, delete that folder and the next run takes the files as they \
+                 are. An uncommitted edit of your own refuses runs too: that is the safe side",
                 files.join(", ")
             ),
             NoteError::Run(why) => f.write_str(why),

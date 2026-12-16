@@ -344,6 +344,29 @@ impl Store {
         }
     }
 
+    /// Puts the note's file `name` (`state.json` or `note.json`) back to `bytes`, under the
+    /// note's lock: the runner undoes a change another process made while a run went (R4-M1).
+    /// It is read-only again when `was_read_only`.
+    pub(crate) fn put_back(
+        &self,
+        id: &NoteId,
+        name: &str,
+        bytes: &[u8],
+        was_read_only: bool,
+    ) -> Result<()> {
+        let _held = self.lock(id)?;
+        let path = self.note_dir(id).join(name);
+        let io = |e| NoteError::Io(path.clone(), e);
+        if read_only(&path)? {
+            lil_platform::fs::set_readonly(&path, false).map_err(io)?;
+        }
+        write_atomic(&path, bytes).map_err(io)?;
+        if was_read_only {
+            lil_platform::fs::set_readonly(&path, true).map_err(io)?;
+        }
+        Ok(())
+    }
+
     fn read_state(&self, id: &NoteId) -> Result<StateRecord> {
         let path = self.note_dir(id).join(STATE_JSON);
         let bytes = read(id, &path)?;

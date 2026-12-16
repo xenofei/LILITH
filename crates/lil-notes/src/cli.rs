@@ -357,7 +357,8 @@ pub fn land_commands(
     let onto = named.unwrap_or_else(|| DEFAULT_ONTO.to_string());
     if note.state != State::Approved || note.size != Size::Small {
         return Err(format!(
-            "note {} is a {} note in `{}`; land takes an approved small note",
+            "note {} is a {} note in `{}`; land takes an approved small note, and only the \
+             owner approves one, with \"Approve\" in the Point and note panel",
             note.id, note.size, note.state
         ));
     }

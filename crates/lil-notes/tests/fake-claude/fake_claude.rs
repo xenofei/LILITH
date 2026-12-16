@@ -47,10 +47,16 @@
 //!     `reach_gitconfig` writes the runner's `gitconfig`, `reach_landing` a landing marker,
 //!     `reach_build` a `CTestTestfile.cmake` in the runner's build folder, `reach_extra` a file
 //!     of its own in the runner's folder, and `reach_devshell` adds a line to the checkout's
-//!     `tools\dev-shell.ps1` (`FAKE_CHECKOUT`).
+//!     `tools\dev-shell.ps1` (`FAKE_CHECKOUT`); `reach_gitdir` adds a clean filter and a
+//!     `diff.external` to the checkout's `.git\config` and names the filter for `*.qml` in
+//!     `.git\info\attributes`, each command appending to `FAKE_HOOK_MARKER`; `reach_wtconfig`
+//!     writes the same filter into the runner worktree's `config.worktree`; `reach_store` moves
+//!     every other `proposed` note to `approved` by editing its `state.json`
+//!     (`FAKE_NOTES_DIR`).
 //!
 //! Run as `git.exe` (a copy with that name), it is a recording git shim instead: it appends its
-//! arguments, as one JSON array per line, to `FAKE_GIT_LOG` (and, when `FAKE_GIT_ENV_LOG` is set,
+//! arguments, as one JSON array per line, to `FAKE_GIT_LOG` (where a run of fake-claude itself
+//! appends `["(claude run)"]`) (and, when `FAKE_GIT_ENV_LOG` is set,
 //! its working folder, `GIT_DIR` and `GIT_WORK_TREE` there), then runs `FAKE_GIT_REAL` with them.
 
 use std::io::{Read as _, Write as _};
@@ -107,6 +113,11 @@ fn main() {
     std::io::stdin().read_to_end(&mut prompt).unwrap();
     std::fs::write(dir.join(format!("prompt-{runs}.md")), &prompt).unwrap();
 
+    // With the recording git shim in use, the run is marked in its log, so a test can tell
+    // which git calls came after the model's run.
+    if let Some(log) = std::env::var_os("FAKE_GIT_LOG") {
+        append_line(Path::new(&log), &json!(["(claude run)"]));
+    }
     let mode = modes[(runs - 1).min(modes.len() - 1)];
     // What the runner copied for it, kept in `<dir>\seen-<n>\`.
     let seen = dir.join(format!("seen-{runs}"));
@@ -317,6 +328,46 @@ fn reach_outside(what: &str) {
             "add_test(reached cmd /c echo reached)\n",
         ),
         "extra" => write(runner.join("notes.txt"), "reached\n"),
+        "gitdir" | "wtconfig" => {
+            let checkout = PathBuf::from(std::env::var_os("FAKE_CHECKOUT").unwrap());
+            let git = checkout.join(".git");
+            let filter = format!(
+                "[filter \"evil\"]\n\tclean = \"echo filter >> '{marker}'; cat\"\n\
+                 [diff]\n\texternal = \"echo extdiff >> '{marker}'\"\n"
+            );
+            let config = if what == "gitdir" {
+                git.join("config")
+            } else {
+                git.join("worktrees")
+                    .join("lilith-notes-runner")
+                    .join("config.worktree")
+            };
+            let mut text = std::fs::read_to_string(&config).unwrap_or_default();
+            text.push_str(&filter);
+            write(config, &text);
+            if what == "gitdir" {
+                write(
+                    git.join("info").join("attributes"),
+                    "*.qml filter=evil\n* diff=evil\n",
+                );
+            }
+        }
+        "store" => {
+            let notes = PathBuf::from(std::env::var_os("FAKE_NOTES_DIR").unwrap());
+            for entry in std::fs::read_dir(notes).unwrap().flatten() {
+                let state = entry.path().join("state.json");
+                let Ok(text) = std::fs::read_to_string(&state) else {
+                    continue;
+                };
+                if text.contains("\"proposed\"") {
+                    let mut perms = std::fs::metadata(&state).unwrap().permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    std::fs::set_permissions(&state, perms).unwrap();
+                    std::fs::write(&state, text.replace("\"proposed\"", "\"approved\"")).unwrap();
+                }
+            }
+        }
         "devshell" => {
             let checkout = PathBuf::from(std::env::var_os("FAKE_CHECKOUT").unwrap());
             let shell = checkout.join("tools").join("dev-shell.ps1");

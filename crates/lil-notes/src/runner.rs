@@ -71,13 +71,21 @@ const RUNNER_DIR: &str = "runner";
 
 /// Every name the runner's own folder may hold: what the runner writes there. Anything else in
 /// it after a model run escalates the run.
-const RUNNER_NAMES: [&str; 5] = [
+const RUNNER_NAMES: [&str; 6] = [
     "hooks",
     "gitconfig",
     "build",
     "landing.json",
     "landing.lock",
+    GIT_COPIES,
 ];
+
+/// The runner's copies of the checkout's git files ([`Runner::checkout_git_files`]) as they were
+/// at the last clean run, in its own folder: a run starts only while the files match them.
+const GIT_COPIES: &str = "checkout-git";
+
+/// The files of a note the runner records at a run's start, for every note but the running one.
+const NOTE_FILES: [&str; 2] = ["state.json", "note.json"];
 
 /// The temporary names the runner's atomic writes use in its own folder ([`write_new`]): known
 /// names, and the runner removes any left over when it starts.
@@ -275,6 +283,9 @@ fn pinned_env(hooks: &Path, global: &Path, name: &str, email: &str) -> Vec<(OsSt
         ("core.hooksPath", hooks.as_os_str()),
         ("core.fsmonitor", OsStr::new("false")),
         ("core.untrackedCache", OsStr::new("false")),
+        ("commit.gpgSign", OsStr::new("false")),
+        ("core.attributesFile", OsStr::new("")),
+        ("diff.external", OsStr::new("")),
     ];
     let mut env: Vec<(OsString, OsString)> = vec![
         ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
@@ -305,6 +316,8 @@ pub struct Runner {
     /// the runner wrote pointing at it. `None` until the runner has written `.git`, and again
     /// once a run changed it: no git runs in the worktree then.
     trusted: Option<(PathBuf, Vec<u8>)>,
+    /// Set when a model run changed a git file the runner's git reads: no git runs after it.
+    git_tainted: bool,
     _lock: LockedFile,
 }
 
@@ -402,6 +415,7 @@ impl Runner {
             claude,
             options,
             trusted: None,
+            git_tainted: false,
             _lock: lock,
         })
     }
@@ -430,11 +444,17 @@ impl Runner {
         }) else {
             return Ok(None);
         };
-        // The checks run these files from the checkout: none may differ from HEAD's.
-        let changed = self.checkout_changed()?;
+        // Every git the runner starts reads the checkout's git files: they must be as they were
+        // at the last clean run, before any git that could run them. The checks run the
+        // checkout's files: none may differ from HEAD's.
+        let mut changed = self.checkout_git_changed()?;
+        if changed.is_empty() {
+            changed = self.checkout_changed()?;
+        }
         if !changed.is_empty() {
             return Err(NoteError::CheckoutChanged(changed));
         }
+        self.git_tainted = false;
         let id = next.id;
         self.store.set_state(&id, State::Running, "worker", None)?;
         drop(held);
@@ -446,7 +466,14 @@ impl Runner {
         };
         // Whatever the model left goes before the state is written: only a proposed change
         // stays, as a commit on note/<id>.
-        if state != State::Proposed
+        if self.git_tainted {
+            let why = "the worktree was left as the run left it: no git runs until the changed \
+                       git files are as they were at the last clean run";
+            detail = Some(match detail {
+                Some(d) => format!("{d}; {why}"),
+                None => why.to_string(),
+            });
+        } else if state != State::Proposed
             && let Err(e) = self.restore(report.commit.as_deref())
         {
             let why = format!("the worktree couldn't be restored: {e}");
@@ -492,7 +519,6 @@ impl Runner {
 
     /// One run, steps 2 to 7: the state it ends in and why.
     fn run(&mut self, id: &NoteId, report: &mut RunReport) -> Result<(State, Option<String>)> {
-        let before = self.outside_now();
         let (note, record) = self.store.get(id)?;
         // A commit is 7 to 40 hex digits; anything else (an option git would read, say) is no
         // source at all.
@@ -512,21 +538,33 @@ impl Runner {
         let run_dir = note_dir.join("run");
         std::fs::create_dir_all(&run_dir).map_err(|e| NoteError::Io(run_dir.clone(), e))?;
 
+        // What the runner relies on outside the worktree, as the model's run starts.
+        let git_files = self.checkout_git_files()?;
+        let before = self.outside_now(id, &git_files);
         let ran = self.claude_run(&run_dir.join("log.jsonl"), &prompt, report);
         // Before any git or check: the runner's hooks and config are its own again, and a run
         // that changed anything the runner relies on outside the worktree is used no further.
-        let reached = self.after_model_run(&before)?;
+        let reached = self.after_model_run(id, &before)?;
         let events = ran?;
-        if !reached.is_empty() {
-            return Ok((
-                State::Escalated,
-                Some(format!(
-                    "the run changed files outside the worktree that the runner relies on ({}), \
-                     so nothing of the run was used and no check ran",
-                    reached.join(", ")
-                )),
-            ));
+        if !reached.paths.is_empty() {
+            let mut why = format!(
+                "the run changed files outside the worktree that the runner relies on ({}), so \
+                 nothing of the run was used and no check ran",
+                reached.paths.join(", ")
+            );
+            if reached.notes {
+                why.push_str(
+                    "; the other notes' files were put back as they were when the run started: \
+                     only the app moves a note for the owner (\"Send\", \"Approve\", \"Reject\", \
+                     \"Reply\", \"Make it big\"), `lil note` sends its own and the orchestrator \
+                     makes its moves with `lil dev notes mark`, so a move made during the run \
+                     has to be made again",
+                );
+            }
+            return Ok((State::Escalated, Some(why)));
         }
+        // A clean run: the checkout's git files, unchanged by it, are the ones later runs need.
+        record_git_copies(&RunnerPaths::of(self.store.dir()), &before.git)?;
         if !self.gitfile_intact() {
             // No git runs in the worktree until the next reset writes .git again.
             self.trusted = None;
@@ -676,16 +714,87 @@ impl Runner {
         Ok((State::Proposed, Some(model.summary)))
     }
 
-    /// What the runner relies on outside the worktree, as it is now: the landing marker and the
-    /// build folder's files.
-    fn outside_now(&self) -> Outside {
+    /// What the runner relies on outside the worktree, as it is now, read without git: the
+    /// landing marker, the build folder's files, the checkout's `git_files`, the runner's copies
+    /// of them, and the `state.json` and `note.json` of every note but `running`.
+    fn outside_now(&self, running: &NoteId, git_files: &[(&'static str, PathBuf)]) -> Outside {
         let paths = RunnerPaths::of(self.store.dir());
         let mut build = BTreeMap::new();
         list_files(&paths.build, Path::new(""), &mut build);
+        let mut notes = BTreeMap::new();
+        for entry in std::fs::read_dir(self.store.dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(id) = NoteId::parse(&name) else {
+                continue;
+            };
+            if &id == running {
+                continue;
+            }
+            for file in NOTE_FILES {
+                let path = entry.path().join(file);
+                if let Ok(bytes) = std::fs::read(&path) {
+                    let read_only =
+                        std::fs::metadata(&path).is_ok_and(|m| m.permissions().readonly());
+                    notes.insert((id.clone(), file), (bytes, read_only));
+                }
+            }
+        }
         Outside {
             landing: std::fs::read(&paths.landing).ok(),
             build,
+            git: git_files
+                .iter()
+                .map(|(name, path)| (*name, path.clone(), std::fs::read(path).ok()))
+                .collect(),
+            copies: read_copies(&paths),
+            notes,
         }
+    }
+
+    /// The checkout's git files that every git the runner starts reads, each with the name of
+    /// the runner's copy: the common git dir's `config`, `info/attributes` and `info/exclude`,
+    /// and the runner worktree's `config.worktree` once its git dir exists.
+    fn checkout_git_files(&self) -> Result<Vec<(&'static str, PathBuf)>> {
+        let common = self.git.run(
+            &self.checkout,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?;
+        let common = PathBuf::from(common.trim());
+        let info = common.join("info");
+        let mut files = vec![
+            ("config", common.join("config")),
+            ("info-attributes", info.join("attributes")),
+            ("info-exclude", info.join("exclude")),
+        ];
+        if let Some(dir) = self.registered_git_dir()? {
+            files.push(("config.worktree", dir.join("config.worktree")));
+        }
+        Ok(files)
+    }
+
+    /// The checkout's git files that differ from the runner's copies of the last clean run, a
+    /// file added or removed included. With no copies yet, the files as they are now become
+    /// the copies.
+    fn checkout_git_changed(&self) -> Result<Vec<String>> {
+        let paths = RunnerPaths::of(self.store.dir());
+        let files = self.checkout_git_files()?;
+        let now: Vec<_> = files
+            .iter()
+            .map(|(name, path)| (*name, path.clone(), std::fs::read(path).ok()))
+            .collect();
+        let Some(copies) = read_copies(&paths) else {
+            record_git_copies(&paths, &now)?;
+            return Ok(Vec::new());
+        };
+        Ok(now
+            .iter()
+            .filter(|(name, _, bytes)| bytes.as_ref() != copies.get(*name))
+            .map(|(_, path, _)| path.display().to_string())
+            .collect())
     }
 
     /// The files of [`CHECKOUT_RUN_FILES`] that differ from their blobs in the checkout's
@@ -719,9 +828,14 @@ impl Runner {
     /// against `before` (recorded at the run's start) and the runner's own names and contents;
     /// then the hooks folder is emptied and the global config rewritten whatever was found, and
     /// a build folder the run changed is removed, so the next run configures it afresh.
-    fn after_model_run(&self, before: &Outside) -> Result<Vec<String>> {
+    fn after_model_run(&mut self, running: &NoteId, before: &Outside) -> Result<Reached> {
         let paths = RunnerPaths::of(self.store.dir());
-        let now = self.outside_now();
+        let git_files: Vec<(&'static str, PathBuf)> = before
+            .git
+            .iter()
+            .map(|(name, path, _)| (*name, path.clone()))
+            .collect();
+        let now = self.outside_now(running, &git_files);
         let mut reached = Vec::new();
         if let Some(own) = paths.hooks.parent()
             && let Ok(entries) = std::fs::read_dir(own)
@@ -747,16 +861,66 @@ impl Runner {
         if build_changed {
             reached.push(paths.build.display().to_string());
         }
+        // The checkout's git files: every git the runner starts reads them, so once one changed
+        // no git runs, hash-object included.
+        for ((_, path, was), (_, _, is)) in before.git.iter().zip(&now.git) {
+            if was != is {
+                reached.push(path.display().to_string());
+                self.git_tainted = true;
+            }
+        }
+        let copies_changed = now.copies != before.copies;
+        if copies_changed {
+            reached.push(paths.hooks.with_file_name(GIT_COPIES).display().to_string());
+        }
+        // Every other note's state.json and note.json, a file added or removed included.
+        let mut notes_changed = Vec::new();
+        for key in before.notes.keys().chain(now.notes.keys()) {
+            let (was, is) = (before.notes.get(key), now.notes.get(key));
+            if was.map(|w| &w.0) != is.map(|i| &i.0) && !notes_changed.contains(key) {
+                notes_changed.push(key.clone());
+            }
+        }
+        for (id, file) in &notes_changed {
+            reached.push(self.store.note_dir(id).join(file).display().to_string());
+        }
         // The checkout's files the checks run: HEAD's blobs, not the run's start, so a change
         // made before the run is found too.
-        let changed = self.checkout_changed();
+        let changed = if self.git_tainted {
+            Ok(Vec::new())
+        } else {
+            self.checkout_changed()
+        };
         pin_runner_files(&paths)?;
         reached.extend(changed?);
         if build_changed && paths.build.exists() {
             std::fs::remove_dir_all(&paths.build)
                 .map_err(|e| NoteError::Io(paths.build.clone(), e))?;
         }
-        Ok(reached)
+        // The copies stay those of the last clean run.
+        if copies_changed {
+            let recorded: Vec<_> = before
+                .copies
+                .iter()
+                .flatten()
+                .map(|(name, bytes)| (name.as_str(), PathBuf::new(), Some(bytes.clone())))
+                .collect();
+            if before.copies.is_some() {
+                write_copies(&paths, &recorded)?;
+            } else {
+                remove_copies(&paths)?;
+            }
+        }
+        // Another note's files go back as they were when the run started.
+        for key in &notes_changed {
+            if let Some((bytes, read_only)) = before.notes.get(key) {
+                self.store.put_back(&key.0, key.1, bytes, *read_only)?;
+            }
+        }
+        Ok(Reached {
+            paths: reached,
+            notes: !notes_changed.is_empty(),
+        })
     }
 
     /// The QML checks of the change: configures and builds the runner's own build folder from
@@ -1071,16 +1235,25 @@ impl Runner {
         self.wt(&["add", "-A", "--", ".", ":(exclude)test-results"])?;
         let numstat = self.wt(&[
             "diff",
+            "--no-ext-diff",
             "--cached",
             "--numstat",
             "-z",
             "--no-renames",
             commit,
         ])?;
-        let patch = self.wt(&["diff", "--cached", "--binary", "--no-renames", commit])?;
+        let patch = self.wt(&[
+            "diff",
+            "--no-ext-diff",
+            "--cached",
+            "--binary",
+            "--no-renames",
+            commit,
+        ])?;
         write_file(&run_dir.join("diff.patch"), patch.as_bytes())?;
         let raw = self.wt(&[
             "diff",
+            "--no-ext-diff",
             "--cached",
             "--raw",
             "-z",
@@ -1100,6 +1273,69 @@ struct Outside {
     landing: Option<Vec<u8>>,
     /// Each file of the build folder, relative to it: its size and modification time.
     build: BTreeMap<PathBuf, (u64, Option<SystemTime>)>,
+    /// The checkout's git files ([`Runner::checkout_git_files`]): the copy's name, the path and
+    /// the bytes (`None` when there is no file).
+    git: Vec<(&'static str, PathBuf, Option<Vec<u8>>)>,
+    /// The runner's copies of them ([`GIT_COPIES`]); `None` when none are recorded.
+    copies: Option<BTreeMap<String, Vec<u8>>>,
+    /// Every other note's `state.json` and `note.json`: the bytes, and whether it is read-only.
+    notes: BTreeMap<(NoteId, &'static str), (Vec<u8>, bool)>,
+}
+
+/// What a model run changed outside the worktree ([`Runner::after_model_run`]).
+#[derive(Debug, Default)]
+struct Reached {
+    /// The changed files and folders.
+    paths: Vec<String>,
+    /// Whether other notes' files were among them (they were put back).
+    notes: bool,
+}
+
+/// The runner's copies of the checkout's git files, by name; `None` when none are recorded.
+fn read_copies(paths: &RunnerPaths) -> Option<BTreeMap<String, Vec<u8>>> {
+    let dir = paths.hooks.with_file_name(GIT_COPIES);
+    let entries = std::fs::read_dir(&dir).ok()?;
+    Some(
+        entries
+            .flatten()
+            .filter_map(|e| {
+                let bytes = std::fs::read(e.path()).ok()?;
+                Some((e.file_name().to_string_lossy().into_owned(), bytes))
+            })
+            .collect(),
+    )
+}
+
+/// Records the checkout's git files as the runner's copies: one copy per file there is.
+fn record_git_copies(
+    paths: &RunnerPaths,
+    files: &[(&'static str, PathBuf, Option<Vec<u8>>)],
+) -> Result<()> {
+    let files: Vec<_> = files
+        .iter()
+        .map(|(name, path, bytes)| (*name, path.clone(), bytes.clone()))
+        .collect();
+    write_copies(paths, &files)
+}
+
+fn write_copies(paths: &RunnerPaths, files: &[(&str, PathBuf, Option<Vec<u8>>)]) -> Result<()> {
+    remove_copies(paths)?;
+    let dir = paths.hooks.with_file_name(GIT_COPIES);
+    std::fs::create_dir_all(&dir).map_err(|e| NoteError::Io(dir.clone(), e))?;
+    for (name, _, bytes) in files {
+        if let Some(bytes) = bytes {
+            write_file(&dir.join(name), bytes)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_copies(paths: &RunnerPaths) -> Result<()> {
+    let dir = paths.hooks.with_file_name(GIT_COPIES);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| NoteError::Io(dir.clone(), e))?;
+    }
+    Ok(())
 }
 
 /// Lists every file under `dir` into `into`, keyed by its path relative to the build folder
