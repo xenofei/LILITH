@@ -14,7 +14,8 @@ use serde_json::Value;
 
 use crate::runner::{
     Git, Landing, REBASE_IN_PROGRESS, Runner, RunnerPaths, bash, begin_landing, check_for_land,
-    end_landing, is_suite_name, landing, now_utc, pinned_git_line,
+    check_git_files_for_land, end_landing, is_suite_name, landing, now_utc, pinned_git_line,
+    printed_pins,
 };
 use crate::{NoteError, NoteId, Size, State, Store, move_allowed};
 
@@ -393,8 +394,10 @@ pub fn land_commands(
         ));
     }
     lines.push(format!("cd {}", bash(&paths.checkout)));
-    lines.push(format!("git fetch . note/{id}:{onto}"));
-    lines.push(format!("git push origin {onto}"));
+    // In the checkout, the same pins, but its own hooks: they guard its pushes.
+    let pins = printed_pins();
+    lines.push(format!("git {pins} fetch . note/{id}:{onto}"));
+    lines.push(format!("git {pins} push origin {onto}"));
     lines.push(format!("lil dev notes mark {id} landed"));
     lines.push(format!("lil dev notes land --done {id}"));
     Ok(lines)
@@ -432,6 +435,8 @@ pub fn land_lines(
     {
         return land_commands(&input, Some(&name), &LandPaths::default());
     }
+    // The checkout's git files are checked as a run checks them, before the marker or a line.
+    check_git_files_for_land(store, checkout, worktree)?;
     // The worker starts no note from here on, until `land --done`.
     let created = begin_landing(store, id, &now_utc())?;
     let printed = check_for_land(store, checkout, worktree)

@@ -834,10 +834,17 @@ fn cli_lists_work_list_mark_land() {
     assert!(all.contains("--reset-author-date"), "{all}");
     assert!(all.contains("-L '^qml$' -R '^tst_a$'"), "{all}");
     assert!(
-        all.contains("git fetch . note/dn_0123456789ab:plan-4e"),
+        all.contains(&format!(
+            "git {CHECKOUT_PINS} fetch . note/dn_0123456789ab:plan-4e"
+        )),
         "{all}"
     );
 }
+
+/// The pins every git that `land` prints carries, as the runner's own git has them; the
+/// commands in the runner worktree add its git dir and the runner's empty hooks folder.
+const CHECKOUT_PINS: &str = "-c core.fsmonitor=false -c core.untrackedCache=false \
+                             -c commit.gpgSign=false -c core.attributesFile= -c diff.external=";
 
 /// Paths for `land_commands`; nothing is read from them.
 fn fx_land_paths() -> lil_notes::cli::LandPaths {
@@ -1313,7 +1320,7 @@ fn land_prints_pinned_commands_for_a_clean_worktree() {
     let hooks = bash(&fx.store.dir().join("runner").join("hooks"));
     let build = bash(&fx.store.dir().join("runner").join("build"));
     let pinned = format!(
-        "GIT_DIR=\"{}\" GIT_WORK_TREE=\"{}\" git -c core.hooksPath=\"{hooks}\" -c core.fsmonitor=false",
+        "GIT_DIR=\"{}\" GIT_WORK_TREE=\"{}\" git -c core.hooksPath=\"{hooks}\" {CHECKOUT_PINS}",
         bash(&worktree_git_dir(&fx)),
         bash(&fx.worktree)
     );
@@ -1323,10 +1330,12 @@ fn land_prints_pinned_commands_for_a_clean_worktree() {
         )),
         "{all}"
     );
-    // Every git in the worktree is the pinned one.
+    // Every git in the worktree is the pinned one; every git in the checkout has the same pins
+    // but its own hooks.
     for line in &lines {
-        if line.contains("git ") && !line.starts_with("git fetch") && !line.starts_with("git push")
-        {
+        if line.starts_with("git ") {
+            assert!(line.starts_with(&format!("git {CHECKOUT_PINS} ")), "{line}");
+        } else if line.contains("git ") {
             assert!(line.contains(&pinned), "{line}");
         }
     }
@@ -1355,7 +1364,7 @@ fn land_prints_pinned_commands_for_a_clean_worktree() {
     assert!(!all.contains("build/dev"), "{all}");
     assert!(!all.contains("--preset qml"), "{all}");
     assert!(
-        all.contains(&format!("git fetch . note/{b}:plan-4e")),
+        all.contains(&format!("git {CHECKOUT_PINS} fetch . note/{b}:plan-4e")),
         "{all}"
     );
 }
@@ -2062,4 +2071,28 @@ fn another_note_changed_by_a_run_escalates_and_is_put_back() {
     assert_eq!(fx.state(&b).state, State::Proposed);
     let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
     assert!(err.contains("approved") && err.contains("Approve"), "{err}");
+}
+
+#[test] // spec: QA-095
+fn land_refuses_while_the_checkout_git_files_changed() {
+    // Round 7: land makes the run's check of the git files before the marker or any line.
+    use lil_notes::cli::{land_lines, landing_line};
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    approve(&fx, &b);
+    drop(runner);
+    let config = fx.checkout.join(".git").join("config");
+    let clean = std::fs::read(&config).unwrap();
+    let mut tampered = clean.clone();
+    tampered.extend_from_slice(b"[diff]\n\texternal = echo reached\n");
+    std::fs::write(&config, &tampered).unwrap();
+    let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
+    assert!(err.contains("notes.checkout_changed"), "{err}");
+    assert!(err.contains("config"), "{err}");
+    assert!(!err.contains("rebase"), "{err}");
+    assert_eq!(landing_line(&fx.store), None);
+    std::fs::write(&config, &clean).unwrap();
+    land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap();
 }

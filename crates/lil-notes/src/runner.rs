@@ -274,19 +274,37 @@ impl Git {
     }
 }
 
+/// The config every git the runner starts is pinned to besides its hooks path, and every git
+/// `land` prints carries: no fsmonitor or untracked cache, no signing, no attributes file and no
+/// external diff.
+const PINNED_CONFIG: [(&str, &str); 5] = [
+    ("core.fsmonitor", "false"),
+    ("core.untrackedCache", "false"),
+    ("commit.gpgSign", "false"),
+    ("core.attributesFile", ""),
+    ("diff.external", ""),
+];
+
+/// [`PINNED_CONFIG`] as `git -c` options, for the commands `land` prints.
+pub(crate) fn printed_pins() -> String {
+    PINNED_CONFIG
+        .iter()
+        .map(|(key, value)| format!("-c {key}={value}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The environment that pins every git the runner starts (QA-095): no system or global config
 /// (`GIT_CONFIG_GLOBAL` is the empty `global` file), the hooks path an empty folder, `hooks`,
 /// fsmonitor and the untracked cache off, and the commit identity `name` and `email`. Nothing a
 /// worktree holds can name a program for git to run.
 fn pinned_env(hooks: &Path, global: &Path, name: &str, email: &str) -> Vec<(OsString, OsString)> {
-    let config = [
-        ("core.hooksPath", hooks.as_os_str()),
-        ("core.fsmonitor", OsStr::new("false")),
-        ("core.untrackedCache", OsStr::new("false")),
-        ("commit.gpgSign", OsStr::new("false")),
-        ("core.attributesFile", OsStr::new("")),
-        ("diff.external", OsStr::new("")),
-    ];
+    let mut config = vec![("core.hooksPath", hooks.as_os_str())];
+    config.extend(
+        PINNED_CONFIG
+            .iter()
+            .map(|(key, value)| (*key, OsStr::new(*value))),
+    );
     let mut env: Vec<(OsString, OsString)> = vec![
         ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
         ("GIT_CONFIG_GLOBAL".into(), global.into()),
@@ -759,21 +777,7 @@ impl Runner {
     /// the runner's copy: the common git dir's `config`, `info/attributes` and `info/exclude`,
     /// and the runner worktree's `config.worktree` once its git dir exists.
     fn checkout_git_files(&self) -> Result<Vec<(&'static str, PathBuf)>> {
-        let common = self.git.run(
-            &self.checkout,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?;
-        let common = PathBuf::from(common.trim());
-        let info = common.join("info");
-        let mut files = vec![
-            ("config", common.join("config")),
-            ("info-attributes", info.join("attributes")),
-            ("info-exclude", info.join("exclude")),
-        ];
-        if let Some(dir) = self.registered_git_dir()? {
-            files.push(("config.worktree", dir.join("config.worktree")));
-        }
-        Ok(files)
+        git_files_of(&self.git, &self.checkout, &self.worktree)
     }
 
     /// The checkout's git files that differ from the runner's copies of the last clean run, a
@@ -782,19 +786,17 @@ impl Runner {
     fn checkout_git_changed(&self) -> Result<Vec<String>> {
         let paths = RunnerPaths::of(self.store.dir());
         let files = self.checkout_git_files()?;
-        let now: Vec<_> = files
-            .iter()
-            .map(|(name, path)| (*name, path.clone(), std::fs::read(path).ok()))
-            .collect();
-        let Some(copies) = read_copies(&paths) else {
-            record_git_copies(&paths, &now)?;
-            return Ok(Vec::new());
-        };
-        Ok(now
-            .iter()
-            .filter(|(name, _, bytes)| bytes.as_ref() != copies.get(*name))
-            .map(|(_, path, _)| path.display().to_string())
-            .collect())
+        match git_files_changed(&paths, &files) {
+            Some(changed) => Ok(changed.iter().map(GitFileChange::name).collect()),
+            None => {
+                let now: Vec<_> = files
+                    .iter()
+                    .map(|(name, path)| (*name, path.clone(), std::fs::read(path).ok()))
+                    .collect();
+                record_git_copies(&paths, &now)?;
+                Ok(Vec::new())
+            }
+        }
     }
 
     /// The files of [`CHECKOUT_RUN_FILES`] that differ from their blobs in the checkout's
@@ -1289,6 +1291,100 @@ struct Reached {
     paths: Vec<String>,
     /// Whether other notes' files were among them (they were put back).
     notes: bool,
+}
+
+/// The checkout's git files that every git the runner starts reads, each with the name of the
+/// runner's copy: the common git dir's `config`, `info/attributes` and `info/exclude`, and the
+/// runner `worktree`'s `config.worktree` once its git dir exists.
+fn git_files_of(
+    git: &Git,
+    checkout: &Path,
+    worktree: &Path,
+) -> Result<Vec<(&'static str, PathBuf)>> {
+    let common = git.run(
+        checkout,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let common = PathBuf::from(common.trim());
+    let info = common.join("info");
+    let mut files = vec![
+        ("config", common.join("config")),
+        ("info-attributes", info.join("attributes")),
+        ("info-exclude", info.join("exclude")),
+    ];
+    if let Some(dir) = registered_git_dir(git, checkout, worktree)? {
+        files.push(("config.worktree", dir.join("config.worktree")));
+    }
+    Ok(files)
+}
+
+/// A checkout git file that differs from the runner's copy of the last clean run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitFileChange {
+    pub path: PathBuf,
+    /// The copy; `None` when the file wasn't there.
+    pub was: Option<Vec<u8>>,
+    /// The file now; `None` when it is gone.
+    pub is: Option<Vec<u8>>,
+}
+
+impl GitFileChange {
+    fn name(&self) -> String {
+        self.path.display().to_string()
+    }
+}
+
+/// The `files` that differ from the runner's copies, a file added or removed included; `None`
+/// when no copies are recorded.
+fn git_files_changed(
+    paths: &RunnerPaths,
+    files: &[(&'static str, PathBuf)],
+) -> Option<Vec<GitFileChange>> {
+    let copies = read_copies(paths)?;
+    Some(
+        files
+            .iter()
+            .filter_map(|(name, path)| {
+                let is = std::fs::read(path).ok();
+                let was = copies.get(*name).cloned();
+                (is != was).then(|| GitFileChange {
+                    path: path.clone(),
+                    was,
+                    is,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// `land`'s check of the checkout's git files, as a run makes it, with the runner's pinned git:
+/// on a difference from the runner's copies, `notes.checkout_changed`; with no copies, a
+/// refusal that names `lil dev notes accept-checkout-git`.
+pub fn check_git_files_for_land(
+    store: &Store,
+    checkout: &Path,
+    worktree: &Path,
+) -> std::result::Result<(), String> {
+    let paths = RunnerPaths::of(store.dir());
+    let git = Git::new(pinned_env(
+        &paths.hooks,
+        &paths.global,
+        NEUTRAL_NAME,
+        NEUTRAL_EMAIL,
+    ));
+    let files = git_files_of(&git, checkout, worktree).map_err(|e| e.to_string())?;
+    match git_files_changed(&paths, &files) {
+        None => Err(
+            "the runner has no copies of the checkout's git files to check them against; \
+             `lil dev notes accept-checkout-git` records them"
+                .into(),
+        ),
+        Some(changed) if !changed.is_empty() => Err(NoteError::CheckoutChanged(
+            changed.iter().map(GitFileChange::name).collect(),
+        )
+        .to_string()),
+        Some(_) => Ok(()),
+    }
 }
 
 /// The runner's copies of the checkout's git files, by name; `None` when none are recorded.
@@ -1793,10 +1889,11 @@ pub(crate) fn bash(path: &Path) -> String {
 /// and `GIT_WORK_TREE`, the runner's empty `hooks` folder, no fsmonitor.
 pub(crate) fn pinned_git_line(git_dir: &Path, worktree: &Path, hooks: &Path) -> String {
     format!(
-        "GIT_DIR={} GIT_WORK_TREE={} git -c core.hooksPath={} -c core.fsmonitor=false",
+        "GIT_DIR={} GIT_WORK_TREE={} git -c core.hooksPath={} {}",
         bash(git_dir),
         bash(worktree),
-        bash(hooks)
+        bash(hooks),
+        printed_pins()
     )
 }
 
