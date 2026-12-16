@@ -13,8 +13,8 @@ use lil_platform::{Channel, Env};
 use serde_json::Value;
 
 use crate::runner::{
-    Git, Runner, RunnerPaths, begin_landing, check_for_land, end_landing, is_suite_name, landing,
-    now_utc,
+    Git, Landing, REBASE_IN_PROGRESS, Runner, RunnerPaths, bash, begin_landing, check_for_land,
+    end_landing, is_suite_name, landing, now_utc, pinned_git_line,
 };
 use crate::{NoteError, NoteId, Size, State, Store, move_allowed};
 
@@ -326,11 +326,6 @@ pub struct LandPaths {
     pub build: PathBuf,
 }
 
-/// A path as Git Bash takes it: `/` for `\`, in double quotes.
-fn bash(path: &Path) -> String {
-    format!("\"{}\"", path.to_string_lossy().replace('\\', "/"))
-}
-
 /// The commands that land `note` onto `onto` (else its plan branch, else `notes`), for the
 /// orchestrator to run in Git Bash:
 /// - rebase `note/<id>` in the runner worktree with `TZ=UTC` and `--reset-author-date`, with git
@@ -372,12 +367,7 @@ pub fn land_commands(
         ));
     }
     let id = &note.id;
-    let git = format!(
-        "GIT_DIR={} GIT_WORK_TREE={} git -c core.hooksPath={} -c core.fsmonitor=false",
-        bash(&paths.git_dir),
-        bash(&paths.worktree),
-        bash(&paths.hooks)
-    );
+    let git = pinned_git_line(&paths.git_dir, &paths.worktree, &paths.hooks);
     let shell = format!(
         "pwsh -NoProfile -File {}",
         bash(&paths.checkout.join("tools").join("dev-shell.ps1"))
@@ -445,6 +435,10 @@ pub fn land_lines(
     let created = begin_landing(store, id, &now_utc())?;
     let printed = check_for_land(store, checkout, worktree)
         .map_err(|why| {
+            // A rebase is finished or dropped by hand; anything else, the worker restores.
+            if why.starts_with(REBASE_IN_PROGRESS) {
+                return why;
+            }
             format!(
                 "{why}; land prints nothing until the worktree is clean (lil dev notes work \
                  restores it on its next note)"
@@ -473,9 +467,37 @@ pub fn land_done(store: &Store, id: &NoteId) -> Result<(), String> {
     end_landing(store, id)
 }
 
-/// What `list` shows while a note is being landed: `landing <id>: the worker waits`.
+/// What `list` shows while a note is being landed: `landing <id>: the worker waits`, and how
+/// old the marker is (it never expires); for a marker that can't be read, that it is unreadable.
 pub fn landing_line(store: &Store) -> Option<String> {
-    landing(store).map(|id| format!("landing {id}: the worker waits"))
+    let path = RunnerPaths::of(store.dir()).landing;
+    let age = std::fs::metadata(&path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .map_or_else(
+            || "of unknown age".to_string(),
+            |d| format!("{} old", age(d)),
+        );
+    Some(match landing(store)? {
+        Landing::Note(id) => format!("landing {id}: the worker waits (the marker is {age})"),
+        Landing::Unreadable => format!(
+            "landing marker {} is unreadable: the worker waits until `lil dev notes land --done \
+             <id>` removes it (the marker is {age})",
+            path.display()
+        ),
+    })
+}
+
+/// A duration in words: `42 s`, `7 min`, `3 h 5 min` or `2 d 4 h`.
+fn age(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s} s"),
+        60..3600 => format!("{} min", s / 60),
+        3600..86400 => format!("{} h {} min", s / 3600, s % 3600 / 60),
+        _ => format!("{} d {} h", s / 86400, s % 86400 / 3600),
+    }
 }
 
 fn land(store: &Store, id: &NoteId, onto: Option<&str>) -> i32 {

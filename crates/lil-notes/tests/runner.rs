@@ -1601,9 +1601,10 @@ fn landing_pauses_the_worker_until_done() {
         lines.last().unwrap(),
         &format!("lil dev notes land --done {b}")
     );
-    assert_eq!(
-        landing_line(&fx.store),
-        Some(format!("landing {b}: the worker waits"))
+    assert!(
+        landing_line(&fx.store)
+            .unwrap()
+            .starts_with(&format!("landing {b}: the worker waits"))
     );
     // The worker, alive all along, starts nothing: C stays queued and HEAD stays note/B.
     assert_eq!(runner.run_next().unwrap(), None);
@@ -1667,15 +1668,17 @@ fn a_second_land_waits_for_the_first() {
     let err = land(&d).unwrap_err();
     assert!(err.contains(b.as_str()), "{err}");
     assert!(land_done(&fx.store, &d).is_err());
-    assert_eq!(
-        landing_line(&fx.store),
-        Some(format!("landing {b}: the worker waits"))
+    assert!(
+        landing_line(&fx.store)
+            .unwrap()
+            .starts_with(&format!("landing {b}: the worker waits"))
     );
     land_done(&fx.store, &b).unwrap();
     land(&d).unwrap();
-    assert_eq!(
-        landing_line(&fx.store),
-        Some(format!("landing {d}: the worker waits"))
+    assert!(
+        landing_line(&fx.store)
+            .unwrap()
+            .starts_with(&format!("landing {d}: the worker waits"))
     );
 }
 
@@ -1797,4 +1800,118 @@ fn writes_outside_the_worktree_escalate_before_any_git_or_check() {
             assert!(!fx.marker.exists(), "{mode}: a hook ran");
         }
     }
+}
+
+#[test] // spec: QA-095
+fn land_refuses_while_a_rebase_is_in_progress() {
+    use lil_notes::cli::{land_lines, landing_line};
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    approve(&fx, &b);
+    drop(runner);
+    let land = || land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree);
+    for state in ["rebase-merge", "rebase-apply"] {
+        let dir = worktree_git_dir(&fx).join(state);
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = land().unwrap_err();
+        assert!(err.contains("rebase is in progress"), "{state}: {err}");
+        assert!(
+            err.contains("rebase --continue") && err.contains("rebase --abort"),
+            "{state}: {err}"
+        );
+        // The pinned git, as land prints it; the worker can't restore a rebase.
+        assert!(err.contains("core.hooksPath="), "{state}: {err}");
+        assert!(!err.contains("restores it"), "{state}: {err}");
+        // Refused after writing the marker: the marker went with it.
+        assert_eq!(landing_line(&fx.store), None, "{state}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    land().unwrap();
+}
+
+#[test] // spec: QA-095
+fn a_refused_land_removes_the_marker_it_wrote() {
+    use lil_notes::cli::{land_lines, landing_line};
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    approve(&fx, &b);
+    let c = fx.note("Make the icon larger.");
+    // check_for_land refuses after the marker is written: a hook in the runner's hooks folder.
+    let hook = fx.store.dir().join("runner/hooks/pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+    let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
+    assert!(err.contains("hooks"), "{err}");
+    assert_eq!(landing_line(&fx.store), None);
+    // The worker isn't held: the next note runs.
+    std::fs::remove_file(&hook).unwrap();
+    run_one(&mut runner, &c);
+    assert_eq!(fx.state(&c).state, State::Proposed);
+}
+
+#[test] // spec: QA-095
+fn the_worker_picks_a_note_only_under_the_landing_lock() {
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    // Land holds the landing lock while it checks the states and writes the marker.
+    let lock = fx.store.dir().join("runner").join("landing.lock");
+    let held = lil_platform::fs::try_lock_exclusive(&lock)
+        .unwrap()
+        .unwrap();
+    let err = runner.run_next().unwrap_err();
+    assert!(err.to_string().contains("landing.lock"), "{err}");
+    assert_eq!(fx.state(&id).state, State::Queued);
+    assert_eq!(fx.runs(), 0);
+    drop(held);
+    run_one(&mut runner, &id);
+}
+
+#[test] // spec: QA-095
+fn a_corrupt_or_old_marker_still_holds_the_worker() {
+    use lil_notes::cli::{land_done, land_lines, landing_line};
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    approve(&fx, &b);
+    let c = fx.note("Make the icon larger.");
+    let marker = fx.store.dir().join("runner").join("landing.json");
+
+    // A marker that can't be read counts as one: the worker waits, and list says so.
+    std::fs::write(&marker, b"{not json").unwrap();
+    assert_eq!(runner.run_next().unwrap(), None);
+    assert_eq!(fx.state(&c).state, State::Queued);
+    let line = landing_line(&fx.store).unwrap();
+    assert!(
+        line.contains("unreadable") && line.contains("the worker waits"),
+        "{line}"
+    );
+    // Land refuses while it is there; `land --done` removes it.
+    let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
+    assert!(err.contains("unreadable"), "{err}");
+    assert!(marker.exists());
+    land_done(&fx.store, &b).unwrap();
+    assert_eq!(landing_line(&fx.store), None);
+
+    // An old marker: list shows its age, and it never expires.
+    land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap();
+    let three_hours_ago = SystemTime::now() - Duration::from_secs(3 * 3600 + 5 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(&marker)
+        .unwrap()
+        .set_modified(three_hours_ago)
+        .unwrap();
+    let line = landing_line(&fx.store).unwrap();
+    assert!(
+        line.starts_with(&format!("landing {b}: the worker waits")),
+        "{line}"
+    );
+    assert!(line.contains("3 h 5 min"), "{line}");
+    assert_eq!(runner.run_next().unwrap(), None);
+    assert_eq!(fx.state(&c).state, State::Queued);
 }

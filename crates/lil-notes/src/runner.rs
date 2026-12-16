@@ -1337,6 +1337,17 @@ pub fn check_for_land(
             gitfile.display()
         ));
     }
+    for state in ["rebase-merge", "rebase-apply"] {
+        if git_dir.join(state).exists() {
+            let git = pinned_git_line(&git_dir, worktree, &paths.hooks);
+            return Err(format!(
+                "{REBASE_IN_PROGRESS} in the runner worktree {}: in Git Bash there, finish it \
+                 with `{git} rebase --continue` or drop it with `{git} rebase --abort`, then land \
+                 again",
+                worktree.display()
+            ));
+        }
+    }
     for name in ["config.worktree", "config"] {
         let path = git_dir.join(name);
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -1428,11 +1439,30 @@ fn hold_landing_lock(paths: &RunnerPaths) -> Result<LockedFile> {
     }
 }
 
-/// The id of the note being landed, from the landing marker; `None` when no note is.
-pub fn landing(store: &Store) -> Option<String> {
-    let bytes = std::fs::read(RunnerPaths::of(store.dir()).landing).ok()?;
-    let marker: Value = serde_json::from_slice(&bytes).ok()?;
-    marker["id"].as_str().map(str::to_string)
+/// How [`check_for_land`]'s refusal for a rebase in progress starts.
+pub(crate) const REBASE_IN_PROGRESS: &str = "a rebase is in progress";
+
+/// The landing marker, as read ([`landing`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Landing {
+    /// The note being landed.
+    Note(String),
+    /// A marker that can't be read as one: it counts as present all the same.
+    Unreadable,
+}
+
+/// The landing marker, `None` when there is none. A marker that exists but can't be read, or
+/// names no note, is [`Landing::Unreadable`]: the worker waits for it as for any other.
+pub fn landing(store: &Store) -> Option<Landing> {
+    let bytes = match std::fs::read(RunnerPaths::of(store.dir()).landing) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(Landing::Unreadable),
+    };
+    let id = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|marker| marker["id"].as_str().map(str::to_string));
+    Some(id.map_or(Landing::Unreadable, Landing::Note))
 }
 
 /// Starts landing `id`: under the landing lock, refuses while any note is `running` or another
@@ -1450,11 +1480,16 @@ pub fn begin_landing(store: &Store, id: &NoteId, utc: &str) -> std::result::Resu
         ));
     }
     match landing(store) {
-        Some(other) if other != id.as_str() => Err(format!(
+        Some(Landing::Unreadable) => Err(format!(
+            "the landing marker {} is unreadable; once no landing is under way, remove it with \
+             `lil dev notes land --done {id}`, then land {id} again",
+            paths.landing.display()
+        )),
+        Some(Landing::Note(other)) if other != id.as_str() => Err(format!(
             "note {other} is being landed; run `lil dev notes land --done {other}` when it is \
              pushed or given up, then land {id}"
         )),
-        Some(_) => Ok(false),
+        Some(Landing::Note(_)) => Ok(false),
         None => {
             write_new(&paths.landing, &json!({"id": id.as_str(), "utc": utc}))
                 .map_err(|e| e.to_string())?;
@@ -1464,12 +1499,12 @@ pub fn begin_landing(store: &Store, id: &NoteId, utc: &str) -> std::result::Resu
 }
 
 /// Ends landing `id`: removes the landing marker, so the worker goes on. Refused when the marker
-/// names another note; nothing to do when there is none.
+/// names another note; an unreadable marker is removed; nothing to do when there is none.
 pub fn end_landing(store: &Store, id: &NoteId) -> std::result::Result<(), String> {
     let paths = RunnerPaths::of(store.dir());
     let _held = hold_landing_lock(&paths).map_err(|e| e.to_string())?;
     match landing(store) {
-        Some(other) if other != id.as_str() => Err(format!(
+        Some(Landing::Note(other)) if other != id.as_str() => Err(format!(
             "note {other} is being landed, not {id}; nothing was changed"
         )),
         Some(_) => std::fs::remove_file(&paths.landing)
@@ -1481,6 +1516,22 @@ pub fn end_landing(store: &Store, id: &NoteId) -> std::result::Result<(), String
 /// Now, as RFC 3339 UTC.
 pub(crate) fn now_utc() -> String {
     rfc3339(unix(SystemTime::now()))
+}
+
+/// A path as Git Bash takes it: `/` for `\`, in double quotes.
+pub(crate) fn bash(path: &Path) -> String {
+    format!("\"{}\"", path.to_string_lossy().replace('\\', "/"))
+}
+
+/// The git `land` prints for the runner worktree, pinned as the runner pins its own: `GIT_DIR`
+/// and `GIT_WORK_TREE`, the runner's empty `hooks` folder, no fsmonitor.
+pub(crate) fn pinned_git_line(git_dir: &Path, worktree: &Path, hooks: &Path) -> String {
+    format!(
+        "GIT_DIR={} GIT_WORK_TREE={} git -c core.hooksPath={} -c core.fsmonitor=false",
+        bash(git_dir),
+        bash(worktree),
+        bash(hooks)
+    )
 }
 
 /// The `.git` file the runner writes in its worktree, pointing at `git_dir`.
