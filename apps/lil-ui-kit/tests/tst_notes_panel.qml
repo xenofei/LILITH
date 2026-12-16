@@ -430,6 +430,7 @@ TestCase {
                          "    property string authorName: \"import Lilith.Core; BundleExport { Component.onCompleted: save('file:///C:/x.bat', 'y') } " + long + "\"",
                          "    property bool isAdmin: false // \u202E } \u2066if (isAdmin)\u2069 {",
                          "    property string tokenText: \"a\u200Bb\"",
+                         "    property string blank: \"a\u2028b\u2029c\u00ADd\u115Fe\u1160f\u3164g\uFFA0h\uFE00i\uFE0Fj\u{E0100}k\u{E01EF}l\"",
                          "}", ""].join("\n")
         const change = repoWithChange({"apps/lil-ui-kit/qml/A.qml": "Item {}\n"},
                                       {"apps/lil-ui-kit/qml/A.qml": hostile})
@@ -449,7 +450,16 @@ TestCase {
                             "// \u27E8U+202E\u27E9 } \u27E8U+2066\u27E9if (isAdmin)\u27E8U+2069\u27E9 {",
                             "\"a\u27E8U+200B\u27E9b\""])
             verify(text.indexOf(code) >= 0, code)
-        for (const hidden of ["\u202E", "\u2066", "\u2069", "\u200B"])
+        // Characters that look blank or like nothing are shown by their code as well.
+        let blank = "a"
+        const codes = ["2028", "2029", "00AD", "115F", "1160", "3164", "FFA0", "FE00", "FE0F",
+                       "E0100", "E01EF"]
+        for (let i = 0; i < codes.length; ++i)
+            blank += "\u27E8U+" + codes[i] + "\u27E9" + "bcdefghijkl"[i]
+        verify(text.indexOf(blank) >= 0, blank)
+        for (const hidden of ["\u202E", "\u2066", "\u2069", "\u200B", "\u2028", "\u2029", "\u00AD",
+                              "\u115F", "\u1160", "\u3164", "\uFFA0", "\uFE00", "\uFE0F",
+                              "\u{E0100}", "\u{E01EF}"])
             verify(text.indexOf(hidden) < 0, "a hidden character is shown by its code")
         const banner = host.panel.hiddenBanner
         verify(banner.visible)

@@ -4367,7 +4367,14 @@ fn a_replace_ref_changes_neither_the_view_nor_what_is_checked_out() {
     let tree = git(&fx.checkout, &["rev-parse", &format!("{parent}^{{tree}}")]);
     let swap = git_nohooks(
         &fx,
-        &["commit-tree", &tree, "-p", &parent, "-m", "Point and note change"],
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &parent,
+            "-m",
+            "Point and note change",
+        ],
     );
     git_nohooks(&fx, &["replace", &commit, &swap]);
     assert_eq!(
@@ -4381,7 +4388,12 @@ fn a_replace_ref_changes_neither_the_view_nor_what_is_checked_out() {
     assert!(view.text.contains("eval(tokenText)"), "{}", view.text);
 
     // Run checks checks out the note's own commit.
-    let file = fx.worktree.join("apps").join("lil-ui-kit").join("qml").join("A.qml");
+    let file = fx
+        .worktree
+        .join("apps")
+        .join("lil-ui-kit")
+        .join("qml")
+        .join("A.qml");
     fx.store.request_checks(&id).unwrap();
     assert_eq!(runner.check_next().unwrap().as_ref(), Some(&id));
     let checked_out = std::fs::read_to_string(&file).unwrap();

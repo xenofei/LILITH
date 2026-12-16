@@ -39,11 +39,26 @@ pub struct ChangeView {
 }
 
 /// Whether `c` is shown by its code: a control character (Unicode category Cc) other than tab
-/// and line feed, or a format character (Cf), the bidi controls and zero-width characters among
-/// them.
+/// and line feed, a format character (Cf: the bidi controls, zero-width characters and the soft
+/// hyphen among them), or a character that looks blank or like nothing ([`is_blank_looking`]).
 pub fn is_hidden(c: char) -> bool {
     let cc = matches!(c, '\u{0}'..='\u{1F}' | '\u{7F}'..='\u{9F}') && c != '\t' && c != '\n';
-    cc || is_format(c)
+    cc || is_format(c) || is_blank_looking(c)
+}
+
+/// The line and paragraph separators (Zl, Zp), the Hangul fillers and the variation selectors.
+fn is_blank_looking(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2028}'
+            | '\u{2029}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{3164}'
+            | '\u{FFA0}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{E0100}'..='\u{E01EF}'
+    )
 }
 
 /// Unicode's format characters (General_Category Cf, Unicode 16.0).
@@ -157,6 +172,32 @@ mod tests {
              \u{27E8}U+E0041\u{27E9}"
         );
         assert!(view.hidden);
+        // Line and paragraph separators (Zl, Zp), the soft hyphen, the Hangul fillers and the
+        // variation selectors (each range's ends) look blank or like nothing: shown by code too.
+        for c in [
+            '\u{2028}',
+            '\u{2029}',
+            '\u{AD}',
+            '\u{115F}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{FFA0}',
+            '\u{FE00}',
+            '\u{FE0F}',
+            '\u{E0100}',
+            '\u{E01EF}',
+        ] {
+            let view = visible(&format!("a{c}b"));
+            let code = format!("a\u{27E8}U+{:04X}\u{27E9}b", u32::from(c));
+            assert_eq!(view.text, code, "U+{:04X}", u32::from(c));
+            assert!(view.hidden, "U+{:04X}", u32::from(c));
+        }
+        // Their neighbours are letters and punctuation, and stay as they are.
+        for c in [
+            '\u{2027}', '\u{115E}', '\u{1161}', '\u{3165}', '\u{FFA1}', '\u{FE10}',
+        ] {
+            assert!(!is_hidden(c), "U+{:04X}", u32::from(c));
+        }
         // Letters, symbols and spaces of any script stay as they are.
         let plain = "Item { text: \"caf\u{E9} \u{203A} \u{4E2D} \u{1F600}\" }\n\t// \u{A0}x\n";
         assert_eq!(
