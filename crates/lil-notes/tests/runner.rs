@@ -3449,6 +3449,74 @@ fn lands_suites_run_offscreen_in_untrusted_mode() {
     assert_offscreen_and_untrusted(&suite_envs(&checks));
 }
 
+#[test] // spec: QA-095
+fn a_hook_put_in_the_runners_hooks_folder_during_the_workers_suites_never_runs() {
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let next = fx.note("Make the icon larger.");
+    // While the suites run, hooks appear in the runner's hooks folder, the one its git is pinned
+    // to: each would leave a line behind if the commit after the suites, or any git after it,
+    // ran it.
+    let hooks = fx.store.dir().join("runner").join("hooks");
+    let ran = fx._tmp.path().join("runner-hook-ran");
+    let sentinel = bash(&ran);
+    let planted = hooks.clone();
+    let checks = During::new(move || {
+        for name in [
+            "pre-commit",
+            "prepare-commit-msg",
+            "commit-msg",
+            "post-commit",
+            "reference-transaction",
+            "post-checkout",
+            "post-index-change",
+        ] {
+            let script = format!("#!/bin/sh\necho {name} >> \"{sentinel}\"\n");
+            std::fs::write(planted.join(name), script).unwrap();
+        }
+    });
+    let commands = checks.commands.clone();
+    let mut runner = fx
+        .runner_with(Options {
+            checks: Box::new(checks),
+            ..fx.options("small")
+        })
+        .unwrap();
+    run_one(&mut runner, &id);
+    assert!(
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.contains(&"ctest".to_string()))
+    );
+    // Refused before the commit, as land refuses before its git after the suites: no hook ran,
+    // no commit was made, and the hooks folder is empty again.
+    assert!(
+        !ran.exists(),
+        "{}",
+        std::fs::read_to_string(&ran).unwrap_or_default()
+    );
+    let state = fx.state(&id);
+    assert_eq!(state.state, State::Escalated);
+    let detail = state.detail.unwrap();
+    assert!(detail.contains("hooks folder"), "{detail}");
+    assert_eq!(
+        git(&fx.checkout, &["rev-parse", &format!("note/{id}")]),
+        fx.commit
+    );
+    assert!(std::fs::read_dir(&hooks).unwrap().next().is_none());
+    // The next note runs as usual, and no hook runs then either.
+    run_one(&mut runner, &next);
+    assert_eq!(fx.state(&next).state, State::Proposed);
+    assert!(
+        !ran.exists(),
+        "{}",
+        std::fs::read_to_string(&ran).unwrap_or_default()
+    );
+    assert!(!fx.marker.exists());
+}
+
 #[test] // spec: QA-096
 fn a_git_file_changed_after_the_fast_forward_is_reported_with_the_way_back() {
     let fx = Fixture::new();

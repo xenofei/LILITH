@@ -848,10 +848,17 @@ impl Runner {
                 )),
             ));
         }
-        if !model.suites.is_empty()
-            && let Some(failed) = self.qml_checks(&model.suites, report)?
-        {
-            return Ok((State::Failed, Some(failed)));
+        if !model.suites.is_empty() {
+            let checked = self.qml_checks(&model.suites, report);
+            // The suites ran the change's own QML: before the runner's next git (the commit, or
+            // the reset after a failed check), land's checks after its suites, so nothing they
+            // did reaches a git.
+            if let Some(why) = self.recheck_after_checks()? {
+                return Ok((State::Escalated, Some(why)));
+            }
+            if let Some(failed) = checked? {
+                return Ok((State::Failed, Some(failed)));
+            }
         }
         // The copied pictures go after the commit, so the worktree holds the commit and nothing
         // else.
@@ -1173,6 +1180,30 @@ impl Runner {
                 Ok(run)
             },
         )
+    }
+
+    /// After the QML checks, before any git: `land`'s checks before each git after its suites
+    /// ([`recheck_for_land`]): the runner's hooks folder is empty, the worktree's git dir and
+    /// `.git` file are the runner's, no rebase is in progress, its git dir names no hooks path or
+    /// fsmonitor and holds no hooks, and the checkout's git files match the runner's copies. Why
+    /// the run is used no further, or `None`. On a refusal no git runs on the run's worktree, and
+    /// the hooks folder is emptied, as after the model's run.
+    fn recheck_after_checks(&mut self) -> Result<Option<String>> {
+        let Some((git_dir, _)) = &self.trusted else {
+            return Ok(Some(
+                "the runner had no .git of its own in the worktree after the checks".into(),
+            ));
+        };
+        let Err(why) = recheck_for_land(&self.store, &self.checkout, &self.worktree, git_dir)
+        else {
+            return Ok(None);
+        };
+        self.git_tainted = true;
+        pin_runner_files(&RunnerPaths::of(self.store.dir()))?;
+        Ok(Some(format!(
+            "the checks changed what the runner's git relies on, so nothing of the run was \
+             committed: {why}"
+        )))
     }
 
     /// Runs `git <args>` in the worktree, pinned to its git dir in the main repository
