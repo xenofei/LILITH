@@ -125,7 +125,7 @@ const QUARANTINE: &str = "quarantine";
 const GIT_COPIES: &str = "checkout-git";
 
 /// The temporary names the atomic writes of the runner's own folder use (the store's
-/// [`temp_name`]): known names, and the runner removes any left over when it starts.
+/// [`temp_name`]): known names, and the runner removes any left over once it has work.
 fn runner_temps() -> [String; 2] {
     [temp_name(LANDING), temp_name(BUILD_RECORD)]
 }
@@ -488,6 +488,9 @@ pub struct Runner {
     /// Set once `claude` passed its check ([`Runner::check_claude`]), which it does once per
     /// runner.
     claude_checked: bool,
+    /// Set once the runner's own folder is ready ([`Runner::prepare`]), which it is made once
+    /// there is work: an idle runner writes nothing but its lock.
+    prepared: bool,
     options: Options,
     /// Git pinned by [`pinned_env`]; for the worktree, [`Runner::wt`] adds its git dir.
     git: Git,
@@ -525,7 +528,8 @@ impl Runner {
     /// Starts the runner of `store`'s channel: takes the channel's worker lock (another runner
     /// holding it is [`NoteError::Busy`], `notes.busy`) and moves every `running` note to
     /// `interrupted`. `claude` (`None` when it isn't on `PATH`) is checked only right before a
-    /// note's model run ([`Runner::run_next`]), never for an idle runner or "Run checks".
+    /// note's model run ([`Runner::run_next`]), never for an idle runner or "Run checks"; the
+    /// runner's own folder is made ready once there is work (`Runner::prepare`).
     /// `checkout` is the repository and `worktree` the runner worktree, made on the first run.
     pub fn with_options(
         store: Store,
@@ -557,19 +561,6 @@ impl Runner {
         }
         store.end_stale_checks()?;
         let paths = RunnerPaths::of(&dir);
-        pin_runner_files(&paths)?;
-        // A land that stopped between its write and its rename left its temporary file; the
-        // landing lock keeps a land running now from losing its own.
-        {
-            let _held = hold_landing_lock(&paths)?;
-            let own = dir.join(RUNNER_DIR);
-            for name in runner_temps() {
-                let temp = own.join(name);
-                if temp.is_file() {
-                    std::fs::remove_file(&temp).map_err(|e| NoteError::Io(temp.clone(), e))?;
-                }
-            }
-        }
         let git = pinned_git(&paths, &checkout, &options.env);
         Ok(Runner {
             git,
@@ -578,6 +569,7 @@ impl Runner {
             worktree,
             claude,
             claude_checked: false,
+            prepared: false,
             options,
             trusted: None,
             git_tainted: false,
@@ -594,10 +586,13 @@ impl Runner {
     /// wait is over. Its id, or `None` when there is nothing to run. With a note to run,
     /// `claude` is checked first (`Runner::check_claude`); a refusal leaves the note as it was.
     pub fn run_next(&mut self) -> Result<Option<NoteId>> {
-        // Before the landing lock: the check starts `claude`, which a land mustn't wait on.
-        if self.next_to_run().is_some() {
-            self.check_claude()?;
+        // Before the landing lock: an idle runner takes no lock and writes nothing, and the
+        // check starts `claude`, which a land mustn't wait on.
+        if self.next_to_run().is_none() {
+            return Ok(None);
         }
+        self.check_claude()?;
+        self.prepare()?;
         // While a note is being landed, the worker starts none.
         let held = hold_landing_lock(&RunnerPaths::of(self.store.dir()))?;
         if landing(&self.store).is_some() {
@@ -673,6 +668,30 @@ impl Runner {
         })
     }
 
+    /// Makes the runner's own folder ready, once per runner and only once there is work: its
+    /// git's hooks folder and global config ([`pin_runner_files`]), and no temporary file a
+    /// land that stopped between its write and its rename left. The landing lock keeps a land
+    /// running now from losing its own; the caller holds no landing lock.
+    fn prepare(&mut self) -> Result<()> {
+        if self.prepared {
+            return Ok(());
+        }
+        let paths = RunnerPaths::of(self.store.dir());
+        pin_runner_files(&paths)?;
+        {
+            let _held = hold_landing_lock(&paths)?;
+            let own = self.store.dir().join(RUNNER_DIR);
+            for name in runner_temps() {
+                let temp = own.join(name);
+                if temp.is_file() {
+                    std::fs::remove_file(&temp).map_err(|e| NoteError::Io(temp.clone(), e))?;
+                }
+            }
+        }
+        self.prepared = true;
+        Ok(())
+    }
+
     /// Checks `claude` once per runner, right before its first note's model run: it is on
     /// `PATH`, it can run a note ([`supported_help`]) and its `--restricted` paragraph is the one
     /// the owner accepted ([`check_restricted_text`]). Else [`NoteError::ClaudeUnsupported`]
@@ -727,6 +746,22 @@ impl Runner {
     /// `escalated`, its checks fail with the reason, and no git runs. A grab that fails leaves its
     /// pictures out and fails nothing.
     pub fn check_next(&mut self) -> Result<Option<NoteId>> {
+        let asked = |store: &Store, note: &Summary| {
+            note.size == Size::Small
+                && note.state == State::Proposed
+                && store.checks_state(&note.id) == ChecksState::Requested
+        };
+        // Before the landing lock: with none asked for, the runner takes no lock and writes
+        // nothing.
+        if !self
+            .store
+            .list()
+            .iter()
+            .any(|note| asked(&self.store, note))
+        {
+            return Ok(None);
+        }
+        self.prepare()?;
         let held = hold_landing_lock(&RunnerPaths::of(self.store.dir()))?;
         if landing(&self.store).is_some() {
             return Ok(None);
@@ -734,10 +769,7 @@ impl Runner {
         // Only a request for the note's proposed commit now runs; any other is removed.
         let mut next = None;
         for note in self.store.list() {
-            let asked = note.size == Size::Small
-                && note.state == State::Proposed
-                && self.store.checks_state(&note.id) == ChecksState::Requested;
-            if asked && self.store.request_for(&note.id)? {
+            if asked(&self.store, &note) && self.store.request_for(&note.id)? {
                 next = Some(note);
                 break;
             }

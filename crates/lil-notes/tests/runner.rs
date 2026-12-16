@@ -1015,6 +1015,44 @@ fn an_unsupported_claude_stops_with_notes_claude_unsupported() {
 }
 
 #[test] // spec: QA-095
+fn an_idle_runner_makes_nothing_on_disk() {
+    // With nothing to run and no checks asked for, the runner writes nothing but its lock: its
+    // own folder is made once there is work.
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    fx.store
+        .set_state(&id, State::Running, "worker", None)
+        .unwrap();
+    fx.store
+        .set_state(&id, State::Failed, "worker", None)
+        .unwrap();
+    let names = || {
+        let mut names: Vec<String> = std::fs::read_dir(fx.store.dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = names();
+    let mut runner = Runner::with_options(
+        fx.store.clone(),
+        fx.checkout.clone(),
+        fx.worktree.clone(),
+        Some(PathBuf::from(FAKE)),
+        fx.options("small"),
+    )
+    .unwrap();
+    assert_eq!(runner.check_next().unwrap(), None);
+    assert_eq!(runner.run_next().unwrap(), None);
+    let mut expected = before;
+    expected.push("worker.lock".into());
+    expected.sort();
+    assert_eq!(names(), expected);
+    assert!(!fx.store.dir().join("runner").exists());
+}
+
+#[test] // spec: QA-095
 fn claude_is_checked_only_right_before_a_notes_model_run() {
     // A `claude` whose `--restricted` paragraph was never accepted: an idle runner and "Run
     // checks" never start it; a note about to run is refused as before.
@@ -2208,18 +2246,25 @@ fn a_changed_checkout_file_refuses_every_run() {
 #[test] // spec: QA-095
 fn the_runners_temp_files_are_its_own() {
     let fx = Fixture::new();
-    let id = fx.note("Make the label bold.");
     let own = fx.store.dir().join("runner");
     std::fs::create_dir_all(&own).unwrap();
     let temp = own.join(".landing.json.tmp");
-    // A land that stopped between its write and its rename left one: the runner removes it.
+    // A land that stopped between its write and its rename left one: the runner removes it
+    // once it has work, before the run.
     std::fs::write(&temp, b"{").unwrap();
     let mut runner = fx.runner("small").unwrap();
-    assert!(!temp.exists());
-    // One that turns up later is a name the runner writes, so the run goes on.
-    std::fs::write(&temp, b"{").unwrap();
+    assert_eq!(runner.run_next().unwrap(), None);
+    assert!(temp.exists(), "an idle runner changed nothing");
+    let id = fx.note("Make the label bold.");
     run_one(&mut runner, &id);
+    assert!(!temp.exists());
     let state = fx.state(&id);
+    assert_eq!(state.state, State::Proposed, "{:?}", state.detail);
+    // One that turns up later is a name the runner writes, so the run goes on.
+    let next = fx.note("Make the icon larger.");
+    std::fs::write(&temp, b"{").unwrap();
+    run_one(&mut runner, &next);
+    let state = fx.state(&next);
     assert_eq!(state.state, State::Proposed, "{:?}", state.detail);
 }
 

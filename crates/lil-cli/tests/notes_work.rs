@@ -46,4 +46,10 @@ fn an_idle_worker_exits_without_checking_claude() {
     );
     assert_eq!(out.code, 0, "an idle worker exits with 0: {out:?}");
     assert!(!out.stderr.contains("notes.claude_unsupported"), "{out:?}");
+    // An idle worker makes nothing on disk but the lock it held: no `runner\` folder.
+    let made: Vec<_> = std::fs::read_dir(env.env.dev_notes_dir())
+        .expect("the notes folder can't be read")
+        .map(|e| e.expect("an entry can't be read").file_name())
+        .collect();
+    assert_eq!(made, ["worker.lock"], "an idle worker made {made:?}");
 }
