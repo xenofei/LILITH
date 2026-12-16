@@ -181,7 +181,7 @@ pub fn run_log_words(store: &Store, id: &NoteId, last: usize, scrub: &Scrubber) 
     let words: Vec<String> = text
         .lines()
         .flat_map(line_words)
-        .map(|w| cap(&scrub.text(&w)))
+        .map(|w| cap(&one_line(&scrub.text(&w))))
         .collect();
     words[words.len().saturating_sub(last)..].to_vec()
 }
@@ -270,6 +270,20 @@ fn shown_path(raw: &str) -> String {
         return path.trim_start_matches("./").to_string();
     }
     path.rsplit('/').next().unwrap_or_default().to_string()
+}
+
+/// `s` with each control character (a line break, a tab) and each bidi control (an override,
+/// an isolate, a mark) as a space: one line of words, drawn in the order it is written.
+fn one_line(s: &str) -> String {
+    let bidi = |c: char| {
+        matches!(
+            c,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+    };
+    s.chars()
+        .map(|c| if c.is_control() || bidi(c) { ' ' } else { c })
+        .collect()
 }
 
 /// `s` cut to [`WORDS_MAX_CHARS`] characters, ending in "…" when cut.
@@ -465,6 +479,19 @@ mod tests {
             Some(r#"{"sc"#)
         );
         assert!(store.run_text(&id, "../note.json", 1024).is_err());
+    }
+
+    #[test] // spec: QA-096
+    fn log_words_keep_to_one_line_in_reading_order() {
+        let (_tmp, store, id) = store();
+        let run = store.dir().join(id.as_str()).join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let line = r#"{"type":"lil_text","text":"two\nlines\r\tand\u202ereversed\u2066isolated\u2069 <b>bold</b>"}"#;
+        std::fs::write(run.join("log.jsonl"), format!("{line}\n")).unwrap();
+        assert_eq!(
+            run_log_words(&store, &id, 5, &scrubber()),
+            ["two lines  and reversed isolated  <b>bold</b>"]
+        );
     }
 
     #[test] // spec: QA-096
