@@ -766,7 +766,7 @@ fn cli_lists_work_list_mark_land() {
     }
     assert!(parse(&["mark", "n_0123456789ab", "taken"]).is_err());
     match parse(&["land", "dn_0123456789ab", "--onto", "plan-4e"]).unwrap() {
-        NotesCommand::Land { id, onto } => {
+        NotesCommand::Land { id, onto, .. } => {
             assert_eq!(id.as_str(), "dn_0123456789ab");
             assert_eq!(onto.as_deref(), Some("plan-4e"));
         }
@@ -1540,4 +1540,97 @@ fn a_waiting_note_keeps_work_up() {
     // Without --exit-when-idle, work never exits.
     let mut since = long_ago();
     assert!(!lil_notes::cli::idle_exit(&fx.store, &mut since, None));
+}
+
+#[test] // spec: QA-095
+fn landing_pauses_the_worker_until_done() {
+    use lil_notes::cli::{land_done, land_lines, landing_line};
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    approve(&fx, &b);
+    let c = fx.note("Make the icon larger.");
+    let lines = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap();
+    // The orchestrator ends the landing with the last printed command.
+    assert_eq!(
+        lines.last().unwrap(),
+        &format!("lil dev notes land --done {b}")
+    );
+    assert_eq!(
+        landing_line(&fx.store),
+        Some(format!("landing {b}: the worker waits"))
+    );
+    // The worker, alive all along, starts nothing: C stays queued and HEAD stays note/B.
+    assert_eq!(runner.run_next().unwrap(), None);
+    assert_eq!(fx.state(&c).state, State::Queued);
+    assert_eq!(
+        git(&fx.worktree, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        format!("note/{b}")
+    );
+    // `--done` lets it go on.
+    land_done(&fx.store, &b).unwrap();
+    assert_eq!(landing_line(&fx.store), None);
+    run_one(&mut runner, &c);
+    assert_eq!(fx.state(&c).state, State::Proposed);
+
+    // `land --done <id>` parses.
+    use clap::Parser;
+    #[derive(Parser)]
+    struct T {
+        #[command(subcommand)]
+        cmd: lil_notes::cli::NotesCommand,
+    }
+    let parsed = T::try_parse_from(["notes", "land", "--done", "dn_0123456789ab"]).unwrap();
+    assert!(matches!(
+        parsed.cmd,
+        lil_notes::cli::NotesCommand::Land { done: true, .. }
+    ));
+}
+
+#[test] // spec: QA-095
+fn land_is_refused_while_a_note_runs() {
+    use lil_notes::cli::{land_lines, landing_line};
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    approve(&fx, &b);
+    drop(runner);
+    let c = fx.note("Make the icon larger.");
+    fx.store
+        .set_state(&c, State::Running, "worker", None)
+        .unwrap();
+    let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
+    assert!(err.contains("running") && err.contains(c.as_str()), "{err}");
+    // Refused: no marker is left.
+    assert_eq!(landing_line(&fx.store), None);
+}
+
+#[test] // spec: QA-095
+fn a_second_land_waits_for_the_first() {
+    use lil_notes::cli::{land_done, land_lines, landing_line};
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let d = fx.note("Make the icon larger.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    run_one(&mut runner, &d);
+    approve(&fx, &b);
+    approve(&fx, &d);
+    let land = |id: &NoteId| land_lines(&fx.store, id, Some("plan-4e"), &fx.checkout, &fx.worktree);
+    land(&b).unwrap();
+    let err = land(&d).unwrap_err();
+    assert!(err.contains(b.as_str()), "{err}");
+    assert!(land_done(&fx.store, &d).is_err());
+    assert_eq!(
+        landing_line(&fx.store),
+        Some(format!("landing {b}: the worker waits"))
+    );
+    land_done(&fx.store, &b).unwrap();
+    land(&d).unwrap();
+    assert_eq!(
+        landing_line(&fx.store),
+        Some(format!("landing {d}: the worker waits"))
+    );
 }

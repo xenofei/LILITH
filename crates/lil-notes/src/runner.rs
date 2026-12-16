@@ -73,6 +73,11 @@ pub struct RunnerPaths {
     pub global: PathBuf,
     /// The build folder of the QML checks.
     pub build: PathBuf,
+    /// The landing marker: while it exists, a note is being landed and the worker starts none.
+    pub landing: PathBuf,
+    /// Held a moment by the worker while it picks a note, and by `land` while it writes the
+    /// marker, so neither can slip in between the other's check and move.
+    pub landing_lock: PathBuf,
 }
 
 impl RunnerPaths {
@@ -83,6 +88,8 @@ impl RunnerPaths {
             hooks: own.join("hooks"),
             global: own.join("gitconfig"),
             build: own.join("build"),
+            landing: own.join("landing.json"),
+            landing_lock: own.join("landing.lock"),
         }
     }
 }
@@ -373,6 +380,11 @@ impl Runner {
     /// Runs the next small note, oldest first: a `queued` one, or a `waiting_quota` one whose
     /// wait is over. Its id, or `None` when there is nothing to run.
     pub fn run_next(&mut self) -> Result<Option<NoteId>> {
+        // While a note is being landed, the worker starts none.
+        let held = hold_landing_lock(&RunnerPaths::of(self.store.dir()))?;
+        if landing(&self.store).is_some() {
+            return Ok(None);
+        }
         let now = unix(self.options.clock.utc_now());
         let Some(next) = self.store.list().into_iter().find(|note| {
             note.size == Size::Small
@@ -386,6 +398,7 @@ impl Runner {
         };
         let id = next.id;
         self.store.set_state(&id, State::Running, "worker", None)?;
+        drop(held);
         let mut report = RunReport::start(&id, self.utc());
         let ended = self.run(&id, &mut report);
         let (state, mut detail) = match ended {
@@ -1230,6 +1243,89 @@ fn gitlinks(raw: &str) -> Vec<String> {
         }
     }
     found
+}
+
+/// How long the worker or `land` waits for the other's landing lock.
+const LANDING_WAIT: Duration = Duration::from_secs(5);
+
+/// Takes the landing lock ([`RunnerPaths::landing_lock`]), waiting up to 5 s.
+fn hold_landing_lock(paths: &RunnerPaths) -> Result<LockedFile> {
+    let path = &paths.landing_lock;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| NoteError::Io(dir.to_path_buf(), e))?;
+    }
+    let start = std::time::Instant::now();
+    loop {
+        match lil_platform::fs::try_lock_exclusive(path) {
+            Ok(Some(held)) => return Ok(held),
+            Ok(None) => {}
+            Err(e) if lil_platform::fs::classify(&e) == RetryClass::SharingViolation => {}
+            Err(e) => return Err(NoteError::Io(path.clone(), e)),
+        }
+        if start.elapsed() >= LANDING_WAIT {
+            return Err(NoteError::Run(format!(
+                "{} stayed held for {} s",
+                path.display(),
+                LANDING_WAIT.as_secs()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The id of the note being landed, from the landing marker; `None` when no note is.
+pub fn landing(store: &Store) -> Option<String> {
+    let bytes = std::fs::read(RunnerPaths::of(store.dir()).landing).ok()?;
+    let marker: Value = serde_json::from_slice(&bytes).ok()?;
+    marker["id"].as_str().map(str::to_string)
+}
+
+/// Starts landing `id`: under the landing lock, refuses while any note is `running` or another
+/// note's landing marker exists, then writes the marker (the id and `utc`). It reads the notes'
+/// states and never takes the worker's lock. Whether the marker is new (`false` when it already
+/// named `id`).
+pub fn begin_landing(store: &Store, id: &NoteId, utc: &str) -> std::result::Result<bool, String> {
+    let paths = RunnerPaths::of(store.dir());
+    let _held = hold_landing_lock(&paths).map_err(|e| e.to_string())?;
+    if let Some(running) = store.list().iter().find(|n| n.state == State::Running) {
+        return Err(format!(
+            "note {} is running; land waits until the worker's run ends, so the two never share \
+             the worktree",
+            running.id
+        ));
+    }
+    match landing(store) {
+        Some(other) if other != id.as_str() => Err(format!(
+            "note {other} is being landed; run `lil dev notes land --done {other}` when it is \
+             pushed or given up, then land {id}"
+        )),
+        Some(_) => Ok(false),
+        None => {
+            write_new(&paths.landing, &json!({"id": id.as_str(), "utc": utc}))
+                .map_err(|e| e.to_string())?;
+            Ok(true)
+        }
+    }
+}
+
+/// Ends landing `id`: removes the landing marker, so the worker goes on. Refused when the marker
+/// names another note; nothing to do when there is none.
+pub fn end_landing(store: &Store, id: &NoteId) -> std::result::Result<(), String> {
+    let paths = RunnerPaths::of(store.dir());
+    let _held = hold_landing_lock(&paths).map_err(|e| e.to_string())?;
+    match landing(store) {
+        Some(other) if other != id.as_str() => Err(format!(
+            "note {other} is being landed, not {id}; nothing was changed"
+        )),
+        Some(_) => std::fs::remove_file(&paths.landing)
+            .map_err(|e| format!("{}: {e}", paths.landing.display())),
+        None => Ok(()),
+    }
+}
+
+/// Now, as RFC 3339 UTC.
+pub(crate) fn now_utc() -> String {
+    rfc3339(unix(SystemTime::now()))
 }
 
 /// The `.git` file the runner writes in its worktree, pointing at `git_dir`.

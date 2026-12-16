@@ -12,7 +12,10 @@ use clap::Subcommand;
 use lil_platform::{Channel, Env};
 use serde_json::Value;
 
-use crate::runner::{Git, Runner, RunnerPaths, check_for_land, is_suite_name};
+use crate::runner::{
+    Git, Runner, RunnerPaths, begin_landing, check_for_land, end_landing, is_suite_name, landing,
+    now_utc,
+};
 use crate::{NoteError, NoteId, Size, State, Store, move_allowed};
 
 /// The runner worktree's folder name, beside the checkout (P4e-R6).
@@ -57,15 +60,19 @@ pub enum NotesCommand {
         detail: Option<String>,
     },
     /// Print the commands that land an approved small note onto a branch, never main
-    /// (development channels only). It runs none of them and never pushes.
+    /// (development channels only). It runs none of them and never pushes. While the note is
+    /// being landed the worker starts no note, until `land --done <id>`.
     Land {
         /// The note's id (dn_ and 12 hex characters).
         #[arg(value_parser = parse_id)]
         id: NoteId,
         /// The plan branch to land onto (plan-<name>); by default the note's plan branch, else
         /// `notes`.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "done")]
         onto: Option<String>,
+        /// End the note's landing, after the push or after giving up: the worker goes on.
+        #[arg(long)]
+        done: bool,
     },
 }
 
@@ -110,6 +117,10 @@ pub fn run(cmd: NotesCommand) -> i32 {
             work(store, exit_when_idle.map(Duration::from_secs))
         }
         NotesCommand::List { size, state } => {
+            // On stderr, so stdout stays one JSON object per line.
+            if let Some(line) = landing_line(&store) {
+                eprintln!("{line}");
+            }
             for note in store.list() {
                 if size.is_some_and(|s| s != note.size) || state.is_some_and(|s| s != note.state) {
                     continue;
@@ -125,9 +136,21 @@ pub fn run(cmd: NotesCommand) -> i32 {
             0
         }
         NotesCommand::Mark { id, state, detail } => mark(&store, &id, state, detail.as_deref()),
-        NotesCommand::Land { id, onto } => {
+        NotesCommand::Land { id, onto, done } => {
             if dev_only("land") {
                 return 2;
+            }
+            if done {
+                return match land_done(&store, &id) {
+                    Ok(()) => {
+                        println!("landing {id} done: the worker goes on");
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("lil dev notes land --done: {e}");
+                        1
+                    }
+                };
             }
             land(&store, &id, onto.as_deref())
         }
@@ -294,7 +317,7 @@ pub struct LandInput {
 
 /// Where `land`'s printed commands run: the checkout, the runner worktree and its git dir, the
 /// runner's empty hooks folder and its build folder.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LandPaths {
     pub checkout: PathBuf,
     pub worktree: PathBuf,
@@ -315,7 +338,8 @@ fn bash(path: &Path) -> String {
 ///   no fsmonitor);
 /// - build the runner's build folder and rerun the suites there, through the checkout's
 ///   `tools/dev-shell.ps1`;
-/// - fast-forward the local branch in the checkout, push it and mark the note `landed`.
+/// - fast-forward the local branch in the checkout, push it and mark the note `landed`;
+/// - end the landing (`land --done`), so the worker goes on.
 ///
 /// A named branch that isn't a plan branch ([`is_plan_branch`]) is refused before anything
 /// else, `main` among them; so is a note that isn't an approved small one.
@@ -381,6 +405,7 @@ pub fn land_commands(
     lines.push(format!("git fetch . note/{id}:{onto}"));
     lines.push(format!("git push origin {onto}"));
     lines.push(format!("lil dev notes mark {id} landed"));
+    lines.push(format!("lil dev notes land --done {id}"));
     Ok(lines)
 }
 
@@ -408,21 +433,49 @@ pub fn land_lines(
         plan_branch: note.build.plan_branch,
         suites,
     };
-    let git_dir = check_for_land(store, checkout, worktree).map_err(|why| {
-        format!(
-            "{why}; land prints nothing until the worktree is clean (lil dev notes work restores \
-             it on its next note)"
-        )
-    })?;
-    let own = RunnerPaths::of(store.dir());
-    let paths = LandPaths {
-        checkout: checkout.to_path_buf(),
-        worktree: worktree.to_path_buf(),
-        git_dir,
-        hooks: own.hooks,
-        build: own.build,
-    };
-    land_commands(&input, onto, &paths)
+    // A branch that isn't a plan branch is refused before anything else.
+    if let Some(name) = onto
+        .map(str::to_string)
+        .or_else(|| input.plan_branch.clone())
+        && !is_plan_branch(&name)
+    {
+        return land_commands(&input, Some(&name), &LandPaths::default());
+    }
+    // The worker starts no note from here on, until `land --done`.
+    let created = begin_landing(store, id, &now_utc())?;
+    let printed = check_for_land(store, checkout, worktree)
+        .map_err(|why| {
+            format!(
+                "{why}; land prints nothing until the worktree is clean (lil dev notes work \
+                 restores it on its next note)"
+            )
+        })
+        .and_then(|git_dir| {
+            let own = RunnerPaths::of(store.dir());
+            let paths = LandPaths {
+                checkout: checkout.to_path_buf(),
+                worktree: worktree.to_path_buf(),
+                git_dir,
+                hooks: own.hooks,
+                build: own.build,
+            };
+            land_commands(&input, onto, &paths)
+        });
+    if printed.is_err() && created {
+        // Refused: the landing never started.
+        let _ = end_landing(store, id);
+    }
+    printed
+}
+
+/// Ends the landing of `id` (`land --done`): the worker goes on.
+pub fn land_done(store: &Store, id: &NoteId) -> Result<(), String> {
+    end_landing(store, id)
+}
+
+/// What `list` shows while a note is being landed: `landing <id>: the worker waits`.
+pub fn landing_line(store: &Store) -> Option<String> {
+    landing(store).map(|id| format!("landing {id}: the worker waits"))
 }
 
 fn land(store: &Store, id: &NoteId, onto: Option<&str>) -> i32 {
