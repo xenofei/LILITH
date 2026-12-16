@@ -10,6 +10,8 @@ qt_add_executable(tst_lil_ui_kit main.cpp)
 # A console program (qt_standard_project_setup makes WIN32 executables), so it runs from a
 # terminal like any test.
 set_target_properties(tst_lil_ui_kit PROPERTIES WIN32_EXECUTABLE OFF)
+# The worktree, which untrusted mode (LIL_UNTRUSTED_QML, main.cpp) lets the tests read.
+target_compile_definitions(tst_lil_ui_kit PRIVATE LIL_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_link_libraries(tst_lil_ui_kit PRIVATE
     Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickTest Qt6::Network Qt6::CorePrivate
     KDAB::kddockwidgets
@@ -288,6 +290,20 @@ configure_file(offscreen-large-screen.json ${CMAKE_CURRENT_BINARY_DIR}/offscreen
 lil_qml_test(tst_notes_capture tst_notes_capture.qml)
 set_property(TEST tst_notes_capture APPEND PROPERTY ENVIRONMENT
     "QT_SCALE_FACTOR=1.5;QT_QPA_PLATFORM=offscreen:configfile=offscreen-large-screen.json")
+# The runner's untrusted mode (LIL_UNTRUSTED_QML, which the note runner's checks and `lil dev notes
+# land`'s suites set): always run with it, with the QML_XHR_ALLOW_FILE_* variables the mode takes
+# away, a build output folder (LIL_GRAB_DIR) and, from the fixture, a file outside the worktree
+# (LIL_UNTRUSTED_OUTSIDE, in the temporary folder) and a junction to it in that output folder.
+file(TO_CMAKE_PATH "$ENV{TEMP}/lil-untrusted-qml" LIL_UNTRUSTED_OUTSIDE)
+set(LIL_UNTRUSTED_GRABS ${CMAKE_CURRENT_BINARY_DIR}/untrusted-grabs)
+add_test(NAME tst_untrusted_qml_setup
+    COMMAND ${CMAKE_COMMAND} -DOUTSIDE=${LIL_UNTRUSTED_OUTSIDE} -DLINK=${LIL_UNTRUSTED_GRABS}/link
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/untrusted_setup.cmake)
+set_tests_properties(tst_untrusted_qml_setup PROPERTIES FIXTURES_SETUP untrusted_qml)
+lil_qml_test(tst_untrusted_qml tst_untrusted_qml.qml)
+set_property(TEST tst_untrusted_qml APPEND PROPERTY ENVIRONMENT
+    "LIL_UNTRUSTED_QML=1;QML_XHR_ALLOW_FILE_READ=1;QML_XHR_ALLOW_FILE_WRITE=1;QT_QPA_PLATFORM=offscreen;LIL_GRAB_DIR=${LIL_UNTRUSTED_GRABS};LIL_UNTRUSTED_OUTSIDE=${LIL_UNTRUSTED_OUTSIDE}")
+set_property(TEST tst_untrusted_qml PROPERTY FIXTURES_REQUIRED untrusted_qml)
 
 # The closing block (P4c-R33): every tst_*.qml, grab_*.qml and bench_*.qml of tests/ and ../bench
 # whose file no line above names (told by its file name, outside comments, so a test named apart
