@@ -18,7 +18,8 @@
 //! single-instance guard (APP-013) hands it to the window already open. A root that can't be
 //! emptied (its core still closing) is refused in words; that core leaves about 30 s after its
 //! window closes ([`TRY_IDLE_SECS`]). Each click also removes the other `lil-try-*` roots no
-//! running try uses, skipping any that can't go. The start is a parameter, so a test
+//! running try uses, skipping any that can't go; the app does all this, and the start, on a
+//! thread of its own ([`Tries::try_later`]). The start is a parameter, so a test
 //! checks what would start without starting anything; [`start_detached`] is the real one:
 //! detached, with no console.
 
@@ -205,6 +206,27 @@ impl Tries {
         tracing::info!(channel = %channel, "the runner's build starts beside this app");
         started.push((channel, root, run));
         Ok(Tried::Started)
+    }
+
+    /// [`Tries::try_build`] on a thread of its own, so the folder removal, the sweep and the
+    /// start stay off the GUI thread (L-14); `done` gets how it went, on that thread. Err when
+    /// the thread can't be made.
+    pub fn try_later<S, D>(
+        &'static self,
+        exe: PathBuf,
+        id: NoteId,
+        temp: PathBuf,
+        start: S,
+        done: D,
+    ) -> io::Result<()>
+    where
+        S: Fn(&SpawnRequest) -> io::Result<Box<dyn Running>> + Send + 'static,
+        D: FnOnce(Result<Tried, String>) + Send + 'static,
+    {
+        std::thread::Builder::new()
+            .name("lil-try-build".into())
+            .spawn(move || done(self.try_build(&exe, &id, &temp, &start)))
+            .map(|_| ())
     }
 
     fn lock(&self) -> MutexGuard<'_, Vec<Started>> {
@@ -577,6 +599,64 @@ mod tests {
             tries.try_build(&exe, &id, &mine, &start),
             Ok(Tried::Started)
         );
+    }
+
+    #[test] // spec: QA-096
+    fn the_roots_and_the_start_are_made_off_the_calling_thread() {
+        use std::sync::mpsc;
+        let tmp = tempfile::tempdir().unwrap();
+        let temp = tmp.path().join("temp");
+        std::fs::create_dir_all(temp.join("lil-try-000000000002")).unwrap();
+        let exe = tmp.path().join("lil-image.exe");
+        std::fs::write(&exe, b"").unwrap();
+        let id = NoteId::parse("dn_000000000004").unwrap();
+        let tries: &'static Tries = Box::leak(Box::new(Tries::under(tmp.path())));
+        let caller = std::thread::current().id();
+
+        // The start, after the sweep and the root, on the other thread.
+        let (seen, saw) = mpsc::channel();
+        let (done, went) = mpsc::channel();
+        let swept = temp.join("lil-try-000000000002");
+        let root = try_root(&temp, &id);
+        tries
+            .try_later(
+                exe.clone(),
+                id.clone(),
+                temp.clone(),
+                move |_: &SpawnRequest| -> io::Result<Box<dyn Running>> {
+                    seen.send((std::thread::current().id(), swept.exists(), root.is_dir()))
+                        .unwrap();
+                    Ok(Box::new(Recorded))
+                },
+                move |tried| done.send((std::thread::current().id(), tried)).unwrap(),
+            )
+            .unwrap();
+        let wait = std::time::Duration::from_secs(10);
+        let (on, swept_still, rooted) = saw.recv_timeout(wait).unwrap();
+        assert_ne!(on, caller, "the start is off the calling thread");
+        assert!(
+            !swept_still && rooted,
+            "the start waits for the sweep and the root"
+        );
+        let (on, tried) = went.recv_timeout(wait).unwrap();
+        assert_ne!(on, caller);
+        assert_eq!(tried, Ok(Tried::Started));
+
+        // A failure comes back in words.
+        let (done, went) = mpsc::channel();
+        tries
+            .try_later(
+                exe,
+                id,
+                temp,
+                |_: &SpawnRequest| -> io::Result<Box<dyn Running>> {
+                    Err(io::Error::other("refused"))
+                },
+                move |tried| done.send(tried).unwrap(),
+            )
+            .unwrap();
+        let err = went.recv_timeout(wait).unwrap().unwrap_err();
+        assert!(err.contains("didn't start"), "{err}");
     }
 
     #[test] // spec: QA-096

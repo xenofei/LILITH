@@ -133,6 +133,11 @@ Rectangle {
         function onModelReset() {
             root.revision++
         }
+        // How "Try this build" went, once its thread is done (L-14).
+        function onTried(ok) {
+            if (!ok)
+                root.message = root.notes.error
+        }
     }
 
     onSelectedIdChanged: {

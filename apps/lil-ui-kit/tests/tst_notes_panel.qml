@@ -384,7 +384,12 @@ TestCase {
         tryVerify(() => host.panel.tryButton.visible, 3000)
         waitForRendering(host.panel)
         const calls = t.core.calls.length
+        const spy = createTemporaryQmlObject("import QtTest; SignalSpy { signalName: \"tried\" }", tc)
+        spy.target = t.notes
         mouseClick(host.panel.tryButton)
+        // L-14: the roots and the start are made off the GUI thread; the panel hears how it went.
+        spy.wait(5000)
+        compare(spy.signalArguments[0][0], true, t.notes.error)
         compare(host.panel.message, "", t.notes.error)
         const tried = JSON.parse(t.notes.lastTried())
         compare(tried.exe.replace(/\\/g, "/"), (t.dir + "/runner/build/deploy/lil-image.exe").replace(/\\/g, "/"))
@@ -401,6 +406,13 @@ TestCase {
         // L-12: the root is in the runner's own temporary folder, never the real one.
         const parent = tried.root.replace(/\\/g, "/").replace(/\/[^/]*$/, "").toLowerCase()
         verify(parent !== TestFiles.env("TEMP").replace(/\\/g, "/").toLowerCase(), tried.root)
+
+        // A start that fails off the GUI thread still shows in the panel.
+        verify(TestFiles.remove(t.dir + "/runner/build/deploy/lil-image.exe"))
+        mouseClick(host.panel.tryButton)
+        spy.wait(5000)
+        compare(spy.signalArguments[1][0], false)
+        verify(host.panel.message.indexOf("no runner build") >= 0, host.panel.message)
     }
 
     // Point and note is on in every real app, a `test-<id>` channel's too (its scheme is

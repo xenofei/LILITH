@@ -34,12 +34,13 @@
 //!   `runReport(id)` and `runDiff(id)` (`run/report.json` and `run/diff.patch`, substituted as a
 //!   capture is, ARCH-121; empty without one); `progress(id, last)` (the last lines of
 //!   `run/log.jsonl` in words, substituted, as a JSON array).
-//! - **`tryBuild(id)`**: "Try this build" (P4e-R10): starts the runner's image app
+//! - **`tryBuild(id)`**: "Try this build" (P4e-R10): asks to start the runner's image app
 //!   (`lil_notes::RunnerPaths::exe` of the store's folder, `lil_notes::runner_exe`'s) beside this
 //!   app, on the note's own test channel with an empty test root ([`crate::notes_try`]), and
-//!   true; false with `error` set when the runner's build isn't the note's (checked again at the
-//!   call, `Store::build_holds`), isn't there, or didn't start. Nothing of this app or its core
-//!   is stopped. `buildHolds(id)` says whether the build is the note's, for the button, and
+//!   true; false with `error` set when the runner has no build or it isn't the note's (checked
+//!   again at the call, `Store::build_holds`). The roots and the start are made on a thread of
+//!   their own (L-14), and `tried(ok)` then says how it went, with `error` set when the build
+//!   isn't there or didn't start. Nothing of this app or its core is stopped. `buildHolds(id)` says whether the build is the note's, for the button, and
 //!   `hasBuild()` whether the runner has a build at all (L-13);
 //!   `lastTried()` is the last start asked for, as `{exe, channel, root, args}` JSON (empty for
 //!   none), and a test runner that called `lil_qt::record_tried_starts` only records starts and
@@ -58,7 +59,7 @@ use core::pin::Pin;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cxx_qt::CxxQtType;
+use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QModelIndex, QString, QVariant};
 use lil_notes::runner::RunnerPaths;
 use lil_notes::{BuildStamp, Kind, Note, NoteId, Scrubber, Size, State, Store, Summary, Terms};
@@ -160,6 +161,9 @@ pub mod qobject {
         /// "Try this build" for the note `id` (P4e-R10).
         #[qinvokable]
         fn try_build(self: Pin<&mut NotesBridge>, id: &QString) -> bool;
+        /// How a "Try this build" asked for went, once its thread is done; `error` says why not.
+        #[qsignal]
+        fn tried(self: Pin<&mut NotesBridge>, ok: bool);
         /// Whether the runner's build folder holds its build of the note `id`
         /// (`Store::build_holds`).
         #[qinvokable]
@@ -204,6 +208,7 @@ pub mod qobject {
     }
 
     impl cxx_qt::Initialize for NotesBridge {}
+    impl cxx_qt::Threading for NotesBridge {}
 
     #[namespace = "lil_qt"]
     unsafe extern "C++" {
@@ -756,13 +761,26 @@ impl qobject::NotesBridge {
             ));
         }
         let exe = RunnerPaths::of(store.dir()).exe();
-        let tried = crate::notes_try::TRIES.try_build(
-            &exe,
-            &id,
-            &crate::notes_try::temp_base(),
-            &crate::notes_try::start,
+        // L-14: the roots and the start on a thread of their own; `tried` says how it went.
+        let thread = self.qt_thread();
+        let asked = crate::notes_try::TRIES.try_later(
+            exe,
+            id,
+            crate::notes_try::temp_base(),
+            crate::notes_try::start,
+            move |tried| {
+                // A bridge that is gone hears nothing (the queue fails).
+                let _ = thread.queue(move |mut bridge| {
+                    let ok = bridge.as_mut().set_failure(tried.err());
+                    bridge.tried(ok);
+                });
+            },
         );
-        self.set_failure(tried.err())
+        self.set_failure(
+            asked
+                .err()
+                .map(|e| format!("The runner's build didn't start: {e}")),
+        )
     }
 
     pub fn build_holds(&self, id: &QString) -> bool {
