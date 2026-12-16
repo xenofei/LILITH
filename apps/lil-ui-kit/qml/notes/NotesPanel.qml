@@ -519,7 +519,7 @@ Rectangle {
                 objectName: "tryWords"
                 width: parent.width
                 visible: tryButton.visible
-                text: "Try this build opens it beside this app, on an empty test workspace."
+                text: "Opens beside this app on an empty test workspace. It runs the proposed change with your rights: read the change first."
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
                 color: Theme.textMuted

@@ -363,7 +363,7 @@ TestCase {
         compare(host.panel.tryButton.text, "Try this build")
         const words = findChild(host.panel, "tryWords")
         verify(words.visible)
-        compare(words.text, "Try this build opens it beside this app, on an empty test workspace.")
+        compare(words.text, "Opens beside this app on an empty test workspace. It runs the proposed change with your rights: read the change first.")
         waitForRendering(host.panel)
 
         // The build changed between the button and the click: refused, nothing starts.
