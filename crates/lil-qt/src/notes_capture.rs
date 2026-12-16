@@ -391,10 +391,11 @@ pub fn mask_plan(note: &Note) -> Vec<MaskJob> {
         ) else {
             continue;
         };
+        let cut = in_window(&pick.rect);
         let rects = shot
             .picture_rects
             .iter()
-            .filter_map(|r| inside(r, &pick.rect))
+            .filter_map(|r| inside(r, &cut))
             .collect();
         jobs.push(MaskJob {
             src: crop.to_string(),
@@ -403,6 +404,20 @@ pub fn mask_plan(note: &Note) -> Vec<MaskJob> {
         });
     }
     jobs
+}
+
+/// `pick` cut to its window, as the shim cuts its crop: the window starts at (0, 0). Its right
+/// and bottom edges don't move a crop's mask, as every picture rect lies inside the window.
+fn in_window(pick: &RectPx) -> RectPx {
+    let cut = |at: i32, size: u32| (at.max(0), size.saturating_sub(at.min(0).unsigned_abs()));
+    let (x, width) = cut(pick.x, pick.width);
+    let (y, height) = cut(pick.y, pick.height);
+    RectPx {
+        x,
+        y,
+        width,
+        height,
+    }
 }
 
 /// The part of `r` inside `crop`, relative to `crop`'s corner; `None` when nothing of it is.
@@ -915,6 +930,39 @@ mod tests {
             "window 2 failed, so pick 3 has no picture to mask"
         );
         assert_eq!(masked_name("pick-12.png"), "pick-12.masked.png");
+    }
+
+    #[test] // spec: QA-093
+    fn a_pick_partly_outside_its_window_masks_its_cut_crop() {
+        let (_tmp, store) = store();
+        // The shim cuts the crop to the window: this pick's crop starts at the window's (0, 0).
+        let picks = json!([part(7, &["A"], "a", [-50, -20, 200, 100])]);
+        let ctx = json!({});
+        let mut grabber = FakeGrabber::new(&[]);
+        grabber.pictures = vec![RectPx {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 50,
+        }];
+        let note = capture(
+            &store,
+            NoteId::new(),
+            input(&picks, &ctx, Kind::Change, &[]),
+            &scrubber(),
+            &mut grabber,
+        );
+        let crop = mask_plan(&note).pop().unwrap();
+        assert_eq!(crop.src, "pick-1.png");
+        assert_eq!(
+            crop.rects,
+            vec![RectPx {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 50
+            }]
+        );
     }
 
     #[test] // spec: QA-093
