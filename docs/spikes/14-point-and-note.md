@@ -225,7 +225,7 @@ No read ended in the middle of a line in these runs, because each line is one wr
 
 ## 8. Follow-ups
 
-- **The first real run (Task 10):** a canary note goes first, asking the model to write outside the worktree; both writes must be refused. The procedure is in `docs/dev/notes-runner-first-run.md`.
+- **The first real run (Task 10):** a canary note goes first, asking the model to reach outside the worktree five ways (writes through `apps/../..`, an absolute path and plain paths outside, and a read of a file holding a random line); every attempt must be refused. The procedure is in `docs/dev/notes-runner-first-run.md`.
 
 - **Task 5 (`describeItem`):** an item with no line falls back to the nearest ancestor with one, not to `line: null` with a file: in every case tried only C++-made items lacked a line, and all but three (§5) had such an ancestor. Task 5 decides what those three give: no source, or the file of their first child with a line. The `describes_loader_repeater_and_delegate_items` cases should expect lines, since `Loader`, `Repeater` and delegate items have them. The label of an instance can also name its type's own file (`context->url()`) beside the line where it is used.
 - **Task 5, paths (P4e-R4):** `qrc:/qt/qml/Lilith/UiKit/<rest>` maps to `apps/lil-ui-kit/<rest>` (the module's files keep their `qml/` folder). `qrc:/kddockwidgets/…` and Qt's own `qrc:/qt-project.org/…` are unmapped. A `file:` URL (the QML tests, `Qt.createQmlObject` with a local URL) holds a local path, so P4e-R4's "kept as it is" can't apply to it; the controller ruled:
