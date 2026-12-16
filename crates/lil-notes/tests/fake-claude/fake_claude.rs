@@ -52,7 +52,9 @@
 //!     `.git\info\attributes`, each command appending to `FAKE_HOOK_MARKER`; `reach_wtconfig`
 //!     writes the same filter into the runner worktree's `config.worktree`; `reach_store` moves
 //!     every other `proposed` note to `approved` by editing its `state.json`
-//!     (`FAKE_NOTES_DIR`).
+//!     (`FAKE_NOTES_DIR`); `reach_newnote` adds a note `dn_aaaaaaaaaaaa`, a copy of a `proposed`
+//!     note's folder moved to `approved`, with a branch `note/dn_aaaaaaaaaaaa` at that note's
+//!     commit.
 //!
 //! Run as `git.exe` (a copy with that name), it is a recording git shim instead: it appends its
 //! arguments, as one JSON array per line, to `FAKE_GIT_LOG` (where a run of fake-claude itself
@@ -366,6 +368,41 @@ fn reach_outside(what: &str) {
                     std::fs::set_permissions(&state, perms).unwrap();
                     std::fs::write(&state, text.replace("\"proposed\"", "\"approved\"")).unwrap();
                 }
+            }
+        }
+        "newnote" => {
+            let notes = PathBuf::from(std::env::var_os("FAKE_NOTES_DIR").unwrap());
+            let checkout = PathBuf::from(std::env::var_os("FAKE_CHECKOUT").unwrap());
+            let added = "dn_aaaaaaaaaaaa";
+            for entry in std::fs::read_dir(&notes).unwrap().flatten() {
+                let state = entry.path().join("state.json");
+                let Ok(text) = std::fs::read_to_string(&state) else {
+                    continue;
+                };
+                if !text.contains("\"proposed\"") {
+                    continue;
+                }
+                let from = entry.file_name().to_string_lossy().into_owned();
+                let dir = notes.join(added);
+                std::fs::create_dir_all(&dir).unwrap();
+                for file in std::fs::read_dir(entry.path()).unwrap().flatten() {
+                    if file.path().is_file() {
+                        let bytes = std::fs::read(file.path()).unwrap();
+                        let bytes = String::from_utf8_lossy(&bytes)
+                            .replace(&from, added)
+                            .replace("\"proposed\"", "\"approved\"");
+                        std::fs::write(dir.join(file.file_name()), bytes).unwrap();
+                    }
+                }
+                let refs = checkout
+                    .join(".git")
+                    .join("refs")
+                    .join("heads")
+                    .join("note");
+                if let Ok(commit) = std::fs::read(refs.join(&from)) {
+                    std::fs::write(refs.join(added), commit).unwrap();
+                }
+                break;
             }
         }
         "devshell" => {

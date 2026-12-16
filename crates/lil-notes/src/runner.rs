@@ -30,7 +30,7 @@
 //! `interrupted`. A `waiting_quota` note runs again once the reset time in its `report.json` has
 //! passed, so the wait survives a restart.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::ops::ControlFlow;
@@ -71,14 +71,19 @@ const RUNNER_DIR: &str = "runner";
 
 /// Every name the runner's own folder may hold: what the runner writes there. Anything else in
 /// it after a model run escalates the run.
-const RUNNER_NAMES: [&str; 6] = [
+const RUNNER_NAMES: [&str; 7] = [
     "hooks",
     "gitconfig",
     "build",
     "landing.json",
     "landing.lock",
     GIT_COPIES,
+    QUARANTINE,
 ];
+
+/// Where a note folder that a run added goes, out of the store, as `<id>-<time>`: `list` and
+/// `land` never see it (R5-M2).
+const QUARANTINE: &str = "quarantine";
 
 /// The runner's copies of the checkout's git files ([`Runner::checkout_git_files`]) as they were
 /// at the last clean run, in its own folder: a run starts only while the files match them.
@@ -751,6 +756,7 @@ impl Runner {
         let mut build = BTreeMap::new();
         list_files(&paths.build, Path::new(""), &mut build);
         let mut notes = BTreeMap::new();
+        let mut ids = BTreeSet::new();
         for entry in std::fs::read_dir(self.store.dir())
             .into_iter()
             .flatten()
@@ -760,6 +766,7 @@ impl Runner {
             let Ok(id) = NoteId::parse(&name) else {
                 continue;
             };
+            ids.insert(id.clone());
             if &id == running {
                 continue;
             }
@@ -781,6 +788,7 @@ impl Runner {
                 .collect(),
             copies: read_copies(&paths),
             notes,
+            ids,
         }
     }
 
@@ -896,9 +904,32 @@ impl Runner {
         if copies_changed {
             reached.push(paths.hooks.with_file_name(GIT_COPIES).display().to_string());
         }
+        // A note folder the run added leaves the store, so neither `list` nor `land` sees it.
+        let added: Vec<&NoteId> = now.ids.difference(&before.ids).collect();
+        if !added.is_empty() {
+            let quarantine = paths.hooks.with_file_name(QUARANTINE);
+            std::fs::create_dir_all(&quarantine)
+                .map_err(|e| NoteError::Io(quarantine.clone(), e))?;
+            let time: String = self.utc().chars().filter(|c| !"-:".contains(*c)).collect();
+            for id in &added {
+                let from = self.store.note_dir(id);
+                let to = quarantine.join(format!("{id}-{time}"));
+                std::fs::rename(&from, &to).map_err(|e| NoteError::Io(from.clone(), e))?;
+                reached.push(format!(
+                    "{} (a note folder the run added, moved out of the store to {})",
+                    from.display(),
+                    to.display()
+                ));
+            }
+        }
         // Every other note's state.json and note.json, a file added or removed included.
         let mut notes_changed = Vec::new();
-        for key in before.notes.keys().chain(now.notes.keys()) {
+        for key in before
+            .notes
+            .keys()
+            .chain(now.notes.keys())
+            .filter(|(id, _)| !added.contains(&id))
+        {
             let (was, is) = (before.notes.get(key), now.notes.get(key));
             if was.map(|w| &w.0) != is.map(|i| &i.0) && !notes_changed.contains(key) {
                 notes_changed.push(key.clone());
@@ -1326,6 +1357,8 @@ struct Outside {
     copies: Option<BTreeMap<String, Vec<u8>>>,
     /// Every other note's `state.json` and `note.json`: the bytes, and whether it is read-only.
     notes: BTreeMap<(NoteId, &'static str), (Vec<u8>, bool)>,
+    /// Every note folder in the store, the running note's included.
+    ids: BTreeSet<NoteId>,
 }
 
 /// What a model run changed outside the worktree ([`Runner::after_model_run`]).

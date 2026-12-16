@@ -2248,3 +2248,56 @@ fn land_takes_the_proposed_commit_and_the_worktree_commondir_must_be_the_checkou
     run_one(&mut runner, &d);
     assert_eq!(fx.state(&d).state, State::Proposed);
 }
+
+#[test] // spec: QA-095
+fn a_note_added_by_a_run_is_moved_out_of_the_store() {
+    // R5-M2: the model added an approved note, with a branch at another note's commit.
+    use lil_notes::cli::land_lines;
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let a = fx.note("Make the icon larger.");
+    let mut runner = fx.runner("small,reach_newnote").unwrap();
+    run_one(&mut runner, &b);
+    let checks = fx.commands().len();
+    run_one(&mut runner, &a);
+    let added = NoteId::parse("dn_aaaaaaaaaaaa").unwrap();
+    let state = fx.state(&a);
+    assert_eq!(state.state, State::Escalated);
+    let detail = state.detail.unwrap();
+    assert!(
+        detail.contains(added.as_str()) && detail.contains("quarantine"),
+        "{detail}"
+    );
+    assert_eq!(fx.commands().len(), checks, "a check ran");
+    assert!(!fx.store.note_dir(&added).exists());
+    assert!(fx.store.list().iter().all(|n| n.id != added));
+    assert!(
+        land_lines(
+            &fx.store,
+            &added,
+            Some("plan-4e"),
+            &fx.checkout,
+            &fx.worktree
+        )
+        .is_err()
+    );
+    let quarantine = fx.store.dir().join("runner").join("quarantine");
+    let moved: Vec<_> = std::fs::read_dir(&quarantine)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    let name = moved[0].file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.starts_with("dn_aaaaaaaaaaaa-"), "{name}");
+    assert!(moved[0].join("state.json").is_file());
+    // B is as it was, and the runner's folder holds nothing it doesn't know.
+    assert_eq!(fx.state(&b).state, State::Proposed);
+    let b2 = fx.note("Make the frame thinner.");
+    let mut later = {
+        drop(runner);
+        fx.runner("small").unwrap()
+    };
+    run_one(&mut later, &b2);
+    assert_eq!(fx.state(&b2).state, State::Proposed);
+}
