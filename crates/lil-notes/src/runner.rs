@@ -202,6 +202,10 @@ pub trait Checks: Send {
         command: &[String],
         env: &[(OsString, OsString)],
     ) -> std::io::Result<CheckRun>;
+
+    /// Called by `land` right after its fast-forward, before its checks of what that did: a
+    /// test's way to change something there. The real checks do nothing.
+    fn after_fast_forward(&mut self) {}
 }
 
 /// The real checks: each command hidden, under a 30-minute limit.
@@ -2235,6 +2239,70 @@ pub fn check_for_land(
     checkout: &Path,
     worktree: &Path,
 ) -> std::result::Result<PathBuf, String> {
+    let (git, git_dir) = worktree_git_holds(store, checkout, worktree)?;
+    let env: Vec<(OsString, OsString)> = vec![
+        ("GIT_DIR".into(), git_dir.clone().into()),
+        ("GIT_WORK_TREE".into(), worktree.into()),
+    ];
+    let status = git
+        .run_with(
+            worktree,
+            &[
+                "status",
+                "--porcelain",
+                "-z",
+                "--ignored",
+                "--untracked-files=all",
+                "--no-renames",
+            ],
+            &env,
+        )
+        .map_err(|e| e.to_string())?;
+    let left: Vec<&str> = status
+        .split('\0')
+        .filter(|entry| entry.len() > 3)
+        .map(|entry| &entry[3..])
+        .collect();
+    if !left.is_empty() {
+        let shown: Vec<&str> = left.iter().take(10).copied().collect();
+        return Err(format!(
+            "the runner worktree holds changes or files git doesn't commit: {}",
+            shown.join(", ")
+        ));
+    }
+    Ok(git_dir)
+}
+
+/// `land`'s check before each git it runs after the suites: [`check_for_land`]'s checks but
+/// the worktree's status (the runner's hooks folder first, before any git), the worktree's git
+/// dir still `git_dir`, then [`check_git_files_for_land`]. Why land refuses, if it does.
+pub(crate) fn recheck_for_land(
+    store: &Store,
+    checkout: &Path,
+    worktree: &Path,
+    git_dir: &Path,
+) -> std::result::Result<(), String> {
+    let (_, now) = worktree_git_holds(store, checkout, worktree)?;
+    if now != git_dir {
+        return Err(format!(
+            "the runner worktree's git dir is now {}, not {}",
+            now.display(),
+            git_dir.display()
+        ));
+    }
+    check_git_files_for_land(store, checkout, worktree)
+}
+
+/// [`check_for_land`]'s checks of the git files, in its order, without the status: the
+/// runner's own hooks folder is empty (before any git runs), the worktree is registered and
+/// `.git` is the runner's file, no rebase is in progress, and its git dir's config names no
+/// hooks path or fsmonitor and its hooks folder holds none. The runner's pinned git, and the
+/// worktree's git dir.
+fn worktree_git_holds(
+    store: &Store,
+    checkout: &Path,
+    worktree: &Path,
+) -> std::result::Result<(Git, PathBuf), String> {
     let paths = RunnerPaths::of(store.dir());
     let empty = |dir: &Path| std::fs::read_dir(dir).is_ok_and(|mut e| e.next().is_none());
     if !empty(&paths.hooks) {
@@ -2295,37 +2363,7 @@ pub fn check_for_land(
     if hooks.exists() && !empty(&hooks) {
         return Err(format!("{} holds hooks", hooks.display()));
     }
-    let env: Vec<(OsString, OsString)> = vec![
-        ("GIT_DIR".into(), git_dir.clone().into()),
-        ("GIT_WORK_TREE".into(), worktree.into()),
-    ];
-    let status = git
-        .run_with(
-            worktree,
-            &[
-                "status",
-                "--porcelain",
-                "-z",
-                "--ignored",
-                "--untracked-files=all",
-                "--no-renames",
-            ],
-            &env,
-        )
-        .map_err(|e| e.to_string())?;
-    let left: Vec<&str> = status
-        .split('\0')
-        .filter(|entry| entry.len() > 3)
-        .map(|entry| &entry[3..])
-        .collect();
-    if !left.is_empty() {
-        let shown: Vec<&str> = left.iter().take(10).copied().collect();
-        return Err(format!(
-            "the runner worktree holds changes or files git doesn't commit: {}",
-            shown.join(", ")
-        ));
-    }
-    Ok(git_dir)
+    Ok((git, git_dir))
 }
 
 /// The paths of `git diff --raw -z` whose old or new mode is `160000`, a gitlink.

@@ -3235,10 +3235,12 @@ fn land_rebases_only_the_notes_own_commit() {
 }
 
 /// Checks that pass and record their commands, and do `during` once, while the first `ctest`
-/// runs: what the suites could do to the repository while `land` waits for them.
+/// runs: what the suites could do to the repository while `land` waits for them; or `after`
+/// once, right after `land`'s fast-forward ([`Checks::after_fast_forward`]).
 struct During {
     commands: Arc<Mutex<Vec<Vec<String>>>>,
     during: Option<Box<dyn FnOnce() + Send>>,
+    after: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl During {
@@ -3246,6 +3248,15 @@ impl During {
         During {
             commands: Arc::default(),
             during: Some(Box::new(during)),
+            after: None,
+        }
+    }
+
+    fn after_fast_forward(after: impl FnOnce() + Send + 'static) -> During {
+        During {
+            commands: Arc::default(),
+            during: None,
+            after: Some(Box::new(after)),
         }
     }
 }
@@ -3267,6 +3278,12 @@ impl Checks for During {
             passed: true,
             tail: String::new(),
         })
+    }
+
+    fn after_fast_forward(&mut self) {
+        if let Some(after) = self.after.take() {
+            after();
+        }
     }
 }
 
@@ -3347,23 +3364,53 @@ fn a_branch_moved_during_the_suites_is_never_forced() {
 }
 
 #[test] // spec: QA-096
-fn a_git_file_changed_by_the_fast_forward_is_reported_with_the_way_back() {
+fn a_hook_put_in_the_runners_hooks_folder_during_the_suites_never_runs() {
     let fx = Fixture::new();
     let b = approved_note(&fx);
     let plan = git(&fx.checkout, &["rev-parse", "plan-4e"]);
-    // The runner's hooks folder is checked empty before the rebase (check_for_land); a hook put
-    // there while the suites run is run by the fast-forward's ref update, and changes a git file
-    // the checks read. Only the check after the fast-forward can see that.
-    let hook = fx
-        .store
-        .dir()
-        .join("runner")
-        .join("hooks")
-        .join("reference-transaction");
-    let exclude = bash(&fx.checkout.join(".git").join("info").join("exclude"));
+    // While the suites run, hooks appear in the runner's hooks folder, the one its git is
+    // pinned to: each would leave a file behind if any git ran it.
+    let hooks = fx.store.dir().join("runner").join("hooks");
+    let ran = fx._tmp.path().join("runner-hook-ran");
+    let sentinel = bash(&ran);
     let mut checks = During::new(move || {
-        let script = format!("#!/bin/sh\necho '*.during' >> \"{exclude}\"\n");
-        std::fs::write(&hook, script).unwrap();
+        for name in [
+            "reference-transaction",
+            "post-checkout",
+            "post-index-change",
+        ] {
+            let script = format!("#!/bin/sh\necho {name} >> \"{sentinel}\"\n");
+            std::fs::write(hooks.join(name), script).unwrap();
+        }
+    });
+    let err = land_during(&fx, &b, &mut checks).unwrap_err();
+    assert!(err.contains("hooks folder"), "{err}");
+    // Refused before any git ran after the suites: no hook ran and plan-4e never moved.
+    assert!(
+        !ran.exists(),
+        "{}",
+        std::fs::read_to_string(&ran).unwrap_or_default()
+    );
+    assert!(!err.contains("was fast-forwarded"), "{err}");
+    assert_eq!(git(&fx.checkout, &["rev-parse", "plan-4e"]), plan);
+    assert_eq!(lil_notes::cli::landing_line(&fx.store), None);
+    assert_eq!(fx.state(&b).state, State::Approved);
+    assert!(!fx.marker.exists());
+}
+
+#[test] // spec: QA-096
+fn a_git_file_changed_after_the_fast_forward_is_reported_with_the_way_back() {
+    let fx = Fixture::new();
+    let b = approved_note(&fx);
+    let plan = git(&fx.checkout, &["rev-parse", "plan-4e"]);
+    // A git file the checks read changes right after the fast-forward (through the test seam):
+    // only the check after it can see that.
+    let exclude = fx.checkout.join(".git").join("info").join("exclude");
+    let mut checks = During::after_fast_forward(move || {
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        let mut bytes = std::fs::read(&exclude).unwrap_or_default();
+        bytes.extend_from_slice(b"*.after\n");
+        std::fs::write(&exclude, bytes).unwrap();
     });
     let err = land_during(&fx, &b, &mut checks).unwrap_err();
     assert!(err.contains("notes.checkout_changed"), "{err}");
@@ -3379,6 +3426,7 @@ fn a_git_file_changed_by_the_fast_forward_is_reported_with_the_way_back() {
         err.contains(&format!("update-ref refs/heads/plan-4e {plan} {now}")),
         "{err}"
     );
+    assert_eq!(lil_notes::cli::landing_line(&fx.store), None);
     assert_eq!(fx.state(&b).state, State::Approved);
     assert!(!fx.marker.exists());
 }

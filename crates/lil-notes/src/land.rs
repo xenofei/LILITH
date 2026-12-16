@@ -19,8 +19,8 @@ use crate::cli::is_plan_branch;
 use crate::runner::{
     Checks, REBASE_IN_PROGRESS, RunnerPaths, begin_landing, check_for_land,
     check_git_files_for_land, end_landing, hold_land_lock, is_suite_name, now_utc, pinned_git,
-    printed_pins, proposed_commit_for_land, qml_checks, record_worktree_head, run_check,
-    worktree_env,
+    printed_pins, proposed_commit_for_land, qml_checks, recheck_for_land, record_worktree_head,
+    run_check, worktree_env,
 };
 use crate::{NoteId, Size, State, Store};
 
@@ -239,8 +239,10 @@ fn check_and_land(
         }
     }
 
-    // Nothing land's git did changed what the checks read.
-    check_git_files_for_land(store, checkout, worktree)?;
+    // From here on, each git land runs comes right after the checks it made before its first:
+    // nothing the suites or land's own git did may reach a git (a hook in the runner's hooks
+    // folder, a changed git file).
+    recheck_for_land(store, checkout, worktree, &git_dir)?;
     // 3. The fast-forward, to the commit by its id: no branch name is read after the check.
     git.fast_forward(worktree, &in_worktree, &landed, branch)
         .map_err(|e| {
@@ -253,6 +255,14 @@ fn check_and_land(
             };
             format!("{e}\n{branch} is where it was{what}")
         })?;
+    checks.after_fast_forward();
+    recheck_for_land(store, checkout, worktree, &git_dir).map_err(|why| {
+        format!(
+            "{why}\n{branch} was fast-forwarded from {before} to {landed}; nothing was pushed. \
+             To put it back: git -C \"{}\" update-ref refs/heads/{branch} {before} {landed}",
+            checkout.to_string_lossy().replace('\\', "/")
+        )
+    })?;
     let now = head_of(&full);
     if now.as_deref() != Some(landed.as_str()) {
         return Err(format!(
@@ -260,13 +270,6 @@ fn check_and_land(
             now.as_deref().unwrap_or("nothing")
         ));
     }
-    check_git_files_for_land(store, checkout, worktree).map_err(|why| {
-        format!(
-            "{why}\n{branch} was fast-forwarded from {before} to {landed}; nothing was pushed. \
-             To put it back: git -C \"{}\" update-ref refs/heads/{branch} {before} {landed}",
-            checkout.to_string_lossy().replace('\\', "/")
-        )
-    })?;
     end_landing(store, id)?;
     let push = format!(
         "git -C \"{}\" {} push origin {landed}:refs/heads/{branch}",
