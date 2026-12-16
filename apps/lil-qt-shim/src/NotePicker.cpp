@@ -69,9 +69,9 @@ QQuickItem *deepestAt(QQuickItem *item, const QPointF &scenePos, const QQuickIte
 }
 
 // A rect in device pixels ({x, y, width, height}) clipped to `window`'s device-pixel bounds, its
-// grabbed picture's: a part partly off the window, or scrolled out of a Flickable, and a drag
-// past the window's edge, crop only what the window shows. Empty (width or height 0) when none of
-// it is in the window.
+// grabbed picture's: a part partly off the window, and a drag past the window's edge, crop only
+// the window's own pixels. Empty (width or height 0) when none of it is in the window. Only the
+// window clips: a part half scrolled out of a clipping list inside the window keeps its full rect.
 QVariantMap clippedToWindow(const QVariantMap &rect, const QQuickWindow *window)
 {
     if (!window)
