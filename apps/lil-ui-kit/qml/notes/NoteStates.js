@@ -103,6 +103,28 @@ function windowLabel(pick, windowFile, panels) {
     return "In another window"
 }
 
+// How far the window's width or height may be from the note's and still be its layout, in
+// logical pixels: rounding, a frame's jitter, a nudge of an edge.
+const layoutSlack = 8
+
+// Whether a note made with context `context` (note.json's) was made in the current layout
+// `layout` ({visiblePanels, window: {w, h, scale}}): the same panels open, the same scale, and
+// the window's width and height each within `layoutSlack`.
+function sameLayout(context, layout) {
+    if (!layout || !layout.window || !context || !context.window)
+        return false
+    const a = context.visible_panels, b = layout.visiblePanels
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i])
+           && context.window.scale === layout.window.scale
+           && Math.abs(context.window.w - layout.window.w) <= layoutSlack
+           && Math.abs(context.window.h - layout.window.h) <= layoutSlack
+}
+
+// Whether the logical rect `rect` lies whole inside a window of `window` ({w, h}).
+function fitsIn(rect, window) {
+    return rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= window.w && rect.y + rect.height <= window.h
+}
+
 // `pick`'s rect in logical pixels of its window, the note made at device pixel ratio `scale`.
 function logicalRect(pick, scale) {
     const s = scale > 0 ? scale : 1

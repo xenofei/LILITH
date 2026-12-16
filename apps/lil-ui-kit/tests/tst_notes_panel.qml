@@ -451,10 +451,38 @@ TestCase {
         mouseMove(host.contentItem, 600, 450)
         tryVerify(() => !host.markers.tip.visible, 2000)
 
-        // Another layout: no markers.
-        host.markers.layout = {visiblePanels: ["notes", "home"], window: {w: host.width, h: host.height, scale: 1}}
+        // The same layout: the same panels and scale, the window within 8 px each way, and the
+        // pointed part inside it.
+        const layout = (panels, w, h, scale) => ({visiblePanels: panels, window: {w: w, h: h, scale: scale}})
+        const W = host.width, H = host.height
+        host.markers.layout = layout(["notes"], W + 1, H, 1)
+        compare(host.markers.count, 3, "a 1 px resize keeps the markers")
+        host.markers.layout = layout(["notes"], W - 8, H + 8, 1)
+        compare(host.markers.count, 3, "8 px each way keeps them")
+        host.markers.layout = layout(["notes"], W + 50, H, 1)
+        compare(host.markers.count, 0, "a 50 px resize hides them")
+        host.markers.layout = layout(["notes"], W, H - 50, 1)
         compare(host.markers.count, 0)
-        host.markers.layout = {visiblePanels: ["notes"], window: {w: host.width + 1, h: host.height, scale: 1}}
-        compare(host.markers.count, 0)
+        host.markers.layout = layout(["notes", "home"], W, H, 1)
+        compare(host.markers.count, 0, "other panels: another layout")
+        host.markers.layout = layout(["notes"], W, H, 1.5)
+        compare(host.markers.count, 0, "another scale")
+        host.markers.layout = layout(["notes"], W, H, 1)
+        compare(host.markers.count, 3)
+    }
+
+    // The rule itself (NoteStates.sameLayout and NoteStates.fitsIn), at its edges.
+    function test_the_layout_match_allows_8_px() { // spec: QA-092
+        const ctx = {visible_panels: ["home", "notes"], window: {w: 1000, h: 700, scale: 1.25}}
+        const now = (w, h) => ({visiblePanels: ["home", "notes"], window: {w: w, h: h, scale: 1.25}})
+        verify(NoteStates.sameLayout(ctx, now(1000, 700)))
+        verify(NoteStates.sameLayout(ctx, now(1008, 692)))
+        verify(!NoteStates.sameLayout(ctx, now(1009, 700)))
+        verify(!NoteStates.sameLayout(ctx, now(1000, 691)))
+        verify(!NoteStates.sameLayout(ctx, {visiblePanels: ["notes", "home"], window: {w: 1000, h: 700, scale: 1.25}}))
+        verify(!NoteStates.sameLayout(ctx, {visiblePanels: ["home", "notes"], window: {w: 1000, h: 700, scale: 1}}))
+        verify(NoteStates.fitsIn({x: 990, y: 0, width: 10, height: 10}, {w: 1000, h: 700}))
+        verify(!NoteStates.fitsIn({x: 991, y: 0, width: 10, height: 10}, {w: 1000, h: 700}))
+        verify(!NoteStates.fitsIn({x: -1, y: 0, width: 10, height: 10}, {w: 1000, h: 700}))
     }
 }

@@ -6,7 +6,9 @@
 //
 // "Made in the current panel layout": note.json v1 records the layout as its context's
 // `visible_panels` and `window` ({w, h, scale}), so a note's markers show while the same panels
-// are open in a window of the same size and scale (`layout`, ShellWindow's). Only the pointed
+// are open at the same scale, in a window within 8 logical px of the note's width and height
+// (`layout`, ShellWindow's; NoteStates.sameLayout), each on a pointed part that lies inside the
+// window (NoteStates.fitsIn). Only the pointed
 // parts of this window show: those whose outermost declaration is `windowFile`
 // (NoteStates.inWindow), so a part pointed at in a floating dock window isn't drawn here.
 // Notes are read through the bridge (`notes`, NotesBridge), again whenever its list is read.
@@ -45,19 +47,6 @@ Item {
         }
     }
 
-    function sameList(a, b) {
-        return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i])
-    }
-
-    function sameLayout(context) {
-        const now = layout
-        if (!now || !now.window || !context || !context.window)
-            return false
-        return sameList(context.visible_panels, now.visiblePanels)
-               && context.window.w === now.window.w && context.window.h === now.window.h
-               && context.window.scale === now.window.scale
-    }
-
     function compute(_revision) {
         const out = []
         if (!notes || !layout)
@@ -69,12 +58,14 @@ Item {
             if (read === "")
                 continue
             const both = JSON.parse(read)
-            if (!sameLayout(both.note.context))
+            if (!NoteStates.sameLayout(both.note.context, layout))
                 continue
             for (const pick of both.note.picks) {
                 if (!NoteStates.inWindow(pick, windowFile))
                     continue
                 const r = NoteStates.logicalRect(pick, both.note.context.window.scale)
+                if (!NoteStates.fitsIn(r, layout.window))
+                    continue
                 out.push({noteId: summary.noteId, state: both.state.state, text: both.note.text,
                           x: r.x, y: r.y, width: r.width, height: r.height})
             }
