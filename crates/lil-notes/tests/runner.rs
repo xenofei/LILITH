@@ -922,6 +922,8 @@ fn a_model_written_hook_never_runs() {
     let mut runner = fx.runner("hook,small").unwrap();
     // The model hid hooks under the checkout's hooks path with a .gitignore of their own.
     run_one(&mut runner, &hidden);
+    // The hidden files escalate before any check runs, though the report named a suite.
+    assert!(fx.commands().is_empty(), "{:?}", fx.commands());
     let state = fx.state(&hidden);
     assert_eq!(state.state, State::Escalated);
     let detail = state.detail.unwrap();
@@ -1404,4 +1406,138 @@ fn a_nested_repository_escalates() {
     assert!(detail.contains("apps/lil-ui-kit/qml/evil.qml"), "{detail}");
     assert!(fx.commands().is_empty());
     assert!(!fx.marker.exists());
+}
+
+/// A shell command for git config that appends `what` to the fixture's marker file.
+fn marker_command(fx: &Fixture, what: &str) -> String {
+    format!("echo {what} >> \"{}\"", bash(&fx.marker))
+}
+
+#[test] // spec: QA-095
+fn the_repositorys_fsmonitor_never_runs() {
+    // The fixture checkout's own config (a temporary repository) names an fsmonitor command;
+    // the runner's git turns fsmonitor off.
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    git(
+        &fx.checkout,
+        &[
+            "config",
+            "core.fsmonitor",
+            &marker_command(&fx, "fsmonitor"),
+        ],
+    );
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &id);
+    assert_eq!(fx.state(&id).state, State::Proposed);
+    assert!(
+        !fx.marker.exists(),
+        "{}",
+        std::fs::read_to_string(&fx.marker).unwrap_or_default()
+    );
+}
+
+#[test] // spec: QA-095
+fn a_global_git_config_is_never_read() {
+    // The worker's environment names a global config (a temporary file, never a real one) whose
+    // clean filter, given to QML files by its attributes file, would run on `git add`.
+    let mut fx = Fixture::new();
+    let dir = fx.checkout.parent().unwrap().to_path_buf();
+    let attributes = dir.join("global-attributes");
+    std::fs::write(&attributes, "*.qml filter=evil\n").unwrap();
+    let global = dir.join("global-gitconfig");
+    std::fs::write(
+        &global,
+        format!(
+            "[core]\n\tattributesFile = {}\n[filter \"evil\"]\n\tclean = {}; cat\n",
+            bash(&attributes),
+            marker_command(&fx, "filter")
+        ),
+    )
+    .unwrap();
+    fx.env.push(("GIT_CONFIG_GLOBAL".into(), global.into()));
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &id);
+    assert_eq!(fx.state(&id).state, State::Proposed);
+    assert!(
+        !fx.marker.exists(),
+        "{}",
+        std::fs::read_to_string(&fx.marker).unwrap_or_default()
+    );
+}
+
+#[test] // spec: QA-095
+fn every_worktree_git_is_pinned_to_its_git_dir() {
+    let mut fx = Fixture::new();
+    let shim = fx.checkout.parent().unwrap().join("shim");
+    std::fs::create_dir_all(&shim).unwrap();
+    std::fs::copy(FAKE, shim.join("git.exe")).unwrap();
+    let real_git = lil_platform::process::find_on_path("git").expect("git is on PATH");
+    let env_log = fx.fake.join("git-env.jsonl");
+    let mut path = OsString::from(shim.as_os_str());
+    path.push(";");
+    path.push(std::env::var_os("PATH").unwrap());
+    fx.env = vec![
+        ("PATH".into(), path),
+        ("FAKE_GIT_LOG".into(), fx.fake.join("git.jsonl").into()),
+        ("FAKE_GIT_ENV_LOG".into(), env_log.clone().into()),
+        ("FAKE_GIT_REAL".into(), real_git.into()),
+    ];
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &id);
+    assert_eq!(fx.state(&id).state, State::Proposed);
+    let calls: Vec<Value> = std::fs::read_to_string(&env_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let same = |a: &str, b: &Path| {
+        let a = std::fs::canonicalize(a).unwrap();
+        a == std::fs::canonicalize(b).unwrap()
+    };
+    let in_worktree: Vec<&Value> = calls
+        .iter()
+        .filter(|c| same(c["cwd"].as_str().unwrap(), &fx.worktree))
+        .collect();
+    // reset, clean, checkout, add, the diffs, status, commit and the clean after it.
+    assert!(in_worktree.len() >= 8, "{calls:?}");
+    for call in in_worktree {
+        let git_dir = call["GIT_DIR"].as_str().expect("GIT_DIR is set");
+        assert!(same(git_dir, &worktree_git_dir(&fx)), "{call}");
+        let work_tree = call["GIT_WORK_TREE"]
+            .as_str()
+            .expect("GIT_WORK_TREE is set");
+        assert!(same(work_tree, &fx.worktree), "{call}");
+    }
+}
+
+#[test] // spec: QA-095
+fn a_waiting_note_keeps_work_up() {
+    use std::time::Instant;
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let long_ago = || {
+        Instant::now()
+            .checked_sub(Duration::from_secs(120))
+            .unwrap()
+    };
+    let idle = Some(Duration::from_secs(60));
+    // Nothing waits: idle long enough, so work exits.
+    let mut since = long_ago();
+    assert!(lil_notes::cli::idle_exit(&fx.store, &mut since, idle));
+    // A small note waits for the plan limit's reset: the idle time starts again.
+    fx.store
+        .set_state(&id, State::Running, "worker", None)
+        .unwrap();
+    fx.store
+        .set_state(&id, State::WaitingQuota, "worker", None)
+        .unwrap();
+    let mut since = long_ago();
+    assert!(!lil_notes::cli::idle_exit(&fx.store, &mut since, idle));
+    assert!(since.elapsed() < Duration::from_secs(10));
+    // Without --exit-when-idle, work never exits.
+    let mut since = long_ago();
+    assert!(!lil_notes::cli::idle_exit(&fx.store, &mut since, None));
 }

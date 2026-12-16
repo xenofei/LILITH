@@ -156,6 +156,24 @@ fn checkout() -> Result<PathBuf, String> {
     Err("lil dev notes: this lil isn't in a LILITH checkout, so there is no runner worktree".into())
 }
 
+/// Whether an idle `work` exits now: when it has had nothing to run for `exit_when_idle` since
+/// `idle_since`. A small note waiting for the plan limit's reset starts the idle time again, so
+/// the worker stays up to run it at the reset, with nothing else to start it.
+pub fn idle_exit(
+    store: &Store,
+    idle_since: &mut Instant,
+    exit_when_idle: Option<Duration>,
+) -> bool {
+    let waiting = store
+        .list()
+        .iter()
+        .any(|n| n.size == Size::Small && n.state == State::WaitingQuota);
+    if waiting {
+        *idle_since = Instant::now();
+    }
+    exit_when_idle.is_some_and(|idle| idle_since.elapsed() >= idle)
+}
+
 fn work(store: Store, exit_when_idle: Option<Duration>) -> i32 {
     let Some(claude) = lil_platform::process::find_on_path("claude.exe") else {
         eprintln!(
@@ -195,17 +213,7 @@ fn work(store: Store, exit_when_idle: Option<Duration>) -> i32 {
                 idle_since = Instant::now();
             }
             Ok(None) => {
-                // A small note waiting for the plan limit's reset keeps the worker up, so it
-                // runs again at the reset with nothing else to start it.
-                let waiting = runner
-                    .store()
-                    .list()
-                    .iter()
-                    .any(|n| n.size == Size::Small && n.state == State::WaitingQuota);
-                if waiting {
-                    idle_since = Instant::now();
-                }
-                if exit_when_idle.is_some_and(|idle| idle_since.elapsed() >= idle) {
+                if idle_exit(runner.store(), &mut idle_since, exit_when_idle) {
                     return 0;
                 }
                 std::thread::sleep(IDLE_POLL);

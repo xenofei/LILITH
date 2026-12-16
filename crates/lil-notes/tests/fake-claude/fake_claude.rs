@@ -41,7 +41,8 @@
 //!   - `overage_status`: the same with `overageStatus` `allowed` instead.
 //!
 //! Run as `git.exe` (a copy with that name), it is a recording git shim instead: it appends its
-//! arguments, as one JSON array per line, to `FAKE_GIT_LOG`, then runs `FAKE_GIT_REAL` with them.
+//! arguments, as one JSON array per line, to `FAKE_GIT_LOG` (and, when `FAKE_GIT_ENV_LOG` is set,
+//! its working folder, `GIT_DIR` and `GIT_WORK_TREE` there), then runs `FAKE_GIT_REAL` with them.
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -318,6 +319,14 @@ fn git_shim(args: &[String]) -> ! {
     let log = std::env::var_os("FAKE_GIT_LOG").expect("FAKE_GIT_LOG is set");
     let real = std::env::var_os("FAKE_GIT_REAL").expect("FAKE_GIT_REAL is set");
     append_line(Path::new(&log), &json!(args));
+    if let Some(env_log) = std::env::var_os("FAKE_GIT_ENV_LOG") {
+        let var = |name: &str| std::env::var(name).ok();
+        let cwd = std::env::current_dir().unwrap_or_default();
+        append_line(
+            Path::new(&env_log),
+            &json!({"cwd": cwd, "GIT_DIR": var("GIT_DIR"), "GIT_WORK_TREE": var("GIT_WORK_TREE")}),
+        );
+    }
     let status = std::process::Command::new(real)
         .args(args)
         .status()
