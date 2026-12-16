@@ -2301,3 +2301,51 @@ fn a_note_added_by_a_run_is_moved_out_of_the_store() {
     run_one(&mut later, &b2);
     assert_eq!(fx.state(&b2).state, State::Proposed);
 }
+
+#[test] // spec: QA-095
+fn the_checkouts_hooks_folder_must_match_head_before_a_run_and_in_land() {
+    // R5-M3: land's checkout lines run the checkout's own hooks, so they must be HEAD's.
+    use lil_notes::cli::{accept_checkout_git, land_lines, landing_line};
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let c = fx.note("Make the icon larger.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    approve(&fx, &b);
+    let hooks = fx.checkout.join("tools").join("git-hooks");
+    let tracked = hooks.join("reference-transaction");
+    let clean = std::fs::read(&tracked).unwrap();
+    let refused = |runner: &mut Runner, what: &str| {
+        let err = runner.run_next().unwrap_err().to_string();
+        assert!(err.starts_with("notes.checkout_changed"), "{what}: {err}");
+        let land =
+            land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
+        assert!(land.contains("notes.checkout_changed"), "{what}: {land}");
+        assert_eq!(landing_line(&fx.store), None, "{what}");
+        assert_eq!(fx.state(&c).state, State::Queued, "{what}");
+        (err, land)
+    };
+    // A changed hook, then a new one.
+    std::fs::write(&tracked, b"#!/bin/sh\necho changed\n").unwrap();
+    let (err, land) = refused(&mut runner, "changed");
+    assert!(
+        err.contains("tools/git-hooks") && land.contains("tools/git-hooks"),
+        "{err}"
+    );
+    std::fs::write(&tracked, &clean).unwrap();
+    std::fs::write(hooks.join("pre-push"), b"#!/bin/sh\necho added\n").unwrap();
+    refused(&mut runner, "added");
+    std::fs::remove_file(hooks.join("pre-push")).unwrap();
+    // With no core.hooksPath, .git/hooks may hold only samples.
+    git(&fx.checkout, &["config", "--unset", "core.hooksPath"]);
+    accept_checkout_git(&fx.store, &fx.checkout, &fx.worktree).unwrap();
+    let own = fx.checkout.join(".git").join("hooks");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("pre-push.sample"), b"#!/bin/sh\n").unwrap();
+    std::fs::write(own.join("pre-push"), b"#!/bin/sh\necho added\n").unwrap();
+    let (err, _) = refused(&mut runner, "git hooks");
+    assert!(err.contains("hooks"), "{err}");
+    std::fs::remove_file(own.join("pre-push")).unwrap();
+    run_one(&mut runner, &c);
+    assert_eq!(fx.state(&c).state, State::Proposed);
+}

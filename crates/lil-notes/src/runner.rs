@@ -474,6 +474,7 @@ impl Runner {
         let (files, diff) = if git_changed.is_empty() {
             let mut files = self.checkout_changed()?;
             files.extend(commondir_wrong(&self.git, &self.checkout, &self.worktree)?);
+            files.extend(checkout_hooks_changed(&self.git, &self.checkout)?);
             (files, String::new())
         } else {
             (
@@ -1429,6 +1430,62 @@ fn commondir_wrong(git: &Git, checkout: &Path, worktree: &Path) -> Result<Option
     }))
 }
 
+/// The checkout's own hooks folder when it may hold a hook that isn't `HEAD`'s: `land`'s
+/// checkout lines run those hooks. With a `core.hooksPath` in the checkout's config, `git
+/// status --porcelain --ignored` must print nothing for it; without one, the common git dir's
+/// `hooks` folder may hold only `*.sample` files. `None` when the folder passes.
+fn checkout_hooks_changed(git: &Git, checkout: &Path) -> Result<Option<String>> {
+    let config = git.run(checkout, &["config", "--local", "--list"])?;
+    let named = config
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| key.eq_ignore_ascii_case("core.hookspath"))
+        .map(|(_, value)| value.to_string())
+        .next_back();
+    if let Some(folder) = named {
+        let status = git.run_with(
+            checkout,
+            &[
+                "status",
+                "--porcelain",
+                "--ignored",
+                "--untracked-files=all",
+                "--",
+                &folder,
+            ],
+            &[("GIT_OPTIONAL_LOCKS".into(), "0".into())],
+        );
+        return Ok(match status {
+            Ok(out) if out.trim().is_empty() => None,
+            Ok(_) => Some(format!(
+                "{folder} (the checkout's core.hooksPath: its hooks must be HEAD's, with no file \
+                 added, changed or ignored)"
+            )),
+            Err(e) => Some(format!(
+                "{folder} (the checkout's core.hooksPath, which git can't compare with HEAD: {e})"
+            )),
+        });
+    }
+    let common = git.run(
+        checkout,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let hooks = Path::new(common.trim()).join("hooks");
+    let extra = std::fs::read_dir(&hooks)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            !(entry.path().is_file() && entry.file_name().to_string_lossy().ends_with(".sample"))
+        });
+    Ok(extra.then(|| {
+        format!(
+            "{} (with no core.hooksPath, it may hold only *.sample files)",
+            hooks.display()
+        )
+    }))
+}
+
 /// `land`'s check of the note's branch: `note/<id>` must still point at the commit the runner
 /// recorded when the note became `proposed`. That commit.
 pub(crate) fn proposed_commit_for_land(
@@ -1555,14 +1612,18 @@ pub fn check_git_files_for_land(
     ));
     let files = git_files_of(&git, checkout, worktree).map_err(|e| e.to_string())?;
     let changed = git_files_changed(&paths, &files);
-    if changed.as_ref().is_some_and(Vec::is_empty)
-        && let Some(wrong) = commondir_wrong(&git, checkout, worktree).map_err(|e| e.to_string())?
-    {
-        return Err(NoteError::CheckoutChanged {
-            files: vec![wrong],
-            diff: String::new(),
+    if changed.as_ref().is_some_and(Vec::is_empty) {
+        let mut wrong = commondir_wrong(&git, checkout, worktree).map_err(|e| e.to_string())?;
+        if wrong.is_none() {
+            wrong = checkout_hooks_changed(&git, checkout).map_err(|e| e.to_string())?;
         }
-        .to_string());
+        if let Some(wrong) = wrong {
+            return Err(NoteError::CheckoutChanged {
+                files: vec![wrong],
+                diff: String::new(),
+            }
+            .to_string());
+        }
     }
     match changed {
         None => Err(

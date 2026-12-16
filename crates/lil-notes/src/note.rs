@@ -146,7 +146,10 @@ impl fmt::Display for NoteError {
                      it. A git file (.git/config, .git/info/attributes, .git/info/exclude, the \
                      runner worktree's config.worktree) must be as it was at the last clean run: \
                      put it back, or, if you changed it yourself, take it as it is with `lil dev \
-                     notes accept-checkout-git`. An uncommitted edit of your own refuses runs \
+                     notes accept-checkout-git`. The checkout's hooks folder (its \
+                     core.hooksPath) must be HEAD's, with nothing added, changed or ignored, \
+                     and with no core.hooksPath, .git/hooks may hold only *.sample files: \
+                     restore it. An uncommitted edit of your own refuses runs \
                      too: that is the safe side",
                     files.join(", ")
                 )?;
