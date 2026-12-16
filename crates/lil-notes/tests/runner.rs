@@ -1324,6 +1324,20 @@ fn land_prints_pinned_commands_for_a_clean_worktree() {
         )),
         "{all}"
     );
+    // The build comes first, so ctest runs on the rebased tree.
+    let built = lines
+        .iter()
+        .position(|l| {
+            l == &format!(
+                "pwsh -NoProfile -File \"{shell}\" cmake --build \"{build}\" --target all deploy"
+            )
+        })
+        .expect("the build line is printed");
+    let tested = lines
+        .iter()
+        .position(|l| l.contains(" ctest "))
+        .expect("the ctest line is printed");
+    assert!(built < tested, "{all}");
     assert!(!all.contains("build/dev"), "{all}");
     assert!(!all.contains("--preset qml"), "{all}");
     assert!(
@@ -1540,6 +1554,28 @@ fn a_waiting_note_keeps_work_up() {
     // Without --exit-when-idle, work never exits.
     let mut since = long_ago();
     assert!(!lil_notes::cli::idle_exit(&fx.store, &mut since, None));
+
+    // Only small notes count: a queued big note, or a big one whose state.json says
+    // waiting_quota, never keeps the worker up.
+    let fx = Fixture::new();
+    let big = fx.note("Rework the panel.");
+    let path = fx.store.dir().join(big.as_str()).join("state.json");
+    let mut record: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    record["size"] = json!("big");
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&path, perms).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert_eq!(fx.state(&big).size, Size::Big);
+    assert_eq!(fx.state(&big).state, State::Queued);
+    let mut since = long_ago();
+    assert!(lil_notes::cli::idle_exit(&fx.store, &mut since, idle));
+    record["state"] = json!("waiting_quota");
+    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert_eq!(fx.state(&big).state, State::WaitingQuota);
+    let mut since = long_ago();
+    assert!(lil_notes::cli::idle_exit(&fx.store, &mut since, idle));
 }
 
 #[test] // spec: QA-095
