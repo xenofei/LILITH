@@ -16,7 +16,9 @@
 //!
 //! A second start while that build still runs leaves its root as it is: the build's own
 //! single-instance guard (APP-013) hands it to the window already open. A root that can't be
-//! emptied (its core still closing) is refused in words. The start is a parameter, so a test
+//! emptied (its core still closing) is refused in words; that core leaves about 30 s after its
+//! window closes ([`TRY_IDLE_SECS`]). Each click also removes the other `lil-try-*` roots no
+//! running try uses, skipping any that can't go. The start is a parameter, so a test
 //! checks what would start without starting anything; [`start_detached`] is the real one:
 //! detached, with no console.
 
@@ -28,7 +30,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use lil_notes::NoteId;
 use lil_platform::process::{ProcessHandle, SpawnRequest, spawn_detached};
-use lil_platform::process_env::{ENV_CHANNEL, ENV_TEST_ROOT};
+use lil_platform::process_env::{ENV_CHANNEL, ENV_TEST_IDLE_SECS, ENV_TEST_ROOT};
 
 /// The test channel a note's tried build runs on: `test-try-<the id without dn_>`.
 pub fn try_channel(id: &NoteId) -> String {
@@ -37,15 +39,24 @@ pub fn try_channel(id: &NoteId) -> String {
 
 /// The tried build's test root in `temp` (the temporary folder): `lil-try-<the id without dn_>`.
 pub fn try_root(temp: &Path, id: &NoteId) -> PathBuf {
-    temp.join(format!("lil-try-{}", bare(id)))
+    temp.join(format!("{ROOT_PREFIX}{}", bare(id)))
 }
 
 fn bare(id: &NoteId) -> &str {
     id.as_str().strip_prefix("dn_").unwrap_or(id.as_str())
 }
 
+/// How long the tried build's core stays after its last client, in seconds
+/// (`LIL_TEST_IDLE_SECS`, which only a test channel's core reads: `Env::test_overrides`), so its
+/// root is free again soon after its window closes.
+pub const TRY_IDLE_SECS: &str = "30";
+
+/// The prefix of a tried build's test root in the temporary folder ([`try_root`]).
+const ROOT_PREFIX: &str = "lil-try-";
+
 /// What starts the runner's app `exe` on the test `channel` with the test `root`: no arguments,
-/// only `LIL_CHANNEL` and `LIL_TEST_ROOT` added. The note's text never reaches it.
+/// only `LIL_CHANNEL`, `LIL_TEST_ROOT` and `LIL_TEST_IDLE_SECS` ([`TRY_IDLE_SECS`]) added. The
+/// note's text never reaches it.
 pub fn request(exe: &Path, channel: &str, root: &Path) -> SpawnRequest {
     SpawnRequest {
         exe: exe.to_path_buf(),
@@ -53,6 +64,10 @@ pub fn request(exe: &Path, channel: &str, root: &Path) -> SpawnRequest {
         extra_env: vec![
             (OsString::from(ENV_CHANNEL), OsString::from(channel)),
             (OsString::from(ENV_TEST_ROOT), root.as_os_str().to_owned()),
+            (
+                OsString::from(ENV_TEST_IDLE_SECS),
+                OsString::from(TRY_IDLE_SECS),
+            ),
         ],
         remove_env: Vec::new(),
     }
@@ -83,7 +98,10 @@ pub enum Tried {
 pub type Start<'a> = &'a dyn Fn(&SpawnRequest) -> io::Result<Box<dyn Running>>;
 
 /// The builds "Try this build" started, by channel.
-pub struct Tries(Mutex<Vec<(String, Box<dyn Running>)>>);
+pub struct Tries(Mutex<Vec<Started>>);
+
+/// One started try: its channel, its root and its process.
+type Started = (String, PathBuf, Box<dyn Running>);
 
 /// The app's own ([`Tries`]).
 pub static TRIES: Tries = Tries::new();
@@ -112,8 +130,12 @@ impl Tries {
         let root = try_root(temp, id);
         let req = request(exe, &channel, &root);
         let mut started = self.lock();
-        started.retain(|(_, run)| run.running());
-        if started.iter().any(|(c, _)| *c == channel) {
+        started.retain(|(_, _, run)| run.running());
+        // The other roots in the temporary folder that no running try of this app uses: each
+        // removed, or skipped when it can't be (its build or core still has it open).
+        let in_use: Vec<&Path> = started.iter().map(|(_, r, _)| r.as_path()).collect();
+        sweep_roots(temp, &root, &in_use);
+        if started.iter().any(|(c, _, _)| *c == channel) {
             // Its root stays as it is; its own guard hands this start to its window.
             start(&req).map_err(not_started)?;
             return Ok(Tried::HandedOver);
@@ -121,12 +143,35 @@ impl Tries {
         empty_root(&root)?;
         let run = start(&req).map_err(not_started)?;
         tracing::info!(channel = %channel, "the runner's build starts beside this app");
-        started.push((channel, run));
+        started.push((channel, root, run));
         Ok(Tried::Started)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Vec<(String, Box<dyn Running>)>> {
+    fn lock(&self) -> MutexGuard<'_, Vec<Started>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Removes every `lil-try-*` folder in `temp` but `keep` and those `in_use`; one that can't be
+/// removed is skipped, silently.
+fn sweep_roots(temp: &Path, keep: &Path, in_use: &[&Path]) {
+    let Ok(entries) = std::fs::read_dir(temp) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let ours = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(ROOT_PREFIX));
+        if !ours
+            || !entry.file_type().is_ok_and(|t| t.is_dir())
+            || path == keep
+            || in_use.contains(&path.as_path())
+        {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(&path);
     }
 }
 
@@ -261,7 +306,16 @@ mod tests {
             Some(OsString::from("test-try-00000000002a"))
         );
         assert_eq!(env_of(&req, "LIL_TEST_ROOT"), Some(root.clone().into()));
-        assert_eq!(req.extra_env.len(), 2, "the channel and the root only");
+        // Its core leaves about 30 s after its window closes (test channels only).
+        assert_eq!(
+            env_of(&req, "LIL_TEST_IDLE_SECS"),
+            Some(OsString::from("30"))
+        );
+        assert_eq!(
+            req.extra_env.len(),
+            3,
+            "the channel, the root and the idle time only"
+        );
         let files = walk(&root);
         assert!(
             files.is_empty(),
@@ -294,6 +348,59 @@ mod tests {
         alive.store(false, Ordering::SeqCst);
         let err = tries.try_build(&exe, &id, &temp, &failing).unwrap_err();
         assert!(err.contains("didn't start"), "{err}");
+    }
+
+    #[test] // spec: QA-096
+    fn a_click_removes_the_other_tried_roots_not_in_use() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let temp = tmp.path().join("temp");
+        let exe = tmp.path().join("lil-image.exe");
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        let tries = Tries::new();
+        let alive = Arc::new(AtomicBool::new(true));
+        let start = |_: &SpawnRequest| -> io::Result<Box<dyn Running>> {
+            Ok(Box::new(Fake(alive.clone())))
+        };
+        let running = NoteId::parse("dn_000000000001").unwrap();
+        tries.try_build(&exe, &running, &temp, &start).unwrap();
+        let in_use = try_root(&temp, &running);
+        std::fs::write(in_use.join("local").join("state.db"), b"db").unwrap();
+
+        // Left from before: one free, one held open (can't be removed), and others' folders.
+        let free = temp.join("lil-try-000000000002");
+        std::fs::create_dir_all(free.join("local")).unwrap();
+        std::fs::write(free.join("local").join("state.db"), b"db").unwrap();
+        let held = temp.join("lil-try-000000000003");
+        std::fs::create_dir_all(&held).unwrap();
+        let _open = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(held.join("state.db"))
+            .unwrap();
+        let other = temp.join("lil-testenv-x");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(temp.join("lil-try-file"), b"x").unwrap();
+
+        let id = NoteId::parse("dn_000000000004").unwrap();
+        assert_eq!(
+            tries.try_build(&exe, &id, &temp, &start),
+            Ok(Tried::Started)
+        );
+        assert!(!free.exists(), "a root not in use is removed");
+        assert!(
+            held.join("state.db").is_file(),
+            "a root that can't go is skipped"
+        );
+        assert!(
+            in_use.join("local").join("state.db").is_file(),
+            "a running build's root stays"
+        );
+        assert!(other.is_dir() && temp.join("lil-try-file").is_file());
+        assert!(try_root(&temp, &id).is_dir());
     }
 
     #[test] // spec: QA-096
