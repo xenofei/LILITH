@@ -60,4 +60,9 @@ public:
     // bold), through QFontInfo, and the style name of the face file behind it (QRawFont):
     // {family, weight, style}.
     Q_INVOKABLE QVariantMap resolvedFont(int weight) const;
+
+    // Point and note (plan 4e; QA-091, QA-093): what `item` (a QQuickItem) is, its label path,
+    // QML source line, chain of sources, rect in device pixels, window id and visible state, as
+    // NoteSource.h describes it; an empty map for anything else.
+    Q_INVOKABLE QVariantMap describeItem(QObject *item) const;
 };

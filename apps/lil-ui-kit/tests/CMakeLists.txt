@@ -271,6 +271,11 @@ set_tests_properties(tst_real_core PROPERTIES
     ENVIRONMENT "LIL_QML_RUNNER=$<TARGET_FILE:tst_lil_ui_kit>;LIL_QML_REAL_CORE_TEST=${CMAKE_CURRENT_SOURCE_DIR}/tst_real_core.qml"
     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${LIL_QT_BIN_DIR}")
 
+# Plan 4e, Task 5: LilShim.describeItem, at a scale of 1.5 so its rect is checked in device pixels
+# (spike 14: QT_SCALE_FACTOR scales offscreen windows, the offscreen config's "dpr" doesn't).
+lil_qml_test(tst_note_source tst_note_source.qml)
+set_property(TEST tst_note_source APPEND PROPERTY ENVIRONMENT "QT_SCALE_FACTOR=1.5")
+
 # The closing block (P4c-R33): every tst_*.qml, grab_*.qml and bench_*.qml of tests/ and ../bench
 # whose file no line above names (told by its file name, outside comments, so a test named apart
 # from its file, as lazy_web, or run by cargo, as tst_real_core, keeps its registration) is a test
