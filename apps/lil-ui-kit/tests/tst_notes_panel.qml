@@ -231,6 +231,34 @@ TestCase {
         compare(JSON.parse(t.notes.noteJson(third)).state.state, "running")
     }
 
+    // A proposed note whose run has no pictures, and changed a text file and a binary one.
+    function proposedWithoutPictures(t, host) {
+        const id = sentNote(t, host, host.target, "Make the icon sharper")
+        const run = t.dir + "/" + id + "/run"
+        verify(TestFiles.mkpath(run))
+        const report = {schema: 1, id: id, state: "proposed",
+                        model_report: {outcome: "changed", summary: "A sharper icon.", suites: []},
+                        diff: {files: [{path: "apps/lil-ui-kit/qml/shell/TopBar.qml", added: 2, deleted: 1},
+                                       {path: "apps/lil-ui-kit/icons/point.png", added: null, deleted: null}],
+                               counted_files: 1, counted_lines: 3}}
+        verify(TestFiles.write(run + "/report.json", JSON.stringify(report)))
+        putState(t, id, "proposed")
+        select(host.panel, id)
+        return id
+    }
+
+    // A binary file is named as one, not by its line counts.
+    function test_a_binary_file_is_named_as_one() { // spec: QA-096
+        const t = make()
+        const host = createTemporaryObject(panelHost, tc, {core: t.core, notes: t.notes})
+        waitForRendering(host.contentItem)
+        proposedWithoutPictures(t, host)
+        const summary = findChild(host.panel, "summary").text
+        verify(summary.indexOf("TopBar.qml (+2 −1)") >= 0, summary)
+        verify(summary.indexOf("point.png (binary)") >= 0, summary)
+        verify(summary.indexOf("null") < 0, summary)
+    }
+
     function test_refused_offers_the_masked_resend() { // spec: QA-092, QA-096
         const t = make()
         const host = createTemporaryObject(panelHost, tc, {core: t.core, notes: t.notes})

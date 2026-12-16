@@ -450,7 +450,10 @@ Rectangle {
                     if (!r)
                         return ""
                     const summary = r.model_report && r.model_report.summary ? r.model_report.summary : ""
-                    const files = r.diff && r.diff.files ? r.diff.files.map(f => f.path + " (+" + f.added + " −" + f.deleted + ")") : []
+                    // A binary file has no line counts (null): it is named as one.
+                    const counts = f => typeof f.added === "number" && typeof f.deleted === "number"
+                                        ? "+" + f.added + " −" + f.deleted : "binary"
+                    const files = r.diff && r.diff.files ? r.diff.files.map(f => f.path + " (" + counts(f) + ")") : []
                     return summary + (files.length > 0 ? (summary !== "" ? "\n" : "") + "Changed: " + files.join(", ") : "")
                 }
                 textFormat: Text.PlainText
