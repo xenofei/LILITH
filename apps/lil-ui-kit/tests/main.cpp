@@ -340,6 +340,16 @@ public:
         s_captured.clear();
     }
 
+    // The ARGB of pixel (x, y) of the picture file `path`, or null when it can't be read or the
+    // pixel is outside it (tst_notes_capture's masked pictures).
+    Q_INVOKABLE QVariant pixel(const QString &path, int x, int y) const
+    {
+        const QImage image(path);
+        if (image.isNull() || !image.rect().contains(x, y))
+            return {};
+        return QVariant(double(image.pixel(x, y)));
+    }
+
     // A file's bytes as base64, or "" when it can't be read (the benches' preview frames).
     Q_INVOKABLE QString readBase64(const QString &path) const
     {

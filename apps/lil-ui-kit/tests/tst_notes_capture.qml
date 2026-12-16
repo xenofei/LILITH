@@ -233,6 +233,69 @@ TestCase {
         compare(saved.state.size, "big")
     }
 
+    // The note's state.json set by hand (the worker's or the orchestrator's moves, test only).
+    function putState(dir, id, state) {
+        const path = dir + "/" + id + "/state.json"
+        const record = JSON.parse(TestFiles.read(path))
+        record.state = state
+        record.by = "worker"
+        verify(TestFiles.write(path, JSON.stringify(record)), path)
+    }
+
+    // "Resend with pictures masked" blacks out exactly the picture rects, in the window's picture
+    // and in each crop, and requeues the note masked; the app's other moves stay the owner's.
+    function test_resend_masked_blacks_only_the_picture_rects() { // spec: QA-093, QA-092
+        const t = make()
+        const w = createTemporaryObject(smallWindow, tc)
+        w.picture.source = swatchFile(w)
+        tryVerify(() => w.picture.status === Image.Ready, 2000)
+        waitForRendering(w.contentItem)
+        const id = t.notes.capture(JSON.stringify([LilShim.describeItem(w.label), LilShim.describeItem(w.picture)]),
+                                   JSON.stringify(context()), "change")
+        verify(t.notes.save(id, "Fix it", "change", "small"), t.notes.error)
+        verify(t.notes.send(id), t.notes.error)
+        const folder = t.dir + "/" + id
+        // The picture is at device (30, 45) 300 x 150.
+        const black = 0xff000000
+        const inside = [100, 100], outside = [500, 400]
+        compare(TestFiles.pixel(folder + "/window-1.png", inside[0], inside[1]), 0xffc04080)
+        compare(TestFiles.pixel(folder + "/window-1.png", outside[0], outside[1]), 0xffffffff)
+
+        // Not refused yet: refused, and nothing written.
+        verify(!t.notes.resendMasked(id))
+        verify(t.notes.error !== "")
+        compare(TestFiles.list(folder).filter(f => f.indexOf("masked") >= 0), [])
+
+        putState(t.dir, id, "refused")
+        verify(t.notes.resendMasked(id), t.notes.error)
+        compare(TestFiles.pixel(folder + "/window-1.masked.png", inside[0], inside[1]), black)
+        compare(TestFiles.pixel(folder + "/window-1.masked.png", 30, 45), black)
+        compare(TestFiles.pixel(folder + "/window-1.masked.png", 329, 194), black)
+        compare(TestFiles.pixel(folder + "/window-1.masked.png", 100, 195), 0xffffffff)
+        compare(TestFiles.pixel(folder + "/window-1.masked.png", outside[0], outside[1]), 0xffffffff)
+        // The picture's crop is all picture; the label's has none.
+        compare(TestFiles.pixel(folder + "/pick-2.masked.png", 5, 5), black)
+        compare(TestFiles.pixel(folder + "/pick-1.masked.png", 1, 1), TestFiles.pixel(folder + "/pick-1.png", 1, 1))
+        verify(TestFiles.pixel(folder + "/pick-1.png", 1, 1) !== black)
+        const state = JSON.parse(t.notes.noteJson(id)).state
+        compare(state.state, "queued")
+        compare(state.masked, true)
+        compare(state.by, "app")
+
+        // The worker's and the orchestrator's moves are refused, and the note left as it was.
+        verify(!t.notes.approve(id))
+        verify(t.notes.error !== "")
+        putState(t.dir, id, "running")
+        verify(!t.notes.makeBig(id), "making a running note big is the worker's move")
+        compare(JSON.parse(t.notes.noteJson(id)).state.state, "running")
+        const big = t.notes.capture("[]", JSON.stringify(context()), "idea")
+        verify(t.notes.save(big, "Later", "idea", "big"), t.notes.error)
+        verify(t.notes.send(big), t.notes.error)
+        verify(!t.notes.reject(big), "dropping a queued big note is the orchestrator's move")
+        verify(t.notes.error.indexOf("orchestrator") >= 0, t.notes.error)
+        compare(JSON.parse(t.notes.noteJson(big)).state.state, "queued")
+    }
+
     // The machine is under load when 10 timers of 20 ms come late by more than 15 ms on average.
     function lateness() {
         let late = 0
