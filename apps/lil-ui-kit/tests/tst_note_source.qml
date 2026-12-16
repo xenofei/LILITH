@@ -214,6 +214,17 @@ TestCase {
         compare(LilShim.describeItem(named(w, "rich")).props.text, "Open the guide")
     }
 
+    function test_an_inline_component_is_named_by_its_name() { // spec: QA-091, QA-093
+        const w = openFixture("FixtureText.qml")
+        const badge = LilShim.describeItem(named(w, "badgeHolder").children[0])
+        compare(badge.qmlType, "Badge")
+        compare(badge.labelPath, ["Column", "badgeHolder", "Badge"])
+        // Properties of its own don't rename a type: an extended Badge is a Badge, an extended
+        // Rectangle a Rectangle.
+        compare(LilShim.describeItem(named(w, "badgeExtra")).qmlType, "Badge")
+        compare(LilShim.describeItem(named(w, "rectExtra")).qmlType, "Rectangle")
+    }
+
     function test_rect_is_in_device_pixels() { // spec: QA-091, QA-093
         const w = openFixture("FixturePlain.qml")
         const box = named(w, "box")

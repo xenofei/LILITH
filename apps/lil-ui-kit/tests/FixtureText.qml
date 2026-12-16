@@ -1,10 +1,13 @@
-// tst_note_source's window of text items: a long text, and markup read as plain text.
+// tst_note_source's window of text items (a long text, and markup read as plain text) and of an
+// inline component.
 import QtQuick
 
 Window {
     width: 320
     height: 240
     visible: true
+
+    component Badge: Rectangle { width: 10; height: 10 }
 
     Column {
         TextEdit { objectName: "long"; width: 300; text: "a".repeat(600) }
@@ -20,5 +23,13 @@ Window {
             height: 20
             Text { textFormat: Text.StyledText; text: "<a href='https://example.invalid/hidden'>Styled</a>" }
         }
+        Item {
+            objectName: "badgeHolder"
+            width: 10
+            height: 10
+            Badge { }
+        }
+        Badge { objectName: "badgeExtra"; property int more: 2 }
+        Rectangle { objectName: "rectExtra"; width: 10; height: 10; property int extra: 1 }
     }
 }

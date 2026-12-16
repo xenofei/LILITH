@@ -39,19 +39,40 @@ bool ownSource(const QObject *o, Source *out)
     return true;
 }
 
-// The QML type: a QML file type's name without its _QMLTYPE_ suffix, else the name the nearest
-// registered C++ class has in QML (a QQuickRectangle is a Rectangle; an object with properties of
-// its own, a _QML_ class, is its base's type; an unregistered class, such as a window's root item,
-// is its nearest registered base's).
+// The QML type:
+// - a QML file type's name without its _QMLTYPE_ suffix;
+// - an inline component's name: a class the QML engine made (before the property cache's first
+//   C++ class) with no suffix, such as Badge over QQuickRectangle, or Badge_QML_n over
+//   QQuickRectangle;
+// - else the name the nearest registered C++ class has in QML (a QQuickRectangle is a Rectangle;
+//   an object with properties of its own, Base_QML_n over Base, is its base's type; an
+//   unregistered class, such as a window's root item, is its nearest registered base's).
 QString qmlTypeOf(const QObject *o)
 {
+    const QQmlData *data = QQmlData::get(o);
+    const QMetaObject *firstCpp = data && data->propertyCache
+        ? data->propertyCache->firstCppMetaObject()
+        : nullptr;
+    bool madeByQml = firstCpp != nullptr;
     for (const QMetaObject *mo = o->metaObject(); mo; mo = mo->superClass()) {
+        if (mo == firstCpp)
+            madeByQml = false;
         const QString cls = QString::fromLatin1(mo->className());
         const qsizetype composite = cls.indexOf(QLatin1String("_QMLTYPE_"));
         if (composite > 0)
             return cls.left(composite);
-        if (cls.contains(QLatin1String("_QML_")))
+        const qsizetype own = cls.indexOf(QLatin1String("_QML_"));
+        if (own > 0) {
+            QString base = mo->superClass() ? QString::fromLatin1(mo->superClass()->className())
+                                            : QString();
+            if (const qsizetype suffix = base.indexOf(QLatin1String("_QML")); suffix > 0)
+                base.truncate(suffix);
+            if (cls.left(own) != base)
+                return cls.left(own);
             continue;
+        }
+        if (madeByQml)
+            return cls;
         const QQmlType type = QQmlMetaType::qmlType(mo);
         if (type.isValid() && !type.elementName().isEmpty())
             return type.elementName();
