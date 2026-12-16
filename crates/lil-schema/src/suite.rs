@@ -126,9 +126,11 @@ pub const DEFAULT_QUIET_WHILE_FULLSCREEN: bool = true;
 pub const DEFAULT_FULLSCREEN_AUTOPAUSE: bool = false;
 /// `[power] keep_awake_gpu` unless it is set.
 pub const DEFAULT_KEEP_AWAKE_GPU: bool = true;
+/// `[notes] show_point_and_note` unless it is set: the Point and note button shows (QA-091).
+pub const DEFAULT_SHOW_POINT_AND_NOTE: bool = true;
 
 /// The desktop settings of `suite.toml` (`SuiteToml::desktop`): each known category in
-/// [`NOTIFICATION_CATEGORIES`]' order, and the three switches. A value that isn't a boolean
+/// [`NOTIFICATION_CATEGORIES`]' order, and the four switches. A value that isn't a boolean
 /// counts as not set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopToml {
@@ -136,6 +138,7 @@ pub struct DesktopToml {
     pub quiet_while_fullscreen: bool,
     pub fullscreen_autopause: bool,
     pub keep_awake_gpu: bool,
+    pub show_point_and_note: bool,
 }
 
 impl Default for DesktopToml {
@@ -145,13 +148,14 @@ impl Default for DesktopToml {
             quiet_while_fullscreen: DEFAULT_QUIET_WHILE_FULLSCREEN,
             fullscreen_autopause: DEFAULT_FULLSCREEN_AUTOPAUSE,
             keep_awake_gpu: DEFAULT_KEEP_AWAKE_GPU,
+            show_point_and_note: DEFAULT_SHOW_POINT_AND_NOTE,
         }
     }
 }
 
 impl SuiteToml {
-    /// `[notifications]`, `[jobs] fullscreen_autopause` and `[power] keep_awake_gpu`, with
-    /// their defaults where a key is missing or not a boolean.
+    /// `[notifications]`, `[jobs] fullscreen_autopause`, `[power] keep_awake_gpu` and `[notes]
+    /// show_point_and_note`, with their defaults where a key is missing or not a boolean.
     pub fn desktop(&self) -> DesktopToml {
         let flag = |table: &str, key: &str, default: bool| {
             self.other
@@ -176,6 +180,7 @@ impl SuiteToml {
                 DEFAULT_FULLSCREEN_AUTOPAUSE,
             ),
             keep_awake_gpu: flag("power", "keep_awake_gpu", DEFAULT_KEEP_AWAKE_GPU),
+            show_point_and_note: flag("notes", "show_point_and_note", DEFAULT_SHOW_POINT_AND_NOTE),
         }
     }
 }
@@ -214,6 +219,19 @@ mod tests {
         assert!(!got.quiet_while_fullscreen);
         assert!(got.fullscreen_autopause);
         assert!(!got.keep_awake_gpu);
+    }
+
+    #[test] // spec: QA-091
+    fn show_point_and_note_is_on_by_default() {
+        assert!(DesktopToml::default().show_point_and_note);
+        assert!(SuiteToml::parse("").unwrap().desktop().show_point_and_note);
+        let off = SuiteToml::parse("[notes]\nshow_point_and_note = false\n").unwrap();
+        assert!(!off.desktop().show_point_and_note);
+        let odd = SuiteToml::parse("[notes]\nshow_point_and_note = \"no\"\n").unwrap();
+        assert!(
+            odd.desktop().show_point_and_note,
+            "a value that isn't a boolean is the default"
+        );
     }
 
     const TEXT: &str = r#"

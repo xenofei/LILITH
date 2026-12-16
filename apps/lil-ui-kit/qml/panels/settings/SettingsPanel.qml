@@ -1,6 +1,7 @@
 // The Settings panel (APP-146, APP-022, ARCH-127, CORE-160, APP-038; P4a-R26, P4a-R36, P4c-R27): a
 // switch per notification category, "Quiet while fullscreen", fullscreen auto-pause, keep-awake,
-// the notification path with "Set up", and the Loupe's Speed / Quality setting (LoupeQuality).
+// "Show Point and note" (QA-091), the notification path with "Set up", and the Loupe's Speed /
+// Quality setting (LoupeQuality).
 //
 // The Loupe's setting is the app's own (browser.json in `stateDir`): it is read each time the panel
 // is shown and works without the core. The rest is the core's:
@@ -151,7 +152,7 @@ Rectangle {
             if (takes("notifications." + key) || !(key in next.notifications))
                 next.notifications[key] = s.notifications[key]
         }
-        for (const field of ["quiet_while_fullscreen", "fullscreen_autopause", "keep_awake_gpu"]) {
+        for (const field of ["quiet_while_fullscreen", "fullscreen_autopause", "keep_awake_gpu", "show_point_and_note"]) {
             if (takes(field) || !(field in next))
                 next[field] = s[field]
         }

@@ -69,6 +69,8 @@ TestCase {
     }
 
     function cleanup() {
+        // A test that failed while pointing mustn't leave the picker taking every input.
+        LilShim.picker.stop()
         for (const w of windows)
             w.destroy()
         windows = []
@@ -1683,5 +1685,32 @@ TestCase {
         Core.noteProject("")
         compare(Core.project, "")
         changed.destroy()
+    }
+
+    // --- Point and note (plan 4e) ---
+
+    function test_the_button_starts_the_picker() { // spec: QA-091
+        const t = load()
+        const button = t.bar.pointButton
+        verify(button.visible, "shown until the core says otherwise")
+        compare(button.Accessible.name, "Point and note")
+        compare(t.bar.pointTip.text, "Point and note (Ctrl+Shift+N)")
+        verify(!LilShim.picker.active)
+        verify(!button.checked)
+        mouseClick(button)
+        verify(LilShim.picker.active, "the click starts pointing")
+        verify(button.checked, "checked while pointing")
+        LilShim.picker.stop()
+        verify(!button.checked, "not once pointing ends")
+    }
+
+    function test_hidden_when_the_setting_is_off() { // spec: QA-091
+        const t = load()
+        verify(t.bar.pointButton.visible)
+        answer(t.core, named("desktop.get"), Shapes.tool(Shapes.desktopSettings({show_point_and_note: false})), "desktop.get")
+        tryVerify(() => !t.bar.pointButton.visible, 2000, "the setting hides it")
+        // Another app turns it on: the `desktop` topic says so.
+        t.core.emit("desktop", "event", Shapes.settingsChanged(Shapes.desktopSettings({show_point_and_note: true})))
+        tryVerify(() => t.bar.pointButton.visible, 2000, "and shows it again")
     }
 }

@@ -116,8 +116,9 @@ TestCase {
         return call
     }
 
+    // The panel's own reads, always fresh: in a shell the top bar reads `desktop.get` too, without.
     function isRead(c) {
-        return c.name === "desktop.get"
+        return c.name === "desktop.get" && c.args.fresh === true
     }
 
     function isSet(c) {
@@ -241,7 +242,8 @@ TestCase {
             ["Claude Code and agent activity", {notifications: {agent_activity: false}}],
             ["Quiet while fullscreen", {quiet_while_fullscreen: false}],
             ["Pause GPU work while a game or video is fullscreen", {fullscreen_autopause: true}],
-            ["Keep this PC awake while GPU work runs", {keep_awake_gpu: false}]
+            ["Keep this PC awake while GPU work runs", {keep_awake_gpu: false}],
+            ["Show Point and note", {show_point_and_note: false}]   // spec: QA-091
         ]
         const core = makeCore()
         let now = Shapes.desktopSettings()

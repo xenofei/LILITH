@@ -20,7 +20,9 @@
 //
 // Keys (APP-011, APP-143): the shortcut map (ShellState.shortcuts). Its global keys are the
 // window's shortcuts: one per panel, F6 and Shift+F6 to the next and previous panel, and
-// Ctrl+Shift+P, which emits gpuPauseToggleRequested() for the top bar's pause control. A scope's
+// Ctrl+Shift+P, which emits gpuPauseToggleRequested() for the top bar's pause control, and
+// Ctrl+Shift+N, which starts Point and note's pointing as the top bar's button does (QA-091), also
+// while a confirmation is open, since pointing works in any of the app's windows. A scope's
 // keys aren't: the panel with the focus dispatches them (ScopeKeys, P4c-R16). Closing a panel
 // announces the key that opens it again (Accessible.announce, a UI Automation notification).
 //
@@ -399,8 +401,9 @@ Window {
             required property var modelData
             sequence: modelData.keys
             context: Qt.ApplicationShortcut
-            // App-wide shortcuts fire under a modal popup: they wait while a confirmation is open.
-            enabled: OpenPrompts.count === 0
+            // App-wide shortcuts fire under a modal popup: they wait while a confirmation is open,
+            // but for pointing, which changes nothing.
+            enabled: OpenPrompts.count === 0 || modelData.action === "notes.pick"
             // A held Ctrl+Shift+P would pause GPU work and then resume it.
             autoRepeat: modelData.action !== "gpu.toggle_pause"
             onActivated: root.runAction(modelData.action)
@@ -839,8 +842,9 @@ Window {
 
     function runAction(action) {
         // A switcher's list stays where it is when a panel takes the focus, and Escape no longer
-        // reaches it: close both (SwitcherPopup closes for presses, not for keys).
-        if (action !== "gpu.toggle_pause") {
+        // reaches it: close both (SwitcherPopup closes for presses, not for keys). Pointing leaves
+        // them, so an open list can be pointed at.
+        if (action !== "gpu.toggle_pause" && action !== "notes.pick") {
             topBar.workspaceSwitcher.popup.close()
             topBar.projectSwitcher.popup.close()
         }
@@ -850,6 +854,8 @@ Window {
             cyclePanel(-1)
         else if (action === "gpu.toggle_pause")
             gpuPauseToggleRequested()
+        else if (action === "notes.pick")
+            topBar.startPointing()
         else {
             const panel = Panels.byAction(action)
             if (panel)

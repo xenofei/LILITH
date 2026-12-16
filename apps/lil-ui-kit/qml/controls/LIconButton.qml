@@ -1,5 +1,6 @@
 // A button that shows a glyph (APP-156): `text` is its accessible name and its tooltip, so it
-// must be set; `glyph` is what it shows. Space, Enter and Return press it.
+// must be set; `glyph` is what it shows. Space, Enter and Return press it. While `checked` it
+// looks pressed.
 import QtQuick
 import QtQuick.Templates as T
 import Lilith.UiKit
@@ -50,7 +51,7 @@ T.Button {
 
     background: Rectangle {
         radius: Theme.radius
-        color: control.down ? Theme.bg : control.hovered ? Theme.surfaceRaised : "transparent"
+        color: control.down || control.checked ? Theme.bg : control.hovered ? Theme.surfaceRaised : "transparent"
         border.color: Theme.focus
         border.width: control.visualFocus ? Theme.focusWidth : 0
     }

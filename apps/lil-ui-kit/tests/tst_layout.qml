@@ -49,6 +49,8 @@ TestCase {
     property var madeDocks: []
 
     function cleanup() {
+        // A test that failed while pointing mustn't leave the picker taking every input.
+        LilShim.picker.stop()
         for (const dock of madeDocks)
             dock.deleteDockWidgetLater()
         madeDocks = []
@@ -440,6 +442,27 @@ TestCase {
         pauseSpy.target = shell
         keySequence("Ctrl+Shift+P")
         compare(pauseSpy.count, 1, "Ctrl+Shift+P asks to pause or resume GPU work")
+    }
+
+    function test_the_shortcut_starts_the_picker() { // spec: QA-091
+        const shell = makeShell("")
+        verify(shell.bindings.some(b => b.scope === "global" && b.keys === "Ctrl+Shift+N" && b.action === "notes.pick"))
+        showShell(shell)
+        shell.requestActivate()
+        tryVerify(() => shell.active, 5000, "the shell is the active window")
+        // "Show Point and note" off hides the button only: the key still works.
+        shell.topBar.showPointAndNote = false
+        verify(!shell.topBar.pointButton.visible)
+        keySequence("Ctrl+Shift+N")
+        verify(LilShim.picker.active, "Ctrl+Shift+N starts pointing")
+        // Pressed again while pointing, it does nothing: still pointing, nothing picked.
+        shell.runAction("notes.pick")
+        keySequence("Ctrl+Shift+N")
+        verify(LilShim.picker.active)
+        compare(LilShim.picker.picks, [])
+        // Esc stays the picker's cancel.
+        keyClick(Qt.Key_Escape)
+        verify(!LilShim.picker.active, "Esc cancels")
     }
 
     // A layout saved with the four new panels closed (and `alsoClosed`), written back as plan 4a's
