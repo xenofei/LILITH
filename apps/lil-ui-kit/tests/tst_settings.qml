@@ -303,6 +303,7 @@ TestCase {
         compare(toggleNamed(panel.desktopToggles, "Show Point and note"), null, "not in GPU work and this PC")
         verify(card.y >= panel.desktopToggles.y + panel.desktopToggles.height, "after the desktop cards")
         verify(card.y >= panel.pathCard.y + panel.pathCard.height, "and after the notification path")
+        verify(panel.loupeQuality.y >= card.y + card.height, "the Loupe's card comes after it, not over it")
         // A core that doesn't know the setting reads as on.
         tryVerify(() => core.subscriberCount("desktop") > 0, 5000)
         const older = Shapes.desktopSettings()
