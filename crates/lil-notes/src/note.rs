@@ -93,6 +93,14 @@ pub enum NoteError {
     /// `name` is not a file inside the note's folder (or its `run/`): a path out of it, through
     /// `..`, a drive, a link or anything else, is refused.
     Outside { id: NoteId, name: String },
+    /// "Run checks" on a note that isn't a proposed small note (P4e-R13).
+    NotProposed {
+        id: NoteId,
+        size: Size,
+        state: State,
+    },
+    /// "Run checks" while the note's checks run.
+    ChecksRunning(NoteId),
 }
 
 impl NoteError {
@@ -181,6 +189,14 @@ impl fmt::Display for NoteError {
             NoteError::Run(why) => f.write_str(why),
             NoteError::Outside { id, name } => {
                 write!(f, "{name:?} isn't a file of note {id}")
+            }
+            NoteError::NotProposed { id, size, state } => write!(
+                f,
+                "note {id} is a {size} note in `{state}`: checks run only on a proposed small \
+                 note, once you have read its change"
+            ),
+            NoteError::ChecksRunning(id) => {
+                write!(f, "the checks of note {id} are running already")
             }
         }
     }
@@ -380,7 +396,8 @@ pub fn move_allowed(size: Size, from: State, to: State) -> bool {
 /// Who makes each move (Appendix K, "Who makes each move"), the one table of movers: the rows
 /// of [`MOVES`] each of `app`, `lil`, `worker` and `orchestrator` makes. The app makes the
 /// owner's moves ("Send", "Approve", "Reject", "Reply", "Make it big" and "Resend with pictures
-/// masked"), `lil note` its own `draft → queued`, the worker the run's moves, and the
+/// masked"), `lil note` its own `draft → queued`, the worker the run's moves and `proposed →
+/// escalated` when its re-check after "Run checks" refuses (P4e-R13), and the
 /// orchestrator (`lil dev notes mark`) the big table's moves but `draft → queued`, and
 /// `approved` to `landed`, `escalated` or `rejected`.
 #[rustfmt::skip]
@@ -398,6 +415,7 @@ const WHO_MOVES: &[(&str, Size, &[State], &[State])] = {
         ("worker", Small, &[Queued], &[Running]),
         ("worker", Small, &[Running], &[Proposed, Escalated, Failed, Refused, WaitingQuota, Interrupted]),
         ("worker", Small, &[WaitingQuota], &[Running]),
+        ("worker", Small, &[Proposed], &[Escalated]),         // its re-check after "Run checks"
         ("orchestrator", Small, &[Approved], &[Landed, Escalated, Rejected]),
         ("orchestrator", Big, &[Queued, Escalated], &[Taken]),
         ("orchestrator", Big, &[Taken], &[WaitingOwner, Building, InReview, Landed]),

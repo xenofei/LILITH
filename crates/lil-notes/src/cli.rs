@@ -1,8 +1,9 @@
 //! `lil dev notes` (ARCH-016; QA-095, QA-096, QA-097; Appendix K, "`lil note` and `lil dev
-//! notes`"): `work`, `list`, `mark` and `land`. lil-cli's `dev` arm calls [`run`].
+//! notes`"): `work`, `list`, `mark`, `check` and `land`. lil-cli's `dev` arm calls [`run`].
 //!
-//! `work` and `land` run only on development channels (`dev` and `test-<id>`); `list` and
-//! `mark` on every channel. `land` lands an approved small note onto a local branch
+//! `work`, `check` and `land` run only on development channels (`dev` and `test-<id>`); `list`
+//! and `mark` on every channel. `check` is "Run checks" for the owner who has read a proposed
+//! note's change (P4e-R13); the worker runs them. `land` lands an approved small note onto a local branch
 //! ([`crate::land`]) and prints only the push command, for the orchestrator to run.
 
 use std::path::{Path, PathBuf};
@@ -62,6 +63,15 @@ pub enum NotesCommand {
         /// A reason or detail in words, kept in state.json.
         #[arg(long)]
         detail: Option<String>,
+    },
+    /// "Run checks" for a proposed small note whose change you have read (development channels
+    /// only): the worker runs the suites its run named and makes the before and after pictures,
+    /// in the test runner's untrusted mode. Start one with `work` if none is running. The note
+    /// stays proposed; how the checks went is in its run/checks.json.
+    Check {
+        /// The note's id (dn_ and 12 hex characters).
+        #[arg(value_parser = parse_id)]
+        id: NoteId,
     },
     /// Land an approved small note onto a local branch, never main (development channels
     /// only): in the runner worktree, rebase its commit onto the branch, rerun the suites its
@@ -154,6 +164,21 @@ pub fn run(cmd: NotesCommand) -> i32 {
             link,
             detail,
         } => mark(&store, &id, state, detail.as_deref(), link.as_deref()),
+        NotesCommand::Check { id } => {
+            if dev_only("check") {
+                return 2;
+            }
+            match check(&store, &id) {
+                Ok(line) => {
+                    println!("{line}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("lil dev notes check: {e}");
+                    1
+                }
+            }
+        }
         NotesCommand::Land { id, onto, done } => {
             if dev_only("land") {
                 return 2;
@@ -212,6 +237,22 @@ pub fn run(cmd: NotesCommand) -> i32 {
             }
         }
     }
+}
+
+/// `lil dev notes check <id>`: asks for the note's checks ([`Store::request_checks`]; refused
+/// in words for any note but a proposed small one) and says who runs them: the worker running
+/// now, or the one the owner starts.
+pub fn check(store: &Store, id: &NoteId) -> Result<String, String> {
+    store.request_checks(id).map_err(|e| e.to_string())?;
+    let lock = store.dir().join(crate::runner::WORKER_LOCK);
+    let free = matches!(lil_platform::fs::try_lock_exclusive(&lock), Ok(Some(_)));
+    Ok(if free {
+        format!(
+            "checks of {id} asked for; no worker is running: start one with `lil dev notes work`"
+        )
+    } else {
+        format!("checks of {id} asked for; the worker running now runs them next")
+    })
 }
 
 /// `lil dev notes accept-claude-help`: prints the `--restricted` paragraph of the `claude` on
@@ -336,6 +377,20 @@ fn work(store: Store, env: &Env, exit_when_idle: Option<Duration>) -> i32 {
     };
     let mut idle_since = Instant::now();
     loop {
+        // "Run checks" comes first: the owner is waiting on it.
+        match runner.check_next() {
+            Ok(Some(id)) => {
+                let words = crate::checks::checks_words(&runner.store().checks_state(&id));
+                println!("{id}: {words}");
+                idle_since = Instant::now();
+                continue;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("lil dev notes work: {e}");
+                return 1;
+            }
+        }
         match runner.run_next() {
             Ok(Some(id)) => {
                 let state = runner

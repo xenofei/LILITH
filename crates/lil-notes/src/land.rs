@@ -288,7 +288,7 @@ fn check_and_land(
 }
 
 /// The suites the note's run named in `run/report.json`; none when it names none.
-fn report_suites(store: &Store, id: &NoteId) -> Vec<String> {
+pub(crate) fn report_suites(store: &Store, id: &NoteId) -> Vec<String> {
     let report = store.note_dir(id).join("run").join("report.json");
     std::fs::read(&report)
         .ok()

@@ -18,16 +18,19 @@
 //!    runner relies on outside the worktree (its own folder, the landing marker, its build
 //!    folder, or the checkout files the checks run); then escalates a run that changed `.git`,
 //!    then reads the model's report, checks the limits on
-//!    `git diff --numstat`, escalates any file the diff doesn't show, and only then runs the
-//!    checks: it builds its own build folder, outside the worktree, and runs one `ctest` call
-//!    per QML suite the report names, through the main checkout's `tools/dev-shell.ps1`;
+//!    `git diff --numstat`, escalates any file the diff doesn't show, and only then builds the
+//!    change in its own build folder, outside the worktree, through the main checkout's
+//!    `tools/dev-shell.ps1`: it compiles and runs nothing of the change (P4e-R13);
 //! 7. writes `diff.patch` and `run/report.json`, commits a proposed change on `note/<id>`, and
 //!    sets `proposed`, `escalated`, `failed`, `refused` or `waiting_quota`; before any state but
 //!    `proposed` is written, it restores the worktree (its own `.git`, `reset --hard` to the
 //!    note's commit, `clean -ffdx`), so nothing the model wrote stays.
 //!
+//! The suites and the before and after pictures run only after the owner has read the change and
+//! asked for them with "Run checks" ([`Runner::check_next`]).
+//!
 //! Every move goes through the store. At its start the runner moves any `running` note to
-//! `interrupted`. A `waiting_quota` note runs again once the reset time in its `report.json` has
+//! `interrupted`, and fails any checks left `running`. A `waiting_quota` note runs again once the reset time in its `report.json` has
 //! passed, so the wait survives a restart.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,16 +46,20 @@ use lil_platform::{Clock, SystemClock};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::checks::{
+    CHECKS_JSON, CheckReport, ChecksRecord, ChecksState, copy_pictures, grabs_for,
+};
 use crate::claude::{
     CLAUDE_ARGS_V1, RunEvents, removed_vars, restricted_paragraph, supported_help,
 };
+use crate::land::report_suites;
 use crate::limits::{DiffStat, QUOTA_RETRY, RUN_LIMIT, check_small};
 use crate::scrub::{Scrubber, Terms};
 use crate::store::{NOTE_FILES, ReplyLine, temp_name, write_json};
 use crate::{LIL_TEXT, NOTE_RESTORED, Note, NoteError, NoteId, Result, Size, State, Store};
 
 /// The channel's worker lock, in its notes folder.
-const WORKER_LOCK: &str = "worker.lock";
+pub(crate) const WORKER_LOCK: &str = "worker.lock";
 
 /// How long one git command may take.
 const GIT_LIMIT: Duration = Duration::from_secs(5 * 60);
@@ -74,11 +81,12 @@ const RUNNER_DIR: &str = "runner";
 
 /// Every name the runner's own folder may hold: what the runner writes there. Anything else in
 /// it after a model run escalates the run.
-const RUNNER_NAMES: [&str; 10] = [
+const RUNNER_NAMES: [&str; 11] = [
     CLAUDE_HELP,
     HOOKS,
     GLOBAL,
     BUILD,
+    GRABS,
     BUILD_RECORD,
     LANDING,
     LANDING_LOCK,
@@ -91,6 +99,9 @@ const RUNNER_NAMES: [&str; 10] = [
 const HOOKS: &str = "hooks";
 const GLOBAL: &str = "gitconfig";
 const BUILD: &str = "build";
+/// Where "Run checks" has its grabs write their pictures: `before\<grab>\` and
+/// `after\<grab>\`, emptied before each check.
+const GRABS: &str = "grabs";
 const LANDING: &str = "landing.json";
 const LANDING_LOCK: &str = "landing.lock";
 const LAND_LOCK: &str = "land.lock";
@@ -144,6 +155,8 @@ pub struct RunnerPaths {
     pub claude_help: PathBuf,
     /// Whose build the build folder holds ([`BUILD_RECORD`]).
     pub build_record: PathBuf,
+    /// Where "Run checks" has its grabs write their pictures ([`GRABS`]).
+    pub grabs: PathBuf,
 }
 
 impl RunnerPaths {
@@ -159,6 +172,7 @@ impl RunnerPaths {
             land_lock: own.join(LAND_LOCK),
             claude_help: own.join(CLAUDE_HELP),
             build_record: own.join(BUILD_RECORD),
+            grabs: own.join(GRABS),
         }
     }
 
@@ -521,6 +535,7 @@ impl Runner {
                 )?;
             }
         }
+        store.end_stale_checks()?;
         let help = supported_help(&claude, &options.env)?;
         let paths = RunnerPaths::of(&dir);
         check_restricted_text(&paths, &help)?;
@@ -575,29 +590,14 @@ impl Runner {
         }) else {
             return Ok(None);
         };
-        // Every git the runner starts reads the checkout's git files: they must be as they were
-        // at the last clean run, before any git that could run them. The checks run the
-        // checkout's files: none may differ from HEAD's.
-        let git_changed = self.checkout_git_changed()?;
-        let (files, diff) = if git_changed.is_empty() {
-            let mut files = self.checkout_changed()?;
-            files.extend(commondir_wrong(&self.git, &self.checkout, &self.worktree)?);
-            files.extend(checkout_hooks_changed(&self.git, &self.checkout)?);
-            (files, String::new())
-        } else {
-            (
-                git_changed.iter().map(GitFileChange::name).collect(),
-                // Task 10's masking first, then the scrub.
-                self.options.scrubber.text(&masked_changes(&git_changed)),
-            )
-        };
-        if !files.is_empty() {
-            return Err(NoteError::CheckoutChanged { files, diff });
-        }
+        self.checkout_unchanged()?;
         self.git_tainted = false;
         let id = next.id;
         self.store.move_as(&id, State::Running, "worker", None)?;
         drop(held);
+        // A run starts with no checks and no pictures: those of an earlier run are of another
+        // change.
+        self.store.clear_checks(&id)?;
         let mut report = RunReport::start(&id, self.utc());
         let ended = self.run(&id, &mut report);
         let (state, mut detail) = match ended {
@@ -644,6 +644,229 @@ impl Runner {
         Ok(Some(id))
     }
 
+    /// Every git the runner starts reads the checkout's git files: they must be as they were at
+    /// the last clean run, before any git that could run them. The checks run the checkout's
+    /// files: none may differ from HEAD's. Else [`NoteError::CheckoutChanged`].
+    fn checkout_unchanged(&self) -> Result<()> {
+        let git_changed = self.checkout_git_changed()?;
+        let (files, diff) = if git_changed.is_empty() {
+            let mut files = self.checkout_changed()?;
+            files.extend(commondir_wrong(&self.git, &self.checkout, &self.worktree)?);
+            files.extend(checkout_hooks_changed(&self.git, &self.checkout)?);
+            (files, String::new())
+        } else {
+            (
+                git_changed.iter().map(GitFileChange::name).collect(),
+                // Task 10's masking first, then the scrub.
+                self.options.scrubber.text(&masked_changes(&git_changed)),
+            )
+        };
+        if !files.is_empty() {
+            return Err(NoteError::CheckoutChanged { files, diff });
+        }
+        Ok(())
+    }
+
+    /// Runs the checks the owner asked for with "Run checks" ([`Store::request_checks`]), oldest
+    /// note first (QA-096, P4e-R13): the note's id, or `None` when none were asked for. The
+    /// note stays `proposed`; how they went is in its `run/checks.json`, and its pictures in
+    /// `run/before-<n>.png` and `run/after-<n>.png`.
+    ///
+    /// The checkout's files are checked as before a run. Then, when any changed file has grab
+    /// tests ([`grabs_for`], read from the base): the base commit is built and its grabs run
+    /// (the "before" pictures). Then the note's proposed commit is built (the build folder holds
+    /// the note's build again, for "Try this build"), the suites its run named run, and the
+    /// grabs run again (the "after" pictures). Every suite and grab runs offscreen in the test
+    /// runner's untrusted mode ([`suite_env`]), each grab writing into a folder of its own.
+    /// Before every git after them, land's re-checks ([`recheck_for_land`]): a refusal moves the
+    /// note to `escalated`, its checks fail with the reason, and no git runs. A grab that fails
+    /// leaves its pictures out and fails nothing.
+    pub fn check_next(&mut self) -> Result<Option<NoteId>> {
+        let held = hold_landing_lock(&RunnerPaths::of(self.store.dir()))?;
+        if landing(&self.store).is_some() {
+            return Ok(None);
+        }
+        let Some(next) = self.store.list().into_iter().find(|note| {
+            note.size == Size::Small
+                && note.state == State::Proposed
+                && self.store.checks_state(&note.id) == ChecksState::Requested
+        }) else {
+            return Ok(None);
+        };
+        self.checkout_unchanged()?;
+        self.git_tainted = false;
+        let id = next.id;
+        let mut record = self.store.checks(&id).unwrap_or_default();
+        let started = self.utc();
+        if !self.store.start_checks(&id, &started)? {
+            return Ok(None);
+        }
+        drop(held);
+        record.schema = 1;
+        record.started_utc = Some(started);
+        let checked = self.checks(&id, &mut record);
+        let (passed, mut detail) = match checked {
+            Ok(Checked::Passed) => (true, None),
+            Ok(Checked::Failed(why)) => (false, Some(why)),
+            Ok(Checked::Refused(why)) => {
+                // Nothing of the checks is used; the note goes to the orchestrator, unless the
+                // owner moved it meanwhile.
+                let why = self.options.scrubber.text(&why);
+                let why = match self
+                    .store
+                    .move_as(&id, State::Escalated, "worker", Some(&why))
+                {
+                    Ok(()) => why,
+                    Err(e) => format!("{why}; the note wasn't moved to escalated: {e}"),
+                };
+                let _ = self.store.clear_build();
+                (false, Some(why))
+            }
+            Err(e) => (false, Some(e.to_string())),
+        };
+        if self.git_tainted {
+            let why = "no git runs until the changed git files are as they were at the last \
+                       clean run";
+            detail = Some(match detail {
+                Some(d) => format!("{d}; {why}"),
+                None => why.to_string(),
+            });
+        }
+        record.state = if passed { "passed" } else { "failed" }.into();
+        record.detail = detail.map(|d| self.options.scrubber.text(&d));
+        record.ended_utc = Some(self.utc());
+        let path = self.store.note_dir(&id).join("run").join(CHECKS_JSON);
+        let mut value =
+            serde_json::to_value(&record).map_err(|e| NoteError::Json(path.clone(), e))?;
+        self.options.scrubber.value(&mut value);
+        self.store.write_checks(&id, &value)?;
+        Ok(Some(id))
+    }
+
+    /// The checks of [`Runner::check_next`], recorded in `record` as they go.
+    fn checks(&mut self, id: &NoteId, record: &mut ChecksRecord) -> Result<Checked> {
+        let (note, _) = self.store.get(id)?;
+        let hex = |c: &String, min: usize| {
+            (min..=40).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_hexdigit())
+        };
+        let base = note
+            .build
+            .commit
+            .clone()
+            .filter(|c| hex(c, 7))
+            .ok_or_else(|| NoteError::NoSource(id.clone()))?;
+        let proposed = self
+            .store
+            .commit(id)
+            .filter(|c| hex(c, 40))
+            .ok_or_else(|| {
+                NoteError::Run(format!("note {id} has no commit recorded by the runner"))
+            })?;
+        record.commit = Some(proposed.clone());
+        let suites = report_suites(&self.store, id);
+        if let Some(bad) = suites.iter().find(|s| !is_suite_name(s)) {
+            return Ok(Checked::Failed(format!(
+                "the run's report names the suite {bad:?}, which isn't a QML suite's name"
+            )));
+        }
+        record.suites = suites.clone();
+
+        // The base first: the owner's own code, whose grabs make the "before" pictures.
+        self.reset_worktree(&base, None)?;
+        self.record_copies_now()?;
+        let changed: Vec<String> = self
+            .wt(&[
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                &base,
+                &proposed,
+            ])?
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+            .collect();
+        let plan = grabs_for(&self.worktree, &changed);
+        record.files = plan.files.clone();
+        record.grabs_left_out = plan.left_out.clone();
+        let grabs = RunnerPaths::of(self.store.dir()).grabs;
+        if grabs.exists() {
+            std::fs::remove_dir_all(&grabs).map_err(|e| NoteError::Io(grabs.clone(), e))?;
+        }
+        let (before, after) = (grabs.join("before"), grabs.join("after"));
+        if !plan.run.is_empty() {
+            let built = self.check_build(record)?;
+            if built.is_none() {
+                self.grabs(&plan.run, &before, record)?;
+            }
+            if let Some(why) = self.recheck_after_checks()? {
+                return Ok(Checked::Refused(why));
+            }
+            self.wt(&["reset", "-q", "--hard"])?;
+            self.wt(&["clean", "-q", "-ffdx"])?;
+        }
+
+        // Then the note's commit: its build, its suites and its "after" pictures.
+        self.wt(&["checkout", "-q", "--detach", &proposed])?;
+        self.record_copies_now()?;
+        let mut failed = self.check_build(record)?;
+        if failed.is_none() {
+            let built = unix(self.options.clock.utc_now());
+            self.store.record_build(id, &proposed, built)?;
+            let checks = &mut self.options.checks;
+            let worktree = &self.worktree;
+            failed = suite_checks(
+                &self.store,
+                &self.checkout,
+                &suites,
+                &mut recording(checks.as_mut(), worktree, &mut record.checks),
+            )?
+            .map(|(suite, _)| format!("the suite {suite} failed"));
+            self.grabs(&plan.run, &after, record)?;
+        }
+        // The suites and grabs ran the change's own QML: land's checks before any git.
+        if let Some(why) = self.recheck_after_checks()? {
+            return Ok(Checked::Refused(why));
+        }
+        self.wt(&["reset", "-q", "--hard"])?;
+        self.wt(&["clean", "-q", "-ffdx"])?;
+        record.pictures = copy_pictures(&self.store, id, &before, &after, &plan.run)?;
+        Ok(failed.map_or(Checked::Passed, Checked::Failed))
+    }
+
+    /// [`build_checks`] of the worktree as it is, each command recorded in `record`.
+    fn check_build(&mut self, record: &mut ChecksRecord) -> Result<Option<String>> {
+        let checks = &mut self.options.checks;
+        let worktree = &self.worktree;
+        build_checks(
+            &self.store,
+            &self.checkout,
+            worktree,
+            &mut recording(checks.as_mut(), worktree, &mut record.checks),
+        )
+    }
+
+    /// Runs the grab tests `grabs` of the runner's build folder, each with [`suite_env`] and
+    /// its own `LIL_GRAB_DIR`, `<into>\<grab>`, recorded in `record`. A grab that fails fails
+    /// nothing: its pictures are what it left.
+    fn grabs(&mut self, grabs: &[String], into: &Path, record: &mut ChecksRecord) -> Result<()> {
+        for grab in grabs {
+            let dir = into.join(grab);
+            std::fs::create_dir_all(&dir).map_err(|e| NoteError::Io(dir.clone(), e))?;
+            let mut env = suite_env();
+            env.push(("LIL_GRAB_DIR".into(), dir.into()));
+            let command = ctest_command(&self.store, &self.checkout, "grabs", grab);
+            let run = run_check(self.options.checks.as_mut(), &self.worktree, &command, &env)?;
+            record.checks.push(CheckReport {
+                command,
+                passed: run.passed,
+                tail: run.tail,
+            });
+        }
+        Ok(())
+    }
+
     /// When a `waiting_quota` note may run again, from its `report.json`; `None` when it has
     /// none, which means now.
     fn retry_after(&self, id: &NoteId) -> Option<u64> {
@@ -678,7 +901,7 @@ impl Runner {
             .filter(|c| (7..=40).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_hexdigit()))
             .ok_or_else(|| NoteError::NoSource(id.clone()))?;
         report.commit = Some(commit.clone());
-        self.reset_worktree(&commit, &report.branch)?;
+        self.reset_worktree(&commit, Some(&report.branch))?;
         // The reset is the runner's own change to the worktree's HEAD: the checkout's git
         // files, unchanged since the check before the run, are the copies from here on.
         self.record_copies_now()?;
@@ -848,17 +1071,16 @@ impl Runner {
                 )),
             ));
         }
-        if !model.suites.is_empty() {
-            let checked = self.qml_checks(&model.suites, report);
-            // The suites ran the change's own QML: before the runner's next git (the commit, or
-            // the reset after a failed check), land's checks after its suites, so nothing they
-            // did reaches a git.
-            if let Some(why) = self.recheck_after_checks()? {
-                return Ok((State::Escalated, Some(why)));
-            }
-            if let Some(failed) = checked? {
-                return Ok((State::Failed, Some(failed)));
-            }
+        // The build compiles the change and runs none of it: its suites and pictures wait for
+        // the owner's "Run checks" (P4e-R13). Still, before the runner's next git (the commit,
+        // or the reset after a failed build), land's checks after its suites, so nothing the
+        // build did reaches a git.
+        let built = self.build(report);
+        if let Some(why) = self.recheck_after_checks()? {
+            return Ok((State::Escalated, Some(why)));
+        }
+        if let Some(failed) = built? {
+            return Ok((State::Failed, Some(failed)));
         }
         // The copied pictures go after the commit, so the worktree holds the commit and nothing
         // else.
@@ -871,10 +1093,8 @@ impl Runner {
         let proposed = self.wt(&["rev-parse", "--verify", "HEAD"])?;
         self.store.set_commit(id, proposed.trim())?;
         // The build that passed is of this commit: the build folder holds it for this note.
-        if !model.suites.is_empty() {
-            let built = unix(self.options.clock.utc_now());
-            self.store.record_build(id, proposed.trim(), built)?;
-        }
+        let built = unix(self.options.clock.utc_now());
+        self.store.record_build(id, proposed.trim(), built)?;
         self.wt(&["clean", "-q", "-ffdx"])?;
         Ok((State::Proposed, Some(model.summary)))
     }
@@ -1157,28 +1377,16 @@ impl Runner {
         })
     }
 
-    /// The QML checks of the change: configures and builds the runner's own build folder from
-    /// the worktree (`cmake --preset dev -S <worktree> -B <folder>`, then `cmake --build`), then
-    /// runs `ctest` once per suite. Each goes through the main checkout's `tools/dev-shell.ps1`
-    /// when it has one, never the worktree's. Why the run failed, or `None` when all passed.
-    fn qml_checks(&mut self, suites: &[String], report: &mut RunReport) -> Result<Option<String>> {
+    /// The build of the change ([`build_checks`]): configures and builds the runner's own build
+    /// folder from the worktree, each command recorded in `report`. Why it failed, or `None`.
+    fn build(&mut self, report: &mut RunReport) -> Result<Option<String>> {
         let checks = &mut self.options.checks;
         let worktree = &self.worktree;
-        qml_checks(
+        build_checks(
             &self.store,
             &self.checkout,
             worktree,
-            suites,
-            &mut |command: &[String], env: &[(OsString, OsString)]| {
-                // Each check is recorded in the report.
-                let run = run_check(checks.as_mut(), worktree, command, env)?;
-                report.checks.push(CheckReport {
-                    command: command.to_vec(),
-                    passed: run.passed,
-                    tail: run.tail.clone(),
-                });
-                Ok(run)
-            },
+            &mut recording(checks.as_mut(), worktree, &mut report.checks),
         )
     }
 
@@ -1242,8 +1450,9 @@ impl Runner {
     }
 
     /// Makes the runner worktree on its first use, writes its `.git` file, cleans it (ignored
-    /// files too) and puts it on `branch` at `commit` (`git checkout -B`).
-    fn reset_worktree(&mut self, commit: &str, branch: &str) -> Result<()> {
+    /// files too) and puts it on `branch` at `commit` (`git checkout -B`), or at `commit` with
+    /// no branch (`--detach`) when `branch` is `None`.
+    fn reset_worktree(&mut self, commit: &str, branch: Option<&str>) -> Result<()> {
         self.trusted = None;
         let git_dir = match self.registered_git_dir()? {
             Some(dir) => dir,
@@ -1277,7 +1486,10 @@ impl Runner {
         self.write_gitfile(git_dir)?;
         self.wt(&["reset", "-q", "--hard"])?;
         self.wt(&["clean", "-q", "-ffdx"])?;
-        self.wt(&["checkout", "-q", "-B", branch, commit])?;
+        match branch {
+            Some(branch) => self.wt(&["checkout", "-q", "-B", branch, commit])?,
+            None => self.wt(&["checkout", "-q", "--detach", commit])?,
+        };
         Ok(())
     }
 
@@ -1873,6 +2085,12 @@ pub fn accept_checkout_git(
             running.id
         ));
     }
+    if let Some(checking) = store.checks_running() {
+        return Err(format!(
+            "the checks of note {checking} are running; accept the checkout's git files once \
+             they have ended"
+        ));
+    }
     if landing(store).is_some() {
         return Err(
             "a note is being landed; accept the checkout's git files after `lil dev notes land \
@@ -2002,38 +2220,81 @@ pub(crate) fn run_check(
         .map_err(|e| NoteError::Run(format!("{} didn't start: {e}", command[0])))
 }
 
+/// How "Run checks" ended ([`Runner::check_next`]).
+enum Checked {
+    Passed,
+    /// Failed, and why in words.
+    Failed(String),
+    /// Land's re-check after them refused, and why: the note goes to `escalated`.
+    Refused(String),
+}
+
+/// A [`RunOne`] that runs each command by `checks` in `worktree` and records it in `into`.
+fn recording<'a>(
+    checks: &'a mut dyn Checks,
+    worktree: &'a Path,
+    into: &'a mut Vec<CheckReport>,
+) -> impl FnMut(&[String], &[(OsString, OsString)]) -> Result<CheckRun> + 'a {
+    move |command: &[String], env: &[(OsString, OsString)]| {
+        let run = run_check(checks, worktree, command, env)?;
+        into.push(CheckReport {
+            command: command.to_vec(),
+            passed: run.passed,
+            tail: run.tail.clone(),
+        });
+        Ok(run)
+    }
+}
+
 /// How [`qml_checks`] runs one command: its words and the environment it adds.
 pub(crate) type RunOne<'a> = dyn FnMut(&[String], &[(OsString, OsString)]) -> Result<CheckRun> + 'a;
 
-/// The QML checks of the runner `worktree` as it is, the worker's after a run and `land`'s
-/// after its rebase: configures and builds the runner's own build folder from the worktree
-/// (`cmake --preset dev -S <worktree> -B <folder>`, then `cmake --build`), then runs `ctest`
-/// once per suite. Each goes through the main `checkout`'s `tools/dev-shell.ps1` when it has
-/// one, never the worktree's, and is run by `check`. The suites run on the offscreen platform
-/// and in the test runner's untrusted mode (`LIL_UNTRUSTED_QML=1`), which fences what QML the
-/// owner hasn't read yet can reach: no process, no file outside the test's own folders and the
-/// worktree, no network. The build folder holds no note's build from the start (`build.json` is
-/// removed). Why the checks failed, or `None` when all passed.
-pub(crate) fn qml_checks(
-    store: &Store,
-    checkout: &Path,
-    worktree: &Path,
-    suites: &[String],
-    check: &mut RunOne<'_>,
-) -> Result<Option<String>> {
-    let build = RunnerPaths::of(store.dir()).build;
-    std::fs::create_dir_all(&build).map_err(|e| NoteError::Io(build.clone(), e))?;
-    // The folder is rebuilt from here on: it holds no note's build until this one passes.
-    store.clear_build()?;
-    let worktree = worktree.to_string_lossy().into_owned();
-    let build = build.to_string_lossy().into_owned();
+/// The words every check starts with: the main `checkout`'s `tools/dev-shell.ps1` when it has
+/// one (`pwsh -NoProfile -File <it>`), never the worktree's; none when it has none.
+fn check_prefix(checkout: &Path) -> Vec<String> {
     let shell = checkout.join("tools").join("dev-shell.ps1");
-    let prefix: Vec<String> = if shell.is_file() {
+    if shell.is_file() {
         let shell = shell.to_string_lossy().into_owned();
         words(&["pwsh", "-NoProfile", "-File", &shell])
     } else {
         Vec::new()
-    };
+    }
+}
+
+/// What every suite and grab runs with: the offscreen platform, the system fonts, and the test
+/// runner's untrusted mode (`LIL_UNTRUSTED_QML=1`), which fences what QML the owner hasn't read
+/// yet, or has read but not yet trusted, can reach: no process, no file outside the test's own
+/// folders and the worktree, no network.
+pub(crate) fn suite_env() -> Vec<(OsString, OsString)> {
+    let fonts = std::env::var_os("WINDIR").map_or_else(
+        || PathBuf::from("C:/Windows/Fonts"),
+        |dir| PathBuf::from(dir).join("Fonts"),
+    );
+    vec![
+        ("QT_QPA_PLATFORM".into(), "offscreen".into()),
+        ("QT_QPA_FONTDIR".into(), fonts.into()),
+        ("LIL_UNTRUSTED_QML".into(), "1".into()),
+    ]
+}
+
+/// Builds the runner `worktree` as it is in the runner's own build folder: `cmake --preset dev
+/// -S <worktree> -B <folder>`, then `cmake --build <folder> --target all deploy`, each through
+/// [`check_prefix`] and run by `check`. It compiles and deploys and runs nothing of the change.
+/// The build folder holds no note's build from the start (`build.json` is removed). Why the
+/// build failed, or `None`.
+pub(crate) fn build_checks(
+    store: &Store,
+    checkout: &Path,
+    worktree: &Path,
+    check: &mut RunOne<'_>,
+) -> Result<Option<String>> {
+    let build = RunnerPaths::of(store.dir()).build;
+    std::fs::create_dir_all(&build).map_err(|e| NoteError::Io(build.clone(), e))?;
+    // The folder is rebuilt from here on: it holds no note's build until this one is recorded.
+    store.clear_build()?;
+    let worktree = worktree.to_string_lossy().into_owned();
+    let build = build.to_string_lossy().into_owned();
+    let prefix = check_prefix(checkout);
     let with = |command: &[&str]| -> Vec<String> {
         prefix.iter().cloned().chain(words(command)).collect()
     };
@@ -2051,32 +2312,62 @@ pub(crate) fn qml_checks(
             )));
         }
     }
-    let fonts = std::env::var_os("WINDIR").map_or_else(
-        || PathBuf::from("C:/Windows/Fonts"),
-        |dir| PathBuf::from(dir).join("Fonts"),
-    );
-    let suite_env: Vec<(OsString, OsString)> = vec![
-        ("QT_QPA_PLATFORM".into(), "offscreen".into()),
-        ("QT_QPA_FONTDIR".into(), fonts.into()),
-        ("LIL_UNTRUSTED_QML".into(), "1".into()),
-    ];
-    for suite in suites {
-        let command = with(&[
+    Ok(None)
+}
+
+/// The `ctest` command of the test `name` with the label `label` (`qml` or `grabs`) in the
+/// runner's build folder, through [`check_prefix`].
+fn ctest_command(store: &Store, checkout: &Path, label: &str, name: &str) -> Vec<String> {
+    let build = RunnerPaths::of(store.dir()).build;
+    let build = build.to_string_lossy().into_owned();
+    check_prefix(checkout)
+        .into_iter()
+        .chain(words(&[
             "ctest",
             "--test-dir",
             &build,
             "-L",
-            "^qml$",
+            &format!("^{label}$"),
             "-R",
-            &format!("^{suite}$"),
+            &format!("^{name}$"),
             "--output-on-failure",
             "--no-tests=error",
-        ]);
-        if !check(&command, &suite_env)?.passed {
-            return Ok(Some(format!("the check `{}` failed", command.join(" "))));
+        ]))
+        .collect()
+}
+
+/// Runs the `suites` of the runner's build folder, once each, with [`suite_env`], by `check`.
+/// The first that failed, with its command, or `None` when all passed.
+pub(crate) fn suite_checks(
+    store: &Store,
+    checkout: &Path,
+    suites: &[String],
+    check: &mut RunOne<'_>,
+) -> Result<Option<(String, Vec<String>)>> {
+    for suite in suites {
+        let command = ctest_command(store, checkout, "qml", suite);
+        if !check(&command, &suite_env())?.passed {
+            return Ok(Some((suite.clone(), command)));
         }
     }
     Ok(None)
+}
+
+/// `land`'s QML checks of the runner `worktree` as it is after its rebase: [`build_checks`],
+/// then [`suite_checks`], so the suites run on the offscreen platform and in the test runner's
+/// untrusted mode. Why the checks failed, or `None` when all passed.
+pub(crate) fn qml_checks(
+    store: &Store,
+    checkout: &Path,
+    worktree: &Path,
+    suites: &[String],
+    check: &mut RunOne<'_>,
+) -> Result<Option<String>> {
+    if let Some(failed) = build_checks(store, checkout, worktree, check)? {
+        return Ok(Some(failed));
+    }
+    Ok(suite_checks(store, checkout, suites, check)?
+        .map(|(_, command)| format!("the check `{}` failed", command.join(" "))))
 }
 
 /// `run/report.json`: how a run went, for the Point and note panel and for `lil dev notes land`.
@@ -2101,7 +2392,11 @@ struct RunReport {
     overage_event: Option<Value>,
     /// The QML suites that cover the change, from the model's report.
     suites: Vec<String>,
+    /// Always `false`: the run builds the change and runs none of it; its suites and pictures
+    /// run after the owner has read it, with "Run checks" (`run/checks.json`, P4e-R13).
+    suites_run: bool,
     diff: Option<DiffReport>,
+    /// The build's commands.
     checks: Vec<CheckReport>,
     /// When a `waiting_quota` note runs again.
     retry_after_unix: Option<u64>,
@@ -2123,6 +2418,7 @@ impl RunReport {
             model_report: None,
             overage_event: None,
             suites: Vec::new(),
+            suites_run: false,
             diff: None,
             checks: Vec::new(),
             retry_after_unix: None,
@@ -2150,14 +2446,6 @@ impl DiffReport {
             counted_lines: diff.counted_lines(),
         }
     }
-}
-
-#[derive(Debug, Serialize)]
-struct CheckReport {
-    command: Vec<String>,
-    passed: bool,
-    /// Its last lines of output.
-    tail: String,
 }
 
 /// Whether `name` is a QML suite's name: `tst_` and lowercase letters, digits or `_`
@@ -2505,6 +2793,12 @@ pub fn begin_landing(store: &Store, id: &NoteId, utc: &str) -> std::result::Resu
             "note {} is running; land waits until the worker's run ends, so the two never share \
              the worktree",
             running.id
+        ));
+    }
+    if let Some(checking) = store.checks_running() {
+        return Err(format!(
+            "the checks of note {checking} are running; land waits until they end, so the two \
+             never share the worktree"
         ));
     }
     match landing(store) {

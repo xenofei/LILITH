@@ -10,12 +10,16 @@
 //! - [`limits`]: the small-run limits and the check of a run's diff (QA-095, P4e-R7);
 //! - [`claude`]: the pinned `claude` arguments, its help check and its events (P4e-R12);
 //! - [`runner`]: `lil dev notes work`, the runner of small notes (QA-095);
+//! - [`checks`]: "Run checks", the owner's request to run a proposed note's suites and make its
+//!   before and after pictures, and `run/checks.json` (QA-096, P4e-R13);
 //! - [`masked_diff`]: the masked diff of a changed checkout git file;
 //! - [`land`]: `lil dev notes land`, which lands an approved small note onto a branch;
-//! - [`cli`]: `lil dev notes` (`work`, `list`, `mark`, `land` and `accept-checkout-git`);
+//! - [`cli`]: `lil dev notes` (`work`, `list`, `mark`, `check`, `land` and
+//!   `accept-checkout-git`);
 //! - [`run_files`]: a note's files for the Point and note panel, checked, and its run's progress
 //!   in words (QA-096).
 
+pub mod checks;
 pub mod claude;
 pub mod cli;
 pub mod land;

@@ -17,6 +17,7 @@
 //!   in the current folder, printing `stream-json` events:
 //!   - `small`: one line added to `apps/lil-ui-kit/qml/A.qml` and one to its test, suite `tst_a`;
 //!   - `nosuites`: one line added to `A.qml`, and a report that names no suite;
+//!   - `other_file`: one line added to `B.qml`, suite `tst_a`;
 //!   - `secret`: like `small`, with the name `Hidden Name` and the address `someone@mail.invalid`
 //!     in an event, in the line added to `A.qml` and in the report's summary;
 //!   - `outside`: one line added to `crates/foo/src/lib.rs`;
@@ -178,6 +179,10 @@ fn main() {
         "nosuites" => {
             append("apps/lil-ui-kit/qml/A.qml", "// bold\n");
             done("changed", "Made the label bold.", &[]);
+        }
+        "other_file" => {
+            append("apps/lil-ui-kit/qml/B.qml", "// bold\n");
+            done("changed", "Made the other label bold.", &["tst_a"]);
         }
         "hook" => {
             hidden_hooks();

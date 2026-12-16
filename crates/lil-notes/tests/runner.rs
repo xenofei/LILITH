@@ -53,12 +53,14 @@ impl Clock for FakeClock {
 type CheckEnv = Vec<(OsString, OsString)>;
 
 /// The checks the runner asked for, as commands, and the environment each added; each passes
-/// unless one of its words is in `fail`.
+/// unless one of its words is in `fail`. A grab (`-L ^grabs$`) writes each of `pngs` into its
+/// `LIL_GRAB_DIR`, holding that folder's path, so a before and an after differ.
 #[derive(Clone, Default)]
 struct Recorded {
     commands: Arc<Mutex<Vec<Vec<String>>>>,
     envs: Arc<Mutex<Vec<CheckEnv>>>,
     fail: Vec<String>,
+    pngs: Vec<&'static str>,
 }
 
 impl Checks for Recorded {
@@ -70,6 +72,18 @@ impl Checks for Recorded {
     ) -> std::io::Result<CheckRun> {
         self.commands.lock().unwrap().push(command.to_vec());
         self.envs.lock().unwrap().push(env.to_vec());
+        let grab_dir = env
+            .iter()
+            .find(|(k, _)| k == OsStr::new("LIL_GRAB_DIR"))
+            .map(|(_, v)| PathBuf::from(v));
+        if command.iter().any(|w| w == "^grabs$")
+            && let Some(dir) = grab_dir
+        {
+            std::fs::create_dir_all(&dir)?;
+            for name in &self.pngs {
+                std::fs::write(dir.join(name), format!("{name} from {}", dir.display()))?;
+            }
+        }
         let failed = self.fail.iter().find(|word| command.contains(word));
         Ok(CheckRun {
             passed: failed.is_none(),
@@ -120,6 +134,9 @@ impl Fixture {
             ("apps/lil-ui-kit/qml/C.qml", "Item {}\n"),
             ("apps/lil-ui-kit/qml/D.qml", "Item {}\n"),
             ("apps/lil-ui-kit/tests/tst_a.qml", "TestCase {}\n"),
+            // A grab whose QML names the component A: "Run checks" takes A.qml's pictures with
+            // it. B, C and D have none.
+            ("apps/lil-ui-kit/tests/grab_a.qml", "A {}\n"),
             ("crates/foo/src/lib.rs", "pub fn foo() {}\n"),
             (".claude/settings.json", "{}\n"),
             ("README.md", "test repo\n"),
@@ -409,8 +426,8 @@ fn a_small_change_ends_proposed_with_diff_and_report() {
     assert!(events.iter().any(|e| e["type"] == "result"), "{log}");
 
     // The runner's own build folder, outside the worktree, is configured from the worktree and
-    // built; then one ctest call for the suite the report named. Each goes through the main
-    // checkout's dev shell, never the worktree's.
+    // built, and nothing more: no suite and no grab runs before the owner has read the change
+    // (P4e-R13). Each goes through the main checkout's dev shell, never the worktree's.
     let shell = fx.checkout.join("tools").join("dev-shell.ps1");
     let shell = shell.to_string_lossy();
     let build = fx.store.dir().join("runner").join("build");
@@ -424,20 +441,19 @@ fn a_small_change_ends_proposed_with_diff_and_report() {
         [
             with(&["cmake", "--preset", "dev", "-S", &worktree, "-B", &build]),
             with(&["cmake", "--build", &build, "--target", "all", "deploy"]),
-            with(&[
-                "ctest",
-                "--test-dir",
-                &build,
-                "-L",
-                "^qml$",
-                "-R",
-                "^tst_a$",
-                "--output-on-failure",
-                "--no-tests=error"
-            ]),
         ]
     );
     assert!(!build.starts_with(&*worktree));
+    // The report says the checks haven't run, and there are no checks or pictures yet; the
+    // build the runner made is the note's, for "Try this build".
+    assert_eq!(report["suites_run"], false);
+    assert_eq!(
+        fx.store.checks_state(&id),
+        lil_notes::checks::ChecksState::NotRun
+    );
+    assert!(!fx.run_dir(&id).join("checks.json").exists());
+    assert_eq!(fx.store.run_pictures(&id).unwrap(), Vec::new());
+    assert!(fx.store.build_holds(&id));
     // The change is a commit on note/<id>, made from the note's commit.
     let branch = git(&fx.worktree, &["rev-parse", "--abbrev-ref", "HEAD"]);
     assert_eq!(branch, format!("note/{id}"));
@@ -833,6 +849,11 @@ fn cli_lists_work_list_mark_land() {
         _ => panic!("not mark"),
     }
     assert!(parse(&["mark", "n_0123456789ab", "taken"]).is_err());
+    match parse(&["check", "dn_0123456789ab"]).unwrap() {
+        NotesCommand::Check { id } => assert_eq!(id.as_str(), "dn_0123456789ab"),
+        _ => panic!("not check"),
+    }
+    assert!(parse(&["check", "n_0123456789ab"]).is_err());
     match parse(&["land", "dn_0123456789ab", "--onto", "plan-4e"]).unwrap() {
         NotesCommand::Land { id, onto, .. } => {
             assert_eq!(id.as_str(), "dn_0123456789ab");
@@ -850,6 +871,7 @@ fn cli_lists_work_list_mark_land() {
             "work",
             "list",
             "mark",
+            "check",
             "land",
             "accept-checkout-git",
             "accept-claude-help"
@@ -2716,18 +2738,18 @@ fn a_proposed_notes_passed_build_holds_until_another_note_builds() {
 }
 
 #[test] // spec: QA-095
-fn a_note_without_a_build_keeps_the_record_and_a_failed_build_clears_it() {
+fn a_note_without_suites_still_builds_and_a_failed_build_clears_the_record() {
     let mut fx = Fixture::new();
     let a = fx.note("Make the label bold.");
     let c = fx.note("Make the label italic.");
     let b = fx.note("Make the icon larger.");
     let mut runner = fx.runner("small,nosuites").unwrap();
     run_one(&mut runner, &a);
-    // No suite, no build: the folder still holds A's build.
+    // A report that names no suite still builds (P4e-R13): the folder holds C's build now.
     run_one(&mut runner, &c);
     assert_eq!(fx.state(&c).state, State::Proposed);
-    assert!(fx.store.build_holds(&a));
-    assert!(!fx.store.build_holds(&c));
+    assert!(fx.store.build_holds(&c));
+    assert!(!fx.store.build_holds(&a));
     drop(runner);
     // A build that starts and fails leaves the folder half rebuilt: nothing holds.
     fx.checks.fail = vec!["--build".into()];
@@ -3239,19 +3261,27 @@ fn land_rebases_only_the_notes_own_commit() {
     assert!(!fx.marker.exists());
 }
 
-/// Checks that pass and record their commands, and do `during` once, while the first `ctest`
-/// runs: what the suites could do to the repository while `land` waits for them; or `after`
-/// once, right after `land`'s fast-forward ([`Checks::after_fast_forward`]).
+/// Checks that pass and record their commands, and do `during` once, while the first command
+/// holding the word `on` (`ctest` unless said otherwise) runs: what the suites could do to the
+/// repository while `land` waits for them; or `after` once, right after `land`'s fast-forward
+/// ([`Checks::after_fast_forward`]).
 struct During {
     commands: Arc<Mutex<Vec<Vec<String>>>>,
+    on: &'static str,
     during: Option<Box<dyn FnOnce() + Send>>,
     after: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl During {
     fn new(during: impl FnOnce() + Send + 'static) -> During {
+        During::on("ctest", during)
+    }
+
+    /// `during` once, while the first command holding the word `on` runs.
+    fn on(on: &'static str, during: impl FnOnce() + Send + 'static) -> During {
         During {
             commands: Arc::default(),
+            on,
             during: Some(Box::new(during)),
             after: None,
         }
@@ -3260,6 +3290,7 @@ impl During {
     fn after_fast_forward(after: impl FnOnce() + Send + 'static) -> During {
         During {
             commands: Arc::default(),
+            on: "ctest",
             during: None,
             after: Some(Box::new(after)),
         }
@@ -3274,7 +3305,7 @@ impl Checks for During {
         _env: &[(OsString, OsString)],
     ) -> std::io::Result<CheckRun> {
         self.commands.lock().unwrap().push(command.to_vec());
-        if command.iter().any(|word| word == "ctest")
+        if command.iter().any(|word| word == self.on)
             && let Some(during) = self.during.take()
         {
             during();
@@ -3430,14 +3461,299 @@ fn assert_offscreen_and_untrusted(envs: &[CheckEnv]) {
     }
 }
 
-#[test] // spec: QA-095
-fn the_workers_suites_run_offscreen_in_untrusted_mode() {
+/// The `LIL_GRAB_DIR` a check added, if any.
+fn grab_dir(env: &CheckEnv) -> Option<PathBuf> {
+    env.iter()
+        .find(|(k, _)| k == OsStr::new("LIL_GRAB_DIR"))
+        .map(|(_, v)| PathBuf::from(v))
+}
+
+/// The proposed note `id`'s commit, after a run of mode `small`.
+fn proposed(fx: &Fixture, runner: &mut Runner, id: &NoteId) -> String {
+    run_one(runner, id);
+    assert_eq!(fx.state(id).state, State::Proposed);
+    fx.store.commit(id).unwrap()
+}
+
+#[test] // spec: QA-096
+fn run_checks_runs_the_suites_and_grabs_in_untrusted_mode_and_writes_the_pictures() {
+    use lil_notes::checks::ChecksState;
+    let mut fx = Fixture::new();
+    fx.checks.pngs = vec!["a-default.png", "a-hover.png"];
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    let commit = proposed(&fx, &mut runner, &id);
+    let at_proposal = fx.commands().len();
+    // Nothing runs until the owner asks.
+    assert_eq!(runner.check_next().unwrap(), None);
+    assert_eq!(fx.commands().len(), at_proposal);
+
+    fx.store.request_checks(&id).unwrap();
+    assert_eq!(fx.store.checks_state(&id), ChecksState::Requested);
+    assert_eq!(runner.check_next().unwrap().as_ref(), Some(&id));
+    assert_eq!(runner.check_next().unwrap(), None, "one request, one check");
+    // The note stays proposed, its checks passed.
+    assert_eq!(fx.state(&id).state, State::Proposed);
+    assert_eq!(fx.store.checks_state(&id), ChecksState::Passed);
+
+    // The base's build and its grab, then the note's build, its suite and its grab: A.qml
+    // changed, and grab_a names A.
+    let shell = bash(&fx.checkout.join("tools").join("dev-shell.ps1"));
+    let build = bash(&fx.store.dir().join("runner").join("build"));
+    let line = |c: &Vec<String>| bash(Path::new(&c.join(" ")));
+    let ran: Vec<String> = fx.commands()[at_proposal..].iter().map(line).collect();
+    let pwsh = format!("pwsh -NoProfile -File {shell}");
+    let worktree = bash(&fx.worktree);
+    let configure = format!("{pwsh} cmake --preset dev -S {worktree} -B {build}");
+    let make = format!("{pwsh} cmake --build {build} --target all deploy");
+    let ctest = |label: &str, name: &str| {
+        format!(
+            "{pwsh} ctest --test-dir {build} -L ^{label}$ -R ^{name}$ --output-on-failure \
+             --no-tests=error"
+        )
+    };
+    assert_eq!(
+        ran,
+        [
+            configure.clone(),
+            make.clone(),
+            ctest("grabs", "grab_a"),
+            configure,
+            make,
+            ctest("qml", "tst_a"),
+            ctest("grabs", "grab_a"),
+        ]
+    );
+    // Every suite and grab ran offscreen in untrusted mode; each grab into a folder of its own.
+    let envs = fx.checks.envs.lock().unwrap()[at_proposal..].to_vec();
+    let ctests: Vec<CheckEnv> = envs
+        .iter()
+        .zip(&ran)
+        .filter(|(_, c)| c.contains(" ctest "))
+        .map(|(env, _)| env.clone())
+        .collect();
+    assert_eq!(ctests.len(), 3);
+    assert_offscreen_and_untrusted(&ctests);
+    let before = grab_dir(&ctests[0]).unwrap();
+    let after = grab_dir(&ctests[2]).unwrap();
+    assert_ne!(before, after);
+    assert_eq!(grab_dir(&ctests[1]), None, "a suite writes no pictures");
+    assert!(!before.starts_with(&fx.worktree) && !after.starts_with(&fx.worktree));
+
+    // The pictures, paired by name: run/before-<n>.png beside run/after-<n>.png.
+    let run = fx.run_dir(&id);
+    let pictures = fx.store.run_pictures(&id).unwrap();
+    assert_eq!(pictures.len(), 2, "{pictures:?}");
+    for (n, name) in [(1, "a-default.png"), (2, "a-hover.png")] {
+        let b = std::fs::read_to_string(run.join(format!("before-{n}.png"))).unwrap();
+        let a = std::fs::read_to_string(run.join(format!("after-{n}.png"))).unwrap();
+        assert!(b.starts_with(name) && a.starts_with(name), "{b} / {a}");
+        assert_ne!(a, b);
+    }
+    // checks.json: passed, the files and their grabs, the pictures, the suites.
+    let checks: Value =
+        serde_json::from_str(&std::fs::read_to_string(run.join("checks.json")).unwrap()).unwrap();
+    assert_eq!(checks["state"], "passed");
+    assert_eq!(checks["commit"], commit.as_str());
+    assert_eq!(checks["suites"], json!(["tst_a"]));
+    assert_eq!(
+        checks["files"],
+        json!([{"path": "apps/lil-ui-kit/qml/A.qml", "grabs": ["grab_a"]}])
+    );
+    assert_eq!(checks["pictures"][0]["n"], 1);
+    assert_eq!(checks["pictures"][0]["grab"], "grab_a");
+    assert_eq!(checks["pictures"][0]["name"], "a-default.png");
+    // The runner's build is the note's again, and the worktree is the proposed commit, clean.
+    assert!(fx.store.build_holds(&id));
+    assert_eq!(git(&fx.worktree, &["rev-parse", "HEAD"]), commit);
+    assert_eq!(
+        git(
+            &fx.worktree,
+            &[
+                "status",
+                "--porcelain",
+                "--ignored",
+                "--untracked-files=all"
+            ]
+        ),
+        ""
+    );
+    assert!(!fx.marker.exists());
+    // It lands as any approved note does.
+    approve(&fx, &id);
+    drop(runner);
+    land_note(&fx, &id, Some("plan-4e")).unwrap();
+}
+
+#[test] // spec: QA-096
+fn failed_checks_say_why_and_a_part_with_no_grab_gets_no_picture() {
+    use lil_notes::checks::ChecksState;
+    let mut fx = Fixture::new();
+    fx.checks.fail = vec!["^qml$".into()];
+    fx.checks.pngs = vec!["a-default.png"];
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    proposed(&fx, &mut runner, &id);
+    fx.store.request_checks(&id).unwrap();
+    assert_eq!(runner.check_next().unwrap().as_ref(), Some(&id));
+    assert_eq!(fx.state(&id).state, State::Proposed);
+    match fx.store.checks_state(&id) {
+        ChecksState::Failed(words) => assert_eq!(words, "the suite tst_a failed"),
+        other => panic!("{other:?}"),
+    }
+    // The pictures are still made, to judge by.
+    assert_eq!(fx.store.run_pictures(&id).unwrap().len(), 1);
+
+    // A change to B.qml, which no grab names: no pair, and the file is listed with no grab.
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("other_file").unwrap();
+    proposed(&fx, &mut runner, &id);
+    fx.store.request_checks(&id).unwrap();
+    assert_eq!(runner.check_next().unwrap().as_ref(), Some(&id));
+    assert_eq!(fx.store.checks_state(&id), ChecksState::Passed);
+    let checks: Value = serde_json::from_str(
+        &std::fs::read_to_string(fx.run_dir(&id).join("checks.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        checks["files"],
+        json!([{"path": "apps/lil-ui-kit/qml/B.qml", "grabs": []}])
+    );
+    assert_eq!(fx.store.run_pictures(&id).unwrap(), Vec::new());
+    // No grab, so no base build either: the note's build and its suite only.
+    assert!(
+        fx.commands()
+            .iter()
+            .all(|c| !c.contains(&"^grabs$".to_string())),
+        "{:?}",
+        fx.commands()
+    );
+}
+
+#[test] // spec: QA-096
+fn checks_run_only_on_a_proposed_small_note() {
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    // Queued: refused in words, and nothing is written.
+    let err = fx.store.request_checks(&id).unwrap_err();
+    let words = err.to_string();
+    assert!(
+        words.contains("queued") && words.contains("proposed"),
+        "{words}"
+    );
+    assert!(!fx.run_dir(&id).join("checks.json").exists());
+    // Approved: refused too; land runs the suites then.
+    let mut runner = fx.runner("small").unwrap();
+    proposed(&fx, &mut runner, &id);
+    approve(&fx, &id);
+    let words = fx.store.request_checks(&id).unwrap_err().to_string();
+    assert!(words.contains("approved"), "{words}");
+    assert!(!fx.run_dir(&id).join("checks.json").exists());
+    assert_eq!(runner.check_next().unwrap(), None);
+    assert!(
+        fx.commands()
+            .iter()
+            .all(|c| !c.contains(&"ctest".to_string()))
+    );
+}
+
+#[test] // spec: QA-096
+fn a_refusal_by_the_recheck_after_the_checks_escalates_and_runs_no_git() {
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let next = fx.note("Make the icon larger.");
+    // While the note's suite runs, hooks appear in the runner's hooks folder: each would leave a
+    // line behind if any git ran after the checks.
+    let hooks = fx.store.dir().join("runner").join("hooks");
+    let ran = fx._tmp.path().join("runner-hook-ran");
+    let sentinel = bash(&ran);
+    let planted = hooks.clone();
+    let checks = During::on("^qml$", move || {
+        for name in [
+            "reference-transaction",
+            "post-checkout",
+            "post-index-change",
+            "pre-commit",
+        ] {
+            let script = format!("#!/bin/sh\necho {name} >> \"{sentinel}\"\n");
+            std::fs::write(planted.join(name), script).unwrap();
+        }
+    });
+    let mut runner = fx
+        .runner_with(Options {
+            checks: Box::new(checks),
+            ..fx.options("small")
+        })
+        .unwrap();
+    let commit = proposed(&fx, &mut runner, &id);
+    let head = git(&fx.worktree, &["rev-parse", "HEAD"]);
+    fx.store.request_checks(&id).unwrap();
+    assert_eq!(runner.check_next().unwrap().as_ref(), Some(&id));
+    // Escalated by the worker, the checks failed with the reason, and no git ran: no hook, and
+    // the hooks folder is empty again.
+    let state = fx.state(&id);
+    assert_eq!(
+        (state.state, state.by.as_str()),
+        (State::Escalated, "worker")
+    );
+    let detail = state.detail.unwrap();
+    assert!(detail.contains("hooks folder"), "{detail}");
+    match fx.store.checks_state(&id) {
+        lil_notes::checks::ChecksState::Failed(words) => {
+            assert!(words.contains("hooks folder"), "{words}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        !ran.exists(),
+        "{}",
+        std::fs::read_to_string(&ran).unwrap_or_default()
+    );
+    assert!(std::fs::read_dir(&hooks).unwrap().next().is_none());
+    assert_eq!(
+        git(&fx.checkout, &["rev-parse", &format!("note/{id}")]),
+        commit
+    );
+    let _ = head;
+    // The next note runs as usual, and no hook runs then either.
+    run_one(&mut runner, &next);
+    assert_eq!(fx.state(&next).state, State::Proposed);
+    assert!(
+        !ran.exists(),
+        "{}",
+        std::fs::read_to_string(&ran).unwrap_or_default()
+    );
+    assert!(!fx.marker.exists());
+}
+
+#[test] // spec: QA-096
+fn checks_left_running_fail_at_the_next_start_and_hold_land_meanwhile() {
     let fx = Fixture::new();
     let id = fx.note("Make the label bold.");
     let mut runner = fx.runner("small").unwrap();
-    run_one(&mut runner, &id);
-    assert_eq!(fx.state(&id).state, State::Proposed);
-    assert_offscreen_and_untrusted(&suite_envs(&fx.checks));
+    proposed(&fx, &mut runner, &id);
+    drop(runner);
+    // A worker that stopped during the checks left them running.
+    std::fs::write(
+        fx.run_dir(&id).join("checks.json"),
+        r#"{"schema": 1, "state": "running"}"#,
+    )
+    .unwrap();
+    approve(&fx, &id);
+    // Land never shares the worktree with checks.
+    let err = land_note(&fx, &id, Some("plan-4e")).unwrap_err();
+    assert!(err.contains("checks") && err.contains(id.as_str()), "{err}");
+    // The next worker's start ends them, in words.
+    let _runner = fx.runner("small").unwrap();
+    match fx.store.checks_state(&id) {
+        lil_notes::checks::ChecksState::Failed(words) => {
+            assert!(words.contains("stopped"), "{words}")
+        }
+        other => panic!("{other:?}"),
+    }
+    drop(_runner);
+    land_note(&fx, &id, Some("plan-4e")).unwrap();
 }
 
 #[test] // spec: QA-096
@@ -3450,18 +3766,18 @@ fn lands_suites_run_offscreen_in_untrusted_mode() {
 }
 
 #[test] // spec: QA-095
-fn a_hook_put_in_the_runners_hooks_folder_during_the_workers_suites_never_runs() {
+fn a_hook_put_in_the_runners_hooks_folder_during_the_workers_build_never_runs() {
     let fx = Fixture::new();
     let id = fx.note("Make the label bold.");
     let next = fx.note("Make the icon larger.");
-    // While the suites run, hooks appear in the runner's hooks folder, the one its git is pinned
-    // to: each would leave a line behind if the commit after the suites, or any git after it,
+    // While the build runs, hooks appear in the runner's hooks folder, the one its git is pinned
+    // to: each would leave a line behind if the commit after the build, or any git after it,
     // ran it.
     let hooks = fx.store.dir().join("runner").join("hooks");
     let ran = fx._tmp.path().join("runner-hook-ran");
     let sentinel = bash(&ran);
     let planted = hooks.clone();
-    let checks = During::new(move || {
+    let checks = During::on("--build", move || {
         for name in [
             "pre-commit",
             "prepare-commit-msg",
@@ -3488,7 +3804,7 @@ fn a_hook_put_in_the_runners_hooks_folder_during_the_workers_suites_never_runs()
             .lock()
             .unwrap()
             .iter()
-            .any(|c| c.contains(&"ctest".to_string()))
+            .any(|c| c.contains(&"--build".to_string()))
     );
     // Refused before the commit, as land refuses before its git after the suites: no hook ran,
     // no commit was made, and the hooks folder is empty again.

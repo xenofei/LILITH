@@ -361,7 +361,7 @@ impl Store {
 
     /// Takes the note's lock, waiting up to [`LOCK_WAIT`] for another process to let go of it.
     /// Dropping the result lets go.
-    fn lock(&self, id: &NoteId) -> Result<LockedFile> {
+    pub(crate) fn lock(&self, id: &NoteId) -> Result<LockedFile> {
         let dir = self.note_dir(id);
         if !dir.is_dir() {
             return Err(NoteError::NotFound(id.clone()));
@@ -463,7 +463,7 @@ impl Store {
         Ok(())
     }
 
-    fn read_state(&self, id: &NoteId) -> Result<StateRecord> {
+    pub(crate) fn read_state(&self, id: &NoteId) -> Result<StateRecord> {
         let path = self.note_dir(id).join(STATE_JSON);
         let bytes = read(id, &path)?;
         serde_json::from_slice(&bytes).map_err(|e| NoteError::Json(path, e))
@@ -1411,13 +1411,15 @@ mod tests {
     fn who_makes_each_move_is_one_table() {
         use Size::{Big, Small};
         use State::*;
-        // Appendix K, "Who makes each move": the worker makes `queued → running` and every move
-        // out of `running` and `waiting_quota`; `lil note` its own `draft → queued`; the
+        // Appendix K, "Who makes each move": the worker makes `queued → running`, every move
+        // out of `running` and `waiting_quota`, and `proposed → escalated` when its re-check
+        // after "Run checks" refuses (P4e-R13); `lil note` its own `draft → queued`; the
         // orchestrator the big table's moves but `draft → queued`, `approved → landed`, and
         // `approved → escalated` or `rejected`.
         let worker = |size: Size, from: State, to: State| {
             size == Small
-                && matches!(from, Queued | Running | WaitingQuota)
+                && (matches!(from, Queued | Running | WaitingQuota)
+                    || (from, to) == (Proposed, Escalated))
                 && move_allowed(size, from, to)
         };
         let lil = |size: Size, from: State, to: State| (size, from, to) == (Big, Draft, Queued);
