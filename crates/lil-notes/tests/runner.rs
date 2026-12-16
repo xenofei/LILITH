@@ -1634,3 +1634,73 @@ fn a_second_land_waits_for_the_first() {
         Some(format!("landing {d}: the worker waits"))
     );
 }
+
+#[test] // spec: QA-095
+fn unsafe_path_names_escalate() {
+    // A `;` in a QML file name would split it into several CMake arguments; a space breaks
+    // another rename's new name. Both escalate before any check.
+    for (mode, path) in [
+        ("badname", "apps/lil-ui-kit/qml/a;CLASS_NAME;X;b.qml"),
+        ("rename", "apps/lil-ui-kit/qml/B b.qml"),
+    ] {
+        let fx = Fixture::new();
+        let id = fx.note("Make the label bold.");
+        let mut runner = fx.runner(mode).unwrap();
+        run_one(&mut runner, &id);
+        let state = fx.state(&id);
+        assert_eq!(state.state, State::Escalated, "{mode}");
+        let detail = state.detail.unwrap();
+        assert!(detail.contains(path), "{mode}: {detail}");
+        assert!(fx.commands().is_empty(), "{mode}");
+    }
+
+    use lil_notes::limits::{DiffStat, FileStat, check_small};
+    let one = |path: &str| DiffStat {
+        files: vec![FileStat {
+            path: path.into(),
+            added: Some(1),
+            deleted: Some(0),
+        }],
+    };
+    for bad in [
+        "apps/lil-ui-kit/qml/a;CLASS_NAME;X;b.qml",
+        "apps/lil-ui-kit/qml/A B.qml",
+        "-apps/lil-ui-kit/qml/A.qml",
+        "apps/lil-ui-kit/../qml/A.qml",
+        "apps/lil-ui-kit/qml/..",
+        "apps/lil-ui-kit/qml/ä.qml",
+        "apps/lil-ui-kit/qml/a$b.qml",
+    ] {
+        let err = check_small(&one(bad)).unwrap_err();
+        assert!(err.to_string().contains(bad), "{bad}: {err}");
+        assert!(err.to_string().contains("name"), "{bad}: {err}");
+    }
+    for good in [
+        "apps/lil-ui-kit/qml/A.qml",
+        "apps/lil-ui-kit/qml/a-b_c.2.js",
+        "apps/lil-ui-kit/tests/tst_a.qml",
+    ] {
+        assert_eq!(check_small(&one(good)), Ok(()), "{good}");
+    }
+    // A rename seen as git sees it with --no-renames: a fine old name, a bad new one.
+    let rename = DiffStat {
+        files: vec![
+            FileStat {
+                path: "apps/lil-ui-kit/qml/B b.qml".into(),
+                added: Some(1),
+                deleted: Some(0),
+            },
+            FileStat {
+                path: "apps/lil-ui-kit/qml/B.qml".into(),
+                added: Some(0),
+                deleted: Some(1),
+            },
+        ],
+    };
+    assert!(
+        check_small(&rename)
+            .unwrap_err()
+            .to_string()
+            .contains("B b.qml")
+    );
+}

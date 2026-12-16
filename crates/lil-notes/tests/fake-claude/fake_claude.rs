@@ -28,6 +28,8 @@
 //!   - `poison`: `hook`'s hidden hooks, an ignored `build/dev/CTestTestfile.cmake` and `.git`
 //!     pointed at `FAKE_GITDIR`, plus one line added to `A.qml`;
 //!   - `hiddenonly`: `hook`'s hidden hooks and nothing else;
+//!   - `badname`: a new QML file whose name holds `;` (`a;CLASS_NAME;X;b.qml`);
+//!   - `rename`: `B.qml` renamed to `B b.qml`;
 //!   - `nested`: a folder `apps/lil-ui-kit/qml/evil.qml` that is a repository of its own: its
 //!     `.git` file points at a gitdir of text files in it, borrowing the checkout's objects
 //!     (`FAKE_OBJECTS`) and checked out at `FAKE_COMMIT`, with an fsmonitor that appends to
@@ -149,6 +151,14 @@ fn main() {
             )
             .unwrap();
             done("changed", "Made the label bold.", &["tst_a"]);
+        }
+        "badname" => {
+            std::fs::write("apps/lil-ui-kit/qml/a;CLASS_NAME;X;b.qml", "Item {}\n").unwrap();
+            done("changed", "Added it.", &[]);
+        }
+        "rename" => {
+            std::fs::rename("apps/lil-ui-kit/qml/B.qml", "apps/lil-ui-kit/qml/B b.qml").unwrap();
+            done("changed", "Renamed it.", &[]);
         }
         "hiddenonly" => {
             hidden_hooks();

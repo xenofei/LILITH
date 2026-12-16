@@ -101,6 +101,9 @@ impl DiffStat {
 /// Why a run escalates: it would exceed a limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Escalate {
+    /// A changed path's name isn't [`is_safe_path`]: it could carry more than a file name into a
+    /// build step (a `;` splits a CMake list).
+    UnsafeName(String),
     /// It changes a protected path, `.github/` and `.claude/` among them.
     Protected(String),
     /// It changes a file other than a `.qml` or `.js` file under `apps/`, tests included.
@@ -117,6 +120,11 @@ pub enum Escalate {
 impl fmt::Display for Escalate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Escalate::UnsafeName(path) => write!(
+                f,
+                "the change touches {path}, a name a small run can't take: letters, digits, _, ., \
+                 / and - only, starting with a letter, digit or _, and no .. segment"
+            ),
             Escalate::Protected(path) => write!(
                 f,
                 "the change touches {path}, a protected path, so it goes to the orchestrator"
@@ -144,11 +152,15 @@ impl fmt::Display for Escalate {
 }
 
 /// Whether `diff` stays within the small-run limits (P4e-R7). A protected path escalates first,
-/// whatever the size; then any file outside the allowed paths; then any file whose lines git
-/// can't count, tests included; then the counts.
+/// whatever the size; then a path whose name isn't [`is_safe_path`] (with `--no-renames`, both
+/// sides of a rename are paths of the diff); then any file outside the allowed paths; then any
+/// file whose lines git can't count, tests included; then the counts.
 pub fn check_small(diff: &DiffStat) -> Result<(), Escalate> {
     if let Some(f) = diff.files.iter().find(|f| is_protected(&f.path)) {
         return Err(Escalate::Protected(f.path.clone()));
+    }
+    if let Some(f) = diff.files.iter().find(|f| !is_safe_path(&f.path)) {
+        return Err(Escalate::UnsafeName(f.path.clone()));
     }
     if let Some(f) = diff.files.iter().find(|f| !is_app_source(&f.path)) {
         return Err(Escalate::Outside(f.path.clone()));
@@ -169,6 +181,16 @@ pub fn check_small(diff: &DiffStat) -> Result<(), Escalate> {
         return Err(Escalate::TooManyLines(lines));
     }
     Ok(())
+}
+
+/// Whether the repo-relative `path` is a name a small run may change: it matches
+/// `^[A-Za-z0-9_][A-Za-z0-9_./-]*$` and has no `..` segment.
+pub fn is_safe_path(path: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut bytes = path.bytes();
+    bytes.next().is_some_and(plain)
+        && bytes.all(|b| plain(b) || b"./-".contains(&b))
+        && !path.split('/').any(|segment| segment == "..")
 }
 
 /// Whether the repo-relative `path` is under one of [`PROTECTED_PATHS`].
