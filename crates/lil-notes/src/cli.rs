@@ -15,7 +15,8 @@ use serde_json::Value;
 use crate::runner::{
     Git, Landing, REBASE_IN_PROGRESS, Runner, RunnerPaths, accept_checkout_git as accept_git_files,
     bash, begin_landing, check_for_land, check_git_files_for_land, end_landing, is_suite_name,
-    landing, now_utc, pinned_git_line, printed_pins,
+    landing, now_utc, pinned_git_line, printed_pins, proposed_commit_for_land,
+    record_worktree_head,
 };
 use crate::{NoteError, NoteId, Size, State, Store, move_allowed};
 
@@ -146,7 +147,14 @@ pub fn run(cmd: NotesCommand) -> i32 {
                 return 2;
             }
             if done {
-                return match land_done(&store, &id) {
+                let (checkout, worktree) = match checkout_and_worktree() {
+                    Ok(both) => both,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        return 2;
+                    }
+                };
+                return match land_done(&store, &id, &checkout, &worktree) {
                     Ok(()) => {
                         println!("landing {id} done: the worker goes on");
                         0
@@ -365,6 +373,8 @@ pub struct LandInput {
     pub size: Size,
     pub plan_branch: Option<String>,
     pub suites: Vec<String>,
+    /// The commit the run proposed (`commit.json`), which land rebases: never the branch.
+    pub commit: String,
 }
 
 /// Where `land`'s printed commands run: the checkout, the runner worktree and its git dir, the
@@ -432,8 +442,9 @@ pub fn land_commands(
             "{git} show-ref --verify --quiet refs/heads/notes || {git} branch notes origin/main"
         ));
     }
+    let commit = &note.commit;
     lines.push(format!(
-        "TZ=UTC {git} rebase --reset-author-date {onto} note/{id}"
+        "TZ=UTC {git} rebase --reset-author-date {onto} {commit}"
     ));
     if !note.suites.is_empty() {
         lines.push(format!("{shell} cmake --build {build} --target all deploy"));
@@ -444,10 +455,12 @@ pub fn land_commands(
              {build} -L '^qml$' -R '^{suite}$' --output-on-failure"
         ));
     }
+    // The rebased commit, by id: no branch name is read after the check.
+    lines.push(format!("landed=$({git} rev-parse --verify HEAD)"));
     lines.push(format!("cd {}", bash(&paths.checkout)));
     // In the checkout, the same pins, but its own hooks: they guard its pushes.
     let pins = printed_pins();
-    lines.push(format!("git {pins} fetch . note/{id}:{onto}"));
+    lines.push(format!("git {pins} fetch . \"$landed:{onto}\""));
     lines.push(format!("git {pins} push origin {onto}"));
     lines.push(format!("lil dev notes mark {id} landed"));
     lines.push(format!("lil dev notes land --done {id}"));
@@ -477,6 +490,7 @@ pub fn land_lines(
         size: record.size,
         plan_branch: note.build.plan_branch,
         suites,
+        commit: String::new(),
     };
     // A branch that isn't a plan branch is refused before anything else.
     if let Some(name) = onto
@@ -488,6 +502,10 @@ pub fn land_lines(
     }
     // The checkout's git files are checked as a run checks them, before the marker or a line.
     check_git_files_for_land(store, checkout, worktree)?;
+    let input = LandInput {
+        commit: proposed_commit_for_land(store, checkout, id)?,
+        ..input
+    };
     // The worker starts no note from here on, until `land --done`.
     let created = begin_landing(store, id, &now_utc())?;
     let printed = check_for_land(store, checkout, worktree)
@@ -519,9 +537,16 @@ pub fn land_lines(
     printed
 }
 
-/// Ends the landing of `id` (`land --done`): the worker goes on.
-pub fn land_done(store: &Store, id: &NoteId) -> Result<(), String> {
-    end_landing(store, id)
+/// Ends the landing of `id` (`land --done`): the worker goes on, and the runner worktree's
+/// `HEAD`, which the printed rebase moved, is the runner's copy of it from here on.
+pub fn land_done(
+    store: &Store,
+    id: &NoteId,
+    checkout: &Path,
+    worktree: &Path,
+) -> Result<(), String> {
+    end_landing(store, id)?;
+    record_worktree_head(store, checkout, worktree)
 }
 
 /// What `list` shows while a note is being landed: `landing <id>: the worker waits`, and how

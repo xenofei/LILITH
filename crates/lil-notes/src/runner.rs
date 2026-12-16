@@ -85,7 +85,7 @@ const RUNNER_NAMES: [&str; 6] = [
 const GIT_COPIES: &str = "checkout-git";
 
 /// The files of a note the runner records at a run's start, for every note but the running one.
-const NOTE_FILES: [&str; 2] = ["state.json", "note.json"];
+const NOTE_FILES: [&str; 3] = ["state.json", "note.json", "commit.json"];
 
 /// The temporary names the runner's atomic writes use in its own folder ([`write_new`]): known
 /// names, and the runner removes any left over when it starts.
@@ -467,7 +467,9 @@ impl Runner {
         // checkout's files: none may differ from HEAD's.
         let git_changed = self.checkout_git_changed()?;
         let (files, diff) = if git_changed.is_empty() {
-            (self.checkout_changed()?, String::new())
+            let mut files = self.checkout_changed()?;
+            files.extend(commondir_wrong(&self.git, &self.checkout, &self.worktree)?);
+            (files, String::new())
         } else {
             (
                 git_changed.iter().map(GitFileChange::name).collect(),
@@ -553,6 +555,9 @@ impl Runner {
             .ok_or_else(|| NoteError::NoSource(id.clone()))?;
         report.commit = Some(commit.clone());
         self.reset_worktree(&commit, &report.branch)?;
+        // The reset is the runner's own change to the worktree's HEAD: the checkout's git
+        // files, unchanged since the check before the run, are the copies from here on.
+        self.record_copies_now()?;
         let pictures = self.copy_pictures(id, &note, record.masked)?;
         let replies = self.store.replies(id)?;
         let prompt = note_md(&note, &replies, &pictures);
@@ -586,8 +591,6 @@ impl Runner {
             }
             return Ok((State::Escalated, Some(why)));
         }
-        // A clean run: the checkout's git files, unchanged by it, are the ones later runs need.
-        record_git_copies(&RunnerPaths::of(self.store.dir()), &before.git)?;
         if !self.gitfile_intact() {
             // No git runs in the worktree until the next reset writes .git again.
             self.trusted = None;
@@ -733,6 +736,9 @@ impl Runner {
             &["commit", "-q", "-m", &message],
             &[("TZ".into(), "UTC".into())],
         )?;
+        // land takes only this commit.
+        let proposed = self.wt(&["rev-parse", "--verify", "HEAD"])?;
+        self.store.set_commit(id, proposed.trim())?;
         self.wt(&["clean", "-q", "-ffdx"])?;
         Ok((State::Proposed, Some(model.summary)))
     }
@@ -783,6 +789,16 @@ impl Runner {
     /// and the runner worktree's `config.worktree` once its git dir exists.
     fn checkout_git_files(&self) -> Result<Vec<(&'static str, PathBuf)>> {
         git_files_of(&self.git, &self.checkout, &self.worktree)
+    }
+
+    /// Records the checkout's git files as they are now as the runner's copies.
+    fn record_copies_now(&self) -> Result<()> {
+        let files = self.checkout_git_files()?;
+        let now: Vec<_> = files
+            .iter()
+            .map(|(name, path)| (*name, path.clone(), std::fs::read(path).ok()))
+            .collect();
+        record_git_copies(&RunnerPaths::of(self.store.dir()), &now)
     }
 
     /// The checkout's git files that differ from the runner's copies of the last clean run, a
@@ -1342,8 +1358,112 @@ fn git_files_of(
     ];
     if let Some(dir) = registered_git_dir(git, checkout, worktree)? {
         files.push(("config.worktree", dir.join("config.worktree")));
+        files.push(("worktree-commondir", dir.join("commondir")));
+        files.push(("worktree-gitdir", dir.join("gitdir")));
+        files.push(("worktree-HEAD", dir.join("HEAD")));
     }
     Ok(files)
+}
+
+/// The runner worktree's `commondir` file when it doesn't resolve to the checkout's own common
+/// git dir: every git in the worktree reads its config, attributes, refs and objects there.
+/// `None` when it does, or while the worktree hasn't been made.
+fn commondir_wrong(git: &Git, checkout: &Path, worktree: &Path) -> Result<Option<String>> {
+    let Some(dir) = registered_git_dir(git, checkout, worktree)? else {
+        return Ok(None);
+    };
+    let common = git.run(
+        checkout,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let file = dir.join("commondir");
+    let resolved = std::fs::read_to_string(&file).ok().and_then(|text| {
+        let named = Path::new(text.trim());
+        let path = if named.is_absolute() {
+            named.to_path_buf()
+        } else {
+            dir.join(named)
+        };
+        path.canonicalize().ok()
+    });
+    let own = Path::new(common.trim()).canonicalize().ok();
+    let right = resolved.is_some() && resolved == own;
+    Ok((!right).then(|| {
+        format!(
+            "{} (it must lead to the checkout's own git dir)",
+            file.display()
+        )
+    }))
+}
+
+/// `land`'s check of the note's branch: `note/<id>` must still point at the commit the runner
+/// recorded when the note became `proposed`. That commit.
+pub(crate) fn proposed_commit_for_land(
+    store: &Store,
+    checkout: &Path,
+    id: &NoteId,
+) -> std::result::Result<String, String> {
+    let recorded = store
+        .commit(id)
+        .filter(|c| c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            format!("note {id} has no commit recorded by the runner, so there is nothing to land")
+        })?;
+    let paths = RunnerPaths::of(store.dir());
+    let git = Git::new(pinned_env(
+        &paths.hooks,
+        &paths.global,
+        NEUTRAL_NAME,
+        NEUTRAL_EMAIL,
+    ));
+    let now = git
+        .run(
+            checkout,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/note/{id}^{{commit}}"),
+            ],
+        )
+        .map(|c| c.trim().to_string())
+        .unwrap_or_default();
+    if now != recorded {
+        return Err(format!(
+            "note/{id} points at {}, not at {recorded}, the commit the run proposed; land takes \
+             only that commit",
+            if now.is_empty() { "nothing" } else { &now }
+        ));
+    }
+    Ok(recorded)
+}
+
+/// After `land --done`: the printed rebase moved the runner worktree's `HEAD`, so its copy
+/// becomes `HEAD` as it is. The other copies stay.
+pub(crate) fn record_worktree_head(
+    store: &Store,
+    checkout: &Path,
+    worktree: &Path,
+) -> std::result::Result<(), String> {
+    let paths = RunnerPaths::of(store.dir());
+    if read_copies(&paths).is_none() {
+        return Ok(());
+    }
+    let git = Git::new(pinned_env(
+        &paths.hooks,
+        &paths.global,
+        NEUTRAL_NAME,
+        NEUTRAL_EMAIL,
+    ));
+    let files = git_files_of(&git, checkout, worktree).map_err(|e| e.to_string())?;
+    let copy = paths.hooks.with_file_name(GIT_COPIES).join("worktree-HEAD");
+    match files.iter().find(|(name, _)| *name == "worktree-HEAD") {
+        Some((_, path)) => match std::fs::read(path) {
+            Ok(bytes) => write_file(&copy, &bytes).map_err(|e| e.to_string()),
+            Err(_) => std::fs::remove_file(&copy).or(Ok(())),
+        },
+        None => Ok(()),
+    }
 }
 
 /// A checkout git file that differs from the runner's copy of the last clean run.
@@ -1401,7 +1521,17 @@ pub fn check_git_files_for_land(
         NEUTRAL_EMAIL,
     ));
     let files = git_files_of(&git, checkout, worktree).map_err(|e| e.to_string())?;
-    match git_files_changed(&paths, &files) {
+    let changed = git_files_changed(&paths, &files);
+    if changed.as_ref().is_some_and(Vec::is_empty)
+        && let Some(wrong) = commondir_wrong(&git, checkout, worktree).map_err(|e| e.to_string())?
+    {
+        return Err(NoteError::CheckoutChanged {
+            files: vec![wrong],
+            diff: String::new(),
+        }
+        .to_string());
+    }
+    match changed {
         None => Err(
             "the runner has no copies of the checkout's git files to check them against; \
              `lil dev notes accept-checkout-git` records them"

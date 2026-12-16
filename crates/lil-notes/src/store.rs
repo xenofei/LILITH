@@ -26,6 +26,8 @@ const NOTE_JSON: &str = "note.json";
 const STATE_JSON: &str = "state.json";
 const REPLIES: &str = "replies.jsonl";
 const LOCK: &str = "note.lock";
+/// The commit the runner proposed for a small note (`note/<id>`'s, when it became `proposed`).
+const COMMIT_JSON: &str = "commit.json";
 
 /// How long a save, send, reply or move waits for another process to let go of the note.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -364,6 +366,22 @@ impl Store {
             Err(NoteError::NotFound(_)) => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// Records `commit` as the one the runner proposed for the note, under the note's lock.
+    pub(crate) fn set_commit(&self, id: &NoteId, commit: &str) -> Result<()> {
+        let _held = self.lock(id)?;
+        write_json(
+            &self.note_dir(id).join(COMMIT_JSON),
+            &serde_json::json!({ "commit": commit }),
+        )
+    }
+
+    /// The commit the runner proposed for the note (`commit.json`), when it has one.
+    pub fn commit(&self, id: &NoteId) -> Option<String> {
+        let bytes = std::fs::read(self.note_dir(id).join(COMMIT_JSON)).ok()?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        value["commit"].as_str().map(str::to_string)
     }
 
     /// Puts the note's file `name` (`state.json` or `note.json`) back to `bytes`, under the

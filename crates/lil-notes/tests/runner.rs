@@ -821,14 +821,11 @@ fn cli_lists_work_list_mark_land() {
     }
     for good in ["plan-4e", "plan-4e-extra", "plan-0"] {
         let all = land_onto(Some(good), None).unwrap().join("\n");
-        assert!(
-            all.contains(&format!("note/dn_0123456789ab:{good}")),
-            "{all}"
-        );
+        assert!(all.contains(&format!("\"$landed:{good}\"")), "{all}");
     }
     // With neither, the fixed default `notes`.
     let all = land_onto(None, None).unwrap().join("\n");
-    assert!(all.contains("note/dn_0123456789ab:notes"), "{all}");
+    assert!(all.contains("\"$landed:notes\""), "{all}");
 
     let printed =
         lil_notes::cli::land_commands(&fx_note_for_land(), None, &fx_land_paths()).unwrap();
@@ -837,9 +834,7 @@ fn cli_lists_work_list_mark_land() {
     assert!(all.contains("--reset-author-date"), "{all}");
     assert!(all.contains("-L '^qml$' -R '^tst_a$'"), "{all}");
     assert!(
-        all.contains(&format!(
-            "git {CHECKOUT_PINS} fetch . note/dn_0123456789ab:plan-4e"
-        )),
+        all.contains(&format!("git {CHECKOUT_PINS} fetch . \"$landed:plan-4e\"")),
         "{all}"
     );
 }
@@ -868,6 +863,7 @@ fn fx_note_for_land() -> lil_notes::cli::LandInput {
         size: Size::Small,
         plan_branch: Some("plan-4e".into()),
         suites: vec!["tst_a".into()],
+        commit: "0123456789abcdef0123456789abcdef01234567".into(),
     }
 }
 
@@ -1329,7 +1325,8 @@ fn land_prints_pinned_commands_for_a_clean_worktree() {
     );
     assert!(
         all.contains(&format!(
-            "TZ=UTC {pinned} rebase --reset-author-date plan-4e note/{b}"
+            "TZ=UTC {pinned} rebase --reset-author-date plan-4e {}",
+            fx.store.commit(&b).unwrap()
         )),
         "{all}"
     );
@@ -1367,7 +1364,7 @@ fn land_prints_pinned_commands_for_a_clean_worktree() {
     assert!(!all.contains("build/dev"), "{all}");
     assert!(!all.contains("--preset qml"), "{all}");
     assert!(
-        all.contains(&format!("git {CHECKOUT_PINS} fetch . note/{b}:plan-4e")),
+        all.contains(&format!("git {CHECKOUT_PINS} fetch . \"$landed:plan-4e\"")),
         "{all}"
     );
 }
@@ -1632,7 +1629,7 @@ fn landing_pauses_the_worker_until_done() {
         format!("note/{b}")
     );
     // `--done` lets it go on.
-    land_done(&fx.store, &b).unwrap();
+    land_done(&fx.store, &b, &fx.checkout, &fx.worktree).unwrap();
     assert_eq!(landing_line(&fx.store), None);
     run_one(&mut runner, &c);
     assert_eq!(fx.state(&c).state, State::Proposed);
@@ -1685,13 +1682,13 @@ fn a_second_land_waits_for_the_first() {
     land(&b).unwrap();
     let err = land(&d).unwrap_err();
     assert!(err.contains(b.as_str()), "{err}");
-    assert!(land_done(&fx.store, &d).is_err());
+    assert!(land_done(&fx.store, &d, &fx.checkout, &fx.worktree).is_err());
     assert!(
         landing_line(&fx.store)
             .unwrap()
             .starts_with(&format!("landing {b}: the worker waits"))
     );
-    land_done(&fx.store, &b).unwrap();
+    land_done(&fx.store, &b, &fx.checkout, &fx.worktree).unwrap();
     land(&d).unwrap();
     assert!(
         landing_line(&fx.store)
@@ -1918,7 +1915,7 @@ fn a_corrupt_or_old_marker_still_holds_the_worker() {
     let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
     assert!(err.contains("unreadable"), "{err}");
     assert!(marker.exists());
-    land_done(&fx.store, &b).unwrap();
+    land_done(&fx.store, &b, &fx.checkout, &fx.worktree).unwrap();
     assert_eq!(landing_line(&fx.store), None);
 
     // An old marker: list shows its age, and it never expires.
@@ -2161,7 +2158,7 @@ fn the_git_file_hold_shows_a_masked_diff_and_only_accept_releases_it() {
     lil_notes::runner::begin_landing(&fx.store, &b, "2026-12-14T00:00:00Z").unwrap();
     let err = accept_checkout_git(&fx.store, &fx.checkout, &fx.worktree).unwrap_err();
     assert!(err.contains("landed"), "{err}");
-    land_done(&fx.store, &b).unwrap();
+    land_done(&fx.store, &b, &fx.checkout, &fx.worktree).unwrap();
     fx.store
         .set_state(&d, State::Running, "worker", None)
         .unwrap();
@@ -2184,4 +2181,70 @@ fn the_git_file_hold_shows_a_masked_diff_and_only_accept_releases_it() {
     );
     run_one(&mut runner, &c);
     assert_eq!(fx.state(&c).state, State::Proposed);
+}
+
+#[test] // spec: QA-095
+fn land_takes_the_proposed_commit_and_the_worktree_commondir_must_be_the_checkouts() {
+    // R5-M1: the note's commit is recorded when it becomes proposed; land takes only it, and a
+    // worktree `commondir` pointing anywhere else holds runs and land, even once accepted.
+    use lil_notes::cli::{accept_checkout_git, land_done, land_lines, landing_line};
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let c = fx.note("Make the icon larger.");
+    let d = fx.note("Make the frame thinner.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    let tip = git(&fx.checkout, &["rev-parse", &format!("note/{b}")]);
+    assert_eq!(fx.store.commit(&b).as_deref(), Some(tip.as_str()));
+    approve(&fx, &b);
+    let lines = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap();
+    let all = lines.join("\n");
+    assert!(
+        all.contains(&format!("rebase --reset-author-date plan-4e {tip}")),
+        "{all}"
+    );
+    assert!(all.contains("landed=$(GIT_DIR="), "{all}");
+    for line in lines.iter().filter(|l| l.contains("git ")) {
+        assert!(!line.contains("note/"), "{line}");
+    }
+    // The printed rebase leaves the worktree's HEAD detached: land --done takes it.
+    std::fs::write(worktree_git_dir(&fx).join("HEAD"), format!("{tip}\n")).unwrap();
+    land_done(&fx.store, &b, &fx.checkout, &fx.worktree).unwrap();
+    run_one(&mut runner, &c);
+    assert_eq!(fx.state(&c).state, State::Proposed);
+
+    // note/<id> moved to another commit: land refuses before the marker.
+    let branch = format!("refs/heads/note/{b}");
+    git(&fx.checkout, &["update-ref", &branch, &fx.commit]);
+    let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
+    assert!(
+        err.contains(&format!("note/{b}")) && err.contains(&tip),
+        "{err}"
+    );
+    assert_eq!(landing_line(&fx.store), None);
+    git(&fx.checkout, &["update-ref", &branch, &tip]);
+
+    // The worktree's commondir points elsewhere: refused, and still refused once accepted.
+    let commondir = worktree_git_dir(&fx).join("commondir");
+    let elsewhere = fx.fake.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(&commondir, format!("{}\n", bash(&elsewhere))).unwrap();
+    let err = runner.run_next().unwrap_err().to_string();
+    assert!(
+        err.starts_with("notes.checkout_changed") && err.contains("commondir"),
+        "{err}"
+    );
+    accept_checkout_git(&fx.store, &fx.checkout, &fx.worktree).unwrap();
+    let err = runner.run_next().unwrap_err().to_string();
+    assert!(
+        err.starts_with("notes.checkout_changed") && err.contains("commondir"),
+        "{err}"
+    );
+    let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
+    assert!(err.contains("commondir"), "{err}");
+    assert_eq!(fx.state(&d).state, State::Queued);
+    std::fs::write(&commondir, "../..\n").unwrap();
+    accept_checkout_git(&fx.store, &fx.checkout, &fx.worktree).unwrap();
+    run_one(&mut runner, &d);
+    assert_eq!(fx.state(&d).state, State::Proposed);
 }
