@@ -155,7 +155,7 @@ Appendix K holds the "Names that are contracts" above, the `note.json` v1 field 
    - Check each of these: plain items, `Loader` content, `Repeater` and `ListView` delegates, `Component.createObject`, KDDockWidgets' frame items, and items made in C++.
    - Which field names are used, and which header holds them?
    - What does `qmlContext(obj)->baseUrl()` give for each of these?
-2. Can `QQuickWindow::grabWindow()` take a picture of a floating KDDW window and of the confirmation window? How long does it take for a window at 2560 by 1440 logical pixels at a scale of 1.5? The 1 s budget is QA-093's.
+2. Can `QQuickWindow::grabWindow()` take a picture of a floating KDDW window and of the confirmation window? How long does it take for a window at 2400 by 1350 logical pixels at a scale of 1.5 (a test size)? The 1 s budget is QA-093's.
 3. For the installed `claude` CLI:
    - Its version.
    - The exact flags for a non-interactive run: print mode, a JSON or stream-JSON result, a fixed allowed-tools list, a deny list, a permission mode that never prompts, and a structured final report.
@@ -166,7 +166,7 @@ Appendix K holds the "Names that are contracts" above, the `note.json` v1 field 
 - [ ] **Step 1:** Build the probe, outside the committed tree. It runs offscreen. Real windows only under the hands-off pop-up, and only if offscreen can't answer question 2.
 - [ ] **Step 2:** Write the spike document with numbers and the pinned argument list. Commit `docs: spike 14 — QML source lines, window grabs and headless Claude Code (plan 4e)`.
 
-**Gate:** if question 1's answer is "no line for plain items", stop and report. P4e-R3 then falls back to file-only, and the controller re-rules before Task 5.
+**Gate:** if question 1's answer is "no line for plain items", stop and report. P4e-R3 then falls back to file-only, and the orchestrator re-rules before Task 5.
 
 ### Task 3: `lil-notes` — the note model and store
 
@@ -313,7 +313,7 @@ Appendix K holds the "Names that are contracts" above, the `note.json` v1 field 
   - `masked_resend_blacks_only_picture_rects`
   - `no_local_path_in_note_md`
 - QML (`tst_notes_capture.qml` with `FakeCore`): `capture_saves_a_draft_with_crops_and_context`.
-- Timing: `capture_of_a_large_window_is_under_one_second`, offscreen, at 2560 by 1440 logical pixels and a scale of 1.5. Skip with a reason if the machine is under load, as in plan 4c's timing tests.
+- Timing: `capture_of_a_large_window_is_under_one_second`, offscreen, at 2400 by 1350 logical pixels and a scale of 1.5 (a test size). Skip with a reason if the machine is under load, as in plan 4c's timing tests.
 
 - [ ] Steps as in Task 3. Commit `feat: a note captures picks, windows and context (plan 4e)`.
 
@@ -459,6 +459,6 @@ The confirmation window is checked too.
   2. task review;
   3. fix rounds;
   4. independent audit;
-  5. the controller's covering run;
+  5. the orchestrator's covering run;
   6. landing on `plan-4e`.
 - The protected changes (`dev/mod.rs`, `spec_report.rs`, `/Cargo.toml`) are named in the pull request body.

@@ -2937,7 +2937,7 @@ Point and note is developer tooling for the suite itself: in any LILITH app wind
   - no click, key or wheel turn reaches the app; pointing is done once, in the shim, for every window (P4e-R2), and costs nothing while it is off.
 - **QA-092** [M1] **The note** (owner decision, 2026-12-13). The note box opens beside the first pointed part, and:
   - a note's kind is `change`, `broken` or `idea`;
-  - it suggests a size, `small` for one or two pointed parts of kind `change` and `big` otherwise, with the reason in words, and one click flips it;
+  - it suggests a size, `small` for one or two pointed parts on a note of kind `change` and `big` otherwise, with the reason in words, and one click flips it;
   - "Save for later" keeps the note as a draft you can still edit, and "Send" sends it;
   - a sent note is locked: its `note.json` is never written again, and "Reply" adds replies beside it;
   - a note made in the current panel layout shows a note marker on its pointed part, coloured by the note's state.
@@ -2945,7 +2945,7 @@ Point and note is developer tooling for the suite itself: in any LILITH app wind
   - each pointed part names the QML file, line and column it is declared at, as a repo-relative path wherever its module maps to one (P4e-R4), beside its label path, rectangle, visible and selected text and crop;
   - its pictures (each pointed part's crop and each window that holds one) are sent as they are, never blurred or masked, adult work included (owner decision, 2026-12-13);
   - only a note whose run ended `refused` offers "Resend with pictures masked", which sends that one note again with the workspace pictures blacked out;
-  - capturing takes under 1 s, and a failed capture keeps the text: the note is saved with `capture_failed: true` and can still be sent.
+  - capturing takes under 1 s (measured offscreen on a test window of 2400 by 1350 logical pixels at a scale of 1.5), and a failed capture keeps the text: the note is saved with `capture_failed: true` and can still be sent.
 - **QA-094** [M1] (invariant) **Where notes are kept** (P4e-R5). Each note is a folder `<local dir>\dev-notes\<id>\` whose id is `dn_` and 12 lowercase hex characters, never a region note's `n_`, and nothing of a note is ever written to a tracked path of the repository, a commit or a pull request.
 - **QA-095** [M1] (invariant) **Small runs.** A sent small note runs Claude Code at once, one note at a time:
   - in one runner worktree, `<checkout parent>\lilith-notes-runner\`, reset for each note with `git checkout -B note/<id> <base>` and kept between notes with its own `build/dev` (P4e-R6);
