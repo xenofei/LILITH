@@ -1,8 +1,8 @@
 // grab_notes: Point and note's note box, panel and note markers offscreen, in the shell at the
 // 1280 x 800 offscreen screen, saved as <grab dir>/notes-<state>.png (LIL_GRAB_DIR, else CMake's
 // build/<preset>/grabs) for the owner's look: the note box beside a pointed part; the Point and
-// note panel on a proposed note (its before and after and actions), a running one (its progress),
-// a refused one (its reason and the masked resend) and "Try this build"'s question; and the note
+// note panel on a proposed note (its before and after, its actions and "Try this build"'s line), a
+// running one (its progress) and a refused one (its reason and the masked resend); and the note
 // markers on the shell, one hovered. The notes live in a folder of the test's own; the run's
 // files are written as the runner writes them. Each grab must have the window's size and not be
 // one flat colour.
@@ -191,11 +191,8 @@ TestCase {
         tryVerify(() => panel.beforeAfter.pairs.count === 1 && panel.beforeAfter.pairs.itemAt(0).afterImageItem
                         && panel.beforeAfter.pairs.itemAt(0).afterImageItem.status === Image.Ready, 3000)
         verify(panel.tryButton.visible, "the runner's build is this note's")
+        verify(findChild(panel, "tryWords").visible)
         save(shell, "panel-proposed")
-        panel.tryButton.clicked()
-        verify(panel.tryCard.visible)
-        save(shell, "panel-try")
-        panel.confirmingTry = false
         panel = showNote(shell, running)
         tryVerify(() => panel.progressLines.length === 4, 3000)
         save(shell, "panel-running")

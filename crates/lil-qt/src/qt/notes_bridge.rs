@@ -34,13 +34,14 @@
 //!   `runReport(id)` and `runDiff(id)` (`run/report.json` and `run/diff.patch`, substituted as a
 //!   capture is, ARCH-121; empty without one); `progress(id, last)` (the last lines of
 //!   `run/log.jsonl` in words, substituted, as a JSON array).
-//! - **`tryBuild(id)`**: "Try this build" (P4e-R10): records the runner's image app
-//!   (`lil_notes::RunnerPaths::exe` of the store's folder, `lil_notes::runner_exe`'s), on this
-//!   app's channel, to start on the app's exit path once the single instance has ended, and
+//! - **`tryBuild(id)`**: "Try this build" (P4e-R10): starts the runner's image app
+//!   (`lil_notes::RunnerPaths::exe` of the store's folder, `lil_notes::runner_exe`'s) beside this
+//!   app, on the note's own test channel with an empty test root ([`crate::notes_try`]), and
 //!   true; false with `error` set when the runner's build isn't the note's (checked again at the
-//!   call, `Store::build_holds`) or isn't there. `buildHolds(id)` says whether it is, for the
-//!   button. The caller quits the app right
-//!   after: QML asks the owner first. `triedExe()` is what is recorded (empty: nothing).
+//!   call, `Store::build_holds`), isn't there, or didn't start. Nothing of this app or its core
+//!   is stopped. `buildHolds(id)` says whether the build is the note's, for the button;
+//!   `lastTried()` is the last start asked for, as `{exe, channel, root, args}` JSON (empty for
+//!   none), and a test runner that called `lil_qt::record_tried_starts` only records starts.
 //! - **`appMayMove(size, from, to)`**: lil-notes' `app_may_move`, the owner's moves the panel's
 //!   buttons mirror (`qml/notes/NoteStates.js`); a test holds the mirror to it.
 //! - **The list model** (the notes of the store, oldest first): roles `noteId`, `app`, `kind`,
@@ -161,9 +162,9 @@ pub mod qobject {
         /// (`Store::build_holds`).
         #[qinvokable]
         fn build_holds(self: &NotesBridge, id: &QString) -> bool;
-        /// The build "Try this build" recorded; empty for none.
+        /// The last start "Try this build" asked for, as JSON; empty for none.
         #[qinvokable]
-        fn tried_exe(self: &NotesBridge) -> QString;
+        fn last_tried(self: &NotesBridge) -> QString;
         /// Whether the app may move a note of `size` from `from` to `to` (lil-notes'
         /// `app_may_move`): the table QML's buttons mirror, for a test to hold them to.
         #[qinvokable]
@@ -747,8 +748,13 @@ impl qobject::NotesBridge {
             ));
         }
         let exe = RunnerPaths::of(store.dir()).exe();
-        let recorded = crate::notes_try::TRIED.record(&exe, &channel());
-        self.set_failure(recorded.err())
+        let tried = crate::notes_try::TRIES.try_build(
+            &exe,
+            &id,
+            &std::env::temp_dir(),
+            &crate::notes_try::start,
+        );
+        self.set_failure(tried.err())
     }
 
     pub fn build_holds(&self, id: &QString) -> bool {
@@ -765,11 +771,26 @@ impl qobject::NotesBridge {
         }
     }
 
-    pub fn tried_exe(&self) -> QString {
-        crate::notes_try::TRIED
-            .recorded()
-            .map(|r| QString::from(r.exe.to_string_lossy().as_ref()))
-            .unwrap_or_default()
+    pub fn last_tried(&self) -> QString {
+        let Some(req) = crate::notes_try::last_request() else {
+            return QString::default();
+        };
+        let var = |name: &str| {
+            req.extra_env
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        QString::from(
+            json!({
+                "exe": req.exe.to_string_lossy(),
+                "channel": var(lil_platform::process_env::ENV_CHANNEL),
+                "root": var(lil_platform::process_env::ENV_TEST_ROOT),
+                "args": req.args.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+            })
+            .to_string()
+            .as_str(),
+        )
     }
 
     pub fn refresh(mut self: Pin<&mut Self>) {

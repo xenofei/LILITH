@@ -339,12 +339,13 @@ TestCase {
         t.notes.refresh()
     }
 
-    function test_try_this_build_asks_to_close_first() { // spec: QA-096
+    // P4e-R10 (the owner's choice, 2026-12-15): "Try this build" opens the runner's build of this
+    // note beside the app, on the note's own test channel with an empty test root; nothing of
+    // this app or its core is stopped. The runner records starts here and makes none.
+    function test_try_this_build_opens_beside_the_app() { // spec: QA-096
         const t = make()
         const host = createTemporaryObject(panelHost, tc, {core: t.core, notes: t.notes})
         waitForRendering(host.contentItem)
-        let quits = 0
-        host.panel.quitHandler = function() { ++quits }
         const id = sentNote(t, host, host.target, "Make it say Keep")
         putState(t, id, "proposed")
         select(host.panel, id)
@@ -359,41 +360,41 @@ TestCase {
         runnerBuilt(t, id)
         tryVerify(() => host.panel.tryButton.visible, 3000, "the runner's build is this note's")
         verify(!notHeld.visible)
+        compare(host.panel.tryButton.text, "Try this build")
+        const words = findChild(host.panel, "tryWords")
+        verify(words.visible)
+        compare(words.text, "Try this build opens it beside this app, on an empty test workspace.")
         waitForRendering(host.panel)
 
-        mouseClick(host.panel.tryButton)
-        waitForRendering(host.panel)
-        verify(host.panel.tryCard.visible, "the panel asks first")
-        compare(host.panel.closeAndTryButton.text, "Close and try this build")
-        const words = findChild(host.panel.tryCard, "tryWords").text
-        verify(words.indexOf("once LILITH has closed") >= 0, words)
-        compare(t.notes.triedExe(), "", "nothing is asked for while the app stays open")
-        compare(quits, 0)
-        mouseClick(host.panel.cancelTryButton)
-        verify(!host.panel.tryCard.visible)
-        compare(t.notes.triedExe(), "")
-
-        // The build changed between the button and the click: refused, and the app stays.
-        mouseClick(host.panel.tryButton)
-        waitForRendering(host.panel)
+        // The build changed between the button and the click: refused, nothing starts.
+        const before = t.notes.lastTried()
         verify(TestFiles.write(t.dir + "/runner/build.json",
                                JSON.stringify({note: "dn_00000000000f", commit: "a1b2c3", built: 1800000001})))
-        mouseClick(host.panel.closeAndTryButton)
-        compare(quits, 0)
-        compare(t.notes.triedExe(), "")
+        mouseClick(host.panel.tryButton)
+        compare(t.notes.lastTried(), before, "nothing starts")
         verify(host.panel.message.indexOf("changed") >= 0, host.panel.message)
 
-        // Held again: recorded from the runner's own folder, then the app quits.
+        // Held again: the start, on the note's test channel and an empty root, never this
+        // app's own channel; nothing on its command line.
         runnerBuilt(t, id)
         tryVerify(() => host.panel.tryButton.visible, 3000)
         waitForRendering(host.panel)
+        const calls = t.core.calls.length
         mouseClick(host.panel.tryButton)
-        waitForRendering(host.panel)
-        mouseClick(host.panel.closeAndTryButton)
-        compare(t.notes.triedExe().replace(/\\/g, "/"),
-                (t.dir + "/runner/build/deploy/lil-image.exe").replace(/\\/g, "/"),
-                "recorded, to start once the app has closed")
-        compare(quits, 1, "then the app quits")
+        compare(host.panel.message, "", t.notes.error)
+        const tried = JSON.parse(t.notes.lastTried())
+        compare(tried.exe.replace(/\\/g, "/"), (t.dir + "/runner/build/deploy/lil-image.exe").replace(/\\/g, "/"))
+        compare(tried.channel, "test-try-" + id.substring(3))
+        verify(tried.channel !== "dev" && tried.channel !== "stable")
+        compare(tried.args, [])
+        verify(/[\\/]lil-try-[0-9a-f]{12}$/.test(tried.root), tried.root)
+        compare(TestFiles.list(tried.root + "/local").length, 0, "the root is empty at the start")
+        compare(TestFiles.list(tried.root + "/roaming").length, 0)
+        compare(TestFiles.list(tried.root + "/profile").length, 0)
+        // This app's core is asked nothing: no drain, no stop.
+        compare(t.core.calls.length, calls, JSON.stringify(t.core.calls.slice(calls)))
+        verify(host.panel.visible, "the panel and the app stay")
+        verify(TestFiles.removeTriedRoot(tried.root), tried.root)
     }
 
     // Point and note is on in every real app, a `test-<id>` channel's too (its scheme is

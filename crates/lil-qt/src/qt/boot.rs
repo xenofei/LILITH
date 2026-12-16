@@ -21,8 +21,7 @@
 //!    answers "closing" from then on; the router ends; the pipe ends and its thread is joined,
 //!    so a new launch becomes the instance itself; what the pipe took is routed; a forwarded
 //!    launch the window never took is started again as a launch of its own; a deny in flight
-//!    is joined (review I-3, M-12). Only then does the build "Try this build" asked for start
-//!    (P4e-R10, `crate::notes_try`), so it never meets this instance's pipe.
+//!    is joined (review I-3, M-12).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -86,13 +85,17 @@ pub mod ffi {
         /// The window has taken launch `seq`.
         fn launch_handled(seq: u64);
 
-        /// The instance's end (module docs, step 4), then "Try this build"'s build if one was
-        /// asked for (`crate::notes_try`).
+        /// The instance's end (module docs, step 4).
         fn release_instance();
 
-        /// Whether "Try this build" asked for a build: the window is hidden before the end.
-        fn tried_build_pending() -> bool;
+        /// A test runner's, before any test: "Try this build" then records its starts and makes
+        /// none (`crate::notes_try::record_only`).
+        fn record_tried_starts();
     }
+}
+
+fn record_tried_starts() {
+    crate::notes_try::record_only();
 }
 
 /// This start's plan, from `boot()` to `claim_instance()`.
@@ -309,14 +312,6 @@ fn launch_handled(seq: u64) {
 }
 
 fn release_instance() {
-    crate::notes_try::TRIED.end_then_start(end_instance, &mut crate::notes_try::start_detached);
-}
-
-fn tried_build_pending() -> bool {
-    crate::notes_try::TRIED.recorded().is_some()
-}
-
-fn end_instance() {
     let Some(server) = lock(&INSTANCE).take() else {
         return;
     };

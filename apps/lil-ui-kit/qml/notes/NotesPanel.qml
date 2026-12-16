@@ -7,10 +7,9 @@
 //   - running: its progress, the last lines of run/log.jsonl in words (the file read, the file
 //     edited, the search made), read again every 2 s while it is on the screen;
 //   - proposed: the run's summary, the files it changed and its before and after (BeforeAfter),
-//     with "Approve", "Reject", "Reply" and "Make it big", and "Try this build" (P4e-R10): the
-//     panel says the running app must close first and offers to close it; only then does the
-//     bridge record the runner's build, and the app quits; the app's exit path starts the build
-//     on this channel once the app has closed (lil_qt::notes_try);
+//     with "Approve", "Reject", "Reply" and "Make it big", and "Try this build" (P4e-R10), shown
+//     only while the runner's build is this note's: it opens that build beside this app, on the
+//     note's own test channel with an empty test root, and stops nothing (lil_qt::notes_try);
 //   - refused: the plain reason and "Resend with pictures masked";
 //   - a big note: the orchestrator's state and link;
 //   - a draft: "Edit" opens it in the note box (the shell's).
@@ -35,9 +34,6 @@ Rectangle {
     property var shell: null
     // The NotesBridge.
     property var notes: shell ? shell.notes : null
-    // What quits the app once "Try this build" has recorded the runner's build: Qt.quit when null,
-    // else a test's function.
-    property var quitHandler: null
 
     // The filters: "" for every app or state.
     property string appFilter
@@ -47,8 +43,6 @@ Rectangle {
     property int revision: 0
     // Bumped every 2 s while a running note's progress is on the screen.
     property int progressRevision: 0
-    // Whether the panel asks the owner to close the app for "Try this build".
-    property bool confirmingTry: false
     // The last refusal or failure, in words.
     property string message
 
@@ -118,9 +112,6 @@ Rectangle {
     readonly property alias editButton: editButton
     readonly property alias replyField: replyField
     readonly property alias replyButton: replyButton
-    readonly property alias closeAndTryButton: closeAndTryButton
-    readonly property alias cancelTryButton: cancelTryButton
-    readonly property alias tryCard: tryCard
     readonly property alias reason: reason
     readonly property alias progress: progress
 
@@ -137,7 +128,6 @@ Rectangle {
     }
 
     onSelectedIdChanged: {
-        confirmingTry = false
         message = ""
         Qt.callLater(followSelection)
     }
@@ -189,22 +179,9 @@ Rectangle {
             shell.openNoteBox(selectedId)
     }
 
-    // "Try this build": first the question, then, once the owner agrees, the start and the quit.
-    function askTry() {
-        message = ""
-        confirmingTry = true
-    }
-
-    function closeAndTry() {
-        if (!notes.tryBuild(selectedId)) {
-            message = notes.error
-            return
-        }
-        confirmingTry = false
-        if (quitHandler)
-            quitHandler()
-        else
-            Qt.quit()
+    // "Try this build": the runner's build opens beside this app; this app stays as it is.
+    function tryBuild() {
+        message = notes.tryBuild(selectedId) ? "" : notes.error
     }
 
     function choices(values, all, word) {
@@ -518,7 +495,7 @@ Rectangle {
                     id: tryButton
                     visible: root.offers("tryBuild") && root.buildHeld
                     text: "Try this build"
-                    onClicked: root.askTry()
+                    onClicked: root.tryBuild()
                 }
                 LButton {
                     id: resendButton
@@ -538,43 +515,14 @@ Rectangle {
                 color: Theme.textMuted
             }
 
-            // P4e-R10: the running app closes before the runner's build starts.
-            LCard {
-                id: tryCard
+            Text {
+                objectName: "tryWords"
                 width: parent.width
-                visible: root.confirmingTry
-                title: "Try this build"
-
-                Column {
-                    width: parent.width
-                    spacing: Theme.spacing
-
-                    Text {
-                        objectName: "tryWords"
-                        width: parent.width
-                        text: "LILITH has to close before this build can start. Close LILITH now? The build "
-                              + "starts once LILITH has closed."
-                        textFormat: Text.PlainText
-                        wrapMode: Text.Wrap
-                        color: Theme.text
-                    }
-
-                    Row {
-                        spacing: Theme.spacing
-
-                        LButton {
-                            id: closeAndTryButton
-                            primary: true
-                            text: "Close and try this build"
-                            onClicked: root.closeAndTry()
-                        }
-                        LButton {
-                            id: cancelTryButton
-                            text: "Cancel"
-                            onClicked: root.confirmingTry = false
-                        }
-                    }
-                }
+                visible: tryButton.visible
+                text: "Try this build opens it beside this app, on an empty test workspace."
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                color: Theme.textMuted
             }
 
             Row {

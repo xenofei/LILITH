@@ -309,6 +309,17 @@ public:
 
     Q_INVOKABLE bool mkpath(const QString &path) const { return QDir().mkpath(path); }
 
+    // Removes a "Try this build" test root the runner recorded (tst_notes_panel): only a
+    // `lil-try-*` folder directly in the temporary folder; true when it is gone.
+    Q_INVOKABLE bool removeTriedRoot(const QString &path) const
+    {
+        const QFileInfo info(path);
+        if (!info.fileName().startsWith(QStringLiteral("lil-try-"))
+            || QDir::cleanPath(info.absolutePath()) != QDir::cleanPath(QDir::tempPath()))
+            return false;
+        return QDir(path).removeRecursively();
+    }
+
     // Removes a file the test wrote (tst_real_core's imported picture); true when it is gone.
     Q_INVOKABLE bool remove(const QString &path) const { return QFile::remove(path) || !QFile::exists(path); }
 
@@ -749,6 +760,8 @@ int main(int argc, char **argv)
     // As lil-image does (lil_qt::qt_env_to_clear): QML's local time is Windows', whatever TZ the
     // shell that started the tests has.
     qunsetenv("TZ");
+    // "Try this build" only records what it would start: no test starts an app.
+    lil_qt::record_tried_starts();
     Setup setup;
     const int rc = quick_test_main_with_setup(argc, argv, "lil_ui_kit", nullptr, &setup);
     // As lil-image does after its event loop.

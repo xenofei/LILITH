@@ -1,162 +1,328 @@
 //! "Try this build" (QA-096; P4e-R10; Appendix K, "In the app"), Qt-free: the runner's own build
-//! of the image app, started on this app's channel once the owner has agreed to close the running
-//! app. The bridge's `NotesBridge.tryBuild` serves it to QML, which quits right after it.
+//! of the image app, started beside the running app on a test channel of its own. The bridge's
+//! `NotesBridge.tryBuild(id)` serves it to QML.
 //!
 //! The runner's build is lil-notes' (`lil_notes::runner_exe`, `RunnerPaths::exe`), and it is
 //! tried only while the runner's build folder holds the note's build (`Store::build_holds`,
 //! which the bridge checks at the click); nothing here builds its path.
 //!
-//! P4e-R10 starts the build "only after the running app has closed": `tryBuild` only records it
-//! ([`Tried::record`]; a request that finds no build records nothing and says why), QML quits, and
-//! the app's exit path starts it ([`Tried::end_then_start`]) once the single instance has ended
-//! and the window is hidden (`apps/lil-image/main.cpp`), so the tried app never meets this one's
-//! pipe. The start is a parameter, so a test checks the order without starting anything;
-//! [`start_detached`] is the real one: detached, with no console, `LIL_CHANNEL` set to this app's
-//! channel.
+//! P4e-R10 (the owner's choice, 2026-12-15): nothing is stopped. The tried build runs on
+//! [`try_channel`] (`test-try-<id without dn_>`) with the test root [`try_root`], made empty at
+//! each start, both handed over only as `LIL_CHANNEL` and `LIL_TEST_ROOT` (lil-platform's
+//! `Env::from_vars`, the way the tests start a real app on a test channel). Its core then starts
+//! from the runner's folder on that channel, so the core's own-folder trust holds, and it sees
+//! none of the owner's workspaces, projects or settings. The root is in the temporary folder: the
+//! test guard refuses a test root inside the channel's own folders, where the notes are.
+//!
+//! A second start while that build still runs leaves its root as it is: the build's own
+//! single-instance guard (APP-013) hands it to the window already open. A root that can't be
+//! emptied (its core still closing) is refused in words. The start is a parameter, so a test
+//! checks what would start without starting anything; [`start_detached`] is the real one:
+//! detached, with no console.
 
 use std::ffi::OsString;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use lil_platform::process::{SpawnRequest, spawn_detached};
-use lil_platform::process_env::ENV_CHANNEL;
+use lil_notes::NoteId;
+use lil_platform::process::{ProcessHandle, SpawnRequest, spawn_detached};
+use lil_platform::process_env::{ENV_CHANNEL, ENV_TEST_ROOT};
 
-/// What starts the runner's app on `channel`: `exe`, no arguments, `LIL_CHANNEL` = `channel`.
-pub fn request(exe: &Path, channel: &str) -> SpawnRequest {
+/// The test channel a note's tried build runs on: `test-try-<the id without dn_>`.
+pub fn try_channel(id: &NoteId) -> String {
+    format!("test-try-{}", bare(id))
+}
+
+/// The tried build's test root in `temp` (the temporary folder): `lil-try-<the id without dn_>`.
+pub fn try_root(temp: &Path, id: &NoteId) -> PathBuf {
+    temp.join(format!("lil-try-{}", bare(id)))
+}
+
+fn bare(id: &NoteId) -> &str {
+    id.as_str().strip_prefix("dn_").unwrap_or(id.as_str())
+}
+
+/// What starts the runner's app `exe` on the test `channel` with the test `root`: no arguments,
+/// only `LIL_CHANNEL` and `LIL_TEST_ROOT` added. The note's text never reaches it.
+pub fn request(exe: &Path, channel: &str, root: &Path) -> SpawnRequest {
     SpawnRequest {
         exe: exe.to_path_buf(),
         args: Vec::new(),
-        extra_env: vec![(OsString::from(ENV_CHANNEL), OsString::from(channel))],
+        extra_env: vec![
+            (OsString::from(ENV_CHANNEL), OsString::from(channel)),
+            (OsString::from(ENV_TEST_ROOT), root.as_os_str().to_owned()),
+        ],
         remove_env: Vec::new(),
     }
 }
 
-/// The build "Try this build" asked for, started at the app's end (P4e-R10: "only after the
-/// running app has closed"): [`Tried::record`] when the owner agrees, then
-/// [`Tried::end_then_start`] on the app's exit path, which ends the instance first.
-pub struct Tried(Mutex<Option<SpawnRequest>>);
+/// A started build: whether it still runs.
+pub trait Running: Send {
+    fn running(&self) -> bool;
+}
 
-/// The app's own ([`Tried`]): `NotesBridge.tryBuild` records into it, and the instance's end
-/// (`boot::release_instance`) starts it.
-pub static TRIED: Tried = Tried::new();
+impl Running for ProcessHandle {
+    fn running(&self) -> bool {
+        matches!(self.exit_code(), Ok(None))
+    }
+}
 
-impl Tried {
-    pub const fn new() -> Tried {
-        Tried(Mutex::new(None))
+/// How a start went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tried {
+    /// Started on an empty root.
+    Started,
+    /// Started again while the last one still runs: its root left as it is, and its own guard
+    /// hands the start to its window.
+    HandedOver,
+}
+
+/// What a start is: [`start`], or a test's.
+pub type Start<'a> = &'a dyn Fn(&SpawnRequest) -> io::Result<Box<dyn Running>>;
+
+/// The builds "Try this build" started, by channel.
+pub struct Tries(Mutex<Vec<(String, Box<dyn Running>)>>);
+
+/// The app's own ([`Tries`]).
+pub static TRIES: Tries = Tries::new();
+
+impl Tries {
+    pub const fn new() -> Tries {
+        Tries(Mutex::new(Vec::new()))
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<SpawnRequest>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Records the runner's app `exe` on `channel`, to start at the app's end; why not, in words,
-    /// when there is no such build. Nothing starts here.
-    pub fn record(&self, exe: &Path, channel: &str) -> Result<(), String> {
+    /// Starts the runner's app `exe` for the note `id` beside this app, on [`try_channel`] with
+    /// [`try_root`] in `temp`, through `start`; why not, in words.
+    pub fn try_build(
+        &self,
+        exe: &Path,
+        id: &NoteId,
+        temp: &Path,
+        start: Start<'_>,
+    ) -> Result<Tried, String> {
         if !exe.is_file() {
             return Err(
                 "There is no runner build to try yet: the runner builds it when it checks a note."
                     .into(),
             );
         }
-        *self.lock() = Some(request(exe, channel));
-        Ok(())
-    }
-
-    /// What is recorded, if anything.
-    pub fn recorded(&self) -> Option<SpawnRequest> {
-        self.lock().clone()
-    }
-
-    /// The app's end: `end` (the single instance's end: its pipe closed and dropped), then the
-    /// recorded build, once, with `start`. Whether it started; a failed start is logged.
-    pub fn end_then_start(
-        &self,
-        end: impl FnOnce(),
-        start: &mut dyn FnMut(&SpawnRequest) -> io::Result<()>,
-    ) -> bool {
-        end();
-        let Some(req) = self.lock().take() else {
-            return false;
-        };
-        match start(&req) {
-            Ok(()) => {
-                tracing::info!("the runner's build starts, as \"Try this build\" asked");
-                true
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "the runner's build didn't start");
-                false
-            }
+        let channel = try_channel(id);
+        let root = try_root(temp, id);
+        let req = request(exe, &channel, &root);
+        let mut started = self.lock();
+        started.retain(|(_, run)| run.running());
+        if started.iter().any(|(c, _)| *c == channel) {
+            // Its root stays as it is; its own guard hands this start to its window.
+            start(&req).map_err(not_started)?;
+            return Ok(Tried::HandedOver);
         }
+        empty_root(&root)?;
+        let run = start(&req).map_err(not_started)?;
+        tracing::info!(channel = %channel, "the runner's build starts beside this app");
+        started.push((channel, run));
+        Ok(Tried::Started)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<(String, Box<dyn Running>)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-impl Default for Tried {
-    fn default() -> Tried {
-        Tried::new()
+/// `root` made anew, empty but for the test channel's `roaming`, `local` and `profile` folders.
+fn empty_root(root: &Path) -> Result<(), String> {
+    if root.exists() {
+        std::fs::remove_dir_all(root).map_err(|e| {
+            tracing::warn!(error = %e, "the tried build's old test root can't be removed");
+            "The last tried build of this note is still closing. Try again in a few minutes."
+                .to_string()
+        })?;
+    }
+    for sub in ["roaming", "local", "profile"] {
+        std::fs::create_dir_all(root.join(sub))
+            .map_err(|e| format!("Can't make the tried build's test folder: {e}"))?;
+    }
+    Ok(())
+}
+
+fn not_started(e: io::Error) -> String {
+    tracing::error!(error = %e, "the runner's build didn't start");
+    format!("The runner's build didn't start: {e}")
+}
+
+impl Default for Tries {
+    fn default() -> Tries {
+        Tries::new()
     }
 }
 
 /// The real start: detached, with no console (`DETACHED_PROCESS`).
-pub fn start_detached(req: &SpawnRequest) -> io::Result<()> {
-    spawn_detached(req).map(drop)
+pub fn start_detached(req: &SpawnRequest) -> io::Result<Box<dyn Running>> {
+    spawn_detached(req).map(|h| Box::new(h) as Box<dyn Running>)
+}
+
+/// Set once by a test runner ([`record_only`]): starts are recorded, never made.
+static RECORD_ONLY: AtomicBool = AtomicBool::new(false);
+/// The last start asked for, made or recorded.
+static LAST: Mutex<Option<SpawnRequest>> = Mutex::new(None);
+
+fn last() -> MutexGuard<'static, Option<SpawnRequest>> {
+    LAST.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A test runner's: from now on this process records starts and makes none (the QML tests'
+/// `main.cpp` calls it before any test).
+pub fn record_only() {
+    RECORD_ONLY.store(true, Ordering::SeqCst);
+}
+
+/// The app's start: [`start_detached`], or, after [`record_only`], none. Either way the request
+/// is kept for [`last_request`].
+pub fn start(req: &SpawnRequest) -> io::Result<Box<dyn Running>> {
+    *last() = Some(req.clone());
+    if RECORD_ONLY.load(Ordering::SeqCst) {
+        return Ok(Box::new(Recorded));
+    }
+    start_detached(req)
+}
+
+/// The last start [`start`] was asked for.
+pub fn last_request() -> Option<SpawnRequest> {
+    last().clone()
+}
+
+/// A recorded start: never running.
+struct Recorded;
+
+impl Running for Recorded {
+    fn running(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::sync::Arc;
+
+    struct Fake(Arc<AtomicBool>);
+
+    impl Running for Fake {
+        fn running(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    fn env_of(req: &SpawnRequest, name: &str) -> Option<OsString> {
+        req.extra_env
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    }
 
     #[test] // spec: QA-096
-    fn the_tried_build_starts_only_after_the_instance_has_ended() {
+    fn the_tried_build_starts_on_its_own_test_channel_and_empty_root() {
         let tmp = tempfile::tempdir().unwrap();
-        let exe = tmp.path().join("lil-image.exe");
-        let tried = Tried::new();
-        let order: RefCell<Vec<String>> = RefCell::new(Vec::new());
-        let mut start = |req: &SpawnRequest| {
-            order
-                .borrow_mut()
-                .push(format!("start {}", req.exe.display()));
-            Ok(())
+        let temp = tmp.path().join("temp");
+        std::fs::create_dir_all(&temp).unwrap();
+        let exe = tmp.path().join("runner").join("lil-image.exe");
+        let id = NoteId::parse("dn_00000000002a").unwrap();
+        let tries = Tries::new();
+        let asked: RefCell<Vec<SpawnRequest>> = RefCell::new(Vec::new());
+        let alive = Arc::new(AtomicBool::new(true));
+        let start = |req: &SpawnRequest| -> io::Result<Box<dyn Running>> {
+            asked.borrow_mut().push(req.clone());
+            Ok(Box::new(Fake(alive.clone())))
         };
 
-        // No build yet: nothing is recorded, and nothing starts at the end.
-        let missing = tried.record(&exe, "dev").unwrap_err();
-        assert!(missing.contains("no runner build"), "{missing}");
-        assert_eq!(tried.recorded(), None);
-        assert!(!tried.end_then_start(|| order.borrow_mut().push("end".into()), &mut start));
-        assert_eq!(*order.borrow(), ["end"]);
-        order.borrow_mut().clear();
+        // No build yet: nothing starts.
+        let none = tries.try_build(&exe, &id, &temp, &start).unwrap_err();
+        assert!(none.contains("no runner build"), "{none}");
+        assert!(asked.borrow().is_empty());
 
-        // A build: recorded on this channel, and nothing starts while the app runs.
+        // A root left from before is emptied first.
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, b"").unwrap();
-        tried.record(&exe, "test-ab12").unwrap();
+        let root = try_root(&temp, &id);
+        assert_eq!(root, temp.join("lil-try-00000000002a"));
+        std::fs::create_dir_all(root.join("roaming")).unwrap();
+        std::fs::write(root.join("roaming").join("old.toml"), b"x").unwrap();
+        assert_eq!(
+            tries.try_build(&exe, &id, &temp, &start),
+            Ok(Tried::Started)
+        );
+        let req = asked.borrow()[0].clone();
+        assert_eq!(req.exe, exe);
+        assert!(req.args.is_empty(), "nothing on the command line");
+        assert_eq!(
+            env_of(&req, "LIL_CHANNEL"),
+            Some(OsString::from("test-try-00000000002a"))
+        );
+        assert_eq!(env_of(&req, "LIL_TEST_ROOT"), Some(root.clone().into()));
+        assert_eq!(req.extra_env.len(), 2, "the channel and the root only");
+        let files = walk(&root);
         assert!(
-            order.borrow().is_empty(),
-            "nothing starts when it is asked for"
+            files.is_empty(),
+            "the root is empty at the start: {files:?}"
         );
-        let recorded = tried.recorded().unwrap();
-        assert_eq!(recorded, request(&exe, "test-ab12"));
-        assert_eq!(
-            recorded.extra_env,
-            vec![(OsString::from("LIL_CHANNEL"), OsString::from("test-ab12"))]
-        );
-        assert!(recorded.args.is_empty());
+        for sub in ["roaming", "local", "profile"] {
+            assert!(root.join(sub).is_dir(), "{sub}");
+        }
 
-        // The app's end: the instance first (its pipe gone), then the build, once.
-        assert!(tried.end_then_start(|| order.borrow_mut().push("end".into()), &mut start));
+        // A second start while it runs: handed over, its root untouched.
+        std::fs::write(root.join("local").join("state.db"), b"db").unwrap();
         assert_eq!(
-            *order.borrow(),
-            ["end".to_string(), format!("start {}", exe.display())]
+            tries.try_build(&exe, &id, &temp, &start),
+            Ok(Tried::HandedOver)
         );
-        assert_eq!(tried.recorded(), None);
-        assert!(!tried.end_then_start(|| {}, &mut start));
-        assert_eq!(order.borrow().len(), 2);
+        assert_eq!(asked.borrow().len(), 2);
+        assert!(root.join("local").join("state.db").is_file());
 
-        // A start that fails is said, not retried.
-        tried.record(&exe, "dev").unwrap();
-        assert!(!tried.end_then_start(|| {}, &mut |_| Err(io::Error::other("refused"))));
-        assert_eq!(tried.recorded(), None);
+        // Once it has ended, the next start is on an empty root again.
+        alive.store(false, Ordering::SeqCst);
+        assert_eq!(
+            tries.try_build(&exe, &id, &temp, &start),
+            Ok(Tried::Started)
+        );
+        assert!(walk(&root).is_empty());
+
+        // A start that fails is said.
+        let failing =
+            |_: &SpawnRequest| -> io::Result<Box<dyn Running>> { Err(io::Error::other("refused")) };
+        alive.store(false, Ordering::SeqCst);
+        let err = tries.try_build(&exe, &id, &temp, &failing).unwrap_err();
+        assert!(err.contains("didn't start"), "{err}");
+    }
+
+    #[test] // spec: QA-096
+    fn the_tried_build_never_runs_on_the_apps_own_channel() {
+        for id in ["dn_000000000001", "dn_abcdef012345"] {
+            let id = NoteId::parse(id).unwrap();
+            let channel = try_channel(&id);
+            assert!(channel.starts_with("test-try-"), "{channel}");
+            assert!(!channel.contains("dn_"));
+            let parsed: lil_platform::Channel = channel.parse().unwrap();
+            assert!(
+                matches!(parsed, lil_platform::Channel::Test(_)),
+                "{channel}"
+            );
+            assert!(parsed.is_valid());
+        }
+    }
+
+    /// The files under `root` (folders aside).
+    fn walk(root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(root).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                out.extend(walk(&path));
+            } else {
+                out.push(path);
+            }
+        }
+        out
     }
 }
