@@ -2,7 +2,8 @@
 // layout shows a note marker on each of its pointed parts, an outline at the part's rect (mapped
 // from the note's device pixels into this window's logical ones) with a dot, both coloured by the
 // note's state (NoteStates.js, the theme's own colours). Hovering a marker shows the note's text
-// and state. Markers take no click, key or wheel: the app under them works as before.
+// and state. Markers take no click, key or wheel: the app under them works as before. Nor are they
+// pointed at: the picker sees through this layer, markers and tip included (`notePickThrough`).
 //
 // "Made in the current panel layout": note.json v1 records the layout as its context's
 // `visible_panels` and `window` ({w, h, scale}), so a note's markers show while the same panels
@@ -19,6 +20,8 @@ import "NoteStates.js" as NoteStates
 Item {
     id: root
 
+    // Point and note's own layer: the picker (NotePicker) points at the part under it.
+    readonly property bool notePickThrough: true
     // The NotesBridge.
     property var notes: null
     // The current layout: {visiblePanels: [panel ids, Panels.js order], window: {w, h, scale}}.

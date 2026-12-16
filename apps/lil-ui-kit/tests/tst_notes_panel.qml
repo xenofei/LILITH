@@ -89,6 +89,12 @@ TestCase {
         }
     }
 
+    function cleanup() {
+        // A test that failed while pointing mustn't leave the picker taking every input.
+        LilShim.picker.stop()
+        LilShim.picker.clear()
+    }
+
     function make() {
         const core = createTemporaryObject(coreComponent, tc)
         const dir = TestFiles.newDir("notes")
@@ -438,6 +444,71 @@ TestCase {
         shell.visible = true
         tryVerify(() => shell.docks.home.content && shell.docks.home.content.width > 0 && shell.layoutSettled, 5000)
         return shell
+    }
+
+    // The real-window check's finding: in the shell, pointing at the top bar's app name picked the
+    // note markers' layer, which lies over the whole window. The picker sees through Point and
+    // note's own layers (the markers' layer, a note marker on the part, the picker's outline and
+    // its label), so the part under them is picked; the markers still show and still hover.
+    function test_pointing_in_the_shell_picks_the_part_under_its_own_layers() { // spec: QA-091, QA-092
+        const shell = makeShell()
+        const picker = LilShim.picker
+        const title = shell.topBar.appName.children[0]
+        compare(title.text, "Image studio")
+        const inTopBar = path => path.length > 0 && path.indexOf("TopBar") >= 0
+                                 && !path.some(step => /^(NoteMarkers|noteMarker|lilNotePicker)/.test(step))
+        waitForRendering(shell.contentItem)
+
+        // No note yet: only the markers' layer lies over the window.
+        picker.start()
+        mouseMove(title, title.width / 2, title.height / 2)
+        verify(inTopBar(picker.hovered.labelPath), "hovered: " + JSON.stringify(picker.hovered.labelPath))
+        compare(picker.hovered.visibleText, "Image studio")
+        picker.stop()
+
+        // A note on the app name: its marker lies on the part too.
+        const id = shell.notes.capture(JSON.stringify([LilShim.describeItem(title)]),
+                                       JSON.stringify(shell.noteContext()), "change")
+        verify(shell.notes.save(id, "Say Image studio", "change", "small"), shell.notes.error)
+        shell.notes.refresh()
+        tryVerify(() => shell.noteMarkers.count === 1, 3000)
+        waitForRendering(shell.contentItem)
+
+        picker.start()
+        mouseMove(title, title.width / 2, title.height / 2)
+        verify(inTopBar(picker.hovered.labelPath), "hovered: " + JSON.stringify(picker.hovered.labelPath))
+        // The outline's label lies over other parts: they are hovered, never the label.
+        const kids = shell.contentItem.children
+        let overlay = null
+        for (let i = 0; i < kids.length; ++i) {
+            if (kids[i].objectName === "lilNotePickerOverlay")
+                overlay = kids[i]
+        }
+        verify(overlay !== null, "the outline shows")
+        const label = overlay.children[0]
+        const at = label.mapToItem(shell.contentItem, label.width / 2, label.height / 2)
+        mouseMove(shell.contentItem, at.x, at.y)
+        verify(picker.hovered.labelPath.length > 0
+               && !picker.hovered.labelPath.some(step => /^lilNotePicker/.test(step)),
+               "under the label: " + JSON.stringify(picker.hovered.labelPath))
+        // A click on the app name picks the top bar's part.
+        mouseMove(title, title.width / 2, title.height / 2)
+        mouseClick(title, title.width / 2, title.height / 2, Qt.LeftButton, Qt.ShiftModifier)
+        compare(picker.picks.length, 1)
+        verify(inTopBar(picker.picks[0].labelPath), "picked: " + JSON.stringify(picker.picks[0].labelPath))
+        compare(picker.picks[0].visibleText, "Image studio")
+        picker.stop()
+        picker.clear()
+
+        // The marker still shows, and hovering it still shows its note.
+        compare(shell.noteMarkers.count, 1)
+        verify(shell.noteMarkers.repeater.itemAt(0).visible)
+        mouseMove(title, title.width / 2, title.height / 2)
+        tryVerify(() => shell.noteMarkers.tip.visible, 2000)
+        verify(shell.noteMarkers.tip.text.indexOf("Say Image studio") >= 0, shell.noteMarkers.tip.text)
+        // Gone before the next test's shell lays out its docks.
+        shell.destroy()
+        wait(100)
     }
 
     // L-11: a new pick while the box holds unsaved text saves that draft first, as closing

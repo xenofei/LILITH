@@ -5,7 +5,9 @@
 // every mouse, wheel, key, touch, tablet and hover event of every QQuickWindow and its items, so
 // none reaches the app; window-system events (expose, resize, close) pass through.
 //   - A mouse move in a visible window hovers the deepest visible item under the cursor with a
-//     non-zero size, enabled or not, skipping the overlay; hover is recomputed on moves only.
+//     non-zero size, enabled or not, skipping the overlay and Point and note's own layers (an
+//     item that declares `property bool notePickThrough: true`, and what is in it: the note
+//     markers); hover is recomputed on moves only.
 //   - Wheel up or Alt+Up moves `hovered` out to its parent (outward), wheel down or Alt+Down back
 //     in (inward).
 //   - A click picks the hovered item (describeItem); a drag of more than 6 logical pixels picks
