@@ -169,6 +169,22 @@ TestCase {
     SignalSpy { id: finishedSpy; target: LilShim.picker; signalName: "finished" }
     SignalSpy { id: cancelledSpy; target: LilShim.picker; signalName: "cancelled" }
 
+    // A window that is never shown, as KDDockWidgets' 1 x 1 drop indicators are.
+    Component {
+        id: hiddenWindowComponent
+        Window {
+            property alias target: hiddenTarget
+            width: 100
+            height: 60
+            visible: false
+            Rectangle {
+                id: hiddenTarget
+                objectName: "hiddenTarget"
+                x: 10; y: 10; width: 50; height: 30
+            }
+        }
+    }
+
     // A window with a KDDockWidgets main window, and a dock to float from it.
     Component {
         id: dockHostComponent
@@ -400,6 +416,10 @@ TestCase {
         mousePress(tc, 120, 280)
         mouseMove(tc, 117, 277, -1, Qt.LeftButton)
         verify(!picker.rectMode, "4.2 px is not a drag")
+        mouseMove(tc, 114, 280, -1, Qt.LeftButton)
+        verify(!picker.rectMode, "6 px is not a drag")
+        mouseMove(tc, 113, 280, -1, Qt.LeftButton)
+        verify(picker.rectMode, "7 px is a drag")
         mouseMove(tc, 21, 201, -1, Qt.LeftButton)
         verify(picker.rectMode, "a drag")
         mouseRelease(tc, 21, 201)
@@ -658,6 +678,22 @@ TestCase {
         compare(pickedSpy.count, 1)
         compare(pickedSpy.signalArguments[0][0].objectName, "loader")
         compare(finishedSpy.signalArguments[0][0].length, 1)
+    }
+
+    function test_hidden_windows_are_never_picked() { // spec: QA-091
+        const hidden = createTemporaryObject(hiddenWindowComponent, tc)
+        verify(hidden && !hidden.visible)
+        picker.start()
+        mouseMove(inner, 5, 5)
+        compare(picker.hovered.objectName, "inner")
+        // QtTest delivers to a hidden window too; the picker leaves it alone.
+        mouseMove(hidden.target, 5, 5)
+        compare(picker.hovered.objectName, "inner", "the hover stays where it was")
+        compare(overlayIn(hidden), null)
+        mousePress(hidden.target, 5, 5)
+        mouseRelease(hidden.target, 5, 5, Qt.LeftButton, Qt.ShiftModifier)
+        compare(pickedSpy.count, 0, "nothing picked in it")
+        verify(picker.active)
     }
 
     function test_no_event_filter_when_inactive() { // spec: QA-091
