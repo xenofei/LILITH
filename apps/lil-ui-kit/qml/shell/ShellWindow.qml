@@ -217,7 +217,11 @@ Window {
         }
     }
 
+    // A box holding unsaved text saves it first; when it can't, nothing is captured and the box
+    // keeps the text and says why (NoteBox.release).
     function captureNote(picks) {
+        if (!noteBox.release())
+            return ""
         const id = notes.capture(JSON.stringify(picks), JSON.stringify(noteContext()), "change")
         if (id !== "")
             openNoteBox(id)
@@ -227,6 +231,8 @@ Window {
     // Opens the note box on the note `id`, beside its first pointed part when that is in this
     // window, else centred and naming the part's window.
     function openNoteBox(id) {
+        if (noteBox.noteId !== id && !noteBox.release())
+            return
         const read = notes.noteJson(id)
         const note = read !== "" ? JSON.parse(read).note : null
         const pick = note && note.picks.length > 0 ? note.picks[0] : null

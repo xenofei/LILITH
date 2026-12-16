@@ -209,13 +209,18 @@ Rectangle {
     // stays open with its words and offers "Close without saving", so nothing typed is lost
     // unless the owner says so.
     function close() {
-        if (!visible)
-            return
-        if (!sent && note && changed() && !save()) {
-            unsaved = true
-            return
-        }
-        _hide()
+        if (release())
+            _hide()
+    }
+
+    // Whether the box may let go of its note: true when it shows none, or nothing in it is
+    // unsaved, or the save worked; else false, the text kept and the refusal said, with
+    // "Close without saving" offered. A new pick asks this first, as closing does (L-11).
+    function release() {
+        if (!visible || sent || !note || !changed() || save())
+            return true
+        unsaved = true
+        return false
     }
 
     // "Close without saving" (or Esc again after a refused save): the box closes as it is.

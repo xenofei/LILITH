@@ -421,6 +421,39 @@ TestCase {
         return shell
     }
 
+    // L-11: a new pick while the box holds unsaved text saves that draft first, as closing
+    // does; when it can't, the box keeps the text and says so, and no new draft is made.
+    function test_a_new_pick_saves_the_draft_first() { // spec: QA-092
+        const shell = makeShell()
+        const box = shell.noteBox
+        const pick = () => [LilShim.describeItem(shell.topBar.pointButton)]
+        const a = shell.captureNote(pick())
+        verify(a.startsWith("dn_"), shell.notes.error)
+        box.textField.text = "Make it say Keep"
+        const b = shell.captureNote(pick())
+        verify(b.startsWith("dn_") && b !== a)
+        compare(JSON.parse(shell.notes.noteJson(a)).note.text, "Make it say Keep", "saved first")
+        compare(box.noteId, b)
+
+        // B sent elsewhere meanwhile: its save is refused, so the pick waits.
+        box.textField.text = "Make it bold"
+        box.save()
+        verify(shell.notes.send(b), shell.notes.error)
+        box.textField.text = "Make it bold, and blue"
+        shell.notes.refresh()
+        const before = shell.notes.rowCount()
+        compare(shell.captureNote(pick()), "", "no new draft")
+        compare(shell.notes.rowCount(), before)
+        compare(box.noteId, b)
+        compare(box.textField.text, "Make it bold, and blue", "the text is kept")
+        verify(box.message !== "")
+        verify(box.closeWithoutSavingButton.visible)
+        box.closeWithoutSaving()
+        // Gone before the next test's shell lays out its docks.
+        shell.destroy()
+        wait(100)
+    }
+
     // An M1 limit: a part in a floating dock window or the confirmation window gets its note box
     // centred in the main window, whose header names the window, and no note marker.
     function test_a_part_in_another_window_gets_the_box_centred_and_named() { // spec: QA-092
