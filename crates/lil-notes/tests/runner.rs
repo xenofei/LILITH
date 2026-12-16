@@ -3413,3 +3413,25 @@ fn a_second_land_while_one_runs_is_refused() {
     assert_eq!(git(&fx.checkout, &["rev-parse", "plan-4e"]), landed.commit);
     assert_eq!(landing_line(&fx.store), None);
 }
+
+#[test] // spec: QA-096
+fn a_target_branch_checked_out_says_to_switch_that_checkout() {
+    let fx = Fixture::new();
+    let b = approved_note(&fx);
+    let plan = git(&fx.checkout, &["rev-parse", "plan-4e"]);
+    // The checkout is on plan-4e: git refuses to fetch into a branch that is checked out.
+    git_nohooks(&fx, &["symbolic-ref", "HEAD", "refs/heads/plan-4e"]);
+    let err = land_note(&fx, &b, Some("plan-4e")).unwrap_err();
+    assert!(err.contains("checked out"), "{err}");
+    assert!(
+        err.contains("switch that checkout to another branch, then land again"),
+        "{err}"
+    );
+    assert_eq!(git(&fx.checkout, &["rev-parse", "plan-4e"]), plan);
+    assert_eq!(lil_notes::cli::landing_line(&fx.store), None);
+    assert_eq!(fx.state(&b).state, State::Approved);
+    // Switched back, the land goes ahead.
+    git_nohooks(&fx, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let landed = land_note(&fx, &b, Some("plan-4e")).unwrap();
+    assert_eq!(git(&fx.checkout, &["rev-parse", "plan-4e"]), landed.commit);
+}

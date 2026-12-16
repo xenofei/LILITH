@@ -243,7 +243,16 @@ fn check_and_land(
     check_git_files_for_land(store, checkout, worktree)?;
     // 3. The fast-forward, to the commit by its id: no branch name is read after the check.
     git.fast_forward(worktree, &in_worktree, &landed, branch)
-        .map_err(|e| format!("{e}\n{branch} is where it was"))?;
+        .map_err(|e| {
+            let e = e.to_string();
+            // Git moves no branch that a checkout has checked out.
+            let what = if e.contains("refusing to fetch into branch") {
+                "; switch that checkout to another branch, then land again"
+            } else {
+                ""
+            };
+            format!("{e}\n{branch} is where it was{what}")
+        })?;
     let now = head_of(&full);
     if now.as_deref() != Some(landed.as_str()) {
         return Err(format!(
