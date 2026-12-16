@@ -18,6 +18,8 @@
 //   maskPicture(folder, src, dst, rects)
 //       writes `dst` in `folder`: `src` with each rect (device pixels) filled black; false when
 //       `src` can't be read or `dst` written.
+//   Each picture is written as `<name>.tmp`, then renamed over `<name>`: a reader sees all of
+//   it or none.
 
 #include <QString>
 #include <QVariantList>

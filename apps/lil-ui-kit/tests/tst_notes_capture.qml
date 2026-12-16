@@ -128,6 +128,7 @@ TestCase {
         const files = TestFiles.list(t.dir + "/" + id)
         for (const f of ["note.json", "state.json", "window-1.png", "pick-1.png", "pick-2.png"])
             verify(files.indexOf(f) >= 0, f + " in " + files)
+        compare(files.filter(f => f.endsWith(".tmp")), [], "each picture is renamed into place")
 
         let saved = JSON.parse(t.notes.noteJson(id))
         const note = saved.note
