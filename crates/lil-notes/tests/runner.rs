@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use lil_notes::runner::{Checks, Git, Options, Runner};
+use lil_notes::runner::{CheckRun, Checks, Git, Options, Runner};
 use lil_notes::{
     BuildStamp, Kind, Note, NoteError, NoteId, Pick, Recent, RectPx, Size, SourceLoc, State,
     StateRecord, Store, WindowShot,
@@ -48,7 +48,8 @@ impl Clock for FakeClock {
     }
 }
 
-/// The checks the runner asked for, as commands; each passes unless its program is in `fail`.
+/// The checks the runner asked for, as commands; each passes unless one of its words is in
+/// `fail`.
 #[derive(Clone, Default)]
 struct Recorded {
     commands: Arc<Mutex<Vec<Vec<String>>>>,
@@ -56,9 +57,18 @@ struct Recorded {
 }
 
 impl Checks for Recorded {
-    fn run(&mut self, _dir: &Path, command: &[String]) -> std::io::Result<bool> {
+    fn run(
+        &mut self,
+        _dir: &Path,
+        command: &[String],
+        _env: &[(OsString, OsString)],
+    ) -> std::io::Result<CheckRun> {
         self.commands.lock().unwrap().push(command.to_vec());
-        Ok(!self.fail.contains(&command[0]))
+        let failed = self.fail.iter().find(|word| command.contains(word));
+        Ok(CheckRun {
+            passed: failed.is_none(),
+            tail: failed.map_or_else(String::new, |word| format!("{word}: error on line 3")),
+        })
     }
 }
 
@@ -107,6 +117,7 @@ impl Fixture {
             ("crates/foo/src/lib.rs", "pub fn foo() {}\n"),
             (".claude/settings.json", "{}\n"),
             ("README.md", "test repo\n"),
+            ("tools/dev-shell.ps1", "# the developer shell\n"),
         ];
         for (path, text) in files {
             let path = checkout.join(path);
@@ -343,11 +354,36 @@ fn a_small_change_ends_proposed_with_diff_and_report() {
         .collect();
     assert!(events.iter().any(|e| e["type"] == "result"), "{log}");
 
-    // One ctest call for the suite the report named; no Rust changed, so no cargo fmt.
+    // The runner's own build folder, outside the worktree, is configured from the worktree and
+    // built; then one ctest call for the suite the report named. Each goes through the main
+    // checkout's dev shell, never the worktree's.
+    let shell = fx.checkout.join("tools").join("dev-shell.ps1");
+    let shell = shell.to_string_lossy();
+    let build = fx.store.dir().join("runner").join("build");
+    let build = build.to_string_lossy();
+    let worktree = fx.worktree.to_string_lossy();
+    let pwsh = ["pwsh", "-NoProfile", "-File", &shell];
+    let with =
+        |rest: &[&str]| -> Vec<String> { pwsh.iter().chain(rest).map(|s| s.to_string()).collect() };
     assert_eq!(
         fx.commands(),
-        [["ctest", "--preset", "qml", "-R", "^tst_a$"]]
+        [
+            with(&["cmake", "--preset", "dev", "-S", &worktree, "-B", &build]),
+            with(&["cmake", "--build", &build, "--target", "all", "deploy"]),
+            with(&[
+                "ctest",
+                "--test-dir",
+                &build,
+                "-L",
+                "^qml$",
+                "-R",
+                "^tst_a$",
+                "--output-on-failure",
+                "--no-tests=error"
+            ]),
+        ]
     );
+    assert!(!build.starts_with(&*worktree));
     // The change is a commit on note/<id>, made from the note's commit.
     let branch = git(&fx.worktree, &["rev-parse", "--abbrev-ref", "HEAD"]);
     assert_eq!(branch, format!("note/{id}"));
@@ -891,4 +927,28 @@ fn a_redirected_git_file_escalates_and_leaves_the_checkout_alone() {
         "main"
     );
     assert_eq!(git(&fx.checkout, &["status", "--porcelain"]), "");
+}
+
+#[test] // spec: QA-095
+fn a_failed_build_ends_failed_with_its_last_lines() {
+    let mut fx = Fixture::new();
+    fx.checks.fail = vec!["--build".into()];
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &id);
+    let state = fx.state(&id);
+    assert_eq!(state.state, State::Failed);
+    let detail = state.detail.unwrap();
+    assert!(detail.contains("build failed"), "{detail}");
+    assert!(detail.contains("error on line 3"), "{detail}");
+    let report = fx.report(&id);
+    assert_eq!(report["checks"][1]["passed"], false);
+    assert_eq!(report["checks"][1]["tail"], "--build: error on line 3");
+    // No ctest ran after the failed build, and nothing was committed.
+    assert!(
+        fx.commands()
+            .iter()
+            .all(|c| !c.contains(&"ctest".to_string()))
+    );
+    assert_eq!(git(&fx.worktree, &["rev-parse", "HEAD"]), fx.commit);
 }

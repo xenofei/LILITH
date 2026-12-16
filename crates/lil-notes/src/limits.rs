@@ -95,11 +95,6 @@ impl DiffStat {
             .map(|f| f.added.unwrap_or(0) + f.deleted.unwrap_or(0))
             .sum()
     }
-
-    /// Whether any `.rs` file changed.
-    pub fn rust_changed(&self) -> bool {
-        self.files.iter().any(|f| f.path.ends_with(".rs"))
-    }
 }
 
 /// Why a run escalates: it would exceed a limit.

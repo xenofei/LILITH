@@ -15,7 +15,8 @@
 //!    writing its events into `run/log.jsonl` as they arrive;
 //! 6. escalates a run that changed `.git`, then reads the model's report, checks the limits on
 //!    `git diff --numstat`, escalates any file the diff doesn't show, and only then runs the
-//!    checks;
+//!    checks: it builds its own build folder, outside the worktree, and runs one `ctest` call
+//!    per QML suite the report names, through the main checkout's `tools/dev-shell.ps1`;
 //! 7. writes `diff.patch` and `run/report.json`, commits a proposed change on `note/<id>`, and
 //!    sets `proposed`, `escalated`, `failed`, `refused` or `waiting_quota`.
 //!
@@ -56,47 +57,70 @@ const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
 const REFUSED_GIT: [&str; 3] = ["push", "remote", "fetch"];
 
 /// The runner's own folder, in the channel's notes folder: the empty hooks folder and global
-/// git config its git is pinned to. Nothing the model writes is ever in it.
+/// git config its git is pinned to, and the build folder of the QML checks. Nothing the model
+/// writes is ever in it.
 const RUNNER_DIR: &str = "runner";
 
 /// The commit author and committer when the checkout's git config names none.
 const NEUTRAL_NAME: &str = "LILITH note runner";
 const NEUTRAL_EMAIL: &str = "note-runner@lilith.invalid";
 
-/// Runs the checks: `command` (program, then its arguments) in `dir`. Tests record them instead.
-pub trait Checks: Send {
-    /// Runs `command` in `dir`; whether it passed.
-    fn run(&mut self, dir: &Path, command: &[String]) -> std::io::Result<bool>;
+/// How many of a check's last output lines the report keeps.
+const TAIL_LINES: usize = 20;
+
+/// How one check went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRun {
+    /// Whether it passed.
+    pub passed: bool,
+    /// Its last lines of output.
+    pub tail: String,
 }
 
-/// The real checks: each command hidden, under a 30-minute limit. `ctest` runs through the
-/// worktree's `tools/dev-shell.ps1`, which sets up the Qt developer environment, when it has
-/// one.
+/// Runs the checks: `command` (program, then its arguments) in `dir`, with `env` added. Tests
+/// record them instead.
+pub trait Checks: Send {
+    /// Runs `command` in `dir`.
+    fn run(
+        &mut self,
+        dir: &Path,
+        command: &[String],
+        env: &[(OsString, OsString)],
+    ) -> std::io::Result<CheckRun>;
+}
+
+/// The real checks: each command hidden, under a 30-minute limit.
 #[derive(Debug, Default)]
 pub struct HiddenChecks;
 
 impl Checks for HiddenChecks {
-    fn run(&mut self, dir: &Path, command: &[String]) -> std::io::Result<bool> {
-        let mut line: Vec<String> = command.to_vec();
-        if command.first().map(String::as_str) == Some("ctest")
-            && dir.join("tools").join("dev-shell.ps1").is_file()
-        {
-            let shell = ["pwsh", "-NoProfile", "-File", "tools/dev-shell.ps1"];
-            line = shell.iter().map(|s| s.to_string()).chain(line).collect();
-        }
-        let Some((exe, args)) = line.split_first() else {
-            return Ok(false);
+    fn run(
+        &mut self,
+        dir: &Path,
+        command: &[String],
+        env: &[(OsString, OsString)],
+    ) -> std::io::Result<CheckRun> {
+        let Some((exe, args)) = command.split_first() else {
+            return Ok(CheckRun {
+                passed: false,
+                tail: String::new(),
+            });
         };
         let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
         let out = lil_platform::process::run_hidden_without(
             Path::new(exe),
             &args,
             dir,
-            &[],
+            env,
             lil_platform::process::GIT_REPO_VARS,
             CHECK_LIMIT,
         )?;
-        Ok(out.code == Some(0))
+        let all = format!("{}{}", out.stdout, out.stderr);
+        let lines: Vec<&str> = all.lines().collect();
+        Ok(CheckRun {
+            passed: out.code == Some(0),
+            tail: lines[lines.len().saturating_sub(TAIL_LINES)..].join("\n"),
+        })
     }
 }
 
@@ -500,32 +524,10 @@ impl Runner {
                 )),
             ));
         }
-        let mut commands: Vec<Vec<String>> = Vec::new();
-        if diff.rust_changed() {
-            commands.push(words(&["cargo", "fmt", "--all", "--", "--check"]));
-        }
-        for suite in &model.suites {
-            commands.push(words(&[
-                "ctest",
-                "--preset",
-                "qml",
-                "-R",
-                &format!("^{suite}$"),
-            ]));
-        }
-        for command in commands {
-            let passed = self
-                .options
-                .checks
-                .run(&self.worktree, &command)
-                .map_err(|e| NoteError::Run(format!("{} didn't start: {e}", command[0])))?;
-            report.checks.push(CheckReport { command, passed });
-        }
-        if let Some(failed) = report.checks.iter().find(|c| !c.passed) {
-            return Ok((
-                State::Failed,
-                Some(format!("the check `{}` failed", failed.command.join(" "))),
-            ));
+        if !model.suites.is_empty()
+            && let Some(failed) = self.qml_checks(&model.suites, report)?
+        {
+            return Ok((State::Failed, Some(failed)));
         }
         let message = format!("Point and note {id}");
         self.wt_with(
@@ -533,6 +535,86 @@ impl Runner {
             &[("TZ".into(), "UTC".into())],
         )?;
         Ok((State::Proposed, Some(model.summary)))
+    }
+
+    /// The QML checks of the change: configures and builds the runner's own build folder from
+    /// the worktree (`cmake --preset dev -S <worktree> -B <folder>`, then `cmake --build`), then
+    /// runs `ctest` once per suite. Each goes through the main checkout's `tools/dev-shell.ps1`
+    /// when it has one, never the worktree's. Why the run failed, or `None` when all passed.
+    fn qml_checks(&mut self, suites: &[String], report: &mut RunReport) -> Result<Option<String>> {
+        let build = self.store.dir().join(RUNNER_DIR).join("build");
+        std::fs::create_dir_all(&build).map_err(|e| NoteError::Io(build.clone(), e))?;
+        let worktree = self.worktree.to_string_lossy().into_owned();
+        let build = build.to_string_lossy().into_owned();
+        let shell = self.checkout.join("tools").join("dev-shell.ps1");
+        let prefix: Vec<String> = if shell.is_file() {
+            let shell = shell.to_string_lossy().into_owned();
+            words(&["pwsh", "-NoProfile", "-File", &shell])
+        } else {
+            Vec::new()
+        };
+        let with = |command: &[&str]| -> Vec<String> {
+            prefix.iter().cloned().chain(words(command)).collect()
+        };
+        let build_steps = [
+            with(&["cmake", "--preset", "dev", "-S", &worktree, "-B", &build]),
+            with(&["cmake", "--build", &build, "--target", "all", "deploy"]),
+        ];
+        for command in build_steps {
+            let run = self.check(&command, &[], report)?;
+            if !run.passed {
+                return Ok(Some(format!(
+                    "the build failed (`{}`):\n{}",
+                    command.join(" "),
+                    run.tail
+                )));
+            }
+        }
+        let fonts = std::env::var_os("WINDIR").map_or_else(
+            || PathBuf::from("C:/Windows/Fonts"),
+            |dir| PathBuf::from(dir).join("Fonts"),
+        );
+        let offscreen: Vec<(OsString, OsString)> = vec![
+            ("QT_QPA_PLATFORM".into(), "offscreen".into()),
+            ("QT_QPA_FONTDIR".into(), fonts.into()),
+        ];
+        for suite in suites {
+            let command = with(&[
+                "ctest",
+                "--test-dir",
+                &build,
+                "-L",
+                "^qml$",
+                "-R",
+                &format!("^{suite}$"),
+                "--output-on-failure",
+                "--no-tests=error",
+            ]);
+            if !self.check(&command, &offscreen, report)?.passed {
+                return Ok(Some(format!("the check `{}` failed", command.join(" "))));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Runs one check in the worktree and records it in the report.
+    fn check(
+        &mut self,
+        command: &[String],
+        env: &[(OsString, OsString)],
+        report: &mut RunReport,
+    ) -> Result<CheckRun> {
+        let run = self
+            .options
+            .checks
+            .run(&self.worktree, command, env)
+            .map_err(|e| NoteError::Run(format!("{} didn't start: {e}", command[0])))?;
+        report.checks.push(CheckReport {
+            command: command.to_vec(),
+            passed: run.passed,
+            tail: run.tail.clone(),
+        });
+        Ok(run)
     }
 
     /// Runs `git <args>` in the worktree, pinned to its git dir in the main repository
@@ -843,6 +925,8 @@ impl DiffReport {
 struct CheckReport {
     command: Vec<String>,
     passed: bool,
+    /// Its last lines of output.
+    tail: String,
 }
 
 /// Whether `name` is a QML suite's name: `tst_` and lowercase letters or `_`.
