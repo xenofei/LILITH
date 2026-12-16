@@ -903,7 +903,9 @@ fn a_run_past_its_limit_escalates() {
         .unwrap();
     let started = std::time::Instant::now();
     run_one(&mut runner, &id);
-    assert!(started.elapsed() < Duration::from_secs(15));
+    // The model sleeps 60 s: well under that shows the 2 s limit stopped it. The git steps
+    // around the run take the rest, and under load they took over 15 s, so the bound is wide.
+    assert!(started.elapsed() < Duration::from_secs(45));
     // Appendix K: a run that would exceed a limit, its time included, escalates.
     let state = fx.state(&id);
     assert_eq!((state.state, state.size), (State::Escalated, Size::Big));
