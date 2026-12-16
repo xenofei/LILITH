@@ -530,6 +530,44 @@ fn more_than_three_files_escalates() {
 }
 
 #[test] // spec: QA-095
+fn test_files_have_limits_of_their_own() {
+    use lil_notes::limits::{
+        DiffStat, Escalate, FileStat, SMALL_MAX_TEST_CHANGED_LINES, SMALL_MAX_TEST_FILES,
+        check_small,
+    };
+    let file = |path: String, lines: u64| FileStat {
+        path,
+        added: Some(lines),
+        deleted: Some(0),
+    };
+    // 6 test files and 600 test lines pass, beside one counted file.
+    let tests = |n: usize, each: u64| DiffStat {
+        files: std::iter::once(file("apps/a/A.qml".into(), 1))
+            .chain((0..n).map(|i| file(format!("apps/a/tests/tst_{i}.qml"), each)))
+            .collect(),
+    };
+    assert_eq!((SMALL_MAX_TEST_FILES, SMALL_MAX_TEST_CHANGED_LINES), (6, 600));
+    assert_eq!(check_small(&tests(6, 100)), Ok(()));
+    // One file more, or one line more, escalates in plain words.
+    let err = check_small(&tests(7, 1)).unwrap_err();
+    assert_eq!(err, Escalate::TooManyTestFiles(7));
+    let words = err.to_string();
+    assert!(
+        words.contains("7 test files") && words.contains("at most 6"),
+        "{words}"
+    );
+    let mut long = tests(6, 100);
+    long.files[1].deleted = Some(1);
+    let err = check_small(&long).unwrap_err();
+    assert_eq!(err, Escalate::TooManyTestLines(601));
+    let words = err.to_string();
+    assert!(
+        words.contains("601 changed lines in test files") && words.contains("at most 600"),
+        "{words}"
+    );
+}
+
+#[test] // spec: QA-095
 fn a_refusal_ends_refused() {
     let fx = Fixture::new();
     let id = fx.note("Do something the model won't.");

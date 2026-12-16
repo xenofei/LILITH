@@ -10,6 +10,12 @@ pub const SMALL_MAX_FILES: usize = 3;
 /// At most this many changed lines (added and deleted) outside tests.
 pub const SMALL_MAX_CHANGED_LINES: u64 = 80;
 
+/// At most this many changed test files, under `apps/**/tests/`.
+pub const SMALL_MAX_TEST_FILES: usize = 6;
+
+/// At most this many changed lines (added and deleted) in test files, under `apps/**/tests/`.
+pub const SMALL_MAX_TEST_CHANGED_LINES: u64 = 600;
+
 /// A run's time limit.
 pub const RUN_LIMIT: Duration = Duration::from_secs(30 * 60);
 
@@ -92,9 +98,19 @@ impl DiffStat {
     /// The changed lines of the counted files; [`check_small`] escalates a file without counts
     /// before these are summed.
     pub fn counted_lines(&self) -> u64 {
-        self.counted()
-            .map(|f| f.added.unwrap_or(0) + f.deleted.unwrap_or(0))
-            .sum()
+        self.counted().map(FileStat::lines).sum()
+    }
+
+    /// The test files under `apps/`, which have limits of their own.
+    pub fn tests(&self) -> impl Iterator<Item = &FileStat> {
+        self.files.iter().filter(|f| is_app_test(&f.path))
+    }
+}
+
+impl FileStat {
+    /// Its changed lines, added and deleted.
+    fn lines(&self) -> u64 {
+        self.added.unwrap_or(0) + self.deleted.unwrap_or(0)
     }
 }
 
@@ -115,6 +131,10 @@ pub enum Escalate {
     TooManyFiles(usize),
     /// It changes more than [`SMALL_MAX_CHANGED_LINES`] lines outside tests.
     TooManyLines(u64),
+    /// It changes more than [`SMALL_MAX_TEST_FILES`] test files.
+    TooManyTestFiles(usize),
+    /// It changes more than [`SMALL_MAX_TEST_CHANGED_LINES`] lines in test files.
+    TooManyTestLines(u64),
 }
 
 impl fmt::Display for Escalate {
@@ -147,6 +167,16 @@ impl fmt::Display for Escalate {
                 "the change has {n} changed lines; a small run changes at most \
                  {SMALL_MAX_CHANGED_LINES}"
             ),
+            Escalate::TooManyTestFiles(n) => write!(
+                f,
+                "the change touches {n} test files; a small run changes at most \
+                 {SMALL_MAX_TEST_FILES}"
+            ),
+            Escalate::TooManyTestLines(n) => write!(
+                f,
+                "the change has {n} changed lines in test files; a small run changes at most \
+                 {SMALL_MAX_TEST_CHANGED_LINES}"
+            ),
         }
     }
 }
@@ -154,7 +184,8 @@ impl fmt::Display for Escalate {
 /// Whether `diff` stays within the small-run limits (P4e-R7). A protected path escalates first,
 /// whatever the size; then a path whose name isn't [`is_safe_path`] (with `--no-renames`, both
 /// sides of a rename are paths of the diff); then any file outside the allowed paths; then any
-/// file whose lines git can't count, tests included; then the counts.
+/// file whose lines git can't count, tests included; then the counts, outside tests and then of
+/// the tests.
 pub fn check_small(diff: &DiffStat) -> Result<(), Escalate> {
     if let Some(f) = diff.files.iter().find(|f| is_protected(&f.path)) {
         return Err(Escalate::Protected(f.path.clone()));
@@ -179,6 +210,14 @@ pub fn check_small(diff: &DiffStat) -> Result<(), Escalate> {
     let lines = diff.counted_lines();
     if lines > SMALL_MAX_CHANGED_LINES {
         return Err(Escalate::TooManyLines(lines));
+    }
+    let tests = diff.tests().count();
+    if tests > SMALL_MAX_TEST_FILES {
+        return Err(Escalate::TooManyTestFiles(tests));
+    }
+    let lines: u64 = diff.tests().map(FileStat::lines).sum();
+    if lines > SMALL_MAX_TEST_CHANGED_LINES {
+        return Err(Escalate::TooManyTestLines(lines));
     }
     Ok(())
 }
