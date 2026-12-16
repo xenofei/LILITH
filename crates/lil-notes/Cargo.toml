@@ -1,0 +1,24 @@
+[package]
+name = "lil-notes"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Point and note (§6.10, Appendix K): the note model, its store in local data and repo-relative
+# source paths. Qt-free; `lil_qt` wraps it for QML.
+[dependencies]
+# The note folder's atomic writes, read-only lock and ids (ARCH-111: only lil-platform calls
+# Windows or the random generator).
+lil-platform = { path = "../lil-platform" }
+# RFC 3339 UTC stamps.
+lil-schema = { path = "../lil-schema" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

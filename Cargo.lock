@@ -1951,6 +1951,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lil-notes"
+version = "0.0.0"
+dependencies = [
+ "lil-platform",
+ "lil-schema",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "lil-parse"
 version = "0.0.0"
 dependencies = [
