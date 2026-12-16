@@ -236,8 +236,23 @@ TestCase {
         verify(t.box.visible, "the box stays open while its text isn't saved")
         compare(t.box.textField.text, "Make it say Keep, in bold")
         verify(t.box.message !== "", "and says why")
-        t.box.closeButton.clicked()
-        verify(t.box.visible, "Close too")
+        // L-1: a way out, offered once the save was refused: the text stays to copy until then.
+        compare(t.box.closeWithoutSavingButton.text, "Close without saving")
+        verify(t.box.closeWithoutSavingButton.visible)
+        keyClick(Qt.Key_Escape)
+        verify(!t.box.visible, "a second Esc closes it")
+        compare(saved(t, id).note.text, "Make it say Keep", "what was sent stays as it was")
+
+        // The button too; and a box opened again starts without the offer.
+        id = openOn(t)
+        verify(!t.box.closeWithoutSavingButton.visible)
+        t.box.textField.text = "Something"
+        verify(t.notes.send(id), t.notes.error)
+        t.box.textField.text = "Something else"
+        keyClick(Qt.Key_Escape)
+        verify(t.box.visible)
+        mouseClick(t.box.closeWithoutSavingButton)
+        verify(!t.box.visible)
     }
 
     // A reply is sent as typed: its spaces and line breaks are kept.

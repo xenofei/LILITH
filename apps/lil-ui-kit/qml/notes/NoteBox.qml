@@ -50,6 +50,10 @@ Rectangle {
     readonly property alias replyField: replyField
     readonly property alias replyButton: replyButton
     readonly property alias closeButton: closeButton
+    readonly property alias closeWithoutSavingButton: closeWithoutSavingButton
+    // A close was refused because the draft couldn't be saved: the box then offers to close
+    // without saving ("Close without saving", or Esc again), its text left in it to copy first.
+    property bool unsaved: false
 
     signal closed()
 
@@ -74,6 +78,7 @@ Rectangle {
         root.where = where || ""
         sizeFlipped = false
         message = ""
+        unsaved = false
         load()
         _rect = rect || null
         visible = true
@@ -200,19 +205,33 @@ Rectangle {
         }
     }
 
-    // Closes the box; a draft's text, kind and size are saved first, and when that save fails the
-    // box stays open with its words, so nothing typed is lost.
+    // Closes the box; a draft's text, kind and size are saved first. When that save fails the box
+    // stays open with its words and offers "Close without saving", so nothing typed is lost
+    // unless the owner says so.
     function close() {
         if (!visible)
             return
-        if (!sent && note && changed() && !save())
+        if (!sent && note && changed() && !save()) {
+            unsaved = true
             return
+        }
+        _hide()
+    }
+
+    // "Close without saving" (or Esc again after a refused save): the box closes as it is.
+    function closeWithoutSaving() {
+        if (visible)
+            _hide()
+    }
+
+    function _hide() {
         visible = false
+        unsaved = false
         noteId = ""
         closed()
     }
 
-    Keys.onEscapePressed: close()
+    Keys.onEscapePressed: unsaved ? closeWithoutSaving() : close()
 
     Column {
         id: column
@@ -379,6 +398,13 @@ Rectangle {
         Row {
             spacing: Theme.spacing
             anchors.right: parent.right
+
+            LButton {
+                id: closeWithoutSavingButton
+                visible: root.unsaved && !root.sent
+                text: "Close without saving"
+                onClicked: root.closeWithoutSaving()
+            }
 
             LButton {
                 id: closeButton
