@@ -32,3 +32,18 @@ fn a_second_worker_stops_at_once_while_one_holds_the_lock() {
         .collect();
     assert_eq!(made, ["worker.lock"], "a stopped worker made nothing");
 }
+
+#[test] // spec: QA-095
+fn an_idle_worker_exits_without_checking_claude() {
+    // The test kit's `claude` is first on `PATH`, and the runner couldn't use it (its `--help`
+    // fails): with nothing queued, the worker never asks it and exits once idle.
+    let env = TestEnv::new();
+    let out = env.lil_in_with(
+        env.root(),
+        &["dev", "notes", "work", "--exit-when-idle", "1"],
+        &[("PATH", env.path_with_testbins())],
+        None,
+    );
+    assert_eq!(out.code, 0, "an idle worker exits with 0: {out:?}");
+    assert!(!out.stderr.contains("notes.claude_unsupported"), "{out:?}");
+}

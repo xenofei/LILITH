@@ -320,7 +320,7 @@ impl Fixture {
             self.store.clone(),
             self.checkout.clone(),
             self.worktree.clone(),
-            PathBuf::from(FAKE),
+            Some(PathBuf::from(FAKE)),
             options,
         )
     }
@@ -970,7 +970,9 @@ fn an_unsupported_claude_stops_with_notes_claude_unsupported() {
     for mode in ["oldhelp", "norestricted", "badversion"] {
         let fx = Fixture::new();
         let id = fx.note("Make the label bold.");
-        let err = fx.runner(mode).unwrap_err();
+        // `claude` is checked right before the note's run.
+        let mut runner = fx.runner(mode).unwrap();
+        let err = runner.run_next().unwrap_err();
         assert!(
             matches!(err, NoteError::ClaudeUnsupported(_)),
             "{mode}: {err}"
@@ -991,8 +993,73 @@ fn an_unsupported_claude_stops_with_notes_claude_unsupported() {
         assert_eq!(fx.runs(), 0);
         assert!(!fx.worktree.exists());
         // The worker's lock was let go.
+        drop(runner);
         drop(fx.runner("small").unwrap());
     }
+    // No `claude` on `PATH`: the same refusal, naming it.
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let mut runner = Runner::with_options(
+        fx.store.clone(),
+        fx.checkout.clone(),
+        fx.worktree.clone(),
+        None,
+        fx.options("small"),
+    )
+    .unwrap();
+    let err = runner.run_next().unwrap_err();
+    assert_eq!(err.code(), Some("notes.claude_unsupported"), "{err}");
+    assert!(err.to_string().contains("isn't on PATH"), "{err}");
+    assert_eq!(fx.state(&id).state, State::Queued);
+    assert!(!fx.worktree.exists());
+}
+
+#[test] // spec: QA-095
+fn claude_is_checked_only_right_before_a_notes_model_run() {
+    // A `claude` whose `--restricted` paragraph was never accepted: an idle runner and "Run
+    // checks" never start it; a note about to run is refused as before.
+    use lil_notes::checks::ChecksState;
+    let fx = Fixture::new();
+    // fake-claude writes a line here each time it starts, `--help` and `--version` included.
+    let calls = fx.fake.join("calls.jsonl");
+    let unaccepted = || {
+        Runner::with_options(
+            fx.store.clone(),
+            fx.checkout.clone(),
+            fx.worktree.clone(),
+            Some(PathBuf::from(FAKE)),
+            fx.options("small"),
+        )
+    };
+    // Nothing to run: the runner starts and finds nothing, and `claude` never starts.
+    let mut runner = unaccepted().unwrap();
+    assert_eq!(runner.check_next().unwrap(), None);
+    assert_eq!(runner.run_next().unwrap(), None);
+    assert!(!calls.exists(), "claude started with nothing to run");
+    drop(runner);
+
+    // A proposed note whose checks the owner asked for: they run, and `claude` never starts.
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    proposed(&fx, &mut runner, &id);
+    drop(runner);
+    std::fs::remove_file(fx.store.dir().join("runner").join("claude-help.txt")).unwrap();
+    std::fs::remove_file(&calls).unwrap();
+    fx.store.request_checks(&id).unwrap();
+    let mut runner = unaccepted().unwrap();
+    assert_eq!(runner.check_next().unwrap().as_ref(), Some(&id));
+    assert_eq!(fx.store.checks_state(&id), ChecksState::Passed);
+    assert!(!calls.exists(), "claude started for the checks");
+
+    // A queued note: `claude` is checked right before its run, and the note is refused as
+    // before, still queued, with no model run.
+    let next = fx.note("Make the icon larger.");
+    let runs = fx.runs();
+    let err = runner.run_next().unwrap_err();
+    assert_eq!(err.code(), Some("notes.claude_unsupported"), "{err}");
+    assert!(err.to_string().contains("has never been accepted"), "{err}");
+    assert_eq!(fx.state(&next).state, State::Queued);
+    assert_eq!(fx.runs(), runs);
 }
 
 #[test] // spec: QA-095
@@ -2525,18 +2592,21 @@ fn the_checkouts_hooks_folder_must_match_head_before_a_run_and_in_land() {
 #[test] // spec: QA-095
 fn the_runner_starts_only_with_the_restricted_text_the_owner_accepted() {
     // Round 8: the checks after a run rely on `--restricted`; its help text is the one the
-    // owner accepted after the last canary, or the runner doesn't start.
+    // owner accepted after the last canary, or no note's run starts.
     use lil_notes::runner::accept_claude_help;
     let fx = Fixture::new();
     let fake = Path::new(FAKE);
+    // A runner with `mode`'s `claude`, and a note queued for it to run.
     let start = |mode: &str| {
+        fx.note("Make the label bold.");
         Runner::with_options(
             fx.store.clone(),
             fx.checkout.clone(),
             fx.worktree.clone(),
-            fake.into(),
+            Some(fake.into()),
             fx.options(mode),
-        )
+        )?
+        .run_next()
     };
     let err = start("small").unwrap_err();
     assert_eq!(err.code(), Some("notes.claude_unsupported"), "{err}");
@@ -2550,7 +2620,7 @@ fn the_runner_starts_only_with_the_restricted_text_the_owner_accepted() {
         shown.trim(),
         "--restricted                       File tools in the working directories"
     );
-    drop(start("small").unwrap());
+    assert!(start("small").unwrap().is_some());
     // A Claude Code whose paragraph changed: refused until the owner accepts it again.
     let err = start("restrictedchanged").unwrap_err();
     assert_eq!(err.code(), Some("notes.claude_unsupported"), "{err}");
@@ -2558,7 +2628,7 @@ fn the_runner_starts_only_with_the_restricted_text_the_owner_accepted() {
     let shown = accept_claude_help(&fx.store, fake, &fx.options("restrictedchanged").env).unwrap();
     assert!(shown.contains("now the folders they name"), "{shown}");
     assert!(!shown.contains("--mcp-config"), "{shown}");
-    drop(start("restrictedchanged").unwrap());
+    assert!(start("restrictedchanged").unwrap().is_some());
     assert!(start("small").is_err());
     // A help with no `--restricted` has nothing to accept.
     assert!(accept_claude_help(&fx.store, fake, &fx.options("norestricted").env).is_err());

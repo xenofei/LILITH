@@ -349,13 +349,8 @@ pub fn idle_exit(
 }
 
 fn work(store: Store, env: &Env, exit_when_idle: Option<Duration>) -> i32 {
-    let Some(claude) = lil_platform::process::find_on_path("claude.exe") else {
-        eprintln!(
-            "lil dev notes work: {}",
-            NoteError::ClaudeUnsupported("Claude Code (claude.exe) isn't on PATH".into())
-        );
-        return 1;
-    };
+    // Checked only before a note's model run (`Runner::run_next`).
+    let claude = lil_platform::process::find_on_path("claude.exe");
     let checkout = match checkout() {
         Ok(path) => path,
         Err(e) => {

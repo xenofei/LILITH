@@ -4,7 +4,8 @@
 //!
 //! For each note it:
 //! 1. holds the channel's worker lock (taken when the runner starts; a second runner gets
-//!    `notes.busy`);
+//!    `notes.busy`), and, before the first note's run, checks `claude` ([`supported_help`] and
+//!    the accepted `--restricted` paragraph; `notes.claude_unsupported`);
 //! 2. writes the worktree's `.git` file, cleans the worktree (ignored files too) and puts it on
 //!    `note/<id>` at the note's `build.commit` (`git checkout -B`); every git it runs is pinned
 //!    ([`pinned_env`]), and in the worktree to its git dir, so nothing there can run;
@@ -56,7 +57,7 @@ use crate::claude::{
 use crate::land::report_suites;
 use crate::limits::{CHANGE_VIEW_MAX, DiffStat, Escalate, QUOTA_RETRY, RUN_LIMIT, check_small};
 use crate::scrub::{Scrubber, Terms};
-use crate::store::{NOTE_FILES, ReplyLine, temp_name, write_json};
+use crate::store::{NOTE_FILES, ReplyLine, Summary, temp_name, write_json};
 use crate::{LIL_TEXT, NOTE_RESTORED, Note, NoteError, NoteId, Result, Size, State, Store};
 
 /// The channel's worker lock, in its notes folder.
@@ -482,7 +483,11 @@ pub struct Runner {
     store: Store,
     checkout: PathBuf,
     worktree: PathBuf,
-    claude: PathBuf,
+    /// `None` when `claude` isn't on `PATH`: a note's run is refused, nothing else.
+    claude: Option<PathBuf>,
+    /// Set once `claude` passed its check ([`Runner::check_claude`]), which it does once per
+    /// runner.
+    claude_checked: bool,
     options: Options,
     /// Git pinned by [`pinned_env`]; for the worktree, [`Runner::wt`] adds its git dir.
     git: Git,
@@ -512,20 +517,21 @@ impl Runner {
         store: Store,
         checkout: PathBuf,
         worktree: PathBuf,
-        claude: PathBuf,
+        claude: Option<PathBuf>,
     ) -> Result<Runner> {
         Runner::with_options(store, checkout, worktree, claude, Options::default())
     }
 
     /// Starts the runner of `store`'s channel: takes the channel's worker lock (another runner
-    /// holding it is [`NoteError::Busy`], `notes.busy`), moves every `running` note to
-    /// `interrupted`, then checks `claude` ([`check_supported`]; `notes.claude_unsupported`).
+    /// holding it is [`NoteError::Busy`], `notes.busy`) and moves every `running` note to
+    /// `interrupted`. `claude` (`None` when it isn't on `PATH`) is checked only right before a
+    /// note's model run ([`Runner::run_next`]), never for an idle runner or "Run checks".
     /// `checkout` is the repository and `worktree` the runner worktree, made on the first run.
     pub fn with_options(
         store: Store,
         checkout: PathBuf,
         worktree: PathBuf,
-        claude: PathBuf,
+        claude: Option<PathBuf>,
         options: Options,
     ) -> Result<Runner> {
         let dir = store.dir().to_path_buf();
@@ -550,9 +556,7 @@ impl Runner {
             }
         }
         store.end_stale_checks()?;
-        let help = supported_help(&claude, &options.env)?;
         let paths = RunnerPaths::of(&dir);
-        check_restricted_text(&paths, &help)?;
         pin_runner_files(&paths)?;
         // A land that stopped between its write and its rename left its temporary file; the
         // landing lock keeps a land running now from losing its own.
@@ -573,6 +577,7 @@ impl Runner {
             checkout,
             worktree,
             claude,
+            claude_checked: false,
             options,
             trusted: None,
             git_tainted: false,
@@ -586,22 +591,19 @@ impl Runner {
     }
 
     /// Runs the next small note, oldest first: a `queued` one, or a `waiting_quota` one whose
-    /// wait is over. Its id, or `None` when there is nothing to run.
+    /// wait is over. Its id, or `None` when there is nothing to run. With a note to run,
+    /// `claude` is checked first (`Runner::check_claude`); a refusal leaves the note as it was.
     pub fn run_next(&mut self) -> Result<Option<NoteId>> {
+        // Before the landing lock: the check starts `claude`, which a land mustn't wait on.
+        if self.next_to_run().is_some() {
+            self.check_claude()?;
+        }
         // While a note is being landed, the worker starts none.
         let held = hold_landing_lock(&RunnerPaths::of(self.store.dir()))?;
         if landing(&self.store).is_some() {
             return Ok(None);
         }
-        let now = unix(self.options.clock.utc_now());
-        let Some(next) = self.store.list().into_iter().find(|note| {
-            note.size == Size::Small
-                && match note.state {
-                    State::Queued => true,
-                    State::WaitingQuota => self.retry_after(&note.id).is_none_or(|at| at <= now),
-                    _ => false,
-                }
-        }) else {
+        let Some(next) = self.next_to_run() else {
             return Ok(None);
         };
         self.checkout_unchanged()?;
@@ -656,6 +658,34 @@ impl Runner {
             .move_as(&id, state, "worker", detail.as_deref())?;
         written?;
         Ok(Some(id))
+    }
+
+    /// The note [`Runner::run_next`] runs next, if any.
+    fn next_to_run(&self) -> Option<Summary> {
+        let now = unix(self.options.clock.utc_now());
+        self.store.list().into_iter().find(|note| {
+            note.size == Size::Small
+                && match note.state {
+                    State::Queued => true,
+                    State::WaitingQuota => self.retry_after(&note.id).is_none_or(|at| at <= now),
+                    _ => false,
+                }
+        })
+    }
+
+    /// Checks `claude` once per runner, right before its first note's model run: it is on
+    /// `PATH`, it can run a note ([`supported_help`]) and its `--restricted` paragraph is the one
+    /// the owner accepted ([`check_restricted_text`]). Else [`NoteError::ClaudeUnsupported`]
+    /// (`notes.claude_unsupported`), and it is checked again before the next run.
+    fn check_claude(&mut self) -> Result<()> {
+        if self.claude_checked {
+            return Ok(());
+        }
+        let claude = self.claude.as_deref().ok_or_else(not_on_path)?;
+        let help = supported_help(claude, &self.options.env)?;
+        check_restricted_text(&RunnerPaths::of(self.store.dir()), &help)?;
+        self.claude_checked = true;
+        Ok(())
     }
 
     /// Every git the runner starts reads the checkout's git files: they must be as they were at
@@ -1678,8 +1708,9 @@ impl Runner {
             }
         };
         let args: Vec<&OsStr> = CLAUDE_ARGS_V1.iter().map(OsStr::new).collect();
+        let claude = self.claude.as_deref().ok_or_else(not_on_path)?;
         let streamed = lil_platform::process::run_hidden_streaming(
-            &self.claude,
+            claude,
             &args,
             &self.worktree,
             &self.options.env,
@@ -1882,7 +1913,12 @@ fn checkout_hooks_changed(git: &Git, checkout: &Path) -> Result<Option<String>> 
     }))
 }
 
-/// The runner's start: `help`'s `--restricted` paragraph must be the one the owner accepted
+/// The refusal when `claude` isn't on `PATH`.
+fn not_on_path() -> NoteError {
+    NoteError::ClaudeUnsupported("Claude Code (claude.exe) isn't on PATH".into())
+}
+
+/// Before a note's model run: `help`'s `--restricted` paragraph must be the one the owner accepted
 /// ([`CLAUDE_HELP`]), since the checks after a run rely on it confining the model to the
 /// worktree; else [`NoteError::ClaudeUnsupported`], asking for the canary again.
 fn check_restricted_text(paths: &RunnerPaths, help: &str) -> Result<()> {
@@ -1905,7 +1941,7 @@ fn check_restricted_text(paths: &RunnerPaths, help: &str) -> Result<()> {
 }
 
 /// `lil dev notes accept-claude-help`, the owner's own command, never the worker's or the
-/// model's: checks `claude` as the runner's start does, then records the `--restricted`
+/// model's: checks `claude` as the runner does before a note's run, then records the `--restricted`
 /// paragraph of its help as the accepted one. The paragraph.
 pub fn accept_claude_help(
     store: &Store,
