@@ -6,10 +6,15 @@
 // The selected note shows its text, pointed part, kind, size and state, and by its state:
 //   - running: its progress, the last lines of run/log.jsonl in words (the file read, the file
 //     edited, the search made), read again every 2 s while it is on the screen;
-//   - proposed: the run's summary, the files it changed and its before and after (BeforeAfter),
-//     with "Approve", "Reject", "Reply" and "Make it big", and "Try this build" (P4e-R10), shown
-//     only while the runner's build is this note's: it opens that build beside this app, on the
-//     note's own test channel with an empty test root, and stops nothing (lil_qt::notes_try);
+//   - proposed: the run's summary and the files it changed, then its diff (run/diff.patch) in a
+//     scrollable monospace view, read first (P4e-R13); "Run checks", which asks the worker for its
+//     suites and before and after pictures, with one status line that follows run/checks.json
+//     (read again every 2 s while they run); its before and after (BeforeAfter), and for each
+//     changed part no grab test covers, a line saying it has no picture; "Approve", "Reject",
+//     "Reply" and "Make it big", none of which waits for the checks; and "Try this build"
+//     (P4e-R10), shown only while the runner's build is this note's: it opens that build beside
+//     this app, on the note's own test channel with an empty test root, and stops nothing
+//     (lil_qt::notes_try);
 //   - refused: the plain reason and "Resend with pictures masked";
 //   - a big note: the orchestrator's state and link;
 //   - a draft: "Edit" opens it in the note box (the shell's).
@@ -46,6 +51,8 @@ Rectangle {
     property int revision: 0
     // Bumped every 2 s while a running note's progress is on the screen.
     property int progressRevision: 0
+    // Bumped every 2 s while the selected note's checks are asked for or running.
+    property int checksRevision: 0
     // The last refusal or failure, in words.
     property string message
 
@@ -61,7 +68,13 @@ Rectangle {
     readonly property string selectedSize: selected ? selected.state.size : ""
     readonly property var progressLines: readProgress(selectedId, selectedState, progressRevision)
     readonly property var report: readReport(selectedId, selectedState, revision)
-    readonly property var pictures: readPictures(selectedId, selectedState, revision)
+    readonly property var pictures: readPictures(selectedId, selectedState, revision + checksRevision)
+    // The run's diff as text ("" without one), and where its checks are: {state, words, files,
+    // grabsLeftOut} (NotesBridge.checksStatus), or null.
+    readonly property string diffText: readDiff(selectedId, selectedState, revision)
+    readonly property var checks: readChecks(selectedId, selectedState, revision + checksRevision)
+    readonly property bool checksRunning: !!checks && (checks.state === "requested" || checks.state === "running")
+    readonly property bool checksEnded: !!checks && (checks.state === "passed" || checks.state === "failed")
     // Whether the runner's build folder holds this note's build (H-1): "Try this build" shows
     // only then.
     readonly property bool buildHeld: readBuildHeld(selectedId, selectedState, revision)
@@ -111,6 +124,17 @@ Rectangle {
         return notes && state === "proposed" ? JSON.parse(notes.runPictures(id)) : []
     }
 
+    function readDiff(id, state, _revision) {
+        return notes && state === "proposed" ? notes.runDiff(id) : ""
+    }
+
+    function readChecks(id, state, _revision) {
+        if (!notes || state !== "proposed")
+            return null
+        const text = notes.checksStatus(id)
+        return text === "" ? null : JSON.parse(text)
+    }
+
     readonly property alias list: list
     readonly property alias appBox: appBox
     readonly property alias stateBox: stateBox
@@ -119,6 +143,10 @@ Rectangle {
     readonly property alias rejectButton: rejectButton
     readonly property alias makeBigButton: makeBigButton
     readonly property alias tryButton: tryButton
+    readonly property alias runChecksButton: runChecksButton
+    readonly property alias checksLine: checksLine
+    readonly property alias diffView: diffView
+    readonly property alias noPictureParts: noPictureParts
     readonly property alias resendButton: resendButton
     readonly property alias editButton: editButton
     readonly property alias replyField: replyField
@@ -168,6 +196,13 @@ Rectangle {
         onTriggered: root.progressRevision++
     }
 
+    Timer {
+        interval: 2000
+        repeat: true
+        running: root.visible && root.checksRunning
+        onTriggered: root.checksRevision++
+    }
+
     function offers(action) {
         return !!selected && NoteStates.offers(action, selectedSize, selectedState)
     }
@@ -182,6 +217,8 @@ Rectangle {
     function reject() { done(notes.reject(selectedId)) }
     function makeBig() { done(notes.makeBig(selectedId)) }
     function resendMasked() { done(notes.resendMasked(selectedId)) }
+    // "Run checks": the suites and pictures, asked for once the change is read (P4e-R13).
+    function runChecks() { done(notes.runChecks(selectedId)) }
 
     // A reply as typed (its spaces and line breaks kept); a blank one isn't sent.
     function reply() {
@@ -472,6 +509,73 @@ Rectangle {
                 color: Theme.text
             }
 
+            // The change itself, read before anything of it runs (P4e-R13): read only and
+            // selectable, monospace, in a scrollable view of its own.
+            Rectangle {
+                width: parent.width
+                height: Math.min(diffView.implicitHeight + 2 * Theme.spacing, 320)
+                visible: root.diffText !== ""
+                color: Theme.bg
+                radius: Theme.radius
+
+                Flickable {
+                    id: diffBox
+                    objectName: "diffBox"
+                    anchors.fill: parent
+                    anchors.margins: Theme.spacing
+                    contentWidth: diffView.implicitWidth
+                    contentHeight: diffView.implicitHeight
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+
+                    TextEdit {
+                        id: diffView
+                        text: root.diffText
+                        textFormat: TextEdit.PlainText
+                        readOnly: true
+                        selectByMouse: true
+                        selectByKeyboard: true
+                        activeFocusOnTab: true
+                        wrapMode: TextEdit.NoWrap
+                        color: Theme.text
+                        selectionColor: Theme.accent
+                        selectedTextColor: Theme.bg
+                        font.family: "Consolas"
+                        font.pixelSize: Theme.fontSize - 1
+                        Accessible.role: Accessible.EditableText
+                        Accessible.name: "The change"
+                        Accessible.readOnly: true
+                    }
+                }
+            }
+
+            Row {
+                visible: root.offers("runChecks")
+                width: parent.width
+                spacing: Theme.spacing
+
+                LButton {
+                    id: runChecksButton
+                    text: "Run checks"
+                    enabled: !root.checksRunning
+                    onClicked: root.runChecks()
+                }
+                Text {
+                    id: checksLine
+                    objectName: "checksLine"
+                    width: parent.width - runChecksButton.width - parent.spacing
+                    anchors.verticalCenter: runChecksButton.verticalCenter
+                    text: root.checks ? root.checks.words : ""
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    color: !root.checks ? Theme.textMuted
+                           : root.checks.state === "failed" ? Theme.danger
+                           : root.checks.state === "passed" ? Theme.ok : Theme.textMuted
+                    Accessible.role: Accessible.StaticText
+                    Accessible.name: text
+                }
+            }
+
             BeforeAfter {
                 id: beforeAfter
                 width: parent.width
@@ -483,10 +587,27 @@ Rectangle {
                 objectName: "noPictures"
                 width: parent.width
                 visible: root.selectedState === "proposed" && root.pictures.length === 0
-                text: "This run has no before and after pictures."
+                text: root.checksEnded ? "These checks made no before and after pictures."
+                                       : "The before and after pictures come with the checks."
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
                 color: Theme.textMuted
+            }
+
+            // A changed part that no grab test covers has no picture (Appendix K, "Run checks").
+            Repeater {
+                id: noPictureParts
+                model: root.checksEnded && root.checks.files ? root.checks.files.filter(f => f.grabs.length === 0) : []
+
+                Text {
+                    required property var modelData
+                    objectName: "noPicturePart"
+                    width: detail.width
+                    text: modelData.path + ": No picture for this part; use Try this build"
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    color: Theme.textMuted
+                }
             }
 
             Flow {

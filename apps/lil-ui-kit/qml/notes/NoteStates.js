@@ -52,7 +52,8 @@ function appMayMove(size, from, to) {
 
 // Whether a note whose size now is `size`, in `state`, offers the owner's `action`: "send",
 // "approve", "reject", "makeBig", "resendMasked", "reply" (any sent note: a reply that moves
-// nothing is only kept beside it) or "tryBuild" (a proposed small note, P4e-R10).
+// nothing is only kept beside it), "tryBuild" (a proposed small note, P4e-R10) or "runChecks"
+// (a proposed small note, once its change is read: P4e-R13; it moves nothing).
 function offers(action, size, state) {
     switch (action) {
     case "send": return state === "draft" && appMayMove(size, state, "queued")
@@ -62,6 +63,7 @@ function offers(action, size, state) {
     case "resendMasked": return state === "refused" && appMayMove(size, state, "queued")
     case "reply": return state !== "draft"
     case "tryBuild": return state === "proposed" && size === "small"
+    case "runChecks": return state === "proposed" && size === "small"
     }
     return false
 }

@@ -275,11 +275,98 @@ TestCase {
         compare(host.panel.pictures.length, 0)
         const none = findChild(host.panel, "noPictures")
         verify(none && none.visible, "says there are no pictures")
-        compare(none.text, "This run has no before and after pictures.")
+        compare(none.text, "The before and after pictures come with the checks.")
         writeRun(t, id, host)
         t.notes.refresh()
         tryVerify(() => host.panel.pictures.length === 1, 3000)
         verify(!none.visible)
+    }
+
+    // checks.json as the worker writes it (test only).
+    function putChecks(t, id, checks) {
+        const path = t.dir + "/" + id + "/run/checks.json"
+        verify(TestFiles.write(path, JSON.stringify(Object.assign({schema: 1}, checks))), path)
+    }
+
+    // Read first, then test (P4e-R13): a proposed note shows its change, the files first and
+    // then the diff, monospace and scrollable; "Run checks" asks for the suites and pictures, the
+    // status line follows them, and a changed part no grab covers says so.
+    function test_a_proposed_note_shows_its_change_and_runs_checks_on_asking() { // spec: QA-096
+        const t = make()
+        const host = createTemporaryObject(panelHost, tc, {core: t.core, notes: t.notes})
+        waitForRendering(host.contentItem)
+        const id = sentNote(t, host, host.target, "Make the icon sharper")
+        const run = t.dir + "/" + id + "/run"
+        verify(TestFiles.mkpath(run))
+        const report = {schema: 1, id: id, state: "proposed", suites_run: false,
+                        model_report: {outcome: "changed", summary: "A sharper icon.", suites: ["tst_top_bar"]},
+                        diff: {files: [{path: "apps/lil-ui-kit/qml/shell/TopBar.qml", added: 1, deleted: 1},
+                                       {path: "apps/lil-ui-kit/qml/shell/Icon.qml", added: 1, deleted: 0}],
+                               counted_files: 2, counted_lines: 3}}
+        verify(TestFiles.write(run + "/report.json", JSON.stringify(report)))
+        let lines = ["diff --git a/apps/lil-ui-kit/qml/shell/TopBar.qml b/apps/lil-ui-kit/qml/shell/TopBar.qml",
+                     "-    text: \"Save\"", "+    text: \"Keep\""]
+        for (let i = 0; i < 120; ++i)
+            lines.push("+    // line " + i)
+        verify(TestFiles.write(run + "/diff.patch", lines.join("\n") + "\n"))
+        putState(t, id, "proposed")
+        select(host.panel, id)
+
+        // The files first, then the diff: read only, monospace, scrollable.
+        const summary = findChild(host.panel, "summary")
+        const diff = host.panel.diffView
+        verify(diff.visible, "the diff shows")
+        verify(diff.text.indexOf("+    text: \"Keep\"") >= 0, diff.text)
+        verify(diff.readOnly)
+        compare(diff.font.family, "Consolas")
+        verify(summary.mapToItem(null, 0, 0).y < diff.mapToItem(null, 0, 0).y, "the files come first")
+        const diffBox = findChild(host.panel, "diffBox")
+        verify(diffBox.contentHeight > diffBox.height, "a long diff scrolls in its own view")
+
+        // Not run yet: the button, the line, and Approve doesn't wait for the checks.
+        verify(host.panel.runChecksButton.visible)
+        compare(host.panel.runChecksButton.text, "Run checks")
+        const line = host.panel.checksLine
+        compare(line.text, "Checks not run yet. Read the change, then run them.")
+        verify(host.panel.approveButton.visible)
+        compare(findChild(host.panel, "noPictures").text, "The before and after pictures come with the checks.")
+
+        // "Run checks": asked for, through the bridge; the worker's start only records here.
+        mouseClick(host.panel.runChecksButton)
+        compare(host.panel.message, "")
+        compare(JSON.parse(TestFiles.read(run + "/checks.json")).state, "requested")
+        compare(line.text, "Checks running…")
+        compare(JSON.parse(t.notes.noteJson(id)).state.state, "proposed")
+
+        // The line follows the worker's checks.json while they run.
+        putChecks(t, id, {state: "failed", detail: "the suite tst_top_bar failed"})
+        tryCompare(line, "text", "Checks failed: the suite tst_top_bar failed", 5000)
+
+        // Passed, with one pair for TopBar.qml and none for Icon.qml, which no grab covers.
+        png(host.target, run + "/before-1.png")
+        host.target.color = "#40c080"
+        waitForRendering(host.contentItem)
+        png(host.target, run + "/after-1.png")
+        putChecks(t, id, {state: "passed",
+                          files: [{path: "apps/lil-ui-kit/qml/shell/TopBar.qml", grabs: ["grab_top_bar"]},
+                                  {path: "apps/lil-ui-kit/qml/shell/Icon.qml", grabs: []}],
+                          pictures: [{n: 1, grab: "grab_top_bar", name: "top-bar.png"}]})
+        t.notes.refresh()
+        tryCompare(line, "text", "Checks passed", 5000)
+        tryVerify(() => host.panel.beforeAfter.pairs.count === 1, 3000)
+        verify(!findChild(host.panel, "noPictures").visible)
+        const parts = host.panel.noPictureParts
+        compare(parts.count, 1)
+        compare(parts.itemAt(0).text, "apps/lil-ui-kit/qml/shell/Icon.qml: No picture for this part; use Try this build")
+
+        // A stale button on a note that moved meanwhile: refused in words, nothing asked for.
+        const other = sentNote(t, host, host.target, "Another")
+        putState(t, other, "proposed")
+        select(host.panel, other)
+        putState(t, other, "running")
+        host.panel.runChecks()
+        verify(host.panel.message.indexOf("proposed") >= 0, host.panel.message)
+        verify(!TestFiles.read(t.dir + "/" + other + "/run/checks.json"), "nothing was asked for")
     }
 
     function test_refused_offers_the_masked_resend() { // spec: QA-092, QA-096
@@ -718,7 +805,8 @@ TestCase {
             makeBig: ["proposed", "failed", "refused", "interrupted"],
             approve: ["proposed"],
             reject: ["proposed"],
-            resendMasked: ["refused"]
+            resendMasked: ["refused"],
+            runChecks: ["proposed"]
         }
         for (const action in expect) {
             for (const state of states) {

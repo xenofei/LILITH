@@ -1,7 +1,8 @@
 // grab_notes: Point and note's note box, panel and note markers offscreen, in the shell at the
 // 1280 x 800 offscreen screen, saved as <grab dir>/notes-<state>.png (LIL_GRAB_DIR, else CMake's
 // build/<preset>/grabs) for the owner's look: the note box beside a pointed part; the Point and
-// note panel on a proposed note (its before and after, its actions and "Try this build"'s line), a
+// note panel on a proposed note before its checks (its diff, "Run checks" and its line) and after
+// them (its before and after, its actions and "Try this build"'s line), a
 // running one (its progress) and a refused one (its reason and the masked resend); and the note
 // markers on the shell, one hovered. The notes live in a folder of the test's own; the run's
 // files are written as the runner writes them. Each grab must have the window's size and not be
@@ -119,15 +120,39 @@ TestCase {
         shell.notes.refresh()
     }
 
-    function writeRun(shell, id) {
+    // What "Run checks" leaves (P4e-R13): the before and after, and checks.json.
+    function writeChecks(shell, id) {
         const run = shell.notes.dir + "/" + id + "/run"
-        verify(TestFiles.mkpath(run))
         const swatch = createTemporaryObject(swatchHost, tc)
         waitForRendering(swatch.contentItem)
         png(swatch.before, run + "/before-1.png")
         swatch.after.visible = true
         waitForRendering(swatch.contentItem)
         png(swatch.after, run + "/after-1.png")
+        const checks = {schema: 1, state: "passed", suites: ["tst_top_bar"],
+                        files: [{path: "apps/lil-ui-kit/qml/shell/TopBar.qml", grabs: ["grab_top_bar"]}],
+                        pictures: [{n: 1, grab: "grab_top_bar", name: "top-bar.png"}]}
+        verify(TestFiles.write(run + "/checks.json", JSON.stringify(checks)))
+        shell.notes.refresh()
+    }
+
+    function writeRun(shell, id) {
+        const run = shell.notes.dir + "/" + id + "/run"
+        verify(TestFiles.mkpath(run))
+        const diff = [
+            "diff --git a/apps/lil-ui-kit/qml/shell/TopBar.qml b/apps/lil-ui-kit/qml/shell/TopBar.qml",
+            "--- a/apps/lil-ui-kit/qml/shell/TopBar.qml",
+            "+++ b/apps/lil-ui-kit/qml/shell/TopBar.qml",
+            "@@ -40,7 +40,8 @@ Rectangle {",
+            "     LButton {",
+            "         id: saveButton",
+            "-        text: \"Save\"",
+            "+        text: \"Keep\"",
+            "+        font.bold: true",
+            "         onClicked: root.save()",
+            "     }"
+        ]
+        verify(TestFiles.write(run + "/diff.patch", diff.join("\n") + "\n"))
         const report = {schema: 1, id: id, state: "proposed",
                         model_report: {outcome: "changed", summary: "The save button now says Keep, in bold.",
                                        suites: ["tst_top_bar"]},
@@ -188,6 +213,12 @@ TestCase {
                  {detail: "The model refused this note: it wouldn't work on one of the pictures it was sent."})
 
         let panel = showNote(shell, proposed)
+        // Read first: the diff and "Run checks", no pictures yet.
+        verify(panel.diffView.visible && panel.runChecksButton.visible)
+        compare(panel.checksLine.text, "Checks not run yet. Read the change, then run them.")
+        save(shell, "panel-proposed-unread")
+        writeChecks(shell, proposed)
+        tryCompare(panel.checksLine, "text", "Checks passed", 3000)
         tryVerify(() => panel.beforeAfter.pairs.count === 1 && panel.beforeAfter.pairs.itemAt(0).afterImageItem
                         && panel.beforeAfter.pairs.itemAt(0).afterImageItem.status === Image.Ready, 3000)
         verify(panel.tryButton.visible, "the runner's build is this note's")
