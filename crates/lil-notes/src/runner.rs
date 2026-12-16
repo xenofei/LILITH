@@ -42,7 +42,6 @@ use lil_platform::fs::{LockedFile, RetryClass};
 use lil_platform::{Clock, SystemClock};
 use serde::Serialize;
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 
 use crate::claude::{CLAUDE_ARGS_V1, RunEvents, check_supported, removed_vars};
 use crate::limits::{DiffStat, QUOTA_RETRY, RUN_LIMIT, check_small};
@@ -83,8 +82,8 @@ const RUNNER_NAMES: [&str; 5] = [
 /// The runner's global git config: empty, rewritten after every model run.
 const GLOBAL_CONFIG: &[u8] = b"";
 
-/// The checkout's files the checks run, relative to it: their SHA-256 must be the same after a
-/// model run as at its start.
+/// The checkout's files the checks run, relative to it: each must be its blob in the checkout's
+/// `HEAD` before a run starts and after the model's run ([`NoteError::CheckoutChanged`]).
 const CHECKOUT_RUN_FILES: [&str; 1] = ["tools/dev-shell.ps1"];
 
 /// The runner's own folders and files for a channel, in its notes folder ([`RUNNER_DIR`]).
@@ -415,6 +414,11 @@ impl Runner {
         }) else {
             return Ok(None);
         };
+        // The checks run these files from the checkout: none may differ from HEAD's.
+        let changed = self.checkout_changed()?;
+        if !changed.is_empty() {
+            return Err(NoteError::CheckoutChanged(changed));
+        }
         let id = next.id;
         self.store.set_state(&id, State::Running, "worker", None)?;
         drop(held);
@@ -656,8 +660,8 @@ impl Runner {
         Ok((State::Proposed, Some(model.summary)))
     }
 
-    /// What the runner relies on outside the worktree, as it is now: the landing marker, the
-    /// build folder's files and the SHA-256 of the checkout files the checks run.
+    /// What the runner relies on outside the worktree, as it is now: the landing marker and the
+    /// build folder's files.
     fn outside_now(&self) -> Outside {
         let paths = RunnerPaths::of(self.store.dir());
         let mut build = BTreeMap::new();
@@ -665,11 +669,34 @@ impl Runner {
         Outside {
             landing: std::fs::read(&paths.landing).ok(),
             build,
-            checkout: CHECKOUT_RUN_FILES
-                .iter()
-                .map(|rel| sha256_of(&self.checkout.join(rel)))
-                .collect(),
         }
+    }
+
+    /// The files of [`CHECKOUT_RUN_FILES`] that differ from their blobs in the checkout's
+    /// `HEAD`, with the pinned git (`rev-parse HEAD:<path>` against `hash-object <path>`): one
+    /// that is missing, new or changed, an uncommitted edit included.
+    fn checkout_changed(&self) -> Result<Vec<String>> {
+        let mut changed = Vec::new();
+        for rel in CHECKOUT_RUN_FILES {
+            let head = self
+                .git
+                .run(
+                    &self.checkout,
+                    &["rev-parse", "--verify", "--quiet", &format!("HEAD:{rel}")],
+                )
+                .ok()
+                .map(|blob| blob.trim().to_string());
+            let now = if self.checkout.join(rel).is_file() {
+                let blob = self.git.run(&self.checkout, &["hash-object", "--", rel])?;
+                Some(blob.trim().to_string())
+            } else {
+                None
+            };
+            if head != now {
+                changed.push(rel.to_string());
+            }
+        }
+        Ok(changed)
     }
 
     /// Right after a model run: what it changed outside the worktree that the runner relies on,
@@ -703,16 +730,11 @@ impl Runner {
         if build_changed {
             reached.push(paths.build.display().to_string());
         }
-        for ((rel, was), is) in CHECKOUT_RUN_FILES
-            .iter()
-            .zip(&before.checkout)
-            .zip(&now.checkout)
-        {
-            if was != is {
-                reached.push(self.checkout.join(rel).display().to_string());
-            }
-        }
+        // The checkout's files the checks run: HEAD's blobs, not the run's start, so a change
+        // made before the run is found too.
+        let changed = self.checkout_changed();
         pin_runner_files(&paths)?;
+        reached.extend(changed?);
         if build_changed && paths.build.exists() {
             std::fs::remove_dir_all(&paths.build)
                 .map_err(|e| NoteError::Io(paths.build.clone(), e))?;
@@ -1061,8 +1083,6 @@ struct Outside {
     landing: Option<Vec<u8>>,
     /// Each file of the build folder, relative to it: its size and modification time.
     build: BTreeMap<PathBuf, (u64, Option<SystemTime>)>,
-    /// The SHA-256 of each of [`CHECKOUT_RUN_FILES`]; `None` when it can't be read.
-    checkout: Vec<Option<[u8; 32]>>,
 }
 
 /// Lists every file under `dir` into `into`, keyed by its path relative to the build folder
@@ -1082,13 +1102,6 @@ fn list_files(dir: &Path, rel: &Path, into: &mut BTreeMap<PathBuf, (u64, Option<
             into.insert(rel, (meta.len(), meta.modified().ok()));
         }
     }
-}
-
-/// The SHA-256 of the file at `path`; `None` when it can't be read.
-fn sha256_of(path: &Path) -> Option<[u8; 32]> {
-    std::fs::read(path)
-        .ok()
-        .map(|bytes| Sha256::digest(bytes).into())
 }
 
 /// Makes the runner's hooks folder empty and its global git config [`GLOBAL_CONFIG`], whatever

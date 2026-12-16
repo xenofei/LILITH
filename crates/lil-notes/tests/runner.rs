@@ -1793,6 +1793,12 @@ fn writes_outside_the_worktree_escalate_before_any_git_or_check() {
         if mode == "reach_build" {
             assert!(!own.join("build").exists());
         }
+        // A checkout file the run changed stays changed: no run starts until it is restored.
+        if mode == "reach_devshell" {
+            let err = runner.run_next().unwrap_err();
+            assert_eq!(err.code(), Some("notes.checkout_changed"), "{err}");
+            assert_eq!(fx.state(&next).state, State::Queued);
+        }
         // The next note runs with the runner's own hooks and config: no hook runs.
         if !["reach_landing", "reach_extra", "reach_devshell"].contains(&mode) {
             run_one(&mut runner, &next);
@@ -1914,4 +1920,34 @@ fn a_corrupt_or_old_marker_still_holds_the_worker() {
     assert!(line.contains("3 h 5 min"), "{line}");
     assert_eq!(runner.run_next().unwrap(), None);
     assert_eq!(fx.state(&c).state, State::Queued);
+}
+
+#[test] // spec: QA-095
+fn a_changed_checkout_file_refuses_every_run() {
+    // The checks run tools/dev-shell.ps1 from the checkout: it must be HEAD's blob, an
+    // uncommitted edit included, or no run starts.
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let shell = fx.checkout.join("tools").join("dev-shell.ps1");
+    let mut text = std::fs::read_to_string(&shell).unwrap();
+    text.push_str("Write-Host edited\n");
+    std::fs::write(&shell, text).unwrap();
+    let mut runner = fx.runner("small").unwrap();
+    for _ in 0..2 {
+        let err = runner.run_next().unwrap_err();
+        assert_eq!(err.code(), Some("notes.checkout_changed"), "{err}");
+        let message = err.to_string();
+        assert!(message.contains("tools/dev-shell.ps1"), "{message}");
+        assert!(message.contains("uncommitted"), "{message}");
+        assert_eq!(fx.state(&id).state, State::Queued);
+        assert_eq!(fx.runs(), 0);
+    }
+    // A missing file is a change too.
+    std::fs::remove_file(&shell).unwrap();
+    let err = runner.run_next().unwrap_err();
+    assert_eq!(err.code(), Some("notes.checkout_changed"), "{err}");
+    // Restored, the note runs.
+    git(&fx.checkout, &["checkout", "--", "tools/dev-shell.ps1"]);
+    run_one(&mut runner, &id);
+    assert_eq!(fx.state(&id).state, State::Proposed);
 }

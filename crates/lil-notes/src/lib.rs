@@ -23,8 +23,9 @@ pub mod size;
 pub mod store;
 
 pub use note::{
-    BUSY, BuildStamp, CLAUDE_UNSUPPORTED, Kind, LOCK_TIMEOUT, LOCKED, NO_SOURCE, Note, NoteError,
-    NoteId, Pick, Recent, RectPx, Size, SourceLoc, State, WindowShot, app_may_move, move_allowed,
+    BUSY, BuildStamp, CHECKOUT_CHANGED, CLAUDE_UNSUPPORTED, Kind, LOCK_TIMEOUT, LOCKED, NO_SOURCE,
+    Note, NoteError, NoteId, Pick, Recent, RectPx, Size, SourceLoc, State, WindowShot,
+    app_may_move, move_allowed,
 };
 pub use paths::repo_path;
 pub use scrub::{Scrubber, Terms};

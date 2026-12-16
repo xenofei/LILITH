@@ -24,6 +24,10 @@ pub const BUSY: &str = "notes.busy";
 /// whose version check fails (P4e-R12).
 pub const CLAUDE_UNSUPPORTED: &str = "notes.claude_unsupported";
 
+/// The error code of a run that would start while a checkout file the checks run differs from
+/// its blob in the checkout's `HEAD` (Appendix K, "The runner").
+pub const CHECKOUT_CHANGED: &str = "notes.checkout_changed";
+
 /// The error code of a small note whose build has no source commit to run on (QA-097).
 pub const NO_SOURCE: &str = "notes.no_source";
 
@@ -59,13 +63,16 @@ pub enum NoteError {
     ClaudeUnsupported(String),
     /// The note's build has no source commit ([`NO_SOURCE`]).
     NoSource(NoteId),
+    /// These checkout files, which the checks run, differ from their blobs in the checkout's
+    /// `HEAD` ([`CHECKOUT_CHANGED`]): no run starts.
+    CheckoutChanged(Vec<String>),
     /// A step of a run failed (git, a file of the runner worktree), in words.
     Run(String),
 }
 
 impl NoteError {
     /// The error code, for the errors that have one: [`LOCKED`], [`LOCK_TIMEOUT`], [`BUSY`],
-    /// [`CLAUDE_UNSUPPORTED`] and [`NO_SOURCE`].
+    /// [`CLAUDE_UNSUPPORTED`], [`NO_SOURCE`] and [`CHECKOUT_CHANGED`].
     pub fn code(&self) -> Option<&'static str> {
         match self {
             NoteError::Locked(_) => Some(LOCKED),
@@ -73,6 +80,7 @@ impl NoteError {
             NoteError::Busy => Some(BUSY),
             NoteError::ClaudeUnsupported(_) => Some(CLAUDE_UNSUPPORTED),
             NoteError::NoSource(_) => Some(NO_SOURCE),
+            NoteError::CheckoutChanged(_) => Some(CHECKOUT_CHANGED),
             _ => None,
         }
     }
@@ -118,6 +126,14 @@ impl fmt::Display for NoteError {
             NoteError::NoSource(id) => write!(
                 f,
                 "{NO_SOURCE}: note {id} came from a build with no source commit, so it can't run"
+            ),
+            NoteError::CheckoutChanged(files) => write!(
+                f,
+                "{CHECKOUT_CHANGED}: {} in the checkout differs from the checkout's HEAD, and the \
+                 checks run it, so no note runs until it is restored (`git checkout -- <file>`) \
+                 or committed. An uncommitted edit of your own refuses runs too: that is the safe \
+                 side",
+                files.join(", ")
             ),
             NoteError::Run(why) => f.write_str(why),
         }
