@@ -952,3 +952,69 @@ fn a_failed_build_ends_failed_with_its_last_lines() {
     );
     assert_eq!(git(&fx.worktree, &["rev-parse", "HEAD"]), fx.commit);
 }
+
+#[test] // spec: QA-095
+fn lines_git_cannot_count_escalate() {
+    // A hidden `.gitattributes` with `*.qml -diff`: git counts `-` for A.qml's 500 lines.
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("nodiff").unwrap();
+    run_one(&mut runner, &id);
+    let state = fx.state(&id);
+    assert_eq!(state.state, State::Escalated);
+    let detail = state.detail.unwrap();
+    assert!(detail.contains("apps/lil-ui-kit/qml/A.qml"), "{detail}");
+    assert!(detail.contains("count"), "{detail}");
+    assert!(fx.commands().is_empty());
+
+    // The `.gitattributes` itself, where the diff shows it, escalates too.
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("attributes").unwrap();
+    run_one(&mut runner, &id);
+    let state = fx.state(&id);
+    assert_eq!(state.state, State::Escalated);
+    assert!(state.detail.unwrap().contains(".gitattributes"));
+
+    use lil_notes::limits::{DiffStat, FileStat, check_small};
+    let unmeasured = |path: &str| DiffStat {
+        files: vec![FileStat {
+            path: path.into(),
+            added: None,
+            deleted: None,
+        }],
+    };
+    assert!(check_small(&unmeasured("apps/a/A.qml")).is_err());
+    assert!(check_small(&unmeasured("apps/a/tests/tst_a.qml")).is_err());
+}
+
+#[test] // spec: QA-095
+fn only_qml_and_js_tests_are_allowed() {
+    use lil_notes::limits::{DiffStat, Escalate, FileStat, check_small};
+    let one = |path: &str| DiffStat {
+        files: vec![FileStat {
+            path: path.into(),
+            added: Some(1),
+            deleted: Some(0),
+        }],
+    };
+    for path in [
+        "apps/lil-ui-kit/tests/tst_a.qml",
+        "apps/lil-ui-kit/tests/helpers.js",
+        "apps/x/tests/data/tst_b.qml",
+    ] {
+        assert_eq!(check_small(&one(path)), Ok(()), "{path}");
+    }
+    for path in [
+        "apps/lil-ui-kit/tests/CMakeLists.txt",
+        "apps/lil-ui-kit/tests/main.cpp",
+        "apps/lil-ui-kit/tests/evil.ps1",
+        "apps/x/tests/data/blob.dll",
+        "apps/x/tests/lib.rs",
+    ] {
+        assert!(
+            matches!(check_small(&one(path)), Err(Escalate::Outside(p)) if p == path),
+            "{path}"
+        );
+    }
+}

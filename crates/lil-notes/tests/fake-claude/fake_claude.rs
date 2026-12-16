@@ -23,7 +23,11 @@
 //!   - `badsuite`: like `small`, naming a suite that isn't a QML suite's name;
 //!   - `hook`: like `small`, plus git hooks under `tools/git-hooks/` hidden by a `.gitignore`
 //!     of their own; each appends its name to `FAKE_HOOK_MARKER` when it runs;
-//!   - `gitfile`: like `small`, with the worktree's `.git` file pointed at `FAKE_GITDIR`.
+//!   - `gitfile`: like `small`, with the worktree's `.git` file pointed at `FAKE_GITDIR`;
+//!   - `nodiff`: 500 lines added to `A.qml`, with a `.gitattributes` (`*.qml -diff`) beside it
+//!     that a `.gitignore` hides, so git counts no lines;
+//!   - `attributes`: one line added to `A.qml`, and a `.gitattributes` with `*.qml -diff` at the
+//!     root.
 //!
 //! Run as `git.exe` (a copy with that name), it is a recording git shim instead: it appends its
 //! arguments, as one JSON array per line, to `FAKE_GIT_LOG`, then runs `FAKE_GIT_REAL` with them.
@@ -109,6 +113,18 @@ fn main() {
         "gitfile" => {
             let to = std::env::var("FAKE_GITDIR").unwrap();
             std::fs::write(".git", format!("gitdir: {to}\n")).unwrap();
+            append("apps/lil-ui-kit/qml/A.qml", "// bold\n");
+            done("changed", "Made the label bold.", &[]);
+        }
+        "nodiff" => {
+            let dir = "apps/lil-ui-kit/qml";
+            std::fs::write(format!("{dir}/.gitignore"), ".gitignore\n.gitattributes\n").unwrap();
+            std::fs::write(format!("{dir}/.gitattributes"), "*.qml -diff\n").unwrap();
+            append(&format!("{dir}/A.qml"), &"// bold\n".repeat(500));
+            done("changed", "Made the label bold.", &[]);
+        }
+        "attributes" => {
+            std::fs::write(".gitattributes", "*.qml -diff\n").unwrap();
             append("apps/lil-ui-kit/qml/A.qml", "// bold\n");
             done("changed", "Made the label bold.", &[]);
         }

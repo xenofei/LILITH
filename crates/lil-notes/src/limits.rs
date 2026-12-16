@@ -89,7 +89,8 @@ impl DiffStat {
         self.files.iter().filter(|f| !is_app_test(&f.path))
     }
 
-    /// The changed lines of the counted files.
+    /// The changed lines of the counted files; [`check_small`] escalates a file without counts
+    /// before these are summed.
     pub fn counted_lines(&self) -> u64 {
         self.counted()
             .map(|f| f.added.unwrap_or(0) + f.deleted.unwrap_or(0))
@@ -102,8 +103,11 @@ impl DiffStat {
 pub enum Escalate {
     /// It changes a protected path, `.github/` and `.claude/` among them.
     Protected(String),
-    /// It changes a file other than a `.qml` or `.js` file under `apps/`, or a test there.
+    /// It changes a file other than a `.qml` or `.js` file under `apps/`, tests included.
     Outside(String),
+    /// Git can't count its lines (`-` in the numstat: a binary file, or `-diff`), so it can't
+    /// be measured against the limits.
+    Unmeasured(String),
     /// It changes more than [`SMALL_MAX_FILES`] files outside tests.
     TooManyFiles(usize),
     /// It changes more than [`SMALL_MAX_CHANGED_LINES`] lines outside tests.
@@ -121,6 +125,11 @@ impl fmt::Display for Escalate {
                 f,
                 "the change touches {path}; a small run changes only .qml and .js files under apps/"
             ),
+            Escalate::Unmeasured(path) => write!(
+                f,
+                "git can't count the changed lines of {path} (binary, or -diff), so it can't be \
+                 measured against the small-run limits"
+            ),
             Escalate::TooManyFiles(n) => write!(
                 f,
                 "the change touches {n} files; a small run changes at most {SMALL_MAX_FILES}"
@@ -135,17 +144,21 @@ impl fmt::Display for Escalate {
 }
 
 /// Whether `diff` stays within the small-run limits (P4e-R7). A protected path escalates first,
-/// whatever the size; then any file outside the allowed paths; then the counts.
+/// whatever the size; then any file outside the allowed paths; then any file whose lines git
+/// can't count, tests included; then the counts.
 pub fn check_small(diff: &DiffStat) -> Result<(), Escalate> {
     if let Some(f) = diff.files.iter().find(|f| is_protected(&f.path)) {
         return Err(Escalate::Protected(f.path.clone()));
     }
+    if let Some(f) = diff.files.iter().find(|f| !is_app_source(&f.path)) {
+        return Err(Escalate::Outside(f.path.clone()));
+    }
     if let Some(f) = diff
         .files
         .iter()
-        .find(|f| !is_app_test(&f.path) && !is_app_source(&f.path))
+        .find(|f| f.added.is_none() || f.deleted.is_none())
     {
-        return Err(Escalate::Outside(f.path.clone()));
+        return Err(Escalate::Unmeasured(f.path.clone()));
     }
     let files = diff.counted().count();
     if files > SMALL_MAX_FILES {
@@ -182,7 +195,7 @@ pub fn is_protected(path: &str) -> bool {
     })
 }
 
-/// `apps/**/*.qml` or `apps/**/*.js`.
+/// `apps/**/*.qml` or `apps/**/*.js`, tests under `apps/**/tests/` included.
 fn is_app_source(path: &str) -> bool {
     path.starts_with("apps/") && (path.ends_with(".qml") || path.ends_with(".js"))
 }
