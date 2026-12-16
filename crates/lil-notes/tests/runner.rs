@@ -1951,3 +1951,21 @@ fn a_changed_checkout_file_refuses_every_run() {
     run_one(&mut runner, &id);
     assert_eq!(fx.state(&id).state, State::Proposed);
 }
+
+#[test] // spec: QA-095
+fn the_runners_temp_files_are_its_own() {
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let own = fx.store.dir().join("runner");
+    std::fs::create_dir_all(&own).unwrap();
+    let temp = own.join("landing.json.tmp");
+    // A land that stopped between its write and its rename left one: the runner removes it.
+    std::fs::write(&temp, b"{").unwrap();
+    let mut runner = fx.runner("small").unwrap();
+    assert!(!temp.exists());
+    // One that turns up later is a name the runner writes, so the run goes on.
+    std::fs::write(&temp, b"{").unwrap();
+    run_one(&mut runner, &id);
+    let state = fx.state(&id);
+    assert_eq!(state.state, State::Proposed, "{:?}", state.detail);
+}

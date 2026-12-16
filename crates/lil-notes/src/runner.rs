@@ -79,6 +79,10 @@ const RUNNER_NAMES: [&str; 5] = [
     "landing.lock",
 ];
 
+/// The temporary names the runner's atomic writes use in its own folder ([`write_new`]): known
+/// names, and the runner removes any left over when it starts.
+const RUNNER_TEMPS: [&str; 1] = ["landing.json.tmp"];
+
 /// The runner's global git config: empty, rewritten after every model run.
 const GLOBAL_CONFIG: &[u8] = b"";
 
@@ -361,6 +365,18 @@ impl Runner {
         check_supported(&claude, &options.env)?;
         let paths = RunnerPaths::of(&dir);
         pin_runner_files(&paths)?;
+        // A land that stopped between its write and its rename left its temporary file; the
+        // landing lock keeps a land running now from losing its own.
+        {
+            let _held = hold_landing_lock(&paths)?;
+            let own = dir.join(RUNNER_DIR);
+            for name in RUNNER_TEMPS {
+                let temp = own.join(name);
+                if temp.is_file() {
+                    std::fs::remove_file(&temp).map_err(|e| NoteError::Io(temp.clone(), e))?;
+                }
+            }
+        }
         let RunnerPaths { hooks, global, .. } = paths;
         // The commit identity is the checkout's, read once; the global config is left out from
         // here on.
@@ -712,7 +728,8 @@ impl Runner {
         {
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                if !RUNNER_NAMES.iter().any(|known| name == OsStr::new(known)) {
+                let known = RUNNER_NAMES.iter().chain(&RUNNER_TEMPS);
+                if !known.into_iter().any(|known| name == OsStr::new(known)) {
                     reached.push(entry.path().display().to_string());
                 }
             }
