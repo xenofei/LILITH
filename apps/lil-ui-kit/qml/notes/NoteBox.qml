@@ -162,6 +162,12 @@ Rectangle {
         return result(notes.save(noteId, textField.text, kind, sizeShown ? size : "big"))
     }
 
+    // Whether the draft's text, kind or size differ from what is saved.
+    function changed() {
+        return textField.text !== note.text || kind !== note.kind
+               || (sizeShown ? size : "big") !== stateRecord.size
+    }
+
     // "Save for later": kept as a draft; the box closes.
     function saveForLater() {
         if (save())
@@ -194,11 +200,11 @@ Rectangle {
         }
     }
 
-    // Closes the box; a draft's text is saved first.
+    // Closes the box; a draft's text, kind and size are saved first.
     function close() {
         if (!visible)
             return
-        if (!sent && note && textField.text !== note.text)
+        if (!sent && note && changed())
             save()
         visible = false
         noteId = ""

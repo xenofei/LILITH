@@ -210,6 +210,22 @@ TestCase {
         verify(s.box.sizeChip.visible)
     }
 
+    // Esc and Close save a draft's text, kind and size.
+    function test_closing_keeps_the_draft_or_stays_open() { // spec: QA-092
+        const t = make()
+        let id = openOn(t)
+        t.box.chooseKind("idea")
+        keyClick(Qt.Key_Escape)
+        verify(!t.box.visible)
+        compare(saved(t, id).note.kind, "idea", "a new kind alone is saved")
+        t.box.open(id, null)
+        const size = saved(t, id).state.size
+        t.box.flipSize()
+        keyClick(Qt.Key_Escape)
+        verify(!t.box.visible)
+        verify(saved(t, id).state.size !== size, "a new size alone is saved")
+    }
+
     // A reply is sent as typed: its spaces and line breaks are kept.
     function test_a_reply_is_sent_as_typed() { // spec: QA-096
         const t = make()
