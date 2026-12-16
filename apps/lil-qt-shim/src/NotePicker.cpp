@@ -7,6 +7,7 @@
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QStyleHints>
 #include <QQmlEngine>
 #include <QQuickItem>
 #include <QQuickPaintedItem>
@@ -251,6 +252,13 @@ private:
 NotePicker::NotePicker(QObject *parent)
     : QObject(parent)
 {
+    m_guardTimer.setSingleShot(true);
+    connect(&m_guardTimer, &QTimer::timeout, this, [this] {
+        m_guardExpired = true;
+        // A press held past the interval keeps the guard until its release.
+        if (!m_swallowRelease)
+            endGuard();
+    });
 }
 
 NotePicker *NotePicker::instance()
@@ -267,6 +275,8 @@ void NotePicker::start()
 {
     if (m_active)
         return;
+    if (m_guarding)
+        endGuard();
     clear();
     m_active = true;
     QCoreApplication::instance()->installEventFilter(this);
@@ -277,6 +287,8 @@ void NotePicker::stop()
 {
     if (m_active)
         end();
+    else if (m_guarding)
+        endGuard();
 }
 
 void NotePicker::clear()
@@ -287,9 +299,24 @@ void NotePicker::clear()
     emit picksChanged();
 }
 
-void NotePicker::end()
+void NotePicker::endGuard()
 {
+    m_guardTimer.stop();
+    m_guarding = false;
+    m_swallowRelease = false;
     QCoreApplication::instance()->removeEventFilter(this);
+}
+
+void NotePicker::end(bool guard)
+{
+    if (guard) {
+        m_guarding = true;
+        m_guardExpired = false;
+        m_swallowRelease = false;
+        m_guardTimer.start(QGuiApplication::styleHints()->mouseDoubleClickInterval());
+    } else {
+        QCoreApplication::instance()->removeEventFilter(this);
+    }
     removeOverlay();
     m_pressed = false;
     m_pressWindow = nullptr;
@@ -389,7 +416,7 @@ void NotePicker::addPick(const QVariantMap &pick, bool keepPicking)
     emit picksChanged();
     emit picked(pick);
     if (!keepPicking && m_active) {
-        end();
+        end(true);
         emit finished(m_picks);
     }
 }
@@ -449,7 +476,7 @@ void NotePicker::mouseReleased(QPointF pos, bool shift)
         addPick(describeClipped(m_hoverItem), shift);
     } else if (!shift) {
         // A plain click on nothing still finishes.
-        end();
+        end(true);
         emit finished(m_picks);
     }
 }
@@ -467,9 +494,32 @@ void NotePicker::keyPressed(int key, Qt::KeyboardModifiers modifiers)
     }
 }
 
+bool NotePicker::guardFilter(QObject *watched, QEvent *event)
+{
+    if (!qobject_cast<QQuickWindow *>(watched) && !qobject_cast<QQuickItem *>(watched))
+        return false;
+    switch (event->type()) {
+    case QEvent::MouseButtonPress:
+    case QEvent::MouseButtonDblClick:
+        m_swallowRelease = true;
+        return true;
+    case QEvent::MouseButtonRelease:
+        if (!m_swallowRelease)
+            return false;
+        m_swallowRelease = false;
+        if (m_guardExpired)
+            endGuard();
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool NotePicker::eventFilter(QObject *watched, QEvent *event)
 {
-    if (!m_active || !isInput(event->type()))
+    if (!m_active)
+        return m_guarding && guardFilter(watched, event);
+    if (!isInput(event->type()))
         return false;
     auto *window = qobject_cast<QQuickWindow *>(watched);
     if (!window && !qobject_cast<QQuickItem *>(watched))

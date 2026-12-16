@@ -62,6 +62,13 @@ TestCase {
     }
 
     MouseArea {
+        id: hoverProbe
+        objectName: "hoverProbe"
+        x: 5; y: 280; width: 30; height: 30
+        hoverEnabled: true
+    }
+
+    MouseArea {
         id: area
         objectName: "area"
         x: 240; y: 60; width: 60; height: 40
@@ -173,11 +180,16 @@ TestCase {
     }
 
     function test_no_click_reaches_the_app_while_picking() { // spec: QA-091
-        // A MouseArea: no hover, no click, no double-click.
+        // No hover: a MouseArea no other test points at.
         picker.start()
         verify(picker.active)
+        mouseMove(hoverProbe, 10, 10)
+        wait(50)
+        verify(!hoverProbe.containsMouse, "no hover reaches the MouseArea")
+        compare(picker.hovered.objectName, "hoverProbe")
+
+        // A MouseArea: no click, no double-click.
         mouseMove(area, 30, 20)
-        verify(!area.containsMouse, "no hover reaches the MouseArea")
         compare(picker.hovered.objectName, "area")
         mouseDoubleClickSequence(area, 30, 20, Qt.LeftButton, Qt.ShiftModifier)
         compare(areaDoubleClicks, 0)
@@ -211,6 +223,8 @@ TestCase {
         picker.stop()
 
         // The same input reaches the app when the picker is off.
+        mouseMove(hoverProbe, 10, 10)
+        tryVerify(() => hoverProbe.containsMouse, 1000, "hover reaches the MouseArea")
         mouseClick(area, 30, 20)
         compare(areaClicks, 1)
         mouseClick(button, 20, 20)
@@ -466,6 +480,35 @@ TestCase {
         compare(r(region.rect), [450, 300, right - 450, bottom - 300])
     }
 
+    function test_a_finishing_double_click_reaches_nothing() { // spec: QA-091
+        const before = TestInput.appEventFilterCount()
+        picker.start()
+        mouseMove(area, 30, 20)
+        // The first click finishes; the second click of the double-click comes after it.
+        mouseDoubleClickSequence(area, 30, 20)
+        verify(!picker.active)
+        compare(finishedSpy.count, 1)
+        compare(pickedSpy.count, 1, "the second click picks nothing")
+        compare(areaClicks, 0)
+        compare(areaDoubleClicks, 0, "the double-click doesn't reach the app")
+        verify(!area.pressed)
+
+        // The guard lasts the platform's double-click interval, then the filter goes and clicks
+        // reach the app again.
+        tryVerify(() => TestInput.appEventFilterCount() === before, Qt.styleHints.mouseDoubleClickInterval + 2000,
+                  "the guard ends")
+        mouseClick(area, 30, 20)
+        compare(areaClicks, 1)
+
+        // stop() ends the guard at once.
+        picker.start()
+        mouseMove(area, 30, 20)
+        mouseClick(area, 30, 20)
+        verify(TestInput.appEventFilterCount() > before, "guarding")
+        picker.stop()
+        compare(TestInput.appEventFilterCount(), before)
+    }
+
     function test_no_event_filter_when_inactive() { // spec: QA-091
         const before = TestInput.appEventFilterCount()
         verify(!picker.active)
@@ -484,6 +527,7 @@ TestCase {
         mouseMove(inner, 5, 5)
         mouseClick(inner, 5, 5)
         verify(!picker.active)
-        compare(TestInput.appEventFilterCount(), before, "finishing removes it")
+        // After the double-click interval (the guard of the next test).
+        tryVerify(() => TestInput.appEventFilterCount() === before, 5000, "finishing removes it")
     }
 }

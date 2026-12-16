@@ -28,10 +28,14 @@
 //   stop()     ends without finished.
 //   outward(), inward(), clear() (the picks).
 //   picked(pick) for each pick; finished(picks) on a plain click or drag; cancelled() on Esc.
+// After a finish the filter stays for the platform's double-click interval and swallows mouse
+// presses (with their double-clicks and releases), so the second click of a double-click doesn't
+// land on the app; then it goes. start() or stop() ends that guard at once.
 
 #include <QObject>
 #include <QPointF>
 #include <QPointer>
+#include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
 #include <QtQml/qqmlregistration.h>
@@ -78,7 +82,10 @@ protected:
 private:
     explicit NotePicker(QObject *parent);
 
-    void end();
+    // Ends picking; `guard` keeps the filter for the double-click guard (a finish).
+    void end(bool guard = false);
+    bool guardFilter(QObject *watched, QEvent *event);
+    void endGuard();
     void mouseMoved(QQuickWindow *window, QPointF pos);
     void mousePressed(QQuickWindow *window, QPointF pos);
     void mouseReleased(QPointF pos, bool shift);
@@ -102,4 +109,9 @@ private:
     // Wheel turns not yet a whole notch (angleDelta's 120).
     int m_wheel = 0;
     QPointer<PickerOverlay> m_overlay;
+    // The double-click guard after a finish.
+    QTimer m_guardTimer;
+    bool m_guarding = false;
+    bool m_guardExpired = false;
+    bool m_swallowRelease = false;
 };
