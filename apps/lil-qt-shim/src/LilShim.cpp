@@ -110,3 +110,8 @@ QVariantMap LilShim::describeItem(QObject *item) const
 {
     return notesource::describeItem(qobject_cast<QQuickItem *>(item));
 }
+
+NotePicker *LilShim::picker() const
+{
+    return NotePicker::instance();
+}

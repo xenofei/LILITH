@@ -216,17 +216,7 @@ QVariantMap rectOf(const QQuickItem *item)
 {
     const QQuickWindow *window = item->window();
     const qreal dpr = window ? window->devicePixelRatio() : 1.0;
-    const QRectF scene = item->mapRectToScene(QRectF(0, 0, item->width(), item->height()));
-    // Outward, with a hair of tolerance so 168.00000000000003 stays 168.
-    constexpr qreal eps = 1e-6;
-    const int left = qFloor(scene.left() * dpr + eps);
-    const int top = qFloor(scene.top() * dpr + eps);
-    const int right = qCeil(scene.right() * dpr - eps);
-    const int bottom = qCeil(scene.bottom() * dpr - eps);
-    return {{QStringLiteral("x"), left},
-            {QStringLiteral("y"), top},
-            {QStringLiteral("width"), right - left},
-            {QStringLiteral("height"), bottom - top}};
+    return notesource::deviceRect(item->mapRectToScene(QRectF(0, 0, item->width(), item->height())), dpr);
 }
 
 QVariantMap sourceMap(const Source &s)
@@ -239,6 +229,20 @@ QVariantMap sourceMap(const Source &s)
 } // namespace
 
 namespace notesource {
+
+QVariantMap deviceRect(const QRectF &scene, qreal dpr)
+{
+    // Outward, with a hair of tolerance so 168.00000000000003 stays 168.
+    constexpr qreal eps = 1e-6;
+    const int left = qFloor(scene.left() * dpr + eps);
+    const int top = qFloor(scene.top() * dpr + eps);
+    const int right = qCeil(scene.right() * dpr - eps);
+    const int bottom = qCeil(scene.bottom() * dpr - eps);
+    return {{QStringLiteral("x"), left},
+            {QStringLiteral("y"), top},
+            {QStringLiteral("width"), right - left},
+            {QStringLiteral("height"), bottom - top}};
+}
 
 int windowId(QQuickWindow *window)
 {

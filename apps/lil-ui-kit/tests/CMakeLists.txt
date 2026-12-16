@@ -3,12 +3,15 @@
 # change here: the closing block at the end registers it by its file name (P4c-R33).
 # Network: the runner counts the QML engine's network requests (tst_controls).
 find_package(Qt6 REQUIRED COMPONENTS Network)
+# CorePrivate: TestInput.appEventFilterCount reads the application's list of event filters
+# (tst_note_picker).
+find_package(Qt6 REQUIRED COMPONENTS CorePrivate)
 qt_add_executable(tst_lil_ui_kit main.cpp)
 # A console program (qt_standard_project_setup makes WIN32 executables), so it runs from a
 # terminal like any test.
 set_target_properties(tst_lil_ui_kit PROPERTIES WIN32_EXECUTABLE OFF)
 target_link_libraries(tst_lil_ui_kit PRIVATE
-    Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickTest Qt6::Network
+    Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickTest Qt6::Network Qt6::CorePrivate
     KDAB::kddockwidgets
     lil-qt-shim
     lil-ui-kitplugin
@@ -275,6 +278,10 @@ set_tests_properties(tst_real_core PROPERTIES
 # (spike 14: QT_SCALE_FACTOR scales offscreen windows, the offscreen config's "dpr" doesn't).
 lil_qml_test(tst_note_source tst_note_source.qml)
 set_property(TEST tst_note_source APPEND PROPERTY ENVIRONMENT "QT_SCALE_FACTOR=1.5")
+# Plan 4e, Task 6: LilShim.picker, at a scale of 1.5 too, so a pick's rect is checked against the
+# window's picture in device pixels.
+lil_qml_test(tst_note_picker tst_note_picker.qml)
+set_property(TEST tst_note_picker APPEND PROPERTY ENVIRONMENT "QT_SCALE_FACTOR=1.5")
 
 # The closing block (P4c-R33): every tst_*.qml, grab_*.qml and bench_*.qml of tests/ and ../bench
 # whose file no line above names (told by its file name, outside comments, so a test named apart

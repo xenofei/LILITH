@@ -2,6 +2,8 @@
 // LilShim, the QML singleton of module Lilith.Shim: the shim calls QML may make. The module is
 // static, linked into lil-image.exe and the test executable (Ruling Q8).
 
+#include "NotePicker.h"
+
 #include <QObject>
 #include <QString>
 #include <QVariantMap>
@@ -12,6 +14,8 @@ class LilShim : public QObject
     Q_OBJECT
     QML_ELEMENT
     QML_SINGLETON
+    // Point and note's picker (plan 4e, Task 6; QA-091), one per process: NotePicker.h.
+    Q_PROPERTY(NotePicker *picker READ picker CONSTANT)
 
 public:
     explicit LilShim(QObject *parent = nullptr);
@@ -65,4 +69,6 @@ public:
     // QML source line, chain of sources, rect in device pixels, window id and visible state, as
     // NoteSource.h describes it; an empty map for anything else.
     Q_INVOKABLE QVariantMap describeItem(QObject *item) const;
+
+    NotePicker *picker() const;
 };

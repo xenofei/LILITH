@@ -62,3 +62,6 @@ target_compile_definitions(lil-qt-shim-qml PRIVATE LIL_KDDW_VERSION="${LIL_KDDW_
 find_package(Qt6 REQUIRED COMPONENTS QmlPrivate)
 target_sources(lil-qt-shim-qml PRIVATE src/NoteSource.h src/NoteSource.cpp)
 target_link_libraries(lil-qt-shim-qml PRIVATE Qt6::QmlPrivate)
+# Plan 4e, Task 6: NotePicker, LilShim.picker (QA-091): one application-wide event filter while
+# picking, and an overlay item in the hovered window.
+target_sources(lil-qt-shim-qml PRIVATE src/NotePicker.h src/NotePicker.cpp)

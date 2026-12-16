@@ -29,7 +29,10 @@
 //     %USERPROFILE% substitution in Rust when it writes the note.
 //   windowId(window)    1, 2, 3… in the order windows are first described, kept on the window
 //                       itself; 0 for no window.
+//   deviceRect(scene, dpr)  a scene rectangle in device pixels as `rect` gives it: times `dpr`,
+//                       rounded outward (Task 6's Region picks use it too).
 
+#include <QRectF>
 #include <QVariantMap>
 
 class QQuickItem;
@@ -39,5 +42,6 @@ namespace notesource {
 
 QVariantMap describeItem(QQuickItem *item);
 int windowId(QQuickWindow *window);
+QVariantMap deviceRect(const QRectF &scene, qreal dpr);
 
 } // namespace notesource

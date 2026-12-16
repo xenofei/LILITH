@@ -36,6 +36,7 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QHash>
+#include <QImage>
 #include <QProcess>
 #include <QQuickWindow>
 #include <QThread>
@@ -51,6 +52,8 @@
 #include <QTemporaryDir>
 #include <QtQml/qqmlextensionplugin.h>
 #include <QtQuickTest>
+// The application's own list of event filters (TestInput.appEventFilterCount).
+#include <QtCore/private/qobject_p.h>
 
 #ifndef NOMINMAX
 #  define NOMINMAX
@@ -593,6 +596,47 @@ public:
             SendMessageW(hidden, WM_LBUTTONUP, 0, 0);
         }).detach();
         return true;
+    }
+
+    // How many event filters the application has (tst_note_picker): the live ones in its own
+    // list, so a filter left installed shows.
+    Q_INVOKABLE int appEventFilterCount() const
+    {
+        const QObjectPrivate *d = QObjectPrivate::get(QCoreApplication::instance());
+        if (!d->extraData)
+            return 0;
+        int n = 0;
+        for (const QPointer<QObject> &filter : d->extraData->eventFilters) {
+            if (filter)
+                ++n;
+        }
+        return n;
+    }
+
+    // `window` (a QQuickWindow) grabbed offscreen with grabWindow(), cropped at `rect` (device
+    // pixels: {x, y, width, height}) (tst_note_picker): {imageWidth, imageHeight, imageDpr (the
+    // picture's own ratio), width, height, argb: [a QRgb per pixel, row by row]}.
+    Q_INVOKABLE QVariantMap grabCrop(QObject *window, const QVariantMap &rect) const
+    {
+        auto *quick = qobject_cast<QQuickWindow *>(window);
+        if (!quick)
+            return {};
+        const QImage image = quick->grabWindow();
+        const QRect r(rect.value(QStringLiteral("x")).toInt(), rect.value(QStringLiteral("y")).toInt(),
+                      rect.value(QStringLiteral("width")).toInt(), rect.value(QStringLiteral("height")).toInt());
+        const QImage crop = image.copy(r).convertToFormat(QImage::Format_ARGB32);
+        QVariantList argb;
+        argb.reserve(qsizetype(crop.width()) * crop.height());
+        for (int y = 0; y < crop.height(); ++y) {
+            for (int x = 0; x < crop.width(); ++x)
+                argb.append(uint(crop.pixel(x, y)));
+        }
+        return {{QStringLiteral("imageWidth"), image.width()},
+                {QStringLiteral("imageHeight"), image.height()},
+                {QStringLiteral("imageDpr"), image.devicePixelRatio()},
+                {QStringLiteral("width"), crop.width()},
+                {QStringLiteral("height"), crop.height()},
+                {QStringLiteral("argb"), argb}};
     }
 
 private:
