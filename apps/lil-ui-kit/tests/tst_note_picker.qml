@@ -25,6 +25,7 @@ TestCase {
     property int areaDoubleClicks: 0
     property int buttonClicks: 0
     property int taps: 0
+    property int escReleases: 0
 
     Rectangle {
         id: outer
@@ -97,6 +98,7 @@ TestCase {
         id: field
         objectName: "field"
         x: 240; y: 160; width: 150; height: 40
+        Keys.onReleased: (event) => { if (event.key === Qt.Key_Escape) tc.escReleases += 1 }
     }
 
     // A part with a transparent one over it (opacity 0, with a child of its own).
@@ -207,6 +209,7 @@ TestCase {
         areaDoubleClicks = 0
         buttonClicks = 0
         taps = 0
+        escReleases = 0
         field.text = ""
         pickedSpy.clear()
         finishedSpy.clear()
@@ -423,6 +426,8 @@ TestCase {
 
     function test_esc_cancels_and_removes_the_overlay() { // spec: QA-091
         const win = tc.Window.window
+        const before = TestInput.appEventFilterCount()
+        field.forceActiveFocus()
         picker.start()
         mouseMove(inner, 5, 5)
         verify(overlayIn(win) !== null)
@@ -435,6 +440,22 @@ TestCase {
         compare(picker.picks.length, 0, "Esc clears the picks")
         compare(overlayIn(win), null)
         compare(Object.keys(picker.hovered).length, 0)
+        // Esc's release doesn't reach the focused field either, and then the filter is gone.
+        compare(escReleases, 0, "Esc's release stays with the picker")
+        compare(TestInput.appEventFilterCount(), before)
+        keyClick(Qt.Key_Escape)
+        compare(escReleases, 1, "the next Esc reaches the field")
+    }
+
+    function test_a_press_from_before_picking_is_released() { // spec: QA-091
+        // The app's own press, then picking starts before its release.
+        mousePress(area, 30, 20)
+        verify(area.pressed)
+        picker.start()
+        mouseRelease(area, 30, 20)
+        verify(!area.pressed, "the app gets the release of its own press")
+        verify(picker.active, "it isn't a pick")
+        compare(pickedSpy.count, 0)
     }
 
     function test_picks_in_a_floating_dock_window() { // spec: QA-091

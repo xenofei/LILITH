@@ -30,7 +30,10 @@
 //   picked(pick) for each pick; finished(picks) on a plain click or drag; cancelled() on Esc.
 // After a finish the filter stays for the platform's double-click interval and swallows mouse
 // presses (with their double-clicks and releases), so the second click of a double-click doesn't
-// land on the app; then it goes. start() or stop() ends that guard at once.
+// land on the app; then it goes. After Esc it stays until Esc's release (at most a second) and
+// swallows only Esc. start() or stop() ends either guard at once.
+// A left-button release with no press seen while picking (a press from before start()) goes to
+// the app, so the part it pressed lets go.
 
 #include <QObject>
 #include <QPointF>
@@ -82,8 +85,10 @@ protected:
 private:
     explicit NotePicker(QObject *parent);
 
-    // Ends picking; `guard` keeps the filter for the double-click guard (a finish).
-    void end(bool guard = false);
+    // What the filter still swallows after picking ends.
+    enum Guard { NoGuard, DoubleClickGuard, EscReleaseGuard };
+    // Ends picking; with a guard the filter stays for it.
+    void end(Guard guard = NoGuard);
     bool guardFilter(QObject *watched, QEvent *event);
     void endGuard();
     void mouseMoved(QQuickWindow *window, QPointF pos);
@@ -113,6 +118,9 @@ private:
     // The double-click guard after a finish.
     QTimer m_guardTimer;
     bool m_guarding = false;
+    Guard m_guard = NoGuard;
     bool m_guardExpired = false;
     bool m_swallowRelease = false;
+    // A release passed to the app (L-2), so its delivery to the app's items passes too.
+    const QEvent *m_passedRelease = nullptr;
 };

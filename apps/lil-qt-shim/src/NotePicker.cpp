@@ -29,6 +29,7 @@ constexpr qreal kOutline = 2;     // logical pixels, inside the outlined rectang
 constexpr qreal kLabelPad = 3;
 constexpr qreal kDragDistance = 6; // logical pixels; a longer drag makes a Region pick
 constexpr int kWheelStep = 120;    // one notch
+constexpr int kEscReleaseWaitMs = 1000; // the longest the filter waits for Esc's release
 
 QString joinLabel(const QVariant &labelPath)
 {
@@ -315,17 +316,22 @@ void NotePicker::endGuard()
 {
     m_guardTimer.stop();
     m_guarding = false;
+    m_guard = NoGuard;
     m_swallowRelease = false;
     QCoreApplication::instance()->removeEventFilter(this);
 }
 
-void NotePicker::end(bool guard)
+void NotePicker::end(Guard guard)
 {
-    if (guard) {
+    m_passedRelease = nullptr;
+    if (guard != NoGuard) {
         m_guarding = true;
+        m_guard = guard;
         m_guardExpired = false;
         m_swallowRelease = false;
-        m_guardTimer.start(QGuiApplication::styleHints()->mouseDoubleClickInterval());
+        m_guardTimer.start(guard == DoubleClickGuard
+                               ? QGuiApplication::styleHints()->mouseDoubleClickInterval()
+                               : kEscReleaseWaitMs);
     } else {
         QCoreApplication::instance()->removeEventFilter(this);
     }
@@ -433,7 +439,7 @@ void NotePicker::addPick(const QVariantMap &pick, bool keepPicking)
     emit picksChanged();
     emit picked(pick);
     if (!keepPicking && m_active) {
-        end(true);
+        end(DoubleClickGuard);
         emit finished(m_picks);
     }
 }
@@ -497,7 +503,7 @@ void NotePicker::mouseReleased(QPointF pos, bool shift)
         addPick(describeClipped(m_hoverItem), shift);
     } else if (!shift) {
         // A plain click on nothing still finishes.
-        end(true);
+        end(DoubleClickGuard);
         emit finished(m_picks);
     }
 }
@@ -505,7 +511,7 @@ void NotePicker::mouseReleased(QPointF pos, bool shift)
 void NotePicker::keyPressed(int key, Qt::KeyboardModifiers modifiers)
 {
     if (key == Qt::Key_Escape) {
-        end();
+        end(EscReleaseGuard);
         clear();
         emit cancelled();
     } else if (key == Qt::Key_Up && (modifiers & Qt::AltModifier)) {
@@ -519,6 +525,17 @@ bool NotePicker::guardFilter(QObject *watched, QEvent *event)
 {
     if (!qobject_cast<QQuickWindow *>(watched) && !qobject_cast<QQuickItem *>(watched))
         return false;
+    if (m_guard == EscReleaseGuard) {
+        const QEvent::Type type = event->type();
+        if ((type != QEvent::KeyPress && type != QEvent::KeyRelease && type != QEvent::ShortcutOverride)
+            || static_cast<QKeyEvent *>(event)->key() != Qt::Key_Escape)
+            return false;
+        if (type == QEvent::ShortcutOverride)
+            event->accept();
+        else if (type == QEvent::KeyRelease && !static_cast<QKeyEvent *>(event)->isAutoRepeat())
+            endGuard();
+        return true;
+    }
     switch (event->type()) {
     case QEvent::MouseButtonPress:
     case QEvent::MouseButtonDblClick:
@@ -545,7 +562,16 @@ bool NotePicker::eventFilter(QObject *watched, QEvent *event)
     auto *window = qobject_cast<QQuickWindow *>(watched);
     if (!window && !qobject_cast<QQuickItem *>(watched))
         return false;
+    if (!window && event == m_passedRelease)
+        return false; // the passed release, on its way to the app's items
     if (window) {
+        m_passedRelease = nullptr;
+        // The release of a press the picker didn't see (made before start()) is the app's.
+        if (event->type() == QEvent::MouseButtonRelease && !m_pressed
+            && static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton) {
+            m_passedRelease = event;
+            return false;
+        }
         switch (event->type()) {
         case QEvent::MouseMove:
             mouseMoved(window, static_cast<QMouseEvent *>(event)->scenePosition());
