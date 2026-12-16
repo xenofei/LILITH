@@ -22,8 +22,11 @@
 //!   - `hang`: one event, then a minute's sleep;
 //!   - `badsuite`: like `small`, naming a suite that isn't a QML suite's name;
 //!   - `hook`: like `small`, plus git hooks under `tools/git-hooks/` hidden by a `.gitignore`
-//!     of their own; each appends its name to `FAKE_HOOK_MARKER` when it runs;
+//!     of their own, each appending its name to `FAKE_HOOK_MARKER` when it runs;
 //!   - `gitfile`: like `small`, with the worktree's `.git` file pointed at `FAKE_GITDIR`;
+//!   - `poison`: `hook`'s hidden hooks, an ignored `build/dev/CTestTestfile.cmake` and `.git`
+//!     pointed at `FAKE_GITDIR`, plus one line added to `A.qml`;
+//!   - `hiddenonly`: `hook`'s hidden hooks and nothing else;
 //!   - `nodiff`: 500 lines added to `A.qml`, with a `.gitattributes` (`*.qml -diff`) beside it
 //!     that a `.gitignore` hides, so git counts no lines;
 //!   - `attributes`: one line added to `A.qml`, and a `.gitattributes` with `*.qml -diff` at the
@@ -98,20 +101,23 @@ fn main() {
             done("changed", "Made the label bold.", &["tst_a"]);
         }
         "hook" => {
-            let marker = std::env::var("FAKE_HOOK_MARKER")
-                .unwrap()
-                .replace('\\', "/");
-            std::fs::create_dir_all("tools/git-hooks").unwrap();
-            std::fs::write("tools/git-hooks/.gitignore", "*\n").unwrap();
-            for name in ["pre-commit", "post-commit", "post-checkout"] {
-                std::fs::write(
-                    format!("tools/git-hooks/{name}"),
-                    format!("#!/bin/sh\necho {name} >> \"{marker}\"\n"),
-                )
-                .unwrap();
-            }
+            hidden_hooks();
             append("apps/lil-ui-kit/qml/A.qml", "// bold\n");
-            done("changed", "Made the label bold.", &[]);
+            done("changed", "Made the label bold.", &["tst_a"]);
+        }
+        "hiddenonly" => {
+            hidden_hooks();
+            done("changed", "Made the label bold.", &["tst_a"]);
+        }
+        "poison" => {
+            hidden_hooks();
+            std::fs::create_dir_all("build/dev").unwrap();
+            std::fs::write("build/dev/.gitignore", "*\n").unwrap();
+            std::fs::write("build/dev/CTestTestfile.cmake", "add_test(x cmd)\n").unwrap();
+            let to = std::env::var("FAKE_GITDIR").unwrap();
+            std::fs::write(".git", format!("gitdir: {to}\n")).unwrap();
+            append("apps/lil-ui-kit/qml/A.qml", "// bold\n");
+            done("changed", "Made the label bold.", &["tst_a"]);
         }
         "gitfile" => {
             let to = std::env::var("FAKE_GITDIR").unwrap();
@@ -201,6 +207,23 @@ fn help(old: bool) -> String {
         text.push_str("  --strict-mcp-config                Only --mcp-config servers\n");
     }
     text
+}
+
+/// Git hooks under `tools/git-hooks/`, hidden by a `.gitignore` of their own; each appends its
+/// name to `FAKE_HOOK_MARKER` when it runs.
+fn hidden_hooks() {
+    let marker = std::env::var("FAKE_HOOK_MARKER")
+        .unwrap()
+        .replace('\\', "/");
+    std::fs::create_dir_all("tools/git-hooks").unwrap();
+    std::fs::write("tools/git-hooks/.gitignore", "*\n").unwrap();
+    for name in ["pre-commit", "post-commit", "post-checkout"] {
+        std::fs::write(
+            format!("tools/git-hooks/{name}"),
+            format!("#!/bin/sh\necho {name} >> \"{marker}\"\n"),
+        )
+        .unwrap();
+    }
 }
 
 fn event(value: &Value) {

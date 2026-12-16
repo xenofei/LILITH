@@ -18,7 +18,9 @@
 //!    checks: it builds its own build folder, outside the worktree, and runs one `ctest` call
 //!    per QML suite the report names, through the main checkout's `tools/dev-shell.ps1`;
 //! 7. writes `diff.patch` and `run/report.json`, commits a proposed change on `note/<id>`, and
-//!    sets `proposed`, `escalated`, `failed`, `refused` or `waiting_quota`.
+//!    sets `proposed`, `escalated`, `failed`, `refused` or `waiting_quota`; before any state but
+//!    `proposed` is written, it restores the worktree (its own `.git`, `reset --hard` to the
+//!    note's commit, `clean -ffdx`), so nothing the model wrote stays.
 //!
 //! Every move goes through the store. At its start the runner moves any `running` note to
 //! `interrupted`. A `waiting_quota` note runs again once the reset time in its `report.json` has
@@ -365,10 +367,21 @@ impl Runner {
         self.store.set_state(&id, State::Running, "worker", None)?;
         let mut report = RunReport::start(&id, self.utc());
         let ended = self.run(&id, &mut report);
-        let (state, detail) = match ended {
+        let (state, mut detail) = match ended {
             Ok(end) => end,
             Err(e) => (State::Failed, Some(e.to_string())),
         };
+        // Whatever the model left goes before the state is written: only a proposed change
+        // stays, as a commit on note/<id>.
+        if state != State::Proposed
+            && let Err(e) = self.restore(report.commit.as_deref())
+        {
+            let why = format!("the worktree couldn't be restored: {e}");
+            detail = Some(match detail {
+                Some(d) => format!("{d}; {why}"),
+                None => why,
+            });
+        }
         report.state = Some(state);
         report.detail = detail.clone();
         report.ended_utc = self.utc();
@@ -731,17 +744,39 @@ impl Runner {
                 })?
             }
         };
+        self.write_gitfile(git_dir)?;
+        self.wt(&["reset", "-q", "--hard"])?;
+        self.wt(&["clean", "-q", "-ffdx"])?;
+        self.wt(&["checkout", "-q", "-B", branch, commit])?;
+        Ok(())
+    }
+
+    /// Writes the worktree's `.git` file, pointing at `git_dir`, and trusts it from here on.
+    fn write_gitfile(&mut self, git_dir: PathBuf) -> Result<()> {
         let gitfile = self.worktree.join(".git");
         if gitfile.is_dir() {
             std::fs::remove_dir_all(&gitfile).map_err(|e| NoteError::Io(gitfile.clone(), e))?;
         }
-        let written =
-            format!("gitdir: {}\n", git_dir.to_string_lossy().replace('\\', "/")).into_bytes();
+        let written = gitfile_text(&git_dir).into_bytes();
         write_file(&gitfile, &written)?;
         self.trusted = Some((git_dir, written));
-        self.wt(&["reset", "-q", "--hard"])?;
+        Ok(())
+    }
+
+    /// Puts the worktree back after a run that isn't `proposed`: the runner's own `.git`, then
+    /// `reset --hard <base>` and `clean -ffdx`, so nothing the model wrote, hidden or not, stays.
+    /// Nothing to do while the worktree hasn't been made.
+    fn restore(&mut self, base: Option<&str>) -> Result<()> {
+        self.trusted = None;
+        let Some(git_dir) = self.registered_git_dir()? else {
+            return Ok(());
+        };
+        self.write_gitfile(git_dir)?;
+        match base {
+            Some(commit) => self.wt(&["reset", "-q", "--hard", commit])?,
+            None => self.wt(&["reset", "-q", "--hard"])?,
+        };
         self.wt(&["clean", "-q", "-ffdx"])?;
-        self.wt(&["checkout", "-q", "-B", branch, commit])?;
         Ok(())
     }
 
@@ -1041,6 +1076,11 @@ pub fn note_md(note: &Note, replies: &[ReplyLine], pictures: &[String]) -> Strin
     md.push_str(&escape_note_data(&data));
     md.push_str("\n</note-data>\n");
     md
+}
+
+/// The `.git` file the runner writes in its worktree, pointing at `git_dir`.
+fn gitfile_text(git_dir: &Path) -> String {
+    format!("gitdir: {}\n", git_dir.to_string_lossy().replace('\\', "/"))
 }
 
 /// Whether `a` and `b` name the same folder: as written (case and separators ignored), or once

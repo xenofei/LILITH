@@ -1209,3 +1209,50 @@ fn marks_check_and_move_under_one_lock() {
     assert!(refused.to_string().contains("can't move"), "{refused}");
     assert_eq!(fx.state(&id).state, State::Queued);
 }
+
+#[test] // spec: QA-095
+fn a_run_that_isnt_proposed_leaves_nothing_behind() {
+    // Hidden hooks, an ignored build file and a rewritten .git, then escalated; hidden hooks
+    // only, then failed ("changed nothing"). Either way the worktree is back at the note's
+    // commit, with the runner's own .git, before the state is written.
+    for (mode, ends) in [("poison", State::Escalated), ("hiddenonly", State::Failed)] {
+        let fx = Fixture::new();
+        let id = fx.note("Make the label bold.");
+        let mut runner = fx.runner(mode).unwrap();
+        run_one(&mut runner, &id);
+        assert_eq!(fx.state(&id).state, ends, "{mode}");
+        let gitfile = std::fs::read_to_string(fx.worktree.join(".git")).unwrap();
+        assert!(gitfile.contains("worktrees"), "{mode}: {gitfile}");
+        for left in [
+            "tools/git-hooks/pre-commit",
+            "tools/git-hooks/.gitignore",
+            "build",
+        ] {
+            assert!(!fx.worktree.join(left).exists(), "{mode}: {left}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(fx.worktree.join("apps/lil-ui-kit/qml/A.qml")).unwrap(),
+            "Item {}\n",
+            "{mode}"
+        );
+        assert_eq!(
+            git(
+                &fx.worktree,
+                &[
+                    "status",
+                    "--porcelain",
+                    "--ignored",
+                    "--untracked-files=all"
+                ]
+            ),
+            "",
+            "{mode}"
+        );
+        assert_eq!(
+            git(&fx.worktree, &["rev-parse", "HEAD"]),
+            fx.commit,
+            "{mode}"
+        );
+        assert!(!fx.marker.exists(), "{mode}");
+    }
+}
