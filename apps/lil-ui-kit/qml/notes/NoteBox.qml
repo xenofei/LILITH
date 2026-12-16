@@ -71,8 +71,9 @@ Rectangle {
         sizeFlipped = false
         message = ""
         load()
-        place(rect)
+        _rect = rect || null
         visible = true
+        place()
         textField.forceActiveFocus(Qt.PopupFocusReason)
     }
 
@@ -93,23 +94,43 @@ Rectangle {
         kindBox.currentIndex = kinds.findIndex(k => k.value === kind)
     }
 
-    // Beside `rect` (its right, else its left), inside the parent; the parent's top right without.
-    function place(rect) {
+    // The pointed part's rect the box is placed beside (logical pixels of its parent), or null.
+    property var _rect: null
+
+    // The box's place, whole inside its parent, from its real height: placed again whenever that
+    // changes (the first layout, sent, a message). Beside the part (its right, else its left) at
+    // its top, moved up as far as the window needs; with no room beside it, below the part, else
+    // above it, else as far as fits. Without a part, the parent's top right.
+    function place() {
         const p = parent
         if (!p)
             return
         const gap = Theme.spacing
-        if (!rect) {
-            x = Math.max(0, p.width - width - gap)
-            y = gap
-            return
+        const clampX = v => Math.max(0, Math.min(v, p.width - width))
+        const clampY = v => Math.max(0, Math.min(v, p.height - height))
+        const r = _rect
+        if (!r) {
+            x = clampX(p.width - width - gap)
+            y = clampY(gap)
+        } else if (r.x + r.width + gap + width <= p.width) {
+            x = r.x + r.width + gap
+            y = clampY(r.y)
+        } else if (r.x - gap - width >= 0) {
+            x = r.x - gap - width
+            y = clampY(r.y)
+        } else {
+            x = clampX(r.x)
+            if (r.y + r.height + gap + height <= p.height)
+                y = r.y + r.height + gap
+            else if (r.y - gap - height >= 0)
+                y = r.y - gap - height
+            else
+                y = clampY(r.y + r.height + gap)
         }
-        let left = rect.x + rect.width + gap
-        if (left + width > p.width)
-            left = rect.x - width - gap
-        x = Math.max(0, Math.min(left, p.width - width))
-        y = Math.max(0, Math.min(rect.y, p.height - height))
     }
+
+    onHeightChanged: if (visible) place()
+    onWidthChanged: if (visible) place()
 
     function chooseKind(value) {
         kind = value

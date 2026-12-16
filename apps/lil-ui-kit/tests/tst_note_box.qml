@@ -210,6 +210,43 @@ TestCase {
         verify(s.box.sizeChip.visible)
     }
 
+    function inside(t) {
+        const b = t.box
+        return b.x >= 0 && b.y >= 0 && b.x + b.width <= t.host.width && b.y + b.height <= t.host.height
+    }
+
+    function overlaps(b, r) {
+        return b.x < r.x + r.width && r.x < b.x + b.width && b.y < r.y + r.height && r.y < b.y + b.height
+    }
+
+    // The box stays whole inside the window beside a part at any edge, as its height changes
+    // (sent, a message), and keeps off the part where there is room.
+    function test_the_box_stays_inside_the_window_at_every_edge() { // spec: QA-092
+        const t = make()
+        const W = t.host.width, H = t.host.height
+        const parts = {
+            "top left": {x: 0, y: 0, width: 40, height: 20},
+            "top right": {x: W - 40, y: 0, width: 40, height: 20},
+            "bottom left": {x: 0, y: H - 20, width: 40, height: 20},
+            "bottom right": {x: W - 40, y: H - 20, width: 40, height: 20},
+            "the full width": {x: 0, y: H / 2, width: W, height: 20},
+            "the full width, at the bottom": {x: 0, y: H - 20, width: W, height: 20}
+        }
+        for (const name in parts) {
+            const id = openOn(t)
+            const r = parts[name]
+            t.box.open(id, r)
+            waitForRendering(t.host.contentItem)
+            verify(inside(t), name + ": " + [t.box.x, t.box.y, t.box.width, t.box.height])
+            verify(!overlaps(t.box, r), name + ": keeps off the part")
+            t.box.textField.text = "Make it say Keep"
+            mouseClick(t.box.sendButton)
+            waitForRendering(t.host.contentItem)
+            verify(inside(t), name + ", sent: " + [t.box.x, t.box.y, t.box.width, t.box.height])
+            t.box.close()
+        }
+    }
+
     // APP-156: Tab and Shift+Tab leave the note text and go through kind, size, "Save for later"
     // and "Send"; Ctrl+Enter sends, or saves when there is nothing to send.
     function test_the_box_works_from_the_keyboard() { // spec: QA-092
