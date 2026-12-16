@@ -32,8 +32,9 @@
 // presses (with their double-clicks and releases), so the second click of a double-click doesn't
 // land on the app; then it goes. After Esc it stays until Esc's release (at most a second) and
 // swallows only Esc. start() or stop() ends either guard at once.
-// A left-button release with no press seen while picking (a press from before start()) goes to
-// the app, so the part it pressed lets go.
+// A press held when start() is called ends canceled: start() cancels its grabs (the item or
+// pointer handler that took it gets a cancel, not a click or tap), and its release goes to the
+// window only, not on to the window's items.
 
 #include <QObject>
 #include <QPointF>
@@ -121,6 +122,4 @@ private:
     Guard m_guard = NoGuard;
     bool m_guardExpired = false;
     bool m_swallowRelease = false;
-    // A release passed to the app (L-2), so its delivery to the app's items passes too.
-    const QEvent *m_passedRelease = nullptr;
 };

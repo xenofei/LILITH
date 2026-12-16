@@ -469,13 +469,43 @@ TestCase {
 
     function test_a_press_from_before_picking_is_released() { // spec: QA-091
         // The app's own press, then picking starts before its release.
+        // It ends canceled: the part lets go, with no click and no tap.
         mousePress(area, 30, 20)
         verify(area.pressed)
         picker.start()
         mouseRelease(area, 30, 20)
-        verify(!area.pressed, "the app gets the release of its own press")
+        verify(!area.pressed, "the MouseArea lets go of its own press")
+        compare(areaClicks, 0, "no click")
         verify(picker.active, "it isn't a pick")
         compare(pickedSpy.count, 0)
+        picker.stop()
+
+        mousePress(tapTarget, 20, 20)
+        picker.start()
+        mouseRelease(tapTarget, 20, 20)
+        compare(taps, 0, "no tap")
+        verify(picker.active)
+        compare(pickedSpy.count, 0)
+        picker.stop()
+
+        // The first click after picking works.
+        mouseClick(area, 30, 20)
+        compare(areaClicks, 1)
+        mouseClick(tapTarget, 20, 20)
+        compare(taps, 1)
+    }
+
+    function test_only_esc_waits_for_its_release() { // spec: QA-091
+        // While the picker waits for Esc's release, other keys reach the app.
+        field.forceActiveFocus()
+        picker.start()
+        keyPress(Qt.Key_Escape)
+        compare(cancelledSpy.count, 1)
+        verify(!picker.active)
+        keyClick(Qt.Key_A)
+        compare(field.text, "a", "another key reaches the field")
+        keyRelease(Qt.Key_Escape)
+        compare(escReleases, 0, "Esc's release stays with the picker")
     }
 
     function test_picks_in_a_floating_dock_window() { // spec: QA-091

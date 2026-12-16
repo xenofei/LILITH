@@ -19,6 +19,10 @@
 
 #include <algorithm>
 
+// The pointing devices' grabs, to cancel a press held when picking starts (QPointingDevicePrivate;
+// Lilith.Shim links Qt6::GuiPrivate already).
+#include <QtGui/private/qpointingdevice_p.h>
+
 namespace {
 
 // The kit's Theme.accent and Theme.bg. Theme is a QML singleton of Lilith.UiKit, which the shim
@@ -114,6 +118,29 @@ QVariantMap regionPick(QQuickWindow *window, const QRectF &sceneRect)
             {QStringLiteral("windowId"), notesource::windowId(window)},
             {QStringLiteral("visibleText"), QString()},
             {QStringLiteral("props"), QVariantMap()}};
+}
+
+// Cancels every grab of a press held now (a press from before picking): the grabbing items and
+// pointer handlers (a MouseArea, a TapHandler) get a cancel, so the press ends with no click or
+// tap. Qt Quick delivers a release to its handlers directly, past any event filter, so letting the
+// release reach only the window isn't enough for a TapHandler.
+void cancelHeldGrabs()
+{
+    for (const QInputDevice *device : QInputDevice::devices()) {
+        const auto *pointing = qobject_cast<const QPointingDevice *>(device);
+        if (!pointing)
+            continue;
+        auto *d = QPointingDevicePrivate::get(const_cast<QPointingDevice *>(pointing));
+        QList<QPointer<QObject>> grabbers;
+        for (const QPointingDevicePrivate::EventPointData &point : d->activePoints.values()) {
+            grabbers.append(point.exclusiveGrabber);
+            grabbers.append(point.passiveGrabbers);
+        }
+        for (const QPointer<QObject> &grabber : grabbers) {
+            if (grabber)
+                d->removeGrabber(grabber, true);
+        }
+    }
 }
 
 // Input the picker takes; every other event passes.
@@ -284,6 +311,7 @@ void NotePicker::start()
         endGuard();
     clear();
     m_active = true;
+    cancelHeldGrabs();
     // One hover-leave for each window before the filter takes over, so what the cursor hovers
     // now (a ToolTip shown on hover, a highlight) lets go instead of staying for the session.
     for (QWindow *window : QGuiApplication::topLevelWindows()) {
@@ -323,7 +351,6 @@ void NotePicker::endGuard()
 
 void NotePicker::end(Guard guard)
 {
-    m_passedRelease = nullptr;
     if (guard != NoGuard) {
         m_guarding = true;
         m_guard = guard;
@@ -562,16 +589,13 @@ bool NotePicker::eventFilter(QObject *watched, QEvent *event)
     auto *window = qobject_cast<QQuickWindow *>(watched);
     if (!window && !qobject_cast<QQuickItem *>(watched))
         return false;
-    if (!window && event == m_passedRelease)
-        return false; // the passed release, on its way to the app's items
     if (window) {
-        m_passedRelease = nullptr;
-        // The release of a press the picker didn't see (made before start()) is the app's.
+        // The release of a press the picker didn't see (made before start()) goes to the window,
+        // which ends its grab; its delivery to the item is swallowed below, so the item's press
+        // ends canceled, not as a click.
         if (event->type() == QEvent::MouseButtonRelease && !m_pressed
-            && static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton) {
-            m_passedRelease = event;
+            && static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton)
             return false;
-        }
         switch (event->type()) {
         case QEvent::MouseMove:
             mouseMoved(window, static_cast<QMouseEvent *>(event)->scenePosition());
