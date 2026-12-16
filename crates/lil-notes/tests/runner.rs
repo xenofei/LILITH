@@ -852,7 +852,8 @@ fn cli_lists_work_list_mark_land() {
     );
 
     // `land` refuses main before anything else: only plan-<name> branches, exactly and
-    // case-sensitively (git on Windows reads `MAIN` as `main`), and by default `notes`.
+    // case-sensitively (git on Windows reads `MAIN` as `main`), and `notes`, by default or
+    // named by `--onto`.
     use lil_notes::land::onto_branch;
     for bad in [
         "main",
@@ -868,16 +869,21 @@ fn cli_lists_work_list_mark_land() {
         "plan-",
         "plan--x",
         "plan-4e/x",
-        "notes",
+        "Notes",
+        "refs/heads/notes",
         "-plan-4e",
     ] {
         assert!(onto_branch(Some(bad), None).is_err(), "{bad}");
         assert!(onto_branch(None, Some(bad)).is_err(), "plan branch {bad}");
     }
-    for good in ["plan-4e", "plan-4e-extra", "plan-0"] {
+    for good in ["plan-4e", "plan-4e-extra", "plan-0", "notes"] {
         assert_eq!(onto_branch(Some(good), None).unwrap(), good);
+    }
+    // A note's plan branch is a plan branch: `notes` there is refused.
+    for good in ["plan-4e", "plan-4e-extra", "plan-0"] {
         assert_eq!(onto_branch(None, Some(good)).unwrap(), good);
     }
+    assert!(onto_branch(None, Some("notes")).is_err());
     // `--onto` comes before the note's plan branch; with neither, the fixed default `notes`.
     assert_eq!(
         onto_branch(Some("plan-5"), Some("plan-4e")).unwrap(),

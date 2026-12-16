@@ -47,16 +47,22 @@ pub fn may_land_onto(name: &str) -> bool {
 }
 
 /// The branch `land` lands onto: `onto` when given, else the note's `plan_branch`, else
-/// [`DEFAULT_ONTO`]. A branch named by `--onto` or by the note must be a plan branch; `main`,
-/// a ref path (`refs/heads/main`, `origin/main`) and anything else is refused.
+/// [`DEFAULT_ONTO`]. A branch named by `--onto` must be one land may land onto
+/// ([`may_land_onto`]), and one named by the note a plan branch; `main`, a ref path
+/// (`refs/heads/main`, `origin/main`) and anything else is refused.
 pub fn onto_branch(onto: Option<&str>, plan_branch: Option<&str>) -> Result<String, String> {
-    match onto.or(plan_branch) {
-        Some(name) if is_plan_branch(name) => Ok(name.to_string()),
-        Some(name) => Err(format!(
+    match (onto, plan_branch) {
+        (Some(name), _) if may_land_onto(name) => Ok(name.to_string()),
+        (Some(name), _) => Err(format!(
             "lil dev notes land lands only onto a plan branch (plan-<name>: lowercase letters, \
-             digits and -), never {name:?}, and never main"
+             digits and -) or {DEFAULT_ONTO}, never {name:?}, and never main"
         )),
-        None => Ok(DEFAULT_ONTO.to_string()),
+        (None, Some(name)) if is_plan_branch(name) => Ok(name.to_string()),
+        (None, Some(name)) => Err(format!(
+            "the note was built on {name:?}, which isn't a plan branch (plan-<name>: lowercase \
+             letters, digits and -); land never lands onto main: name the branch with --onto"
+        )),
+        (None, None) => Ok(DEFAULT_ONTO.to_string()),
     }
 }
 

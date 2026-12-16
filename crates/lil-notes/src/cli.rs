@@ -71,8 +71,8 @@ pub enum NotesCommand {
         /// The note's id (dn_ and 12 hex characters).
         #[arg(value_parser = parse_id)]
         id: NoteId,
-        /// The plan branch to land onto (plan-<name>); by default the note's plan branch, else
-        /// `notes`.
+        /// The branch to land onto: a plan branch (plan-<name>) or `notes`; by default the
+        /// note's plan branch, else `notes`.
         #[arg(long, conflicts_with = "done")]
         onto: Option<String>,
         /// Remove the landing marker a land left when it was stopped part way, so the worker
