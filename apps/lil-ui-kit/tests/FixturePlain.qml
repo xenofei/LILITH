@@ -17,5 +17,6 @@ Window {
         Text { objectName: "hidden"; visible: false; text: "Not shown" }
         TextInput { objectName: "field"; y: 40; width: 100; text: "Select me" }
         Rectangle { objectName: "box"; x: 6; y: 4; width: 101; height: 33 }
+        TextInput { objectName: "password"; y: 60; width: 100; echoMode: TextInput.Password; text: "s3cret-value" }
     }
 }

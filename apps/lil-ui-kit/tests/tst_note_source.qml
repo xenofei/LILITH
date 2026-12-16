@@ -177,6 +177,19 @@ TestCase {
         compare(LilShim.describeItem(tileItem.parent).labelPath, ["Preview", "Item"])
     }
 
+    function test_a_password_field_gives_only_its_mask() { // spec: QA-091, QA-093
+        const w = openFixture("FixturePlain.qml")
+        const field = named(w, "password")
+        field.selectAll()
+        verify(field.displayText.length > 0)
+        verify(field.displayText !== field.text)
+        const d = LilShim.describeItem(field)
+        compare(d.visibleText, field.displayText)
+        compare(d.props.text, field.displayText)
+        verify(!("selectedText" in d.props), "a password field gives no selectedText")
+        verify(JSON.stringify(d).indexOf("s3cret-value") < 0, "the typed text is nowhere in the description")
+    }
+
     function test_rect_is_in_device_pixels() { // spec: QA-091, QA-093
         const w = openFixture("FixturePlain.qml")
         const box = named(w, "box")
