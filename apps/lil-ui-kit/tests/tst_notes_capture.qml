@@ -296,6 +296,35 @@ TestCase {
         compare(JSON.parse(t.notes.noteJson(big)).state.state, "queued")
     }
 
+    // P4e-R8: while `polling`, a change another program makes is seen within about 3 s; after,
+    // none is.
+    function test_polling_sees_changes_only_while_on() { // spec: QA-092
+        const dir = TestFiles.newDir("notes")
+        const watcher = createTemporaryObject(bridgeComponent, tc, {dir: dir})
+        const writer = createTemporaryObject(bridgeComponent, tc, {dir: dir})
+        compare(watcher.rowCount(), 0)
+        watcher.polling = true
+        writer.capture("[]", JSON.stringify(context()), "idea")
+        const t0 = Date.now()
+        tryVerify(() => watcher.rowCount() === 1, 3000, "the new note is seen")
+        verify(Date.now() - t0 <= 3000)
+        watcher.polling = false
+        writer.capture("[]", JSON.stringify(context()), "idea")
+        wait(2600)
+        compare(watcher.rowCount(), 1, "nothing is read while polling is off")
+    }
+
+    function test_a_destroyed_polling_bridge_leaves_no_call_behind() { // spec: QA-092
+        failOnWarning(/./)
+        const dir = TestFiles.newDir("notes")
+        const bridge = bridgeComponent.createObject(tc, {dir: dir})
+        bridge.polling = true
+        bridge.destroy()
+        wait(2600)
+        const other = createTemporaryObject(bridgeComponent, tc, {dir: dir})
+        compare(other.rowCount(), 0)
+    }
+
     // The machine is under load when 10 timers of 20 ms come late by more than 15 ms on average.
     function lateness() {
         let late = 0
