@@ -28,10 +28,12 @@ pub const REPORT_SCHEMA_V1: &str = concat!(
 /// `claude` 2.1.325's help, with the `.git` denials of P4e-R12a added to `--disallowedTools`
 /// (defence in depth: the runner's own checks hold without them). An `Edit(path)` rule covers
 /// every file-editing tool, Write included; a `Write(path)` rule is ignored with a startup
-/// warning, so there are none. The prompt goes on standard input. Lists are one comma-separated
-/// argument, because these options take several values and could swallow the next one. None
-/// of them spends extra usage.
-pub const CLAUDE_ARGS_V1: [&str; 20] = [
+/// warning, so there are none. Edits are approved only under `apps/`; reading, globbing and
+/// grepping stay worktree-wide. `--restricted` (R3-H1; 2.1.325's help) confines the file tools
+/// to the working directory, the worktree, and ignores user, project and local settings files.
+/// The prompt goes on standard input. Lists are one comma-separated argument, because these
+/// options take several values and could swallow the next one. None of them spends extra usage.
+pub const CLAUDE_ARGS_V1: [&str; 21] = [
     "-p",
     "--output-format",
     "stream-json",
@@ -45,7 +47,7 @@ pub const CLAUDE_ARGS_V1: [&str; 20] = [
     "--tools",
     "Read,Edit,Write,Glob,Grep",
     "--allowedTools",
-    "Read,Edit,Write,Glob,Grep",
+    "Read,Glob,Grep,Edit(./apps/**)",
     "--disallowedTools",
     "Bash,PowerShell,WebFetch,WebSearch,Agent,Edit(./.github/**),Edit(./.claude/**),\
      Edit(./.git),Edit(./.git/**)",
@@ -53,6 +55,7 @@ pub const CLAUDE_ARGS_V1: [&str; 20] = [
     "project",
     "--strict-mcp-config",
     "--no-session-persistence",
+    "--restricted",
 ];
 
 /// The options of [`CLAUDE_ARGS_V1`] whose value is a choice the help lists.
@@ -262,6 +265,7 @@ mod tests {
             "project",
             "--strict-mcp-config",
             "--no-session-persistence",
+            "--restricted",
         ] {
             assert!(words.contains(&word), "{word}");
         }
@@ -320,6 +324,20 @@ mod tests {
             denied.iter().all(|rule| !rule.starts_with("Write(")),
             "{denied:?}"
         );
+    }
+
+    #[test] // spec: QA-095
+    fn the_file_tools_stay_in_the_worktree_and_edit_only_apps() {
+        // R3-H1: --restricted confines the file tools to the working directory, and edits are
+        // approved only under apps/ (an Edit rule covers Write); reading stays worktree-wide.
+        assert!(CLAUDE_ARGS_V1.contains(&"--restricted"));
+        let at = CLAUDE_ARGS_V1
+            .iter()
+            .position(|a| *a == "--allowedTools")
+            .unwrap();
+        assert_eq!(CLAUDE_ARGS_V1[at + 1], "Read,Glob,Grep,Edit(./apps/**)");
+        assert!(!CLAUDE_ARGS_V1.contains(&"--settings"));
+        assert!(!CLAUDE_ARGS_V1.contains(&"--add-dir"));
     }
 
     #[test] // spec: QA-095

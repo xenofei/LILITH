@@ -6,7 +6,7 @@
 //!
 //! - `--version` prints `2.1.325 (Claude Code)`; mode `badversion` exits 1 instead.
 //! - `--help` prints a help that names every flag and choice of `CLAUDE_ARGS_V1`; mode `oldhelp`
-//!   leaves out `--strict-mcp-config`.
+//!   leaves out `--strict-mcp-config`, and mode `norestricted` leaves out `--restricted`.
 //! - Any other call is a run: it counts the run in `<dir>\runs`, saves its arguments to
 //!   `<dir>\args-<n>.json`, its standard input to `<dir>\prompt-<n>.md` and the pictures under
 //!   `test-results\notes\` to `<dir>\seen-<n>\`, then acts as the
@@ -76,7 +76,10 @@ fn main() {
             return;
         }
         [flag] if flag == "--help" => {
-            print!("{}", help(modes.contains(&"oldhelp")));
+            print!(
+                "{}",
+                help(modes.contains(&"oldhelp"), modes.contains(&"norestricted"))
+            );
             return;
         }
         _ => {}
@@ -241,8 +244,8 @@ fn main() {
 }
 
 /// The help, naming every flag and choice the runner needs (all but `--strict-mcp-config` when
-/// `old`).
-fn help(old: bool) -> String {
+/// `old`, all but `--restricted` when `unrestricted`).
+fn help(old: bool, unrestricted: bool) -> String {
     let mut text = String::from(
         "Usage: claude [options] [command] [prompt]\n\n\
          Options:\n\
@@ -260,6 +263,11 @@ fn help(old: bool) -> String {
     );
     if !old {
         text.push_str("  --strict-mcp-config                Only --mcp-config servers\n");
+    }
+    if !unrestricted {
+        text.push_str(
+            "  --restricted                       File tools in the working directories\n",
+        );
     }
     text
 }

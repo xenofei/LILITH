@@ -854,7 +854,7 @@ fn fx_note_for_land() -> lil_notes::cli::LandInput {
 
 #[test] // spec: QA-095
 fn an_unsupported_claude_stops_with_notes_claude_unsupported() {
-    for mode in ["oldhelp", "badversion"] {
+    for mode in ["oldhelp", "norestricted", "badversion"] {
         let fx = Fixture::new();
         let id = fx.note("Make the label bold.");
         let err = fx.runner(mode).unwrap_err();
@@ -869,6 +869,9 @@ fn an_unsupported_claude_stops_with_notes_claude_unsupported() {
         );
         if mode == "oldhelp" {
             assert!(err.to_string().contains("--strict-mcp-config"), "{err}");
+        }
+        if mode == "norestricted" {
+            assert!(err.to_string().contains("--restricted"), "{err}");
         }
         // No run started: the note is still queued, claude never ran with -p, no worktree.
         assert_eq!(fx.state(&id).state, State::Queued);
