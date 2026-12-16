@@ -86,6 +86,23 @@ function inWindow(pick, windowFile) {
     return chain.length > 0 && chain[chain.length - 1].file === windowFile
 }
 
+// Where the pointed part `pick` is, for the note box's header: "" in the window whose own QML
+// file is `windowFile`; "In the confirmation window"; "In a floating window: <panel>" for a part
+// of a panel (`panels`, Panels.js's `all`) in a floating dock window; else "In another window".
+function windowLabel(pick, windowFile, panels) {
+    if (inWindow(pick, windowFile))
+        return ""
+    const chain = pick && pick.chain ? pick.chain : []
+    if (chain.some(c => /(^|\/)ConfirmWindow\.qml$/.test(c.file)))
+        return "In the confirmation window"
+    for (let i = chain.length - 1; i >= 0; --i) {
+        const panel = (panels || []).find(p => chain[i].file === "apps/lil-ui-kit/qml/" + p.source.replace(/^\.\.\//, ""))
+        if (panel)
+            return "In a floating window: " + panel.title
+    }
+    return "In another window"
+}
+
 // `pick`'s rect in logical pixels of its window, the note made at device pixel ratio `scale`.
 function logicalRect(pick, scale) {
     const s = scale > 0 ? scale : 1

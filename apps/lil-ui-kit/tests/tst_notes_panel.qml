@@ -12,6 +12,7 @@ import Lilith.Core
 import Lilith.Shim
 import Lilith.UiKit
 import "../qml/notes/NoteStates.js" as NoteStates
+import "../qml/shell/Panels.js" as Panels
 
 TestCase {
     id: tc
@@ -33,6 +34,11 @@ TestCase {
     Component {
         id: bridgeComponent
         NotesBridge {}
+    }
+
+    Component {
+        id: shellComponent
+        ShellWindow {}
     }
 
     Component {
@@ -324,6 +330,61 @@ TestCase {
             compare(NoteStates.notesLive("", real), true, scheme)
         }
         compare(NoteStates.notesLive("", null), true)
+    }
+
+    // A real shell on a folder of the test's own, shown and laid out.
+    function makeShell() {
+        const core = createTemporaryObject(coreComponent, tc)
+        const shell = createTemporaryObject(shellComponent, tc, {core: core})
+        shell.notes.dir = TestFiles.newDir("notes")
+        shell.visible = true
+        tryVerify(() => shell.docks.home.content && shell.docks.home.content.width > 0 && shell.layoutSettled, 5000)
+        return shell
+    }
+
+    // An M1 limit: a part in a floating dock window or the confirmation window gets its note box
+    // centred in the main window, whose header names the window, and no note marker.
+    function test_a_part_in_another_window_gets_the_box_centred_and_named() { // spec: QA-092
+        const shell = makeShell()
+        const dock = shell.docks.home
+        const panel = dock.content
+        dock.isFloating = true
+        tryVerify(() => dock.isFloating && panel.Window.window && panel.Window.window !== shell, 5000)
+        tryVerify(() => panel.Window.window.visible && panel.width > 0, 5000)
+        waitForRendering(panel)
+        const id = shell.captureNote([LilShim.describeItem(panel)])
+        verify(id.startsWith("dn_"), shell.notes.error)
+        const box = shell.noteBox
+        verify(box.visible)
+        waitForRendering(shell.contentItem)
+        compare(box.where, "In a floating window: Home")
+        compare(findChild(box, "whereLabel").text, "In a floating window: Home")
+        verify(findChild(box, "whereLabel").visible)
+        verify(Math.abs(box.x - (shell.width - box.width) / 2) <= 1, "centred across: " + box.x)
+        verify(Math.abs(box.y - (shell.height - box.height) / 2) <= 1, "centred down: " + box.y)
+        box.textField.text = "Home needs a clearer first step."
+        box.sendButton.clicked()
+        compare(shell.noteMarkers.count, 0, "no note marker for a part in another window")
+
+        // Docked again, a part of the main window: beside it, with no header.
+        dock.isFloating = false
+        tryVerify(() => !dock.isFloating && panel.Window.window === shell, 5000)
+        box.close()
+        shell.captureNote([LilShim.describeItem(shell.topBar.pointButton)])
+        compare(box.where, "")
+        verify(!findChild(box, "whereLabel").visible)
+
+        // The window a chain names, from its outermost declarations.
+        const chain = files => ({chain: files.map(f => ({file: f, qml_type: "Item", unmapped: false}))})
+        compare(NoteStates.windowLabel(chain(["apps/lil-ui-kit/qml/controls/LButton.qml",
+                                              "apps/lil-ui-kit/qml/shell/ConfirmWindow.qml"]),
+                                        shell.noteWindowFile, Panels.all), "In the confirmation window")
+        compare(NoteStates.windowLabel(chain(["apps/lil-ui-kit/qml/panels/jobs/JobsPanel.qml", ""]),
+                                        shell.noteWindowFile, Panels.all), "In a floating window: Jobs")
+        compare(NoteStates.windowLabel(chain(["apps/lil-ui-kit/qml/panels/jobs/JobsPanel.qml",
+                                              shell.noteWindowFile]),
+                                        shell.noteWindowFile, Panels.all), "")
+        compare(NoteStates.windowLabel(chain([""]), shell.noteWindowFile, Panels.all), "In another window")
     }
 
     // Decision 1: a path outside the note's folder is refused by the bridge.

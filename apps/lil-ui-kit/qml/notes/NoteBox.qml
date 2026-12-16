@@ -35,6 +35,9 @@ Rectangle {
     property bool sizeFlipped: false
     // The last refusal or failure, in words.
     property string message
+    // The window the pointed part is in, when it isn't this one ("In a floating window: Home");
+    // "" for a part of this window.
+    property string where
 
     readonly property bool sent: !!stateRecord && stateRecord.state !== "draft"
     // A build with a source stamp offers small notes; one without makes every note big (QA-097).
@@ -65,9 +68,10 @@ Rectangle {
     Accessible.name: "Point and note"
 
     // Opens the box on the draft `id`, beside `rect` (logical pixels of the box's parent) when one
-    // is given.
-    function open(id, rect) {
+    // is given, else centred; `where` names the part's window when it isn't this one.
+    function open(id, rect, where) {
         noteId = id
+        root.where = where || ""
         sizeFlipped = false
         message = ""
         load()
@@ -100,7 +104,7 @@ Rectangle {
     // The box's place, whole inside its parent, from its real height: placed again whenever that
     // changes (the first layout, sent, a message). Beside the part (its right, else its left) at
     // its top, moved up as far as the window needs; with no room beside it, below the part, else
-    // above it, else as far as fits. Without a part, the parent's top right.
+    // above it, else as far as fits. Without a part (one in another window), centred.
     function place() {
         const p = parent
         if (!p)
@@ -110,8 +114,8 @@ Rectangle {
         const clampY = v => Math.max(0, Math.min(v, p.height - height))
         const r = _rect
         if (!r) {
-            x = clampX(p.width - width - gap)
-            y = clampY(gap)
+            x = clampX((p.width - width) / 2)
+            y = clampY((p.height - height) / 2)
         } else if (r.x + r.width + gap + width <= p.width) {
             x = r.x + r.width + gap
             y = clampY(r.y)
@@ -216,6 +220,17 @@ Rectangle {
             color: Theme.text
             font.pixelSize: Theme.fontSize + 1
             font.bold: true
+        }
+
+        Text {
+            objectName: "whereLabel"
+            width: parent.width
+            visible: text !== ""
+            text: root.where
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            color: Theme.text
+            font.pixelSize: Theme.fontSize - 1
         }
 
         Text {

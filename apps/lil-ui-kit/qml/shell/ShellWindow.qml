@@ -205,8 +205,9 @@ Window {
         value: root._notesLive && (root._notesPanelOnScreen || noteMarkers.count > 0)
     }
 
-    // A finished pick: its draft, and the note box beside its first pointed part (in this window;
-    // the box's corner for a part of another window).
+    // A finished pick: its draft, and the note box beside its first pointed part. An M1 limit: for
+    // a part in a floating dock window or the confirmation window, the box opens centred in this
+    // window, its header naming that window, and the note gets no marker.
     Connections {
         target: topBar.picker
         ignoreUnknownSignals: true
@@ -224,13 +225,14 @@ Window {
     }
 
     // Opens the note box on the note `id`, beside its first pointed part when that is in this
-    // window.
+    // window, else centred and naming the part's window.
     function openNoteBox(id) {
         const read = notes.noteJson(id)
         const note = read !== "" ? JSON.parse(read).note : null
         const pick = note && note.picks.length > 0 ? note.picks[0] : null
         const here = pick && NoteStates.inWindow(pick, noteWindowFile)
-        noteBox.open(id, here ? NoteStates.logicalRect(pick, note.context.window.scale) : null)
+        noteBox.open(id, here ? NoteStates.logicalRect(pick, note.context.window.scale) : null,
+                     pick ? NoteStates.windowLabel(pick, noteWindowFile, Panels.all) : "")
     }
 
     // This window's own QML file, as a pointed part's chain names it.

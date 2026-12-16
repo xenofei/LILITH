@@ -17,6 +17,11 @@
 // Each button shows only where the note's state offers its move (NoteStates.offers, which mirrors
 // lil-notes' APP_MOVES); every move goes through the bridge, which checks it again, and a refusal
 // shows its words. Notes are read through the bridge only (`notes`, the shell's NotesBridge).
+//
+// Known limit (M1): note markers and the note box beside a pointed part are the main shell
+// window's. A part pointed at in a floating dock window or the confirmation window gets its note
+// box centred in the main window, with a header naming that window ("In a floating window:
+// Home"), and its note gets no note marker; the note itself is whole and listed here.
 import QtQuick
 import Lilith.UiKit
 import "NoteStates.js" as NoteStates
