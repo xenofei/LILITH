@@ -4266,7 +4266,7 @@ This appendix records the names and formats that plan 4e implements for Point an
 
   | Field | Type | Meaning |
   |---|---|---|
-  | `file` | string | The repo-relative path, with `/` (Source paths, below); when it is unmapped, a `qrc:` URL as it was, or for any other URL its path below the checkout root, else its file name. |
+  | `file` | string | The repo-relative path, with `/` (Source paths, below); when it is unmapped, a `qrc:` URL as it was, else only its file name (P4e-R4a). |
   | `line` | integer or `null` | The line the part is declared at; `null` when none was recorded. |
   | `column` | integer or `null` | Its column; `null` when none was recorded. |
   | `qml_type` | string | The QML type declared there. |
@@ -4300,7 +4300,7 @@ This appendix records the names and formats that plan 4e implements for Point an
   | `Lilith.Web` | `apps/lil-web/` |
   | `Lilith.Shim` | `apps/lil-qt-shim/` |
 
-  An unmapped `qrc:` URL is kept as it is; any other unmapped URL is cut to its path below the checkout root, or else to its file name, so no local path is kept; both are marked `unmapped`. An item with no recorded line (made by a `Loader`, a `Repeater` or a delegate, or in C++) falls back to its component's file with `line: null`.
+  A `file:` URL or a bare local path inside the checkout becomes repo-relative, matched on the module folder in its path (`apps/lil-ui-kit/`, `apps/lil-web/` or `apps/lil-qt-shim/`); any other keeps only its file name (P4e-R4a). An unmapped `qrc:` URL is kept as it is, and every other unmapped URL keeps only its file name, so no local path is kept; all of them are marked `unmapped`. An item with no recorded line (only items made in C++) takes the source of its nearest ancestor that has one; when none has, its `source` is `null`.
 - **States** (QA-092, QA-095, QA-096). A note moves only along the table of its size, `state.json`'s `size`; any other move is refused. `landed` and `rejected` are final.
   - `draft`, `queued`, `rejected` and `landed` are shared by both sizes. `running`, `waiting_quota`, `proposed`, `approved`, `interrupted`, `failed` and `refused` are small-only, and `taken`, `waiting_owner`, `building` and `in_review` are big-only. `escalated` is where a small note becomes big: a move into it follows the small table, and a move out of it the big table.
   - Small notes, `draft → queued → running → proposed → approved → landed`, with the side states:
