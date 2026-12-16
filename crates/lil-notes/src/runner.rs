@@ -418,7 +418,7 @@ impl Runner {
         };
         for note in store.list() {
             if note.state == State::Running {
-                store.set_state(
+                store.move_as(
                     &note.id,
                     State::Interrupted,
                     "worker",
@@ -516,7 +516,7 @@ impl Runner {
         }
         self.git_tainted = false;
         let id = next.id;
-        self.store.set_state(&id, State::Running, "worker", None)?;
+        self.store.move_as(&id, State::Running, "worker", None)?;
         drop(held);
         let mut report = RunReport::start(&id, self.utc());
         let ended = self.run(&id, &mut report);
@@ -550,7 +550,7 @@ impl Runner {
         // can't be written still lets the note leave `running`.
         let written = write_new(&path, &report);
         self.store
-            .set_state(&id, state, "worker", detail.as_deref())?;
+            .move_as(&id, state, "worker", detail.as_deref())?;
         written?;
         Ok(Some(id))
     }

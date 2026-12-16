@@ -18,7 +18,7 @@ use crate::runner::{
     is_suite_name, landing, now_utc, pinned_git_line, printed_pins, proposed_commit_for_land,
     record_worktree_head,
 };
-use crate::{NoteError, NoteId, Size, State, Store, move_allowed};
+use crate::{NoteError, NoteId, Size, State, Store};
 
 /// The runner worktree's folder name, beside the checkout (P4e-R6).
 pub const RUNNER_WORKTREE: &str = "lilith-notes-runner";
@@ -345,31 +345,10 @@ fn work(store: Store, exit_when_idle: Option<Duration>) -> i32 {
     }
 }
 
-/// Whether the orchestrator may move a note whose size now is `size` from `from` to `to`
-/// (Appendix K, "Who makes each move"): the big table's moves but `draft → queued`, and
-/// `approved` to `landed`, `escalated` or `rejected`.
-pub fn orchestrator_may(size: Size, from: State, to: State) -> bool {
-    let approved = from == State::Approved
-        && matches!(to, State::Landed | State::Escalated | State::Rejected)
-        && move_allowed(size, from, to);
-    let big = size == Size::Big && from != State::Draft && move_allowed(Size::Big, from, to);
-    approved || big
-}
-
-/// `mark`'s move: the orchestrator's rule ([`orchestrator_may`]) is checked and the move made
-/// under one hold of the note's lock, so no other move can come in between.
+/// `mark`'s move: one of the orchestrator's ([`crate::note::may_move`]), checked and made under
+/// one hold of the note's lock, so no other move can come in between.
 pub fn mark_move(store: &Store, id: &NoteId, to: State, detail: Option<&str>) -> crate::Result<()> {
-    store.set_state_checked(id, to, "orchestrator", detail, |record| {
-        if orchestrator_may(record.size, record.state, to) {
-            Ok(())
-        } else {
-            Err(NoteError::Run(format!(
-                "the orchestrator can't move the {} note {id} from `{}` to `{to}`; nothing was \
-                 changed",
-                record.size, record.state
-            )))
-        }
-    })
+    store.move_as(id, to, "orchestrator", detail)
 }
 
 fn mark(store: &Store, id: &NoteId, to: State, detail: Option<&str>) -> i32 {

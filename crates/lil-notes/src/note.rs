@@ -53,6 +53,14 @@ pub enum NoteError {
     /// A move of the table that isn't the owner's, so the app may not make it (Appendix K, "Who
     /// makes each move").
     NotAppMove { size: Size, from: State, to: State },
+    /// A move of the table that isn't the worker's, `lil`'s or the orchestrator's own, made as
+    /// that mover (Appendix K, "Who makes each move").
+    NotTheirMove {
+        by: String,
+        size: Size,
+        from: State,
+        to: State,
+    },
     /// A mover other than `app`, `lil`, `worker` or `orchestrator`.
     UnknownBy(String),
     /// A `note.json` of another schema than 1.
@@ -120,6 +128,11 @@ impl fmt::Display for NoteError {
                 f,
                 "the app can't move a {size} note from `{from}` to `{to}`: that move is the \
                  worker's or the orchestrator's"
+            ),
+            NoteError::NotTheirMove { by, size, from, to } => write!(
+                f,
+                "the {by} can't move a {size} note from `{from}` to `{to}`: that move isn't the \
+                 {by}'s; nothing was changed"
             ),
             NoteError::UnknownBy(by) => write!(
                 f,
@@ -354,29 +367,50 @@ pub fn move_allowed(size: Size, from: State, to: State) -> bool {
         .any(|(s, f, t)| *s == size && f.contains(&from) && t.contains(&to))
 }
 
-/// The owner's moves, the only ones the app makes (Appendix K, "Who makes each move"): "Send",
-/// "Approve", "Reject", "Reply", "Make it big" and "Resend with pictures masked", as the rows of
-/// [`MOVES`] they are.
+/// Who makes each move (Appendix K, "Who makes each move"), the one table of movers: the rows
+/// of [`MOVES`] each of `app`, `lil`, `worker` and `orchestrator` makes. The app makes the
+/// owner's moves ("Send", "Approve", "Reject", "Reply", "Make it big" and "Resend with pictures
+/// masked"), `lil note` its own `draft → queued`, the worker the run's moves, and the
+/// orchestrator (`lil dev notes mark`) the big table's moves but `draft → queued`, and
+/// `approved` to `landed`, `escalated` or `rejected`.
 #[rustfmt::skip]
-const APP_MOVES: &[(Size, &[State], &[State])] = {
+const WHO_MOVES: &[(&str, Size, &[State], &[State])] = {
     use Size::{Big, Small};
     use State::*;
     &[
-        (Small, &[Draft], &[Queued]),                                       // "Send"
-        (Big, &[Draft], &[Queued]),                                         // "Send"
-        (Small, &[Proposed], &[Approved, Rejected]),                        // "Approve", "Reject"
-        (Small, &[Proposed, Failed, Interrupted], &[Queued]),               // "Reply"
-        (Small, &[Refused], &[Queued]),                     // "Resend with pictures masked", "Reply"
-        (Small, &[Proposed, Failed, Refused, Interrupted], &[Escalated]),   // "Make it big"
+        ("app", Small, &[Draft], &[Queued]),                                     // "Send"
+        ("app", Big, &[Draft], &[Queued]),                                       // "Send"
+        ("app", Small, &[Proposed], &[Approved, Rejected]),                      // "Approve", "Reject"
+        ("app", Small, &[Proposed, Failed, Interrupted], &[Queued]),             // "Reply"
+        ("app", Small, &[Refused], &[Queued]),                   // "Resend with pictures masked", "Reply"
+        ("app", Small, &[Proposed, Failed, Refused, Interrupted], &[Escalated]), // "Make it big"
+        ("lil", Big, &[Draft], &[Queued]),                                       // `lil note`
+        ("worker", Small, &[Queued], &[Running]),
+        ("worker", Small, &[Running], &[Proposed, Escalated, Failed, Refused, WaitingQuota, Interrupted]),
+        ("worker", Small, &[WaitingQuota], &[Running]),
+        ("orchestrator", Small, &[Approved], &[Landed, Escalated, Rejected]),
+        ("orchestrator", Big, &[Queued, Escalated], &[Taken]),
+        ("orchestrator", Big, &[Taken], &[WaitingOwner, Building, InReview, Landed]),
+        ("orchestrator", Big, &[WaitingOwner], &[Building, InReview, Landed]),
+        ("orchestrator", Big, &[Building], &[InReview, Landed]),
+        ("orchestrator", Big, &[InReview], &[Landed, Building]),
+        ("orchestrator", Big, &[Queued, Escalated, Taken, WaitingOwner, Building, InReview], &[Rejected]),
     ]
 };
 
+/// Whether `by` may move a note whose size now is `size` from `from` to `to`: whether the move
+/// is in the states table ([`MOVES`]) and is `by`'s ([`WHO_MOVES`]).
+pub fn may_move(by: &str, size: Size, from: State, to: State) -> bool {
+    move_allowed(size, from, to)
+        && WHO_MOVES
+            .iter()
+            .any(|(b, s, f, t)| *b == by && *s == size && f.contains(&from) && t.contains(&to))
+}
+
 /// Whether the app may move a note whose size now is `size` from `from` to `to`: whether it is
-/// one of the owner's moves ([`APP_MOVES`]). Every such move is also in [`MOVES`].
+/// one of the owner's moves ([`may_move`] as `app`).
 pub fn app_may_move(size: Size, from: State, to: State) -> bool {
-    APP_MOVES
-        .iter()
-        .any(|(s, f, t)| *s == size && f.contains(&from) && t.contains(&to))
+    may_move("app", size, from, to)
 }
 
 /// `{x, y, width, height}` in device pixels.

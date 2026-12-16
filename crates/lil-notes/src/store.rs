@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Result;
 use crate::note::{
-    Kind, NOTE_RESTORED, Note, NoteError, NoteId, Size, State, app_may_move, move_allowed,
+    Kind, NOTE_RESTORED, Note, NoteError, NoteId, Size, State, app_may_move, may_move, move_allowed,
 };
 use crate::runner::RunnerPaths;
 
@@ -239,24 +239,34 @@ impl Store {
         self.move_to(id, to, by, detail)
     }
 
+    /// A move made as `by` (Appendix K, "Who makes each move"): [`Store::set_state`], refused
+    /// first when the move isn't `by`'s ([`may_move`]), with [`NoteError::NotAppMove`] for the
+    /// app and [`NoteError::NotTheirMove`] for the others. A refused move leaves `state.json`
+    /// as it was. The app, the worker and `lil dev notes mark` move notes through it.
+    pub fn move_as(&self, id: &NoteId, to: State, by: &str, detail: Option<&str>) -> Result<()> {
+        self.set_state_checked(id, to, by, detail, |record| {
+            let (size, from) = (record.size, record.state);
+            if may_move(by, size, from, to) {
+                Ok(())
+            } else if by == "app" {
+                Err(NoteError::NotAppMove { size, from, to })
+            } else {
+                Err(NoteError::NotTheirMove {
+                    by: by.to_string(),
+                    size,
+                    from,
+                    to,
+                })
+            }
+        })
+    }
+
     /// One of the owner's moves, made by the app ("Approve", "Reject", "Make it big"; Appendix
     /// K, "Who makes each move"): [`Store::set_state`] as `app`, refused with
     /// [`NoteError::NotAppMove`] when the move is the worker's or the orchestrator's. A refused
     /// move leaves `state.json` as it was.
     pub fn set_state_as_app(&self, id: &NoteId, to: State) -> Result<()> {
-        let _held = self.lock(id)?;
-        let record = self.read_state(id)?;
-        if record.state == State::Draft {
-            return Err(NoteError::NotSent(id.clone()));
-        }
-        if !app_may_move(record.size, record.state, to) {
-            return Err(NoteError::NotAppMove {
-                size: record.size,
-                from: record.state,
-                to,
-            });
-        }
-        self.move_to(id, to, "app", None)
+        self.move_as(id, to, "app", None)
     }
 
     /// [`Store::set_state`]'s move, under a lock the caller holds.
@@ -1364,5 +1374,93 @@ mod tests {
         assert!(!store.build_holds(id));
         // Clearing what isn't there is fine.
         store.clear_build().unwrap();
+    }
+
+    #[test] // spec: QA-095
+    fn who_makes_each_move_is_one_table() {
+        use Size::{Big, Small};
+        use State::*;
+        // Appendix K, "Who makes each move": the worker makes `queued → running` and every move
+        // out of `running` and `waiting_quota`; `lil note` its own `draft → queued`; the
+        // orchestrator the big table's moves but `draft → queued`, `approved → landed`, and
+        // `approved → escalated` or `rejected`.
+        let worker = |size: Size, from: State, to: State| {
+            size == Small
+                && matches!(from, Queued | Running | WaitingQuota)
+                && move_allowed(size, from, to)
+        };
+        let lil = |size: Size, from: State, to: State| (size, from, to) == (Big, Draft, Queued);
+        let orchestrator = |size: Size, from: State, to: State| {
+            (from == Approved
+                && matches!(to, Landed | Escalated | Rejected)
+                && move_allowed(size, from, to))
+                || (size == Big && from != Draft && move_allowed(size, from, to))
+        };
+        for size in [Small, Big] {
+            for from in State::ALL {
+                for to in State::ALL {
+                    let all = [
+                        ("worker", worker(size, from, to)),
+                        ("lil", lil(size, from, to)),
+                        ("orchestrator", orchestrator(size, from, to)),
+                        ("app", app_may_move(size, from, to)),
+                    ];
+                    for (by, expected) in all {
+                        assert_eq!(
+                            may_move(by, size, from, to),
+                            expected,
+                            "{by}: {size} {from} -> {to}"
+                        );
+                    }
+                    // Every move of the states table is someone's, and no one makes another.
+                    assert_eq!(
+                        all.iter().any(|(_, may)| *may),
+                        move_allowed(size, from, to),
+                        "{size} {from} -> {to}"
+                    );
+                }
+            }
+        }
+        assert!(!may_move("someone", Small, Queued, Running));
+    }
+
+    #[test] // spec: QA-095
+    fn a_move_as_one_mover_is_refused_when_it_is_anothers_and_leaves_the_note() {
+        let (_tmp, store) = store();
+        let state_bytes = |id: &NoteId| std::fs::read(store.note_dir(id).join(STATE_JSON)).unwrap();
+        let note = sample(Kind::Change, Size::Small);
+        store.save_draft(&note).unwrap();
+        store.send(&note.id).unwrap();
+        let id = &note.id;
+        // The orchestrator doesn't start a run, and the worker doesn't approve.
+        let before = state_bytes(id);
+        let err = store
+            .move_as(id, State::Running, "orchestrator", None)
+            .unwrap_err();
+        assert!(matches!(err, NoteError::NotTheirMove { .. }), "{err}");
+        assert!(err.to_string().contains("can't move"), "{err}");
+        assert_eq!(state_bytes(id), before);
+        store.move_as(id, State::Running, "worker", None).unwrap();
+        store
+            .move_as(id, State::Proposed, "worker", Some("1 file"))
+            .unwrap();
+        let before = state_bytes(id);
+        let err = store
+            .move_as(id, State::Approved, "worker", None)
+            .unwrap_err();
+        assert!(matches!(err, NoteError::NotTheirMove { .. }), "{err}");
+        assert_eq!(state_bytes(id), before);
+        // The app's refusal keeps its own error.
+        store.move_as(id, State::Approved, "app", None).unwrap();
+        let err = store.move_as(id, State::Landed, "app", None).unwrap_err();
+        assert!(matches!(err, NoteError::NotAppMove { .. }), "{err}");
+        store
+            .move_as(id, State::Landed, "orchestrator", None)
+            .unwrap();
+        let after = store.get(id).unwrap().1;
+        assert_eq!(
+            (after.state, after.by.as_str()),
+            (State::Landed, "orchestrator")
+        );
     }
 }
