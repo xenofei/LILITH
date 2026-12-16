@@ -4,7 +4,8 @@
 // app first and starts nothing until then; note markers sit on the pointed parts, coloured by
 // state. The run's files (state.json moves, run/) are written by hand here, as the worker and the
 // runner would write them; the app reads them through the bridge only. The bridge works on a
-// folder of the test's own and starts nothing (`starter`).
+// folder of the test's own; "Try this build" only records its build, which the app's exit path
+// starts (lil_qt::notes_try's own test checks that order), so nothing starts here.
 import QtQuick
 import QtTest
 import Lilith.Core
@@ -79,19 +80,6 @@ TestCase {
             Rectangle { id: second; objectName: "second"; x: 200; y: 120; width: 80; height: 24; color: "#307050" }
             Rectangle { id: third; objectName: "third"; x: 300; y: 300; width: 60; height: 60; color: "#705030" }
             NoteMarkers { id: markers; anchors.fill: parent; windowFile: tc.thisFile }
-        }
-    }
-
-    // A test's stand-in for the real start of "Try this build".
-    Component {
-        id: starterComponent
-        QtObject {
-            property var calls: []
-            property bool answer: true
-            function start(exe, channel) {
-                calls = calls.concat([{exe: exe, channel: channel}])
-                return answer
-            }
         }
     }
 
@@ -277,14 +265,12 @@ TestCase {
             verify(!b.visible, b.text + " isn't offered while it runs")
     }
 
-    // P4e-R10: "Try this build" says the app must close first and starts nothing while it stays
-    // open; agreeing starts the runner's app on this channel, then quits.
+    // P4e-R10: "Try this build" says the app must close first and asks for nothing while it
+    // stays open; agreeing records the runner's app for the app's exit path, then quits.
     function test_try_this_build_asks_to_close_first() { // spec: QA-096
         const t = make()
         const host = createTemporaryObject(panelHost, tc, {core: t.core, notes: t.notes})
         waitForRendering(host.contentItem)
-        const starter = createTemporaryObject(starterComponent, tc)
-        t.notes.starter = starter
         const exe = TestFiles.newDir("runner") + "/lil-image.exe"
         verify(TestFiles.write(exe, ""))
         t.notes.runnerExe = exe
@@ -298,27 +284,29 @@ TestCase {
         waitForRendering(host.panel)
         verify(host.panel.tryCard.visible, "the panel asks first")
         compare(host.panel.closeAndTryButton.text, "Close and try this build")
-        compare(starter.calls.length, 0, "nothing starts while the app stays open")
+        const words = findChild(host.panel.tryCard, "tryWords").text
+        verify(words.indexOf("once LILITH has closed") >= 0, words)
+        verify(words.indexOf("second start") < 0, words)
+        compare(t.notes.triedExe(), "", "nothing is asked for while the app stays open")
         compare(quits, 0)
         mouseClick(host.panel.cancelTryButton)
         verify(!host.panel.tryCard.visible)
-        compare(starter.calls.length, 0)
+        compare(t.notes.triedExe(), "")
         compare(quits, 0)
 
         mouseClick(host.panel.tryButton)
         waitForRendering(host.panel)
         mouseClick(host.panel.closeAndTryButton)
-        compare(starter.calls.length, 1)
-        compare(starter.calls[0].exe.replace(/\\/g, "/"), exe.replace(/\\/g, "/"))
-        verify(starter.calls[0].channel !== "", "on this app's channel")
+        compare(t.notes.triedExe().replace(/\\/g, "/"), exe.replace(/\\/g, "/"),
+                "recorded, to start once the app has closed")
         compare(quits, 1, "then the app quits")
+        verify(host.panel.tryCard.visible === false)
 
-        // No build to try: nothing starts, the app stays, and the panel says why.
+        // No build to try: the app stays, and the panel says why.
         t.notes.runnerExe = TestFiles.newDir("none") + "/lil-image.exe"
         mouseClick(host.panel.tryButton)
         waitForRendering(host.panel)
         mouseClick(host.panel.closeAndTryButton)
-        compare(starter.calls.length, 1)
         compare(quits, 1)
         verify(host.panel.message.indexOf("no runner build") >= 0, host.panel.message)
     }

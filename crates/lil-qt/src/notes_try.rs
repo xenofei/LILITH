@@ -6,13 +6,18 @@
 //! (P4e-R6), in its `build/dev` deploy folder ([`runner_exe`]). The checkout is the one this app
 //! was built from (`build.rs`'s `LIL_SOURCE_ROOT`, which never reaches QML or a note).
 //!
-//! The start is a parameter ([`try_build`]), so a test checks what would start without starting
-//! anything; [`start_detached`] is the real one: detached, with no console, `LIL_CHANNEL` set to
-//! this app's channel. A start that finds no build starts nothing and says why.
+//! P4e-R10 starts the build "only after the running app has closed": `tryBuild` only records it
+//! ([`Tried::record`]; a request that finds no build records nothing and says why), QML quits, and
+//! the app's exit path starts it ([`Tried::end_then_start`]) once the single instance has ended
+//! and the window is hidden (`apps/lil-image/main.cpp`), so the tried app never meets this one's
+//! pipe. The start is a parameter, so a test checks the order without starting anything;
+//! [`start_detached`] is the real one: detached, with no console, `LIL_CHANNEL` set to this app's
+//! channel.
 
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use lil_platform::process::{SpawnRequest, spawn_detached};
 use lil_platform::process_env::ENV_CHANNEL;
@@ -51,25 +56,75 @@ pub fn request(exe: &Path, channel: &str) -> SpawnRequest {
     }
 }
 
-/// Starts the runner's app `exe` on `channel` with `start`; why not, in words, when there is no
-/// such build or the start failed. Nothing is started without a build.
-pub fn try_build(
-    exe: Option<&Path>,
-    channel: &str,
-    start: &mut dyn FnMut(&SpawnRequest) -> io::Result<()>,
-) -> Result<(), String> {
-    let Some(exe) = exe else {
-        return Err(
-            "This build doesn't know its checkout, so it can't find the runner's build.".into(),
-        );
-    };
-    if !exe.is_file() {
-        return Err(
-            "There is no runner build to try yet: the runner builds it when it checks a note."
-                .into(),
-        );
+/// The build "Try this build" asked for, started at the app's end (P4e-R10: "only after the
+/// running app has closed"): [`Tried::record`] when the owner agrees, then
+/// [`Tried::end_then_start`] on the app's exit path, which ends the instance first.
+pub struct Tried(Mutex<Option<SpawnRequest>>);
+
+/// The app's own ([`Tried`]): `NotesBridge.tryBuild` records into it, and the instance's end
+/// (`boot::release_instance`) starts it.
+pub static TRIED: Tried = Tried::new();
+
+impl Tried {
+    pub const fn new() -> Tried {
+        Tried(Mutex::new(None))
     }
-    start(&request(exe, channel)).map_err(|e| format!("The runner's build didn't start: {e}"))
+
+    fn lock(&self) -> MutexGuard<'_, Option<SpawnRequest>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records the runner's app `exe` on `channel`, to start at the app's end; why not, in words,
+    /// when there is no such build. Nothing starts here.
+    pub fn record(&self, exe: Option<&Path>, channel: &str) -> Result<(), String> {
+        let Some(exe) = exe else {
+            return Err(
+                "This build doesn't know its checkout, so it can't find the runner's build.".into(),
+            );
+        };
+        if !exe.is_file() {
+            return Err(
+                "There is no runner build to try yet: the runner builds it when it checks a note."
+                    .into(),
+            );
+        }
+        *self.lock() = Some(request(exe, channel));
+        Ok(())
+    }
+
+    /// What is recorded, if anything.
+    pub fn recorded(&self) -> Option<SpawnRequest> {
+        self.lock().clone()
+    }
+
+    /// The app's end: `end` (the single instance's end: its pipe closed and dropped), then the
+    /// recorded build, once, with `start`. Whether it started; a failed start is logged.
+    pub fn end_then_start(
+        &self,
+        end: impl FnOnce(),
+        start: &mut dyn FnMut(&SpawnRequest) -> io::Result<()>,
+    ) -> bool {
+        end();
+        let Some(req) = self.lock().take() else {
+            return false;
+        };
+        match start(&req) {
+            Ok(()) => {
+                tracing::info!("the runner's build starts, as \"Try this build\" asked");
+                true
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "the runner's build didn't start");
+                false
+            }
+        }
+    }
+}
+
+impl Default for Tried {
+    fn default() -> Tried {
+        Tried::new()
+    }
 }
 
 /// The real start: detached, with no console (`DETACHED_PROCESS`).
@@ -94,33 +149,56 @@ mod tests {
     }
 
     #[test] // spec: QA-096
-    fn try_build_starts_the_runners_app_on_this_channel_only_when_it_exists() {
+    fn the_tried_build_starts_only_after_the_instance_has_ended() {
         let tmp = tempfile::tempdir().unwrap();
         let exe = tmp.path().join("lil-image.exe");
-        let started: RefCell<Vec<SpawnRequest>> = RefCell::new(Vec::new());
+        let tried = Tried::new();
+        let order: RefCell<Vec<String>> = RefCell::new(Vec::new());
         let mut start = |req: &SpawnRequest| {
-            started.borrow_mut().push(req.clone());
+            order
+                .borrow_mut()
+                .push(format!("start {}", req.exe.display()));
             Ok(())
         };
-        // No checkout, then no build yet: nothing starts.
-        let none = try_build(None, "dev", &mut start).unwrap_err();
-        assert!(none.contains("checkout"), "{none}");
-        let missing = try_build(Some(&exe), "dev", &mut start).unwrap_err();
-        assert!(missing.contains("no runner build"), "{missing}");
-        assert!(started.borrow().is_empty());
 
+        // No checkout, then no build yet: nothing is recorded, and nothing starts at the end.
+        let none = tried.record(None, "dev").unwrap_err();
+        assert!(none.contains("checkout"), "{none}");
+        let missing = tried.record(Some(&exe), "dev").unwrap_err();
+        assert!(missing.contains("no runner build"), "{missing}");
+        assert_eq!(tried.recorded(), None);
+        assert!(!tried.end_then_start(|| order.borrow_mut().push("end".into()), &mut start));
+        assert_eq!(*order.borrow(), ["end"]);
+        order.borrow_mut().clear();
+
+        // A build: recorded on this channel, and nothing starts while the app runs.
         std::fs::write(&exe, b"").unwrap();
-        try_build(Some(&exe), "test-ab12", &mut start).unwrap();
-        let started = started.borrow();
-        assert_eq!(*started, vec![request(&exe, "test-ab12")]);
+        tried.record(Some(&exe), "test-ab12").unwrap();
+        assert!(
+            order.borrow().is_empty(),
+            "nothing starts when it is asked for"
+        );
+        let recorded = tried.recorded().unwrap();
+        assert_eq!(recorded, request(&exe, "test-ab12"));
         assert_eq!(
-            started[0].extra_env,
+            recorded.extra_env,
             vec![(OsString::from("LIL_CHANNEL"), OsString::from("test-ab12"))]
         );
-        assert!(started[0].args.is_empty());
+        assert!(recorded.args.is_empty());
 
-        let failed =
-            try_build(Some(&exe), "dev", &mut |_| Err(io::Error::other("refused"))).unwrap_err();
-        assert!(failed.contains("refused"), "{failed}");
+        // The app's end: the instance first (its pipe gone), then the build, once.
+        assert!(tried.end_then_start(|| order.borrow_mut().push("end".into()), &mut start));
+        assert_eq!(
+            *order.borrow(),
+            ["end".to_string(), format!("start {}", exe.display())]
+        );
+        assert_eq!(tried.recorded(), None);
+        assert!(!tried.end_then_start(|| {}, &mut start));
+        assert_eq!(order.borrow().len(), 2);
+
+        // A start that fails is said, not retried.
+        tried.record(Some(&exe), "dev").unwrap();
+        assert!(!tried.end_then_start(|| {}, &mut |_| Err(io::Error::other("refused"))));
+        assert_eq!(tried.recorded(), None);
     }
 }

@@ -43,7 +43,8 @@
 // Launches (P4a-R21): this start's own and each forwarded one reach ShellWindow.handleLaunchJson
 // through lil_qt::deliverLaunchesTo once the window is loaded. Once the event loop has ended,
 // lil_qt::release_instance stops taking launches (a new one becomes the instance itself) before
-// the window goes, and starts again any the window never took.
+// the window goes, and starts again any the window never took; then it starts the build "Try this
+// build" asked for, if any (P4e-R10), with the windows already hidden.
 //
 // The confirm window (APP-048, P4a-R11): a confirm-window start (--confirm, a confirm/ link with no
 // app running) loads ConfirmWindow, not the shell, without the app's state folder: "LILITH — Confirm".
@@ -334,6 +335,12 @@ int main(int, char **)
     const int rc = app.exec();
     // No launch is taken from here on, before the window and the engine go.
     lil_qt::deliverLaunchesTo(nullptr);
+    // "Try this build" (P4e-R10): the build it asked for starts at the end of release_instance,
+    // once the instance has ended; the windows are hidden first, so the app has closed.
+    if (lil_qt::tried_build_pending()) {
+        for (QWindow *window : QGuiApplication::topLevelWindows())
+            window->hide();
+    }
     lil_qt::release_instance();
     // The core session ends now, not with the engine: while the exports finish, the core no longer
     // counts this app as running, so an agent's open_in gets the launch command, not a window

@@ -9,7 +9,8 @@
 //   - proposed: the run's summary, the files it changed and its before and after (BeforeAfter),
 //     with "Approve", "Reject", "Reply" and "Make it big", and "Try this build" (P4e-R10): the
 //     panel says the running app must close first and offers to close it; only then does the
-//     bridge start the runner's build on this channel, and the app quits;
+//     bridge record the runner's build, and the app quits; the app's exit path starts the build
+//     on this channel once the app has closed (lil_qt::notes_try);
 //   - refused: the plain reason and "Resend with pictures masked";
 //   - a big note: the orchestrator's state and link;
 //   - a draft: "Edit" opens it in the note box (the shell's).
@@ -509,9 +510,10 @@ Rectangle {
                     spacing: Theme.spacing
 
                     Text {
+                        objectName: "tryWords"
                         width: parent.width
-                        text: "LILITH has to close before this build can start: while it runs, a second start only "
-                              + "brings this window back. Close LILITH and start the build now?"
+                        text: "LILITH has to close before this build can start. Close LILITH now? The build "
+                              + "starts once LILITH has closed."
                         textFormat: Text.PlainText
                         wrapMode: Text.Wrap
                         color: Theme.text

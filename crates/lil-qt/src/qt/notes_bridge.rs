@@ -10,10 +10,9 @@
 //!   Claude Code profile labels and `config_dir` folders the app knows, which every captured
 //!   string is scrubbed of, ARCH-121; empty while the app reads none), `polling` (P4e-R8,
 //!   below), `runnerExe` (the runner's image app for "Try this build"; empty: the runner
-//!   worktree's, [`crate::notes_try`]), `starter` (a test's object whose `start(exe, channel)` is
-//!   called instead of starting anything) and, read-only, `error` (the last call's failure in
-//!   words; empty after one that worked) and `stamped` (whether the build has a source stamp, the
-//!   same check `capture` and `save` make: without one every note is big, QA-097).
+//!   worktree's, [`crate::notes_try`]) and, read-only, `error` (the last call's failure in words;
+//!   empty after one that worked) and `stamped` (whether the build has a source stamp, the same
+//!   check `capture` and `save` make: without one every note is big, QA-097).
 //! - **`capture(picksJson, contextJson, kind)`**: `describeItem`'s maps (or the picker's
 //!   `picks`) and `ShellWindow.noteContext()`, as JSON, and the kind (`change`, `broken` or
 //!   `idea`): the draft's id. The draft is saved with its pictures at once; `diagnostics.recent`
@@ -36,9 +35,10 @@
 //!   `runReport(id)` and `runDiff(id)` (`run/report.json` and `run/diff.patch`, substituted as a
 //!   capture is, ARCH-121; empty without one); `progress(id, last)` (the last lines of
 //!   `run/log.jsonl` in words, substituted, as a JSON array).
-//! - **`tryBuild()`**: "Try this build" (P4e-R10): starts the runner's image app on this app's
-//!   channel, detached with no console, and true; false with `error` set when there is no build
-//!   to start. The caller quits the app right after: QML asks the owner first.
+//! - **`tryBuild()`**: "Try this build" (P4e-R10): records the runner's image app on this app's
+//!   channel, to start on the app's exit path once the single instance has ended, and true;
+//!   false with `error` set when there is no build to start. The caller quits the app right
+//!   after: QML asks the owner first. `triedExe()` is what is recorded (empty: nothing).
 //! - **The list model** (the notes of the store, oldest first): roles `noteId`, `app`, `kind`,
 //!   `size` (the size now), `state` and `createdUtc`; `get(row)` gives the row as a map, and
 //!   `refresh()` reads the store again. While `polling` is true it rereads every
@@ -100,7 +100,6 @@ pub mod qobject {
         #[qproperty(QString, error, READ, NOTIFY)]
         #[qproperty(bool, stamped, READ, NOTIFY)]
         #[qproperty(QString, runner_exe)]
-        #[qproperty(QVariant, starter)]
         type NotesBridge = super::NotesBridgeRust;
 
         /// A finished pick as a saved draft: its id (module docs).
@@ -154,6 +153,9 @@ pub mod qobject {
         /// "Try this build" (P4e-R10).
         #[qinvokable]
         fn try_build(self: Pin<&mut NotesBridge>) -> bool;
+        /// The build "Try this build" recorded; empty for none.
+        #[qinvokable]
+        fn tried_exe(self: &NotesBridge) -> QString;
         /// Reads the store again.
         #[qinvokable]
         fn refresh(self: Pin<&mut NotesBridge>);
@@ -217,8 +219,6 @@ pub mod qobject {
         fn notes_model_rows(model: &QVariant, count: i32) -> QString;
         #[cxx_name = "notesPollLater"]
         fn notes_poll_later(bridge: &NotesBridge, ms: u32, generation: u64);
-        #[cxx_name = "notesStart"]
-        fn notes_start(starter: &QVariant, exe: &QString, channel: &QString) -> bool;
     }
 }
 
@@ -237,7 +237,6 @@ pub struct NotesBridgeRust {
     error: QString,
     stamped: bool,
     runner_exe: QString,
-    starter: QVariant,
     rows: Vec<Summary>,
     /// Each `state.json`'s time when the rows were read (P4e-R8).
     stamps: Vec<(NoteId, Option<SystemTime>)>,
@@ -263,7 +262,6 @@ impl Default for NotesBridgeRust {
             error: QString::default(),
             stamped: false,
             runner_exe: QString::default(),
-            starter: QVariant::default(),
             rows: Vec::new(),
             stamps: Vec::new(),
             poll_generation: 0,
@@ -728,27 +726,15 @@ impl qobject::NotesBridge {
         } else {
             Some(std::path::PathBuf::from(self.runner_exe.to_string()))
         };
-        let starter = self.starter.clone();
-        // A test's starter stands in for the real start (P4e-R10: nothing starts in a test).
-        let injected = starter.is_valid() && !starter.is_null();
-        let mut start = |req: &lil_platform::process::SpawnRequest| {
-            if !injected {
-                return crate::notes_try::start_detached(req);
-            }
-            let channel = req
-                .extra_env
-                .first()
-                .map(|(_, v)| v.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let exe = QString::from(req.exe.to_string_lossy().as_ref());
-            if qobject::notes_start(&starter, &exe, &QString::from(channel.as_str())) {
-                Ok(())
-            } else {
-                Err(std::io::Error::other("the starter refused"))
-            }
-        };
-        let started = crate::notes_try::try_build(exe.as_deref(), &channel(), &mut start);
-        self.set_failure(started.err())
+        let recorded = crate::notes_try::TRIED.record(exe.as_deref(), &channel());
+        self.set_failure(recorded.err())
+    }
+
+    pub fn tried_exe(&self) -> QString {
+        crate::notes_try::TRIED
+            .recorded()
+            .map(|r| QString::from(r.exe.to_string_lossy().as_ref()))
+            .unwrap_or_default()
     }
 
     pub fn refresh(mut self: Pin<&mut Self>) {

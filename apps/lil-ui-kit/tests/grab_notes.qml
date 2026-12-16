@@ -34,13 +34,6 @@ TestCase {
         ShellWindow {}
     }
 
-    Component {
-        id: starterComponent
-        QtObject {
-            function start(exe, channel) { return true }
-        }
-    }
-
     // Two small pictures for a run's before and after.
     Component {
         id: swatchHost
@@ -104,7 +97,6 @@ TestCase {
         const core = fakeComponent.createObject(tc)
         const shell = createTemporaryObject(shellComponent, tc, {core: core})
         shell.notes.dir = TestFiles.newDir("notes")
-        shell.notes.starter = createTemporaryObject(starterComponent, tc)
         shell.visible = true
         tryVerify(() => shell.docks.home.content && shell.docks.home.content.width > 0 && shell.layoutSettled, 5000)
         wait(50)
