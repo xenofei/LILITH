@@ -405,8 +405,9 @@ pub(crate) fn printed_pins() -> String {
 
 /// The environment that pins every git the runner starts (QA-095): no system or global config
 /// (`GIT_CONFIG_GLOBAL` is the empty `global` file), the hooks path an empty folder, `hooks`,
-/// fsmonitor and the untracked cache off, and the commit identity `name` and `email`. Nothing a
-/// worktree holds can name a program for git to run.
+/// fsmonitor and the untracked cache off, replace refs ignored (`GIT_NO_REPLACE_OBJECTS`: a
+/// commit is always its own tree, in the panel's view, the checks and land), and the commit
+/// identity `name` and `email`. Nothing a worktree holds can name a program for git to run.
 fn pinned_env(hooks: &Path, global: &Path, name: &str, email: &str) -> Vec<(OsString, OsString)> {
     let mut config = vec![("core.hooksPath", hooks.as_os_str())];
     config.extend(
@@ -417,6 +418,7 @@ fn pinned_env(hooks: &Path, global: &Path, name: &str, email: &str) -> Vec<(OsSt
     let mut env: Vec<(OsString, OsString)> = vec![
         ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
         ("GIT_CONFIG_GLOBAL".into(), global.into()),
+        ("GIT_NO_REPLACE_OBJECTS".into(), "1".into()),
         ("GIT_CONFIG_COUNT".into(), config.len().to_string().into()),
     ];
     for (n, (key, value)) in config.into_iter().enumerate() {

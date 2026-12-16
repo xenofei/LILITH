@@ -4353,3 +4353,37 @@ fn the_change_is_shown_only_against_its_own_parent() {
     let view = change_view(&fx.store, &id, &fx.checkout).unwrap();
     assert!(view.text.contains("eval(tokenText)"), "{}", view.text);
 }
+
+#[test] // spec: QA-096
+fn a_replace_ref_changes_neither_the_view_nor_what_is_checked_out() {
+    use lil_notes::change_view::change_view;
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("hostile").unwrap();
+    let commit = proposed(&fx, &mut runner, &id);
+    // A replace ref in the runner's git dir swaps the note's commit for one with its parent's
+    // tree: honoured, the change would look empty and a harmless tree would be checked out.
+    let parent = git(&fx.checkout, &["rev-parse", &format!("{commit}^")]);
+    let tree = git(&fx.checkout, &["rev-parse", &format!("{parent}^{{tree}}")]);
+    let swap = git_nohooks(
+        &fx,
+        &["commit-tree", &tree, "-p", &parent, "-m", "Point and note change"],
+    );
+    git_nohooks(&fx, &["replace", &commit, &swap]);
+    assert_eq!(
+        git(&fx.checkout, &["rev-parse", &format!("{commit}^{{tree}}")]),
+        tree,
+        "the replace ref is honoured by a plain git"
+    );
+
+    // The view shows the note's own commit.
+    let view = change_view(&fx.store, &id, &fx.checkout).unwrap();
+    assert!(view.text.contains("eval(tokenText)"), "{}", view.text);
+
+    // Run checks checks out the note's own commit.
+    let file = fx.worktree.join("apps").join("lil-ui-kit").join("qml").join("A.qml");
+    fx.store.request_checks(&id).unwrap();
+    assert_eq!(runner.check_next().unwrap().as_ref(), Some(&id));
+    let checked_out = std::fs::read_to_string(&file).unwrap();
+    assert!(checked_out.contains("eval(tokenText)"), "{checked_out}");
+}
