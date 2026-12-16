@@ -4206,3 +4206,111 @@ fn a_check_that_didnt_start_after_the_suites_is_rechecked_before_any_git() {
     );
     assert!(!fx.marker.exists());
 }
+
+#[test] // spec: QA-095, QA-096
+fn a_check_request_written_by_a_run_never_runs_anything() {
+    use lil_notes::checks::ChecksState;
+    // Into another proposed note's checks.json: the run escalates, the file is taken away, and
+    // nothing runs.
+    let fx = Fixture::new();
+    let a = fx.note("Make the label bold.");
+    let b = fx.note("Make the icon larger.");
+    let mut runner = fx.runner("small,reach_checks").unwrap();
+    proposed(&fx, &mut runner, &a);
+    let at_proposal = fx.commands().len();
+    run_one(&mut runner, &b);
+    let state = fx.state(&b);
+    assert_eq!(state.state, State::Escalated);
+    let detail = state.detail.unwrap();
+    assert!(detail.contains("checks.json"), "{detail}");
+    assert_eq!(fx.store.checks_state(&a), ChecksState::NotRun);
+    assert!(!fx.run_dir(&a).join("checks.json").exists());
+    assert_eq!(runner.check_next().unwrap(), None);
+    assert_eq!(fx.commands().len(), at_proposal, "nothing ran");
+    assert_eq!(fx.state(&a).state, State::Proposed);
+
+    // Into its own note's: taken away before the note is proposed, so nothing runs either.
+    let fx = Fixture::new();
+    let c = fx.note("Make the label bold.");
+    let mut runner = fx.runner("reach_ownchecks").unwrap();
+    proposed(&fx, &mut runner, &c);
+    let at_proposal = fx.commands().len();
+    assert_eq!(fx.store.checks_state(&c), ChecksState::NotRun);
+    assert_eq!(runner.check_next().unwrap(), None);
+    assert_eq!(fx.commands().len(), at_proposal, "nothing ran");
+}
+
+#[test] // spec: QA-096
+fn a_check_request_is_for_its_commit_only() {
+    use lil_notes::checks::ChecksState;
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    let commit = proposed(&fx, &mut runner, &id);
+    let at_proposal = fx.commands().len();
+    // The request records the proposed commit it is for.
+    fx.store.request_checks(&id).unwrap();
+    assert_eq!(
+        fx.store.checks(&id).unwrap().commit.as_deref(),
+        Some(commit.as_str())
+    );
+    // The note's recorded commit moves on (another change): the older request runs nothing and
+    // is taken away.
+    git_nohooks(&fx, &["update-ref", "refs/heads/view-other", &commit]);
+    let other = commit_on(
+        &fx,
+        "refs/heads/view-other",
+        "apps/lil-ui-kit/qml/A.qml",
+        "Item { }\n",
+    );
+    std::fs::write(
+        fx.store.dir().join(id.as_str()).join("commit.json"),
+        json!({ "commit": other }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(runner.check_next().unwrap(), None);
+    assert_eq!(fx.store.checks_state(&id), ChecksState::NotRun);
+    assert_eq!(fx.commands().len(), at_proposal, "nothing ran");
+    // A request with no commit at all is refused the same way.
+    std::fs::write(
+        fx.run_dir(&id).join("checks.json"),
+        r#"{"schema": 1, "state": "requested"}"#,
+    )
+    .unwrap();
+    assert_eq!(runner.check_next().unwrap(), None);
+    assert_eq!(fx.store.checks_state(&id), ChecksState::NotRun);
+    assert_eq!(fx.commands().len(), at_proposal, "nothing ran");
+}
+
+#[test] // spec: QA-096
+fn checks_asked_for_before_a_reply_never_run_the_new_change() {
+    use lil_notes::checks::ChecksState;
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    proposed(&fx, &mut runner, &id);
+    let at_proposal = fx.commands().len();
+    // "Run checks", then "Reply" before the worker reached the checks.
+    fx.store.request_checks(&id).unwrap();
+    fx.store.reply(&id, "Make it larger too.").unwrap();
+    assert_eq!(fx.state(&id).state, State::Queued);
+    // The new run starts with no request: the model's run doesn't see one.
+    let new = proposed(&fx, &mut runner, &id);
+    let seen = std::fs::read_to_string(fx.fake.join("checks-2.txt")).unwrap();
+    assert!(!seen.contains(id.as_str()), "{seen}");
+    // Its proposal has no checks asked for, and nothing runs.
+    assert_eq!(fx.store.checks_state(&id), ChecksState::NotRun);
+    assert_eq!(runner.check_next().unwrap(), None);
+    assert_eq!(
+        fx.commands().len(),
+        at_proposal + 2,
+        "only the new run's build: {:?}",
+        fx.commands()
+    );
+    assert!(
+        fx.commands()
+            .iter()
+            .all(|c| !c.contains(&"ctest".to_string()))
+    );
+    assert_eq!(fx.store.commit(&id).as_deref(), Some(new.as_str()));
+}

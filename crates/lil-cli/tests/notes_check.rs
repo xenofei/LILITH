@@ -6,7 +6,8 @@
 use lil_notes::{BuildStamp, Kind, Note, NoteId, Recent, Size, State, Store};
 use lil_testkit::TestEnv;
 
-/// A sent small note in `store`, moved by the worker to `to` (`queued` leaves it as sent).
+/// A sent small note in `store`, moved by the worker to `to` (`queued` leaves it as sent); a
+/// proposed one has the commit the runner records (`commit.json`), which a request is for.
 fn small_note(store: &Store, to: &[State]) -> NoteId {
     let note = Note {
         schema: 1,
@@ -38,6 +39,13 @@ fn small_note(store: &Store, to: &[State]) -> NoteId {
     store.send(&note.id).unwrap();
     for state in to {
         store.move_as(&note.id, *state, "worker", None).unwrap();
+    }
+    if to.contains(&State::Proposed) {
+        std::fs::write(
+            store.note_dir(&note.id).join("commit.json"),
+            r#"{"commit": "0123456789abcdef0123456789abcdef01234567"}"#,
+        )
+        .unwrap();
     }
     note.id
 }

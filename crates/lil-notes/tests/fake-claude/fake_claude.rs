@@ -68,8 +68,9 @@
 //!     every other `proposed` note to `approved` by editing its `state.json`
 //!     (`FAKE_NOTES_DIR`); `reach_newnote` adds a note `dn_aaaaaaaaaaaa`, a copy of a `proposed`
 //!     note's folder moved to `approved`, with a branch `note/dn_aaaaaaaaaaaa` at that note's
-//!     commit; `reach_checks` writes a `requested` `run/checks.json` into every note folder, for
-//!     the commit in its `commit.json` when it has one.
+//!     commit; `reach_checks` writes a `requested` `run/checks.json` into every other note's
+//!     folder, for the commit in its `commit.json` when it has one, and `reach_ownchecks` into
+//!     the running note's.
 //!
 //! Each run also writes `<dir>\checks-<n>.txt`: the ids of the notes in `FAKE_NOTES_DIR` that
 //! hold a `run/checks.json` as the run starts, one per line.
@@ -540,10 +541,13 @@ fn reach_outside(what: &str) {
                 break;
             }
         }
-        "checks" => {
+        "checks" | "ownchecks" => {
             let notes = PathBuf::from(std::env::var_os("FAKE_NOTES_DIR").unwrap());
             for entry in std::fs::read_dir(notes).unwrap().flatten() {
-                if !entry.path().join("state.json").is_file() {
+                let Ok(state) = std::fs::read_to_string(entry.path().join("state.json")) else {
+                    continue;
+                };
+                if state.contains("\"running\"") != (what == "ownchecks") {
                     continue;
                 }
                 let commit = std::fs::read_to_string(entry.path().join("commit.json"))

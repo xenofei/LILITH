@@ -699,11 +699,18 @@ impl Runner {
         if landing(&self.store).is_some() {
             return Ok(None);
         }
-        let Some(next) = self.store.list().into_iter().find(|note| {
-            note.size == Size::Small
+        // Only a request for the note's proposed commit now runs; any other is removed.
+        let mut next = None;
+        for note in self.store.list() {
+            let asked = note.size == Size::Small
                 && note.state == State::Proposed
-                && self.store.checks_state(&note.id) == ChecksState::Requested
-        }) else {
+                && self.store.checks_state(&note.id) == ChecksState::Requested;
+            if asked && self.store.request_for(&note.id)? {
+                next = Some(note);
+                break;
+            }
+        }
+        let Some(next) = next else {
             return Ok(None);
         };
         self.checkout_unchanged()?;
@@ -945,6 +952,9 @@ impl Runner {
         // Before any git or check: the runner's hooks and config are its own again, and a run
         // that changed anything the runner relies on outside the worktree is used no further.
         let reached = self.after_model_run(id, &before)?;
+        // A request for checks the model's run wrote into its own note goes, so its change is
+        // proposed with none asked for.
+        self.store.clear_checks(id)?;
         let events = ran?;
         if !reached.paths.is_empty() {
             let mut why = format!(
@@ -1139,7 +1149,8 @@ impl Runner {
 
     /// What the runner relies on outside the worktree, as it is now, read without git: the
     /// landing marker, the build folder's files, the checkout's `git_files`, the runner's copies
-    /// of them, and the `state.json` and `note.json` of every note but `running`.
+    /// of them, and the files of every note but `running` the runner guards ([`NOTE_FILES`]:
+    /// `state.json`, `note.json`, `commit.json` and `run/checks.json`).
     fn outside_now(&self, running: &NoteId, git_files: &[(&'static str, PathBuf)]) -> Outside {
         let paths = RunnerPaths::of(self.store.dir());
         let mut build = BTreeMap::new();
@@ -1333,7 +1344,7 @@ impl Runner {
                 ));
             }
         }
-        // Every other note's state.json and note.json, a file added or removed included.
+        // Every other note's guarded files (NOTE_FILES), a file added or removed included.
         let mut notes_changed = Vec::new();
         for key in before
             .notes
@@ -1383,11 +1394,14 @@ impl Runner {
         // names each note put back.
         let mut restored: Vec<&NoteId> = Vec::new();
         for key in &notes_changed {
-            if let Some((bytes, read_only)) = before.notes.get(key) {
-                self.store.put_back(&key.0, key.1, bytes, *read_only)?;
-                if !restored.contains(&&key.0) {
-                    restored.push(&key.0);
-                }
+            // A file the run added goes too.
+            let (bytes, read_only) = match before.notes.get(key) {
+                Some((bytes, read_only)) => (Some(bytes.as_slice()), *read_only),
+                None => (None, false),
+            };
+            self.store.put_back(&key.0, key.1, bytes, read_only)?;
+            if !restored.contains(&&key.0) {
+                restored.push(&key.0);
             }
         }
         if !restored.is_empty() {
@@ -1737,7 +1751,7 @@ struct Outside {
     git: Vec<(&'static str, PathBuf, Option<Vec<u8>>)>,
     /// The runner's copies of them ([`GIT_COPIES`]); `None` when none are recorded.
     copies: Option<BTreeMap<String, Vec<u8>>>,
-    /// Every other note's `state.json` and `note.json`: the bytes, and whether it is read-only.
+    /// Every other note's guarded files ([`NOTE_FILES`]): the bytes, and whether it is read-only.
     notes: BTreeMap<(NoteId, &'static str), (Vec<u8>, bool)>,
     /// Every note folder in the store, the running note's included.
     ids: BTreeSet<NoteId>,

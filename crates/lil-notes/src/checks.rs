@@ -89,7 +89,8 @@ pub struct ChecksRecord {
     pub requested_utc: Option<String>,
     pub started_utc: Option<String>,
     pub ended_utc: Option<String>,
-    /// The proposed commit the checks ran on.
+    /// The proposed commit the checks were asked for and ran on: the note's `commit.json` when
+    /// the owner asked. A request for any other commit never runs.
     pub commit: Option<String>,
     /// Why they failed, in words.
     pub detail: Option<String>,
@@ -131,10 +132,10 @@ impl Store {
 
     /// "Run checks", the owner's (the app's button or `lil dev notes check <id>`), never the
     /// worker's or the model's: under the note's lock, a proposed small note's checks are asked
-    /// for, and the worker runs them next. Any other note is refused in words
-    /// ([`NoteError::NotProposed`]), and so are checks that run already
-    /// ([`NoteError::ChecksRunning`]); nothing is written then. Asking again for checks that
-    /// ran asks for them again.
+    /// for its proposed commit (its `commit.json`, recorded in the request), and the worker runs
+    /// them next. Any other note is refused in words ([`NoteError::NotProposed`]), and so are
+    /// checks that run already ([`NoteError::ChecksRunning`]) and a note with no commit recorded;
+    /// nothing is written then. Asking again for checks that ran asks for them again.
     pub fn request_checks(&self, id: &NoteId) -> Result<()> {
         let _held = self.lock(id)?;
         let record = self.read_state(id)?;
@@ -148,6 +149,11 @@ impl Store {
         if self.checks_state(id) == ChecksState::Running {
             return Err(NoteError::ChecksRunning(id.clone()));
         }
+        let Some(commit) = self.commit(id) else {
+            return Err(NoteError::Run(format!(
+                "note {id} has no commit recorded by the runner, so there is nothing to check"
+            )));
+        };
         let path = self.checks_path(id);
         if let Some(run) = path.parent() {
             std::fs::create_dir_all(run).map_err(|e| NoteError::Io(run.to_path_buf(), e))?;
@@ -158,19 +164,22 @@ impl Store {
                 schema: 1,
                 state: "requested".into(),
                 requested_utc: Some(now_utc()),
+                commit: Some(commit),
                 ..ChecksRecord::default()
             },
         )
     }
 
     /// The worker's start of the note's checks, under its lock: only while the note is a
-    /// proposed small note whose checks were asked for, which then run (`started` is the time).
-    /// Whether they start.
+    /// proposed small note whose checks were asked for its commit now ([`Store::request_for`]),
+    /// which then run (`started` is the time). Whether they start.
     pub(crate) fn start_checks(&self, id: &NoteId, started: &str) -> Result<bool> {
         let _held = self.lock(id)?;
         let record = self.read_state(id)?;
-        let asked = self.checks(id).filter(|c| c.state == "requested");
-        let Some(mut checks) = asked else {
+        if !self.request_for_commit(id)? {
+            return Ok(false);
+        }
+        let Some(mut checks) = self.checks(id) else {
             return Ok(false);
         };
         if record.size != Size::Small || record.state != State::Proposed {
@@ -180,6 +189,27 @@ impl Store {
         checks.started_utc = Some(started.to_string());
         write_json(&self.checks_path(id), &checks)?;
         Ok(true)
+    }
+
+    /// Whether the note's checks are asked for its proposed commit now, under its lock: a request
+    /// for another commit (or none), which no owner made for the change there now, is removed
+    /// with any pictures ([`Store::clear_checks`]) and never runs.
+    pub(crate) fn request_for(&self, id: &NoteId) -> Result<bool> {
+        let _held = self.lock(id)?;
+        self.request_for_commit(id)
+    }
+
+    /// [`Store::request_for`], under the note's lock already.
+    fn request_for_commit(&self, id: &NoteId) -> Result<bool> {
+        let Some(checks) = self.checks(id).filter(|c| c.state == "requested") else {
+            return Ok(false);
+        };
+        let now = self.commit(id);
+        if now.is_some() && checks.commit == now {
+            return Ok(true);
+        }
+        self.clear_checks(id)?;
+        Ok(false)
     }
 
     /// Writes the note's `run/checks.json` (already scrubbed), under its lock.

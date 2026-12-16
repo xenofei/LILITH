@@ -333,6 +333,12 @@ mod tests {
         store.send(&id).unwrap();
         store.move_as(&id, State::Running, "worker", None).unwrap();
         store.move_as(&id, State::Proposed, "worker", None).unwrap();
+        // The commit the runner records when it proposes: a request is for it.
+        std::fs::write(
+            store.note_dir(&id).join("commit.json"),
+            r#"{"commit": "0123456789abcdef0123456789abcdef01234567"}"#,
+        )
+        .unwrap();
         assert_eq!(checks_status(&store, &id)["state"], "not_run");
 
         assert_eq!(run_checks(&store, &id, &app, &start), Ok(Ok(())));

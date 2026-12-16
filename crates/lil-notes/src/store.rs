@@ -30,9 +30,13 @@ const LOCK: &str = "note.lock";
 /// The commit the runner proposed for a small note (`note/<id>`'s, when it became `proposed`).
 const COMMIT_JSON: &str = "commit.json";
 
+/// The record of a note's checks, relative to its folder ([`crate::checks::CHECKS_JSON`]).
+const RUN_CHECKS_JSON: &str = "run/checks.json";
+
 /// The files of a note the runner records at a run's start, for every note but the running
-/// one, and puts back when a run changed them.
-pub(crate) const NOTE_FILES: [&str; 3] = [STATE_JSON, NOTE_JSON, COMMIT_JSON];
+/// one, and puts back when a run changed them: a request for checks among them, so no run can
+/// ask for another note's.
+pub(crate) const NOTE_FILES: [&str; 4] = [STATE_JSON, NOTE_JSON, COMMIT_JSON, RUN_CHECKS_JSON];
 
 /// How long a save, send, reply or move waits for another process to let go of the note.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -440,14 +444,14 @@ impl Store {
                 .is_some_and(|built| self.commit(id).as_deref() == Some(built))
     }
 
-    /// Puts the note's file `name` (`state.json` or `note.json`) back to `bytes`, under the
-    /// note's lock: the runner undoes a change another process made while a run went (R4-M1).
-    /// It is read-only again when `was_read_only`.
+    /// Puts the note's file `name` (one of [`NOTE_FILES`]) back to `bytes`, or removes it when
+    /// it had none (`None`), under the note's lock: the runner undoes a change another process
+    /// made while a run went (R4-M1). It is read-only again when `was_read_only`.
     pub(crate) fn put_back(
         &self,
         id: &NoteId,
         name: &str,
-        bytes: &[u8],
+        bytes: Option<&[u8]>,
         was_read_only: bool,
     ) -> Result<()> {
         let _held = self.lock(id)?;
@@ -455,6 +459,12 @@ impl Store {
         let io = |e| NoteError::Io(path.clone(), e);
         if read_only(&path)? {
             lil_platform::fs::set_readonly(&path, false).map_err(io)?;
+        }
+        let Some(bytes) = bytes else {
+            return remove_if_there(&path).map_err(io);
+        };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(io)?;
         }
         write_atomic(&path, bytes).map_err(io)?;
         if was_read_only {
