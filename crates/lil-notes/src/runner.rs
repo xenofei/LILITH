@@ -690,9 +690,10 @@ impl Runner {
     /// the note's build again, for "Try this build"), the suites its run named run, and the
     /// grabs run again (the "after" pictures). Every suite and grab runs offscreen in the test
     /// runner's untrusted mode ([`suite_env`]), each grab writing into a folder of its own.
-    /// Before every git after them, land's re-checks ([`recheck_for_land`]): a refusal moves the
-    /// note to `escalated`, its checks fail with the reason, and no git runs. A grab that fails
-    /// leaves its pictures out and fails nothing.
+    /// Before every git after them, and once more however they ended (a check that didn't start
+    /// included), land's re-checks ([`recheck_for_land`]): a refusal moves the note to
+    /// `escalated`, its checks fail with the reason, and no git runs. A grab that fails leaves its
+    /// pictures out and fails nothing.
     pub fn check_next(&mut self) -> Result<Option<NoteId>> {
         let held = hold_landing_lock(&RunnerPaths::of(self.store.dir()))?;
         if landing(&self.store).is_some() {
@@ -717,6 +718,18 @@ impl Runner {
         record.schema = 1;
         record.started_utc = Some(started);
         let checked = self.checks(&id, &mut record);
+        // However the checks ended, a check that didn't start after the suites included: land's
+        // re-check, before any further git (the next note's reset among them).
+        let checked = match (checked, self.recheck_after_checks()) {
+            (Ok(Checked::Refused(why)), _) => Ok(Checked::Refused(why)),
+            (Err(e), Ok(Some(why))) => Ok(Checked::Refused(format!("{e}; {why}"))),
+            (Ok(_), Ok(Some(why))) => Ok(Checked::Refused(why)),
+            (checked, Ok(None)) => checked,
+            (Err(e), Err(recheck)) => Err(NoteError::Run(format!(
+                "{e}; the re-check after the checks failed too: {recheck}"
+            ))),
+            (Ok(_), Err(recheck)) => Err(recheck),
+        };
         let (passed, mut detail) = match checked {
             Ok(Checked::Passed) => (true, None),
             Ok(Checked::Failed(why)) => (false, Some(why)),

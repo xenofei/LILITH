@@ -4096,9 +4096,113 @@ fn the_checkout_is_the_main_working_tree_of_the_folders_repository() {
     let mut runner = fx.runner("small").unwrap();
     run_one(&mut runner, &id);
     let main = std::fs::canonicalize(&fx.checkout).unwrap();
-    for start in [fx.checkout.join("apps"), fx.worktree.join("apps").join("lil-ui-kit")] {
+    for start in [
+        fx.checkout.join("apps"),
+        fx.worktree.join("apps").join("lil-ui-kit"),
+    ] {
         let found = lil_notes::cli::checkout_of(&start).unwrap();
-        assert_eq!(std::fs::canonicalize(found).unwrap(), main, "{}", start.display());
+        assert_eq!(
+            std::fs::canonicalize(found).unwrap(),
+            main,
+            "{}",
+            start.display()
+        );
     }
     assert_eq!(lil_notes::cli::checkout_of(fx._tmp.path()), None);
+}
+
+/// Checks that pass and record their commands; while the first suite (`^qml$`) runs they plant
+/// hooks in `hooks`, each appending its name to `sentinel` if any git ran it, and every grab
+/// after that fails to start, as a check that didn't start after the suites.
+struct PlantThenFail {
+    hooks: PathBuf,
+    sentinel: String,
+    planted: bool,
+}
+
+impl Checks for PlantThenFail {
+    fn run(
+        &mut self,
+        _dir: &Path,
+        command: &[String],
+        _env: &[(OsString, OsString)],
+    ) -> std::io::Result<CheckRun> {
+        if self.planted && command.iter().any(|w| w == "^grabs$") {
+            return Err(std::io::Error::other("the grab didn't start"));
+        }
+        if command.iter().any(|w| w == "^qml$") {
+            for name in [
+                "post-index-change",
+                "reference-transaction",
+                "post-checkout",
+                "pre-commit",
+            ] {
+                let script = format!("#!/bin/sh\necho {name} >> \"{}\"\n", self.sentinel);
+                std::fs::write(self.hooks.join(name), script).unwrap();
+            }
+            self.planted = true;
+        }
+        Ok(CheckRun {
+            passed: true,
+            tail: String::new(),
+        })
+    }
+}
+
+#[test] // spec: QA-096
+fn a_check_that_didnt_start_after_the_suites_is_rechecked_before_any_git() {
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let next = fx.note("Make the icon larger.");
+    let hooks = fx.store.dir().join("runner").join("hooks");
+    let ran = fx._tmp.path().join("runner-hook-ran");
+    let checks = PlantThenFail {
+        hooks: hooks.clone(),
+        sentinel: bash(&ran),
+        planted: false,
+    };
+    let mut runner = fx
+        .runner_with(Options {
+            checks: Box::new(checks),
+            ..fx.options("small")
+        })
+        .unwrap();
+    let commit = proposed(&fx, &mut runner, &id);
+    fx.store.request_checks(&id).unwrap();
+    // The after grab fails to start once the suite planted its hooks: land's re-check still
+    // runs, refuses, and the note goes to the orchestrator with the reason.
+    assert_eq!(runner.check_next().unwrap().as_ref(), Some(&id));
+    let state = fx.state(&id);
+    assert_eq!(
+        (state.state, state.by.as_str()),
+        (State::Escalated, "worker")
+    );
+    let detail = state.detail.unwrap();
+    assert!(detail.contains("hooks folder"), "{detail}");
+    match fx.store.checks_state(&id) {
+        lil_notes::checks::ChecksState::Failed(words) => {
+            assert!(words.contains("hooks folder"), "{words}")
+        }
+        other => panic!("{other:?}"),
+    }
+    // The hooks folder is empty again, and no hook ran.
+    assert!(std::fs::read_dir(&hooks).unwrap().next().is_none());
+    assert!(
+        !ran.exists(),
+        "{}",
+        std::fs::read_to_string(&ran).unwrap_or_default()
+    );
+    assert_eq!(
+        git(&fx.checkout, &["rev-parse", &format!("note/{id}")]),
+        commit
+    );
+    // The next note's git is safe: it runs, and still no hook runs.
+    run_one(&mut runner, &next);
+    assert_eq!(fx.state(&next).state, State::Proposed);
+    assert!(
+        !ran.exists(),
+        "{}",
+        std::fs::read_to_string(&ran).unwrap_or_default()
+    );
+    assert!(!fx.marker.exists());
 }
