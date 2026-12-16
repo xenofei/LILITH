@@ -80,7 +80,10 @@ pub fn land(
     checks: &mut dyn Checks,
 ) -> Result<Landed, String> {
     // One land at a time on a channel, from here to its end.
-    let _held = hold_land_lock(&RunnerPaths::of(store.dir()))?;
+    let _held = hold_land_lock(
+        &RunnerPaths::of(store.dir()),
+        "wait for it to end, then land again",
+    )?;
     let (note, _) = store.get(id).map_err(|e| e.to_string())?;
     // A branch that isn't one land may land onto is refused before anything else.
     let branch = onto_branch(onto, note.build.plan_branch.as_deref())?;

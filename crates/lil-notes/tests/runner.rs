@@ -3483,3 +3483,34 @@ fn a_target_branch_checked_out_says_to_switch_that_checkout() {
     let landed = land_note(&fx, &b, Some("plan-4e")).unwrap();
     assert_eq!(git(&fx.checkout, &["rev-parse", "plan-4e"]), landed.commit);
 }
+
+#[test] // spec: QA-096
+fn land_done_is_refused_while_a_land_runs() {
+    use lil_notes::cli::{land_done, landing_line};
+    let fx = Fixture::new();
+    let b = approved_note(&fx);
+    // A land of b is under way: it holds the land lock and wrote its marker.
+    let lock = fx.store.dir().join("runner").join("land.lock");
+    let held = lil_platform::fs::try_lock_exclusive(&lock)
+        .unwrap()
+        .unwrap();
+    lil_notes::runner::begin_landing(&fx.store, &b, "2026-12-14T00:00:00Z").unwrap();
+    let head = std::fs::read(worktree_git_dir(&fx).join("HEAD")).unwrap();
+    let err = land_done(&fx.store, &b, &fx.checkout, &fx.worktree).unwrap_err();
+    assert!(err.contains("another lil dev notes land"), "{err}");
+    assert!(err.contains("stopped part way"), "{err}");
+    // The running land's marker stays.
+    assert!(
+        landing_line(&fx.store)
+            .unwrap()
+            .starts_with(&format!("landing {b}: the worker waits"))
+    );
+    assert_eq!(
+        std::fs::read(worktree_git_dir(&fx).join("HEAD")).unwrap(),
+        head
+    );
+    // A land that was stopped holds no lock: `--done` then ends it.
+    drop(held);
+    land_done(&fx.store, &b, &fx.checkout, &fx.worktree).unwrap();
+    assert_eq!(landing_line(&fx.store), None);
+}

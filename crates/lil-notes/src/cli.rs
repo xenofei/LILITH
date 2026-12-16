@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use crate::runner::{
     Git, HiddenChecks, Landing, Options, Runner, RunnerPaths,
-    accept_checkout_git as accept_git_files, accept_claude_help, end_landing, landing,
-    record_worktree_head,
+    accept_checkout_git as accept_git_files, accept_claude_help, end_landing, hold_land_lock,
+    landing, record_worktree_head,
 };
 use crate::{NoteError, NoteId, Scrubber, Size, State, Store};
 
@@ -423,12 +423,17 @@ pub fn is_plan_branch(name: &str) -> bool {
 /// Ends the landing of `id` (`land --done`), for a land that was stopped part way (a land
 /// that finishes, or refuses, ends its own): the worker goes on, and the runner worktree's
 /// `HEAD`, which that land's rebase may have moved, is the runner's copy of it from here on.
+/// It holds the land lock, so it is refused while a land runs (a stopped land holds none).
 pub fn land_done(
     store: &Store,
     id: &NoteId,
     checkout: &Path,
     worktree: &Path,
 ) -> Result<(), String> {
+    let _held = hold_land_lock(
+        &RunnerPaths::of(store.dir()),
+        "`land --done` is only for a land that was stopped part way: wait for this one to end",
+    )?;
     end_landing(store, id)?;
     record_worktree_head(store, checkout, worktree)
 }

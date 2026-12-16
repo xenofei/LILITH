@@ -2407,17 +2407,20 @@ fn hold_landing_lock(paths: &RunnerPaths) -> Result<LockedFile> {
     }
 }
 
-/// Takes the land lock ([`RunnerPaths::land_lock`]) for the whole of one `land`, without
-/// waiting: while another `land` of the channel holds it, the refusal says so.
-pub(crate) fn hold_land_lock(paths: &RunnerPaths) -> std::result::Result<LockedFile, String> {
+/// Takes the land lock ([`RunnerPaths::land_lock`]) for the whole of one `land` or
+/// `land --done`, without waiting: while another `land` of the channel holds it, the refusal
+/// says so, then `then`, what to do.
+pub(crate) fn hold_land_lock(
+    paths: &RunnerPaths,
+    then: &str,
+) -> std::result::Result<LockedFile, String> {
     let path = &paths.land_lock;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let busy = || {
         format!(
-            "another lil dev notes land is running on this channel (it holds {}); wait for it \
-             to end, then land again",
+            "another lil dev notes land is running on this channel (it holds {}); {then}",
             path.display()
         )
     };
