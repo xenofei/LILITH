@@ -1160,8 +1160,12 @@ pub fn run_hidden_streaming(
     })
 }
 
+/// The longest line [`run_hidden_streaming`] delivers; the rest of a longer one is dropped.
+const LINE_CAP: usize = 16 * 1024 * 1024;
+
 /// Reads `pipe` on a thread and sends back each line as it arrives, without its `\n` or
-/// `\r\n`, until the pipe ends; a last line without an ending is sent too.
+/// `\r\n`, until the pipe ends; a last line without an ending is sent too. A line is cut at
+/// [`LINE_CAP`] bytes, so no child can make the reader hold more.
 fn line_reader<R: io::Read + Send + 'static>(pipe: Option<R>) -> std::sync::mpsc::Receiver<String> {
     let (tx, rx) = std::sync::mpsc::channel();
     if let Some(pipe) = pipe {
@@ -1169,28 +1173,37 @@ fn line_reader<R: io::Read + Send + 'static>(pipe: Option<R>) -> std::sync::mpsc
             let mut pipe = io::BufReader::new(pipe);
             let mut line = Vec::new();
             loop {
-                line.clear();
-                match io::BufRead::read_until(&mut pipe, b'\n', &mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        if line.last() == Some(&b'\n') {
-                            line.pop();
-                            if line.last() == Some(&b'\r') {
-                                line.pop();
-                            }
-                        }
-                        if tx
-                            .send(String::from_utf8_lossy(&line).into_owned())
-                            .is_err()
-                        {
-                            break;
-                        }
+                let (ended, used) = match io::BufRead::fill_buf(&mut pipe) {
+                    Ok([]) | Err(_) => break,
+                    Ok(buf) => {
+                        let end = buf.iter().position(|&b| b == b'\n');
+                        let take = end.unwrap_or(buf.len());
+                        let room = LINE_CAP.saturating_sub(line.len());
+                        line.extend_from_slice(&buf[..take.min(room)]);
+                        (end.is_some(), end.map_or(take, |at| at + 1))
                     }
+                };
+                io::BufRead::consume(&mut pipe, used);
+                if ended && !send_line(&tx, &mut line) {
+                    return;
                 }
+            }
+            if !line.is_empty() {
+                send_line(&tx, &mut line);
             }
         });
     }
     rx
+}
+
+/// Sends `line` without a trailing `\r` and empties it; whether the receiver still listens.
+fn send_line(tx: &std::sync::mpsc::Sender<String>, line: &mut Vec<u8>) -> bool {
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    let sent = tx.send(String::from_utf8_lossy(line).into_owned()).is_ok();
+    line.clear();
+    sent
 }
 
 /// Resumes every thread of the suspended process `pid` (a process created suspended has one).

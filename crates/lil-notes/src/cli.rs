@@ -28,7 +28,8 @@ pub enum NotesCommand {
     /// (development channels only). One worker per channel: a second one stops at once with
     /// notes.busy. It never pushes.
     Work {
-        /// Exit with code 0 after this many seconds with nothing to run.
+        /// Exit with code 0 after this many seconds with nothing to run; a small note waiting for
+        /// the plan limit's reset counts as something to run.
         #[arg(long, value_name = "SECONDS")]
         exit_when_idle: Option<u64>,
     },
@@ -194,6 +195,16 @@ fn work(store: Store, exit_when_idle: Option<Duration>) -> i32 {
                 idle_since = Instant::now();
             }
             Ok(None) => {
+                // A small note waiting for the plan limit's reset keeps the worker up, so it
+                // runs again at the reset with nothing else to start it.
+                let waiting = runner
+                    .store()
+                    .list()
+                    .iter()
+                    .any(|n| n.size == Size::Small && n.state == State::WaitingQuota);
+                if waiting {
+                    idle_since = Instant::now();
+                }
                 if exit_when_idle.is_some_and(|idle| idle_since.elapsed() >= idle) {
                     return 0;
                 }

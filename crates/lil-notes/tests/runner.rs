@@ -1094,3 +1094,59 @@ fn extra_usage_stops_the_run_at_once() {
         );
     }
 }
+
+#[test] // spec: QA-095
+fn a_commit_that_isnt_hex_is_no_source() {
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    // Rewrite the note's commit as an option git would read.
+    let path = fx.store.dir().join(id.as_str()).join("note.json");
+    let mut note: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    note["build"]["commit"] = json!("--output=x");
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&path, perms).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&note).unwrap()).unwrap();
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &id);
+    let state = fx.state(&id);
+    assert_eq!(state.state, State::Failed);
+    assert!(state.detail.unwrap().contains("notes.no_source"));
+    assert_eq!(fx.runs(), 0);
+    assert!(!fx.worktree.exists());
+}
+
+#[test] // spec: QA-095
+fn suite_names_may_hold_digits() {
+    use lil_notes::runner::is_suite_name;
+    for good in ["tst_a", "tst_a11y", "tst_controls2", "tst_x_1"] {
+        assert!(is_suite_name(good), "{good}");
+    }
+    for bad in [
+        "tst_", "tst_A", "tst_a-b", "tst_a b", "a11y", "tst_a$", "tst_ä",
+    ] {
+        assert!(!is_suite_name(bad), "{bad}");
+    }
+    assert!(lil_notes::claude::REPORT_SCHEMA_V1.contains("^tst_[a-z0-9_]+$"));
+}
+
+#[test] // spec: QA-095
+fn a_folder_in_the_worktrees_place_says_what_to_do() {
+    let fx = Fixture::new();
+    std::fs::create_dir_all(&fx.worktree).unwrap();
+    std::fs::write(fx.worktree.join("left-over.txt"), b"x").unwrap();
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &id);
+    let state = fx.state(&id);
+    assert_eq!(state.state, State::Failed);
+    let detail = state.detail.unwrap();
+    assert!(detail.contains("delete that folder"), "{detail}");
+    assert_eq!(fx.runs(), 0);
+    // Once it is gone, the runner makes the worktree again.
+    std::fs::remove_dir_all(&fx.worktree).unwrap();
+    let next = fx.note("Make the icon larger.");
+    run_one(&mut runner, &next);
+    assert_eq!(fx.state(&next).state, State::Proposed);
+}

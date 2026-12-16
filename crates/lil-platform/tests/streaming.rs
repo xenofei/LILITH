@@ -17,6 +17,9 @@ const CHILD_VAR: &str = "LIL_STREAMING_CHILD";
 /// The file `lines` waits for before it prints its second line.
 const GATE_VAR: &str = "LIL_STREAMING_GATE";
 
+/// The longest line `run_hidden_streaming` delivers: 16 MiB.
+const LINE_CAP: usize = 16 * 1024 * 1024;
+
 /// The child half. In a normal test run the variable is unset and this does nothing.
 #[test]
 fn streaming_child() {
@@ -56,6 +59,13 @@ fn streaming_child() {
             let _ = grandchild.wait();
         }
         "sleep" => std::thread::sleep(Duration::from_secs(60)),
+        "long" => {
+            // One line longer than the cap, then a short one.
+            let mut out = std::io::stdout().lock();
+            let line = vec![b'x'; LINE_CAP + 1024 * 1024];
+            std::io::Write::write_all(&mut out, &line).unwrap();
+            std::io::Write::write_all(&mut out, b"\n@@after\n").unwrap();
+        }
         other => panic!("unknown mode {other}"),
     }
 }
@@ -147,6 +157,27 @@ fn run_hidden_streaming_stops_when_the_callback_says_so() {
     assert_eq!(out.code, None, "{out:?}");
     assert!(took < Duration::from_secs(8), "{took:?}");
     gone(grandchild.expect("the child named its grandchild"));
+}
+
+#[test] // spec: QA-095
+fn a_line_past_the_cap_is_cut() {
+    let mut lines = Vec::new();
+    let out = run("long", None, Duration::from_secs(60), |line| {
+        lines.push(line.len());
+        if line.contains("@@after") {
+            lines.push(usize::MAX);
+        }
+        ControlFlow::Continue(())
+    });
+    assert_eq!(out.code, Some(0), "{out:?}");
+    // The long line arrives cut at the cap, and the next line after it as usual.
+    assert!(
+        lines.contains(&LINE_CAP),
+        "{:?}",
+        &lines[..lines.len().min(8)]
+    );
+    assert!(lines.iter().all(|&n| n <= LINE_CAP || n == usize::MAX));
+    assert!(lines.contains(&usize::MAX));
 }
 
 /// Waits up to 2 s for process `pid` to be gone.

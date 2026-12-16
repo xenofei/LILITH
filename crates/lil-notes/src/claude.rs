@@ -20,7 +20,7 @@ pub const REPORT_SCHEMA_V1: &str = concat!(
     r#"{"type":"object","properties":{"#,
     r#""outcome":{"type":"string","enum":["changed","no_change","too_big","refused"]},"#,
     r#""summary":{"type":"string"},"#,
-    r#""suites":{"type":"array","items":{"type":"string","pattern":"^tst_[a-z_]+$"}}},"#,
+    r#""suites":{"type":"array","items":{"type":"string","pattern":"^tst_[a-z0-9_]+$"}}},"#,
     r#""required":["outcome","summary","suites"],"additionalProperties":false}"#
 );
 
@@ -63,12 +63,21 @@ const CHOICE_OPTIONS: [&str; 4] = [
     "--setting-sources",
 ];
 
-/// Variables taken out of `claude`'s environment: git's repository variables
-/// (`lil_platform::process::GIT_REPO_VARS`), and an API key, which would bill the run to the API
-/// instead of the plan.
+/// Variables taken out of the environment of everything the runner starts (`claude`, git and
+/// the checks): git's repository variables (`lil_platform::process::GIT_REPO_VARS`); an API key
+/// or token, another endpoint or another cloud's backend, any of which would bill the run
+/// elsewhere than the plan; and GitHub tokens, which nothing a run starts needs.
 pub fn removed_vars() -> Vec<&'static str> {
     let mut vars = lil_platform::process::GIT_REPO_VARS.to_vec();
-    vars.push("ANTHROPIC_API_KEY");
+    vars.extend([
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+    ]);
     vars
 }
 
@@ -266,6 +275,23 @@ mod tests {
         // The schema is JSON.
         let schema: Value = serde_json::from_str(REPORT_SCHEMA_V1).unwrap();
         assert_eq!(schema["required"][2], "suites");
+    }
+
+    #[test] // spec: QA-095
+    fn credentials_and_other_backends_are_removed() {
+        let removed = removed_vars();
+        for var in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GIT_DIR",
+        ] {
+            assert!(removed.contains(&var), "{var}");
+        }
     }
 
     #[test] // spec: QA-095

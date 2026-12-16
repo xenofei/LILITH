@@ -113,7 +113,7 @@ impl Checks for HiddenChecks {
             &args,
             dir,
             env,
-            lil_platform::process::GIT_REPO_VARS,
+            &removed_vars(),
             CHECK_LIMIT,
         )?;
         let all = format!("{}{}", out.stdout, out.stderr);
@@ -193,7 +193,7 @@ impl Git {
             &os,
             dir,
             &all,
-            lil_platform::process::GIT_REPO_VARS,
+            &removed_vars(),
             GIT_LIMIT,
         )
         .map_err(|e| NoteError::Run(format!("git {command} didn't start: {e}")))?;
@@ -407,10 +407,13 @@ impl Runner {
     /// One run, steps 2 to 7: the state it ends in and why.
     fn run(&mut self, id: &NoteId, report: &mut RunReport) -> Result<(State, Option<String>)> {
         let (note, record) = self.store.get(id)?;
+        // A commit is 7 to 40 hex digits; anything else (an option git would read, say) is no
+        // source at all.
         let commit = note
             .build
             .commit
             .clone()
+            .filter(|c| (7..=40).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_hexdigit()))
             .ok_or_else(|| NoteError::NoSource(id.clone()))?;
         report.commit = Some(commit.clone());
         self.reset_worktree(&commit, &report.branch)?;
@@ -518,7 +521,7 @@ impl Runner {
                 State::Failed,
                 Some(format!(
                     "the report named the suite {bad:?}, which isn't a QML suite's name \
-                     (tst_ and lowercase letters or _), so no check ran"
+                     (tst_ and lowercase letters, digits or _), so no check ran"
                 )),
             ));
         }
@@ -962,10 +965,14 @@ struct CheckReport {
     tail: String,
 }
 
-/// Whether `name` is a QML suite's name: `tst_` and lowercase letters or `_`.
+/// Whether `name` is a QML suite's name: `tst_` and lowercase letters, digits or `_`
+/// (`^tst_[a-z0-9_]+$`, as [`crate::claude::REPORT_SCHEMA_V1`] has it).
 pub fn is_suite_name(name: &str) -> bool {
     name.strip_prefix("tst_").is_some_and(|rest| {
-        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     })
 }
 
