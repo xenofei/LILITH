@@ -5,7 +5,8 @@
 //! folder, the runner worktree's `commondir`, `gitdir` and `HEAD`, and the checkout's four git
 //! files are as the runner recorded them, and `note/<id>` still points at the commit the run
 //! proposed. Then, with the runner's pinned git in the runner worktree, it rebases that commit
-//! onto the branch (with `TZ=UTC` and the author date reset), reruns the suites the run's report
+//! alone (the one commit the run made on the note's build) onto the branch (with `TZ=UTC` and
+//! the author date reset), reruns the suites the run's report
 //! named, and fast-forwards the local branch to the rebased commit by its id. It never pushes,
 //! and leaves the note `approved`: the orchestrator pushes, then marks it `landed`. A failed
 //! rebase or suite leaves the branch where it was.
@@ -108,7 +109,7 @@ fn check_and_land(
         )
     })?;
     // Read again under the marker: the state is the one land acts on.
-    let (_, record) = store.get(id).map_err(|e| e.to_string())?;
+    let (note, record) = store.get(id).map_err(|e| e.to_string())?;
     if record.state != State::Approved || record.size != Size::Small {
         return Err(format!(
             "note {id} is a {} note in `{}`; land takes an approved small note, and only the \
@@ -141,6 +142,22 @@ fn check_and_land(
         .ok()
         .filter(|c| !c.is_empty())
     };
+    // The note's own commit is the one commit the run made on the note's build: only it lands.
+    let base = note
+        .build
+        .commit
+        .as_deref()
+        .filter(|c| (7..=40).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(head_of)
+        .ok_or_else(|| format!("note {id} names no build commit this repository holds"))?;
+    let parent = head_of(&format!("{commit}^")).unwrap_or_default();
+    if parent != base {
+        return Err(format!(
+            "note {id}'s commit {commit} isn't one commit on its build {base} (its parent is {}); \
+             land takes only the note's own commit",
+            if parent.is_empty() { "none" } else { &parent }
+        ));
+    }
     let full = format!("refs/heads/{branch}");
     // A branch that is only another name for one (a symbolic ref) is refused: it may be main.
     if let Ok(target) = run(&["symbolic-ref", "-q", &full]) {
@@ -168,12 +185,19 @@ fn check_and_land(
 
     // The runner's build folder is rebuilt from the rebased tree: it holds no note's build.
     store.clear_build().map_err(|e| e.to_string())?;
-    // 1. The rebase, of the proposed commit by its id.
+    // 1. The rebase of the proposed commit alone, by its id: the commits of its build stay.
     let mut utc = in_worktree.clone();
     utc.push(("TZ".into(), "UTC".into()));
     let rebased = git.run_with(
         worktree,
-        &["rebase", "--reset-author-date", &full, commit],
+        &[
+            "rebase",
+            "--reset-author-date",
+            "--onto",
+            &full,
+            &base,
+            commit,
+        ],
         &utc,
     );
     if let Err(e) = rebased {

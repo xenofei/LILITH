@@ -181,6 +181,17 @@ impl Fixture {
     /// [`Fixture::note_with`], built on `plan_branch` (none when the build wasn't on a plan
     /// branch).
     fn note_on(&self, text: &str, visible_text: &str, plan_branch: Option<&str>) -> NoteId {
+        self.note_built_on(text, visible_text, plan_branch, &self.commit)
+    }
+
+    /// [`Fixture::note_on`], with the build made from `commit`.
+    fn note_built_on(
+        &self,
+        text: &str,
+        visible_text: &str,
+        plan_branch: Option<&str>,
+        commit: &str,
+    ) -> NoteId {
         let id = NoteId::new();
         self.made.set(self.made.get() + 1);
         let source = SourceLoc {
@@ -230,7 +241,7 @@ impl Fixture {
                 log: None,
             },
             build: BuildStamp {
-                commit: Some(self.commit.clone()),
+                commit: Some(commit.to_string()),
                 dirty: false,
                 channel: "test-notes".into(),
                 plan_branch: plan_branch.map(str::to_string),
@@ -3146,4 +3157,72 @@ fn land_refuses_a_moved_note_branch_before_any_git() {
     refused_before_any_git(&fx, &b, &before, &tip);
     git_nohooks(&fx, &["update-ref", &branch, &tip]);
     land_note(&fx, &b, Some("plan-4e")).unwrap();
+}
+
+/// Rewrites `id`'s `note.json` (read-only once sent) with `edit`.
+fn rewrite_note(fx: &Fixture, id: &NoteId, edit: impl FnOnce(&mut Value)) {
+    let path = fx.store.dir().join(id.as_str()).join("note.json");
+    let mut note: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    edit(&mut note);
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(&path, perms).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&note).unwrap()).unwrap();
+    lil_platform::fs::set_readonly(&path, true).unwrap();
+}
+
+#[test] // spec: QA-096
+fn land_rebases_only_the_notes_own_commit() {
+    let fx = Fixture::new();
+    // The note's build was made on a side commit plan-4e doesn't hold, which changes a crate.
+    git_nohooks(&fx, &["update-ref", "refs/heads/side", &fx.commit]);
+    let side = commit_on(
+        &fx,
+        "refs/heads/side",
+        "crates/foo/src/lib.rs",
+        "pub fn moved() {}\n",
+    );
+    let b = fx.note_built_on("Make the label bold.", "Save", Some("plan-4e"), &side);
+    let c = fx.note_built_on("Make the icon larger.", "Save", Some("plan-4e"), &side);
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    approve(&fx, &b);
+    let plan = git(&fx.checkout, &["rev-parse", "plan-4e"]);
+
+    // Only the note's own commit lands: one commit on plan-4e, holding only the note's files.
+    let landed = land_note(&fx, &b, None).unwrap();
+    assert_eq!(
+        git(
+            &fx.checkout,
+            &["rev-list", "--count", &format!("{plan}..{}", landed.commit)]
+        ),
+        "1"
+    );
+    assert_eq!(
+        git(&fx.checkout, &["rev-parse", &format!("{}^", landed.commit)]),
+        plan
+    );
+    assert_eq!(
+        git(
+            &fx.checkout,
+            &["diff", "--name-only", &plan, &landed.commit]
+        ),
+        "apps/lil-ui-kit/qml/A.qml\napps/lil-ui-kit/tests/tst_a.qml"
+    );
+
+    // A note whose commit isn't one commit on its build is refused, and nothing moves.
+    run_one(&mut runner, &c);
+    approve(&fx, &c);
+    drop(runner);
+    rewrite_note(&fx, &c, |note| note["build"]["commit"] = json!(fx.commit));
+    let before = refs_and_heads(&fx);
+    let mut checks = Recorded::default();
+    let err = land_with(&fx, &c, None, &mut checks).unwrap_err();
+    assert!(err.contains(&side) && err.contains(&fx.commit), "{err}");
+    assert_eq!(refs_and_heads(&fx), before);
+    assert!(checks.commands.lock().unwrap().is_empty());
+    assert_eq!(lil_notes::cli::landing_line(&fx.store), None);
+    assert_eq!(fx.state(&c).state, State::Approved);
+    assert!(!fx.marker.exists());
 }
