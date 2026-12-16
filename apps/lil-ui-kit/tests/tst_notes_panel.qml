@@ -1,0 +1,396 @@
+// The Point and note panel and note markers (plan 4e, Task 9; QA-092, QA-096; P4e-R10): a
+// proposed note shows its before and after and the owner's four actions, a refused one its reason
+// and the masked resend, a running one its progress in words; "Try this build" asks to close the
+// app first and starts nothing until then; note markers sit on the pointed parts, coloured by
+// state. The run's files (state.json moves, run/) are written by hand here, as the worker and the
+// runner would write them; the app reads them through the bridge only. The bridge works on a
+// folder of the test's own and starts nothing (`starter`).
+import QtQuick
+import QtTest
+import Lilith.Core
+import Lilith.Shim
+import Lilith.UiKit
+import "../qml/notes/NoteStates.js" as NoteStates
+
+TestCase {
+    id: tc
+    name: "NotesPanel"
+    when: windowShown
+
+    // This file, as a pointed part's chain names it (repo-relative).
+    readonly property string thisFile: "apps/lil-ui-kit/tests/tst_notes_panel.qml"
+
+    Component {
+        id: coreComponent
+        FakeCore {
+            sourceCommit: "0123456789abcdef0123456789abcdef01234567"
+            planBranch: "plan-4e"
+            sourceStamped: true
+        }
+    }
+
+    Component {
+        id: bridgeComponent
+        NotesBridge {}
+    }
+
+    Component {
+        id: panelHost
+        Window {
+            id: host
+            required property var core
+            required property var notes
+            property alias panel: panel
+            property alias target: target
+            width: 900
+            height: 900
+            visible: true
+            color: Theme.bg
+            // A part to point at, outside the panel.
+            Rectangle { id: target; objectName: "keepButton"; x: 600; y: 20; width: 100; height: 30; color: "#4080c0" }
+            NotesPanel {
+                id: panel
+                width: 560
+                height: parent.height
+                core: host.core
+                title: "Point and note"
+                notes: host.notes
+            }
+        }
+    }
+
+    Component {
+        id: markerHost
+        Window {
+            id: host
+            property alias markers: markers
+            property alias first: first
+            property alias second: second
+            property alias third: third
+            property int clicks: 0
+            width: 640
+            height: 480
+            visible: true
+            color: Theme.bg
+            Rectangle {
+                id: first; objectName: "first"; x: 20; y: 30; width: 120; height: 40; color: "#305070"
+                MouseArea { anchors.fill: parent; onClicked: host.clicks++ }
+            }
+            Rectangle { id: second; objectName: "second"; x: 200; y: 120; width: 80; height: 24; color: "#307050" }
+            Rectangle { id: third; objectName: "third"; x: 300; y: 300; width: 60; height: 60; color: "#705030" }
+            NoteMarkers { id: markers; anchors.fill: parent; windowFile: tc.thisFile }
+        }
+    }
+
+    // A test's stand-in for the real start of "Try this build".
+    Component {
+        id: starterComponent
+        QtObject {
+            property var calls: []
+            property bool answer: true
+            function start(exe, channel) {
+                calls = calls.concat([{exe: exe, channel: channel}])
+                return answer
+            }
+        }
+    }
+
+    function make() {
+        const core = createTemporaryObject(coreComponent, tc)
+        const dir = TestFiles.newDir("notes")
+        const notes = createTemporaryObject(bridgeComponent, tc, {core: core, shim: LilShim, dir: dir})
+        return {core: core, notes: notes, dir: dir}
+    }
+
+    function context(w, panels) {
+        return {visiblePanels: panels || ["notes"], workspaceId: null, selection: null, reviewView: null,
+                filter: null, theme: "dark", window: {w: w.width, h: w.height, scale: 1}}
+    }
+
+    // A sent small note pointing at `item` (in window `w`), with `text`.
+    function sentNote(t, w, item, text, panels) {
+        const id = t.notes.capture(JSON.stringify([LilShim.describeItem(item)]), JSON.stringify(context(w, panels)),
+                                   "change")
+        verify(id.startsWith("dn_"), t.notes.error)
+        verify(t.notes.save(id, text, "change", "small"), t.notes.error)
+        verify(t.notes.send(id), t.notes.error)
+        return id
+    }
+
+    // state.json as the worker or the orchestrator writes it (test only).
+    function putState(t, id, state, extra) {
+        const path = t.dir + "/" + id + "/state.json"
+        const record = Object.assign(JSON.parse(TestFiles.read(path)), {state: state, by: "worker"}, extra || {})
+        verify(TestFiles.write(path, JSON.stringify(record)), path)
+        t.notes.refresh()
+    }
+
+    // A PNG of `item` at `path`.
+    function png(item, path) {
+        let saved = false
+        item.grabToImage(r => { saved = r.saveToFile(path) })
+        tryVerify(() => saved, 2000, path)
+    }
+
+    // The run's files as the runner writes them: before and after, the report, the log.
+    function writeRun(t, id, host) {
+        const run = t.dir + "/" + id + "/run"
+        verify(TestFiles.mkpath(run))
+        png(host.target, run + "/before-1.png")
+        host.target.color = "#40c080"
+        waitForRendering(host.contentItem)
+        png(host.target, run + "/after-1.png")
+        const report = {schema: 1, id: id, state: "proposed",
+                        model_report: {outcome: "changed", summary: "The button now says Keep.", suites: ["tst_top_bar"]},
+                        diff: {files: [{path: "apps/lil-ui-kit/qml/shell/TopBar.qml", added: 1, deleted: 1}],
+                               counted_files: 1, counted_lines: 2}}
+        verify(TestFiles.write(run + "/report.json", JSON.stringify(report)))
+        return run
+    }
+
+    function select(panel, id) {
+        const at = panel.shownRows.findIndex(r => r.noteId === id)
+        verify(at >= 0, "the note is listed")
+        panel.list.positionViewAtIndex(at, ListView.Beginning)
+        const row = panel.list.itemAtIndex(at)
+        verify(row !== null)
+        mouseClick(row)
+        compare(panel.selectedId, id)
+        // The details laid out for it before a click.
+        waitForRendering(panel)
+    }
+
+    function test_proposed_shows_before_after_and_the_four_actions() { // spec: QA-092, QA-096
+        const t = make()
+        const host = createTemporaryObject(panelHost, tc, {core: t.core, notes: t.notes})
+        waitForRendering(host.contentItem)
+        const id = sentNote(t, host, host.target, "Make it say Keep")
+        const other = sentNote(t, host, host.target, "And this one too")
+        compare(host.panel.rows.length, 2)
+        writeRun(t, id, host)
+        putState(t, id, "proposed")
+        select(host.panel, id)
+
+        // The before and after, each a checked file of the note, at its own size.
+        const pairs = host.panel.beforeAfter.pairs
+        verify(host.panel.beforeAfter.visible)
+        compare(pairs.count, 1)
+        const pair = pairs.itemAt(0)
+        tryVerify(() => pair.beforeImageItem && pair.afterImageItem
+                        && pair.beforeImageItem.status === Image.Ready && pair.afterImageItem.status === Image.Ready, 3000)
+        verify(String(pair.beforeImageItem.source).startsWith("file:///"), pair.beforeImageItem.source)
+        verify(String(pair.afterImageItem.source).endsWith("/" + id + "/run/after-1.png"), pair.afterImageItem.source)
+        compare(pair.afterImageItem.sourceSize.width, 100, "the picture as it is, not downscaled")
+        verify(host.panel.report.model_report.summary === "The button now says Keep.")
+
+        // The four actions: Approve, Reject, Reply and Make it big; and Try this build.
+        for (const b of [host.panel.approveButton, host.panel.rejectButton, host.panel.makeBigButton,
+                         host.panel.replyButton, host.panel.tryButton])
+            verify(b.visible, b.text + " is offered")
+        compare([host.panel.approveButton.text, host.panel.rejectButton.text, host.panel.replyButton.text,
+                 host.panel.makeBigButton.text, host.panel.tryButton.text],
+                ["Approve", "Reject", "Reply", "Make it big", "Try this build"])
+        verify(!host.panel.resendButton.visible)
+        verify(!host.panel.editButton.visible)
+
+        mouseClick(host.panel.approveButton)
+        compare(host.panel.message, "")
+        compare(JSON.parse(t.notes.noteJson(id)).state.state, "approved")
+        compare(host.panel.selectedState, "approved")
+        for (const b of [host.panel.approveButton, host.panel.rejectButton, host.panel.makeBigButton,
+                         host.panel.tryButton])
+            verify(!b.visible, b.text + " is gone once approved")
+        verify(host.panel.replyButton.visible, "a reply is still kept beside it")
+
+        // Reject and Make it big on another proposed note; a big note shows the orchestrator's
+        // state and link.
+        putState(t, other, "proposed")
+        select(host.panel, other)
+        mouseClick(host.panel.makeBigButton)
+        let both = JSON.parse(t.notes.noteJson(other))
+        compare(both.state.state, "escalated")
+        compare(both.state.size, "big")
+        putState(t, other, "taken", {by: "orchestrator", link: "https://example.invalid/pull/1"})
+        const orchestrator = findChild(host.panel, "orchestrator")
+        verify(orchestrator.visible)
+        verify(orchestrator.text.indexOf("Taken") >= 0, orchestrator.text)
+        verify(orchestrator.text.indexOf("https://example.invalid/pull/1") >= 0, orchestrator.text)
+        verify(!host.panel.makeBigButton.visible && !host.panel.rejectButton.visible,
+               "dropping a big note is the orchestrator's move")
+
+        // A move the bridge refuses shows its words (a stale button: the state moved meanwhile).
+        const third = sentNote(t, host, host.target, "Third")
+        putState(t, third, "proposed")
+        select(host.panel, third)
+        putState(t, third, "running")
+        host.panel.reject()
+        verify(host.panel.message !== "", "the refusal is said")
+        compare(JSON.parse(t.notes.noteJson(third)).state.state, "running")
+    }
+
+    function test_refused_offers_the_masked_resend() { // spec: QA-092, QA-096
+        const t = make()
+        const host = createTemporaryObject(panelHost, tc, {core: t.core, notes: t.notes})
+        waitForRendering(host.contentItem)
+        const id = sentNote(t, host, host.target, "Make the label bold")
+        const reason = "The model refused this note: it read the picture as one it won't work on."
+        putState(t, id, "refused", {detail: reason})
+        select(host.panel, id)
+        verify(host.panel.reason.visible)
+        compare(host.panel.reason.text, reason)
+        verify(host.panel.resendButton.visible)
+        compare(host.panel.resendButton.text, "Resend with pictures masked")
+        verify(host.panel.makeBigButton.visible && host.panel.replyButton.visible)
+        verify(!host.panel.approveButton.visible && !host.panel.rejectButton.visible && !host.panel.tryButton.visible)
+
+        mouseClick(host.panel.resendButton)
+        compare(host.panel.message, "")
+        const state = JSON.parse(t.notes.noteJson(id)).state
+        compare(state.state, "queued")
+        compare(state.masked, true)
+        verify(TestFiles.list(t.dir + "/" + id).indexOf("window-1.masked.png") >= 0)
+        verify(!host.panel.resendButton.visible)
+    }
+
+    function test_running_shows_progress_in_words() { // spec: QA-096
+        const t = make()
+        const host = createTemporaryObject(panelHost, tc, {core: t.core, notes: t.notes})
+        waitForRendering(host.contentItem)
+        const id = sentNote(t, host, host.target, "Make it say Keep")
+        const run = t.dir + "/" + id + "/run"
+        verify(TestFiles.mkpath(run))
+        const read = {type: "assistant", message: {content: [{type: "tool_use", name: "Read",
+                      input: {file_path: "C:\\Users\\Fake\\src\\lilith-notes-runner\\apps\\lil-ui-kit\\qml\\shell\\TopBar.qml"}}]}}
+        verify(TestFiles.write(run + "/log.jsonl", JSON.stringify(read) + "\n"))
+        putState(t, id, "running")
+        select(host.panel, id)
+        verify(host.panel.progress.visible)
+        compare(host.panel.progressLines, ["Read apps/lil-ui-kit/qml/shell/TopBar.qml"])
+        // New lines are read again while it runs.
+        const edit = {type: "assistant", message: {content: [{type: "tool_use", name: "Edit",
+                      input: {file_path: "apps/lil-ui-kit/qml/shell/TopBar.qml"}}]}}
+        verify(TestFiles.write(run + "/log.jsonl", JSON.stringify(read) + "\n" + JSON.stringify(edit) + "\n"))
+        tryVerify(() => host.panel.progressLines.length === 2, 3000)
+        compare(host.panel.progressLines[1], "Edited apps/lil-ui-kit/qml/shell/TopBar.qml")
+        for (const b of [host.panel.approveButton, host.panel.rejectButton, host.panel.makeBigButton,
+                         host.panel.tryButton, host.panel.resendButton])
+            verify(!b.visible, b.text + " isn't offered while it runs")
+    }
+
+    // P4e-R10: "Try this build" says the app must close first and starts nothing while it stays
+    // open; agreeing starts the runner's app on this channel, then quits.
+    function test_try_this_build_asks_to_close_first() { // spec: QA-096
+        const t = make()
+        const host = createTemporaryObject(panelHost, tc, {core: t.core, notes: t.notes})
+        waitForRendering(host.contentItem)
+        const starter = createTemporaryObject(starterComponent, tc)
+        t.notes.starter = starter
+        const exe = TestFiles.newDir("runner") + "/lil-image.exe"
+        verify(TestFiles.write(exe, ""))
+        t.notes.runnerExe = exe
+        let quits = 0
+        host.panel.quitHandler = function() { ++quits }
+        const id = sentNote(t, host, host.target, "Make it say Keep")
+        putState(t, id, "proposed")
+        select(host.panel, id)
+
+        mouseClick(host.panel.tryButton)
+        waitForRendering(host.panel)
+        verify(host.panel.tryCard.visible, "the panel asks first")
+        compare(host.panel.closeAndTryButton.text, "Close and try this build")
+        compare(starter.calls.length, 0, "nothing starts while the app stays open")
+        compare(quits, 0)
+        mouseClick(host.panel.cancelTryButton)
+        verify(!host.panel.tryCard.visible)
+        compare(starter.calls.length, 0)
+        compare(quits, 0)
+
+        mouseClick(host.panel.tryButton)
+        waitForRendering(host.panel)
+        mouseClick(host.panel.closeAndTryButton)
+        compare(starter.calls.length, 1)
+        compare(starter.calls[0].exe.replace(/\\/g, "/"), exe.replace(/\\/g, "/"))
+        verify(starter.calls[0].channel !== "", "on this app's channel")
+        compare(quits, 1, "then the app quits")
+
+        // No build to try: nothing starts, the app stays, and the panel says why.
+        t.notes.runnerExe = TestFiles.newDir("none") + "/lil-image.exe"
+        mouseClick(host.panel.tryButton)
+        waitForRendering(host.panel)
+        mouseClick(host.panel.closeAndTryButton)
+        compare(starter.calls.length, 1)
+        compare(quits, 1)
+        verify(host.panel.message.indexOf("no runner build") >= 0, host.panel.message)
+    }
+
+    // Decision 1: a path outside the note's folder is refused by the bridge.
+    function test_a_path_outside_the_note_folder_is_refused() { // spec: QA-096
+        const t = make()
+        const host = createTemporaryObject(panelHost, tc, {core: t.core, notes: t.notes})
+        const id = sentNote(t, host, host.target, "Keep")
+        verify(t.notes.fileUrl(id, "pick-1.png").startsWith("file:///"), t.notes.error)
+        compare(t.notes.error, "")
+        verify(TestFiles.write(t.dir + "/outside.png", "x"))
+        for (const name of ["../outside.png", "..\\outside.png", t.dir + "/outside.png", "run/../../outside.png"]) {
+            compare(t.notes.fileUrl(id, name), "", name)
+            verify(t.notes.error.indexOf("isn't a file of note") >= 0, t.notes.error)
+        }
+    }
+
+    function test_markers_follow_state_colours() { // spec: QA-092, QA-096
+        const t = make()
+        const host = createTemporaryObject(markerHost, tc)
+        waitForRendering(host.contentItem)
+        const proposed = sentNote(t, host, host.first, "Make it say Keep")
+        const failed = sentNote(t, host, host.second, "Fix the gap")
+        const draft = t.notes.capture(JSON.stringify([LilShim.describeItem(host.third)]),
+                                      JSON.stringify(context(host)), "idea")
+        verify(t.notes.save(draft, "Maybe a third", "idea", "big"))
+        // Made in another panel layout: no marker here.
+        sentNote(t, host, host.third, "Another layout", ["home", "jobs"])
+        putState(t, proposed, "proposed")
+        putState(t, failed, "failed")
+
+        host.markers.notes = t.notes
+        host.markers.layout = {visiblePanels: ["notes"], window: {w: host.width, h: host.height, scale: 1}}
+        compare(host.markers.count, 3)
+        const byNote = id => {
+            for (let i = 0; i < host.markers.repeater.count; ++i) {
+                const m = host.markers.repeater.itemAt(i)
+                if (m.modelData.noteId === id)
+                    return m
+            }
+            return null
+        }
+        const expect = [[proposed, host.first, Theme.warning], [failed, host.second, Theme.danger],
+                        [draft, host.third, Theme.textMuted]]
+        for (const [id, item, colour] of expect) {
+            const m = byNote(id)
+            verify(m !== null, id)
+            compare([m.x, m.y, m.width, m.height], [item.x, item.y, item.width, item.height], "at the pointed part")
+            compare(String(m.border.color), String(colour))
+            compare(String(m.stateColour), String(NoteStates.colour(m.modelData.state, Theme)))
+        }
+
+        // A new state, a new colour.
+        putState(t, proposed, "approved")
+        tryVerify(() => byNote(proposed) && String(byNote(proposed).border.color) === String(Theme.ok), 2000)
+        putState(t, failed, "rejected")
+        tryVerify(() => byNote(failed) && String(byNote(failed).border.color) === String(Theme.danger), 2000)
+
+        // Hovering shows the text and state; a click goes through to the app.
+        mouseMove(host.contentItem, host.first.x + 10, host.first.y + 10)
+        tryVerify(() => host.markers.tip.visible, 2000)
+        compare(host.markers.tip.text, "Approved: Make it say Keep")
+        mouseClick(host.contentItem, host.first.x + 10, host.first.y + 10)
+        compare(host.clicks, 1, "the marker takes no click")
+        mouseMove(host.contentItem, 600, 450)
+        tryVerify(() => !host.markers.tip.visible, 2000)
+
+        // Another layout: no markers.
+        host.markers.layout = {visiblePanels: ["notes", "home"], window: {w: host.width, h: host.height, scale: 1}}
+        compare(host.markers.count, 0)
+        host.markers.layout = {visiblePanels: ["notes"], window: {w: host.width + 1, h: host.height, scale: 1}}
+        compare(host.markers.count, 0)
+    }
+}

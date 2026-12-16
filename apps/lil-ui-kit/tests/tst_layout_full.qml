@@ -147,7 +147,7 @@ TestCase {
         const core = fakeComponent.createObject(tc)
         const shell = makeShell(core, "")
         const s = ShellScene.scene()
-        compare(Panels.all.map(p => p.id), sevenPanels.concat(["backups", "browser", "inspector", "review", "libraries"]),
+        compare(Panels.all.map(p => p.id), sevenPanels.concat(["backups", "browser", "inspector", "review", "libraries", "notes"]),
                 "the panels, in F6 order")
         for (const id of sevenPanels) {
             const dock = shell.docks[id]

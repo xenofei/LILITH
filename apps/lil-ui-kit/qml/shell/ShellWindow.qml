@@ -31,7 +31,12 @@
 //
 // Point and note (QA-093; plan 4e, Task 8): `notes`, the shell's NotesBridge, turns a finished pick
 // into a saved draft with its pictures, context and recent events, and lists the notes; its
-// `noteContext()` is what the app shows now, for a note's context.
+// `noteContext()` is what the app shows now, for a note's context. (Task 9, QA-092) A finished
+// pick opens the note box (`noteBox`) beside its first pointed part; note markers (`noteMarkers`)
+// show the notes made in the current panel layout; the bridge polls the notes' states while the
+// Point and note panel or a marker is on the screen (P4e-R8). On a test channel the shell reads
+// and writes notes only once a test has given the bridge a folder of its own (`notes.dir`), so no
+// test reads or writes this PC's notes.
 //
 // Open requests (APP-014, APP-019, APP-020, APP-065, P4a-R21; the block marked "Open requests"
 // below): a launch (handleLaunchJson, from main.cpp: this start's own, then each one a second
@@ -82,6 +87,7 @@ import Lilith.Core
 import Lilith.Shim
 import Lilith.UiKit
 import "Panels.js" as Panels
+import "../notes/NoteStates.js" as NoteStates
 
 Window {
     id: root
@@ -176,6 +182,61 @@ Window {
         eventLog: root.eventLog
         shim: LilShim
     }
+
+    // Whether the shell may read and write notes: not on a test channel until a test sets the
+    // bridge's own folder.
+    readonly property bool _notesLive: notes.dir !== ""
+                                      || String(core && core.channelScheme || "").indexOf("lil-test-") !== 0
+    // The current panel layout, as a note's context records it (NoteMarkers).
+    // (`openCount` and `layoutSettled` are arguments, so the binding depends on them.)
+    readonly property var _noteLayout: _noteLayoutNow(openCount, layoutSettled)
+
+    function _noteLayoutNow(_openCount, _settled) {
+        const open = id => !!docks[id] && docks[id].isOpen && !!docks[id].content
+        return {visiblePanels: Panels.all.filter(p => open(p.id)).map(p => p.id),
+                window: {w: root.width, h: root.height, scale: Screen.devicePixelRatio}}
+    }
+    // (`openCount` first: the docks are made after this binding first runs.)
+    readonly property bool _notesPanelOnScreen: openCount >= 0 && !!docks.notes && docks.notes.isOpen
+                                                && !!docks.notes.content && docks.notes.content.visible
+    Binding {
+        target: root.notes
+        property: "polling"
+        value: root._notesLive && (root._notesPanelOnScreen || noteMarkers.count > 0)
+    }
+
+    // A finished pick: its draft, and the note box beside its first pointed part (in this window;
+    // the box's corner for a part of another window).
+    Connections {
+        target: topBar.picker
+        ignoreUnknownSignals: true
+        function onFinished(picks) {
+            if (root._notesLive && picks && picks.length > 0)
+                root.captureNote(picks)
+        }
+    }
+
+    function captureNote(picks) {
+        const id = notes.capture(JSON.stringify(picks), JSON.stringify(noteContext()), "change")
+        if (id !== "")
+            openNoteBox(id)
+        return id
+    }
+
+    // Opens the note box on the note `id`, beside its first pointed part when that is in this
+    // window.
+    function openNoteBox(id) {
+        const read = notes.noteJson(id)
+        const note = read !== "" ? JSON.parse(read).note : null
+        const pick = note && note.picks.length > 0 ? note.picks[0] : null
+        const here = pick && NoteStates.inWindow(pick, noteWindowFile)
+        noteBox.open(id, here ? NoteStates.logicalRect(pick, note.context.window.scale) : null)
+    }
+
+    // This window's own QML file, as a pointed part's chain names it.
+    readonly property string noteWindowFile: "apps/lil-ui-kit/qml/shell/ShellWindow.qml"
+    property alias noteBox: noteBox
+    property alias noteMarkers: noteMarkers
 
     // A note's context (Appendix K's Context, camelCase; NotesBridge.capture converts it): the open
     // panels in Panels.js order, the workspace, the active asset and its approved version, Review's
@@ -424,6 +485,22 @@ Window {
         Accessible.name: text
     }
 
+    // Point and note (Task 9): the note markers over the window, and the note box above them.
+    NoteMarkers {
+        id: noteMarkers
+        anchors.fill: parent
+        z: 900
+        notes: root._notesLive ? root.notes : null
+        layout: root._noteLayout
+        windowFile: root.noteWindowFile
+    }
+
+    NoteBox {
+        id: noteBox
+        z: 1000
+        notes: root.notes
+    }
+
     Component {
         id: dockComponent
         DockedPanel {}
@@ -517,6 +594,8 @@ Window {
             _openRequests = CoreCall.subscribe(core, "open_requests:image", root, onOpenRequest)
         if (core)
             _eventLogSubscriptions = eventLogTopics.map(topic => CoreCall.subscribe(core, topic, root))
+        if (_notesLive)
+            notes.refresh()
         if (core)
             _thumbsDefault = CoreCall.subscribe(core, "workspace", root, (kind, seq, data) => {
                 if (kind === "event" && data && data.kind === "default_changed")

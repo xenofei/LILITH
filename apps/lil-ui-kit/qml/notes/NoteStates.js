@@ -1,0 +1,86 @@
+// Point and note's states in words and colours, and the owner's moves (plan 4e, Task 9; QA-092,
+// QA-096; Appendix K, "States" and "Who makes each move"). The note box, the Point and note panel
+// and the note markers share it, so a state reads and looks the same in all three.
+//
+// The colours are the theme's own (`accent`, `warning`, `ok`, `danger`, `textMuted`), by what the
+// state asks of the owner: work under way, the owner's turn or a wait, done, stopped, a draft.
+//
+// `offers(action, size, state)` mirrors lil-notes' APP_MOVES (crates/lil-notes/src/note.rs): a
+// button whose move the app may not make in the note's state is hidden. The bridge checks every
+// move again and refuses any other, so a stale list never makes one.
+.pragma library
+
+const words = {
+    draft: "Draft", queued: "Queued", running: "Running", waiting_quota: "Waiting for the plan limit",
+    proposed: "Proposed", approved: "Approved", landed: "Landed", rejected: "Rejected",
+    escalated: "Made big", interrupted: "Interrupted", failed: "Failed", refused: "Refused",
+    taken: "Taken", waiting_owner: "Waiting for you", building: "Building", in_review: "In review"
+}
+
+const tones = {
+    draft: "textMuted",
+    queued: "accent", running: "accent", taken: "accent", building: "accent", in_review: "accent",
+    waiting_quota: "warning", proposed: "warning", waiting_owner: "warning", interrupted: "warning",
+    escalated: "warning",
+    approved: "ok", landed: "ok",
+    failed: "danger", refused: "danger", rejected: "danger"
+}
+
+// The state's words; an unknown state by its id, `_` read as a space.
+function word(state) {
+    return Object.prototype.hasOwnProperty.call(words, state) ? words[state] : String(state).replace(/_/g, " ")
+}
+
+// The state's colour from `theme` (the Theme singleton).
+function colour(state, theme) {
+    return theme[Object.prototype.hasOwnProperty.call(tones, state) ? tones[state] : "textMuted"]
+}
+
+// lil-notes' APP_MOVES, row by row: [size now, from, to].
+const appMoves = [
+    ["small", ["draft"], ["queued"]],                                         // "Send"
+    ["big", ["draft"], ["queued"]],                                           // "Send"
+    ["small", ["proposed"], ["approved", "rejected"]],                        // "Approve", "Reject"
+    ["small", ["proposed", "failed", "interrupted"], ["queued"]],             // "Reply"
+    ["small", ["refused"], ["queued"]],                       // "Resend with pictures masked", "Reply"
+    ["small", ["proposed", "failed", "refused", "interrupted"], ["escalated"]] // "Make it big"
+]
+
+function appMayMove(size, from, to) {
+    return appMoves.some(m => m[0] === size && m[1].indexOf(from) >= 0 && m[2].indexOf(to) >= 0)
+}
+
+// Whether a note whose size now is `size`, in `state`, offers the owner's `action`: "send",
+// "approve", "reject", "makeBig", "resendMasked", "reply" (any sent note: a reply that moves
+// nothing is only kept beside it) or "tryBuild" (a proposed small note, P4e-R10).
+function offers(action, size, state) {
+    switch (action) {
+    case "send": return state === "draft" && appMayMove(size, state, "queued")
+    case "approve": return appMayMove(size, state, "approved")
+    case "reject": return appMayMove(size, state, "rejected")
+    case "makeBig": return appMayMove(size, state, "escalated")
+    case "resendMasked": return state === "refused" && appMayMove(size, state, "queued")
+    case "reply": return state !== "draft"
+    case "tryBuild": return state === "proposed" && size === "small"
+    }
+    return false
+}
+
+// A label path as shown (Appendix K, "Labels").
+function label(path) {
+    return (path || []).join(" › ")
+}
+
+// Whether the pointed part `pick` (note.json's) lies in the window whose own QML file is
+// `windowFile` (repo-relative): the outermost declaration of its chain is that file's. A part of
+// another window (a floating dock window, whose outermost item is KDDockWidgets') is not.
+function inWindow(pick, windowFile) {
+    const chain = pick && pick.chain ? pick.chain : []
+    return chain.length > 0 && chain[chain.length - 1].file === windowFile
+}
+
+// `pick`'s rect in logical pixels of its window, the note made at device pixel ratio `scale`.
+function logicalRect(pick, scale) {
+    const s = scale > 0 ? scale : 1
+    return {x: pick.rect.x / s, y: pick.rect.y / s, width: pick.rect.width / s, height: pick.rect.height / s}
+}
