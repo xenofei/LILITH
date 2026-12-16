@@ -74,6 +74,10 @@ struct Fixture {
     commit: String,
     /// Added to the runner's children's environment.
     env: Vec<(OsString, OsString)>,
+    /// Where a git hook writes its name when it runs; it never should.
+    marker: PathBuf,
+    /// Notes made so far: each is a second younger than the one before, so they run in order.
+    made: std::cell::Cell<u32>,
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -119,7 +123,19 @@ impl Fixture {
             git(&checkout, &["config", k, v]);
         }
         git(&checkout, &["add", "-A"]);
+        // A tracked hook, as the owner's checkout has, run on every ref change by a git that
+        // reads the repository's hooks path.
+        let marker = tmp.path().join("hook-ran");
+        let hook = checkout.join("tools/git-hooks/reference-transaction");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let script = format!(
+            "#!/bin/sh\necho reference-transaction >> \"{}\"\n",
+            marker.to_string_lossy().replace('\\', "/")
+        );
+        std::fs::write(&hook, script).unwrap();
+        git(&checkout, &["add", "-A"]);
         git(&checkout, &["commit", "-q", "-m", "start"]);
+        git(&checkout, &["config", "core.hooksPath", "tools/git-hooks"]);
         let commit = git(&checkout, &["rev-parse", "HEAD"]);
         let fake = tmp.path().join("fake");
         std::fs::create_dir_all(&fake).unwrap();
@@ -133,6 +149,8 @@ impl Fixture {
             checks: Recorded::default(),
             commit,
             env: Vec::new(),
+            marker,
+            made: std::cell::Cell::new(0),
             _tmp: tmp,
         }
     }
@@ -144,6 +162,7 @@ impl Fixture {
 
     fn note_with(&self, text: &str, visible_text: &str) -> NoteId {
         let id = NoteId::new();
+        self.made.set(self.made.get() + 1);
         let source = SourceLoc {
             file: "apps/lil-ui-kit/qml/A.qml".into(),
             line: Some(1),
@@ -154,7 +173,7 @@ impl Fixture {
         let note = Note {
             schema: 1,
             id: id.clone(),
-            created_utc: "2026-12-14T10:00:00Z".into(),
+            created_utc: format!("2026-12-14T10:00:{:02}Z", self.made.get()),
             sent_utc: None,
             app: "lil-image".into(),
             kind: Kind::Change,
@@ -210,6 +229,8 @@ impl Fixture {
         let mut env: Vec<(OsString, OsString)> = vec![
             ("FAKE_CLAUDE_DIR".into(), self.fake.clone().into()),
             ("FAKE_CLAUDE_MODE".into(), mode.into()),
+            ("FAKE_HOOK_MARKER".into(), self.marker.clone().into()),
+            ("FAKE_GITDIR".into(), self.checkout.join(".git").into()),
         ];
         env.extend(self.env.iter().cloned());
         Options {
@@ -358,16 +379,8 @@ fn a_change_outside_apps_escalates() {
     assert_eq!((state.state, state.size), (State::Escalated, Size::Big));
     let detail = state.detail.unwrap();
     assert!(detail.contains("crates/foo/src/lib.rs"), "{detail}");
-    // Rust changed, so cargo fmt --check ran, though the note escalates anyway.
-    assert!(
-        fx.commands().contains(
-            &["cargo", "fmt", "--all", "--", "--check"]
-                .map(String::from)
-                .to_vec()
-        ),
-        "{:?}",
-        fx.commands()
-    );
+    // An escalated run runs no check: nothing the model wrote is ever run.
+    assert!(fx.commands().is_empty(), "{:?}", fx.commands());
     let diff = std::fs::read_to_string(fx.run_dir(&id).join("diff.patch")).unwrap();
     assert!(diff.contains("crates/foo/src/lib.rs"), "{diff}");
     assert_eq!(fx.report(&id)["state"], "escalated");
@@ -823,4 +836,59 @@ fn a_bad_suite_name_never_reaches_a_command() {
         "{:?}",
         fx.commands()
     );
+}
+
+#[test] // spec: QA-095
+fn a_model_written_hook_never_runs() {
+    let fx = Fixture::new();
+    let hidden = fx.note("Make the label bold.");
+    let next = fx.note("Make the icon larger.");
+    let mut runner = fx.runner("hook,small").unwrap();
+    // The model hid hooks under the checkout's hooks path with a .gitignore of their own.
+    run_one(&mut runner, &hidden);
+    let state = fx.state(&hidden);
+    assert_eq!(state.state, State::Escalated);
+    let detail = state.detail.unwrap();
+    assert!(detail.contains("tools/git-hooks/pre-commit"), "{detail}");
+    // The next note resets the worktree, checks out its branch and commits: no hook runs,
+    // neither the model's nor the tracked one.
+    run_one(&mut runner, &next);
+    assert_eq!(fx.state(&next).state, State::Proposed);
+    assert!(
+        !fx.marker.exists(),
+        "{}",
+        std::fs::read_to_string(&fx.marker).unwrap_or_default()
+    );
+    // The hidden files are gone.
+    assert!(!fx.worktree.join("tools/git-hooks/pre-commit").exists());
+}
+
+#[test] // spec: QA-095
+fn a_redirected_git_file_escalates_and_leaves_the_checkout_alone() {
+    let fx = Fixture::new();
+    let first = fx.note("Make the label bold.");
+    let next = fx.note("Make the icon larger.");
+    let mut runner = fx.runner("gitfile,small").unwrap();
+    // The model pointed the worktree's .git at the checkout's repository.
+    run_one(&mut runner, &first);
+    let state = fx.state(&first);
+    assert_eq!(state.state, State::Escalated);
+    assert!(state.detail.unwrap().contains(".git"));
+    // Nothing reached the checkout: same branch, same commit, nothing staged or changed.
+    assert_eq!(
+        git(&fx.checkout, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "main"
+    );
+    assert_eq!(git(&fx.checkout, &["rev-parse", "HEAD"]), fx.commit);
+    assert_eq!(git(&fx.checkout, &["status", "--porcelain"]), "");
+    // The runner rewrites .git itself, and the next note runs as usual.
+    run_one(&mut runner, &next);
+    assert_eq!(fx.state(&next).state, State::Proposed);
+    let gitfile = std::fs::read_to_string(fx.worktree.join(".git")).unwrap();
+    assert!(gitfile.contains("worktrees"), "{gitfile}");
+    assert_eq!(
+        git(&fx.checkout, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "main"
+    );
+    assert_eq!(git(&fx.checkout, &["status", "--porcelain"]), "");
 }

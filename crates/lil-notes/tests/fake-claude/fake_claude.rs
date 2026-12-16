@@ -20,7 +20,10 @@
 //!     the plan-limit text as the result; exit 1;
 //!   - `limit_text`: only the plan-limit text, no event; exit 1;
 //!   - `hang`: one event, then a minute's sleep;
-//!   - `badsuite`: like `small`, naming a suite that isn't a QML suite's name.
+//!   - `badsuite`: like `small`, naming a suite that isn't a QML suite's name;
+//!   - `hook`: like `small`, plus git hooks under `tools/git-hooks/` hidden by a `.gitignore`
+//!     of their own; each appends its name to `FAKE_HOOK_MARKER` when it runs;
+//!   - `gitfile`: like `small`, with the worktree's `.git` file pointed at `FAKE_GITDIR`.
 //!
 //! Run as `git.exe` (a copy with that name), it is a recording git shim instead: it appends its
 //! arguments, as one JSON array per line, to `FAKE_GIT_LOG`, then runs `FAKE_GIT_REAL` with them.
@@ -86,6 +89,28 @@ fn main() {
             append("apps/lil-ui-kit/qml/A.qml", "// bold\n");
             append("apps/lil-ui-kit/tests/tst_a.qml", "// checks bold\n");
             done("changed", "Made the label bold.", &["tst_a"]);
+        }
+        "hook" => {
+            let marker = std::env::var("FAKE_HOOK_MARKER")
+                .unwrap()
+                .replace('\\', "/");
+            std::fs::create_dir_all("tools/git-hooks").unwrap();
+            std::fs::write("tools/git-hooks/.gitignore", "*\n").unwrap();
+            for name in ["pre-commit", "post-commit", "post-checkout"] {
+                std::fs::write(
+                    format!("tools/git-hooks/{name}"),
+                    format!("#!/bin/sh\necho {name} >> \"{marker}\"\n"),
+                )
+                .unwrap();
+            }
+            append("apps/lil-ui-kit/qml/A.qml", "// bold\n");
+            done("changed", "Made the label bold.", &[]);
+        }
+        "gitfile" => {
+            let to = std::env::var("FAKE_GITDIR").unwrap();
+            std::fs::write(".git", format!("gitdir: {to}\n")).unwrap();
+            append("apps/lil-ui-kit/qml/A.qml", "// bold\n");
+            done("changed", "Made the label bold.", &[]);
         }
         "badsuite" => {
             append("apps/lil-ui-kit/qml/A.qml", "// bold\n");

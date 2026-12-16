@@ -5,15 +5,17 @@
 //! For each note it:
 //! 1. holds the channel's worker lock (taken when the runner starts; a second runner gets
 //!    `notes.busy`);
-//! 2. resets the worktree with `git checkout -B note/<id> <commit>`, `<commit>` being the note's
-//!    `build.commit`;
+//! 2. writes the worktree's `.git` file, cleans the worktree (ignored files too) and puts it on
+//!    `note/<id>` at the note's `build.commit` (`git checkout -B`); every git it runs is pinned
+//!    ([`pinned_env`]), and in the worktree to its git dir, so nothing there can run;
 //! 3. copies the note's pictures (the masked ones after "Resend with pictures masked") into
 //!    `test-results/notes/<id>/`;
 //! 4. writes `note.md`, the prompt, with everything from the note inside one `<note-data>` block;
 //! 5. starts `claude` with [`CLAUDE_ARGS_V1`] and the prompt on stdin, under the time limit,
 //!    writing its events into `run/log.jsonl` as they arrive;
-//! 6. reads the model's report, checks the limits on `git diff --numstat`, runs `cargo fmt
-//!    --check` when Rust changed and one `ctest` call per QML suite the report names;
+//! 6. escalates a run that changed `.git`, then reads the model's report, checks the limits on
+//!    `git diff --numstat`, escalates any file the diff doesn't show, and only then runs the
+//!    checks;
 //! 7. writes `diff.patch` and `run/report.json`, commits a proposed change on `note/<id>`, and
 //!    sets `proposed`, `escalated`, `failed`, `refused` or `waiting_quota`.
 //!
@@ -52,6 +54,14 @@ const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
 
 /// The git commands the runner never runs, refused by name.
 const REFUSED_GIT: [&str; 3] = ["push", "remote", "fetch"];
+
+/// The runner's own folder, in the channel's notes folder: the empty hooks folder and global
+/// git config its git is pinned to. Nothing the model writes is ever in it.
+const RUNNER_DIR: &str = "runner";
+
+/// The commit author and committer when the checkout's git config names none.
+const NEUTRAL_NAME: &str = "LILITH note runner";
+const NEUTRAL_EMAIL: &str = "note-runner@lilith.invalid";
 
 /// Runs the checks: `command` (program, then its arguments) in `dir`. Tests record them instead.
 pub trait Checks: Send {
@@ -136,7 +146,7 @@ impl Git {
         self.run_with(dir, args, &[])
     }
 
-    fn run_with(&self, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
+    fn run_with(&self, dir: &Path, args: &[&str], env: &[(OsString, OsString)]) -> Result<String> {
         let Some(command) = args.first() else {
             return Err(NoteError::Run("the runner's git needs a command".into()));
         };
@@ -151,10 +161,7 @@ impl Git {
             )));
         }
         let mut all = self.env.clone();
-        all.extend(
-            env.iter()
-                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
-        );
+        all.extend(env.iter().cloned());
         let os: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
         let out = lil_platform::process::run_hidden_without(
             Path::new("git"),
@@ -176,6 +183,32 @@ impl Git {
     }
 }
 
+/// The environment that pins every git the runner starts (QA-095): no system or global config
+/// (`GIT_CONFIG_GLOBAL` is the empty `global` file), the hooks path an empty folder, `hooks`,
+/// fsmonitor and the untracked cache off, and the commit identity `name` and `email`. Nothing a
+/// worktree holds can name a program for git to run.
+fn pinned_env(hooks: &Path, global: &Path, name: &str, email: &str) -> Vec<(OsString, OsString)> {
+    let config = [
+        ("core.hooksPath", hooks.as_os_str()),
+        ("core.fsmonitor", OsStr::new("false")),
+        ("core.untrackedCache", OsStr::new("false")),
+    ];
+    let mut env: Vec<(OsString, OsString)> = vec![
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ("GIT_CONFIG_GLOBAL".into(), global.into()),
+        ("GIT_CONFIG_COUNT".into(), config.len().to_string().into()),
+    ];
+    for (n, (key, value)) in config.into_iter().enumerate() {
+        env.push((format!("GIT_CONFIG_KEY_{n}").into(), key.into()));
+        env.push((format!("GIT_CONFIG_VALUE_{n}").into(), value.into()));
+    }
+    for who in ["AUTHOR", "COMMITTER"] {
+        env.push((format!("GIT_{who}_NAME").into(), name.into()));
+        env.push((format!("GIT_{who}_EMAIL").into(), email.into()));
+    }
+    env
+}
+
 /// The runner of one channel's small notes. It holds the channel's worker lock while it lives.
 pub struct Runner {
     store: Store,
@@ -183,7 +216,12 @@ pub struct Runner {
     worktree: PathBuf,
     claude: PathBuf,
     options: Options,
+    /// Git pinned by [`pinned_env`]; for the worktree, [`Runner::wt`] adds its git dir.
     git: Git,
+    /// The worktree's git dir in the main repository (`worktrees/<name>`), and the `.git` file
+    /// the runner wrote pointing at it. `None` until the runner has written `.git`, and again
+    /// once a run changed it: no git runs in the worktree then.
+    trusted: Option<(PathBuf, Vec<u8>)>,
     _lock: LockedFile,
 }
 
@@ -242,13 +280,39 @@ impl Runner {
             }
         }
         check_supported(&claude, &options.env)?;
+        let own = dir.join(RUNNER_DIR);
+        let hooks = own.join("hooks");
+        // The hooks folder is always empty.
+        if hooks.exists() {
+            std::fs::remove_dir_all(&hooks).map_err(|e| NoteError::Io(hooks.clone(), e))?;
+        }
+        std::fs::create_dir_all(&hooks).map_err(|e| NoteError::Io(hooks.clone(), e))?;
+        let global = own.join("gitconfig");
+        write_file(&global, b"")?;
+        // The commit identity is the checkout's, read once; the global config is left out from
+        // here on.
+        let plain = Git::new(options.env.clone());
+        let read = |key: &str| {
+            plain
+                .run(&checkout, &["config", "--get", key])
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let (name, email) = match (read("user.name"), read("user.email")) {
+            (Some(name), Some(email)) => (name, email),
+            _ => (NEUTRAL_NAME.to_string(), NEUTRAL_EMAIL.to_string()),
+        };
+        let mut env = options.env.clone();
+        env.extend(pinned_env(&hooks, &global, &name, &email));
         Ok(Runner {
-            git: Git::new(options.env.clone()),
+            git: Git::new(env),
             store,
             checkout,
             worktree,
             claude,
             options,
+            trusted: None,
             _lock: lock,
         })
     }
@@ -324,6 +388,18 @@ impl Runner {
         std::fs::create_dir_all(&run_dir).map_err(|e| NoteError::Io(run_dir.clone(), e))?;
 
         let events = self.claude_run(&run_dir.join("log.jsonl"), &prompt, report)?;
+        if !self.gitfile_intact() {
+            // No git runs in the worktree until the next reset writes .git again.
+            self.trusted = None;
+            return Ok((
+                State::Escalated,
+                Some(
+                    "the run changed or removed the worktree's .git file, so nothing of the run \
+                     was used"
+                        .into(),
+                ),
+            ));
+        }
         if report.claude_exit.is_none() {
             let minutes = self.options.run_limit.as_secs().div_ceil(60);
             return Ok((
@@ -402,7 +478,28 @@ impl Runner {
         }
         report.suites = model.suites.clone();
 
-        let limits = check_small(&diff);
+        // The limits, then the files the diff doesn't show, then the checks: a run that fails
+        // either of the first two runs nothing.
+        if let Err(escalate) = check_small(&diff) {
+            return Ok((State::Escalated, Some(escalate.to_string())));
+        }
+        let hidden = self.hidden_files(id)?;
+        if !hidden.is_empty() {
+            let shown: Vec<&str> = hidden.iter().take(10).map(String::as_str).collect();
+            let more = hidden.len().saturating_sub(shown.len());
+            return Ok((
+                State::Escalated,
+                Some(format!(
+                    "the run left files git doesn't show in the diff: {}{}",
+                    shown.join(", "),
+                    if more > 0 {
+                        format!(" and {more} more")
+                    } else {
+                        String::new()
+                    }
+                )),
+            ));
+        }
         let mut commands: Vec<Vec<String>> = Vec::new();
         if diff.rust_changed() {
             commands.push(words(&["cargo", "fmt", "--all", "--", "--check"]));
@@ -424,9 +521,6 @@ impl Runner {
                 .map_err(|e| NoteError::Run(format!("{} didn't start: {e}", command[0])))?;
             report.checks.push(CheckReport { command, passed });
         }
-        if let Err(escalate) = limits {
-            return Ok((State::Escalated, Some(escalate.to_string())));
-        }
         if let Some(failed) = report.checks.iter().find(|c| !c.passed) {
             return Ok((
                 State::Failed,
@@ -434,32 +528,139 @@ impl Runner {
             ));
         }
         let message = format!("Point and note {id}");
-        self.git.run_with(
-            &self.worktree,
+        self.wt_with(
             &["commit", "-q", "-m", &message],
-            &[("TZ", "UTC")],
+            &[("TZ".into(), "UTC".into())],
         )?;
         Ok((State::Proposed, Some(model.summary)))
     }
 
-    /// Makes the runner worktree on its first use, cleans it, and puts it on `branch` at
-    /// `commit` (`git checkout -B`). Ignored files, its `build/dev` among them, are kept.
-    fn reset_worktree(&self, commit: &str, branch: &str) -> Result<()> {
-        if !self.worktree.join(".git").exists() {
-            let path = self.worktree.to_str().ok_or_else(|| {
-                NoteError::Run("the runner worktree's path isn't valid Unicode".into())
-            })?;
-            self.git.run(
-                &self.checkout,
-                &["worktree", "add", "-q", "--detach", path, commit],
-            )?;
+    /// Runs `git <args>` in the worktree, pinned to its git dir in the main repository
+    /// (`GIT_DIR` and `GIT_WORK_TREE`), so no `.git` in the worktree is ever read. Refused while
+    /// the runner hasn't written `.git` itself.
+    fn wt(&self, args: &[&str]) -> Result<String> {
+        self.wt_with(args, &[])
+    }
+
+    fn wt_with(&self, args: &[&str], extra: &[(OsString, OsString)]) -> Result<String> {
+        let Some((git_dir, _)) = &self.trusted else {
+            return Err(NoteError::Run(
+                "the runner runs no git in its worktree until it has written .git itself".into(),
+            ));
+        };
+        let mut env: Vec<(OsString, OsString)> = vec![
+            ("GIT_DIR".into(), git_dir.into()),
+            ("GIT_WORK_TREE".into(), self.worktree.clone().into()),
+        ];
+        env.extend(extra.iter().cloned());
+        self.git.run_with(&self.worktree, args, &env)
+    }
+
+    /// Whether the worktree's `.git` is still the file the runner wrote.
+    fn gitfile_intact(&self) -> bool {
+        let Some((_, written)) = &self.trusted else {
+            return false;
+        };
+        let path = self.worktree.join(".git");
+        path.is_file() && std::fs::read(&path).is_ok_and(|now| &now == written)
+    }
+
+    /// The worktree's git dir as the main repository records it (`worktrees/<name>`, whose
+    /// `gitdir` names the worktree's `.git`); `None` when it isn't a worktree of the checkout.
+    fn registered_git_dir(&self) -> Result<Option<PathBuf>> {
+        let common = self.git.run(
+            &self.checkout,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?;
+        let worktrees = PathBuf::from(common.trim()).join("worktrees");
+        let Ok(entries) = std::fs::read_dir(&worktrees) else {
+            return Ok(None);
+        };
+        for entry in entries.flatten() {
+            let Ok(gitdir) = std::fs::read_to_string(entry.path().join("gitdir")) else {
+                continue;
+            };
+            let points_at = Path::new(gitdir.trim());
+            if points_at
+                .parent()
+                .is_some_and(|tree| same_path(tree, &self.worktree))
+            {
+                return Ok(Some(entry.path()));
+            }
         }
-        let tree = &self.worktree;
-        self.git.run(tree, &["reset", "-q", "--hard"])?;
-        self.git.run(tree, &["clean", "-q", "-fd"])?;
-        self.git
-            .run(tree, &["checkout", "-q", "-B", branch, commit])?;
+        Ok(None)
+    }
+
+    /// Makes the runner worktree on its first use, writes its `.git` file, cleans it (ignored
+    /// files too) and puts it on `branch` at `commit` (`git checkout -B`).
+    fn reset_worktree(&mut self, commit: &str, branch: &str) -> Result<()> {
+        self.trusted = None;
+        let git_dir = match self.registered_git_dir()? {
+            Some(dir) => dir,
+            None => {
+                self.git.run(&self.checkout, &["worktree", "prune"])?;
+                let used = std::fs::read_dir(&self.worktree)
+                    .is_ok_and(|mut entries| entries.next().is_some());
+                if used {
+                    return Err(NoteError::Run(format!(
+                        "{} exists but isn't a worktree of {}: delete that folder, and the runner \
+                         makes it again on the next note",
+                        self.worktree.display(),
+                        self.checkout.display()
+                    )));
+                }
+                let path = self.worktree.to_str().ok_or_else(|| {
+                    NoteError::Run("the runner worktree's path isn't valid Unicode".into())
+                })?;
+                self.git.run(
+                    &self.checkout,
+                    &["worktree", "add", "-q", "--detach", path, commit],
+                )?;
+                self.registered_git_dir()?.ok_or_else(|| {
+                    NoteError::Run(format!(
+                        "git worktree add didn't register {}",
+                        self.worktree.display()
+                    ))
+                })?
+            }
+        };
+        let gitfile = self.worktree.join(".git");
+        if gitfile.is_dir() {
+            std::fs::remove_dir_all(&gitfile).map_err(|e| NoteError::Io(gitfile.clone(), e))?;
+        }
+        let written =
+            format!("gitdir: {}\n", git_dir.to_string_lossy().replace('\\', "/")).into_bytes();
+        write_file(&gitfile, &written)?;
+        self.trusted = Some((git_dir, written));
+        self.wt(&["reset", "-q", "--hard"])?;
+        self.wt(&["clean", "-q", "-ffdx"])?;
+        self.wt(&["checkout", "-q", "-B", branch, commit])?;
         Ok(())
+    }
+
+    /// What `git status --ignored --untracked-files=all` lists besides the staged change and
+    /// the note's copied pictures (`test-results/notes/<id>/`): files the model left that the
+    /// diff doesn't show, such as ignored ones.
+    fn hidden_files(&self, id: &NoteId) -> Result<Vec<String>> {
+        let status = self.wt(&[
+            "status",
+            "--porcelain",
+            "-z",
+            "--ignored",
+            "--untracked-files=all",
+            "--no-renames",
+        ])?;
+        let pictures = format!("test-results/notes/{id}/");
+        Ok(status
+            .split('\0')
+            .filter(|entry| entry.len() > 3)
+            .filter_map(|entry| {
+                let (code, path) = entry.split_at(3);
+                let code = code.as_bytes();
+                let staged = !b" ?!".contains(&code[0]) && code[1] == b' ';
+                (!staged && !path.starts_with(&pictures)).then(|| path.to_string())
+            })
+            .collect())
     }
 
     /// Copies the note's pictures, or their masked copies when `masked`, into
@@ -554,24 +755,16 @@ impl Runner {
     /// Stages the run's change (the copied pictures left out), writes `diff.patch` and returns
     /// `git diff --numstat` against `commit`.
     fn diff(&self, commit: &str, run_dir: &Path) -> Result<DiffStat> {
-        let tree = &self.worktree;
-        self.git
-            .run(tree, &["add", "-A", "--", ".", ":(exclude)test-results"])?;
-        let numstat = self.git.run(
-            tree,
-            &[
-                "diff",
-                "--cached",
-                "--numstat",
-                "-z",
-                "--no-renames",
-                commit,
-            ],
-        )?;
-        let patch = self.git.run(
-            tree,
-            &["diff", "--cached", "--binary", "--no-renames", commit],
-        )?;
+        self.wt(&["add", "-A", "--", ".", ":(exclude)test-results"])?;
+        let numstat = self.wt(&[
+            "diff",
+            "--cached",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            commit,
+        ])?;
+        let patch = self.wt(&["diff", "--cached", "--binary", "--no-renames", commit])?;
         write_file(&run_dir.join("diff.patch"), patch.as_bytes())?;
         Ok(DiffStat::parse_numstat_z(&numstat))
     }
@@ -724,6 +917,24 @@ pub fn note_md(note: &Note, replies: &[ReplyLine], pictures: &[String]) -> Strin
     md.push_str(&escape_note_data(&data));
     md.push_str("\n</note-data>\n");
     md
+}
+
+/// Whether `a` and `b` name the same folder: as written (case and separators ignored), or once
+/// both are resolved.
+fn same_path(a: &Path, b: &Path) -> bool {
+    let plain = |p: &Path| {
+        let text = p.to_string_lossy().replace('\\', "/").to_lowercase();
+        text.trim_start_matches("//?/")
+            .trim_end_matches('/')
+            .to_string()
+    };
+    if plain(a) == plain(b) {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => plain(&a) == plain(&b),
+        _ => false,
+    }
 }
 
 fn words(list: &[&str]) -> Vec<String> {
