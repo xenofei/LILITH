@@ -321,12 +321,9 @@ fn a_small_change_ends_proposed_with_diff_and_report() {
     assert!(diff.contains("+// bold"), "{diff}");
     assert!(diff.contains("apps/lil-ui-kit/tests/tst_a.qml"), "{diff}");
     assert!(!diff.contains("test-results"), "{diff}");
-    // The pictures were copied for the model, under test-results/notes/<id>/.
-    let pictures = fx
-        .worktree
-        .join("test-results")
-        .join("notes")
-        .join(id.as_str());
+    // The pictures were copied for the model, under test-results/notes/<id>/ (fake-claude kept
+    // what it found there).
+    let pictures = fx.fake.join("seen-1");
     assert_eq!(
         std::fs::read(pictures.join("pick-1.png")).unwrap(),
         b"pick picture"
@@ -777,20 +774,15 @@ fn cli_lists_work_list_mark_land() {
     assert_eq!(names, ["work", "list", "mark", "land"]);
 
     // `land` prints the commands to run; it refuses main before anything else.
-    let err = lil_notes::cli::land_commands(
-        &fx_note_for_land(),
-        Some("main"),
-        Path::new("checkout"),
-        Path::new("runner"),
-    )
-    .unwrap_err();
+    let err = lil_notes::cli::land_commands(&fx_note_for_land(), Some("main"), &fx_land_paths())
+        .unwrap_err();
     assert!(err.contains("main"), "{err}");
     // Only plan-<name> branches, exactly and case-sensitively: git on Windows reads `MAIN` as
     // `main`.
     let land_onto = |onto: Option<&str>, plan: Option<&str>| {
         let mut note = fx_note_for_land();
         note.plan_branch = plan.map(str::to_string);
-        lil_notes::cli::land_commands(&note, onto, Path::new("checkout"), Path::new("runner"))
+        lil_notes::cli::land_commands(&note, onto, &fx_land_paths())
     };
     for bad in [
         "MAIN",
@@ -821,13 +813,8 @@ fn cli_lists_work_list_mark_land() {
     let all = land_onto(None, None).unwrap().join("\n");
     assert!(all.contains("note/dn_0123456789ab:notes"), "{all}");
 
-    let printed = lil_notes::cli::land_commands(
-        &fx_note_for_land(),
-        None,
-        Path::new("checkout"),
-        Path::new("runner"),
-    )
-    .unwrap();
+    let printed =
+        lil_notes::cli::land_commands(&fx_note_for_land(), None, &fx_land_paths()).unwrap();
     let all = printed.join("\n");
     assert!(all.contains("plan-4e"), "{all}");
     assert!(all.contains("--reset-author-date"), "{all}");
@@ -836,6 +823,17 @@ fn cli_lists_work_list_mark_land() {
         all.contains("git fetch . note/dn_0123456789ab:plan-4e"),
         "{all}"
     );
+}
+
+/// Paths for `land_commands`; nothing is read from them.
+fn fx_land_paths() -> lil_notes::cli::LandPaths {
+    lil_notes::cli::LandPaths {
+        checkout: "checkout".into(),
+        worktree: "runner".into(),
+        git_dir: "checkout/.git/worktrees/runner".into(),
+        hooks: "notes/runner/hooks".into(),
+        build: "notes/runner/build".into(),
+    }
 }
 
 /// An approved note as `land` reads it: its plan branch and the suites its run named.
@@ -1255,4 +1253,123 @@ fn a_run_that_isnt_proposed_leaves_nothing_behind() {
         );
         assert!(!fx.marker.exists(), "{mode}");
     }
+}
+
+/// Approves `id` as the owner would.
+fn approve(fx: &Fixture, id: &NoteId) {
+    fx.store
+        .set_state(id, State::Approved, "app", None)
+        .unwrap();
+}
+
+/// The runner worktree's git dir in the fixture's checkout.
+fn worktree_git_dir(fx: &Fixture) -> PathBuf {
+    fx.checkout
+        .join(".git")
+        .join("worktrees")
+        .join("lilith-notes-runner")
+}
+
+fn bash(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+#[test] // spec: QA-095
+fn land_prints_pinned_commands_for_a_clean_worktree() {
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let a = fx.note("Make the icon larger.");
+    let mut runner = fx.runner("small,hook").unwrap();
+    run_one(&mut runner, &b);
+    run_one(&mut runner, &a);
+    assert_eq!(fx.state(&b).state, State::Proposed);
+    assert_eq!(fx.state(&a).state, State::Escalated);
+    approve(&fx, &b);
+    let lines =
+        lil_notes::cli::land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree)
+            .unwrap();
+    let all = lines.join("\n");
+    let hooks = bash(&fx.store.dir().join("runner").join("hooks"));
+    let pinned = format!(
+        "GIT_DIR=\"{}\" GIT_WORK_TREE=\"{}\" git -c core.hooksPath=\"{hooks}\" -c core.fsmonitor=false",
+        bash(&worktree_git_dir(&fx)),
+        bash(&fx.worktree)
+    );
+    assert!(
+        all.contains(&format!(
+            "TZ=UTC {pinned} rebase --reset-author-date plan-4e note/{b}"
+        )),
+        "{all}"
+    );
+    // Every git in the worktree is the pinned one.
+    for line in &lines {
+        if line.contains("git ") && !line.starts_with("git fetch") && !line.starts_with("git push")
+        {
+            assert!(line.contains(&pinned), "{line}");
+        }
+    }
+    assert!(
+        all.contains(&format!("git fetch . note/{b}:plan-4e")),
+        "{all}"
+    );
+}
+
+#[test] // spec: QA-095
+fn r1_land_after_a_poisoned_run() {
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    approve(&fx, &b);
+    let land =
+        || lil_notes::cli::land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree);
+    land().unwrap();
+    // A worker killed mid-run never restored the worktree: the model's hidden hooks are there.
+    let hooks = fx.worktree.join("tools").join("git-hooks");
+    std::fs::write(hooks.join(".gitignore"), "*\n").unwrap();
+    std::fs::write(hooks.join("post-checkout"), "#!/bin/sh\necho hi\n").unwrap();
+    let err = land().unwrap_err();
+    assert!(err.contains("tools/git-hooks/post-checkout"), "{err}");
+    std::fs::remove_file(hooks.join(".gitignore")).unwrap();
+    std::fs::remove_file(hooks.join("post-checkout")).unwrap();
+    land().unwrap();
+
+    // A .git that isn't the runner's.
+    let gitfile = fx.worktree.join(".git");
+    let ours = std::fs::read_to_string(&gitfile).unwrap();
+    std::fs::write(
+        &gitfile,
+        format!("gitdir: {}\n", bash(&fx.checkout.join(".git"))),
+    )
+    .unwrap();
+    let err = land().unwrap_err();
+    assert!(err.contains(".git"), "{err}");
+    std::fs::write(&gitfile, &ours).unwrap();
+    land().unwrap();
+
+    // Hooks or fsmonitor added to the worktree's own git config, or hooks in its git dir.
+    let git_dir = worktree_git_dir(&fx);
+    for (file, text) in [
+        ("config.worktree", "[core]\n\thooksPath = elsewhere\n"),
+        ("config.worktree", "[core]\n\tfsmonitor = true\n"),
+        ("hooks/post-checkout", "#!/bin/sh\n"),
+    ] {
+        let path = git_dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        let err = land().unwrap_err();
+        assert!(
+            err.contains(file.split('/').next().unwrap()),
+            "{file}: {err}"
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+    land().unwrap();
+    // Something in the runner's own hooks folder.
+    std::fs::write(
+        fx.store.dir().join("runner/hooks/pre-commit"),
+        "#!/bin/sh\n",
+    )
+    .unwrap();
+    assert!(land().unwrap_err().contains("hooks"));
 }

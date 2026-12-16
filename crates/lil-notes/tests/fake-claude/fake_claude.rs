@@ -8,7 +8,8 @@
 //! - `--help` prints a help that names every flag and choice of `CLAUDE_ARGS_V1`; mode `oldhelp`
 //!   leaves out `--strict-mcp-config`.
 //! - Any other call is a run: it counts the run in `<dir>\runs`, saves its arguments to
-//!   `<dir>\args-<n>.json` and its standard input to `<dir>\prompt-<n>.md`, then acts as the
+//!   `<dir>\args-<n>.json`, its standard input to `<dir>\prompt-<n>.md` and the pictures under
+//!   `test-results\notes\` to `<dir>\seen-<n>\`, then acts as the
 //!   `n`th entry of `FAKE_CLAUDE_MODE` (a comma-separated list; the last entry repeats) says,
 //!   in the current folder, printing `stream-json` events:
 //!   - `small`: one line added to `apps/lil-ui-kit/qml/A.qml` and one to its test, suite `tst_a`;
@@ -90,6 +91,22 @@ fn main() {
     std::fs::write(dir.join(format!("prompt-{runs}.md")), &prompt).unwrap();
 
     let mode = modes[(runs - 1).min(modes.len() - 1)];
+    // What the runner copied for it, kept in `<dir>\seen-<n>\`.
+    let seen = dir.join(format!("seen-{runs}"));
+    for note in std::fs::read_dir("test-results/notes")
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        for file in std::fs::read_dir(note.path())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            std::fs::create_dir_all(&seen).unwrap();
+            std::fs::copy(file.path(), seen.join(file.file_name())).unwrap();
+        }
+    }
     event(&json!({"type": "system", "subtype": "init", "session_id": "fake"}));
     event(
         &json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Working."}]}}),

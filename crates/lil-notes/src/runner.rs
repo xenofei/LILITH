@@ -64,6 +64,29 @@ const REFUSED_GIT: [&str; 3] = ["push", "remote", "fetch"];
 /// writes is ever in it.
 const RUNNER_DIR: &str = "runner";
 
+/// The runner's own folders and files for a channel, in its notes folder ([`RUNNER_DIR`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerPaths {
+    /// The empty hooks folder its git is pinned to.
+    pub hooks: PathBuf,
+    /// The empty file its git reads as the global config.
+    pub global: PathBuf,
+    /// The build folder of the QML checks.
+    pub build: PathBuf,
+}
+
+impl RunnerPaths {
+    /// The paths for the channel whose notes folder is `notes_dir`.
+    pub fn of(notes_dir: &Path) -> RunnerPaths {
+        let own = notes_dir.join(RUNNER_DIR);
+        RunnerPaths {
+            hooks: own.join("hooks"),
+            global: own.join("gitconfig"),
+            build: own.join("build"),
+        }
+    }
+}
+
 /// The commit author and committer when the checkout's git config names none.
 const NEUTRAL_NAME: &str = "LILITH note runner";
 const NEUTRAL_EMAIL: &str = "note-runner@lilith.invalid";
@@ -307,14 +330,12 @@ impl Runner {
             }
         }
         check_supported(&claude, &options.env)?;
-        let own = dir.join(RUNNER_DIR);
-        let hooks = own.join("hooks");
+        let RunnerPaths { hooks, global, .. } = RunnerPaths::of(&dir);
         // The hooks folder is always empty.
         if hooks.exists() {
             std::fs::remove_dir_all(&hooks).map_err(|e| NoteError::Io(hooks.clone(), e))?;
         }
         std::fs::create_dir_all(&hooks).map_err(|e| NoteError::Io(hooks.clone(), e))?;
-        let global = own.join("gitconfig");
         write_file(&global, b"")?;
         // The commit identity is the checkout's, read once; the global config is left out from
         // here on.
@@ -567,11 +588,14 @@ impl Runner {
         {
             return Ok((State::Failed, Some(failed)));
         }
+        // The copied pictures go after the commit, so the worktree holds the commit and nothing
+        // else.
         let message = format!("Point and note {id}");
         self.wt_with(
             &["commit", "-q", "-m", &message],
             &[("TZ".into(), "UTC".into())],
         )?;
+        self.wt(&["clean", "-q", "-ffdx"])?;
         Ok((State::Proposed, Some(model.summary)))
     }
 
@@ -580,7 +604,7 @@ impl Runner {
     /// runs `ctest` once per suite. Each goes through the main checkout's `tools/dev-shell.ps1`
     /// when it has one, never the worktree's. Why the run failed, or `None` when all passed.
     fn qml_checks(&mut self, suites: &[String], report: &mut RunReport) -> Result<Option<String>> {
-        let build = self.store.dir().join(RUNNER_DIR).join("build");
+        let build = RunnerPaths::of(self.store.dir()).build;
         std::fs::create_dir_all(&build).map_err(|e| NoteError::Io(build.clone(), e))?;
         let worktree = self.worktree.to_string_lossy().into_owned();
         let build = build.to_string_lossy().into_owned();
@@ -685,30 +709,9 @@ impl Runner {
         path.is_file() && std::fs::read(&path).is_ok_and(|now| &now == written)
     }
 
-    /// The worktree's git dir as the main repository records it (`worktrees/<name>`, whose
-    /// `gitdir` names the worktree's `.git`); `None` when it isn't a worktree of the checkout.
+    /// The worktree's git dir as the main repository records it; see [`registered_git_dir`].
     fn registered_git_dir(&self) -> Result<Option<PathBuf>> {
-        let common = self.git.run(
-            &self.checkout,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?;
-        let worktrees = PathBuf::from(common.trim()).join("worktrees");
-        let Ok(entries) = std::fs::read_dir(&worktrees) else {
-            return Ok(None);
-        };
-        for entry in entries.flatten() {
-            let Ok(gitdir) = std::fs::read_to_string(entry.path().join("gitdir")) else {
-                continue;
-            };
-            let points_at = Path::new(gitdir.trim());
-            if points_at
-                .parent()
-                .is_some_and(|tree| same_path(tree, &self.worktree))
-            {
-                return Ok(Some(entry.path()));
-            }
-        }
-        Ok(None)
+        registered_git_dir(&self.git, &self.checkout, &self.worktree)
     }
 
     /// Makes the runner worktree on its first use, writes its `.git` file, cleans it (ignored
@@ -1076,6 +1079,124 @@ pub fn note_md(note: &Note, replies: &[ReplyLine], pictures: &[String]) -> Strin
     md.push_str(&escape_note_data(&data));
     md.push_str("\n</note-data>\n");
     md
+}
+
+/// The git dir of `worktree` as `checkout`'s repository records it (`worktrees/<name>`, whose
+/// `gitdir` names the worktree's `.git`); `None` when it isn't a worktree of the checkout.
+fn registered_git_dir(git: &Git, checkout: &Path, worktree: &Path) -> Result<Option<PathBuf>> {
+    let common = git.run(
+        checkout,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let worktrees = PathBuf::from(common.trim()).join("worktrees");
+    let Ok(entries) = std::fs::read_dir(&worktrees) else {
+        return Ok(None);
+    };
+    for entry in entries.flatten() {
+        let Ok(gitdir) = std::fs::read_to_string(entry.path().join("gitdir")) else {
+            continue;
+        };
+        let points_at = Path::new(gitdir.trim());
+        if points_at
+            .parent()
+            .is_some_and(|tree| same_path(tree, worktree))
+        {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
+/// Checks the runner `worktree` before `lil dev notes land` prints anything, with the runner's
+/// pinned git: the runner's own hooks folder is empty; `.git` is the file the runner writes;
+/// the worktree's git dir has no `config.worktree` (or `config`) naming `core.hooksPath` or
+/// `core.fsmonitor`, and no hooks; and `git status --ignored --untracked-files=all` lists
+/// nothing. Its git dir, or why land refuses.
+pub fn check_for_land(
+    store: &Store,
+    checkout: &Path,
+    worktree: &Path,
+) -> std::result::Result<PathBuf, String> {
+    let paths = RunnerPaths::of(store.dir());
+    let empty = |dir: &Path| std::fs::read_dir(dir).is_ok_and(|mut e| e.next().is_none());
+    if !empty(&paths.hooks) {
+        return Err(format!(
+            "the runner's hooks folder {} is missing or not empty",
+            paths.hooks.display()
+        ));
+    }
+    let git = Git::new(pinned_env(
+        &paths.hooks,
+        &paths.global,
+        NEUTRAL_NAME,
+        NEUTRAL_EMAIL,
+    ));
+    let git_dir = registered_git_dir(&git, checkout, worktree)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "{} isn't a worktree of {}",
+                worktree.display(),
+                checkout.display()
+            )
+        })?;
+    let gitfile = worktree.join(".git");
+    let ours = gitfile.is_file()
+        && std::fs::read_to_string(&gitfile).is_ok_and(|text| text == gitfile_text(&git_dir));
+    if !ours {
+        return Err(format!(
+            "{} isn't the .git file the runner writes",
+            gitfile.display()
+        ));
+    }
+    for name in ["config.worktree", "config"] {
+        let path = git_dir.join(name);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let text = text.to_ascii_lowercase();
+        if text.contains("hookspath") || text.contains("fsmonitor") {
+            return Err(format!(
+                "{} sets core.hooksPath or core.fsmonitor",
+                path.display()
+            ));
+        }
+    }
+    let hooks = git_dir.join("hooks");
+    if hooks.exists() && !empty(&hooks) {
+        return Err(format!("{} holds hooks", hooks.display()));
+    }
+    let env: Vec<(OsString, OsString)> = vec![
+        ("GIT_DIR".into(), git_dir.clone().into()),
+        ("GIT_WORK_TREE".into(), worktree.into()),
+    ];
+    let status = git
+        .run_with(
+            worktree,
+            &[
+                "status",
+                "--porcelain",
+                "-z",
+                "--ignored",
+                "--untracked-files=all",
+                "--no-renames",
+            ],
+            &env,
+        )
+        .map_err(|e| e.to_string())?;
+    let left: Vec<&str> = status
+        .split('\0')
+        .filter(|entry| entry.len() > 3)
+        .map(|entry| &entry[3..])
+        .collect();
+    if !left.is_empty() {
+        let shown: Vec<&str> = left.iter().take(10).copied().collect();
+        return Err(format!(
+            "the runner worktree holds changes or files git doesn't commit: {}",
+            shown.join(", ")
+        ));
+    }
+    Ok(git_dir)
 }
 
 /// The `.git` file the runner writes in its worktree, pointing at `git_dir`.

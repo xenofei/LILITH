@@ -12,7 +12,7 @@ use clap::Subcommand;
 use lil_platform::{Channel, Env};
 use serde_json::Value;
 
-use crate::runner::{Git, Runner, is_suite_name};
+use crate::runner::{Git, Runner, RunnerPaths, check_for_land, is_suite_name};
 use crate::{NoteError, NoteId, Size, State, Store, move_allowed};
 
 /// The runner worktree's folder name, beside the checkout (P4e-R6).
@@ -284,17 +284,36 @@ pub struct LandInput {
     pub suites: Vec<String>,
 }
 
+/// Where `land`'s printed commands run: the checkout, the runner worktree and its git dir, the
+/// runner's empty hooks folder and its build folder.
+#[derive(Debug, Clone)]
+pub struct LandPaths {
+    pub checkout: PathBuf,
+    pub worktree: PathBuf,
+    pub git_dir: PathBuf,
+    pub hooks: PathBuf,
+    pub build: PathBuf,
+}
+
+/// A path as Git Bash takes it: `/` for `\`, in double quotes.
+fn bash(path: &Path) -> String {
+    format!("\"{}\"", path.to_string_lossy().replace('\\', "/"))
+}
+
 /// The commands that land `note` onto `onto` (else its plan branch, else `notes`), for the
-/// orchestrator to run in Git Bash: rebase `note/<id>` in the runner `worktree` with `TZ=UTC`
-/// and `--reset-author-date`, rerun the suites, fast-forward the local branch in `checkout`,
-/// push it and mark the note `landed`. A named branch that isn't a plan branch
-/// ([`is_plan_branch`]) is refused before anything else, `main` among them; so is a note that
-/// isn't an approved small one.
+/// orchestrator to run in Git Bash:
+/// - rebase `note/<id>` in the runner worktree with `TZ=UTC` and `--reset-author-date`, with git
+///   pinned as the runner pins it (`GIT_DIR`, `GIT_WORK_TREE`, the runner's empty hooks folder,
+///   no fsmonitor);
+/// - rerun the suites;
+/// - fast-forward the local branch in the checkout, push it and mark the note `landed`.
+///
+/// A named branch that isn't a plan branch ([`is_plan_branch`]) is refused before anything
+/// else, `main` among them; so is a note that isn't an approved small one.
 pub fn land_commands(
     note: &LandInput,
     onto: Option<&str>,
-    checkout: &Path,
-    worktree: &Path,
+    paths: &LandPaths,
 ) -> Result<Vec<String>, String> {
     let named = onto
         .map(str::to_string)
@@ -320,40 +339,44 @@ pub fn land_commands(
         ));
     }
     let id = &note.id;
-    let mut lines = vec![format!("cd \"{}\"", worktree.display())];
-    if onto == "notes" {
-        lines.push(
-            "git show-ref --verify --quiet refs/heads/notes || git branch notes origin/main"
-                .to_string(),
-        );
+    let git = format!(
+        "GIT_DIR={} GIT_WORK_TREE={} git -c core.hooksPath={} -c core.fsmonitor=false",
+        bash(&paths.git_dir),
+        bash(&paths.worktree),
+        bash(&paths.hooks)
+    );
+    let mut lines = vec![format!("cd {}", bash(&paths.worktree))];
+    if onto == DEFAULT_ONTO {
+        lines.push(format!(
+            "{git} show-ref --verify --quiet refs/heads/notes || {git} branch notes origin/main"
+        ));
     }
     lines.push(format!(
-        "TZ=UTC git rebase --reset-author-date {onto} note/{id}"
+        "TZ=UTC {git} rebase --reset-author-date {onto} note/{id}"
     ));
     for suite in &note.suites {
         lines.push(format!(
             "pwsh -NoProfile -File tools/dev-shell.ps1 ctest --preset qml -R ^{suite}$"
         ));
     }
-    lines.push(format!("cd \"{}\"", checkout.display()));
+    lines.push(format!("cd {}", bash(&paths.checkout)));
     lines.push(format!("git fetch . note/{id}:{onto}"));
     lines.push(format!("git push origin {onto}"));
     lines.push(format!("lil dev notes mark {id} landed"));
     Ok(lines)
 }
 
-fn land(store: &Store, id: &NoteId, onto: Option<&str>) -> i32 {
-    if onto == Some("main") {
-        eprintln!("lil dev notes land never lands onto main");
-        return 1;
-    }
-    let (note, record) = match store.get(id) {
-        Ok(got) => got,
-        Err(e) => {
-            eprintln!("lil dev notes land: {e}");
-            return 1;
-        }
-    };
+/// What `lil dev notes land <id> [--onto <branch>]` prints, or why it refuses: it reads the
+/// note and its run's suites, checks the runner `worktree` first ([`check_for_land`]), and only
+/// then gives [`land_commands`].
+pub fn land_lines(
+    store: &Store,
+    id: &NoteId,
+    onto: Option<&str>,
+    checkout: &Path,
+    worktree: &Path,
+) -> Result<Vec<String>, String> {
+    let (note, record) = store.get(id).map_err(|e| e.to_string())?;
     let report = store.note_dir(id).join("run").join("report.json");
     let suites = std::fs::read(&report)
         .ok()
@@ -367,6 +390,24 @@ fn land(store: &Store, id: &NoteId, onto: Option<&str>) -> i32 {
         plan_branch: note.build.plan_branch,
         suites,
     };
+    let git_dir = check_for_land(store, checkout, worktree).map_err(|why| {
+        format!(
+            "{why}; land prints nothing until the worktree is clean (lil dev notes work restores \
+             it on its next note)"
+        )
+    })?;
+    let own = RunnerPaths::of(store.dir());
+    let paths = LandPaths {
+        checkout: checkout.to_path_buf(),
+        worktree: worktree.to_path_buf(),
+        git_dir,
+        hooks: own.hooks,
+        build: own.build,
+    };
+    land_commands(&input, onto, &paths)
+}
+
+fn land(store: &Store, id: &NoteId, onto: Option<&str>) -> i32 {
     let checkout = match checkout() {
         Ok(path) => path,
         Err(e) => {
@@ -378,7 +419,7 @@ fn land(store: &Store, id: &NoteId, onto: Option<&str>) -> i32 {
         || PathBuf::from(RUNNER_WORKTREE),
         |p| p.join(RUNNER_WORKTREE),
     );
-    match land_commands(&input, onto, &checkout, &worktree) {
+    match land_lines(store, id, onto, &checkout, &worktree) {
         Ok(lines) => {
             println!("# Run these in Git Bash to land {id}; land itself runs none of them.");
             for line in lines {
