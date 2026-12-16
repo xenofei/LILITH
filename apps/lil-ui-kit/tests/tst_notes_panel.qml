@@ -311,6 +311,21 @@ TestCase {
         verify(host.panel.message.indexOf("no runner build") >= 0, host.panel.message)
     }
 
+    // Point and note is on in every real app, a `test-<id>` channel's too (its scheme is
+    // `lil-test-<id>`); only the tests' FakeCore, which says it needs a notes folder, waits for
+    // the test to set one.
+    function test_notes_are_on_in_a_real_app_on_a_test_channel() { // spec: QA-097
+        const t = make()
+        verify(t.core.needsNotesDir)
+        compare(NoteStates.notesLive("", t.core), false, "the test double waits for its folder")
+        compare(NoteStates.notesLive(t.dir, t.core), true)
+        for (const scheme of ["lil-test-ab12", "lil-test-fake", "lil-dev", "lil"]) {
+            const real = {channelScheme: scheme}
+            compare(NoteStates.notesLive("", real), true, scheme)
+        }
+        compare(NoteStates.notesLive("", null), true)
+    }
+
     // Decision 1: a path outside the note's folder is refused by the bridge.
     function test_a_path_outside_the_note_folder_is_refused() { // spec: QA-096
         const t = make()

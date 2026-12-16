@@ -66,6 +66,13 @@ function offers(action, size, state) {
     return false
 }
 
+// Whether the shell reads and writes notes, with its bridge's folder `notesDir` ("" for the
+// channel's own) and `core`: always in a real app, whatever its channel; with the tests' FakeCore
+// (`needsNotesDir`) only once the test has set a folder of its own.
+function notesLive(notesDir, core) {
+    return notesDir !== "" || !(core && core.needsNotesDir)
+}
+
 // A label path as shown (Appendix K, "Labels").
 function label(path) {
     return (path || []).join(" › ")

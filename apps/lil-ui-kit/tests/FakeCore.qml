@@ -31,6 +31,9 @@ QtObject {
     property var unavailable: null
     property string project: ""
     property string channelScheme: "lil-test-fake"
+    // The test double's own mark (ShellWindow, NoteStates.notesLive): the shell reads and writes
+    // notes only once the test has given its NotesBridge a folder, never this PC's.
+    readonly property bool needsNotesDir: true
     property var startTimes: ({})
     readonly property string buildId: "0.0.0+fake"
     property string coreBuildId: "0.0.0+fakecore"

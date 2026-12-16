@@ -34,9 +34,10 @@
 // `noteContext()` is what the app shows now, for a note's context. (Task 9, QA-092) A finished
 // pick opens the note box (`noteBox`) beside its first pointed part; note markers (`noteMarkers`)
 // show the notes made in the current panel layout; the bridge polls the notes' states while the
-// Point and note panel or a marker is on the screen (P4e-R8). On a test channel the shell reads
-// and writes notes only once a test has given the bridge a folder of its own (`notes.dir`), so no
-// test reads or writes this PC's notes.
+// Point and note panel or a marker is on the screen (P4e-R8). With the tests' FakeCore
+// (`needsNotesDir`) the shell reads and writes notes only once a test has given the bridge a
+// folder of its own (`notes.dir`), so no test reads or writes this PC's notes; a real app does on
+// every channel.
 //
 // Open requests (APP-014, APP-019, APP-020, APP-065, P4a-R21; the block marked "Open requests"
 // below): a launch (handleLaunchJson, from main.cpp: this start's own, then each one a second
@@ -183,10 +184,9 @@ Window {
         shim: LilShim
     }
 
-    // Whether the shell may read and write notes: not on a test channel until a test sets the
-    // bridge's own folder.
-    readonly property bool _notesLive: notes.dir !== ""
-                                      || String(core && core.channelScheme || "").indexOf("lil-test-") !== 0
+    // Whether the shell may read and write notes: always in a real app, on any channel; with the
+    // tests' FakeCore only once the test has set the bridge's own folder (NoteStates.notesLive).
+    readonly property bool _notesLive: NoteStates.notesLive(notes.dir, core)
     // The current panel layout, as a note's context records it (NoteMarkers).
     // (`openCount` and `layoutSettled` are arguments, so the binding depends on them.)
     readonly property var _noteLayout: _noteLayoutNow(openCount, layoutSettled)
