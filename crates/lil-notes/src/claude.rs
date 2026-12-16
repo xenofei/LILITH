@@ -69,7 +69,8 @@ const CHOICE_OPTIONS: [&str; 4] = [
 /// Variables taken out of the environment of everything the runner starts (`claude`, git and
 /// the checks): git's repository variables (`lil_platform::process::GIT_REPO_VARS`); an API key
 /// or token, another endpoint or another cloud's backend, any of which would bill the run
-/// elsewhere than the plan; and GitHub tokens, which nothing a run starts needs.
+/// elsewhere than the plan; GitHub tokens, which nothing a run starts needs; and the variables
+/// that let QML's XMLHttpRequest read and write files, which the QML checks never allow.
 pub fn removed_vars() -> Vec<&'static str> {
     let mut vars = lil_platform::process::GIT_REPO_VARS.to_vec();
     vars.extend([
@@ -80,6 +81,8 @@ pub fn removed_vars() -> Vec<&'static str> {
         "CLAUDE_CODE_USE_VERTEX",
         "GH_TOKEN",
         "GITHUB_TOKEN",
+        "QML_XHR_ALLOW_FILE_READ",
+        "QML_XHR_ALLOW_FILE_WRITE",
     ]);
     vars
 }
@@ -324,6 +327,9 @@ mod tests {
             "GH_TOKEN",
             "GITHUB_TOKEN",
             "GIT_DIR",
+            // XMLHttpRequest's file access, which the QML checks' untrusted mode turns off.
+            "QML_XHR_ALLOW_FILE_READ",
+            "QML_XHR_ALLOW_FILE_WRITE",
         ] {
             assert!(removed.contains(&var), "{var}");
         }

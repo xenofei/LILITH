@@ -2,7 +2,7 @@
 //! `fake-claude` test double, a temporary git repository and a temporary notes folder; no test
 //! runs the real `claude`, a real channel or the network.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -49,11 +49,15 @@ impl Clock for FakeClock {
     }
 }
 
-/// The checks the runner asked for, as commands; each passes unless one of its words is in
-/// `fail`.
+/// The variables a check adds to its environment.
+type CheckEnv = Vec<(OsString, OsString)>;
+
+/// The checks the runner asked for, as commands, and the environment each added; each passes
+/// unless one of its words is in `fail`.
 #[derive(Clone, Default)]
 struct Recorded {
     commands: Arc<Mutex<Vec<Vec<String>>>>,
+    envs: Arc<Mutex<Vec<CheckEnv>>>,
     fail: Vec<String>,
 }
 
@@ -62,9 +66,10 @@ impl Checks for Recorded {
         &mut self,
         _dir: &Path,
         command: &[String],
-        _env: &[(OsString, OsString)],
+        env: &[(OsString, OsString)],
     ) -> std::io::Result<CheckRun> {
         self.commands.lock().unwrap().push(command.to_vec());
+        self.envs.lock().unwrap().push(env.to_vec());
         let failed = self.fail.iter().find(|word| command.contains(word));
         Ok(CheckRun {
             passed: failed.is_none(),
@@ -3396,6 +3401,52 @@ fn a_hook_put_in_the_runners_hooks_folder_during_the_suites_never_runs() {
     assert_eq!(lil_notes::cli::landing_line(&fx.store), None);
     assert_eq!(fx.state(&b).state, State::Approved);
     assert!(!fx.marker.exists());
+}
+
+/// The environment `checks` added to each `ctest` call: the suites'.
+fn suite_envs(checks: &Recorded) -> Vec<CheckEnv> {
+    let commands = checks.commands.lock().unwrap();
+    let envs = checks.envs.lock().unwrap();
+    commands
+        .iter()
+        .zip(envs.iter())
+        .filter(|(command, _)| command.iter().any(|word| word == "ctest"))
+        .map(|(_, env)| env.clone())
+        .collect()
+}
+
+/// Each suite ran on the offscreen platform, so no window shows and Qt.openUrlExternally opens
+/// nothing (offscreen has no shell to hand it to), and in the test runner's untrusted mode,
+/// which fences what the model's QML can reach.
+fn assert_offscreen_and_untrusted(envs: &[CheckEnv]) {
+    assert!(!envs.is_empty(), "no suite ran");
+    for env in envs {
+        let has = |name: &str, value: &str| {
+            env.iter()
+                .any(|(k, v)| k == OsStr::new(name) && v == OsStr::new(value))
+        };
+        assert!(has("QT_QPA_PLATFORM", "offscreen"), "{env:?}");
+        assert!(has("LIL_UNTRUSTED_QML", "1"), "{env:?}");
+    }
+}
+
+#[test] // spec: QA-095
+fn the_workers_suites_run_offscreen_in_untrusted_mode() {
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &id);
+    assert_eq!(fx.state(&id).state, State::Proposed);
+    assert_offscreen_and_untrusted(&suite_envs(&fx.checks));
+}
+
+#[test] // spec: QA-096
+fn lands_suites_run_offscreen_in_untrusted_mode() {
+    let fx = Fixture::new();
+    let b = approved_note(&fx);
+    let mut checks = Recorded::default();
+    land_with(&fx, &b, Some("plan-4e"), &mut checks).unwrap();
+    assert_offscreen_and_untrusted(&suite_envs(&checks));
 }
 
 #[test] // spec: QA-096

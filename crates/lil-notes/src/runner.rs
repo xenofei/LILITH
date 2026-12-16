@@ -1978,8 +1978,11 @@ pub(crate) type RunOne<'a> = dyn FnMut(&[String], &[(OsString, OsString)]) -> Re
 /// after its rebase: configures and builds the runner's own build folder from the worktree
 /// (`cmake --preset dev -S <worktree> -B <folder>`, then `cmake --build`), then runs `ctest`
 /// once per suite. Each goes through the main `checkout`'s `tools/dev-shell.ps1` when it has
-/// one, never the worktree's, and is run by `check`. The build folder holds no note's build
-/// from the start (`build.json` is removed). Why the checks failed, or `None` when all passed.
+/// one, never the worktree's, and is run by `check`. The suites run on the offscreen platform
+/// and in the test runner's untrusted mode (`LIL_UNTRUSTED_QML=1`), which fences what QML the
+/// owner hasn't read yet can reach: no process, no file outside the test's own folders and the
+/// worktree, no network. The build folder holds no note's build from the start (`build.json` is
+/// removed). Why the checks failed, or `None` when all passed.
 pub(crate) fn qml_checks(
     store: &Store,
     checkout: &Path,
@@ -2021,9 +2024,10 @@ pub(crate) fn qml_checks(
         || PathBuf::from("C:/Windows/Fonts"),
         |dir| PathBuf::from(dir).join("Fonts"),
     );
-    let offscreen: Vec<(OsString, OsString)> = vec![
+    let suite_env: Vec<(OsString, OsString)> = vec![
         ("QT_QPA_PLATFORM".into(), "offscreen".into()),
         ("QT_QPA_FONTDIR".into(), fonts.into()),
+        ("LIL_UNTRUSTED_QML".into(), "1".into()),
     ];
     for suite in suites {
         let command = with(&[
@@ -2037,7 +2041,7 @@ pub(crate) fn qml_checks(
             "--output-on-failure",
             "--no-tests=error",
         ]);
-        if !check(&command, &offscreen)?.passed {
+        if !check(&command, &suite_env)?.passed {
             return Ok(Some(format!("the check `{}` failed", command.join(" "))));
         }
     }
