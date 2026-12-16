@@ -30,6 +30,19 @@
     ["Claude Code profile Work account is at its limit", "Claude Code profile <redacted> is at its limit"],
     ["config in D:\\claude\\work-cfg\\settings.json", "config in <redacted>\\settings.json"],
     ["{\"dir\":\"D:\\\\claude\\\\work-cfg\"}", "{\"dir\":\"<redacted>\"}"],
-    ["see d:/Claude/WORK-cfg/projects", "see <redacted>/projects"]
+    ["see d:/Claude/WORK-cfg/projects", "see <redacted>/projects"],
+    ["C%3A%5CUsers%5CFake%5Cx.png", "%USERPROFILE%\\\\x.png"],
+    ["C:%2FUsers%2FFake%2Fx.png", "%USERPROFILE%/x.png"],
+    ["C:\\u005cUsers\\u005cFake\\u005cx", "%USERPROFILE%\\\\x"],
+    ["{\"path\": \"C:\\\\u005cUsers\\\\u005cFake\\\\u005cx\"}", "{\"path\": \"%USERPROFILE%\\\\x\"}"],
+    ["\u001b[32mC:\\Users\\Fa\u001b[0mke\\x", "%USERPROFILE%\\x"],
+    ["\u001b]0;C:\\Users\\Fake\u0007ready", "ready"],
+    ["Authorization: Bearer abcdef0123456789opaqueTOKEN", "Authorization: <redacted>"],
+    ["--api-key hunter22", "--api-key <redacted>"],
+    ["[\"--api-key\", \"hunter22\"]", "[\"--api-key\", \"<redacted>\"]"],
+    ["password = '''hunter22'''", "password = '''<redacted>'''"],
+    ["someone%40example.invalid", "<redacted>"],
+    ["someone&#64;example.invalid", "<redacted>"],
+    ["LILITH-dev/anthropic", "<redacted>"]
   ]
 }

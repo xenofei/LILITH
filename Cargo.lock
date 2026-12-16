@@ -1954,6 +1954,7 @@ dependencies = [
 name = "lil-notes"
 version = "0.0.0"
 dependencies = [
+ "lil-parse",
  "lil-platform",
  "lil-schema",
  "serde",

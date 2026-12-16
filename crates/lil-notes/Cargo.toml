@@ -12,6 +12,8 @@ publish.workspace = true
 # The note folder's atomic writes, read-only lock and ids (ARCH-111: only lil-platform calls
 # Windows or the random generator).
 lil-platform = { path = "../lil-platform" }
+# The scrub's invisible characters, as the bundle's redaction reads them.
+lil-parse = { path = "../lil-parse" }
 # RFC 3339 UTC stamps.
 lil-schema = { path = "../lil-schema" }
 serde.workspace = true
