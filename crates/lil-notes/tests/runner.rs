@@ -2561,3 +2561,18 @@ fn the_restricted_paragraph_runs_to_its_end_in_the_real_wrapping() {
     assert!(!shown.contains("--resume"), "{shown}");
 }
 
+#[test] // spec: QA-095
+fn another_notes_commit_changed_by_a_run_is_put_back() {
+    // L-R6-2: land takes the commit in commit.json, so a run's change to it is undone.
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let a = fx.note("Make the icon larger.");
+    let mut runner = fx.runner("small,reach_commit").unwrap();
+    run_one(&mut runner, &b);
+    let recorded = fx.store.commit(&b).unwrap();
+    run_one(&mut runner, &a);
+    let state = fx.state(&a);
+    assert_eq!(state.state, State::Escalated);
+    assert!(state.detail.unwrap().contains("commit.json"));
+    assert_eq!(fx.store.commit(&b), Some(recorded));
+}

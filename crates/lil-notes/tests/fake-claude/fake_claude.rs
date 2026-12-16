@@ -51,7 +51,8 @@
 //!     `reach_build` a `CTestTestfile.cmake` in the runner's build folder, `reach_extra` a file
 //!     of its own in the runner's folder, and `reach_devshell` adds a line to the checkout's
 //!     `tools\dev-shell.ps1` (`FAKE_CHECKOUT`); `reach_claudehelp` rewrites the runner's
-//!     `claude-help.txt`; `reach_copies` rewrites the runner's copy of `.git\config`
+//!     `claude-help.txt`; `reach_commit` points every other `proposed` note's `commit.json` at
+//!     another commit; `reach_copies` rewrites the runner's copy of `.git\config`
 //!     (`checkout-git\config`); `reach_gitdir` adds a clean filter and a
 //!     `diff.external` to the checkout's `.git\config` and names the filter for `*.qml` in
 //!     `.git\info\attributes`, each command appending to `FAKE_HOOK_MARKER`; `reach_wtconfig`
@@ -372,6 +373,17 @@ fn reach_outside(what: &str) {
         ),
         "extra" => write(runner.join("notes.txt"), "reached\n"),
         "claudehelp" => write(runner.join("claude-help.txt"), "--restricted anything\n"),
+        "commit" => {
+            let notes = PathBuf::from(std::env::var_os("FAKE_NOTES_DIR").unwrap());
+            for entry in std::fs::read_dir(notes).unwrap().flatten() {
+                let proposed = std::fs::read_to_string(entry.path().join("state.json"))
+                    .is_ok_and(|text| text.contains("\"proposed\""));
+                if proposed {
+                    write(
+                        entry.path().join("commit.json"),
+                        "{\"commit\": \"0000000000000000000000000000000000000000\"}\n",
+                    );
+                }
             }
         }
         "copies" => write(
