@@ -17,7 +17,8 @@ const MODULES: [(&str, &str); 3] = [
 ///   resource prefix and build folders give it) maps to that module's repo folder and `<rest>`.
 /// - A `file:` URL, or a bare local path, inside the checkout maps on the module folder found in
 ///   it (`…/apps/lil-ui-kit/<rest>`); any other keeps only its file name (P4e-R4a).
-/// - Anything else, an unmapped `qrc:` URL among them, is kept as given.
+/// - An unmapped `qrc:` URL is kept as given; any other unmapped URL (`https:` and the like)
+///   keeps only its file name (Appendix K).
 ///
 /// Every URL that doesn't map is marked `unmapped`.
 pub fn repo_path(url: &str) -> SourceLoc {
@@ -31,8 +32,8 @@ pub fn repo_path(url: &str) -> SourceLoc {
     });
     let (file, unmapped) = match mapped {
         Some(file) => (file, false),
-        None if local => (path.rsplit('/').next().unwrap_or("").to_string(), true),
-        None => (url.to_string(), true),
+        None if is_qrc(&path) => (url.to_string(), true),
+        None => (path.rsplit('/').next().unwrap_or("").to_string(), true),
     };
     SourceLoc {
         file,
@@ -50,6 +51,12 @@ fn is_local(path: &str) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
         || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
         || path.starts_with('/')
+}
+
+/// A `qrc:` URL.
+fn is_qrc(path: &str) -> bool {
+    path.get(..4)
+        .is_some_and(|s| s.eq_ignore_ascii_case("qrc:"))
 }
 
 /// What follows the first `segment` that starts at a folder boundary of `path`.
@@ -70,7 +77,7 @@ mod tests {
         loc.file
     }
 
-    #[test] // spec: QA-092
+    #[test] // spec: QA-093
     fn repo_path_maps_the_three_modules_and_marks_others_unmapped() {
         // The qrc: form, as Qt's resource prefix /qt/qml/ gives it, for each module.
         assert_eq!(
@@ -117,12 +124,13 @@ mod tests {
         assert!(bare.unmapped);
         assert_eq!(bare.file, "Loose.qml");
 
-        // An unmapped qrc: URL, and any other form, is kept as given.
+        // An unmapped qrc: URL is kept as given.
         let other = repo_path("qrc:/qt/qml/Other/Thing/Main.qml");
         assert!(other.unmapped);
         assert_eq!(other.file, "qrc:/qt/qml/Other/Thing/Main.qml");
+        // Any other unmapped URL keeps only its file name (Appendix K).
         let neither = repo_path("https://example.invalid/a/b/Remote.qml");
         assert!(neither.unmapped);
-        assert_eq!(neither.file, "https://example.invalid/a/b/Remote.qml");
+        assert_eq!(neither.file, "Remote.qml");
     }
 }

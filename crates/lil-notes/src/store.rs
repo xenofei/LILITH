@@ -5,13 +5,16 @@
 //! `note.json` is written while the note is a draft and made read-only when it is sent; a later
 //! save is refused with `notes.locked`. Every write of `note.json` and `state.json` replaces the
 //! whole file atomically: a reader sees the old file or the new one, never part of one.
+//!
+//! The app, the worker and `lil dev notes mark` are separate processes, so every save, send,
+//! reply and move holds the note's lock file, `note.lock`, for its whole read, check and write.
 
 use std::fs::OpenOptions;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lil_platform::fs::RetryClass;
+use lil_platform::fs::{LockedFile, RetryClass};
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
@@ -20,6 +23,10 @@ use crate::note::{Kind, Note, NoteError, NoteId, Size, State, move_allowed};
 const NOTE_JSON: &str = "note.json";
 const STATE_JSON: &str = "state.json";
 const REPLIES: &str = "replies.jsonl";
+const LOCK: &str = "note.lock";
+
+/// How long a save, send, reply or move waits for another process to let go of the note.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// Who may be recorded as making a move (`state.json`'s `by`).
 const MOVERS: [&str; 4] = ["app", "lil", "worker", "orchestrator"];
@@ -90,10 +97,14 @@ impl Store {
     pub fn save_draft(&self, note: &Note) -> Result<()> {
         let dir = self.note_dir(&note.id);
         let note_path = dir.join(NOTE_JSON);
-        if note.sent_utc.is_some() || self.is_locked(&note.id)? {
+        if note.sent_utc.is_some() {
             return Err(NoteError::Locked(note.id.clone()));
         }
         std::fs::create_dir_all(&dir).map_err(|e| NoteError::Io(dir.clone(), e))?;
+        let _held = self.lock(&note.id)?;
+        if self.is_locked(&note.id)? {
+            return Err(NoteError::Locked(note.id.clone()));
+        }
         write_json(&note_path, note)?;
         match self.read_state(&note.id) {
             Ok(mut record) => {
@@ -123,6 +134,7 @@ impl Store {
     /// Sends a draft: stamps `sent_utc`, makes `note.json` read-only and moves the note to
     /// `queued`, as `lil` for a note `lil note` made and as `app` otherwise.
     pub fn send(&self, id: &NoteId) -> Result<()> {
+        let _held = self.lock(id)?;
         let (mut note, _) = self.get(id)?;
         if self.is_locked(id)? {
             return Err(NoteError::Locked(id.clone()));
@@ -132,13 +144,14 @@ impl Store {
         write_json(&note_path, &note)?;
         lil_platform::fs::set_readonly(&note_path, true)
             .map_err(|e| NoteError::Io(note_path.clone(), e))?;
-        self.set_state(id, State::Queued, mover_for(&note), None)
+        self.move_to(id, State::Queued, mover_for(&note), None)
     }
 
     /// Appends a reply to `replies.jsonl`; `note.json` is never touched. A small note that is
     /// `proposed`, `failed`, `refused` or `interrupted` goes back to `queued`; in any other state
     /// the reply is only appended.
     pub fn reply(&self, id: &NoteId, text: &str) -> Result<()> {
+        let _held = self.lock(id)?;
         let record = self.read_state(id)?;
         let path = self.note_dir(id).join(REPLIES);
         let mut line = serde_json::to_vec(&Reply {
@@ -158,7 +171,7 @@ impl Store {
             State::Proposed | State::Failed | State::Refused | State::Interrupted
         );
         if record.size == Size::Small && reruns {
-            self.set_state(id, State::Queued, "app", None)?;
+            self.move_to(id, State::Queued, "app", None)?;
         }
         Ok(())
     }
@@ -171,6 +184,12 @@ impl Store {
         if !MOVERS.contains(&by) {
             return Err(NoteError::UnknownBy(by.to_string()));
         }
+        let _held = self.lock(id)?;
+        self.move_to(id, to, by, detail)
+    }
+
+    /// [`Store::set_state`]'s move, under a lock the caller holds.
+    fn move_to(&self, id: &NoteId, to: State, by: &str, detail: Option<&str>) -> Result<()> {
         let mut record = self.read_state(id)?;
         if !move_allowed(record.size, record.state, to) {
             return Err(NoteError::Move {
@@ -226,6 +245,33 @@ impl Store {
             return Err(NoteError::BadId(note.id.to_string()));
         }
         Ok((note, self.read_state(id)?))
+    }
+
+    /// Takes the note's lock, waiting up to [`LOCK_WAIT`] for another process to let go of it.
+    /// Dropping the result lets go.
+    fn lock(&self, id: &NoteId) -> Result<LockedFile> {
+        let dir = self.note_dir(id);
+        if !dir.is_dir() {
+            return Err(NoteError::NotFound(id.clone()));
+        }
+        let path = dir.join(LOCK);
+        let start = Instant::now();
+        loop {
+            match lil_platform::fs::try_lock_exclusive(&path) {
+                Ok(Some(held)) => return Ok(held),
+                Ok(None) => {}
+                Err(e) if lil_platform::fs::classify(&e) == RetryClass::SharingViolation => {}
+                Err(e) => return Err(NoteError::Io(path, e)),
+            }
+            if start.elapsed() >= LOCK_WAIT {
+                let e = io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("note {id} is held by another program; gave up after 5 s"),
+                );
+                return Err(NoteError::Io(path, e));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Whether the note was sent: its `note.json` is read-only, or it has left `draft`.
@@ -676,11 +722,59 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let reads = reader.join().expect("the reader saw a partial state.json");
         assert!(reads > 0);
-        // No temporary or backup file is left beside it.
-        let names: Vec<String> = std::fs::read_dir(store.dir().join(note.id.as_str()))
+        // No temporary file is left beside it.
+        let mut names: Vec<String> = std::fs::read_dir(store.dir().join(note.id.as_str()))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names.len(), 2, "{names:?}");
+        names.sort();
+        assert_eq!(names, ["note.json", "note.lock", "state.json"]);
+    }
+
+    #[test] // spec: QA-092
+    fn moves_from_two_processes_never_both_win() {
+        let (tmp, first) = store();
+        // A second store on the same folder stands for another process (the worker, `mark`).
+        let second = Store::open(tmp.path().join("dev-notes"));
+        let note = sample(Kind::Change, Small);
+        first.save_draft(&note).unwrap();
+        let running = StateRecord {
+            state: Running,
+            size: Small,
+            by: "worker".into(),
+            utc: "2026-12-14T00:00:00Z".into(),
+            link: None,
+            detail: None,
+            masked: false,
+        };
+        for _ in 0..50 {
+            first.write_state(&note.id, &running).unwrap();
+            let start = Arc::new(std::sync::Barrier::new(2));
+            // From `running` either move is allowed, and neither leads on to the other.
+            let racers: Vec<_> = [(first.clone(), Proposed), (second.clone(), Failed)]
+                .into_iter()
+                .map(|(store, to)| {
+                    let (start, id) = (Arc::clone(&start), note.id.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        (to, store.set_state(&id, to, "worker", None))
+                    })
+                })
+                .collect();
+            let results: Vec<(State, Result<()>)> =
+                racers.into_iter().map(|r| r.join().unwrap()).collect();
+            let winners: Vec<State> = results
+                .iter()
+                .filter(|(_, r)| r.is_ok())
+                .map(|(to, _)| *to)
+                .collect();
+            assert_eq!(winners.len(), 1, "{results:?}");
+            let loser = results.iter().find(|(_, r)| r.is_err()).unwrap();
+            assert!(
+                matches!(loser.1, Err(NoteError::Move { from, .. }) if from == winners[0]),
+                "{results:?}"
+            );
+            assert_eq!(first.get(&note.id).unwrap().1.state, winners[0]);
+        }
     }
 }

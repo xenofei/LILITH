@@ -436,7 +436,7 @@ mod tests {
         }
     }
 
-    #[test] // spec: QA-092
+    #[test] // spec: QA-093
     fn note_json_round_trips_v1() {
         // Written by hand from Appendix K's tables, not from the structs.
         let text = r#"{
