@@ -818,7 +818,7 @@ fn cli_lists_work_list_mark_land() {
     let all = printed.join("\n");
     assert!(all.contains("plan-4e"), "{all}");
     assert!(all.contains("--reset-author-date"), "{all}");
-    assert!(all.contains("ctest --preset qml -R ^tst_a$"), "{all}");
+    assert!(all.contains("-L '^qml$' -R '^tst_a$'"), "{all}");
     assert!(
         all.contains("git fetch . note/dn_0123456789ab:plan-4e"),
         "{all}"
@@ -1290,6 +1290,7 @@ fn land_prints_pinned_commands_for_a_clean_worktree() {
             .unwrap();
     let all = lines.join("\n");
     let hooks = bash(&fx.store.dir().join("runner").join("hooks"));
+    let build = bash(&fx.store.dir().join("runner").join("build"));
     let pinned = format!(
         "GIT_DIR=\"{}\" GIT_WORK_TREE=\"{}\" git -c core.hooksPath=\"{hooks}\" -c core.fsmonitor=false",
         bash(&worktree_git_dir(&fx)),
@@ -1308,6 +1309,16 @@ fn land_prints_pinned_commands_for_a_clean_worktree() {
             assert!(line.contains(&pinned), "{line}");
         }
     }
+    // The suites rerun on the runner's own build folder, through the checkout's dev shell.
+    let shell = bash(&fx.checkout.join("tools").join("dev-shell.ps1"));
+    assert!(
+        all.contains(&format!(
+            "pwsh -NoProfile -File \"{shell}\" ctest --test-dir \"{build}\" -L '^qml$' -R '^tst_a$'"
+        )),
+        "{all}"
+    );
+    assert!(!all.contains("build/dev"), "{all}");
+    assert!(!all.contains("--preset qml"), "{all}");
     assert!(
         all.contains(&format!("git fetch . note/{b}:plan-4e")),
         "{all}"

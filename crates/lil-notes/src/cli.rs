@@ -305,7 +305,8 @@ fn bash(path: &Path) -> String {
 /// - rebase `note/<id>` in the runner worktree with `TZ=UTC` and `--reset-author-date`, with git
 ///   pinned as the runner pins it (`GIT_DIR`, `GIT_WORK_TREE`, the runner's empty hooks folder,
 ///   no fsmonitor);
-/// - rerun the suites;
+/// - build the runner's build folder and rerun the suites there, through the checkout's
+///   `tools/dev-shell.ps1`;
 /// - fast-forward the local branch in the checkout, push it and mark the note `landed`.
 ///
 /// A named branch that isn't a plan branch ([`is_plan_branch`]) is refused before anything
@@ -345,6 +346,11 @@ pub fn land_commands(
         bash(&paths.worktree),
         bash(&paths.hooks)
     );
+    let shell = format!(
+        "pwsh -NoProfile -File {}",
+        bash(&paths.checkout.join("tools").join("dev-shell.ps1"))
+    );
+    let build = bash(&paths.build);
     let mut lines = vec![format!("cd {}", bash(&paths.worktree))];
     if onto == DEFAULT_ONTO {
         lines.push(format!(
@@ -354,9 +360,13 @@ pub fn land_commands(
     lines.push(format!(
         "TZ=UTC {git} rebase --reset-author-date {onto} note/{id}"
     ));
+    if !note.suites.is_empty() {
+        lines.push(format!("{shell} cmake --build {build} --target all deploy"));
+    }
     for suite in &note.suites {
         lines.push(format!(
-            "pwsh -NoProfile -File tools/dev-shell.ps1 ctest --preset qml -R ^{suite}$"
+            "QT_QPA_PLATFORM=offscreen QT_QPA_FONTDIR=\"$WINDIR/Fonts\" {shell} ctest --test-dir \
+             {build} -L '^qml$' -R '^{suite}$' --output-on-failure"
         ));
     }
     lines.push(format!("cd {}", bash(&paths.checkout)));
