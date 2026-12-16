@@ -1,8 +1,11 @@
 // LilShim.describeItem (plan 4e, Task 5): what Point and note records for a pointed part, its
 // label path, its QML source line, its chain of sources, its rect in device pixels and its
 // visible state. The Fixture*.qml windows beside this file hold the items; their lines are
-// asserted. CMake runs this suite at QT_SCALE_FACTOR=1.5.
+// asserted. CMake runs this suite at QT_SCALE_FACTOR=1.5. It imports QtQuick.Layouts and
+// QtQuick.Controls, as the app does: both register Qt's own types again, without names.
 import QtQuick
+import QtQuick.Controls.Basic
+import QtQuick.Layouts
 import QtTest
 import Lilith.Shim
 
@@ -223,6 +226,18 @@ TestCase {
         // Rectangle a Rectangle.
         compare(LilShim.describeItem(named(w, "badgeExtra")).qmlType, "Badge")
         compare(LilShim.describeItem(named(w, "rectExtra")).qmlType, "Rectangle")
+    }
+
+    function test_qt_types_keep_their_names_after_layouts_and_controls() { // spec: QA-091, QA-093
+        const w = openFixture("FixtureTypes.qml")
+        const cases = [["item", "Item"], ["text", "Text"], ["rect", "Rectangle"], ["input", "TextInput"],
+                       ["image", "Image"], ["button", "Button"]]
+        for (const [name, type] of cases)
+            compare(LilShim.describeItem(named(w, name)).qmlType, type, name)
+        // So a plain Item with no name still drops out of a label path, and the window's root and
+        // C++ content items read Item.
+        compare(LilShim.describeItem(named(w, "nested")).labelPath, ["types", "nested"])
+        compare(LilShim.describeItem(w.contentItem).qmlType, "Item")
     }
 
     function test_rect_is_in_device_pixels() { // spec: QA-091, QA-093

@@ -1,5 +1,6 @@
 #include "NoteSource.h"
 
+#include <QHash>
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QRectF>
@@ -39,6 +40,36 @@ bool ownSource(const QObject *o, Source *out)
     return true;
 }
 
+// Each C++ class's name in QML: its first registration with a name. QQmlMetaType::qmlType(mo)
+// gives the last one, and QtQuick.Layouts and QtQuick.Controls register QQuickItem, QQuickText and
+// others again without a name, which would make every plain Item a QtObject. Modules register as
+// they load, so describeItem refreshes the map when the number of types changes.
+QHash<const QMetaObject *, QString> &registeredNames()
+{
+    static QHash<const QMetaObject *, QString> names;
+    return names;
+}
+
+void refreshRegisteredNames()
+{
+    static qsizetype typeCount = -1;
+    const QList<QQmlType> types = QQmlMetaType::qmlAllTypes();
+    if (types.size() == typeCount)
+        return;
+    typeCount = types.size();
+    QHash<const QMetaObject *, QString> &names = registeredNames();
+    names.clear();
+    for (const QQmlType &type : types) {
+        if (!type.isValid() || type.isComposite() || type.isInlineComponentType()
+            || type.isSingleton() || type.isValueType() || type.isSequentialContainer())
+            continue;
+        const QString name = type.elementName();
+        const QMetaObject *mo = type.baseMetaObject();
+        if (!name.isEmpty() && mo && !names.contains(mo))
+            names.insert(mo, name);
+    }
+}
+
 // The QML type:
 // - a QML file type's name without its _QMLTYPE_ suffix;
 // - an inline component's name: a class the QML engine made (before the property cache's first
@@ -73,9 +104,9 @@ QString qmlTypeOf(const QObject *o)
         }
         if (madeByQml)
             return cls;
-        const QQmlType type = QQmlMetaType::qmlType(mo);
-        if (type.isValid() && !type.elementName().isEmpty())
-            return type.elementName();
+        const auto name = registeredNames().constFind(mo);
+        if (name != registeredNames().constEnd())
+            return *name;
     }
     return QString::fromLatin1(o->metaObject()->className());
 }
@@ -225,6 +256,7 @@ QVariantMap describeItem(QQuickItem *item)
 {
     if (!item)
         return {};
+    refreshRegisteredNames();
 
     // The item, then its ancestors out to the window's content item.
     QList<QQuickItem *> path;
