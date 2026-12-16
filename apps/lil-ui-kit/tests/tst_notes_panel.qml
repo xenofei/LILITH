@@ -351,12 +351,16 @@ TestCase {
         select(host.panel, id)
 
         // H-1: no build of this note in the runner's folder: no button, and one plain line.
+        // L-13: the runner has built nothing yet (no build.json): never "another note's".
         const notHeld = findChild(host.panel, "buildNotHeld")
         verify(!host.panel.tryButton.visible, "no build of this note to try")
         verify(notHeld.visible)
-        compare(notHeld.text, "The runner's build is of another note now, so this one can't be tried.")
+        compare(notHeld.text, "No build of this note yet.")
+        verify(!t.notes.tryBuild(id))
+        compare(t.notes.error, "No build of this note yet.")
         runnerBuilt(t, id, "f0f0f0")
         verify(!host.panel.tryButton.visible, "build.json names another commit")
+        tryCompare(notHeld, "text", "The runner's build is of another note now, so this one can't be tried.")
         runnerBuilt(t, id)
         tryVerify(() => host.panel.tryButton.visible, 3000, "the runner's build is this note's")
         verify(!notHeld.visible)

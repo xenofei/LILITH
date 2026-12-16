@@ -63,8 +63,16 @@ Rectangle {
     // only then.
     readonly property bool buildHeld: readBuildHeld(selectedId, selectedState, revision)
 
+    // Whether the runner has a build at all (L-13): without one, the line says there is none
+    // yet, never that it is another note's.
+    readonly property bool anyBuild: readAnyBuild(selectedId, selectedState, revision)
+
     function readBuildHeld(id, state, _revision) {
         return !!notes && id !== "" && state === "proposed" && notes.buildHolds(id)
+    }
+
+    function readAnyBuild(id, state, _revision) {
+        return !!notes && id !== "" && state === "proposed" && notes.hasBuild()
     }
 
     function readRows(_revision) {
@@ -509,7 +517,9 @@ Rectangle {
                 objectName: "buildNotHeld"
                 width: parent.width
                 visible: root.offers("tryBuild") && !root.buildHeld
-                text: "The runner's build is of another note now, so this one can't be tried."
+                text: root.anyBuild
+                      ? "The runner's build is of another note now, so this one can't be tried."
+                      : "No build of this note yet."
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
                 color: Theme.textMuted

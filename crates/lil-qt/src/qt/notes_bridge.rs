@@ -39,7 +39,8 @@
 //!   app, on the note's own test channel with an empty test root ([`crate::notes_try`]), and
 //!   true; false with `error` set when the runner's build isn't the note's (checked again at the
 //!   call, `Store::build_holds`), isn't there, or didn't start. Nothing of this app or its core
-//!   is stopped. `buildHolds(id)` says whether the build is the note's, for the button;
+//!   is stopped. `buildHolds(id)` says whether the build is the note's, for the button, and
+//!   `hasBuild()` whether the runner has a build at all (L-13);
 //!   `lastTried()` is the last start asked for, as `{exe, channel, root, args}` JSON (empty for
 //!   none), and a test runner that called `lil_qt::record_tried_starts` only records starts and
 //!   keeps tried roots in its own temporary folder.
@@ -163,6 +164,9 @@ pub mod qobject {
         /// (`Store::build_holds`).
         #[qinvokable]
         fn build_holds(self: &NotesBridge, id: &QString) -> bool;
+        /// Whether the runner has a build at all (its `build.json` is there), of any note.
+        #[qinvokable]
+        fn has_build(self: &NotesBridge) -> bool;
         /// The last start "Try this build" asked for, as JSON; empty for none.
         #[qinvokable]
         fn last_tried(self: &NotesBridge) -> QString;
@@ -741,6 +745,9 @@ impl qobject::NotesBridge {
             return self.set_failure(Some("There is no such note.".into()));
         };
         // Checked again now: the runner may have built another note since the button showed.
+        if !RunnerPaths::of(store.dir()).build_record.is_file() {
+            return self.set_failure(Some("No build of this note yet.".into()));
+        }
         if !store.build_holds(&id) {
             return self.set_failure(Some(
                 "The runner's build has changed since: it is of another note now, so this one \
@@ -763,6 +770,11 @@ impl qobject::NotesBridge {
             (Some(store), Ok(id)) => store.build_holds(&id),
             _ => false,
         }
+    }
+
+    pub fn has_build(&self) -> bool {
+        self.store()
+            .is_some_and(|store| RunnerPaths::of(store.dir()).build_record.is_file())
     }
 
     pub fn app_may_move(&self, size: &QString, from: &QString, to: &QString) -> bool {
