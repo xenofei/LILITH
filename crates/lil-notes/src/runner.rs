@@ -156,16 +156,19 @@ impl RunnerPaths {
             build_record: own.join(BUILD_RECORD),
         }
     }
+
+    /// The runner's build of the app in [`RunnerPaths::build`]: `deploy\lil-image.exe`
+    /// (`--target deploy`).
+    pub fn exe(&self) -> PathBuf {
+        self.build.join("deploy").join("lil-image.exe")
+    }
 }
 
 /// The runner's build of the app: `lil-image.exe` in the deploy folder of its own build folder
 /// for `env`'s channel, `<dev notes>\runner\build\deploy\` (`--target deploy`). It holds a
 /// note's build only while [`Store::build_holds`] says so.
 pub fn runner_exe(env: &lil_platform::Env) -> PathBuf {
-    RunnerPaths::of(&env.dev_notes_dir())
-        .build
-        .join("deploy")
-        .join("lil-image.exe")
+    RunnerPaths::of(&env.dev_notes_dir()).exe()
 }
 
 /// The commit author and committer when the checkout's git config names none.

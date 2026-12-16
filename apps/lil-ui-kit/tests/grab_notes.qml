@@ -177,6 +177,12 @@ TestCase {
         writeRun(shell, proposed)
         writeRun(shell, running)
         putState(shell, proposed, "proposed")
+        // The runner's build of the proposed note (Task 10's build.json), so it can be tried.
+        const dir = shell.notes.dir
+        verify(TestFiles.mkpath(dir + "/runner"))
+        verify(TestFiles.write(dir + "/" + proposed + "/commit.json", JSON.stringify({commit: "a1b2c3"})))
+        verify(TestFiles.write(dir + "/runner/build.json",
+                               JSON.stringify({note: proposed, commit: "a1b2c3", built: 1800000000})))
         putState(shell, running, "running")
         putState(shell, refused, "refused",
                  {detail: "The model refused this note: it wouldn't work on one of the pictures it was sent."})
@@ -184,6 +190,7 @@ TestCase {
         let panel = showNote(shell, proposed)
         tryVerify(() => panel.beforeAfter.pairs.count === 1 && panel.beforeAfter.pairs.itemAt(0).afterImageItem
                         && panel.beforeAfter.pairs.itemAt(0).afterImageItem.status === Image.Ready, 3000)
+        verify(panel.tryButton.visible, "the runner's build is this note's")
         save(shell, "panel-proposed")
         panel.tryButton.clicked()
         verify(panel.tryCard.visible)

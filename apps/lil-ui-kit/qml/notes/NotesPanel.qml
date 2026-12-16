@@ -65,6 +65,13 @@ Rectangle {
     readonly property var progressLines: readProgress(selectedId, selectedState, progressRevision)
     readonly property var report: readReport(selectedId, selectedState, revision)
     readonly property var pictures: readPictures(selectedId, selectedState, revision)
+    // Whether the runner's build folder holds this note's build (H-1): "Try this build" shows
+    // only then.
+    readonly property bool buildHeld: readBuildHeld(selectedId, selectedState, revision)
+
+    function readBuildHeld(id, state, _revision) {
+        return !!notes && id !== "" && state === "proposed" && notes.buildHolds(id)
+    }
 
     function readRows(_revision) {
         const out = []
@@ -189,7 +196,7 @@ Rectangle {
     }
 
     function closeAndTry() {
-        if (!notes.tryBuild()) {
+        if (!notes.tryBuild(selectedId)) {
             message = notes.error
             return
         }
@@ -509,7 +516,7 @@ Rectangle {
                 }
                 LButton {
                     id: tryButton
-                    visible: root.offers("tryBuild")
+                    visible: root.offers("tryBuild") && root.buildHeld
                     text: "Try this build"
                     onClicked: root.askTry()
                 }
@@ -519,6 +526,16 @@ Rectangle {
                     text: "Resend with pictures masked"
                     onClicked: root.resendMasked()
                 }
+            }
+
+            Text {
+                objectName: "buildNotHeld"
+                width: parent.width
+                visible: root.offers("tryBuild") && !root.buildHeld
+                text: "The runner's build is of another note now, so this one can't be tried."
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                color: Theme.textMuted
             }
 
             // P4e-R10: the running app closes before the runner's build starts.

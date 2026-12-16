@@ -163,6 +163,7 @@ TestCase {
         compare(host.panel.rows.length, 2)
         writeRun(t, id, host)
         putState(t, id, "proposed")
+        runnerBuilt(t, id)
         select(host.panel, id)
 
         // The before and after, each a checked file of the note, at its own size.
@@ -326,18 +327,39 @@ TestCase {
 
     // P4e-R10: "Try this build" says the app must close first and asks for nothing while it
     // stays open; agreeing records the runner's app for the app's exit path, then quits.
+    // The runner's build of note `id`, as the runner leaves it (Task 10): its commit in the
+    // note's commit.json, build.json naming the note and that commit, and the app in the
+    // runner's deploy folder. `commit` differs to make build.json name another build.
+    function runnerBuilt(t, id, commit) {
+        verify(TestFiles.write(t.dir + "/" + id + "/commit.json", JSON.stringify({commit: "a1b2c3"})))
+        verify(TestFiles.mkpath(t.dir + "/runner/build/deploy"))
+        verify(TestFiles.write(t.dir + "/runner/build/deploy/lil-image.exe", ""))
+        verify(TestFiles.write(t.dir + "/runner/build.json",
+                               JSON.stringify({note: id, commit: commit || "a1b2c3", built: 1800000000})))
+        t.notes.refresh()
+    }
+
     function test_try_this_build_asks_to_close_first() { // spec: QA-096
         const t = make()
         const host = createTemporaryObject(panelHost, tc, {core: t.core, notes: t.notes})
         waitForRendering(host.contentItem)
-        const exe = TestFiles.newDir("runner") + "/lil-image.exe"
-        verify(TestFiles.write(exe, ""))
-        t.notes.runnerExe = exe
         let quits = 0
         host.panel.quitHandler = function() { ++quits }
         const id = sentNote(t, host, host.target, "Make it say Keep")
         putState(t, id, "proposed")
         select(host.panel, id)
+
+        // H-1: no build of this note in the runner's folder: no button, and one plain line.
+        const notHeld = findChild(host.panel, "buildNotHeld")
+        verify(!host.panel.tryButton.visible, "no build of this note to try")
+        verify(notHeld.visible)
+        compare(notHeld.text, "The runner's build is of another note now, so this one can't be tried.")
+        runnerBuilt(t, id, "f0f0f0")
+        verify(!host.panel.tryButton.visible, "build.json names another commit")
+        runnerBuilt(t, id)
+        tryVerify(() => host.panel.tryButton.visible, 3000, "the runner's build is this note's")
+        verify(!notHeld.visible)
+        waitForRendering(host.panel)
 
         mouseClick(host.panel.tryButton)
         waitForRendering(host.panel)
@@ -345,29 +367,33 @@ TestCase {
         compare(host.panel.closeAndTryButton.text, "Close and try this build")
         const words = findChild(host.panel.tryCard, "tryWords").text
         verify(words.indexOf("once LILITH has closed") >= 0, words)
-        verify(words.indexOf("second start") < 0, words)
         compare(t.notes.triedExe(), "", "nothing is asked for while the app stays open")
         compare(quits, 0)
         mouseClick(host.panel.cancelTryButton)
         verify(!host.panel.tryCard.visible)
         compare(t.notes.triedExe(), "")
-        compare(quits, 0)
 
+        // The build changed between the button and the click: refused, and the app stays.
+        mouseClick(host.panel.tryButton)
+        waitForRendering(host.panel)
+        verify(TestFiles.write(t.dir + "/runner/build.json",
+                               JSON.stringify({note: "dn_00000000000f", commit: "a1b2c3", built: 1800000001})))
+        mouseClick(host.panel.closeAndTryButton)
+        compare(quits, 0)
+        compare(t.notes.triedExe(), "")
+        verify(host.panel.message.indexOf("changed") >= 0, host.panel.message)
+
+        // Held again: recorded from the runner's own folder, then the app quits.
+        runnerBuilt(t, id)
+        tryVerify(() => host.panel.tryButton.visible, 3000)
+        waitForRendering(host.panel)
         mouseClick(host.panel.tryButton)
         waitForRendering(host.panel)
         mouseClick(host.panel.closeAndTryButton)
-        compare(t.notes.triedExe().replace(/\\/g, "/"), exe.replace(/\\/g, "/"),
+        compare(t.notes.triedExe().replace(/\\/g, "/"),
+                (t.dir + "/runner/build/deploy/lil-image.exe").replace(/\\/g, "/"),
                 "recorded, to start once the app has closed")
         compare(quits, 1, "then the app quits")
-        verify(host.panel.tryCard.visible === false)
-
-        // No build to try: the app stays, and the panel says why.
-        t.notes.runnerExe = TestFiles.newDir("none") + "/lil-image.exe"
-        mouseClick(host.panel.tryButton)
-        waitForRendering(host.panel)
-        mouseClick(host.panel.closeAndTryButton)
-        compare(quits, 1)
-        verify(host.panel.message.indexOf("no runner build") >= 0, host.panel.message)
     }
 
     // Point and note is on in every real app, a `test-<id>` channel's too (its scheme is

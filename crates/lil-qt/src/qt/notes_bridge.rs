@@ -9,8 +9,7 @@
 //!   folder; empty: this channel's logs folder), `profileLabels` and `profileFolders` (the
 //!   Claude Code profile labels and `config_dir` folders the app knows, which every captured
 //!   string is scrubbed of, ARCH-121; empty while the app reads none), `polling` (P4e-R8,
-//!   below), `runnerExe` (the runner's image app for "Try this build"; empty: the runner
-//!   worktree's, [`crate::notes_try`]) and, read-only, `error` (the last call's failure in words;
+//!   below) and, read-only, `error` (the last call's failure in words;
 //!   empty after one that worked) and `stamped` (whether the build has a source stamp, the same
 //!   check `capture` and `save` make: without one every note is big, QA-097).
 //! - **`capture(picksJson, contextJson, kind)`**: `describeItem`'s maps (or the picker's
@@ -35,9 +34,12 @@
 //!   `runReport(id)` and `runDiff(id)` (`run/report.json` and `run/diff.patch`, substituted as a
 //!   capture is, ARCH-121; empty without one); `progress(id, last)` (the last lines of
 //!   `run/log.jsonl` in words, substituted, as a JSON array).
-//! - **`tryBuild()`**: "Try this build" (P4e-R10): records the runner's image app on this app's
-//!   channel, to start on the app's exit path once the single instance has ended, and true;
-//!   false with `error` set when there is no build to start. The caller quits the app right
+//! - **`tryBuild(id)`**: "Try this build" (P4e-R10): records the runner's image app
+//!   (`lil_notes::RunnerPaths::exe` of the store's folder, `lil_notes::runner_exe`'s), on this
+//!   app's channel, to start on the app's exit path once the single instance has ended, and
+//!   true; false with `error` set when the runner's build isn't the note's (checked again at the
+//!   call, `Store::build_holds`) or isn't there. `buildHolds(id)` says whether it is, for the
+//!   button. The caller quits the app right
 //!   after: QML asks the owner first. `triedExe()` is what is recorded (empty: nothing).
 //! - **`appMayMove(size, from, to)`**: lil-notes' `app_may_move`, the owner's moves the panel's
 //!   buttons mirror (`qml/notes/NoteStates.js`); a test holds the mirror to it.
@@ -55,6 +57,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cxx_qt::CxxQtType;
 use cxx_qt_lib::{QByteArray, QModelIndex, QString, QVariant};
+use lil_notes::runner::RunnerPaths;
 use lil_notes::{BuildStamp, Kind, Note, NoteId, Scrubber, Size, State, Store, Summary, Terms};
 use serde_json::{Value, json};
 
@@ -101,7 +104,6 @@ pub mod qobject {
         #[qproperty(bool, polling)]
         #[qproperty(QString, error, READ, NOTIFY)]
         #[qproperty(bool, stamped, READ, NOTIFY)]
-        #[qproperty(QString, runner_exe)]
         type NotesBridge = super::NotesBridgeRust;
 
         /// A finished pick as a saved draft: its id (module docs).
@@ -152,9 +154,13 @@ pub mod qobject {
         /// The last `last` lines of the run's log in words, as a JSON array.
         #[qinvokable]
         fn progress(self: &NotesBridge, id: &QString, last: i32) -> QString;
-        /// "Try this build" (P4e-R10).
+        /// "Try this build" for the note `id` (P4e-R10).
         #[qinvokable]
-        fn try_build(self: Pin<&mut NotesBridge>) -> bool;
+        fn try_build(self: Pin<&mut NotesBridge>, id: &QString) -> bool;
+        /// Whether the runner's build folder holds its build of the note `id`
+        /// (`Store::build_holds`).
+        #[qinvokable]
+        fn build_holds(self: &NotesBridge, id: &QString) -> bool;
         /// The build "Try this build" recorded; empty for none.
         #[qinvokable]
         fn tried_exe(self: &NotesBridge) -> QString;
@@ -242,7 +248,6 @@ pub struct NotesBridgeRust {
     polling: bool,
     error: QString,
     stamped: bool,
-    runner_exe: QString,
     rows: Vec<Summary>,
     /// Each `state.json`'s time when the rows were read (P4e-R8).
     stamps: Vec<(NoteId, Option<SystemTime>)>,
@@ -267,7 +272,6 @@ impl Default for NotesBridgeRust {
             polling: false,
             error: QString::default(),
             stamped: false,
-            runner_exe: QString::default(),
             rows: Vec::new(),
             stamps: Vec::new(),
             poll_generation: 0,
@@ -730,14 +734,28 @@ impl qobject::NotesBridge {
         QString::from(json!(words).to_string().as_str())
     }
 
-    pub fn try_build(self: Pin<&mut Self>) -> bool {
-        let exe = if self.runner_exe.is_empty() {
-            crate::notes_try::this_runner_exe()
-        } else {
-            Some(std::path::PathBuf::from(self.runner_exe.to_string()))
+    pub fn try_build(self: Pin<&mut Self>, id: &QString) -> bool {
+        let (Some(store), Ok(id)) = (self.store(), NoteId::parse(&id.to_string())) else {
+            return self.set_failure(Some("There is no such note.".into()));
         };
-        let recorded = crate::notes_try::TRIED.record(exe.as_deref(), &channel());
+        // Checked again now: the runner may have built another note since the button showed.
+        if !store.build_holds(&id) {
+            return self.set_failure(Some(
+                "The runner's build has changed since: it is of another note now, so this one \
+                 can't be tried."
+                    .into(),
+            ));
+        }
+        let exe = RunnerPaths::of(store.dir()).exe();
+        let recorded = crate::notes_try::TRIED.record(&exe, &channel());
         self.set_failure(recorded.err())
+    }
+
+    pub fn build_holds(&self, id: &QString) -> bool {
+        match (self.store(), NoteId::parse(&id.to_string())) {
+            (Some(store), Ok(id)) => store.build_holds(&id),
+            _ => false,
+        }
     }
 
     pub fn app_may_move(&self, size: &QString, from: &QString, to: &QString) -> bool {
