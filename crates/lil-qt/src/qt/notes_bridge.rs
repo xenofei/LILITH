@@ -15,7 +15,9 @@
 //!   `picks`) and `ShellWindow.noteContext()`, as JSON, and the kind (`change`, `broken` or
 //!   `idea`): the draft's id. The draft is saved with its pictures at once; `diagnostics.recent`
 //!   is asked for then, and its rows are added to the draft when the answer comes (unless the
-//!   note was sent by then). Empty only for an unknown kind.
+//!   note was sent by then). Empty only for an unknown kind. A note's lock held by another
+//!   program can block the GUI thread for up to about 10 s on a capture (it waits for the lock
+//!   twice).
 //! - **`save(id, text, kind, size)`**, **`send(id)`**, **`reply(id, text)`**, **`approve(id)`**,
 //!   **`reject(id)`**, **`makeBig(id)`** and **`resendMasked(id)`**: the owner's moves (Appendix K,
 //!   "Who makes each move"), each true when it was made. The owner's text is written as it is.
