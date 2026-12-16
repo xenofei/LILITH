@@ -14,7 +14,7 @@ pub mod store;
 
 pub use note::{
     BuildStamp, Kind, LOCK_TIMEOUT, LOCKED, Note, NoteError, NoteId, Pick, Recent, RectPx, Size,
-    SourceLoc, State, WindowShot, move_allowed,
+    SourceLoc, State, WindowShot, app_may_move, move_allowed,
 };
 pub use paths::repo_path;
 pub use scrub::{Scrubber, Terms};

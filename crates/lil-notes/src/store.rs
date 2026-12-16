@@ -18,7 +18,7 @@ use lil_platform::fs::{LockedFile, RetryClass};
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
-use crate::note::{Kind, Note, NoteError, NoteId, Size, State, move_allowed};
+use crate::note::{Kind, Note, NoteError, NoteId, Size, State, app_may_move, move_allowed};
 
 const NOTE_JSON: &str = "note.json";
 const STATE_JSON: &str = "state.json";
@@ -169,11 +169,8 @@ impl Store {
             lil_platform::fs::flush(&file)
         })();
         appended.map_err(|e| NoteError::Io(path, e))?;
-        let reruns = matches!(
-            record.state,
-            State::Proposed | State::Failed | State::Refused | State::Interrupted
-        );
-        if record.size == Size::Small && reruns {
+        // "Reply" is the owner's move back to `queued` where the app may make it.
+        if app_may_move(record.size, record.state, State::Queued) && record.state != State::Draft {
             self.move_to(id, State::Queued, "app", None)?;
         }
         Ok(())
@@ -193,6 +190,26 @@ impl Store {
             return Err(NoteError::NotSent(id.clone()));
         }
         self.move_to(id, to, by, detail)
+    }
+
+    /// One of the owner's moves, made by the app ("Approve", "Reject", "Make it big"; Appendix
+    /// K, "Who makes each move"): [`Store::set_state`] as `app`, refused with
+    /// [`NoteError::NotAppMove`] when the move is the worker's or the orchestrator's. A refused
+    /// move leaves `state.json` as it was.
+    pub fn set_state_as_app(&self, id: &NoteId, to: State) -> Result<()> {
+        let _held = self.lock(id)?;
+        let record = self.read_state(id)?;
+        if record.state == State::Draft {
+            return Err(NoteError::NotSent(id.clone()));
+        }
+        if !app_may_move(record.size, record.state, to) {
+            return Err(NoteError::NotAppMove {
+                size: record.size,
+                from: record.state,
+                to,
+            });
+        }
+        self.move_to(id, to, "app", None)
     }
 
     /// [`Store::set_state`]'s move, under a lock the caller holds.
@@ -308,7 +325,7 @@ impl Store {
     pub fn resend_masked(&self, id: &NoteId) -> Result<()> {
         let _held = self.lock(id)?;
         let mut record = self.read_state(id)?;
-        if record.state != State::Refused || !move_allowed(record.size, record.state, State::Queued)
+        if record.state != State::Refused || !app_may_move(record.size, record.state, State::Queued)
         {
             return Err(NoteError::Move {
                 size: record.size,
@@ -1087,6 +1104,79 @@ mod tests {
         let err = store.resend_masked(&note.id).unwrap_err();
         assert!(matches!(err, NoteError::Move { from: Queued, .. }), "{err}");
         assert_eq!(store.get(&note.id).unwrap().1, after);
+    }
+
+    #[test] // spec: QA-092
+    fn the_app_makes_only_the_owners_moves() {
+        use Size::{Big, Small};
+        use State::*;
+        // Appendix K: "Send", "Approve", "Reject", "Reply", "Make it big" and "Resend with
+        // pictures masked".
+        let owners = [
+            (Small, Draft, Queued),
+            (Big, Draft, Queued),
+            (Small, Proposed, Approved),
+            (Small, Proposed, Rejected),
+            (Small, Proposed, Queued),
+            (Small, Failed, Queued),
+            (Small, Interrupted, Queued),
+            (Small, Refused, Queued),
+            (Small, Proposed, Escalated),
+            (Small, Failed, Escalated),
+            (Small, Refused, Escalated),
+            (Small, Interrupted, Escalated),
+        ];
+        for size in [Small, Big] {
+            for from in State::ALL {
+                for to in State::ALL {
+                    assert_eq!(
+                        app_may_move(size, from, to),
+                        owners.contains(&(size, from, to)),
+                        "{size} {from} -> {to}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test] // spec: QA-092
+    fn a_move_the_app_may_not_make_is_refused_and_leaves_the_note() {
+        let (_tmp, store) = store();
+        let state_bytes = |id: &NoteId| std::fs::read(store.note_dir(id).join(STATE_JSON)).unwrap();
+        // "Make it big" on a running note is the worker's move.
+        let small = sample(Kind::Change, Size::Small);
+        store.save_draft(&small).unwrap();
+        store.send(&small.id).unwrap();
+        store
+            .set_state(&small.id, State::Running, "worker", None)
+            .unwrap();
+        let before = state_bytes(&small.id);
+        let err = store
+            .set_state_as_app(&small.id, State::Escalated)
+            .unwrap_err();
+        assert!(matches!(err, NoteError::NotAppMove { .. }), "{err}");
+        assert!(
+            err.to_string().contains("worker's or the orchestrator's"),
+            "{err}"
+        );
+        assert_eq!(state_bytes(&small.id), before);
+        // Dropping a queued big note is the orchestrator's move.
+        let big = sample(Kind::Change, Size::Big);
+        store.save_draft(&big).unwrap();
+        store.send(&big.id).unwrap();
+        let before = state_bytes(&big.id);
+        let err = store
+            .set_state_as_app(&big.id, State::Rejected)
+            .unwrap_err();
+        assert!(matches!(err, NoteError::NotAppMove { .. }), "{err}");
+        assert_eq!(state_bytes(&big.id), before);
+        // "Approve" on a proposed note is the owner's.
+        store
+            .set_state(&small.id, State::Proposed, "worker", None)
+            .unwrap();
+        store.set_state_as_app(&small.id, State::Approved).unwrap();
+        let after = store.get(&small.id).unwrap().1;
+        assert_eq!((after.state, after.by.as_str()), (State::Approved, "app"));
     }
 
     #[test] // spec: QA-092

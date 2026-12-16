@@ -19,7 +19,8 @@
 //! - **`save(id, text, kind, size)`**, **`send(id)`**, **`reply(id, text)`**, **`approve(id)`**,
 //!   **`reject(id)`**, **`makeBig(id)`** and **`resendMasked(id)`**: the owner's moves (Appendix K,
 //!   "Who makes each move"), each true when it was made. The owner's text is written as it is.
-//!   `resendMasked` writes the `.masked.png` copies through the shim first.
+//!   `resendMasked` writes the `.masked.png` copies through the shim first. A move that isn't the
+//!   owner's (the worker's or the orchestrator's) is refused and the note left as it was.
 //! - **`noteJson(id)`**: `{note, state}`, `note.json` and `state.json` as JSON text; empty when
 //!   there is no such note.
 //! - **The list model** (the notes of the store, oldest first): roles `noteId`, `app`, `kind`,
@@ -510,21 +511,15 @@ impl qobject::NotesBridge {
     }
 
     pub fn approve(self: Pin<&mut Self>, id: &QString) -> bool {
-        self.act(id, |store, id| {
-            store.set_state(id, State::Approved, "app", None)
-        })
+        self.act(id, |store, id| store.set_state_as_app(id, State::Approved))
     }
 
     pub fn reject(self: Pin<&mut Self>, id: &QString) -> bool {
-        self.act(id, |store, id| {
-            store.set_state(id, State::Rejected, "app", None)
-        })
+        self.act(id, |store, id| store.set_state_as_app(id, State::Rejected))
     }
 
     pub fn make_big(self: Pin<&mut Self>, id: &QString) -> bool {
-        self.act(id, |store, id| {
-            store.set_state(id, State::Escalated, "app", None)
-        })
+        self.act(id, |store, id| store.set_state_as_app(id, State::Escalated))
     }
 
     pub fn resend_masked(self: Pin<&mut Self>, id: &QString) -> bool {

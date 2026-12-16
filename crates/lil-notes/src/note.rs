@@ -32,6 +32,9 @@ pub enum NoteError {
     LockTimeout(NoteId),
     /// A move outside the table of the note's size now (Appendix K, "States").
     Move { size: Size, from: State, to: State },
+    /// A move of the table that isn't the owner's, so the app may not make it (Appendix K, "Who
+    /// makes each move").
+    NotAppMove { size: Size, from: State, to: State },
     /// A mover other than `app`, `lil`, `worker` or `orchestrator`.
     UnknownBy(String),
     /// A `note.json` of another schema than 1.
@@ -73,6 +76,11 @@ impl fmt::Display for NoteError {
             NoteError::Move { size, from, to } => {
                 write!(f, "a {size} note can't move from `{from}` to `{to}`")
             }
+            NoteError::NotAppMove { size, from, to } => write!(
+                f,
+                "the app can't move a {size} note from `{from}` to `{to}`: that move is the \
+                 worker's or the orchestrator's"
+            ),
             NoteError::UnknownBy(by) => write!(
                 f,
                 "{by:?} can't move a note: only app, lil, worker or orchestrator"
@@ -271,6 +279,31 @@ const MOVES: &[(Size, &[State], &[State])] = {
 /// is the caller's check (Appendix K, "Who makes each move").
 pub fn move_allowed(size: Size, from: State, to: State) -> bool {
     MOVES
+        .iter()
+        .any(|(s, f, t)| *s == size && f.contains(&from) && t.contains(&to))
+}
+
+/// The owner's moves, the only ones the app makes (Appendix K, "Who makes each move"): "Send",
+/// "Approve", "Reject", "Reply", "Make it big" and "Resend with pictures masked", as the rows of
+/// [`MOVES`] they are.
+#[rustfmt::skip]
+const APP_MOVES: &[(Size, &[State], &[State])] = {
+    use Size::{Big, Small};
+    use State::*;
+    &[
+        (Small, &[Draft], &[Queued]),                                       // "Send"
+        (Big, &[Draft], &[Queued]),                                         // "Send"
+        (Small, &[Proposed], &[Approved, Rejected]),                        // "Approve", "Reject"
+        (Small, &[Proposed, Failed, Interrupted], &[Queued]),               // "Reply"
+        (Small, &[Refused], &[Queued]),                     // "Resend with pictures masked", "Reply"
+        (Small, &[Proposed, Failed, Refused, Interrupted], &[Escalated]),   // "Make it big"
+    ]
+};
+
+/// Whether the app may move a note whose size now is `size` from `from` to `to`: whether it is
+/// one of the owner's moves ([`APP_MOVES`]). Every such move is also in [`MOVES`].
+pub fn app_may_move(size: Size, from: State, to: State) -> bool {
+    APP_MOVES
         .iter()
         .any(|(s, f, t)| *s == size && f.contains(&from) && t.contains(&to))
 }
