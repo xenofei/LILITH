@@ -99,6 +99,32 @@ TestCase {
         x: 240; y: 160; width: 150; height: 40
     }
 
+    // A ToolTip shown on hover, as the kit's note markers have.
+    QQC.Button {
+        id: tipButton
+        objectName: "tipButton"
+        x: 130; y: 220; width: 45; height: 30
+        hoverEnabled: true
+        QQC.ToolTip {
+            id: tip
+            visible: tipButton.hovered
+            text: "Tip"
+        }
+    }
+
+    // A non-modal popup: Qt Quick Controls put it in the window's full-size Overlay.
+    QQC.Popup {
+        id: popup
+        x: 250; y: 215; width: 60; height: 40
+        modal: false
+        closePolicy: QQC.Popup.NoAutoClose
+        Rectangle {
+            objectName: "popupContent"
+            anchors.fill: parent
+            color: "#404020"
+        }
+    }
+
     SignalSpy { id: pickedSpy; target: LilShim.picker; signalName: "picked" }
     SignalSpy { id: finishedSpy; target: LilShim.picker; signalName: "finished" }
     SignalSpy { id: cancelledSpy; target: LilShim.picker; signalName: "cancelled" }
@@ -152,6 +178,7 @@ TestCase {
     function cleanup() {
         picker.stop()
         picker.clear()
+        popup.close()
     }
 
     // The picker's overlay in `window`, or null.
@@ -507,6 +534,37 @@ TestCase {
         verify(TestInput.appEventFilterCount() > before, "guarding")
         picker.stop()
         compare(TestInput.appEventFilterCount(), before)
+    }
+
+    function test_an_open_popup_doesnt_hide_the_parts_below() { // spec: QA-091
+        popup.open()
+        tryVerify(() => popup.opened, 2000, "the popup is open")
+        picker.start()
+        // Outside the popup: the part below the (full-window) Overlay.
+        mouseMove(inner, 5, 5)
+        compare(picker.hovered.objectName, "inner")
+        // Inside it: the popup's own part.
+        mouseMove(popup.contentItem, 10, 10)
+        compare(picker.hovered.objectName, "popupContent")
+        mouseMove(inner, 5, 5)
+        mouseClick(inner, 5, 5)
+        compare(pickedSpy.count, 1)
+        compare(pickedSpy.signalArguments[0][0].objectName, "inner")
+        verify(popup.opened, "the popup stays open")
+    }
+
+    function test_a_hover_tooltip_closes_when_picking_starts() { // spec: QA-091
+        mouseMove(tipButton, 10, 10)
+        tryVerify(() => tip.visible, 2000, "the ToolTip shows on hover")
+        picker.start()
+        tryVerify(() => !tip.visible, 2000, "the ToolTip closes when picking starts")
+        // With it closed, parts elsewhere are hovered, and it stays closed.
+        mouseMove(inner, 5, 5)
+        compare(picker.hovered.objectName, "inner")
+        mouseMove(tipButton, 10, 10)
+        verify(picker.hovered.labelPath.indexOf("tipButton") >= 0, "a part of the button")
+        wait(50)
+        verify(!tip.visible, "no hover reaches the button while picking")
     }
 
     function test_no_event_filter_when_inactive() { // spec: QA-091

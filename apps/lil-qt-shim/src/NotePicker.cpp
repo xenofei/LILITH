@@ -46,7 +46,8 @@ QList<QQuickItem *> topmostFirst(const QQuickItem *item)
 }
 
 // The deepest visible item at `scenePos` with a non-zero size, enabled or not; `skip` and what is
-// in it are left out.
+// in it are left out. Qt Quick Controls' popup layer (QQuickOverlay, full-window, on top while a
+// popup is open) is only a container: a point on none of its popups goes on to the parts below.
 QQuickItem *deepestAt(QQuickItem *item, const QPointF &scenePos, const QQuickItem *skip)
 {
     if (!item->isVisible() || item == skip)
@@ -60,6 +61,8 @@ QQuickItem *deepestAt(QQuickItem *item, const QPointF &scenePos, const QQuickIte
         if (QQuickItem *hit = deepestAt(child, scenePos, skip))
             return hit;
     }
+    if (item->inherits("QQuickOverlay"))
+        return nullptr;
     return inside ? item : nullptr;
 }
 
@@ -279,6 +282,14 @@ void NotePicker::start()
         endGuard();
     clear();
     m_active = true;
+    // One hover-leave for each window before the filter takes over, so what the cursor hovers
+    // now (a ToolTip shown on hover, a highlight) lets go instead of staying for the session.
+    for (QWindow *window : QGuiApplication::topLevelWindows()) {
+        if (qobject_cast<QQuickWindow *>(window) && window->isVisible()) {
+            QEvent leave(QEvent::Leave);
+            QCoreApplication::sendEvent(window, &leave);
+        }
+    }
     QCoreApplication::instance()->installEventFilter(this);
     emit activeChanged();
 }
