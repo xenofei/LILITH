@@ -9,8 +9,11 @@
 //!   folder; empty: this channel's logs folder), `profileLabels` and `profileFolders` (the
 //!   Claude Code profile labels and `config_dir` folders the app knows, which every captured
 //!   string is scrubbed of, ARCH-121; empty while the app reads none), `polling` (P4e-R8,
-//!   below) and, read-only,
-//!   `error` (the last call's failure in words; empty after one that worked).
+//!   below), `runnerExe` (the runner's image app for "Try this build"; empty: the runner
+//!   worktree's, [`crate::notes_try`]), `starter` (a test's object whose `start(exe, channel)` is
+//!   called instead of starting anything) and, read-only, `error` (the last call's failure in
+//!   words; empty after one that worked) and `stamped` (whether the build has a source stamp, the
+//!   same check `capture` and `save` make: without one every note is big, QA-097).
 //! - **`capture(picksJson, contextJson, kind)`**: `describeItem`'s maps (or the picker's
 //!   `picks`) and `ShellWindow.noteContext()`, as JSON, and the kind (`change`, `broken` or
 //!   `idea`): the draft's id. The draft is saved with its pictures at once; `diagnostics.recent`
@@ -25,6 +28,17 @@
 //!   owner's (the worker's or the orchestrator's) is refused and the note left as it was.
 //! - **`noteJson(id)`**: `{note, state}`, `note.json` and `state.json` as JSON text; empty when
 //!   there is no such note.
+//! - **The Point and note panel's reads** (Task 9, QA-096), each through `lil-notes`
+//!   ([`lil_notes::run_files`]): `suggestedSize(id, kind)` (`{size, reason}` for the draft's
+//!   pointed parts and `kind`, big in an unstamped build); `fileUrl(id, name)` (a `file:` URL of a
+//!   file of the note's folder or its `run/`, once checked to be inside it; empty, with `error`
+//!   set, otherwise); `runPictures(id)` (`[{n, before, after}]`, each a checked URL or empty);
+//!   `runReport(id)` and `runDiff(id)` (`run/report.json` and `run/diff.patch`, substituted as a
+//!   capture is, ARCH-121; empty without one); `progress(id, last)` (the last lines of
+//!   `run/log.jsonl` in words, substituted, as a JSON array).
+//! - **`tryBuild()`**: "Try this build" (P4e-R10): starts the runner's image app on this app's
+//!   channel, detached with no console, and true; false with `error` set when there is no build
+//!   to start. The caller quits the app right after: QML asks the owner first.
 //! - **The list model** (the notes of the store, oldest first): roles `noteId`, `app`, `kind`,
 //!   `size` (the size now), `state` and `createdUtc`; `get(row)` gives the row as a map, and
 //!   `refresh()` reads the store again. While `polling` is true it rereads every
@@ -84,6 +98,9 @@ pub mod qobject {
         #[qproperty(QStringList, profile_folders)]
         #[qproperty(bool, polling)]
         #[qproperty(QString, error, READ, NOTIFY)]
+        #[qproperty(bool, stamped, READ, NOTIFY)]
+        #[qproperty(QString, runner_exe)]
+        #[qproperty(QVariant, starter)]
         type NotesBridge = super::NotesBridgeRust;
 
         /// A finished pick as a saved draft: its id (module docs).
@@ -118,6 +135,25 @@ pub mod qobject {
         /// `{note, state}` as JSON text; empty for no such note.
         #[qinvokable]
         fn note_json(self: &NotesBridge, id: &QString) -> QString;
+        /// `{size, reason}` the draft `id` would suggest as `kind`, as JSON text.
+        #[qinvokable]
+        fn suggested_size(self: &NotesBridge, id: &QString, kind: &QString) -> QString;
+        /// A checked `file:` URL of the note's file `name`; empty when refused.
+        #[qinvokable]
+        fn file_url(self: Pin<&mut NotesBridge>, id: &QString, name: &QString) -> QString;
+        /// `[{n, before, after}]` as JSON text.
+        #[qinvokable]
+        fn run_pictures(self: &NotesBridge, id: &QString) -> QString;
+        #[qinvokable]
+        fn run_report(self: &NotesBridge, id: &QString) -> QString;
+        #[qinvokable]
+        fn run_diff(self: &NotesBridge, id: &QString) -> QString;
+        /// The last `last` lines of the run's log in words, as a JSON array.
+        #[qinvokable]
+        fn progress(self: &NotesBridge, id: &QString, last: i32) -> QString;
+        /// "Try this build" (P4e-R10).
+        #[qinvokable]
+        fn try_build(self: Pin<&mut NotesBridge>) -> bool;
         /// Reads the store again.
         #[qinvokable]
         fn refresh(self: Pin<&mut NotesBridge>);
@@ -181,6 +217,8 @@ pub mod qobject {
         fn notes_model_rows(model: &QVariant, count: i32) -> QString;
         #[cxx_name = "notesPollLater"]
         fn notes_poll_later(bridge: &NotesBridge, ms: u32, generation: u64);
+        #[cxx_name = "notesStart"]
+        fn notes_start(starter: &QVariant, exe: &QString, channel: &QString) -> bool;
     }
 }
 
@@ -197,6 +235,9 @@ pub struct NotesBridgeRust {
     profile_folders: cxx_qt_lib::QStringList,
     polling: bool,
     error: QString,
+    stamped: bool,
+    runner_exe: QString,
+    starter: QVariant,
     rows: Vec<Summary>,
     /// Each `state.json`'s time when the rows were read (P4e-R8).
     stamps: Vec<(NoteId, Option<SystemTime>)>,
@@ -220,6 +261,9 @@ impl Default for NotesBridgeRust {
             profile_folders: cxx_qt_lib::QStringList::default(),
             polling: false,
             error: QString::default(),
+            stamped: false,
+            runner_exe: QString::default(),
+            starter: QVariant::default(),
             rows: Vec::new(),
             stamps: Vec::new(),
             poll_generation: 0,
@@ -233,8 +277,13 @@ impl Default for NotesBridgeRust {
 impl cxx_qt::Initialize for NotesBridge {
     fn initialize(mut self: Pin<&mut Self>) {
         self.as_mut()
-            .on_core_changed(|this| {
+            .on_core_changed(|mut this| {
                 qobject::bind_notes_bridge(&this.link, &this, &this.core);
+                let stamped = this.build().commit.is_some();
+                if this.stamped != stamped {
+                    this.as_mut().rust_mut().stamped = stamped;
+                    this.as_mut().stamped_changed();
+                }
             })
             .release();
         self.as_mut().on_dir_changed(NotesBridge::refresh).release();
@@ -303,6 +352,33 @@ fn env() -> Option<lil_platform::Env> {
     lil_platform::Env::from_process().ok()
 }
 
+/// The longest `run/report.json` and `run/diff.patch` the panel reads.
+const RUN_TEXT_MAX: u64 = 256 * 1024;
+
+/// `path` as a `file:` URL, the characters a URL reads apart escaped.
+fn file_url(path: &std::path::Path) -> String {
+    let mut url = String::from("file:///");
+    for c in path.to_string_lossy().chars() {
+        match c {
+            '\\' => url.push('/'),
+            '%' => url.push_str("%25"),
+            '#' => url.push_str("%23"),
+            '?' => url.push_str("%3F"),
+            ' ' => url.push_str("%20"),
+            c => url.push(c),
+        }
+    }
+    url
+}
+
+/// This process's channel, as `build` records it.
+fn channel() -> String {
+    env().map_or_else(
+        || lil_platform::process_env::BUILD_CHANNEL.to_string(),
+        |e| e.channel().to_string(),
+    )
+}
+
 impl qobject::NotesBridge {
     fn store(&self) -> Option<Store> {
         if !self.dir.is_empty() {
@@ -355,10 +431,7 @@ impl qobject::NotesBridge {
         BuildStamp {
             commit: (!commit.is_empty()).then_some(commit),
             dirty: prop("sourceDirty") == "true",
-            channel: env().map_or_else(
-                || lil_platform::process_env::BUILD_CHANNEL.to_string(),
-                |e| e.channel().to_string(),
-            ),
+            channel: channel(),
             plan_branch: (!branch.is_empty()).then_some(branch),
         }
     }
@@ -564,6 +637,118 @@ impl qobject::NotesBridge {
             }
             Err(_) => QString::default(),
         }
+    }
+
+    pub fn suggested_size(&self, id: &QString, kind: &QString) -> QString {
+        let (Some(store), Some(kind)) = (self.store(), kind_of(kind)) else {
+            return QString::default();
+        };
+        let picks = self
+            .draft(&store, &id.to_string())
+            .map_or(0, |note| note.picks.len());
+        let (size, reason) = notes_capture::sized(picks, kind, &self.build());
+        QString::from(
+            json!({"size": size.to_string(), "reason": reason})
+                .to_string()
+                .as_str(),
+        )
+    }
+
+    pub fn file_url(self: Pin<&mut Self>, id: &QString, name: &QString) -> QString {
+        let found = self.store().map_or_else(
+            || Err("Can't tell which LILITH folders to use.".to_string()),
+            |store| {
+                NoteId::parse(&id.to_string())
+                    .and_then(|id| store.note_file(&id, &name.to_string()))
+                    .map_err(|e| e.to_string())
+            },
+        );
+        match found {
+            Ok(path) => {
+                self.set_failure(None);
+                QString::from(file_url(&path).as_str())
+            }
+            Err(why) => {
+                self.set_failure(Some(why));
+                QString::default()
+            }
+        }
+    }
+
+    pub fn run_pictures(&self, id: &QString) -> QString {
+        let (Some(store), Ok(id)) = (self.store(), NoteId::parse(&id.to_string())) else {
+            return QString::from("[]");
+        };
+        let url = |p: &Option<std::path::PathBuf>| p.as_deref().map(file_url).unwrap_or_default();
+        let pictures: Vec<Value> = store
+            .run_pictures(&id)
+            .unwrap_or_default()
+            .iter()
+            .map(|p| json!({"n": p.n, "before": url(&p.before), "after": url(&p.after)}))
+            .collect();
+        QString::from(Value::Array(pictures).to_string().as_str())
+    }
+
+    /// `run/<name>`'s text, substituted; `None` without one.
+    fn run_text(&self, id: &QString, name: &str) -> Option<String> {
+        let store = self.store()?;
+        let id = NoteId::parse(&id.to_string()).ok()?;
+        let text = store.run_text(&id, name, RUN_TEXT_MAX).ok()??;
+        Some(self.scrubber().text(&text))
+    }
+
+    pub fn run_report(&self, id: &QString) -> QString {
+        let Some(text) = self.run_text(id, "report.json") else {
+            return QString::default();
+        };
+        // Substituted value by value, so the JSON stays JSON.
+        let Ok(mut report) = serde_json::from_str::<Value>(&text) else {
+            return QString::default();
+        };
+        self.scrubber().value(&mut report);
+        QString::from(report.to_string().as_str())
+    }
+
+    pub fn run_diff(&self, id: &QString) -> QString {
+        QString::from(self.run_text(id, "diff.patch").unwrap_or_default().as_str())
+    }
+
+    pub fn progress(&self, id: &QString, last: i32) -> QString {
+        let (Some(store), Ok(id)) = (self.store(), NoteId::parse(&id.to_string())) else {
+            return QString::from("[]");
+        };
+        let last = usize::try_from(last).unwrap_or(0);
+        let words = lil_notes::run_log_words(&store, &id, last, &self.scrubber());
+        QString::from(json!(words).to_string().as_str())
+    }
+
+    pub fn try_build(self: Pin<&mut Self>) -> bool {
+        let exe = if self.runner_exe.is_empty() {
+            crate::notes_try::this_runner_exe()
+        } else {
+            Some(std::path::PathBuf::from(self.runner_exe.to_string()))
+        };
+        let starter = self.starter.clone();
+        // A test's starter stands in for the real start (P4e-R10: nothing starts in a test).
+        let injected = starter.is_valid() && !starter.is_null();
+        let mut start = |req: &lil_platform::process::SpawnRequest| {
+            if !injected {
+                return crate::notes_try::start_detached(req);
+            }
+            let channel = req
+                .extra_env
+                .first()
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let exe = QString::from(req.exe.to_string_lossy().as_ref());
+            if qobject::notes_start(&starter, &exe, &QString::from(channel.as_str())) {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("the starter refused"))
+            }
+        };
+        let started = crate::notes_try::try_build(exe.as_deref(), &channel(), &mut start);
+        self.set_failure(started.err())
     }
 
     pub fn refresh(mut self: Pin<&mut Self>) {

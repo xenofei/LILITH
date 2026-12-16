@@ -86,6 +86,9 @@ pub enum NoteError {
     },
     /// A step of a run failed (git, a file of the runner worktree), in words.
     Run(String),
+    /// `name` is not a file inside the note's folder (or its `run/`): a path out of it, through
+    /// `..`, a drive, a link or anything else, is refused.
+    Outside { id: NoteId, name: String },
 }
 
 impl NoteError {
@@ -172,6 +175,9 @@ impl fmt::Display for NoteError {
                 Ok(())
             }
             NoteError::Run(why) => f.write_str(why),
+            NoteError::Outside { id, name } => {
+                write!(f, "{name:?} isn't a file of note {id}")
+            }
         }
     }
 }

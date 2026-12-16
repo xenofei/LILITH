@@ -11,7 +11,9 @@
 //! - [`claude`]: the pinned `claude` arguments, its help check and its events (P4e-R12);
 //! - [`runner`]: `lil dev notes work`, the runner of small notes (QA-095);
 //! - [`masked_diff`]: the masked diff of a changed checkout git file;
-//! - [`cli`]: `lil dev notes` (`work`, `list`, `mark`, `land` and `accept-checkout-git`).
+//! - [`cli`]: `lil dev notes` (`work`, `list`, `mark`, `land` and `accept-checkout-git`);
+//! - [`run_files`]: a note's files for the Point and note panel, checked, and its run's progress
+//!   in words (QA-096).
 
 pub mod claude;
 pub mod cli;
@@ -19,6 +21,7 @@ pub mod limits;
 pub mod masked_diff;
 pub mod note;
 pub mod paths;
+pub mod run_files;
 pub mod runner;
 pub mod scrub;
 pub mod size;
@@ -30,6 +33,7 @@ pub use note::{
     WindowShot, app_may_move, move_allowed,
 };
 pub use paths::repo_path;
+pub use run_files::{RunPicture, run_log_words};
 pub use scrub::{Scrubber, Terms};
 pub use size::suggest_size;
 pub use store::{ReplyLine, StateRecord, Store, Summary};

@@ -136,4 +136,9 @@ void notesPollLater(const NotesBridge &bridge, std::uint32_t ms, std::uint64_t g
     QTimer::singleShot(int(ms), target, [target, generation] { target->pollDue(generation); });
 }
 
+bool notesStart(const QVariant &starter, const QString &exe, const QString &channel)
+{
+    return invoke(objectOf(starter), "start", {QVariant(exe), QVariant(channel)}).toBool();
+}
+
 } // namespace lil_qt

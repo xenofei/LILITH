@@ -1,8 +1,9 @@
 #pragma once
 // What NotesBridge (src/qt/notes_bridge.rs; plan 4e, Task 8) asks of the objects QML hands it:
-// the core (diagnostics.recent, the build stamp's properties), the shell's event log and the shim
-// (LilShim's grabWindow and maskPicture, or a test's object with the same methods). Each is a
-// QVariant holding a QObject; a call on anything else gives nothing. GUI thread only.
+// the core (diagnostics.recent, the build stamp's properties), the shell's event log, the shim
+// (LilShim's grabWindow and maskPicture, or a test's object with the same methods) and a test's
+// starter ("Try this build"). Each is a QVariant holding a QObject; a call on anything else gives
+// nothing. GUI thread only.
 
 #include <QtCore/QString>
 #include <QtCore/QVariant>
@@ -39,5 +40,9 @@ QString notesModelRows(const QVariant &model, std::int32_t count);
 
 // Calls bridge.pollDue(generation) in `ms` ms on the GUI thread, unless the bridge is gone.
 void notesPollLater(const NotesBridge &bridge, std::uint32_t ms, std::uint64_t generation);
+
+// starter.start(exe, channel), a test's stand-in for "Try this build"'s start: its answer as a
+// bool, false when it has no such method.
+bool notesStart(const QVariant &starter, const QString &exe, const QString &channel);
 
 } // namespace lil_qt

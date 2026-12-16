@@ -480,7 +480,7 @@ const UNSTAMPED: &str = "This build has no source stamp: every note goes to the 
 
 /// The size of a note of `build` with `picks` pointed parts, with the reason in words: big when
 /// the build has no source stamp (QA-097), else [`lil_notes::suggest_size`].
-fn sized(picks: usize, kind: Kind, build: &BuildStamp) -> (Size, &'static str) {
+pub fn sized(picks: usize, kind: Kind, build: &BuildStamp) -> (Size, &'static str) {
     if build.commit.is_none() {
         (Size::Big, UNSTAMPED)
     } else {
