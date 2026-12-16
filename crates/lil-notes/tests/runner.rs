@@ -1990,7 +1990,7 @@ fn the_runners_temp_files_are_its_own() {
     let id = fx.note("Make the label bold.");
     let own = fx.store.dir().join("runner");
     std::fs::create_dir_all(&own).unwrap();
-    let temp = own.join("landing.json.tmp");
+    let temp = own.join(".landing.json.tmp");
     // A land that stopped between its write and its rename left one: the runner removes it.
     std::fs::write(&temp, b"{").unwrap();
     let mut runner = fx.runner("small").unwrap();

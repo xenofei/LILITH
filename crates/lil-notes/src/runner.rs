@@ -47,7 +47,7 @@ use crate::claude::{
     CLAUDE_ARGS_V1, RunEvents, removed_vars, restricted_paragraph, supported_help,
 };
 use crate::limits::{DiffStat, QUOTA_RETRY, RUN_LIMIT, check_small};
-use crate::store::ReplyLine;
+use crate::store::{NOTE_FILES, ReplyLine, temp_name, write_json};
 use crate::{NOTE_RESTORED, Note, NoteError, NoteId, Result, Size, State, Store};
 
 /// The channel's worker lock, in its notes folder.
@@ -75,15 +75,22 @@ const RUNNER_DIR: &str = "runner";
 /// it after a model run escalates the run.
 const RUNNER_NAMES: [&str; 9] = [
     CLAUDE_HELP,
-    "hooks",
-    "gitconfig",
-    "build",
+    HOOKS,
+    GLOBAL,
+    BUILD,
     BUILD_RECORD,
-    "landing.json",
-    "landing.lock",
+    LANDING,
+    LANDING_LOCK,
     GIT_COPIES,
     QUARANTINE,
 ];
+
+/// The names in the runner's own folder ([`RunnerPaths`]).
+const HOOKS: &str = "hooks";
+const GLOBAL: &str = "gitconfig";
+const BUILD: &str = "build";
+const LANDING: &str = "landing.json";
+const LANDING_LOCK: &str = "landing.lock";
 
 /// The `--restricted` paragraph of `claude --help` the owner accepted after the last canary
 /// (`lil dev notes accept-claude-help`): the runner starts only while the help says the same.
@@ -101,12 +108,11 @@ const QUARANTINE: &str = "quarantine";
 /// at the last clean run, in its own folder: a run starts only while the files match them.
 const GIT_COPIES: &str = "checkout-git";
 
-/// The files of a note the runner records at a run's start, for every note but the running one.
-const NOTE_FILES: [&str; 3] = ["state.json", "note.json", "commit.json"];
-
-/// The temporary names the runner's atomic writes use in its own folder ([`write_new`]): known
-/// names, and the runner removes any left over when it starts.
-const RUNNER_TEMPS: [&str; 2] = ["landing.json.tmp", ".build.json.tmp"];
+/// The temporary names the atomic writes of the runner's own folder use (the store's
+/// [`temp_name`]): known names, and the runner removes any left over when it starts.
+fn runner_temps() -> [String; 2] {
+    [temp_name(LANDING), temp_name(BUILD_RECORD)]
+}
 
 /// The runner's global git config: empty, rewritten after every model run.
 const GLOBAL_CONFIG: &[u8] = b"";
@@ -140,11 +146,11 @@ impl RunnerPaths {
     pub fn of(notes_dir: &Path) -> RunnerPaths {
         let own = notes_dir.join(RUNNER_DIR);
         RunnerPaths {
-            hooks: own.join("hooks"),
-            global: own.join("gitconfig"),
-            build: own.join("build"),
-            landing: own.join("landing.json"),
-            landing_lock: own.join("landing.lock"),
+            hooks: own.join(HOOKS),
+            global: own.join(GLOBAL),
+            build: own.join(BUILD),
+            landing: own.join(LANDING),
+            landing_lock: own.join(LANDING_LOCK),
             claude_help: own.join(CLAUDE_HELP),
             build_record: own.join(BUILD_RECORD),
         }
@@ -435,7 +441,7 @@ impl Runner {
         {
             let _held = hold_landing_lock(&paths)?;
             let own = dir.join(RUNNER_DIR);
-            for name in RUNNER_TEMPS {
+            for name in runner_temps() {
                 let temp = own.join(name);
                 if temp.is_file() {
                     std::fs::remove_file(&temp).map_err(|e| NoteError::Io(temp.clone(), e))?;
@@ -545,10 +551,13 @@ impl Runner {
         report.state = Some(state);
         report.detail = detail.clone();
         report.ended_utc = self.utc();
-        let path = self.store.note_dir(&id).join("run").join("report.json");
+        let run_dir = self.store.note_dir(&id).join("run");
+        let path = run_dir.join("report.json");
         // The report goes first, so a reader that sees the new state finds it; a report that
         // can't be written still lets the note leave `running`.
-        let written = write_new(&path, &report);
+        let written = std::fs::create_dir_all(&run_dir)
+            .map_err(|e| NoteError::Io(run_dir.clone(), e))
+            .and_then(|()| write_json(&path, &report));
         self.store
             .move_as(&id, state, "worker", detail.as_deref())?;
         written?;
@@ -910,8 +919,11 @@ impl Runner {
         {
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                let known = RUNNER_NAMES.iter().chain(&RUNNER_TEMPS);
-                if !known.into_iter().any(|known| name == OsStr::new(known)) {
+                let temps = runner_temps();
+                let mut known = RUNNER_NAMES
+                    .into_iter()
+                    .chain(temps.iter().map(String::as_str));
+                if !known.any(|known| name == OsStr::new(known)) {
                     reached.push(entry.path().display().to_string());
                 }
             }
@@ -2302,7 +2314,7 @@ pub fn begin_landing(store: &Store, id: &NoteId, utc: &str) -> std::result::Resu
         )),
         Some(Landing::Note(_)) => Ok(false),
         None => {
-            write_new(&paths.landing, &json!({"id": id.as_str(), "utc": utc}))
+            write_json(&paths.landing, &json!({"id": id.as_str(), "utc": utc}))
                 .map_err(|e| e.to_string())?;
             Ok(true)
         }
@@ -2383,18 +2395,4 @@ fn rfc3339(secs: u64) -> String {
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::write(path, bytes).map_err(|e| NoteError::Io(path.to_path_buf(), e))
-}
-
-/// Writes `value` as JSON to `path`, through a temporary file renamed over it, so a reader sees
-/// the old report or the new one.
-fn write_new<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| NoteError::Io(dir.to_path_buf(), e))?;
-    }
-    let mut bytes =
-        serde_json::to_vec_pretty(value).map_err(|e| NoteError::Json(path.to_path_buf(), e))?;
-    bytes.push(b'\n');
-    let temp = path.with_extension("json.tmp");
-    write_file(&temp, &bytes)?;
-    std::fs::rename(&temp, path).map_err(|e| NoteError::Io(path.to_path_buf(), e))
 }

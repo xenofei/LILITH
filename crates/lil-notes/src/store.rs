@@ -30,6 +30,10 @@ const LOCK: &str = "note.lock";
 /// The commit the runner proposed for a small note (`note/<id>`'s, when it became `proposed`).
 const COMMIT_JSON: &str = "commit.json";
 
+/// The files of a note the runner records at a run's start, for every note but the running
+/// one, and puts back when a run changed them.
+pub(crate) const NOTE_FILES: [&str; 3] = [STATE_JSON, NOTE_JSON, COMMIT_JSON];
+
 /// How long a save, send, reply or move waits for another process to let go of the note.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 
@@ -535,7 +539,7 @@ fn read(id: &NoteId, path: &Path) -> Result<Vec<u8>> {
     })
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let mut bytes =
         serde_json::to_vec_pretty(value).map_err(|e| NoteError::Json(path.to_path_buf(), e))?;
     bytes.push(b'\n');
@@ -547,6 +551,11 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 /// or the new one and the name is never missing. (`ReplaceFileW`, `lil_platform::fs::replace_file`,
 /// leaves the name missing for a moment: `writes_are_atomic` caught it.) A failed write's
 /// temporary file is removed.
+/// The temporary file's name [`write_atomic`] writes `name` through, beside it.
+pub(crate) fn temp_name(name: &str) -> String {
+    format!(".{name}.tmp")
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::Error::new(
@@ -554,7 +563,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
             "the path has no folder or file name",
         ));
     };
-    let temp = dir.join(format!(".{}.tmp", name.to_string_lossy()));
+    let temp = dir.join(temp_name(&name.to_string_lossy()));
     let written = (|| {
         // Made new, never written through whatever is already at the temporary name.
         remove_if_there(&temp)?;
