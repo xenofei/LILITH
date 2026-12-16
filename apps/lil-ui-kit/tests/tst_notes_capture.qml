@@ -203,6 +203,19 @@ TestCase {
         verify(t.notes.send(id), t.notes.error)
     }
 
+    // ARCH-121: the Claude Code profile labels and folders the app gives are scrubbed too.
+    function test_profile_labels_given_are_scrubbed() { // spec: ARCH-121
+        const t = make()
+        t.notes.profileLabels = ["Work account"]
+        t.notes.profileFolders = ["D:/claude/work-cfg"]
+        const w = createTemporaryObject(smallWindow, tc)
+        w.label.text = "Work account in D:/claude/work-cfg/settings.json"
+        waitForRendering(w.contentItem)
+        const id = t.notes.capture(JSON.stringify([LilShim.describeItem(w.label)]), JSON.stringify(context()), "change")
+        verify(id.startsWith("dn_"), id)
+        compare(JSON.parse(t.notes.noteJson(id)).note.picks[0].visible_text, "<redacted> in <redacted>/settings.json")
+    }
+
     // QA-097: a build with no source stamp makes every note big, whatever the panel asks for.
     function test_an_unstamped_build_makes_every_note_big() { // spec: QA-097
         const t = make(true)
