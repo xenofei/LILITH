@@ -242,6 +242,11 @@ impl Fixture {
             ("FAKE_CLAUDE_MODE".into(), mode.into()),
             ("FAKE_HOOK_MARKER".into(), self.marker.clone().into()),
             ("FAKE_GITDIR".into(), self.checkout.join(".git").into()),
+            (
+                "FAKE_OBJECTS".into(),
+                self.checkout.join(".git/objects").into(),
+            ),
+            ("FAKE_COMMIT".into(), self.commit.clone().into()),
         ];
         env.extend(self.env.iter().cloned());
         Options {
@@ -1383,4 +1388,20 @@ fn r1_land_after_a_poisoned_run() {
     )
     .unwrap();
     assert!(land().unwrap_err().contains("hooks"));
+}
+
+#[test] // spec: QA-095
+fn a_nested_repository_escalates() {
+    // A folder named like a QML file that git stages as a gitlink (mode 160000).
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("nested").unwrap();
+    run_one(&mut runner, &id);
+    let state = fx.state(&id);
+    assert_eq!(state.state, State::Escalated);
+    let detail = state.detail.unwrap();
+    assert!(detail.contains("nested repository"), "{detail}");
+    assert!(detail.contains("apps/lil-ui-kit/qml/evil.qml"), "{detail}");
+    assert!(fx.commands().is_empty());
+    assert!(!fx.marker.exists());
 }

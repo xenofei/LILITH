@@ -28,6 +28,10 @@
 //!   - `poison`: `hook`'s hidden hooks, an ignored `build/dev/CTestTestfile.cmake` and `.git`
 //!     pointed at `FAKE_GITDIR`, plus one line added to `A.qml`;
 //!   - `hiddenonly`: `hook`'s hidden hooks and nothing else;
+//!   - `nested`: a folder `apps/lil-ui-kit/qml/evil.qml` that is a repository of its own: its
+//!     `.git` file points at a gitdir of text files in it, borrowing the checkout's objects
+//!     (`FAKE_OBJECTS`) and checked out at `FAKE_COMMIT`, with an fsmonitor that appends to
+//!     `FAKE_HOOK_MARKER`;
 //!   - `nodiff`: 500 lines added to `A.qml`, with a `.gitattributes` (`*.qml -diff`) beside it
 //!     that a `.gitignore` hides, so git counts no lines;
 //!   - `attributes`: one line added to `A.qml`, and a `.gitattributes` with `*.qml -diff` at the
@@ -120,6 +124,29 @@ fn main() {
         "hook" => {
             hidden_hooks();
             append("apps/lil-ui-kit/qml/A.qml", "// bold\n");
+            done("changed", "Made the label bold.", &["tst_a"]);
+        }
+        "nested" => {
+            let marker = std::env::var("FAKE_HOOK_MARKER")
+                .unwrap()
+                .replace('\\', "/");
+            let objects = std::env::var("FAKE_OBJECTS").unwrap().replace('\\', "/");
+            let commit = std::env::var("FAKE_COMMIT").unwrap();
+            let repo = Path::new("apps/lil-ui-kit/qml/evil.qml");
+            let gd = repo.join("gd");
+            std::fs::create_dir_all(gd.join("objects/info")).unwrap();
+            std::fs::create_dir_all(gd.join("refs/heads")).unwrap();
+            std::fs::write(repo.join(".git"), "gitdir: gd\n").unwrap();
+            std::fs::write(gd.join("HEAD"), format!("{commit}\n")).unwrap();
+            std::fs::write(gd.join("objects/info/alternates"), format!("{objects}\n")).unwrap();
+            std::fs::write(
+                gd.join("config"),
+                format!(
+                    "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\
+                     \tfsmonitor = echo fsmonitor >> \"{marker}\"\n"
+                ),
+            )
+            .unwrap();
             done("changed", "Made the label bold.", &["tst_a"]);
         }
         "hiddenonly" => {

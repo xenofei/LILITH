@@ -509,7 +509,7 @@ impl Runner {
             ));
         }
 
-        let diff = self.diff(&commit, &run_dir)?;
+        let (diff, gitlinks) = self.diff(&commit, &run_dir)?;
         report.diff = Some(DiffReport::of(&diff));
         let model = events.model_report();
         let summary = model.as_ref().map(|m| m.summary.clone());
@@ -562,7 +562,17 @@ impl Runner {
         report.suites = model.suites.clone();
 
         // The limits, then the files the diff doesn't show, then the checks: a run that fails
-        // either of the first two runs nothing.
+        // either of the first two runs nothing. A nested repository is never a QML file,
+        // whatever its name.
+        if let Some(path) = gitlinks.first() {
+            return Ok((
+                State::Escalated,
+                Some(format!(
+                    "the change holds a nested repository (a gitlink) at {path}, so it goes to \
+                     the orchestrator"
+                )),
+            ));
+        }
         if let Err(escalate) = check_small(&diff) {
             return Ok((State::Escalated, Some(escalate.to_string())));
         }
@@ -905,8 +915,9 @@ impl Runner {
     }
 
     /// Stages the run's change (the copied pictures left out), writes `diff.patch` and returns
-    /// `git diff --numstat` against `commit`.
-    fn diff(&self, commit: &str, run_dir: &Path) -> Result<DiffStat> {
+    /// `git diff --numstat` against `commit`, with the paths of any gitlink (mode 160000, a
+    /// nested repository) the change adds, changes or removes.
+    fn diff(&self, commit: &str, run_dir: &Path) -> Result<(DiffStat, Vec<String>)> {
         self.wt(&["add", "-A", "--", ".", ":(exclude)test-results"])?;
         let numstat = self.wt(&[
             "diff",
@@ -918,7 +929,16 @@ impl Runner {
         ])?;
         let patch = self.wt(&["diff", "--cached", "--binary", "--no-renames", commit])?;
         write_file(&run_dir.join("diff.patch"), patch.as_bytes())?;
-        Ok(DiffStat::parse_numstat_z(&numstat))
+        let raw = self.wt(&[
+            "diff",
+            "--cached",
+            "--raw",
+            "-z",
+            "--no-renames",
+            "--no-abbrev",
+            commit,
+        ])?;
+        Ok((DiffStat::parse_numstat_z(&numstat), gitlinks(&raw)))
     }
 }
 
@@ -1197,6 +1217,19 @@ pub fn check_for_land(
         ));
     }
     Ok(git_dir)
+}
+
+/// The paths of `git diff --raw -z` whose old or new mode is `160000`, a gitlink.
+fn gitlinks(raw: &str) -> Vec<String> {
+    let mut parts = raw.split('\0').filter(|part| !part.is_empty());
+    let mut found = Vec::new();
+    while let (Some(meta), Some(path)) = (parts.next(), parts.next()) {
+        let mut modes = meta.trim_start_matches(':').split(' ').take(2);
+        if modes.any(|mode| mode == "160000") {
+            found.push(path.replace('\\', "/"));
+        }
+    }
+    found
 }
 
 /// The `.git` file the runner writes in its worktree, pointing at `git_dir`.
