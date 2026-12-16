@@ -28,6 +28,10 @@ pub const CLAUDE_UNSUPPORTED: &str = "notes.claude_unsupported";
 /// its blob in the checkout's `HEAD` (Appendix K, "The runner").
 pub const CHECKOUT_CHANGED: &str = "notes.checkout_changed";
 
+/// The `type` of the line a run's `run/log.jsonl` gets for each other note the runner put back
+/// as it was when the run started (Appendix K, "The runner"); `id` names the note.
+pub const NOTE_RESTORED: &str = "notes.note_restored";
+
 /// The error code of a small note whose build has no source commit to run on (QA-097).
 pub const NO_SOURCE: &str = "notes.no_source";
 

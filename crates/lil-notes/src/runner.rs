@@ -46,7 +46,7 @@ use serde_json::{Value, json};
 use crate::claude::{CLAUDE_ARGS_V1, RunEvents, check_supported, removed_vars};
 use crate::limits::{DiffStat, QUOTA_RETRY, RUN_LIMIT, check_small};
 use crate::store::ReplyLine;
-use crate::{Note, NoteError, NoteId, Result, Size, State, Store};
+use crate::{NOTE_RESTORED, Note, NoteError, NoteId, Result, Size, State, Store};
 
 /// The channel's worker lock, in its notes folder.
 const WORKER_LOCK: &str = "worker.lock";
@@ -918,11 +918,34 @@ impl Runner {
                 remove_copies(&paths)?;
             }
         }
-        // Another note's files go back as they were when the run started.
+        // Another note's files go back as they were when the run started, and the run's log
+        // names each note put back.
+        let mut restored: Vec<&NoteId> = Vec::new();
         for key in &notes_changed {
             if let Some((bytes, read_only)) = before.notes.get(key) {
                 self.store.put_back(&key.0, key.1, bytes, *read_only)?;
+                if !restored.contains(&&key.0) {
+                    restored.push(&key.0);
+                }
             }
+        }
+        if !restored.is_empty() {
+            let log = self.store.note_dir(running).join("run").join("log.jsonl");
+            let lines: String = restored
+                .iter()
+                .map(|id| {
+                    let line = json!({
+                        "type": NOTE_RESTORED,
+                        "id": id.as_str(),
+                        "text": format!(
+                            "note {id} was put back as it was when this run started: a move \
+                             made during the run has to be made again"
+                        ),
+                    });
+                    format!("{line}\n")
+                })
+                .collect();
+            append_log(&log, lines.as_bytes())?;
         }
         Ok(Reached {
             paths: reached,
@@ -1391,6 +1414,22 @@ pub fn check_git_files_for_land(
         .to_string()),
         Some(_) => Ok(()),
     }
+}
+
+/// Appends `bytes` to a run's `log.jsonl`, shared as the run's own writer shares it.
+fn append_log(log: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .share_mode(SHARE_ALL)
+        .open(log)
+        .map_err(|e| NoteError::Io(log.to_path_buf(), e))?;
+    file.write_all(bytes)
+        .map_err(|e| NoteError::Io(log.to_path_buf(), e))?;
+    let _ = lil_platform::fs::flush(&file);
+    Ok(())
 }
 
 /// The masked diff of each changed git file, the runner's copy against the file now.

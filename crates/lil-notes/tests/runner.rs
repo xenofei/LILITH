@@ -2074,6 +2074,28 @@ fn another_note_changed_by_a_run_escalates_and_is_put_back() {
     assert_eq!(fx.state(&b).state, State::Proposed);
     let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
     assert!(err.contains("approved") && err.contains("Approve"), "{err}");
+    // Round 7: the run's log names the restored note once, and `list` shows it on A.
+    let log = std::fs::read_to_string(fx.store.note_dir(&a).join("run").join("log.jsonl")).unwrap();
+    let restored: Vec<serde_json::Value> = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["type"] == "notes.note_restored")
+        .collect();
+    assert_eq!(restored.len(), 1, "{log}");
+    assert_eq!(restored[0]["id"], b.as_str());
+    let listed = fx.store.list();
+    let on_a = listed.iter().find(|n| n.id == a).unwrap();
+    assert_eq!(on_a.restored, vec![b.clone()]);
+    assert!(
+        listed
+            .iter()
+            .find(|n| n.id == b)
+            .unwrap()
+            .restored
+            .is_empty()
+    );
+    let json = serde_json::to_value(on_a).unwrap();
+    assert_eq!(json["restored"], serde_json::json!([b.as_str()]));
 }
 
 #[test] // spec: QA-095

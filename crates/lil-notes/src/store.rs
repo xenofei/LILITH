@@ -18,7 +18,9 @@ use lil_platform::fs::{LockedFile, RetryClass};
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
-use crate::note::{Kind, Note, NoteError, NoteId, Size, State, app_may_move, move_allowed};
+use crate::note::{
+    Kind, NOTE_RESTORED, Note, NoteError, NoteId, Size, State, app_may_move, move_allowed,
+};
 
 const NOTE_JSON: &str = "note.json";
 const STATE_JSON: &str = "state.json";
@@ -62,6 +64,10 @@ pub struct Summary {
     pub size: Size,
     pub state: State,
     pub created_utc: String,
+    /// The other notes its last run changed and the runner put back, so a move made during
+    /// that run has to be made again: the [`NOTE_RESTORED`] lines of its `run/log.jsonl`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub restored: Vec<NoteId>,
 }
 
 /// One line of `replies.jsonl`, as [`Store::replies`] reads it back.
@@ -281,6 +287,7 @@ impl Store {
                 let name = entry.ok()?.file_name();
                 let id = NoteId::parse(name.to_str()?).ok()?;
                 let (note, record) = self.get(&id).ok()?;
+                let restored = self.restored(&id);
                 Some(Summary {
                     id,
                     app: note.app,
@@ -288,11 +295,26 @@ impl Store {
                     size: record.size,
                     state: record.state,
                     created_utc: note.created_utc,
+                    restored,
                 })
             })
             .collect();
         list.sort_by(|a, b| (&a.created_utc, &a.id).cmp(&(&b.created_utc, &b.id)));
         list
+    }
+
+    /// The notes named by the [`NOTE_RESTORED`] lines of the note's `run/log.jsonl`, in order.
+    fn restored(&self, id: &NoteId) -> Vec<NoteId> {
+        let log = self.note_dir(id).join("run").join("log.jsonl");
+        let Ok(text) = std::fs::read_to_string(log) else {
+            return Vec::new();
+        };
+        text.lines()
+            .filter(|line| line.contains(NOTE_RESTORED))
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|line| line["type"] == NOTE_RESTORED)
+            .filter_map(|line| NoteId::parse(line["id"].as_str()?).ok())
+            .collect()
     }
 
     /// The note and its state.
