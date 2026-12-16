@@ -471,6 +471,34 @@ TestCase {
         compare(host.markers.count, 3)
     }
 
+    // The buttons' mirror of lil-notes' APP_MOVES (NoteStates.appMoves) is the bridge's table,
+    // move for move, for every state and size; and each button follows it.
+    function test_the_buttons_mirror_the_owner_s_moves() { // spec: QA-092, QA-096
+        const t = make()
+        const states = Object.keys(NoteStates.words)
+        compare(states.length, 16, "every state")
+        for (const size of ["small", "big"]) {
+            for (const from of states) {
+                for (const to of states)
+                    compare(NoteStates.appMayMove(size, from, to), t.notes.appMayMove(size, from, to),
+                            size + " " + from + " -> " + to)
+            }
+        }
+        const expect = {
+            makeBig: ["proposed", "failed", "refused", "interrupted"],
+            approve: ["proposed"],
+            reject: ["proposed"],
+            resendMasked: ["refused"]
+        }
+        for (const action in expect) {
+            for (const state of states) {
+                compare(NoteStates.offers(action, "small", state), expect[action].indexOf(state) >= 0,
+                        action + " for a small " + state + " note")
+                compare(NoteStates.offers(action, "big", state), false, action + " for a big " + state + " note")
+            }
+        }
+    }
+
     // The rule itself (NoteStates.sameLayout and NoteStates.fitsIn), at its edges.
     function test_the_layout_match_allows_8_px() { // spec: QA-092
         const ctx = {visible_panels: ["home", "notes"], window: {w: 1000, h: 700, scale: 1.25}}

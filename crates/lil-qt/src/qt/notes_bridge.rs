@@ -39,6 +39,8 @@
 //!   channel, to start on the app's exit path once the single instance has ended, and true;
 //!   false with `error` set when there is no build to start. The caller quits the app right
 //!   after: QML asks the owner first. `triedExe()` is what is recorded (empty: nothing).
+//! - **`appMayMove(size, from, to)`**: lil-notes' `app_may_move`, the owner's moves the panel's
+//!   buttons mirror (`qml/notes/NoteStates.js`); a test holds the mirror to it.
 //! - **The list model** (the notes of the store, oldest first): roles `noteId`, `app`, `kind`,
 //!   `size` (the size now), `state` and `createdUtc`; `get(row)` gives the row as a map, and
 //!   `refresh()` reads the store again. While `polling` is true it rereads every
@@ -156,6 +158,10 @@ pub mod qobject {
         /// The build "Try this build" recorded; empty for none.
         #[qinvokable]
         fn tried_exe(self: &NotesBridge) -> QString;
+        /// Whether the app may move a note of `size` from `from` to `to` (lil-notes'
+        /// `app_may_move`): the table QML's buttons mirror, for a test to hold them to.
+        #[qinvokable]
+        fn app_may_move(self: &NotesBridge, size: &QString, from: &QString, to: &QString) -> bool;
         /// Reads the store again.
         #[qinvokable]
         fn refresh(self: Pin<&mut NotesBridge>);
@@ -343,6 +349,10 @@ fn kind_of(s: &QString) -> Option<Kind> {
 }
 
 fn size_of(s: &QString) -> Option<Size> {
+    serde_json::from_value(Value::String(s.to_string())).ok()
+}
+
+fn state_of(s: &QString) -> Option<State> {
     serde_json::from_value(Value::String(s.to_string())).ok()
 }
 
@@ -728,6 +738,13 @@ impl qobject::NotesBridge {
         };
         let recorded = crate::notes_try::TRIED.record(exe.as_deref(), &channel());
         self.set_failure(recorded.err())
+    }
+
+    pub fn app_may_move(&self, size: &QString, from: &QString, to: &QString) -> bool {
+        match (size_of(size), state_of(from), state_of(to)) {
+            (Some(size), Some(from), Some(to)) => lil_notes::app_may_move(size, from, to),
+            _ => false,
+        }
     }
 
     pub fn tried_exe(&self) -> QString {
