@@ -440,7 +440,7 @@ The confirmation window is checked too.
 
 ### Task 13: Close-out
 
-**Files:** `README.md` (a short "Point and note" section), the roadmap row 4e, and `tools/notes-check.ps1` (a hands-off real-window check, like plan 4c's `browser-check.ps1`).
+**Files:** `README.md` (a short "Point and note" section), the roadmap row 4e, and `tools/sandbox/notes-check.ps1` (a hands-off real-window check, beside plan 4c's `tools/sandbox/browser-check.ps1`).
 
 **Steps:**
 - [ ] Write `notes-check.ps1`. Under the hands-off pop-up, it starts the look build, starts picking with the shortcut, picks the top bar, writes a note "check: rename nothing", saves it for later, checks the draft folder exists, and closes. Include a `-DryRun` mode.
