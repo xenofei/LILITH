@@ -145,6 +145,16 @@ fn has_word(text: &str, word: &str) -> bool {
     })
 }
 
+/// The `rate_limit_info` field that is `true` while a run is spending extra usage (paid
+/// overage) past the plan.
+// unverified: confirm on the first real run
+pub const OVERAGE_IN_USE: &str = "isUsingOverage";
+
+/// The `rate_limit_info` field that says whether extra usage is allowed; any value but
+/// `"rejected"` (or none) means the run may be spending it.
+// unverified: confirm on the first real run
+pub const OVERAGE_STATUS: &str = "overageStatus";
+
 /// The model's report, `structured_output` of the result (see [`REPORT_SCHEMA_V1`]).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ModelReport {
@@ -166,10 +176,15 @@ pub struct RunEvents {
     pub refusal: bool,
     /// The result's `structured_output`.
     pub report: Option<Value>,
+    /// The first `rate_limit_event` that showed extra usage in use ([`OVERAGE_IN_USE`] `true`,
+    /// or an [`OVERAGE_STATUS`] other than `"rejected"`): the runner never spends it, so the
+    /// run stops at once.
+    pub overage: Option<Value>,
 }
 
 impl RunEvents {
-    /// Reads one line of output; a line that isn't a JSON object is passed over.
+    /// Reads one line of output; a line that isn't a JSON object is passed over. The resets time
+    /// is read from a rejected event.
     pub fn take(&mut self, line: &str) {
         let Ok(event) = serde_json::from_str::<Value>(line) else {
             return;
@@ -177,6 +192,12 @@ impl RunEvents {
         match event["type"].as_str() {
             Some("rate_limit_event") => {
                 let info = &event["rate_limit_info"];
+                let status = info.get(OVERAGE_STATUS).filter(|v| !v.is_null());
+                let overage = info[OVERAGE_IN_USE] == true
+                    || status.is_some_and(|status| status != "rejected");
+                if overage && self.overage.is_none() {
+                    self.overage = Some(event.clone());
+                }
                 if info["status"] == "rejected" {
                     self.limit_rejected = true;
                     self.resets_at = [&info["resetsAt"], &event["resetsAt"]]
@@ -248,6 +269,10 @@ mod tests {
         let mut events = RunEvents::default();
         events
             .take(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}"#);
+        // Extra usage refused, or not in use, is not overage.
+        events.take(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":false,"overageStatus":"rejected"}}"#);
+        events.take(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","overageStatus":null}}"#);
+        assert!(events.overage.is_none());
         events.take(r#"{"type":"system","subtype":"api_retry","error":"rate_limit"}"#);
         assert!(!events.plan_limit());
         events.take(
@@ -260,6 +285,21 @@ mod tests {
         text.take(r#"{"type":"result","is_error":true,"result":"You've hit your weekly limit · resets Mon 12:00am"}"#);
         assert!(text.plan_limit());
         assert_eq!(text.resets_at, None);
+
+        // Extra usage in use: the event is kept, to stop the run and quote it.
+        for line in [
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":true}}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","overageStatus":"allowed"}}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","overageStatus":"allowed_warning","resetsAt":1800003600}}"#,
+        ] {
+            let mut paid = RunEvents::default();
+            paid.take(line);
+            assert_eq!(
+                paid.overage,
+                Some(serde_json::from_str::<Value>(line).unwrap()),
+                "{line}"
+            );
+        }
         text.take("not json");
         let mut done = RunEvents::default();
         done.take(r#"{"type":"result","result":"Done.","structured_output":{"outcome":"changed","summary":"s","suites":["tst_a"]}}"#);

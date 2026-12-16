@@ -10,6 +10,7 @@
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::io;
+use std::ops::ControlFlow;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -1013,8 +1014,11 @@ fn collect(rx: &Output, deadline: std::time::Instant) -> Vec<u8> {
 /// How a [`run_hidden_streaming`] child ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Streamed {
-    /// The exit code; `None` when the child was killed because it ran past its time.
+    /// The exit code; `None` when the child was killed because it ran past its time, or because
+    /// the callback stopped it.
     pub code: Option<i32>,
+    /// Whether the callback stopped the run ([`ControlFlow::Break`]).
+    pub stopped: bool,
     /// Standard error, decoded as UTF-8 with invalid sequences replaced.
     pub stderr: String,
 }
@@ -1034,6 +1038,9 @@ const STREAM_POLL: Duration = Duration::from_millis(100);
 /// process tree, and its `code` is `None`. Once the child has exited, whatever it started and
 /// left running is killed as well, so nothing it started outlives the call.
 ///
+/// When `on_line` returns [`ControlFlow::Break`], the child is killed at once with its whole
+/// process tree, `stopped` is set and no further line is delivered.
+///
 /// The output that arrives after the child is gone is still delivered, for up to 2 s.
 #[allow(clippy::too_many_arguments)]
 pub fn run_hidden_streaming(
@@ -1044,7 +1051,7 @@ pub fn run_hidden_streaming(
     remove: &[&str],
     input: &[u8],
     within: Duration,
-    on_line: &mut dyn FnMut(&str),
+    on_line: &mut dyn FnMut(&str) -> ControlFlow<()>,
 ) -> io::Result<Streamed> {
     use std::os::windows::process::CommandExt as _;
     let deadline = std::time::Instant::now() + within;
@@ -1091,13 +1098,19 @@ pub fn run_hidden_streaming(
     let stderr = reader(child.stderr.take());
 
     let mut exited = None;
+    let mut stopped = false;
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             break;
         }
         match lines.recv_timeout(left.min(STREAM_POLL)) {
-            Ok(line) => on_line(&line),
+            Ok(line) => {
+                if on_line(&line).is_break() {
+                    stopped = true;
+                    break;
+                }
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(status) = child.try_wait()? {
@@ -1109,6 +1122,12 @@ pub fn run_hidden_streaming(
     }
     let code = match exited {
         Some(status) => status.code(),
+        None if stopped => {
+            // Stopped by the callback: the whole tree goes now.
+            let _ = job.terminate();
+            child.wait()?;
+            None
+        }
         None => {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             let millis = u32::try_from(left.as_millis()).unwrap_or(u32::MAX - 1);
@@ -1127,15 +1146,16 @@ pub fn run_hidden_streaming(
     // Whatever the child started and left running holds the pipes open: it goes too.
     let _ = job.terminate();
     let grace = std::time::Instant::now() + READER_GRACE;
-    loop {
+    while !stopped {
         let left = grace.saturating_duration_since(std::time::Instant::now());
         match lines.recv_timeout(left) {
-            Ok(line) => on_line(&line),
+            Ok(line) => stopped = on_line(&line).is_break(),
             Err(_) => break,
         }
     }
     Ok(Streamed {
         code,
+        stopped,
         stderr: String::from_utf8_lossy(&collect(&stderr, grace)).into_owned(),
     })
 }

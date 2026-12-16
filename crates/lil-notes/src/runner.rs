@@ -26,6 +26,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -389,6 +390,16 @@ impl Runner {
         report["retry_after_unix"].as_u64()
     }
 
+    /// When a run stopped at the plan limit or at extra usage may run again: the reset time the
+    /// CLI gave, when it's ahead, else [`Options::quota_retry`] from now.
+    fn retry_at(&self, events: &RunEvents) -> u64 {
+        let now = unix(self.options.clock.utc_now());
+        events
+            .resets_at
+            .filter(|&at| at > now)
+            .unwrap_or(now + self.options.quota_retry.as_secs())
+    }
+
     fn utc(&self) -> String {
         rfc3339(unix(self.options.clock.utc_now()))
     }
@@ -424,6 +435,19 @@ impl Runner {
                 ),
             ));
         }
+        if let Some(event) = &events.overage {
+            let at = self.retry_at(&events);
+            report.retry_after_unix = Some(at);
+            report.retry_after_utc = Some(rfc3339(at));
+            return Ok((
+                State::WaitingQuota,
+                Some(format!(
+                    "the run started using extra usage, which the runner never spends, so it was \
+                     stopped; it runs again after {}. The event: {event}",
+                    rfc3339(at)
+                )),
+            ));
+        }
         if report.claude_exit.is_none() {
             let minutes = self.options.run_limit.as_secs().div_ceil(60);
             // A run that would exceed a limit, its time included, escalates (Appendix K).
@@ -436,11 +460,7 @@ impl Runner {
             ));
         }
         if events.plan_limit() {
-            let now = unix(self.options.clock.utc_now());
-            let at = events
-                .resets_at
-                .filter(|&at| at > now)
-                .unwrap_or(now + self.options.quota_retry.as_secs());
+            let at = self.retry_at(&events);
             report.retry_after_unix = Some(at);
             report.retry_after_utc = Some(rfc3339(at));
             return Ok((
@@ -802,7 +822,7 @@ impl Runner {
         let mut events = RunEvents::default();
         let mut on_line = |line: &str| {
             if line.trim().is_empty() {
-                return;
+                return ControlFlow::Continue(());
             }
             events.take(line);
             let mut bytes = if serde_json::from_str::<Value>(line).is_ok() {
@@ -817,6 +837,12 @@ impl Runner {
             // the run.
             if file.write_all(&bytes).is_ok() {
                 let _ = lil_platform::fs::flush(&file);
+            }
+            // Extra usage in use: the run stops now, before it spends any more.
+            if events.overage.is_some() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
             }
         };
         let args: Vec<&OsStr> = CLAUDE_ARGS_V1.iter().map(OsStr::new).collect();
@@ -833,6 +859,7 @@ impl Runner {
         .map_err(|e| NoteError::Run(format!("claude didn't start: {e}")))?;
         report.claude_exit = streamed.code;
         report.model_report = events.report.clone();
+        report.overage_event = events.overage.clone();
         Ok(events)
     }
 
@@ -867,10 +894,13 @@ struct RunReport {
     detail: Option<String>,
     started_utc: String,
     ended_utc: String,
-    /// `claude`'s exit code; `null` when it was stopped at the time limit or never ran.
+    /// `claude`'s exit code; `null` when it was stopped (at the time limit, or at extra usage) or
+    /// never ran.
     claude_exit: Option<i32>,
     /// The model's report as it gave it.
     model_report: Option<Value>,
+    /// The `rate_limit_event` that showed extra usage in use, which stopped the run.
+    overage_event: Option<Value>,
     /// The QML suites that cover the change, from the model's report.
     suites: Vec<String>,
     diff: Option<DiffReport>,
@@ -893,6 +923,7 @@ impl RunReport {
             ended_utc: utc,
             claude_exit: None,
             model_report: None,
+            overage_event: None,
             suites: Vec::new(),
             diff: None,
             checks: Vec::new(),

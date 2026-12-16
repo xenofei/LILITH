@@ -6,6 +6,7 @@
 //! other program is needed.
 
 use std::ffi::OsStr;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -63,7 +64,7 @@ fn run(
     mode: &str,
     gate: Option<&Path>,
     within: Duration,
-    mut on_line: impl FnMut(&str),
+    mut on_line: impl FnMut(&str) -> ControlFlow<()>,
 ) -> lil_platform::process::Streamed {
     let exe = std::env::current_exe().unwrap();
     let args: Vec<&OsStr> = ["streaming_child", "--exact", "--nocapture"]
@@ -98,6 +99,7 @@ fn run_hidden_streaming_streams_lines_and_kills_the_tree() {
             std::fs::write(&gate, b"").unwrap();
         }
         lines.push(line.to_string());
+        ControlFlow::Continue(())
     });
     let ours: Vec<&str> = lines
         .iter()
@@ -109,6 +111,7 @@ fn run_hidden_streaming_streams_lines_and_kills_the_tree() {
         "{lines:?} {out:?}"
     );
     assert_eq!(out.code, Some(7), "{out:?}");
+    assert!(!out.stopped);
 
     // A run past its time is killed, and so is every process it started.
     let started = Instant::now();
@@ -117,11 +120,37 @@ fn run_hidden_streaming_streams_lines_and_kills_the_tree() {
         if let Some(at) = line.find("@@grandchild:") {
             grandchild = Some(line[at + 13..].trim().parse::<u32>().unwrap());
         }
+        ControlFlow::Continue(())
     });
     let took = started.elapsed();
     assert_eq!(out.code, None, "{out:?}");
+    assert!(!out.stopped);
     assert!(took < Duration::from_secs(8), "{took:?}");
-    let pid = grandchild.expect("the child named its grandchild");
+    gone(grandchild.expect("the child named its grandchild"));
+}
+
+#[test] // spec: QA-095
+fn run_hidden_streaming_stops_when_the_callback_says_so() {
+    // The callback stops the run at a line: the child and everything it started are killed at
+    // once, long before the run's time is up.
+    let started = Instant::now();
+    let mut grandchild = None;
+    let out = run("tree", None, Duration::from_secs(60), |line| {
+        if let Some(at) = line.find("@@grandchild:") {
+            grandchild = Some(line[at + 13..].trim().parse::<u32>().unwrap());
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    });
+    let took = started.elapsed();
+    assert!(out.stopped, "{out:?}");
+    assert_eq!(out.code, None, "{out:?}");
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    gone(grandchild.expect("the child named its grandchild"));
+}
+
+/// Waits up to 2 s for process `pid` to be gone.
+fn gone(pid: u32) {
     let gone = Instant::now();
     loop {
         match lil_platform::process::open(pid) {

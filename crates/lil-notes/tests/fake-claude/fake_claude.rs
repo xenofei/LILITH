@@ -27,7 +27,10 @@
 //!   - `nodiff`: 500 lines added to `A.qml`, with a `.gitattributes` (`*.qml -diff`) beside it
 //!     that a `.gitignore` hides, so git counts no lines;
 //!   - `attributes`: one line added to `A.qml`, and a `.gitattributes` with `*.qml -diff` at the
-//!     root.
+//!     root;
+//!   - `overage`: a `rate_limit_event` that says extra usage is in use (`isUsingOverage`), then
+//!     a minute's sleep;
+//!   - `overage_status`: the same with `overageStatus` `allowed` instead.
 //!
 //! Run as `git.exe` (a copy with that name), it is a recording git shim instead: it appends its
 //! arguments, as one JSON array per line, to `FAKE_GIT_LOG`, then runs `FAKE_GIT_REAL` with them.
@@ -158,6 +161,17 @@ fn main() {
         }
         "limit_text" => limit_result(),
         "hang" => std::thread::sleep(Duration::from_secs(60)),
+        "overage" => {
+            event(&json!({"type": "rate_limit_event",
+                          "rate_limit_info": {"status": "allowed", "isUsingOverage": true}}));
+            std::thread::sleep(Duration::from_secs(60));
+        }
+        "overage_status" => {
+            event(&json!({"type": "rate_limit_event",
+                          "rate_limit_info": {"status": "allowed_warning",
+                                              "overageStatus": "allowed"}}));
+            std::thread::sleep(Duration::from_secs(60));
+        }
         other => {
             eprintln!("fake-claude: unknown mode {other}");
             std::process::exit(2);
