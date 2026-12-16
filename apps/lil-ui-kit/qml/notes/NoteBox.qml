@@ -183,9 +183,10 @@ Rectangle {
             load()
     }
 
+    // A reply as typed (its spaces and line breaks kept); a blank one isn't sent.
     function reply() {
-        const text = replyField.text.trim()
-        if (text === "")
+        const text = replyField.text
+        if (text.trim() === "")
             return
         if (result(notes.reply(noteId, text))) {
             replyField.text = ""

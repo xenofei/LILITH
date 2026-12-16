@@ -170,9 +170,10 @@ Rectangle {
     function makeBig() { done(notes.makeBig(selectedId)) }
     function resendMasked() { done(notes.resendMasked(selectedId)) }
 
+    // A reply as typed (its spaces and line breaks kept); a blank one isn't sent.
     function reply() {
-        const text = replyField.text.trim()
-        if (text !== "" && done(notes.reply(selectedId, text)))
+        const text = replyField.text
+        if (text.trim() !== "" && done(notes.reply(selectedId, text)))
             replyField.text = ""
     }
 

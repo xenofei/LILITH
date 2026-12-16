@@ -210,6 +210,22 @@ TestCase {
         verify(s.box.sizeChip.visible)
     }
 
+    // A reply is sent as typed: its spaces and line breaks are kept.
+    function test_a_reply_is_sent_as_typed() { // spec: QA-096
+        const t = make()
+        const id = openOn(t)
+        t.box.textField.text = "Make it say Keep"
+        mouseClick(t.box.sendButton)
+        waitForRendering(t.host.contentItem)
+        t.box.replyField.text = "  - one\n  - two\n"
+        t.box.reply()
+        const replies = TestFiles.read(t.dir + "/" + id + "/replies.jsonl")
+        verify(replies.indexOf(JSON.stringify("  - one\n  - two\n")) >= 0, replies)
+        t.box.replyField.text = "   "
+        t.box.reply()
+        compare(TestFiles.read(t.dir + "/" + id + "/replies.jsonl"), replies, "a blank reply isn't sent")
+    }
+
     function inside(t) {
         const b = t.box
         return b.x >= 0 && b.y >= 0 && b.x + b.width <= t.host.width && b.y + b.height <= t.host.height

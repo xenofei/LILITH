@@ -195,6 +195,11 @@ TestCase {
                          host.panel.tryButton])
             verify(!b.visible, b.text + " is gone once approved")
         verify(host.panel.replyButton.visible, "a reply is still kept beside it")
+        // A reply as typed, its spaces and line breaks kept.
+        host.panel.replyField.text = "  - one\n  - two\n"
+        host.panel.reply()
+        const replies = TestFiles.read(t.dir + "/" + id + "/replies.jsonl")
+        verify(replies !== null && replies.indexOf(JSON.stringify("  - one\n  - two\n")) >= 0, replies)
 
         // Reject and Make it big on another proposed note; a big note shows the orchestrator's
         // state and link.
