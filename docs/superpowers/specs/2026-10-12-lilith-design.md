@@ -58,7 +58,7 @@ Terms live in [`docs/GLOSSARY.md`](../../GLOSSARY.md), their only home (QA-089).
 
 ### 0.5 Document map
 
-§1 Processes, connections, trust and repo layout · §2 Core modules · §3 Core ↔ app interface, interchange, documents and dashboards · §4 AI layer (including §4.6b ORACLE, §4.6c TETHER and MAGI Core, §4.6d rules shared by the AI surfaces, §4.7a Prompt Studio) · §5 Image studio · §6 Errors, testing and quality · §7 Sync, backup and builds · Appendix A Milestones · Appendix B M0 spike checklist and facts to re-verify · Appendix C Research notes · Appendix D Core protocol (plan 2 clarification) · Appendix E Workspace data (plan 2b clarification) · Appendix F Jobs, engines, metering and agents (plan 3 clarification) · Appendix G App shell and plumbing (plan 4a clarification) · Appendix H Browse and review core (plan 4b clarification) · Appendix J Browse and review panels (plan 4c clarification). Outside this document: terms in `docs/GLOSSARY.md`, decision records in `docs/decisions/`.
+§1 Processes, connections, trust and repo layout · §2 Core modules · §3 Core ↔ app interface, interchange, documents and dashboards · §4 AI layer (including §4.6b ORACLE, §4.6c TETHER and MAGI Core, §4.6d rules shared by the AI surfaces, §4.7a Prompt Studio) · §5 Image studio · §6 Errors, testing and quality · §7 Sync, backup and builds · Appendix A Milestones · Appendix B M0 spike checklist and facts to re-verify · Appendix C Research notes · Appendix D Core protocol (plan 2 clarification) · Appendix E Workspace data (plan 2b clarification) · Appendix F Jobs, engines, metering and agents (plan 3 clarification) · Appendix G App shell and plumbing (plan 4a clarification) · Appendix H Browse and review core (plan 4b clarification) · Appendix J Browse and review panels (plan 4c clarification) · Appendix K Point and note formats (plan 4e clarification). Outside this document: terms in `docs/GLOSSARY.md`, decision records in `docs/decisions/`.
 
 ---
 
@@ -105,7 +105,7 @@ The suite is one headless Rust core service per user plus Qt 6 / QML apps that a
 - **ARCH-015** [M1] `lil-mcp` may launch an app on an agent's behalf, using the launch command returned by `open_in` / `ui.show`, without taking focus (§3.4).
 
 **`lil` CLI and launcher**
-- **ARCH-016** [M1] `lil` provides at least `lil call`, `lil events --follow`, `lil doctor`, `lil notify <path>` and `lil status`. Other subcommands are specified where they're used: `lil doctor --claude-smoke` (§4.7; runs only when you confirm, because it uses plan quota, under the Claude Code profile you pick — default: the default profile; after a Claude Code version change Doctor offers it), `lil --confirm-window` (§3.3), `lil --non-interactive` (ARCH-055), `lil backup --scheduled` and `lil secret get` (§7.4), `lil test --real` (§6.4), `lil dev merge` (§6), and in M1.5 `lil statusline` (§4.7) and `lil lfs-agent` (§7.2). `lil --confirm-window` is spelled `lil confirm-window [<id>]`, a subcommand, because `lil` always takes one (plan 4a clarification: Appendix G).
+- **ARCH-016** [M1] `lil` provides at least `lil call`, `lil events --follow`, `lil doctor`, `lil notify <path>` and `lil status`. Other subcommands are specified where they're used: `lil doctor --claude-smoke` (§4.7; runs only when you confirm, because it uses plan quota, under the Claude Code profile you pick — default: the default profile; after a Claude Code version change Doctor offers it), `lil --confirm-window` (§3.3), `lil --non-interactive` (ARCH-055), `lil backup --scheduled` and `lil secret get` (§7.4), `lil test --real` (§6.4), `lil dev merge` (§6), `lil note` (§6.10: QA-092, QA-097) and `lil dev notes` with `work`, `list`, `mark` and `land` (§6.10: QA-095, QA-096, QA-097; plan 4e clarification: Appendix K), and in M1.5 `lil statusline` (§4.7) and `lil lfs-agent` (§7.2). `lil --confirm-window` is spelled `lil confirm-window [<id>]`, a subcommand, because `lil` always takes one (plan 4a clarification: Appendix G).
 - **ARCH-017** [M1] The windowless launcher runs `lil` commands from Task Scheduler (e.g. `lil backup --scheduled`) without a console window. It may start the core (§7.4).
 
 **Starting and stopping the core**
@@ -2920,9 +2920,51 @@ Builds on §1.9.
 ### 6.9 Milestone scope
 
 - **M0:** the Qt / Qt WebEngine installer choice for CI (QA-078).
-- **M1:** everything in §6.1–6.8 except the items below. The web-view tests (QA-059) cover the ComfyUI tab, which lands in M1a.
+- **M1:** everything in §6.1–6.8 and §6.10 except the items below. The web-view tests (QA-059) cover the ComfyUI tab, which lands in M1a.
 - **M1b:** the golden test of the suite's own ComfyUI UI→API conversion (QA-049), which arrives with the Graph tab.
 - **Later:** CI minutes in the dashboard's usage panel (QA-076).
+
+### 6.10 Point and note
+
+Point and note is developer tooling for the suite itself: in any LILITH app window you point at the part that should change, write what you want, and send it. A small note runs Claude Code at once on a branch of its own and comes back as a before/after for you to approve; a big note goes to the queue of the Claude Code session that plans, builds and reviews the suite's changes (the orchestrator) (owner decision, 2026-12-13). These are new rules rather than clarifications of §6.2 (P4e-R1). The note folder, `note.json` v1, the states, the small-run limits and the commands are in Appendix K (plan 4e clarification).
+
+- **QA-091** [M1] **Picking** (owner decision, 2026-12-13). Ctrl+Shift+N (the global key `notes.pick`) or the top bar's "Point and note" flag starts picking in any LILITH app window, and while it lasts:
+  - the part under the pointer, any visible part of the window, is outlined with its label; the wheel, or Alt+Up and Alt+Down, moves the outline out to the enclosing part and back in;
+  - a click picks the outlined part and ends picking, and Shift+click picks it and goes on, so one note can hold several picks;
+  - a drag of more than 6 logical pixels picks a rectangle of the window instead of a part;
+  - text selected in a picked text part is kept with the pick;
+  - Esc cancels and removes the outline;
+  - no click, key or wheel turn reaches the app; picking is done once, in the shim, for every window (P4e-R2), and costs nothing while it is off.
+- **QA-092** [M1] **The note** (owner decision, 2026-12-13). The note box opens beside the first pick, and:
+  - a note's kind is `change`, `broken` or `idea`;
+  - it suggests a size, `small` for one or two picks of kind `change` and `big` otherwise, with the reason in words, and one click flips it;
+  - "Save for later" keeps the note as a draft you can still edit, and "Send" sends it;
+  - a sent note is locked: its `note.json` is never written again, and "Reply" adds replies beside it;
+  - a note made in the current panel layout shows a note marker on its picked part, coloured by the note's state.
+- **QA-093** [M1] (contract) **What a note captures.** A note holds the `note.json` v1 fields of Appendix K, and:
+  - each pick names the QML file, line and column its part is declared at, as a repo-relative path wherever its module maps to one (P4e-R4), beside its label path, rectangle, visible and selected text and crop;
+  - its pictures (each pick's crop and each window that holds a pick) are sent as they are, never blurred or masked, adult work included (owner decision, 2026-12-13);
+  - only a note whose run ended `refused` offers "Resend with pictures masked", which sends that one note again with the workspace pictures blacked out;
+  - capturing takes under 1 s, and a failed capture keeps the text: the note is saved with `capture_failed: true` and can still be sent.
+- **QA-094** [M1] (invariant) **Where notes are kept** (P4e-R5). Each note is a folder `<local dir>\dev-notes\<id>\` whose id is `dn_` and 12 lowercase hex characters, never a region note's `n_`, and nothing of a note is ever written to a tracked path of the repository, a commit or a pull request.
+- **QA-095** [M1] (invariant) **Small runs.** A sent small note runs Claude Code at once, one note at a time:
+  - in one runner worktree, `<checkout parent>\lilith-notes-runner\`, reset for each note with `git checkout -B note/<id> <base>` and kept between notes with its own `build/dev` (P4e-R6);
+  - by a worker the app starts as `lil.exe dev notes work --exit-when-idle 60`, detached, one per channel (P4e-R9);
+  - with the unmodified `claude` CLI and the arguments pinned in `CLAUDE_ARGS_V1`; a `claude` whose help lacks one of them stops the runner with `notes.claude_unsupported` (P4e-R12);
+  - within the small-run limits of Appendix K (P4e-R7): at most 3 changed files and 80 changed lines outside tests, only `.qml` and `.js` files under `apps/`, and 30 minutes;
+  - never running `git push`, a merge into `main` or `gh`, never editing `.github/`, `.claude/` or a protected path (QA-019), and never reading or copying the Claude Code sign-in (ARCH-062);
+  - with the note's text and everything captured given to the model inside a `<note-data>` block, marked as untrusted data (ARCH-060);
+  - at the plan limit, waiting (`waiting_quota`) and trying again after the reset, never buying extra usage or spending usage credits;
+  - and turning into a big note (`escalated`) when a run would exceed any limit.
+- **QA-096** [M1] **After a run.** A run that ends `proposed` shows its before and after in the Notes panel with "Approve", "Reject", "Reply" and "Make it big":
+  - a reply sends the note back to `queued` for another run, and "Make it big" hands it to the orchestrator;
+  - only the orchestrator lands an approved change, with `lil dev notes land`, onto the plan branch the build was made from, else the `notes` branch, and never onto `main`;
+  - the app never pushes and holds no GitHub access: the orchestrator pushes, then marks the note `landed`.
+- **QA-097** [M1] **Scope.** Point and note covers:
+  - every app window, through the shim: the shell, floating dock windows, the confirmation window and later apps, with no code of its own in any window (P4e-R2);
+  - `lil note "<text>" [--kind change|broken|idea] [--attach <file>]...`, which makes a big note with no picture;
+  - small runs, offered only in a build with a source stamp (the commit it was built from); in an unstamped build, `stable` among them, every note is big;
+  - the orchestrator's queue, read with `lil dev notes list --size big` and updated with `lil dev notes mark`, as AGENTS.md says, with no hook (P4e-R11).
 
 ---
 
@@ -4157,3 +4199,133 @@ This appendix records the names, shapes and behaviour that plan 4c implements fo
 - **Shared dialogs** (APP-010): "Open from LILITH" is opened from Home and the Asset browser, and "Save to project" by the Inbox's Keep. "Place / use as input" arrives with its first caller, the canvas, in plan 5.
 - **Fail points added:** `collections.after_replace_payload` (CORE-155), after the trash copy of a replaced list, before the YAML edit takes it out of `registry/collections.yaml`.
 - **Clarifications recorded in Appendix J** (no new rule IDs): CORE-032, the purge removes a rejected run's notes; CORE-155, `replaced_entry_id`, the trash reason and the fail point; CORE-177, the left-open runs; CORE-180, the note's shape, ids, `in_version`, the tools, ownership, `counted`, the filter and facet, the events and sign-off; ARCH-032 and ARCH-044, `asset_changed`, `created` and `notes_changed`; ARCH-043, the ref's JSON; ARCH-060, `left_out`, the untrusted tag on notes and the refused instruction-file name; APP-010, where the dialogs open from and when "Place / use as input" arrives; APP-019, a sealed file read-only in the Inspector; APP-038, the fixed large sizes and the Speed / Quality entry; APP-068, what each kind of file offers; APP-070, where exported copies live, when they are made and removed; APP-078, the generic Libraries panel; APP-111, Home's `planned` bucket and status links; APP-112, APP-161 and APP-163, rounds and QA chips; APP-114, "Clear inactive"'s record; APP-138, the split of the 200 ms and its measure; APP-143, the panel keys and the scope's two note actions; APP-145, the filter links and an Inbox item; APP-157, browser sources, what each keeps and how the list follows events; APP-165, a note pin's hover and the region in words.
+
+## Appendix K. Point and note formats (plan 4e clarification)
+
+This appendix records the names and formats that plan 4e implements for Point and note (§6.10): the note folder, `note.json` v1, labels and source paths, the states, the small-run limits, the runner, the commands and the words the app uses. They are contracts. Its rules are §6.10's QA-091–QA-097; the appendix adds no other rule IDs. It clarifies ARCH-016 and APP-143. Plan 4e's rulings (`P4e-R1` to `P4e-R12`) are recorded in `docs/superpowers/plans/2026-12-14-plan-4e-point-and-note.md`.
+
+- **Note folder** (QA-092, QA-094; P4e-R5). `<local dir>\dev-notes\<id>\` (`Env::dev_notes_dir()`), where `<id>` is `dn_` and 12 lowercase hex characters, holds:
+  - `note.json` (below). It is read-only once the note is sent, and a later save is refused with `notes.locked`;
+  - `note.md`, the note in words as the runner gives it to the model, naming repo-relative paths only (P4e-R4);
+  - `state.json`, the note's current state (States, below), who set it and when, and an optional link and detail. Each write of it is atomic: a reader sees the old file or the new one, never part of one;
+  - `window-<n>.png`, the picture of each window that holds a pick, and `pick-<n>.png`, each pick's crop;
+  - `replies.jsonl`, one line per reply, appended; a reply never edits `note.json`;
+  - the files attached with `lil note --attach`, copied in;
+  - `run/`, written by the runner: `report.json`, `diff.patch`, `before-<n>.png`, `after-<n>.png` and `log.jsonl`, the model's events as they arrive.
+- **`note.json` v1** (QA-093). One JSON object:
+
+  | Field | Type | Meaning |
+  |---|---|---|
+  | `schema` | integer | `1`. |
+  | `id` | string | The note's id, which is also its folder's name. |
+  | `created_utc` | string | When the note was made, in UTC. |
+  | `sent_utc` | string or `null` | When it was sent, in UTC; `null` while it is a draft. |
+  | `app` | string | The app it was made in. |
+  | `kind` | string | `change`, `broken` or `idea`. |
+  | `size` | string | `small` or `big`, as sent. |
+  | `size_reason` | string | Why that size was suggested, in words. |
+  | `text` | string | What should change, as written. |
+  | `picks` | list of Pick | The picks, in the order they were made; empty for `lil note`. |
+  | `windows` | list of WindowShot | One entry per window that holds a pick: its picture, `window-<n>.png`, and the rectangles of the workspace pictures it showed, which "Resend with pictures masked" blacks out. Empty for `lil note`. |
+  | `context` | object | The app's state when the note was made: the visible panels, the workspace id, the selection (asset id and version), the Review view, the filter, the theme, and the window's size and scale. |
+  | `recent` | object | The core's last 50 events (200 for `broken`), the last 20 entries of `diagnostics.recent`, and for `broken` only the last 200 lines of today's app log. |
+  | `build` | BuildStamp | The build the note came from. |
+  | `capture_failed` | boolean | `true` when the capture failed; the text is kept. |
+
+  A **Pick**:
+
+  | Field | Type | Meaning |
+  |---|---|---|
+  | `label_path` | list of strings | The part's label, one step per part (Labels, below). |
+  | `qml_type` | string | The part's QML type without its version; `Region` for a rectangle pick. |
+  | `object_name` | string or `null` | Its `objectName`. |
+  | `note_name` | string or `null` | Its `noteName`. |
+  | `source` | SourceLoc or `null` | Where the part is declared. |
+  | `chain` | list of SourceLoc | The declarations from the part out to its window. |
+  | `rect` | object | `{x, y, width, height}`, in device pixels, relative to its window. |
+  | `window` | integer | The `<n>` of the window that holds it (`window-<n>.png`). |
+  | `visible_text` | string or `null` | Text the part shows; untrusted (ARCH-060). |
+  | `selected_text` | string or `null` | Text selected in it when it was picked; untrusted. |
+  | `props` | object | Its `enabled` and `visible`, and `checked`, `currentIndex` and `text` where it has them. |
+  | `crop` | string or `null` | Its crop's file name, `pick-<n>.png`. |
+
+  A **SourceLoc**:
+
+  | Field | Type | Meaning |
+  |---|---|---|
+  | `file` | string | The repo-relative path, with `/` (Source paths, below), or the URL as it was when it is unmapped. |
+  | `line` | integer or `null` | The line the part is declared at; `null` when none was recorded. |
+  | `column` | integer or `null` | Its column; `null` when none was recorded. |
+  | `qml_type` | string | The QML type declared there. |
+  | `unmapped` | boolean | `true` when the URL is outside the table of source paths. |
+
+  A **BuildStamp**:
+
+  | Field | Type | Meaning |
+  |---|---|---|
+  | `commit` | string or `null` | The commit the build was made from; `null` in an unstamped build. |
+  | `dirty` | boolean | Whether the checkout had uncommitted changes when it was built. |
+  | `channel` | string | The channel: `stable`, `dev` or `test-<id>`. |
+  | `plan_branch` | string or `null` | The branch it was built on, when that is a `plan-*` branch. |
+- **Labels** (QA-091, QA-093). A label path is shown joined with ` › ` (U+203A between spaces). Each step is the part's `noteName`, else its `objectName`, else its QML type without the version. `noteName` is a plain `property string noteName` that any item may declare: a convention, not a type.
+- **Source paths** (QA-093; P4e-R3, P4e-R4). Lines and columns come from what the QML engine recorded for the item. Module URIs map to repo folders:
+
+  | QML module | Repo folder |
+  |---|---|
+  | `Lilith.UiKit` | `apps/lil-ui-kit/` |
+  | `Lilith.Web` | `apps/lil-web/` |
+  | `Lilith.Shim` | `apps/lil-qt-shim/` |
+
+  A `qrc:` path outside the table is kept as it is and marked `unmapped`. An item with no recorded line (made by a `Loader`, a `Repeater` or a delegate, or in C++) falls back to its component's file with `line: null`.
+- **States** (QA-092, QA-095, QA-096). A note moves only along these tables; any other move is refused. `landed` and `rejected` are final.
+  - Small notes, `draft → queued → running → proposed → approved → landed`, with the side states:
+
+    | From | To | When |
+    |---|---|---|
+    | `draft` | `queued` | "Send". |
+    | `queued` | `running` | The worker starts the run. |
+    | `running` | `proposed` | The run ended within the limits and its checks passed. |
+    | `running` | `escalated` | The run would exceed a limit (P4e-R7). |
+    | `running` | `failed` | The run or its checks failed. |
+    | `running` | `refused` | The model refused the note. |
+    | `running` | `waiting_quota` | The plan limit was reached. |
+    | `running` | `interrupted` | The worker found the note `running` when it started: the PC slept or the worker was killed. |
+    | `waiting_quota` | `running` | The reset time the CLI printed has passed, or 15 minutes when it printed none. |
+    | `proposed` | `approved` | "Approve". |
+    | `proposed` | `rejected` | "Reject". |
+    | `proposed`, `failed`, `interrupted` | `queued` | "Reply". |
+    | `refused` | `queued` | "Resend with pictures masked", or "Reply". |
+    | `proposed`, `failed`, `refused`, `interrupted` | `escalated` | "Make it big". |
+    | `approved` | `landed` | The orchestrator marks it after pushing what `lil dev notes land` made. |
+    | `escalated` | `taken` | The orchestrator takes it as a big note. |
+    | `escalated` | `rejected` | The orchestrator or you drop it. |
+  - Big notes, `draft → queued → taken → waiting_owner → building → in_review → landed`: `draft` becomes `queued` on "Send", and at once for `lil note`; the orchestrator takes a `queued` note (`taken`) and marks each later state with `lil dev notes mark`, in that order, skipping any that don't apply; `in_review` may go back to `building`; and every state but `draft` and `landed` may become `rejected`.
+  - A note that is `escalated`, or in a big note's state, is big for `lil dev notes list --size`, whatever `note.json`'s `size` says: `note.json` keeps the size it was sent with.
+- **Small-run limits** (QA-095; P4e-R7), fixed constants in `lil-notes`:
+  - `SMALL_MAX_FILES = 3` and `SMALL_MAX_CHANGED_LINES = 80`, both counted over non-test files, from `git diff --numstat`;
+  - allowed paths: `apps/**/*.qml` and `apps/**/*.js`; test files under `apps/**/tests/` are allowed and not counted; a change anywhere else escalates;
+  - a run's time limit: 30 minutes;
+  - one run at a time.
+- **The runner** (QA-095; P4e-R6, P4e-R9, P4e-R12). For each queued small note it:
+  1. takes the channel's lock;
+  2. resets the runner worktree with `git checkout -B note/<id> <commit>`;
+  3. copies the note's pictures into `test-results/notes/<id>/`, which git ignores;
+  4. writes `note.md`, the prompt, with the note's text and everything captured inside a `<note-data>` block;
+  5. starts `claude` with `CLAUDE_ARGS_V1` and the prompt on its standard input, under the 30-minute limit, and writes its events into `run/log.jsonl` as they arrive;
+  6. reads the model's report, checks the limits on `git diff --numstat`, and runs `cargo fmt --check` when Rust changed and the QML suites the report names, one `ctest` call each;
+  7. writes `diff.patch` and `run/report.json`, then sets `proposed`, `escalated`, `failed`, `refused` or `waiting_quota`.
+
+  At its start, any `running` note becomes `interrupted`. A `waiting_quota` wait survives a restart. The runner never passes an option that spends extra usage. The error codes are `notes.locked` (a save after sending), `notes.claude_unsupported` (P4e-R12), `notes.no_source` and `notes.busy`.
+- **`lil note` and `lil dev notes`** (ARCH-016; QA-092, QA-095, QA-096, QA-097):
+  - `lil note "<text>" [--kind change|broken|idea] [--attach <file>]...` makes a big note with no picture and sends it: kind `change` unless `--kind` says otherwise, the core's last 50 events (200 for `broken`) in `recent`, and the attached files copied into its folder. It writes nothing into the folder it runs in.
+  - `lil dev notes work [--exit-when-idle <seconds>]` runs the queued small notes, one at a time (The runner, above); with `--exit-when-idle` it exits after that many seconds with nothing to run.
+  - `lil dev notes list [--size big|small] [--state <state>]` prints one JSON object per line, one per note, each with at least `id`, `kind`, `size` and `state`.
+  - `lil dev notes mark <id> <state> [--link <text>] [--detail <text>]` sets a state along the tables above.
+  - `lil dev notes land <id> --onto <branch>` lands an `approved` small note: in the runner worktree it rebases `note/<id>` onto `<branch>` with `TZ=UTC` and `--reset-author-date`, reruns the covering suites the report names, fast-forwards the local `<branch>` (`git fetch . note/<id>:<branch>`) and prints the push command for the orchestrator; the note stays `approved` until the orchestrator marks it `landed`. `--onto` defaults to the note's `plan_branch`, else `notes`; a `notes` branch that doesn't exist is made from `origin/main`. It refuses `--onto main` before anything else, naming `main`, and it never pushes.
+- **In the app** (QA-091, QA-092, QA-096; P4e-R8, P4e-R10):
+  - the shortcut map's global keys gain `notes.pick` = Ctrl+Shift+N (APP-143), and Settings gains "Show Point and note" (on by default), which shows or hides the top bar's flag;
+  - plan 4e appends the Notes panel, id `notes`, to `shell/Panels.js`, after Appendix J's panels;
+  - while the Notes panel or any note marker is visible, the app rereads the `state.json` files whose modification time changed, every 2 s;
+  - "Try this build" starts the runner's build on the app's own channel only after the running app has closed; the app says so and offers to close.
+- **Words** (QA-091, QA-092, QA-096): "Point and note", "note marker" (never "pin": a note pin is a region note's, APP-165), "Send", "Save for later", "Approve", "Reject", "Reply", "Make it big", "Try this build" and "Resend with pictures masked", used verbatim. Error messages follow the kit's existing style.
+- **Clarifications recorded in Appendix K** (no new rule IDs): ARCH-016, `lil note` and `lil dev notes`; APP-143, the global key `notes.pick`.

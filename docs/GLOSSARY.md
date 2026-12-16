@@ -26,6 +26,8 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Notification category | One of the toast kinds, each with its own toggle. | notification type | APP-146 |
 | Activation scheme | The URL scheme a channel's toasts and links use: `lil`, `lil-dev` or `lil-test-<id>`. | protocol (the pipe protocol is another thing) | APP-020, Appendix G |
 | Deploy folder | The trimmed `windeployqt` folder that runs with Qt and MSVC off PATH. | install folder (Velopack's) | ARCH-114, OPS-094 |
+| Point and note | Pointing at any part of a running LILITH app window, writing what should change and sending it to Claude Code: a small note runs at once on a branch of its own, a big note goes to the orchestrator's queue. | feedback, bug report, region note (notes on pictures) | QA-091–QA-097, Appendix K |
+| Note marker | The mark a Point and note note shows on the part it was made on, coloured by the note's state. | pin, note pin (a region note's circle on a picture) | QA-092, Appendix K |
 
 ## Workspace, assets and documents
 

@@ -7,7 +7,7 @@
 **Goal:** In every LILITH app window, the owner can point at any part of the running app, write what should change, and send it. Small notes run Claude Code straight away on a branch and come back as a before/after to approve. Big notes go to the orchestrating session's queue.
 
 **Architecture:**
-- **Spec first** (QA-029). Task 1 writes a new §6.7, "Point and note", with rules QA-091 to QA-097, and **Appendix K, "Point and note formats"** (note folder, `note.json` v1, states, the runner's limits). `EXPECTED_RULE_COUNT` goes from 1082 to 1089.
+- **Spec first** (QA-029). Task 1 writes a new §6.10, "Point and note", with rules QA-091 to QA-097, and **Appendix K, "Point and note formats"** (note folder, `note.json` v1, states, the runner's limits). `EXPECTED_RULE_COUNT` goes from 1082 to 1089.
 - **Picking lives in the C++ shim, not in each window.** The `NotePicker` singleton in `Lilith.Shim` installs one application-wide event filter while picking. It works in every `QQuickWindow`: the shell, floating KDDockWidgets windows, the confirmation window and any later app. It swallows input, finds the item under the cursor, draws the outline in an overlay item it adds to that window, and describes items through `NoteSource`, which reads the QML file, line and column the engine recorded.
 - **Everything else is Qt-free Rust in a new crate, `crates/lil-notes`:**
   - the note model and states;
@@ -24,7 +24,7 @@
 
 **Tech Stack:** Rust (2024 edition, the workspace's crates), Qt 6.12 QML, the C++ shim (adds `Qt6::QmlPrivate` for `QQmlData`), cxx-qt, KDDockWidgets, the unmodified `claude` CLI, git worktrees.
 
-**Spec:** `docs/superpowers/specs/2026-10-12-lilith-design.md` (after Task 1: §6.7, QA-091–QA-097, Appendix K). Design: the approved design of 2026-12-13, carried into §6.7 by Task 1.
+**Spec:** `docs/superpowers/specs/2026-10-12-lilith-design.md` (after Task 1: §6.10, QA-091–QA-097, Appendix K). Design: the approved design of 2026-12-13, carried into §6.10 by Task 1.
 
 **Execution method:** subagent-driven, with the integration branch `plan-4e`, one pull request, and the owner merging through merge-flow.
 
@@ -42,7 +42,7 @@
 
 Format: what, why, cost if wrong.
 
-- **P4e-R1** New rules QA-091–QA-097 in a new §6.7. The feature is developer tooling, which §6.2 already governs (the guard, merge-flow). Why: a new feature needs rules of its own, not clarifications of others. Cost if wrong: renumbering seven ids.
+- **P4e-R1** New rules QA-091–QA-097 in a new §6.10. The feature is developer tooling, which §6.2 already governs (the guard, merge-flow). Why: a new feature needs rules of its own, not clarifications of others. Cost if wrong: renumbering seven ids.
 - **P4e-R2** Picking is C++ in the shim, with an application-wide event filter. Why: it is the only place that sees every `QQuickWindow`, floating dock windows and later apps included, so no window needs a hook. Cost if wrong: QML overlays per window, which a new window could forget.
 - **P4e-R3** Source lines come from `QQmlData` (`QtQml/private/qqmldata_p.h`), behind one shim function. Task 2's spike confirms the fields on Qt 6.12. Why: it is what Qt's own inspector uses, and it is the only way to a line number. Cost if wrong: file-only locations, which still beat module names.
 - **P4e-R4** Source paths are repo-relative. A table maps QML module URIs to repo folders: `Lilith.UiKit` → `apps/lil-ui-kit/`, `Lilith.Web` → `apps/lil-web/`, `Lilith.Shim` → `apps/lil-qt-shim/`. A `qrc:` path outside the table is kept as it is and marked `unmapped`. Why: no local path reaches the model or the repo. Cost if wrong: a wrong folder, found by the universal test (Task 12).
@@ -122,11 +122,11 @@ Plans 4a, 4b and 4c's Global Constraints bind this plan unchanged. In particular
 
 ### Part A — spec, spike, core
 
-### Task 1: Spec — §6.7 and Appendix K
+### Task 1: Spec — §6.10 and Appendix K
 
 **Files:** Modify `docs/superpowers/specs/2026-10-12-lilith-design.md` and `crates/lil-cli/src/dev/spec_report.rs` (protected: the count only). Test: `crates/lil-spec-tests/tests/point_and_note_4e.rs` (create; expected-fail entries in `crates/lil-spec-tests/expected-fail.toml`, one per rule, removed by the task that makes each pass).
 
-**Scope.** Write §6.7 with seven rules, each one sentence or a short list, from the approved design:
+**Scope.** Write §6.10 with seven rules, each one sentence or a short list, from the approved design:
 - **QA-091**, picking: any visible part of any app window, the move out and in, several picks, a rectangle, selected text, Esc, no click reaching the app, and Ctrl+Shift+N plus the top-bar flag.
 - **QA-092**, the note: the three kinds, the suggested size the owner can flip, save for later, send, and locked once sent, with replies only.
 - **QA-093**, what is captured: the Appendix K fields; screenshots sent as they are (OD-3); and the one-note masked resend, offered only after `refused`.
@@ -142,9 +142,9 @@ Plans 4a, 4b and 4c's Global Constraints bind this plan unchanged. In particular
 Appendix K holds the "Names that are contracts" above, the `note.json` v1 field list from Task 3, and the state table. Add `QA-091`–`QA-097` to ARCH-016's list of `lil` subcommands where `lil note` and `lil dev notes` belong.
 
 - [ ] **Step 1:** Write the spec tests, one per rule. Each asserts a public fact the rule fixes. For example, QA-097: `lil dev notes --help` lists `work`, `list`, `mark` and `land`. Add each to `expected-fail.toml`.
-- [ ] **Step 2:** Write §6.7 and Appendix K, and set `EXPECTED_RULE_COUNT = 1089`.
+- [ ] **Step 2:** Write §6.10 and Appendix K, and set `EXPECTED_RULE_COUNT = 1089`.
 - [ ] **Step 3:** Run `cargo run -q -p lil-cli -- dev spec-report`. Expected: 1089 rules, 0 dangling, 0 private citations.
-- [ ] **Step 4:** Commit `docs: point and note — §6.7, QA-091–QA-097 and Appendix K (plan 4e)` on its own (QA-029), then run the privacy scan.
+- [ ] **Step 4:** Commit `docs: point and note — §6.10, QA-091–QA-097 and Appendix K (plan 4e)` on its own (QA-029), then run the privacy scan.
 
 ### Task 2: Spike — QML source lines and headless Claude Code
 
