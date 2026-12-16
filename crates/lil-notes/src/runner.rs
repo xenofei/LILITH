@@ -49,7 +49,7 @@ use crate::claude::{
 use crate::limits::{DiffStat, QUOTA_RETRY, RUN_LIMIT, check_small};
 use crate::scrub::{Scrubber, Terms};
 use crate::store::{NOTE_FILES, ReplyLine, temp_name, write_json};
-use crate::{NOTE_RESTORED, Note, NoteError, NoteId, Result, Size, State, Store};
+use crate::{LIL_TEXT, NOTE_RESTORED, Note, NoteError, NoteId, Result, Size, State, Store};
 
 /// The channel's worker lock, in its notes folder.
 const WORKER_LOCK: &str = "worker.lock";
@@ -1356,7 +1356,7 @@ impl Runner {
             events.take(line);
             // The log keeps the events scrubbed, still one JSON object per line.
             let mut value = serde_json::from_str::<Value>(line)
-                .unwrap_or_else(|_| json!({"type": "lil_text", "text": line}));
+                .unwrap_or_else(|_| json!({"type": LIL_TEXT, "text": line}));
             scrubber.value(&mut value);
             let mut bytes = value.to_string().into_bytes();
             bytes.push(b'\n');

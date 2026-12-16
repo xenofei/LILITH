@@ -32,6 +32,10 @@ pub const CHECKOUT_CHANGED: &str = "notes.checkout_changed";
 /// as it was when the run started (Appendix K, "The runner"); `id` names the note.
 pub const NOTE_RESTORED: &str = "notes.note_restored";
 
+/// The `type` of a line of a run's `run/log.jsonl` that `claude` printed as plain text, not as a
+/// `stream-json` event; `text` holds it.
+pub const LIL_TEXT: &str = "lil_text";
+
 /// The error code of a small note whose build has no source commit to run on (QA-097).
 pub const NO_SOURCE: &str = "notes.no_source";
 

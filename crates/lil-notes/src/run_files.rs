@@ -6,31 +6,23 @@
 //! Every path handed out is checked to be a file inside the note's own folder (or its `run/`)
 //! first ([`Store::note_file`]): the app builds no path of its own.
 //!
-//! `run/` is the runner's (Task 10). The log's lines are its own (`notes.note_restored`,
-//! `lil_text`) and `claude`'s `stream-json` events, as `p4e-task10`'s `runner.rs` and `claude.rs`
-//! write them; [`run_log_words`] is the one reader of them here, to be reconciled with Task 10's
-//! constants when both land.
+//! `run/` is the runner's (Task 10). The log's lines are its own ([`NOTE_RESTORED`],
+//! [`LIL_TEXT`]) and `claude`'s `stream-json` events, as `runner.rs` writes them (scrubbed);
+//! [`run_log_words`] is the one reader of them here, and scrubs again.
 
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::{NoteError, NoteId, Result, Scrubber, Store};
-
-/// The runner worktree's folder name, beside the checkout (P4e-R6; Task 10's
-/// `cli::RUNNER_WORKTREE`): a path in it is shown from the worktree's root.
-const RUNNER_WORKTREE: &str = "lilith-notes-runner";
+use crate::cli::RUNNER_WORKTREE;
+use crate::{LIL_TEXT, NOTE_RESTORED, NoteError, NoteId, Result, Scrubber, Store};
 
 /// The longest line of progress, in characters; a longer one is cut with "…".
 pub const WORDS_MAX_CHARS: usize = 160;
 
 /// How much of the log's end is read for its last lines.
 const LOG_TAIL_BYTES: u64 = 256 * 1024;
-
-/// The type of the line the runner writes for each other note it put back (Task 10's
-/// `NOTE_RESTORED`).
-const NOTE_RESTORED: &str = "notes.note_restored";
 
 /// One pair of a run's pictures: `run/before-<n>.png` and `run/after-<n>.png`, each checked,
 /// `None` when the run has no such file.
@@ -232,7 +224,7 @@ fn line_words(line: &str) -> Vec<String> {
         Some("rate_limit_event") if event["rate_limit_info"]["status"] == "rejected" => {
             vec!["Waiting: the plan limit was reached.".to_string()]
         }
-        Some(NOTE_RESTORED | "lil_text") => text(&event["text"])
+        Some(t) if t == NOTE_RESTORED || t == LIL_TEXT => text(&event["text"])
             .map(str::to_string)
             .into_iter()
             .collect(),

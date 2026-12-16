@@ -28,9 +28,9 @@ pub mod size;
 pub mod store;
 
 pub use note::{
-    BUSY, BuildStamp, CHECKOUT_CHANGED, CLAUDE_UNSUPPORTED, Kind, LOCK_TIMEOUT, LOCKED, NO_SOURCE,
-    NOTE_RESTORED, Note, NoteError, NoteId, Pick, Recent, RectPx, Size, SourceLoc, State,
-    WindowShot, app_may_move, move_allowed,
+    BUSY, BuildStamp, CHECKOUT_CHANGED, CLAUDE_UNSUPPORTED, Kind, LIL_TEXT, LOCK_TIMEOUT, LOCKED,
+    NO_SOURCE, NOTE_RESTORED, Note, NoteError, NoteId, Pick, Recent, RectPx, Size, SourceLoc,
+    State, WindowShot, app_may_move, move_allowed,
 };
 pub use paths::repo_path;
 pub use run_files::{RunPicture, run_log_words};
