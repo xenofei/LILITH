@@ -2704,3 +2704,98 @@ fn land_takes_the_build_record_away() {
     assert!(!fx.store.build_holds(&a));
     assert!(build_record(&fx).is_none());
 }
+
+/// A scrubber that knows the name `Hidden Name`, as one that knows a profile label does.
+fn hidden_name_scrubber() -> lil_notes::Scrubber {
+    lil_notes::Scrubber::new(
+        &lil_notes::Terms {
+            names: vec!["Hidden Name".into()],
+            ..lil_notes::Terms::default()
+        },
+        None,
+    )
+}
+
+#[test] // spec: ARCH-121
+fn what_a_run_writes_into_the_store_goes_through_the_scrub() {
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx
+        .runner_with(Options {
+            scrubber: hidden_name_scrubber(),
+            ..fx.options("secret")
+        })
+        .unwrap();
+    run_one(&mut runner, &id);
+    assert_eq!(fx.state(&id).state, State::Proposed);
+    let run = fx.run_dir(&id);
+    let note = fx.store.dir().join(id.as_str());
+    for path in [
+        run.join("log.jsonl"),
+        run.join("report.json"),
+        run.join("diff.patch"),
+        note.join("state.json"),
+    ] {
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("Hidden Name") && !text.contains("someone@mail.invalid"),
+            "{}: {text}",
+            path.display()
+        );
+    }
+    // The scrubbed lines are still JSON the panel reads.
+    let log = std::fs::read_to_string(run.join("log.jsonl")).unwrap();
+    for line in log.lines() {
+        serde_json::from_str::<Value>(line).unwrap();
+    }
+    assert!(log.contains("<redacted>"), "{log}");
+    let detail = fx.state(&id).detail.unwrap();
+    assert!(
+        detail.starts_with("Made the label bold for <redacted>"),
+        "{detail}"
+    );
+    // The commit holds the change as the model made it: only what the store keeps is scrubbed.
+    let commit = fx.store.commit(&id).unwrap();
+    let shown = git(
+        &fx.checkout,
+        &["show", &commit, "--", "apps/lil-ui-kit/qml/A.qml"],
+    );
+    assert!(shown.contains("someone@mail.invalid"), "{shown}");
+}
+
+#[test] // spec: ARCH-121
+fn the_masked_git_file_diff_goes_through_the_scrub_too() {
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let c = fx.note("Make the icon larger.");
+    let mut runner = fx
+        .runner_with(Options {
+            scrubber: hidden_name_scrubber(),
+            ..fx.options("small")
+        })
+        .unwrap();
+    run_one(&mut runner, &b);
+    let config = fx.checkout.join(".git").join("config");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str(
+        "[user]\n\tname = Hidden Name\n\temail = someone@mail.invalid\n[remote \"x\"]\n\
+         \turl = https://user:tok123@host.invalid/r\n",
+    );
+    std::fs::write(&config, text).unwrap();
+    let message = runner.run_next().unwrap_err().to_string();
+    assert!(message.starts_with("notes.checkout_changed"), "{message}");
+    // Task 10's own masking first, then the scrub.
+    assert!(
+        message.contains("+\tremote.x.url = https://<masked>@host.invalid/r\n"),
+        "{message}"
+    );
+    assert!(message.contains("+\tuser.name = <redacted>"), "{message}");
+    assert!(message.contains("+\tuser.email = "), "{message}");
+    assert!(
+        !message.contains("Hidden Name")
+            && !message.contains("someone@mail.invalid")
+            && !message.contains("tok123"),
+        "{message}"
+    );
+    assert_eq!(fx.state(&c).state, State::Queued);
+}

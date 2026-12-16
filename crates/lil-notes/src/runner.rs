@@ -47,6 +47,7 @@ use crate::claude::{
     CLAUDE_ARGS_V1, RunEvents, removed_vars, restricted_paragraph, supported_help,
 };
 use crate::limits::{DiffStat, QUOTA_RETRY, RUN_LIMIT, check_small};
+use crate::scrub::{Scrubber, Terms};
 use crate::store::{NOTE_FILES, ReplyLine, temp_name, write_json};
 use crate::{NOTE_RESTORED, Note, NoteError, NoteId, Result, Size, State, Store};
 
@@ -243,6 +244,11 @@ pub struct Options {
     pub env: Vec<(OsString, OsString)>,
     /// The checks.
     pub checks: Box<dyn Checks>,
+    /// ARCH-121's substitution, made on everything a run writes into the store that can carry
+    /// the model's or a command's text: the `run/log.jsonl` lines, `run/report.json`,
+    /// `diff.patch` and the state's detail, and the masked diff of `notes.checkout_changed`.
+    /// The default knows only the fixed rules; `lil dev notes work` adds this PC's.
+    pub scrubber: Scrubber,
 }
 
 impl Default for Options {
@@ -253,6 +259,7 @@ impl Default for Options {
             quota_retry: QUOTA_RETRY,
             env: Vec::new(),
             checks: Box::new(HiddenChecks),
+            scrubber: Scrubber::new(&Terms::default(), None),
         }
     }
 }
@@ -514,7 +521,8 @@ impl Runner {
         } else {
             (
                 git_changed.iter().map(GitFileChange::name).collect(),
-                masked_changes(&git_changed),
+                // Task 10's masking first, then the scrub.
+                self.options.scrubber.text(&masked_changes(&git_changed)),
             )
         };
         if !files.is_empty() {
@@ -548,6 +556,7 @@ impl Runner {
                 None => why,
             });
         }
+        let detail = detail.map(|d| self.options.scrubber.text(&d));
         report.state = Some(state);
         report.detail = detail.clone();
         report.ended_utc = self.utc();
@@ -557,7 +566,12 @@ impl Runner {
         // can't be written still lets the note leave `running`.
         let written = std::fs::create_dir_all(&run_dir)
             .map_err(|e| NoteError::Io(run_dir.clone(), e))
-            .and_then(|()| write_json(&path, &report));
+            .and_then(|()| {
+                let mut value =
+                    serde_json::to_value(&report).map_err(|e| NoteError::Json(path.clone(), e))?;
+                self.options.scrubber.value(&mut value);
+                write_json(&path, &value)
+            });
         self.store
             .move_as(&id, state, "worker", detail.as_deref())?;
         written?;
@@ -1050,7 +1064,7 @@ impl Runner {
             let lines: String = restored
                 .iter()
                 .map(|id| {
-                    let line = json!({
+                    let mut line = json!({
                         "type": NOTE_RESTORED,
                         "id": id.as_str(),
                         "text": format!(
@@ -1058,6 +1072,7 @@ impl Runner {
                              made during the run has to be made again"
                         ),
                     });
+                    self.options.scrubber.value(&mut line);
                     format!("{line}\n")
                 })
                 .collect();
@@ -1333,18 +1348,17 @@ impl Runner {
                 .map_err(|e| NoteError::Io(log.to_path_buf(), e))?
         };
         let mut events = RunEvents::default();
+        let scrubber = &self.options.scrubber;
         let mut on_line = |line: &str| {
             if line.trim().is_empty() {
                 return ControlFlow::Continue(());
             }
             events.take(line);
-            let mut bytes = if serde_json::from_str::<Value>(line).is_ok() {
-                line.as_bytes().to_vec()
-            } else {
-                json!({"type": "lil_text", "text": line})
-                    .to_string()
-                    .into_bytes()
-            };
+            // The log keeps the events scrubbed, still one JSON object per line.
+            let mut value = serde_json::from_str::<Value>(line)
+                .unwrap_or_else(|_| json!({"type": "lil_text", "text": line}));
+            scrubber.value(&mut value);
+            let mut bytes = value.to_string().into_bytes();
             bytes.push(b'\n');
             // The log is for the Point and note panel's progress: a failed write never stops
             // the run.
@@ -1398,7 +1412,10 @@ impl Runner {
             "--no-renames",
             commit,
         ])?;
-        write_file(&run_dir.join("diff.patch"), patch.as_bytes())?;
+        write_file(
+            &run_dir.join("diff.patch"),
+            self.options.scrubber.text(&patch).as_bytes(),
+        )?;
         let raw = self.wt(&[
             "diff",
             "--no-ext-diff",

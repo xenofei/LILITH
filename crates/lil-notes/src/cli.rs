@@ -13,12 +13,12 @@ use lil_platform::{Channel, Env};
 use serde_json::Value;
 
 use crate::runner::{
-    Git, Landing, REBASE_IN_PROGRESS, Runner, RunnerPaths, accept_checkout_git as accept_git_files,
-    accept_claude_help, bash, begin_landing, check_for_land, check_git_files_for_land, end_landing,
-    is_suite_name, landing, now_utc, pinned_git_line, printed_pins, proposed_commit_for_land,
-    record_worktree_head,
+    Git, Landing, Options, REBASE_IN_PROGRESS, Runner, RunnerPaths,
+    accept_checkout_git as accept_git_files, accept_claude_help, bash, begin_landing,
+    check_for_land, check_git_files_for_land, end_landing, is_suite_name, landing, now_utc,
+    pinned_git_line, printed_pins, proposed_commit_for_land, record_worktree_head,
 };
-use crate::{NoteError, NoteId, Size, State, Store};
+use crate::{NoteError, NoteId, Scrubber, Size, State, Store};
 
 /// The runner worktree's folder name, beside the checkout (P4e-R6).
 pub const RUNNER_WORKTREE: &str = "lilith-notes-runner";
@@ -124,7 +124,7 @@ pub fn run(cmd: NotesCommand) -> i32 {
             if dev_only("work") {
                 return 2;
             }
-            work(store, exit_when_idle.map(Duration::from_secs))
+            work(store, &env, exit_when_idle.map(Duration::from_secs))
         }
         NotesCommand::List { size, state } => {
             // On stderr, so stdout stays one JSON object per line.
@@ -293,7 +293,7 @@ pub fn idle_exit(
     exit_when_idle.is_some_and(|idle| idle_since.elapsed() >= idle)
 }
 
-fn work(store: Store, exit_when_idle: Option<Duration>) -> i32 {
+fn work(store: Store, env: &Env, exit_when_idle: Option<Duration>) -> i32 {
     let Some(claude) = lil_platform::process::find_on_path("claude.exe") else {
         eprintln!(
             "lil dev notes work: {}",
@@ -313,7 +313,13 @@ fn work(store: Store, exit_when_idle: Option<Duration>) -> i32 {
         return 2;
     };
     let worktree = parent.join(RUNNER_WORKTREE);
-    let mut runner = match Runner::new(store, checkout, worktree, claude) {
+    // ARCH-121's substitution with this PC's profile folder and names. The Claude Code profile
+    // labels and folders are the app's to give, and the worker has none.
+    let options = Options {
+        scrubber: Scrubber::for_env(env, &[], &[]),
+        ..Options::default()
+    };
+    let mut runner = match Runner::with_options(store, checkout, worktree, claude, options) {
         Ok(runner) => runner,
         Err(e) => {
             eprintln!("lil dev notes work: {e}");

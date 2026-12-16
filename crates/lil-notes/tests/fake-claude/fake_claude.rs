@@ -17,6 +17,8 @@
 //!   in the current folder, printing `stream-json` events:
 //!   - `small`: one line added to `apps/lil-ui-kit/qml/A.qml` and one to its test, suite `tst_a`;
 //!   - `nosuites`: one line added to `A.qml`, and a report that names no suite;
+//!   - `secret`: like `small`, with the name `Hidden Name` and the address `someone@mail.invalid`
+//!     in an event, in the line added to `A.qml` and in the report's summary;
 //!   - `outside`: one line added to `crates/foo/src/lib.rs`;
 //!   - `many`: one line added to each of four QML files;
 //!   - `protected`: `.claude/settings.json` changed;
@@ -158,6 +160,20 @@ fn main() {
             append("apps/lil-ui-kit/qml/A.qml", "// bold\n");
             append("apps/lil-ui-kit/tests/tst_a.qml", "// checks bold\n");
             done("changed", "Made the label bold.", &["tst_a"]);
+        }
+        "secret" => {
+            event(&json!({"type": "assistant", "message": {"content": [
+                {"type": "text", "text": "Writing to someone@mail.invalid for Hidden Name."}
+            ]}}));
+            append(
+                "apps/lil-ui-kit/qml/A.qml",
+                "// bold, for Hidden Name (someone@mail.invalid)\n",
+            );
+            done(
+                "changed",
+                "Made the label bold for Hidden Name (someone@mail.invalid).",
+                &["tst_a"],
+            );
         }
         "nosuites" => {
             append("apps/lil-ui-kit/qml/A.qml", "// bold\n");
