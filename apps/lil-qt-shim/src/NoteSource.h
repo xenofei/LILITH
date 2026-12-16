@@ -1,6 +1,6 @@
 #pragma once
 // NoteSource (plan 4e, Task 5; QA-091, QA-093): what Point and note records for a pointed part.
-// LilShim.describeItem calls it. It is the one file of the shim that reads a private Qt header
+// LilShim.describeItem calls it. It is the one file of the shim that reads QtQml private headers
 // (QQmlData and the QML type registry, Qt6::QmlPrivate; spike 14).
 //
 //   describeItem(item)  {labelPath: [string], qmlType, objectName, noteName,

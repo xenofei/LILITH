@@ -8,7 +8,7 @@
 #include <QTextDocumentFragment>
 #include <QtMath>
 
-// The shim's only private headers (Qt6::QmlPrivate; spike 14, §7).
+// The shim's only QtQml private headers (Qt6::QmlPrivate; spike 14, §7).
 #include <QtQml/private/qqmldata_p.h>
 #include <QtQml/private/qqmlmetatype_p.h>
 #include <QtQml/private/qv4executablecompilationunit_p.h>
