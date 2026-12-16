@@ -5,7 +5,9 @@
 //!
 //! A config file is shown with each key by its full dotted name (`filter.secret.clean = …`), so
 //! the owner, asked to accept it, sees which setting changed, and a section header is never
-//! masked. A value that names a command is never hidden: it is shown with a warning instead.
+//! masked. A value that names a command is never hidden: it is shown with a warning instead
+//! (filters, drivers, helpers, editors, pagers, `diff.external`, `core.fsmonitor`,
+//! `core.sshCommand`, `core.askPass`, `gpg.program` and every alias).
 
 /// What stands in for a masked part.
 pub const MASK: &str = "<masked>";
@@ -157,11 +159,18 @@ fn is_command(key: &str) -> bool {
             "diff.external",
             "core.fsmonitor",
             "core.sshcommand",
+            "core.askpass",
+            "core.editor",
+            "core.pager",
+            "sequence.editor",
             "gpg.program",
         ]
         .contains(&lower.as_str())
         || (first == "credential" && last == "helper")
         || (first == "gpg" && last == "program")
+        || (first == "filter" && last == "process")
+        || (first == "merge" && last == "driver")
+        || first == "alias"
 }
 
 /// Whether a value goes on to the next line (it ends in an odd run of `\`).
@@ -581,6 +590,38 @@ mod tests {
             !diff.contains("dXNl") && !diff.contains("more-tok"),
             "{diff}"
         );
+    }
+
+    #[test] // spec: QA-095
+    fn every_key_that_runs_a_program_shows_its_value() {
+        // L-R6-1: each value looks like a credential, and each key runs a program.
+        let diff = unified(
+            None,
+            Some(
+                "[core]\n\taskPass = ask password=tok\n\teditor = ed token=tok\n\tpager = less \
+                 key=tok\n[filter \"f\"]\n\tprocess = run --token=tok\n[merge \"m\"]\n\tdriver = \
+                 merge secret=tok\n[sequence]\n\teditor = ed password=tok\n[alias]\n\tst = !echo \
+                 token=tok\n",
+            ),
+            "a",
+            "b",
+            true,
+        );
+        for key in [
+            "core.askPass",
+            "core.editor",
+            "core.pager",
+            "filter.f.process",
+            "merge.m.driver",
+            "sequence.editor",
+            "alias.st",
+        ] {
+            assert!(
+                diff.contains(&format!("! warning: {key} runs a program")),
+                "{key} in\n{diff}"
+            );
+        }
+        assert!(!diff.contains(MASK), "{diff}");
     }
 
     #[test] // spec: QA-095
