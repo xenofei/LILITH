@@ -11,18 +11,4 @@
 # Plan 4e (Task 1): the Point and note spec tests, one per rule QA-092–QA-097, grouped under the
 # task that makes them pass.
 tests = [
-    # Task 10
-    # QA-095
-    { name = "lil-spec-tests::point_and_note_4e::the_worker_can_exit_when_idle", rule = "QA-095", file = "tests/point_and_note_4e.rs" },
-    # Task 11
-    # QA-092
-    { name = "lil-spec-tests::point_and_note_4e::a_note_has_one_of_three_kinds_and_is_locked_once_sent", rule = "QA-092", file = "tests/point_and_note_4e.rs" },
-    # QA-093
-    { name = "lil-spec-tests::point_and_note_4e::a_note_json_holds_every_v1_field_and_the_attached_files", rule = "QA-093", file = "tests/point_and_note_4e.rs" },
-    # QA-094
-    { name = "lil-spec-tests::point_and_note_4e::notes_live_in_local_data_under_dn_ids_and_never_in_the_checkout", rule = "QA-094", file = "tests/point_and_note_4e.rs" },
-    # QA-096
-    { name = "lil-spec-tests::point_and_note_4e::land_never_targets_main", rule = "QA-096", file = "tests/point_and_note_4e.rs" },
-    # QA-097
-    { name = "lil-spec-tests::point_and_note_4e::lil_note_and_the_queue_commands", rule = "QA-097", file = "tests/point_and_note_4e.rs" },
 ]
