@@ -56,8 +56,34 @@ const ROOT_PREFIX: &str = "lil-try-";
 
 /// What starts the runner's app `exe` on the test `channel` with the test `root`: no arguments,
 /// only `LIL_CHANNEL`, `LIL_TEST_ROOT` and `LIL_TEST_IDLE_SECS` ([`TRY_IDLE_SECS`]) added. The
-/// note's text never reaches it.
+/// note's text never reaches it, and this app's environment reaches it without the variables the
+/// runner takes out of what it starts (`lil_notes::claude::removed_vars`) and without any other
+/// `LIL_*` variable of this app's (M-9).
 pub fn request(exe: &Path, channel: &str, root: &Path) -> SpawnRequest {
+    request_from(
+        exe,
+        channel,
+        root,
+        std::env::vars_os().map(|(name, _)| name),
+    )
+}
+
+fn request_from(
+    exe: &Path,
+    channel: &str,
+    root: &Path,
+    names: impl IntoIterator<Item = OsString>,
+) -> SpawnRequest {
+    let set_here = [ENV_CHANNEL, ENV_TEST_ROOT, ENV_TEST_IDLE_SECS];
+    let mut remove_env: Vec<OsString> = lil_notes::claude::removed_vars()
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+    // Windows compares the names case-insensitively.
+    remove_env.extend(names.into_iter().filter(|name| {
+        let upper = name.to_string_lossy().to_uppercase();
+        upper.starts_with("LIL_") && !set_here.contains(&upper.as_str())
+    }));
     SpawnRequest {
         exe: exe.to_path_buf(),
         args: Vec::new(),
@@ -69,7 +95,7 @@ pub fn request(exe: &Path, channel: &str, root: &Path) -> SpawnRequest {
                 OsString::from(TRY_IDLE_SECS),
             ),
         ],
-        remove_env: Vec::new(),
+        remove_env,
     }
 }
 
@@ -348,6 +374,78 @@ mod tests {
         alive.store(false, Ordering::SeqCst);
         let err = tries.try_build(&exe, &id, &temp, &failing).unwrap_err();
         assert!(err.contains("didn't start"), "{err}");
+    }
+
+    /// The child's environment as lil-platform makes it (`environment_block`): `base` without
+    /// `remove_env`, then `extra_env` over it, names compared case-insensitively.
+    fn child_env(base: &[(&str, &str)], req: &SpawnRequest) -> Vec<(String, String)> {
+        let key = |n: &str| n.to_uppercase();
+        let removed: Vec<String> = req
+            .remove_env
+            .iter()
+            .map(|n| key(&n.to_string_lossy()))
+            .collect();
+        let mut out: Vec<(String, String)> = base
+            .iter()
+            .filter(|(n, _)| !removed.contains(&key(n)))
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect();
+        for (n, v) in &req.extra_env {
+            let (n, v) = (
+                n.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            );
+            out.retain(|(o, _)| key(o) != key(&n));
+            out.push((n, v));
+        }
+        out
+    }
+
+    #[test] // spec: QA-096
+    fn the_tried_build_gets_none_of_the_apps_own_settings_or_keys() {
+        // The app's environment before the click: each kind of variable set.
+        let base = [
+            ("PATH", "C:\\Windows"),
+            ("ANTHROPIC_API_KEY", "sk-fake"),
+            ("GIT_DIR", "C:\\Users\\Fake\\repo\\.git"),
+            ("gh_token", "fake"),
+            ("LIL_CHANNEL", "dev"),
+            ("LIL_TEST_ROOT", "C:\\Users\\Fake\\root"),
+            ("LIL_TEST_IDLE_SECS", "5"),
+            ("LIL_TEST_PARENT_PID", "42"),
+            ("LIL_PLAN_BRANCH", "plan-x"),
+            ("lil_log", "debug"),
+        ];
+        let id = NoteId::parse("dn_00000000002a").unwrap();
+        let root = Path::new("C:\\Users\\Fake\\temp\\lil-try-00000000002a");
+        let req = request_from(
+            Path::new("C:\\Users\\Fake\\lil-image.exe"),
+            &try_channel(&id),
+            root,
+            base.iter().map(|(n, _)| OsString::from(n)),
+        );
+        // A starter that records the environment the build would get.
+        let seen: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
+        let start = |req: &SpawnRequest| -> io::Result<Box<dyn Running>> {
+            *seen.borrow_mut() = child_env(&base, req);
+            Ok(Box::new(Recorded))
+        };
+        start(&req).unwrap();
+        let mut env = seen.borrow().clone();
+        env.sort();
+        assert_eq!(
+            env,
+            vec![
+                ("LIL_CHANNEL".into(), "test-try-00000000002a".into()),
+                ("LIL_TEST_IDLE_SECS".into(), "30".into()),
+                ("LIL_TEST_ROOT".into(), root.to_string_lossy().into_owned()),
+                ("PATH".into(), "C:\\Windows".into()),
+            ]
+        );
+        // The runner's list is the one used, not a copy of it.
+        for name in lil_notes::claude::removed_vars() {
+            assert!(req.remove_env.iter().any(|n| n == name), "{name}");
+        }
     }
 
     #[test] // spec: QA-096
