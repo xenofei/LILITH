@@ -74,7 +74,7 @@ const RUNNER_DIR: &str = "runner";
 
 /// Every name the runner's own folder may hold: what the runner writes there. Anything else in
 /// it after a model run escalates the run.
-const RUNNER_NAMES: [&str; 9] = [
+const RUNNER_NAMES: [&str; 10] = [
     CLAUDE_HELP,
     HOOKS,
     GLOBAL,
@@ -82,6 +82,7 @@ const RUNNER_NAMES: [&str; 9] = [
     BUILD_RECORD,
     LANDING,
     LANDING_LOCK,
+    LAND_LOCK,
     GIT_COPIES,
     QUARANTINE,
 ];
@@ -92,6 +93,7 @@ const GLOBAL: &str = "gitconfig";
 const BUILD: &str = "build";
 const LANDING: &str = "landing.json";
 const LANDING_LOCK: &str = "landing.lock";
+const LAND_LOCK: &str = "land.lock";
 
 /// The `--restricted` paragraph of `claude --help` the owner accepted after the last canary
 /// (`lil dev notes accept-claude-help`): the runner starts only while the help says the same.
@@ -136,6 +138,8 @@ pub struct RunnerPaths {
     /// Held a moment by the worker while it picks a note, and by `land` while it writes the
     /// marker, so neither can slip in between the other's check and move.
     pub landing_lock: PathBuf,
+    /// Held by `land` from its start to its end, so no second `land` runs meanwhile.
+    pub land_lock: PathBuf,
     /// The accepted `--restricted` paragraph ([`CLAUDE_HELP`]).
     pub claude_help: PathBuf,
     /// Whose build the build folder holds ([`BUILD_RECORD`]).
@@ -152,6 +156,7 @@ impl RunnerPaths {
             build: own.join(BUILD),
             landing: own.join(LANDING),
             landing_lock: own.join(LANDING_LOCK),
+            land_lock: own.join(LAND_LOCK),
             claude_help: own.join(CLAUDE_HELP),
             build_record: own.join(BUILD_RECORD),
         }
@@ -2361,6 +2366,28 @@ fn hold_landing_lock(paths: &RunnerPaths) -> Result<LockedFile> {
             )));
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Takes the land lock ([`RunnerPaths::land_lock`]) for the whole of one `land`, without
+/// waiting: while another `land` of the channel holds it, the refusal says so.
+pub(crate) fn hold_land_lock(paths: &RunnerPaths) -> std::result::Result<LockedFile, String> {
+    let path = &paths.land_lock;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let busy = || {
+        format!(
+            "another lil dev notes land is running on this channel (it holds {}); wait for it \
+             to end, then land again",
+            path.display()
+        )
+    };
+    match lil_platform::fs::try_lock_exclusive(path) {
+        Ok(Some(held)) => Ok(held),
+        Ok(None) => Err(busy()),
+        Err(e) if lil_platform::fs::classify(&e) == RetryClass::SharingViolation => Err(busy()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 

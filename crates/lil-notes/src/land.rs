@@ -6,10 +6,10 @@
 //! files are as the runner recorded them, and `note/<id>` still points at the commit the run
 //! proposed. Then, with the runner's pinned git in the runner worktree, it rebases that commit
 //! alone (the one commit the run made on the note's build) onto the branch (with `TZ=UTC` and
-//! the author date reset), reruns the suites the run's report
-//! named, and fast-forwards the local branch to the rebased commit by its id. It never pushes,
-//! and leaves the note `approved`: the orchestrator pushes, then marks it `landed`. A failed
-//! rebase or suite leaves the branch where it was.
+//! the author date reset), reruns the suites the run's report named, and fast-forwards the local
+//! branch to the rebased commit by its id. It never pushes, and leaves the note `approved`: the
+//! orchestrator pushes, then marks it `landed`. A failed rebase or suite leaves the branch where
+//! it was. It holds the channel's land lock from start to end, so a second `land` is refused.
 
 use std::path::Path;
 
@@ -18,8 +18,9 @@ use serde_json::Value;
 use crate::cli::is_plan_branch;
 use crate::runner::{
     Checks, REBASE_IN_PROGRESS, RunnerPaths, begin_landing, check_for_land,
-    check_git_files_for_land, end_landing, is_suite_name, now_utc, pinned_git, printed_pins,
-    proposed_commit_for_land, qml_checks, record_worktree_head, run_check, worktree_env,
+    check_git_files_for_land, end_landing, hold_land_lock, is_suite_name, now_utc, pinned_git,
+    printed_pins, proposed_commit_for_land, qml_checks, record_worktree_head, run_check,
+    worktree_env,
 };
 use crate::{NoteId, Size, State, Store};
 
@@ -78,6 +79,8 @@ pub fn land(
     worktree: &Path,
     checks: &mut dyn Checks,
 ) -> Result<Landed, String> {
+    // One land at a time on a channel, from here to its end.
+    let _held = hold_land_lock(&RunnerPaths::of(store.dir()))?;
     let (note, _) = store.get(id).map_err(|e| e.to_string())?;
     // A branch that isn't one land may land onto is refused before anything else.
     let branch = onto_branch(onto, note.build.plan_branch.as_deref())?;

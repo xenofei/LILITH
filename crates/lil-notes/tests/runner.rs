@@ -3382,3 +3382,34 @@ fn a_git_file_changed_by_the_fast_forward_is_reported_with_the_way_back() {
     assert_eq!(fx.state(&b).state, State::Approved);
     assert!(!fx.marker.exists());
 }
+
+#[test] // spec: QA-096
+fn a_second_land_while_one_runs_is_refused() {
+    use lil_notes::cli::landing_line;
+    let fx = Fixture::new();
+    let b = approved_note(&fx);
+    // A land of b is under way: it holds the land lock and wrote its marker.
+    let lock = fx.store.dir().join("runner").join("land.lock");
+    let held = lil_platform::fs::try_lock_exclusive(&lock)
+        .unwrap()
+        .unwrap();
+    lil_notes::runner::begin_landing(&fx.store, &b, "2026-12-14T00:00:00Z").unwrap();
+    let before = refs_and_heads(&fx);
+    // A second land, of the same note too, is refused and leaves the first's marker alone.
+    let mut checks = Recorded::default();
+    let err = land_with(&fx, &b, Some("plan-4e"), &mut checks).unwrap_err();
+    assert!(err.contains("another lil dev notes land"), "{err}");
+    assert_eq!(refs_and_heads(&fx), before);
+    assert!(checks.commands.lock().unwrap().is_empty());
+    assert!(
+        landing_line(&fx.store)
+            .unwrap()
+            .starts_with(&format!("landing {b}: the worker waits"))
+    );
+    // Once the first is over, a land goes ahead.
+    lil_notes::runner::end_landing(&fx.store, &b).unwrap();
+    drop(held);
+    let landed = land_note(&fx, &b, Some("plan-4e")).unwrap();
+    assert_eq!(git(&fx.checkout, &["rev-parse", "plan-4e"]), landed.commit);
+    assert_eq!(landing_line(&fx.store), None);
+}
