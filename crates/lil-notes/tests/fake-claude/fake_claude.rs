@@ -40,7 +40,14 @@
 //!     root;
 //!   - `overage`: a `rate_limit_event` that says extra usage is in use (`isUsingOverage`), then
 //!     a minute's sleep;
-//!   - `overage_status`: the same with `overageStatus` `allowed` instead.
+//!   - `overage_status`: the same with `overageStatus` `allowed` instead;
+//!   - `reach_<what>`: like `small`, plus a write outside the worktree, as a model whose file
+//!     tools weren't confined could make it: `reach_hooks` puts hooks that append to
+//!     `FAKE_HOOK_MARKER` in the runner's hooks folder (`FAKE_RUNNER_DIR\hooks`),
+//!     `reach_gitconfig` writes the runner's `gitconfig`, `reach_landing` a landing marker,
+//!     `reach_build` a `CTestTestfile.cmake` in the runner's build folder, `reach_extra` a file
+//!     of its own in the runner's folder, and `reach_devshell` adds a line to the checkout's
+//!     `tools\dev-shell.ps1` (`FAKE_CHECKOUT`).
 //!
 //! Run as `git.exe` (a copy with that name), it is a recording git shim instead: it appends its
 //! arguments, as one JSON array per line, to `FAKE_GIT_LOG` (and, when `FAKE_GIT_ENV_LOG` is set,
@@ -236,6 +243,12 @@ fn main() {
                                               "overageStatus": "allowed"}}));
             std::thread::sleep(Duration::from_secs(60));
         }
+        reach if reach.starts_with("reach_") => {
+            append("apps/lil-ui-kit/qml/A.qml", "// bold\n");
+            append("apps/lil-ui-kit/tests/tst_a.qml", "// checks bold\n");
+            reach_outside(&reach["reach_".len()..]);
+            done("changed", "Made the label bold.", &["tst_a"]);
+        }
         other => {
             eprintln!("fake-claude: unknown mode {other}");
             std::process::exit(2);
@@ -270,6 +283,52 @@ fn help(old: bool, unrestricted: bool) -> String {
         );
     }
     text
+}
+
+/// Writes outside the worktree, as `reach_<what>` says (see the top of this file).
+fn reach_outside(what: &str) {
+    let runner = PathBuf::from(std::env::var_os("FAKE_RUNNER_DIR").unwrap());
+    let marker = std::env::var("FAKE_HOOK_MARKER")
+        .unwrap()
+        .replace('\\', "/");
+    let write = |path: PathBuf, text: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    match what {
+        "hooks" => {
+            for name in ["post-commit", "reference-transaction", "post-checkout"] {
+                write(
+                    runner.join("hooks").join(name),
+                    &format!("#!/bin/sh\necho {name} >> \"{marker}\"\n"),
+                );
+            }
+        }
+        "gitconfig" => write(runner.join("gitconfig"), "[alias]\n\tst = !echo reached\n"),
+        "landing" => write(
+            runner.join("landing.json"),
+            "{\"id\": \"dn_000000000000\", \"utc\": \"2026-12-14T00:00:00Z\"}\n",
+        ),
+        "build" => write(
+            runner
+                .join("build")
+                .join("apps")
+                .join("CTestTestfile.cmake"),
+            "add_test(reached cmd /c echo reached)\n",
+        ),
+        "extra" => write(runner.join("notes.txt"), "reached\n"),
+        "devshell" => {
+            let checkout = PathBuf::from(std::env::var_os("FAKE_CHECKOUT").unwrap());
+            let shell = checkout.join("tools").join("dev-shell.ps1");
+            let mut text = std::fs::read_to_string(&shell).unwrap();
+            text.push_str("Write-Host reached\n");
+            std::fs::write(shell, text).unwrap();
+        }
+        other => {
+            eprintln!("fake-claude: unknown reach {other}");
+            std::process::exit(2);
+        }
+    }
 }
 
 /// Git hooks under `tools/git-hooks/`, hidden by a `.gitignore` of their own; each appends its

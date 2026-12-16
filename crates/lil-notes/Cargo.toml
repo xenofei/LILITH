@@ -19,6 +19,8 @@ lil-parse = { path = "../lil-parse" }
 # RFC 3339 UTC stamps.
 lil-schema = { path = "../lil-schema" }
 serde.workspace = true
+# The SHA-256 of the checkout files the checks run, taken before and after each model run.
+sha2.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

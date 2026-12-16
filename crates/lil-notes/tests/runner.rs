@@ -247,6 +247,11 @@ impl Fixture {
                 self.checkout.join(".git/objects").into(),
             ),
             ("FAKE_COMMIT".into(), self.commit.clone().into()),
+            (
+                "FAKE_RUNNER_DIR".into(),
+                self.store.dir().join("runner").into(),
+            ),
+            ("FAKE_CHECKOUT".into(), self.checkout.clone().into()),
         ];
         env.extend(self.env.iter().cloned());
         Options {
@@ -1742,4 +1747,54 @@ fn unsafe_path_names_escalate() {
             .to_string()
             .contains("B b.qml")
     );
+}
+
+#[test] // spec: QA-095
+fn writes_outside_the_worktree_escalate_before_any_git_or_check() {
+    // R3-H1, belt and braces: whatever the model's file tools reach outside the worktree, the
+    // run escalates, no hook runs and no check runs.
+    for (mode, named) in [
+        ("reach_hooks", "post-commit"),
+        ("reach_gitconfig", "gitconfig"),
+        ("reach_landing", "landing.json"),
+        ("reach_build", "build"),
+        ("reach_extra", "notes.txt"),
+        ("reach_devshell", "dev-shell.ps1"),
+    ] {
+        let fx = Fixture::new();
+        let id = fx.note("Make the label bold.");
+        let next = fx.note("Make the icon larger.");
+        let mut runner = fx.runner(&format!("{mode},small")).unwrap();
+        run_one(&mut runner, &id);
+        let state = fx.state(&id);
+        assert_eq!(state.state, State::Escalated, "{mode}");
+        let detail = state.detail.unwrap();
+        assert!(detail.contains(named), "{mode}: {detail}");
+        assert!(fx.commands().is_empty(), "{mode}: {:?}", fx.commands());
+        assert!(!fx.marker.exists(), "{mode}: a hook ran");
+        // Nothing of the run stays in the worktree.
+        assert_eq!(
+            git(&fx.worktree, &["status", "--porcelain", "--", "apps"]),
+            "",
+            "{mode}"
+        );
+        let own = fx.store.dir().join("runner");
+        // The runner's hooks folder is empty again and its config is its own.
+        assert_eq!(
+            std::fs::read_dir(own.join("hooks")).unwrap().count(),
+            0,
+            "{mode}"
+        );
+        assert_eq!(std::fs::read(own.join("gitconfig")).unwrap(), b"", "{mode}");
+        // A build folder the run changed is never used again: the next run configures afresh.
+        if mode == "reach_build" {
+            assert!(!own.join("build").exists());
+        }
+        // The next note runs with the runner's own hooks and config: no hook runs.
+        if !["reach_landing", "reach_extra", "reach_devshell"].contains(&mode) {
+            run_one(&mut runner, &next);
+            assert_eq!(fx.state(&next).state, State::Proposed, "{mode}");
+            assert!(!fx.marker.exists(), "{mode}: a hook ran");
+        }
+    }
 }

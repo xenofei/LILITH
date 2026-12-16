@@ -13,7 +13,11 @@
 //! 4. writes `note.md`, the prompt, with everything from the note inside one `<note-data>` block;
 //! 5. starts `claude` with [`CLAUDE_ARGS_V1`] and the prompt on stdin, under the time limit,
 //!    writing its events into `run/log.jsonl` as they arrive;
-//! 6. escalates a run that changed `.git`, then reads the model's report, checks the limits on
+//! 6. right after the model's run, before any git or check: empties the runner's hooks folder
+//!    again, rewrites its global git config, and escalates a run that changed anything the
+//!    runner relies on outside the worktree (its own folder, the landing marker, its build
+//!    folder, or the checkout files the checks run); then escalates a run that changed `.git`,
+//!    then reads the model's report, checks the limits on
 //!    `git diff --numstat`, escalates any file the diff doesn't show, and only then runs the
 //!    checks: it builds its own build folder, outside the worktree, and runs one `ctest` call
 //!    per QML suite the report names, through the main checkout's `tools/dev-shell.ps1`;
@@ -26,6 +30,7 @@
 //! `interrupted`. A `waiting_quota` note runs again once the reset time in its `report.json` has
 //! passed, so the wait survives a restart.
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::ops::ControlFlow;
@@ -37,6 +42,7 @@ use lil_platform::fs::{LockedFile, RetryClass};
 use lil_platform::{Clock, SystemClock};
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 use crate::claude::{CLAUDE_ARGS_V1, RunEvents, check_supported, removed_vars};
 use crate::limits::{DiffStat, QUOTA_RETRY, RUN_LIMIT, check_small};
@@ -63,6 +69,23 @@ const REFUSED_GIT: [&str; 3] = ["push", "remote", "fetch"];
 /// git config its git is pinned to, and the build folder of the QML checks. Nothing the model
 /// writes is ever in it.
 const RUNNER_DIR: &str = "runner";
+
+/// Every name the runner's own folder may hold: what the runner writes there. Anything else in
+/// it after a model run escalates the run.
+const RUNNER_NAMES: [&str; 5] = [
+    "hooks",
+    "gitconfig",
+    "build",
+    "landing.json",
+    "landing.lock",
+];
+
+/// The runner's global git config: empty, rewritten after every model run.
+const GLOBAL_CONFIG: &[u8] = b"";
+
+/// The checkout's files the checks run, relative to it: their SHA-256 must be the same after a
+/// model run as at its start.
+const CHECKOUT_RUN_FILES: [&str; 1] = ["tools/dev-shell.ps1"];
 
 /// The runner's own folders and files for a channel, in its notes folder ([`RUNNER_DIR`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,13 +360,9 @@ impl Runner {
             }
         }
         check_supported(&claude, &options.env)?;
-        let RunnerPaths { hooks, global, .. } = RunnerPaths::of(&dir);
-        // The hooks folder is always empty.
-        if hooks.exists() {
-            std::fs::remove_dir_all(&hooks).map_err(|e| NoteError::Io(hooks.clone(), e))?;
-        }
-        std::fs::create_dir_all(&hooks).map_err(|e| NoteError::Io(hooks.clone(), e))?;
-        write_file(&global, b"")?;
+        let paths = RunnerPaths::of(&dir);
+        pin_runner_files(&paths)?;
+        let RunnerPaths { hooks, global, .. } = paths;
         // The commit identity is the checkout's, read once; the global config is left out from
         // here on.
         let plain = Git::new(options.env.clone());
@@ -453,6 +472,7 @@ impl Runner {
 
     /// One run, steps 2 to 7: the state it ends in and why.
     fn run(&mut self, id: &NoteId, report: &mut RunReport) -> Result<(State, Option<String>)> {
+        let before = self.outside_now();
         let (note, record) = self.store.get(id)?;
         // A commit is 7 to 40 hex digits; anything else (an option git would read, say) is no
         // source at all.
@@ -472,7 +492,21 @@ impl Runner {
         let run_dir = note_dir.join("run");
         std::fs::create_dir_all(&run_dir).map_err(|e| NoteError::Io(run_dir.clone(), e))?;
 
-        let events = self.claude_run(&run_dir.join("log.jsonl"), &prompt, report)?;
+        let ran = self.claude_run(&run_dir.join("log.jsonl"), &prompt, report);
+        // Before any git or check: the runner's hooks and config are its own again, and a run
+        // that changed anything the runner relies on outside the worktree is used no further.
+        let reached = self.after_model_run(&before)?;
+        let events = ran?;
+        if !reached.is_empty() {
+            return Ok((
+                State::Escalated,
+                Some(format!(
+                    "the run changed files outside the worktree that the runner relies on ({}), \
+                     so nothing of the run was used and no check ran",
+                    reached.join(", ")
+                )),
+            ));
+        }
         if !self.gitfile_intact() {
             // No git runs in the worktree until the next reset writes .git again.
             self.trusted = None;
@@ -620,6 +654,70 @@ impl Runner {
         )?;
         self.wt(&["clean", "-q", "-ffdx"])?;
         Ok((State::Proposed, Some(model.summary)))
+    }
+
+    /// What the runner relies on outside the worktree, as it is now: the landing marker, the
+    /// build folder's files and the SHA-256 of the checkout files the checks run.
+    fn outside_now(&self) -> Outside {
+        let paths = RunnerPaths::of(self.store.dir());
+        let mut build = BTreeMap::new();
+        list_files(&paths.build, Path::new(""), &mut build);
+        Outside {
+            landing: std::fs::read(&paths.landing).ok(),
+            build,
+            checkout: CHECKOUT_RUN_FILES
+                .iter()
+                .map(|rel| sha256_of(&self.checkout.join(rel)))
+                .collect(),
+        }
+    }
+
+    /// Right after a model run: what it changed outside the worktree that the runner relies on,
+    /// against `before` (recorded at the run's start) and the runner's own names and contents;
+    /// then the hooks folder is emptied and the global config rewritten whatever was found, and
+    /// a build folder the run changed is removed, so the next run configures it afresh.
+    fn after_model_run(&self, before: &Outside) -> Result<Vec<String>> {
+        let paths = RunnerPaths::of(self.store.dir());
+        let now = self.outside_now();
+        let mut reached = Vec::new();
+        if let Some(own) = paths.hooks.parent()
+            && let Ok(entries) = std::fs::read_dir(own)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if !RUNNER_NAMES.iter().any(|known| name == OsStr::new(known)) {
+                    reached.push(entry.path().display().to_string());
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&paths.hooks) {
+            reached.extend(entries.flatten().map(|e| e.path().display().to_string()));
+        }
+        if !std::fs::read(&paths.global).is_ok_and(|text| text == GLOBAL_CONFIG) {
+            reached.push(paths.global.display().to_string());
+        }
+        if now.landing != before.landing {
+            reached.push(paths.landing.display().to_string());
+        }
+        let build_changed = now.build != before.build;
+        if build_changed {
+            reached.push(paths.build.display().to_string());
+        }
+        for ((rel, was), is) in CHECKOUT_RUN_FILES
+            .iter()
+            .zip(&before.checkout)
+            .zip(&now.checkout)
+        {
+            if was != is {
+                reached.push(self.checkout.join(rel).display().to_string());
+            }
+        }
+        pin_runner_files(&paths)?;
+        if build_changed && paths.build.exists() {
+            std::fs::remove_dir_all(&paths.build)
+                .map_err(|e| NoteError::Io(paths.build.clone(), e))?;
+        }
+        Ok(reached)
     }
 
     /// The QML checks of the change: configures and builds the runner's own build folder from
@@ -953,6 +1051,63 @@ impl Runner {
         ])?;
         Ok((DiffStat::parse_numstat_z(&numstat), gitlinks(&raw)))
     }
+}
+
+/// What the runner relies on outside the worktree, recorded at a run's start
+/// ([`Runner::outside_now`]).
+#[derive(Debug, PartialEq, Eq)]
+struct Outside {
+    /// The landing marker's bytes; `None` when there is none.
+    landing: Option<Vec<u8>>,
+    /// Each file of the build folder, relative to it: its size and modification time.
+    build: BTreeMap<PathBuf, (u64, Option<SystemTime>)>,
+    /// The SHA-256 of each of [`CHECKOUT_RUN_FILES`]; `None` when it can't be read.
+    checkout: Vec<Option<[u8; 32]>>,
+}
+
+/// Lists every file under `dir` into `into`, keyed by its path relative to the build folder
+/// (`rel`), with its size and modification time. Links are listed, never followed.
+fn list_files(dir: &Path, rel: &Path, into: &mut BTreeMap<PathBuf, (u64, Option<SystemTime>)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        let rel = rel.join(entry.file_name());
+        if meta.is_dir() {
+            list_files(&entry.path(), &rel, into);
+        } else {
+            into.insert(rel, (meta.len(), meta.modified().ok()));
+        }
+    }
+}
+
+/// The SHA-256 of the file at `path`; `None` when it can't be read.
+fn sha256_of(path: &Path) -> Option<[u8; 32]> {
+    std::fs::read(path)
+        .ok()
+        .map(|bytes| Sha256::digest(bytes).into())
+}
+
+/// Makes the runner's hooks folder empty and its global git config [`GLOBAL_CONFIG`], whatever
+/// is there.
+fn pin_runner_files(paths: &RunnerPaths) -> Result<()> {
+    let hooks = &paths.hooks;
+    match std::fs::symlink_metadata(hooks) {
+        Ok(meta) if meta.is_dir() => {
+            std::fs::remove_dir_all(hooks).map_err(|e| NoteError::Io(hooks.clone(), e))?
+        }
+        Ok(_) => std::fs::remove_file(hooks).map_err(|e| NoteError::Io(hooks.clone(), e))?,
+        Err(_) => {}
+    }
+    std::fs::create_dir_all(hooks).map_err(|e| NoteError::Io(hooks.clone(), e))?;
+    let global = &paths.global;
+    if std::fs::symlink_metadata(global).is_ok_and(|meta| meta.is_dir()) {
+        std::fs::remove_dir_all(global).map_err(|e| NoteError::Io(global.clone(), e))?;
+    }
+    write_file(global, GLOBAL_CONFIG)
 }
 
 /// `run/report.json`: how a run went, for the Point and note panel and for `lil dev notes land`.
