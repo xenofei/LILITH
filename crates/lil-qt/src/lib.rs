@@ -61,6 +61,9 @@
 //! Copy and drag-out: [`exports`] (the payload, the exports folder's copies and their eviction,
 //! APP-068 to APP-070, P4c-R19, P4c-R35), served to QML by the bridge's `Exports` singleton and
 //! to the shim's clipboard by `export_file`.
+//!
+//! Point and note's build stamp: [`build_stamp`] (the commit, dirty flag and plan branch the app
+//! was built from, QA-097), served to QML by `Core`.
 
 #[cfg(feature = "qt")]
 extern crate cxx_qt_lib;
@@ -75,6 +78,7 @@ pub mod asset_detail;
 pub mod asset_list;
 pub mod away;
 pub mod browser_state;
+pub mod build_stamp;
 pub mod confirm_text;
 pub mod counts;
 pub mod csv;
