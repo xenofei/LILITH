@@ -1,7 +1,9 @@
 //! The note runner's start (QA-095, P4e-R9), Qt-free: the app starts the worker as
 //! `lil.exe dev notes work --exit-when-idle 60` from its own folder, detached, with no console,
-//! when it sends a small note and when it starts with a small note waiting. The bridge
-//! (`NotesBridge.send`, `reply`, `resendMasked` and `startWorker`) serves it to QML.
+//! when it sends a small note, when the owner presses "Run checks" (QA-096, P4e-R13) and when
+//! it starts with a small note or requested checks waiting. The bridge (`NotesBridge.send`,
+//! `reply`, `resendMasked`, `runChecks` and `startWorker`) serves it to QML, with the checks'
+//! status line (`checksStatus`).
 //!
 //! The start inherits the app's whole environment, so a test-channel app starts a test-channel
 //! worker (`LIL_CHANNEL`, `LIL_TEST_ROOT`). Nothing here keeps one worker per channel: the
@@ -18,8 +20,10 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use lil_notes::checks::{ChecksState, checks_words};
 use lil_notes::{NoteId, Size, State, Store};
 use lil_platform::process::{SpawnRequest, spawn_detached};
+use serde_json::{Value, json};
 
 /// The worker's program, beside the app (`deploy.cmake` ships it).
 pub const LIL_EXE: &str = "lil.exe";
@@ -80,13 +84,52 @@ pub fn after_move(
 }
 
 /// At the app's start: starts the worker when a small note waits for it, `queued` or
-/// `waiting_quota`. `None` when there was nothing to start.
+/// `waiting_quota`, or a proposed one's checks were asked for. `None` when there was nothing to
+/// start.
 pub fn at_start(store: &Store, app_dir: &Path, start: Start<'_>) -> Option<Result<(), String>> {
-    let waits = store
-        .list()
-        .iter()
-        .any(|n| n.size == Size::Small && matches!(n.state, State::Queued | State::WaitingQuota));
+    let waits = store.list().iter().any(|n| {
+        n.size == Size::Small
+            && (matches!(n.state, State::Queued | State::WaitingQuota)
+                || (n.state == State::Proposed
+                    && store.checks_state(&n.id) == ChecksState::Requested))
+    });
     waits.then(|| start_worker(app_dir, start))
+}
+
+/// "Run checks" (QA-096, P4e-R13), the owner's once they have read the change: asks for the
+/// note's checks ([`Store::request_checks`]), then starts the worker, which runs them. `Err`,
+/// in words, when the note isn't a proposed small note (nothing is written or started); else
+/// how the worker's start went, the request kept either way.
+pub fn run_checks(
+    store: &Store,
+    id: &NoteId,
+    app_dir: &Path,
+    start: Start<'_>,
+) -> Result<Result<(), String>, String> {
+    store.request_checks(id).map_err(|e| e.to_string())?;
+    Ok(start_worker(app_dir, start))
+}
+
+/// Where the note's checks are, for the Point and note panel: `{state, words, files,
+/// grabsLeftOut}`, `state` being `not_run`, `requested`, `running`, `passed` or `failed`,
+/// `words` its status line, and `files` the changed files with their grab tests (`[{path,
+/// grabs}]`; none for a part with no picture), from `run/checks.json`.
+pub fn checks_status(store: &Store, id: &NoteId) -> Value {
+    let state = store.checks_state(id);
+    let name = match &state {
+        ChecksState::NotRun => "not_run",
+        ChecksState::Requested => "requested",
+        ChecksState::Running => "running",
+        ChecksState::Passed => "passed",
+        ChecksState::Failed(_) => "failed",
+    };
+    let record = store.checks(id).unwrap_or_default();
+    json!({
+        "state": name,
+        "words": checks_words(&state),
+        "files": record.files,
+        "grabsLeftOut": record.grabs_left_out,
+    })
 }
 
 /// The app's folder: this program's.
@@ -111,6 +154,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    use lil_notes::checks::ChecksState;
     use lil_notes::{BuildStamp, Kind, Note, Recent};
     use serde_json::json;
 
@@ -275,6 +319,104 @@ mod tests {
             .unwrap();
         assert_eq!(at_start(&store, &app, &start), Some(Ok(())));
         assert_eq!(*asked.borrow(), 2);
+    }
+
+    #[test] // spec: QA-096
+    fn run_checks_records_the_request_and_starts_the_worker() {
+        let (_tmp, store, app) = setup();
+        let asked: RefCell<Vec<SpawnRequest>> = RefCell::new(Vec::new());
+        let start = |req: &SpawnRequest| -> io::Result<()> {
+            asked.borrow_mut().push(req.clone());
+            Ok(())
+        };
+        let id = draft(&store, Size::Small);
+        store.send(&id).unwrap();
+        store.move_as(&id, State::Running, "worker", None).unwrap();
+        store.move_as(&id, State::Proposed, "worker", None).unwrap();
+        assert_eq!(checks_status(&store, &id)["state"], "not_run");
+
+        assert_eq!(run_checks(&store, &id, &app, &start), Ok(Ok(())));
+        assert_eq!(store.checks_state(&id), ChecksState::Requested);
+        assert_eq!(store.get(&id).unwrap().1.state, State::Proposed);
+        let asked_now = asked.borrow().clone();
+        assert_eq!(asked_now.len(), 1);
+        let args: Vec<&str> = asked_now[0]
+            .args
+            .iter()
+            .map(|a| a.to_str().unwrap())
+            .collect();
+        assert_eq!(args, ARGS);
+        assert_eq!(checks_status(&store, &id)["state"], "requested");
+        // A worker that didn't start: the request stays, and the start's words come back.
+        let failing = |_: &SpawnRequest| -> io::Result<()> { Err(io::Error::other("no")) };
+        assert_eq!(
+            run_checks(&store, &id, &app, &failing),
+            Ok(Err(NOT_STARTED.to_string()))
+        );
+        assert_eq!(store.checks_state(&id), ChecksState::Requested);
+        // At the app's start, requested checks start the worker too.
+        assert_eq!(at_start(&store, &app, &start), Some(Ok(())));
+        assert_eq!(asked.borrow().len(), 2);
+    }
+
+    #[test] // spec: QA-096
+    fn run_checks_on_a_note_that_isnt_proposed_is_refused_and_starts_nothing() {
+        let (_tmp, store, app) = setup();
+        let asked = RefCell::new(0);
+        let start = |_: &SpawnRequest| -> io::Result<()> {
+            *asked.borrow_mut() += 1;
+            Ok(())
+        };
+        let id = draft(&store, Size::Small);
+        store.send(&id).unwrap();
+        let words = run_checks(&store, &id, &app, &start).unwrap_err();
+        assert!(
+            words.contains("queued") && words.contains("proposed"),
+            "{words}"
+        );
+        assert_eq!(*asked.borrow(), 0, "nothing is started");
+        assert_eq!(store.checks_state(&id), ChecksState::NotRun);
+    }
+
+    #[test] // spec: QA-096
+    fn the_checks_status_line_says_where_they_are() {
+        let (_tmp, store, _app) = setup();
+        let id = draft(&store, Size::Small);
+        store.send(&id).unwrap();
+        store.move_as(&id, State::Running, "worker", None).unwrap();
+        store.move_as(&id, State::Proposed, "worker", None).unwrap();
+        assert_eq!(
+            checks_status(&store, &id)["words"],
+            "Checks not run yet. Read the change, then run them."
+        );
+        let run = store.note_dir(&id).join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let write = |value: serde_json::Value| {
+            std::fs::write(run.join("checks.json"), value.to_string()).unwrap();
+        };
+        write(json!({"schema": 1, "state": "running"}));
+        assert_eq!(
+            checks_status(&store, &id)["words"],
+            "Checks running\u{2026}"
+        );
+        write(json!({
+            "schema": 1,
+            "state": "passed",
+            "files": [
+                {"path": "apps/lil-ui-kit/qml/A.qml", "grabs": ["grab_a"]},
+                {"path": "apps/lil-ui-kit/qml/B.qml", "grabs": []}
+            ]
+        }));
+        let status = checks_status(&store, &id);
+        assert_eq!(status["state"], "passed");
+        assert_eq!(status["words"], "Checks passed");
+        assert_eq!(status["files"][1]["path"], "apps/lil-ui-kit/qml/B.qml");
+        assert_eq!(status["files"][1]["grabs"], json!([]));
+        write(json!({"schema": 1, "state": "failed", "detail": "the suite tst_a failed"}));
+        assert_eq!(
+            checks_status(&store, &id)["words"],
+            "Checks failed: the suite tst_a failed"
+        );
     }
 
     #[test]

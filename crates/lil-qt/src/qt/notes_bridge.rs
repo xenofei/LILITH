@@ -48,8 +48,14 @@
 //!   `lastTried()` is the last start asked for, as `{exe, channel, root, args}` JSON (empty for
 //!   none), and a test runner that called `lil_qt::record_tried_starts` only records starts and
 //!   keeps tried roots in its own temporary folder.
+//! - **`runChecks(id)`**: "Run checks" (QA-096, P4e-R13), the owner's once they have read a
+//!   proposed small note's change: asks for its checks and starts the note runner, which runs
+//!   them; true when asked for, false with `error` in words for any other note. The start sets
+//!   `workerProblem` as below. **`checksStatus(id)`**: `{state, words, files, grabsLeftOut}`
+//!   ([`crate::notes_worker::checks_status`]), the panel's status line and which changed parts
+//!   have pictures.
 //! - **`startWorker()`**: at the app's start, starts the note runner when a small note waits for
-//!   it (`queued` or `waiting_quota`). Each start of the runner sets `workerProblem`: empty when
+//!   it (`queued` or `waiting_quota`) or a proposed one's checks were asked for. Each start of the runner sets `workerProblem`: empty when
 //!   it started, else in words why not and what to do (its `lil.exe` isn't beside the app, or it
 //!   didn't start); the note stays `queued` either way. A test runner that called
 //!   `lil_qt::record_tried_starts` starts no runner.
@@ -168,6 +174,12 @@ pub mod qobject {
         /// The last `last` lines of the run's log in words, as a JSON array.
         #[qinvokable]
         fn progress(self: &NotesBridge, id: &QString, last: i32) -> QString;
+        /// "Run checks" for the note `id` (QA-096, P4e-R13): true when they were asked for.
+        #[qinvokable]
+        fn run_checks(self: Pin<&mut NotesBridge>, id: &QString) -> bool;
+        /// `{state, words, files, grabsLeftOut}` of the note's checks, as JSON text.
+        #[qinvokable]
+        fn checks_status(self: &NotesBridge, id: &QString) -> QString;
         /// "Try this build" for the note `id` (P4e-R10).
         #[qinvokable]
         fn try_build(self: Pin<&mut NotesBridge>, id: &QString) -> bool;
@@ -803,6 +815,34 @@ impl qobject::NotesBridge {
         let last = usize::try_from(last).unwrap_or(0);
         let words = lil_notes::run_log_words(&store, &id, last, &self.scrubber());
         QString::from(json!(words).to_string().as_str())
+    }
+
+    pub fn run_checks(mut self: Pin<&mut Self>, id: &QString) -> bool {
+        let Some(dir) = notes_worker::app_dir() else {
+            return self.set_failure(Some("Can't tell which folder this app runs from.".into()));
+        };
+        let mut went = None;
+        let asked = self.as_mut().act(id, |store, id| {
+            match notes_worker::run_checks(store, id, &dir, &notes_worker::start) {
+                Ok(started) => {
+                    went = Some(started);
+                    Ok(())
+                }
+                Err(words) => Err(lil_notes::NoteError::Run(words)),
+            }
+        });
+        self.worker_went(went);
+        asked
+    }
+
+    pub fn checks_status(&self, id: &QString) -> QString {
+        let (Some(store), Ok(id)) = (self.store(), NoteId::parse(&id.to_string())) else {
+            return QString::default();
+        };
+        let mut status = notes_worker::checks_status(&store, &id);
+        // Substituted value by value, as a capture is (ARCH-121): the words carry the worker's.
+        self.scrubber().value(&mut status);
+        QString::from(status.to_string().as_str())
     }
 
     pub fn try_build(self: Pin<&mut Self>, id: &QString) -> bool {
