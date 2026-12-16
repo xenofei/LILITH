@@ -35,7 +35,7 @@ Rectangle {
     property var shell: null
     // The NotesBridge.
     property var notes: shell ? shell.notes : null
-    // What quits the app after "Try this build" has started the runner's build: Qt.quit when null,
+    // What quits the app once "Try this build" has recorded the runner's build: Qt.quit when null,
     // else a test's function.
     property var quitHandler: null
 
