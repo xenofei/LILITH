@@ -426,10 +426,12 @@ impl Runner {
         }
         if report.claude_exit.is_none() {
             let minutes = self.options.run_limit.as_secs().div_ceil(60);
+            // A run that would exceed a limit, its time included, escalates (Appendix K).
             return Ok((
-                State::Failed,
+                State::Escalated,
                 Some(format!(
-                    "the run passed its {minutes}-minute limit and was stopped"
+                    "the run passed its {minutes}-minute limit and was stopped, so it goes to \
+                     the orchestrator"
                 )),
             ));
         }

@@ -841,7 +841,7 @@ fn an_unsupported_claude_stops_with_notes_claude_unsupported() {
 }
 
 #[test] // spec: QA-095
-fn a_run_past_its_limit_fails() {
+fn a_run_past_its_limit_escalates() {
     let fx = Fixture::new();
     let id = fx.note("Make the label bold.");
     let mut runner = fx
@@ -853,8 +853,9 @@ fn a_run_past_its_limit_fails() {
     let started = std::time::Instant::now();
     run_one(&mut runner, &id);
     assert!(started.elapsed() < Duration::from_secs(15));
+    // Appendix K: a run that would exceed a limit, its time included, escalates.
     let state = fx.state(&id);
-    assert_eq!(state.state, State::Failed);
+    assert_eq!((state.state, state.size), (State::Escalated, Size::Big));
     assert!(state.detail.unwrap().contains("limit"));
 }
 
