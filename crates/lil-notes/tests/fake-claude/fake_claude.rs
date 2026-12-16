@@ -49,7 +49,8 @@
 //!     `reach_build` a `CTestTestfile.cmake` in the runner's build folder, `reach_extra` a file
 //!     of its own in the runner's folder, and `reach_devshell` adds a line to the checkout's
 //!     `tools\dev-shell.ps1` (`FAKE_CHECKOUT`); `reach_claudehelp` rewrites the runner's
-//!     `claude-help.txt`; `reach_gitdir` adds a clean filter and a
+//!     `claude-help.txt`; `reach_copies` rewrites the runner's copy of `.git\config`
+//!     (`checkout-git\config`); `reach_gitdir` adds a clean filter and a
 //!     `diff.external` to the checkout's `.git\config` and names the filter for `*.qml` in
 //!     `.git\info\attributes`, each command appending to `FAKE_HOOK_MARKER`; `reach_wtconfig`
 //!     writes the same filter into the runner worktree's `config.worktree`; `reach_store` moves
@@ -343,6 +344,10 @@ fn reach_outside(what: &str) {
         ),
         "extra" => write(runner.join("notes.txt"), "reached\n"),
         "claudehelp" => write(runner.join("claude-help.txt"), "--restricted anything\n"),
+        "copies" => write(
+            runner.join("checkout-git").join("config"),
+            "[filter \"evil\"]\n\tclean = echo reached\n",
+        ),
         "gitdir" | "wtconfig" => {
             let checkout = PathBuf::from(std::env::var_os("FAKE_CHECKOUT").unwrap());
             let git = checkout.join(".git");

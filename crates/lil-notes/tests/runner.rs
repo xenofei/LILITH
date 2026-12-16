@@ -2075,6 +2075,9 @@ fn another_note_changed_by_a_run_escalates_and_is_put_back() {
     let mut runner = fx.runner("small,reach_store").unwrap();
     run_one(&mut runner, &b);
     assert_eq!(fx.state(&b).state, State::Proposed);
+    // B's state.json read-only, as an owner's tool might leave it: it is put back read-only.
+    let b_state = fx.store.note_dir(&b).join("state.json");
+    lil_platform::fs::set_readonly(&b_state, true).unwrap();
     let checks = fx.commands().len();
     run_one(&mut runner, &a);
     let state = fx.state(&a);
@@ -2085,6 +2088,12 @@ fn another_note_changed_by_a_run_escalates_and_is_put_back() {
     assert_eq!(fx.commands().len(), checks, "a check ran");
     // B is as it was before the run, and land refuses it, naming who approves.
     assert_eq!(fx.state(&b).state, State::Proposed);
+    assert!(
+        std::fs::metadata(&b_state)
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
     let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
     assert!(err.contains("approved") && err.contains("Approve"), "{err}");
     // Round 7: the run's log names the restored note once, and `list` shows it on A.
@@ -2409,4 +2418,123 @@ fn the_runner_starts_only_with_the_restricted_text_the_owner_accepted() {
     assert!(start("small").is_err());
     // A help with no `--restricted` has nothing to accept.
     assert!(accept_claude_help(&fx.store, fake, &fx.options("norestricted").env).is_err());
+}
+
+#[test] // spec: QA-095
+fn a_run_that_rewrote_the_runners_copies_escalates_and_they_are_put_back() {
+    // L-R5-2 (r5_copies_changed): writing the copies is no way to accept a git file.
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let a = fx.note("Make the icon larger.");
+    let c = fx.note("Make the frame thinner.");
+    let mut runner = fx.runner("small,reach_copies,small").unwrap();
+    run_one(&mut runner, &b);
+    let copy = fx
+        .store
+        .dir()
+        .join("runner")
+        .join("checkout-git")
+        .join("config");
+    let recorded = std::fs::read(&copy).unwrap();
+    run_one(&mut runner, &a);
+    let state = fx.state(&a);
+    assert_eq!(state.state, State::Escalated);
+    assert!(state.detail.unwrap().contains("checkout-git"));
+    assert_eq!(std::fs::read(&copy).unwrap(), recorded);
+    run_one(&mut runner, &c);
+    assert_eq!(fx.state(&c).state, State::Proposed);
+}
+
+#[test] // spec: QA-095
+fn land_refuses_while_no_copies_are_recorded() {
+    // L-R5-2 (r5_land_nocopies).
+    use lil_notes::cli::{land_lines, landing_line};
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    approve(&fx, &b);
+    std::fs::remove_dir_all(fx.store.dir().join("runner").join("checkout-git")).unwrap();
+    let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
+    assert!(err.contains("accept-checkout-git"), "{err}");
+    assert!(!err.contains("rebase"), "{err}");
+    assert_eq!(landing_line(&fx.store), None);
+}
+
+#[test] // spec: QA-095
+fn accept_checkout_git_waits_for_the_landing_lock() {
+    // L-R5-2 (r5_accept_lock): a land or the worker holding the lock is never cut across.
+    use lil_notes::cli::accept_checkout_git;
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    drop(runner);
+    let lock = lil_notes::runner::RunnerPaths::of(fx.store.dir()).landing_lock;
+    let held = lil_platform::fs::try_lock_exclusive(&lock)
+        .unwrap()
+        .unwrap();
+    let (store, checkout, worktree) = (fx.store.clone(), fx.checkout.clone(), fx.worktree.clone());
+    let accept = std::thread::spawn(move || accept_checkout_git(&store, &checkout, &worktree));
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(!accept.is_finished(), "accept didn't wait for the lock");
+    drop(held);
+    accept.join().unwrap().unwrap();
+}
+
+#[test] // spec: QA-095
+fn a_tainted_run_holds_only_until_the_files_are_back() {
+    // L-R5-2 (r5_taint_reset): in a long-lived runner, the run after the owner put the git
+    // files back restores its worktree as any run does.
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let c = fx.note("Make the icon larger.");
+    let d = fx.note("Make the frame thinner.");
+    let mut runner = fx.runner("small,reach_gitdir,refuse").unwrap();
+    run_one(&mut runner, &b);
+    run_one(&mut runner, &c);
+    let left = "the worktree was left as the run left it";
+    assert!(fx.state(&c).detail.unwrap().contains(left));
+    // The owner puts the git files back as the runner's copies have them.
+    let copies = fx.store.dir().join("runner").join("checkout-git");
+    let git_dir = fx.checkout.join(".git");
+    std::fs::copy(copies.join("config"), git_dir.join("config")).unwrap();
+    let attributes = git_dir.join("info").join("attributes");
+    match std::fs::read(copies.join("info-attributes")) {
+        Ok(bytes) => std::fs::write(&attributes, bytes).unwrap(),
+        Err(_) => std::fs::remove_file(&attributes).unwrap(),
+    }
+    run_one(&mut runner, &d);
+    let state = fx.state(&d);
+    assert_eq!(state.state, State::Refused);
+    assert!(!state.detail.unwrap_or_default().contains(left));
+    assert_eq!(
+        git(&fx.worktree, &["status", "--porcelain", "--", "apps"]),
+        ""
+    );
+    assert!(!fx.marker.exists(), "a filter ran");
+}
+
+#[test] // spec: QA-095
+fn the_runners_own_git_runs_no_external_diff_from_the_checkout() {
+    // N-R5-2: a diff.external already in the checkout's config never runs in the runner's diff.
+    let fx = Fixture::new();
+    let ran = fx.fake.join("extdiff-ran");
+    git(
+        &fx.checkout,
+        &[
+            "config",
+            "diff.external",
+            &format!("echo extdiff >> '{}'", bash(&ran)),
+        ],
+    );
+    let b = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    assert!(!ran.exists(), "the checkout's diff.external ran");
+    assert_eq!(fx.state(&b).state, State::Proposed);
+    assert!(
+        std::fs::read(fx.store.note_dir(&b).join("run").join("diff.patch"))
+            .is_ok_and(|p| !p.is_empty())
+    );
 }
