@@ -2538,3 +2538,26 @@ fn the_runners_own_git_runs_no_external_diff_from_the_checkout() {
             .is_ok_and(|p| !p.is_empty())
     );
 }
+
+#[test] // spec: QA-095
+fn the_restricted_paragraph_runs_to_its_end_in_the_real_wrapping() {
+    // R6-M1: a wrapped line of the real help starts with `--strict-mcp-config`.
+    let fx = Fixture::new();
+    let shown = lil_notes::runner::accept_claude_help(
+        &fx.store,
+        Path::new(FAKE),
+        &fx.options("realwrap").env,
+    )
+    .unwrap();
+    let words = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        words.contains("confines the file tools to the working directories"),
+        "{shown}"
+    );
+    assert!(
+        words.ends_with("settings, git and tool-configuration files."),
+        "{shown}"
+    );
+    assert!(!shown.contains("--resume"), "{shown}");
+}
+

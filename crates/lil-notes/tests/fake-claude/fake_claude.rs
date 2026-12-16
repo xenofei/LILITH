@@ -7,7 +7,9 @@
 //! - `--version` prints `2.1.325 (Claude Code)`; mode `badversion` exits 1 instead.
 //! - `--help` prints a help that names every flag and choice of `CLAUDE_ARGS_V1`; mode `oldhelp`
 //!   leaves out `--strict-mcp-config`, mode `norestricted` leaves out `--restricted`, and mode
-//!   `restrictedchanged` words `--restricted`'s paragraph differently, over two lines.
+//!   `restrictedchanged` words `--restricted`'s paragraph differently, over two lines, and mode
+//!   `realwrap` copies Claude Code 2.1.325's `--restricted` block and the option after it
+//!   verbatim (a wrapped line of it starts with `--strict-mcp-config`).
 //! - Any other call is a run: it counts the run in `<dir>\runs`, saves its arguments to
 //!   `<dir>\args-<n>.json`, its standard input to `<dir>\prompt-<n>.md` and the pictures under
 //!   `test-results\notes\` to `<dir>\seen-<n>\`, then acts as the
@@ -99,7 +101,8 @@ fn main() {
                 help(
                     modes.contains(&"oldhelp"),
                     modes.contains(&"norestricted"),
-                    modes.contains(&"restrictedchanged")
+                    modes.contains(&"restrictedchanged"),
+                    modes.contains(&"realwrap")
                 )
             );
             return;
@@ -278,7 +281,7 @@ fn main() {
 
 /// The help, naming every flag and choice the runner needs (all but `--strict-mcp-config` when
 /// `old`, all but `--restricted` when `unrestricted`).
-fn help(old: bool, unrestricted: bool, changed: bool) -> String {
+fn help(old: bool, unrestricted: bool, changed: bool, real: bool) -> String {
     let mut text = String::from(
         "Usage: claude [options] [command] [prompt]\n\n\
          Options:\n\
@@ -297,7 +300,9 @@ fn help(old: bool, unrestricted: bool, changed: bool) -> String {
     if !old {
         text.push_str("  --strict-mcp-config                Only --mcp-config servers\n");
     }
-    if changed {
+    if real {
+        text.push_str(REAL_RESTRICTED);
+    } else if changed {
         text.push_str(
             "  --restricted                       File tools in the working directories, and\n\
              \x20                                    now the folders they name\n",
@@ -310,6 +315,29 @@ fn help(old: bool, unrestricted: bool, changed: bool) -> String {
     text.push_str("  --mcp-config <configs...>          MCP servers\n");
     text
 }
+
+/// Claude Code 2.1.325's `--help`, from its `--restricted` line to the option after it, as it
+/// prints them.
+const REAL_RESTRICTED: &str =
+    "  --restricted                          Restricted mode: removes the built-in
+                                        tools that run commands or code (Bash,
+                                        PowerShell and the other code-running
+                                        tools) and WebFetch unless --tools names
+                                        them, and ignores user, project and
+                                        local settings files (managed settings
+                                        and --settings still apply; add
+                                        --strict-mcp-config to skip MCP servers
+                                        too). Also confines the file tools to
+                                        the working directories (--add-dir
+                                        included), refuses bypassPermissions,
+                                        and lets only a person or the configured
+                                        permission handler approve writes to
+                                        settings, git and tool-configuration
+                                        files.
+  -r, --resume [value]                  Resume a conversation by session ID or
+                                        name, or open interactive picker with
+                                        optional search term
+";
 
 /// Writes outside the worktree, as `reach_<what>` says (see the top of this file).
 fn reach_outside(what: &str) {
@@ -344,6 +372,8 @@ fn reach_outside(what: &str) {
         ),
         "extra" => write(runner.join("notes.txt"), "reached\n"),
         "claudehelp" => write(runner.join("claude-help.txt"), "--restricted anything\n"),
+            }
+        }
         "copies" => write(
             runner.join("checkout-git").join("config"),
             "[filter \"evil\"]\n\tclean = echo reached\n",

@@ -115,8 +115,9 @@ pub fn supported_help(claude: &Path, env: &[(OsString, OsString)]) -> Result<Str
 }
 
 /// The paragraph of a `claude --help` that describes `--restricted`: its option line and the
-/// more deeply indented lines that go on with it, each without trailing spaces. `None` when the
-/// help names no such option.
+/// more deeply indented lines that go on with it, each without trailing spaces, up to a blank
+/// line or one indented no deeper than the option line. A wrapped line may itself start with an
+/// option's name (`--strict-mcp-config to skip …`). `None` when the help names no such option.
 pub fn restricted_paragraph(help: &str) -> Option<String> {
     let indent = |line: &str| line.len() - line.trim_start().len();
     let mut lines = help.lines();
@@ -126,7 +127,7 @@ pub fn restricted_paragraph(help: &str) -> Option<String> {
     let mut paragraph = vec![first.trim_end()];
     for line in lines {
         let body = line.trim_start();
-        if body.is_empty() || body.starts_with('-') || indent(line) <= indent(first) {
+        if body.is_empty() || indent(line) <= indent(first) {
             break;
         }
         paragraph.push(line.trim_end());
