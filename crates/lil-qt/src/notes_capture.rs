@@ -479,35 +479,12 @@ pub fn log_tail(path: &Path, lines: usize) -> Option<Vec<String>> {
 const UNSTAMPED: &str = "This build has no source stamp: every note goes to the orchestrator.";
 
 /// The size of a note of `build` with `picks` pointed parts, with the reason in words: big when
-/// the build has no source stamp (QA-097), else [`suggested_size`].
+/// the build has no source stamp (QA-097), else [`lil_notes::suggest_size`].
 fn sized(picks: usize, kind: Kind, build: &BuildStamp) -> (Size, &'static str) {
     if build.commit.is_none() {
         (Size::Big, UNSTAMPED)
     } else {
-        suggested_size(picks, kind)
-    }
-}
-
-/// The size a note suggests (QA-092), with the reason in words: `small` for one or two pointed
-/// parts on a `change`, `big` otherwise.
-pub fn suggested_size(picks: usize, kind: Kind) -> (Size, &'static str) {
-    match (kind, picks) {
-        (Kind::Change, 1 | 2) => (
-            Size::Small,
-            "One or two pointed parts on a change: it can run at once.",
-        ),
-        (Kind::Change, 0) => (
-            Size::Big,
-            "No pointed part: the orchestrator plans where the change goes.",
-        ),
-        (Kind::Change, _) => (
-            Size::Big,
-            "More than two pointed parts: the orchestrator plans the change.",
-        ),
-        (Kind::Broken | Kind::Idea, _) => (
-            Size::Big,
-            "Only a change runs at once; something broken or an idea goes to the orchestrator.",
-        ),
+        lil_notes::suggest_size(picks, kind)
     }
 }
 
@@ -1107,13 +1084,13 @@ mod tests {
 
     #[test] // spec: QA-092
     fn the_size_follows_picks_and_kind() {
-        assert_eq!(suggested_size(1, Kind::Change).0, Size::Small);
-        assert_eq!(suggested_size(2, Kind::Change).0, Size::Small);
-        assert_eq!(suggested_size(3, Kind::Change).0, Size::Big);
-        assert_eq!(suggested_size(0, Kind::Change).0, Size::Big);
-        assert_eq!(suggested_size(1, Kind::Broken).0, Size::Big);
-        assert_eq!(suggested_size(1, Kind::Idea).0, Size::Big);
-        assert!(!suggested_size(1, Kind::Idea).1.is_empty());
+        assert_eq!(lil_notes::suggest_size(1, Kind::Change).0, Size::Small);
+        assert_eq!(lil_notes::suggest_size(2, Kind::Change).0, Size::Small);
+        assert_eq!(lil_notes::suggest_size(3, Kind::Change).0, Size::Big);
+        assert_eq!(lil_notes::suggest_size(0, Kind::Change).0, Size::Big);
+        assert_eq!(lil_notes::suggest_size(1, Kind::Broken).0, Size::Big);
+        assert_eq!(lil_notes::suggest_size(1, Kind::Idea).0, Size::Big);
+        assert!(!lil_notes::suggest_size(1, Kind::Idea).1.is_empty());
     }
 
     #[test] // spec: QA-097
