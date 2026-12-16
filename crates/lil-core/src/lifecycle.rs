@@ -66,6 +66,11 @@ pub trait IdleBlocker: Send + Sync {
     fn holds_drain(&self) -> bool {
         true
     }
+    /// Whether stopping the core now would stop work of this blocker's (ARCH-023): by default,
+    /// whether it is busy and holds drains. The jobs leave out the core's own.
+    fn has_work(&self) -> bool {
+        self.holds_drain() && self.busy()
+    }
 }
 
 /// The phases of ARCH-021's shutdown, in their order.
@@ -353,6 +358,15 @@ impl Lifecycle {
     fn any_blocker_busy(&self) -> bool {
         let blockers = self.shared.lock().blockers.clone();
         blockers.iter().any(|b| b.busy())
+    }
+
+    /// Whether the core has work (ARCH-023): a blocker has work ([`IdleBlocker::has_work`]),
+    /// such as a job queued or running (not one a restart holds, nor the core's own), or an
+    /// outside prompt being watched. Pending confirmations don't count. Looked at outside the
+    /// lock.
+    pub fn has_work(&self) -> bool {
+        let blockers = self.shared.lock().blockers.clone();
+        blockers.iter().any(|b| b.has_work())
     }
 
     /// The idle decision, under the lock (module docs).

@@ -1478,7 +1478,7 @@ TestCase {
         const host = makePanel(core)
         const panel = showAsset(host, "img_dock", dockResult())
         clickItem(find(actions(panel), "deprecateButton"))
-        answer(core, nextCall(core, "asset.deprecate"), Shapes.refusal("core.unreachable", "The core isn't connected."))
+        answer(core, nextCall(core, "asset.deprecate"), {status: "error", error: Shapes.unreachable("closed")})
         tryCompare(line(panel), "text", "The connection was lost before the answer came: it may have gone through.")
         verify(line(panel).warning)
     }

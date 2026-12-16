@@ -513,6 +513,10 @@ fn check_target(target: &str) -> Result<(), String> {
 /// that leads to one (LT-06).
 const NOT_LOCAL: &str = "LILITH opens files from this PC only.";
 
+/// The refusal of a file target with a part that names a Windows device (`NUL`, `LPT1`,
+/// `CONIN$`, …), judged on its text before anything is asked.
+const DEVICE_TARGET: &str = "This names a Windows device, not a file, so LILITH doesn't open it.";
+
 /// Whether the target `target` may go to the core as one of this PC (LT-06), from its text, the
 /// kind of its drive (`drive_kind`, asked only for a drive path) and the registered workspaces'
 /// folders (`registered`, read only for a network path):
@@ -560,8 +564,12 @@ fn registered_workspaces(env: &Env) -> Vec<PathBuf> {
 /// The largest `suite.toml` read for the registered workspaces (1 MiB).
 const SUITE_TOML_MAX_BYTES: u64 = 1024 * 1024;
 
-/// A path target held to the open rules and LT-06's ([`on_this_pc`]).
+/// A path target held to the open rules and LT-06's ([`on_this_pc`]); a part that names a
+/// device first, with its own words ([`DEVICE_TARGET`]).
 fn check_path_target(target: &str, env: &Env) -> Result<(), String> {
+    if target.split(['\\', '/']).any(is_device_name) {
+        return Err(DEVICE_TARGET.to_string());
+    }
     check_target(target)?;
     if !on_this_pc(target, lil_platform::fs::drive_kind, || {
         registered_workspaces(env)
@@ -1424,6 +1432,27 @@ mod tests {
         )
     }
 
+    /// A target with a part that names a device gets its own words, not "from this PC only",
+    /// in both forms; the device is seen on the text, so no drive is asked.
+    #[test] // spec: APP-020, APP-021
+    fn a_device_target_is_refused_with_its_own_words() {
+        assert!(!judged_unasked(r"C:\art\LPT1"));
+        let suite = "default_workspace = '\\\\server\\share\\ws'\n";
+        for device in [r"C:\art\LPT1", "C:/art/nul.png", r"C:\CONIN$\a.png"] {
+            for p in [
+                plan_with_suite(suite, &b64(device)),
+                plan_with_suite(suite, &format!("\"{device}\"")),
+            ] {
+                assert_eq!(p.opened, None, "{device}");
+                assert_eq!(p.link_refused.as_deref(), Some(DEVICE_TARGET), "{device}");
+            }
+        }
+        assert_eq!(
+            DEVICE_TARGET,
+            "This names a Windows device, not a file, so LILITH doesn't open it."
+        );
+    }
+
     /// The core's spelling of a workspace on a share or a mapped drive (review H2).
     const SHARE_WS: &str = r"\\server\share\ws";
 
@@ -1770,6 +1799,7 @@ mod tests {
     }
 
     #[test] // spec: APP-021
+    #[ignore = "reaches this PC's own admin share; run by hand"]
     fn a_lilref_behind_a_folder_link_to_a_share_is_refused() {
         // A folder symbolic link needs Developer Mode or the privilege, and a share of this PC
         // an account allowed to reach it: without them the case is skipped, and

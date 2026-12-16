@@ -37,8 +37,12 @@
 //                        the Inspector's CopyOut share this one object; one whose request is no
 //                        longer the latest knows it is replaced, and that no signal will come).
 //   cancel()             drops a copy or a drag still decoding: it places nothing, signals nothing.
+//                        For core/CopyOut.qml (each start takes the serial with it) and the tests
+//                        only: no panel calls it (crates/lil-qt/tests/clipboard_seams.rs).
 //   runDrags             true; false in the offscreen tests, where exec would wait: the drag is
 //                        built and its actions recorded, `dragEnded(0)` follows and nothing runs.
+//                        For the tests only: nothing under apps/lil-ui-kit/qml/ writes it (the
+//                        same test).
 //   testButtonDown       the "left button down" answer used instead of the real one, only while
 //                        runDrags is false (the tests' seam; true).
 // The files are decoded off the GUI thread (QImageReader, the format forced to PNG, Qt's

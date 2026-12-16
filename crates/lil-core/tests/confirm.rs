@@ -552,6 +552,7 @@ async fn a_cap_prompt_after_changed_facts_covers_confirm_too() {
         estimate: Money::parse_decimal("2").unwrap(),
         currency: "USD".into(),
         rate: None,
+        set_again: false,
     }];
     let seen = seal_facts(Some(facts_with(2))).sha256;
     let input = |key: &'static str| ConfirmInput {
@@ -1848,6 +1849,77 @@ fn turning_the_category_off_makes_calls_unavailable_without_an_app() {
         assert!(std::time::Instant::now() < deadline, "still {out}");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// A `core/drain` confirmation an earlier core run left pending is ended as expired when the
+/// core starts: approving it could drain nothing (its waiter died with that run), so it never
+/// keeps the new core up (ARCH-023, plan 4c follow-up). An agent's pending call survives.
+#[tokio::test] // spec: ARCH-023
+async fn an_earlier_runs_drain_confirmation_expires_at_start() {
+    let env = TestEnv::new();
+    let states = Arc::new(
+        StateRegistry::open(&env.env, Arc::new(|what: &str| panic!("fatal: {what}"))).unwrap(),
+    );
+    let clock = FakeClock::new();
+    let ids: Arc<dyn IdSource> = Arc::new(SeqIds::new());
+    let run = || {
+        let dyn_clock: Arc<dyn Clock> = clock.clone();
+        Confirm::new(
+            states.clone(),
+            Arc::new(lil_core::events::EventBus::new(dyn_clock.clone())),
+            dyn_clock,
+            ids.clone(),
+            UiPresence::new(),
+            Arc::new(NoNotificationPath),
+            LIFETIME,
+            McpConfirmation::Core,
+            lil_core::store::FailPoints::none(),
+        )
+    };
+    let request = |key: &str, tool: &str| ConfirmRequest {
+        scope: "cli|none".into(),
+        idem_key: key.into(),
+        tool: tool.into(),
+        args_hash: "h".into(),
+        arguments: json!({}),
+        caller_kind: "cli".into(),
+        session_id: "s_cli".into(),
+        project: None,
+        covers: vec![Cover::Confirm],
+        cap: None,
+        files: None,
+        facts: None,
+        facts_sha256: None,
+    };
+    let earlier = run();
+    let drain = earlier
+        .request(request("core:drain", "core/drain"))
+        .await
+        .unwrap();
+    let agent = earlier
+        .request(request("k-agent", "test.destructive"))
+        .await
+        .unwrap();
+    drop(earlier);
+    clock.advance(Duration::from_secs(1));
+
+    let next = run();
+    assert_eq!(
+        next.load(states.suite()).await.unwrap(),
+        1,
+        "only the agent's stays"
+    );
+    let tracked = next.tracked_ids();
+    assert!(!tracked.contains(&drain.confirmation_id), "{tracked:?}");
+    assert!(tracked.contains(&agent.confirmation_id), "{tracked:?}");
+    let history = next.list(ListState::History, 50).await.unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .find(|r| r.id == drain.confirmation_id)
+            .map(|r| r.state.wire()),
+        Some("expired")
+    );
 }
 
 /// I2: a reconcile posts a toast for each pending confirmation that has none, and removes a

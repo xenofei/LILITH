@@ -29,8 +29,10 @@
 // the panel's reason while the panel can't write or another action is out; its errors are said on
 // the actions line: `note.unknown` "That note is gone.", `caller.not_allowed` "LILITH didn't allow
 // this.", `note.limit` "This asset already has 500 notes. Delete one to add another.".
-// A re-read (an agent adds a note, say) makes the rows and the filter's tabs again: an edit goes on
-// with the text as typed (`editDraft`), and the keyboard goes back to where it was (`focusAfter`).
+// A re-read (an agent adds a note, say) updates the rows in place by note id (NoteRows): a row
+// whose note didn't change is kept as it is, and only a changed note's row is drawn again. New
+// counts make the filter's tabs again. A changed row's edit goes on with the text as typed
+// (`editDraft`), and the keyboard goes back to where it was (`focusAfter`).
 // When the row being edited leaves the list shown (resolved or reopened meanwhile), the filter
 // moves to All and the edit goes on. While the edit's save is out, Esc, the list's keys, a click on
 // another row and a showNote of another note wait for the answer (do nothing), so a failure finds
@@ -48,6 +50,7 @@ import Lilith.Core
 import Lilith.Shim
 import Lilith.UiKit
 import "InspectorScroll.js" as Scroll
+import "../../core/NoteRows.js" as NoteRows
 import "../../core/NoteWords.js" as NoteWords
 import "../review/TakeRoles.js" as TakeRoles
 
@@ -74,8 +77,8 @@ Flickable {
     // The row whose text is being edited, and the row that asks before a delete ("" for none).
     property string editingId
     property string confirmingId
-    // The text being edited, as typed: a re-read makes the rows again, and the field made again
-    // starts from it. The stored text when editing starts; "" when it ends.
+    // The text being edited, as typed: a re-read can make its row again (the row left the list
+    // shown and came back), and the field made again starts from it. The stored text when editing starts; "" when it ends.
     property string editDraft
     // The note whose edit the draft holds, its stored text when the edit started, and whether the
     // edit is ending by Enter (saved) or Esc. An edit with a changed draft that ends any other way
@@ -186,7 +189,15 @@ Flickable {
         _sync()
     }
 
-    onRowsChanged: Qt.callLater(tab._sync)
+    onRowsChanged: {
+        NoteRows.sync(rowModel, rows)
+        Qt.callLater(tab._sync)
+    }
+
+    // The rows shown, by note id (NoteRows).
+    ListModel {
+        id: rowModel
+    }
 
     function setFilter(f) {
         if (filters.indexOf(f) >= 0 && f !== filter) {
@@ -349,8 +360,8 @@ Flickable {
 
     // ---- the keyboard after a re-read -----------------------------------------------------------
 
-    // A re-read makes the rows again, and new counts make the filter's tabs again, so the control
-    // with the keyboard can go. `focusAfter(item)` (InspectorActions' keepFocus) gives the keyboard
+    // A re-read can make a row again (it left the list shown and came back), and new counts make
+    // the filter's tabs again, so the control with the keyboard can go. `focusAfter(item)` (InspectorActions' keepFocus) gives the keyboard
     // back to where it was: the row's edit field made again (the cursor at the end), Keep or Delete
     // of the row's question made again, the filter's current tab, else the list. False when none
     // takes it. `_filterHeld`: the filter tab that had the keyboard as the re-read came, or null.
@@ -511,7 +522,7 @@ Flickable {
             width: column.width
             height: contentHeight
             interactive: false
-            model: tab.rows
+            model: rowModel
             activeFocusOnTab: true
             keyNavigationEnabled: true
             highlightFollowsCurrentItem: false
@@ -546,9 +557,9 @@ Flickable {
             delegate: Item {
                 id: row
                 required property int index
-                required property var modelData
+                required property string json
 
-                readonly property var note: modelData
+                readonly property var note: JSON.parse(json)
                 readonly property bool isCurrent: ListView.isCurrentItem
                 readonly property string numberText: tab.numberOf(note)
                 readonly property string fullText: NoteWords.plain(note.text, 2000, tab.panel.shownText)

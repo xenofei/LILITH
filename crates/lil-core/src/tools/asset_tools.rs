@@ -29,7 +29,8 @@
 //!   `ref` is the first file's candidate ref, `handoff.refs` every file's.
 //! - **Trust records** (ARCH-060; Appendix H "Trust"; P4b-R28): `copy` and `asset.collect`
 //!   give each run file an `untrusted` record in the same manifest edit, its source
-//!   `{kind: "import" | "collect", ref: <the path it came from>}`. Only `app/asset.trust`
+//!   `{kind: "import" | "collect", ref: <the file name it came in under>}` and the file's
+//!   `sha256`, never the folder it came from. Only `app/asset.trust`
 //!   ([`trust`], from a verified app) clears one; sign-off carries them (`pipeline::signoff`).
 //! - **Same bytes** (CORE-168; Appendix H "Duplicates"): `asset.import`, in either mode, adds
 //!   "same bytes as <ref> (file <n>)" to `warnings` for each file whose SHA-256 a sealed or
@@ -47,6 +48,11 @@
 //!   version; `handoff.refs` is empty. The edit that makes the asset's manifest publishes
 //!   `{kind: "created"}` on its topic, before its `{kind: "manifest"}`; a copy import's
 //!   `created` comes from the Record stage (`pipeline::apply_record`).
+//! - **An agent's paths** (CORE-029): from a caller that isn't `ui:*` or `cli`, every path
+//!   `asset.import` is given and every `external` path `asset.collect` re-hashes must lie inside
+//!   the workspace (its `inbox/` with it) or the owned engine's output folder, judged on its
+//!   text before anything looks it up (`lil_platform::paths::may_hand_on` with those folders);
+//!   any other path, a network path among them, is `store.path_invalid`, with no pop-up.
 //! - **`asset.collect`** re-hashes each external file (a difference is `ref.hash_mismatch`),
 //!   copies them in as a candidate run like `copy`, and removes `external` (the other keys
 //!   keep their order). An agent's or a script's collect of a file named like Claude Code's
@@ -127,11 +133,13 @@
 //!   orphan). The run can also be finished with `asset.signoff`, but only when the version that
 //!   sign-off plans is the run's target: no `bump`, and the asset's `version` not above the
 //!   approved version unless it is that target (an open run started before the failed restore
-//!   leaves it at that run's own target). Otherwise the sign-off fails as for a passed leftover;
-//!   a retry of the restore always works. That sign-off is a plain one: no `restored` reason in
+//!   leaves it at that run's own target). Otherwise the sign-off is refused before anything is
+//!   sealed (`version.exists`, naming the run and its unrecorded folder), as for a passed
+//!   leftover; a retry of the restore always works. That sign-off is a plain one: no `restored` reason in
 //!   the status log and no `restored` event, and, like any plain sign-off, it rejects the other
 //!   open runs for its version (pinning those in `keep_runs`). A leftover that a later sign-off has
-//!   passed can no longer be signed off (its files are in the unrecorded folder); it goes away
+//!   passed can no longer be signed off (its files are in the unrecorded folder: `version.exists`,
+//!   naming the run and the folder, retry after resolving); it goes away
 //!   when a plain sign-off of another run rejects it.
 //! - **`asset.request_signoff`** moves the status to `in_review` (CORE-053) with a manifest
 //!   edit; an asset already `in_review` is left as it is, and an `approved`, `exported` or
@@ -232,7 +240,7 @@ use lil_protocol::codes::{
     MANIFEST_NEEDS_REPAIR, PARAMS_INVALID, REF_HASH_MISMATCH, REF_INVALID, STATE_UNAVAILABLE,
     STATUS_INVALID_TRANSITION, STORE_HASH_CONFLICT, VERSION_EXISTS, WORKSPACE_REQUIRED,
 };
-use lil_protocol::{AgentHint, EffectClass, ErrorBody, Fix, UiAction};
+use lil_protocol::{AgentHint, CallerKind, EffectClass, ErrorBody, Fix, UiAction};
 use lil_schema::{
     AssetRef, Bump, CandidateRun, Flag, Label, LinkRef, Manifest, SCHEME, Status, StatusEvent,
     Take, TrustRecord, TrustSource, TrustSourceKind, TrustState, Version, YamlEdit, bare_sha256,
@@ -801,14 +809,30 @@ fn workspace_name(ctx: &CallCtx, path: &Path) -> Result<String, ErrorBody> {
 }
 
 /// The sources named by `paths` (absolute), with their workspace names, which must differ
-/// (without regard to case).
-fn sources(ctx: &CallCtx, paths: &[String]) -> Result<Vec<(PathBuf, String)>, ErrorBody> {
+/// (without regard to case). From an agent (a caller that isn't `ui:*` or `cli`), each path is
+/// judged on its text first, before anything looks it up ([`agent_may_import`], CORE-029).
+fn sources(
+    ctx: &CallCtx,
+    services: &AssetServices,
+    a: &Asset,
+    paths: &[String],
+) -> Result<Vec<(PathBuf, String)>, ErrorBody> {
     if paths.is_empty() {
         return Err(invalid(ctx, "files lists at least one file".to_string()));
     }
+    let agent = !matches!(ctx.session.caller, CallerKind::Ui(_) | CallerKind::Cli);
     let mut seen = BTreeSet::new();
     let mut found = Vec::with_capacity(paths.len());
     for p in paths {
+        if agent && !agent_may_import(p, services, a) {
+            return Err(StoreError::PathInvalid {
+                path: p.clone(),
+                why: "an agent imports only from the workspace, its inbox or the owned \
+                      engine's output folder, judged by the path's text; import it from the app"
+                    .to_string(),
+            }
+            .to_error(&ctx.trace_id));
+        }
         let path = PathBuf::from(p);
         if !path.is_absolute() {
             return Err(invalid(
@@ -826,6 +850,38 @@ fn sources(ctx: &CallCtx, paths: &[String]) -> Result<Vec<(PathBuf, String)>, Er
         found.push((path, name));
     }
     Ok(found)
+}
+
+/// Whether an agent may import from `path`, on its text alone (CORE-029, owner decisions
+/// 2026-12-12): it must lie inside the workspace (its `inbox/` with it) or the owned engine's
+/// output folder. `lil_platform::paths::may_hand_on` judges the spelling and admits a network
+/// path only inside those folders; a local path must also be inside one of them by its text
+/// (ASCII case ignored, `/` read as `\`, no `.` or `..` part). Only a drive path's drive is
+/// asked about; nothing is opened.
+fn agent_may_import(path: &str, services: &AssetServices, a: &Asset) -> bool {
+    let mut folders = vec![a.open.ws.path.clone()];
+    folders.extend(
+        services
+            .engine_output
+            .get()
+            .and_then(|output| output.owned_output()),
+    );
+    let norm = |s: &str| {
+        s.replace('/', "\\")
+            .to_ascii_lowercase()
+            .trim_end_matches('\\')
+            .to_string()
+    };
+    let target = norm(path);
+    let inside = !target.split('\\').any(|c| c == "." || c == "..")
+        && folders.iter().any(|folder| {
+            let folder = norm(&folder.to_string_lossy());
+            target
+                .strip_prefix(&folder)
+                .is_some_and(|rest| rest.starts_with('\\'))
+        });
+    inside
+        && lil_platform::paths::may_hand_on(path, lil_platform::fs::drive_kind, || folders.clone())
 }
 
 fn untrusted(names: &[String]) -> Vec<NamedFile> {
@@ -929,15 +985,24 @@ async fn stage_candidate_run(
             "role": "candidate",
             "sha256": sha256,
         }));
+        // An import or collect names its source by file name and hash, never by the folder
+        // it came from (ARCH-060); an inbox keep names the inbox ref.
+        let (r#ref, source_sha256) = match inbox {
+            Some(origin) => (origin.r#ref.clone(), None),
+            None => (
+                source
+                    .file_name()
+                    .map_or_else(|| name.clone(), |n| n.to_string_lossy().into_owned()),
+                Some(sha256.clone()),
+            ),
+        };
         hashes.push(sha256);
         trust.push((
             format!("candidates/{run_id}/{name}"),
             TrustRecord {
                 state: TrustState::Untrusted,
-                sources: vec![TrustSource {
-                    kind,
-                    r#ref: inbox.map_or_else(|| source.display().to_string(), |o| o.r#ref.clone()),
-                }],
+                sources: vec![TrustSource { kind, r#ref }],
+                sha256: source_sha256,
                 marked_trusted: None,
             },
         ));
@@ -1039,13 +1104,17 @@ async fn stage_candidate_run(
 // The tools.
 // ---------------------------------------------------------------------------------------------
 
-async fn import(ctx: &CallCtx, args: ImportArgs) -> Result<(ImportResult, String), ErrorBody> {
+async fn import(
+    ctx: &CallCtx,
+    services: &AssetServices,
+    args: ImportArgs,
+) -> Result<(ImportResult, String), ErrorBody> {
     let a = asset_of(ctx, args.project, &args.asset_id).await?;
     let asset_type = args.asset_type.trim();
     if asset_type.is_empty() || asset_type.chars().any(char::is_control) {
         return Err(invalid(ctx, "type is one non-empty line".to_string()));
     }
-    let files = sources(ctx, &args.files)?;
+    let files = sources(ctx, services, &a, &args.files)?;
     let who = Writer::of(&ctx.session.caller);
     let include = args.include_instruction_files == Some(true);
     let Kept {
@@ -1474,7 +1543,11 @@ async fn link_external(
     ))
 }
 
-async fn collect(ctx: &CallCtx, args: AssetArgs) -> Result<(CollectResult, String), ErrorBody> {
+async fn collect(
+    ctx: &CallCtx,
+    services: &AssetServices,
+    args: AssetArgs,
+) -> Result<(CollectResult, String), ErrorBody> {
     let a = asset_of(ctx, args.project, &args.asset_id).await?;
     let error = |e: StoreError| e.to_error(&ctx.trace_id);
     let Some(m) = read_manifest(a.store(), &a.manifest).await.map_err(error)? else {
@@ -1488,7 +1561,7 @@ async fn collect(ctx: &CallCtx, args: AssetArgs) -> Result<(CollectResult, Strin
         ));
     }
     let paths: Vec<String> = view.external.iter().map(|e| e.path.clone()).collect();
-    let files = sources(ctx, &paths)?;
+    let files = sources(ctx, services, &a, &paths)?;
     // CORE-040 (P4b-R29): the copies are the caller's writes, checked before anything is
     // staged and named as the file in the asset's folder.
     let who = Writer::of(&ctx.session.caller);
@@ -1708,6 +1781,45 @@ fn with_sealed_keys(mut m: Manifest, sealed_files: &[(String, String)]) -> Manif
     m
 }
 
+/// A chosen file of `run` is missing from its run folder: when a seal already took the run's
+/// files into `v<target_version>/`, a folder the manifest records nowhere (a sign-off whose
+/// Record stage failed), and this sign-off plans another `version`, it can never seal them, so
+/// it is refused before anything is sealed (`version.exists`, naming the run and the folder;
+/// plan 4c follow-up). A sign-off as that very version goes on: the seal adopts the folder
+/// (ruling Q31). Anything else missing is the seal's to report.
+async fn refuse_unrecorded_seal(
+    ctx: &CallCtx,
+    a: &Asset,
+    run: &CandidateRun,
+    version: Version,
+) -> Result<(), ErrorBody> {
+    let Some(target) = run.target_version.filter(|t| *t != version) else {
+        return Ok(());
+    };
+    let versions = a
+        .store()
+        .versions(&a.project, &a.asset_id)
+        .await
+        .map_err(|e| e.to_error(&ctx.trace_id))?;
+    let Some(sealed) = versions
+        .iter()
+        .find(|v| v.version == target && v.unrecorded)
+    else {
+        return Ok(());
+    };
+    Err(ErrorBody::new(
+        &VERSION_EXISTS,
+        format!(
+            "The run `{}` can't be signed off as {version}: a sign-off that was never recorded \
+             sealed its files into `{}/`, so they are no longer in the run folder. That folder \
+             is no version of `{}`; to bring an older version back, restore it with \
+             asset.restore_version.",
+            run.run_id, sealed.dir, a.asset_id
+        ),
+        ctx.trace_id.clone(),
+    ))
+}
+
 /// `asset.signoff` from the version lock on (module docs), `guard` holding it: the Record
 /// stage drops it.
 async fn signoff_locked(
@@ -1748,7 +1860,7 @@ async fn signoff_locked(
     let by = SignedOffBy::caller(&ctx.session.caller);
     let now = store.now_utc();
     let bump = args.bump.map(Bump::from);
-    let (planned, version) = plan_signoff_with(
+    let (mut planned, version) = plan_signoff_with(
         &with_recorded(&m, &args.run_id, &filled),
         &args.run_id,
         &chosen,
@@ -1759,6 +1871,10 @@ async fn signoff_locked(
         now,
     )
     .map_err(|e| traced(ctx, e))?;
+    // A new version never carries a full path (ARCH-060): an old trust record the open's pass
+    // and the reconcile's naming missed is named in the snapshot before it is sealed, and in
+    // the live manifest by the edit below.
+    planned.name_trust_refs();
     // The pick log's lines of a sign-off from Review (CORE-176), one per signed take, written
     // after the Record stage records the sign-off.
     let pick_lines = match args.review_view {
@@ -1784,6 +1900,7 @@ async fn signoff_locked(
     // edited outside the suite is refused here (the fast path), and the seal checks again in
     // its sealing folder, so a save that lands in between is never sealed either.
     let mut expected = BTreeMap::new();
+    let mut missing = false;
     for name in &run.selected {
         // `plan_signoff` checked each name; a name without a record at the top of the run
         // folder is refused before anything moves, never skipped.
@@ -1804,17 +1921,22 @@ async fn signoff_locked(
             .dir
             .join(&format!("candidates/{}/{name}", run.run_id))
             .map_err(error)?;
-        // A missing file is the seal's to report.
-        if let Some(found) = store.hash(&rel).await.map_err(error)?
-            && found != hex
-        {
-            return Err(error(StoreError::Changed {
-                path: rel,
-                expected: hex,
-                found,
-            }));
+        // A missing file is the seal's to report, after the check below.
+        match store.hash(&rel).await.map_err(error)? {
+            Some(found) if found != hex => {
+                return Err(error(StoreError::Changed {
+                    path: rel,
+                    expected: hex,
+                    found,
+                }));
+            }
+            Some(_) => {}
+            None => missing = true,
         }
         expected.insert(name.clone(), hex);
+    }
+    if missing {
+        refuse_unrecorded_seal(ctx, &a, &run, version).await?;
     }
     let sealed = store
         .seal(
@@ -1889,6 +2011,7 @@ async fn signoff_locked(
         if again != version {
             return Err(conflict(&rel));
         }
+        out.name_trust_refs();
         // Ruling Q17: the chosen files are a subset of the sealed ones, with the same hashes;
         // then every sealed file goes into `hashes`, and the `v<version>/` keys must be
         // exactly the sealed files (a stray key there is a conflict).
@@ -2281,7 +2404,9 @@ async fn restore_version(
         .versions(&a.project, &a.asset_id)
         .await
         .map_err(error)?;
-    let Some(old) = versions.iter().find(|v| v.version == from) else {
+    // A sealed folder the manifest records nowhere is no version to restore. The list keeps
+    // it for the rest: a leftover's target and a taken folder are found on disk.
+    let Some(old) = versions.iter().find(|v| v.version == from && !v.unrecorded) else {
         return Err(ErrorBody::new(
             &ASSET_UNKNOWN,
             format!(
@@ -3356,6 +3481,8 @@ async fn trash_facts(
         .await
         .map_err(|e| e.to_error(""))?
         .into_iter()
+        // A sealed folder the manifest records nowhere is an orphan, not a version (review L-1).
+        .filter(|v| !v.unrecorded)
         .map(|v| v.version.to_string())
         .collect();
     Ok(Some(ConfirmFacts {
@@ -3711,19 +3838,27 @@ fn names_file(m: &Manifest, path: &str) -> bool {
 /// late-bound asset services (P4b-R32): `asset.trash` checks its asset's use through them, and
 /// `asset.mark` and `asset.signoff` give the pick log their `thumbs` (CORE-176).
 pub fn register_asset_tools(reg: &mut Registry, services: &AssetServices) {
+    let importing = services.clone();
     reg.register(typed_tool(
         "asset.import",
         IMPORT_DESCRIPTION,
         EffectClass::Write,
         WORKSPACE_MODULE,
-        |ctx, args: ImportArgs| Box::pin(import(ctx, args)),
+        move |ctx, args: ImportArgs| {
+            let services = importing.clone();
+            Box::pin(async move { import(ctx, &services, args).await })
+        },
     ));
+    let collecting = services.clone();
     reg.register(typed_tool(
         "asset.collect",
         COLLECT_DESCRIPTION,
         EffectClass::Write,
         WORKSPACE_MODULE,
-        |ctx, args: AssetArgs| Box::pin(collect(ctx, args)),
+        move |ctx, args: AssetArgs| {
+            let services = collecting.clone();
+            Box::pin(async move { collect(ctx, &services, args).await })
+        },
     ));
     let signing = services.clone();
     reg.register(typed_tool(

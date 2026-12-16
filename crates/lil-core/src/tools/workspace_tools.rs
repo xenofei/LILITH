@@ -17,6 +17,11 @@
 //! of that path made absolute. `served` marks the workspace this core serves, the default
 //! (owner decision 2), when its folder exists.
 //!
+//! **From an agent** (a caller that isn't `ui:*` or `cli`), both tools first judge the path on
+//! its text, before anything looks it up (`lil_platform::paths::may_hand_on`, no folder given):
+//! a network path, a mapped drive, a device name, a `\\?\` spelling or a stray `:` is
+//! `store.path_invalid`, since only you register a workspace on a share.
+//!
 //! **`workspace.create`:**
 //! 1. The path is made absolute and passed through `check_workspace` before anything is
 //!    created (QA-040), then created (`fsops::ensure_dir`), canonicalised and checked again (a
@@ -74,7 +79,7 @@ use lil_platform::fs::{PLACEHOLDER_ATTRIBUTES, Probe};
 use lil_platform::names::{WORKSPACE_FILE, workspace_file_in};
 use lil_platform::paths::{folder_key, strip_verbatim};
 use lil_platform::{Env, check_workspace};
-use lil_protocol::{EffectClass, ErrorBody, codes};
+use lil_protocol::{CallerKind, EffectClass, ErrorBody, codes};
 use lil_schema::SuiteToml;
 use lil_schema::workspace_yaml::{
     PROGRESS_TEMPLATE, new_project_yaml, new_workspace_yaml, read_workspace_yaml,
@@ -1104,6 +1109,29 @@ fn discard_new_folders(made: &[PathBuf]) {
     }
 }
 
+/// For a caller that isn't `ui:*` or `cli`, the folder `path` judged on its text before
+/// anything looks it up (`lil_platform::paths::may_hand_on`, with no folder a network path may
+/// lie in): only you register a workspace on a share. A network path, a mapped drive, a device
+/// name, a `\\?\` spelling or a stray `:` is `store.path_invalid`.
+///
+/// # Errors
+/// `store.path_invalid` for a path the text rule refuses.
+fn agent_text_rule(ctx: &CallCtx, path: &str) -> Result<(), ErrorBody> {
+    if matches!(ctx.session.caller, CallerKind::Ui(_) | CallerKind::Cli)
+        || lil_platform::paths::may_hand_on(path, lil_platform::fs::drive_kind, Vec::new)
+    {
+        return Ok(());
+    }
+    Err(StoreError::PathInvalid {
+        path: path.to_string(),
+        why: "an agent registers only a folder on this PC, judged by the path's text (no \
+              network path, mapped drive, device name, \\\\?\\ spelling or stray ':'); register \
+              it from the app"
+            .to_string(),
+    }
+    .to_error(&ctx.trace_id))
+}
+
 /// `workspace.create`'s body (module docs).
 async fn create(
     t: &Tools,
@@ -1111,6 +1139,7 @@ async fn create(
     args: WorkspaceCreateArgs,
 ) -> Result<(WorkspaceCreateResult, String), ErrorBody> {
     let trace_id = ctx.trace_id.as_str();
+    agent_text_rule(ctx, &args.path)?;
     // 1. Absolute, and seen by the guard before anything exists.
     let abs = absolute(&args.path, trace_id)?;
     check_workspace(&abs);
@@ -1227,6 +1256,7 @@ async fn set_default(
     args: SetDefaultArgs,
 ) -> Result<(SetDefaultResult, String), ErrorBody> {
     let trace_id = ctx.trace_id.as_str();
+    agent_text_rule(ctx, &args.path)?;
     let abs = absolute(&args.path, trace_id)?;
     check_workspace(&abs);
     if let Some(e) = instruction_refusal(&args.path, &abs, trace_id) {

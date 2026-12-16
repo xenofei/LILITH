@@ -141,9 +141,11 @@ TestCase {
                 core.respond(c.id, detail())
             } else if (c.name === "app/thumbs.request") {
                 const px = c.args.large_px || Math.min(2048, Math.round(c.args.tier * (c.args.scale || 1)))
-                const thumbs = (c.args.items || []).map(i => ({path: i.path, sha256: "a".repeat(64), media_kind: "image",
-                                                               renderer: "image@1", state: "ready", px: px,
-                                                               file: c.args.large_px ? renderOf(i.path) : smallPng}))
+                // As the core answers: `image@2`, and above 512 px the original's size (the render's).
+                const thumbs = (c.args.items || []).map(i => Object.assign(
+                    {path: i.path, sha256: "a".repeat(64), media_kind: "image", renderer: "image@2", state: "ready",
+                     px: px, file: c.args.large_px ? renderOf(i.path) : smallPng},
+                    px > 512 ? {original: {w: 1024, h: 683}} : {}))
                 answered[c.id] = true
                 core.respond(c.id, {status: "ok", thumbs: thumbs})
             }

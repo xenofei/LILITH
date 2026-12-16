@@ -657,7 +657,7 @@ TestCase {
             wait(0)
         }
         tryVerify(() => panel.editError !== "", 2000, "the failure line")
-        compare(panel.editError, "2 of 12 changes failed: The manifest is locked.")
+        compare(panel.editError, "2 changes weren't applied: The manifest is locked.")
         const line = find(panel.severalView, "editError")
         verify(line.visible)
         compare(line.textFormat, Text.PlainText)
@@ -935,7 +935,7 @@ TestCase {
         compare(marksMade(core).length, 17, "a refusal pumps the next target")
         answerMarksWhere(core, () => true, c => Shapes.markResultWithTags([], 3))
         compare(marksMade(core).length, 20)
-        compare(panel.editError, "1 of 12 changes failed: That rating isn't one it takes.")
+        compare(panel.editError, "1 change wasn't applied: That rating isn't one it takes.")
     }
 
     // A real switch goes through "connecting" (no workspace) to "ready" on the other workspace: the
@@ -969,6 +969,29 @@ TestCase {
             answer(core, c, unreachable())
         compare(marksMade(core).length, 16)
         compare(panel.editError, "12 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes may not have been applied: the connection closed while it was under way; it may have run.")
+    }
+
+    // L-3: an outage, a reconnect to the same workspace, then a later switch with no edit between:
+    // the line keeps the reason it was written with.
+    function test_a_switch_after_a_reconnect_keeps_the_outages_reason() { // spec: APP-145
+        const core = makeCore()
+        const host = makePanel(core)
+        const panel = host.panel
+        const said = "12 changes weren't applied: the core isn't connected, so nothing was sent. 8 changes may not have been applied: the connection closed while it was under way; it may have run."
+        select(panel, rowsOf("img_a", 20))
+        tryVerify(() => panel.severalView !== null && panel.shared && panel.shared.count === 20, 2000)
+        find(panel.severalView, "ratingStars").rate(4)
+        const out = open(core, "asset.mark")
+        core.applyState({connection: "reconnecting"})
+        compare(panel.editError, said)
+        core.applyState({connection: "ready", workspace: {id: "0123456789abcdef", path: "D:/art/harbor"}})
+        for (const c of out)
+            answer(core, c, ({status: "error", error: Shapes.unreachable("closed")}))
+        compare(panel.editError, said)
+        // Later, a real switch to another workspace.
+        core.applyState({connection: "connecting"})
+        core.applyState({connection: "ready", workspace: {id: "fedcba9876543210", path: "D:/art/other"}})
+        compare(panel.editError, said, "the outage's reason stays")
     }
 
     // The not-sent line stays over an Inbox item and shows there (audit R25).
@@ -1084,7 +1107,7 @@ TestCase {
         answerMarksWhere(core, () => true,
                          c => c.args.asset_id === "img_c07" ? Shapes.refusal("store.io", "Locked.") : ok(c))
         compare(panel.editProgress, "")
-        compare(panel.editError, "1 of 20 changes failed: Locked.")
+        compare(panel.editError, "1 change wasn't applied: Locked.")
         verify(find(view, "editError").visible)
         verify(!line.visible)
         // Two batches out (two fields): the line stays until neither is out.
@@ -1227,7 +1250,7 @@ TestCase {
         tryVerify(() => shown.canWrite, 2000, "img_far is read")
         find(info(shown), "ratingStars").rate(2)
         answer(core, nextCall(core, "asset.mark"), Shapes.refusal("store.io", "Locked."))
-        tryVerify(() => shown.editError === "The change failed: Locked.", 2000)
+        tryVerify(() => shown.editError === "1 change wasn't applied: Locked.", 2000)
         const gen = shown.selectionGeneration
         select(shown, listed, {active: ref("img_near")})
         compare(shown.assetRef, ref("img_near"))

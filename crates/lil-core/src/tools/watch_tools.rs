@@ -44,7 +44,10 @@ const NOTIFY_DESCRIPTION: &str = "Tell the workspace watcher that files changed:
     (workspace-relative, or absolute inside the workspace; a folder covers its whole subtree) \
     is reconciled with the index, and an outside edit of a candidate or sealed file is \
     recorded as a human edit, never overwritten. Paths outside the workspace or in its private \
-    folders are returned as ignored. Use it where the folder can't be watched, or after a \
+    folders are returned as ignored. These are outside by their text, before anything looks \
+    them up: \\\\?\\ and \\\\.\\ spellings, mapped network drives, network paths outside the \
+    workspace, Windows device names (NUL, COM1, LPT1, CONIN$) and a ':' after the drive's. \
+    Use it where the folder can't be watched, or after a \
     tool changed files the watcher may have missed. `by` says who made the changes: an agent \
     gives its own kind (and its session_id); without it, the caller is recorded. Only the \
     files named exactly are attributed: a folder's changes stay human edits.";

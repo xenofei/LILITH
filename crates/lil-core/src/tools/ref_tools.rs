@@ -36,7 +36,10 @@ const RESOLVE_DESCRIPTION: &str = "Resolve a lil:// ref or a file path to the as
     registry/redirects.yaml to where the asset is now (redirected_from lists them), and a \
     sealed ref's hash is checked against the version (ref.hash_mismatch). path: an absolute or \
     workspace-relative path; kind says what it is: sealed (read_only), candidate, asset, inbox \
-    or outside. Errors: asset.trashed (with entry_id), ref.redirect_broken (a loop or a dead \
+    or outside. These are outside by their text, before anything looks them up: \\\\?\\ and \
+    \\\\.\\ spellings, mapped network drives, network paths outside the workspace, Windows \
+    device names (NUL, COM1, LPT1, CONIN$) and a ':' after the drive's. Errors: asset.trashed \
+    (with entry_id), ref.redirect_broken (a loop or a dead \
     end: chain, reason, to), asset.unknown. Give exactly one of ref and path.";
 
 /// The longest path accepted, in bytes of UTF-8.

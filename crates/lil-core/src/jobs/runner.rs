@@ -4172,6 +4172,20 @@ impl Jobs {
         }
     }
 
+    /// Whether stopping the core now would stop a job (ARCH-023): one is queued, running or in
+    /// its completions, as [`Jobs::busy`] counts them before a drain, other than the core's own
+    /// (`comfy.inventory`, submitted again each time ComfyUI is ready).
+    pub fn has_work(&self) -> bool {
+        self.shared.queue().jobs.values().any(|a| {
+            let cores_own = a
+                .info
+                .started_by
+                .as_ref()
+                .is_some_and(|s| s.surface == Surface::Core);
+            !cores_own && (!a.restart_held || a.running || a.completing)
+        })
+    }
+
     /// The suite `state.db`: the engines keep their caches in it (the ComfyUI client's id,
     /// its uploads and model hashes, Appendix F).
     pub fn suite_state(&self) -> Arc<StateDb> {
@@ -4235,6 +4249,10 @@ impl IdleBlocker for Jobs {
 
     fn busy(&self) -> bool {
         Jobs::busy(self)
+    }
+
+    fn has_work(&self) -> bool {
+        Jobs::has_work(self)
     }
 }
 

@@ -47,9 +47,9 @@ pub use registry::{
     facts_fn, fill_touches, typed_tool, with_estimate_key,
 };
 pub use services::{
-    AssetServices, AssetUse, InUse, ResourceIds, THUMB_LARGE_PX, THUMB_MAX_ITEMS, THUMB_MAX_PX,
-    THUMB_ORIGINAL_ABOVE, THUMB_SCALES, THUMB_TIERS, ThumbState, Thumbnails, thumbs_request_px,
-    tier_px,
+    AssetServices, AssetUse, InUse, OutputFolder, ResourceIds, THUMB_LARGE_PX, THUMB_MAX_ITEMS,
+    THUMB_MAX_PX, THUMB_ORIGINAL_ABOVE, THUMB_SCALES, THUMB_TIERS, ThumbState, Thumbnails,
+    thumbs_request_px, tier_px,
 };
 pub use stages::{
     AllowOnce, Approval, BillingBasis, CapHit, CascadeSettings, ConfirmDecision, ConfirmInput,

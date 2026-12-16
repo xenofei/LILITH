@@ -781,7 +781,8 @@ impl<'a> Resolver<'a> {
     }
 
     /// `Some(content hash)` of `name`'s version `version` (`Some(None)` when it isn't known),
-    /// `None` when there is no such version.
+    /// `None` when there is no such version: a sealed folder the manifest records nowhere is
+    /// none (review L-2).
     async fn content_hash(
         &self,
         name: &Name,
@@ -793,7 +794,7 @@ impl<'a> Resolver<'a> {
             .await
             .map_err(|e| e.to_error(""))?
             .into_iter()
-            .find(|v| v.version == version)
+            .find(|v| v.version == version && !v.unrecorded)
             .map(|v| v.content_hash))
     }
 
@@ -1094,11 +1095,13 @@ mod tests {
             assert!(!is_device_name(name), "{name}");
             assert!(!schema_reserved(name), "{name}");
         }
-        // The text rule's list is the wider one: these the schema doesn't reserve.
-        for name in ["COM0", "lpt0.txt", "CONIN$", "conout$"] {
+        // The digit 0 and the console names, as the whole name: both refuse them.
+        for name in ["COM0", "lpt0.txt", "CONIN$", "conout$ ."] {
             assert!(is_device_name(name), "{name}");
-            assert!(!schema_reserved(name), "{name}");
+            assert!(schema_reserved(name), "{name}");
         }
+        assert!(!is_device_name("conin$.png"));
+        assert!(!schema_reserved("conin$.png"));
     }
 
     #[test] // spec: CORE-146

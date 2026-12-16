@@ -1234,12 +1234,12 @@ TestCase {
         tryVerify(() => !!find(rowAt(tab, 0), "noteEditField") && find(rowAt(tab, 0), "noteEditField").activeFocus, 2000)
         keyClicks(" the sky")
         const before = find(rowAt(tab, 0), "noteEditField")
-        // An agent's note comes meanwhile: the rows are made again.
+        // An agent's note comes meanwhile: the row being edited is kept.
         notesChanged(core, insp, "img_dock", twoVersions("img_dock", [darken, note(11, {version: "1.1.0"}, {by: {kind: "claude_code"}})]))
         tryCompare(tab.list, "count", 2)
         compare(tab.editingId, "n_0000000a")
         const field = find(rowAt(tab, 0), "noteEditField")
-        verify(field !== before, "the field is made again")
+        verify(field === before, "the field is kept")
         compare(field.text, "Darken the sky", "the typed text stays")
         tryVerify(() => field.activeFocus, 2000, "the field keeps the keyboard")
         keyClicks("!")
@@ -1425,6 +1425,9 @@ TestCase {
         keyClick(Qt.Key_Return)
         const c = nextCall(core, "note.update")
         const other = rowAt(tab, 1)
+        // Each click waits for the tab's layout: while a polish is pending (the list not yet placed
+        // under the filter bar), a click reaches no row at all.
+        verify(waitForPolish(other.Window.window), "the layout is done")
         mouseClick(other, other.width * 3 / 4, other.height / 2)
         compare(tab.currentId, "n_0000000a", "a click on another row waits for the answer")
         compare(tab.editingId, "n_0000000a")
@@ -1439,6 +1442,7 @@ TestCase {
         compare(field.text, "Darken the sky")
         // After the answer a click moves as before.
         const again = rowAt(tab, 1)
+        verify(waitForPolish(again.Window.window), "the layout is done")
         mouseClick(again, again.width * 3 / 4, again.height / 2)
         compare(tab.currentId, "n_0000000b", "the click works again")
     }
@@ -1533,6 +1537,83 @@ TestCase {
         verify(!!badge, "the row's badge")
         compare(find(rowAt(tab, 0), "noteBadge").color, Theme.accent, "your badge")
         compare(badge.color, Theme.warning, "an agent's badge")
+    }
+
+    // F-2: a re-read with one note changed redraws that note only: the other rows and pins are the
+    // same objects, and the changed one shows its change.
+    function test_a_re_read_keeps_the_unchanged_rows_and_pins() { // spec: APP-165
+        const take = {run_id: r2, file: "t1.png"}
+        const notes = text => [note(10, take, {region: {kind: "point", x: 0.2, y: 0.5}}),
+                               note(11, take, {region: {kind: "point", x: 0.5, y: 0.5}, text: text}),
+                               note(12, take, {region: {kind: "point", x: 0.8, y: 0.5}})]
+        const core = makeCore()
+        const panel = makeReview(core)
+        const zoom = loupeOn(core, panel, "img_dock", withTakes("img_dock", notes("Darken")))
+        tryVerify(() => pins(zoom).length === 3, 2000, "three pins")
+        const pinsBefore = ["n_0000000a", "n_0000000b", "n_0000000c"].map(id => pinOf(zoom, id))
+        notesChanged(core, panel, "img_dock", withTakes("img_dock", notes("Darken the sky")))
+        tryVerify(() => findTip(find(pinOf(zoom, "n_0000000b"), "notePinCircle")).text === "Darken the sky\nyou", 2000,
+                  "the changed pin shows its change")
+        verify(pinOf(zoom, "n_0000000a") === pinsBefore[0], "an unchanged pin is the same object")
+        verify(pinOf(zoom, "n_0000000c") === pinsBefore[2], "an unchanged pin is the same object")
+
+        const core2 = makeCore()
+        const insp = makeInspector(core2)
+        inspect(core2, insp, "img_dock", withTakes("img_dock", notes("Darken")))
+        const tab = notesTab(insp)
+        tryCompare(tab.list, "count", 3)
+        const rowsBefore = [rowAt(tab, 0), rowAt(tab, 1), rowAt(tab, 2)]
+        notesChanged(core2, insp, "img_dock", withTakes("img_dock", notes("Darken the sky")))
+        tryCompare(find(rowAt(tab, 1), "noteText"), "text", "Darken the sky")
+        verify(rowAt(tab, 0) === rowsBefore[0], "an unchanged row is the same object")
+        verify(rowAt(tab, 2) === rowsBefore[2], "an unchanged row is the same object")
+        compare(tab.list.count, 3)
+    }
+
+    // F-2: after each answer, the rows and the pins are its notes, in its order (review L-2); the
+    // notes that only moved keep their rows and pins (review L-5).
+    function test_a_re_read_shows_the_answers_notes_in_order_data() {
+        return [{tag: "an id twice, then once", first: [10, 11, 10], then: [10, 11]},
+                {tag: "a new order", first: [10, 11, 12], then: [12, 10, 11], moved: true}]
+    }
+
+    function test_a_re_read_shows_the_answers_notes_in_order(data) { // spec: APP-165
+        const take = {run_id: r2, file: "t1.png"}
+        const notes = ns => ns.map(n => note(n, take, {region: {kind: "point", x: 0.2 * (n - 9), y: 0.5}}))
+        const ids = ns => ns.map(n => "n_" + hex8(n)).join(" ")
+        const core = makeCore()
+        const panel = makeReview(core)
+        const zoom = loupeOn(core, panel, "img_dock", withTakes("img_dock", notes(data.first)))
+        const pinIds = () => pins(zoom).map(p => p.modelData.id).join(" ")
+        tryVerify(() => pinIds() === ids(data.first), 2000, "the first answer's pins")
+        const pinsBefore = {}
+        for (const p of pins(zoom))
+            pinsBefore[p.modelData.id] = p
+        notesChanged(core, panel, "img_dock", withTakes("img_dock", notes(data.then)))
+        tryVerify(() => pinIds() === ids(data.then), 2000, "the pins follow the answer")
+        compare(pinIds(), ids(data.then))
+        for (const p of data.moved ? pins(zoom) : [])
+            verify(p === pinsBefore[p.modelData.id], "a moved pin is the same object: " + p.modelData.id)
+
+        const core2 = makeCore()
+        const insp = makeInspector(core2)
+        inspect(core2, insp, "img_dock", withTakes("img_dock", notes(data.first)))
+        const tab = notesTab(insp)
+        const rowIds = () => {
+            const out = []
+            for (let i = 0; i < tab.list.count; i++)
+                out.push(rowAt(tab, i).note.id)
+            return out.join(" ")
+        }
+        tryVerify(() => rowIds() === ids(data.first), 2000, "the first answer's rows")
+        const rowsBefore = {}
+        for (let i = 0; i < tab.list.count; i++)
+            rowsBefore[rowAt(tab, i).note.id] = rowAt(tab, i)
+        notesChanged(core2, insp, "img_dock", withTakes("img_dock", notes(data.then)))
+        tryVerify(() => rowIds() === ids(data.then), 2000, "the rows follow the answer")
+        compare(rowIds(), ids(data.then))
+        for (let i = 0; data.moved && i < tab.list.count; i++)
+            verify(rowAt(tab, i) === rowsBefore[rowAt(tab, i).note.id], "a moved row is the same object: " + i)
     }
 
     function test_copy_open_notes_as_instructions() { // spec: APP-165

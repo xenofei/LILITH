@@ -112,31 +112,37 @@ impl BrowserState {
 /// What the file in `dir` holds; `None` when it is there and couldn't be read, so that a write
 /// doesn't drop what it holds.
 fn read(dir: &Path) -> Option<BrowserState> {
+    Some(read_object(dir)?.map(from_file).unwrap_or_default())
+}
+
+/// The file in `dir` as its JSON object, when it is one of this version; `Some(None)` when there
+/// is none, or it doesn't parse, isn't an object or has another version (it is set aside first);
+/// `None` when it is there and couldn't be read.
+fn read_object(dir: &Path) -> Option<Option<Map<String, Value>>> {
     let path = dir.join(BROWSER_FILE);
     // Text that isn't UTF-8 is a file that doesn't parse.
     let text = match retry_shared(|| std::fs::read_to_string(&path)) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::InvalidData => String::new(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(BrowserState::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(None),
         Err(e) => {
             tracing::warn!(error = %e, "the browser state can't be read");
             return None;
         }
     };
-    let file = match serde_json::from_str::<Value>(&text) {
+    match serde_json::from_str::<Value>(&text) {
         Ok(Value::Object(map))
             if map.get("version").and_then(Value::as_u64) == Some(BROWSER_VERSION) =>
         {
-            map
+            Some(Some(map))
         }
         Ok(_) | Err(_) => {
             if let Err(e) = set_aside(&path, &utc_now()) {
                 tracing::warn!(error = %e, "the browser state couldn't be set aside");
             }
-            return Some(BrowserState::default());
+            Some(None)
         }
-    };
-    Some(from_file(file))
+    }
 }
 
 /// The state in a file of this version, key by key: what isn't the shape is left out (logged).
@@ -247,8 +253,8 @@ pub fn save_sources(dir: &Path, update: &Value) -> io::Result<()> {
 }
 
 /// Writes the Loupe's Speed / Quality setting (P4c-R27), `quality` or `speed`, to `browser.json`
-/// in `dir`, changing that key alone: the browser's sources, its last source and every key this
-/// build doesn't know stay as they are.
+/// in `dir`, changing that key alone in the file's JSON: the browser's sources, its last source,
+/// every key this build doesn't know and every entry it can't read stay as they are.
 ///
 /// # Errors
 /// Why it wasn't written: `value` isn't `quality` or `speed`, the file is there and couldn't be
@@ -260,13 +266,22 @@ pub fn save_loupe(dir: &Path, value: &str) -> io::Result<()> {
             format!("{value:?} isn't a loupe setting (quality or speed)"),
         ));
     }
-    let Some(mut state) = read(dir) else {
+    let Some(file) = read_object(dir) else {
         return Err(io::Error::other(
             "the browser state couldn't be read, so it isn't written over",
         ));
     };
-    state.loupe = Some(value.to_string());
-    save(dir, &state)
+    let Some(mut file) = file else {
+        // No file of this version: a new one holding the setting.
+        let state = BrowserState {
+            loupe: Some(value.to_string()),
+            ..BrowserState::default()
+        };
+        return save(dir, &state);
+    };
+    file.insert("loupe".into(), Value::from(value));
+    let text = serde_json::to_vec_pretty(&Value::Object(file)).map_err(io::Error::other)?;
+    write_replacing(&dir.join(BROWSER_FILE), &text)
 }
 
 #[cfg(test)]
@@ -487,6 +502,30 @@ mod tests {
         save_loupe(&dir, "speed").unwrap();
         assert_eq!(load(&dir).loupe.as_deref(), Some("speed"));
         assert_eq!(load(&dir).sources["project:q"].tile_px, 96);
+    }
+
+    /// Plan 4c follow-up, row 25 (Task 22 L-4): the Loupe setting's write changes `loupe` alone,
+    /// so entries this build can't read (a source key it doesn't know, a source state that isn't
+    /// its shape, a last source that isn't a source key) stay in the file as they were.
+    #[test] // spec: APP-038
+    fn the_loupe_setting_keeps_what_this_build_cant_read() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let kept = json!({"version": 1, "loupe": 5, "last_source": "folder:x",
+                          "sources": {"folder:x": {"tile_px": 96},
+                                      "all": {"tile_px": "big"},
+                                      "project:q": {"filters": {}, "sort": null, "tile_px": 96}}});
+        std::fs::write(dir.join(BROWSER_FILE), kept.to_string()).unwrap();
+        save_loupe(dir, "quality").unwrap();
+        let mut want = kept;
+        want["loupe"] = json!("quality");
+        assert_eq!(file(dir), want);
+        assert!(
+            !names(dir)
+                .iter()
+                .any(|n| n.starts_with("browser.json.bad-")),
+            "nothing set aside"
+        );
     }
 
     #[test] // spec: APP-038

@@ -16,7 +16,9 @@
 //!   after a switch it is not made, and the call ends with `confirm.expired`. A resend that gets
 //!   `NotConnected` (nothing sent) or `Closed` (maybe sent) is made again on the next connection
 //!   to that workspace, with the same key, at most [`RESEND_ATTEMPTS`] times in all: the core
-//!   runs a key once. `Core.appCall` and `Core.setWorkspace` are never sent again.
+//!   runs a key once. Once an attempt ended `Closed`, a later attempt that sends nothing ends
+//!   the resend `Closed` too: the call may have run. `Core.appCall` and `Core.setWorkspace` are
+//!   never sent again.
 //! - **Bound calls.** Each `Core.call` and `Core.appCall` is bound to the workspace QML showed
 //!   when it made the call (`Core` reads it on the GUI thread,
 //!   [`ShownWorkspace`](crate::requests::ShownWorkspace)), and goes out only on a connection
@@ -1093,6 +1095,8 @@ async fn resend(
 ) -> Result<Outcome<ToolOutput>, ClientError> {
     let mut state = session.state();
     let mut last = ClientError::NotConnected;
+    // Whether an attempt ended `Closed`: it may have been sent, and may have run.
+    let mut closed = false;
     for _ in 0..RESEND_ATTEMPTS {
         // The next connection to the call's workspace.
         loop {
@@ -1100,6 +1104,11 @@ async fn resend(
             match ready.as_deref() {
                 Some(ws) if ws == workspace => break,
                 Some(_) => {
+                    // An attempt sent it, and it may have run: not "it wasn't sent again"
+                    // (review L-3).
+                    if closed {
+                        return Err(ClientError::Closed);
+                    }
                     let PendingStep::Settle(v) = left_workspace(trace) else {
                         unreachable!()
                     };
@@ -1126,6 +1135,7 @@ async fn resend(
         {
             // Nothing sent, or maybe sent: the key makes another send safe.
             Err(e @ (ClientError::NotConnected | ClientError::Closed)) => {
+                closed |= matches!(e, ClientError::Closed);
                 last = e;
                 // Wait for the state to move on before trying again.
                 if matches!(*state.borrow(), SessionState::Ready(_))
@@ -1134,10 +1144,21 @@ async fn resend(
                     return Err(ClientError::Closed);
                 }
             }
+            Err(e) => return Err(unanswered(closed, e)),
             other => return other,
         }
     }
-    Err(last)
+    Err(unanswered(closed, last))
+}
+
+/// How a resend that got no answer ends (review L-2): once an attempt ended `Closed` (`closed`),
+/// a later `NotConnected` or `WorkspaceChanged` is `Closed` too, for the call may have run;
+/// otherwise `error` as it is.
+fn unanswered(closed: bool, error: ClientError) -> ClientError {
+    match error {
+        ClientError::NotConnected | ClientError::WorkspaceChanged if closed => ClientError::Closed,
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -1147,6 +1168,23 @@ mod tests {
     use tokio::net::windows::named_pipe::NamedPipeServer;
 
     use super::*;
+
+    /// Review L-2: once an attempt of a resend ended `Closed` (it may have been sent, and may have
+    /// run), a later attempt's "nothing was sent" is returned as `Closed`; without one, each
+    /// failure stays as it is.
+    #[test] // spec: APP-029
+    fn a_resend_that_may_have_run_stays_closed() {
+        for later in [ClientError::NotConnected, ClientError::WorkspaceChanged] {
+            let got = unanswered(true, later);
+            assert!(matches!(got, ClientError::Closed), "{got:?}");
+        }
+        let got = unanswered(false, ClientError::NotConnected);
+        assert!(matches!(got, ClientError::NotConnected), "{got:?}");
+        let got = unanswered(false, ClientError::WorkspaceChanged);
+        assert!(matches!(got, ClientError::WorkspaceChanged), "{got:?}");
+        let got = unanswered(false, ClientError::Closed);
+        assert!(matches!(got, ClientError::Closed), "{got:?}");
+    }
 
     #[test] // spec: ARCH-121
     fn the_core_build_id_is_the_hello_s_and_goes_with_an_incompatible_core() {
@@ -1694,6 +1732,38 @@ mod tests {
             let (sent, request) = tokio::join!(sent, fake.answer("tools/call", tool_output()));
             assert!(matches!(sent, Ok(Outcome::Ok(_))), "{sent:?}");
             assert_eq!(request["params"]["idempotency_key"], "ik_1", "{request}");
+        });
+    }
+
+    /// Review L-3: a resend whose attempt ended `Closed` (it was sent, and may have run), when the
+    /// next connection is in another workspace, ends `Closed`, never "it wasn't sent again".
+    #[test] // spec: APP-029, ARCH-030
+    fn a_resend_closed_then_out_of_its_workspace_stays_closed() {
+        let env = lil_testkit::TestEnv::new();
+        current_thread().block_on(async {
+            let (shared, mut fake, _posted) = on_fake_core(&env, WS_NEW).await;
+            let session = shared.session().expect("a session");
+            let next =
+                lil_platform::pipe::create_instance(&env.env.pipe_name(), false).expect("the pipe");
+            let args = Map::new();
+            let sent = resend(
+                session,
+                "test.echo",
+                &args,
+                "ik_1",
+                "tr_1",
+                WS_NEW,
+                Some(WS_NEW),
+            );
+            let core = async move {
+                // The resend goes out, and the connection closes before its answer.
+                fake.request("tools/call").await;
+                drop(fake);
+                // The next connection is in another workspace.
+                FakeCore::accept(next, WS_OLD).await
+            };
+            let (sent, _next) = tokio::join!(tokio::time::timeout(PROMPT, sent), core);
+            assert!(matches!(sent, Ok(Err(ClientError::Closed))), "{sent:?}");
         });
     }
 

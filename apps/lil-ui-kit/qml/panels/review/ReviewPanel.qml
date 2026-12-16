@@ -74,9 +74,11 @@
 // answered `core.unreachable`) or the shown asset turns gone (the marks queued for that asset only),
 // and the line says how many edits weren't applied and why, in BatchWords' words; dropped because
 // the connection went, when the next workspace is another one, the line's reason becomes the
-// workspace's change (the count stays). A failed mark shows the core's words in the line; one
+// workspace's change (the count stays). A failed mark says so in BatchWords' words, the core's
+// words its reason ("1 edit wasn't applied: <words>."); one
 // answered `core.unreachable` says, by its `data.reason`, that it wasn't applied or may not have
-// been. An asset ref of another workspace than
+// been, in the line of the drop the lost connection made (after a fast reconnect too). An asset
+// ref of another workspace than
 // the session's is no asset: the panel shows "select an asset" and reads nothing under it.
 // Cells change through the detail's own re-read: nothing is changed ahead of the core.
 //
@@ -260,7 +262,8 @@ ScopeKeys {
     property bool _lostMark: false
     property int _readAsk: 0
     // Marks dropped because the connection went: how many, their workspace, and the line said.
-    // ({n, maybe, maybeWhy, why, workspace, line}: the counts and reason of that line.)
+    // ({n, maybe, maybeWhy, why, workspace, line}: the counts and reason of that line; `down`:
+    // made while the connection was down; `seen`: a `ready` has been seen since.)
     property var _connectionDrop: null
     readonly property var _edits: ["edit", "edits"]
     // How long after the queue drained the panel waits for a read that shows the last mark.
@@ -1008,7 +1011,8 @@ ScopeKeys {
         const o = BatchWords.outcome(err, Core.shownText)
         // A connection failure's words go in the drop's one line, below.
         if (err && o.kind === "failed")
-            _say(Core.shownText(String(err.message || err.code || "The core didn't answer."), 200))
+            _say(BatchWords.notDone(1, _edits, "applied",
+                                    Core.shownText(String(err.message || err.code || "The core didn't answer."), 200).replace(/\.$/, "")))
         // Landed, or lost on the way back (it may have gone through): the shown asset waits for a
         // read that shows it (or, lost, for a read the panel asks).
         if ((!err || err.code === "core.unreachable") && _isShown(args)) {
@@ -1028,7 +1032,9 @@ ScopeKeys {
     // What waits (of asset `name` only, when given) is dropped, not sent; the line says how many.
     // `answered`, the BatchWords outcome of a mark answered `core.unreachable`, is in the same line:
     // one not sent counts with the dropped ones; one that may have run is its own sentence. While
-    // the connection is down, the line of the drop it made (still shown) is added to, not replaced.
+    // the drop the connection made is kept (the connection down, or its lost mark unanswered after
+    // a fast reconnect), its line (still shown) is added to, not replaced; one made while `ready`
+    // only once the connection is down.
     function _drop(why, name, answered) {
         const keep = name ? _queue.filter(a => a.project + "/" + a.asset_id !== name) : []
         const n = _queue.length - keep.length
@@ -1036,7 +1042,7 @@ ScopeKeys {
             return
         _queue = keep
         const d = _connectionDrop
-        const prev = answered && !connected && d && message.text === d.line ? d : null
+        const prev = answered && d && (d.down || !connected) && message.text === d.line ? d : null
         const unsent = n + (prev ? prev.n : 0) + (answered && answered.kind === "unsent" ? 1 : 0)
         const maybe = (prev ? prev.maybe : 0) + (answered && answered.kind === "unknown" ? 1 : 0)
         const maybeWhy = answered && answered.kind === "unknown" ? answered.why : prev ? prev.maybeWhy : ""
@@ -1044,22 +1050,33 @@ ScopeKeys {
         const line = BatchWords.join([BatchWords.notDone(unsent, _edits, "applied", reason),
                                       BatchWords.mayNot(maybe, _edits, "applied", maybeWhy)])
         _say(line)
-        _connectionDrop = reason === BatchWords.reason("not_connected")
-            ? {n: unsent, maybe: maybe, maybeWhy: maybeWhy, why: reason, workspace: _queueWorkspace, line: line} : null
+        // Kept for the next `ready` (review M-1: the mark's answer can come while the connection
+        // still reads `ready`). Made while `ready` (`down` false), it is added to only once the
+        // connection is down, so two answers while `ready` don't add up.
+        _connectionDrop = reason === BatchWords.reason("not_connected") && (!connected || !prev)
+            ? {n: unsent, maybe: maybe, maybeWhy: maybeWhy, why: reason, workspace: _queueWorkspace, line: line,
+               down: !connected, seen: !!(prev && prev.seen)} : null
         _checkSettled()
     }
 
     // Marks dropped because the connection went: when the workspace is now another one, the line
-    // (if it still says that) says why in those words; the count stays.
+    // (if it still says that) says why in those words; the count stays. While the mark lost with
+    // the connection is unanswered, the drop is kept, so its answer still adds to that line.
     function _connectionDropSeen() {
         const d = _connectionDrop
         const now = _workspaceId()
         if (!d || now === "")
             return
-        if (now !== d.workspace && message.text === d.line)
-            _say(BatchWords.join([BatchWords.notDone(d.n, _edits, "applied", BatchWords.reason("workspace_changed")),
-                                  BatchWords.mayNot(d.maybe, _edits, "applied", d.maybeWhy)]))
-        _connectionDrop = null
+        let kept = d
+        if (!d.seen && now !== d.workspace && message.text === d.line) {
+            const why = BatchWords.reason("workspace_changed")
+            const line = BatchWords.join([BatchWords.notDone(d.n, _edits, "applied", why),
+                                          BatchWords.mayNot(d.maybe, _edits, "applied", d.maybeWhy)])
+            _say(line)
+            kept = {n: d.n, maybe: d.maybe, maybeWhy: d.maybeWhy, why: why, workspace: now, line: line, down: d.down}
+        }
+        // Kept, it is `seen` (review L-1): a later switch, the answer still out, leaves the line.
+        _connectionDrop = _out ? Object.assign({}, kept, {seen: true}) : null
     }
 
     // A landed mark's read came before its answer: the panel reads the asset again itself.

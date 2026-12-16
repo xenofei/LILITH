@@ -3408,6 +3408,61 @@ async fn a_restore_beside_a_same_uuid_copy_tells_the_old_name_nothing() {
     fx.shutdown().await;
 }
 
+/// Plan 4c follow-up (Row 31): a restore under another name beside a live folder at the old
+/// name that holds the asset's own creation UUID (a copy put back after the trash) writes no
+/// redirect from the old name: old refs keep reaching that folder, the result's warning says
+/// no redirect was added (without naming the old name as where they keep reaching), and the
+/// old name's topic gets no `moved`. The rule is meant to be wider than this case: a live
+/// asset with the same creation UUID that old refs reach through a redirect chain is the same
+/// asset still live, and keeps them too (`OldRefs::SameAsset`).
+#[tokio::test] // spec: ARCH-125, CORE-037
+async fn a_restore_beside_a_same_uuid_folder_writes_no_redirect() {
+    let (fx, _fake) = AssetFx::faked(|_| {}).await;
+    let aside = fx.env.root().join("aside").join(CRANE);
+    explorer_copy(&asset_path(&fx.ws, CRANE), &aside);
+    let entry_id = fx.trash_ok(CRANE).await;
+    explorer_copy(&aside, &asset_path(&fx.ws, CRANE));
+    fx.reconcile().await;
+    let before = fx.redirects();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    fx.events.attach(9, tx);
+    let old = format!("asset:lil://{}/{P4}/{CRANE}", fx.ws_id());
+    fx.events
+        .subscribe(9, std::slice::from_ref(&old), &Default::default())
+        .await;
+    let restored = fx
+        .ok(
+            "trash.restore",
+            json!({"entry_id": entry_id, "to": ORIGAMI}),
+        )
+        .await;
+    fx.events.publish(&old, json!({"kind": "fence"}));
+    assert_eq!(fx.redirects(), before, "no redirect from the old name");
+    assert_eq!(
+        restored["warnings"],
+        json!([format!(
+            "No redirect from {P4}/{CRANE} was added for the restored asset."
+        )]),
+        "{restored}"
+    );
+    let mut seen: Vec<Value> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !seen.iter().any(|d| d["kind"] == "fence") {
+        assert!(tokio::time::Instant::now() < deadline, "{seen:#?}");
+        while let Ok(line) = rx.try_recv() {
+            let v: Value = serde_json::from_str(&line).unwrap();
+            seen.push(v["params"]["data"].clone());
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(!seen.iter().any(|d| d["kind"] == "moved"), "{seen:#?}");
+    let r = fx
+        .ok("ref.resolve", json!({ "ref": fx.sealed(CRANE) }))
+        .await;
+    assert_eq!(r["asset_id"], CRANE, "{r}");
+    fx.shutdown().await;
+}
+
 /// P4b-R39, CORE-037: `trash.restore {to}` of a whole asset restores it under the free id,
 /// renames its manifest and sets its `asset_id`, re-applies read-only, and appends one redirect
 /// from the old id (`by` the caller), so old refs reach it.
@@ -5403,5 +5458,22 @@ async fn to_is_refused_for_a_replaced_list() {
         .cloned()
         .unwrap_or_else(|| panic!("{id} is not listed: {list}"));
     assert_eq!(entry["refs"][0]["ref"], crane.as_str(), "{entry}");
+    fx.shutdown().await;
+}
+
+/// Review L-1: a sealed folder the manifest records nowhere (an unrecorded seal) is no version,
+/// so `asset.trash`'s confirmation leaves it out of `facts.versions`.
+#[tokio::test] // spec: CORE-157, CORE-038
+async fn asset_trash_facts_leave_out_an_unrecorded_sealed_folder() {
+    let (fx, _fake) = AssetFx::faked(lamp_uses_crane).await;
+    let stray = asset_path(&fx.ws, CRANE).join("v1.2.0");
+    write_file(&stray.join("manifest.snapshot.json"), b"{}");
+    write_file(&stray.join("crane_b.png"), b"sealed, never recorded");
+    let p = pending_of(
+        &fx.call_as(&fx.app(), "asset.trash", trash_args(CRANE), Some(&tkey()))
+            .await,
+    );
+    let facts = &fx.pending_view(&p.confirmation_id).await["facts"];
+    assert_eq!(facts["versions"], json!(["1.0.0"]), "{facts}");
     fx.shutdown().await;
 }

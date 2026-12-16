@@ -476,13 +476,20 @@ async fn restore_workspace(
             // Old refs to the new name (a redirect's `from`) now reach this asset: warn, as an
             // import onto it does (ARCH-125). The redirect just written leaves from the old id.
             warnings.extend(takeover_warnings_for(store, &project, to).await);
-            // FR1: old refs to the old id already reach another live asset, so no redirect
-            // was added (`projects::repair::restored_as`).
+            // FR1: old refs to the old id already reach another live asset, or a live folder of
+            // this asset, so no redirect was added (`projects::repair::restored_as`). One at the
+            // old name itself isn't named as where they keep reaching.
             if let Some((p, a)) = &done.kept_by {
-                warnings.push(format!(
-                    "Old refs to {project}/{old_id} keep reaching {p}/{a}; no redirect was added \
-                     for the restored asset."
-                ));
+                let at_old_name =
+                    p.eq_ignore_ascii_case(&project) && a.eq_ignore_ascii_case(&old_id);
+                warnings.push(if at_old_name {
+                    format!("No redirect from {project}/{old_id} was added for the restored asset.")
+                } else {
+                    format!(
+                        "Old refs to {project}/{old_id} keep reaching {p}/{a}; no redirect was \
+                         added for the restored asset."
+                    )
+                });
             }
             Ok(path)
         }

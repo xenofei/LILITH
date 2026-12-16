@@ -2,8 +2,9 @@
 //!
 //! A workspace-relative path uses `/` and is checked before anything is written:
 //! - at most [`PATH_BUDGET`] (180) characters;
-//! - no component may be a reserved Windows name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`,
-//!   `LPT1`–`LPT9`, and `COM¹`–`COM³`/`LPT¹`–`LPT³`), whatever its case and extension;
+//! - no component may be a reserved Windows name (`CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`,
+//!   `LPT0`–`LPT9`, and `COM¹`–`COM³`/`LPT¹`–`LPT³`), whatever its case and extension, nor
+//!   `CONIN$` or `CONOUT$` as the whole component (any case, trailing spaces and dots ignored);
 //! - no component may end in a dot or a space, contain `<>:"\|?*` or a control character, or
 //!   be `.` or `..`;
 //! - every component is at most 255 characters.
@@ -58,7 +59,7 @@ pub fn check_rel_path(rel: &str) -> Result<(), PathProblem> {
     rel.split('/').try_for_each(check_component)
 }
 
-/// `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, `COM¹`–`COM³`, `LPT¹`–`LPT³`
+/// `CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`, `LPT0`–`LPT9`, `COM¹`–`COM³`, `LPT¹`–`LPT³`
 /// (already uppercased).
 fn is_reserved(stem: &str) -> bool {
     if matches!(stem, "CON" | "PRN" | "AUX" | "NUL") {
@@ -72,7 +73,7 @@ fn is_reserved(stem: &str) -> bool {
     };
     matches!(
         n,
-        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{b9}" | "\u{b2}" | "\u{b3}"
+        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{b9}" | "\u{b2}" | "\u{b3}"
     )
 }
 
@@ -86,7 +87,12 @@ pub fn check_component(component: &str) -> Result<(), PathProblem> {
         .next()
         .unwrap_or("")
         .trim_end_matches(' ');
-    if is_reserved(&stem.to_uppercase()) {
+    // The console names count only as the whole component: `conin$.png` is a file.
+    let whole = component.trim_end_matches([' ', '.']);
+    if is_reserved(&stem.to_uppercase())
+        || whole.eq_ignore_ascii_case("CONIN$")
+        || whole.eq_ignore_ascii_case("CONOUT$")
+    {
         return Err(PathProblem::Reserved(component.to_string()));
     }
     if component.is_empty() || component == "." || component == ".." {
@@ -143,6 +149,10 @@ mod tests {
             ("x/COM9.json", "COM9.json"),
             ("LPT³", "LPT³"),
             ("Con .txt", "Con .txt"),
+            ("lpt0", "lpt0"),
+            ("x/COM0.png", "COM0.png"),
+            ("CONIN$", "CONIN$"),
+            ("a/conout$ .", "conout$ ."),
         ] {
             assert_eq!(
                 check_rel_path(path),
@@ -153,7 +163,7 @@ mod tests {
         for fine in [
             "console.png",
             "com10.txt",
-            "lpt0",
+            "conin$.png",
             "com.txt",
             "nul_x.png",
             "a.con",

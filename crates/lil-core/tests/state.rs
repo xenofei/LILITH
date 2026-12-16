@@ -696,10 +696,10 @@ fn migration_10_adds_family_and_captures() {
     db.close().expect("close");
 
     let migrated = StateDb::open(&path, StateScope::Suite, no_fatal()).expect("migrate");
-    // Migrated through 10 to the newest (12, the confirmations' facts and files).
-    assert_eq!(migrated.schema_version(), 12);
-    assert_eq!(known(), 12);
-    assert_eq!(lil_schema::SUITE_STATE_SCHEMA, 12);
+    // Migrated through 10 to the newest (13, the caps last set).
+    assert_eq!(migrated.schema_version(), 13);
+    assert_eq!(known(), 13);
+    assert_eq!(lil_schema::SUITE_STATE_SCHEMA, 13);
     migrated.close();
     let db = read_only(&path);
     let row: (String, Option<String>, i64) = db
@@ -799,7 +799,7 @@ async fn old_confirmation_rows_read_after_the_migration() {
     db.close().expect("close");
 
     // A workspace database at 8 with one too: it migrates to the newest (9 added the three
-    // columns, NULL here; 10 the inbox's seen files).
+    // columns, NULL here; 10 the inbox's seen files; 11 the one-time passes).
     let ws_db = env.root().join("ws-local").join("state.db");
     env.write_state_db_version(&ws_db, 8, true);
     let db = Connection::open(&ws_db).expect("open the old workspace database");
@@ -809,8 +809,8 @@ async fn old_confirmation_rows_read_after_the_migration() {
     insert_row(&db, "cf_00000000000000b1", "cli|ws1");
     db.close().expect("close");
     let migrated = StateDb::open(&ws_db, StateScope::Workspace, no_fatal()).expect("migrate");
-    assert_eq!(migrated.schema_version(), 10);
-    assert_eq!(lil_schema::WORKSPACE_STATE_SCHEMA, 10);
+    assert_eq!(migrated.schema_version(), 11);
+    assert_eq!(lil_schema::WORKSPACE_STATE_SCHEMA, 11);
     migrated.close();
     let nulls: (Option<String>, Option<String>, Option<String>) = read_only(&ws_db)
         .query_row(
@@ -823,7 +823,7 @@ async fn old_confirmation_rows_read_after_the_migration() {
 
     // The suite one, through the core: the row reads, and the retry with its key runs.
     let states = Arc::new(StateRegistry::open(&env.env, no_fatal()).expect("migrate"));
-    assert_eq!(states.suite().schema_version(), 12);
+    assert_eq!(states.suite().schema_version(), 13);
     let dyn_clock: Arc<dyn Clock> = clock.clone();
     let ids: Arc<dyn IdSource> = Arc::new(SeqIds::new());
     let events = Arc::new(lil_core::events::EventBus::new(dyn_clock.clone()));

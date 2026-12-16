@@ -109,6 +109,9 @@ pub struct CapHit {
     pub estimate: Money,
     pub currency: String,
     pub rate: Option<Rate>,
+    /// The cap was set in the app in another currency than the display one: it counts as
+    /// exceeded until you set your caps again in the app (CORE-008).
+    pub set_again: bool,
 }
 
 /// What a call is expected to cost (CORE-015 stage 4): nothing, local work, or an external
@@ -364,10 +367,15 @@ pub enum ConfirmDecision {
 /// amounts as decimal strings in `data.caps`.
 pub fn cap_exceeded(tool: &str, hits: &[CapHit]) -> ErrorBody {
     let names: Vec<&str> = hits.iter().map(|h| h.cap.as_str()).collect();
+    let set_again = if hits.iter().any(|h| h.set_again) {
+        " The display currency changed since your caps were set: set your caps again in the app."
+    } else {
+        ""
+    };
     let mut error = ErrorBody::new(
         &lil_protocol::codes::CAP_EXCEEDED,
         format!(
-            "{tool} would pass the cap {}. Raise the cap or allow the call once in the LILITH app, or run the call where you can confirm it.",
+            "{tool} would pass the cap {}. Raise the cap or allow the call once in the LILITH app, or run the call where you can confirm it.{set_again}",
             names.join(", ")
         ),
         "",

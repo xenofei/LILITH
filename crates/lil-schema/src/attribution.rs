@@ -179,11 +179,16 @@ impl TrustSource {
     }
 }
 
-/// `{state, sources: [{kind, ref}], marked_trusted?: {utc}}` (ARCH-060; P4b-R28).
+/// `{state, sources: [{kind, ref}], sha256?, marked_trusted?: {utc}}` (ARCH-060; P4b-R28).
+/// An `import` or `collect` source's `ref` is the file name it came in under, never its full
+/// path, and `sha256` is the hash of the file brought in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustRecord {
     pub state: TrustState,
     pub sources: Vec<TrustSource>,
+    /// The hash of the file brought in (bare hex), on an `import` or `collect` record; `None`
+    /// on an `inbox` or `derived` one, and on a record written before it was kept.
+    pub sha256: Option<String>,
     /// `marked_trusted.utc`: when you marked the file as trusted.
     pub marked_trusted: Option<String>,
 }
@@ -201,6 +206,7 @@ impl TrustRecord {
     /// - in `sources`, an element whose `{kind, ref}` is still in the record stays as it is (its
     ///   unknown keys too), one the read skipped (an unknown kind) stays, one no longer in the
     ///   record is removed, and new sources are appended;
+    /// - `sha256` is set when the record has one; without one, the map's key is left as it is;
     /// - `utc` is set inside an existing `marked_trusted`, which keeps its unknown keys.
     pub(crate) fn write_into(&self, map: &mut Map<String, Value>) {
         map.insert("state".into(), Value::from(self.state.as_str()));
@@ -221,6 +227,9 @@ impl TrustRecord {
         });
         sources.extend(wanted.into_iter().flatten().map(TrustSource::to_value));
         map.insert("sources".into(), Value::Array(sources));
+        if let Some(sha256) = &self.sha256 {
+            map.insert("sha256".into(), Value::from(sha256.as_str()));
+        }
         set_utc_object(map, "marked_trusted", self.marked_trusted.as_deref());
     }
 
@@ -231,6 +240,7 @@ impl TrustRecord {
         let mut rec = TrustRecord {
             state: TrustState::Untrusted,
             sources: Vec::new(),
+            sha256: None,
             marked_trusted: None,
         };
         let Value::Object(map) = value else {
@@ -256,6 +266,7 @@ impl TrustRecord {
                 ),
             }
         }
+        rec.sha256 = r.opt_sha(o, "sha256");
         rec.marked_trusted = r.opt_utc_object(o, "marked_trusted");
         rec
     }
@@ -446,6 +457,7 @@ mod tests {
                 kind: TrustSourceKind::Import,
                 r#ref: "a.png".into(),
             }],
+            sha256: None,
             marked_trusted: None,
         };
         m.set_trust("candidates/r_20261101_0900/a.png", Some(&rec));
@@ -507,6 +519,7 @@ mod tests {
                 kind,
                 r#ref: r.into(),
             }],
+            sha256: None,
             marked_trusted: None,
         }
     }

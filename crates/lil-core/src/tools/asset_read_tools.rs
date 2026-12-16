@@ -548,7 +548,8 @@ async fn get_version(
         .await
         .map_err(error)?
         .into_iter()
-        .find(|v| v.version == version)
+        // A sealed folder the manifest records nowhere is an orphan, not a version.
+        .find(|v| v.version == version && !v.unrecorded)
     else {
         return Err(unknown(format!(
             "`{asset_id}` has no version {version}; asset.get lists its versions."

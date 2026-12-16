@@ -57,14 +57,24 @@
 //!   rounded down, `null` for a cap of 0; `spent`: that total in the display currency
 //!   `currency`; Checkpoint A walkthrough and its review); a change
 //!   is `{kind: "changed", caps: CapsView}` and invalid caps `{kind: "invalid", caps: [names]}`
-//!   (empty once a hand edit made them valid again; caps are read at each use).
+//!   (empty once a hand edit made them valid again; caps are read at each use); a cap set that
+//!   `suite.toml` lost or loosened is `{kind: "changed_outside"}`.
 //! - **Who changes them** ([`Caps::set`]): only a verified `ui:*` session with `caps.v1`
 //!   (`app/caps.set` or a cap confirmation's `raise`). No tool writes them (CORE-008).
+//! - **The caps last set** (CORE-008). [`Caps::set`] writes `suite.toml` and then keeps the
+//!   caps as they are now in the suite `state.db` (`caps_set`), so a deleted or loosened file
+//!   can't remove them: [`Caps::settings`] takes a file value only when it is tighter (lower,
+//!   or a cap the store has none for), and an invalid one still fails closed. A cap whose file
+//!   value is missing or looser keeps its stored value, and each change of that set of caps is
+//!   published once as `changed_outside`. A cap stored in another currency than the file's
+//!   display one counts as exceeded until it is set again in the app (it is never converted at
+//!   the file's rates). Until the first `app/caps.set` the caps are the file's alone.
 //! - **Fail closed.** A cap that doesn't parse counts as exceeded; a call whose estimate can't
 //!   be converted to the display currency while a cap applies is `caps.invalid`; a `state.db`
 //!   failure is `state.unavailable`.
 //! - **Each machine** enforces its own (CORE-092): the totals are this machine's.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -91,6 +101,9 @@ use crate::tools::stages::{
     AllowOnce, BillingBasis, CapHit, Estimate, ReserveInput, ReserveOutcome, ReserveStage,
 };
 use crate::workspace::{Access, OpenWorkspace};
+
+/// A cap as `caps_set` keeps it: its name, its amount (`None`: cleared) and its currency.
+type SetCap = (String, Option<Money>, String);
 
 /// The topic of the caps' events.
 pub const TOPIC: &str = "caps";
@@ -406,6 +419,7 @@ fn hits(
                 estimate: est,
                 currency: s.display.as_str().to_string(),
                 rate: None,
+                set_again: s.is_set_again(MONTHLY),
             });
         }
     }
@@ -424,6 +438,7 @@ fn hits(
                 estimate: est,
                 currency: s.display.as_str().to_string(),
                 rate: None,
+                set_again: s.is_set_again(PER_CALL_MAX),
             });
         }
     }
@@ -434,6 +449,7 @@ fn hits(
         let held = held_total(conn, s, date, period, Some(provider))?;
         let limit = if s.is_invalid(&name) { None } else { limit };
         if limit.is_none_or(|l| over(settled, held, est, l)) {
+            let set_again = s.is_set_again(&name);
             out.push(CapHit {
                 cap: name,
                 limit: limit.unwrap_or(Money::ZERO),
@@ -442,6 +458,7 @@ fn hits(
                 estimate: est,
                 currency: s.display.as_str().to_string(),
                 rate: None,
+                set_again,
             });
         }
     }
@@ -463,6 +480,8 @@ pub struct Caps {
     run: String,
     /// The invalid caps last reported on the topic.
     reported_invalid: Mutex<Vec<String>>,
+    /// The caps set whose `suite.toml` value was last found missing or looser.
+    reported_outside: Mutex<Vec<String>>,
     /// One `app/caps.set` at a time.
     setting: tokio::sync::Mutex<()>,
 }
@@ -506,6 +525,7 @@ impl Caps {
             ids,
             run,
             reported_invalid: Mutex::new(Vec::new()),
+            reported_outside: Mutex::new(Vec::new()),
             setting: tokio::sync::Mutex::new(()),
         })
     }
@@ -534,12 +554,11 @@ impl Caps {
         self.states.suite_db()
     }
 
-    /// `suite.toml`'s caps, read now. A missing file is no caps; one that can't be read fails
-    /// closed. A changed set of invalid caps is published as `invalid`, an empty one too once
-    /// the set cleared.
-    pub fn settings(&self) -> CapsSettings {
+    /// `suite.toml`'s caps and money settings, read now. A missing file is no caps; one that
+    /// can't be read fails closed.
+    fn file_settings(&self) -> CapsSettings {
         let path = self.env.suite_toml_to_read();
-        let s = match std::fs::read_to_string(&path) {
+        match std::fs::read_to_string(&path) {
             Ok(text) => CapsSettings::from_suite_toml(&text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => CapsSettings::default(),
             Err(e) => {
@@ -549,7 +568,53 @@ impl Caps {
                     ..CapsSettings::default()
                 }
             }
+        }
+    }
+
+    /// The caps in force now: `suite.toml`'s, read now, under the caps last set through
+    /// `app/caps.set` (module docs, "The caps last set"). A changed set of invalid caps is
+    /// published as `invalid`, an empty one too once the set cleared; a changed set of caps
+    /// whose file value is missing or looser than the one set, as one `changed_outside`.
+    ///
+    /// # Errors
+    /// `state.unavailable`.
+    pub async fn settings(&self) -> Result<CapsSettings, ErrorBody> {
+        self.read().await.map(|(s, _)| s)
+    }
+
+    /// [`Caps::settings`], and the caps last set as `caps_set` keeps them.
+    async fn read(&self) -> Result<(CapsSettings, Vec<SetCap>), ErrorBody> {
+        let file = self.file_settings();
+        let set = self
+            .db()
+            .call(|conn| {
+                conn.prepare("SELECT cap, amount_micros, currency FROM caps_set ORDER BY cap")
+                    .and_then(|mut st| {
+                        st.query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, Option<i64>>(1)?.map(Money::from_micros),
+                                r.get::<_, String>(2)?,
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                    })
+                    .map_err(|e| sql(&e))
+            })
+            .await
+            .map_err(|e| state_unavailable(&e))?;
+        let (s, outside) = file.under(&set);
+        let outside_changed = {
+            let mut last = lock(&self.reported_outside);
+            let changed = *last != outside;
+            last.clone_from(&outside);
+            changed
         };
+        if outside_changed && !outside.is_empty() {
+            tracing::warn!(caps = ?outside, "suite.toml lost or loosened caps set in the app; the caps set stay");
+            self.events
+                .publish(TOPIC, json!({"kind": "changed_outside"}));
+        }
         let changed = {
             let mut last = lock(&self.reported_invalid);
             let changed = *last != s.invalid;
@@ -562,12 +627,12 @@ impl Caps {
             self.events
                 .publish(TOPIC, json!({"kind": "invalid", "caps": s.invalid}));
         }
-        s
+        Ok((s, set))
     }
 
     /// The display currency of `suite.toml` now (the estimate stage's default currency).
     pub fn display_currency(&self) -> Currency {
-        self.settings().display
+        self.file_settings().display
     }
 
     /// `c` in the display currency at the rate of the local day, or `None` when there is no
@@ -629,7 +694,7 @@ impl Caps {
         if c.amount < Money::ZERO {
             return Err(Caps::negative(&c));
         }
-        let s = self.settings();
+        let s = self.settings().await?;
         if !s.applies_to(c.provider) {
             return Ok(CapCheck::Within);
         }
@@ -677,7 +742,7 @@ impl Caps {
         if c.amount < Money::ZERO {
             return Err(Caps::negative(&c));
         }
-        let s = self.settings();
+        let s = self.settings().await?;
         let applies = s.applies_to(c.provider);
         // With no rate and no cap that applies, the reservation is kept in the estimate's own
         // currency (CORE-086: every call reserves); a cap set later converts it, or counts as
@@ -925,7 +990,13 @@ impl Caps {
     /// Raises the alerts of `period` that the settled totals reached and that weren't raised
     /// yet (CORE-089).
     async fn alerts(&self, period: &str) {
-        let s = self.settings();
+        let s = match self.settings().await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!(code = %e.code, "the caps could not be read; no alert is raised now");
+                return;
+            }
+        };
         let mut caps: Vec<(String, Money)> = Vec::new();
         if let Some(l) = s.monthly {
             caps.push((MONTHLY.to_string(), l));
@@ -1257,7 +1328,7 @@ impl Caps {
     /// # Errors
     /// `state.unavailable`.
     pub async fn view(&self) -> Result<CapsView, ErrorBody> {
-        let s = self.settings();
+        let s = self.settings().await?;
         let period = self.period(self.clock.utc_now());
         let mut caps: Vec<(String, Option<Money>, Option<String>)> = Vec::new();
         if s.monthly.is_some() || s.is_invalid(MONTHLY) {
@@ -1408,10 +1479,60 @@ impl Caps {
                     trace_id,
                 ));
             }
-            edit.carry_legacy = self.settings().display.as_str() == "USD";
+            let (before, stored) = self.read().await?;
+            edit.carry_legacy = before.display.as_str() == "USD";
             crate::store::set_caps(&self.env, &edit, &self.failpoints)
                 .await
                 .map_err(|e| e.to_error(&trace_id))?;
+            // The caps as they are now, kept with the file (module docs, "The caps last set"):
+            // a cap whose file value is invalid keeps the row it had.
+            let display = before.display.as_str().to_string();
+            let mut rows: BTreeMap<String, (Option<Money>, String)> = BTreeMap::new();
+            let names = [MONTHLY.to_string(), PER_CALL_MAX.to_string()]
+                .into_iter()
+                .chain(before.provider_monthly.keys().map(|p| provider_cap(p)))
+                .chain(stored.iter().map(|(name, _, _)| name.clone()));
+            for name in names {
+                let row = if before.is_invalid(&name) {
+                    stored
+                        .iter()
+                        .find(|(n, _, _)| *n == name)
+                        .map(|(_, m, c)| (*m, c.clone()))
+                } else {
+                    Some((before.cap(&name), display.clone()))
+                };
+                if let Some(row) = row {
+                    rows.insert(name, row);
+                }
+            }
+            let amount =
+                |v: &Option<String>| v.as_deref().and_then(|t| Money::parse_decimal(t).ok());
+            if let Some(v) = &edit.monthly {
+                rows.insert(MONTHLY.to_string(), (amount(v), display.clone()));
+            }
+            if let Some(v) = &edit.per_call_max {
+                rows.insert(PER_CALL_MAX.to_string(), (amount(v), display.clone()));
+            }
+            for (provider, v) in &edit.provider_monthly {
+                rows.insert(provider_cap(provider), (amount(v), display.clone()));
+            }
+            self.db()
+                .call(move |conn| {
+                    let mut run = || -> rusqlite::Result<()> {
+                        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        tx.execute("DELETE FROM caps_set", [])?;
+                        for (cap, (m, currency)) in &rows {
+                            tx.execute(
+                                "INSERT INTO caps_set (cap, amount_micros, currency) VALUES (?1, ?2, ?3)",
+                                params![cap, m.map(Money::micros), currency],
+                            )?;
+                        }
+                        tx.commit()
+                    };
+                    run().map_err(|e| sql(&e))
+                })
+                .await
+                .map_err(|e| state_unavailable(&e))?;
         }
         let view = self.view().await?;
         tracing::info!(caller = %by.caller, "the caps changed");

@@ -549,7 +549,7 @@ TestCase {
         compare(markArgs(core)[1], {project: "p", asset_id: "img_dock", run_id: r2, take: 1, rating: 3, review_view: "grid"})
         // A failure shows the core's words and the next goes out.
         core.respond(open(core, "asset.mark")[0].id, Shapes.runClosed())
-        compare(panel.message.text, "This run is closed: its marks don't change after sign-off.")
+        compare(panel.message.text, "1 edit wasn't applied: This run is closed: its marks don't change after sign-off.")
         compare(markArgs(core).length, 3)
         compare(markArgs(core)[2].flag, "reject")
         core.respond(open(core, "asset.mark")[0].id, Shapes.markResult(0, null))
@@ -617,7 +617,31 @@ TestCase {
                 {tag: "closed", kind: "closed", first: false,
                  line: "2 edits weren't applied: " + NC + " 1 edit may not have been applied: " + CL},
                 {tag: "closed, after the connection went", kind: "closed", first: true,
-                 line: "2 edits weren't applied: " + NC + " 1 edit may not have been applied: " + CL}]
+                 line: "2 edits weren't applied: " + NC + " 1 edit may not have been applied: " + CL},
+                // RR-L1: a fast reconnect's `ready` comes before the answer.
+                {tag: "closed, after a reconnect to the same workspace", kind: "closed", first: true,
+                 ready: {connection: "ready"},
+                 line: "2 edits weren't applied: " + NC + " 1 edit may not have been applied: " + CL},
+                {tag: "closed, after a reconnect to another workspace", kind: "closed", first: true,
+                 ready: {connection: "ready", workspace: {id: "ws2", path: "D:/art/quay"}},
+                 line: "2 edits weren't applied: the workspace changed, so nothing was sent. 1 edit may not have been applied: " + CL},
+                // Review L-1: after a reconnect to the same workspace, a later switch while the
+                // answer is still out doesn't reword the outage's line.
+                {tag: "closed, after a reconnect to the same workspace and a later switch", kind: "closed", first: true,
+                 ready: {connection: "ready"},
+                 then: [{connection: "connecting"}, {connection: "ready", workspace: {id: "ws2", path: "D:/art/quay"}}],
+                 line: "2 edits weren't applied: " + NC + " 1 edit may not have been applied: " + CL},
+                // The same, with the answer during a second outage: the drop made again with it
+                // keeps the first reconnect's `seen`.
+                {tag: "closed during a second outage, then a switch", kind: "closed", first: true,
+                 ready: {connection: "ready"}, then: [{connection: "connecting"}],
+                 after: [{connection: "ready", workspace: {id: "ws2", path: "D:/art/quay"}}],
+                 line: "2 edits weren't applied: " + NC + " 1 edit may not have been applied: " + CL},
+                // Review M-1: the answer comes while the connection still reads `ready` (lil-client
+                // closes the calls before it sets the state); then a reconnect to another workspace.
+                {tag: "closed while still ready, then a reconnect to another workspace", kind: "closed", first: false,
+                 after: [{connection: "connecting"}, {connection: "ready", workspace: {id: "ws2", path: "D:/art/quay"}}],
+                 line: "2 edits weren't applied: the workspace changed, so nothing was sent. 1 edit may not have been applied: " + CL}]
     }
 
     function test_an_unreachable_mark_and_the_dropped_queue_are_one_line(data) { // spec: APP-143, APP-028
@@ -631,7 +655,13 @@ TestCase {
         compare(markArgs(core).length, 1, "one out, two waiting")
         if (data.first)
             core.applyState({connection: "connecting"})
+        if (data.ready)
+            core.applyState(data.ready)
+        for (const state of data.then || [])
+            core.applyState(state)
         core.respond(open(core, "asset.mark")[0].id, {status: "error", error: Shapes.unreachable(data.kind)})
+        for (const state of data.after || [])
+            core.applyState(state)
         compare(panel.message.text, data.line)
         compare(markArgs(core).length, 1, "nothing more is sent")
     }
@@ -1141,7 +1171,7 @@ TestCase {
         const button = find(panel.bar, "signoffButton")
         mouseClick(button)
         core.applyState({connection: "reconnecting"})
-        core.respond(open(core, "asset.signoff")[0].id, Shapes.refusal("core.unreachable", "The core is not running."))
+        core.respond(open(core, "asset.signoff")[0].id, {status: "error", error: Shapes.unreachable("closed")})
         compare(panel.message.text, "The connection was lost before the answer came: the sign-off may have gone through.")
         compare(find(panel.bar, "signoffRefusal").text, "")
         // Ready again, with no event and no snapshot: the panel reads the asset itself, once.
@@ -1168,7 +1198,7 @@ TestCase {
         keyClick(Qt.Key_X)
         compare(markArgs(core).length, 1)
         core.applyState({connection: "reconnecting"})
-        core.respond(open(core, "asset.mark")[0].id, Shapes.refusal("core.unreachable", "The core is not running."))
+        core.respond(open(core, "asset.mark")[0].id, {status: "error", error: Shapes.unreachable("closed")})
         core.applyState({connection: "ready"})
         verify(!button.enabled, "off: the mark may have gone through")
         tryVerify(() => open(core, "asset.get").length === 1, 2000, "the panel reads the asset again")
@@ -1200,7 +1230,7 @@ TestCase {
         const button = find(panel.bar, "signoffButton")
         mouseClick(button)
         core.applyState({connection: "reconnecting"})
-        core.respond(open(core, "asset.signoff")[0].id, Shapes.refusal("core.unreachable", "The core is not running."))
+        core.respond(open(core, "asset.signoff")[0].id, {status: "error", error: Shapes.unreachable("closed")})
         core.applyState({connection: "ready"})
         tryVerify(() => open(core, "asset.get").length === 1, 2000)
         core.respond(open(core, "asset.get")[0].id, Shapes.refusal("store.io", "The manifest couldn't be read."))
@@ -1736,7 +1766,7 @@ TestCase {
         answerMarks(core)
         keyClick(Qt.Key_Right)
         keyClick(Qt.Key_P)
-        core.respond(open(core, "asset.mark")[0].id, Shapes.refusal("core.unreachable", "The core is not running."))
+        core.respond(open(core, "asset.mark")[0].id, {status: "error", error: Shapes.unreachable("closed")})
         // A read that shows the landed reject but not take 2's pick (which may have gone through).
         snap(core, "img_dock", oneRound("img_dock", {1: "reject"}))
         verify(bar.waiting, "held: the lost mark is unknown")
@@ -2004,7 +2034,7 @@ TestCase {
         core.respond(open(core, "asset.mark")[0].id, Shapes.refusal("params.invalid", "<b>no</b>\u202E" + "m".repeat(2000)))
         const msg = panel.message
         compare(msg.textFormat, Text.PlainText, "the message line is plain text")
-        verify(msg.text.indexOf("\u202E") < 0 && msg.text.indexOf("<b>no</b>") === 0, "the message line: " + msg.text.slice(0, 40))
+        verify(msg.text.indexOf("\u202E") < 0 && msg.text.indexOf("1 edit wasn't applied: <b>no</b>") === 0, "the message line: " + msg.text.slice(0, 40))
         waitForItemPolished(msg.parent)
         tryVerify(() => msg.text.length < 400 && msg.width <= panel.width, 2000, "cut: " + msg.text.length + ", " + msg.width)
         // An Override refused with hostile words: the banner's refusal; a sign-off's: the bar's.

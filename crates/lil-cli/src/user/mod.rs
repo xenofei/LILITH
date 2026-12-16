@@ -106,6 +106,10 @@ pub enum UserCommand {
         /// Replay a topic's recent events after this sequence number; repeat per topic.
         #[arg(long = "since", value_name = "TOPIC=SEQ")]
         since: Vec<String>,
+        /// The core instance the --since cursors came from (printed on stderr as
+        /// `instance: <id>`); a core with another instance replays every topic from 0.
+        #[arg(long, value_name = "ID")]
+        instance: Option<String>,
     },
     /// Manage the core process.
     #[command(subcommand)]
@@ -206,7 +210,8 @@ pub fn run(cmd: UserCommand, global: &GlobalArgs) -> i32 {
             follow: _,
             topics,
             since,
-        } => events::run(global, topics, &since),
+            instance,
+        } => events::run(global, topics, &since, instance.as_deref()),
         UserCommand::Core(CoreCommand::Stop { timeout_secs }) => core::stop(global, timeout_secs),
         UserCommand::Workspace(WorkspaceCommand::Init {
             path,
@@ -489,10 +494,12 @@ mod tests {
                 follow,
                 topics,
                 since,
+                instance,
             } => {
                 assert!(follow);
                 assert_eq!(topics, ["test:a", "test:b"]);
                 assert_eq!(since, ["test:a=0"]);
+                assert_eq!(instance, None);
             }
             _ => panic!("not events"),
         }

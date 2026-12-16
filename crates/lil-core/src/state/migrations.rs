@@ -328,6 +328,26 @@ const INBOX_SEEN: &str = "CREATE TABLE inbox_seen (
     file_id BLOB
 );";
 
+/// Workspace migration 11: the one-time passes a workspace has finished (plan 4c follow-up
+/// 3). A row `name` means the pass of that name ran to its end once and never runs again;
+/// `done_utc` is when (Unix seconds). The first is `trust_ref_names`, the open step that names
+/// old trust records' sources by file name (`Store::name_trust_refs`).
+const DONE_ONCE: &str = "CREATE TABLE done_once (
+    name TEXT PRIMARY KEY,
+    done_utc INTEGER NOT NULL
+);";
+
+/// Suite migration 13: the caps last set through `app/caps.set` (CORE-008), so deleting or
+/// loosening `suite.toml` can't remove them. One row per cap (`monthly`, `per_call_max`,
+/// `provider:<id>`): its amount in micro-units of `currency` (the display currency when it was
+/// set), `NULL` for a cap cleared. An empty table: the caps were never set through the app, and
+/// `suite.toml` alone says what they are.
+const CAPS_SET: &str = "CREATE TABLE caps_set (
+    cap TEXT PRIMARY KEY,
+    amount_micros INTEGER,
+    currency TEXT NOT NULL
+);";
+
 /// The suite `state.db` (`Env::local_dir()\state.db`).
 pub const SUITE_MIGRATIONS: &[&str] = &[
     IDEMPOTENCY_V1,
@@ -342,6 +362,7 @@ pub const SUITE_MIGRATIONS: &[&str] = &[
     ENGINE_RECORDS,
     RESTART_HOLD_TOASTS,
     CONFIRM_FACTS,
+    CAPS_SET,
 ];
 
 /// A workspace's `state.db` (`Env::workspace_local_dir(ws)\state.db`).
@@ -356,6 +377,7 @@ pub const WORKSPACE_MIGRATIONS: &[&str] = &[
     JOBS_V2,
     CONFIRM_FACTS,
     INBOX_SEEN,
+    DONE_ONCE,
 ];
 
 #[cfg(test)]
@@ -428,7 +450,8 @@ mod tests {
             columns("generated_pending"),
             ["key", "path", "old_sha256", "new_sha256", "started_utc"]
         );
-        assert_eq!(SUITE_MIGRATIONS.len(), 12);
+        assert_eq!(SUITE_MIGRATIONS.len(), 13);
+        assert_eq!(SUITE_MIGRATIONS[12], CAPS_SET, "appended, never inserted");
         assert_eq!(
             SUITE_MIGRATIONS[11], CONFIRM_FACTS,
             "appended, never inserted"
@@ -445,11 +468,16 @@ mod tests {
             SUITE_MIGRATIONS[9], ENGINE_RECORDS,
             "appended, never inserted"
         );
-        assert_eq!(WORKSPACE_MIGRATIONS.len(), 10);
+        assert_eq!(WORKSPACE_MIGRATIONS.len(), 11);
         assert_eq!(
             WORKSPACE_MIGRATIONS[9], INBOX_SEEN,
             "appended, never inserted"
         );
+        assert_eq!(
+            WORKSPACE_MIGRATIONS[10], DONE_ONCE,
+            "appended, never inserted"
+        );
+        assert_eq!(columns("done_once"), ["name", "done_utc"]);
         assert_eq!(columns("inbox_seen"), ["key", "size", "mtime", "file_id"]);
         assert_eq!(SUITE_MIGRATIONS[8], JOBS_V2, "appended, never inserted");
         assert_eq!(WORKSPACE_MIGRATIONS[7], JOBS_V2, "appended, never inserted");

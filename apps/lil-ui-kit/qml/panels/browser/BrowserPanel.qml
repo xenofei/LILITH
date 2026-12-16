@@ -784,8 +784,8 @@ ScopeKeys {
     // one line says what happened to it, a sentence per outcome: the edits not sent and why
     // (dropped, or answered `core.unreachable` with a reason that says nothing was sent), those
     // that may not have been applied (answered `core.unreachable` otherwise: by its `data.reason`,
-    // never its message), and those the core refused, with the first refusal's words ("F of T
-    // weren't changed: …" when that is the only sentence). A batch with no failure says nothing. A batch of ratings or labels writes the Selection once (the Inspector
+    // never its message), and those the core refused, with the first refusal's words ("N edits
+    // weren't applied: …"). A batch with no failure says nothing. A batch of ratings or labels writes the Selection once (the Inspector
     // reads it), when the rows of the assets it changed are read again: an answered asset waits,
     // by its ref, until the list re-reads its row, a later batch's answer on it for the same key
     // comes, or the list is read afresh; one whose row already shows the answer doesn't wait.
@@ -1139,12 +1139,8 @@ ScopeKeys {
             if (b.failed > 0 || b.maybe > 0 || b.answeredUnsent > 0) {
                 const parts = Object.keys(b.notSent).map(why => BatchWords.notDone(b.notSent[why], _edits, "applied", why))
                 parts.push(BatchWords.mayNot(b.maybe, _edits, "applied", b.maybeWhy))
-                // The refusals: "F of T weren't changed" alone, but in BatchWords' shape beside
-                // another sentence, so the line never implies the others were changed.
-                const others = BatchWords.join(parts)
-                if (b.failed > 0)
-                    parts.push(others === "" ? b.failed + " of " + b.total + (b.failed === 1 ? " wasn't" : " weren't") + " changed: " + b.first
-                                             : BatchWords.notDone(b.failed, _edits, "applied", b.first.replace(/\.$/, "")))
+                // The refusals, with the first one's words.
+                parts.push(BatchWords.notDone(b.failed, _edits, "applied", b.first.replace(/\.$/, "")))
                 _say(BatchWords.join(parts))
             }
         }

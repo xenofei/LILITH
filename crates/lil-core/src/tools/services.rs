@@ -12,6 +12,8 @@
 //!   other.
 //! - [`ResourceIds`]: a restored resource's new id written inside its file (CORE-037), for
 //!   `trash.restore {to}`; `tools` never names `resources`, so `server` wires it from there.
+//! - [`OutputFolder`]: the owned engine's output folder, one an agent may import from
+//!   (CORE-029); `tools` never names `engines`, so `server` wires it from the engines slot.
 //!
 //! [`AssetServices`] holds them as **late-bound slots**: `core_registry` builds the tools before
 //! the dispatcher, while the jobs and the engines exist only after it, so `server` makes the
@@ -19,7 +21,8 @@
 //! [`AssetServices::unwired`]. An empty `asset_use` fails closed (`asset.trash` refuses with
 //! `state.unavailable`, never "not in use"); an empty `thumbs` makes the pick log skip its
 //! thumbnail copy; an empty `resource_ids` refuses a resource's `trash.restore {to}` with
-//! `state.unavailable` (its id would stay the old one inside the file).
+//! `state.unavailable` (its id would stay the old one inside the file); an empty
+//! `engine_output` leaves an agent only the workspace to import from.
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -56,6 +59,13 @@ pub trait AssetUse: Send + Sync {
         project: &'a str,
         asset_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<InUse>, ErrorBody>>;
+}
+
+/// The owned engine's output folder, one of the folders an agent may import from (CORE-029).
+/// `server` implements it over the engines slot, as it does the inbox's.
+pub trait OutputFolder: Send + Sync {
+    /// `<root>\output` of the owned ComfyUI engine while it is ready; `None` otherwise.
+    fn owned_output(&self) -> Option<PathBuf>;
 }
 
 /// A restored resource file's new id (CORE-037): `trash.restore {to}` of a resource file.
@@ -164,6 +174,7 @@ pub struct AssetServices {
     pub asset_use: Arc<OnceLock<Arc<dyn AssetUse>>>,
     pub thumbs: Arc<OnceLock<Arc<dyn Thumbnails>>>,
     pub resource_ids: Arc<OnceLock<Arc<dyn ResourceIds>>>,
+    pub engine_output: Arc<OnceLock<Arc<dyn OutputFolder>>>,
 }
 
 impl AssetServices {
@@ -179,6 +190,7 @@ impl std::fmt::Debug for AssetServices {
             .field("asset_use", &self.asset_use.get().is_some())
             .field("thumbs", &self.thumbs.get().is_some())
             .field("resource_ids", &self.resource_ids.get().is_some())
+            .field("engine_output", &self.engine_output.get().is_some())
             .finish()
     }
 }

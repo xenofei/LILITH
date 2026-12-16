@@ -224,6 +224,18 @@ pub fn bare_sha256(value: &str) -> Option<&str> {
     (hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then_some(hex)
 }
 
+/// Whether `text` is a full Windows path: a drive's (`C:\`, `C:/`) or a network one (`\\`,
+/// `//`).
+fn is_full_path(text: &str) -> bool {
+    let b = text.as_bytes();
+    text.starts_with("\\\\")
+        || text.starts_with("//")
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/'))
+}
+
 /// `sha256:<hex>`, the form the core writes into `hashes`.
 pub fn hash_value(hex: &str) -> String {
     format!("sha256:{hex}")
@@ -500,6 +512,65 @@ impl Manifest {
     pub(crate) fn set_trust_raw(&mut self, path: &str, record: Map<String, Value>) {
         self.trust_map_mut()
             .insert(path.to_string(), Value::Object(record));
+    }
+
+    /// Names the `import` and `collect` sources a record written before plan 4c follow-up 3
+    /// spells as a full path (ARCH-060): each such `ref` becomes its file name. A record whose
+    /// sources are all `import` or `collect` also takes `sha256` when it has none and the
+    /// manifest records its file's hash (in `hashes`, or as its run file's `sha256`); a record
+    /// with another source (a `derived` one) takes none, since its file isn't the one brought
+    /// in. Everything else in the record stays as written. Whether anything changed.
+    pub fn name_trust_refs(&mut self) -> bool {
+        let view = self.view();
+        let hash_of = |path: &str| -> Option<String> {
+            view.hashes.get(path).cloned().or_else(|| {
+                view.candidate_runs
+                    .iter()
+                    .flat_map(|run| &run.files)
+                    .find(|file| file.path == path)
+                    .and_then(|file| file.sha256.clone())
+            })
+        };
+        let Some(Value::Object(trust)) = self.map.get_mut("trust") else {
+            return false;
+        };
+        let mut changed = false;
+        for (path, record) in trust.iter_mut() {
+            let Value::Object(record) = record else {
+                continue;
+            };
+            let Some(Value::Array(sources)) = record.get_mut("sources") else {
+                continue;
+            };
+            let (mut named, mut only_brought_in) = (false, true);
+            for source in sources.iter_mut() {
+                let kind = source.get("kind").and_then(Value::as_str);
+                if !matches!(kind, Some("import" | "collect")) {
+                    only_brought_in = false;
+                    continue;
+                }
+                let Some(full) = source.get("ref").and_then(Value::as_str) else {
+                    continue;
+                };
+                let name = full.rsplit(['\\', '/']).next().unwrap_or_default();
+                if !is_full_path(full) || name.is_empty() {
+                    continue;
+                }
+                source["ref"] = Value::from(name.to_string());
+                named = true;
+            }
+            if !named {
+                continue;
+            }
+            changed = true;
+            if only_brought_in
+                && !record.contains_key("sha256")
+                && let Some(hex) = hash_of(path)
+            {
+                record.insert("sha256".into(), Value::from(hex));
+            }
+        }
+        changed
     }
 
     /// The `trust` map, made at the end when missing.
@@ -1188,6 +1259,64 @@ mod tests {
     );
     const HEX: &str = "aaae4dbdb0e697350dac691b26928d34a69061cf320b175c257c103fcaa32766";
 
+    /// An old record's full-path `ref` becomes its file name, with the file's hash from
+    /// `hashes` or its run file; a derived record is named but takes no hash, though `hashes`
+    /// records its file's; inbox refs, names already bare and everything unknown stay; a second
+    /// pass changes nothing.
+    #[test] // spec: ARCH-060
+    fn old_full_path_trust_refs_are_named() {
+        let other = "b".repeat(64);
+        let text = json!({"schema_version": 1, "asset_id": "a", "project": "p",
+            "hashes": {"v1.0.0/kite.png": format!("sha256:{HEX}"),
+                "candidates/r_1/lamp_cut.png": format!("sha256:{HEX}")},
+            "candidate_runs": [{"run_id": "r_1", "files": [
+                {"path": "candidates/r_1/lamp.png", "role": "candidate", "sha256": other}]}],
+            "trust": {
+                "v1.0.0/kite.png": {"state": "untrusted", "x_keep": 1,
+                    "sources": [{"kind": "import", "ref": "C:\\art\\in\\kite.png", "x_src": 2}]},
+                "candidates/r_1/lamp.png": {"state": "untrusted",
+                    "sources": [{"kind": "collect", "ref": "//host.invalid/share/lamp.png"}]},
+                "candidates/r_1/lamp_cut.png": {"state": "untrusted", "sources": [
+                    {"kind": "import", "ref": "D:/in/lamp.png"},
+                    {"kind": "derived", "ref": "candidates/r_1/lamp.png"}]},
+                "candidates/r_1/new.png": {"state": "untrusted",
+                    "sources": [{"kind": "import", "ref": "new.png"}]},
+                "candidates/r_1/inbox.png": {"state": "untrusted",
+                    "sources": [{"kind": "inbox", "ref": "C:\\engine\\output\\inbox.png"}]},
+                "candidates/r_1/nohash.png": {"state": "untrusted",
+                    "sources": [{"kind": "import", "ref": "C:\\in\\nohash.png"}]}
+            }
+        })
+        .to_string();
+        let (mut m, _) = Manifest::parse(&text).unwrap();
+        assert!(m.name_trust_refs());
+        assert_eq!(
+            m.get("trust").unwrap(),
+            &json!({
+                "v1.0.0/kite.png": {"state": "untrusted", "x_keep": 1,
+                    "sources": [{"kind": "import", "ref": "kite.png", "x_src": 2}], "sha256": HEX},
+                "candidates/r_1/lamp.png": {"state": "untrusted",
+                    "sources": [{"kind": "collect", "ref": "lamp.png"}], "sha256": other},
+                "candidates/r_1/lamp_cut.png": {"state": "untrusted", "sources": [
+                    {"kind": "import", "ref": "lamp.png"},
+                    {"kind": "derived", "ref": "candidates/r_1/lamp.png"}]},
+                "candidates/r_1/new.png": {"state": "untrusted",
+                    "sources": [{"kind": "import", "ref": "new.png"}]},
+                "candidates/r_1/inbox.png": {"state": "untrusted",
+                    "sources": [{"kind": "inbox", "ref": "C:\\engine\\output\\inbox.png"}]},
+                "candidates/r_1/nohash.png": {"state": "untrusted",
+                    "sources": [{"kind": "import", "ref": "nohash.png"}]}
+            })
+        );
+        assert_eq!(
+            m.trust("v1.0.0/kite.png").unwrap().sha256.as_deref(),
+            Some(HEX)
+        );
+        let once = m.to_text();
+        assert!(!m.name_trust_refs());
+        assert_eq!(m.to_text(), once);
+    }
+
     #[test] // spec: ARCH-078, CORE-047
     fn hashes_read_with_or_without_prefix_and_are_written_prefixed() {
         assert_eq!(bare_sha256(HEX), Some(HEX));
@@ -1750,6 +1879,7 @@ mod tests {
                 kind: TrustSourceKind::Derived,
                 r#ref: "a.png".into(),
             }],
+            sha256: None,
             marked_trusted: None,
         };
         got.set_trust("candidates/r_20261101_0900/a_cut.png", Some(&derived));

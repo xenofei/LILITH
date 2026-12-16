@@ -12,7 +12,9 @@
 //!   does); nothing is started.
 //! - **PostToolUse:** for a Write, Edit or MultiEdit of a file inside the default workspace
 //!   (in `suite.toml`), `lil notify --no-start <file_path>`: `watch.notify` on a core that
-//!   already runs, nothing otherwise. It passes `by: {kind: "claude_code", session_id}` (the
+//!   already runs, nothing otherwise. The path's text is judged first, before anything looks it
+//!   up (`lil_platform::paths::may_hand_on`: a share outside the workspace, a mapped drive, a
+//!   device name, a `\\?\` spelling are outside). It passes `by: {kind: "claude_code", session_id}` (the
 //!   input's `session_id`), so Claude Code's own writes are agent edits, never yours (ARCH-103,
 //!   CORE-034).
 //! - **SessionStart:** while a core runs, `additionalContext` with the active project, the open
@@ -32,7 +34,7 @@
 //! `lil.exe`'s channel, so `lil_path` should name the channel that drives ComfyUI.
 
 use std::io::Read as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use lil_client::blocking::BlockingClient;
 use lil_client::doctor::{SuiteTomlState, core_running, inspect_suite_toml};
@@ -40,7 +42,8 @@ use lil_client::{
     ClientConfig, ClientError, StartPolicy, WorkspaceOrigin, WorkspaceSource, resolve_workspace,
 };
 use lil_platform::Env;
-use lil_platform::paths::relative_inside;
+use lil_platform::fs::DriveKind;
+use lil_platform::paths::{may_hand_on, relative_inside};
 use lil_protocol::app::ListWhich;
 use lil_protocol::{CallerKind, NO_WORKSPACE, Outcome};
 use serde_json::{Map, Value, json};
@@ -206,14 +209,13 @@ fn post_tool_use(input: &Value) {
     let SuiteTomlState::Ok { default, id } = inspect_suite_toml(&env) else {
         return;
     };
-    let mut path = PathBuf::from(file);
-    if path.is_relative() {
-        let Some(dir) = session_dir(input) else {
-            return;
-        };
-        path = dir.join(path);
-    }
-    let Some(rel) = relative_inside(&default, &path) else {
+    let Some(rel) = notified_path(
+        file,
+        &default,
+        || session_dir(input),
+        lil_platform::fs::drive_kind,
+        relative_inside,
+    ) else {
         return;
     };
     let Some(mut cfg) = hook_config(env) else {
@@ -228,6 +230,28 @@ fn post_tool_use(input: &Value) {
         return;
     };
     let _ = client.call_tool("watch.notify", post_tool_use_args(&rel, input), None);
+}
+
+/// The workspace path of Claude Code's `file` when it lies inside the default workspace
+/// `default`; `None` otherwise. Its text first, before anything looks it up
+/// (`lil_platform::paths::may_hand_on`, with `default` the one folder a network path may lie
+/// in; `drive_kind` is asked only for a drive path); then a relative `file` is joined to the
+/// session's folder (`dir`) and `inside` (`relative_inside`) finds it on disk.
+fn notified_path(
+    file: &str,
+    default: &Path,
+    dir: impl FnOnce() -> Option<PathBuf>,
+    drive_kind: impl FnOnce(char) -> DriveKind,
+    inside: impl FnOnce(&Path, &Path) -> Option<String>,
+) -> Option<String> {
+    if !may_hand_on(file, drive_kind, || vec![default.to_path_buf()]) {
+        return None;
+    }
+    let mut path = PathBuf::from(file);
+    if path.is_relative() {
+        path = dir()?.join(path);
+    }
+    inside(default, &path)
 }
 
 /// PostToolUse's `watch.notify` arguments for the workspace path `rel`: `{paths: [rel], by:
@@ -425,5 +449,41 @@ mod tests {
                 "{input}"
             );
         }
+    }
+
+    /// A share path, a device and a `\\?\` spelling are outside by their text: nothing looks
+    /// them up (the drive, the session's folder and the disk lookup all panic), so nothing is
+    /// sent and nothing is asked. A path the text admits still goes to the disk lookup.
+    #[test] // spec: ARCH-103
+    fn the_hook_judges_a_share_path_on_its_text() {
+        let default = Path::new(r"C:\ws");
+        for file in [
+            r"\\server.invalid\share\x.png",
+            "//server.invalid/share/x.png",
+            r"\\?\C:\ws\x.png",
+            r"C:\ws\LPT1",
+            r"art\NUL.png",
+        ] {
+            let got = notified_path(
+                file,
+                default,
+                || panic!("{file}: no folder is asked"),
+                |_| panic!("{file}: no drive is asked"),
+                |_, _| panic!("{file}: nothing is looked up"),
+            );
+            assert_eq!(got, None, "{file}");
+        }
+        let got = notified_path(
+            "art/a.png",
+            default,
+            || Some(PathBuf::from(r"C:\ws")),
+            |_| panic!("no drive is asked for a relative path"),
+            |root, path| {
+                assert_eq!(root, Path::new(r"C:\ws"));
+                assert_eq!(path, Path::new(r"C:\ws\art/a.png"));
+                Some("art/a.png".to_string())
+            },
+        );
+        assert_eq!(got.as_deref(), Some("art/a.png"));
     }
 }

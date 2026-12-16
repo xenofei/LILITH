@@ -124,7 +124,10 @@ impl Client {
             return Err(ClientError::Incompatible { core_protocol });
         }
         let deadline = Instant::now() + REPLACE_WAIT;
-        send_drain(&conn, deadline).await?;
+        // A greater major is drained at once (ARCH-023): it is never asked to confirm.
+        if !send_drain(&conn, deadline).await? {
+            return Err(unexpected_pending(method::DRAIN));
+        }
         drop(conn);
         wait_gone(&cfg.env.pipe_name(), deadline).await?;
         match handshake(cfg).await? {
@@ -306,6 +309,9 @@ pub enum DrainOutcome {
     NotRunning,
     /// The core accepted the drain and its pipe is gone.
     Stopped,
+    /// The core has work, so it asked for your confirmation in LILITH
+    /// (ARCH-023): it drains once you approve, and keeps serving until then. Not waited for.
+    AwaitsConfirmation,
 }
 
 /// `lil core stop`: asks the channel's core to finish its work and exit, then waits up to
@@ -316,7 +322,8 @@ pub enum DrainOutcome {
 /// clears a foreign core (ARCH-027). Either way the holder of the pipe proves itself first, as
 /// the module docs say. A core whose protocol is newer than this client's refuses
 /// the drain: [`ClientError::Incompatible`]. A core that is draining already refuses the hello
-/// with `core.draining`, and this waits for it to go.
+/// with `core.draining`, and this waits for it to go. A core whose drain would stop running
+/// work asks for your confirmation: [`DrainOutcome::AwaitsConfirmation`], at once.
 pub async fn drain_and_wait(
     cfg: &ClientConfig,
     within: Duration,
@@ -388,7 +395,9 @@ pub async fn drain_and_wait(
             Outcome::PendingConfirmation(_) => return Err(unexpected_pending(method::HELLO)),
         },
     }
-    send_drain(&conn, deadline).await?;
+    if !send_drain(&conn, deadline).await? {
+        return Ok(DrainOutcome::AwaitsConfirmation);
+    }
     drop(conn);
     wait_gone(&pipe_name, deadline).await?;
     Ok(DrainOutcome::Stopped)
@@ -418,22 +427,23 @@ async fn prove(conn: &Conn, deadline: Instant, server: &ProcessInfo) -> Result<(
     })
 }
 
-/// Sends `core/drain` on `conn`. A connection that closes instead of answering counts as
-/// accepted (the core is going); the frozen refusal is [`ClientError::Incompatible`].
-async fn send_drain(conn: &Conn, deadline: Instant) -> Result<(), ClientError> {
+/// Sends `core/drain` on `conn`: `true` once it drains, `false` when it waits for your
+/// confirmation. A connection that closes instead of answering counts as accepted (the core is
+/// going); the frozen refusal is [`ClientError::Incompatible`].
+async fn send_drain(conn: &Conn, deadline: Instant) -> Result<bool, ClientError> {
     match timeout_at(deadline, conn.call(method::DRAIN, json!({}))).await {
         Err(_) => Err(ClientError::Timeout),
-        Ok(Err(ClientError::Closed)) => Ok(()),
+        Ok(Err(ClientError::Closed)) => Ok(true),
         Ok(Err(e)) => Err(e),
         Ok(Ok(result)) => match decode::<DrainResult>(result, method::DRAIN)? {
-            Outcome::Ok(_) => Ok(()),
+            Outcome::Ok(_) => Ok(true),
             Outcome::Error { error } if error.code == PROTOCOL_INCOMPATIBLE.code => {
                 Err(ClientError::Incompatible {
                     core_protocol: core_protocol(&error.data).unwrap_or_default(),
                 })
             }
             Outcome::Error { error } => Err(ClientError::Refused(error)),
-            Outcome::PendingConfirmation(_) => Err(unexpected_pending(method::DRAIN)),
+            Outcome::PendingConfirmation(_) => Ok(false),
         },
     }
 }

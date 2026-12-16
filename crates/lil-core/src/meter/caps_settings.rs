@@ -66,6 +66,9 @@ pub struct CapsSettings {
     pub provider_monthly: BTreeMap<String, Money>,
     /// The caps whose value doesn't parse (`monthly`, `per_call_max`, `provider:<id>`).
     pub invalid: Vec<String>,
+    /// Of those, the caps set through the app in another currency than the display one: they
+    /// count as exceeded until you set them again in the app ([`CapsSettings::under`]).
+    pub set_again: Vec<String>,
 }
 
 impl Default for CapsSettings {
@@ -77,6 +80,7 @@ impl Default for CapsSettings {
             per_call_max: None,
             provider_monthly: BTreeMap::new(),
             invalid: Vec::new(),
+            set_again: Vec::new(),
         }
     }
 }
@@ -207,6 +211,11 @@ impl CapsSettings {
             .any(|n| n == "provider_monthly" || n == "provider_monthly_usd")
     }
 
+    /// Whether the cap `name` counts as exceeded until you set it again in the app.
+    pub fn is_set_again(&self, name: &str) -> bool {
+        self.set_again.iter().any(|n| n == name)
+    }
+
     /// Whether the cap `name` is invalid.
     pub fn is_invalid(&self, name: &str) -> bool {
         self.invalid.iter().any(|n| n == name)
@@ -222,6 +231,60 @@ impl CapsSettings {
             || self.is_invalid(MONTHLY)
             || self.is_invalid(PER_CALL_MAX)
             || self.is_invalid(&provider_cap(provider))
+    }
+
+    /// The value of the cap `name` (`monthly`, `per_call_max` or `provider:<id>`).
+    pub fn cap(&self, name: &str) -> Option<Money> {
+        match name {
+            MONTHLY => self.monthly,
+            PER_CALL_MAX => self.per_call_max,
+            _ => name
+                .strip_prefix("provider:")
+                .and_then(|p| self.provider_monthly.get(p).copied()),
+        }
+    }
+
+    fn set_cap(&mut self, name: &str, m: Money) {
+        match name {
+            MONTHLY => self.monthly = Some(m),
+            PER_CALL_MAX => self.per_call_max = Some(m),
+            _ => {
+                if let Some(p) = name.strip_prefix("provider:") {
+                    self.provider_monthly.insert(p.to_string(), m);
+                }
+            }
+        }
+    }
+
+    /// These settings (the file's) under the caps last set through `app/caps.set` (`set`: each
+    /// cap's name, amount and currency; no amount for a cap cleared) (CORE-008): a file value
+    /// counts only when it is tighter (lower, or a cap where `set` has none), and an invalid
+    /// one still fails closed. A set cap whose file value is missing or looser keeps its set
+    /// value and is named in the second list. A set cap in another currency than the display
+    /// one is invalid (it fails closed) and named in `set_again`, whatever the file's rates
+    /// say: the file can't rescale a cap set in the app.
+    pub fn under(mut self, set: &[(String, Option<Money>, String)]) -> (Self, Vec<String>) {
+        let mut outside = Vec::new();
+        for (name, amount, currency) in set {
+            let Some(amount) = amount else {
+                continue;
+            };
+            if self.is_invalid(name) {
+                continue;
+            }
+            if currency != self.display.as_str() {
+                tracing::warn!(cap = %name, currency = %currency, "a cap set in another currency than the display one counts as exceeded until it is set again in the app");
+                self.invalid.push(name.clone());
+                self.set_again.push(name.clone());
+                continue;
+            }
+            let stored = *amount;
+            if self.cap(name).is_none_or(|file| file > stored) {
+                self.set_cap(name, stored);
+                outside.push(name.clone());
+            }
+        }
+        (self, outside)
     }
 
     /// The rate of `currency` on the local `date` (`YYYY-MM-DD`): the newest dated on or before

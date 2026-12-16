@@ -362,13 +362,13 @@ fn engine_error_text_is_untrusted() {
     assert!(error["detail"].to_string().contains(text), "{failed}");
 }
 
-#[test] // spec: ARCH-069, QA-051
+#[test] // spec: ARCH-069, QA-051, ARCH-023
 fn outside_jobs_are_observed_waited_for_and_never_cancelled() {
     let env = TestEnv::new();
     let fake = FakeComfy::start();
     attach(&env, &fake);
     let outside = fake.add_outside_prompt(true, None);
-    let _core = CoreFixture::start(&env);
+    let mut core = CoreFixture::start(&env);
     let mut pipe = session(&env, None);
 
     until_engine(&mut pipe, "busy with an outside job", |e| {
@@ -383,8 +383,22 @@ fn outside_jobs_are_observed_waited_for_and_never_cancelled() {
     );
     drop(pipe);
 
-    let stop = env.lil(&["core", "stop"]);
-    assert_eq!(stop.code, 0, "{stop:?}");
+    // The app stops it at once (ARCH-023); the outside render that runs holds the drain.
+    let mut app = TestApp::start(&env, None, &[]);
+    let drain = app.call("core/drain", json!({}));
+    assert_eq!(drain["result"]["status"], "ok", "{drain}");
+    drop(app);
+    assert_eq!(
+        core.wait_exit(Duration::from_secs(3)),
+        None,
+        "the core stopped under a running outside render"
+    );
+    fake.release(&outside);
+    assert_eq!(
+        core.wait_exit(DEADLINE),
+        Some(0),
+        "once it ended the core exits"
+    );
     let requests = fake.requests();
     let touched: Vec<_> = requests
         .iter()

@@ -25,7 +25,7 @@
 //! - **Prepared files** ([`prepare`], [`export_file`]): the bridge prepares a Copy or a drag off
 //!   the GUI thread and gets a token; the shim's lazy file URL asks [`export_file`] by that token
 //!   when a program wants the file, and the copy is made then (at once for a file over 64 MiB,
-//!   [`eager`]).
+//!   [`eager`]). The tokens are forgotten when the workspace changes ([`forget_tokens`]).
 //!
 //! Log lines name no path, file name or hash: `export_made {ms, bytes, reused}` and
 //! `export_failed {why}`.
@@ -317,8 +317,8 @@ fn stamp_of(path: &Path) -> Option<Stamp> {
 
 /// Copies `src` (a file of the workspace at `workspace`) to its entry under the exports folder
 /// `root`: the signed-off bytes (`sha256`) or nothing. A `root` inside the workspace is refused,
-/// and so is an entry folder that is a reparse point or lies in the workspace (a link planted in
-/// the exports folder). An entry with more than one name is never reused: that name is removed and
+/// and so is an entry folder that is a reparse point (looked at before the folder is made, and
+/// again after) or lies in the workspace (a link planted in the exports folder). An entry with more than one name is never reused: that name is removed and
 /// the entry written fresh. Otherwise an entry is reused as it is when this run wrote or hashed it
 /// and its length and modified time are unchanged since; any other entry is hashed, and reused
 /// when it matches. Else the source is copied through [`copy_checked`] to a temporary name in the
@@ -356,6 +356,13 @@ fn materialize_with(
     // In use from here, so `evict` leaves its folder.
     cache().handed.insert(dest.clone());
     let folder = dest.parent().unwrap_or(root);
+    // A link planted as the entry's folder is refused before anything is made through it (making
+    // the folder would follow it to ask whether it is one); and again once it is made. Only the
+    // entry's folder is checked: the exports folder `root` is the app's own state folder, so it
+    // isn't (a link there, such as a state folder moved with a junction, is followed).
+    if std::fs::symlink_metadata(folder).is_ok_and(|m| reparse(&m)) {
+        return Err(in_workspace());
+    }
     std::fs::create_dir_all(folder).map_err(Failure::Other)?;
     let planted = std::fs::symlink_metadata(folder).map_or(true, |m| reparse(&m));
     if planted || compare_key(folder).starts_with(&workspace_key) {
@@ -619,15 +626,19 @@ fn skipped(e: &io::Error) {
 /// Removes each entry of `root` whose folder's modified time is more than [`MAX_AGE`] before
 /// `now` (never by the file's time, which is the source's), sparing an entry with a file in
 /// `in_use` or handed out in this run, and every temporary file ([`temporary_shaped`]) more than
-/// a day old (a younger one may be a copy under way). Anything in `root` that isn't an entry's
+/// a day old (a younger one may be a copy under way) that isn't itself in use or handed out (a
+/// sealed file may be named like one). Anything in `root` that isn't an entry's
 /// shape (a folder named by 64 hex digits) is left alone, and no link is followed. What can't be
 /// removed is logged and passed over. It returns how many entries and temporary files it removed.
 pub fn evict(root: &Path, now: SystemTime, in_use: &[PathBuf]) -> io::Result<usize> {
     let cache = cache();
+    // Each file in use and its entry's folder (an entry's folder is a name in `root`, its files a
+    // level below, so the two kinds of key never meet).
     let busy: HashSet<String> = in_use
         .iter()
         .chain(cache.handed.iter())
-        .filter_map(|p| p.parent().map(same_key))
+        .flat_map(|p| [Some(same_key(p)), p.parent().map(same_key)])
+        .flatten()
         .collect();
     let entries = match std::fs::read_dir(root) {
         Ok(entries) => entries,
@@ -682,6 +693,7 @@ pub fn evict(root: &Path, now: SystemTime, in_use: &[PathBuf]) -> io::Result<usi
                 && m.is_file()
                 && !reparse(&m)
                 && older(m.modified(), TMP_MAX_AGE)
+                && !busy.contains(&same_key(&f.path()))
             {
                 match std::fs::remove_file(f.path()) {
                     Ok(()) => removed += 1,
@@ -882,6 +894,13 @@ struct Token {
 
 static TOKENS: Mutex<Option<HashMap<String, Token>>> = Mutex::new(None);
 static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+/// Forgets every token handed out so far: the workspace QML shows changed
+/// ([`crate::requests::ShownWorkspace::apply`]), and a file of the workspace left is no longer
+/// exported. A forgotten token is answered as an unknown one.
+pub fn forget_tokens() {
+    *tokens() = None;
+}
 
 /// The path of the exported copy behind `token`, made now when it wasn't made at prepare; "" on
 /// any failure (one `export_failed` line) and for a token never handed out in this run.
@@ -1697,6 +1716,35 @@ mod tests {
     }
 
     #[test] // spec: APP-070
+    fn a_junction_planted_as_the_entry_folder_is_refused_before_it_is_followed() {
+        let bytes = b"sealed bytes";
+        let sha = sha_of(bytes);
+        let (ws, src) = workspace("a.png", bytes);
+        let away = tempfile::tempdir().unwrap();
+        // To a folder that isn't there: following it to ask whether it is a folder would answer
+        // that something else is in the way; refused as planted, and nothing is made where it
+        // points.
+        let gone = away.path().join("gone");
+        let exports = tempfile::tempdir().unwrap();
+        lil_platform::fs::create_junction(&exports.path().join(&sha), &gone).unwrap();
+        assert_eq!(
+            other_kind(materialize(&src, ws.path(), exports.path(), &sha, "a.png")),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!gone.exists(), "nothing is made behind the junction");
+        // To a folder that is there: refused the same way, and the folder is left as it was.
+        let there = away.path().join("there");
+        std::fs::create_dir(&there).unwrap();
+        let exports = tempfile::tempdir().unwrap();
+        lil_platform::fs::create_junction(&exports.path().join(&sha), &there).unwrap();
+        assert_eq!(
+            other_kind(materialize(&src, ws.path(), exports.path(), &sha, "a.png")),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(tree(&there), Vec::<String>::new());
+    }
+
+    #[test] // spec: APP-070
     fn a_lost_race_answers_the_good_entry() {
         let bytes = vec![9u8; 3 * 1024 * 1024];
         let sha = sha_of(&bytes);
@@ -2219,6 +2267,32 @@ mod tests {
     }
 
     #[test] // spec: APP-070
+    fn a_temporary_shaped_file_in_use_is_never_evicted() {
+        // A sealed file may itself be named like a temporary copy: its entry's file is then
+        // temporary-shaped, and it is in use like any other.
+        let exports = tempfile::tempdir().unwrap();
+        let entry = exports.path().join(SHA);
+        let used = entry.join(format!(".a.png.7{TMP_SUFFIX}"));
+        let leftover = entry.join(format!(".b.png.8{TMP_SUFFIX}"));
+        write(&used, b"x");
+        write(&leftover, b"x");
+        assert_eq!(
+            evict(exports.path(), days(2), std::slice::from_ref(&used)).unwrap(),
+            1
+        );
+        assert!(used.exists(), "named in use: kept");
+        assert!(!leftover.exists(), "a leftover beside it still goes");
+
+        // Handed out by materialize in this run: in use too.
+        let name = format!(".c.png.9{TMP_SUFFIX}");
+        let (ws, src) = workspace(&name, b"z");
+        let fresh = tempfile::tempdir().unwrap();
+        let made = materialize(&src, ws.path(), fresh.path(), &sha_of(b"z"), &name).unwrap();
+        assert_eq!(evict(fresh.path(), days(2), &[]).unwrap(), 0);
+        assert!(made.exists());
+    }
+
+    #[test] // spec: APP-070
     fn evict_leaves_other_things_and_follows_no_link() {
         let exports = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -2429,6 +2503,41 @@ mod tests {
             Err(Failure::Other(_))
         ));
         assert!(prepare(&base).is_ok());
+    }
+
+    #[test] // spec: APP-070
+    fn a_token_made_in_one_workspace_is_refused_after_a_switch() {
+        let bytes = b"made in the first workspace";
+        let sha = sha_of(bytes);
+        let (ws, _src) = workspace("a.png", bytes);
+        let exports = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            r#"{"id":"00000000000000aa","path":"C:\\a"}"#,
+            r#"{"id":"00000000000000bb","path":"C:\\b"}"#,
+        );
+        // `Core` applies each session state's workspace here, on the GUI thread.
+        let mut shown = crate::requests::ShownWorkspace::default();
+        shown.apply(Some(Some(a)));
+        let p = prepare(&job(ws.path(), exports.path(), "a.png", &sha)).unwrap();
+        // A state that carries no workspace, or the same one again (a reconnect): kept.
+        shown.apply(None);
+        shown.apply(Some(Some(a)));
+        assert_ne!(export_file(&p.token), "");
+        // Another workspace: refused with what an unknown token gets.
+        shown.apply(Some(Some(b)));
+        logged();
+        assert_eq!(export_file(&p.token), "");
+        let refused = logged();
+        assert_eq!(export_file("x0000000000000000"), "");
+        assert_eq!(refused, logged());
+        assert_eq!(
+            refused,
+            [("export_failed".to_string(), json!({"why": "NotFound"}))]
+        );
+        // So is one made before a hello with no workspace.
+        let p = prepare(&job(ws.path(), exports.path(), "a.png", &sha)).unwrap();
+        shown.apply(Some(None));
+        assert_eq!(export_file(&p.token), "");
     }
 
     #[test] // spec: APP-070

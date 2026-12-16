@@ -635,6 +635,49 @@ async fn reconcile_hashes_only_changed_files() {
     assert_eq!(rows.and_then(|r| r.sha256), Some(sha256_bytes(b"bigger b")));
 }
 
+/// Files an outside program left under names the store refuses to write (`COM0.png`, a
+/// console device's `CONIN$`, a path over the 180-character budget) don't fail the
+/// reconcile: they stay indexed, and the report names them in `invalid_names` (plan 4c
+/// follow-up 3, concern 5; Appendix E).
+#[tokio::test] // spec: CORE-041
+async fn reconcile_carries_on_past_a_reserved_file_name() {
+    let fx = fx();
+    fx.write("notes/a.txt", b"a");
+    fx.write("notes/COM0.png", b"com zero");
+    // `CONIN$` opens the console unless spelled verbatim.
+    let conin = PathBuf::from(format!(
+        r"\\?\{}",
+        fx.file("notes").join("CONIN$").display()
+    ));
+    write_file(&conin, b"console in");
+    let long = format!("notes/{}.png", "l".repeat(190));
+    let verbatim = PathBuf::from(format!(r"\\?\{}", fx.file(&long).display()));
+    write_file(&verbatim, b"long");
+    let index = fx.open(Arc::new(SystemProbe));
+    let report = index
+        .reconcile(Scope::All)
+        .await
+        .expect("the reconcile carries on");
+    assert_eq!(report.hashed, 4, "{report:?}");
+    assert_eq!(report.changed.len(), 4, "{report:?}");
+    assert!(report.changed.contains(&p("notes/a.txt")), "{report:?}");
+    let invalid: Vec<&str> = report.invalid_names.iter().map(WsPath::as_str).collect();
+    assert_eq!(
+        invalid,
+        ["notes/COM0.png", "notes/CONIN$", long.as_str()],
+        "{report:?}"
+    );
+    let a = index.files_of_path(&p("notes/a.txt")).await.unwrap();
+    assert_eq!(a.and_then(|r| r.sha256), Some(sha256_bytes(b"a")));
+    let hashes = index.file_hashes().await.unwrap();
+    for bytes in [b"com zero".as_slice(), b"console in"] {
+        assert!(
+            hashes.contains(&sha256_bytes(bytes)),
+            "indexed as an ordinary file"
+        );
+    }
+}
+
 #[tokio::test] // spec: CORE-041, ARCH-075
 async fn store_writes_feed_the_index_without_rehashing() {
     let fx = fx();

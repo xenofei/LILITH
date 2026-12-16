@@ -81,6 +81,15 @@ impl lil_core::inbox::EngineOutput for NoEngine {
     }
 }
 
+/// An owned engine whose output folder is the one given.
+struct EngineOutputAt(PathBuf);
+
+impl lil_core::tools::OutputFolder for EngineOutputAt {
+    fn owned_output(&self) -> Option<PathBuf> {
+        Some(self.0.clone())
+    }
+}
+
 /// An in-process core's dispatcher over a copy of the fixture workspace.
 struct Fx {
     dispatcher: Dispatcher,
@@ -160,6 +169,12 @@ impl Fx {
             lil_core::watch::WatchConfig::default(),
         );
         let gates = Arc::new(TestGates::new());
+        // The outside files (`Fx::outside`) lie in the engine's output folder, so an agent may
+        // import them (CORE-029).
+        let services = lil_core::tools::AssetServices::unwired();
+        let _ = services
+            .engine_output
+            .set(Arc::new(EngineOutputAt(env.root().join("import-src"))));
         let mut reg = core_registry(
             true,
             &gates,
@@ -168,7 +183,7 @@ impl Fx {
             &env.env,
             &probe,
             Arc::default(),
-            &lil_core::tools::AssetServices::unwired(),
+            &services,
         );
         // `inbox.keep`, over an inbox with no engine (nothing is watched).
         let inbox = lil_core::inbox::Inbox::new(
@@ -1247,6 +1262,204 @@ async fn import_refuses_link_and_cloud_only_sources() {
     fx.shutdown().await;
 }
 
+/// The real probe, except that it panics when it is asked about a network path: no disk call
+/// may reach one.
+#[derive(Debug)]
+struct NoShareProbe;
+
+impl NoShareProbe {
+    fn local(path: &Path) -> &Path {
+        let text = path.to_string_lossy();
+        assert!(
+            !lil_platform::paths::is_unc_like(&text),
+            "a network path was looked up: {text}"
+        );
+        path
+    }
+}
+
+impl Probe for NoShareProbe {
+    fn identity(&self, path: &Path) -> std::io::Result<lil_platform::fs::FileIdentity> {
+        SystemProbe.identity(NoShareProbe::local(path))
+    }
+
+    fn volume_info(&self, path: &Path) -> std::io::Result<lil_platform::fs::VolumeInfo> {
+        SystemProbe.volume_info(NoShareProbe::local(path))
+    }
+
+    fn open_read(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        SystemProbe.open_read(NoShareProbe::local(path))
+    }
+
+    fn long_name(&self, path: &Path) -> std::io::Result<PathBuf> {
+        SystemProbe.long_name(NoShareProbe::local(path))
+    }
+
+    fn reparse_tag(&self, path: &Path) -> std::io::Result<Option<u32>> {
+        SystemProbe.reparse_tag(NoShareProbe::local(path))
+    }
+
+    fn read_dir(&self, dir: &Path) -> std::io::Result<std::fs::ReadDir> {
+        SystemProbe.read_dir(NoShareProbe::local(dir))
+    }
+}
+
+/// A share path that names no real host.
+const SHARE_FILE: &str = r"\\server.invalid\share\x.png";
+
+/// `outcome` is `store.path_invalid` for `path`, refused by the agents' rule, with nothing
+/// asked.
+fn refused_for_an_agent(outcome: Outcome<ToolOutput>, path: &str, what: &str) {
+    let Outcome::Error { error } = outcome else {
+        panic!("{what}: {outcome:?}");
+    };
+    assert_eq!(error.code, "store.path_invalid", "{what}: {error:?}");
+    let data = error.data.clone().expect("data");
+    assert_eq!(data["path"], path, "{what}: {error:?}");
+    assert!(
+        data["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("an agent imports only from")),
+        "{what}: {error:?}"
+    );
+}
+
+/// An agent's import of a share path is refused by its text alone: nothing looks it up (the
+/// probe panics on any network path) and nothing is asked. The same for a share path an
+/// asset's `external` records, which `asset.collect` would hash.
+#[tokio::test] // spec: CORE-029, ARCH-060
+async fn an_agents_import_of_a_share_path_is_refused_on_its_text() {
+    let fx = Fx::build(
+        |ws| {
+            write_file(
+                &file(
+                    ws,
+                    "projects/sketchbook/assets/prop_shared/prop_shared.manifest.json",
+                ),
+                format!(
+                    r#"{{"asset_id": "prop_shared", "project": "sketchbook", "type": "image",
+  "status": "in_progress", "external": [{{"path": {}, "sha256": "{}"}}]}}
+"#,
+                    json!(SHARE_FILE),
+                    sha256_bytes(b"shared")
+                )
+                .as_bytes(),
+            );
+        },
+        |_| Arc::new(NoShareProbe),
+    );
+    for caller in [CallerKind::Mcp, CallerKind::Assistant] {
+        for mode in ["copy", "link_external"] {
+            let got = fx
+                .call_as(
+                    caller.clone(),
+                    true,
+                    "asset.import",
+                    json!({"project": "sketchbook", "asset_id": KITE, "type": "image",
+                           "files": [SHARE_FILE], "mode": mode}),
+                )
+                .await;
+            refused_for_an_agent(got, SHARE_FILE, &format!("{caller:?} {mode}"));
+        }
+        let got = fx
+            .call_as(
+                caller.clone(),
+                true,
+                "asset.collect",
+                json!({"project": "sketchbook", "asset_id": "prop_shared"}),
+            )
+            .await;
+        refused_for_an_agent(got, SHARE_FILE, &format!("{caller:?} collect"));
+    }
+    assert!(!fx.path(KITE_DIR).exists());
+    fx.shutdown().await;
+}
+
+/// A local path outside the workspace and the engine's output folder is refused for an agent
+/// by its text, as is one that climbs out of the workspace with `..`.
+#[tokio::test] // spec: CORE-029
+async fn an_agents_import_from_outside_the_registered_folders_is_refused() {
+    let fx = Fx::new();
+    let elsewhere = fx.env.root().join("elsewhere").join("kite.png");
+    write_file(&elsewhere, b"kite");
+    let climbing = format!(r"{}\..\elsewhere\kite.png", fx.ws.display());
+    // Folders whose names start with the workspace's: outside, though the text begins alike.
+    let siblings = ["-sibling", "evil"].map(|suffix| {
+        let path = PathBuf::from(format!(r"{}{suffix}\kite.png", fx.ws.display()));
+        write_file(&path, b"kite");
+        path.to_string_lossy().into_owned()
+    });
+    for path in [elsewhere.to_string_lossy().into_owned(), climbing]
+        .into_iter()
+        .chain(siblings)
+    {
+        for caller in [CallerKind::Mcp, CallerKind::Assistant] {
+            let got = fx
+                .call_as(
+                    caller.clone(),
+                    true,
+                    "asset.import",
+                    json!({"project": "sketchbook", "asset_id": KITE, "type": "image",
+                           "files": [path], "mode": "copy"}),
+                )
+                .await;
+            refused_for_an_agent(got, &path, &format!("{caller:?} {path}"));
+        }
+    }
+    assert!(!fx.path(KITE_DIR).exists());
+    fx.shutdown().await;
+}
+
+/// An agent imports from inside the workspace (its `inbox/` here) and from the owned engine's
+/// output folder.
+#[tokio::test] // spec: CORE-029
+async fn an_agents_import_from_the_registered_folders_is_accepted() {
+    let fx = Fx::new();
+    let inbox = fx.ws_ref.path.join("inbox").join("agent").join("kite.png");
+    write_file(&inbox, b"kite from the inbox");
+    let output = fx.outside("lamp.png", b"lamp from the engine");
+    for (asset, path) in [("prop_from_inbox", &inbox), ("prop_from_output", &output)] {
+        let got = fx
+            .call_as(
+                CallerKind::Mcp,
+                true,
+                "asset.import",
+                json!({"project": "sketchbook", "asset_id": asset, "type": "image",
+                       "files": [path.to_string_lossy()], "mode": "copy"}),
+            )
+            .await;
+        let Outcome::Ok(out) = got else {
+            panic!("{asset}: {got:?}");
+        };
+        assert!(out.structured["run_id"].is_string(), "{asset}: {out:?}");
+    }
+    fx.shutdown().await;
+}
+
+/// Your import from the app, and a script's, take a file from anywhere, as before.
+#[tokio::test] // spec: CORE-029
+async fn your_import_from_anywhere_is_unchanged() {
+    let fx = Fx::new();
+    let elsewhere = fx.env.root().join("elsewhere").join("kite.png");
+    write_file(&elsewhere, b"kite");
+    for (caller, asset) in [(app(), "prop_yours"), (CallerKind::Cli, "prop_scripts")] {
+        let got = fx
+            .call_as(
+                caller.clone(),
+                true,
+                "asset.import",
+                json!({"project": "sketchbook", "asset_id": asset, "type": "image",
+                       "files": [elsewhere.to_string_lossy()], "mode": "copy"}),
+            )
+            .await;
+        let Outcome::Ok(out) = got else {
+            panic!("{caller:?}: {got:?}");
+        };
+        assert!(out.structured["run_id"].is_string(), "{caller:?}: {out:?}");
+    }
+    fx.shutdown().await;
+}
+
 /// The real probe, recording every file whose data it opens.
 #[derive(Debug, Default)]
 struct CountingProbe {
@@ -1998,7 +2211,8 @@ async fn used_by_lists_depth_one_edges() {
 async fn asset_get_has_uses_status_log_and_trust() {
     let trust = json!({"v1.0.0/crane_b.png": {
         "state": "untrusted",
-        "sources": [{"kind": "import", "ref": "C:/outside/crane_b.png"}],
+        // A bare name: an old full path would be renamed when the open's index is built.
+        "sources": [{"kind": "import", "ref": "crane_b.png"}],
     }});
     let fx = Fx::with(|ws| {
         edit_manifest(ws, "chr_paper_crane", |m| {
@@ -3147,16 +3361,63 @@ fn untrusted_record(kind: &str, r: &str) -> Value {
     json!({"state": "untrusted", "sources": [{"kind": kind, "ref": r}]})
 }
 
+/// An untrusted record of a file brought in by `kind`: its source's file name `name`, and the
+/// hash of `bytes` (ARCH-060; plan 4c follow-up 3).
+fn brought_in_record(kind: &str, name: &str, bytes: &[u8]) -> Value {
+    json!({"state": "untrusted", "sources": [{"kind": kind, "ref": name}],
+           "sha256": sha256_bytes(bytes)})
+}
+
+/// An import's and a collect's records name the source by file name and hash: no record holds
+/// the folder it came from.
+/// A sign-off never seals a full path: a live manifest that still holds one after the
+/// one-time pass (an older build wrote it, and no reconcile has seen it yet) is named in the
+/// new snapshot and in the live manifest, in the sign-off's own write (ARCH-060; plan 4c
+/// follow-up 3).
+#[tokio::test] // spec: ARCH-060
+async fn a_signoff_never_seals_a_full_path_trust_ref() {
+    let fx = Fx::new();
+    let run = fx.import_run(KITE, "kite.png", b"kite one").await;
+    let open = fx.hub.open(&fx.ws_ref).await.unwrap();
+    open.state
+        .set_done_once(lil_core::workspace::TRUST_REF_NAMES, 0)
+        .await
+        .unwrap();
+    drop(open);
+    let candidate = format!("candidates/{run}/kite.png");
+    let full = r"C:\old place\art\kite.png";
+    edit_manifest(&fx.ws, KITE, |m| {
+        m["trust"][&candidate]["sources"][0]["ref"] = json!(full);
+    });
+    fx.signoff(KITE, &run, &["kite.png"], json!({})).await;
+
+    let snapshot = fx.path(&format!("{KITE_DIR}/v1.0.0/manifest.snapshot.json"));
+    let manifest = fx.path(&format!("{KITE_DIR}/{KITE}.manifest.json"));
+    for path in [snapshot, manifest] {
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("old place"), "{}: {text}", path.display());
+        let m: Value = serde_json::from_str(&text).unwrap();
+        for key in ["v1.0.0/kite.png", candidate.as_str()] {
+            assert_eq!(
+                m["trust"][key]["sources"][0]["ref"],
+                "kite.png",
+                "{}: {m}",
+                path.display()
+            );
+        }
+    }
+    fx.shutdown().await;
+}
+
 #[tokio::test] // spec: ARCH-060
 async fn import_and_collect_write_untrusted_records() {
     let fx = Fx::new();
     let run = fx.import_run(KITE, "kite.png", b"kite one").await;
-    let source = fx.env.root().join("import-src").join("kite.png");
     let imported = format!("candidates/{run}/kite.png");
     let m = fx.manifest(KITE);
     assert_eq!(
         m["trust"],
-        json!({ imported.clone(): untrusted_record("import", &source.to_string_lossy()) }),
+        json!({ imported.clone(): brought_in_record("import", "kite.png", b"kite one") }),
         "{m}"
     );
 
@@ -3180,12 +3441,26 @@ async fn import_and_collect_write_untrusted_records() {
     assert_eq!(
         m["trust"],
         json!({
-            imported: untrusted_record("import", &source.to_string_lossy()),
+            imported: brought_in_record("import", "kite.png", b"kite one"),
             format!("candidates/{collected_run}/kite_ext.png"):
-                untrusted_record("collect", &ext.to_string_lossy()),
+                brought_in_record("collect", "kite_ext.png", b"external kite"),
         }),
         "{m}"
     );
+    let folder = fx.env.root().join("import-src");
+    let file = fx.path(&format!(
+        "projects/sketchbook/assets/{KITE}/{KITE}.manifest.json"
+    ));
+    for text in [
+        m["trust"].to_string(),
+        std::fs::read_to_string(file).unwrap(),
+    ] {
+        assert!(!text.contains("import-src"), "{text}");
+        assert!(
+            !text.contains(&*folder.to_string_lossy().replace('\\', "\\\\")),
+            "{text}"
+        );
+    }
     let got = fx
         .ok(
             "asset.get",
@@ -4469,6 +4744,20 @@ async fn auto_signed_kite(fx: &Fx) -> String {
         .await;
     let run = r["run_id"].as_str().unwrap().to_string();
     fx.signoff(KITE, &run, &["a.png"], json!({})).await;
+    // The watcher records the snapshot edit below in `human_edits` a moment later and then
+    // publishes `human_edit` on the kite's topic: follow it from before the edit. Reading the
+    // manifest in a loop instead can meet the moment the core replaces it (no file there).
+    const WATCHER_CLIENT: u64 = 13;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    fx.events.attach(WATCHER_CLIENT, tx);
+    let topic = format!("asset:lil://{}/sketchbook/{KITE}", fx.ws_id());
+    fx.events
+        .subscribe(
+            WATCHER_CLIENT,
+            std::slice::from_ref(&topic),
+            &Default::default(),
+        )
+        .await;
     let auto = |m: &mut Value| {
         let signed = &mut run_mut(m, &run)["signed_off"];
         signed["by"] = json!("auto");
@@ -4482,20 +4771,32 @@ async fn auto_signed_kite(fx: &Fx) -> String {
     edit_manifest(&fx.ws, KITE, auto);
     // An automatic sign-off writes the same record into its version's snapshot.
     edit_snapshot(fx, "1.0.0", auto);
-    // The watcher records that edit in `human_edits` a moment later: wait for it, so no test
-    // sees the manifest change under it.
+    // Wait until the watcher has recorded that edit (its `human_edit` comes after the manifest
+    // edit is written), so no test sees the manifest change under it.
     let snapshot = "v1.0.0/manifest.snapshot.json";
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !fx.manifest(KITE)["human_edits"]
-        .as_array()
-        .is_some_and(|edits| edits.iter().any(|e| e["path"] == snapshot))
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the watcher never recorded the snapshot edit"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let line = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .expect("the watcher never recorded the snapshot edit")
+            .expect("the event channel stays open");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        let data = &v["params"]["data"];
+        if v["params"]["topic"] == topic.as_str()
+            && data["kind"] == "human_edit"
+            && data["path"] == snapshot
+        {
+            break;
+        }
     }
+    fx.events.unsubscribe(WATCHER_CLIENT, &[topic]);
+    let m = fx.manifest(KITE);
+    assert!(
+        m["human_edits"]
+            .as_array()
+            .is_some_and(|edits| edits.iter().any(|e| e["path"] == snapshot)),
+        "{m}"
+    );
     run
 }
 
@@ -5785,6 +6086,46 @@ async fn owner_restore_of_a_version_holding_an_instruction_file_succeeds() {
     fx.shutdown().await;
 }
 
+/// An agent's `workspace.create` and `workspace.set_default` of a share (or a `\\?\` spelling,
+/// or a stray `:`) are refused on the path's text: `store.path_invalid`, nothing registered.
+/// Before the rule, the share was looked up and the refusal was `workspace.path_invalid` (it
+/// can't be created or opened).
+#[tokio::test] // spec: CORE-007, ARCH-090
+async fn an_agent_can_t_register_a_workspace_on_a_share() {
+    let fx = Fx::new();
+    let registry = std::fs::read(fx.env.env.suite_toml()).unwrap();
+    for caller in [CallerKind::Mcp, CallerKind::Assistant] {
+        for (tool, path) in [
+            ("workspace.create", r"\\server.invalid\share\ws"),
+            ("workspace.set_default", r"\\server.invalid\share\ws"),
+            ("workspace.create", "//server.invalid/share/ws"),
+            ("workspace.set_default", r"\\?\UNC\server.invalid\share\ws"),
+            (
+                "workspace.create",
+                r"C:\edges\.claude::$INDEX_ALLOCATION\rules",
+            ),
+        ] {
+            let got = fx
+                .call_as(caller.clone(), false, tool, json!({"path": path}))
+                .await;
+            let Outcome::Error { error } = got else {
+                panic!("{caller:?} {tool} {path}: {got:?}");
+            };
+            assert_eq!(
+                error.code, "store.path_invalid",
+                "{caller:?} {tool} {path}: {error:?}"
+            );
+            assert_eq!(
+                error.data.as_ref().map(|d| d["path"].clone()),
+                Some(json!(path)),
+                "{caller:?} {tool} {path}: {error:?}"
+            );
+        }
+    }
+    assert_eq!(std::fs::read(fx.env.env.suite_toml()).unwrap(), registry);
+    fx.shutdown().await;
+}
+
 /// `got` is `workspace.path_invalid` for a folder under an instruction name, naming `path`.
 fn assert_instruction_folder_refused(got: Outcome<ToolOutput>, path: &Path, what: &str) {
     let Outcome::Error { error } = got else {
@@ -5868,10 +6209,10 @@ async fn workspace_tools_refuse_a_folder_under_an_instruction_name_for_every_cal
     fx.shutdown().await;
 }
 
-/// `workspace.create` at `<root>\edges\<tail>` from an agent is refused as `instruction_surface`
+/// `workspace.create` at `<root>\edges\<tail>` from `caller` is refused as `instruction_surface`
 /// before anything is made: the fail point after the folder's creation is never reached, `edges`
 /// stays absent, and the registry unchanged (fix round 2, M-1; audit L-3).
-async fn refused_as_given_leaving_nothing(tail: &str) {
+async fn refused_as_given_leaving_nothing(caller: CallerKind, tail: &str) {
     let created = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fp = lil_core::store::FailPoints::none();
     let seen = created.clone();
@@ -5887,12 +6228,7 @@ async fn refused_as_given_leaving_nothing(tail: &str) {
     let registry = std::fs::read(fx.env.env.suite_toml()).unwrap();
     let path = format!(r"{}\{tail}", base.display());
     let got = fx
-        .call_as(
-            CallerKind::Mcp,
-            false,
-            "workspace.create",
-            json!({"path": path}),
-        )
+        .call_as(caller, false, "workspace.create", json!({"path": path}))
         .await;
     assert_instruction_folder_refused(got, Path::new(&path), tail);
     assert!(
@@ -5907,19 +6243,21 @@ async fn refused_as_given_leaving_nothing(tail: &str) {
 /// Win32 opens `.claude ` (a trailing space) as `.claude`.
 #[tokio::test] // spec: CORE-040
 async fn workspace_create_refuses_a_trailing_space_spelling_leaving_nothing() {
-    refused_as_given_leaving_nothing(r".claude \rules").await;
+    refused_as_given_leaving_nothing(CallerKind::Mcp, r".claude \rules").await;
 }
 
 /// Win32 opens `.claude.` (a trailing dot) as `.claude`.
 #[tokio::test] // spec: CORE-040
 async fn workspace_create_refuses_a_trailing_dot_spelling_leaving_nothing() {
-    refused_as_given_leaving_nothing(r".claude.\rules").await;
+    refused_as_given_leaving_nothing(CallerKind::Mcp, r".claude.\rules").await;
 }
 
-/// `.claude::$INDEX_ALLOCATION` is the folder `.claude` itself (its index stream).
+/// `.claude::$INDEX_ALLOCATION` is the folder `.claude` itself (its index stream). An agent's
+/// stray `:` is refused on its text before this check (`an_agent_can_t_register_a_workspace_on_a_share`);
+/// `lil` reaches it.
 #[tokio::test] // spec: CORE-040
 async fn workspace_create_refuses_a_stream_suffix_spelling_leaving_nothing() {
-    refused_as_given_leaving_nothing(r".claude::$INDEX_ALLOCATION\rules").await;
+    refused_as_given_leaving_nothing(CallerKind::Cli, r".claude::$INDEX_ALLOCATION\rules").await;
 }
 
 /// The 8.3 form of an existing `.claude`, with two folders below it that don't exist yet: only
@@ -6815,4 +7153,262 @@ fn the_restored_run(m: &Value) -> String {
         .collect();
     assert_eq!(restored.len(), 1, "{m}");
     restored[0]["run_id"].as_str().unwrap().to_string()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Plan 4c follow-up (Row 30): a run whose files went into an unrecorded seal signs off only as
+// that seal's version, and a sealed folder the manifest doesn't record is no version.
+// ---------------------------------------------------------------------------------------------
+
+/// [`kite_versions`], then a restore of 1.0.0 whose Record stage fails (a stray `v1.2.0/` key in
+/// `hashes` after the seal, taken out again after): its run is left open, targeting 1.2.0, and
+/// its sealed `v1.2.0/` is recorded nowhere. Returns that run's id.
+async fn a_failed_restore(fx: &Fx, fp: &lil_core::store::FailPoints) -> String {
+    kite_versions(fx).await;
+    let manifest = manifest_file(&fx.ws, KITE);
+    let armed = std::sync::atomic::AtomicBool::new(true);
+    fp.on(
+        "store.after_seal",
+        Box::new(move || {
+            if armed.swap(false, Ordering::SeqCst) {
+                let mut m = read_json(&manifest);
+                m["hashes"]["v1.2.0/stray.png"] = json!(format!("sha256:{}", "0".repeat(64)));
+                write_file(
+                    &manifest,
+                    serde_json::to_string_pretty(&m).unwrap().as_bytes(),
+                );
+            }
+            Ok(())
+        }),
+    );
+    let e = fx.err("asset.restore_version", restore_args("1.0.0")).await;
+    assert_eq!(e.code, "store.hash_conflict", "{e:?}");
+    edit_manifest(&fx.ws, KITE, |m| {
+        m["hashes"]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("v1.2.0/stray.png");
+    });
+    let m = fx.manifest(KITE);
+    let leftover = the_restored_run(&m);
+    assert_eq!(run_of(&m, &leftover)["status"], "open", "{m}");
+    assert_eq!(run_of(&m, &leftover)["target_version"], "1.2.0", "{m}");
+    assert_eq!(m["approved_version"], "1.1.0", "{m}");
+    assert!(fx.path(&format!("{KITE_DIR}/v1.2.0")).is_dir());
+    leftover
+}
+
+/// A restore of 1.1.0 as a major version: 2.0.0.
+async fn restore_major(fx: &Fx) {
+    let mut args = restore_args("1.1.0");
+    args["bump"] = json!("major");
+    let r = fx.ok("asset.restore_version", args).await;
+    assert_eq!(r["version"], "2.0.0", "{r}");
+}
+
+/// The pin (Row 30 (ii)): a plain `asset.signoff` with `bump: major` of the run a failed restore left, after
+/// a later approval (2.0.0), is refused before anything is sealed with an answer that names the
+/// run and its unrecorded folder and is not to be retried as it is: no new folder, the manifest
+/// and every file as they were.
+#[tokio::test] // spec: CORE-027, CORE-177, CORE-038
+async fn a_stale_leftovers_plain_signoff_is_refused_and_seals_nothing() {
+    let fp = lil_core::store::FailPoints::none();
+    let fx = Fx::build_with(|_| {}, |_| Arc::new(SystemProbe), fp.clone());
+    let leftover = a_failed_restore(&fx, &fp).await;
+    restore_major(&fx).await;
+    let m = fx.manifest(KITE);
+    assert_eq!(run_of(&m, &leftover)["status"], "open", "{m}");
+    let before = (m, tree(&fx.path(KITE_DIR)));
+
+    let e = fx
+        .err(
+            "asset.signoff",
+            json!({"project": "sketchbook", "asset_id": KITE, "run_id": leftover,
+                   "takes": [1], "bump": "major"}),
+        )
+        .await;
+    assert_eq!(e.code, "version.exists", "{e:?}");
+    assert_eq!(e.retry, lil_protocol::RetryPolicy::AfterResolve, "{e:?}");
+    assert!(
+        e.message.contains(&format!("`{leftover}`"))
+            && e.message.contains(&format!("`{KITE_DIR}/v1.2.0/`")),
+        "{}",
+        e.message
+    );
+    assert_eq!((fx.manifest(KITE), tree(&fx.path(KITE_DIR))), before);
+    assert!(!fx.path(&format!("{KITE_DIR}/v3.0.0")).exists());
+    fx.shutdown().await;
+}
+
+/// The other side of the pin: a plain `asset.signoff` of that leftover as its own target (no
+/// `bump`, nothing approved past it yet) is not refused: the seal adopts the unrecorded folder
+/// (ruling Q31) and the sign-off is recorded as 1.2.0.
+#[tokio::test] // spec: CORE-027, CORE-038
+async fn a_leftovers_plain_signoff_as_its_target_adopts_the_folder() {
+    let fp = lil_core::store::FailPoints::none();
+    let fx = Fx::build_with(|_| {}, |_| Arc::new(SystemProbe), fp.clone());
+    let leftover = a_failed_restore(&fx, &fp).await;
+    let signed = fx
+        .ok(
+            "asset.signoff",
+            json!({"project": "sketchbook", "asset_id": KITE, "run_id": leftover,
+                   "takes": [1]}),
+        )
+        .await;
+    assert_eq!(signed["version"], "1.2.0", "{signed}");
+    let m = fx.manifest(KITE);
+    assert_eq!(m["approved_version"], "1.2.0", "{m}");
+    assert_eq!(run_of(&m, &leftover)["status"], "selected", "{m}");
+    fx.shutdown().await;
+}
+
+/// `asset.get_version` of the same unrecorded `v1.2.0/` is `asset.unknown`, as `asset.get` and
+/// a restore answer; a recorded version still reads.
+#[tokio::test] // spec: CORE-177, CORE-038
+async fn get_version_refuses_an_unrecorded_sealed_folder() {
+    let fp = lil_core::store::FailPoints::none();
+    let fx = Fx::build_with(|_| {}, |_| Arc::new(SystemProbe), fp.clone());
+    a_failed_restore(&fx, &fp).await;
+    let args = |v: &str| json!({"project": "sketchbook", "asset_id": KITE, "version": v});
+    let e = fx.err("asset.get_version", args("1.2.0")).await;
+    assert_eq!(e.code, "asset.unknown", "{e:?}");
+    assert!(e.message.contains("has no version 1.2.0"), "{}", e.message);
+    let read = fx.ok("asset.get_version", args("1.1.0")).await;
+    assert_eq!(read["version"], "1.1.0", "{read}");
+    fx.shutdown().await;
+}
+
+/// A sealed `v1.2.0/` that the manifest doesn't record (the seal of a restore whose Record stage
+/// failed) is no version: `asset.get` doesn't list it, and `asset.restore_version` of it is
+/// `asset.unknown`, also once a later approval would make it restorable as the next version.
+/// The folder stays, listed as an orphan.
+#[tokio::test] // spec: CORE-177, CORE-038
+async fn an_unrecorded_sealed_folder_is_neither_listed_nor_restorable() {
+    let fp = lil_core::store::FailPoints::none();
+    let fx = Fx::build_with(|_| {}, |_| Arc::new(SystemProbe), fp.clone());
+    a_failed_restore(&fx, &fp).await;
+    let listed = |detail: &Value| -> Vec<String> {
+        detail["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["version"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let get = json!({"project": "sketchbook", "asset_id": KITE});
+    let detail = fx.ok("asset.get", get.clone()).await;
+    assert_eq!(listed(&detail), ["1.0.0", "1.1.0"], "{detail}");
+
+    restore_major(&fx).await;
+    let detail = fx.ok("asset.get", get).await;
+    assert_eq!(listed(&detail), ["1.0.0", "1.1.0", "2.0.0"], "{detail}");
+    let before = fx.manifest(KITE);
+    let e = fx.err("asset.restore_version", restore_args("1.2.0")).await;
+    assert_eq!(e.code, "asset.unknown", "{e:?}");
+    assert!(e.message.contains("has no version 1.2.0"), "{}", e.message);
+    assert_eq!(fx.manifest(KITE), before);
+    assert!(!fx.path(&format!("{KITE_DIR}/v2.1.0")).exists());
+    let orphans = fx.open().await.store.orphans().await.unwrap();
+    let orphans: Vec<&str> = orphans.iter().map(WsPath::as_str).collect();
+    assert_eq!(orphans, [format!("{KITE_DIR}/v1.2.0")]);
+    fx.shutdown().await;
+}
+
+/// The versions `asset.get` lists in `detail`.
+fn listed_versions(detail: &Value) -> Vec<String> {
+    detail["versions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["version"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A manifest that doesn't parse records nothing, so no sealed folder counts as unrecorded (as
+/// `Store::orphans` reads it): `asset.get` still lists every version, and `asset.get_version` of
+/// one still answers.
+#[tokio::test] // spec: CORE-038, CORE-177
+async fn a_broken_manifest_leaves_every_sealed_folder_a_version() {
+    let fx = Fx::new();
+    kite_versions(&fx).await;
+    write_file(&manifest_file(&fx.ws, KITE), b"{ not a manifest");
+    let detail = fx
+        .ok(
+            "asset.get",
+            json!({"project": "sketchbook", "asset_id": KITE}),
+        )
+        .await;
+    assert_eq!(listed_versions(&detail), ["1.0.0", "1.1.0"], "{detail}");
+    let read = fx
+        .ok(
+            "asset.get_version",
+            json!({"project": "sketchbook", "asset_id": KITE, "version": "1.0.0"}),
+        )
+        .await;
+    assert_eq!(read["version"], "1.0.0", "{read}");
+    fx.shutdown().await;
+}
+
+/// The approved version stays a version when no run records its sign-off (a hand edit dropped
+/// the run): `asset.get` lists it.
+#[tokio::test] // spec: CORE-038
+async fn the_approved_version_without_its_run_is_still_listed() {
+    let fx = Fx::new();
+    kite_versions(&fx).await;
+    edit_manifest(&fx.ws, KITE, |m| {
+        m["candidate_runs"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|r| r["signed_off"]["version"] != "1.1.0");
+    });
+    let m = fx.manifest(KITE);
+    assert_eq!(m["approved_version"], "1.1.0", "{m}");
+    let detail = fx
+        .ok(
+            "asset.get",
+            json!({"project": "sketchbook", "asset_id": KITE}),
+        )
+        .await;
+    assert_eq!(listed_versions(&detail), ["1.0.0", "1.1.0"], "{detail}");
+    fx.shutdown().await;
+}
+
+/// A sign-off whose chosen file is missing is refused as unrecorded only when its run's target
+/// folder is an unrecorded seal: a run that targets a recorded version (1.1.0, by a hand edit)
+/// gets the seal's own answer for the missing file, not `version.exists`.
+#[tokio::test] // spec: CORE-027, CORE-038
+#[allow(clippy::disallowed_methods)] // the run's file is deleted as an edit outside the suite
+async fn a_missing_file_beside_a_recorded_target_is_not_an_unrecorded_seal() {
+    let fx = Fx::new();
+    kite_versions(&fx).await;
+    let run = fx.import_run(KITE, "kite.png", b"kite three").await;
+    edit_manifest(&fx.ws, KITE, |m| {
+        run_mut(m, &run)["target_version"] = json!("1.1.0");
+    });
+    std::fs::remove_file(fx.path(&format!("{KITE_DIR}/candidates/{run}/kite.png"))).unwrap();
+    let e = fx
+        .err(
+            "asset.signoff",
+            json!({"project": "sketchbook", "asset_id": KITE, "run_id": run,
+                   "files": ["kite.png"], "bump": "patch"}),
+        )
+        .await;
+    assert_eq!(e.code, "store.io", "{e:?}");
+    assert!(!fx.path(&format!("{KITE_DIR}/v1.1.1")).exists());
+    fx.shutdown().await;
+}
+
+/// Review L-2: `ref.resolve` of the unrecorded `v1.2.0/` a failed restore left is
+/// `asset.unknown`, as `asset.get_version` answers; a recorded version still resolves.
+#[tokio::test] // spec: CORE-177, CORE-038
+async fn ref_resolve_refuses_an_unrecorded_sealed_folder() {
+    let fp = lil_core::store::FailPoints::none();
+    let fx = Fx::build_with(|_| {}, |_| Arc::new(SystemProbe), fp.clone());
+    a_failed_restore(&fx, &fp).await;
+    let at = |v: &str| json!({"ref": format!("lil://{}/sketchbook/{KITE}@{v}", fx.ws_id())});
+    let e = fx.err("ref.resolve", at("1.2.0")).await;
+    assert_eq!(e.code, "asset.unknown", "{e:?}");
+    let r = fx.ok("ref.resolve", at("1.1.0")).await;
+    assert_eq!(r["kind"], "sealed", "{r}");
+    fx.shutdown().await;
 }
