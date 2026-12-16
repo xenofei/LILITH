@@ -10,8 +10,8 @@
 //!
 //! Each `--attach` file is copied into the note folder under its own name. A folder, a link (a
 //! junction or a symbolic link, which leads out of where it is), a file over
-//! [`MAX_ATTACHMENT`] and a name the note folder uses itself are refused before anything is
-//! made. The note goes from `draft` to `queued` at once, as `lil` ([`Store::send`]). Nothing is
+//! [`MAX_ATTACHMENT`], a name the note folder uses itself and a name holding a `:` or ending in
+//! a dot or a space (which Windows changes) are refused before anything is made. The note goes from `draft` to `queued` at once, as `lil` ([`Store::send`]). Nothing is
 //! written into the folder `lil` runs in.
 
 use std::collections::BTreeMap;
@@ -117,6 +117,14 @@ fn check_attachments(files: &[PathBuf]) -> Result<Vec<Attachment>, String> {
             .and_then(|n| n.to_str())
             .ok_or_else(|| format!("{shown} has no file name lil can use"))?
             .to_string();
+        // Windows drops trailing dots and spaces, and `:` names a stream: such a name could
+        // become, or write into, one of the note folder's own.
+        if name.contains(':') || name.ends_with(['.', ' ']) {
+            return Err(format!(
+                "{name:?} holds a `:` or ends in a dot or a space, which Windows changes; rename \
+                 {shown} and attach it again"
+            ));
+        }
         let lower = name.to_ascii_lowercase();
         let ours = RESERVED.contains(&lower.as_str())
             || ((lower.starts_with("window-") || lower.starts_with("pick-"))
@@ -602,6 +610,49 @@ mod tests {
         assert!(err.contains("fine.bin"), "{err}");
         // 50 MB exactly is taken.
         assert_eq!(check_attachments(&[fine]).unwrap().len(), 1);
+    }
+
+    #[test] // spec: QA-097
+    fn an_attachment_name_windows_would_change_is_refused() {
+        // Windows drops a name's trailing dots and spaces, and `:` names a stream of a file:
+        // each of these would become, or write into, one of the note folder's own names.
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("from");
+        std::fs::create_dir_all(&from).unwrap();
+        for name in [
+            "replies.jsonl",
+            "commit.json",
+            "window-1.png",
+            "run",
+            "note.json",
+        ] {
+            std::fs::write(from.join(name), b"planted").unwrap();
+        }
+        std::fs::write(from.join("note.json:evil"), b"planted").unwrap();
+        for name in [
+            "replies.jsonl.",
+            "replies.jsonl::$DATA",
+            "commit.json ",
+            "window-1.png.",
+            "run.",
+            "note.json:evil",
+        ] {
+            let err = check_attachments(&[from.join(name)])
+                .err()
+                .unwrap_or_else(|| panic!("{name:?} was taken"));
+            assert!(
+                err.contains("holds a `:` or ends in a dot or a space"),
+                "{name:?}: {err}"
+            );
+        }
+        // A plain name with dots inside is taken.
+        std::fs::write(from.join("crash.2026.log"), b"x").unwrap();
+        assert_eq!(
+            check_attachments(&[from.join("crash.2026.log")])
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test] // spec: QA-097
