@@ -13,7 +13,8 @@ const MODULES: [(&str, &str); 3] = [
 /// Where `url` is in the repo. `line` and `column` are `None` and `qml_type` empty: the caller
 /// fills them from what the QML engine recorded.
 ///
-/// The URL is first cut at its first `?` or `#` and percent-decoded, and `\` is read as `/`.
+/// A Windows `\\?\` or `\\?\UNC\` prefix is dropped first (`\\?\UNC\` becomes `\\`). The URL is
+/// then cut at its first `?` or `#` and percent-decoded, and `\` is read as `/`.
 /// - A `qrc:` URL whose path holds a module's URI as folders (`qrc:/qt/qml/Lilith/UiKit/<rest>`)
 ///   maps to that module's repo folder and `<rest>`.
 /// - A `file:` URL, or a bare local path, inside the checkout maps on the module folder in its
@@ -24,6 +25,11 @@ const MODULES: [(&str, &str); 3] = [
 ///
 /// Every URL that doesn't map is marked `unmapped`.
 pub fn repo_path(url: &str) -> SourceLoc {
+    let unprefixed = match url.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => url.strip_prefix(r"\\?\").unwrap_or(url).to_string(),
+    };
+    let url = unprefixed.as_str();
     let cut = url.find(['?', '#']).map_or(url, |at| &url[..at]);
     let path = percent_decoded(cut).replace('\\', "/");
     let qrc = is_qrc(&path);
@@ -118,6 +124,13 @@ mod tests {
         loc.file
     }
 
+    /// `url` is an unmapped `qrc:` URL kept as `file`.
+    fn file_name_kept_whole(url: &str, file: &str) {
+        let loc = repo_path(url);
+        assert!(loc.unmapped, "{url} was mapped to {}", loc.file);
+        assert_eq!(loc.file, file, "{url}");
+    }
+
     /// `url` is unmapped and keeps only `file`: no folder, no user name.
     fn file_name_only(url: &str, file: &str) {
         let loc = repo_path(url);
@@ -181,10 +194,27 @@ mod tests {
         assert!(bare.unmapped);
         assert_eq!(bare.file, "Loose.qml");
 
-        // An unmapped qrc: URL is kept as given.
+        // An unmapped qrc: URL is kept as given, cut at `?` or `#`.
         let other = repo_path("qrc:/qt/qml/Other/Thing/Main.qml");
         assert!(other.unmapped);
         assert_eq!(other.file, "qrc:/qt/qml/Other/Thing/Main.qml");
+        file_name_kept_whole(
+            "qrc:/qt/qml/Other/A.qml?user=<user>",
+            "qrc:/qt/qml/Other/A.qml",
+        );
+        file_name_kept_whole("qrc:/qt/qml/Other/A.qml#<user>", "qrc:/qt/qml/Other/A.qml");
+
+        // A Windows `\\?\` or `\\?\UNC\` path is read without its prefix.
+        file_name_only(r"\\?\C:\Users\<user>\y.qml", "y.qml");
+        assert_eq!(
+            mapped(r"\\?\C:\X\LILITH\apps\lil-web\qml\W.qml"),
+            "apps/lil-web/qml/W.qml"
+        );
+        assert_eq!(
+            mapped(r"\\?\UNC\server\share\LILITH\apps\lil-ui-kit\qml\A.qml"),
+            "apps/lil-ui-kit/qml/A.qml"
+        );
+        file_name_only(r"\\?\UNC\server\share\<user>\z.qml", "z.qml");
         // Any other unmapped URL keeps only its file name (Appendix K).
         let neither = repo_path("https://example.invalid/a/b/Remote.qml");
         assert!(neither.unmapped);

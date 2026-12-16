@@ -75,7 +75,7 @@ Format: what, why, cost if wrong.
 | Panels | 12 ids | `notes` appended (13th) | 9 |
 | Shortcut | — | `notes.pick` = Ctrl+Shift+N (global) | 7 |
 | Crate | — | `crates/lil-notes` | 3 |
-| Error codes | — | `notes.claude_unsupported`, `notes.no_source`, `notes.locked`, `notes.busy` | 3, 10 |
+| Error codes | — | `notes.claude_unsupported`, `notes.no_source`, `notes.locked`, `notes.lock_timeout` (task 3), `notes.busy` | 3, 10 |
 
 ## Names that are contracts
 
