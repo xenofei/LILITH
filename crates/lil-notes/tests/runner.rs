@@ -888,7 +888,8 @@ fn cli_lists_work_list_mark_land() {
 
 /// The pins every git that `land` prints carries, as the runner's own git has them.
 const CHECKOUT_PINS: &str = "-c core.fsmonitor=false -c core.untrackedCache=false \
-                             -c commit.gpgSign=false -c core.attributesFile= -c diff.external=";
+                             -c commit.gpgSign=false -c core.attributesFile= -c diff.external= \
+                             -c rebase.updateRefs=false -c rebase.autoStash=false";
 
 #[test] // spec: QA-095
 fn an_unsupported_claude_stops_with_notes_claude_unsupported() {

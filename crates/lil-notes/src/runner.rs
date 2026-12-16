@@ -358,14 +358,16 @@ impl Git {
 }
 
 /// The config every git the runner starts is pinned to besides its hooks path, and every git
-/// `land` prints carries: no fsmonitor or untracked cache, no signing, no attributes file and no
-/// external diff.
-const PINNED_CONFIG: [(&str, &str); 5] = [
+/// `land` prints carries: no fsmonitor or untracked cache, no signing, no attributes file, no
+/// external diff, and a rebase that moves no other branch and stashes nothing.
+const PINNED_CONFIG: [(&str, &str); 7] = [
     ("core.fsmonitor", "false"),
     ("core.untrackedCache", "false"),
     ("commit.gpgSign", "false"),
     ("core.attributesFile", ""),
     ("diff.external", ""),
+    ("rebase.updateRefs", "false"),
+    ("rebase.autoStash", "false"),
 ];
 
 /// [`PINNED_CONFIG`] as `git -c` options, for the git commands `land` prints.
