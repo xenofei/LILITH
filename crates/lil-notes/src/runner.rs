@@ -1667,11 +1667,17 @@ fn masked_changes(changes: &[GitFileChange]) -> String {
                     .map(|b| String::from_utf8_lossy(b).into_owned())
             };
             let path = change.path.display().to_string();
+            // A config file is shown by its keys' full names.
+            let config = matches!(
+                change.path.file_name().and_then(|n| n.to_str()),
+                Some("config" | "config.worktree")
+            );
             crate::masked_diff::unified(
                 text(&change.was).as_deref(),
                 text(&change.is).as_deref(),
                 &format!("{path} (the runner's copy from the last clean run)"),
                 &format!("{path} (now)"),
+                config,
             )
         })
         .collect()

@@ -2138,10 +2138,13 @@ fn the_git_file_hold_shows_a_masked_diff_and_only_accept_releases_it() {
     let message = runner.run_next().unwrap_err().to_string();
     assert!(message.starts_with("notes.checkout_changed"), "{message}");
     assert!(
-        message.contains("+\turl = https://<masked>@host.invalid/r\n"),
+        message.contains("+\tremote.x.url = https://<masked>@host.invalid/r\n"),
         "{message}"
     );
-    assert!(message.contains("+\ttoken = <masked>"), "{message}");
+    assert!(
+        message.contains("+\tremote.x.token = <masked>"),
+        "{message}"
+    );
     assert!(
         !message.contains("tok123") && !message.contains("s3cr3tvalue"),
         "{message}"
@@ -2172,7 +2175,7 @@ fn the_git_file_hold_shows_a_masked_diff_and_only_accept_releases_it() {
     // Accepting shows the same masked diff, then the runs go on.
     let shown = accept_checkout_git(&fx.store, &fx.checkout, &fx.worktree).unwrap();
     assert!(
-        shown.contains("+\turl = https://<masked>@host.invalid/r\n"),
+        shown.contains("+\tremote.x.url = https://<masked>@host.invalid/r\n"),
         "{shown}"
     );
     assert!(
