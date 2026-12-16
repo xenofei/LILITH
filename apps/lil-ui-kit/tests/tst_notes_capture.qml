@@ -328,6 +328,18 @@ TestCase {
         compare(other.rowCount(), 0)
     }
 
+    // A broken note asks the event log for its newest 200 rows; a change for 50.
+    function test_broken_takes_200_events() { // spec: QA-093
+        const t = make()
+        for (let i = 0; i < 250; ++i)
+            t.core.emit("jobs", "event", {kind: "job", job: {job_id: "j" + i, status: "queued"}})
+        const broken = JSON.parse(t.notes.noteJson(t.notes.capture("[]", JSON.stringify(context()), "broken"))).note
+        compare(broken.recent.events.length, 200)
+        verify(JSON.stringify(broken.recent.events[0]).indexOf("j50") >= 0, "the oldest kept is the 51st")
+        const change = JSON.parse(t.notes.noteJson(t.notes.capture("[]", JSON.stringify(context()), "change"))).note
+        compare(change.recent.events.length, 50)
+    }
+
     // The machine is under load when 10 timers of 20 ms come late by more than 15 ms on average.
     function lateness() {
         let late = 0
