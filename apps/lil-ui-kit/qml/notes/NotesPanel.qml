@@ -397,16 +397,20 @@ Rectangle {
                 color: Theme.text
             }
 
-            // A big note: the orchestrator's state and link.
-            Text {
+            // A big note: the orchestrator's state and link, read only and selectable, so the link
+            // can be copied.
+            TextEdit {
                 objectName: "orchestrator"
                 width: parent.width
                 visible: root.selected !== null && root.selectedSize === "big" && root.selectedState !== "draft"
                 text: "The orchestrator's state: " + NoteStates.word(root.selectedState)
                       + (root.selected && root.selected.state.link ? "\nLink: " + root.selected.state.link : "")
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
+                textFormat: TextEdit.PlainText
+                wrapMode: TextEdit.Wrap
+                readOnly: true
+                selectByMouse: true
                 color: Theme.textMuted
+                selectionColor: Theme.accent
             }
 
             Column {

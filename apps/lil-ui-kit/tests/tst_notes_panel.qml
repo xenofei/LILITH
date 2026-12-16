@@ -214,6 +214,10 @@ TestCase {
         verify(orchestrator.visible)
         verify(orchestrator.text.indexOf("Taken") >= 0, orchestrator.text)
         verify(orchestrator.text.indexOf("https://example.invalid/pull/1") >= 0, orchestrator.text)
+        // The link can be selected and copied (read only).
+        verify(orchestrator.readOnly && orchestrator.selectByMouse)
+        orchestrator.selectAll()
+        verify(orchestrator.selectedText.indexOf("https://example.invalid/pull/1") >= 0, orchestrator.selectedText)
         verify(!host.panel.makeBigButton.visible && !host.panel.rejectButton.visible,
                "dropping a big note is the orchestrator's move")
 
