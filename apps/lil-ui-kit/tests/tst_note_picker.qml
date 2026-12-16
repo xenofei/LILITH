@@ -129,6 +129,14 @@ TestCase {
         QQC.ScrollBar.vertical: QQC.ScrollBar { id: scrollBar; objectName: "scrollBar" }
     }
 
+    // A part that goes away under the cursor, as a live list's delegate does.
+    Loader {
+        id: loader
+        objectName: "loader"
+        x: 180; y: 220; width: 40; height: 30
+        sourceComponent: Rectangle { objectName: "loaded"; color: "#406040" }
+    }
+
     // A ToolTip shown on hover, as the kit's note markers have.
     QQC.Button {
         id: tipButton
@@ -209,6 +217,7 @@ TestCase {
         picker.stop()
         picker.clear()
         popup.close()
+        loader.active = true
     }
 
     // The picker's overlay in `window`, or null.
@@ -611,6 +620,23 @@ TestCase {
         compare(picker.hovered.objectName, "under")
         mouseClick(under, 20, 15, Qt.LeftButton, Qt.ShiftModifier)
         compare(picker.picks[0].objectName, "under")
+    }
+
+    function test_a_part_that_goes_away_leaves_no_outline() { // spec: QA-091
+        const win = tc.Window.window
+        picker.start()
+        mouseMove(loader, 10, 10)
+        compare(picker.hovered.objectName, "loaded")
+        verify(overlayIn(win) !== null)
+        loader.active = false
+        tryVerify(() => Object.keys(picker.hovered).length === 0, 2000, "hovered is cleared")
+        compare(overlayIn(win), null, "the outline goes")
+
+        // A click without a move hovers at the press first: the Loader is what is there now.
+        mouseClick(loader, 10, 10)
+        compare(pickedSpy.count, 1)
+        compare(pickedSpy.signalArguments[0][0].objectName, "loader")
+        compare(finishedSpy.signalArguments[0][0].length, 1)
     }
 
     function test_no_event_filter_when_inactive() { // spec: QA-091

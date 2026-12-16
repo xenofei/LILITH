@@ -101,6 +101,7 @@ private:
     QVariantMap m_hovered;
     QVariantList m_picks;
     QPointer<QQuickItem> m_hoverItem;
+    QMetaObject::Connection m_hoverGone;
     // The items outward() left, innermost first, for inward().
     QList<QPointer<QQuickItem>> m_inner;
     QPointer<QQuickWindow> m_pressWindow;

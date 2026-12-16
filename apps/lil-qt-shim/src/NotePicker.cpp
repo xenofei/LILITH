@@ -376,8 +376,13 @@ void NotePicker::setHoverItem(QQuickItem *item)
     m_wheel = 0;
     if (item == m_hoverItem && (item || m_hovered.isEmpty()))
         return;
+    disconnect(m_hoverGone);
     m_hoverItem = item;
     m_hovered = describeClipped(item);
+    // A hovered part that is destroyed (a live list's delegate, a Loader's item) takes its
+    // outline and `hovered` with it.
+    if (item)
+        m_hoverGone = connect(item, &QObject::destroyed, this, [this] { setHoverItem(nullptr); });
     if (item && !m_rectMode)
         showOverlay(item->window(), item->mapRectToScene(QRectF(0, 0, item->width(), item->height())),
                     joinLabel(m_hovered.value(QStringLiteral("labelPath"))));
@@ -457,6 +462,10 @@ void NotePicker::mousePressed(QQuickWindow *window, QPointF pos)
 {
     if (!window->isVisible())
         return;
+    // Nothing hovered (the part went away, and a real mouse that hasn't moved sends no move):
+    // hover at the press first.
+    if (!m_hoverItem)
+        setHoverItem(deepestAt(window->contentItem(), pos, m_overlay));
     m_pressed = true;
     m_pressWindow = window;
     m_pressPos = pos;
