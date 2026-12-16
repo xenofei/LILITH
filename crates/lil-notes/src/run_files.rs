@@ -325,10 +325,12 @@ mod tests {
             assert!(matches!(err, NoteError::Outside { .. }), "{name:?}: {err}");
             assert!(err.to_string().contains("isn't a file of note"), "{err}");
         }
-        // A link in the folder that leads out of it is refused too.
+        // A file link in the folder that leads out of it is refused too. Making one needs a
+        // privilege this PC may not hold: then the case is skipped, and says so.
         let link = folder.join("run").join("before-1.png");
-        if std::os::windows::fs::symlink_file(tmp.path().join("secret.png"), &link).is_ok() {
-            assert!(store.note_file(&id, "run/before-1.png").is_err());
+        match std::os::windows::fs::symlink_file(tmp.path().join("secret.png"), &link) {
+            Ok(()) => assert!(store.note_file(&id, "run/before-1.png").is_err()),
+            Err(e) => eprintln!("skipped: the file-link case (no link made: {e})"),
         }
         // A note that doesn't exist has no files.
         let gone = NoteId::parse("dn_000000000000").unwrap();
@@ -336,6 +338,40 @@ mod tests {
             store.note_file(&gone, "note.json"),
             Err(NoteError::NotFound(_))
         ));
+    }
+
+    /// A junction from `link` to the folder `target` (no privilege needed, unlike a link).
+    fn junction(link: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink /J: {made:?}");
+    }
+
+    #[test] // spec: QA-096
+    fn a_run_folder_that_is_a_junction_out_is_refused() {
+        let (tmp, store, id) = store();
+        let folder = store.dir().join(id.as_str());
+        // `run/` leads out of the note's folder, to a folder holding a run's files.
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("after-1.png"), b"png").unwrap();
+        std::fs::write(outside.join("report.json"), b"{}").unwrap();
+        junction(&folder.join("run"), &outside);
+        assert!(folder.join("run").join("after-1.png").is_file());
+
+        let err = store.note_file(&id, "run/after-1.png").unwrap_err();
+        assert!(matches!(err, NoteError::Outside { .. }), "{err}");
+        assert!(matches!(
+            store.run_text(&id, "report.json", 1024),
+            Err(NoteError::Outside { .. })
+        ));
+        assert_eq!(store.run_pictures(&id).unwrap(), Vec::new());
     }
 
     #[test] // spec: QA-096
