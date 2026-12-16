@@ -2,8 +2,8 @@
 //! notes`"): `work`, `list`, `mark` and `land`. lil-cli's `dev` arm calls [`run`].
 //!
 //! `work` and `land` run only on development channels (`dev` and `test-<id>`); `list` and
-//! `mark` on every channel. `land` here prints the commands that land an approved small note,
-//! for the orchestrator to run; it runs none of them.
+//! `mark` on every channel. `land` lands an approved small note onto a local branch
+//! ([`crate::land`]) and prints only the push command, for the orchestrator to run.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -13,10 +13,9 @@ use lil_platform::{Channel, Env};
 use serde_json::Value;
 
 use crate::runner::{
-    Git, Landing, Options, REBASE_IN_PROGRESS, Runner, RunnerPaths,
-    accept_checkout_git as accept_git_files, accept_claude_help, bash, begin_landing,
-    check_for_land, check_git_files_for_land, end_landing, is_suite_name, landing, now_utc,
-    pinned_git_line, printed_pins, proposed_commit_for_land, record_worktree_head,
+    Git, HiddenChecks, Landing, Options, Runner, RunnerPaths,
+    accept_checkout_git as accept_git_files, accept_claude_help, end_landing, landing,
+    record_worktree_head,
 };
 use crate::{NoteError, NoteId, Scrubber, Size, State, Store};
 
@@ -57,13 +56,17 @@ pub enum NotesCommand {
         /// The state it moves to.
         #[arg(value_parser = parse_state)]
         state: State,
+        /// The orchestrator's link (a pull request, say), kept in state.json as plain text.
+        #[arg(long)]
+        link: Option<String>,
         /// A reason or detail in words, kept in state.json.
         #[arg(long)]
         detail: Option<String>,
     },
-    /// Print the commands that land an approved small note onto a branch, never main
-    /// (development channels only). It runs none of them and never pushes. While the note is
-    /// being landed the worker starts no note, until `land --done <id>`.
+    /// Land an approved small note onto a local branch, never main (development channels
+    /// only): in the runner worktree, rebase its commit onto the branch, rerun the suites its
+    /// run named and fast-forward the branch, then print the push command. It never pushes, and
+    /// the note stays approved until `mark <id> landed`.
     Land {
         /// The note's id (dn_ and 12 hex characters).
         #[arg(value_parser = parse_id)]
@@ -72,7 +75,8 @@ pub enum NotesCommand {
         /// `notes`.
         #[arg(long, conflicts_with = "done")]
         onto: Option<String>,
-        /// End the note's landing, after the push or after giving up: the worker goes on.
+        /// Remove the landing marker a land left when it was stopped part way, so the worker
+        /// goes on.
         #[arg(long)]
         done: bool,
     },
@@ -131,21 +135,25 @@ pub fn run(cmd: NotesCommand) -> i32 {
             if let Some(line) = landing_line(&store) {
                 eprintln!("{line}");
             }
-            for note in store.list() {
-                if size.is_some_and(|s| s != note.size) || state.is_some_and(|s| s != note.state) {
-                    continue;
-                }
-                match serde_json::to_string(&note) {
-                    Ok(line) => println!("{line}"),
-                    Err(e) => {
-                        eprintln!("lil dev notes list: {e}");
-                        return 2;
+            match list_lines(&store, size, state) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
                     }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("lil dev notes list: {e}");
+                    2
                 }
             }
-            0
         }
-        NotesCommand::Mark { id, state, detail } => mark(&store, &id, state, detail.as_deref()),
+        NotesCommand::Mark {
+            id,
+            state,
+            link,
+            detail,
+        } => mark(&store, &id, state, detail.as_deref(), link.as_deref()),
         NotesCommand::Land { id, onto, done } => {
             if dev_only("land") {
                 return 2;
@@ -351,16 +359,46 @@ fn work(store: Store, env: &Env, exit_when_idle: Option<Duration>) -> i32 {
     }
 }
 
-/// `mark`'s move: one of the orchestrator's ([`crate::note::may_move`]), checked and made under
-/// one hold of the note's lock, so no other move can come in between.
-pub fn mark_move(store: &Store, id: &NoteId, to: State, detail: Option<&str>) -> crate::Result<()> {
-    store.move_as(id, to, "orchestrator", detail)
+/// `list`'s lines: one JSON object per note, oldest first, of the size now `size` and in the
+/// state `state` when they are given.
+pub fn list_lines(
+    store: &Store,
+    size: Option<Size>,
+    state: Option<State>,
+) -> serde_json::Result<Vec<String>> {
+    store
+        .list()
+        .iter()
+        .filter(|note| size.is_none_or(|s| s == note.size) && state.is_none_or(|s| s == note.state))
+        .map(serde_json::to_string)
+        .collect()
 }
 
-fn mark(store: &Store, id: &NoteId, to: State, detail: Option<&str>) -> i32 {
-    match mark_move(store, id, to, detail) {
+/// `mark`'s move: one of the orchestrator's ([`crate::note::may_move`]), checked and made under
+/// one hold of the note's lock, so no other move can come in between. Once it is made, `link`,
+/// when given, becomes `state.json`'s link ([`Store::set_link`]); a refused move sets nothing.
+pub fn mark_move(
+    store: &Store,
+    id: &NoteId,
+    to: State,
+    detail: Option<&str>,
+    link: Option<&str>,
+) -> crate::Result<()> {
+    store.move_as(id, to, "orchestrator", detail)?;
+    match link {
+        Some(link) => store.set_link(id, link),
+        None => Ok(()),
+    }
+}
+
+fn mark(store: &Store, id: &NoteId, to: State, detail: Option<&str>, link: Option<&str>) -> i32 {
+    match mark_move(store, id, to, detail, link) {
         Ok(()) => {
-            println!("{id}: {to}");
+            // The link is plain text, as given.
+            match link {
+                Some(link) => println!("{id}: {to} (link: {link})"),
+                None => println!("{id}: {to}"),
+            }
             0
         }
         Err(e) => {
@@ -369,9 +407,6 @@ fn mark(store: &Store, id: &NoteId, to: State, detail: Option<&str>) -> i32 {
         }
     }
 }
-
-/// The branch `land` lands onto when neither `--onto` nor the note names one.
-const DEFAULT_ONTO: &str = "notes";
 
 /// Whether `name` is a plan branch `land` may land onto: `^plan-[a-z0-9][a-z0-9-]*$`, exactly
 /// and case-sensitively, so no spelling of `main` or of a ref path gets through.
@@ -385,188 +420,9 @@ pub fn is_plan_branch(name: &str) -> bool {
     })
 }
 
-/// What `land` reads from a note: its state and size now, its plan branch and the suites its
-/// run named.
-#[derive(Debug, Clone)]
-pub struct LandInput {
-    pub id: NoteId,
-    pub state: State,
-    pub size: Size,
-    pub plan_branch: Option<String>,
-    pub suites: Vec<String>,
-    /// The commit the run proposed (`commit.json`), which land rebases: never the branch.
-    pub commit: String,
-}
-
-/// Where `land`'s printed commands run: the checkout, the runner worktree and its git dir, the
-/// runner's empty hooks folder and its build folder.
-#[derive(Debug, Clone, Default)]
-pub struct LandPaths {
-    pub checkout: PathBuf,
-    pub worktree: PathBuf,
-    pub git_dir: PathBuf,
-    pub hooks: PathBuf,
-    pub build: PathBuf,
-}
-
-/// The commands that land `note` onto `onto` (else its plan branch, else `notes`), for the
-/// orchestrator to run in Git Bash:
-/// - rebase `note/<id>` in the runner worktree with `TZ=UTC` and `--reset-author-date`, with git
-///   pinned as the runner pins it (`GIT_DIR`, `GIT_WORK_TREE`, the runner's empty hooks folder,
-///   no fsmonitor);
-/// - build the runner's build folder and rerun the suites there, through the checkout's
-///   `tools/dev-shell.ps1`;
-/// - fast-forward the local branch in the checkout, push it and mark the note `landed`;
-/// - end the landing (`land --done`), so the worker goes on.
-///
-/// A named branch that isn't a plan branch ([`is_plan_branch`]) is refused before anything
-/// else, `main` among them; so is a note that isn't an approved small one.
-pub fn land_commands(
-    note: &LandInput,
-    onto: Option<&str>,
-    paths: &LandPaths,
-) -> Result<Vec<String>, String> {
-    let named = onto
-        .map(str::to_string)
-        .or_else(|| note.plan_branch.clone());
-    if let Some(name) = &named
-        && !is_plan_branch(name)
-    {
-        return Err(format!(
-            "lil dev notes land lands only onto a plan branch (plan-<name>: lowercase letters, \
-             digits and -), never {name:?}, and never main"
-        ));
-    }
-    let onto = named.unwrap_or_else(|| DEFAULT_ONTO.to_string());
-    if note.state != State::Approved || note.size != Size::Small {
-        return Err(format!(
-            "note {} is a {} note in `{}`; land takes an approved small note, and only the \
-             owner approves one, with \"Approve\" in the Point and note panel",
-            note.id, note.size, note.state
-        ));
-    }
-    if let Some(bad) = note.suites.iter().find(|s| !is_suite_name(s)) {
-        return Err(format!(
-            "the run's report names {bad:?}, which isn't a QML suite"
-        ));
-    }
-    let id = &note.id;
-    let git = pinned_git_line(&paths.git_dir, &paths.worktree, &paths.hooks);
-    let shell = format!(
-        "pwsh -NoProfile -File {}",
-        bash(&paths.checkout.join("tools").join("dev-shell.ps1"))
-    );
-    let build = bash(&paths.build);
-    let mut lines = vec![format!("cd {}", bash(&paths.worktree))];
-    if onto == DEFAULT_ONTO {
-        lines.push(format!(
-            "{git} show-ref --verify --quiet refs/heads/notes || {git} branch notes origin/main"
-        ));
-    }
-    let commit = &note.commit;
-    lines.push(format!(
-        "TZ=UTC {git} rebase --reset-author-date {onto} {commit}"
-    ));
-    if !note.suites.is_empty() {
-        lines.push(format!("{shell} cmake --build {build} --target all deploy"));
-    }
-    for suite in &note.suites {
-        lines.push(format!(
-            "QT_QPA_PLATFORM=offscreen QT_QPA_FONTDIR=\"$WINDIR/Fonts\" {shell} ctest --test-dir \
-             {build} -L '^qml$' -R '^{suite}$' --output-on-failure"
-        ));
-    }
-    // The rebased commit, by id: no branch name is read after the check.
-    lines.push(format!("landed=$({git} rev-parse --verify HEAD)"));
-    lines.push(format!("cd {}", bash(&paths.checkout)));
-    // In the checkout, the same pins, but its own hooks: they guard its pushes.
-    let pins = printed_pins();
-    lines.push(format!("git {pins} fetch . \"$landed:{onto}\""));
-    lines.push(format!("git {pins} push origin {onto}"));
-    lines.push(format!("lil dev notes mark {id} landed"));
-    lines.push(format!("lil dev notes land --done {id}"));
-    Ok(lines)
-}
-
-/// What `lil dev notes land <id> [--onto <branch>]` prints, or why it refuses: it reads the
-/// note and its run's suites, checks the runner `worktree` first ([`check_for_land`]), and only
-/// then gives [`land_commands`].
-pub fn land_lines(
-    store: &Store,
-    id: &NoteId,
-    onto: Option<&str>,
-    checkout: &Path,
-    worktree: &Path,
-) -> Result<Vec<String>, String> {
-    let (note, record) = store.get(id).map_err(|e| e.to_string())?;
-    let report = store.note_dir(id).join("run").join("report.json");
-    let suites = std::fs::read(&report)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|v| serde_json::from_value::<Vec<String>>(v["suites"].clone()).ok())
-        .unwrap_or_default();
-    let input = LandInput {
-        id: id.clone(),
-        state: record.state,
-        size: record.size,
-        plan_branch: note.build.plan_branch,
-        suites,
-        commit: String::new(),
-    };
-    // A branch that isn't a plan branch is refused before anything else.
-    if let Some(name) = onto
-        .map(str::to_string)
-        .or_else(|| input.plan_branch.clone())
-        && !is_plan_branch(&name)
-    {
-        return land_commands(&input, Some(&name), &LandPaths::default());
-    }
-    // The checkout's git files are checked as a run checks them, before the marker or a line.
-    check_git_files_for_land(store, checkout, worktree)?;
-    let input = LandInput {
-        commit: proposed_commit_for_land(store, checkout, id)?,
-        ..input
-    };
-    // The worker starts no note from here on, until `land --done`.
-    let created = begin_landing(store, id, &now_utc())?;
-    let printed = check_for_land(store, checkout, worktree)
-        .map_err(|why| {
-            // A rebase is finished or dropped by hand; anything else, the worker restores.
-            if why.starts_with(REBASE_IN_PROGRESS) {
-                return why;
-            }
-            format!(
-                "{why}; land prints nothing until the worktree is clean (lil dev notes work \
-                 restores it on its next note)"
-            )
-        })
-        .and_then(|git_dir| {
-            let own = RunnerPaths::of(store.dir());
-            let paths = LandPaths {
-                checkout: checkout.to_path_buf(),
-                worktree: worktree.to_path_buf(),
-                git_dir,
-                hooks: own.hooks,
-                build: own.build,
-            };
-            land_commands(&input, onto, &paths)
-        })
-        // The printed commands build the landed commit in the runner's build folder.
-        .and_then(|lines| {
-            store
-                .clear_build()
-                .map(|()| lines)
-                .map_err(|e| e.to_string())
-        });
-    if printed.is_err() && created {
-        // Refused: the landing never started.
-        let _ = end_landing(store, id);
-    }
-    printed
-}
-
-/// Ends the landing of `id` (`land --done`): the worker goes on, and the runner worktree's
-/// `HEAD`, which the printed rebase moved, is the runner's copy of it from here on.
+/// Ends the landing of `id` (`land --done`), for a land that was stopped part way (a land
+/// that finishes, or refuses, ends its own): the worker goes on, and the runner worktree's
+/// `HEAD`, which that land's rebase may have moved, is the runner's copy of it from here on.
 pub fn land_done(
     store: &Store,
     id: &NoteId,
@@ -622,12 +478,14 @@ fn land(store: &Store, id: &NoteId, onto: Option<&str>) -> i32 {
         || PathBuf::from(RUNNER_WORKTREE),
         |p| p.join(RUNNER_WORKTREE),
     );
-    match land_lines(store, id, onto, &checkout, &worktree) {
-        Ok(lines) => {
-            println!("# Run these in Git Bash to land {id}; land itself runs none of them.");
-            for line in lines {
-                println!("{line}");
-            }
+    match crate::land::land(store, id, onto, &checkout, &worktree, &mut HiddenChecks) {
+        Ok(landed) => {
+            eprintln!(
+                "Landed {id} onto the local {} as {} (it was {}); nothing was pushed. Push it \
+                 with the line below, then `lil dev notes mark {id} landed`.",
+                landed.branch, landed.commit, landed.before
+            );
+            println!("{}", landed.push);
             0
         }
         Err(e) => {

@@ -268,7 +268,8 @@ impl Default for Options {
 }
 
 /// The runner's git: every git command it runs goes through here, and `push`, `remote` and
-/// `fetch` are refused by name before any git starts.
+/// `fetch` are refused by name before any git starts. `land`'s fast-forward from the repository
+/// itself is the one fetch, and only [`Git::fast_forward`] runs it.
 #[derive(Debug, Clone)]
 pub struct Git {
     env: Vec<(OsString, OsString)>,
@@ -286,7 +287,12 @@ impl Git {
         self.run_with(dir, args, &[])
     }
 
-    fn run_with(&self, dir: &Path, args: &[&str], env: &[(OsString, OsString)]) -> Result<String> {
+    pub(crate) fn run_with(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        env: &[(OsString, OsString)],
+    ) -> Result<String> {
         let Some(command) = args.first() else {
             return Err(NoteError::Run("the runner's git needs a command".into()));
         };
@@ -300,6 +306,34 @@ impl Git {
                 "the runner never runs `git {command}`"
             )));
         }
+        self.exec(dir, args, env)
+    }
+
+    /// `git fetch --no-write-fetch-head . <commit>:refs/heads/<branch>` in `dir`, with `env`
+    /// added: `land`'s fast-forward of a local branch to a commit already in the repository, and
+    /// the only fetch the runner's git runs. `commit` must be a full commit id and `branch` a
+    /// branch `land` may land onto ([`crate::land::may_land_onto`]); a fetch refuses anything but
+    /// a fast-forward. It reads no remote: `.` is the repository itself.
+    pub(crate) fn fast_forward(
+        &self,
+        dir: &Path,
+        env: &[(OsString, OsString)],
+        commit: &str,
+        branch: &str,
+    ) -> Result<String> {
+        let full = commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit());
+        if !full || !crate::land::may_land_onto(branch) {
+            return Err(NoteError::Run(format!(
+                "the runner fast-forwards only a branch land may land onto to a full commit id, \
+                 not {branch:?} to {commit:?}"
+            )));
+        }
+        let refspec = format!("{commit}:refs/heads/{branch}");
+        self.exec(dir, &["fetch", "--no-write-fetch-head", ".", &refspec], env)
+    }
+
+    fn exec(&self, dir: &Path, args: &[&str], env: &[(OsString, OsString)]) -> Result<String> {
+        let command = args.first().copied().unwrap_or_default();
         let mut all = self.env.clone();
         all.extend(env.iter().cloned());
         let os: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
@@ -334,7 +368,7 @@ const PINNED_CONFIG: [(&str, &str); 5] = [
     ("diff.external", ""),
 ];
 
-/// [`PINNED_CONFIG`] as `git -c` options, for the commands `land` prints.
+/// [`PINNED_CONFIG`] as `git -c` options, for the git commands `land` prints.
 pub(crate) fn printed_pins() -> String {
     PINNED_CONFIG
         .iter()
@@ -368,6 +402,40 @@ fn pinned_env(hooks: &Path, global: &Path, name: &str, email: &str) -> Vec<(OsSt
         env.push((format!("GIT_{who}_EMAIL").into(), email.into()));
     }
     env
+}
+
+/// The runner's git for the channel whose runner folders are `paths` ([`pinned_env`]), with
+/// `env` added and the commit identity of `checkout`'s config (read once, with no pins: the
+/// global config is left out from here on), else the neutral one. The worker and `land` use it.
+pub(crate) fn pinned_git(
+    paths: &RunnerPaths,
+    checkout: &Path,
+    env: &[(OsString, OsString)],
+) -> Git {
+    let plain = Git::new(env.to_vec());
+    let read = |key: &str| {
+        plain
+            .run(checkout, &["config", "--get", key])
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let (name, email) = match (read("user.name"), read("user.email")) {
+        (Some(name), Some(email)) => (name, email),
+        _ => (NEUTRAL_NAME.to_string(), NEUTRAL_EMAIL.to_string()),
+    };
+    let mut all = env.to_vec();
+    all.extend(pinned_env(&paths.hooks, &paths.global, &name, &email));
+    Git::new(all)
+}
+
+/// The variables that pin a git to the runner worktree's git dir: `GIT_DIR` and
+/// `GIT_WORK_TREE`, so no `.git` in the worktree is ever read.
+pub(crate) fn worktree_env(git_dir: &Path, worktree: &Path) -> Vec<(OsString, OsString)> {
+    vec![
+        ("GIT_DIR".into(), git_dir.into()),
+        ("GIT_WORK_TREE".into(), worktree.into()),
+    ]
 }
 
 /// The runner of one channel's small notes. It holds the channel's worker lock while it lives.
@@ -458,25 +526,9 @@ impl Runner {
                 }
             }
         }
-        let RunnerPaths { hooks, global, .. } = paths;
-        // The commit identity is the checkout's, read once; the global config is left out from
-        // here on.
-        let plain = Git::new(options.env.clone());
-        let read = |key: &str| {
-            plain
-                .run(&checkout, &["config", "--get", key])
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-        };
-        let (name, email) = match (read("user.name"), read("user.email")) {
-            (Some(name), Some(email)) => (name, email),
-            _ => (NEUTRAL_NAME.to_string(), NEUTRAL_EMAIL.to_string()),
-        };
-        let mut env = options.env.clone();
-        env.extend(pinned_env(&hooks, &global, &name, &email));
+        let git = pinned_git(&paths, &checkout, &options.env);
         Ok(Runner {
-            git: Git::new(env),
+            git,
             store,
             checkout,
             worktree,
@@ -1092,81 +1144,24 @@ impl Runner {
     /// runs `ctest` once per suite. Each goes through the main checkout's `tools/dev-shell.ps1`
     /// when it has one, never the worktree's. Why the run failed, or `None` when all passed.
     fn qml_checks(&mut self, suites: &[String], report: &mut RunReport) -> Result<Option<String>> {
-        let build = RunnerPaths::of(self.store.dir()).build;
-        std::fs::create_dir_all(&build).map_err(|e| NoteError::Io(build.clone(), e))?;
-        // The folder is rebuilt from here on: it holds no note's build until this one passes.
-        self.store.clear_build()?;
-        let worktree = self.worktree.to_string_lossy().into_owned();
-        let build = build.to_string_lossy().into_owned();
-        let shell = self.checkout.join("tools").join("dev-shell.ps1");
-        let prefix: Vec<String> = if shell.is_file() {
-            let shell = shell.to_string_lossy().into_owned();
-            words(&["pwsh", "-NoProfile", "-File", &shell])
-        } else {
-            Vec::new()
-        };
-        let with = |command: &[&str]| -> Vec<String> {
-            prefix.iter().cloned().chain(words(command)).collect()
-        };
-        let build_steps = [
-            with(&["cmake", "--preset", "dev", "-S", &worktree, "-B", &build]),
-            with(&["cmake", "--build", &build, "--target", "all", "deploy"]),
-        ];
-        for command in build_steps {
-            let run = self.check(&command, &[], report)?;
-            if !run.passed {
-                return Ok(Some(format!(
-                    "the build failed (`{}`):\n{}",
-                    command.join(" "),
-                    run.tail
-                )));
-            }
-        }
-        let fonts = std::env::var_os("WINDIR").map_or_else(
-            || PathBuf::from("C:/Windows/Fonts"),
-            |dir| PathBuf::from(dir).join("Fonts"),
-        );
-        let offscreen: Vec<(OsString, OsString)> = vec![
-            ("QT_QPA_PLATFORM".into(), "offscreen".into()),
-            ("QT_QPA_FONTDIR".into(), fonts.into()),
-        ];
-        for suite in suites {
-            let command = with(&[
-                "ctest",
-                "--test-dir",
-                &build,
-                "-L",
-                "^qml$",
-                "-R",
-                &format!("^{suite}$"),
-                "--output-on-failure",
-                "--no-tests=error",
-            ]);
-            if !self.check(&command, &offscreen, report)?.passed {
-                return Ok(Some(format!("the check `{}` failed", command.join(" "))));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Runs one check in the worktree and records it in the report.
-    fn check(
-        &mut self,
-        command: &[String],
-        env: &[(OsString, OsString)],
-        report: &mut RunReport,
-    ) -> Result<CheckRun> {
-        let run = self
-            .options
-            .checks
-            .run(&self.worktree, command, env)
-            .map_err(|e| NoteError::Run(format!("{} didn't start: {e}", command[0])))?;
-        report.checks.push(CheckReport {
-            command: command.to_vec(),
-            passed: run.passed,
-            tail: run.tail.clone(),
-        });
-        Ok(run)
+        let checks = &mut self.options.checks;
+        let worktree = &self.worktree;
+        qml_checks(
+            &self.store,
+            &self.checkout,
+            worktree,
+            suites,
+            &mut |command: &[String], env: &[(OsString, OsString)]| {
+                // Each check is recorded in the report.
+                let run = run_check(checks.as_mut(), worktree, command, env)?;
+                report.checks.push(CheckReport {
+                    command: command.to_vec(),
+                    passed: run.passed,
+                    tail: run.tail.clone(),
+                });
+                Ok(run)
+            },
+        )
     }
 
     /// Runs `git <args>` in the worktree, pinned to its git dir in the main repository
@@ -1664,8 +1659,8 @@ pub(crate) fn proposed_commit_for_land(
     Ok(recorded)
 }
 
-/// After `land --done`: the printed rebase moved the runner worktree's `HEAD`, so its copy
-/// becomes `HEAD` as it is. The other copies stay.
+/// After `land`'s rebase, or `land --done`: the rebase moved the runner worktree's `HEAD`, so
+/// its copy becomes `HEAD` as it is. The other copies stay.
 pub(crate) fn record_worktree_head(
     store: &Store,
     checkout: &Path,
@@ -1953,6 +1948,91 @@ fn pin_runner_files(paths: &RunnerPaths) -> Result<()> {
     write_file(global, GLOBAL_CONFIG)
 }
 
+/// One check, `command`, run by `checks` in the runner `worktree` with `env` added.
+pub(crate) fn run_check(
+    checks: &mut dyn Checks,
+    worktree: &Path,
+    command: &[String],
+    env: &[(OsString, OsString)],
+) -> Result<CheckRun> {
+    checks
+        .run(worktree, command, env)
+        .map_err(|e| NoteError::Run(format!("{} didn't start: {e}", command[0])))
+}
+
+/// How [`qml_checks`] runs one command: its words and the environment it adds.
+pub(crate) type RunOne<'a> = dyn FnMut(&[String], &[(OsString, OsString)]) -> Result<CheckRun> + 'a;
+
+/// The QML checks of the runner `worktree` as it is, the worker's after a run and `land`'s
+/// after its rebase: configures and builds the runner's own build folder from the worktree
+/// (`cmake --preset dev -S <worktree> -B <folder>`, then `cmake --build`), then runs `ctest`
+/// once per suite. Each goes through the main `checkout`'s `tools/dev-shell.ps1` when it has
+/// one, never the worktree's, and is run by `check`. The build folder holds no note's build
+/// from the start (`build.json` is removed). Why the checks failed, or `None` when all passed.
+pub(crate) fn qml_checks(
+    store: &Store,
+    checkout: &Path,
+    worktree: &Path,
+    suites: &[String],
+    check: &mut RunOne<'_>,
+) -> Result<Option<String>> {
+    let build = RunnerPaths::of(store.dir()).build;
+    std::fs::create_dir_all(&build).map_err(|e| NoteError::Io(build.clone(), e))?;
+    // The folder is rebuilt from here on: it holds no note's build until this one passes.
+    store.clear_build()?;
+    let worktree = worktree.to_string_lossy().into_owned();
+    let build = build.to_string_lossy().into_owned();
+    let shell = checkout.join("tools").join("dev-shell.ps1");
+    let prefix: Vec<String> = if shell.is_file() {
+        let shell = shell.to_string_lossy().into_owned();
+        words(&["pwsh", "-NoProfile", "-File", &shell])
+    } else {
+        Vec::new()
+    };
+    let with = |command: &[&str]| -> Vec<String> {
+        prefix.iter().cloned().chain(words(command)).collect()
+    };
+    let build_steps = [
+        with(&["cmake", "--preset", "dev", "-S", &worktree, "-B", &build]),
+        with(&["cmake", "--build", &build, "--target", "all", "deploy"]),
+    ];
+    for command in build_steps {
+        let run = check(&command, &[])?;
+        if !run.passed {
+            return Ok(Some(format!(
+                "the build failed (`{}`):\n{}",
+                command.join(" "),
+                run.tail
+            )));
+        }
+    }
+    let fonts = std::env::var_os("WINDIR").map_or_else(
+        || PathBuf::from("C:/Windows/Fonts"),
+        |dir| PathBuf::from(dir).join("Fonts"),
+    );
+    let offscreen: Vec<(OsString, OsString)> = vec![
+        ("QT_QPA_PLATFORM".into(), "offscreen".into()),
+        ("QT_QPA_FONTDIR".into(), fonts.into()),
+    ];
+    for suite in suites {
+        let command = with(&[
+            "ctest",
+            "--test-dir",
+            &build,
+            "-L",
+            "^qml$",
+            "-R",
+            &format!("^{suite}$"),
+            "--output-on-failure",
+            "--no-tests=error",
+        ]);
+        if !check(&command, &offscreen)?.passed {
+            return Ok(Some(format!("the check `{}` failed", command.join(" "))));
+        }
+    }
+    Ok(None)
+}
+
 /// `run/report.json`: how a run went, for the Point and note panel and for `lil dev notes land`.
 #[derive(Debug, Serialize)]
 struct RunReport {
@@ -2138,7 +2218,7 @@ fn registered_git_dir(git: &Git, checkout: &Path, worktree: &Path) -> Result<Opt
     Ok(None)
 }
 
-/// Checks the runner `worktree` before `lil dev notes land` prints anything, with the runner's
+/// Checks the runner `worktree` before `lil dev notes land` runs any git, with the runner's
 /// pinned git: the runner's own hooks folder is empty; `.git` is the file the runner writes;
 /// the worktree's git dir has no `config.worktree` (or `config`) naming `core.hooksPath` or
 /// `core.fsmonitor`, and no hooks; and `git status --ignored --untracked-files=all` lists
@@ -2329,8 +2409,8 @@ pub fn begin_landing(store: &Store, id: &NoteId, utc: &str) -> std::result::Resu
             paths.landing.display()
         )),
         Some(Landing::Note(other)) if other != id.as_str() => Err(format!(
-            "note {other} is being landed; run `lil dev notes land --done {other}` when it is \
-             pushed or given up, then land {id}"
+            "note {other} is being landed; wait for its land to end (or, if it was stopped part \
+             way, run `lil dev notes land --done {other}`), then land {id}"
         )),
         Some(Landing::Note(_)) => Ok(false),
         None => {
@@ -2366,8 +2446,8 @@ pub(crate) fn bash(path: &Path) -> String {
     format!("\"{}\"", path.to_string_lossy().replace('\\', "/"))
 }
 
-/// The git `land` prints for the runner worktree, pinned as the runner pins its own: `GIT_DIR`
-/// and `GIT_WORK_TREE`, the runner's empty `hooks` folder, no fsmonitor.
+/// The git a refusal of `land` prints for the runner worktree, pinned as the runner pins its
+/// own: `GIT_DIR` and `GIT_WORK_TREE`, the runner's empty `hooks` folder, no fsmonitor.
 pub(crate) fn pinned_git_line(git_dir: &Path, worktree: &Path, hooks: &Path) -> String {
     format!(
         "GIT_DIR={} GIT_WORK_TREE={} git -c core.hooksPath={} {}",

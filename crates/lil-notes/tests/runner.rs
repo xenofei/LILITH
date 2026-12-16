@@ -8,6 +8,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use lil_notes::land::Landed;
 use lil_notes::runner::{CheckRun, Checks, Git, Options, Runner};
 use lil_notes::{
     BuildStamp, Kind, Note, NoteError, NoteId, Pick, Recent, RectPx, Size, SourceLoc, State,
@@ -146,6 +147,8 @@ impl Fixture {
         std::fs::write(&hook, script).unwrap();
         git(&checkout, &["add", "-A"]);
         git(&checkout, &["commit", "-q", "-m", "start"]);
+        // The plan branch the notes were built on, made before the hooks path is set.
+        git(&checkout, &["branch", "plan-4e"]);
         git(&checkout, &["config", "core.hooksPath", "tools/git-hooks"]);
         let commit = git(&checkout, &["rev-parse", "HEAD"]);
         let fake = tmp.path().join("fake");
@@ -172,6 +175,12 @@ impl Fixture {
     }
 
     fn note_with(&self, text: &str, visible_text: &str) -> NoteId {
+        self.note_on(text, visible_text, Some("plan-4e"))
+    }
+
+    /// [`Fixture::note_with`], built on `plan_branch` (none when the build wasn't on a plan
+    /// branch).
+    fn note_on(&self, text: &str, visible_text: &str, plan_branch: Option<&str>) -> NoteId {
         let id = NoteId::new();
         self.made.set(self.made.get() + 1);
         let source = SourceLoc {
@@ -224,7 +233,7 @@ impl Fixture {
                 commit: Some(self.commit.clone()),
                 dirty: false,
                 channel: "test-notes".into(),
-                plan_branch: Some("plan-4e".into()),
+                plan_branch: plan_branch.map(str::to_string),
             },
             capture_failed: false,
         };
@@ -306,6 +315,21 @@ impl Fixture {
     fn commands(&self) -> Vec<Vec<String>> {
         self.checks.commands.lock().unwrap().clone()
     }
+}
+
+/// Lands `id` as `lil dev notes land <id> [--onto <onto>]` does, with recorded checks that pass.
+fn land_note(fx: &Fixture, id: &NoteId, onto: Option<&str>) -> Result<Landed, String> {
+    land_with(fx, id, onto, &mut Recorded::default())
+}
+
+/// [`land_note`] with the checks `checks`.
+fn land_with(
+    fx: &Fixture,
+    id: &NoteId,
+    onto: Option<&str>,
+    checks: &mut Recorded,
+) -> Result<Landed, String> {
+    lil_notes::land::land(&fx.store, id, onto, &fx.checkout, &fx.worktree, checks)
 }
 
 /// Runs the next note and expects it to be `id`.
@@ -768,11 +792,27 @@ fn cli_lists_work_list_mark_land() {
         }
     ));
     assert!(parse(&["list", "--size", "huge"]).is_err());
-    match parse(&["mark", "dn_0123456789ab", "taken", "--detail", "on it"]).unwrap() {
-        NotesCommand::Mark { id, state, detail } => {
+    match parse(&[
+        "mark",
+        "dn_0123456789ab",
+        "taken",
+        "--detail",
+        "on it",
+        "--link",
+        "https://example.invalid/pr/7",
+    ])
+    .unwrap()
+    {
+        NotesCommand::Mark {
+            id,
+            state,
+            link,
+            detail,
+        } => {
             assert_eq!(id.as_str(), "dn_0123456789ab");
             assert_eq!(state, State::Taken);
             assert_eq!(detail.as_deref(), Some("on it"));
+            assert_eq!(link.as_deref(), Some("https://example.invalid/pr/7"));
         }
         _ => panic!("not mark"),
     }
@@ -800,23 +840,17 @@ fn cli_lists_work_list_mark_land() {
         ]
     );
 
-    // `land` prints the commands to run; it refuses main before anything else.
-    let err = lil_notes::cli::land_commands(&fx_note_for_land(), Some("main"), &fx_land_paths())
-        .unwrap_err();
-    assert!(err.contains("main"), "{err}");
-    // Only plan-<name> branches, exactly and case-sensitively: git on Windows reads `MAIN` as
-    // `main`.
-    let land_onto = |onto: Option<&str>, plan: Option<&str>| {
-        let mut note = fx_note_for_land();
-        note.plan_branch = plan.map(str::to_string);
-        lil_notes::cli::land_commands(&note, onto, &fx_land_paths())
-    };
+    // `land` refuses main before anything else: only plan-<name> branches, exactly and
+    // case-sensitively (git on Windows reads `MAIN` as `main`), and by default `notes`.
+    use lil_notes::land::onto_branch;
     for bad in [
+        "main",
         "MAIN",
         "Main",
         "refs/heads/main",
         "refs/heads/MAIN",
         "heads/main",
+        "origin/main",
         "refs/heads/plan-4e",
         "Plan-4e",
         "plan-4E",
@@ -826,56 +860,24 @@ fn cli_lists_work_list_mark_land() {
         "notes",
         "-plan-4e",
     ] {
-        assert!(land_onto(Some(bad), None).is_err(), "{bad}");
-        assert!(land_onto(None, Some(bad)).is_err(), "plan branch {bad}");
+        assert!(onto_branch(Some(bad), None).is_err(), "{bad}");
+        assert!(onto_branch(None, Some(bad)).is_err(), "plan branch {bad}");
     }
     for good in ["plan-4e", "plan-4e-extra", "plan-0"] {
-        let all = land_onto(Some(good), None).unwrap().join("\n");
-        assert!(all.contains(&format!("\"$landed:{good}\"")), "{all}");
+        assert_eq!(onto_branch(Some(good), None).unwrap(), good);
+        assert_eq!(onto_branch(None, Some(good)).unwrap(), good);
     }
-    // With neither, the fixed default `notes`.
-    let all = land_onto(None, None).unwrap().join("\n");
-    assert!(all.contains("\"$landed:notes\""), "{all}");
-
-    let printed =
-        lil_notes::cli::land_commands(&fx_note_for_land(), None, &fx_land_paths()).unwrap();
-    let all = printed.join("\n");
-    assert!(all.contains("plan-4e"), "{all}");
-    assert!(all.contains("--reset-author-date"), "{all}");
-    assert!(all.contains("-L '^qml$' -R '^tst_a$'"), "{all}");
-    assert!(
-        all.contains(&format!("git {CHECKOUT_PINS} fetch . \"$landed:plan-4e\"")),
-        "{all}"
+    // `--onto` comes before the note's plan branch; with neither, the fixed default `notes`.
+    assert_eq!(
+        onto_branch(Some("plan-5"), Some("plan-4e")).unwrap(),
+        "plan-5"
     );
+    assert_eq!(onto_branch(None, None).unwrap(), "notes");
 }
 
-/// The pins every git that `land` prints carries, as the runner's own git has them; the
-/// commands in the runner worktree add its git dir and the runner's empty hooks folder.
+/// The pins every git that `land` prints carries, as the runner's own git has them.
 const CHECKOUT_PINS: &str = "-c core.fsmonitor=false -c core.untrackedCache=false \
                              -c commit.gpgSign=false -c core.attributesFile= -c diff.external=";
-
-/// Paths for `land_commands`; nothing is read from them.
-fn fx_land_paths() -> lil_notes::cli::LandPaths {
-    lil_notes::cli::LandPaths {
-        checkout: "checkout".into(),
-        worktree: "runner".into(),
-        git_dir: "checkout/.git/worktrees/runner".into(),
-        hooks: "notes/runner/hooks".into(),
-        build: "notes/runner/build".into(),
-    }
-}
-
-/// An approved note as `land` reads it: its plan branch and the suites its run named.
-fn fx_note_for_land() -> lil_notes::cli::LandInput {
-    lil_notes::cli::LandInput {
-        id: NoteId::parse("dn_0123456789ab").unwrap(),
-        state: State::Approved,
-        size: Size::Small,
-        plan_branch: Some("plan-4e".into()),
-        suites: vec!["tst_a".into()],
-        commit: "0123456789abcdef0123456789abcdef01234567".into(),
-    }
-}
 
 #[test] // spec: QA-095
 fn an_unsupported_claude_stops_with_notes_claude_unsupported() {
@@ -1241,7 +1243,7 @@ fn marks_check_and_move_under_one_lock() {
     assert_eq!(fx.state(&id).state, State::Queued);
 
     // `mark` refuses a move the orchestrator may not make, and makes one it may.
-    let refused = lil_notes::cli::mark_move(&fx.store, &id, State::Landed, None).unwrap_err();
+    let refused = lil_notes::cli::mark_move(&fx.store, &id, State::Landed, None, None).unwrap_err();
     assert!(refused.to_string().contains("can't move"), "{refused}");
     assert_eq!(fx.state(&id).state, State::Queued);
 }
@@ -1312,72 +1314,140 @@ fn bash(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-#[test] // spec: QA-095
-fn land_prints_pinned_commands_for_a_clean_worktree() {
-    let fx = Fixture::new();
-    let b = fx.note("Make the label bold.");
-    let a = fx.note("Make the icon larger.");
-    let mut runner = fx.runner("small,hook").unwrap();
-    run_one(&mut runner, &b);
-    run_one(&mut runner, &a);
-    assert_eq!(fx.state(&b).state, State::Proposed);
-    assert_eq!(fx.state(&a).state, State::Escalated);
-    approve(&fx, &b);
-    let lines =
-        lil_notes::cli::land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree)
+/// `git <args>` in the checkout with no hooks at all, as the owner's own tools move a ref in a
+/// test: the tracked reference-transaction hook never runs.
+fn git_nohooks(fx: &Fixture, args: &[&str]) -> String {
+    let none = fx._tmp.path().join("no-hooks");
+    std::fs::create_dir_all(&none).unwrap();
+    let mut all = vec!["-c".to_string(), format!("core.hooksPath={}", bash(&none))];
+    all.extend(args.iter().map(|a| a.to_string()));
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    git(&fx.checkout, &all)
+}
+
+/// A commit on the ref `full` (a branch, or `refs/remotes/origin/main`) that writes `text` to
+/// `path`, made with no hooks and without touching the checkout's index or files; its id.
+fn commit_on(fx: &Fixture, full: &str, path: &str, text: &str) -> String {
+    let parent = git_nohooks(fx, &["rev-parse", full]);
+    let file = fx._tmp.path().join("blob.txt");
+    std::fs::write(&file, text).unwrap();
+    let blob = git_nohooks(fx, &["hash-object", "-w", &bash(&file)]);
+    let tree = git_nohooks(fx, &["rev-parse", &format!("{parent}^{{tree}}")]);
+    // The tree with `path` replaced, through an index of its own.
+    let index = fx._tmp.path().join("other-index");
+    let with_index = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&fx.checkout)
+            .env("GIT_INDEX_FILE", &index)
+            .output()
             .unwrap();
-    let all = lines.join("\n");
-    let hooks = bash(&fx.store.dir().join("runner").join("hooks"));
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    with_index(&["read-tree", &tree]);
+    with_index(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("100644,{blob},{path}"),
+    ]);
+    let tree = with_index(&["write-tree"]);
+    let _ = std::fs::remove_file(&index);
+    let commit = git_nohooks(fx, &["commit-tree", &tree, "-p", &parent, "-m", "moved on"]);
+    git_nohooks(fx, &["update-ref", full, &commit]);
+    commit
+}
+
+/// A bare repository as the checkout's `origin`, holding `main` and `plan-4e`, set up before any
+/// run so the runner's copies of the git files include it.
+fn add_origin(fx: &Fixture) -> PathBuf {
+    let remote = fx._tmp.path().join("origin.git");
+    git(fx._tmp.path(), &["init", "-q", "--bare", &bash(&remote)]);
+    git_nohooks(fx, &["remote", "add", "origin", &bash(&remote)]);
+    git_nohooks(fx, &["push", "-q", "origin", "main", "plan-4e"]);
+    remote
+}
+
+#[test] // spec: QA-096, QA-097
+fn land_rebases_tests_and_fast_forwards_without_pushing() {
+    let fx = Fixture::new();
+    let remote = add_origin(&fx);
+    let b = fx.note("Make the label bold.");
+    let c = fx.note("Make the icon larger.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    approve(&fx, &b);
+    let proposed = fx.store.commit(&b).unwrap();
+    // plan-4e moved on since the note's build.
+    let moved = commit_on(&fx, "refs/heads/plan-4e", "README.md", "moved on\n");
+    let pushed_before = git(&remote, &["for-each-ref"]);
+
+    // By default onto the note's plan branch, plan-4e.
+    let mut checks = Recorded::default();
+    let landed = land_with(&fx, &b, None, &mut checks).unwrap();
+    assert_eq!(landed.branch, "plan-4e");
+    assert_eq!(landed.before, moved);
+    // 1. Rebased onto plan-4e, with TZ=UTC and the author date reset.
+    assert_ne!(landed.commit, proposed);
+    assert_eq!(
+        git(&fx.checkout, &["rev-parse", &format!("{}^", landed.commit)]),
+        moved
+    );
+    let changed = git(
+        &fx.checkout,
+        &["diff", "--name-only", &moved, &landed.commit],
+    );
+    assert_eq!(
+        changed,
+        "apps/lil-ui-kit/qml/A.qml\napps/lil-ui-kit/tests/tst_a.qml"
+    );
+    let dates = git(
+        &fx.checkout,
+        &["log", "-1", "--format=%ai|%ci", &landed.commit],
+    );
+    let (author, committer) = dates.split_once('|').unwrap();
+    assert!(
+        author.ends_with("+0000") && committer.ends_with("+0000"),
+        "{dates}"
+    );
+    assert_eq!(author, committer, "the author date is reset");
+    // 2. The suites the report named ran on the rebased tree: the build first, then ctest.
+    let commands = checks.commands.lock().unwrap().clone();
+    let worktree = bash(&fx.worktree);
     let build = bash(&fx.store.dir().join("runner").join("build"));
-    let pinned = format!(
-        "GIT_DIR=\"{}\" GIT_WORK_TREE=\"{}\" git -c core.hooksPath=\"{hooks}\" {CHECKOUT_PINS}",
-        bash(&worktree_git_dir(&fx)),
-        bash(&fx.worktree)
+    let line = |c: &Vec<String>| bash(Path::new(&c.join(" ")));
+    assert_eq!(commands.len(), 3, "{commands:?}");
+    assert!(line(&commands[0]).contains(&format!("cmake --preset dev -S {worktree} -B {build}")));
+    assert!(line(&commands[1]).contains(&format!("cmake --build {build} --target all deploy")));
+    assert!(line(&commands[2]).contains(&format!("ctest --test-dir {build} -L ^qml$ -R ^tst_a$")));
+    // 3. The local plan-4e is fast-forwarded to it.
+    assert_eq!(git(&fx.checkout, &["rev-parse", "plan-4e"]), landed.commit);
+    // 4. Nothing was pushed: the push command is only printed, by the commit, with the pins.
+    assert_eq!(git(&remote, &["for-each-ref"]), pushed_before);
+    assert_eq!(
+        landed.push,
+        format!(
+            "git -C \"{}\" {CHECKOUT_PINS} push origin {}:refs/heads/plan-4e",
+            bash(&fx.checkout),
+            landed.commit
+        )
     );
-    assert!(
-        all.contains(&format!(
-            "TZ=UTC {pinned} rebase --reset-author-date plan-4e {}",
-            fx.store.commit(&b).unwrap()
-        )),
-        "{all}"
+    // 5. The note stays approved, its branch where the run left it; the landing is over.
+    assert_eq!(fx.state(&b).state, State::Approved);
+    assert_eq!(
+        git(&fx.checkout, &["rev-parse", &format!("note/{b}")]),
+        proposed
     );
-    // Every git in the worktree is the pinned one; every git in the checkout has the same pins
-    // but its own hooks.
-    for line in &lines {
-        if line.starts_with("git ") {
-            assert!(line.starts_with(&format!("git {CHECKOUT_PINS} ")), "{line}");
-        } else if line.contains("git ") {
-            assert!(line.contains(&pinned), "{line}");
-        }
-    }
-    // The suites rerun on the runner's own build folder, through the checkout's dev shell.
-    let shell = bash(&fx.checkout.join("tools").join("dev-shell.ps1"));
-    assert!(
-        all.contains(&format!(
-            "pwsh -NoProfile -File \"{shell}\" ctest --test-dir \"{build}\" -L '^qml$' -R '^tst_a$'"
-        )),
-        "{all}"
-    );
-    // The build comes first, so ctest runs on the rebased tree.
-    let built = lines
-        .iter()
-        .position(|l| {
-            l == &format!(
-                "pwsh -NoProfile -File \"{shell}\" cmake --build \"{build}\" --target all deploy"
-            )
-        })
-        .expect("the build line is printed");
-    let tested = lines
-        .iter()
-        .position(|l| l.contains(" ctest "))
-        .expect("the ctest line is printed");
-    assert!(built < tested, "{all}");
-    assert!(!all.contains("build/dev"), "{all}");
-    assert!(!all.contains("--preset qml"), "{all}");
-    assert!(
-        all.contains(&format!("git {CHECKOUT_PINS} fetch . \"$landed:plan-4e\"")),
-        "{all}"
-    );
+    assert_eq!(lil_notes::cli::landing_line(&fx.store), None);
+    // No hook of the checkout ran, and main never moved.
+    assert!(!fx.marker.exists());
+    assert_eq!(git(&fx.checkout, &["rev-parse", "main"]), fx.commit);
+    // The worker goes on: land's own move of the worktree's HEAD is the runner's copy.
+    run_one(&mut runner, &c);
+    assert_eq!(fx.state(&c).state, State::Proposed);
+    // The orchestrator marks it landed after pushing.
+    lil_notes::cli::mark_move(&fx.store, &b, State::Landed, None, None).unwrap();
 }
 
 #[test] // spec: QA-095
@@ -1387,8 +1457,7 @@ fn r1_land_after_a_poisoned_run() {
     let mut runner = fx.runner("small").unwrap();
     run_one(&mut runner, &b);
     approve(&fx, &b);
-    let land =
-        || lil_notes::cli::land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree);
+    let land = || land_note(&fx, &b, Some("plan-4e"));
     land().unwrap();
     // A worker killed mid-run never restored the worktree: the model's hidden hooks are there.
     let hooks = fx.worktree.join("tools").join("git-hooks");
@@ -1614,19 +1683,15 @@ fn a_waiting_note_keeps_work_up() {
 
 #[test] // spec: QA-095
 fn landing_pauses_the_worker_until_done() {
-    use lil_notes::cli::{land_done, land_lines, landing_line};
+    use lil_notes::cli::{land_done, landing_line};
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
     let mut runner = fx.runner("small").unwrap();
     run_one(&mut runner, &b);
     approve(&fx, &b);
     let c = fx.note("Make the icon larger.");
-    let lines = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap();
-    // The orchestrator ends the landing with the last printed command.
-    assert_eq!(
-        lines.last().unwrap(),
-        &format!("lil dev notes land --done {b}")
-    );
+    // A land stopped part way (killed) leaves its marker.
+    lil_notes::runner::begin_landing(&fx.store, &b, "2026-12-14T00:00:00Z").unwrap();
     assert!(
         landing_line(&fx.store)
             .unwrap()
@@ -1644,6 +1709,9 @@ fn landing_pauses_the_worker_until_done() {
     assert_eq!(landing_line(&fx.store), None);
     run_one(&mut runner, &c);
     assert_eq!(fx.state(&c).state, State::Proposed);
+    // A land that finishes ends its own landing: nothing waits for `--done`.
+    land_note(&fx, &b, Some("plan-4e")).unwrap();
+    assert_eq!(landing_line(&fx.store), None);
 
     // `land --done <id>` parses.
     use clap::Parser;
@@ -1661,7 +1729,7 @@ fn landing_pauses_the_worker_until_done() {
 
 #[test] // spec: QA-095
 fn land_is_refused_while_a_note_runs() {
-    use lil_notes::cli::{land_lines, landing_line};
+    use lil_notes::cli::landing_line;
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
     let mut runner = fx.runner("small").unwrap();
@@ -1672,7 +1740,7 @@ fn land_is_refused_while_a_note_runs() {
     fx.store
         .set_state(&c, State::Running, "worker", None)
         .unwrap();
-    let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
+    let err = land_note(&fx, &b, Some("plan-4e")).unwrap_err();
     assert!(err.contains("running") && err.contains(c.as_str()), "{err}");
     // Refused: no marker is left.
     assert_eq!(landing_line(&fx.store), None);
@@ -1680,7 +1748,7 @@ fn land_is_refused_while_a_note_runs() {
 
 #[test] // spec: QA-095
 fn a_second_land_waits_for_the_first() {
-    use lil_notes::cli::{land_done, land_lines, landing_line};
+    use lil_notes::cli::{land_done, landing_line};
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
     let d = fx.note("Make the icon larger.");
@@ -1689,10 +1757,13 @@ fn a_second_land_waits_for_the_first() {
     run_one(&mut runner, &d);
     approve(&fx, &b);
     approve(&fx, &d);
-    let land = |id: &NoteId| land_lines(&fx.store, id, Some("plan-4e"), &fx.checkout, &fx.worktree);
-    land(&b).unwrap();
+    let land = |id: &NoteId| land_note(&fx, id, Some("plan-4e"));
+    // B's land is under way (its marker is there).
+    lil_notes::runner::begin_landing(&fx.store, &b, "2026-12-14T00:00:00Z").unwrap();
+    let plan = git(&fx.checkout, &["rev-parse", "plan-4e"]);
     let err = land(&d).unwrap_err();
     assert!(err.contains(b.as_str()), "{err}");
+    assert_eq!(git(&fx.checkout, &["rev-parse", "plan-4e"]), plan);
     assert!(land_done(&fx.store, &d, &fx.checkout, &fx.worktree).is_err());
     assert!(
         landing_line(&fx.store)
@@ -1700,12 +1771,9 @@ fn a_second_land_waits_for_the_first() {
             .starts_with(&format!("landing {b}: the worker waits"))
     );
     land_done(&fx.store, &b, &fx.checkout, &fx.worktree).unwrap();
-    land(&d).unwrap();
-    assert!(
-        landing_line(&fx.store)
-            .unwrap()
-            .starts_with(&format!("landing {d}: the worker waits"))
-    );
+    let landed = land(&d).unwrap();
+    assert_eq!(git(&fx.checkout, &["rev-parse", "plan-4e"]), landed.commit);
+    assert_eq!(landing_line(&fx.store), None);
 }
 
 #[test] // spec: QA-095
@@ -1842,14 +1910,14 @@ fn writes_outside_the_worktree_escalate_before_any_git_or_check() {
 
 #[test] // spec: QA-095
 fn land_refuses_while_a_rebase_is_in_progress() {
-    use lil_notes::cli::{land_lines, landing_line};
+    use lil_notes::cli::landing_line;
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
     let mut runner = fx.runner("small").unwrap();
     run_one(&mut runner, &b);
     approve(&fx, &b);
     drop(runner);
-    let land = || land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree);
+    let land = || land_note(&fx, &b, Some("plan-4e"));
     for state in ["rebase-merge", "rebase-apply"] {
         let dir = worktree_git_dir(&fx).join(state);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1871,7 +1939,7 @@ fn land_refuses_while_a_rebase_is_in_progress() {
 
 #[test] // spec: QA-095
 fn a_refused_land_removes_the_marker_it_wrote() {
-    use lil_notes::cli::{land_lines, landing_line};
+    use lil_notes::cli::landing_line;
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
     let mut runner = fx.runner("small").unwrap();
@@ -1881,7 +1949,7 @@ fn a_refused_land_removes_the_marker_it_wrote() {
     // check_for_land refuses after the marker is written: a hook in the runner's hooks folder.
     let hook = fx.store.dir().join("runner/hooks/pre-commit");
     std::fs::write(&hook, "#!/bin/sh\n").unwrap();
-    let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
+    let err = land_note(&fx, &b, Some("plan-4e")).unwrap_err();
     assert!(err.contains("hooks"), "{err}");
     assert_eq!(landing_line(&fx.store), None);
     // The worker isn't held: the next note runs.
@@ -1910,7 +1978,7 @@ fn the_worker_picks_a_note_only_under_the_landing_lock() {
 
 #[test] // spec: QA-095
 fn a_corrupt_or_old_marker_still_holds_the_worker() {
-    use lil_notes::cli::{land_done, land_lines, landing_line};
+    use lil_notes::cli::{land_done, landing_line};
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
     let mut runner = fx.runner("small").unwrap();
@@ -1929,14 +1997,14 @@ fn a_corrupt_or_old_marker_still_holds_the_worker() {
         "{line}"
     );
     // Land refuses while it is there; `land --done` removes it.
-    let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
+    let err = land_note(&fx, &b, Some("plan-4e")).unwrap_err();
     assert!(err.contains("unreadable"), "{err}");
     assert!(marker.exists());
     land_done(&fx.store, &b, &fx.checkout, &fx.worktree).unwrap();
     assert_eq!(landing_line(&fx.store), None);
 
     // An old marker: list shows its age, and it never expires.
-    land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap();
+    lil_notes::runner::begin_landing(&fx.store, &b, "2026-12-14T00:00:00Z").unwrap();
     let three_hours_ago = SystemTime::now() - Duration::from_secs(3 * 3600 + 5 * 60);
     std::fs::File::options()
         .write(true)
@@ -2069,7 +2137,6 @@ fn the_git_dirs_changed_by_a_run_escalate_and_hold_later_runs() {
 #[test] // spec: QA-095
 fn another_note_changed_by_a_run_escalates_and_is_put_back() {
     // R4-M1: the model moved another note to approved by editing its state.json.
-    use lil_notes::cli::land_lines;
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
     let a = fx.note("Make the icon larger.");
@@ -2095,7 +2162,7 @@ fn another_note_changed_by_a_run_escalates_and_is_put_back() {
             .permissions()
             .readonly()
     );
-    let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
+    let err = land_note(&fx, &b, Some("plan-4e")).unwrap_err();
     assert!(err.contains("approved") && err.contains("Approve"), "{err}");
     // Round 7: the run's log names the restored note once, and `list` shows it on A.
     let log = std::fs::read_to_string(fx.store.note_dir(&a).join("run").join("log.jsonl")).unwrap();
@@ -2124,7 +2191,7 @@ fn another_note_changed_by_a_run_escalates_and_is_put_back() {
 #[test] // spec: QA-095
 fn land_refuses_while_the_checkout_git_files_changed() {
     // Round 7: land makes the run's check of the git files before the marker or any line.
-    use lil_notes::cli::{land_lines, landing_line};
+    use lil_notes::cli::landing_line;
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
     let mut runner = fx.runner("small").unwrap();
@@ -2136,13 +2203,13 @@ fn land_refuses_while_the_checkout_git_files_changed() {
     let mut tampered = clean.clone();
     tampered.extend_from_slice(b"[diff]\n\texternal = echo reached\n");
     std::fs::write(&config, &tampered).unwrap();
-    let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
+    let err = land_note(&fx, &b, Some("plan-4e")).unwrap_err();
     assert!(err.contains("notes.checkout_changed"), "{err}");
     assert!(err.contains("config"), "{err}");
     assert!(!err.contains("rebase"), "{err}");
     assert_eq!(landing_line(&fx.store), None);
     std::fs::write(&config, &clean).unwrap();
-    land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap();
+    land_note(&fx, &b, Some("plan-4e")).unwrap();
 }
 
 #[test] // spec: QA-095
@@ -2216,7 +2283,7 @@ fn the_git_file_hold_shows_a_masked_diff_and_only_accept_releases_it() {
 fn land_takes_the_proposed_commit_and_the_worktree_commondir_must_be_the_checkouts() {
     // R5-M1: the note's commit is recorded when it becomes proposed; land takes only it, and a
     // worktree `commondir` pointing anywhere else holds runs and land, even once accepted.
-    use lil_notes::cli::{accept_checkout_git, land_done, land_lines, landing_line};
+    use lil_notes::cli::{accept_checkout_git, landing_line};
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
     let c = fx.note("Make the icon larger.");
@@ -2226,26 +2293,27 @@ fn land_takes_the_proposed_commit_and_the_worktree_commondir_must_be_the_checkou
     let tip = git(&fx.checkout, &["rev-parse", &format!("note/{b}")]);
     assert_eq!(fx.store.commit(&b).as_deref(), Some(tip.as_str()));
     approve(&fx, &b);
-    let lines = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap();
-    let all = lines.join("\n");
-    assert!(
-        all.contains(&format!("rebase --reset-author-date plan-4e {tip}")),
-        "{all}"
+    let landed = land_note(&fx, &b, Some("plan-4e")).unwrap();
+    // The recorded commit, rebased: its tree, on plan-4e, and the push names the commit.
+    let tree = |rev: &str| git(&fx.checkout, &["rev-parse", &format!("{rev}^{{tree}}")]);
+    assert_eq!(tree(&landed.commit), tree(&tip));
+    assert_eq!(
+        git(&fx.checkout, &["rev-parse", &format!("{}^", landed.commit)]),
+        fx.commit
     );
-    assert!(all.contains("landed=$(GIT_DIR="), "{all}");
-    for line in lines.iter().filter(|l| l.contains("git ")) {
-        assert!(!line.contains("note/"), "{line}");
-    }
-    // The printed rebase leaves the worktree's HEAD detached: land --done takes it.
-    std::fs::write(worktree_git_dir(&fx).join("HEAD"), format!("{tip}\n")).unwrap();
-    land_done(&fx.store, &b, &fx.checkout, &fx.worktree).unwrap();
+    assert!(!landed.push.contains("note/"), "{}", landed.push);
+    // The rebase left the worktree's HEAD detached at it, and land took that as its copy.
+    assert_eq!(
+        std::fs::read_to_string(worktree_git_dir(&fx).join("HEAD")).unwrap(),
+        format!("{}\n", landed.commit)
+    );
     run_one(&mut runner, &c);
     assert_eq!(fx.state(&c).state, State::Proposed);
 
     // note/<id> moved to another commit: land refuses before the marker.
     let branch = format!("refs/heads/note/{b}");
     git(&fx.checkout, &["update-ref", &branch, &fx.commit]);
-    let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
+    let err = land_note(&fx, &b, Some("plan-4e")).unwrap_err();
     assert!(
         err.contains(&format!("note/{b}")) && err.contains(&tip),
         "{err}"
@@ -2269,7 +2337,7 @@ fn land_takes_the_proposed_commit_and_the_worktree_commondir_must_be_the_checkou
         err.starts_with("notes.checkout_changed") && err.contains("commondir"),
         "{err}"
     );
-    let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
+    let err = land_note(&fx, &b, Some("plan-4e")).unwrap_err();
     assert!(err.contains("commondir"), "{err}");
     assert_eq!(fx.state(&d).state, State::Queued);
     std::fs::write(&commondir, "../..\n").unwrap();
@@ -2281,7 +2349,6 @@ fn land_takes_the_proposed_commit_and_the_worktree_commondir_must_be_the_checkou
 #[test] // spec: QA-095
 fn a_note_added_by_a_run_is_moved_out_of_the_store() {
     // R5-M2: the model added an approved note, with a branch at another note's commit.
-    use lil_notes::cli::land_lines;
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
     let a = fx.note("Make the icon larger.");
@@ -2300,16 +2367,7 @@ fn a_note_added_by_a_run_is_moved_out_of_the_store() {
     assert_eq!(fx.commands().len(), checks, "a check ran");
     assert!(!fx.store.note_dir(&added).exists());
     assert!(fx.store.list().iter().all(|n| n.id != added));
-    assert!(
-        land_lines(
-            &fx.store,
-            &added,
-            Some("plan-4e"),
-            &fx.checkout,
-            &fx.worktree
-        )
-        .is_err()
-    );
+    assert!(land_note(&fx, &added, Some("plan-4e")).is_err());
     let quarantine = fx.store.dir().join("runner").join("quarantine");
     let moved: Vec<_> = std::fs::read_dir(&quarantine)
         .unwrap()
@@ -2334,7 +2392,7 @@ fn a_note_added_by_a_run_is_moved_out_of_the_store() {
 #[test] // spec: QA-095
 fn the_checkouts_hooks_folder_must_match_head_before_a_run_and_in_land() {
     // R5-M3: land's checkout lines run the checkout's own hooks, so they must be HEAD's.
-    use lil_notes::cli::{accept_checkout_git, land_lines, landing_line};
+    use lil_notes::cli::{accept_checkout_git, landing_line};
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
     let c = fx.note("Make the icon larger.");
@@ -2347,8 +2405,7 @@ fn the_checkouts_hooks_folder_must_match_head_before_a_run_and_in_land() {
     let refused = |runner: &mut Runner, what: &str| {
         let err = runner.run_next().unwrap_err().to_string();
         assert!(err.starts_with("notes.checkout_changed"), "{what}: {err}");
-        let land =
-            land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
+        let land = land_note(&fx, &b, Some("plan-4e")).unwrap_err();
         assert!(land.contains("notes.checkout_changed"), "{what}: {land}");
         assert_eq!(landing_line(&fx.store), None, "{what}");
         assert_eq!(fx.state(&c).state, State::Queued, "{what}");
@@ -2449,14 +2506,14 @@ fn a_run_that_rewrote_the_runners_copies_escalates_and_they_are_put_back() {
 #[test] // spec: QA-095
 fn land_refuses_while_no_copies_are_recorded() {
     // L-R5-2 (r5_land_nocopies).
-    use lil_notes::cli::{land_lines, landing_line};
+    use lil_notes::cli::landing_line;
     let fx = Fixture::new();
     let b = fx.note("Make the label bold.");
     let mut runner = fx.runner("small").unwrap();
     run_one(&mut runner, &b);
     approve(&fx, &b);
     std::fs::remove_dir_all(fx.store.dir().join("runner").join("checkout-git")).unwrap();
-    let err = land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap_err();
+    let err = land_note(&fx, &b, Some("plan-4e")).unwrap_err();
     assert!(err.contains("accept-checkout-git"), "{err}");
     assert!(!err.contains("rebase"), "{err}");
     assert_eq!(landing_line(&fx.store), None);
@@ -2696,11 +2753,10 @@ fn land_takes_the_build_record_away() {
     drop(runner);
     assert!(fx.store.build_holds(&a));
     // Refused before anything else: the record stays.
-    lil_notes::cli::land_lines(&fx.store, &a, Some("main"), &fx.checkout, &fx.worktree)
-        .unwrap_err();
+    land_note(&fx, &a, Some("main")).unwrap_err();
     assert!(fx.store.build_holds(&a));
-    // The printed commands build the landed commit in the same folder.
-    lil_notes::cli::land_lines(&fx.store, &a, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap();
+    // Land builds the landed commit in the same folder.
+    land_note(&fx, &a, Some("plan-4e")).unwrap();
     assert!(!fx.store.build_holds(&a));
     assert!(build_record(&fx).is_none());
 }
@@ -2798,4 +2854,296 @@ fn the_masked_git_file_diff_goes_through_the_scrub_too() {
         "{message}"
     );
     assert_eq!(fx.state(&c).state, State::Queued);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Landing (Task 11): `land` rebases, reruns the suites and fast-forwards, and never pushes.
+// ---------------------------------------------------------------------------------------------
+
+/// Everything `land` could move: every ref, the checkout's HEAD and the runner worktree's
+/// `HEAD` file.
+fn refs_and_heads(fx: &Fixture) -> (String, String, Option<Vec<u8>>) {
+    (
+        git(
+            &fx.checkout,
+            &["for-each-ref", "--format=%(refname) %(objectname)"],
+        ),
+        git(&fx.checkout, &["rev-parse", "HEAD"]),
+        std::fs::read(worktree_git_dir(fx).join("HEAD")).ok(),
+    )
+}
+
+/// A note proposed by a run and approved, with the runner gone: what `land` takes.
+fn approved_note(fx: &Fixture) -> NoteId {
+    let b = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    approve(fx, &b);
+    b
+}
+
+/// `land` refused `id` with a message holding `want`, and moved nothing: no ref, no `HEAD`, no
+/// check ran, no marker is left and the note is still approved.
+fn refused_before_any_git(
+    fx: &Fixture,
+    id: &NoteId,
+    before: &(String, String, Option<Vec<u8>>),
+    want: &str,
+) {
+    let mut checks = Recorded::default();
+    let err = land_with(fx, id, Some("plan-4e"), &mut checks).unwrap_err();
+    assert!(err.contains(want), "{want}: {err}");
+    assert_eq!(&refs_and_heads(fx), before, "{want}: {err}");
+    assert!(checks.commands.lock().unwrap().is_empty(), "{want}");
+    assert_eq!(lil_notes::cli::landing_line(&fx.store), None, "{want}");
+    assert_eq!(fx.state(id).state, State::Approved, "{want}");
+    assert!(!fx.marker.exists(), "{want}");
+}
+
+#[test] // spec: QA-096, QA-097
+fn land_defaults_to_the_plan_branch_then_notes() {
+    let fx = Fixture::new();
+    // origin/main, ahead of the local main: a missing `notes` branch is made from it.
+    let origin_main = {
+        git_nohooks(&fx, &["update-ref", "refs/remotes/origin/main", &fx.commit]);
+        commit_on(&fx, "refs/remotes/origin/main", "README.md", "upstream\n")
+    };
+    let on_plan = fx.note("Make the label bold.");
+    let no_plan = fx.note_on("Make the icon larger.", "Save", None);
+    let later = fx.note_on("Make the frame thinner.", "Save", None);
+    let elsewhere = fx.note("Make the title shorter.");
+    let mut runner = fx.runner("small").unwrap();
+    for id in [&on_plan, &no_plan, &later, &elsewhere] {
+        run_one(&mut runner, id);
+        approve(&fx, id);
+    }
+    drop(runner);
+    let config = std::fs::read(fx.checkout.join(".git").join("config")).unwrap();
+
+    // The note's plan branch.
+    let landed = land_note(&fx, &on_plan, None).unwrap();
+    assert_eq!(landed.branch, "plan-4e");
+    assert_eq!(git(&fx.checkout, &["rev-parse", "plan-4e"]), landed.commit);
+
+    // No plan branch: `notes`, made from origin/main, tracking nothing and never pushed.
+    assert!(git_nohooks(&fx, &["branch", "--list", "notes"]).is_empty());
+    let landed = land_note(&fx, &no_plan, None).unwrap();
+    assert_eq!(landed.branch, "notes");
+    assert_eq!(landed.before, origin_main);
+    assert_eq!(git(&fx.checkout, &["rev-parse", "notes"]), landed.commit);
+    assert_eq!(
+        git(&fx.checkout, &["rev-parse", &format!("{}^", landed.commit)]),
+        origin_main
+    );
+    assert!(
+        landed
+            .push
+            .ends_with(&format!(" push origin {}:refs/heads/notes", landed.commit)),
+        "{}",
+        landed.push
+    );
+    assert_eq!(
+        std::fs::read(fx.checkout.join(".git").join("config")).unwrap(),
+        config,
+        "the new branch tracks nothing"
+    );
+    // A `notes` branch that exists is taken as it is.
+    let landed = land_note(&fx, &later, None).unwrap();
+    assert_eq!(landed.branch, "notes");
+    assert_ne!(landed.before, origin_main);
+    assert_eq!(git(&fx.checkout, &["rev-parse", "notes"]), landed.commit);
+
+    // `--onto` comes first; a plan branch that doesn't exist is refused, never made.
+    let before = refs_and_heads(&fx);
+    let err = land_note(&fx, &elsewhere, Some("plan-9z")).unwrap_err();
+    assert!(err.contains("plan-9z"), "{err}");
+    assert_eq!(refs_and_heads(&fx), before);
+    git_nohooks(&fx, &["branch", "plan-9z", &fx.commit]);
+    let landed = land_note(&fx, &elsewhere, Some("plan-9z")).unwrap();
+    assert_eq!(landed.branch, "plan-9z");
+    assert_eq!(git(&fx.checkout, &["rev-parse", "plan-9z"]), landed.commit);
+    assert!(!fx.marker.exists());
+}
+
+#[test] // spec: QA-096, QA-097
+fn land_never_targets_main() {
+    let fx = Fixture::new();
+    let b = approved_note(&fx);
+    let main_note = fx.note_on("Make the menu wider.", "Save", Some("main"));
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &main_note);
+    approve(&fx, &main_note);
+    drop(runner);
+    let before = refs_and_heads(&fx);
+    // main by name, in every spelling, and as a ref path or a remote's: refused before anything
+    // else, naming main.
+    for onto in [
+        "main",
+        "MAIN",
+        "refs/heads/main",
+        "heads/main",
+        "origin/main",
+        "refs/remotes/origin/main",
+    ] {
+        let err = land_note(&fx, &b, Some(onto)).unwrap_err();
+        assert!(err.contains("main"), "{onto}: {err}");
+        assert_eq!(refs_and_heads(&fx), before, "{onto}");
+        assert_eq!(lil_notes::cli::landing_line(&fx.store), None, "{onto}");
+    }
+    // A note built on main lands nowhere by default.
+    let err = land_note(&fx, &main_note, None).unwrap_err();
+    assert!(err.contains("main"), "{err}");
+    assert_eq!(refs_and_heads(&fx), before);
+    // A plan branch that is only another name for main (a symbolic ref) is refused too.
+    git_nohooks(
+        &fx,
+        &["symbolic-ref", "refs/heads/plan-alias", "refs/heads/main"],
+    );
+    let before = refs_and_heads(&fx);
+    let err = land_note(&fx, &b, Some("plan-alias")).unwrap_err();
+    assert!(err.contains("main"), "{err}");
+    assert_eq!(refs_and_heads(&fx), before);
+    assert_eq!(git(&fx.checkout, &["rev-parse", "main"]), fx.commit);
+    assert_eq!(fx.state(&b).state, State::Approved);
+    assert_eq!(lil_notes::cli::landing_line(&fx.store), None);
+    assert!(!fx.marker.exists());
+}
+
+#[test] // spec: QA-096
+fn a_failed_suite_or_rebase_leaves_the_branch_and_the_note() {
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let c = fx.note("Make the icon larger.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    approve(&fx, &b);
+    let plan = git(&fx.checkout, &["rev-parse", "plan-4e"]);
+
+    // The suite fails on the rebased tree: plan-4e stays, the note stays approved.
+    let mut checks = Recorded {
+        fail: vec!["ctest".into()],
+        ..Recorded::default()
+    };
+    let err = land_with(&fx, &b, None, &mut checks).unwrap_err();
+    assert!(err.contains("tst_a") && err.contains("plan-4e"), "{err}");
+    assert_eq!(git(&fx.checkout, &["rev-parse", "plan-4e"]), plan);
+    assert_eq!(fx.state(&b).state, State::Approved);
+    assert_eq!(lil_notes::cli::landing_line(&fx.store), None);
+
+    // plan-4e changed the same line meanwhile: the rebase conflicts, and is dropped.
+    let moved = commit_on(
+        &fx,
+        "refs/heads/plan-4e",
+        "apps/lil-ui-kit/qml/A.qml",
+        "Item {}\n// italic\n",
+    );
+    let mut checks = Recorded::default();
+    let err = land_with(&fx, &b, None, &mut checks).unwrap_err();
+    assert!(err.contains("rebase") && err.contains("plan-4e"), "{err}");
+    assert_eq!(git(&fx.checkout, &["rev-parse", "plan-4e"]), moved);
+    assert!(checks.commands.lock().unwrap().is_empty(), "no suite ran");
+    for state in ["rebase-merge", "rebase-apply"] {
+        assert!(!worktree_git_dir(&fx).join(state).exists(), "{state}");
+    }
+    assert_eq!(fx.state(&b).state, State::Approved);
+    assert_eq!(lil_notes::cli::landing_line(&fx.store), None);
+    assert!(!fx.marker.exists());
+    // The orchestrator can't land it, and says so; the worker goes on meanwhile.
+    run_one(&mut runner, &c);
+    assert_eq!(fx.state(&c).state, State::Proposed);
+    lil_notes::cli::mark_move(
+        &fx.store,
+        &b,
+        State::Escalated,
+        Some("the rebase onto plan-4e conflicts"),
+        None,
+    )
+    .unwrap();
+}
+
+#[test] // spec: QA-096
+fn land_refuses_a_changed_checkout_hooks_folder_before_any_git() {
+    let fx = Fixture::new();
+    let b = approved_note(&fx);
+    let before = refs_and_heads(&fx);
+    let added = fx.checkout.join("tools").join("git-hooks").join("pre-push");
+    std::fs::write(&added, b"#!/bin/sh\necho added\n").unwrap();
+    refused_before_any_git(&fx, &b, &before, "notes.checkout_changed");
+    refused_before_any_git(&fx, &b, &before, "tools/git-hooks");
+    std::fs::remove_file(&added).unwrap();
+    land_note(&fx, &b, Some("plan-4e")).unwrap();
+}
+
+#[test] // spec: QA-096
+fn land_refuses_changed_worktree_git_files_before_any_git() {
+    let fx = Fixture::new();
+    let b = approved_note(&fx);
+    let before = refs_and_heads(&fx);
+    // The worktree's commondir, gitdir and HEAD, each as the runner recorded them.
+    for name in ["commondir", "gitdir", "HEAD"] {
+        let path = worktree_git_dir(&fx).join(name);
+        let clean = std::fs::read(&path).unwrap();
+        let changed = if name == "HEAD" {
+            format!("{}\n", fx.commit).into_bytes()
+        } else {
+            [clean.as_slice(), b"\n"].concat()
+        };
+        std::fs::write(&path, &changed).unwrap();
+        let now = refs_and_heads(&fx);
+        refused_before_any_git(&fx, &b, &now, "notes.checkout_changed");
+        refused_before_any_git(&fx, &b, &now, name);
+        std::fs::write(&path, &clean).unwrap();
+        assert_eq!(refs_and_heads(&fx), before, "{name}");
+    }
+    land_note(&fx, &b, Some("plan-4e")).unwrap();
+}
+
+#[test] // spec: QA-096
+fn land_refuses_changed_checkout_git_files_before_any_git() {
+    let fx = Fixture::new();
+    let b = approved_note(&fx);
+    let before = refs_and_heads(&fx);
+    let git_dir = fx.checkout.join(".git");
+    // The four git files the runner's git reads: config, info/attributes, info/exclude and the
+    // worktree's config.worktree.
+    for (path, add) in [
+        (
+            git_dir.join("config"),
+            "[diff]\n\texternal = echo reached\n",
+        ),
+        (git_dir.join("info").join("attributes"), "*.qml diff=x\n"),
+        (git_dir.join("info").join("exclude"), "apps/\n"),
+        (
+            worktree_git_dir(&fx).join("config.worktree"),
+            "[core]\n\tsparseCheckout = true\n",
+        ),
+    ] {
+        let clean = std::fs::read(&path).ok();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut changed = clean.clone().unwrap_or_default();
+        changed.extend_from_slice(add.as_bytes());
+        std::fs::write(&path, &changed).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        refused_before_any_git(&fx, &b, &before, "notes.checkout_changed");
+        refused_before_any_git(&fx, &b, &before, &name);
+        match clean {
+            Some(bytes) => std::fs::write(&path, bytes).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+    }
+    land_note(&fx, &b, Some("plan-4e")).unwrap();
+}
+
+#[test] // spec: QA-096
+fn land_refuses_a_moved_note_branch_before_any_git() {
+    let fx = Fixture::new();
+    let b = approved_note(&fx);
+    let tip = fx.store.commit(&b).unwrap();
+    let branch = format!("refs/heads/note/{b}");
+    git_nohooks(&fx, &["update-ref", &branch, &fx.commit]);
+    let before = refs_and_heads(&fx);
+    refused_before_any_git(&fx, &b, &before, &format!("note/{b}"));
+    refused_before_any_git(&fx, &b, &before, &tip);
+    git_nohooks(&fx, &["update-ref", &branch, &tip]);
+    land_note(&fx, &b, Some("plan-4e")).unwrap();
 }

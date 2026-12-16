@@ -11,12 +11,14 @@
 //! - [`claude`]: the pinned `claude` arguments, its help check and its events (P4e-R12);
 //! - [`runner`]: `lil dev notes work`, the runner of small notes (QA-095);
 //! - [`masked_diff`]: the masked diff of a changed checkout git file;
+//! - [`land`]: `lil dev notes land`, which lands an approved small note onto a branch;
 //! - [`cli`]: `lil dev notes` (`work`, `list`, `mark`, `land` and `accept-checkout-git`);
 //! - [`run_files`]: a note's files for the Point and note panel, checked, and its run's progress
 //!   in words (QA-096).
 
 pub mod claude;
 pub mod cli;
+pub mod land;
 pub mod limits;
 pub mod masked_diff;
 pub mod note;

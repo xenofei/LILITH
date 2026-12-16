@@ -167,13 +167,24 @@ impl Store {
     }
 
     /// Sends a draft: stamps `sent_utc`, makes `note.json` read-only and moves the note to
-    /// `queued`, as `lil` for a note `lil note` made and as `app` otherwise. It is the only way
-    /// out of `draft`. A send that stopped after `note.json` was made read-only is finished.
+    /// `queued`, as `lil` for a note `lil note` made and as `app` otherwise, when the move is
+    /// theirs ([`may_move`]; else [`NoteError::NotTheirMove`], and nothing changes). It is the
+    /// only way out of `draft`. A send that stopped after `note.json` was made read-only is
+    /// finished.
     pub fn send(&self, id: &NoteId) -> Result<()> {
         let _held = self.lock(id)?;
         let (mut note, record) = self.get(id)?;
         if record.state != State::Draft {
             return Err(NoteError::Locked(id.clone()));
+        }
+        let by = mover_for(&note);
+        if !may_move(by, record.size, State::Draft, State::Queued) {
+            return Err(NoteError::NotTheirMove {
+                by: by.to_string(),
+                size: record.size,
+                from: State::Draft,
+                to: State::Queued,
+            });
         }
         let note_path = self.note_dir(id).join(NOTE_JSON);
         if !read_only(&note_path)? {
@@ -182,7 +193,7 @@ impl Store {
             lil_platform::fs::set_readonly(&note_path, true)
                 .map_err(|e| NoteError::Io(note_path.clone(), e))?;
         }
-        self.move_to(id, State::Queued, mover_for(&note), None)
+        self.move_to(id, State::Queued, by, None)
     }
 
     /// Appends a reply to `replies.jsonl`; `note.json` is never touched. A small note that is
@@ -487,6 +498,16 @@ impl Store {
         self.write_state(id, &record)
     }
 
+    /// Sets `state.json`'s `link` to `link` (`lil dev notes mark --link`), under the note's
+    /// lock; nothing else of `state.json` changes. The link is plain text: it is stored and
+    /// shown as given, never opened.
+    pub fn set_link(&self, id: &NoteId, link: &str) -> Result<()> {
+        let _held = self.lock(id)?;
+        let mut record = self.read_state(id)?;
+        record.link = Some(link.to_string());
+        self.write_state(id, &record)
+    }
+
     /// Each note folder's id and the modification time of its `state.json` (`None` when it has
     /// none yet), for polling (P4e-R8): only a note whose time changed is read again. Nothing is
     /// opened but the folder, so no writer is ever kept waiting.
@@ -522,7 +543,8 @@ fn mover_for(note: &Note) -> &'static str {
     if note.app == "lil" { "lil" } else { "app" }
 }
 
-fn now_utc() -> String {
+/// Now, as RFC 3339 UTC: the store's clock, for a note's `created_utc`.
+pub fn now_utc() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
