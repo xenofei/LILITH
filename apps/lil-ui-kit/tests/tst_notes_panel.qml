@@ -471,6 +471,34 @@ TestCase {
         compare(host.markers.count, 3)
     }
 
+    // P4e-R8: the bridge polls the notes' states only while the Point and note panel or a note
+    // marker is on the screen.
+    function test_polling_only_while_the_panel_or_a_marker_shows() { // spec: QA-092
+        const shell = makeShell()
+        verify(!shell.docks.notes.content.visible, "the panel is a tab behind the Inspector")
+        compare(shell.noteMarkers.count, 0)
+        compare(shell.notes.polling, false, "neither the panel nor a marker: no polling")
+
+        // A note of this layout: its marker shows, and the states are polled.
+        const id = shell.notes.capture(JSON.stringify([LilShim.describeItem(shell.topBar.pointButton)]),
+                                       JSON.stringify(shell.noteContext()), "change")
+        verify(shell.notes.save(id, "Keep", "change", "small"), shell.notes.error)
+        shell.notes.refresh()
+        tryVerify(() => shell.noteMarkers.count === 1, 3000)
+        compare(shell.notes.polling, true, "a marker shows")
+
+        // No marker: the panel in front polls; closed, nothing does.
+        shell.notes.dir = TestFiles.newDir("empty")
+        tryVerify(() => shell.noteMarkers.count === 0, 3000)
+        compare(shell.notes.polling, false, "no marker, the panel behind")
+        shell.showPanel("notes")
+        tryVerify(() => shell.docks.notes.content.visible, 5000)
+        compare(shell.notes.polling, true, "the panel shows")
+        shell.docks.notes.forceClose()
+        tryVerify(() => !shell.docks.notes.isOpen, 5000)
+        compare(shell.notes.polling, false, "the panel closed")
+    }
+
     // The buttons' mirror of lil-notes' APP_MOVES (NoteStates.appMoves) is the bridge's table,
     // move for move, for every state and size; and each button follows it.
     function test_the_buttons_mirror_the_owner_s_moves() { // spec: QA-092, QA-096
