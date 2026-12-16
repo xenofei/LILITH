@@ -6,8 +6,12 @@
 // The selected note shows its text, pointed part, kind, size and state, and by its state:
 //   - running: its progress, the last lines of run/log.jsonl in words (the file read, the file
 //     edited, the search made), read again every 2 s while it is on the screen;
-//   - proposed: the run's summary and the files it changed, then its diff (run/diff.patch) in a
-//     scrollable monospace view, read first (P4e-R13); "Run checks", which asks the worker for its
+//   - proposed: the run's summary and the files it changed, then the change itself in a
+//     scrollable monospace view, read first (P4e-R13): exactly the code that will run, read whole
+//     from git each time it shows (NotesBridge.changeDiff, never run/diff.patch and never
+//     scrubbed), each hidden or direction-changing character shown by its code (⟨U+202E⟩) under a
+//     line that says the change holds some, and in words why when it can't be shown whole (too
+//     large, or not readable), never a part of it; "Run checks", which asks the worker for its
 //     suites and before and after pictures, with one status line that follows run/checks.json
 //     (read again every 2 s while they run); its before and after (BeforeAfter), and for each
 //     changed part no grab test covers, a line saying it has no picture; "Approve", "Reject",
@@ -69,9 +73,11 @@ Rectangle {
     readonly property var progressLines: readProgress(selectedId, selectedState, progressRevision)
     readonly property var report: readReport(selectedId, selectedState, revision)
     readonly property var pictures: readPictures(selectedId, selectedState, revision + checksRevision)
-    // The run's diff as text ("" without one), and where its checks are: {state, words, files,
+    // The change the owner reads, {text, hidden, why} (NotesBridge.changeDiff), or null; its
+    // text ("" when it can't be shown); and where its checks are: {state, words, files,
     // grabsLeftOut} (NotesBridge.checksStatus), or null.
-    readonly property string diffText: readDiff(selectedId, selectedState, revision)
+    readonly property var change: readChange(selectedId, selectedState, revision)
+    readonly property string diffText: change ? change.text : ""
     readonly property var checks: readChecks(selectedId, selectedState, revision + checksRevision)
     readonly property bool checksRunning: !!checks && (checks.state === "requested" || checks.state === "running")
     readonly property bool checksEnded: !!checks && (checks.state === "passed" || checks.state === "failed")
@@ -124,8 +130,11 @@ Rectangle {
         return notes && state === "proposed" ? JSON.parse(notes.runPictures(id)) : []
     }
 
-    function readDiff(id, state, _revision) {
-        return notes && state === "proposed" ? notes.runDiff(id) : ""
+    function readChange(id, state, _revision) {
+        if (!notes || state !== "proposed")
+            return null
+        const text = notes.changeDiff(id)
+        return text === "" ? null : JSON.parse(text)
     }
 
     function readChecks(id, state, _revision) {
@@ -146,6 +155,8 @@ Rectangle {
     readonly property alias runChecksButton: runChecksButton
     readonly property alias checksLine: checksLine
     readonly property alias diffView: diffView
+    readonly property alias hiddenBanner: hiddenBanner
+    readonly property alias changeUnread: changeUnread
     readonly property alias noPictureParts: noPictureParts
     readonly property alias resendButton: resendButton
     readonly property alias editButton: editButton
@@ -321,7 +332,8 @@ Rectangle {
         Keys.onUpPressed: root.selectRow(Math.max(0, currentIndex - 1))
         Keys.onDownPressed: root.selectRow(Math.min(root.shownRows.length - 1, currentIndex + 1))
         Accessible.role: Accessible.List
-        Accessible.name: "Notes"
+        // Not "Notes": that word is the region notes' (Inspector, Review).
+        Accessible.name: "Point and note notes"
 
         delegate: Rectangle {
             id: row
@@ -507,6 +519,37 @@ Rectangle {
                 textFormat: Text.PlainText
                 wrapMode: Text.Wrap
                 color: Theme.text
+            }
+
+            // Why the change can't be shown, in words: it is shown whole or not at all.
+            Text {
+                id: changeUnread
+                objectName: "changeUnread"
+                width: parent.width
+                visible: text !== ""
+                text: root.change && root.change.why ? root.change.why : ""
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                color: Theme.danger
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
+            }
+
+            // Above the change, when it holds a character that hides text or changes its
+            // direction: each is shown by its code in the change.
+            Text {
+                id: hiddenBanner
+                objectName: "hiddenBanner"
+                width: parent.width
+                visible: !!root.change && root.change.hidden === true && root.diffText !== ""
+                text: "This change holds hidden or direction-changing characters. Each is shown "
+                      + "by its code, such as \u27E8U+202E\u27E9."
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                color: Theme.danger
+                font.bold: true
+                Accessible.role: Accessible.StaticText
+                Accessible.name: text
             }
 
             // The change itself, read before anything of it runs (P4e-R13): read only and

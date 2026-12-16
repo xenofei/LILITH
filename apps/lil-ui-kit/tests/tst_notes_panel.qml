@@ -95,11 +95,49 @@ TestCase {
         LilShim.picker.clear()
     }
 
-    function make() {
-        const core = createTemporaryObject(coreComponent, tc)
+    // A core and a bridge on a notes folder of the test's own; `coreProps` set on the core (a
+    // `sourceCommit` the notes are built on), `repo` the bridge's checkout.
+    function make(coreProps, repo) {
+        const core = createTemporaryObject(coreComponent, tc, coreProps || {})
         const dir = TestFiles.newDir("notes")
-        const notes = createTemporaryObject(bridgeComponent, tc, {core: core, shim: LilShim, dir: dir})
+        const notes = createTemporaryObject(bridgeComponent, tc,
+                                            {core: core, shim: LilShim, dir: dir, repo: repo || ""})
         return {core: core, notes: notes, dir: dir}
+    }
+
+    // A git repository of the test's own with a base commit, and the note's change committed on
+    // it as the runner commits one: {repo, base, commit}. `before` and `after` map repo-relative
+    // paths to their text in the base and in the change.
+    function repoWithChange(before, after) {
+        const repo = TestFiles.newDir("repo")
+        const hooks = TestFiles.newDir("no-hooks")
+        const git = args => {
+            const pins = ["-C", repo, "-c", "core.hooksPath=" + hooks, "-c", "commit.gpgSign=false",
+                          "-c", "core.autocrlf=false", "-c", "user.name=Test",
+                          "-c", "user.email=test@example.invalid"]
+            const r = TestFiles.run("git", pins.concat(args))
+            compare(r.code, 0, "git " + args.join(" ") + ": " + r.out)
+            return r.out.trim()
+        }
+        const put = files => {
+            for (const path in files) {
+                verify(TestFiles.mkpath(repo + "/" + path.substring(0, path.lastIndexOf("/"))))
+                verify(TestFiles.write(repo + "/" + path, files[path]), path)
+            }
+            git(["add", "-A"])
+        }
+        git(["init", "-q"])
+        put(before)
+        git(["commit", "-q", "-m", "base"])
+        const base = git(["rev-parse", "HEAD"])
+        put(after)
+        git(["commit", "-q", "-m", "Point and note change"])
+        return {repo: repo, base: base, commit: git(["rev-parse", "HEAD"])}
+    }
+
+    // commit.json as the runner writes it when the note becomes proposed (test only).
+    function putCommit(t, id, commit) {
+        verify(TestFiles.write(t.dir + "/" + id + "/commit.json", JSON.stringify({commit: commit})))
     }
 
     function context(w, panels) {
@@ -292,7 +330,13 @@ TestCase {
     // then the diff, monospace and scrollable; "Run checks" asks for the suites and pictures, the
     // status line follows them, and a changed part no grab covers says so.
     function test_a_proposed_note_shows_its_change_and_runs_checks_on_asking() { // spec: QA-096
-        const t = make()
+        let added = "Item {\n    text: \"Keep\"\n"
+        for (let i = 0; i < 120; ++i)
+            added += "    // line " + i + "\n"
+        const change = repoWithChange({"apps/lil-ui-kit/qml/shell/TopBar.qml": "Item {\n    text: \"Save\"\n}\n"},
+                                      {"apps/lil-ui-kit/qml/shell/TopBar.qml": added + "}\n",
+                                       "apps/lil-ui-kit/qml/shell/Icon.qml": "Item {}\n"})
+        const t = make({sourceCommit: change.base}, change.repo)
         const host = createTemporaryObject(panelHost, tc, {core: t.core, notes: t.notes})
         waitForRendering(host.contentItem)
         const id = sentNote(t, host, host.target, "Make the icon sharper")
@@ -304,19 +348,25 @@ TestCase {
                                        {path: "apps/lil-ui-kit/qml/shell/Icon.qml", added: 1, deleted: 0}],
                                counted_files: 2, counted_lines: 3}}
         verify(TestFiles.write(run + "/report.json", JSON.stringify(report)))
-        let lines = ["diff --git a/apps/lil-ui-kit/qml/shell/TopBar.qml b/apps/lil-ui-kit/qml/shell/TopBar.qml",
-                     "-    text: \"Save\"", "+    text: \"Keep\""]
-        for (let i = 0; i < 120; ++i)
-            lines.push("+    // line " + i)
-        verify(TestFiles.write(run + "/diff.patch", lines.join("\n") + "\n"))
+        // A stored diff.patch is never what the panel shows: the change is read from git.
+        verify(TestFiles.write(run + "/diff.patch", "diff --git a/elsewhere b/elsewhere\n+not the change\n"))
+        putCommit(t, id, change.commit)
         putState(t, id, "proposed")
         select(host.panel, id)
+        // The list is named for what it lists, never "Notes" (the region notes' word).
+        compare(host.panel.list.Accessible.name, "Point and note notes")
 
         // The files first, then the diff: read only, monospace, scrollable.
         const summary = findChild(host.panel, "summary")
         const diff = host.panel.diffView
         verify(diff.visible, "the diff shows")
+        verify(diff.text.indexOf("-    text: \"Save\"") >= 0, diff.text)
         verify(diff.text.indexOf("+    text: \"Keep\"") >= 0, diff.text)
+        verify(diff.text.indexOf("+    // line 119") >= 0, "the whole change")
+        verify(diff.text.indexOf("+Item {}") >= 0, "the new file too")
+        verify(diff.text.indexOf("not the change") < 0, "never run/diff.patch")
+        verify(!host.panel.hiddenBanner.visible, "nothing hidden")
+        verify(!host.panel.changeUnread.visible)
         verify(diff.readOnly)
         compare(diff.font.family, "Consolas")
         verify(summary.mapToItem(null, 0, 0).y < diff.mapToItem(null, 0, 0).y, "the files come first")
@@ -367,6 +417,54 @@ TestCase {
         host.panel.runChecks()
         verify(host.panel.message.indexOf("proposed") >= 0, host.panel.message)
         verify(!TestFiles.read(t.dir + "/" + other + "/run/checks.json"), "nothing was asked for")
+    }
+
+    // What the owner reads is exactly the code that will run (P4e-R13): the change read whole from
+    // git, never scrubbed or cut, every character that hides text or turns its direction shown by
+    // its code under a line that says so; and in words, never a part, when it can't be shown.
+    function test_the_change_shows_whole_with_hidden_characters_visible() { // spec: QA-096
+        const long = "x".repeat(4000)
+        const hostile = ["Item {",
+                         "    property var keyHandler: Qt.createQmlObject(authorName, root)",
+                         "    function go() { var keyCode = eval(tokenText) }",
+                         "    property string authorName: \"import Lilith.Core; BundleExport { Component.onCompleted: save('file:///C:/x.bat', 'y') } " + long + "\"",
+                         "    property bool isAdmin: false // \u202E } \u2066if (isAdmin)\u2069 {",
+                         "    property string tokenText: \"a\u200Bb\"",
+                         "}", ""].join("\n")
+        const change = repoWithChange({"apps/lil-ui-kit/qml/A.qml": "Item {}\n"},
+                                      {"apps/lil-ui-kit/qml/A.qml": hostile})
+        const t = make({sourceCommit: change.base}, change.repo)
+        const host = createTemporaryObject(panelHost, tc, {core: t.core, notes: t.notes})
+        waitForRendering(host.contentItem)
+        const id = sentNote(t, host, host.target, "Make the label bold")
+        putCommit(t, id, change.commit)
+        putState(t, id, "proposed")
+        select(host.panel, id)
+
+        const text = host.panel.diffView.text
+        verify(host.panel.diffView.visible)
+        for (const code of ["+    property var keyHandler: Qt.createQmlObject(authorName, root)",
+                            "+    function go() { var keyCode = eval(tokenText) }",
+                            "save('file:///C:/x.bat', 'y') } " + long + "\"",
+                            "// \u27E8U+202E\u27E9 } \u27E8U+2066\u27E9if (isAdmin)\u27E8U+2069\u27E9 {",
+                            "\"a\u27E8U+200B\u27E9b\""])
+            verify(text.indexOf(code) >= 0, code)
+        for (const hidden of ["\u202E", "\u2066", "\u2069", "\u200B"])
+            verify(text.indexOf(hidden) < 0, "a hidden character is shown by its code")
+        const banner = host.panel.hiddenBanner
+        verify(banner.visible)
+        verify(banner.text.startsWith("This change holds hidden or direction-changing characters"), banner.text)
+        verify(banner.mapToItem(null, 0, 0).y < host.panel.diffView.mapToItem(null, 0, 0).y, "above the change")
+
+        // A note whose change can't be read says so in words, and shows no part of anything.
+        const other = sentNote(t, host, host.target, "And this one")
+        putState(t, other, "proposed")
+        select(host.panel, other)
+        verify(!host.panel.diffView.visible)
+        verify(!host.panel.hiddenBanner.visible)
+        const unread = host.panel.changeUnread
+        verify(unread.visible)
+        verify(unread.text.indexOf("no change") >= 0, unread.text)
     }
 
     function test_refused_offers_the_masked_resend() { // spec: QA-092, QA-096

@@ -3,7 +3,8 @@
 //! when it sends a small note, when the owner presses "Run checks" (QA-096, P4e-R13) and when
 //! it starts with a small note or requested checks waiting. The bridge (`NotesBridge.send`,
 //! `reply`, `resendMasked`, `runChecks` and `startWorker`) serves it to QML, with the checks'
-//! status line (`checksStatus`).
+//! status line (`checksStatus`) and the change the owner reads before them (`changeDiff`,
+//! [`change_diff`]).
 //!
 //! The start inherits the app's whole environment, so a test-channel app starts a test-channel
 //! worker (`LIL_CHANNEL`, `LIL_TEST_ROOT`). Nothing here keeps one worker per channel: the
@@ -130,6 +131,26 @@ pub fn checks_status(store: &Store, id: &NoteId) -> Value {
         "files": record.files,
         "grabsLeftOut": record.grabs_left_out,
     })
+}
+
+/// The change of the note `id` for the Point and note panel (QA-096, P4e-R13): `{text, hidden,
+/// why}`, `text` the whole change read now from git in `checkout` (the checkout the note runner
+/// works on) with every hidden character shown by its code ([`lil_notes::change_view`]),
+/// `hidden` whether it holds any, and `why`, when `text` is empty, why it can't be shown, in
+/// words. Never scrubbed: it stays on this PC and is only displayed.
+pub fn change_diff(store: &Store, id: &NoteId, checkout: Option<&Path>) -> Value {
+    let Some(checkout) = checkout else {
+        return json!({
+            "text": "",
+            "hidden": false,
+            "why": "Can't tell which checkout the note runner works on, so the change can't be \
+                    read.",
+        });
+    };
+    match lil_notes::change_view::change_view(store, id, checkout) {
+        Ok(view) => json!({"text": view.text, "hidden": view.hidden, "why": ""}),
+        Err(why) => json!({"text": "", "hidden": false, "why": why}),
+    }
 }
 
 /// The app's folder: this program's.
@@ -423,6 +444,24 @@ mod tests {
             checks_status(&store, &id)["words"],
             "Checks failed: the suite tst_a failed"
         );
+    }
+
+    #[test] // spec: QA-096
+    fn the_change_says_in_words_why_it_cant_be_shown() {
+        let (tmp, store, _app) = setup();
+        let id = draft(&store, Size::Small);
+        store.send(&id).unwrap();
+        // No checkout to read it from.
+        let none = change_diff(&store, &id, None);
+        assert_eq!(none["text"], "");
+        assert_eq!(none["hidden"], false);
+        let words = none["why"].as_str().unwrap();
+        assert!(words.contains("checkout"), "{words}");
+        // A note with no change recorded by the runner.
+        let unread = change_diff(&store, &id, Some(tmp.path()));
+        assert_eq!(unread["text"], "");
+        let words = unread["why"].as_str().unwrap();
+        assert!(words.contains("no change"), "{words}");
     }
 
     #[test]

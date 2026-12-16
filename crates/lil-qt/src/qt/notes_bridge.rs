@@ -5,7 +5,9 @@
 //! - **Properties:** `core` (the `Core` singleton, or any object with its API: the build stamp's
 //!   `sourceCommit`, `sourceDirty` and `planBranch`, and `diagnostics.recent`), `eventLog` (the
 //!   shell's `EventLogModel`), `shim` (`LilShim`, which takes the pictures), `dir` (the note
-//!   store's folder; empty: this channel's `Env::dev_notes_dir()`), `logDir` (the app log's
+//!   store's folder; empty: this channel's `Env::dev_notes_dir()`), `repo` (the checkout the note
+//!   runner works on, where a note's change is read; empty: the checkout that holds this app's
+//!   folder, as for the `lil.exe` beside it, `lil_notes::cli::checkout_of`), `logDir` (the app log's
 //!   folder; empty: this channel's logs folder), `profileLabels` and `profileFolders` (the
 //!   Claude Code profile labels and `config_dir` folders the app knows, which every captured
 //!   string is scrubbed of, ARCH-121; empty while the app reads none), `polling` (P4e-R8,
@@ -34,9 +36,12 @@
 //!   pointed parts and `kind`, big in an unstamped build); `fileUrl(id, name)` (a `file:` URL of a
 //!   file of the note's folder or its `run/`, once checked to be inside it; empty, with `error`
 //!   set, otherwise); `runPictures(id)` (`[{n, before, after}]`, each a checked URL or empty);
-//!   `runReport(id)` and `runDiff(id)` (`run/report.json` and `run/diff.patch`, substituted as a
-//!   capture is, ARCH-121; empty without one); `progress(id, last)` (the last lines of
-//!   `run/log.jsonl` in words, substituted, as a JSON array).
+//!   `runReport(id)` (`run/report.json`, substituted as a capture is, ARCH-121; empty without
+//!   one); `changeDiff(id)` (`{text, hidden, why}`, the change the owner reads before anything of
+//!   it runs: read whole from git each time, never `run/diff.patch` and never substituted, every
+//!   hidden character shown by its code, [`crate::notes_worker::change_diff`], P4e-R13);
+//!   `progress(id, last)` (the last lines of `run/log.jsonl` in words, substituted, as a JSON
+//!   array).
 //! - **`tryBuild(id)`**: "Try this build" (P4e-R10): asks to start the runner's image app
 //!   (`lil_notes::RunnerPaths::exe` of the store's folder, `lil_notes::runner_exe`'s) beside this
 //!   app, on the note's own test channel with an empty test root ([`crate::notes_try`]), and
@@ -117,6 +122,7 @@ pub mod qobject {
         #[qproperty(QVariant, event_log)]
         #[qproperty(QVariant, shim)]
         #[qproperty(QString, dir)]
+        #[qproperty(QString, repo)]
         #[qproperty(QString, log_dir)]
         #[qproperty(QStringList, profile_labels)]
         #[qproperty(QStringList, profile_folders)]
@@ -170,7 +176,7 @@ pub mod qobject {
         #[qinvokable]
         fn run_report(self: &NotesBridge, id: &QString) -> QString;
         #[qinvokable]
-        fn run_diff(self: &NotesBridge, id: &QString) -> QString;
+        fn change_diff(self: &NotesBridge, id: &QString) -> QString;
         /// The last `last` lines of the run's log in words, as a JSON array.
         #[qinvokable]
         fn progress(self: &NotesBridge, id: &QString, last: i32) -> QString;
@@ -278,6 +284,7 @@ pub struct NotesBridgeRust {
     event_log: QVariant,
     shim: QVariant,
     dir: QString,
+    repo: QString,
     log_dir: QString,
     profile_labels: cxx_qt_lib::QStringList,
     profile_folders: cxx_qt_lib::QStringList,
@@ -303,6 +310,7 @@ impl Default for NotesBridgeRust {
             event_log: QVariant::default(),
             shim: QVariant::default(),
             dir: QString::default(),
+            repo: QString::default(),
             log_dir: QString::default(),
             profile_labels: cxx_qt_lib::QStringList::default(),
             profile_folders: cxx_qt_lib::QStringList::default(),
@@ -402,7 +410,7 @@ fn env() -> Option<lil_platform::Env> {
     lil_platform::Env::from_process().ok()
 }
 
-/// The longest `run/report.json` and `run/diff.patch` the panel reads.
+/// The longest `run/report.json` the panel reads.
 const RUN_TEXT_MAX: u64 = 256 * 1024;
 
 /// `path` as a `file:` URL, the characters a URL reads apart escaped.
@@ -804,8 +812,17 @@ impl qobject::NotesBridge {
         QString::from(report.to_string().as_str())
     }
 
-    pub fn run_diff(&self, id: &QString) -> QString {
-        QString::from(self.run_text(id, "diff.patch").unwrap_or_default().as_str())
+    pub fn change_diff(&self, id: &QString) -> QString {
+        let (Some(store), Ok(id)) = (self.store(), NoteId::parse(&id.to_string())) else {
+            return QString::default();
+        };
+        let checkout = if self.repo.is_empty() {
+            notes_worker::app_dir().and_then(|dir| lil_notes::cli::checkout_of(&dir))
+        } else {
+            Some(std::path::PathBuf::from(self.repo.to_string()))
+        };
+        let change = notes_worker::change_diff(&store, &id, checkout.as_deref());
+        QString::from(change.to_string().as_str())
     }
 
     pub fn progress(&self, id: &QString, last: i32) -> QString {

@@ -94,14 +94,46 @@ TestCase {
         tryVerify(() => saved, 2000, path)
     }
 
-    function makeShell() {
-        const core = fakeComponent.createObject(tc)
+    // `coreProps` set on the core (a `sourceCommit` the notes are built on), `repo` the notes
+    // bridge's checkout.
+    function makeShell(coreProps, repo) {
+        const core = fakeComponent.createObject(tc, coreProps || {})
         const shell = createTemporaryObject(shellComponent, tc, {core: core})
         shell.notes.dir = TestFiles.newDir("notes")
+        shell.notes.repo = repo || ""
         shell.visible = true
         tryVerify(() => shell.docks.home.content && shell.docks.home.content.width > 0 && shell.layoutSettled, 5000)
         wait(50)
         return shell
+    }
+
+    // A git repository of the test's own with a base commit, and the note's change committed on
+    // it as the runner commits one: {repo, base, commit}.
+    function repoWithChange(before, after) {
+        const repo = TestFiles.newDir("repo")
+        const hooks = TestFiles.newDir("no-hooks")
+        const git = args => {
+            const pins = ["-C", repo, "-c", "core.hooksPath=" + hooks, "-c", "commit.gpgSign=false",
+                          "-c", "core.autocrlf=false", "-c", "user.name=Test",
+                          "-c", "user.email=test@example.invalid"]
+            const r = TestFiles.run("git", pins.concat(args))
+            compare(r.code, 0, "git " + args.join(" ") + ": " + r.out)
+            return r.out.trim()
+        }
+        const put = files => {
+            for (const path in files) {
+                verify(TestFiles.mkpath(repo + "/" + path.substring(0, path.lastIndexOf("/"))))
+                verify(TestFiles.write(repo + "/" + path, files[path]), path)
+            }
+            git(["add", "-A"])
+        }
+        git(["init", "-q"])
+        put(before)
+        git(["commit", "-q", "-m", "base"])
+        const base = git(["rev-parse", "HEAD"])
+        put(after)
+        git(["commit", "-q", "-m", "Point and note change"])
+        return {repo: repo, base: base, commit: git(["rev-parse", "HEAD"])}
     }
 
     // A sent note pointing at `item`, in the shell's current layout.
@@ -139,20 +171,6 @@ TestCase {
     function writeRun(shell, id) {
         const run = shell.notes.dir + "/" + id + "/run"
         verify(TestFiles.mkpath(run))
-        const diff = [
-            "diff --git a/apps/lil-ui-kit/qml/shell/TopBar.qml b/apps/lil-ui-kit/qml/shell/TopBar.qml",
-            "--- a/apps/lil-ui-kit/qml/shell/TopBar.qml",
-            "+++ b/apps/lil-ui-kit/qml/shell/TopBar.qml",
-            "@@ -40,7 +40,8 @@ Rectangle {",
-            "     LButton {",
-            "         id: saveButton",
-            "-        text: \"Save\"",
-            "+        text: \"Keep\"",
-            "+        font.bold: true",
-            "         onClicked: root.save()",
-            "     }"
-        ]
-        verify(TestFiles.write(run + "/diff.patch", diff.join("\n") + "\n"))
         const report = {schema: 1, id: id, state: "proposed",
                         model_report: {outcome: "changed", summary: "The save button now says Keep, in bold.",
                                        suites: ["tst_top_bar"]},
@@ -195,7 +213,13 @@ TestCase {
     }
 
     function test_grab_notes_panel() { // spec: QA-096
-        const shell = makeShell()
+        // The proposed note's change, read from git as the panel reads it.
+        const bar = text => ["Rectangle {", "    LButton {", "        id: saveButton", text,
+                             "        onClicked: root.save()", "    }", "}", ""].join("\n")
+        const change = repoWithChange({"apps/lil-ui-kit/qml/shell/TopBar.qml": bar("        text: \"Save\"")},
+                                      {"apps/lil-ui-kit/qml/shell/TopBar.qml":
+                                           bar("        text: \"Keep\"\n        font.bold: true")})
+        const shell = makeShell({sourceCommit: change.base}, change.repo)
         const running = sentNote(shell, shell.topBar.pointButton, "The Point and note button should sit nearer the jobs.")
         const refused = sentNote(shell, shell.topBar.pointButton, "Make the label bold.")
         const proposed = sentNote(shell, shell.topBar.pointButton, "Make the save button say Keep.")
@@ -205,9 +229,9 @@ TestCase {
         // The runner's build of the proposed note (Task 10's build.json), so it can be tried.
         const dir = shell.notes.dir
         verify(TestFiles.mkpath(dir + "/runner"))
-        verify(TestFiles.write(dir + "/" + proposed + "/commit.json", JSON.stringify({commit: "a1b2c3"})))
+        verify(TestFiles.write(dir + "/" + proposed + "/commit.json", JSON.stringify({commit: change.commit})))
         verify(TestFiles.write(dir + "/runner/build.json",
-                               JSON.stringify({note: proposed, commit: "a1b2c3", built: 1800000000})))
+                               JSON.stringify({note: proposed, commit: change.commit, built: 1800000000})))
         putState(shell, running, "running")
         putState(shell, refused, "refused",
                  {detail: "The model refused this note: it wouldn't work on one of the pictures it was sent."})
@@ -215,6 +239,7 @@ TestCase {
         let panel = showNote(shell, proposed)
         // Read first: the diff and "Run checks", no pictures yet.
         verify(panel.diffView.visible && panel.runChecksButton.visible)
+        verify(panel.diffView.text.indexOf("+        text: \"Keep\"") >= 0, panel.diffView.text)
         compare(panel.checksLine.text, "Checks not run yet. Read the change, then run them.")
         save(shell, "panel-proposed-unread")
         writeChecks(shell, proposed)
