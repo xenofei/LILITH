@@ -4212,6 +4212,7 @@ This appendix records the names and formats that plan 4e implements for Point an
   - `window-<n>.png`, the picture of each window that holds a pointed part, and `pick-<n>.png`, each pointed part's crop;
   - after "Resend with pictures masked", `window-<n>.masked.png` and `pick-<n>.masked.png` beside them: the same pictures with every rectangle of the window's `picture_rects` blacked out, in a crop as far as the rectangle falls inside it;
   - `replies.jsonl`, one line per reply, appended; a reply never edits `note.json`;
+  - `note.lock`, the note's exclusive lock: every save, send, reply and move holds it for its whole read, check and write, so the app, the worker and `lil dev notes mark` never write the note at once;
   - the files attached with `lil note --attach`, copied in;
   - `run/`, written by the runner: `report.json`, `diff.patch`, `before-<n>.png`, `after-<n>.png` and `log.jsonl`, the model's events as they arrive.
 - **`note.json` v1** (QA-093). One JSON object. Times are RFC 3339 in UTC.
