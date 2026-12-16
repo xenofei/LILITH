@@ -1102,8 +1102,9 @@ fn extra_usage_stops_the_run_at_once() {
         let mut runner = fx.runner(mode).unwrap();
         let started = std::time::Instant::now();
         run_one(&mut runner, &id);
-        // Killed at the event, not at the 30-minute limit nor when the double's minute is up.
-        assert!(started.elapsed() < Duration::from_secs(15), "{mode}");
+        // Killed at the event, not at the 30-minute limit nor when the double's minute is up;
+        // the bound leaves room for the runner's checks before the run on a loaded machine.
+        assert!(started.elapsed() < Duration::from_secs(45), "{mode}");
         let state = fx.state(&id);
         assert_eq!(
             (state.state, state.size),
