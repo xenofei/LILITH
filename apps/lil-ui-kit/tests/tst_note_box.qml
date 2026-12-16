@@ -210,6 +210,46 @@ TestCase {
         verify(s.box.sizeChip.visible)
     }
 
+    // APP-156: Tab and Shift+Tab leave the note text and go through kind, size, "Save for later"
+    // and "Send"; Ctrl+Enter sends, or saves when there is nothing to send.
+    function test_the_box_works_from_the_keyboard() { // spec: QA-092
+        const t = make()
+        const id = openOn(t)
+        verify(t.box.textField.activeFocus, "the text has the focus on open")
+        keyClick("a")
+        keyClick(Qt.Key_Tab)
+        compare(t.box.textField.text, "a", "Tab is no character in the note")
+        const chain = [t.box.kindBox, t.box.sizeChip, t.box.saveButton, t.box.sendButton]
+        verify(t.box.kindBox.activeFocus, "Tab: kind")
+        for (let i = 1; i < chain.length; ++i) {
+            keyClick(Qt.Key_Tab)
+            verify(chain[i].activeFocus, "Tab: " + i)
+        }
+        for (let i = chain.length - 2; i >= 0; --i) {
+            keyClick(Qt.Key_Tab, Qt.ShiftModifier)
+            verify(chain[i].activeFocus, "Shift+Tab: " + i)
+        }
+        keyClick(Qt.Key_Tab, Qt.ShiftModifier)
+        verify(t.box.textField.activeFocus, "Shift+Tab: back in the text")
+        keyClick(Qt.Key_Tab, Qt.ShiftModifier)
+        verify(!t.box.textField.activeFocus, "Shift+Tab leaves the text")
+        compare(t.box.textField.text, "a")
+
+        // Ctrl+Enter with nothing to send saves the draft as it is.
+        t.box.textField.forceActiveFocus()
+        t.box.textField.text = ""
+        t.box.chooseKind("idea")
+        keyClick(Qt.Key_Return, Qt.ControlModifier)
+        compare(saved(t, id).note.kind, "idea")
+        compare(saved(t, id).state.state, "draft")
+        compare(t.box.textField.text, "", "no line break typed")
+        // With text, Ctrl+Enter sends.
+        keyClick("b")
+        keyClick(Qt.Key_Enter, Qt.ControlModifier)
+        compare(saved(t, id).state.state, "queued")
+        compare(saved(t, id).note.text, "b")
+    }
+
     // Esc closes a draft's box with its text saved: the text is never lost.
     function test_escape_keeps_the_text() { // spec: QA-092
         const t = make()

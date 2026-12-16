@@ -9,6 +9,8 @@
 //     then sent: QA-092's lock).
 // A sent note is locked: its text, kind and size can't change, and "Reply" adds a reply beside
 // it (replies.jsonl). Esc closes the box; a draft's text is saved first, so it is never lost.
+// From the keyboard (APP-156): Tab and Shift+Tab leave the text for kind, size, "Save for later"
+// and "Send"; Ctrl+Enter sends, or saves the draft when there is nothing to send.
 // Every move goes through the bridge (`notes`, NotesBridge), which refuses any other; a refusal
 // shows its words.
 import QtQuick
@@ -141,6 +143,16 @@ Rectangle {
             close()
     }
 
+    // Ctrl+Enter: "Send" when it can, else the draft saved as it is (the box stays open).
+    function sendOrSave() {
+        if (sent)
+            return
+        if (sendButton.enabled)
+            send()
+        else
+            save()
+    }
+
     function send() {
         if (save() && result(notes.send(noteId)))
             load()
@@ -216,6 +228,23 @@ Rectangle {
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontSize
             Accessible.name: "Note text"
+            Accessible.description: "Tab moves on; Ctrl+Enter sends."
+            // APP-156: Tab and Shift+Tab move the focus on, as in any field; Ctrl+Enter sends.
+            Keys.onTabPressed: event => {
+                textField.nextItemInFocusChain(true).forceActiveFocus(Qt.TabFocusReason)
+                event.accepted = true
+            }
+            Keys.onBacktabPressed: event => {
+                textField.nextItemInFocusChain(false).forceActiveFocus(Qt.BacktabFocusReason)
+                event.accepted = true
+            }
+            Keys.onPressed: event => {
+                if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter)
+                        && (event.modifiers & Qt.ControlModifier)) {
+                    root.sendOrSave()
+                    event.accepted = true
+                }
+            }
             background: Rectangle {
                 color: Theme.surfaceRaised
                 radius: Theme.radius
