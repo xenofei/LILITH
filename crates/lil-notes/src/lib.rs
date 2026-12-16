@@ -10,11 +10,13 @@
 //! - [`limits`]: the small-run limits and the check of a run's diff (QA-095, P4e-R7);
 //! - [`claude`]: the pinned `claude` arguments, its help check and its events (P4e-R12);
 //! - [`runner`]: `lil dev notes work`, the runner of small notes (QA-095);
-//! - [`cli`]: `lil dev notes` (`work`, `list`, `mark` and `land`).
+//! - [`masked_diff`]: the masked diff of a changed checkout git file;
+//! - [`cli`]: `lil dev notes` (`work`, `list`, `mark`, `land` and `accept-checkout-git`).
 
 pub mod claude;
 pub mod cli;
 pub mod limits;
+pub mod masked_diff;
 pub mod note;
 pub mod paths;
 pub mod runner;

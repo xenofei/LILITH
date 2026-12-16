@@ -465,12 +465,17 @@ impl Runner {
         // Every git the runner starts reads the checkout's git files: they must be as they were
         // at the last clean run, before any git that could run them. The checks run the
         // checkout's files: none may differ from HEAD's.
-        let mut changed = self.checkout_git_changed()?;
-        if changed.is_empty() {
-            changed = self.checkout_changed()?;
-        }
-        if !changed.is_empty() {
-            return Err(NoteError::CheckoutChanged(changed));
+        let git_changed = self.checkout_git_changed()?;
+        let (files, diff) = if git_changed.is_empty() {
+            (self.checkout_changed()?, String::new())
+        } else {
+            (
+                git_changed.iter().map(GitFileChange::name).collect(),
+                masked_changes(&git_changed),
+            )
+        };
+        if !files.is_empty() {
+            return Err(NoteError::CheckoutChanged { files, diff });
         }
         self.git_tainted = false;
         let id = next.id;
@@ -783,11 +788,11 @@ impl Runner {
     /// The checkout's git files that differ from the runner's copies of the last clean run, a
     /// file added or removed included. With no copies yet, the files as they are now become
     /// the copies.
-    fn checkout_git_changed(&self) -> Result<Vec<String>> {
+    fn checkout_git_changed(&self) -> Result<Vec<GitFileChange>> {
         let paths = RunnerPaths::of(self.store.dir());
         let files = self.checkout_git_files()?;
         match git_files_changed(&paths, &files) {
-            Some(changed) => Ok(changed.iter().map(GitFileChange::name).collect()),
+            Some(changed) => Ok(changed),
             None => {
                 let now: Vec<_> = files
                     .iter()
@@ -1379,12 +1384,83 @@ pub fn check_git_files_for_land(
              `lil dev notes accept-checkout-git` records them"
                 .into(),
         ),
-        Some(changed) if !changed.is_empty() => Err(NoteError::CheckoutChanged(
-            changed.iter().map(GitFileChange::name).collect(),
-        )
+        Some(changed) if !changed.is_empty() => Err(NoteError::CheckoutChanged {
+            files: changed.iter().map(GitFileChange::name).collect(),
+            diff: masked_changes(&changed),
+        }
         .to_string()),
         Some(_) => Ok(()),
     }
+}
+
+/// The masked diff of each changed git file, the runner's copy against the file now.
+fn masked_changes(changes: &[GitFileChange]) -> String {
+    changes
+        .iter()
+        .map(|change| {
+            let text = |bytes: &Option<Vec<u8>>| {
+                bytes
+                    .as_deref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+            };
+            let path = change.path.display().to_string();
+            crate::masked_diff::unified(
+                text(&change.was).as_deref(),
+                text(&change.is).as_deref(),
+                &format!("{path} (the runner's copy from the last clean run)"),
+                &format!("{path} (now)"),
+            )
+        })
+        .collect()
+}
+
+/// `lil dev notes accept-checkout-git`, the owner's own command, never the worker's or the
+/// model's: under the landing lock, refuses while a note is `running` or being landed; else
+/// records the checkout's git files as they are as the runner's copies. The masked diff of what
+/// it accepted (empty when nothing changed).
+pub fn accept_checkout_git(
+    store: &Store,
+    checkout: &Path,
+    worktree: &Path,
+) -> std::result::Result<String, String> {
+    let paths = RunnerPaths::of(store.dir());
+    let _held = hold_landing_lock(&paths).map_err(|e| e.to_string())?;
+    if let Some(running) = store.list().iter().find(|n| n.state == State::Running) {
+        return Err(format!(
+            "note {} is running; accept the checkout's git files once its run has ended",
+            running.id
+        ));
+    }
+    if landing(store).is_some() {
+        return Err(
+            "a note is being landed; accept the checkout's git files after `lil dev notes land \
+             --done <id>`"
+                .into(),
+        );
+    }
+    let git = Git::new(pinned_env(
+        &paths.hooks,
+        &paths.global,
+        NEUTRAL_NAME,
+        NEUTRAL_EMAIL,
+    ));
+    let files = git_files_of(&git, checkout, worktree).map_err(|e| e.to_string())?;
+    let now: Vec<_> = files
+        .iter()
+        .map(|(name, path)| (*name, path.clone(), std::fs::read(path).ok()))
+        .collect();
+    let changed = git_files_changed(&paths, &files).unwrap_or_else(|| {
+        now.iter()
+            .map(|(_, path, bytes)| GitFileChange {
+                path: path.clone(),
+                was: None,
+                is: bytes.clone(),
+            })
+            .filter(|change| change.is.is_some())
+            .collect()
+    });
+    record_git_copies(&paths, &now).map_err(|e| e.to_string())?;
+    Ok(masked_changes(&changed))
 }
 
 /// The runner's copies of the checkout's git files, by name; `None` when none are recorded.

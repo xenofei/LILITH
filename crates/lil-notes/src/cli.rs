@@ -13,9 +13,9 @@ use lil_platform::{Channel, Env};
 use serde_json::Value;
 
 use crate::runner::{
-    Git, Landing, REBASE_IN_PROGRESS, Runner, RunnerPaths, bash, begin_landing, check_for_land,
-    check_git_files_for_land, end_landing, is_suite_name, landing, now_utc, pinned_git_line,
-    printed_pins,
+    Git, Landing, REBASE_IN_PROGRESS, Runner, RunnerPaths, accept_checkout_git as accept_git_files,
+    bash, begin_landing, check_for_land, check_git_files_for_land, end_landing, is_suite_name,
+    landing, now_utc, pinned_git_line, printed_pins,
 };
 use crate::{NoteError, NoteId, Size, State, Store, move_allowed};
 
@@ -75,6 +75,10 @@ pub enum NotesCommand {
         #[arg(long)]
         done: bool,
     },
+    /// The owner's release of notes.checkout_changed for the checkout's git files: print what
+    /// changed (credentials masked), then take the files as they are (development channels
+    /// only). Refused while a note runs or is being landed. The worker never runs it.
+    AcceptCheckoutGit,
 }
 
 fn parse_id(s: &str) -> Result<NoteId, String> {
@@ -155,7 +159,54 @@ pub fn run(cmd: NotesCommand) -> i32 {
             }
             land(&store, &id, onto.as_deref())
         }
+        NotesCommand::AcceptCheckoutGit => {
+            if dev_only("accept-checkout-git") {
+                return 2;
+            }
+            let (checkout, worktree) = match checkout_and_worktree() {
+                Ok(both) => both,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 2;
+                }
+            };
+            match accept_checkout_git(&store, &checkout, &worktree) {
+                Ok(diff) => {
+                    print!("{diff}");
+                    println!(
+                        "The checkout's git files, as they are, are now the runner's copies: \
+                         runs go on."
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("lil dev notes accept-checkout-git: {e}");
+                    1
+                }
+            }
+        }
     }
+}
+
+/// `lil dev notes accept-checkout-git`: the masked diff of the checkout's git files against the
+/// runner's copies, which then become the files as they are; refused while a note runs or is
+/// being landed. The owner's only: nothing else calls it.
+pub fn accept_checkout_git(
+    store: &Store,
+    checkout: &Path,
+    worktree: &Path,
+) -> Result<String, String> {
+    accept_git_files(store, checkout, worktree)
+}
+
+/// The checkout this `lil` belongs to and the runner worktree beside it.
+fn checkout_and_worktree() -> Result<(PathBuf, PathBuf), String> {
+    let checkout = checkout()?;
+    let worktree = checkout.parent().map_or_else(
+        || PathBuf::from(RUNNER_WORKTREE),
+        |p| p.join(RUNNER_WORKTREE),
+    );
+    Ok((checkout, worktree))
 }
 
 /// The checkout this `lil` belongs to: the main working tree of the repository that holds its

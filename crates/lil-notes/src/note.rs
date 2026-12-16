@@ -66,7 +66,12 @@ pub enum NoteError {
     /// These checkout files differ from their blobs in the checkout's `HEAD` (the files the
     /// checks run) or from the runner's copies of the last clean run (the git files its git
     /// reads) ([`CHECKOUT_CHANGED`]): no run starts.
-    CheckoutChanged(Vec<String>),
+    CheckoutChanged {
+        /// The changed files.
+        files: Vec<String>,
+        /// The change to the git files among them, masked (`masked_diff`); empty for the rest.
+        diff: String,
+    },
     /// A step of a run failed (git, a file of the runner worktree), in words.
     Run(String),
 }
@@ -81,7 +86,7 @@ impl NoteError {
             NoteError::Busy => Some(BUSY),
             NoteError::ClaudeUnsupported(_) => Some(CLAUDE_UNSUPPORTED),
             NoteError::NoSource(_) => Some(NO_SOURCE),
-            NoteError::CheckoutChanged(_) => Some(CHECKOUT_CHANGED),
+            NoteError::CheckoutChanged { .. } => Some(CHECKOUT_CHANGED),
             _ => None,
         }
     }
@@ -128,18 +133,24 @@ impl fmt::Display for NoteError {
                 f,
                 "{NO_SOURCE}: note {id} came from a build with no source commit, so it can't run"
             ),
-            NoteError::CheckoutChanged(files) => write!(
-                f,
-                "{CHECKOUT_CHANGED}: {} changed, and the checks run it or the runner's git reads \
-                 it, so no note runs until it is restored. A file the checks run, such as \
-                 tools/dev-shell.ps1, must be HEAD's: `git checkout -- <file>`, or commit it. A \
-                 git file (.git/config, .git/info/attributes, .git/info/exclude, the runner \
-                 worktree's config.worktree) must be as it was at the last clean run, kept in \
-                 runner/checkout-git in the channel's notes folder: put it back, or, if you \
-                 changed it yourself, delete that folder and the next run takes the files as they \
-                 are. An uncommitted edit of your own refuses runs too: that is the safe side",
-                files.join(", ")
-            ),
+            NoteError::CheckoutChanged { files, diff } => {
+                write!(
+                    f,
+                    "{CHECKOUT_CHANGED}: {} changed, and the checks run it or the runner's git \
+                     reads it, so no note runs until it is restored. A file the checks run, such \
+                     as tools/dev-shell.ps1, must be HEAD's: `git checkout -- <file>`, or commit \
+                     it. A git file (.git/config, .git/info/attributes, .git/info/exclude, the \
+                     runner worktree's config.worktree) must be as it was at the last clean run: \
+                     put it back, or, if you changed it yourself, take it as it is with `lil dev \
+                     notes accept-checkout-git`. An uncommitted edit of your own refuses runs \
+                     too: that is the safe side",
+                    files.join(", ")
+                )?;
+                if !diff.is_empty() {
+                    write!(f, "\nThe change, credentials masked:\n{diff}")?;
+                }
+                Ok(())
+            }
             NoteError::Run(why) => f.write_str(why),
         }
     }

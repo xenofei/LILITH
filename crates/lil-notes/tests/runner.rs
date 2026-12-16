@@ -785,7 +785,10 @@ fn cli_lists_work_list_mark_land() {
         .get_subcommands()
         .map(|c| c.get_name().to_string())
         .collect();
-    assert_eq!(names, ["work", "list", "mark", "land"]);
+    assert_eq!(
+        names,
+        ["work", "list", "mark", "land", "accept-checkout-git"]
+    );
 
     // `land` prints the commands to run; it refuses main before anything else.
     let err = lil_notes::cli::land_commands(&fx_note_for_land(), Some("main"), &fx_land_paths())
@@ -2095,4 +2098,68 @@ fn land_refuses_while_the_checkout_git_files_changed() {
     assert_eq!(landing_line(&fx.store), None);
     std::fs::write(&config, &clean).unwrap();
     land_lines(&fx.store, &b, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap();
+}
+
+#[test] // spec: QA-095
+fn the_git_file_hold_shows_a_masked_diff_and_only_accept_releases_it() {
+    use lil_notes::cli::{accept_checkout_git, land_done};
+    let fx = Fixture::new();
+    let b = fx.note("Make the label bold.");
+    let c = fx.note("Make the icon larger.");
+    let d = fx.note("Make the frame thinner.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    // The owner's checkout gains a remote with a token in its URL, and a token key.
+    let config = fx.checkout.join(".git").join("config");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str(
+        "[remote \"x\"]\n\turl = https://user:tok123@host.invalid/r\n\ttoken = s3cr3tvalue\n",
+    );
+    std::fs::write(&config, text).unwrap();
+    let message = runner.run_next().unwrap_err().to_string();
+    assert!(message.starts_with("notes.checkout_changed"), "{message}");
+    assert!(
+        message.contains("+\turl = https://<masked>@host.invalid/r\n"),
+        "{message}"
+    );
+    assert!(message.contains("+\ttoken = <masked>"), "{message}");
+    assert!(
+        !message.contains("tok123") && !message.contains("s3cr3tvalue"),
+        "{message}"
+    );
+    // The message names the command, not a delete.
+    assert!(
+        message.contains("lil dev notes accept-checkout-git"),
+        "{message}"
+    );
+    assert!(!message.contains("delete"), "{message}");
+    assert_eq!(fx.state(&c).state, State::Queued);
+
+    // Refused while a land is in progress, or a note runs.
+    lil_notes::runner::begin_landing(&fx.store, &b, "2026-12-14T00:00:00Z").unwrap();
+    let err = accept_checkout_git(&fx.store, &fx.checkout, &fx.worktree).unwrap_err();
+    assert!(err.contains("landed"), "{err}");
+    land_done(&fx.store, &b).unwrap();
+    fx.store
+        .set_state(&d, State::Running, "worker", None)
+        .unwrap();
+    let err = accept_checkout_git(&fx.store, &fx.checkout, &fx.worktree).unwrap_err();
+    assert!(err.contains("running") && err.contains(d.as_str()), "{err}");
+    fx.store
+        .set_state(&d, State::Interrupted, "worker", None)
+        .unwrap();
+    assert!(runner.run_next().is_err(), "refusals release nothing");
+
+    // Accepting shows the same masked diff, then the runs go on.
+    let shown = accept_checkout_git(&fx.store, &fx.checkout, &fx.worktree).unwrap();
+    assert!(
+        shown.contains("+\turl = https://<masked>@host.invalid/r\n"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("tok123") && !shown.contains("s3cr3tvalue"),
+        "{shown}"
+    );
+    run_one(&mut runner, &c);
+    assert_eq!(fx.state(&c).state, State::Proposed);
 }
