@@ -2,6 +2,8 @@
   "about": "ARCH-121 test vectors: lil-notes' scrub (what a note captures) and lil-core's redact (the diagnostics bundle) must both turn each case's first text into its second. Made-up values only.",
   "profile_dir": "C:\\Users\\Fake",
   "machine_names": ["PC-SAMPLE", "pc-sample.home.invalid"],
+  "labels": ["Work account"],
+  "names": ["D:\\claude\\work-cfg"],
   "cases": [
     ["Make the label bold", "Make the label bold"],
     ["C:\\Users\\Fake\\Pictures\\cat.png", "%USERPROFILE%\\Pictures\\cat.png"],
@@ -24,6 +26,10 @@
     ["password: \"hunter22\"", "password: \"<redacted>\""],
     ["{\"secret\": \"x1\"}", "{\"secret\": \"<redacted>\"}"],
     ["S-1-5-21-1-2-3-1001 owns it", "<sid> owns it"],
-    ["skeleton key", "skeleton key"]
+    ["skeleton key", "skeleton key"],
+    ["Claude Code profile Work account is at its limit", "Claude Code profile <redacted> is at its limit"],
+    ["config in D:\\claude\\work-cfg\\settings.json", "config in <redacted>\\settings.json"],
+    ["{\"dir\":\"D:\\\\claude\\\\work-cfg\"}", "{\"dir\":\"<redacted>\"}"],
+    ["see d:/Claude/WORK-cfg/projects", "see <redacted>/projects"]
   ]
 }

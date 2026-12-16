@@ -6,7 +6,10 @@
 //!   `sourceCommit`, `sourceDirty` and `planBranch`, and `diagnostics.recent`), `eventLog` (the
 //!   shell's `EventLogModel`), `shim` (`LilShim`, which takes the pictures), `dir` (the note
 //!   store's folder; empty: this channel's `Env::dev_notes_dir()`), `logDir` (the app log's
-//!   folder; empty: this channel's logs folder), `polling` (P4e-R8, below) and, read-only,
+//!   folder; empty: this channel's logs folder), `profileLabels` and `profileFolders` (the
+//!   Claude Code profile labels and `config_dir` folders the app knows, which every captured
+//!   string is scrubbed of, ARCH-121; empty while the app reads none), `polling` (P4e-R8,
+//!   below) and, read-only,
 //!   `error` (the last call's failure in words; empty after one that worked).
 //! - **`capture(picksJson, contextJson, kind)`**: `describeItem`'s maps (or the picker's
 //!   `picks`) and `ShellWindow.noteContext()`, as JSON, and the kind (`change`, `broken` or
@@ -33,7 +36,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cxx_qt::CxxQtType;
 use cxx_qt_lib::{QByteArray, QModelIndex, QString, QVariant};
-use lil_notes::{BuildStamp, Kind, Note, NoteId, Scrubber, Size, State, Store, Summary};
+use lil_notes::{BuildStamp, Kind, Note, NoteId, Scrubber, Size, State, Store, Summary, Terms};
 use serde_json::{Value, json};
 
 use super::core_object::qobject::json_variant;
@@ -54,6 +57,8 @@ pub mod qobject {
 
         include!("cxx-qt-lib/qstring.h");
         type QString = cxx_qt_lib::QString;
+        include!("cxx-qt-lib/qstringlist.h");
+        type QStringList = cxx_qt_lib::QStringList;
         include!("cxx-qt-lib/qvariant.h");
         type QVariant = cxx_qt_lib::QVariant;
         include!("cxx-qt-lib/qmodelindex.h");
@@ -72,6 +77,8 @@ pub mod qobject {
         #[qproperty(QVariant, shim)]
         #[qproperty(QString, dir)]
         #[qproperty(QString, log_dir)]
+        #[qproperty(QStringList, profile_labels)]
+        #[qproperty(QStringList, profile_folders)]
         #[qproperty(bool, polling)]
         #[qproperty(QString, error, READ, NOTIFY)]
         type NotesBridge = super::NotesBridgeRust;
@@ -183,6 +190,8 @@ pub struct NotesBridgeRust {
     shim: QVariant,
     dir: QString,
     log_dir: QString,
+    profile_labels: cxx_qt_lib::QStringList,
+    profile_folders: cxx_qt_lib::QStringList,
     polling: bool,
     error: QString,
     rows: Vec<Summary>,
@@ -193,7 +202,6 @@ pub struct NotesBridgeRust {
     drafts: HashMap<String, Note>,
     /// `diagnostics.recent` asked for, by request id: the draft it is for.
     diagnostics: HashMap<String, String>,
-    scrub: Option<Scrubber>,
     link: cxx::UniquePtr<qobject::CoreLink>,
 }
 
@@ -205,6 +213,8 @@ impl Default for NotesBridgeRust {
             shim: QVariant::default(),
             dir: QString::default(),
             log_dir: QString::default(),
+            profile_labels: cxx_qt_lib::QStringList::default(),
+            profile_folders: cxx_qt_lib::QStringList::default(),
             polling: false,
             error: QString::default(),
             rows: Vec::new(),
@@ -212,7 +222,6 @@ impl Default for NotesBridgeRust {
             poll_generation: 0,
             drafts: HashMap::new(),
             diagnostics: HashMap::new(),
-            scrub: None,
             link: new_core_link(),
         }
     }
@@ -299,20 +308,28 @@ impl qobject::NotesBridge {
         env().map(|env| Store::open(env.dev_notes_dir()))
     }
 
-    fn scrubber(mut self: Pin<&mut Self>) -> Scrubber {
-        if let Some(scrub) = &self.scrub {
-            return scrub.clone();
-        }
-        let scrub = match env() {
-            Some(env) => Scrubber::for_env(&env),
+    /// ARCH-121's substitution on this PC, with the Claude Code profile labels and folders the
+    /// app gave (`profileLabels`, `profileFolders`).
+    fn scrubber(&self) -> Scrubber {
+        let list = |l: &cxx_qt_lib::QStringList| -> Vec<String> {
+            let list: cxx_qt_lib::QList<QString> = l.into();
+            list.iter().map(|s| s.to_string()).collect()
+        };
+        let (labels, folders) = (list(&self.profile_labels), list(&self.profile_folders));
+        match env() {
+            Some(env) => Scrubber::for_env(&env, &labels, &folders),
             None => {
                 let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-                let names: Vec<String> = var("COMPUTERNAME").into_iter().collect();
-                Scrubber::new(var("USERPROFILE").as_deref(), None, &names)
+                let terms = Terms {
+                    labels,
+                    profile_dir: var("USERPROFILE"),
+                    machine: var("COMPUTERNAME"),
+                    machine_names: Vec::new(),
+                    names: folders,
+                };
+                Scrubber::new(&terms, None)
             }
-        };
-        self.as_mut().rust_mut().scrub = Some(scrub.clone());
-        scrub
+        }
     }
 
     fn set_failure(mut self: Pin<&mut Self>, why: Option<String>) -> bool {
@@ -379,7 +396,7 @@ impl qobject::NotesBridge {
         let rows = qobject::notes_model_rows(&self.event_log, i32::try_from(keep).unwrap_or(0));
         let events: Vec<Value> = serde_json::from_str(&rows.to_string()).unwrap_or_default();
         let log = (kind == Kind::Broken).then(|| self.log_lines()).flatten();
-        let scrub = self.as_mut().scrubber();
+        let scrub = self.scrubber();
         let input = notes_capture::Input {
             picks: &picks,
             context: &context,
@@ -444,7 +461,7 @@ impl qobject::NotesBridge {
             return self.set_failure(Some(format!("There is no note {id}.")));
         };
         if kind == Kind::Broken && note.recent.log.is_none() {
-            let scrub = self.as_mut().scrubber();
+            let scrub = self.scrubber();
             note.recent.log = Some(
                 self.log_lines()
                     .unwrap_or_default()
@@ -593,7 +610,7 @@ impl qobject::NotesBridge {
             return;
         };
         let answer: Value = serde_json::from_str(&result_json.to_string()).unwrap_or_default();
-        let scrub = self.as_mut().scrubber();
+        let scrub = self.scrubber();
         if let Err(e) = notes_capture::add_diagnostics(&store, &mut note, &answer, &scrub) {
             tracing::warn!(error = %e, "a note's diagnostics couldn't be added");
         }

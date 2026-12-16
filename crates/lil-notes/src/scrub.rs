@@ -5,6 +5,8 @@
 //!
 //! It follows the diagnostics bundle's rules (`lil-core`'s `redact`), which `lil_qt` can't call
 //! (it doesn't depend on `lil-core`), over plain text, in the bundle's order:
+//! 0. **Names**: each Claude Code profile label and profile folder (`config_dir`) the caller
+//!    gives ([`Terms`]), as written or JSON-escaped: `<redacted>`;
 //! 1. **The user-profile folder**, long and 8.3 short form, in any letter case, any run of `\`
 //!    or `/` as a separator, with or without a `\\?\` prefix: `%USERPROFILE%`;
 //! 2. **SIDs** (`S-1-<n>-<n>…`, starting a word): `<sid>`;
@@ -71,9 +73,28 @@ const TOKENS: &[Token] = &[
     ("AKIA", upper_digit, 16),
 ];
 
+/// What a note is scrubbed of beyond the fixed rules, given as `lil-core`'s `Redactor` takes it
+/// (ARCH-121): the Claude Code profile labels and folders, the user-profile folder and the
+/// computer's names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Terms {
+    /// The Claude Code profile labels (`{id, label, config_dir}`, AI-088).
+    pub labels: Vec<String>,
+    /// The user-profile folder.
+    pub profile_dir: Option<String>,
+    /// The computer name (`COMPUTERNAME`).
+    pub machine: Option<String>,
+    /// Other names of the computer (its DNS host name).
+    pub machine_names: Vec<String>,
+    /// Other names scrubbed as the labels are (each profile's `config_dir`).
+    pub names: Vec<String>,
+}
+
 /// The substitution for one PC: its profile folder's forms, account name and computer names.
 #[derive(Debug, Clone, Default)]
 pub struct Scrubber {
+    /// The labels and other names, as written and JSON-escaped, longest first.
+    words: Vec<String>,
     /// The profile folder's forms (drive letter, folder names), longest first.
     profiles: Vec<(Option<u8>, Vec<String>)>,
     user: Option<String>,
@@ -82,11 +103,10 @@ pub struct Scrubber {
 }
 
 impl Scrubber {
-    /// The substitution for `profile_dir` (with `short`, its 8.3 form, when it has one) and the
-    /// computer's `machine_names` (NetBIOS and DNS).
-    pub fn new(profile_dir: Option<&str>, short: Option<&str>, machine_names: &[String]) -> Self {
+    /// The substitution for `terms`, with `short`, the profile folder's 8.3 form, when it has one.
+    pub fn new(terms: &Terms, short: Option<&str>) -> Self {
         let mut profiles = Vec::new();
-        for path in [profile_dir, short].into_iter().flatten() {
+        for path in [terms.profile_dir.as_deref(), short].into_iter().flatten() {
             if let Some(form) = parse_profile(path.trim_start_matches(r"\\?\"))
                 && !profiles.contains(&form)
             {
@@ -100,7 +120,12 @@ impl Scrubber {
             .cloned();
         profiles.sort_by_key(|(_, parts)| std::cmp::Reverse(form_len(parts)));
         let mut machines: Vec<String> = Vec::new();
-        for name in machine_names.iter().filter(|m| !m.is_empty()) {
+        for name in terms
+            .machine
+            .iter()
+            .chain(&terms.machine_names)
+            .filter(|m| !m.is_empty())
+        {
             for form in [name.to_lowercase(), lil_platform::machine_id_from(name)] {
                 if !machines.contains(&form) {
                     machines.push(form);
@@ -108,30 +133,57 @@ impl Scrubber {
             }
         }
         machines.sort_by_key(|m| std::cmp::Reverse(m.len()));
+        let mut words: Vec<String> = Vec::new();
+        let names = terms.names.iter().map(|n| path_literal(n));
+        for name in terms.labels.iter().cloned().chain(names) {
+            if name.trim().is_empty() {
+                continue;
+            }
+            let escaped = serde_json::to_string(&name).unwrap_or_default();
+            let escaped = escaped
+                .strip_prefix('"')
+                .and_then(|e| e.strip_suffix('"'))
+                .unwrap_or_default()
+                .to_string();
+            for form in [name.clone(), escaped] {
+                if !form.is_empty() && !words.iter().any(|w| same_text(w, &form)) {
+                    words.push(form);
+                }
+            }
+        }
+        words.sort_by_key(|w| std::cmp::Reverse(w.len()));
         Scrubber {
+            words,
             profiles,
             user,
             machines,
         }
     }
 
-    /// The substitution for this process's PC: `env`'s profile folder and computer names.
-    pub fn for_env(env: &lil_platform::Env) -> Self {
+    /// The substitution for this process's PC: `env`'s profile folder and computer names, and
+    /// the Claude Code profile `labels` and folders (`names`) the caller knows.
+    pub fn for_env(env: &lil_platform::Env, labels: &[String], names: &[String]) -> Self {
         let profile = env.user_profile();
         let short = lil_platform::fs::short_name(&profile)
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
-        let names: Vec<String> = env
-            .computer_name()
-            .into_iter()
-            .chain(env.dns_host_name())
-            .collect();
-        Scrubber::new(Some(&profile.to_string_lossy()), short.as_deref(), &names)
+        let terms = Terms {
+            labels: labels.to_vec(),
+            profile_dir: Some(profile.to_string_lossy().into_owned()),
+            machine: env.computer_name(),
+            machine_names: env.dns_host_name().into_iter().collect(),
+            names: names.to_vec(),
+        };
+        Scrubber::new(&terms, short.as_deref())
     }
 
     /// `s` with the substitution made (module docs).
     pub fn text(&self, s: &str) -> String {
-        let s = self.profile(s);
+        let mut s = s.to_string();
+        for word in &self.words {
+            s = replace_literal(&s, word, REDACTED);
+        }
+        let s = self.profile(&s);
         let s = sids(&s);
         let s = tokens(&s);
         let mut s = emails(&s);
@@ -318,6 +370,24 @@ fn replace_literal(s: &str, literal: &str, with: &str) -> String {
         i += c.len_utf8();
     }
     out
+}
+
+/// The path literal `name` as it is matched: without a `\\?\` prefix (`\\?\UNC\` becoming the
+/// `\\` it stands for) and without separators at its end.
+fn path_literal(name: &str) -> String {
+    const UNC: &str = r"\\?\UNC\";
+    let name = match name.get(..UNC.len()) {
+        Some(head) if head.eq_ignore_ascii_case(UNC) => format!(r"\\{}", &name[UNC.len()..]),
+        _ => name.strip_prefix(r"\\?\").unwrap_or(name).to_string(),
+    };
+    name.trim_end_matches(['\\', '/']).to_string()
+}
+
+/// Whether `a` and `b` are the same text in any letter case.
+fn same_text(a: &str, b: &str) -> bool {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
 }
 
 /// Every SID (`S-1-<n>-<n>…`, any case, starting a word) replaced by `<sid>`.
@@ -570,13 +640,23 @@ mod tests {
 
     fn vectors() -> (Scrubber, Vec<(String, String)>) {
         let v: Value = serde_json::from_str(VECTORS).unwrap();
-        let names: Vec<String> = v["machine_names"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|n| n.as_str().unwrap().to_string())
-            .collect();
-        let scrub = Scrubber::new(v["profile_dir"].as_str(), None, &names);
+        let list = |key: &str| -> Vec<String> {
+            v[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n.as_str().unwrap().to_string())
+                .collect()
+        };
+        let names = list("machine_names");
+        let terms = Terms {
+            labels: list("labels"),
+            profile_dir: v["profile_dir"].as_str().map(str::to_string),
+            machine: names.first().cloned(),
+            machine_names: names[1..].to_vec(),
+            names: list("names"),
+        };
+        let scrub = Scrubber::new(&terms, None);
         let cases = v["cases"]
             .as_array()
             .unwrap()

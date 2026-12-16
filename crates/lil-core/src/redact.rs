@@ -3532,17 +3532,21 @@ mod shared_vectors {
     #[test] // spec: ARCH-121
     fn the_bundle_matches_the_note_scrub_vectors() {
         let v: serde_json::Value = serde_json::from_str(VECTORS).unwrap();
-        let names: Vec<String> = v["machine_names"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|n| n.as_str().unwrap().to_string())
-            .collect();
+        let list = |key: &str| -> Vec<String> {
+            v[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n.as_str().unwrap().to_string())
+                .collect()
+        };
+        let names = list("machine_names");
         let redactor = Redactor {
+            labels: list("labels"),
             profile_dir: v["profile_dir"].as_str().map(str::to_string),
             machine: names.first().cloned(),
             machine_names: names[1..].to_vec(),
-            ..Redactor::default()
+            names: list("names"),
         };
         let compiled = redactor.compile_with(|_| None);
         let cases = v["cases"].as_array().unwrap();

@@ -485,7 +485,14 @@ mod tests {
     const NOW: &str = "2026-12-14T10:00:00Z";
 
     fn scrubber() -> Scrubber {
-        Scrubber::new(Some(HOME), None, &[MACHINE_NAME.to_string()])
+        Scrubber::new(
+            &lil_notes::Terms {
+                profile_dir: Some(HOME.to_string()),
+                machine: Some(MACHINE_NAME.to_string()),
+                ..lil_notes::Terms::default()
+            },
+            None,
+        )
     }
 
     fn store() -> (tempfile::TempDir, Store) {

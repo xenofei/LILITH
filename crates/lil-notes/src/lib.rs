@@ -17,7 +17,7 @@ pub use note::{
     SourceLoc, State, WindowShot, move_allowed,
 };
 pub use paths::repo_path;
-pub use scrub::Scrubber;
+pub use scrub::{Scrubber, Terms};
 pub use store::{StateRecord, Store, Summary};
 
 /// The crate's result type.
