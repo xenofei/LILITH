@@ -4314,3 +4314,14 @@ fn checks_asked_for_before_a_reply_never_run_the_new_change() {
     );
     assert_eq!(fx.store.commit(&id).as_deref(), Some(new.as_str()));
 }
+
+#[test] // spec: QA-094
+fn the_proposed_commit_has_one_fixed_message() {
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    let commit = proposed(&fx, &mut runner, &id);
+    let message = git(&fx.checkout, &["log", "-1", "--format=%B", &commit]);
+    assert_eq!(message.trim(), "Point and note change");
+    assert!(!message.contains(id.as_str()));
+}

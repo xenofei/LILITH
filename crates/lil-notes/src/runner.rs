@@ -1122,10 +1122,9 @@ impl Runner {
             return Ok((State::Failed, Some(failed)));
         }
         // The copied pictures go after the commit, so the worktree holds the commit and nothing
-        // else.
-        let message = format!("Point and note {id}");
+        // else. One fixed message (QA-094): nothing of the note's own goes into the commit.
         self.wt_with(
-            &["commit", "-q", "-m", &message],
+            &["commit", "-q", "-m", "Point and note change"],
             &[("TZ".into(), "UTC".into())],
         )?;
         // land takes only this commit.
