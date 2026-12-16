@@ -132,18 +132,21 @@ impl Store {
     }
 
     /// Sends a draft: stamps `sent_utc`, makes `note.json` read-only and moves the note to
-    /// `queued`, as `lil` for a note `lil note` made and as `app` otherwise.
+    /// `queued`, as `lil` for a note `lil note` made and as `app` otherwise. It is the only way
+    /// out of `draft`. A send that stopped after `note.json` was made read-only is finished.
     pub fn send(&self, id: &NoteId) -> Result<()> {
         let _held = self.lock(id)?;
-        let (mut note, _) = self.get(id)?;
-        if self.is_locked(id)? {
+        let (mut note, record) = self.get(id)?;
+        if record.state != State::Draft {
             return Err(NoteError::Locked(id.clone()));
         }
         let note_path = self.note_dir(id).join(NOTE_JSON);
-        note.sent_utc = Some(now_utc());
-        write_json(&note_path, &note)?;
-        lil_platform::fs::set_readonly(&note_path, true)
-            .map_err(|e| NoteError::Io(note_path.clone(), e))?;
+        if !read_only(&note_path)? {
+            note.sent_utc = Some(now_utc());
+            write_json(&note_path, &note)?;
+            lil_platform::fs::set_readonly(&note_path, true)
+                .map_err(|e| NoteError::Io(note_path.clone(), e))?;
+        }
         self.move_to(id, State::Queued, mover_for(&note), None)
     }
 
@@ -179,12 +182,16 @@ impl Store {
     /// Moves the note to `to` along the table of its size now (Appendix K, "States"), recording
     /// `by` and `detail`; a move into `escalated` makes the note big for good. Any other move is
     /// refused, naming both states, and `state.json` is left as it was. `link` and `masked` are
-    /// kept.
+    /// kept. A draft is refused with [`NoteError::NotSent`]: only [`Store::send`] moves it out of
+    /// `draft`.
     pub fn set_state(&self, id: &NoteId, to: State, by: &str, detail: Option<&str>) -> Result<()> {
         if !MOVERS.contains(&by) {
             return Err(NoteError::UnknownBy(by.to_string()));
         }
         let _held = self.lock(id)?;
+        if self.read_state(id)?.state == State::Draft {
+            return Err(NoteError::NotSent(id.clone()));
+        }
         self.move_to(id, to, by, detail)
     }
 
@@ -264,11 +271,7 @@ impl Store {
                 Err(e) => return Err(NoteError::Io(path, e)),
             }
             if start.elapsed() >= LOCK_WAIT {
-                let e = io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("note {id} is held by another program; gave up after 5 s"),
-                );
-                return Err(NoteError::Io(path, e));
+                return Err(NoteError::LockTimeout(id.clone()));
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -276,12 +279,8 @@ impl Store {
 
     /// Whether the note was sent: its `note.json` is read-only, or it has left `draft`.
     fn is_locked(&self, id: &NoteId) -> Result<bool> {
-        let path = self.note_dir(id).join(NOTE_JSON);
-        match std::fs::metadata(&path) {
-            Ok(meta) if meta.permissions().readonly() => return Ok(true),
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(NoteError::Io(path, e)),
+        if read_only(&self.note_dir(id).join(NOTE_JSON))? {
+            return Ok(true);
         }
         match self.read_state(id) {
             Ok(record) => Ok(record.state != State::Draft),
@@ -298,6 +297,15 @@ impl Store {
 
     fn write_state(&self, id: &NoteId, record: &StateRecord) -> Result<()> {
         write_json(&self.note_dir(id).join(STATE_JSON), record)
+    }
+}
+
+/// Whether the file at `path` is read-only; `false` when there is none.
+fn read_only(path: &Path) -> Result<bool> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(meta.permissions().readonly()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(NoteError::Io(path.to_path_buf(), e)),
     }
 }
 
@@ -457,6 +465,14 @@ mod tests {
         let (_tmp, store) = store();
         let mut note = sample(Kind::Change, Size::Small);
         store.save_draft(&note).unwrap();
+        // Only `send` moves a draft out of `draft` (M2): a plain move is refused, naming `send`,
+        // and the note stays an editable draft.
+        let err = store
+            .set_state(&note.id, State::Queued, "app", None)
+            .unwrap_err();
+        assert!(matches!(err, NoteError::NotSent(_)), "{err}");
+        assert!(err.to_string().contains("`send`"), "{err}");
+        assert_eq!(store.get(&note.id).unwrap().1.state, State::Draft);
         // A draft can still be edited, its size flipped with it.
         note.text = "Make the label bold, and larger.".into();
         note.size = Size::Big;
@@ -499,6 +515,30 @@ mod tests {
         assert_eq!(store.get(&by_lil.id).unwrap().1.by, "lil");
         store.send(&by_lil.id).unwrap();
         assert_eq!(store.get(&by_lil.id).unwrap().1.by, "lil");
+
+        // A send that stopped after making note.json read-only, before the move, is finished
+        // by the next send (L1).
+        let mut halted = sample(Kind::Change, Size::Small);
+        store.save_draft(&halted).unwrap();
+        let halted_json = store.dir().join(halted.id.as_str()).join("note.json");
+        halted.sent_utc = Some("2026-12-14T10:05:00Z".into());
+        std::fs::write(&halted_json, serde_json::to_vec_pretty(&halted).unwrap()).unwrap();
+        lil_platform::fs::set_readonly(&halted_json, true).unwrap();
+        let frozen = std::fs::read(&halted_json).unwrap();
+        assert_eq!(store.get(&halted.id).unwrap().1.state, State::Draft);
+        let unsent = Note {
+            sent_utc: None,
+            ..halted.clone()
+        };
+        assert!(matches!(
+            store.save_draft(&unsent),
+            Err(NoteError::Locked(_))
+        ));
+        store.send(&halted.id).unwrap();
+        let (sent, record) = store.get(&halted.id).unwrap();
+        assert_eq!(record.state, State::Queued);
+        assert_eq!(sent.sent_utc.as_deref(), Some("2026-12-14T10:05:00Z"));
+        assert_eq!(std::fs::read(&halted_json).unwrap(), frozen);
     }
 
     #[test] // spec: QA-092
@@ -622,7 +662,9 @@ mod tests {
                     };
                     store.write_state(&note.id, &start).unwrap();
                     let before = std::fs::read(&state_json).unwrap();
-                    let expected = ALLOWED.contains(&(size, from, to));
+                    // Out of `draft` only `send` moves a note (checked in
+                    // `a_sent_note_is_locked_and_a_save_is_refused_with_notes_locked`).
+                    let expected = ALLOWED.contains(&(size, from, to)) && from != Draft;
                     match store.set_state(&note.id, to, "orchestrator", Some("why")) {
                         Ok(()) => {
                             assert!(expected, "{size} {from} -> {to} was allowed");
@@ -640,18 +682,24 @@ mod tests {
                         Err(e) => {
                             assert!(!expected, "{size} {from} -> {to} was refused: {e}");
                             let msg = e.to_string();
-                            assert!(
-                                msg.contains(&format!("`{from}`"))
-                                    && msg.contains(&format!("`{to}`")),
-                                "{msg}"
-                            );
+                            if from == Draft {
+                                assert!(matches!(e, NoteError::NotSent(_)), "{msg}");
+                                assert!(msg.contains("`send`"), "{msg}");
+                            } else {
+                                assert!(
+                                    msg.contains(&format!("`{from}`"))
+                                        && msg.contains(&format!("`{to}`")),
+                                    "{msg}"
+                                );
+                            }
                             assert_eq!(std::fs::read(&state_json).unwrap(), before);
                         }
                     }
                 }
             }
         }
-        assert_eq!(allowed_moves, ALLOWED.len());
+        // Every allowed move but the two `draft → queued` rows, which are `send`'s.
+        assert_eq!(allowed_moves, ALLOWED.len() - 2);
         // `landed` and `rejected` are final, for both sizes.
         assert!(
             ALLOWED
@@ -776,5 +824,189 @@ mod tests {
             );
             assert_eq!(first.get(&note.id).unwrap().1.state, winners[0]);
         }
+    }
+
+    /// Runs `a` and `b` at once, each on its own thread, and returns both results.
+    fn race<RA: Send + 'static, RB: Send + 'static>(
+        a: impl FnOnce() -> RA + Send + 'static,
+        b: impl FnOnce() -> RB + Send + 'static,
+    ) -> (RA, RB) {
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let (sa, sb) = (Arc::clone(&start), start);
+        let ta = std::thread::spawn(move || {
+            sa.wait();
+            a()
+        });
+        let tb = std::thread::spawn(move || {
+            sb.wait();
+            b()
+        });
+        (ta.join().unwrap(), tb.join().unwrap())
+    }
+
+    #[test] // spec: QA-092
+    fn a_reply_and_a_move_never_both_win() {
+        let (tmp, first) = store();
+        let second = Store::open(tmp.path().join("dev-notes"));
+        let note = sample(Kind::Change, Small);
+        first.save_draft(&note).unwrap();
+        let proposed = StateRecord {
+            state: Proposed,
+            size: Small,
+            by: "worker".into(),
+            utc: "2026-12-14T00:00:00Z".into(),
+            link: None,
+            detail: None,
+            masked: false,
+        };
+        let replies = tmp
+            .path()
+            .join("dev-notes")
+            .join(note.id.as_str())
+            .join("replies.jsonl");
+        for round in 1..=50 {
+            first.write_state(&note.id, &proposed).unwrap();
+            // A reply sends a proposed note back to the queue; "Approve" moves it on.
+            let (replied, approved) = race(
+                {
+                    let (store, id) = (first.clone(), note.id.clone());
+                    move || store.reply(&id, "Again, bolder.")
+                },
+                {
+                    let (store, id) = (second.clone(), note.id.clone());
+                    move || store.set_state(&id, Approved, "app", None)
+                },
+            );
+            replied.unwrap();
+            let state = first.get(&note.id).unwrap().1.state;
+            match approved {
+                // The reply came second: appended only.
+                Ok(()) => assert_eq!(state, Approved),
+                // The reply came first: the note was queued, and approving it is refused.
+                Err(e) => {
+                    assert!(matches!(e, NoteError::Move { from: Queued, .. }), "{e}");
+                    assert_eq!(state, Queued);
+                }
+            }
+            let lines = std::fs::read_to_string(&replies).unwrap().lines().count();
+            assert_eq!(lines, round);
+        }
+    }
+
+    #[test] // spec: QA-092
+    fn a_send_and_a_save_never_both_win() {
+        let (tmp, first) = store();
+        let second = Store::open(tmp.path().join("dev-notes"));
+        for _ in 0..30 {
+            let note = sample(Kind::Change, Small);
+            first.save_draft(&note).unwrap();
+            let edited = Note {
+                text: "Edited while it was sent.".into(),
+                ..note.clone()
+            };
+            let (sent, saved) = race(
+                {
+                    let (store, id) = (first.clone(), note.id.clone());
+                    move || store.send(&id)
+                },
+                {
+                    let (store, edited) = (second.clone(), edited.clone());
+                    move || store.save_draft(&edited)
+                },
+            );
+            sent.unwrap();
+            let (got, record) = first.get(&note.id).unwrap();
+            assert_eq!(record.state, Queued);
+            assert!(got.sent_utc.is_some());
+            let note_json = first.dir().join(note.id.as_str()).join("note.json");
+            assert!(
+                std::fs::metadata(&note_json)
+                    .unwrap()
+                    .permissions()
+                    .readonly()
+            );
+            match saved {
+                // The save came first, and the send sent what it saved.
+                Ok(()) => assert_eq!(got.text, edited.text),
+                // The save came second, and was refused with notes.locked.
+                Err(e) => {
+                    assert!(matches!(e, NoteError::Locked(_)), "{e}");
+                    assert_eq!(got.text, note.text);
+                }
+            }
+        }
+    }
+
+    #[test] // spec: QA-092
+    fn a_held_lock_times_out_with_notes_lock_timeout() {
+        let (tmp, store) = store();
+        let note = sample(Kind::Change, Small);
+        store.save_draft(&note).unwrap();
+        let lock = store.dir().join(note.id.as_str()).join("note.lock");
+        // Another program holds the note's lock.
+        let held = lil_platform::fs::try_lock_exclusive(&lock)
+            .unwrap()
+            .unwrap();
+        let started = Instant::now();
+        let err = store.send(&note.id).unwrap_err();
+        assert!(started.elapsed() >= LOCK_WAIT, "{:?}", started.elapsed());
+        assert!(matches!(err, NoteError::LockTimeout(_)), "{err}");
+        assert_eq!(err.code(), Some("notes.lock_timeout"));
+        let msg = err.to_string();
+        assert!(msg.contains(note.id.as_str()), "{msg}");
+        // The message names the note, not a local folder.
+        let folder = tmp.path().to_string_lossy().into_owned();
+        assert!(!msg.contains(&folder), "{msg}");
+        assert_eq!(store.get(&note.id).unwrap().1.state, Draft);
+        drop(held);
+        store.send(&note.id).unwrap();
+        assert_eq!(store.get(&note.id).unwrap().1.state, Queued);
+    }
+
+    #[test] // spec: QA-092
+    fn state_json_has_appendix_k_names() {
+        let (_tmp, store) = store();
+        let note = sample(Kind::Change, Small);
+        store.save_draft(&note).unwrap();
+        store.send(&note.id).unwrap();
+        let path = store.dir().join(note.id.as_str()).join("state.json");
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            ["state", "size", "by", "utc", "link", "detail", "masked"]
+        );
+        assert_eq!(v["state"], "queued");
+        assert_eq!(v["size"], "small");
+        assert_eq!(v["by"], "app");
+        assert!(v["utc"].as_str().unwrap().ends_with('Z'));
+        assert_eq!(v["link"], serde_json::Value::Null);
+        assert_eq!(v["detail"], serde_json::Value::Null);
+        assert_eq!(v["masked"], false);
+        // The 16 state names, as Appendix K writes them.
+        let names = [
+            "draft",
+            "queued",
+            "running",
+            "waiting_quota",
+            "proposed",
+            "approved",
+            "landed",
+            "rejected",
+            "escalated",
+            "interrupted",
+            "failed",
+            "refused",
+            "taken",
+            "waiting_owner",
+            "building",
+            "in_review",
+        ];
+        for (state, name) in State::ALL.into_iter().zip(names) {
+            assert_eq!(serde_json::to_value(state).unwrap(), name);
+            assert_eq!(state.as_str(), name);
+            assert_eq!(serde_json::from_value::<State>(name.into()).unwrap(), state);
+        }
+        assert_eq!(serde_json::to_value(Big).unwrap(), "big");
     }
 }

@@ -13,27 +13,42 @@ const MODULES: [(&str, &str); 3] = [
 /// Where `url` is in the repo. `line` and `column` are `None` and `qml_type` empty: the caller
 /// fills them from what the QML engine recorded.
 ///
-/// - A URL whose path holds a module's URI as folders (`…/Lilith/UiKit/<rest>`, as Qt's
-///   resource prefix and build folders give it) maps to that module's repo folder and `<rest>`.
-/// - A `file:` URL, or a bare local path, inside the checkout maps on the module folder found in
-///   it (`…/apps/lil-ui-kit/<rest>`); any other keeps only its file name (P4e-R4a).
-/// - An unmapped `qrc:` URL is kept as given; any other unmapped URL (`https:` and the like)
-///   keeps only its file name (Appendix K).
+/// The URL is first cut at its first `?` or `#` and percent-decoded, and `\` is read as `/`.
+/// - A `qrc:` URL whose path holds a module's URI as folders (`qrc:/qt/qml/Lilith/UiKit/<rest>`)
+///   maps to that module's repo folder and `<rest>`.
+/// - A `file:` URL, or a bare local path, inside the checkout maps on the module folder in its
+///   path (`…/apps/lil-ui-kit/<rest>`) (P4e-R4a).
+/// - The rightmost match wins, and a `<rest>` with a `.` or `..` folder doesn't map.
+/// - An unmapped `qrc:` URL is kept as given (cut at `?` or `#`); any other unmapped URL keeps
+///   only its file name, so no local path is kept (Appendix K).
 ///
 /// Every URL that doesn't map is marked `unmapped`.
 pub fn repo_path(url: &str) -> SourceLoc {
-    let path = url.replace('\\', "/");
-    let local = is_local(&path);
-    let mapped = MODULES.iter().find_map(|(uri, folder)| {
-        let as_folders = format!("{}/", uri.replace('.', "/"));
-        after_segment(&path, &as_folders)
-            .or_else(|| local.then(|| after_segment(&path, folder)).flatten())
-            .map(|rest| format!("{folder}{rest}"))
-    });
-    let (file, unmapped) = match mapped {
-        Some(file) => (file, false),
-        None if is_qrc(&path) => (url.to_string(), true),
-        None => (path.rsplit('/').next().unwrap_or("").to_string(), true),
+    let cut = url.find(['?', '#']).map_or(url, |at| &url[..at]);
+    let path = percent_decoded(cut).replace('\\', "/");
+    let qrc = is_qrc(&path);
+    let local = !qrc && is_local(&path);
+    let best = MODULES
+        .iter()
+        .filter_map(|(uri, folder)| {
+            let found = if qrc {
+                last_segment(&path, &format!("{}/", uri.replace('.', "/")))
+            } else if local {
+                last_segment(&path, folder)
+            } else {
+                None
+            }?;
+            Some((found, folder))
+        })
+        .max_by_key(|((start, _), _)| *start);
+    let file_name = || path.rsplit('/').next().unwrap_or("").to_string();
+    let (file, unmapped) = match best {
+        Some(((_, rest), _)) if rest.split('/').any(|seg| seg == "." || seg == "..") => {
+            (file_name(), true)
+        }
+        Some(((_, rest), folder)) => (format!("{folder}{rest}"), false),
+        None if qrc => (cut.to_string(), true),
+        None => (file_name(), true),
     };
     SourceLoc {
         file,
@@ -59,11 +74,37 @@ fn is_qrc(path: &str) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("qrc:"))
 }
 
-/// What follows the first `segment` that starts at a folder boundary of `path`.
-fn after_segment<'a>(path: &'a str, segment: &str) -> Option<&'a str> {
-    path.match_indices(segment)
+/// `s` with every `%XX` decoded; bytes that aren't UTF-8 become U+FFFD.
+fn percent_decoded(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (
+            b[i],
+            b.get(i + 1).copied().and_then(hex),
+            b.get(i + 2).copied().and_then(hex),
+        ) {
+            (b'%', Some(hi), Some(lo)) => {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The start of the last `segment` that begins at a folder boundary of `path`, and what follows
+/// it.
+fn last_segment<'a>(path: &'a str, segment: &str) -> Option<(usize, &'a str)> {
+    path.rmatch_indices(segment)
         .find(|(i, _)| path[..*i].ends_with('/'))
-        .map(|(i, _)| &path[i + segment.len()..])
+        .map(|(i, _)| (i, &path[i + segment.len()..]))
 }
 
 #[cfg(test)]
@@ -75,6 +116,13 @@ mod tests {
         assert!(!loc.unmapped, "{url} was left unmapped");
         assert_eq!((loc.line, loc.column), (None, None));
         loc.file
+    }
+
+    /// `url` is unmapped and keeps only `file`: no folder, no user name.
+    fn file_name_only(url: &str, file: &str) {
+        let loc = repo_path(url);
+        assert!(loc.unmapped, "{url} was mapped to {}", loc.file);
+        assert_eq!(loc.file, file, "{url}");
     }
 
     #[test] // spec: QA-093
@@ -105,10 +153,19 @@ mod tests {
             mapped("file:///X:/work/LILITH/apps/lil-qt-shim/qml/Probe.qml"),
             "apps/lil-qt-shim/qml/Probe.qml"
         );
-        // A file: URL from a module's build output folder maps by its module URI.
+        // The module URI maps only in a qrc: URL; a file: URL maps only on a module folder.
+        file_name_only(
+            "file:///X:/work/LILITH/build/dev/bin/Lilith/UiKit/qml/controls/IconButton.qml",
+            "IconButton.qml",
+        );
+        // The rightmost module folder wins, across modules.
         assert_eq!(
-            mapped("file:///X:/work/LILITH/build/dev/qml/Lilith/UiKit/qml/controls/IconButton.qml"),
-            "apps/lil-ui-kit/qml/controls/IconButton.qml"
+            mapped("file:///C:/Users/<user>/apps/lil-ui-kit/LILITH/apps/lil-ui-kit/qml/A.qml"),
+            "apps/lil-ui-kit/qml/A.qml"
+        );
+        assert_eq!(
+            mapped("file:///X:/LILITH/apps/lil-ui-kit/X/apps/lil-web/A.qml"),
+            "apps/lil-web/A.qml"
         );
         // A name that only ends like a module or its folder is not that module.
         assert!(repo_path("qrc:/qt/qml/NotLilith/UiKit/A.qml").unmapped);
@@ -132,5 +189,54 @@ mod tests {
         let neither = repo_path("https://example.invalid/a/b/Remote.qml");
         assert!(neither.unmapped);
         assert_eq!(neither.file, "Remote.qml");
+        // A module folder in a URL that isn't local doesn't map.
+        file_name_only("https://example.invalid/apps/lil-ui-kit/x.qml", "x.qml");
+
+        // The review's inputs (M1, L4): `.` and `..` after a match, percent-encoded separators,
+        // queries and fragments, and a module URI outside a qrc: URL keep only the file name.
+        let cases = [
+            (
+                "file:///C:/Users/<user>/LILITH/apps/lil-ui-kit/../../../<user>/secret.qml",
+                "secret.qml",
+            ),
+            (
+                "file:///C:/Users/<user>/LILITH/apps/lil-ui-kit/qml/../../../../Users/<user>/s.qml",
+                "s.qml",
+            ),
+            (
+                "qrc:/qt/qml/Lilith/UiKit/../../../../C:/Users/<user>/A.qml",
+                "A.qml",
+            ),
+            ("qrc:/qt/qml/Lilith/UiKit/./A.qml", "A.qml"),
+            ("file:///C:/Users/<user>%5Cdocs%5Cy.qml", "y.qml"),
+            ("file:///C:%2FUsers%2F<user>%2Fy.qml", "y.qml"),
+            (
+                "file:///C:/Users/<user>/LILITH/apps/lil-web/%2E%2E/%2E%2E/z.qml",
+                "z.qml",
+            ),
+            (
+                "https://example.invalid/a/b/R.qml?user=<user>&token=abc",
+                "R.qml",
+            ),
+            ("https://example.invalid/a/R.qml#<user>", "R.qml"),
+            (
+                "https://example.invalid/Lilith/UiKit/R.qml?token=abc",
+                "R.qml",
+            ),
+            ("file:///C:/Lilith/UiKit/Users/<user>/A.qml", "A.qml"),
+        ];
+        for (url, file) in cases {
+            file_name_only(url, file);
+        }
+        // A query or fragment is cut from a mapped URL too.
+        assert_eq!(
+            mapped("qrc:/qt/qml/Lilith/Web/qml/WebPanel.qml?v=<user>#x"),
+            "apps/lil-web/qml/WebPanel.qml"
+        );
+        // A percent-encoded separator inside the checkout still maps.
+        assert_eq!(
+            mapped("file:///X:/LILITH/apps%2Flil-ui-kit%2Fqml%2FA.qml"),
+            "apps/lil-ui-kit/qml/A.qml"
+        );
     }
 }

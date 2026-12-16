@@ -13,6 +13,10 @@ use serde_json::{Map, Value};
 /// The error code of a save after sending (Appendix K, "The runner").
 pub const LOCKED: &str = "notes.locked";
 
+/// The error code of a save, send, reply or move that waited too long for the note's lock
+/// (Appendix K, "The runner").
+pub const LOCK_TIMEOUT: &str = "notes.lock_timeout";
+
 /// What the note model and its store refuse, or fail at.
 #[derive(Debug)]
 pub enum NoteError {
@@ -22,6 +26,10 @@ pub enum NoteError {
     BadId(String),
     /// No such note in the store.
     NotFound(NoteId),
+    /// A move out of `draft` other than [`crate::Store::send`]'s.
+    NotSent(NoteId),
+    /// Another process held the note's lock for the whole wait ([`LOCK_TIMEOUT`]).
+    LockTimeout(NoteId),
     /// A move outside the table of the note's size now (Appendix K, "States").
     Move { size: Size, from: State, to: State },
     /// A mover other than `app`, `lil`, `worker` or `orchestrator`.
@@ -35,10 +43,11 @@ pub enum NoteError {
 }
 
 impl NoteError {
-    /// The error code, for the errors that have one: only [`LOCKED`].
+    /// The error code, for the errors that have one: [`LOCKED`] and [`LOCK_TIMEOUT`].
     pub fn code(&self) -> Option<&'static str> {
         match self {
             NoteError::Locked(_) => Some(LOCKED),
+            NoteError::LockTimeout(_) => Some(LOCK_TIMEOUT),
             _ => None,
         }
     }
@@ -53,6 +62,14 @@ impl fmt::Display for NoteError {
             ),
             NoteError::BadId(s) => write!(f, "{s:?} is not a note id (dn_ and 12 hex characters)"),
             NoteError::NotFound(id) => write!(f, "there is no note {id}"),
+            NoteError::NotSent(id) => write!(
+                f,
+                "note {id} is a draft: only `send` moves it out of `draft`"
+            ),
+            NoteError::LockTimeout(id) => write!(
+                f,
+                "{LOCK_TIMEOUT}: note {id} is held by another program, and waiting for it ran out"
+            ),
             NoteError::Move { size, from, to } => {
                 write!(f, "a {size} note can't move from `{from}` to `{to}`")
             }
