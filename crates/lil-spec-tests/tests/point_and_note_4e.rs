@@ -2,7 +2,7 @@
 //! folder, `note.json` v1, and the `lil dev notes` commands that the app's worker and the
 //! orchestrator use (spec QA-092–QA-097; Appendix K "Note folder", "`note.json` v1", "States",
 //! "`lil note` and `lil dev notes`"). Driven through the real `lil` on a test channel and the
-//! files it writes (QA-018). Picking itself (QA-091) happens inside app windows, which no stable
+//! files it writes (QA-018). Pointing itself (QA-091) happens inside app windows, which no stable
 //! surface here reaches: the QML tests that cite it cover it.
 
 use std::path::{Path, PathBuf};
@@ -243,6 +243,14 @@ fn the_worker_can_exit_when_idle() {
     assert!(
         text.contains("--exit-when-idle"),
         "`lil dev notes work` takes --exit-when-idle (P4e-R9): {text}"
+    );
+
+    // With nothing queued, the worker exits once idle and makes no note (Appendix K).
+    let out = env.lil(&["dev", "notes", "work", "--exit-when-idle", "1"]);
+    assert_eq!(out.code, 0, "an idle worker exits with 0: {out:?}");
+    assert!(
+        note_folders(&env).is_empty(),
+        "an idle worker made a note folder"
     );
 }
 

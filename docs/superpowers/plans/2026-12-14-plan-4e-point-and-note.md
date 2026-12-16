@@ -36,7 +36,7 @@
 - **OD-2** (2026-12-13) Split by size: small notes start straight away on their own branch and are approved by before/after in the app. Big notes go to the orchestrator for planning, build and review.
 - **OD-3** (2026-12-13) Screenshots are sent as they are. Workspace pictures, adult work included, are not blurred or masked.
 - **OD-4** (2026-12-13) This plan comes first after pull request 134.
-- **OD-5** (2026-12-13) The design (with the orchestrator's calls 1–13) is approved.
+- **OD-5** (2026-12-13) The design, with the orchestrator's calls on its open questions, is approved.
 
 ## Rulings (plan-writer, 2026-12-13)
 
@@ -56,8 +56,8 @@ Format: what, why, cost if wrong.
   - run time limit 30 minutes;
   - one run at a time.
 
-  Why: the design's numbers (calls 3, 9). Cost if wrong: one constant.
-- **P4e-R8** States are polled, not pushed. While the Notes panel or any note marker is visible, `NotesBridge` rereads the changed `state.json` files every 2 s, comparing modification times. Why: the worker is another process, and polling a dozen small files costs nothing. Cost if wrong: a file watcher later.
+  Why: a small note is a quick change to the QML surface that the owner can judge from a before/after alone; a larger change, or one outside `apps/`, needs planning and review, so it goes to the orchestrator. Cost if wrong: one constant.
+- **P4e-R8** States are polled, not pushed. While the Point and note panel or any note marker is visible, `NotesBridge` rereads the changed `state.json` files every 2 s, comparing modification times. Why: the worker is another process, and polling a dozen small files costs nothing. Cost if wrong: a file watcher later.
 - **P4e-R9** The app starts the worker as `lil.exe dev notes work --exit-when-idle 60` from its own folder (`deploy.cmake` already ships `lil.exe`), detached with no console. A named lock keeps one worker per channel. Why: a run survives the window that sent it (design §6). Cost if wrong: two workers wait on the lock, nothing more.
 - **P4e-R10** "Try this build" starts the runner's build on the app's own channel only after the running app has closed; the app says so and offers to close. Why: the single-instance guard (plan 4a) hands a second start to the running window. Cost if wrong: the owner closes the app by hand.
 - **P4e-R11** The orchestrator's queue is read with `lil dev notes list --size big` and updated with `lil dev notes mark`, and AGENTS.md says so. No hook is added. Why: hooks change Claude Code settings, which needs the owner's yes (design §6). Cost if wrong: a later one-line hook, if the owner wants one.
@@ -86,7 +86,7 @@ Format: what, why, cost if wrong.
   - Big notes: `draft → queued → taken → waiting_owner → building → in_review → landed`, plus `rejected`.
   - A reply puts a small note from `proposed` back to `queued`.
 - **Labels:** the label path joins with ` › ` (U+203A between spaces). Each step is a part's `noteName`, else its `objectName`, else its QML type without the version.
-- **UI words:** "note marker", never "pin". The words "Point and note", "Send", "Save for later", "Approve", "Reject", "Reply", "Make it big", "Try this build". Error messages follow the kit's existing style.
+- **UI words:** "note marker", never "pin". "Pointed part" for what a note points at, never "pick" in UI text (the contract names keep `picks`, `label_path` and `picked`). "The Point and note button" in the top bar, never "flag". The panel's title is "Point and note" (id `notes`), never "Notes", which the Inspector's tab and Review's notes use for region notes. The words "Point and note", "Send", "Save for later", "Approve", "Reject", "Reply", "Make it big", "Try this build". Error messages follow the kit's existing style.
 
 ## Global Constraints
 
@@ -278,16 +278,16 @@ Appendix K holds the "Names that are contracts" above, the `note.json` v1 field 
 
 - [ ] Steps as in Task 3. Commit `feat: the shim's picker works in every app window (plan 4e)`.
 
-### Task 7: Shortcut and top-bar flag
+### Task 7: Shortcut and the Point and note button
 
-**Files:** Modify `crates/lil-qt/src/shortcuts.rs` (`PLAN_4E` with `notes.pick` = `Ctrl+Shift+N`, global), `apps/lil-ui-kit/qml/shell/TopBar.qml` (a flag `IconButton`, "Point and note"), `ShellWindow.qml` (the shortcut starts the picker), and Settings (a "Show Point and note" switch, default on).
+**Files:** Modify `crates/lil-qt/src/shortcuts.rs` (`PLAN_4E` with `notes.pick` = `Ctrl+Shift+N`, global), `apps/lil-ui-kit/qml/shell/TopBar.qml` (the Point and note button, an `IconButton`), `ShellWindow.qml` (the shortcut starts the picker), and Settings (a "Show Point and note" switch, default on).
 
 **Tests:**
 - `shortcuts::plan_4e_has_no_conflicts` (Rust).
-- `tst_top_bar.qml`: `flag_starts_the_picker`, and `hidden_when_the_setting_is_off`.
+- `tst_top_bar.qml`: `the_button_starts_the_picker`, and `hidden_when_the_setting_is_off`.
 - `// spec: QA-091`.
 
-- [ ] Steps as in Task 3. Commit `feat: Ctrl+Shift+N and the top-bar flag start Point and note (plan 4e)`.
+- [ ] Steps as in Task 3. Commit `feat: Ctrl+Shift+N and the Point and note button start pointing (plan 4e)`.
 
 ### Task 8: Capture — `NotesBridge`
 
@@ -317,19 +317,19 @@ Appendix K holds the "Names that are contracts" above, the `note.json` v1 field 
 
 - [ ] Steps as in Task 3. Commit `feat: a note captures picks, windows and context (plan 4e)`.
 
-### Task 9: Note box, Notes panel, note markers
+### Task 9: Note box, Point and note panel, note markers
 
 **Files:**
 - Create `apps/lil-ui-kit/qml/notes/{NoteBox.qml, NotesPanel.qml, NoteMarkers.qml, BeforeAfter.qml}`.
-- Modify `qml/shell/Panels.js`: append `{id: "notes", title: "Notes", ...}` at the end.
+- Modify `qml/shell/Panels.js`: append `{id: "notes", title: "Point and note", ...}` at the end.
 - Tests: `tst_note_box.qml`, `tst_notes_panel.qml`, `grab_notes.qml`.
 
 **Scope.**
-- The note box opens beside the first pick with the text, kind, size and reason, "Save for later" and "Send".
+- The note box opens beside the first pointed part with the text, kind, size and reason, "Save for later" and "Send".
 - After sending it is locked, and "Reply" stays available.
-- The Notes panel lists every note from every app, with a filter by app and by state. It shows live state, the before/after for `proposed`, Approve, Reject, Reply, "Make it big" and "Try this build" (P4e-R10). For a `running` note it shows live progress: the last lines of `run/log.jsonl` in words (the tool used, the file touched, the test run).
+- The Point and note panel lists every note from every app, with a filter by app and by state. It shows live state, the before/after for `proposed`, Approve, Reject, Reply, "Make it big" and "Try this build" (P4e-R10). For a `running` note it shows live progress: the last lines of `run/log.jsonl` in words (the tool used, the file touched, the test run).
 - For big notes it shows the orchestrator's state and link.
-- Note markers, at the pick's rect, show for notes made in the current panel layout, coloured by state. Hovering one shows the text and state.
+- Note markers, at the pointed part's rect, show for notes made in the current panel layout, coloured by state. Hovering one shows the text and state.
 - `refused` shows the plain reason and "Resend with pictures masked".
 - The size chip is hidden when `sourceStamped` is false: every note is big then (QA-097).
 
@@ -343,7 +343,7 @@ Appendix K holds the "Names that are contracts" above, the `note.json` v1 field 
 
 Run the grab with `ctest --preset grabs -R "^grab_notes$"`.
 
-- [ ] Steps as in Task 3. Commit `feat: the note box, the Notes panel and note markers (plan 4e)`.
+- [ ] Steps as in Task 3. Commit `feat: the note box, the Point and note panel and note markers (plan 4e)`.
 
 ### Part C — runner, CLI, landing
 
@@ -364,7 +364,7 @@ Run the grab with `ctest --preset grabs -R "^grab_notes$"`.
 2. Reset the worktree with `git checkout -B note/<id> <commit>`.
 3. Copy the note's PNGs into `test-results/notes/<id>/`. That path is in `.gitignore`; add it if missing.
 4. Write `note.md` as the prompt, with `<note-data>` wrapping.
-5. Start `claude` with `CLAUDE_ARGS_V1` and stdin as the prompt, under a 30-minute limit. Its JSON events stream into `run/log.jsonl` as they arrive, for the Notes panel's live progress. This needs a streaming spawn beside `lil_platform::process::run_hidden_with_input`, which only returns at the end.
+5. Start `claude` with `CLAUDE_ARGS_V1` and stdin as the prompt, under a 30-minute limit. Its JSON events stream into `run/log.jsonl` as they arrive, for the Point and note panel's live progress. This needs a streaming spawn beside `lil_platform::process::run_hidden_with_input`, which only returns at the end.
 6. Parse the report.
 7. Run `check_small` on `git diff --numstat`.
 8. Run `cargo fmt --check` if any Rust changed (which escalates anyway), plus the covering QML suites the report names, one `ctest` call each.
@@ -392,7 +392,7 @@ On start, any `running` note becomes `interrupted`. A `waiting_quota` note retri
 
 **Files:**
 - Create `crates/lil-notes/src/land.rs` and `crates/lil-cli/src/user/note.rs` (unprotected: a variant in `src/user/mod.rs`).
-- Modify `AGENTS.md` (the queue section, P4e-R11).
+- Modify `AGENTS.md` (the queue section, P4e-R11). It also says that notes and their queue are kept per channel: the orchestrator reads and marks the stable queue with the installed `lil.exe` and the dev queue with the dev build, and `work` and `land` run only on dev channels (Appendix K, "Channels").
 
 **Interfaces:**
 - `lil dev notes list [--size big|small] [--state S]` prints one JSON line per note.
@@ -402,7 +402,7 @@ On start, any `running` note becomes `interrupted`. A `waiting_quota` note retri
   2. Rerun the covering suites from the report.
   3. Fast-forward the local `<branch>` (`git fetch . note/<id>:<branch>`).
   4. Print the push command for the orchestrator.
-  5. Set the note to `approved`. The orchestrator marks it `landed` after pushing.
+  5. Leave the note `approved`: `land` takes only an `approved` small note. The orchestrator marks it `landed` after pushing.
 - `--onto` defaults to the note's `plan_branch`, else `notes`. A `notes` branch that doesn't exist is created from `origin/main`.
 - `lil note "<text>" [--kind change|broken|idea] [--attach <file>]...` makes a big note with no picture, with the core's last 50 events (200 for `broken`) and the attached files copied in.
 
@@ -447,7 +447,7 @@ The confirmation window is checked too.
 
 - Notes on pictures themselves (Review's region notes, APP-165).
 - Notes on other programs.
-- Moving the runner onto M1b director tasks (later, no visible change, design call 8).
+- Moving the runner onto M1b director tasks (later, with no visible change).
 - A Claude Code hook for the queue (P4e-R11).
 - Automatic after-pictures for panels with no grab test: those offer "Try this build" (P4e-R10).
 
