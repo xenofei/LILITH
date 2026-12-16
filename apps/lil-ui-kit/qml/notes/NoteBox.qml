@@ -200,12 +200,13 @@ Rectangle {
         }
     }
 
-    // Closes the box; a draft's text, kind and size are saved first.
+    // Closes the box; a draft's text, kind and size are saved first, and when that save fails the
+    // box stays open with its words, so nothing typed is lost.
     function close() {
         if (!visible)
             return
-        if (!sent && note && changed())
-            save()
+        if (!sent && note && changed() && !save())
+            return
         visible = false
         noteId = ""
         closed()

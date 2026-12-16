@@ -210,7 +210,8 @@ TestCase {
         verify(s.box.sizeChip.visible)
     }
 
-    // Esc and Close save a draft's text, kind and size.
+    // Esc and Close save a draft's text, kind and size; when that save fails the box stays open
+    // with its words, and nothing typed is lost.
     function test_closing_keeps_the_draft_or_stays_open() { // spec: QA-092
         const t = make()
         let id = openOn(t)
@@ -224,6 +225,19 @@ TestCase {
         keyClick(Qt.Key_Escape)
         verify(!t.box.visible)
         verify(saved(t, id).state.size !== size, "a new size alone is saved")
+
+        id = openOn(t)
+        t.box.textField.text = "Make it say Keep"
+        // Sent elsewhere meanwhile (here through the bridge): this box's save is refused.
+        t.box.save()
+        verify(t.notes.send(id), t.notes.error)
+        t.box.textField.text = "Make it say Keep, in bold"
+        keyClick(Qt.Key_Escape)
+        verify(t.box.visible, "the box stays open while its text isn't saved")
+        compare(t.box.textField.text, "Make it say Keep, in bold")
+        verify(t.box.message !== "", "and says why")
+        t.box.closeButton.clicked()
+        verify(t.box.visible, "Close too")
     }
 
     // A reply is sent as typed: its spaces and line breaks are kept.
