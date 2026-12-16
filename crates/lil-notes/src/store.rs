@@ -64,6 +64,13 @@ pub struct Summary {
     pub created_utc: String,
 }
 
+/// One line of `replies.jsonl`, as [`Store::replies`] reads it back.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ReplyLine {
+    pub utc: String,
+    pub text: String,
+}
+
 /// One line of `replies.jsonl`.
 #[derive(Serialize)]
 struct Reply<'a> {
@@ -88,8 +95,23 @@ impl Store {
         &self.dir
     }
 
-    fn note_dir(&self, id: &NoteId) -> PathBuf {
+    /// The note's folder: the runner writes `note.md` and `run/` there.
+    pub fn note_dir(&self, id: &NoteId) -> PathBuf {
         self.dir.join(id.as_str())
+    }
+
+    /// The note's replies, oldest first; none when it has no `replies.jsonl`. A line that isn't
+    /// a reply is passed over.
+    pub fn replies(&self, id: &NoteId) -> Result<Vec<ReplyLine>> {
+        let path = self.note_dir(id).join(REPLIES);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(text
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(NoteError::Io(path, e)),
+        }
     }
 
     /// Writes a draft's `note.json`, and its `state.json` (`draft`, at the note's size) the first

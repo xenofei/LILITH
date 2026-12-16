@@ -1,0 +1,269 @@
+//! The `claude` CLI as the runner uses it (QA-095; P4e-R12; spike 14, Q3): the pinned
+//! arguments, the report schema, the check of the installed version's help, and the reading of
+//! its `stream-json` events.
+
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::{NoteError, Result};
+
+/// The JSON Schema of the report the model ends a run with (`--json-schema`):
+/// - `outcome`: `changed`, `no_change`, `too_big` (it would exceed the small-run limits) or
+///   `refused`;
+/// - `summary`: what was done, or why not, in words;
+/// - `suites`: the QML suites (`tst_<name>`) that cover the change.
+pub const REPORT_SCHEMA_V1: &str = concat!(
+    r#"{"type":"object","properties":{"#,
+    r#""outcome":{"type":"string","enum":["changed","no_change","too_big","refused"]},"#,
+    r#""summary":{"type":"string"},"#,
+    r#""suites":{"type":"array","items":{"type":"string","pattern":"^tst_[a-z_]+$"}}},"#,
+    r#""required":["outcome","summary","suites"],"additionalProperties":false}"#
+);
+
+/// The exact arguments of every run, one argument each, as spike 14 confirmed them against
+/// `claude` 2.1.325's help; the prompt goes on standard input. Lists are one comma-separated
+/// argument, because these options take several values and could swallow the next one. None
+/// of them spends extra usage.
+pub const CLAUDE_ARGS_V1: [&str; 20] = [
+    "-p",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--json-schema",
+    REPORT_SCHEMA_V1,
+    "--permission-mode",
+    "dontAsk",
+    "--permission-prompts",
+    "none",
+    "--tools",
+    "Read,Edit,Write,Glob,Grep",
+    "--allowedTools",
+    "Read,Edit,Write,Glob,Grep",
+    "--disallowedTools",
+    "Bash,PowerShell,WebFetch,WebSearch,Agent,Edit(./.github/**),Edit(./.claude/**)",
+    "--setting-sources",
+    "project",
+    "--strict-mcp-config",
+    "--no-session-persistence",
+];
+
+/// The options of [`CLAUDE_ARGS_V1`] whose value is a choice the help lists.
+const CHOICE_OPTIONS: [&str; 4] = [
+    "--output-format",
+    "--permission-mode",
+    "--permission-prompts",
+    "--setting-sources",
+];
+
+/// Variables taken out of `claude`'s environment: git's repository variables
+/// (`lil_platform::process::GIT_REPO_VARS`), and an API key, which would bill the run to the API
+/// instead of the plan.
+pub fn removed_vars() -> Vec<&'static str> {
+    let mut vars = lil_platform::process::GIT_REPO_VARS.to_vec();
+    vars.push("ANTHROPIC_API_KEY");
+    vars
+}
+
+/// How long `claude --version` and `claude --help` may take.
+const CHECK_LIMIT: Duration = Duration::from_secs(60);
+
+/// What the installed `claude --help` must name: every option of [`CLAUDE_ARGS_V1`] and every
+/// choice value it passes.
+pub fn required_in_help() -> Vec<&'static str> {
+    let mut words = Vec::new();
+    for (i, arg) in CLAUDE_ARGS_V1.iter().enumerate() {
+        if arg.starts_with('-') {
+            words.push(*arg);
+            if CHOICE_OPTIONS.contains(arg) {
+                words.push(CLAUDE_ARGS_V1[i + 1]);
+            }
+        }
+    }
+    words
+}
+
+/// Checks that `claude` can run a note: `--version` names Claude Code, and `--help` names every
+/// option and choice of [`CLAUDE_ARGS_V1`]. Its version on success; otherwise
+/// [`NoteError::ClaudeUnsupported`] (`notes.claude_unsupported`), naming what is missing.
+pub fn check_supported(claude: &Path, env: &[(OsString, OsString)]) -> Result<String> {
+    let version = run(claude, "--version", env)?;
+    let version = version.trim();
+    if !version.contains("(Claude Code)") {
+        return Err(NoteError::ClaudeUnsupported(format!(
+            "`claude --version` printed {version:?}, not a Claude Code version"
+        )));
+    }
+    let help = run(claude, "--help", env)?;
+    let missing: Vec<&str> = required_in_help()
+        .into_iter()
+        .filter(|word| !has_word(&help, word))
+        .collect();
+    if !missing.is_empty() {
+        return Err(NoteError::ClaudeUnsupported(format!(
+            "claude {version} doesn't list {} in its help; the runner needs every option of \
+             CLAUDE_ARGS_V1",
+            missing.join(", ")
+        )));
+    }
+    Ok(version.to_string())
+}
+
+fn run(claude: &Path, arg: &str, env: &[(OsString, OsString)]) -> Result<String> {
+    let cwd = claude.parent().unwrap_or(Path::new("."));
+    let out = lil_platform::process::run_hidden_without(
+        claude,
+        &[OsStr::new(arg)],
+        cwd,
+        env,
+        &removed_vars(),
+        CHECK_LIMIT,
+    )
+    .map_err(|e| NoteError::ClaudeUnsupported(format!("`claude {arg}` didn't start: {e}")))?;
+    if out.code != Some(0) {
+        return Err(NoteError::ClaudeUnsupported(format!(
+            "`claude {arg}` failed ({}): {}",
+            out.code.map_or_else(
+                || "it ran too long".to_string(),
+                |c| format!("exit code {c}")
+            ),
+            out.stderr.trim()
+        )));
+    }
+    Ok(out.stdout)
+}
+
+/// Whether `word` is in `text` with no letter, digit or `-` either side of it.
+fn has_word(text: &str, word: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    text.match_indices(word).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(part)
+            && !text[at + word.len()..].chars().next().is_some_and(part)
+    })
+}
+
+/// The model's report, `structured_output` of the result (see [`REPORT_SCHEMA_V1`]).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ModelReport {
+    pub outcome: String,
+    pub summary: String,
+    pub suites: Vec<String>,
+}
+
+/// What a run's `stream-json` events said, read line by line.
+#[derive(Debug, Clone, Default)]
+pub struct RunEvents {
+    /// A `rate_limit_event` with `status` `rejected`: the plan limit.
+    pub limit_rejected: bool,
+    /// Its `resetsAt`, Unix seconds.
+    pub resets_at: Option<u64>,
+    /// The result's text.
+    pub result: Option<String>,
+    /// The result's `stop_reason` was `refusal`.
+    pub refusal: bool,
+    /// The result's `structured_output`.
+    pub report: Option<Value>,
+}
+
+impl RunEvents {
+    /// Reads one line of output; a line that isn't a JSON object is passed over.
+    pub fn take(&mut self, line: &str) {
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        match event["type"].as_str() {
+            Some("rate_limit_event") => {
+                let info = &event["rate_limit_info"];
+                if info["status"] == "rejected" {
+                    self.limit_rejected = true;
+                    self.resets_at = [&info["resetsAt"], &event["resetsAt"]]
+                        .into_iter()
+                        .find_map(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)));
+                }
+            }
+            Some("result") => {
+                self.result = event["result"].as_str().map(str::to_string);
+                self.refusal = event["stop_reason"] == "refusal";
+                self.report = event
+                    .get("structured_output")
+                    .filter(|v| v.is_object())
+                    .cloned();
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the run stopped at the plan limit: a rejected `rate_limit_event`, or a result
+    /// whose text starts "You've hit your".
+    pub fn plan_limit(&self) -> bool {
+        self.limit_rejected
+            || self.result.as_deref().is_some_and(|text| {
+                text.starts_with("You've hit your") || text.starts_with("You\u{2019}ve hit your")
+            })
+    }
+
+    /// The model's report, when it gave one of the right shape.
+    pub fn model_report(&self) -> Option<ModelReport> {
+        serde_json::from_value(self.report.clone()?).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test] // spec: QA-095
+    fn the_help_check_needs_every_option_and_choice() {
+        let words = required_in_help();
+        for word in [
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--json-schema",
+            "dontAsk",
+            "none",
+            "project",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+        ] {
+            assert!(words.contains(&word), "{word}");
+        }
+        // The schema and the tool lists are values, not words of the help.
+        assert!(!words.contains(&REPORT_SCHEMA_V1));
+        assert!(has_word("  -p, --print", "-p"));
+        assert!(!has_word("--no-p", "-p"));
+        assert!(!has_word("nonexistent", "none"));
+        assert!(has_word("(choices: \"host\", \"none\")", "none"));
+        assert!(!has_word("--toolsets", "--tools"));
+        // The schema is JSON.
+        let schema: Value = serde_json::from_str(REPORT_SCHEMA_V1).unwrap();
+        assert_eq!(schema["required"][2], "suites");
+    }
+
+    #[test] // spec: QA-095
+    fn the_plan_limit_is_the_event_or_the_text() {
+        let mut events = RunEvents::default();
+        events
+            .take(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}"#);
+        events.take(r#"{"type":"system","subtype":"api_retry","error":"rate_limit"}"#);
+        assert!(!events.plan_limit());
+        events.take(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1800003600}}"#,
+        );
+        assert!(events.plan_limit());
+        assert_eq!(events.resets_at, Some(1_800_003_600));
+
+        let mut text = RunEvents::default();
+        text.take(r#"{"type":"result","is_error":true,"result":"You've hit your weekly limit · resets Mon 12:00am"}"#);
+        assert!(text.plan_limit());
+        assert_eq!(text.resets_at, None);
+        text.take("not json");
+        let mut done = RunEvents::default();
+        done.take(r#"{"type":"result","result":"Done.","structured_output":{"outcome":"changed","summary":"s","suites":["tst_a"]}}"#);
+        assert!(!done.plan_limit());
+        assert_eq!(done.model_report().unwrap().suites, ["tst_a"]);
+    }
+}

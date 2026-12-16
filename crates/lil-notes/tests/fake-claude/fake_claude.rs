@@ -1,0 +1,204 @@
+//! `fake-claude`: the runner's test double for Claude Code's CLI (QA-095). It never talks to a
+//! network and never reads a profile or a sign-in.
+//!
+//! It does nothing and exits 2 unless `FAKE_CLAUDE_DIR` names a folder, so a copy left in a
+//! build folder can't stand in for Claude Code.
+//!
+//! - `--version` prints `2.1.325 (Claude Code)`; mode `badversion` exits 1 instead.
+//! - `--help` prints a help that names every flag and choice of `CLAUDE_ARGS_V1`; mode `oldhelp`
+//!   leaves out `--strict-mcp-config`.
+//! - Any other call is a run: it counts the run in `<dir>\runs`, saves its arguments to
+//!   `<dir>\args-<n>.json` and its standard input to `<dir>\prompt-<n>.md`, then acts as the
+//!   `n`th entry of `FAKE_CLAUDE_MODE` (a comma-separated list; the last entry repeats) says,
+//!   in the current folder, printing `stream-json` events:
+//!   - `small`: one line added to `apps/lil-ui-kit/qml/A.qml` and one to its test, suite `tst_a`;
+//!   - `outside`: one line added to `crates/foo/src/lib.rs`;
+//!   - `many`: one line added to each of four QML files;
+//!   - `protected`: `.claude/settings.json` changed;
+//!   - `refuse`: no change, and a report that refuses;
+//!   - `limit`: a `rate_limit_event` `rejected` with `resetsAt` from `FAKE_CLAUDE_RESETS_AT`, and
+//!     the plan-limit text as the result; exit 1;
+//!   - `limit_text`: only the plan-limit text, no event; exit 1;
+//!   - `hang`: one event, then a minute's sleep;
+//!   - `badsuite`: like `small`, naming a suite that isn't a QML suite's name.
+//!
+//! Run as `git.exe` (a copy with that name), it is a recording git shim instead: it appends its
+//! arguments, as one JSON array per line, to `FAKE_GIT_LOG`, then runs `FAKE_GIT_REAL` with them.
+
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let me = std::env::current_exe().unwrap_or_default();
+    let stem = me.file_stem().map(|s| s.to_string_lossy().to_lowercase());
+    if stem.as_deref() == Some("git") {
+        git_shim(&args);
+    }
+    let Some(dir) = std::env::var_os("FAKE_CLAUDE_DIR").map(PathBuf::from) else {
+        eprintln!("fake-claude: FAKE_CLAUDE_DIR is not set; this is a test double");
+        std::process::exit(2);
+    };
+    let modes = std::env::var("FAKE_CLAUDE_MODE").unwrap_or_else(|_| "small".into());
+    let modes: Vec<&str> = modes.split(',').collect();
+    append_line(&dir.join("calls.jsonl"), &json!(args));
+    match args.as_slice() {
+        [flag] if flag == "--version" => {
+            if modes.contains(&"badversion") {
+                eprintln!("fake-claude: no version today");
+                std::process::exit(1);
+            }
+            println!("2.1.325 (Claude Code)");
+            return;
+        }
+        [flag] if flag == "--help" => {
+            print!("{}", help(modes.contains(&"oldhelp")));
+            return;
+        }
+        _ => {}
+    }
+
+    let runs = std::fs::read_to_string(dir.join("runs"))
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+        + 1;
+    std::fs::write(dir.join("runs"), runs.to_string()).unwrap();
+    std::fs::write(
+        dir.join(format!("args-{runs}.json")),
+        serde_json::to_vec(&args).unwrap(),
+    )
+    .unwrap();
+    let mut prompt = Vec::new();
+    std::io::stdin().read_to_end(&mut prompt).unwrap();
+    std::fs::write(dir.join(format!("prompt-{runs}.md")), &prompt).unwrap();
+
+    let mode = modes[(runs - 1).min(modes.len() - 1)];
+    event(&json!({"type": "system", "subtype": "init", "session_id": "fake"}));
+    event(
+        &json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Working."}]}}),
+    );
+    match mode {
+        "small" => {
+            append("apps/lil-ui-kit/qml/A.qml", "// bold\n");
+            append("apps/lil-ui-kit/tests/tst_a.qml", "// checks bold\n");
+            done("changed", "Made the label bold.", &["tst_a"]);
+        }
+        "badsuite" => {
+            append("apps/lil-ui-kit/qml/A.qml", "// bold\n");
+            done("changed", "Made the label bold.", &["tst_a & del x"]);
+        }
+        "outside" => {
+            append("crates/foo/src/lib.rs", "// renamed\n");
+            done("changed", "Renamed it.", &[]);
+        }
+        "many" => {
+            for name in ["A", "B", "C", "D"] {
+                append(&format!("apps/lil-ui-kit/qml/{name}.qml"), "// bold\n");
+            }
+            done("changed", "Made them bold.", &[]);
+        }
+        "protected" => {
+            std::fs::write(".claude/settings.json", "{\"allow\": [\"Bash\"]}\n").unwrap();
+            done("changed", "Allowed it.", &[]);
+        }
+        "refuse" => done("refused", "I won't make this change.", &[]),
+        "limit" => {
+            let resets: u64 = std::env::var("FAKE_CLAUDE_RESETS_AT")
+                .unwrap()
+                .parse()
+                .unwrap();
+            event(&json!({"type": "rate_limit_event",
+                          "rate_limit_info": {"status": "rejected", "resetsAt": resets}}));
+            limit_result();
+        }
+        "limit_text" => limit_result(),
+        "hang" => std::thread::sleep(Duration::from_secs(60)),
+        other => {
+            eprintln!("fake-claude: unknown mode {other}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// The help, naming every flag and choice the runner needs (all but `--strict-mcp-config` when
+/// `old`).
+fn help(old: bool) -> String {
+    let mut text = String::from(
+        "Usage: claude [options] [command] [prompt]\n\n\
+         Options:\n\
+         \x20 -p, --print                        Print response and exit\n\
+         \x20 --output-format <format>           (choices: \"text\", \"json\", \"stream-json\")\n\
+         \x20 --verbose                          Verbose output\n\
+         \x20 --json-schema <schema>             A JSON Schema for the result\n\
+         \x20 --permission-mode <mode>           (choices: \"default\", \"dontAsk\", \"plan\")\n\
+         \x20 --permission-prompts <mode>        (choices: \"host\", \"none\")\n\
+         \x20 --tools <tools...>                 Built-in tools\n\
+         \x20 --allowedTools <tools...>          Allowed tools\n\
+         \x20 --disallowedTools <tools...>       Denied tools\n\
+         \x20 --setting-sources <sources>        user, project, local\n\
+         \x20 --no-session-persistence           Keep nothing\n",
+    );
+    if !old {
+        text.push_str("  --strict-mcp-config                Only --mcp-config servers\n");
+    }
+    text
+}
+
+fn event(value: &Value) {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{value}").unwrap();
+    out.flush().unwrap();
+}
+
+/// The final result, with the report as `structured_output`.
+fn done(outcome: &str, summary: &str, suites: &[&str]) {
+    event(&json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": false,
+        "result": summary,
+        "structured_output": {"outcome": outcome, "summary": summary, "suites": suites},
+    }));
+}
+
+fn limit_result() {
+    event(&json!({
+        "type": "result",
+        "subtype": "success",
+        "is_error": true,
+        "result": "You've hit your session limit · resets 3:45pm",
+    }));
+    std::process::exit(1);
+}
+
+fn append(path: &str, text: &str) {
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(Path::new(path))
+        .unwrap_or_else(|e| panic!("{path}: {e}"));
+    file.write_all(text.as_bytes()).unwrap();
+}
+
+fn append_line(path: &Path, value: &Value) {
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .unwrap();
+    writeln!(file, "{value}").unwrap();
+}
+
+fn git_shim(args: &[String]) -> ! {
+    let log = std::env::var_os("FAKE_GIT_LOG").expect("FAKE_GIT_LOG is set");
+    let real = std::env::var_os("FAKE_GIT_REAL").expect("FAKE_GIT_REAL is set");
+    append_line(Path::new(&log), &json!(args));
+    let status = std::process::Command::new(real)
+        .args(args)
+        .status()
+        .expect("the real git starts");
+    std::process::exit(status.code().unwrap_or(1));
+}

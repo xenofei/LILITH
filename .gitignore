@@ -1,5 +1,7 @@
 /target/
 .claude/settings.local.json
 /build/
+# Point and note: the pictures the runner copies in for a small run (Appendix K).
+/test-results/
 # cxx-qt-build 0.10.0 writes this under CMake, with absolute build-tree paths (cxx-qt #1493).
 crates/lil-qt/.qmlls.ini

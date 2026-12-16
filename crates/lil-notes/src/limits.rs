@@ -1,0 +1,226 @@
+//! The small-run limits (QA-095; P4e-R7; Appendix K, "Small-run limits"): fixed constants, and
+//! the check of a run's `git diff --numstat` against them.
+
+use std::fmt;
+use std::time::Duration;
+
+/// At most this many changed files outside tests.
+pub const SMALL_MAX_FILES: usize = 3;
+
+/// At most this many changed lines (added and deleted) outside tests.
+pub const SMALL_MAX_CHANGED_LINES: u64 = 80;
+
+/// A run's time limit.
+pub const RUN_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// How long a `waiting_quota` note waits when the CLI printed no reset time.
+pub const QUOTA_RETRY: Duration = Duration::from_secs(15 * 60);
+
+/// The paths a small run may never change, whatever the size of the change: `.github/` and
+/// `.claude/` (P4e-R7), and every protected path of `dev/protected-paths.txt` (QA-019), written
+/// as that file writes them. A pattern with a `/` is read from the repository's root, one
+/// without from any folder; each also covers everything under it. Case is ignored.
+pub const PROTECTED_PATHS: &[&str] = &[
+    ".github/**",
+    ".claude/**",
+    "crates/lil-spec-tests/**",
+    "**/proptest-regressions/**",
+    "test-params.toml",
+    "tools/git-hooks/**",
+    "crates/lil-cli/src/dev/**",
+    "crates/lil-dev-guard/**",
+    "crates/lil-platform/src/hello.rs",
+    "dev/protected-paths.txt",
+    "dev/merge-guard.toml",
+    ".github/workflows/ci-guard.yml",
+    ".github/workflows/post-merge.yml",
+    ".github/workflows/**",
+    ".config/nextest.toml",
+    ".cargo/**",
+    "/Cargo.toml",
+    "crates/lil-cli/Cargo.toml",
+    "crates/lil-cli/build.rs",
+    "crates/lil-cli/src/main.rs",
+    "rust-toolchain.toml",
+    ".gitattributes",
+];
+
+/// One file of `git diff --numstat`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStat {
+    /// Repo-relative, with `/`.
+    pub path: String,
+    /// Lines added; `None` for a binary file.
+    pub added: Option<u64>,
+    /// Lines deleted; `None` for a binary file.
+    pub deleted: Option<u64>,
+}
+
+/// A run's change, file by file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiffStat {
+    pub files: Vec<FileStat>,
+}
+
+impl DiffStat {
+    /// `git diff --numstat -z --no-renames` output: `added\tdeleted\tpath\0` per file, `-` for
+    /// the counts of a binary file.
+    pub fn parse_numstat_z(text: &str) -> DiffStat {
+        let files = text
+            .split('\0')
+            .filter(|entry| !entry.is_empty())
+            .filter_map(|entry| {
+                let mut parts = entry.splitn(3, '\t');
+                let added = parts.next()?.trim_start_matches('\n');
+                let deleted = parts.next()?;
+                let path = parts.next()?;
+                Some(FileStat {
+                    path: path.replace('\\', "/"),
+                    added: added.parse().ok(),
+                    deleted: deleted.parse().ok(),
+                })
+            })
+            .collect();
+        DiffStat { files }
+    }
+
+    /// The files that count against the limits: every one but the tests under `apps/`.
+    pub fn counted(&self) -> impl Iterator<Item = &FileStat> {
+        self.files.iter().filter(|f| !is_app_test(&f.path))
+    }
+
+    /// The changed lines of the counted files.
+    pub fn counted_lines(&self) -> u64 {
+        self.counted()
+            .map(|f| f.added.unwrap_or(0) + f.deleted.unwrap_or(0))
+            .sum()
+    }
+
+    /// Whether any `.rs` file changed.
+    pub fn rust_changed(&self) -> bool {
+        self.files.iter().any(|f| f.path.ends_with(".rs"))
+    }
+}
+
+/// Why a run escalates: it would exceed a limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Escalate {
+    /// It changes a protected path, `.github/` and `.claude/` among them.
+    Protected(String),
+    /// It changes a file other than a `.qml` or `.js` file under `apps/`, or a test there.
+    Outside(String),
+    /// It changes more than [`SMALL_MAX_FILES`] files outside tests.
+    TooManyFiles(usize),
+    /// It changes more than [`SMALL_MAX_CHANGED_LINES`] lines outside tests.
+    TooManyLines(u64),
+}
+
+impl fmt::Display for Escalate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Escalate::Protected(path) => write!(
+                f,
+                "the change touches {path}, a protected path, so it goes to the orchestrator"
+            ),
+            Escalate::Outside(path) => write!(
+                f,
+                "the change touches {path}; a small run changes only .qml and .js files under apps/"
+            ),
+            Escalate::TooManyFiles(n) => write!(
+                f,
+                "the change touches {n} files; a small run changes at most {SMALL_MAX_FILES}"
+            ),
+            Escalate::TooManyLines(n) => write!(
+                f,
+                "the change has {n} changed lines; a small run changes at most \
+                 {SMALL_MAX_CHANGED_LINES}"
+            ),
+        }
+    }
+}
+
+/// Whether `diff` stays within the small-run limits (P4e-R7). A protected path escalates first,
+/// whatever the size; then any file outside the allowed paths; then the counts.
+pub fn check_small(diff: &DiffStat) -> Result<(), Escalate> {
+    if let Some(f) = diff.files.iter().find(|f| is_protected(&f.path)) {
+        return Err(Escalate::Protected(f.path.clone()));
+    }
+    if let Some(f) = diff
+        .files
+        .iter()
+        .find(|f| !is_app_test(&f.path) && !is_app_source(&f.path))
+    {
+        return Err(Escalate::Outside(f.path.clone()));
+    }
+    let files = diff.counted().count();
+    if files > SMALL_MAX_FILES {
+        return Err(Escalate::TooManyFiles(files));
+    }
+    let lines = diff.counted_lines();
+    if lines > SMALL_MAX_CHANGED_LINES {
+        return Err(Escalate::TooManyLines(lines));
+    }
+    Ok(())
+}
+
+/// Whether the repo-relative `path` is under one of [`PROTECTED_PATHS`].
+pub fn is_protected(path: &str) -> bool {
+    let path = path.replace('\\', "/").to_ascii_lowercase();
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    PROTECTED_PATHS.iter().any(|pattern| {
+        let pattern = pattern.to_ascii_lowercase();
+        let anchored = pattern.starts_with('/') || pattern.trim_end_matches('/').contains('/');
+        let body = pattern.trim_start_matches('/').trim_end_matches('/');
+        let base = if anchored {
+            body.to_string()
+        } else {
+            format!("**/{body}")
+        };
+        let mut globs = vec![base.clone()];
+        if !base.ends_with("**") {
+            globs.push(format!("{base}/**"));
+        }
+        globs.iter().any(|glob| {
+            let parts: Vec<&str> = glob.split('/').collect();
+            glob_segments(&parts, &segments)
+        })
+    })
+}
+
+/// `apps/**/*.qml` or `apps/**/*.js`.
+fn is_app_source(path: &str) -> bool {
+    path.starts_with("apps/") && (path.ends_with(".qml") || path.ends_with(".js"))
+}
+
+/// A file under `apps/**/tests/`.
+fn is_app_test(path: &str) -> bool {
+    let mut segments = path.split('/');
+    segments.next() == Some("apps") && {
+        let rest: Vec<&str> = segments.collect();
+        rest.len() >= 2 && rest[..rest.len() - 1].contains(&"tests")
+    }
+}
+
+/// Whether the glob's segments match the path's: `**` is any number of segments, and `*` in a
+/// segment any run of characters but `/`.
+fn glob_segments(glob: &[&str], path: &[&str]) -> bool {
+    match glob.split_first() {
+        None => path.is_empty(),
+        Some((&"**", rest)) => (0..=path.len()).any(|skip| glob_segments(rest, &path[skip..])),
+        Some((first, rest)) => path
+            .split_first()
+            .is_some_and(|(seg, tail)| glob_segment(first, seg) && glob_segments(rest, tail)),
+    }
+}
+
+fn glob_segment(glob: &str, seg: &str) -> bool {
+    match glob.split_once('*') {
+        None => glob == seg,
+        Some((head, tail)) => {
+            seg.starts_with(head)
+                && (head.len()..=seg.len())
+                    .filter(|&at| seg.is_char_boundary(at))
+                    .any(|at| glob_segment(tail, &seg[at..]))
+        }
+    }
+}

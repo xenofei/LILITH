@@ -17,6 +17,16 @@ pub const LOCKED: &str = "notes.locked";
 /// (Appendix K, "The runner").
 pub const LOCK_TIMEOUT: &str = "notes.lock_timeout";
 
+/// The error code of a second worker on a channel whose worker is running (QA-095).
+pub const BUSY: &str = "notes.busy";
+
+/// The error code of a `claude` whose help lacks one of `CLAUDE_ARGS_V1`'s flags or choices, or
+/// whose version check fails (P4e-R12).
+pub const CLAUDE_UNSUPPORTED: &str = "notes.claude_unsupported";
+
+/// The error code of a small note whose build has no source commit to run on (QA-097).
+pub const NO_SOURCE: &str = "notes.no_source";
+
 /// What the note model and its store refuse, or fail at.
 #[derive(Debug)]
 pub enum NoteError {
@@ -43,14 +53,26 @@ pub enum NoteError {
     Io(PathBuf, io::Error),
     /// A file of the note folder is not the JSON it should be.
     Json(PathBuf, serde_json::Error),
+    /// Another worker runs this channel's notes ([`BUSY`]).
+    Busy,
+    /// `claude` can't run a note ([`CLAUDE_UNSUPPORTED`]), in words.
+    ClaudeUnsupported(String),
+    /// The note's build has no source commit ([`NO_SOURCE`]).
+    NoSource(NoteId),
+    /// A step of a run failed (git, a file of the runner worktree), in words.
+    Run(String),
 }
 
 impl NoteError {
-    /// The error code, for the errors that have one: [`LOCKED`] and [`LOCK_TIMEOUT`].
+    /// The error code, for the errors that have one: [`LOCKED`], [`LOCK_TIMEOUT`], [`BUSY`],
+    /// [`CLAUDE_UNSUPPORTED`] and [`NO_SOURCE`].
     pub fn code(&self) -> Option<&'static str> {
         match self {
             NoteError::Locked(_) => Some(LOCKED),
             NoteError::LockTimeout(_) => Some(LOCK_TIMEOUT),
+            NoteError::Busy => Some(BUSY),
+            NoteError::ClaudeUnsupported(_) => Some(CLAUDE_UNSUPPORTED),
+            NoteError::NoSource(_) => Some(NO_SOURCE),
             _ => None,
         }
     }
@@ -88,6 +110,16 @@ impl fmt::Display for NoteError {
             NoteError::Schema(n) => write!(f, "note.json schema {n} is not 1"),
             NoteError::Io(path, e) => write!(f, "{}: {e}", path.display()),
             NoteError::Json(path, e) => write!(f, "{}: {e}", path.display()),
+            NoteError::Busy => write!(
+                f,
+                "{BUSY}: another worker is running this channel's notes; this one stops"
+            ),
+            NoteError::ClaudeUnsupported(why) => write!(f, "{CLAUDE_UNSUPPORTED}: {why}"),
+            NoteError::NoSource(id) => write!(
+                f,
+                "{NO_SOURCE}: note {id} came from a build with no source commit, so it can't run"
+            ),
+            NoteError::Run(why) => f.write_str(why),
         }
     }
 }

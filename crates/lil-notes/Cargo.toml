@@ -6,9 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# Point and note (§6.10, Appendix K): the note model, its store in local data and repo-relative
-# source paths. Qt-free; `lil_qt` wraps it for QML.
+# Point and note (§6.10, Appendix K): the note model, its store in local data, repo-relative
+# source paths and the runner of small notes. Qt-free; `lil_qt` wraps it for QML.
 [dependencies]
+# `lil dev notes`' arguments (the arm in lil-cli calls `lil_notes::cli::run`).
+clap.workspace = true
 # The note folder's atomic writes, read-only lock and ids (ARCH-111: only lil-platform calls
 # Windows or the random generator).
 lil-platform = { path = "../lil-platform" }
@@ -21,6 +23,14 @@ serde_json.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# The runner's test double for Claude Code's CLI (QA-095): integration tests start it through
+# CARGO_BIN_EXE_fake-claude. It does nothing unless FAKE_CLAUDE_DIR is set.
+[[bin]]
+name = "fake-claude"
+path = "tests/fake-claude/fake_claude.rs"
+test = false
+doc = false
 
 [lints]
 workspace = true

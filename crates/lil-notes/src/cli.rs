@@ -1,0 +1,370 @@
+//! `lil dev notes` (ARCH-016; QA-095, QA-096, QA-097; Appendix K, "`lil note` and `lil dev
+//! notes`"): `work`, `list`, `mark` and `land`. lil-cli's `dev` arm calls [`run`].
+//!
+//! `work` and `land` run only on development channels (`dev` and `test-<id>`); `list` and
+//! `mark` on every channel. `land` here prints the commands that land an approved small note,
+//! for the orchestrator to run; it runs none of them.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use clap::Subcommand;
+use lil_platform::{Channel, Env};
+use serde_json::Value;
+
+use crate::runner::{Git, Runner, is_suite_name};
+use crate::{NoteError, NoteId, Size, State, Store, move_allowed};
+
+/// The runner worktree's folder name, beside the checkout (P4e-R6).
+pub const RUNNER_WORKTREE: &str = "lilith-notes-runner";
+
+/// How often an idle `work` looks for a note to run.
+const IDLE_POLL: Duration = Duration::from_secs(2);
+
+/// `lil dev notes ...`.
+#[derive(Debug, Subcommand)]
+pub enum NotesCommand {
+    /// Run the queued small notes, one at a time, in the runner worktree beside the checkout
+    /// (development channels only). One worker per channel: a second one stops at once with
+    /// notes.busy. It never pushes.
+    Work {
+        /// Exit with code 0 after this many seconds with nothing to run.
+        #[arg(long, value_name = "SECONDS")]
+        exit_when_idle: Option<u64>,
+    },
+    /// Print one JSON object per line, one per note: id, app, kind, size (the size now), state
+    /// and created_utc.
+    List {
+        /// Only notes of this size now: big or small.
+        #[arg(long, value_parser = parse_size)]
+        size: Option<Size>,
+        /// Only notes in this state.
+        #[arg(long, value_parser = parse_state)]
+        state: Option<State>,
+    },
+    /// Make one of the orchestrator's moves: those of the big table but draft → queued, and an
+    /// approved small note's move to landed, escalated or rejected. Any other is refused.
+    Mark {
+        /// The note's id (dn_ and 12 hex characters).
+        #[arg(value_parser = parse_id)]
+        id: NoteId,
+        /// The state it moves to.
+        #[arg(value_parser = parse_state)]
+        state: State,
+        /// A reason or detail in words, kept in state.json.
+        #[arg(long)]
+        detail: Option<String>,
+    },
+    /// Print the commands that land an approved small note onto a branch, never main
+    /// (development channels only). It runs none of them and never pushes.
+    Land {
+        /// The note's id (dn_ and 12 hex characters).
+        #[arg(value_parser = parse_id)]
+        id: NoteId,
+        /// The branch to land onto; by default the note's plan branch, else `notes`.
+        #[arg(long)]
+        onto: Option<String>,
+    },
+}
+
+fn parse_id(s: &str) -> Result<NoteId, String> {
+    NoteId::parse(s).map_err(|e| e.to_string())
+}
+
+fn parse_size(s: &str) -> Result<Size, String> {
+    serde_json::from_value(Value::from(s)).map_err(|_| format!("{s:?} is not a size: big or small"))
+}
+
+fn parse_state(s: &str) -> Result<State, String> {
+    serde_json::from_value(Value::from(s)).map_err(|_| format!("{s:?} is not a note state"))
+}
+
+/// Runs `lil dev notes <cmd>` on this process's channel and returns the exit code: 0 done, 1
+/// refused or failed, 2 when it couldn't run.
+pub fn run(cmd: NotesCommand) -> i32 {
+    let env = match Env::from_process() {
+        Ok(env) => env,
+        Err(e) => {
+            eprintln!("lil dev notes: {e}");
+            return 2;
+        }
+    };
+    let store = Store::open(env.dev_notes_dir());
+    let dev_only = |what: &str| {
+        let stable = *env.channel() == Channel::Stable;
+        if stable {
+            eprintln!(
+                "lil dev notes {what} runs only on a development channel (dev or test-<id>), \
+                 never on stable"
+            );
+        }
+        stable
+    };
+    match cmd {
+        NotesCommand::Work { exit_when_idle } => {
+            if dev_only("work") {
+                return 2;
+            }
+            work(store, exit_when_idle.map(Duration::from_secs))
+        }
+        NotesCommand::List { size, state } => {
+            for note in store.list() {
+                if size.is_some_and(|s| s != note.size) || state.is_some_and(|s| s != note.state) {
+                    continue;
+                }
+                match serde_json::to_string(&note) {
+                    Ok(line) => println!("{line}"),
+                    Err(e) => {
+                        eprintln!("lil dev notes list: {e}");
+                        return 2;
+                    }
+                }
+            }
+            0
+        }
+        NotesCommand::Mark { id, state, detail } => mark(&store, &id, state, detail.as_deref()),
+        NotesCommand::Land { id, onto } => {
+            if dev_only("land") {
+                return 2;
+            }
+            land(&store, &id, onto.as_deref())
+        }
+    }
+}
+
+/// The checkout this `lil` belongs to: the main working tree of the repository that holds its
+/// folder, else of the current folder.
+fn checkout() -> Result<PathBuf, String> {
+    let git = Git::new(Vec::new());
+    let starts = [
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf)),
+        std::env::current_dir().ok(),
+    ];
+    for start in starts.into_iter().flatten() {
+        let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+        if let Ok(out) = git.run(&start, &args) {
+            let common = PathBuf::from(out.trim());
+            if let Some(root) = common.parent() {
+                return Ok(root.to_path_buf());
+            }
+        }
+    }
+    Err("lil dev notes: this lil isn't in a LILITH checkout, so there is no runner worktree".into())
+}
+
+fn work(store: Store, exit_when_idle: Option<Duration>) -> i32 {
+    let Some(claude) = lil_platform::process::find_on_path("claude.exe") else {
+        eprintln!(
+            "lil dev notes work: {}",
+            NoteError::ClaudeUnsupported("Claude Code (claude.exe) isn't on PATH".into())
+        );
+        return 1;
+    };
+    let checkout = match checkout() {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let Some(parent) = checkout.parent() else {
+        eprintln!("lil dev notes work: the checkout has no parent folder for the runner worktree");
+        return 2;
+    };
+    let worktree = parent.join(RUNNER_WORKTREE);
+    let mut runner = match Runner::new(store, checkout, worktree, claude) {
+        Ok(runner) => runner,
+        Err(e) => {
+            eprintln!("lil dev notes work: {e}");
+            return 1;
+        }
+    };
+    let mut idle_since = Instant::now();
+    loop {
+        match runner.run_next() {
+            Ok(Some(id)) => {
+                let state = runner
+                    .store()
+                    .get(&id)
+                    .map_or_else(|e| e.to_string(), |(_, r)| r.state.to_string());
+                println!("{id}: {state}");
+                idle_since = Instant::now();
+            }
+            Ok(None) => {
+                if exit_when_idle.is_some_and(|idle| idle_since.elapsed() >= idle) {
+                    return 0;
+                }
+                std::thread::sleep(IDLE_POLL);
+            }
+            Err(e) => {
+                eprintln!("lil dev notes work: {e}");
+                return 1;
+            }
+        }
+    }
+}
+
+/// Whether the orchestrator may move a note whose size now is `size` from `from` to `to`
+/// (Appendix K, "Who makes each move"): the big table's moves but `draft → queued`, and
+/// `approved` to `landed`, `escalated` or `rejected`.
+pub fn orchestrator_may(size: Size, from: State, to: State) -> bool {
+    let approved = from == State::Approved
+        && matches!(to, State::Landed | State::Escalated | State::Rejected)
+        && move_allowed(size, from, to);
+    let big = size == Size::Big && from != State::Draft && move_allowed(Size::Big, from, to);
+    approved || big
+}
+
+fn mark(store: &Store, id: &NoteId, to: State, detail: Option<&str>) -> i32 {
+    let record = match store.get(id) {
+        Ok((_, record)) => record,
+        Err(e) => {
+            eprintln!("lil dev notes mark: {e}");
+            return 1;
+        }
+    };
+    if !orchestrator_may(record.size, record.state, to) {
+        eprintln!(
+            "lil dev notes mark: the orchestrator can't move the {} note {id} from `{}` to `{to}`; \
+             nothing was changed",
+            record.size, record.state
+        );
+        return 1;
+    }
+    match store.set_state(id, to, "orchestrator", detail) {
+        Ok(()) => {
+            println!("{id}: {to}");
+            0
+        }
+        Err(e) => {
+            eprintln!("lil dev notes mark: {e}");
+            1
+        }
+    }
+}
+
+/// What `land` reads from a note: its state and size now, its plan branch and the suites its
+/// run named.
+#[derive(Debug, Clone)]
+pub struct LandInput {
+    pub id: NoteId,
+    pub state: State,
+    pub size: Size,
+    pub plan_branch: Option<String>,
+    pub suites: Vec<String>,
+}
+
+/// The commands that land `note` onto `onto` (else its plan branch, else `notes`), for the
+/// orchestrator to run in Git Bash: rebase `note/<id>` in the runner `worktree` with `TZ=UTC`
+/// and `--reset-author-date`, rerun the suites, fast-forward the local branch in `checkout`,
+/// push it and mark the note `landed`. `main` is refused before anything else; so is a note
+/// that isn't an approved small one.
+pub fn land_commands(
+    note: &LandInput,
+    onto: Option<&str>,
+    checkout: &Path,
+    worktree: &Path,
+) -> Result<Vec<String>, String> {
+    let onto = onto
+        .map(str::to_string)
+        .or_else(|| note.plan_branch.clone())
+        .unwrap_or_else(|| "notes".to_string());
+    if onto == "main" || onto == "refs/heads/main" {
+        return Err("lil dev notes land never lands onto main".into());
+    }
+    if note.state != State::Approved || note.size != Size::Small {
+        return Err(format!(
+            "note {} is a {} note in `{}`; land takes an approved small note",
+            note.id, note.size, note.state
+        ));
+    }
+    let plain = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && !s.contains("..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+    };
+    if !plain(&onto) {
+        return Err(format!("{onto:?} is not a branch name land prints"));
+    }
+    if let Some(bad) = note.suites.iter().find(|s| !is_suite_name(s)) {
+        return Err(format!(
+            "the run's report names {bad:?}, which isn't a QML suite"
+        ));
+    }
+    let id = &note.id;
+    let mut lines = vec![format!("cd \"{}\"", worktree.display())];
+    if onto == "notes" {
+        lines.push(
+            "git show-ref --verify --quiet refs/heads/notes || git branch notes origin/main"
+                .to_string(),
+        );
+    }
+    lines.push(format!(
+        "TZ=UTC git rebase --reset-author-date {onto} note/{id}"
+    ));
+    for suite in &note.suites {
+        lines.push(format!(
+            "pwsh -NoProfile -File tools/dev-shell.ps1 ctest --preset qml -R ^{suite}$"
+        ));
+    }
+    lines.push(format!("cd \"{}\"", checkout.display()));
+    lines.push(format!("git fetch . note/{id}:{onto}"));
+    lines.push(format!("git push origin {onto}"));
+    lines.push(format!("lil dev notes mark {id} landed"));
+    Ok(lines)
+}
+
+fn land(store: &Store, id: &NoteId, onto: Option<&str>) -> i32 {
+    if onto == Some("main") {
+        eprintln!("lil dev notes land never lands onto main");
+        return 1;
+    }
+    let (note, record) = match store.get(id) {
+        Ok(got) => got,
+        Err(e) => {
+            eprintln!("lil dev notes land: {e}");
+            return 1;
+        }
+    };
+    let report = store.note_dir(id).join("run").join("report.json");
+    let suites = std::fs::read(&report)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|v| serde_json::from_value::<Vec<String>>(v["suites"].clone()).ok())
+        .unwrap_or_default();
+    let input = LandInput {
+        id: id.clone(),
+        state: record.state,
+        size: record.size,
+        plan_branch: note.build.plan_branch,
+        suites,
+    };
+    let checkout = match checkout() {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let worktree = checkout.parent().map_or_else(
+        || PathBuf::from(RUNNER_WORKTREE),
+        |p| p.join(RUNNER_WORKTREE),
+    );
+    match land_commands(&input, onto, &checkout, &worktree) {
+        Ok(lines) => {
+            println!("# Run these in Git Bash to land {id}; land itself runs none of them.");
+            for line in lines {
+                println!("{line}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("lil dev notes land: {e}");
+            1
+        }
+    }
+}

@@ -24,6 +24,8 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 lil-client = { path = "../lil-client" }
+# `lil dev notes` (Point and note's runner and queue).
+lil-notes = { path = "../lil-notes" }
 lil-platform = { path = "../lil-platform" }
 lil-protocol = { path = "../lil-protocol" }
 zeroize.workspace = true
