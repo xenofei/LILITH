@@ -61,7 +61,8 @@ pub enum NotesCommand {
         /// The note's id (dn_ and 12 hex characters).
         #[arg(value_parser = parse_id)]
         id: NoteId,
-        /// The branch to land onto; by default the note's plan branch, else `notes`.
+        /// The plan branch to land onto (plan-<name>); by default the note's plan branch, else
+        /// `notes`.
         #[arg(long)]
         onto: Option<String>,
     },
@@ -245,6 +246,21 @@ fn mark(store: &Store, id: &NoteId, to: State, detail: Option<&str>) -> i32 {
     }
 }
 
+/// The branch `land` lands onto when neither `--onto` nor the note names one.
+const DEFAULT_ONTO: &str = "notes";
+
+/// Whether `name` is a plan branch `land` may land onto: `^plan-[a-z0-9][a-z0-9-]*$`, exactly
+/// and case-sensitively, so no spelling of `main` or of a ref path gets through.
+pub fn is_plan_branch(name: &str) -> bool {
+    name.strip_prefix("plan-").is_some_and(|rest| {
+        let mut bytes = rest.bytes();
+        bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
 /// What `land` reads from a note: its state and size now, its plan branch and the suites its
 /// run named.
 #[derive(Debug, Clone)]
@@ -259,36 +275,32 @@ pub struct LandInput {
 /// The commands that land `note` onto `onto` (else its plan branch, else `notes`), for the
 /// orchestrator to run in Git Bash: rebase `note/<id>` in the runner `worktree` with `TZ=UTC`
 /// and `--reset-author-date`, rerun the suites, fast-forward the local branch in `checkout`,
-/// push it and mark the note `landed`. `main` is refused before anything else; so is a note
-/// that isn't an approved small one.
+/// push it and mark the note `landed`. A named branch that isn't a plan branch
+/// ([`is_plan_branch`]) is refused before anything else, `main` among them; so is a note that
+/// isn't an approved small one.
 pub fn land_commands(
     note: &LandInput,
     onto: Option<&str>,
     checkout: &Path,
     worktree: &Path,
 ) -> Result<Vec<String>, String> {
-    let onto = onto
+    let named = onto
         .map(str::to_string)
-        .or_else(|| note.plan_branch.clone())
-        .unwrap_or_else(|| "notes".to_string());
-    if onto == "main" || onto == "refs/heads/main" {
-        return Err("lil dev notes land never lands onto main".into());
+        .or_else(|| note.plan_branch.clone());
+    if let Some(name) = &named
+        && !is_plan_branch(name)
+    {
+        return Err(format!(
+            "lil dev notes land lands only onto a plan branch (plan-<name>: lowercase letters, \
+             digits and -), never {name:?}, and never main"
+        ));
     }
+    let onto = named.unwrap_or_else(|| DEFAULT_ONTO.to_string());
     if note.state != State::Approved || note.size != Size::Small {
         return Err(format!(
             "note {} is a {} note in `{}`; land takes an approved small note",
             note.id, note.size, note.state
         ));
-    }
-    let plain = |s: &str| {
-        !s.is_empty()
-            && !s.starts_with('-')
-            && !s.contains("..")
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
-    };
-    if !plain(&onto) {
-        return Err(format!("{onto:?} is not a branch name land prints"));
     }
     if let Some(bad) = note.suites.iter().find(|s| !is_suite_name(s)) {
         return Err(format!(

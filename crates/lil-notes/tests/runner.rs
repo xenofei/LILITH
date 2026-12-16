@@ -785,6 +785,42 @@ fn cli_lists_work_list_mark_land() {
     )
     .unwrap_err();
     assert!(err.contains("main"), "{err}");
+    // Only plan-<name> branches, exactly and case-sensitively: git on Windows reads `MAIN` as
+    // `main`.
+    let land_onto = |onto: Option<&str>, plan: Option<&str>| {
+        let mut note = fx_note_for_land();
+        note.plan_branch = plan.map(str::to_string);
+        lil_notes::cli::land_commands(&note, onto, Path::new("checkout"), Path::new("runner"))
+    };
+    for bad in [
+        "MAIN",
+        "Main",
+        "refs/heads/main",
+        "refs/heads/MAIN",
+        "heads/main",
+        "refs/heads/plan-4e",
+        "Plan-4e",
+        "plan-4E",
+        "plan-",
+        "plan--x",
+        "plan-4e/x",
+        "notes",
+        "-plan-4e",
+    ] {
+        assert!(land_onto(Some(bad), None).is_err(), "{bad}");
+        assert!(land_onto(None, Some(bad)).is_err(), "plan branch {bad}");
+    }
+    for good in ["plan-4e", "plan-4e-extra", "plan-0"] {
+        let all = land_onto(Some(good), None).unwrap().join("\n");
+        assert!(
+            all.contains(&format!("note/dn_0123456789ab:{good}")),
+            "{all}"
+        );
+    }
+    // With neither, the fixed default `notes`.
+    let all = land_onto(None, None).unwrap().join("\n");
+    assert!(all.contains("note/dn_0123456789ab:notes"), "{all}");
+
     let printed = lil_notes::cli::land_commands(
         &fx_note_for_land(),
         None,
