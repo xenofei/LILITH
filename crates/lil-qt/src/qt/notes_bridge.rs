@@ -1,0 +1,665 @@
+//! `NotesBridge` (module `Lilith.Core`; plan 4e, Task 8): Point and note for QML. What a capture
+//! holds, and every rule of how a pick becomes a note, is [`crate::notes_capture`]'s; this is the
+//! Qt wrapper. The shell makes one (`ShellWindow.notes`).
+//!
+//! - **Properties:** `core` (the `Core` singleton, or any object with its API: the build stamp's
+//!   `sourceCommit`, `sourceDirty` and `planBranch`, and `diagnostics.recent`), `eventLog` (the
+//!   shell's `EventLogModel`), `shim` (`LilShim`, which takes the pictures), `dir` (the note
+//!   store's folder; empty: this channel's `Env::dev_notes_dir()`), `logDir` (the app log's
+//!   folder; empty: this channel's logs folder), `polling` (P4e-R8, below) and, read-only,
+//!   `error` (the last call's failure in words; empty after one that worked).
+//! - **`capture(picksJson, contextJson, kind)`**: `describeItem`'s maps (or the picker's
+//!   `picks`) and `ShellWindow.noteContext()`, as JSON, and the kind (`change`, `broken` or
+//!   `idea`): the draft's id. The draft is saved with its pictures at once; `diagnostics.recent`
+//!   is asked for then, and its rows are added to the draft when the answer comes (unless the
+//!   note was sent by then). Empty only for an unknown kind.
+//! - **`save(id, text, kind, size)`**, **`send(id)`**, **`reply(id, text)`**, **`approve(id)`**,
+//!   **`reject(id)`**, **`makeBig(id)`** and **`resendMasked(id)`**: the owner's moves (Appendix K,
+//!   "Who makes each move"), each true when it was made. The owner's text is written as it is.
+//!   `resendMasked` writes the `.masked.png` copies through the shim first.
+//! - **`noteJson(id)`**: `{note, state}`, `note.json` and `state.json` as JSON text; empty when
+//!   there is no such note.
+//! - **The list model** (the notes of the store, oldest first): roles `noteId`, `app`, `kind`,
+//!   `size` (the size now), `state` and `createdUtc`; `get(row)` gives the row as a map, and
+//!   `refresh()` reads the store again. While `polling` is true it rereads every
+//!   [`POLL_MS`] ms the notes whose `state.json` changed (P4e-R8).
+//!
+//! Notes are read and written through `lil-notes` only (Task 3's review, N2): no QFile touches a
+//! note's `note.json` or `state.json`.
+
+use core::pin::Pin;
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use cxx_qt::CxxQtType;
+use cxx_qt_lib::{QByteArray, QModelIndex, QString, QVariant};
+use lil_notes::{BuildStamp, Kind, Note, NoteId, Scrubber, Size, State, Store, Summary};
+use serde_json::{Value, json};
+
+use super::core_object::qobject::json_variant;
+use super::json_list_model::qobject::{core_call, new_core_link};
+use crate::notes_capture::{self, Grabbed, Grabber, WindowAsk};
+
+/// How often a polling bridge looks at the notes' `state.json` times (P4e-R8).
+pub const POLL_MS: u32 = 2000;
+
+const USER_ROLE: i32 = 0x0100;
+const ROLES: [&str; 6] = ["noteId", "app", "kind", "size", "state", "createdUtc"];
+
+#[cxx_qt::bridge]
+pub mod qobject {
+    unsafe extern "C++" {
+        include!(<QtCore/QAbstractListModel>);
+        type QAbstractListModel;
+
+        include!("cxx-qt-lib/qstring.h");
+        type QString = cxx_qt_lib::QString;
+        include!("cxx-qt-lib/qvariant.h");
+        type QVariant = cxx_qt_lib::QVariant;
+        include!("cxx-qt-lib/qmodelindex.h");
+        type QModelIndex = cxx_qt_lib::QModelIndex;
+        include!("cxx-qt-lib/qhash.h");
+        type QHash_i32_QByteArray = cxx_qt_lib::QHash<cxx_qt_lib::QHashPair_i32_QByteArray>;
+    }
+
+    #[auto_cxx_name]
+    unsafe extern "RustQt" {
+        #[qobject]
+        #[base = QAbstractListModel]
+        #[qml_element]
+        #[qproperty(QVariant, core)]
+        #[qproperty(QVariant, event_log)]
+        #[qproperty(QVariant, shim)]
+        #[qproperty(QString, dir)]
+        #[qproperty(QString, log_dir)]
+        #[qproperty(bool, polling)]
+        #[qproperty(QString, error, READ, NOTIFY)]
+        type NotesBridge = super::NotesBridgeRust;
+
+        /// A finished pick as a saved draft: its id (module docs).
+        #[qinvokable]
+        fn capture(
+            self: Pin<&mut NotesBridge>,
+            picks_json: &QString,
+            context_json: &QString,
+            kind: &QString,
+        ) -> QString;
+        /// "Save for later": the owner's text, kind and size into the draft.
+        #[qinvokable]
+        fn save(
+            self: Pin<&mut NotesBridge>,
+            id: &QString,
+            text: &QString,
+            kind: &QString,
+            size: &QString,
+        ) -> bool;
+        #[qinvokable]
+        fn send(self: Pin<&mut NotesBridge>, id: &QString) -> bool;
+        #[qinvokable]
+        fn reply(self: Pin<&mut NotesBridge>, id: &QString, text: &QString) -> bool;
+        #[qinvokable]
+        fn approve(self: Pin<&mut NotesBridge>, id: &QString) -> bool;
+        #[qinvokable]
+        fn reject(self: Pin<&mut NotesBridge>, id: &QString) -> bool;
+        #[qinvokable]
+        fn make_big(self: Pin<&mut NotesBridge>, id: &QString) -> bool;
+        #[qinvokable]
+        fn resend_masked(self: Pin<&mut NotesBridge>, id: &QString) -> bool;
+        /// `{note, state}` as JSON text; empty for no such note.
+        #[qinvokable]
+        fn note_json(self: &NotesBridge, id: &QString) -> QString;
+        /// Reads the store again.
+        #[qinvokable]
+        fn refresh(self: Pin<&mut NotesBridge>);
+        /// Row `row` as a map; null past the end.
+        #[qinvokable]
+        fn get(self: &NotesBridge, row: i32) -> QVariant;
+
+        /// `core`'s signals (`src/qt/core_link.h`), not for QML.
+        #[qinvokable]
+        fn core_call_finished(self: Pin<&mut NotesBridge>, id: &QString, result_json: &QString);
+        #[qinvokable]
+        fn core_call_failed(self: Pin<&mut NotesBridge>, id: &QString, error_json: &QString);
+        /// The polling timer (`src/qt/notes_link.h`), not for QML.
+        #[qinvokable]
+        fn poll_due(self: Pin<&mut NotesBridge>, generation: u64);
+
+        #[cxx_override]
+        fn data(self: &NotesBridge, index: &QModelIndex, role: i32) -> QVariant;
+        #[cxx_override]
+        fn row_count(self: &NotesBridge, parent: &QModelIndex) -> i32;
+        #[cxx_override]
+        fn role_names(self: &NotesBridge) -> QHash_i32_QByteArray;
+
+        #[inherit]
+        unsafe fn begin_reset_model(self: Pin<&mut NotesBridge>);
+        #[inherit]
+        unsafe fn end_reset_model(self: Pin<&mut NotesBridge>);
+    }
+
+    impl cxx_qt::Initialize for NotesBridge {}
+
+    #[namespace = "lil_qt"]
+    unsafe extern "C++" {
+        include!("lil_qt/src/qt/core_link.h");
+        // The list models' link (`json_list_model`), whose helpers are called from there: a
+        // second declaration would define their shims twice.
+        type CoreLink = crate::qt::json_list_model::qobject::CoreLink;
+        include!("lil_qt/src/qt/notes_link.h");
+
+        #[cxx_name = "bindNotesBridge"]
+        fn bind_notes_bridge(link: &CoreLink, bridge: &NotesBridge, core: &QVariant) -> bool;
+        #[cxx_name = "notesProperty"]
+        fn notes_property(object: &QVariant, name: &QString) -> QString;
+        #[cxx_name = "notesGrab"]
+        fn notes_grab(
+            shim: &QVariant,
+            window_id: i64,
+            folder: &QString,
+            n: i32,
+            crops_json: &QString,
+        ) -> QString;
+        #[cxx_name = "notesMask"]
+        fn notes_mask(
+            shim: &QVariant,
+            folder: &QString,
+            src: &QString,
+            dst: &QString,
+            rects_json: &QString,
+        ) -> bool;
+        #[cxx_name = "notesModelRows"]
+        fn notes_model_rows(model: &QVariant, count: i32) -> QString;
+        #[cxx_name = "notesPollLater"]
+        fn notes_poll_later(bridge: &NotesBridge, ms: u32, generation: u64);
+    }
+}
+
+pub use qobject::NotesBridge;
+
+/// `NotesBridge`'s Rust side.
+pub struct NotesBridgeRust {
+    core: QVariant,
+    event_log: QVariant,
+    shim: QVariant,
+    dir: QString,
+    log_dir: QString,
+    polling: bool,
+    error: QString,
+    rows: Vec<Summary>,
+    /// Each `state.json`'s time when the rows were read (P4e-R8).
+    stamps: Vec<(NoteId, Option<SystemTime>)>,
+    poll_generation: u64,
+    /// This session's drafts as captured, so a save after a store error still has the note.
+    drafts: HashMap<String, Note>,
+    /// `diagnostics.recent` asked for, by request id: the draft it is for.
+    diagnostics: HashMap<String, String>,
+    scrub: Option<Scrubber>,
+    link: cxx::UniquePtr<qobject::CoreLink>,
+}
+
+impl Default for NotesBridgeRust {
+    fn default() -> Self {
+        Self {
+            core: QVariant::default(),
+            event_log: QVariant::default(),
+            shim: QVariant::default(),
+            dir: QString::default(),
+            log_dir: QString::default(),
+            polling: false,
+            error: QString::default(),
+            rows: Vec::new(),
+            stamps: Vec::new(),
+            poll_generation: 0,
+            drafts: HashMap::new(),
+            diagnostics: HashMap::new(),
+            scrub: None,
+            link: new_core_link(),
+        }
+    }
+}
+
+impl cxx_qt::Initialize for NotesBridge {
+    fn initialize(mut self: Pin<&mut Self>) {
+        self.as_mut()
+            .on_core_changed(|this| {
+                qobject::bind_notes_bridge(&this.link, &this, &this.core);
+            })
+            .release();
+        self.as_mut().on_dir_changed(NotesBridge::refresh).release();
+        self.as_mut()
+            .on_polling_changed(NotesBridge::follow_polling)
+            .release();
+    }
+}
+
+/// The pictures, through the shim's `grabWindow`.
+struct ShimGrabber<'a> {
+    shim: &'a QVariant,
+}
+
+impl Grabber for ShimGrabber<'_> {
+    fn grab(&mut self, folder: &std::path::Path, ask: &WindowAsk) -> Result<Grabbed, String> {
+        let crops: Vec<Value> = ask
+            .crops
+            .iter()
+            .map(|(n, r)| json!({"n": n, "rect": r}))
+            .collect();
+        let answer = qobject::notes_grab(
+            self.shim,
+            ask.window_id,
+            &QString::from(folder.to_string_lossy().as_ref()),
+            i32::try_from(ask.n).unwrap_or(i32::MAX),
+            &QString::from(Value::Array(crops).to_string().as_str()),
+        )
+        .to_string();
+        let v: Value = serde_json::from_str(&answer).map_err(|e| e.to_string())?;
+        if let Some(why) = v["error"].as_str() {
+            return Err(why.to_string());
+        }
+        let rects = |v: &Value| serde_json::from_value(v.clone()).unwrap_or_default();
+        Ok(Grabbed {
+            file: v["file"].as_str().unwrap_or_default().to_string(),
+            crops: v["crops"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| {
+                    let n = u32::try_from(c["n"].as_u64()?).ok()?;
+                    Some((n, c["file"].as_str()?.to_string()))
+                })
+                .collect(),
+            picture_rects: rects(&v["pictureRects"]),
+        })
+    }
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn kind_of(s: &QString) -> Option<Kind> {
+    serde_json::from_value(Value::String(s.to_string())).ok()
+}
+
+fn size_of(s: &QString) -> Option<Size> {
+    serde_json::from_value(Value::String(s.to_string())).ok()
+}
+
+fn env() -> Option<lil_platform::Env> {
+    lil_platform::Env::from_process().ok()
+}
+
+impl qobject::NotesBridge {
+    fn store(&self) -> Option<Store> {
+        if !self.dir.is_empty() {
+            return Some(Store::open(self.dir.to_string().into()));
+        }
+        env().map(|env| Store::open(env.dev_notes_dir()))
+    }
+
+    fn scrubber(mut self: Pin<&mut Self>) -> Scrubber {
+        if let Some(scrub) = &self.scrub {
+            return scrub.clone();
+        }
+        let scrub = match env() {
+            Some(env) => Scrubber::for_env(&env),
+            None => {
+                let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+                let names: Vec<String> = var("COMPUTERNAME").into_iter().collect();
+                Scrubber::new(var("USERPROFILE").as_deref(), None, &names)
+            }
+        };
+        self.as_mut().rust_mut().scrub = Some(scrub.clone());
+        scrub
+    }
+
+    fn set_failure(mut self: Pin<&mut Self>, why: Option<String>) -> bool {
+        let text = QString::from(why.as_deref().unwrap_or_default());
+        let ok = why.is_none();
+        if self.error != text {
+            self.as_mut().rust_mut().error = text;
+            self.as_mut().error_changed();
+        }
+        ok
+    }
+
+    /// The build stamp from `core` (Task 4's `sourceCommit`, `sourceDirty`, `planBranch`), on
+    /// this process's channel.
+    fn build(&self) -> BuildStamp {
+        let prop =
+            |name: &str| qobject::notes_property(&self.core, &QString::from(name)).to_string();
+        let commit = prop("sourceCommit");
+        let branch = prop("planBranch");
+        BuildStamp {
+            commit: (!commit.is_empty()).then_some(commit),
+            dirty: prop("sourceDirty") == "true",
+            channel: env().map_or_else(
+                || lil_platform::process_env::BUILD_CHANNEL.to_string(),
+                |e| e.channel().to_string(),
+            ),
+            plan_branch: (!branch.is_empty()).then_some(branch),
+        }
+    }
+
+    /// Today's app log's last lines, substituted later by the capture.
+    fn log_lines(&self) -> Option<Vec<String>> {
+        let dir = if self.log_dir.is_empty() {
+            env()?.logs_dir()
+        } else {
+            self.log_dir.to_string().into()
+        };
+        let path = notes_capture::app_log_path(&dir, crate::QT_ARGV0, now_secs());
+        notes_capture::log_tail(&path, notes_capture::LOG_LINES)
+    }
+
+    pub fn capture(
+        mut self: Pin<&mut Self>,
+        picks_json: &QString,
+        context_json: &QString,
+        kind: &QString,
+    ) -> QString {
+        let Some(kind) = kind_of(kind) else {
+            self.set_failure(Some(format!("{kind} isn't a kind of note.")));
+            return QString::default();
+        };
+        let Some(store) = self.store() else {
+            self.set_failure(Some("Can't tell which LILITH folders to use.".into()));
+            return QString::default();
+        };
+        let picks: Value = serde_json::from_str(&picks_json.to_string()).unwrap_or(Value::Null);
+        let context: Value =
+            serde_json::from_str(&context_json.to_string()).unwrap_or_else(|_| json!({}));
+        let keep = if kind == Kind::Broken {
+            notes_capture::EVENTS_BROKEN
+        } else {
+            notes_capture::EVENTS
+        };
+        let rows = qobject::notes_model_rows(&self.event_log, i32::try_from(keep).unwrap_or(0));
+        let events: Vec<Value> = serde_json::from_str(&rows.to_string()).unwrap_or_default();
+        let log = (kind == Kind::Broken).then(|| self.log_lines()).flatten();
+        let scrub = self.as_mut().scrubber();
+        let input = notes_capture::Input {
+            picks: &picks,
+            context: &context,
+            kind,
+            events: &events,
+            log,
+            build: self.build(),
+            app: crate::QT_ARGV0,
+            now_utc: lil_schema::time::rfc3339(now_secs()),
+        };
+        let mut grabber = ShimGrabber { shim: &self.shim };
+        let note = notes_capture::capture(&store, NoteId::new(), input, &scrub, &mut grabber);
+        let id = note.id.to_string();
+        let failed = note.capture_failed;
+        self.as_mut().rust_mut().drafts.insert(id.clone(), note);
+        let asked = core_call(
+            &self.link,
+            &QString::from("diagnostics.recent"),
+            &QString::from(
+                json!({"limit": notes_capture::DIAGNOSTICS})
+                    .to_string()
+                    .as_str(),
+            ),
+        );
+        if !asked.is_empty() {
+            self.as_mut()
+                .rust_mut()
+                .diagnostics
+                .insert(asked.to_string(), id.clone());
+        }
+        self.as_mut().set_failure(
+            failed.then(|| "Part of the note couldn't be captured. Its text is kept.".into()),
+        );
+        self.as_mut().refresh();
+        QString::from(id.as_str())
+    }
+
+    /// The draft `id`: this session's copy, else the store's.
+    fn draft(&self, store: &Store, id: &str) -> Option<Note> {
+        if let Some(note) = self.drafts.get(id) {
+            return Some(note.clone());
+        }
+        let id = NoteId::parse(id).ok()?;
+        store.get(&id).ok().map(|(note, _)| note)
+    }
+
+    pub fn save(
+        mut self: Pin<&mut Self>,
+        id: &QString,
+        text: &QString,
+        kind: &QString,
+        size: &QString,
+    ) -> bool {
+        let (Some(kind), Some(size)) = (kind_of(kind), size_of(size)) else {
+            return self.set_failure(Some("That isn't a kind and size of note.".into()));
+        };
+        let Some(store) = self.store() else {
+            return self.set_failure(Some("Can't tell which LILITH folders to use.".into()));
+        };
+        let id = id.to_string();
+        let Some(mut note) = self.draft(&store, &id) else {
+            return self.set_failure(Some(format!("There is no note {id}.")));
+        };
+        if kind == Kind::Broken && note.recent.log.is_none() {
+            let scrub = self.as_mut().scrubber();
+            note.recent.log = Some(
+                self.log_lines()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|l| scrub.text(l))
+                    .collect(),
+            );
+        }
+        let saved = notes_capture::save(&store, &mut note, &text.to_string(), kind, size);
+        self.as_mut().rust_mut().drafts.insert(id, note);
+        let ok = self
+            .as_mut()
+            .set_failure(saved.err().map(|e| e.to_string()));
+        self.refresh();
+        ok
+    }
+
+    /// Runs `step` on the store and the note `id`, then reads the list again.
+    fn act(
+        mut self: Pin<&mut Self>,
+        id: &QString,
+        step: impl FnOnce(&Store, &NoteId) -> lil_notes::Result<()>,
+    ) -> bool {
+        let Some(store) = self.store() else {
+            return self.set_failure(Some("Can't tell which LILITH folders to use.".into()));
+        };
+        let result = NoteId::parse(&id.to_string()).and_then(|id| step(&store, &id));
+        let ok = self
+            .as_mut()
+            .set_failure(result.err().map(|e| e.to_string()));
+        self.refresh();
+        ok
+    }
+
+    pub fn send(mut self: Pin<&mut Self>, id: &QString) -> bool {
+        let sent = self.as_mut().act(id, |store, id| store.send(id));
+        if sent {
+            self.as_mut().rust_mut().drafts.remove(&id.to_string());
+        }
+        sent
+    }
+
+    pub fn reply(self: Pin<&mut Self>, id: &QString, text: &QString) -> bool {
+        let text = text.to_string();
+        self.act(id, |store, id| store.reply(id, &text))
+    }
+
+    pub fn approve(self: Pin<&mut Self>, id: &QString) -> bool {
+        self.act(id, |store, id| {
+            store.set_state(id, State::Approved, "app", None)
+        })
+    }
+
+    pub fn reject(self: Pin<&mut Self>, id: &QString) -> bool {
+        self.act(id, |store, id| {
+            store.set_state(id, State::Rejected, "app", None)
+        })
+    }
+
+    pub fn make_big(self: Pin<&mut Self>, id: &QString) -> bool {
+        self.act(id, |store, id| {
+            store.set_state(id, State::Escalated, "app", None)
+        })
+    }
+
+    pub fn resend_masked(self: Pin<&mut Self>, id: &QString) -> bool {
+        let shim = self.shim.clone();
+        self.act(id, |store, id| {
+            let (note, record) = store.get(id)?;
+            if record.state != State::Refused {
+                // The store names the move it refuses.
+                return store.resend_masked(id);
+            }
+            let folder = store.dir().join(id.as_str());
+            let folder = QString::from(folder.to_string_lossy().as_ref());
+            for job in notes_capture::mask_plan(&note) {
+                let rects = serde_json::to_string(&job.rects).unwrap_or_default();
+                let written = qobject::notes_mask(
+                    &shim,
+                    &folder,
+                    &QString::from(job.src.as_str()),
+                    &QString::from(job.dst.as_str()),
+                    &QString::from(rects.as_str()),
+                );
+                if !written {
+                    return Err(lil_notes::NoteError::Io(
+                        job.dst.into(),
+                        std::io::Error::other("the masked picture couldn't be written"),
+                    ));
+                }
+            }
+            store.resend_masked(id)
+        })
+    }
+
+    pub fn note_json(&self, id: &QString) -> QString {
+        let (Some(store), Ok(id)) = (self.store(), NoteId::parse(&id.to_string())) else {
+            return QString::default();
+        };
+        match store.get(&id) {
+            Ok((note, state)) => {
+                QString::from(json!({"note": note, "state": state}).to_string().as_str())
+            }
+            Err(_) => QString::default(),
+        }
+    }
+
+    pub fn refresh(mut self: Pin<&mut Self>) {
+        let (rows, stamps) = match self.store() {
+            Some(store) => (store.list(), store.state_stamps()),
+            None => (Vec::new(), Vec::new()),
+        };
+        // SAFETY: the reset brackets the only change to the rows.
+        unsafe { self.as_mut().begin_reset_model() };
+        self.as_mut().rust_mut().rows = rows;
+        self.as_mut().rust_mut().stamps = stamps;
+        unsafe { self.as_mut().end_reset_model() };
+    }
+
+    fn follow_polling(mut self: Pin<&mut Self>) {
+        let generation = self.poll_generation + 1;
+        self.as_mut().rust_mut().poll_generation = generation;
+        if self.polling {
+            self.as_mut().refresh();
+            qobject::notes_poll_later(&self, POLL_MS, generation);
+        }
+    }
+
+    pub fn poll_due(mut self: Pin<&mut Self>, generation: u64) {
+        if !self.polling || generation != self.poll_generation {
+            return;
+        }
+        let stamps = self.store().map(|s| s.state_stamps()).unwrap_or_default();
+        if stamps != self.stamps {
+            self.as_mut().refresh();
+        }
+        qobject::notes_poll_later(&self, POLL_MS, generation);
+    }
+
+    pub fn core_call_finished(mut self: Pin<&mut Self>, id: &QString, result_json: &QString) {
+        let Some(note_id) = self.as_mut().rust_mut().diagnostics.remove(&id.to_string()) else {
+            return;
+        };
+        let (Some(store), Some(mut note)) = (self.store(), self.drafts.get(&note_id).cloned())
+        else {
+            return;
+        };
+        let answer: Value = serde_json::from_str(&result_json.to_string()).unwrap_or_default();
+        let scrub = self.as_mut().scrubber();
+        if let Err(e) = notes_capture::add_diagnostics(&store, &mut note, &answer, &scrub) {
+            tracing::warn!(error = %e, "a note's diagnostics couldn't be added");
+        }
+        if let Some(held) = self.as_mut().rust_mut().drafts.get_mut(&note_id) {
+            held.recent.diagnostics = note.recent.diagnostics;
+        }
+    }
+
+    pub fn core_call_failed(mut self: Pin<&mut Self>, id: &QString, _error_json: &QString) {
+        // The note keeps no diagnostics: the capture still stands.
+        self.as_mut().rust_mut().diagnostics.remove(&id.to_string());
+    }
+
+    pub fn get(&self, row: i32) -> QVariant {
+        let Some(summary) = usize::try_from(row).ok().and_then(|r| self.rows.get(r)) else {
+            return QVariant::default();
+        };
+        json_variant(&row_json(summary).to_string())
+    }
+
+    pub fn data(&self, index: &QModelIndex, role: i32) -> QVariant {
+        let row = (!index.parent().is_valid())
+            .then(|| usize::try_from(index.row()).ok())
+            .flatten()
+            .and_then(|r| self.rows.get(r));
+        let name = usize::try_from(role - USER_ROLE)
+            .ok()
+            .and_then(|r| ROLES.get(r));
+        let (Some(row), Some(name)) = (row, name) else {
+            return QVariant::default();
+        };
+        match &row_json(row)[*name] {
+            Value::String(s) => QVariant::from(&QString::from(s.as_str())),
+            _ => QVariant::default(),
+        }
+    }
+
+    pub fn row_count(&self, parent: &QModelIndex) -> i32 {
+        if parent.is_valid() {
+            0
+        } else {
+            i32::try_from(self.rows.len()).unwrap_or(i32::MAX)
+        }
+    }
+
+    pub fn role_names(&self) -> cxx_qt_lib::QHash<cxx_qt_lib::QHashPair_i32_QByteArray> {
+        let mut hash = cxx_qt_lib::QHash::default();
+        for (i, name) in ROLES.iter().enumerate() {
+            hash.insert(
+                USER_ROLE + i32::try_from(i).unwrap_or(0),
+                QByteArray::from(*name),
+            );
+        }
+        hash
+    }
+}
+
+/// A row as the list model's roles name it.
+fn row_json(s: &Summary) -> Value {
+    let name = |v: Value| v.as_str().unwrap_or_default().to_string();
+    json!({
+        "noteId": s.id.as_str(),
+        "app": s.app,
+        "kind": name(serde_json::to_value(s.kind).unwrap_or_default()),
+        "size": s.size.to_string(),
+        "state": s.state.as_str(),
+        "createdUtc": s.created_utc,
+    })
+}

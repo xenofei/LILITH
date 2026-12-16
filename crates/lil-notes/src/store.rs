@@ -300,6 +300,51 @@ impl Store {
     }
 }
 
+impl Store {
+    /// "Resend with pictures masked" (QA-093; Appendix K): a small note that ended `refused`
+    /// goes back to `queued` with `state.json`'s `masked` set, so the runner gives the model the
+    /// `.masked.png` pictures. The caller writes those pictures first. Any other note is refused
+    /// with the move it would make, and left as it was.
+    pub fn resend_masked(&self, id: &NoteId) -> Result<()> {
+        let _held = self.lock(id)?;
+        let mut record = self.read_state(id)?;
+        if record.state != State::Refused || !move_allowed(record.size, record.state, State::Queued)
+        {
+            return Err(NoteError::Move {
+                size: record.size,
+                from: record.state,
+                to: State::Queued,
+            });
+        }
+        record.state = State::Queued;
+        record.masked = true;
+        record.by = "app".to_string();
+        record.utc = now_utc();
+        record.detail = None;
+        self.write_state(id, &record)
+    }
+
+    /// Each note folder's id and the modification time of its `state.json` (`None` when it has
+    /// none yet), for polling (P4e-R8): only a note whose time changed is read again. Nothing is
+    /// opened but the folder, so no writer is ever kept waiting.
+    pub fn state_stamps(&self) -> Vec<(NoteId, Option<SystemTime>)> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut stamps: Vec<(NoteId, Option<SystemTime>)> = entries
+            .filter_map(|entry| {
+                let id = NoteId::parse(entry.ok()?.file_name().to_str()?).ok()?;
+                let modified = std::fs::metadata(self.note_dir(&id).join(STATE_JSON))
+                    .and_then(|m| m.modified())
+                    .ok();
+                Some((id, modified))
+            })
+            .collect();
+        stamps.sort();
+        stamps
+    }
+}
+
 /// Whether the file at `path` is read-only; `false` when there is none.
 fn read_only(path: &Path) -> Result<bool> {
     match std::fs::metadata(path) {
@@ -1008,5 +1053,58 @@ mod tests {
             assert_eq!(serde_json::from_value::<State>(name.into()).unwrap(), state);
         }
         assert_eq!(serde_json::to_value(Big).unwrap(), "big");
+    }
+
+    #[test] // spec: QA-093
+    fn resend_masked_requeues_only_a_refused_note_and_sets_masked() {
+        let (_tmp, store) = store();
+        let note = sample(Kind::Change, Small);
+        store.save_draft(&note).unwrap();
+        // A draft or a queued note isn't refused: nothing changes.
+        assert!(matches!(
+            store.resend_masked(&note.id),
+            Err(NoteError::Move { .. })
+        ));
+        store.send(&note.id).unwrap();
+        store.set_state(&note.id, Running, "worker", None).unwrap();
+        store
+            .set_state(&note.id, Refused, "worker", Some("pictures"))
+            .unwrap();
+        let before = store.get(&note.id).unwrap().1;
+        assert!(!before.masked);
+
+        store.resend_masked(&note.id).unwrap();
+        let after = store.get(&note.id).unwrap().1;
+        assert_eq!(
+            (
+                after.state,
+                after.by.as_str(),
+                after.masked,
+                after.detail.as_deref()
+            ),
+            (Queued, "app", true, None)
+        );
+        let err = store.resend_masked(&note.id).unwrap_err();
+        assert!(matches!(err, NoteError::Move { from: Queued, .. }), "{err}");
+        assert_eq!(store.get(&note.id).unwrap().1, after);
+    }
+
+    #[test] // spec: QA-092
+    fn state_stamps_name_every_note_and_change_with_a_move() {
+        let (_tmp, store) = store();
+        assert!(store.state_stamps().is_empty());
+        let note = sample(Kind::Change, Small);
+        store.save_draft(&note).unwrap();
+        std::fs::create_dir_all(store.dir().join("n_0123456789ab")).unwrap();
+        let first = store.state_stamps();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, note.id);
+        let t0 = first[0].1.expect("state.json's time");
+        // A reply to a draft leaves state.json alone; a move writes it again.
+        std::thread::sleep(Duration::from_millis(30));
+        store.reply(&note.id, "and the icon").unwrap();
+        assert_eq!(store.state_stamps()[0].1, Some(t0));
+        store.send(&note.id).unwrap();
+        assert_ne!(store.state_stamps()[0].1, Some(t0));
     }
 }

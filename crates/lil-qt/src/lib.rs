@@ -63,7 +63,9 @@
 //! to the shim's clipboard by `export_file`.
 //!
 //! Point and note's build stamp: [`build_stamp`] (the commit, dirty flag and plan branch the app
-//! was built from, QA-097), served to QML by `Core`.
+//! was built from, QA-097), served to QML by `Core`; and its capture, [`notes_capture`] (a
+//! finished pick as a saved draft with its pictures, context and recent events, QA-093), served to
+//! QML by the bridge's `NotesBridge`.
 
 #[cfg(feature = "qt")]
 extern crate cxx_qt_lib;
@@ -89,6 +91,7 @@ pub mod jobs_state;
 pub mod layout_file;
 pub mod live_jobs;
 pub mod money;
+pub mod notes_capture;
 pub mod notes_text;
 pub mod paging;
 pub mod pointer_gate;

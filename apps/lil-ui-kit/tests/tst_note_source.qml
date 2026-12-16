@@ -202,11 +202,19 @@ TestCase {
         compare(d.visibleText.length, 500)
         compare(d.props.text.length, 500)
         compare(d.props.selectedText.length, 500)
+
+        // Never inside a surrogate pair: 499 characters and an emoji keep the 499.
+        const emoji = named(w, "emoji")
+        compare(emoji.text.length, 501)
+        const e = LilShim.describeItem(emoji)
+        compare(e.visibleText.length, 499)
+        compare(e.props.text, "a".repeat(499))
     }
 
     function test_markup_gives_its_plain_text() { // spec: QA-091, QA-093
         const w = openFixture("FixtureText.qml")
-        const cases = [["rich", "Open the guide"], ["auto", "Read the notes"], ["wrapper", "Styled"]]
+        const cases = [["rich", "Open the guide"], ["auto", "Read the notes"], ["wrapper", "Styled"],
+                       ["markdown", "Keep the take"]]
         for (const [name, plain] of cases) {
             const d = LilShim.describeItem(named(w, name))
             compare(d.visibleText, plain, name)
@@ -238,6 +246,22 @@ TestCase {
         // C++ content items read Item.
         compare(LilShim.describeItem(named(w, "nested")).labelPath, ["types", "nested"])
         compare(LilShim.describeItem(w.contentItem).qmlType, "Item")
+    }
+
+    // Modules register their types as they load: a type that comes after the first describe still
+    // gets its name (Task 5's review, L-5), and the map is rebuilt on every describe, so a change
+    // that keeps the number of types the same can't leave it stale either (L-6).
+    function test_a_type_loaded_after_the_first_describe_keeps_its_name() { // spec: QA-091, QA-093
+        const w = openFixture("FixtureTypes.qml")
+        compare(LilShim.describeItem(named(w, "rect")).qmlType, "Rectangle")
+        const shape = Qt.createQmlObject("import QtQuick.Shapes; Shape { width: 10; height: 10 }",
+                                         w.contentItem, "lateShape")
+        compare(LilShim.describeItem(shape).qmlType, "Shape")
+        const particles = Qt.createQmlObject("import QtQuick.Particles; ParticleSystem { }",
+                                             w.contentItem, "lateParticles")
+        compare(LilShim.describeItem(particles).qmlType, "ParticleSystem")
+        compare(LilShim.describeItem(shape).qmlType, "Shape")
+        compare(LilShim.describeItem(named(w, "rect")).qmlType, "Rectangle")
     }
 
     function test_rect_is_in_device_pixels() { // spec: QA-091, QA-093

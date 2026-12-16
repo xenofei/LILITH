@@ -4,10 +4,12 @@
 //!
 //! - [`note`]: `note.json` v1, the note's id, kinds, sizes and states, and the table of moves;
 //! - [`store`]: the note folders under `Env::dev_notes_dir()` and `state.json` (QA-094);
-//! - [`paths`]: QML source URLs to repo-relative paths (P4e-R4).
+//! - [`paths`]: QML source URLs to repo-relative paths (P4e-R4);
+//! - [`scrub`]: ARCH-121's substitution for what a note captures from the app.
 
 pub mod note;
 pub mod paths;
+pub mod scrub;
 pub mod store;
 
 pub use note::{
@@ -15,6 +17,7 @@ pub use note::{
     SourceLoc, State, WindowShot, move_allowed,
 };
 pub use paths::repo_path;
+pub use scrub::Scrubber;
 pub use store::{StateRecord, Store, Summary};
 
 /// The crate's result type.

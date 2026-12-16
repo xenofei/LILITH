@@ -282,6 +282,12 @@ set_property(TEST tst_note_source APPEND PROPERTY ENVIRONMENT "QT_SCALE_FACTOR=1
 # window's picture in device pixels.
 lil_qml_test(tst_note_picker tst_note_picker.qml)
 set_property(TEST tst_note_picker APPEND PROPERTY ENVIRONMENT "QT_SCALE_FACTOR=1.5")
+# Plan 4e, Task 8: NotesBridge.capture, at a scale of 1.5 on a 3600 x 2025 offscreen screen, so
+# its timing test's 2400 x 1350 window fits (a test size, not anyone's screen).
+configure_file(offscreen-large-screen.json ${CMAKE_CURRENT_BINARY_DIR}/offscreen-large-screen.json COPYONLY)
+lil_qml_test(tst_notes_capture tst_notes_capture.qml)
+set_property(TEST tst_notes_capture APPEND PROPERTY ENVIRONMENT
+    "QT_SCALE_FACTOR=1.5;QT_QPA_PLATFORM=offscreen:configfile=offscreen-large-screen.json")
 
 # The closing block (P4c-R33): every tst_*.qml, grab_*.qml and bench_*.qml of tests/ and ../bench
 # whose file no line above names (told by its file name, outside comments, so a test named apart

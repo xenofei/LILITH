@@ -1,5 +1,5 @@
-// tst_note_source's window of text items (a long text, and markup read as plain text) and of an
-// inline component.
+// tst_note_source's window of text items (a long text, one cut inside a surrogate pair, and markup
+// read as plain text) and of an inline component.
 import QtQuick
 
 Window {
@@ -17,6 +17,13 @@ Window {
             text: "<b>Open</b> <a href='https://example.invalid/hidden'>the guide</a>"
         }
         Text { objectName: "auto"; text: "<i>Read</i> <a href='https://example.invalid/hidden'>the notes</a>" }
+        Text {
+            objectName: "markdown"
+            textFormat: Text.MarkdownText
+            text: "**Keep** [the take](https://example.invalid/hidden)"
+        }
+        // 499 characters and an emoji (a surrogate pair): the cap at 500 falls inside the pair.
+        TextEdit { objectName: "emoji"; width: 300; text: "a".repeat(499) + "\uD83D\uDE00" }
         Item {
             objectName: "wrapper"
             width: 100

@@ -1,0 +1,29 @@
+{
+  "about": "ARCH-121 test vectors: lil-notes' scrub (what a note captures) and lil-core's redact (the diagnostics bundle) must both turn each case's first text into its second. Made-up values only.",
+  "profile_dir": "C:\\Users\\Fake",
+  "machine_names": ["PC-SAMPLE", "pc-sample.home.invalid"],
+  "cases": [
+    ["Make the label bold", "Make the label bold"],
+    ["C:\\Users\\Fake\\Pictures\\cat.png", "%USERPROFILE%\\Pictures\\cat.png"],
+    ["c:/users/FAKE/AppData/Local", "%USERPROFILE%/AppData/Local"],
+    ["\\\\?\\C:\\Users\\Fake\\x.txt", "%USERPROFILE%\\x.txt"],
+    ["C:\\\\Users\\\\Fake\\\\notes.txt", "%USERPROFILE%\\\\notes.txt"],
+    ["Watching C:\\Users\\Fake\\Inbox", "Watching %USERPROFILE%\\Inbox"],
+    ["C:\\Users\\Public\\x.png", "C:\\Users\\Public\\x.png"],
+    ["D:\\Art\\Fake\\one.png", "D:\\Art\\<user>\\one.png"],
+    ["Saved by Fake on PC-SAMPLE", "Saved by <user> on <machine>"],
+    ["a fake one", "a <user> one"],
+    ["host pc-sample.home.invalid is up", "host <machine> is up"],
+    ["Mail me at someone@example.invalid today", "Mail me at <redacted> today"],
+    ["token ghp_ABCDEFGHIJKLMNOPQRSTUVWX12 here", "token <redacted> here"],
+    ["hf_abcdefghijklmnopqrstuvwxyz", "<redacted>"],
+    ["key sk-ant-api03-abcdefghijklmnop", "key <redacted>"],
+    ["AKIAABCDEFGHIJKLMNOP", "<redacted>"],
+    ["Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlMTIz", "Bearer <redacted>"],
+    ["api_key=abc123secret", "api_key=<redacted>"],
+    ["password: \"hunter22\"", "password: \"<redacted>\""],
+    ["{\"secret\": \"x1\"}", "{\"secret\": \"<redacted>\"}"],
+    ["S-1-5-21-1-2-3-1001 owns it", "<sid> owns it"],
+    ["skeleton key", "skeleton key"]
+  ]
+}

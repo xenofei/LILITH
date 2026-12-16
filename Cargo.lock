@@ -2054,6 +2054,7 @@ dependencies = [
  "cxx-qt-build",
  "cxx-qt-lib",
  "lil-client",
+ "lil-notes",
  "lil-parse",
  "lil-platform",
  "lil-protocol",

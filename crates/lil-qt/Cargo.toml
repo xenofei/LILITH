@@ -28,6 +28,9 @@ cxx = { workspace = true, optional = true }
 cxx-qt = { workspace = true, optional = true }
 cxx-qt-lib = { workspace = true, optional = true }
 lil-client = { path = "../lil-client" }
+# Point and note (plan 4e): notes are read and written through lil-notes only, never a QFile
+# (Task 3's review, N2: a reader without delete sharing blocks the store's atomic replace).
+lil-notes = { path = "../lil-notes" }
 lil-parse = { path = "../lil-parse" }
 lil-platform = { path = "../lil-platform" }
 lil-protocol = { path = "../lil-protocol" }

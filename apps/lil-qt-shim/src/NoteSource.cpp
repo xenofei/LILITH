@@ -1,5 +1,6 @@
 #include "NoteSource.h"
 
+#include <QGuiApplication>
 #include <QHash>
 #include <QQuickItem>
 #include <QQuickWindow>
@@ -43,7 +44,9 @@ bool ownSource(const QObject *o, Source *out)
 // Each C++ class's name in QML: its first registration with a name. QQmlMetaType::qmlType(mo)
 // gives the last one, and QtQuick.Layouts and QtQuick.Controls register QQuickItem, QQuickText and
 // others again without a name, which would make every plain Item a QtObject. Modules register as
-// they load, so describeItem refreshes the map when the number of types changes.
+// they load, and types can go as the engine trims its caches, so describeItem rebuilds the map on
+// every call (Task 5's review, L-6: a count can stay the same while the types change). It costs
+// tens of microseconds, once per click. GUI thread only.
 QHash<const QMetaObject *, QString> &registeredNames()
 {
     static QHash<const QMetaObject *, QString> names;
@@ -52,11 +55,7 @@ QHash<const QMetaObject *, QString> &registeredNames()
 
 void refreshRegisteredNames()
 {
-    static qsizetype typeCount = -1;
     const QList<QQmlType> types = QQmlMetaType::qmlAllTypes();
-    if (types.size() == typeCount)
-        return;
-    typeCount = types.size();
     QHash<const QMetaObject *, QString> &names = registeredNames();
     names.clear();
     for (const QQmlType &type : types) {
@@ -254,6 +253,18 @@ int windowId(QQuickWindow *window)
         return id.toInt();
     window->setProperty(kWindowIdProperty, ++lastId);
     return lastId;
+}
+
+QQuickWindow *windowById(int id)
+{
+    if (id <= 0)
+        return nullptr;
+    for (QWindow *window : QGuiApplication::allWindows()) {
+        auto *quick = qobject_cast<QQuickWindow *>(window);
+        if (quick && quick->property(kWindowIdProperty).toInt() == id)
+            return quick;
+    }
+    return nullptr;
 }
 
 QVariantMap describeItem(QQuickItem *item)

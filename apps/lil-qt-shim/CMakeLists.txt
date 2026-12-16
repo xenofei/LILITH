@@ -65,3 +65,5 @@ target_link_libraries(lil-qt-shim-qml PRIVATE Qt6::QmlPrivate)
 # Plan 4e, Task 6: NotePicker, LilShim.picker (QA-091): one application-wide event filter while
 # picking, and an overlay item in the hovered window.
 target_sources(lil-qt-shim-qml PRIVATE src/NotePicker.h src/NotePicker.cpp)
+# Plan 4e, Task 8: NoteGrab, LilShim.grabWindow and maskPicture (QA-093): a note's pictures.
+target_sources(lil-qt-shim-qml PRIVATE src/NoteGrab.h src/NoteGrab.cpp)

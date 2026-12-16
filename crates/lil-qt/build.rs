@@ -36,6 +36,8 @@ fn main() {
         .file("src/qt/asset_list_model.rs")
         .file("src/qt/asset_detail.rs")
         .file("src/qt/exports_bridge.rs")
+        .file("src/qt/notes_bridge.rs")
+        .cpp_file("src/qt/notes_link.cpp")
         .build();
 }
 

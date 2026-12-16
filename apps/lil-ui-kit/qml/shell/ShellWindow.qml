@@ -29,6 +29,10 @@
 // Selection (APP-145): one Selection the shell owns, handed to every panel that declares
 // `selection` (createDock), as `shell` is.
 //
+// Point and note (QA-093; plan 4e, Task 8): `notes`, the shell's NotesBridge, turns a finished pick
+// into a saved draft with its pictures, context and recent events, and lists the notes; its
+// `noteContext()` is what the app shows now, for a note's context.
+//
 // Open requests (APP-014, APP-019, APP-020, APP-065, P4a-R21; the block marked "Open requests"
 // below): a launch (handleLaunchJson, from main.cpp: this start's own, then each one a second
 // launch forwards) and each `open_requests:image` event. A target, raw ref or `.lilref`, and an
@@ -163,6 +167,37 @@ Window {
     readonly property string _thumbsWorkspace: core && core.workspace ? String(core.workspace.id) : ""
     on_ThumbsWorkspaceChanged: Thumbs.reset()
     property var _thumbsDefault: null
+
+    // --- Point and note (plan 4e, Task 8) ---
+    // The notes (NotesBridge): captures, the owner's moves and the list the Point and note panel
+    // shows. Its store is this channel's dev-notes folder; a test sets `dir`.
+    property NotesBridge notes: NotesBridge {
+        core: root.core
+        eventLog: root.eventLog
+        shim: LilShim
+    }
+
+    // A note's context (Appendix K's Context, camelCase; NotesBridge.capture converts it): the open
+    // panels in Panels.js order, the workspace, the active asset and its approved version, Review's
+    // view while Review is open, the Asset browser's filters while it is open, the theme (the app
+    // has one, dark) and this window's logical size and scale.
+    function noteContext() {
+        const active = selection.active
+        const row = active !== "" ? selection.rows.find(r => !!r && String(r.ref) === active) : null
+        const open = id => !!docks[id] && docks[id].isOpen && !!docks[id].content
+        const filters = open("browser") ? docks.browser.content.filters : null
+        return {
+            visiblePanels: Panels.all.filter(p => open(p.id)).map(p => p.id),
+            workspaceId: core && core.workspace ? String(core.workspace.id) : null,
+            selection: row && row.asset_id ? {assetId: String(row.asset_id),
+                                              version: row.approved_version ? String(row.approved_version) : null}
+                                           : null,
+            reviewView: open("review") ? String(docks.review.content.view) : null,
+            filter: filters && Object.keys(filters).length > 0 ? filters : null,
+            theme: "dark",
+            window: {w: root.width, h: root.height, scale: Screen.devicePixelRatio}
+        }
+    }
 
     // --- Open requests (Task 19) ---
     // The shim the window is activated through: LilShim, or a test's fake.

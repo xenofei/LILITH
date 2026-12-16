@@ -770,6 +770,31 @@ TestCase {
         compare(inInspector.scope, "active")
     }
 
+    // Point and note (plan 4e, Task 8): the context a note records, from what the shell shows.
+    function test_note_context_names_what_the_app_shows() { // spec: QA-093
+        const shell = makeShell("")
+        showShell(shell)
+        verify(shell.notes, "the shell's NotesBridge")
+        compare(shell.notes.core, fake)
+        compare(shell.notes.eventLog, shell.eventLog)
+        fake.workspace = {id: "ws1", path: "D:/art/harbor"}
+        shell.selection.rows = [{ref: "ref-a", asset_id: "as_a", approved_version: "v3"}]
+        shell.selection.refs = ["ref-a"]
+        shell.selection.active = "ref-a"
+        const c = shell.noteContext()
+        compare(c.visiblePanels, Panels.all.filter(p => shell.docks[p.id].isOpen).map(p => p.id))
+        verify(c.visiblePanels.length > 0, "some panels are open")
+        compare(c.workspaceId, "ws1")
+        compare(c.selection, {assetId: "as_a", version: "v3"})
+        compare(c.reviewView, shell.docks.review.isOpen ? String(shell.docks.review.content.view) : null)
+        compare(c.theme, "dark")
+        compare(c.window, {w: shell.width, h: shell.height, scale: shell.Screen.devicePixelRatio})
+        shell.selection.active = ""
+        compare(shell.noteContext().selection, null)
+        fake.workspace = null
+        compare(shell.noteContext().workspaceId, null)
+    }
+
     Component {
         id: spyComponent
         SignalSpy {}
