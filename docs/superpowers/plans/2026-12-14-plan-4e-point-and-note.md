@@ -46,6 +46,7 @@ Format: what, why, cost if wrong.
 - **P4e-R2** Picking is C++ in the shim, with an application-wide event filter. Why: it is the only place that sees every `QQuickWindow`, floating dock windows and later apps included, so no window needs a hook. Cost if wrong: QML overlays per window, which a new window could forget.
 - **P4e-R3** Source lines come from `QQmlData` (`QtQml/private/qqmldata_p.h`), behind one shim function. Task 2's spike confirms the fields on Qt 6.12. Why: it is what Qt's own inspector uses, and it is the only way to a line number. Cost if wrong: file-only locations, which still beat module names.
 - **P4e-R4** Source paths are repo-relative. A table maps QML module URIs to repo folders: `Lilith.UiKit` → `apps/lil-ui-kit/`, `Lilith.Web` → `apps/lil-web/`, `Lilith.Shim` → `apps/lil-qt-shim/`. A `qrc:` path outside the table is kept as it is and marked `unmapped`. Why: no local path reaches the model or the repo. Cost if wrong: a wrong folder, found by the universal test (Task 12).
+- **P4e-R4a** (after spike 14) A `file:` URL inside the checkout becomes repo-relative, matched on the module folder in its path. Any other `file:` URL keeps only its file name, marked `unmapped`. Why: a `file:` URL holds a local path, which must never reach a note or the model. Cost if wrong: one function in `lil-notes`.
 - **P4e-R5** Notes live in `Env::dev_notes_dir()` = `<local dir>\dev-notes\<id>\`, never in the repo. Ids are `dn_` plus 12 lowercase hex characters, so they never clash with region notes (`n_`). Why: the design keeps notes local, and the ids must not mix with region notes. Cost if wrong: a moved folder.
 - **P4e-R6** One runner worktree, `<checkout parent>\lilith-notes-runner\`, reset per note with `git checkout -B note/<id> <base>` and kept between notes, with its own `build/dev`. It counts as one of the live worktrees. Why: an incremental build takes minutes, and a fresh build per note would take most of an hour. Cost if wrong: slower small runs.
 - **P4e-R7** The small-run limits are fixed constants:
@@ -111,7 +112,7 @@ Plans 4a, 4b and 4c's Global Constraints bind this plan unchanged. In particular
 ## Review Focus
 
 1. **Windows other than the main shell.** A floating dock window or the confirmation window: picking works there, the outline appears in that window, and the crop comes from that window. Test: Task 6, `picks_in_a_floating_dock_window`.
-2. **Items with no recorded line.** Items made by a `Loader`, `Repeater` or delegate, or created in C++. The label still reads well, and the source falls back to the component's file with `line: null`. Test: Task 2's spike cases become Task 5's `describes_loader_repeater_and_delegate_items`.
+2. **Items with no recorded line.** Spike 14 found that every item made from QML has a line, `Loader`, `Repeater` and delegate items included; only items created in C++ have none. Such an item takes the source of its nearest ancestor that has a line. When no ancestor has one (a window's root item, KDDockWidgets' C++ floating window and title bar), `source` is `null` and the label still reads well. Tests: Task 5's `describes_loader_repeater_and_delegate_items` (expects lines) and `a_cpp_item_takes_its_nearest_ancestors_line`.
 3. **Scaled displays.** At a device pixel ratio of 1.25, 1.5 or 2, crops match the outlined part: the rect is stored in device pixels. Test: Task 6, `crop_matches_the_outline_at_fractional_scale`.
 4. **A worker that dies.** If the PC sleeps or the worker is killed mid-run, the note becomes `interrupted`, never stays `running`. A plan-limit wait survives a restart. Test: Task 10, `a_killed_run_is_interrupted_on_next_start`.
 5. **A failed capture.** The note text is never lost. The note is saved with `capture_failed: true` and can still be sent. Test: Task 8, `a_failed_capture_keeps_the_text`.
@@ -231,11 +232,13 @@ Appendix K holds the "Names that are contracts" above, the `note.json` v1 field 
 **Interfaces:** `LilShim.describeItem(item) -> object`, which returns `{labelPath: [string], qmlType, objectName, noteName, source: {url, line, column} | null, chain: [{url, line, column, qmlType}], rect: {x, y, width, height} /*device px, window-relative*/, windowId, visibleText, props: {enabled, visible, checked?, currentIndex?, text?}}`.
 - `noteName` is read from a plain `property string noteName` on any item. This is a convention, not a new type.
 - `props` gains `selectedText` when the item is a text item with a non-empty selection (QA-091's selected-text pick).
-- URLs stay raw here. `repo_path` maps them in Rust.
+- URLs stay raw here. `repo_path` maps them in Rust (P4e-R4, P4e-R4a).
+- The file comes from the compilation unit (`compilationUnit->fileName()`), never `context->url()`, which names a type's own file at the root of an instance (spike 14).
 
 **Tests** (`// spec: QA-091, QA-093`):
 - `describes_a_plain_item_with_file_and_line`
-- `describes_loader_repeater_and_delegate_items` (Review Focus 2)
+- `describes_loader_repeater_and_delegate_items` (Review Focus 2): each has its own line
+- `a_cpp_item_takes_its_nearest_ancestors_line`, and `null` when no ancestor has one
 - `the_chain_walks_to_the_window`
 - `note_name_wins_over_object_name_wins_over_type`
 - `rect_is_in_device_pixels`
@@ -265,6 +268,8 @@ Appendix K holds the "Names that are contracts" above, the `note.json` v1 field 
 - Esc cancels.
 - The overlay is a `QQuickItem` added to the hovered window's `contentItem` on top: an accent outline plus a label with the label path. It is removed on stop.
 - Picking costs nothing when inactive: no filter is installed.
+- Hidden windows are never picked (KDDockWidgets keeps hidden 1 × 1 indicator windows among the top-level windows).
+- A crop is the item's logical rectangle times `window->devicePixelRatio()`; the grabbed picture reports a ratio of 1 (spike 14).
 
 **Tests** (`// spec: QA-091`):
 - `no_click_reaches_the_app_while_picking`
@@ -273,7 +278,7 @@ Appendix K holds the "Names that are contracts" above, the `note.json` v1 field 
 - `a_drag_makes_a_region_pick`
 - `esc_cancels_and_removes_the_overlay`
 - `picks_in_a_floating_dock_window` (Review Focus 1)
-- `crop_matches_the_outline_at_fractional_scale` (Review Focus 3; run with `QT_SCALE_FACTOR=1.5`)
+- `crop_matches_the_outline_at_fractional_scale` (Review Focus 3; run with `QT_SCALE_FACTOR=1.5`, not the offscreen config's `dpr`, which leaves windows at 1)
 - `no_event_filter_when_inactive`
 
 - [ ] Steps as in Task 3. Commit `feat: the shim's picker works in every app window (plan 4e)`.
