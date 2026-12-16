@@ -4,6 +4,8 @@
 #include <QQuickWindow>
 #include <QRectF>
 #include <QStringList>
+#include <QTextDocument>
+#include <QTextDocumentFragment>
 #include <QtMath>
 
 // The shim's only private headers (Qt6::QmlPrivate; spike 14, §7).
@@ -82,9 +84,30 @@ QString capped(QString text)
     return text;
 }
 
+// What a text item shows, as plain text: rich, styled, Markdown and auto-detected markup lose their
+// tags and hidden link targets.
+QString plainTextOf(const QObject *o)
+{
+    const QString text = o->property("text").toString();
+    if (!hasProperty(o, "textFormat"))
+        return text;
+    constexpr int kStyledText = 4; // Text.StyledText, an HTML subset
+    switch (o->property("textFormat").toInt()) {
+    case Qt::RichText:
+    case kStyledText:
+        return QTextDocumentFragment::fromHtml(text).toPlainText();
+    case Qt::MarkdownText:
+        return QTextDocumentFragment::fromMarkdown(text).toPlainText();
+    case Qt::AutoText:
+        return Qt::mightBeRichText(text) ? QTextDocumentFragment::fromHtml(text).toPlainText() : text;
+    default:
+        return text;
+    }
+}
+
 QString ownText(const QObject *o)
 {
-    return o->property(isMasked(o) ? "displayText" : "text").toString();
+    return isMasked(o) ? o->property("displayText").toString() : plainTextOf(o);
 }
 
 void collectVisibleText(const QQuickItem *item, QStringList *parts, qsizetype *length)
@@ -95,7 +118,7 @@ void collectVisibleText(const QQuickItem *item, QStringList *parts, qsizetype *l
         if (!child->isVisible())
             continue;
         if (child->inherits("QQuickText")) {
-            const QString text = child->property("text").toString();
+            const QString text = plainTextOf(child);
             if (!text.isEmpty()) {
                 parts->append(text);
                 *length += text.size() + 1;

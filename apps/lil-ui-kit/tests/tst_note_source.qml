@@ -201,6 +201,19 @@ TestCase {
         compare(d.props.selectedText.length, 500)
     }
 
+    function test_markup_gives_its_plain_text() { // spec: QA-091, QA-093
+        const w = openFixture("FixtureText.qml")
+        const cases = [["rich", "Open the guide"], ["auto", "Read the notes"], ["wrapper", "Styled"]]
+        for (const [name, plain] of cases) {
+            const d = LilShim.describeItem(named(w, name))
+            compare(d.visibleText, plain, name)
+            const json = JSON.stringify(d)
+            verify(json.indexOf("example.invalid") < 0 && json.indexOf("href") < 0 && json.indexOf("<") < 0,
+                   name + ": no tags, no hidden link")
+        }
+        compare(LilShim.describeItem(named(w, "rich")).props.text, "Open the guide")
+    }
+
     function test_rect_is_in_device_pixels() { // spec: QA-091, QA-093
         const w = openFixture("FixturePlain.qml")
         const box = named(w, "box")
