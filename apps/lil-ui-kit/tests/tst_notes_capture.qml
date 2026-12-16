@@ -39,7 +39,7 @@ TestCase {
     }
 
     // A window with a button-like text and a picture, at logical (20, 30) 200 x 100 for the
-    // picture.
+    // picture, and a picture that fails to load.
     Component {
         id: smallWindow
         Window {
@@ -52,6 +52,8 @@ TestCase {
             property alias swatch: swatch
             Rectangle { id: swatch; width: 64; height: 32; color: "#c04080" }
             Image { id: picture; x: 20; y: 30; width: 200; height: 100 }
+            // A picture that never loads: not one of the window's pictures.
+            Image { x: 250; y: 30; width: 40; height: 40; source: "missing-picture.png" }
             Text { id: label; x: 20; y: 200; text: "Save the take" }
         }
     }
