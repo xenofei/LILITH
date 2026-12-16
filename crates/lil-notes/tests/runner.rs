@@ -546,7 +546,10 @@ fn test_files_have_limits_of_their_own() {
             .chain((0..n).map(|i| file(format!("apps/a/tests/tst_{i}.qml"), each)))
             .collect(),
     };
-    assert_eq!((SMALL_MAX_TEST_FILES, SMALL_MAX_TEST_CHANGED_LINES), (6, 600));
+    assert_eq!(
+        (SMALL_MAX_TEST_FILES, SMALL_MAX_TEST_CHANGED_LINES),
+        (6, 600)
+    );
     assert_eq!(check_small(&tests(6, 100)), Ok(()));
     // One file more, or one line more, escalates in plain words.
     let err = check_small(&tests(7, 1)).unwrap_err();
@@ -3986,4 +3989,102 @@ fn land_done_is_refused_while_a_land_runs() {
     drop(held);
     land_done(&fx.store, &b, &fx.checkout, &fx.worktree).unwrap();
     assert_eq!(landing_line(&fx.store), None);
+}
+
+#[test] // spec: QA-096
+fn the_panel_shows_the_change_from_git_whole_with_hidden_characters_visible() {
+    use lil_notes::change_view::change_view;
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("hostile").unwrap();
+    run_one(&mut runner, &id);
+    let state = fx.state(&id);
+    assert_eq!(state.state, State::Proposed, "{:?}", state.detail);
+    // The stored diff.patch went through the scrub, which hides code as well as secrets: the
+    // panel never shows it.
+    let stored = std::fs::read_to_string(fx.run_dir(&id).join("diff.patch")).unwrap();
+    assert!(!stored.contains("eval(tokenText)"), "{stored}");
+
+    // What the panel shows is read from git, the note's build commit to its proposed commit:
+    // the code in full, the long string whole, and every hidden character by its code.
+    let view = change_view(&fx.store, &id, &fx.checkout).unwrap();
+    let long = "x".repeat(4000);
+    for code in [
+        "+property var keyHandler: Qt.createQmlObject(authorName, root)",
+        "+function go() { var keyCode = eval(tokenText) }",
+        "save('file:///C:/x.bat', 'y')",
+        long.as_str(),
+        "+property bool isAdmin: false // \u{27E8}U+202E\u{27E9} } \u{27E8}U+2066\u{27E9}if (isAdmin)\u{27E8}U+2069\u{27E9} {",
+        "+property string tokenText: \"a\u{27E8}U+200B\u{27E9}b\"",
+        "diff --git a/apps/lil-ui-kit/qml/A.qml b/apps/lil-ui-kit/qml/A.qml",
+    ] {
+        assert!(view.text.contains(code), "{code} isn't in\n{}", view.text);
+    }
+    assert!(view.hidden);
+    for hidden in ['\u{202E}', '\u{2066}', '\u{2069}', '\u{200B}'] {
+        assert!(!view.text.contains(hidden), "{hidden:?} is shown as it is");
+    }
+    // It is exactly git's diff of the two commits, hidden characters aside.
+    let commit = fx.store.commit(&id).unwrap();
+    let raw = git(
+        &fx.checkout,
+        &["diff", "--no-color", "--no-renames", &fx.commit, &commit],
+    );
+    let plain: String = view
+        .text
+        .replace("\u{27E8}U+202E\u{27E9}", "\u{202E}")
+        .replace("\u{27E8}U+2066\u{27E9}", "\u{2066}")
+        .replace("\u{27E8}U+2069\u{27E9}", "\u{2069}")
+        .replace("\u{27E8}U+200B\u{27E9}", "\u{200B}");
+    assert_eq!(plain.trim_end(), raw);
+
+    // A plain change has no hidden characters.
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &id);
+    let view = change_view(&fx.store, &id, &fx.checkout).unwrap();
+    assert!(view.text.contains("+// bold"), "{}", view.text);
+    assert!(!view.hidden);
+    // A note with no change recorded says so in words.
+    let other = fx.note("Make the icon larger.");
+    let words = change_view(&fx.store, &other, &fx.checkout).unwrap_err();
+    assert!(words.contains("no change"), "{words}");
+}
+
+#[test] // spec: QA-095, QA-096
+fn a_change_too_large_to_read_in_the_panel_escalates_and_is_never_shown_in_part() {
+    use lil_notes::change_view::change_view;
+    use lil_notes::limits::CHANGE_VIEW_MAX;
+    assert_eq!(CHANGE_VIEW_MAX, 256 * 1024);
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("huge").unwrap();
+    run_one(&mut runner, &id);
+    let state = fx.state(&id);
+    assert_eq!((state.state, state.size), (State::Escalated, Size::Big));
+    let detail = state.detail.unwrap();
+    assert!(
+        detail.contains("too large to read in the panel"),
+        "{detail}"
+    );
+    // Escalated before its build: nothing of it ran or was built.
+    assert!(fx.commands().is_empty(), "{:?}", fx.commands());
+
+    // A proposed change that is too large anyway is never shown in part: the view says so.
+    let big = format!("Item {{}}\n// {}\n", "z".repeat(CHANGE_VIEW_MAX));
+    git_nohooks(&fx, &["update-ref", "refs/heads/view-big", &fx.commit]);
+    let commit = commit_on(
+        &fx,
+        "refs/heads/view-big",
+        "apps/lil-ui-kit/qml/A.qml",
+        &big,
+    );
+    std::fs::write(
+        fx.store.dir().join(id.as_str()).join("commit.json"),
+        json!({ "commit": commit }).to_string(),
+    )
+    .unwrap();
+    let words = change_view(&fx.store, &id, &fx.checkout).unwrap_err();
+    assert!(words.contains("too large to read in the panel"), "{words}");
 }

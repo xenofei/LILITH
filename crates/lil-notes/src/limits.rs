@@ -16,6 +16,11 @@ pub const SMALL_MAX_TEST_FILES: usize = 6;
 /// At most this many changed lines (added and deleted) in test files, under `apps/**/tests/`.
 pub const SMALL_MAX_TEST_CHANGED_LINES: u64 = 600;
 
+/// The largest change the Point and note panel shows, in bytes of its text as shown
+/// ([`crate::change_view`]): the owner reads a change whole or not at all, so a run whose change
+/// is larger escalates.
+pub const CHANGE_VIEW_MAX: usize = 256 * 1024;
+
 /// A run's time limit.
 pub const RUN_LIMIT: Duration = Duration::from_secs(30 * 60);
 
@@ -135,6 +140,9 @@ pub enum Escalate {
     TooManyTestFiles(usize),
     /// It changes more than [`SMALL_MAX_TEST_CHANGED_LINES`] lines in test files.
     TooManyTestLines(u64),
+    /// Its diff, as the Point and note panel shows it, is this many bytes, more than
+    /// [`CHANGE_VIEW_MAX`].
+    TooLargeToRead(usize),
 }
 
 impl fmt::Display for Escalate {
@@ -176,6 +184,13 @@ impl fmt::Display for Escalate {
                 f,
                 "the change has {n} changed lines in test files; a small run changes at most \
                  {SMALL_MAX_TEST_CHANGED_LINES}"
+            ),
+            Escalate::TooLargeToRead(bytes) => write!(
+                f,
+                "the change is too large to read in the panel: {} KiB as shown, and the panel \
+                 shows a change only whole, at most {} KiB",
+                bytes.div_ceil(1024),
+                CHANGE_VIEW_MAX / 1024
             ),
         }
     }

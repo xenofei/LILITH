@@ -17,8 +17,11 @@
 //! - [`cli`]: `lil dev notes` (`work`, `list`, `mark`, `check`, `land` and
 //!   `accept-checkout-git`);
 //! - [`run_files`]: a note's files for the Point and note panel, checked, and its run's progress
-//!   in words (QA-096).
+//!   in words (QA-096);
+//! - [`change_view`]: the change the panel shows, read whole from git with every hidden
+//!   character shown by its code (QA-096, P4e-R13).
 
+pub mod change_view;
 pub mod checks;
 pub mod claude;
 pub mod cli;

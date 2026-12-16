@@ -46,6 +46,7 @@ use lil_platform::{Clock, SystemClock};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::change_view::{VIEW_DIFF, visible};
 use crate::checks::{
     CHECKS_JSON, CheckReport, ChecksRecord, ChecksState, copy_pictures, grabs_for,
 };
@@ -53,7 +54,7 @@ use crate::claude::{
     CLAUDE_ARGS_V1, RunEvents, removed_vars, restricted_paragraph, supported_help,
 };
 use crate::land::report_suites;
-use crate::limits::{DiffStat, QUOTA_RETRY, RUN_LIMIT, check_small};
+use crate::limits::{CHANGE_VIEW_MAX, DiffStat, Escalate, QUOTA_RETRY, RUN_LIMIT, check_small};
 use crate::scrub::{Scrubber, Terms};
 use crate::store::{NOTE_FILES, ReplyLine, temp_name, write_json};
 use crate::{LIL_TEXT, NOTE_RESTORED, Note, NoteError, NoteId, Result, Size, State, Store};
@@ -452,6 +453,17 @@ pub(crate) fn pinned_git(
     let mut all = env.to_vec();
     all.extend(pinned_env(&paths.hooks, &paths.global, &name, &email));
     Git::new(all)
+}
+
+/// The runner's git as [`pinned_env`] pins it, with the neutral identity, for reading only: the
+/// Point and note panel's view of a change ([`crate::change_view`]).
+pub(crate) fn reading_git(paths: &RunnerPaths) -> Git {
+    Git::new(pinned_env(
+        &paths.hooks,
+        &paths.global,
+        NEUTRAL_NAME,
+        NEUTRAL_EMAIL,
+    ))
 }
 
 /// The variables that pin a git to the runner worktree's git dir: `GIT_DIR` and
@@ -1054,6 +1066,10 @@ impl Runner {
         if let Err(escalate) = check_small(&diff) {
             return Ok((State::Escalated, Some(escalate.to_string())));
         }
+        // The owner reads the change whole in the panel before any of it runs, or not at all.
+        if let Some(escalate) = self.too_large_to_read(&commit)? {
+            return Ok((State::Escalated, Some(escalate.to_string())));
+        }
         let hidden = self.hidden_files(id)?;
         if !hidden.is_empty() {
             let shown: Vec<&str> = hidden.iter().take(10).map(String::as_str).collect();
@@ -1097,6 +1113,15 @@ impl Runner {
         self.store.record_build(id, proposed.trim(), built)?;
         self.wt(&["clean", "-q", "-ffdx"])?;
         Ok((State::Proposed, Some(model.summary)))
+    }
+
+    /// The staged change's size as the Point and note panel will show it ([`VIEW_DIFF`] against
+    /// `commit`, [`visible`]), when it is more than [`CHANGE_VIEW_MAX`].
+    fn too_large_to_read(&self, commit: &str) -> Result<Option<Escalate>> {
+        let mut args = VIEW_DIFF.to_vec();
+        args.extend(["--cached", commit]);
+        let shown = visible(&self.wt(&args)?).text.len();
+        Ok((shown > CHANGE_VIEW_MAX).then_some(Escalate::TooLargeToRead(shown)))
     }
 
     /// What the runner relies on outside the worktree, as it is now, read without git: the

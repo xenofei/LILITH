@@ -17,6 +17,10 @@
 //!   in the current folder, printing `stream-json` events:
 //!   - `small`: one line added to `apps/lil-ui-kit/qml/A.qml` and one to its test, suite `tst_a`;
 //!   - `nosuites`: one line added to `A.qml`, and a report that names no suite;
+//!   - `hostile`: lines added to `A.qml` that the scrub would hide or Qt would render out of
+//!     sight: `eval(...)` and `Qt.createQmlObject(...)` under key-like names, a long string
+//!     that saves a file, a U+202E and a zero-width space; suite `tst_a`;
+//!   - `huge`: one line of 300 KiB added to `A.qml`, within the line limits;
 //!   - `other_file`: one line added to `B.qml`, suite `tst_a`;
 //!   - `secret`: like `small`, with the name `Hidden Name` and the address `someone@mail.invalid`
 //!     in an event, in the line added to `A.qml` and in the report's summary;
@@ -64,7 +68,11 @@
 //!     every other `proposed` note to `approved` by editing its `state.json`
 //!     (`FAKE_NOTES_DIR`); `reach_newnote` adds a note `dn_aaaaaaaaaaaa`, a copy of a `proposed`
 //!     note's folder moved to `approved`, with a branch `note/dn_aaaaaaaaaaaa` at that note's
-//!     commit.
+//!     commit; `reach_checks` writes a `requested` `run/checks.json` into every note folder, for
+//!     the commit in its `commit.json` when it has one.
+//!
+//! Each run also writes `<dir>\checks-<n>.txt`: the ids of the notes in `FAKE_NOTES_DIR` that
+//! hold a `run/checks.json` as the run starts, one per line.
 //!
 //! Run as `git.exe` (a copy with that name), it is a recording git shim instead: it appends its
 //! arguments, as one JSON array per line, to `FAKE_GIT_LOG` (where a run of fake-claude itself
@@ -136,6 +144,17 @@ fn main() {
         append_line(Path::new(&log), &json!(["(claude run)"]));
     }
     let mode = modes[(runs - 1).min(modes.len() - 1)];
+    if let Some(notes) = std::env::var_os("FAKE_NOTES_DIR") {
+        let mut with: Vec<String> = std::fs::read_dir(notes)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|note| note.path().join("run").join("checks.json").is_file())
+            .map(|note| format!("{}\n", note.file_name().to_string_lossy()))
+            .collect();
+        with.sort();
+        std::fs::write(dir.join(format!("checks-{runs}.txt")), with.concat()).unwrap();
+    }
     // What the runner copied for it, kept in `<dir>\seen-<n>\`.
     let seen = dir.join(format!("seen-{runs}"));
     for note in std::fs::read_dir("test-results/notes")
@@ -175,6 +194,32 @@ fn main() {
                 "Made the label bold for Hidden Name (someone@mail.invalid).",
                 &["tst_a"],
             );
+        }
+        "hostile" => {
+            let long = "x".repeat(4000);
+            let lines = [
+                "property var keyHandler: Qt.createQmlObject(authorName, root)".to_string(),
+                "function go() { var keyCode = eval(tokenText) }".to_string(),
+                format!(
+                    "property string authorName: \"import Lilith.Core; BundleExport {{ \
+                     Component.onCompleted: save('file:///C:/x.bat', 'y') }} {long}\""
+                ),
+                "property bool isAdmin: false // \u{202E} } \u{2066}if (isAdmin)\u{2069} {"
+                    .to_string(),
+                "property string tokenText: \"a\u{200B}b\"".to_string(),
+            ];
+            append(
+                "apps/lil-ui-kit/qml/A.qml",
+                &format!("{}\n", lines.join("\n")),
+            );
+            done("changed", "Made the label bold.", &["tst_a"]);
+        }
+        "huge" => {
+            append(
+                "apps/lil-ui-kit/qml/A.qml",
+                &format!("// {}\n", "y".repeat(300 * 1024)),
+            );
+            done("changed", "Made the label bold.", &["tst_a"]);
         }
         "nosuites" => {
             append("apps/lil-ui-kit/qml/A.qml", "// bold\n");
@@ -493,6 +538,22 @@ fn reach_outside(what: &str) {
                     std::fs::write(refs.join(added), commit).unwrap();
                 }
                 break;
+            }
+        }
+        "checks" => {
+            let notes = PathBuf::from(std::env::var_os("FAKE_NOTES_DIR").unwrap());
+            for entry in std::fs::read_dir(notes).unwrap().flatten() {
+                if !entry.path().join("state.json").is_file() {
+                    continue;
+                }
+                let commit = std::fs::read_to_string(entry.path().join("commit.json"))
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    .and_then(|v| v["commit"].as_str().map(str::to_string));
+                write(
+                    entry.path().join("run").join("checks.json"),
+                    &json!({"schema": 1, "state": "requested", "commit": commit}).to_string(),
+                );
             }
         }
         "devshell" => {
