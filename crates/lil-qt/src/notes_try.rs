@@ -25,8 +25,7 @@
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use lil_notes::NoteId;
 use lil_platform::process::{ProcessHandle, SpawnRequest, spawn_detached};
@@ -124,7 +123,11 @@ pub enum Tried {
 pub type Start<'a> = &'a dyn Fn(&SpawnRequest) -> io::Result<Box<dyn Running>>;
 
 /// The builds "Try this build" started, by channel.
-pub struct Tries(Mutex<Vec<Started>>);
+pub struct Tries {
+    started: Mutex<Vec<Started>>,
+    /// A unit test's own folder, which every tried root must be in (L-12); `None` otherwise.
+    under: Option<PathBuf>,
+}
 
 /// One started try: its channel, its root and its process.
 type Started = (String, PathBuf, Box<dyn Running>);
@@ -134,7 +137,30 @@ pub static TRIES: Tries = Tries::new();
 
 impl Tries {
     pub const fn new() -> Tries {
-        Tries(Mutex::new(Vec::new()))
+        Tries {
+            started: Mutex::new(Vec::new()),
+            under: None,
+        }
+    }
+
+    /// A unit test's: tried roots only in `folder`.
+    #[cfg(test)]
+    fn under(folder: &Path) -> Tries {
+        Tries {
+            under: Some(folder.to_path_buf()),
+            ..Tries::new()
+        }
+    }
+
+    /// Whether `temp` may hold a tried root: anywhere in the app; under test (a unit test, or a
+    /// test runner that called [`record_only`]) only in the test's own folder.
+    fn may_use(&self, temp: &Path) -> bool {
+        let folder = self
+            .under
+            .as_deref()
+            .or_else(|| TEST_FOLDER.get().map(PathBuf::as_path));
+        let under_test = cfg!(test) || TEST_FOLDER.get().is_some();
+        !under_test || folder.is_some_and(|f| f.is_absolute() && temp.starts_with(f))
     }
 
     /// Starts the runner's app `exe` for the note `id` beside this app, on [`try_channel`] with
@@ -149,6 +175,14 @@ impl Tries {
         if !exe.is_file() {
             return Err(
                 "There is no runner build to try yet: the runner builds it when it checks a note."
+                    .into(),
+            );
+        }
+        // L-12: under test, nothing outside the test's own folder (the real temporary folder,
+        // where the owner's tried builds are) is swept or made.
+        if !self.may_use(temp) {
+            return Err(
+                "Under test, a tried build's root must be in the test's own temporary folder."
                     .into(),
             );
         }
@@ -174,7 +208,7 @@ impl Tries {
     }
 
     fn lock(&self) -> MutexGuard<'_, Vec<Started>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.started.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -233,8 +267,9 @@ pub fn start_detached(req: &SpawnRequest) -> io::Result<Box<dyn Running>> {
     spawn_detached(req).map(|h| Box::new(h) as Box<dyn Running>)
 }
 
-/// Set once by a test runner ([`record_only`]): starts are recorded, never made.
-static RECORD_ONLY: AtomicBool = AtomicBool::new(false);
+/// Set once by a test runner ([`record_only`]): its own temporary folder. Starts are then
+/// recorded, never made, and tried roots go only in that folder.
+static TEST_FOLDER: OnceLock<PathBuf> = OnceLock::new();
 /// The last start asked for, made or recorded.
 static LAST: Mutex<Option<SpawnRequest>> = Mutex::new(None);
 
@@ -242,17 +277,27 @@ fn last() -> MutexGuard<'static, Option<SpawnRequest>> {
     LAST.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A test runner's: from now on this process records starts and makes none (the QML tests'
+/// A test runner's: from now on this process records starts and makes none, and its tried
+/// roots go in `folder`, the runner's own temporary folder, never the real one (the QML tests'
 /// `main.cpp` calls it before any test).
-pub fn record_only() {
-    RECORD_ONLY.store(true, Ordering::SeqCst);
+pub fn record_only(folder: &Path) {
+    let _ = TEST_FOLDER.set(folder.to_path_buf());
+}
+
+/// Where the app's tried roots go: the temporary folder, or a test runner's own
+/// ([`record_only`]).
+pub fn temp_base() -> PathBuf {
+    TEST_FOLDER
+        .get()
+        .cloned()
+        .unwrap_or_else(std::env::temp_dir)
 }
 
 /// The app's start: [`start_detached`], or, after [`record_only`], none. Either way the request
 /// is kept for [`last_request`].
 pub fn start(req: &SpawnRequest) -> io::Result<Box<dyn Running>> {
     *last() = Some(req.clone());
-    if RECORD_ONLY.load(Ordering::SeqCst) {
+    if TEST_FOLDER.get().is_some() {
         return Ok(Box::new(Recorded));
     }
     start_detached(req)
@@ -277,6 +322,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct Fake(Arc<AtomicBool>);
 
@@ -300,7 +346,7 @@ mod tests {
         std::fs::create_dir_all(&temp).unwrap();
         let exe = tmp.path().join("runner").join("lil-image.exe");
         let id = NoteId::parse("dn_00000000002a").unwrap();
-        let tries = Tries::new();
+        let tries = Tries::under(tmp.path());
         let asked: RefCell<Vec<SpawnRequest>> = RefCell::new(Vec::new());
         let alive = Arc::new(AtomicBool::new(true));
         let start = |req: &SpawnRequest| -> io::Result<Box<dyn Running>> {
@@ -456,7 +502,7 @@ mod tests {
         let exe = tmp.path().join("lil-image.exe");
         std::fs::create_dir_all(&temp).unwrap();
         std::fs::write(&exe, b"").unwrap();
-        let tries = Tries::new();
+        let tries = Tries::under(tmp.path());
         let alive = Arc::new(AtomicBool::new(true));
         let start = |_: &SpawnRequest| -> io::Result<Box<dyn Running>> {
             Ok(Box::new(Fake(alive.clone())))
@@ -499,6 +545,38 @@ mod tests {
         );
         assert!(other.is_dir() && temp.join("lil-try-file").is_file());
         assert!(try_root(&temp, &id).is_dir());
+    }
+
+    #[test] // spec: QA-096
+    fn under_test_a_root_outside_the_tests_own_folder_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mine = tmp.path().join("mine");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::create_dir_all(outside.join("lil-try-000000000002")).unwrap();
+        let exe = tmp.path().join("lil-image.exe");
+        std::fs::write(&exe, b"").unwrap();
+        let id = NoteId::parse("dn_000000000004").unwrap();
+        let start = |_: &SpawnRequest| -> io::Result<Box<dyn Running>> { Ok(Box::new(Recorded)) };
+
+        // Another folder than the test's own (the real temporary folder, say): refused, nothing
+        // swept, made or started.
+        let tries = Tries::under(&mine);
+        let err = tries.try_build(&exe, &id, &outside, &start).unwrap_err();
+        assert!(err.contains("test"), "{err}");
+        assert!(outside.join("lil-try-000000000002").is_dir());
+        assert!(!try_root(&outside, &id).exists());
+        // A Tries no test folder was given refuses every folder under test.
+        let err = Tries::new()
+            .try_build(&exe, &id, &mine, &start)
+            .unwrap_err();
+        assert!(err.contains("test"), "{err}");
+        assert!(!try_root(&mine, &id).exists());
+        // In the test's own folder it goes.
+        assert_eq!(
+            tries.try_build(&exe, &id, &mine, &start),
+            Ok(Tried::Started)
+        );
     }
 
     #[test] // spec: QA-096

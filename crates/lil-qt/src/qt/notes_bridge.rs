@@ -41,7 +41,8 @@
 //!   call, `Store::build_holds`), isn't there, or didn't start. Nothing of this app or its core
 //!   is stopped. `buildHolds(id)` says whether the build is the note's, for the button;
 //!   `lastTried()` is the last start asked for, as `{exe, channel, root, args}` JSON (empty for
-//!   none), and a test runner that called `lil_qt::record_tried_starts` only records starts.
+//!   none), and a test runner that called `lil_qt::record_tried_starts` only records starts and
+//!   keeps tried roots in its own temporary folder.
 //! - **`appMayMove(size, from, to)`**: lil-notes' `app_may_move`, the owner's moves the panel's
 //!   buttons mirror (`qml/notes/NoteStates.js`); a test holds the mirror to it.
 //! - **The list model** (the notes of the store, oldest first): roles `noteId`, `app`, `kind`,
@@ -751,7 +752,7 @@ impl qobject::NotesBridge {
         let tried = crate::notes_try::TRIES.try_build(
             &exe,
             &id,
-            &std::env::temp_dir(),
+            &crate::notes_try::temp_base(),
             &crate::notes_try::start,
         );
         self.set_failure(tried.err())

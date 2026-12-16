@@ -394,7 +394,9 @@ TestCase {
         // This app's core is asked nothing: no drain, no stop.
         compare(t.core.calls.length, calls, JSON.stringify(t.core.calls.slice(calls)))
         verify(host.panel.visible, "the panel and the app stay")
-        verify(TestFiles.removeTriedRoot(tried.root), tried.root)
+        // L-12: the root is in the runner's own temporary folder, never the real one.
+        const parent = tried.root.replace(/\\/g, "/").replace(/\/[^/]*$/, "").toLowerCase()
+        verify(parent !== TestFiles.env("TEMP").replace(/\\/g, "/").toLowerCase(), tried.root)
     }
 
     // Point and note is on in every real app, a `test-<id>` channel's too (its scheme is

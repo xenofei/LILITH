@@ -89,13 +89,14 @@ pub mod ffi {
         fn release_instance();
 
         /// A test runner's, before any test: "Try this build" then records its starts and makes
-        /// none (`crate::notes_try::record_only`).
-        fn record_tried_starts();
+        /// none, and puts its tried roots in `folder`, the runner's own temporary folder
+        /// (`crate::notes_try::record_only`).
+        fn record_tried_starts(folder: &str);
     }
 }
 
-fn record_tried_starts() {
-    crate::notes_try::record_only();
+fn record_tried_starts(folder: &str) {
+    crate::notes_try::record_only(std::path::Path::new(folder));
 }
 
 /// This start's plan, from `boot()` to `claim_instance()`.
