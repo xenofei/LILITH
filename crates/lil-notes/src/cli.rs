@@ -565,6 +565,13 @@ pub fn land_lines(
                 build: own.build,
             };
             land_commands(&input, onto, &paths)
+        })
+        // The printed commands build the landed commit in the runner's build folder.
+        .and_then(|lines| {
+            store
+                .clear_build()
+                .map(|()| lines)
+                .map_err(|e| e.to_string())
         });
     if printed.is_err() && created {
         // Refused: the landing never started.

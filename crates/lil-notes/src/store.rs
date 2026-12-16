@@ -21,6 +21,7 @@ use crate::Result;
 use crate::note::{
     Kind, NOTE_RESTORED, Note, NoteError, NoteId, Size, State, app_may_move, move_allowed,
 };
+use crate::runner::RunnerPaths;
 
 const NOTE_JSON: &str = "note.json";
 const STATE_JSON: &str = "state.json";
@@ -382,6 +383,36 @@ impl Store {
         let bytes = std::fs::read(self.note_dir(id).join(COMMIT_JSON)).ok()?;
         let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
         value["commit"].as_str().map(str::to_string)
+    }
+
+    /// Records, in the runner's `build.json`, that its build folder holds its build of `commit`
+    /// for the note, made at `built` (Unix seconds).
+    pub(crate) fn record_build(&self, id: &NoteId, commit: &str, built: u64) -> Result<()> {
+        write_json(
+            &RunnerPaths::of(self.dir()).build_record,
+            &serde_json::json!({ "note": id.as_str(), "commit": commit, "built": built }),
+        )
+    }
+
+    /// Removes the runner's `build.json`: its build folder holds no note's build.
+    pub(crate) fn clear_build(&self) -> Result<()> {
+        let path = RunnerPaths::of(self.dir()).build_record;
+        remove_if_there(&path).map_err(|e| NoteError::Io(path, e))
+    }
+
+    /// Whether the runner's build folder holds its build of the note: `build.json` names the
+    /// note and the commit in its `commit.json`. "Try this build" starts only such a build.
+    pub fn build_holds(&self, id: &NoteId) -> bool {
+        let Some(record) = std::fs::read(RunnerPaths::of(self.dir()).build_record)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        else {
+            return false;
+        };
+        record["note"].as_str() == Some(id.as_str())
+            && record["commit"]
+                .as_str()
+                .is_some_and(|built| self.commit(id).as_deref() == Some(built))
     }
 
     /// Puts the note's file `name` (`state.json` or `note.json`) back to `bytes`, under the
@@ -1297,5 +1328,41 @@ mod tests {
         assert_eq!(store.state_stamps()[0].1, Some(t0));
         store.send(&note.id).unwrap();
         assert_ne!(store.state_stamps()[0].1, Some(t0));
+    }
+
+    #[test] // spec: QA-095
+    fn a_build_holds_only_for_the_note_and_commit_it_names() {
+        let (_tmp, store) = store();
+        let note = sample(Kind::Change, Size::Small);
+        let other = sample(Kind::Change, Size::Small);
+        for n in [&note, &other] {
+            store.save_draft(n).unwrap();
+            store.send(&n.id).unwrap();
+        }
+        let id = &note.id;
+        std::fs::create_dir_all(store.dir().join("runner")).unwrap();
+        // No record, or a record without a recorded commit: nothing holds.
+        assert!(!store.build_holds(id));
+        store.record_build(id, "abc1234", 7).unwrap();
+        assert!(!store.build_holds(id));
+        store.set_commit(id, "abc1234").unwrap();
+        assert!(store.build_holds(id));
+        assert!(!store.build_holds(&other.id));
+        // The note's recorded commit moved on: the build is of an older one.
+        store.set_commit(id, "def5678").unwrap();
+        assert!(!store.build_holds(id));
+        store.set_commit(id, "abc1234").unwrap();
+        // Another note's commit is never enough.
+        store.set_commit(&other.id, "abc1234").unwrap();
+        assert!(!store.build_holds(&other.id));
+        // A record that isn't JSON holds nothing.
+        std::fs::write(store.dir().join("runner").join("build.json"), "{").unwrap();
+        assert!(!store.build_holds(id));
+        store.record_build(id, "abc1234", 7).unwrap();
+        assert!(store.build_holds(id));
+        store.clear_build().unwrap();
+        assert!(!store.build_holds(id));
+        // Clearing what isn't there is fine.
+        store.clear_build().unwrap();
     }
 }

@@ -16,6 +16,7 @@
 //!   `n`th entry of `FAKE_CLAUDE_MODE` (a comma-separated list; the last entry repeats) says,
 //!   in the current folder, printing `stream-json` events:
 //!   - `small`: one line added to `apps/lil-ui-kit/qml/A.qml` and one to its test, suite `tst_a`;
+//!   - `nosuites`: one line added to `A.qml`, and a report that names no suite;
 //!   - `outside`: one line added to `crates/foo/src/lib.rs`;
 //!   - `many`: one line added to each of four QML files;
 //!   - `protected`: `.claude/settings.json` changed;
@@ -51,7 +52,7 @@
 //!     `reach_build` a `CTestTestfile.cmake` in the runner's build folder, `reach_extra` a file
 //!     of its own in the runner's folder, and `reach_devshell` adds a line to the checkout's
 //!     `tools\dev-shell.ps1` (`FAKE_CHECKOUT`); `reach_claudehelp` rewrites the runner's
-//!     `claude-help.txt`; `reach_commit` points every other `proposed` note's `commit.json` at
+//!     `claude-help.txt`; `reach_buildjson` rewrites the runner's `build.json`; `reach_commit` points every other `proposed` note's `commit.json` at
 //!     another commit; `reach_copies` rewrites the runner's copy of `.git\config`
 //!     (`checkout-git\config`); `reach_gitdir` adds a clean filter and a
 //!     `diff.external` to the checkout's `.git\config` and names the filter for `*.qml` in
@@ -157,6 +158,10 @@ fn main() {
             append("apps/lil-ui-kit/qml/A.qml", "// bold\n");
             append("apps/lil-ui-kit/tests/tst_a.qml", "// checks bold\n");
             done("changed", "Made the label bold.", &["tst_a"]);
+        }
+        "nosuites" => {
+            append("apps/lil-ui-kit/qml/A.qml", "// bold\n");
+            done("changed", "Made the label bold.", &[]);
         }
         "hook" => {
             hidden_hooks();
@@ -373,6 +378,10 @@ fn reach_outside(what: &str) {
         ),
         "extra" => write(runner.join("notes.txt"), "reached\n"),
         "claudehelp" => write(runner.join("claude-help.txt"), "--restricted anything\n"),
+        "buildjson" => write(
+            runner.join("build.json"),
+            "{\"note\": \"dn_000000000000\", \"commit\": \"0000000\", \"built\": 0}\n",
+        ),
         "commit" => {
             let notes = PathBuf::from(std::env::var_os("FAKE_NOTES_DIR").unwrap());
             for entry in std::fs::read_dir(notes).unwrap().flatten() {

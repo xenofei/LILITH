@@ -2577,3 +2577,130 @@ fn another_notes_commit_changed_by_a_run_is_put_back() {
     assert!(state.detail.unwrap().contains("commit.json"));
     assert_eq!(fx.store.commit(&b), Some(recorded));
 }
+
+/// The runner's `build.json`, parsed.
+fn build_record(fx: &Fixture) -> Option<Value> {
+    let bytes = std::fs::read(fx.store.dir().join("runner").join("build.json")).ok()?;
+    Some(serde_json::from_slice(&bytes).unwrap())
+}
+
+#[test] // spec: QA-095
+fn the_runners_build_is_lil_image_in_its_own_build_folders_deploy_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = lil_platform::Env::with_roots(
+        lil_platform::Channel::Test("notes".into()),
+        lil_platform::Roots {
+            roaming: tmp.path().join("R"),
+            local: tmp.path().join("L"),
+            user_profile: tmp.path().join("U"),
+        },
+        "S-1-5-21-1-2-3-1001".to_string(),
+    );
+    let exe = lil_notes::runner::runner_exe(&env);
+    assert_eq!(
+        exe,
+        env.dev_notes_dir()
+            .join("runner")
+            .join("build")
+            .join("deploy")
+            .join("lil-image.exe")
+    );
+    // The folder the QML checks build in, never the runner worktree's own `build\dev`.
+    assert_eq!(
+        exe.parent().unwrap().parent().unwrap(),
+        lil_notes::runner::RunnerPaths::of(&env.dev_notes_dir()).build
+    );
+}
+
+#[test] // spec: QA-095
+fn a_proposed_notes_passed_build_holds_until_another_note_builds() {
+    let fx = Fixture::new();
+    let a = fx.note("Make the label bold.");
+    let b = fx.note("Make the icon larger.");
+    let mut runner = fx.runner("small").unwrap();
+    assert!(!fx.store.build_holds(&a));
+    run_one(&mut runner, &a);
+    assert_eq!(fx.state(&a).state, State::Proposed);
+    let record = build_record(&fx).unwrap();
+    assert_eq!(record["note"], a.as_str());
+    assert_eq!(record["commit"], fx.store.commit(&a).unwrap().as_str());
+    assert_eq!(record["built"], fx.clock.unix());
+    assert!(fx.store.build_holds(&a));
+    assert!(!fx.store.build_holds(&b));
+    // A build for B: the build folder is B's now.
+    run_one(&mut runner, &b);
+    assert_eq!(fx.state(&b).state, State::Proposed);
+    assert!(fx.store.build_holds(&b));
+    assert!(!fx.store.build_holds(&a));
+    assert_eq!(build_record(&fx).unwrap()["note"], b.as_str());
+}
+
+#[test] // spec: QA-095
+fn a_note_without_a_build_keeps_the_record_and_a_failed_build_clears_it() {
+    let mut fx = Fixture::new();
+    let a = fx.note("Make the label bold.");
+    let c = fx.note("Make the label italic.");
+    let b = fx.note("Make the icon larger.");
+    let mut runner = fx.runner("small,nosuites").unwrap();
+    run_one(&mut runner, &a);
+    // No suite, no build: the folder still holds A's build.
+    run_one(&mut runner, &c);
+    assert_eq!(fx.state(&c).state, State::Proposed);
+    assert!(fx.store.build_holds(&a));
+    assert!(!fx.store.build_holds(&c));
+    drop(runner);
+    // A build that starts and fails leaves the folder half rebuilt: nothing holds.
+    fx.checks.fail = vec!["--build".into()];
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &b);
+    assert_eq!(fx.state(&b).state, State::Failed);
+    assert!(build_record(&fx).is_none());
+    assert!(!fx.store.build_holds(&a));
+    assert!(!fx.store.build_holds(&b));
+}
+
+#[test] // spec: QA-095
+fn a_run_that_reached_build_json_or_the_build_folder_never_leaves_a_wrong_record() {
+    let fx = Fixture::new();
+    let a = fx.note("Make the label bold.");
+    let b = fx.note("Make the icon larger.");
+    let c = fx.note("Make the label italic.");
+    let mut runner = fx.runner("small,reach_buildjson,reach_build").unwrap();
+    run_one(&mut runner, &a);
+    let held = std::fs::read(fx.store.dir().join("runner").join("build.json")).unwrap();
+    // B rewrote build.json: it escalates, and the record is A's again.
+    run_one(&mut runner, &b);
+    assert_eq!(fx.state(&b).state, State::Escalated);
+    let detail = fx.state(&b).detail.unwrap();
+    assert!(detail.contains("build.json"), "{detail}");
+    assert_eq!(
+        std::fs::read(fx.store.dir().join("runner").join("build.json")).unwrap(),
+        held
+    );
+    assert!(fx.store.build_holds(&a));
+    // C changed the build folder: it is removed, and the record with it.
+    run_one(&mut runner, &c);
+    assert_eq!(fx.state(&c).state, State::Escalated);
+    assert!(!fx.store.dir().join("runner").join("build").exists());
+    assert!(build_record(&fx).is_none());
+    assert!(!fx.store.build_holds(&a));
+}
+
+#[test] // spec: QA-095
+fn land_takes_the_build_record_away() {
+    let fx = Fixture::new();
+    let a = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &a);
+    approve(&fx, &a);
+    drop(runner);
+    assert!(fx.store.build_holds(&a));
+    // Refused before anything else: the record stays.
+    lil_notes::cli::land_lines(&fx.store, &a, Some("main"), &fx.checkout, &fx.worktree)
+        .unwrap_err();
+    assert!(fx.store.build_holds(&a));
+    // The printed commands build the landed commit in the same folder.
+    lil_notes::cli::land_lines(&fx.store, &a, Some("plan-4e"), &fx.checkout, &fx.worktree).unwrap();
+    assert!(!fx.store.build_holds(&a));
+    assert!(build_record(&fx).is_none());
+}

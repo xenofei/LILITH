@@ -73,11 +73,12 @@ const RUNNER_DIR: &str = "runner";
 
 /// Every name the runner's own folder may hold: what the runner writes there. Anything else in
 /// it after a model run escalates the run.
-const RUNNER_NAMES: [&str; 8] = [
+const RUNNER_NAMES: [&str; 9] = [
     CLAUDE_HELP,
     "hooks",
     "gitconfig",
     "build",
+    BUILD_RECORD,
     "landing.json",
     "landing.lock",
     GIT_COPIES,
@@ -87,6 +88,10 @@ const RUNNER_NAMES: [&str; 8] = [
 /// The `--restricted` paragraph of `claude --help` the owner accepted after the last canary
 /// (`lil dev notes accept-claude-help`): the runner starts only while the help says the same.
 const CLAUDE_HELP: &str = "claude-help.txt";
+
+/// Whose build the build folder holds: the note's id, its proposed commit and the time
+/// ([`Store::build_holds`]). Removed before each build and whenever the build folder is.
+const BUILD_RECORD: &str = "build.json";
 
 /// Where a note folder that a run added goes, out of the store, as `<id>-<time>`: `list` and
 /// `land` never see it (R5-M2).
@@ -101,7 +106,7 @@ const NOTE_FILES: [&str; 3] = ["state.json", "note.json", "commit.json"];
 
 /// The temporary names the runner's atomic writes use in its own folder ([`write_new`]): known
 /// names, and the runner removes any left over when it starts.
-const RUNNER_TEMPS: [&str; 1] = ["landing.json.tmp"];
+const RUNNER_TEMPS: [&str; 2] = ["landing.json.tmp", ".build.json.tmp"];
 
 /// The runner's global git config: empty, rewritten after every model run.
 const GLOBAL_CONFIG: &[u8] = b"";
@@ -126,6 +131,8 @@ pub struct RunnerPaths {
     pub landing_lock: PathBuf,
     /// The accepted `--restricted` paragraph ([`CLAUDE_HELP`]).
     pub claude_help: PathBuf,
+    /// Whose build the build folder holds ([`BUILD_RECORD`]).
+    pub build_record: PathBuf,
 }
 
 impl RunnerPaths {
@@ -139,8 +146,19 @@ impl RunnerPaths {
             landing: own.join("landing.json"),
             landing_lock: own.join("landing.lock"),
             claude_help: own.join(CLAUDE_HELP),
+            build_record: own.join(BUILD_RECORD),
         }
     }
+}
+
+/// The runner's build of the app: `lil-image.exe` in the deploy folder of its own build folder
+/// for `env`'s channel, `<dev notes>\runner\build\deploy\` (`--target deploy`). It holds a
+/// note's build only while [`Store::build_holds`] says so.
+pub fn runner_exe(env: &lil_platform::Env) -> PathBuf {
+    RunnerPaths::of(&env.dev_notes_dir())
+        .build
+        .join("deploy")
+        .join("lil-image.exe")
 }
 
 /// The commit author and committer when the checkout's git config names none.
@@ -756,6 +774,11 @@ impl Runner {
         // land takes only this commit.
         let proposed = self.wt(&["rev-parse", "--verify", "HEAD"])?;
         self.store.set_commit(id, proposed.trim())?;
+        // The build that passed is of this commit: the build folder holds it for this note.
+        if !model.suites.is_empty() {
+            let built = unix(self.options.clock.utc_now());
+            self.store.record_build(id, proposed.trim(), built)?;
+        }
         self.wt(&["clean", "-q", "-ffdx"])?;
         Ok((State::Proposed, Some(model.summary)))
     }
@@ -794,6 +817,7 @@ impl Runner {
         Outside {
             landing: std::fs::read(&paths.landing).ok(),
             claude_help: std::fs::read(&paths.claude_help).ok(),
+            build_record: std::fs::read(&paths.build_record).ok(),
             build,
             git: git_files
                 .iter()
@@ -910,6 +934,14 @@ impl Runner {
                     .map_err(|e| NoteError::Io(paths.claude_help.clone(), e))?,
             }
         }
+        // The build record is the runner's: it goes back as it was.
+        if now.build_record != before.build_record {
+            reached.push(paths.build_record.display().to_string());
+            match &before.build_record {
+                Some(bytes) => write_file(&paths.build_record, bytes)?,
+                None => self.store.clear_build()?,
+            }
+        }
         let build_changed = now.build != before.build;
         if build_changed {
             reached.push(paths.build.display().to_string());
@@ -969,9 +1001,12 @@ impl Runner {
         };
         pin_runner_files(&paths)?;
         reached.extend(changed?);
-        if build_changed && paths.build.exists() {
-            std::fs::remove_dir_all(&paths.build)
-                .map_err(|e| NoteError::Io(paths.build.clone(), e))?;
+        if build_changed {
+            if paths.build.exists() {
+                std::fs::remove_dir_all(&paths.build)
+                    .map_err(|e| NoteError::Io(paths.build.clone(), e))?;
+            }
+            self.store.clear_build()?;
         }
         // The copies stay those of the last clean run.
         if copies_changed {
@@ -1029,6 +1064,8 @@ impl Runner {
     fn qml_checks(&mut self, suites: &[String], report: &mut RunReport) -> Result<Option<String>> {
         let build = RunnerPaths::of(self.store.dir()).build;
         std::fs::create_dir_all(&build).map_err(|e| NoteError::Io(build.clone(), e))?;
+        // The folder is rebuilt from here on: it holds no note's build until this one passes.
+        self.store.clear_build()?;
         let worktree = self.worktree.to_string_lossy().into_owned();
         let build = build.to_string_lossy().into_owned();
         let shell = self.checkout.join("tools").join("dev-shell.ps1");
@@ -1372,6 +1409,8 @@ struct Outside {
     landing: Option<Vec<u8>>,
     /// The accepted `--restricted` paragraph's bytes; `None` when there is none.
     claude_help: Option<Vec<u8>>,
+    /// The build record's bytes ([`BUILD_RECORD`]); `None` when there is none.
+    build_record: Option<Vec<u8>>,
     /// Each file of the build folder, relative to it: its size and modification time.
     build: BTreeMap<PathBuf, (u64, Option<SystemTime>)>,
     /// The checkout's git files ([`Runner::checkout_git_files`]): the copy's name, the path and
