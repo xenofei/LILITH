@@ -3226,3 +3226,152 @@ fn land_rebases_only_the_notes_own_commit() {
     assert_eq!(fx.state(&c).state, State::Approved);
     assert!(!fx.marker.exists());
 }
+
+/// Checks that pass and record their commands, and do `during` once, while the first `ctest`
+/// runs: what the suites could do to the repository while `land` waits for them.
+struct During {
+    commands: Arc<Mutex<Vec<Vec<String>>>>,
+    during: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl During {
+    fn new(during: impl FnOnce() + Send + 'static) -> During {
+        During {
+            commands: Arc::default(),
+            during: Some(Box::new(during)),
+        }
+    }
+}
+
+impl Checks for During {
+    fn run(
+        &mut self,
+        _dir: &Path,
+        command: &[String],
+        _env: &[(OsString, OsString)],
+    ) -> std::io::Result<CheckRun> {
+        self.commands.lock().unwrap().push(command.to_vec());
+        if command.iter().any(|word| word == "ctest")
+            && let Some(during) = self.during.take()
+        {
+            during();
+        }
+        Ok(CheckRun {
+            passed: true,
+            tail: String::new(),
+        })
+    }
+}
+
+/// `land` of `id` onto plan-4e with the checks `checks`.
+fn land_during(fx: &Fixture, id: &NoteId, checks: &mut During) -> Result<Landed, String> {
+    lil_notes::land::land(
+        &fx.store,
+        id,
+        Some("plan-4e"),
+        &fx.checkout,
+        &fx.worktree,
+        checks,
+    )
+}
+
+#[test] // spec: QA-096
+fn git_files_changed_during_the_suites_refuse_land_before_the_fast_forward() {
+    let fx = Fixture::new();
+    let b = approved_note(&fx);
+    let plan = git(&fx.checkout, &["rev-parse", "plan-4e"]);
+    let git_dir = fx.checkout.join(".git");
+    let mut checks = During::new(move || {
+        for (path, add) in [
+            (git_dir.join("config"), "[lilith]\n\tduring = suites\n"),
+            (git_dir.join("info").join("attributes"), "*.qml -diff\n"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut bytes = std::fs::read(&path).unwrap_or_default();
+            bytes.extend_from_slice(add.as_bytes());
+            std::fs::write(&path, bytes).unwrap();
+        }
+    });
+    let err = land_during(&fx, &b, &mut checks).unwrap_err();
+    assert!(err.contains("notes.checkout_changed"), "{err}");
+    assert!(
+        err.contains("config") && err.contains("attributes"),
+        "{err}"
+    );
+    // Refused before the fast-forward: plan-4e never moved.
+    assert!(!err.contains("was fast-forwarded"), "{err}");
+    assert!(
+        checks
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.contains(&"ctest".to_string()))
+    );
+    assert_eq!(git(&fx.checkout, &["rev-parse", "plan-4e"]), plan);
+    assert_eq!(lil_notes::cli::landing_line(&fx.store), None);
+    assert_eq!(fx.state(&b).state, State::Approved);
+    assert!(!fx.marker.exists());
+}
+
+#[test] // spec: QA-096
+fn a_branch_moved_during_the_suites_is_never_forced() {
+    let fx = Fixture::new();
+    let b = approved_note(&fx);
+    let plan = git(&fx.checkout, &["rev-parse", "plan-4e"]);
+    // A commit off the line land rebases onto: plan-4e is moved to it while the suites run.
+    let off = commit_on(&fx, "refs/heads/plan-4e", "README.md", "elsewhere\n");
+    git_nohooks(&fx, &["update-ref", "refs/heads/plan-4e", &plan]);
+    let none = fx._tmp.path().join("no-hooks");
+    let checkout = fx.checkout.clone();
+    let moved_to = off.clone();
+    let mut checks = During::new(move || {
+        let hooks = format!("core.hooksPath={}", bash(&none));
+        let to = ["-c", &hooks, "update-ref", "refs/heads/plan-4e", &moved_to];
+        git(&checkout, &to);
+    });
+    let err = land_during(&fx, &b, &mut checks).unwrap_err();
+    assert!(err.contains("plan-4e is where it was"), "{err}");
+    // The fast-forward refused: plan-4e keeps the commit it was moved to.
+    assert_eq!(git(&fx.checkout, &["rev-parse", "plan-4e"]), off);
+    assert_eq!(lil_notes::cli::landing_line(&fx.store), None);
+    assert_eq!(fx.state(&b).state, State::Approved);
+    assert!(!fx.marker.exists());
+}
+
+#[test] // spec: QA-096
+fn a_git_file_changed_by_the_fast_forward_is_reported_with_the_way_back() {
+    let fx = Fixture::new();
+    let b = approved_note(&fx);
+    let plan = git(&fx.checkout, &["rev-parse", "plan-4e"]);
+    // The runner's hooks folder is checked empty before the rebase (check_for_land); a hook put
+    // there while the suites run is run by the fast-forward's ref update, and changes a git file
+    // the checks read. Only the check after the fast-forward can see that.
+    let hook = fx
+        .store
+        .dir()
+        .join("runner")
+        .join("hooks")
+        .join("reference-transaction");
+    let exclude = bash(&fx.checkout.join(".git").join("info").join("exclude"));
+    let mut checks = During::new(move || {
+        let script = format!("#!/bin/sh\necho '*.during' >> \"{exclude}\"\n");
+        std::fs::write(&hook, script).unwrap();
+    });
+    let err = land_during(&fx, &b, &mut checks).unwrap_err();
+    assert!(err.contains("notes.checkout_changed"), "{err}");
+    assert!(err.contains("exclude"), "{err}");
+    // plan-4e moved, and the message says from where and how to put it back.
+    let now = git(&fx.checkout, &["rev-parse", "plan-4e"]);
+    assert_ne!(now, plan);
+    assert!(
+        err.contains(&format!("was fast-forwarded from {plan} to {now}")),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("update-ref refs/heads/plan-4e {plan} {now}")),
+        "{err}"
+    );
+    assert_eq!(fx.state(&b).state, State::Approved);
+    assert!(!fx.marker.exists());
+}
