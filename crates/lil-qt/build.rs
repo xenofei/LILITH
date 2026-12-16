@@ -41,10 +41,10 @@ fn main() {
 
 /// Records `LIL_SOURCE_COMMIT`, `LIL_SOURCE_DIRTY`, `LIL_PLAN_BRANCH` and `LIL_SOURCE_ROOT`, each
 /// empty when nothing is recorded: in a `stable` build, or when git is missing or fails. The build
-/// never fails because of git. It reruns when the channel, HEAD or the branch's ref (or
-/// `packed-refs` while the ref is packed) changes, never on the index: a `git status` that
-/// refreshed it would rerun the bridge for every developer. So `LIL_SOURCE_DIRTY` is the state
-/// when this last ran.
+/// never fails because of git. It reruns when the channel, HEAD or the branch's ref changes (while
+/// the ref is packed: `packed-refs` and the ref's folder, where the next commit writes it), never
+/// on the index: a `git status` that refreshed it would rerun the bridge for every developer. So
+/// `LIL_SOURCE_DIRTY` is the state when this last ran.
 fn stamp() {
     println!("cargo::rerun-if-env-changed=LIL_BUILD_CHANNEL");
     let stable = std::env::var("LIL_BUILD_CHANNEL").is_ok_and(|c| c == "stable");
@@ -75,13 +75,26 @@ fn source() -> Option<(String, String, String, String)> {
     println!("cargo::rerun-if-changed={}", head.display());
     if let Some(reference) = &symbolic {
         let loose = watch(reference)?;
-        // A packed ref has no file of its own (and a missing file would rerun every build).
-        let watched = if loose.is_file() {
-            loose
+        if loose.is_file() {
+            println!("cargo::rerun-if-changed={}", loose.display());
         } else {
-            watch("packed-refs")?
-        };
-        println!("cargo::rerun-if-changed={}", watched.display());
+            // A packed ref has no file of its own, and a missing file would rerun every build:
+            // watch `packed-refs`, and the nearest folder of the ref that exists, where the next
+            // commit on the branch writes its loose ref.
+            println!(
+                "cargo::rerun-if-changed={}",
+                watch("packed-refs")?.display()
+            );
+            let mut folder = reference.as_str();
+            while let Some((parent, _)) = folder.rsplit_once('/') {
+                folder = parent;
+                let path = watch(folder)?;
+                if path.is_dir() {
+                    println!("cargo::rerun-if-changed={}", path.display());
+                    break;
+                }
+            }
+        }
     }
     let branch = symbolic
         .as_deref()
