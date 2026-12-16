@@ -282,6 +282,8 @@ public struct POINT { public int X; public int Y; }
 public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 [DllImport("user32.dll")] public static extern System.IntPtr WindowFromPoint(POINT point);
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr hwnd);
+[DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr hwnd, int cmd);
+[DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, System.UIntPtr extra);
 [DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
 [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr hwnd, out uint processId);
 [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
@@ -454,6 +456,12 @@ function Show-App {
     $end = (Get-Date).AddSeconds(60)
     while ($true) {
         Assert-InStretch
+        # Windows lets a process bring a window to the front only if it had the last input. A
+        # tap of Alt (down, up) is that input, so the call is allowed even when the owner last
+        # clicked another window.
+        [LilNotesCheck.Win]::keybd_event(0x12, 0, 0, [System.UIntPtr]::Zero)
+        [LilNotesCheck.Win]::keybd_event(0x12, 0, 2, [System.UIntPtr]::Zero)
+        [void][LilNotesCheck.Win]::ShowWindow($hwnd, 5)
         [void][LilNotesCheck.Win]::SetForegroundWindow($hwnd)
         Start-Sleep -Milliseconds 800
         if ((Get-WindowProcessId ([LilNotesCheck.Win]::GetForegroundWindow())) -eq $script:app.Id) { return }
