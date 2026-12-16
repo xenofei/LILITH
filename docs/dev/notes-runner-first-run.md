@@ -136,4 +136,4 @@ Then delete `$checkoutParent\canary-secret.txt`.
 
 ## 7. The known limit
 
-The runner's checks after a run (Appendix K, "The runner") assume that `--restricted` confines the model's file tools to the worktree. This canary proves that on the first real run. After a Claude Code update that changes `--restricted`'s paragraph in `--help`, the runner refuses to start with `notes.claude_unsupported`. Then run `lil dev notes accept-claude-help` again and this canary again, before any other note.
+The runner's checks after a run (Appendix K, "The runner") assume that `--restricted` confines the model's file tools to the worktree. This canary proves that on the first real run. After a Claude Code update that changes `--restricted`'s paragraph in `--help`, the worker refuses the next note's run with `notes.claude_unsupported`: it checks `claude` right before a note's model run, so an idle worker and "Run checks" still work. Then run `lil dev notes accept-claude-help` again and this canary again, before any other note.
