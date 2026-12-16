@@ -306,6 +306,12 @@ pub fn record_only(folder: &Path) {
     let _ = TEST_FOLDER.set(folder.to_path_buf());
 }
 
+/// Whether a test runner called [`record_only`]: then nothing is started, the note runner
+/// (`crate::notes_worker::start`) included.
+pub fn recording() -> bool {
+    TEST_FOLDER.get().is_some()
+}
+
 /// Where the app's tried roots go: the temporary folder, or a test runner's own
 /// ([`record_only`]).
 pub fn temp_base() -> PathBuf {

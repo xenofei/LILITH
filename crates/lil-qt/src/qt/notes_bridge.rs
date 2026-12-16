@@ -10,8 +10,9 @@
 //!   Claude Code profile labels and `config_dir` folders the app knows, which every captured
 //!   string is scrubbed of, ARCH-121; empty while the app reads none), `polling` (P4e-R8,
 //!   below) and, read-only, `error` (the last call's failure in words;
-//!   empty after one that worked) and `stamped` (whether the build has a source stamp, the same
-//!   check `capture` and `save` make: without one every note is big, QA-097).
+//!   empty after one that worked), `stamped` (whether the build has a source stamp, the same
+//!   check `capture` and `save` make: without one every note is big, QA-097) and `workerProblem`
+//!   (below).
 //! - **`capture(picksJson, contextJson, kind)`**: `describeItem`'s maps (or the picker's
 //!   `picks`) and `ShellWindow.noteContext()`, as JSON, and the kind (`change`, `broken` or
 //!   `idea`): the draft's id. The draft is saved with its pictures at once; `diagnostics.recent`
@@ -23,7 +24,9 @@
 //!   **`reject(id)`**, **`makeBig(id)`** and **`resendMasked(id)`**: the owner's moves (Appendix K,
 //!   "Who makes each move"), each true when it was made. The owner's text is written as it is.
 //!   `resendMasked` writes the `.masked.png` copies through the shim first. A move that isn't the
-//!   owner's (the worker's or the orchestrator's) is refused and the note left as it was.
+//!   owner's (the worker's or the orchestrator's) is refused and the note left as it was. A
+//!   `send`, `reply` or `resendMasked` that leaves a small note `queued` starts the note runner
+//!   ([`crate::notes_worker`], P4e-R9).
 //! - **`noteJson(id)`**: `{note, state}`, `note.json` and `state.json` as JSON text; empty when
 //!   there is no such note.
 //! - **The Point and note panel's reads** (Task 9, QA-096), each through `lil-notes`
@@ -45,6 +48,11 @@
 //!   `lastTried()` is the last start asked for, as `{exe, channel, root, args}` JSON (empty for
 //!   none), and a test runner that called `lil_qt::record_tried_starts` only records starts and
 //!   keeps tried roots in its own temporary folder.
+//! - **`startWorker()`**: at the app's start, starts the note runner when a small note waits for
+//!   it (`queued` or `waiting_quota`). Each start of the runner sets `workerProblem`: empty when
+//!   it started, else in words why not and what to do (its `lil.exe` isn't beside the app, or it
+//!   didn't start); the note stays `queued` either way. A test runner that called
+//!   `lil_qt::record_tried_starts` starts no runner.
 //! - **`appMayMove(size, from, to)`**: lil-notes' `app_may_move`, the owner's moves the panel's
 //!   buttons mirror (`qml/notes/NoteStates.js`); a test holds the mirror to it.
 //! - **The list model** (the notes of the store, oldest first): roles `noteId`, `app`, `kind`,
@@ -68,6 +76,7 @@ use serde_json::{Value, json};
 use super::core_object::qobject::json_variant;
 use super::json_list_model::qobject::{core_call, new_core_link};
 use crate::notes_capture::{self, Grabbed, Grabber, WindowAsk};
+use crate::notes_worker;
 
 /// How often a polling bridge looks at the notes' `state.json` times (P4e-R8).
 pub const POLL_MS: u32 = 2000;
@@ -108,6 +117,7 @@ pub mod qobject {
         #[qproperty(bool, polling)]
         #[qproperty(QString, error, READ, NOTIFY)]
         #[qproperty(bool, stamped, READ, NOTIFY)]
+        #[qproperty(QString, worker_problem, READ, NOTIFY)]
         type NotesBridge = super::NotesBridgeRust;
 
         /// A finished pick as a saved draft: its id (module docs).
@@ -174,6 +184,9 @@ pub mod qobject {
         /// The last start "Try this build" asked for, as JSON; empty for none.
         #[qinvokable]
         fn last_tried(self: &NotesBridge) -> QString;
+        /// At the app's start: the note runner, when a small note waits for it (P4e-R9).
+        #[qinvokable]
+        fn start_worker(self: Pin<&mut NotesBridge>);
         /// Whether the app may move a note of `size` from `from` to `to` (lil-notes'
         /// `app_may_move`): the table QML's buttons mirror, for a test to hold them to.
         #[qinvokable]
@@ -259,6 +272,7 @@ pub struct NotesBridgeRust {
     polling: bool,
     error: QString,
     stamped: bool,
+    worker_problem: QString,
     rows: Vec<Summary>,
     /// Each `state.json`'s time when the rows were read (P4e-R8).
     stamps: Vec<(NoteId, Option<SystemTime>)>,
@@ -283,6 +297,7 @@ impl Default for NotesBridgeRust {
             polling: false,
             error: QString::default(),
             stamped: false,
+            worker_problem: QString::default(),
             rows: Vec::new(),
             stamps: Vec::new(),
             poll_generation: 0,
@@ -599,13 +614,18 @@ impl qobject::NotesBridge {
         let sent = self.as_mut().act(id, |store, id| store.send(id));
         if sent {
             self.as_mut().rust_mut().drafts.remove(&id.to_string());
+            self.as_mut().start_worker_for(id);
         }
         sent
     }
 
-    pub fn reply(self: Pin<&mut Self>, id: &QString, text: &QString) -> bool {
+    pub fn reply(mut self: Pin<&mut Self>, id: &QString, text: &QString) -> bool {
         let text = text.to_string();
-        self.act(id, |store, id| store.reply(id, &text))
+        let replied = self.as_mut().act(id, |store, id| store.reply(id, &text));
+        if replied {
+            self.start_worker_for(id);
+        }
+        replied
     }
 
     pub fn approve(self: Pin<&mut Self>, id: &QString) -> bool {
@@ -620,9 +640,9 @@ impl qobject::NotesBridge {
         self.act(id, |store, id| store.set_state_as_app(id, State::Escalated))
     }
 
-    pub fn resend_masked(self: Pin<&mut Self>, id: &QString) -> bool {
+    pub fn resend_masked(mut self: Pin<&mut Self>, id: &QString) -> bool {
         let shim = self.shim.clone();
-        self.act(id, |store, id| {
+        let resent = self.as_mut().act(id, |store, id| {
             let (note, record) = store.get(id)?;
             if record.state != State::Refused {
                 // The store names the move it refuses.
@@ -647,7 +667,47 @@ impl qobject::NotesBridge {
                 }
             }
             store.resend_masked(id)
-        })
+        });
+        if resent {
+            self.start_worker_for(id);
+        }
+        resent
+    }
+
+    /// The note runner, when the note `id` is now a queued small note (P4e-R9).
+    fn start_worker_for(self: Pin<&mut Self>, id: &QString) {
+        let went = match (
+            self.store(),
+            NoteId::parse(&id.to_string()),
+            notes_worker::app_dir(),
+        ) {
+            (Some(store), Ok(id), Some(dir)) => {
+                notes_worker::after_move(&store, &id, &dir, &notes_worker::start)
+            }
+            _ => None,
+        };
+        self.worker_went(went);
+    }
+
+    pub fn start_worker(self: Pin<&mut Self>) {
+        let went = match (self.store(), notes_worker::app_dir()) {
+            (Some(store), Some(dir)) => notes_worker::at_start(&store, &dir, &notes_worker::start),
+            _ => None,
+        };
+        self.worker_went(went);
+    }
+
+    /// `workerProblem` after a start of the note runner: empty when it started, else its
+    /// words. Unchanged when nothing was started.
+    fn worker_went(mut self: Pin<&mut Self>, went: Option<Result<(), String>>) {
+        let Some(went) = went else {
+            return;
+        };
+        let text = QString::from(went.err().as_deref().unwrap_or_default());
+        if self.worker_problem != text {
+            self.as_mut().rust_mut().worker_problem = text;
+            self.as_mut().worker_problem_changed();
+        }
     }
 
     pub fn note_json(&self, id: &QString) -> QString {

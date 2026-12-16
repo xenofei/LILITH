@@ -95,6 +95,7 @@ pub mod money;
 pub mod notes_capture;
 pub mod notes_text;
 pub mod notes_try;
+pub mod notes_worker;
 pub mod paging;
 pub mod pointer_gate;
 pub mod preview;

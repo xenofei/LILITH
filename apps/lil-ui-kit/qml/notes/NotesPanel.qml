@@ -13,6 +13,9 @@
 //   - refused: the plain reason and "Resend with pictures masked";
 //   - a big note: the orchestrator's state and link;
 //   - a draft: "Edit" opens it in the note box (the shell's).
+// When the note runner couldn't start (its lil.exe isn't beside the app, or the start failed), a
+// line under the filters says that small notes stay queued and what to do (the bridge's
+// `workerProblem`, lil_qt::notes_worker).
 // Each button shows only where the note's state offers its move (NoteStates.offers, which mirrors
 // lil-notes' APP_MOVES); every move goes through the bridge, which checks it again, and a refusal
 // shows its words. Notes are read through the bridge only (`notes`, the shell's NotesBridge).
@@ -251,6 +254,17 @@ Rectangle {
             textFormat: Text.PlainText
             wrapMode: Text.Wrap
             color: Theme.textMuted
+        }
+
+        // Why small notes stay queued, and what to do (P4e-R9).
+        Text {
+            id: workerLine
+            visible: text !== ""
+            width: parent.width
+            text: root.notes ? root.notes.workerProblem : ""
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            color: Theme.danger
         }
     }
 

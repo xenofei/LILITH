@@ -602,8 +602,11 @@ Window {
             _openRequests = CoreCall.subscribe(core, "open_requests:image", root, onOpenRequest)
         if (core)
             _eventLogSubscriptions = eventLogTopics.map(topic => CoreCall.subscribe(core, topic, root))
-        if (_notesLive)
+        if (_notesLive) {
             notes.refresh()
+            // A small note left queued or waiting has no runner yet (P4e-R9).
+            notes.startWorker()
+        }
         if (core)
             _thumbsDefault = CoreCall.subscribe(core, "workspace", root, (kind, seq, data) => {
                 if (kind === "event" && data && data.kind === "default_changed")
