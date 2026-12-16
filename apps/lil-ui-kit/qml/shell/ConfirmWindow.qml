@@ -11,6 +11,9 @@
 //
 // While the core isn't connected the buttons are off and a banner says so; the dialogs stay, and a
 // resync reads their live state (ConfirmationList).
+//
+// Point and note (QA-091): the shortcut map's `notes.pick` (Ctrl+Shift+N) starts pointing here too.
+// The window has no top bar, so there is no Point and note button.
 import QtQuick
 import Lilith.Core
 import Lilith.Shim
@@ -44,6 +47,12 @@ Window {
     color: Theme.bg
 
     Component.onCompleted: LilShim.applyPalette(Theme.palette)
+
+    Shortcut {
+        sequence: (JSON.parse(ShellState.shortcuts()).find(b => b.action === "notes.pick") || {keys: ""}).keys
+        context: Qt.ApplicationShortcut
+        onActivated: LilShim.picker.start()
+    }
 
     function handleLaunchJson(json) {
         handleLaunch(JSON.parse(json))

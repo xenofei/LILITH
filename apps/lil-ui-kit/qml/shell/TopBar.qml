@@ -32,9 +32,9 @@
 // The Point and note button (QA-091) starts pointing (`picker`, LilShim.picker), as the shortcut
 // map's `notes.pick` (Ctrl+Shift+N, wired by the shell) does, and is checked while pointing lasts.
 // "Show Point and note" (desktop.get's `show_point_and_note`) shows or hides it, the key not: it
-// shows until the core says otherwise. It is read when the core is ready, again on the `desktop`
-// topic's `resync_required`, and taken from its `settings` events; a read that fails leaves it as
-// it was.
+// shows until the core says otherwise. It is read (ToolRead) while the core is ready, again on
+// the `desktop` topic's `resync_required` or a snapshot, and taken from its `settings` events; a
+// read that fails leaves it as it was.
 //
 // The app switcher has only this app in M1 (APP-164: the plain name first, the proper name beneath
 // it), so it is a label until there is a second. The assistant toggle shows, off and disabled; a tab
@@ -235,15 +235,6 @@ Rectangle {
             picker.start()
     }
 
-    function readDesktop() {
-        if (!coreReady)
-            return
-        CoreCall.call(core, "desktop.get", {}, {
-            owner: root,
-            ok: r => root.applyDesktop(r.structured)
-        })
-    }
-
     function applyDesktop(settings) {
         if (settings)
             showPointAndNote = settings.show_point_and_note !== false
@@ -393,14 +384,7 @@ Rectangle {
         CoreCall.subscribe(core, "caps", root, () => root.requestCapsRead())
         CoreCall.subscribe(core, "usage", root, () => root.requestCapsRead())
         CoreCall.subscribe(core, "workspace", root, (kind, seq, data) => root.onWorkspaceEvent(kind, data))
-        CoreCall.subscribe(core, "desktop", root, (kind, seq, data) => {
-            if (kind === "event" && data && data.kind === "settings")
-                root.applyDesktop(data.settings)
-            else if (kind !== "event")
-                root.readDesktop()
-        })
         readCaps()
-        readDesktop()
     }
 
     Connections {
@@ -411,7 +395,6 @@ Rectangle {
         }
         function onConnectionChanged() {
             root.movedReason = ""
-            root.readDesktop()
             capsRetry.stop()
             if (root.coreReady && (root._capsFailed || !root.capsView)) {
                 root._capsRetryMs = 0
@@ -445,6 +428,26 @@ Rectangle {
                 root._pauseNotice = ""
                 notice.close()
             }
+        }
+    }
+
+    // "Show Point and note". Never `fresh`: the Settings panel's and the first-start card's reads
+    // are, and their tests tell those apart from this one by it.
+    ToolRead {
+        id: desktopRead
+        core: root.core
+        tool: "desktop.get"
+        topic: "desktop"
+        active: root.coreReady
+        onTopicEvent: data => {
+            if (data && data.kind === "settings" && data.settings) {
+                desktopRead.eventApplied()
+                root.applyDesktop(data.settings)
+            }
+        }
+        onAnswered: (structured, current) => {
+            if (current)
+                root.applyDesktop(structured)
         }
     }
 

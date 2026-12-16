@@ -679,8 +679,10 @@ mod tests {
         // `locked: [path]` and `locked_total`, the card's warning for `asset.trash` of an
         // asset with locked files, `9ec12c38a6b2886a` before.) Also unreleased within 1.4:
         // plan 4c's Task 32 added `ThumbView`'s optional `original: ThumbOriginal` (`{w, h}`, the
-        // original picture's size on a large `ready` answer), `bcfd75e2ddd70f2b` before.
-        assert_eq!(h, "b6dfc9040f795cc9");
+        // original picture's size on a large `ready` answer), `bcfd75e2ddd70f2b` before. Also
+        // unreleased within 1.4: plan 4e's Task 7 added `DesktopSettings.show_point_and_note` and
+        // `DesktopSetParams.show_point_and_note`, `b6dfc9040f795cc9` before.
+        assert_eq!(h, "5a485f81b6633d75");
     }
 
     #[test] // spec: ARCH-029

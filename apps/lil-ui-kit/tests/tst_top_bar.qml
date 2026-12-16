@@ -1712,5 +1712,12 @@ TestCase {
         // Another app turns it on: the `desktop` topic says so.
         t.core.emit("desktop", "event", Shapes.settingsChanged(Shapes.desktopSettings({show_point_and_note: true})))
         tryVerify(() => t.bar.pointButton.visible, 2000, "and shows it again")
+        // A core that doesn't know the setting: on.
+        t.core.emit("desktop", "event", Shapes.settingsChanged(Shapes.desktopSettings({show_point_and_note: false})))
+        tryVerify(() => !t.bar.pointButton.visible, 2000)
+        const older = Shapes.desktopSettings()
+        delete older.show_point_and_note
+        t.core.emit("desktop", "event", Shapes.settingsChanged(older))
+        tryVerify(() => t.bar.pointButton.visible, 2000, "a missing field reads as on")
     }
 }

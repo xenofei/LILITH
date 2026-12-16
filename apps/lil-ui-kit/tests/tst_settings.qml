@@ -290,6 +290,27 @@ TestCase {
         verify(reallyVisible(toggleNamed(host.panel, "Pause GPU work while a game or video is fullscreen")))
     }
 
+    function test_show_point_and_note_has_a_card_of_its_own() { // spec: QA-091
+        const core = makeCore()
+        const host = loaded(core, Shapes.desktopSettings({show_point_and_note: false}))
+        const panel = host.panel
+        const card = panel.pointCard
+        verify(card && reallyVisible(card), "a card of its own")
+        compare(card.title, "Point and note")
+        const toggle = toggleNamed(card, "Show Point and note")
+        verify(toggle && reallyVisible(toggle))
+        compare(toggle.checked, false)
+        compare(toggleNamed(panel.desktopToggles, "Show Point and note"), null, "not in GPU work and this PC")
+        verify(card.y >= panel.desktopToggles.y + panel.desktopToggles.height, "after the desktop cards")
+        verify(card.y >= panel.pathCard.y + panel.pathCard.height, "and after the notification path")
+        // A core that doesn't know the setting reads as on.
+        tryVerify(() => core.subscriberCount("desktop") > 0, 5000)
+        const older = Shapes.desktopSettings()
+        delete older.show_point_and_note
+        core.emit("desktop", "event", Shapes.settingsChanged(older))
+        tryCompare(toggle, "checked", true)
+    }
+
     function test_settings_event_updates_the_toggles() { // spec: APP-146
         const core = makeCore()
         const host = loaded(core)

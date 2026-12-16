@@ -394,7 +394,7 @@ fn desktop_set_needs_a_verified_app_and_the_capability() {
 /// `app/desktop.set` edits `suite.toml` with targeted edits (APP-146, CORE-007): comments and
 /// every other key stay; `desktop.get` reads the new values, and the `desktop` topic gets
 /// `{kind: "settings", settings}`.
-#[test] // spec: APP-146, CORE-007
+#[test] // spec: APP-146, CORE-007, QA-091
 fn desktop_set_edits_suite_toml_keeping_comments() {
     let env = TestEnv::new();
     let file = env.env.suite_toml();
@@ -422,7 +422,7 @@ fn desktop_set_edits_suite_toml_keeping_comments() {
     let set = app.call(
         "app/desktop.set",
         json!({"notifications": {"job_finished": false}, "fullscreen_autopause": true,
-               "quiet_while_fullscreen": false}),
+               "quiet_while_fullscreen": false, "show_point_and_note": false}),
     );
     assert_eq!(set["result"]["status"], "ok", "{set}");
     let deadline = Instant::now() + DEADLINE;
@@ -439,6 +439,10 @@ fn desktop_set_edits_suite_toml_keeping_comments() {
         event["data"]["settings"]["fullscreen_autopause"], true,
         "{event}"
     );
+    assert_eq!(
+        event["data"]["settings"]["show_point_and_note"], false,
+        "{event}"
+    );
 
     let text = std::fs::read_to_string(&file).unwrap();
     for kept in [
@@ -449,6 +453,7 @@ fn desktop_set_edits_suite_toml_keeping_comments() {
         "preempt_agent_batches = false\n",
         "quiet_while_fullscreen = false\n",
         "fullscreen_autopause = true\n",
+        "[notes]\nshow_point_and_note = false\n",
     ] {
         assert!(text.contains(kept), "{kept:?} is missing:\n{text}");
     }
@@ -459,6 +464,7 @@ fn desktop_set_edits_suite_toml_keeping_comments() {
     assert_eq!(s["fullscreen_autopause"], true, "{got}");
     assert_eq!(s["quiet_while_fullscreen"], false, "{got}");
     assert_eq!(s["keep_awake_gpu"], true, "{got}");
+    assert_eq!(s["show_point_and_note"], false, "{got}");
 }
 
 /// `app/queue.pause` and `app/queue.resume` (CORE-160, APP-040; Appendix D): a verified app
