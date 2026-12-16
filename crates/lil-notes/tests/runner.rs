@@ -1150,3 +1150,62 @@ fn a_folder_in_the_worktrees_place_says_what_to_do() {
     run_one(&mut runner, &next);
     assert_eq!(fx.state(&next).state, State::Proposed);
 }
+
+#[test] // spec: QA-095
+fn marks_check_and_move_under_one_lock() {
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    for to in [State::Running, State::Proposed, State::Approved] {
+        let by = if to == State::Approved {
+            "app"
+        } else {
+            "worker"
+        };
+        fx.store.set_state(&id, to, by, None).unwrap();
+    }
+    // The orchestrator's check sees `approved` and, while it still holds the note's lock,
+    // another move tries to come in between: it waits, and its move then starts from `landed`.
+    let (seen, go) = std::sync::mpsc::channel();
+    let store = fx.store.clone();
+    let other_id = id.clone();
+    let other = std::thread::spawn(move || {
+        go.recv().unwrap();
+        store.set_state(&other_id, State::Rejected, "orchestrator", Some("between"))
+    });
+    fx.store
+        .set_state_checked(&id, State::Landed, "orchestrator", None, |record| {
+            assert_eq!(record.state, State::Approved);
+            seen.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            Ok(())
+        })
+        .unwrap();
+    let between = other.join().unwrap();
+    assert!(
+        matches!(
+            between,
+            Err(NoteError::Move {
+                from: State::Landed,
+                ..
+            })
+        ),
+        "{between:?}"
+    );
+    assert_eq!(fx.state(&id).state, State::Landed);
+
+    // A refusing check moves nothing.
+    let id = fx.note("Make the icon larger.");
+    let err = fx
+        .store
+        .set_state_checked(&id, State::Running, "worker", None, |_| {
+            Err(NoteError::Run("not now".into()))
+        })
+        .unwrap_err();
+    assert_eq!(err.to_string(), "not now");
+    assert_eq!(fx.state(&id).state, State::Queued);
+
+    // `mark` refuses a move the orchestrator may not make, and makes one it may.
+    let refused = lil_notes::cli::mark_move(&fx.store, &id, State::Landed, None).unwrap_err();
+    assert!(refused.to_string().contains("can't move"), "{refused}");
+    assert_eq!(fx.state(&id).state, State::Queued);
+}

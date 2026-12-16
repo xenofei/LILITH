@@ -204,13 +204,29 @@ impl Store {
     /// kept. A draft is refused with [`NoteError::NotSent`]: only [`Store::send`] moves it out of
     /// `draft`.
     pub fn set_state(&self, id: &NoteId, to: State, by: &str, detail: Option<&str>) -> Result<()> {
+        self.set_state_checked(id, to, by, detail, |_| Ok(()))
+    }
+
+    /// [`Store::set_state`], with `check` run on the note's state first under the same hold of
+    /// its lock: the move is made only when `check` returns `Ok`, and no other move can come in
+    /// between. A refusal from `check` is returned as it is, and nothing changes.
+    pub fn set_state_checked(
+        &self,
+        id: &NoteId,
+        to: State,
+        by: &str,
+        detail: Option<&str>,
+        check: impl FnOnce(&StateRecord) -> Result<()>,
+    ) -> Result<()> {
         if !MOVERS.contains(&by) {
             return Err(NoteError::UnknownBy(by.to_string()));
         }
         let _held = self.lock(id)?;
-        if self.read_state(id)?.state == State::Draft {
+        let record = self.read_state(id)?;
+        if record.state == State::Draft {
             return Err(NoteError::NotSent(id.clone()));
         }
+        check(&record)?;
         self.move_to(id, to, by, detail)
     }
 

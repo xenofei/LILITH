@@ -229,23 +229,24 @@ pub fn orchestrator_may(size: Size, from: State, to: State) -> bool {
     approved || big
 }
 
-fn mark(store: &Store, id: &NoteId, to: State, detail: Option<&str>) -> i32 {
-    let record = match store.get(id) {
-        Ok((_, record)) => record,
-        Err(e) => {
-            eprintln!("lil dev notes mark: {e}");
-            return 1;
+/// `mark`'s move: the orchestrator's rule ([`orchestrator_may`]) is checked and the move made
+/// under one hold of the note's lock, so no other move can come in between.
+pub fn mark_move(store: &Store, id: &NoteId, to: State, detail: Option<&str>) -> crate::Result<()> {
+    store.set_state_checked(id, to, "orchestrator", detail, |record| {
+        if orchestrator_may(record.size, record.state, to) {
+            Ok(())
+        } else {
+            Err(NoteError::Run(format!(
+                "the orchestrator can't move the {} note {id} from `{}` to `{to}`; nothing was \
+                 changed",
+                record.size, record.state
+            )))
         }
-    };
-    if !orchestrator_may(record.size, record.state, to) {
-        eprintln!(
-            "lil dev notes mark: the orchestrator can't move the {} note {id} from `{}` to `{to}`; \
-             nothing was changed",
-            record.size, record.state
-        );
-        return 1;
-    }
-    match store.set_state(id, to, "orchestrator", detail) {
+    })
+}
+
+fn mark(store: &Store, id: &NoteId, to: State, detail: Option<&str>) -> i32 {
+    match mark_move(store, id, to, detail) {
         Ok(()) => {
             println!("{id}: {to}");
             0
