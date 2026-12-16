@@ -305,23 +305,29 @@ fn checkout_and_worktree() -> Result<(PathBuf, PathBuf), String> {
 /// The checkout this `lil` belongs to: the main working tree of the repository that holds its
 /// folder, else of the current folder.
 fn checkout() -> Result<PathBuf, String> {
-    let git = Git::new(Vec::new());
     let starts = [
         std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(Path::to_path_buf)),
         std::env::current_dir().ok(),
     ];
-    for start in starts.into_iter().flatten() {
-        let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-        if let Ok(out) = git.run(&start, &args) {
-            let common = PathBuf::from(out.trim());
-            if let Some(root) = common.parent() {
-                return Ok(root.to_path_buf());
-            }
-        }
-    }
-    Err("lil dev notes: this lil isn't in a LILITH checkout, so there is no runner worktree".into())
+    starts
+        .into_iter()
+        .flatten()
+        .find_map(|start| checkout_of(&start))
+        .ok_or_else(|| {
+            "lil dev notes: this lil isn't in a LILITH checkout, so there is no runner worktree"
+                .into()
+        })
+}
+
+/// The main working tree of the repository that holds `start`: the checkout a `lil` in that
+/// folder works on, so the note runner the app starts from its own folder works on it too.
+/// `None` outside a repository.
+pub fn checkout_of(start: &Path) -> Option<PathBuf> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let out = Git::new(Vec::new()).run(start, &args).ok()?;
+    PathBuf::from(out.trim()).parent().map(Path::to_path_buf)
 }
 
 /// Whether an idle `work` exits now: when it has had nothing to run for `exit_when_idle` since

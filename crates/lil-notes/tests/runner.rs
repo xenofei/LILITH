@@ -4088,3 +4088,17 @@ fn a_change_too_large_to_read_in_the_panel_escalates_and_is_never_shown_in_part(
     let words = change_view(&fx.store, &id, &fx.checkout).unwrap_err();
     assert!(words.contains("too large to read in the panel"), "{words}");
 }
+
+#[test] // spec: QA-096
+fn the_checkout_is_the_main_working_tree_of_the_folders_repository() {
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &id);
+    let main = std::fs::canonicalize(&fx.checkout).unwrap();
+    for start in [fx.checkout.join("apps"), fx.worktree.join("apps").join("lil-ui-kit")] {
+        let found = lil_notes::cli::checkout_of(&start).unwrap();
+        assert_eq!(std::fs::canonicalize(found).unwrap(), main, "{}", start.display());
+    }
+    assert_eq!(lil_notes::cli::checkout_of(fx._tmp.path()), None);
+}
