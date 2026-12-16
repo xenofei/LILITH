@@ -24,6 +24,11 @@ TestCase {
     }
 
     Component {
+        id: unstampedComponent
+        FakeCore {}
+    }
+
+    Component {
         id: logComponent
         EventLogModel {}
     }
@@ -86,8 +91,8 @@ TestCase {
         return "file:///" + path.replace(/\\/g, "/")
     }
 
-    function make() {
-        const core = createTemporaryObject(fakeComponent, tc)
+    function make(unstamped) {
+        const core = createTemporaryObject(unstamped ? unstampedComponent : fakeComponent, tc)
         const log = createTemporaryObject(logComponent, tc, {core: core})
         const dir = TestFiles.newDir("notes")
         const logDir = TestFiles.newDir("logs")
@@ -196,6 +201,23 @@ TestCase {
         compare(note.picks[0].crop, null)
         verify(t.notes.save(id, "It froze", "broken", "small"), t.notes.error)
         verify(t.notes.send(id), t.notes.error)
+    }
+
+    // QA-097: a build with no source stamp makes every note big, whatever the panel asks for.
+    function test_an_unstamped_build_makes_every_note_big() { // spec: QA-097
+        const t = make(true)
+        compare(t.core.sourceCommit, "")
+        const w = createTemporaryObject(smallWindow, tc)
+        waitForRendering(w.contentItem)
+        const id = t.notes.capture(JSON.stringify([LilShim.describeItem(w.label)]), JSON.stringify(context()), "change")
+        let note = JSON.parse(t.notes.noteJson(id)).note
+        compare(note.build.commit, null)
+        compare(note.size, "big")
+        verify(note.size_reason.indexOf("no source stamp") >= 0, note.size_reason)
+        verify(t.notes.save(id, "Keep it", "change", "small"), t.notes.error)
+        const saved = JSON.parse(t.notes.noteJson(id))
+        compare(saved.note.size, "big")
+        compare(saved.state.size, "big")
     }
 
     // The machine is under load when 10 timers of 20 ms come late by more than 15 ms on average.

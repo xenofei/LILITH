@@ -23,6 +23,9 @@
 //! newest [`DIAGNOSTICS`] rows of `diagnostics.recent` ([`add_diagnostics`], when its answer
 //! comes); and for `broken` only the last [`LOG_LINES`] lines of today's app log ([`log_tail`]).
 //!
+//! A note of a build with no source stamp is always big (QA-097): [`capture`] suggests it and
+//! [`save`] keeps it, whatever size the panel asks for.
+//!
 //! "Resend with pictures masked" blacks out each window's `picture_rects` in a copy of its
 //! picture, and in each crop as far as they fall inside it ([`mask_plan`]).
 
@@ -105,7 +108,7 @@ pub fn capture(
     grabber: &mut dyn Grabber,
 ) -> Note {
     let (picks, asks) = picks(input.picks, scrub);
-    let (size, reason) = suggested_size(picks.len(), input.kind);
+    let (size, reason) = sized(picks.len(), input.kind, &input.build);
     let mut note = Note {
         schema: Note::SCHEMA,
         id,
@@ -180,8 +183,14 @@ pub fn save(
 ) -> lil_notes::Result<()> {
     note.text = text.to_string();
     note.kind = kind;
-    note.size = size;
-    note.size_reason = suggested_size(note.picks.len(), kind).1.to_string();
+    let (suggested, reason) = sized(note.picks.len(), kind, &note.build);
+    // An unstamped build makes every note big, whatever the panel asks for (QA-097).
+    note.size = if note.build.commit.is_none() {
+        suggested
+    } else {
+        size
+    };
+    note.size_reason = reason.to_string();
     if kind != Kind::Broken {
         note.recent.log = None;
         let extra = note.recent.events.len().saturating_sub(EVENTS);
@@ -449,6 +458,19 @@ pub fn log_tail(path: &Path, lines: usize) -> Option<Vec<String>> {
             .map(|l| l.trim_end_matches('\r').to_string())
             .collect(),
     )
+}
+
+/// Why every note of an unstamped build is big (QA-097).
+const UNSTAMPED: &str = "This build has no source stamp: every note goes to the orchestrator.";
+
+/// The size of a note of `build` with `picks` pointed parts, with the reason in words: big when
+/// the build has no source stamp (QA-097), else [`suggested_size`].
+fn sized(picks: usize, kind: Kind, build: &BuildStamp) -> (Size, &'static str) {
+    if build.commit.is_none() {
+        (Size::Big, UNSTAMPED)
+    } else {
+        suggested_size(picks, kind)
+    }
 }
 
 /// The size a note suggests (QA-092), with the reason in words: `small` for one or two pointed
@@ -1044,5 +1066,48 @@ mod tests {
         assert_eq!(suggested_size(1, Kind::Broken).0, Size::Big);
         assert_eq!(suggested_size(1, Kind::Idea).0, Size::Big);
         assert!(!suggested_size(1, Kind::Idea).1.is_empty());
+    }
+
+    #[test] // spec: QA-097
+    fn an_unstamped_build_makes_every_note_big() {
+        let (_tmp, store) = store();
+        let picks = json!([part(7, &["Save"], "Save", [0, 0, 10, 10])]);
+        let ctx = context();
+        let mut unstamped = input(&picks, &ctx, Kind::Change, &[]);
+        unstamped.build.commit = None;
+        let mut note = capture(
+            &store,
+            NoteId::new(),
+            unstamped,
+            &scrubber(),
+            &mut FakeGrabber::new(&[]),
+        );
+        assert_eq!(note.size, Size::Big);
+        assert!(
+            note.size_reason.contains("no source stamp"),
+            "{}",
+            note.size_reason
+        );
+        // Whatever the panel asks for.
+        save(&store, &mut note, "Keep it", Kind::Change, Size::Small).unwrap();
+        let (saved, state) = store.get(&note.id).unwrap();
+        assert_eq!((saved.size, state.size), (Size::Big, Size::Big));
+        assert!(
+            saved.size_reason.contains("no source stamp"),
+            "{}",
+            saved.size_reason
+        );
+        // A stamped build keeps the suggestion and the owner's choice.
+        let stamped = input(&picks, &ctx, Kind::Change, &[]);
+        let mut note = capture(
+            &store,
+            NoteId::new(),
+            stamped,
+            &scrubber(),
+            &mut FakeGrabber::new(&[]),
+        );
+        assert_eq!(note.size, Size::Small);
+        save(&store, &mut note, "Keep it", Kind::Change, Size::Small).unwrap();
+        assert_eq!(store.get(&note.id).unwrap().0.size, Size::Small);
     }
 }
