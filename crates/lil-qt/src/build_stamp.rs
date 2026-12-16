@@ -8,6 +8,10 @@
 //! fails. [`from_build_env`] reads those values; a build with no commit is unstamped, and so is
 //! every `stable` build, whatever the values say.
 //!
+//! `build.rs` reruns when HEAD or the branch's ref moves, not when the index or the files change,
+//! so `dirty` means "dirty when the build script last ran": a hint. The runner checks the
+//! checkout's state itself.
+//!
 //! `build.rs` also records the checkout root as `LIL_SOURCE_ROOT`, for the runner only: it is not
 //! part of [`BuildStamp`], so it never reaches `Core` or QML, nor a note.
 
@@ -19,7 +23,8 @@ use lil_platform::process_env::BUILD_CHANNEL;
 pub struct BuildStamp {
     /// The commit the build was made from; `None` in an unstamped build.
     pub commit: Option<String>,
-    /// Whether the checkout had uncommitted changes when it was built; `false` when unstamped.
+    /// Whether the checkout had uncommitted changes when the build script last ran (a hint, not
+    /// rerun by edits alone); `false` when unstamped.
     pub dirty: bool,
     /// The branch it was built on, when that is a `plan-*` branch.
     pub plan_branch: Option<String>,

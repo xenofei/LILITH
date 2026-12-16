@@ -34,6 +34,11 @@ QtObject {
     property var startTimes: ({})
     readonly property string buildId: "0.0.0+fake"
     property string coreBuildId: "0.0.0+fakecore"
+    // The build stamp (QA-097), unstamped by default; a test sets what it needs.
+    property string sourceCommit: ""
+    property bool sourceDirty: false
+    property string planBranch: ""
+    property bool sourceStamped: false
 
     // What the code under test asked.
     property var calls: []        // {id, kind: "call" | "appCall" | "setWorkspace", name, args}

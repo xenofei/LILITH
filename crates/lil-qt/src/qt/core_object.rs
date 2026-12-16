@@ -100,6 +100,7 @@ pub mod qobject {
         #[qproperty(QString, channel_scheme, READ, NOTIFY)]
         #[qproperty(QVariant, start_times, READ, NOTIFY)]
         #[qproperty(QString, source_commit, READ, CONSTANT)]
+        // sourceDirty: dirty when the build script last ran, which edits alone don't rerun: a hint.
         #[qproperty(bool, source_dirty, READ, CONSTANT)]
         #[qproperty(QString, plan_branch, READ, CONSTANT)]
         #[qproperty(bool, source_stamped, READ, CONSTANT)]

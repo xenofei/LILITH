@@ -41,9 +41,10 @@ fn main() {
 
 /// Records `LIL_SOURCE_COMMIT`, `LIL_SOURCE_DIRTY`, `LIL_PLAN_BRANCH` and `LIL_SOURCE_ROOT`, each
 /// empty when nothing is recorded: in a `stable` build, or when git is missing or fails. The build
-/// never fails because of git. It reruns when the channel, HEAD, the branch's ref (or
-/// `packed-refs` while the ref is packed) or the index changes; an edit not yet in the index
-/// doesn't rerun it.
+/// never fails because of git. It reruns when the channel, HEAD or the branch's ref (or
+/// `packed-refs` while the ref is packed) changes, never on the index: a `git status` that
+/// refreshed it would rerun the bridge for every developer. So `LIL_SOURCE_DIRTY` is the state
+/// when this last ran.
 fn stamp() {
     println!("cargo::rerun-if-env-changed=LIL_BUILD_CHANNEL");
     let stable = std::env::var("LIL_BUILD_CHANNEL").is_ok_and(|c| c == "stable");
@@ -65,15 +66,13 @@ fn source() -> Option<(String, String, String, String)> {
         Some(here.join(path))
     };
     let head = watch("HEAD")?;
-    let index = watch("index")?;
     let commit = git(&here, &["rev-parse", "HEAD"])?;
-    // `--no-optional-locks`: no refresh of the index, which would rerun the next build.
+    // `--no-optional-locks`: no refresh of the index from a build.
     let status = git(&here, &["--no-optional-locks", "status", "--porcelain"])?;
     let root = git(&here, &["rev-parse", "--show-toplevel"])?;
     let symbolic = git(&here, &["symbolic-ref", "-q", "HEAD"]);
 
     println!("cargo::rerun-if-changed={}", head.display());
-    println!("cargo::rerun-if-changed={}", index.display());
     if let Some(reference) = &symbolic {
         let loose = watch(reference)?;
         // A packed ref has no file of its own (and a missing file would rerun every build).
