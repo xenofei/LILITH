@@ -468,6 +468,16 @@ Rectangle {
                 pictures: root.pictures
             }
 
+            Text {
+                objectName: "noPictures"
+                width: parent.width
+                visible: root.selectedState === "proposed" && root.pictures.length === 0
+                text: "This run has no before and after pictures."
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                color: Theme.textMuted
+            }
+
             Flow {
                 width: parent.width
                 spacing: Theme.spacing

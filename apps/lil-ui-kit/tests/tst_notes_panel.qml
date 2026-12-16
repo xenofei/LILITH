@@ -259,6 +259,22 @@ TestCase {
         verify(summary.indexOf("null") < 0, summary)
     }
 
+    // A run with no pictures says so; with pictures, the line is gone.
+    function test_a_run_without_pictures_says_so() { // spec: QA-096
+        const t = make()
+        const host = createTemporaryObject(panelHost, tc, {core: t.core, notes: t.notes})
+        waitForRendering(host.contentItem)
+        const id = proposedWithoutPictures(t, host)
+        compare(host.panel.pictures.length, 0)
+        const none = findChild(host.panel, "noPictures")
+        verify(none && none.visible, "says there are no pictures")
+        compare(none.text, "This run has no before and after pictures.")
+        writeRun(t, id, host)
+        t.notes.refresh()
+        tryVerify(() => host.panel.pictures.length === 1, 3000)
+        verify(!none.visible)
+    }
+
     function test_refused_offers_the_masked_resend() { // spec: QA-092, QA-096
         const t = make()
         const host = createTemporaryObject(panelHost, tc, {core: t.core, notes: t.notes})
