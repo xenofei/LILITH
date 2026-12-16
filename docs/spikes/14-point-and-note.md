@@ -9,7 +9,7 @@ GPU: not used. Every Qt check runs on Qt's offscreen platform, where Qt Quick re
 Plan 4e, Task 2. Point and note lets the owner point at a part of a running LILITH app, write what should change, and have Claude Code start on it. Four answers that later tasks of plan 4e build on:
 
 - **Q1 Source lines:** on Qt 6.12, does `QQmlData::get(obj)` give a line and column for items created from a QML file? For plain items, `Loader` content, `Repeater` and `ListView` delegates, `Component.createObject`, KDDockWidgets' frame items and items made in C++: which fields hold them, in which header, and what does `qmlContext(obj)->baseUrl()` give?
-- **Q2 Window grabs:** can `QQuickWindow::grabWindow()` take a picture of a floating KDDockWidgets window and of the confirm window, and how long does a window of 2560 × 1440 logical pixels at a scale of 1.5 take, against plan 4e's 1 s capture budget?
+- **Q2 Window grabs:** can `QQuickWindow::grabWindow()` take a picture of a floating KDDockWidgets window and of the confirm window, and how long does a window of 2560 × 1440 logical pixels at a scale of 1.5 take, against QA-093's 1 s capture budget?
 - **Q3 Headless Claude Code:** for the installed `claude` CLI, its version; the flags for a non-interactive run with a JSON or stream-JSON result, a fixed tool list, a deny list, a permission mode that never prompts and a structured final report; what a run that hits the plan limit prints and its exit code (from the documentation, not provoked); and the argument list that becomes `CLAUDE_ARGS_V1`.
 - **Q4 Qt warnings and the app log:** where recent Qt warnings and errors go today, and whether the newest `lil-image.<date>.log` can be tailed safely while the app writes to it.
 
@@ -47,14 +47,14 @@ Percentiles follow spike 13's rule: the sample at index ⌊q·n⌋ of the sorted
 
 ## 4. Pass criteria
 
-Copied from the plan (Task 2), unchanged by the results, word for word but for two ids that the spec and the public plan don't hold at this commit: the 1 s budget's rule and the source-line ruling are named in words.
+Copied from the plan (Task 2), unchanged by the results.
 
 **Questions, each answered with what was run and what came out:**
 1. On Qt 6.12, does `QQmlData::get(obj)` give a line and column for items created from a QML file?
    - Check each of these: plain items, `Loader` content, `Repeater` and `ListView` delegates, `Component.createObject`, KDDockWidgets' frame items, and items made in C++.
    - Which field names are used, and which header holds them?
    - What does `qmlContext(obj)->baseUrl()` give for each of these?
-2. Can `QQuickWindow::grabWindow()` take a picture of a floating KDDW window and of the confirmation window? How long does it take for a window at 2560 by 1440 logical pixels at a scale of 1.5? The 1 s budget is the capture rule's.
+2. Can `QQuickWindow::grabWindow()` take a picture of a floating KDDW window and of the confirmation window? How long does it take for a window at 2560 by 1440 logical pixels at a scale of 1.5? The 1 s budget is QA-093's.
 3. For the installed `claude` CLI:
    - Its version.
    - The exact flags for a non-interactive run: print mode, a JSON or stream-JSON result, a fixed allowed-tools list, a deny list, a permission mode that never prompts, and a structured final report.
@@ -62,7 +62,7 @@ Copied from the plan (Task 2), unchanged by the results, word for word but for t
    - Record the argument list that becomes `CLAUDE_ARGS_V1`.
 4. Where do recent Qt warnings and errors go today? Confirm that the logs folder's newest `lil-image.<date>.log` can be tailed safely while the app writes to it.
 
-**Gate:** if question 1's answer is "no line for plain items", stop and report. The source-line ruling then falls back to file-only, and the controller re-rules before Task 5.
+**Gate:** if question 1's answer is "no line for plain items", stop and report. P4e-R3 then falls back to file-only, and the controller re-rules before Task 5.
 
 ## 5. Measurements
 
@@ -186,13 +186,13 @@ No read ended in the middle of a line in these runs, because each line is one wr
 ## 6. Verdict
 
 - **Q1: yes, for every item created from QML. The gate does not apply.** Plain items, nested items, `Loader` content, `Repeater` and `ListView` delegates, `Component.createObject`, `Qt.createQmlObject` and the UI kit's own items all have `lineNumber` and `columnNumber`, with `compilationUnit->fileName()` as their file. Only items made in C++ have none: KDDockWidgets' C++ view classes, `new QQuickItem`, and the content items of `Flickable` and `ListView`. An instance of a QML file type is placed where it is used, not in its own file.
-- **Q2: yes, both, offscreen.** `grabWindow()` takes a picture of the floating dock's `KDDockWidgets::QuickView` and of the `ConfirmWindow`, each with its own content. At 2560 × 1440 logical and a scale of 1.5 (3840 × 2160 pixels), on the software backend, the slowest of the 210 grabs at that size was 117.5 ms and every p95 was under 95 ms, well inside 1 s. The same on the desktop's D3D11 renderer, and grabs of real windows, needs the hands-off run.
+- **Q2: yes, both, offscreen.** `grabWindow()` takes a picture of the floating dock's `KDDockWidgets::QuickView` and of the `ConfirmWindow`, each with its own content. At 2560 × 1440 logical and a scale of 1.5 (3840 × 2160 pixels), on the software backend, the slowest of the 210 grabs at that size was 117.5 ms and every p95 was under 95 ms, well inside QA-093's 1 s (which is measured on a smaller window, 2400 × 1350 logical at a scale of 1.5). The same on the desktop's D3D11 renderer, and grabs of real windows, needs the hands-off run.
 - **Q3: every flag the run needs is in 2.1.325's help**; `CLAUDE_ARGS_V1` is proposed in §7. The plan limit has documented text and a documented stream event, but no exit code of its own.
 - **Q4: Qt warnings and errors reach the day's `lil-image.<date>.log` as `qt` lines; debug messages don't. Tailing is safe** with a handle that shares read, write and delete, whole lines only, and a move to the newer date's file after draining the old one. A handle that shares read only must never be used: held while the app has not yet opened the day's file (a start, or a new day), it costs the app every line it logs meanwhile, with nothing in the log to say so.
 
 ## 7. Decision
 
-- **Source lines (plan 4e's source-line ruling): stands.** `NoteSource` reads `QQmlData::get(obj)`:
+- **Source lines (P4e-R3): stands.** `NoteSource` reads `QQmlData::get(obj)`:
   - the line and column from `lineNumber` and `columnNumber` (0 means none);
   - the file from `compilationUnit->fileName()`, never from `context->url()`, which names the type's own file for the root of an instance;
   - for an item with no line, the nearest ancestor that has one; when no ancestor has one (a window's root item, KDDockWidgets' C++ floating window), no source.
@@ -219,14 +219,15 @@ No read ended in the middle of a line in these runs, because each line is one wr
   - Lists go in one comma-separated argument each: these flags take several values (`<tools...>`), so a value list split over arguments could swallow the next one.
   - No `Bash`: a small run edits QML and JavaScript, and the runner runs the checks itself. `--tools` takes the other tools out of the run, so an allow rule in any settings file can't bring them back.
   - `--setting-sources project` keeps the owner's user settings (hooks, plugins, allow rules) out of the run and keeps the repository's. That it leaves the sign-in alone is the documentation's reading, not tested: the first real run, in Task 10, shows it.
-  - The runner checks the help of the installed version for each flag and choice before a run, as plan 4e's argument ruling says.
+  - The runner checks the help of the installed version for each flag and choice before a run, as P4e-R12 says.
 - **The plan limit:** a run is taken as stopped at the limit when its `stream-json` holds a `rate_limit_event` with `status` `rejected`, or its result text starts with `You've hit your`; it waits for `resetsAt`. Any other non-zero exit is a failure.
 - **The log tail:** open with `std::fs::File::open` (or explicitly `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`), never a narrower share; read from the last offset; take whole lines; at the end of a file, drain it and move to a newer `lil-image.<date>.log` if there is one; keep `qt` WARN and ERROR lines.
 
 ## 8. Follow-ups
 
 - **Task 5 (`describeItem`):** an item with no line falls back to the nearest ancestor with one, not to `line: null` with a file: in every case tried only C++-made items lacked a line, and all but three (§5) had such an ancestor. Task 5 decides what those three give: no source, or the file of their first child with a line. The `describes_loader_repeater_and_delegate_items` cases should expect lines, since `Loader`, `Repeater` and delegate items have them. The label of an instance can also name its type's own file (`context->url()`) beside the line where it is used.
-- **Task 5, paths:** `qrc:/qt/qml/Lilith/UiKit/<rest>` maps to `apps/lil-ui-kit/<rest>` (the module's files keep their `qml/` folder). `qrc:/kddockwidgets/…` and Qt's own `qrc:/qt-project.org/…` are unmapped. A `file:` URL (the QML tests, `Qt.createQmlObject` with a local URL) holds a local path, so it must not be "kept as it is": it is reduced to a repository-relative path or dropped.
+- **Task 5, paths (P4e-R4):** `qrc:/qt/qml/Lilith/UiKit/<rest>` maps to `apps/lil-ui-kit/<rest>` (the module's files keep their `qml/` folder). `qrc:/kddockwidgets/…` and Qt's own `qrc:/qt-project.org/…` are unmapped. A `file:` URL (the QML tests, `Qt.createQmlObject` with a local URL) holds a local path, so P4e-R4's "kept as it is" can't apply to it; the controller ruled:
+- **P4e-R4a** A `file:` URL inside the checkout becomes repo-relative, matched on the module folder in its path. Any other `file:` URL keeps only its file name, marked `unmapped`.
 - **Task 6:**
   - the picker skips hidden windows: with one main window and one floating dock, two hidden 1 × 1 `IndicatorWindow`s of KDDockWidgets were among the top-level windows;
   - `crop_matches_the_outline_at_fractional_scale` sets `QT_SCALE_FACTOR` offscreen, not the offscreen config's `"dpr"`, which leaves windows at 1;
