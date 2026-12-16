@@ -99,6 +99,36 @@ TestCase {
         x: 240; y: 160; width: 150; height: 40
     }
 
+    // A part with a transparent one over it (opacity 0, with a child of its own).
+    Rectangle {
+        id: under
+        objectName: "under"
+        x: 130; y: 180; width: 40; height: 30
+        color: "#204060"
+    }
+    Rectangle {
+        objectName: "ghost"
+        x: 130; y: 180; width: 40; height: 30
+        opacity: 0
+        Rectangle { objectName: "ghostChild"; anchors.fill: parent }
+    }
+
+    // A list with a Basic ScrollBar, inactive: its handle is there at opacity 0.
+    ListView {
+        id: list
+        objectName: "list"
+        x: 40; y: 180; width: 80; height: 60
+        clip: true
+        model: 20
+        delegate: Rectangle {
+            objectName: "row" + index
+            width: ListView.view.width
+            height: 20
+            color: index % 2 ? "#303030" : "#383838"
+        }
+        QQC.ScrollBar.vertical: QQC.ScrollBar { id: scrollBar; objectName: "scrollBar" }
+    }
+
     // A ToolTip shown on hover, as the kit's note markers have.
     QQC.Button {
         id: tipButton
@@ -565,6 +595,22 @@ TestCase {
         verify(picker.hovered.labelPath.indexOf("tipButton") >= 0, "a part of the button")
         wait(50)
         verify(!tip.visible, "no hover reaches the button while picking")
+    }
+
+    function test_parts_at_opacity_0_are_not_picked() { // spec: QA-091
+        picker.start()
+        // An inactive ScrollBar's handle (opacity 0) isn't the part; the ScrollBar is.
+        const handle = scrollBar.contentItem
+        compare(handle.opacity, 0, "the ScrollBar is inactive")
+        verify(handle.width > 0 && handle.height > 0)
+        mouseMove(handle, handle.width / 2, handle.height / 2)
+        compare(picker.hovered.objectName, "scrollBar")
+
+        // A transparent part and its child over a visible one: the visible one.
+        mouseMove(under, 20, 15)
+        compare(picker.hovered.objectName, "under")
+        mouseClick(under, 20, 15, Qt.LeftButton, Qt.ShiftModifier)
+        compare(picker.picks[0].objectName, "under")
     }
 
     function test_no_event_filter_when_inactive() { // spec: QA-091

@@ -45,12 +45,13 @@ QList<QQuickItem *> topmostFirst(const QQuickItem *item)
     return kids;
 }
 
-// The deepest visible item at `scenePos` with a non-zero size, enabled or not; `skip` and what is
-// in it are left out. Qt Quick Controls' popup layer (QQuickOverlay, full-window, on top while a
-// popup is open) is only a container: a point on none of its popups goes on to the parts below.
+// The deepest visible item at `scenePos` with a non-zero size, enabled or not. An item at opacity
+// 0 counts as hidden, with what is in it, and so do `skip` and what is in it. Qt Quick Controls'
+// popup layer (QQuickOverlay, full-window, on top while a popup is open) is only a container: a
+// point on none of its popups goes on to the parts below.
 QQuickItem *deepestAt(QQuickItem *item, const QPointF &scenePos, const QQuickItem *skip)
 {
-    if (!item->isVisible() || item == skip)
+    if (!item->isVisible() || item->opacity() <= 0 || item == skip)
         return nullptr;
     const QPointF p = item->mapFromScene(scenePos);
     const bool inside = item->width() > 0 && item->height() > 0 && p.x() >= 0 && p.y() >= 0
