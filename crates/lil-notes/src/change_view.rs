@@ -15,7 +15,7 @@ use std::path::Path;
 
 use crate::limits::{CHANGE_VIEW_MAX, Escalate};
 use crate::runner::{RunnerPaths, reading_git};
-use crate::{NoteId, Store};
+use crate::{NoteError, NoteId, Store};
 
 /// The diff the panel shows, before its two commits (the runner checks the size of the staged
 /// change with `--cached` and the note's commit): no external diff or text conversion runs, no
@@ -97,8 +97,10 @@ fn is_commit(commit: &str, min: usize) -> bool {
 
 /// The change of the note `id` as the panel shows it, read now from git in `checkout` (the
 /// checkout the note runner works on): the note's `build.commit` to the commit in its
-/// `commit.json`. Why it can't be shown, in words: no change recorded, git failed, or larger
-/// than [`CHANGE_VIEW_MAX`] (never shown in part).
+/// `commit.json`, which must be one commit on that build (as `land` takes it: a build commit a
+/// run moved would hide part of the change). Why it can't be shown, in words: no change
+/// recorded, not one commit on its build, git failed, or larger than [`CHANGE_VIEW_MAX`] (never
+/// shown in part).
 pub fn change_view(
     store: &Store,
     id: &NoteId,
@@ -111,11 +113,25 @@ pub fn change_view(
     let Some(base) = note.build.commit.filter(|c| is_commit(c, 7)) else {
         return Err("This note has no build commit to compare its change with.".into());
     };
+    let git = reading_git(&RunnerPaths::of(store.dir()));
+    let unread = |e: NoteError| format!("The change can't be read: {e}");
+    let head_of = |rev: &str| {
+        git.run(
+            checkout,
+            &["rev-parse", "--verify", "--quiet", "--end-of-options", rev],
+        )
+        .map(|out| out.trim().to_string())
+    };
+    let base_head = head_of(&format!("{base}^{{commit}}")).map_err(unread)?;
+    let parent = head_of(&format!("{commit}^")).map_err(unread)?;
+    if parent != base_head {
+        return Err(format!(
+            "This change isn't one commit on its build {base}, so it can't be shown whole."
+        ));
+    }
     let mut args = VIEW_DIFF.to_vec();
-    args.extend([base.as_str(), commit.as_str()]);
-    let raw = reading_git(&RunnerPaths::of(store.dir()))
-        .run(checkout, &args)
-        .map_err(|e| format!("The change can't be read: {e}"))?;
+    args.extend([base_head.as_str(), commit.as_str()]);
+    let raw = git.run(checkout, &args).map_err(unread)?;
     let view = visible(&raw);
     if view.text.len() > CHANGE_VIEW_MAX {
         let mut words = Escalate::TooLargeToRead(view.text.len()).to_string();

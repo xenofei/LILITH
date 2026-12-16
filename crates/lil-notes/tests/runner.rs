@@ -4325,3 +4325,31 @@ fn the_proposed_commit_has_one_fixed_message() {
     assert_eq!(message.trim(), "Point and note change");
     assert!(!message.contains(id.as_str()));
 }
+
+#[test] // spec: QA-096
+fn the_change_is_shown_only_against_its_own_parent() {
+    use lil_notes::change_view::change_view;
+    let fx = Fixture::new();
+    let id = fx.note("Make the label bold.");
+    let mut runner = fx.runner("hostile").unwrap();
+    let commit = proposed(&fx, &mut runner, &id);
+    // A build commit moved to a commit that already holds part of the change (a run can write
+    // its own note.json): the view would show only the rest, so it shows nothing and says why.
+    git_nohooks(&fx, &["update-ref", "refs/heads/view-part", &commit]);
+    let part = commit_on(
+        &fx,
+        "refs/heads/view-part",
+        "apps/lil-ui-kit/qml/B.qml",
+        "Item { }\n",
+    );
+    rewrite_note(&fx, &id, |note| note["build"]["commit"] = json!(part));
+    let words = change_view(&fx.store, &id, &fx.checkout).unwrap_err();
+    assert!(words.contains("isn't one commit on its build"), "{words}");
+    // Its own parent shows the change whole.
+    let parent = git(&fx.checkout, &["rev-parse", &format!("{commit}^")]);
+    rewrite_note(&fx, &id, |note| {
+        note["build"]["commit"] = json!(parent[..12])
+    });
+    let view = change_view(&fx.store, &id, &fx.checkout).unwrap();
+    assert!(view.text.contains("eval(tokenText)"), "{}", view.text);
+}
