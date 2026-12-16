@@ -44,8 +44,10 @@ pub struct RunPicture {
 impl Store {
     /// The path of `name`, a file of the note's folder (`pick-1.png`) or of its `run/`
     /// (`run/after-1.png`), once it is checked to be a file inside that folder: anything else (a
-    /// `..`, a drive or root, a deeper folder, a link out of the folder, a folder, a missing
-    /// file) is refused with [`NoteError::Outside`].
+    /// `..`, a drive or root, a deeper folder, a link out of the folder, a note folder that is
+    /// itself a link out of the store, a folder, a missing file) is refused with
+    /// [`NoteError::Outside`]. The path is the resolved one. A hard link to a file outside the
+    /// folder looks like a file of it: a known limit (only a local process can make one).
     pub fn note_file(&self, id: &NoteId, name: &str) -> Result<PathBuf> {
         let outside = || NoteError::Outside {
             id: id.clone(),
@@ -65,12 +67,20 @@ impl Store {
         let real_folder = folder
             .canonicalize()
             .map_err(|_| NoteError::NotFound(id.clone()))?;
-        let path = folder.join(name);
-        let real = path.canonicalize().map_err(|_| outside())?;
+        // The note's folder itself must be the store's: not a link or junction out of it.
+        let real_store = self
+            .dir()
+            .canonicalize()
+            .map_err(|_| NoteError::NotFound(id.clone()))?;
+        if real_folder != real_store.join(id.as_str()) {
+            return Err(outside());
+        }
+        let real = folder.join(name).canonicalize().map_err(|_| outside())?;
         if !real.starts_with(&real_folder) || !real.is_file() {
             return Err(outside());
         }
-        Ok(path)
+        // The resolved path, so a later read can't be led elsewhere by a name it resolves again.
+        Ok(plain_path(real))
     }
 
     /// The run's before and after pictures, by their number, each checked by
@@ -125,6 +135,18 @@ impl Store {
             .and_then(|f| f.take(max).read_to_end(&mut bytes))
             .map_err(|e| NoteError::Io(path.clone(), e))?;
         Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    }
+}
+
+/// `path` without the `\\?\` prefix `canonicalize` gives it (`\\?\UNC\` as `\\`).
+fn plain_path(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
     }
 }
 
@@ -297,13 +319,20 @@ mod tests {
         let other = sample(Kind::Idea, Size::Big);
         store.save_draft(&other).unwrap();
 
+        let resolved = |p: PathBuf| plain_path(p.canonicalize().unwrap());
         assert_eq!(
             store.note_file(&id, "pick-1.png").unwrap(),
-            folder.join("pick-1.png")
+            resolved(folder.join("pick-1.png"))
         );
         assert_eq!(
             store.note_file(&id, "run/after-1.png").unwrap(),
-            folder.join("run/after-1.png")
+            resolved(folder.join("run/after-1.png"))
+        );
+        assert!(
+            !store
+                .note_file(&id, "pick-1.png")
+                .unwrap()
+                .starts_with(r"\\?\")
         );
         let secret = tmp.path().join("secret.png");
         let secret = secret.to_string_lossy();
@@ -372,6 +401,20 @@ mod tests {
             Err(NoteError::Outside { .. })
         ));
         assert_eq!(store.run_pictures(&id).unwrap(), Vec::new());
+    }
+
+    #[test] // spec: QA-096
+    fn a_note_folder_that_is_a_junction_out_is_refused() {
+        let (tmp, store, _) = store();
+        // The note's folder itself leads out of the store.
+        let outside = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.png"), b"png").unwrap();
+        let id = NoteId::parse("dn_00000000000b").unwrap();
+        junction(&store.dir().join(id.as_str()), &outside);
+        assert!(store.dir().join(id.as_str()).join("secret.png").is_file());
+        let err = store.note_file(&id, "secret.png").unwrap_err();
+        assert!(matches!(err, NoteError::Outside { .. }), "{err}");
     }
 
     #[test] // spec: QA-096
