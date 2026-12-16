@@ -266,3 +266,32 @@ fn a_link_is_set_under_the_note_lock() {
         Err(NoteError::NotFound(_))
     ));
 }
+
+#[test] // spec: QA-096
+fn send_refuses_a_move_that_isnt_theirs() {
+    let (_tmp, store) = store();
+    // A small note that says `lil note` made it: `lil` sends only big notes.
+    let id = draft(&store, Kind::Change, Size::Small, 1);
+    let note_path = store.note_dir(&id).join("note.json");
+    let mut note: Value = serde_json::from_slice(&std::fs::read(&note_path).unwrap()).unwrap();
+    note["app"] = json!("lil");
+    std::fs::write(&note_path, serde_json::to_vec_pretty(&note).unwrap()).unwrap();
+    let state_path = store.note_dir(&id).join("state.json");
+    let (note_before, state_before) = (
+        std::fs::read(&note_path).unwrap(),
+        std::fs::read(&state_path).unwrap(),
+    );
+    let err = store.send(&id).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            NoteError::NotTheirMove { by, size: Size::Small, from: State::Draft, to: State::Queued }
+                if by == "lil"
+        ),
+        "{err}"
+    );
+    // Nothing changed: still a draft, not stamped as sent.
+    assert_eq!(std::fs::read(&state_path).unwrap(), state_before);
+    assert_eq!(std::fs::read(&note_path).unwrap(), note_before);
+    assert_eq!(store.get(&id).unwrap().1.state, State::Draft);
+}
