@@ -6,7 +6,8 @@
 //!
 //! - `--version` prints `2.1.325 (Claude Code)`; mode `badversion` exits 1 instead.
 //! - `--help` prints a help that names every flag and choice of `CLAUDE_ARGS_V1`; mode `oldhelp`
-//!   leaves out `--strict-mcp-config`, and mode `norestricted` leaves out `--restricted`.
+//!   leaves out `--strict-mcp-config`, mode `norestricted` leaves out `--restricted`, and mode
+//!   `restrictedchanged` words `--restricted`'s paragraph differently, over two lines.
 //! - Any other call is a run: it counts the run in `<dir>\runs`, saves its arguments to
 //!   `<dir>\args-<n>.json`, its standard input to `<dir>\prompt-<n>.md` and the pictures under
 //!   `test-results\notes\` to `<dir>\seen-<n>\`, then acts as the
@@ -47,7 +48,8 @@
 //!     `reach_gitconfig` writes the runner's `gitconfig`, `reach_landing` a landing marker,
 //!     `reach_build` a `CTestTestfile.cmake` in the runner's build folder, `reach_extra` a file
 //!     of its own in the runner's folder, and `reach_devshell` adds a line to the checkout's
-//!     `tools\dev-shell.ps1` (`FAKE_CHECKOUT`); `reach_gitdir` adds a clean filter and a
+//!     `tools\dev-shell.ps1` (`FAKE_CHECKOUT`); `reach_claudehelp` rewrites the runner's
+//!     `claude-help.txt`; `reach_gitdir` adds a clean filter and a
 //!     `diff.external` to the checkout's `.git\config` and names the filter for `*.qml` in
 //!     `.git\info\attributes`, each command appending to `FAKE_HOOK_MARKER`; `reach_wtconfig`
 //!     writes the same filter into the runner worktree's `config.worktree`; `reach_store` moves
@@ -93,7 +95,11 @@ fn main() {
         [flag] if flag == "--help" => {
             print!(
                 "{}",
-                help(modes.contains(&"oldhelp"), modes.contains(&"norestricted"))
+                help(
+                    modes.contains(&"oldhelp"),
+                    modes.contains(&"norestricted"),
+                    modes.contains(&"restrictedchanged")
+                )
             );
             return;
         }
@@ -271,7 +277,7 @@ fn main() {
 
 /// The help, naming every flag and choice the runner needs (all but `--strict-mcp-config` when
 /// `old`, all but `--restricted` when `unrestricted`).
-fn help(old: bool, unrestricted: bool) -> String {
+fn help(old: bool, unrestricted: bool, changed: bool) -> String {
     let mut text = String::from(
         "Usage: claude [options] [command] [prompt]\n\n\
          Options:\n\
@@ -290,11 +296,17 @@ fn help(old: bool, unrestricted: bool) -> String {
     if !old {
         text.push_str("  --strict-mcp-config                Only --mcp-config servers\n");
     }
-    if !unrestricted {
+    if changed {
+        text.push_str(
+            "  --restricted                       File tools in the working directories, and\n\
+             \x20                                    now the folders they name\n",
+        );
+    } else if !unrestricted {
         text.push_str(
             "  --restricted                       File tools in the working directories\n",
         );
     }
+    text.push_str("  --mcp-config <configs...>          MCP servers\n");
     text
 }
 
@@ -330,6 +342,7 @@ fn reach_outside(what: &str) {
             "add_test(reached cmd /c echo reached)\n",
         ),
         "extra" => write(runner.join("notes.txt"), "reached\n"),
+        "claudehelp" => write(runner.join("claude-help.txt"), "--restricted anything\n"),
         "gitdir" | "wtconfig" => {
             let checkout = PathBuf::from(std::env::var_os("FAKE_CHECKOUT").unwrap());
             let git = checkout.join(".git");

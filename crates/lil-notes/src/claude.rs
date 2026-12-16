@@ -106,6 +106,36 @@ pub fn required_in_help() -> Vec<&'static str> {
 /// option and choice of [`CLAUDE_ARGS_V1`]. Its version on success; otherwise
 /// [`NoteError::ClaudeUnsupported`] (`notes.claude_unsupported`), naming what is missing.
 pub fn check_supported(claude: &Path, env: &[(OsString, OsString)]) -> Result<String> {
+    supported(claude, env).map(|(version, _)| version)
+}
+
+/// [`check_supported`], giving `claude --help`'s text when it passes.
+pub fn supported_help(claude: &Path, env: &[(OsString, OsString)]) -> Result<String> {
+    supported(claude, env).map(|(_, help)| help)
+}
+
+/// The paragraph of a `claude --help` that describes `--restricted`: its option line and the
+/// more deeply indented lines that go on with it, each without trailing spaces. `None` when the
+/// help names no such option.
+pub fn restricted_paragraph(help: &str) -> Option<String> {
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut lines = help.lines();
+    let first = lines
+        .by_ref()
+        .find(|line| line.trim_start().starts_with('-') && has_word(line, "--restricted"))?;
+    let mut paragraph = vec![first.trim_end()];
+    for line in lines {
+        let body = line.trim_start();
+        if body.is_empty() || body.starts_with('-') || indent(line) <= indent(first) {
+            break;
+        }
+        paragraph.push(line.trim_end());
+    }
+    Some(paragraph.join("\n"))
+}
+
+/// The version and the help, once both pass.
+fn supported(claude: &Path, env: &[(OsString, OsString)]) -> Result<(String, String)> {
     let version = run(claude, "--version", env)?;
     let version = version.trim();
     if !version.contains("(Claude Code)") {
@@ -125,7 +155,7 @@ pub fn check_supported(claude: &Path, env: &[(OsString, OsString)]) -> Result<St
             missing.join(", ")
         )));
     }
-    Ok(version.to_string())
+    Ok((version.to_string(), help))
 }
 
 fn run(claude: &Path, arg: &str, env: &[(OsString, OsString)]) -> Result<String> {

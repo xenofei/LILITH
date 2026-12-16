@@ -43,7 +43,9 @@ use lil_platform::{Clock, SystemClock};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::claude::{CLAUDE_ARGS_V1, RunEvents, check_supported, removed_vars};
+use crate::claude::{
+    CLAUDE_ARGS_V1, RunEvents, removed_vars, restricted_paragraph, supported_help,
+};
 use crate::limits::{DiffStat, QUOTA_RETRY, RUN_LIMIT, check_small};
 use crate::store::ReplyLine;
 use crate::{NOTE_RESTORED, Note, NoteError, NoteId, Result, Size, State, Store};
@@ -71,7 +73,8 @@ const RUNNER_DIR: &str = "runner";
 
 /// Every name the runner's own folder may hold: what the runner writes there. Anything else in
 /// it after a model run escalates the run.
-const RUNNER_NAMES: [&str; 7] = [
+const RUNNER_NAMES: [&str; 8] = [
+    CLAUDE_HELP,
     "hooks",
     "gitconfig",
     "build",
@@ -80,6 +83,10 @@ const RUNNER_NAMES: [&str; 7] = [
     GIT_COPIES,
     QUARANTINE,
 ];
+
+/// The `--restricted` paragraph of `claude --help` the owner accepted after the last canary
+/// (`lil dev notes accept-claude-help`): the runner starts only while the help says the same.
+const CLAUDE_HELP: &str = "claude-help.txt";
 
 /// Where a note folder that a run added goes, out of the store, as `<id>-<time>`: `list` and
 /// `land` never see it (R5-M2).
@@ -117,6 +124,8 @@ pub struct RunnerPaths {
     /// Held a moment by the worker while it picks a note, and by `land` while it writes the
     /// marker, so neither can slip in between the other's check and move.
     pub landing_lock: PathBuf,
+    /// The accepted `--restricted` paragraph ([`CLAUDE_HELP`]).
+    pub claude_help: PathBuf,
 }
 
 impl RunnerPaths {
@@ -129,6 +138,7 @@ impl RunnerPaths {
             build: own.join("build"),
             landing: own.join("landing.json"),
             landing_lock: own.join("landing.lock"),
+            claude_help: own.join(CLAUDE_HELP),
         }
     }
 }
@@ -398,8 +408,9 @@ impl Runner {
                 )?;
             }
         }
-        check_supported(&claude, &options.env)?;
+        let help = supported_help(&claude, &options.env)?;
         let paths = RunnerPaths::of(&dir);
+        check_restricted_text(&paths, &help)?;
         pin_runner_files(&paths)?;
         // A land that stopped between its write and its rename left its temporary file; the
         // landing lock keeps a land running now from losing its own.
@@ -782,6 +793,7 @@ impl Runner {
         }
         Outside {
             landing: std::fs::read(&paths.landing).ok(),
+            claude_help: std::fs::read(&paths.claude_help).ok(),
             build,
             git: git_files
                 .iter()
@@ -888,6 +900,15 @@ impl Runner {
         }
         if now.landing != before.landing {
             reached.push(paths.landing.display().to_string());
+        }
+        // The accepted help is the owner's: it goes back as it was.
+        if now.claude_help != before.claude_help {
+            reached.push(paths.claude_help.display().to_string());
+            match &before.claude_help {
+                Some(bytes) => write_file(&paths.claude_help, bytes)?,
+                None => std::fs::remove_file(&paths.claude_help)
+                    .map_err(|e| NoteError::Io(paths.claude_help.clone(), e))?,
+            }
         }
         let build_changed = now.build != before.build;
         if build_changed {
@@ -1349,6 +1370,8 @@ impl Runner {
 struct Outside {
     /// The landing marker's bytes; `None` when there is none.
     landing: Option<Vec<u8>>,
+    /// The accepted `--restricted` paragraph's bytes; `None` when there is none.
+    claude_help: Option<Vec<u8>>,
     /// Each file of the build folder, relative to it: its size and modification time.
     build: BTreeMap<PathBuf, (u64, Option<SystemTime>)>,
     /// The checkout's git files ([`Runner::checkout_git_files`]): the copy's name, the path and
@@ -1484,6 +1507,48 @@ fn checkout_hooks_changed(git: &Git, checkout: &Path) -> Result<Option<String>> 
             hooks.display()
         )
     }))
+}
+
+/// The runner's start: `help`'s `--restricted` paragraph must be the one the owner accepted
+/// ([`CLAUDE_HELP`]), since the checks after a run rely on it confining the model to the
+/// worktree; else [`NoteError::ClaudeUnsupported`], asking for the canary again.
+fn check_restricted_text(paths: &RunnerPaths, help: &str) -> Result<()> {
+    let now = restricted_paragraph(help);
+    let recorded = std::fs::read_to_string(&paths.claude_help).ok();
+    if now.is_some() && recorded.as_deref().map(str::trim_end) == now.as_deref() {
+        return Ok(());
+    }
+    Err(NoteError::ClaudeUnsupported(format!(
+        "the `--restricted` paragraph of `claude --help` {}, and the runner's checks after a \
+         run rely on it confining the model to the worktree. Read it with `lil dev notes \
+         accept-claude-help`, which records it, then run the canary note \
+         (docs/dev/notes-runner-first-run.md) before any other note",
+        if recorded.is_none() {
+            "has never been accepted"
+        } else {
+            "isn't the one accepted after the last canary"
+        }
+    )))
+}
+
+/// `lil dev notes accept-claude-help`, the owner's own command, never the worker's or the
+/// model's: checks `claude` as the runner's start does, then records the `--restricted`
+/// paragraph of its help as the accepted one. The paragraph.
+pub fn accept_claude_help(
+    store: &Store,
+    claude: &Path,
+    env: &[(OsString, OsString)],
+) -> std::result::Result<String, String> {
+    let help = supported_help(claude, env).map_err(|e| e.to_string())?;
+    let paragraph = restricted_paragraph(&help)
+        .ok_or("`claude --help` describes no --restricted option, so there is nothing to accept")?;
+    let paths = RunnerPaths::of(store.dir());
+    if let Some(own) = paths.claude_help.parent() {
+        std::fs::create_dir_all(own).map_err(|e| e.to_string())?;
+    }
+    write_file(&paths.claude_help, format!("{paragraph}\n").as_bytes())
+        .map_err(|e| e.to_string())?;
+    Ok(paragraph)
 }
 
 /// `land`'s check of the note's branch: `note/<id>` must still point at the commit the runner

@@ -271,6 +271,9 @@ impl Fixture {
     }
 
     fn runner_with(&self, options: Options) -> lil_notes::Result<Runner> {
+        // The owner's acceptance of `--restricted`'s text, as after the canary; a help the
+        // runner can't use has none to accept.
+        let _ = lil_notes::runner::accept_claude_help(&self.store, Path::new(FAKE), &options.env);
         Runner::with_options(
             self.store.clone(),
             self.checkout.clone(),
@@ -787,7 +790,14 @@ fn cli_lists_work_list_mark_land() {
         .collect();
     assert_eq!(
         names,
-        ["work", "list", "mark", "land", "accept-checkout-git"]
+        [
+            "work",
+            "list",
+            "mark",
+            "land",
+            "accept-checkout-git",
+            "accept-claude-help"
+        ]
     );
 
     // `land` prints the commands to run; it refuses main before anything else.
@@ -1778,6 +1788,7 @@ fn writes_outside_the_worktree_escalate_before_any_git_or_check() {
         ("reach_build", "build"),
         ("reach_extra", "notes.txt"),
         ("reach_devshell", "dev-shell.ps1"),
+        ("reach_claudehelp", "claude-help.txt"),
     ] {
         let fx = Fixture::new();
         let id = fx.note("Make the label bold.");
@@ -1804,6 +1815,11 @@ fn writes_outside_the_worktree_escalate_before_any_git_or_check() {
             "{mode}"
         );
         assert_eq!(std::fs::read(own.join("gitconfig")).unwrap(), b"", "{mode}");
+        // The recorded help is the owner's again.
+        if mode == "reach_claudehelp" {
+            let recorded = std::fs::read_to_string(own.join("claude-help.txt")).unwrap();
+            assert!(recorded.contains("working directories"), "{recorded}");
+        }
         // A build folder the run changed is never used again: the next run configures afresh.
         if mode == "reach_build" {
             assert!(!own.join("build").exists());
@@ -2351,4 +2367,46 @@ fn the_checkouts_hooks_folder_must_match_head_before_a_run_and_in_land() {
     std::fs::remove_file(own.join("pre-push")).unwrap();
     run_one(&mut runner, &c);
     assert_eq!(fx.state(&c).state, State::Proposed);
+}
+
+#[test] // spec: QA-095
+fn the_runner_starts_only_with_the_restricted_text_the_owner_accepted() {
+    // Round 8: the checks after a run rely on `--restricted`; its help text is the one the
+    // owner accepted after the last canary, or the runner doesn't start.
+    use lil_notes::runner::accept_claude_help;
+    let fx = Fixture::new();
+    let fake = Path::new(FAKE);
+    let start = |mode: &str| {
+        Runner::with_options(
+            fx.store.clone(),
+            fx.checkout.clone(),
+            fx.worktree.clone(),
+            fake.into(),
+            fx.options(mode),
+        )
+    };
+    let err = start("small").unwrap_err();
+    assert_eq!(err.code(), Some("notes.claude_unsupported"), "{err}");
+    let text = err.to_string();
+    assert!(
+        text.contains("accept-claude-help") && text.contains("canary"),
+        "{text}"
+    );
+    let shown = accept_claude_help(&fx.store, fake, &fx.options("small").env).unwrap();
+    assert_eq!(
+        shown.trim(),
+        "--restricted                       File tools in the working directories"
+    );
+    drop(start("small").unwrap());
+    // A Claude Code whose paragraph changed: refused until the owner accepts it again.
+    let err = start("restrictedchanged").unwrap_err();
+    assert_eq!(err.code(), Some("notes.claude_unsupported"), "{err}");
+    assert!(err.to_string().contains("canary"), "{err}");
+    let shown = accept_claude_help(&fx.store, fake, &fx.options("restrictedchanged").env).unwrap();
+    assert!(shown.contains("now the folders they name"), "{shown}");
+    assert!(!shown.contains("--mcp-config"), "{shown}");
+    drop(start("restrictedchanged").unwrap());
+    assert!(start("small").is_err());
+    // A help with no `--restricted` has nothing to accept.
+    assert!(accept_claude_help(&fx.store, fake, &fx.options("norestricted").env).is_err());
 }

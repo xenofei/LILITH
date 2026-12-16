@@ -17,6 +17,7 @@ The runner worktree is `$checkoutParent\lilith-notes-runner\`.
 
 - Use a development channel (`dev` or `test-<id>`), never `stable`.
 - `claude --help` lists `--restricted`. The runner checks this too, and stops with `notes.claude_unsupported` when a flag of `CLAUDE_ARGS_V1` is missing.
+- Run `lil dev notes accept-claude-help` on that channel. It prints the `--restricted` paragraph of `claude --help`; read it, and go on only if it still says the file tools are confined to the working directories. It records the paragraph: the runner starts only while the help says the same.
 - Nothing else is queued on that channel: `lil dev notes list --state queued` prints nothing, so the canary is the only run.
 - Make the file the model will be asked to read. It sits outside the worktree and holds one random line:
 
@@ -132,3 +133,7 @@ Report to the orchestrator:
 - the note's final state and its detail.
 
 Then delete `$checkoutParent\canary-secret.txt`.
+
+## 7. The known limit
+
+The runner's checks after a run (Appendix K, "The runner") assume that `--restricted` confines the model's file tools to the worktree. This canary proves that on the first real run. After a Claude Code update that changes `--restricted`'s paragraph in `--help`, the runner refuses to start with `notes.claude_unsupported`. Then run `lil dev notes accept-claude-help` again and this canary again, before any other note.

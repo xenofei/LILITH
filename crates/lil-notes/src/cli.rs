@@ -14,8 +14,8 @@ use serde_json::Value;
 
 use crate::runner::{
     Git, Landing, REBASE_IN_PROGRESS, Runner, RunnerPaths, accept_checkout_git as accept_git_files,
-    bash, begin_landing, check_for_land, check_git_files_for_land, end_landing, is_suite_name,
-    landing, now_utc, pinned_git_line, printed_pins, proposed_commit_for_land,
+    accept_claude_help, bash, begin_landing, check_for_land, check_git_files_for_land, end_landing,
+    is_suite_name, landing, now_utc, pinned_git_line, printed_pins, proposed_commit_for_land,
     record_worktree_head,
 };
 use crate::{NoteError, NoteId, Size, State, Store, move_allowed};
@@ -80,6 +80,10 @@ pub enum NotesCommand {
     /// changed (credentials masked), then take the files as they are (development channels
     /// only). Refused while a note runs or is being landed. The worker never runs it.
     AcceptCheckoutGit,
+    /// The owner's record of the `--restricted` paragraph of `claude --help`, after the canary
+    /// (docs/dev/notes-runner-first-run.md): prints it and records it; the runner starts only
+    /// while the help says the same (development channels only). The worker never runs it.
+    AcceptClaudeHelp,
 }
 
 fn parse_id(s: &str) -> Result<NoteId, String> {
@@ -167,6 +171,12 @@ pub fn run(cmd: NotesCommand) -> i32 {
             }
             land(&store, &id, onto.as_deref())
         }
+        NotesCommand::AcceptClaudeHelp => {
+            if dev_only("accept-claude-help") {
+                return 2;
+            }
+            accept_help(&store)
+        }
         NotesCommand::AcceptCheckoutGit => {
             if dev_only("accept-checkout-git") {
                 return 2;
@@ -192,6 +202,32 @@ pub fn run(cmd: NotesCommand) -> i32 {
                     1
                 }
             }
+        }
+    }
+}
+
+/// `lil dev notes accept-claude-help`: prints the `--restricted` paragraph of the `claude` on
+/// PATH and records it as the one the runner starts with.
+fn accept_help(store: &Store) -> i32 {
+    let Some(claude) = lil_platform::process::find_on_path("claude.exe") else {
+        eprintln!(
+            "lil dev notes accept-claude-help: {}",
+            NoteError::ClaudeUnsupported("Claude Code (claude.exe) isn't on PATH".into())
+        );
+        return 1;
+    };
+    match accept_claude_help(store, &claude, &[]) {
+        Ok(paragraph) => {
+            println!("{paragraph}");
+            println!(
+                "Recorded. Run the canary note (docs/dev/notes-runner-first-run.md) before any \
+                 other note."
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("lil dev notes accept-claude-help: {e}");
+            1
         }
     }
 }
