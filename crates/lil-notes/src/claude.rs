@@ -25,7 +25,9 @@ pub const REPORT_SCHEMA_V1: &str = concat!(
 );
 
 /// The exact arguments of every run, one argument each, as spike 14 confirmed them against
-/// `claude` 2.1.325's help; the prompt goes on standard input. Lists are one comma-separated
+/// `claude` 2.1.325's help, with the `Write` and `.git` denials of P4e-R12a added to
+/// `--disallowedTools` (defence in depth: the runner's own checks hold without them); the
+/// prompt goes on standard input. Lists are one comma-separated
 /// argument, because these options take several values and could swallow the next one. None
 /// of them spends extra usage.
 pub const CLAUDE_ARGS_V1: [&str; 20] = [
@@ -44,7 +46,9 @@ pub const CLAUDE_ARGS_V1: [&str; 20] = [
     "--allowedTools",
     "Read,Edit,Write,Glob,Grep",
     "--disallowedTools",
-    "Bash,PowerShell,WebFetch,WebSearch,Agent,Edit(./.github/**),Edit(./.claude/**)",
+    "Bash,PowerShell,WebFetch,WebSearch,Agent,Edit(./.github/**),Write(./.github/**),\
+     Edit(./.claude/**),Write(./.claude/**),Edit(./.git),Write(./.git),Edit(./.git/**),\
+     Write(./.git/**)",
     "--setting-sources",
     "project",
     "--strict-mcp-config",
@@ -262,6 +266,33 @@ mod tests {
         // The schema is JSON.
         let schema: Value = serde_json::from_str(REPORT_SCHEMA_V1).unwrap();
         assert_eq!(schema["required"][2], "suites");
+    }
+
+    #[test] // spec: QA-095
+    fn the_model_may_not_write_github_claude_or_git() {
+        let at = CLAUDE_ARGS_V1
+            .iter()
+            .position(|a| *a == "--disallowedTools")
+            .unwrap();
+        let denied: Vec<&str> = CLAUDE_ARGS_V1[at + 1].split(',').collect();
+        // P4e-R12a: Write as well as Edit, and .git as well as .github and .claude.
+        for rule in [
+            "Bash",
+            "PowerShell",
+            "WebFetch",
+            "WebSearch",
+            "Agent",
+            "Edit(./.github/**)",
+            "Write(./.github/**)",
+            "Edit(./.claude/**)",
+            "Write(./.claude/**)",
+            "Edit(./.git)",
+            "Write(./.git)",
+            "Edit(./.git/**)",
+            "Write(./.git/**)",
+        ] {
+            assert!(denied.contains(&rule), "{rule}");
+        }
     }
 
     #[test] // spec: QA-095
