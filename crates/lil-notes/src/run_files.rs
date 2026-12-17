@@ -440,23 +440,25 @@ mod tests {
             std::fs::write(run.join(name), b"png").unwrap();
         }
         let got = store.run_pictures(&id).unwrap();
+        // The store gives resolved paths; the temp folder can be a short (8.3) path.
+        let real = plain_path(run.canonicalize().unwrap());
         assert_eq!(
             got,
             vec![
                 RunPicture {
                     n: 1,
-                    before: Some(run.join("before-1.png")),
-                    after: Some(run.join("after-1.png"))
+                    before: Some(real.join("before-1.png")),
+                    after: Some(real.join("after-1.png"))
                 },
                 RunPicture {
                     n: 2,
                     before: None,
-                    after: Some(run.join("after-2.png"))
+                    after: Some(real.join("after-2.png"))
                 },
                 RunPicture {
                     n: 10,
                     before: None,
-                    after: Some(run.join("after-10.png"))
+                    after: Some(real.join("after-10.png"))
                 },
             ]
         );
