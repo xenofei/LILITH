@@ -10,8 +10,9 @@
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::io;
+use std::ops::ControlFlow;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -24,17 +25,18 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows::Win32::System::Environment::{FreeEnvironmentStringsW, GetEnvironmentStringsW};
 use windows::Win32::System::Threading::{
-    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, GetCurrentProcess,
-    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_ACCESS_RIGHTS,
+    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, OpenThread, PROCESS_ACCESS_RIGHTS,
     PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    QueryFullProcessImageNameW, RegisterWaitForSingleObject, STARTF_USESHOWWINDOW, STARTUPINFOW,
-    STARTUPINFOW_FLAGS, TerminateProcess, UnregisterWaitEx, WT_EXECUTEONLYONCE,
-    WaitForSingleObject,
+    QueryFullProcessImageNameW, RegisterWaitForSingleObject, ResumeThread, STARTF_USESHOWWINDOW,
+    STARTUPINFOW, STARTUPINFOW_FLAGS, THREAD_SUSPEND_RESUME, TerminateProcess, UnregisterWaitEx,
+    WT_EXECUTEONLYONCE, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
 use windows::core::{PCWSTR, PWSTR};
@@ -1007,6 +1009,238 @@ fn collect(rx: &Output, deadline: std::time::Instant) -> Vec<u8> {
         }
     }
     bytes
+}
+
+/// How a [`run_hidden_streaming`] child ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Streamed {
+    /// The exit code; `None` when the child was killed because it ran past its time, or because
+    /// the callback stopped it.
+    pub code: Option<i32>,
+    /// Whether the callback stopped the run ([`ControlFlow::Break`]).
+    pub stopped: bool,
+    /// Standard error, decoded as UTF-8 with invalid sequences replaced.
+    pub stderr: String,
+}
+
+/// How often [`run_hidden_streaming`] looks whether the child has exited while its output is
+/// quiet.
+const STREAM_POLL: Duration = Duration::from_millis(100);
+
+/// [`run_hidden_with_input`] for a long run whose output is wanted as it comes: each line of
+/// stdout goes to `on_line` as soon as it arrives (on the calling thread, without its `\n` or
+/// `\r\n`, decoded as UTF-8 with invalid sequences replaced), and the call returns when the
+/// child has exited.
+///
+/// The child is hidden the same way (`CREATE_NO_WINDOW`) and runs in a kill-on-close Job
+/// Object: it is created suspended, put in the job and only then resumed, so every process it
+/// starts is in the job too. A child still running after `within` is killed with its whole
+/// process tree, and its `code` is `None`. Once the child has exited, whatever it started and
+/// left running is killed as well, so nothing it started outlives the call.
+///
+/// When `on_line` returns [`ControlFlow::Break`], the child is killed at once with its whole
+/// process tree, `stopped` is set and no further line is delivered.
+///
+/// The output that arrives after the child is gone is still delivered, for up to 2 s.
+#[allow(clippy::too_many_arguments)]
+pub fn run_hidden_streaming(
+    exe: &Path,
+    args: &[&OsStr],
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+    remove: &[&str],
+    input: &[u8],
+    within: Duration,
+    on_line: &mut dyn FnMut(&str) -> ControlFlow<()>,
+) -> io::Result<Streamed> {
+    use std::os::windows::process::CommandExt as _;
+    let deadline = std::time::Instant::now() + within;
+    let mut command = std::process::Command::new(exe);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW_FLAG | CREATE_SUSPENDED.0);
+    for name in remove {
+        command.env_remove(name);
+    }
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let job = crate::job_object::KillOnCloseJob::new()?;
+    let mut child = {
+        let _spawning = spawn_lock();
+        command.spawn()?
+    };
+    let started = (|| {
+        // SAFETY: the child's process handle is open for as long as `child` lives; the copy is
+        // owned by the `ProcessHandle`, which closes it.
+        let own =
+            unsafe { BorrowedHandle::borrow_raw(child.as_raw_handle()) }.try_clone_to_owned()?;
+        job.assign(&ProcessHandle::from_owned(own, child.id()))?;
+        resume_threads(child.id())
+    })();
+    if let Err(e) = started {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    if let Some(mut stdin) = child.stdin.take() {
+        let input = input.to_vec();
+        // A child that stops reading early only ends the write; the pipe closes on drop.
+        std::thread::spawn(move || {
+            let _ = io::Write::write_all(&mut stdin, &input);
+        });
+    }
+    let lines = line_reader(child.stdout.take());
+    let stderr = reader(child.stderr.take());
+
+    let mut exited = None;
+    let mut stopped = false;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match lines.recv_timeout(left.min(STREAM_POLL)) {
+            Ok(line) => {
+                if on_line(&line).is_break() {
+                    stopped = true;
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if let Some(status) = child.try_wait()? {
+                    exited = Some(status);
+                    break;
+                }
+            }
+        }
+    }
+    let code = match exited {
+        Some(status) => status.code(),
+        None if stopped => {
+            // Stopped by the callback: the whole tree goes now.
+            let _ = job.terminate();
+            child.wait()?;
+            None
+        }
+        None => {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let millis = u32::try_from(left.as_millis()).unwrap_or(u32::MAX - 1);
+            // SAFETY: the child's process handle is open for as long as `child` lives.
+            let waited = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), millis) };
+            if waited == WAIT_OBJECT_0 {
+                child.wait()?.code()
+            } else {
+                // Past its time: the whole tree goes.
+                let _ = job.terminate();
+                child.wait()?;
+                None
+            }
+        }
+    };
+    // Whatever the child started and left running holds the pipes open: it goes too.
+    let _ = job.terminate();
+    let grace = std::time::Instant::now() + READER_GRACE;
+    while !stopped {
+        let left = grace.saturating_duration_since(std::time::Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(line) => stopped = on_line(&line).is_break(),
+            Err(_) => break,
+        }
+    }
+    Ok(Streamed {
+        code,
+        stopped,
+        stderr: String::from_utf8_lossy(&collect(&stderr, grace)).into_owned(),
+    })
+}
+
+/// The longest line [`run_hidden_streaming`] delivers; the rest of a longer one is dropped.
+const LINE_CAP: usize = 16 * 1024 * 1024;
+
+/// Reads `pipe` on a thread and sends back each line as it arrives, without its `\n` or
+/// `\r\n`, until the pipe ends; a last line without an ending is sent too. A line is cut at
+/// [`LINE_CAP`] bytes, so no child can make the reader hold more.
+fn line_reader<R: io::Read + Send + 'static>(pipe: Option<R>) -> std::sync::mpsc::Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(pipe) = pipe {
+        std::thread::spawn(move || {
+            let mut pipe = io::BufReader::new(pipe);
+            let mut line = Vec::new();
+            loop {
+                let (ended, used) = match io::BufRead::fill_buf(&mut pipe) {
+                    Ok([]) | Err(_) => break,
+                    Ok(buf) => {
+                        let end = buf.iter().position(|&b| b == b'\n');
+                        let take = end.unwrap_or(buf.len());
+                        let room = LINE_CAP.saturating_sub(line.len());
+                        line.extend_from_slice(&buf[..take.min(room)]);
+                        (end.is_some(), end.map_or(take, |at| at + 1))
+                    }
+                };
+                io::BufRead::consume(&mut pipe, used);
+                if ended && !send_line(&tx, &mut line) {
+                    return;
+                }
+            }
+            if !line.is_empty() {
+                send_line(&tx, &mut line);
+            }
+        });
+    }
+    rx
+}
+
+/// Sends `line` without a trailing `\r` and empties it; whether the receiver still listens.
+fn send_line(tx: &std::sync::mpsc::Sender<String>, line: &mut Vec<u8>) -> bool {
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    let sent = tx.send(String::from_utf8_lossy(line).into_owned()).is_ok();
+    line.clear();
+    sent
+}
+
+/// Resumes every thread of the suspended process `pid` (a process created suspended has one).
+fn resume_threads(pid: u32) -> io::Result<()> {
+    // SAFETY: plain call; the snapshot handle is owned by the `OwnedHandle` built from it.
+    let snapshot =
+        unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }.map_err(|e| io_error(&e))?;
+    // SAFETY: the snapshot handle is fresh and owned by nothing else.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot.0) };
+    let raw = HANDLE(snapshot.as_raw_handle());
+    let mut entry = THREADENTRY32 {
+        dwSize: size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    let mut resumed = 0;
+    // SAFETY: `entry` is a valid THREADENTRY32 with `dwSize` set, as both calls require.
+    let mut more = unsafe { Thread32First(raw, &mut entry) }.is_ok();
+    while more {
+        if entry.th32OwnerProcessID == pid {
+            // SAFETY: plain call; the handle is owned by the `OwnedHandle` built from it.
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID) }
+                .map_err(|e| io_error(&e))?;
+            // SAFETY: the handle is fresh and owned by nothing else.
+            let thread = unsafe { OwnedHandle::from_raw_handle(thread.0) };
+            // SAFETY: the thread handle is open and has THREAD_SUSPEND_RESUME.
+            if unsafe { ResumeThread(HANDLE(thread.as_raw_handle())) } == u32::MAX {
+                return Err(io::Error::last_os_error());
+            }
+            resumed += 1;
+        }
+        // SAFETY: as above.
+        more = unsafe { Thread32Next(raw, &mut entry) }.is_ok();
+    }
+    if resumed == 0 {
+        return Err(io::Error::other("the new process has no thread to resume"));
+    }
+    Ok(())
 }
 
 /// The first `name` on `PATH`. A name without an extension is tried with each `PATHEXT`

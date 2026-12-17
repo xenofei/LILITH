@@ -1,5 +1,7 @@
 #include "LilShim.h"
 
+#include "NoteGrab.h"
+#include "NoteSource.h"
 #include "lilshim/Activation.h"
 #include "lilshim/QmlTimerWatch.h"
 #include "lilshim/StallWatchdog.h"
@@ -11,6 +13,7 @@
 #include <QRawFont>
 #include <QGuiApplication>
 #include <QPalette>
+#include <QQuickItem>
 #include <QWindow>
 
 LilShim::LilShim(QObject *parent)
@@ -102,4 +105,25 @@ QVariantMap LilShim::resolvedFont(int weight) const
     // face's style name.
     const QRawFont raw = QRawFont::fromFont(font);
     return {{"family", info.family()}, {"weight", info.weight()}, {"style", raw.styleName()}};
+}
+
+QVariantMap LilShim::describeItem(QObject *item) const
+{
+    return notesource::describeItem(qobject_cast<QQuickItem *>(item));
+}
+
+QVariantMap LilShim::grabWindow(int windowId, const QString &folder, int n, const QVariantList &crops) const
+{
+    return notegrab::grabWindow(windowId, folder, n, crops);
+}
+
+bool LilShim::maskPicture(const QString &folder, const QString &src, const QString &dst,
+                          const QVariantList &rects) const
+{
+    return notegrab::maskPicture(folder, src, dst, rects);
+}
+
+NotePicker *LilShim::picker() const
+{
+    return NotePicker::instance();
 }

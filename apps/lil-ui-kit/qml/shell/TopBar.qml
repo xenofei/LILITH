@@ -29,12 +29,20 @@
 // badge goes. While the core refuses this session the jobs and the spend do the same; the GPU's
 // readings don't depend on the workspace.
 //
+// The Point and note button (QA-091) starts pointing (`picker`, LilShim.picker), as the shortcut
+// map's `notes.pick` (Ctrl+Shift+N, wired by the shell) does, and is checked while pointing lasts.
+// "Show Point and note" (desktop.get's `show_point_and_note`) shows or hides it, the key not: it
+// shows until the core says otherwise. It is read (ToolRead) while the core is ready, again on
+// the `desktop` topic's `resync_required` or a snapshot, and taken from its `settings` events; a
+// read that fails leaves it as it was.
+//
 // The app switcher has only this app in M1 (APP-164: the plain name first, the proper name beneath
 // it), so it is a label until there is a second. The assistant toggle shows, off and disabled; a tab
 // stop around it says why, to the keyboard and to a screen reader.
 import QtQuick
 import QtQuick.Controls.Basic as QQC
 import Lilith.Core
+import Lilith.Shim
 import Lilith.UiKit
 import "../panels/hardware/HardwareFormat.js" as Format
 import "../panels/jobs/PausedText.js" as PausedText
@@ -90,6 +98,17 @@ Rectangle {
     property alias assistantToggle: assistantToggle
     property alias assistantTip: assistantTip
     readonly property string assistantReason: "The assistant arrives in a later version"
+    property alias pointButton: pointButton
+    property alias pointTip: pointTip
+    // Point and note's picker: LilShim.picker, or a test's fake.
+    property var picker: LilShim.picker
+    // "Show Point and note", the core's word; on until it says otherwise.
+    property bool showPointAndNote: true
+    // The shortcut map's keys for `notes.pick`, for the tooltip.
+    readonly property string pointKeys: {
+        const b = JSON.parse(ShellState.shortcuts()).find(b => b.action === "notes.pick")
+        return b ? b.keys : ""
+    }
 
     property var _pauseCall: null
     property real _pauseAnswered: 0
@@ -117,7 +136,8 @@ Rectangle {
     readonly property real _spare: {
         let used = 2 * bar.padding
         for (const item of [appName, workspaceSwitcher, projectSwitcher, jobsIndicator, pausedHolder,
-                            pauseButton, spendIndicator, gpuIndicator, connectionIndicator, assistantHolder]) {
+                            pauseButton, spendIndicator, gpuIndicator, connectionIndicator, pointButton,
+                            assistantHolder]) {
             if (item.visible)
                 used += item.width + bar.spacing
         }
@@ -207,6 +227,17 @@ Rectangle {
                 root._pauseAnswered = Date.now()
             }
         })
+    }
+
+    // Starts pointing; nothing while it lasts.
+    function startPointing() {
+        if (!picker.active)
+            picker.start()
+    }
+
+    function applyDesktop(settings) {
+        if (settings)
+            showPointAndNote = settings.show_point_and_note !== false
     }
 
     // The GPU lane's pause, as a string to compare.
@@ -400,6 +431,26 @@ Rectangle {
         }
     }
 
+    // "Show Point and note". Never `fresh`: the Settings panel's and the first-start card's reads
+    // are, and their tests tell those apart from this one by it.
+    ToolRead {
+        id: desktopRead
+        core: root.core
+        tool: "desktop.get"
+        topic: "desktop"
+        active: root.coreReady
+        onTopicEvent: data => {
+            if (data && data.kind === "settings" && data.settings) {
+                desktopRead.eventApplied()
+                root.applyDesktop(data.settings)
+            }
+        }
+        onAnswered: (structured, current) => {
+            if (current)
+                root.applyDesktop(structured)
+        }
+    }
+
     TopBarJobs {
         id: jobs
         core: root.core
@@ -528,6 +579,26 @@ Rectangle {
                 name: "Core connection: " + text
                 kind: state_ === "ready" ? (root.movedReason !== "" ? "danger" : "ok")
                       : state_ === "reconnecting" || state_ === "connecting" ? "warning" : "danger"
+            }
+
+            LIconButton {
+                id: pointButton
+                visible: root.showPointAndNote
+                // U+2197, the kit's north-east arrow.
+                glyph: "↗"
+                text: "Point and note"
+                checked: root.picker.active
+                Accessible.checkable: true
+                Accessible.checked: checked
+                onClicked: root.startPointing()
+
+                QQC.ToolTip {
+                    id: pointTip
+                    visible: pointButton.hovered || pointButton.visualFocus
+                    text: pointButton.text + (root.pointKeys !== "" ? " (" + root.pointKeys + ")" : "")
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSize
+                }
             }
 
             Item {

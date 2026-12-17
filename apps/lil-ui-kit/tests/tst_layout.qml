@@ -49,6 +49,8 @@ TestCase {
     property var madeDocks: []
 
     function cleanup() {
+        // A test that failed while pointing mustn't leave the picker taking every input.
+        LilShim.picker.stop()
         for (const dock of madeDocks)
             dock.deleteDockWidgetLater()
         madeDocks = []
@@ -442,6 +444,27 @@ TestCase {
         compare(pauseSpy.count, 1, "Ctrl+Shift+P asks to pause or resume GPU work")
     }
 
+    function test_the_shortcut_starts_the_picker() { // spec: QA-091
+        const shell = makeShell("")
+        verify(shell.bindings.some(b => b.scope === "global" && b.keys === "Ctrl+Shift+N" && b.action === "notes.pick"))
+        showShell(shell)
+        shell.requestActivate()
+        tryVerify(() => shell.active, 5000, "the shell is the active window")
+        // "Show Point and note" off hides the button only: the key still works.
+        shell.topBar.showPointAndNote = false
+        verify(!shell.topBar.pointButton.visible)
+        keySequence("Ctrl+Shift+N")
+        verify(LilShim.picker.active, "Ctrl+Shift+N starts pointing")
+        // Pressed again while pointing, it does nothing: still pointing, nothing picked.
+        shell.runAction("notes.pick")
+        keySequence("Ctrl+Shift+N")
+        verify(LilShim.picker.active)
+        compare(LilShim.picker.picks, [])
+        // Esc stays the picker's cancel.
+        keyClick(Qt.Key_Escape)
+        verify(!LilShim.picker.active, "Esc cancels")
+    }
+
     // A layout saved with the four new panels closed (and `alsoClosed`), written back as plan 4a's
     // version 1 file would hold it: `layout` 1, no `known`, and KDDockWidgets' lists without the four,
     // which plan 4a never had. `arrange(shell)`, if given, changes the layout before it is saved.
@@ -745,6 +768,31 @@ TestCase {
         compare(inInspector.source, "project:sketchbook")
         shell.docks.review.content.selection.scope = "active"
         compare(inInspector.scope, "active")
+    }
+
+    // Point and note (plan 4e, Task 8): the context a note records, from what the shell shows.
+    function test_note_context_names_what_the_app_shows() { // spec: QA-093
+        const shell = makeShell("")
+        showShell(shell)
+        verify(shell.notes, "the shell's NotesBridge")
+        compare(shell.notes.core, fake)
+        compare(shell.notes.eventLog, shell.eventLog)
+        fake.workspace = {id: "ws1", path: "D:/art/harbor"}
+        shell.selection.rows = [{ref: "ref-a", asset_id: "as_a", approved_version: "v3"}]
+        shell.selection.refs = ["ref-a"]
+        shell.selection.active = "ref-a"
+        const c = shell.noteContext()
+        compare(c.visiblePanels, Panels.all.filter(p => shell.docks[p.id].isOpen).map(p => p.id))
+        verify(c.visiblePanels.length > 0, "some panels are open")
+        compare(c.workspaceId, "ws1")
+        compare(c.selection, {assetId: "as_a", version: "v3"})
+        compare(c.reviewView, shell.docks.review.isOpen ? String(shell.docks.review.content.view) : null)
+        compare(c.theme, "dark")
+        compare(c.window, {w: shell.width, h: shell.height, scale: shell.Screen.devicePixelRatio})
+        shell.selection.active = ""
+        compare(shell.noteContext().selection, null)
+        fake.workspace = null
+        compare(shell.noteContext().workspaceId, null)
     }
 
     Component {

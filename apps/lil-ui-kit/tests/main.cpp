@@ -29,6 +29,7 @@
 #include <QContextMenuEvent>
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDesktopServices>
 #include <QKeyEvent>
 #include <QNetworkAccessManager>
 #include <QNetworkRequest>
@@ -36,6 +37,7 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QHash>
+#include <QImage>
 #include <QProcess>
 #include <QQuickWindow>
 #include <QThread>
@@ -51,6 +53,8 @@
 #include <QTemporaryDir>
 #include <QtQml/qqmlextensionplugin.h>
 #include <QtQuickTest>
+// The application's own list of event filters (TestInput.appEventFilterCount).
+#include <QtCore/private/qobject_p.h>
 
 #ifndef NOMINMAX
 #  define NOMINMAX
@@ -197,9 +201,153 @@ private:
     QHash<QString, Stream> m_streams;
 };
 
+// Untrusted mode (QA-095; Appendix K, "The runner"): LIL_UNTRUSTED_QML set, as the note runner's
+// checks and `lil dev notes land`'s suites set it, because they run QML a model wrote before the
+// owner has read it. Read once, in main, before any QML runs. In it:
+// - TestFiles.run and runQml and every TestLaunch call are refused, and no process starts;
+// - TestFiles' file calls take only paths inside the test's own temporary folder and the build
+//   output folders (LIL_GRAB_DIR, LIL_GRAB_DEFAULT_DIR), and reads also inside the worktree
+//   (LIL_SOURCE_DIR, the source folder this runner was built from), each resolved in full
+//   (.., links and junctions) first, and do their work on the resolved path;
+// - TestFiles.env answers only LIL_* and QT_* variables, "" for any other;
+// - the QML engine's network managers refuse every request but qrc: and file: in those folders;
+// - Qt.openUrlExternally goes to a handler that opens nothing, for every common scheme, and the
+//   platform is offscreen whatever QT_QPA_PLATFORM said;
+// - QML_XHR_ALLOW_FILE_READ and _WRITE are taken away, and LocalStorage goes to the temporary
+//   folder.
+static bool s_untrusted = false;
+
+static const char s_untrustedWhy[] =
+    "LIL_UNTRUSTED_QML is set (the note runner's checks run QML a model wrote)";
+
+static void refuse(const char *what, const QString &detail = {})
+{
+    qWarning("%s refused: %s%s%s", what, s_untrustedWhy, detail.isEmpty() ? "" : ": ",
+             qPrintable(detail));
+}
+
+// The final path of `existing`, a path that exists, with every link and junction on it followed,
+// as Windows opens it. "" when it can't be opened (a dangling link, say) or isn't on a drive.
+static QString finalPathOf(const QString &existing)
+{
+    const std::wstring native = QDir::toNativeSeparators(existing).toStdWString();
+    const HANDLE h = CreateFileW(native.c_str(), FILE_READ_ATTRIBUTES,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return {};
+    std::vector<wchar_t> buffer(32768);
+    const DWORD n = GetFinalPathNameByHandleW(h, buffer.data(), DWORD(buffer.size()),
+                                              FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(h);
+    if (n == 0 || n >= buffer.size())
+        return {};
+    QString path = QString::fromWCharArray(buffer.data(), qsizetype(n));
+    if (!path.startsWith(QStringLiteral("\\\\?\\")) || path.startsWith(QStringLiteral("\\\\?\\UNC\\")))
+        return {};
+    return QDir::fromNativeSeparators(path.mid(4));
+}
+
+// `path` resolved in full: made absolute with . and .. taken out (as Windows does before it opens
+// a path), then its longest part that exists resolved through every link and junction, and the
+// rest, which doesn't exist yet, put back after it. "" when it can't be: a device, pipe or network
+// path (\\...), a dangling link, or a drive that isn't there.
+static QString resolvedPath(const QString &path)
+{
+    if (path.isEmpty())
+        return {};
+    const std::wstring native = QDir::toNativeSeparators(path).toStdWString();
+    std::vector<wchar_t> buffer(32768);
+    const DWORD n = GetFullPathNameW(native.c_str(), DWORD(buffer.size()), buffer.data(), nullptr);
+    if (n == 0 || n >= buffer.size())
+        return {};
+    QString full = QDir::fromNativeSeparators(QString::fromWCharArray(buffer.data(), qsizetype(n)));
+    // Only drive paths: never \\?\, \\.\ (devices, pipes) or \\server\share.
+    if (full.size() < 3 || !full.at(0).isLetter() || full.at(1) != QLatin1Char(':') || full.at(2) != QLatin1Char('/'))
+        return {};
+    while (full.size() > 3 && full.endsWith(QLatin1Char('/')))
+        full.chop(1);
+    QString existing = full;
+    QStringList rest;
+    while (GetFileAttributesW(QDir::toNativeSeparators(existing).toStdWString().c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (existing.size() <= 3)
+            return {};
+        const qsizetype slash = existing.lastIndexOf(QLatin1Char('/'));
+        rest.prepend(existing.mid(slash + 1));
+        existing = slash <= 2 ? existing.left(3) : existing.left(slash);
+    }
+    const QString resolved = finalPathOf(existing);
+    if (resolved.isEmpty())
+        return {};
+    return rest.isEmpty() ? resolved : QDir::cleanPath(resolved + QLatin1Char('/') + rest.join(QLatin1Char('/')));
+}
+
+// Whether the resolved `path` is `root` or inside it (Windows' paths: case ignored).
+static bool isInside(const QString &path, const QString &root)
+{
+    return path.compare(root, Qt::CaseInsensitive) == 0
+           || path.startsWith(root.endsWith(QLatin1Char('/')) ? root : root + QLatin1Char('/'), Qt::CaseInsensitive);
+}
+
+// The folders untrusted mode lets the QML tests write in, and read in (these and the worktree),
+// resolved; set in main.
+static QStringList s_writableRoots;
+static QStringList s_readableRoots;
+
+// The resolved `path` when untrusted mode allows it (for a write when `write`), else "". Outside
+// untrusted mode, `path` as it is.
+static QString allowedPath(const QString &path, bool write, const char *what)
+{
+    if (!s_untrusted)
+        return path;
+    const QString resolved = resolvedPath(path);
+    if (!resolved.isEmpty()) {
+        for (const QString &root : write ? s_writableRoots : s_readableRoots) {
+            if (isInside(resolved, root))
+                return resolved;
+        }
+    }
+    refuse(what, QStringLiteral("%1 is outside the test's folders").arg(path));
+    return {};
+}
+
 // Every network request the QML engine makes (an <img> in rich text among them), counted: a
 // test of the controls checks that markup in their text loads nothing.
 static std::atomic<int> s_networkRequests{0};
+// The requests untrusted mode refused.
+static std::atomic<int> s_refusedRequests{0};
+
+// The URLs Qt.openUrlExternally handed to untrusted mode's handler, which opens nothing.
+static QMutex s_swallowedLock;
+static QStringList s_swallowed;
+
+class InertUrlHandler : public QObject
+{
+    Q_OBJECT
+
+public:
+    Q_INVOKABLE void open(const QUrl &url)
+    {
+        {
+            QMutexLocker lock(&s_swallowedLock);
+            s_swallowed.append(url.toString());
+        }
+        refuse("Qt.openUrlExternally", url.toString());
+    }
+};
+
+// Every common scheme Qt.openUrlExternally could hand to another program.
+static const char *const s_inertSchemes[] = {
+    "http", "https", "file", "mailto", "ftp", "ftps", "sftp", "ssh", "telnet", "news", "nntp", "ldap",
+    "tel", "callto", "sip", "irc", "search", "search-ms", "shell", "javascript", "vbscript", "res", "mk",
+    "its", "ms-its", "mhtml", "hcp", "microsoft-edge", "vscode", "onenote", "steam", "ms-settings",
+    "ms-msdt", "ms-search", "ms-officecmd", "ms-word", "ms-excel", "ms-powerpoint", "ms-access",
+    "ms-visio", "ms-project", "ms-publisher", "ms-infopath", "ms-spd", "ms-windows-store",
+    "ms-appinstaller", "ms-photos", "ms-cxh", "ms-cxh-full", "ms-teams", "ms-screenclip",
+    "ms-screensketch", "ms-calculator", "ms-clock", "ms-people", "ms-gamebar", "ms-availablenetworks",
+    "ms-contact-support", "ms-get-started", "ms-actioncenter", "ms-default-location",
+    "ms-drive-to", "ms-walk-to", "ms-inputapp", "ms-mobileplans", "ms-officeapp", "ms-quick-assist",
+    "ms-remotedesktop", "ms-remotedesktop-launch", "ms-whiteboard", "ms-whiteboard-cmd", "ms-wcrv"};
 
 // The messages logged while a test captures them (TestFiles.captureMessages): QtTest can catch a
 // warning but not a `console.info`. Each message still goes on to the handler before (QtTest's).
@@ -228,7 +376,28 @@ protected:
     QNetworkReply *createRequest(Operation op, const QNetworkRequest &request, QIODevice *data) override
     {
         ++s_networkRequests;
+        if (s_untrusted && !allowedInUntrustedMode(op, request.url())) {
+            ++s_refusedRequests;
+            refuse("A network request", request.url().toString());
+            // A scheme no manager knows: the reply fails at once (ProtocolUnknownError).
+            QNetworkRequest refused(request);
+            refused.setUrl(QUrl(QStringLiteral("lil-refused:")));
+            return QNetworkAccessManager::createRequest(op, refused, data);
+        }
         return QNetworkAccessManager::createRequest(op, request, data);
+    }
+
+private:
+    // qrc:, and file: inside the folders untrusted mode lets the tests read (write, for anything
+    // but GET and HEAD).
+    static bool allowedInUntrustedMode(Operation op, const QUrl &url)
+    {
+        if (url.scheme() == QLatin1String("qrc"))
+            return true;
+        if (!url.isLocalFile())
+            return false;
+        const bool write = op != GetOperation && op != HeadOperation;
+        return !allowedPath(url.toLocalFile(), write, "A file: request").isEmpty();
     }
 };
 
@@ -239,30 +408,44 @@ public:
 };
 
 // TestFiles (a context property): the file access the QML tests need, all of it under one
-// temporary folder per test process (Task 18's layout tests), and the environment.
+// temporary folder per test process (Task 18's layout tests), and the environment. In untrusted
+// mode its calls are fenced (s_untrusted, above): a refused call does nothing and answers as for a
+// file that isn't there (false, null, "", 0 or an empty list).
 class TestFiles : public QObject
 {
     Q_OBJECT
 
 public:
-    // A new, empty folder under this process's temporary folder.
+    // This process's temporary folder.
+    QString root() const { return m_root.path(); }
+
+    // A new, empty folder under this process's temporary folder ("" when untrusted mode refuses a
+    // `name` that leads out of it).
     Q_INVOKABLE QString newDir(const QString &name)
     {
         const QString path = m_root.filePath(QStringLiteral("%1-%2").arg(name).arg(++m_dirs));
+        if (s_untrusted && allowedPath(path, true, "TestFiles.newDir").isEmpty())
+            return {};
         QDir().mkpath(path);
         return path;
     }
 
     Q_INVOKABLE bool write(const QString &path, const QString &text)
     {
-        QFile f(path);
+        const QString to = allowedPath(path, true, "TestFiles.write");
+        if (to.isEmpty())
+            return false;
+        QFile f(to);
         return f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(text.toUtf8()) >= 0;
     }
 
     // The file's text, or null when there is none.
     Q_INVOKABLE QVariant read(const QString &path) const
     {
-        QFile f(path);
+        const QString from = allowedPath(path, false, "TestFiles.read");
+        if (from.isEmpty())
+            return {};
+        QFile f(from);
         if (!f.open(QIODevice::ReadOnly))
             return {};
         return QString::fromUtf8(f.readAll());
@@ -271,19 +454,35 @@ public:
     // A file of `bytes` zero bytes (written fast: the system only reads it back as zeros).
     Q_INVOKABLE bool writeSized(const QString &path, qint64 bytes)
     {
-        QFile f(path);
+        const QString to = allowedPath(path, true, "TestFiles.writeSized");
+        if (to.isEmpty())
+            return false;
+        QFile f(to);
         return f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.resize(bytes);
     }
 
-    Q_INVOKABLE qint64 size(const QString &path) const { return QFileInfo(path).size(); }
+    Q_INVOKABLE qint64 size(const QString &path) const
+    {
+        const QString of = allowedPath(path, false, "TestFiles.size");
+        return of.isEmpty() ? 0 : QFileInfo(of).size();
+    }
 
     // Copies a file (tst_clipboard's sealed fixture into its workspace); false when it didn't.
-    Q_INVOKABLE bool copy(const QString &from, const QString &to) const { return QFile::copy(from, to); }
+    Q_INVOKABLE bool copy(const QString &from, const QString &to) const
+    {
+        const QString source = allowedPath(from, false, "TestFiles.copy");
+        const QString target = source.isEmpty() ? QString() : allowedPath(to, true, "TestFiles.copy");
+        return !target.isEmpty() && QFile::copy(source, target);
+    }
 
     // This runner again, on the QML file at `url`, with `LIL_CLOSE_DIR` set to `dir`: its exit code,
-    // once the whole process has ended.
+    // once the whole process has ended. -1 in untrusted mode, which starts no process.
     Q_INVOKABLE int runQml(const QUrl &url, const QString &dir) const
     {
+        if (s_untrusted) {
+            refuse("TestFiles.runQml", QStringLiteral("no process was started"));
+            return -1;
+        }
         QProcess child;
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
         env.insert(QStringLiteral("LIL_CLOSE_DIR"), dir);
@@ -299,18 +498,45 @@ public:
 
     Q_INVOKABLE QStringList list(const QString &dir) const
     {
-        return QDir(dir).entryList(QDir::Files | QDir::Hidden, QDir::Name);
+        const QString of = allowedPath(dir, false, "TestFiles.list");
+        if (of.isEmpty())
+            return {};
+        return QDir(of).entryList(QDir::Files | QDir::Hidden, QDir::Name);
     }
 
-    Q_INVOKABLE QString env(const QString &name) const { return qEnvironmentVariable(name.toUtf8().constData()); }
+    // The variable `name`; in untrusted mode only LIL_* and QT_* ones, "" for any other.
+    Q_INVOKABLE QString env(const QString &name) const
+    {
+        if (s_untrusted && !name.startsWith(QLatin1String("LIL_")) && !name.startsWith(QLatin1String("QT_")))
+            return {};
+        return qEnvironmentVariable(name.toUtf8().constData());
+    }
 
-    Q_INVOKABLE bool mkpath(const QString &path) const { return QDir().mkpath(path); }
+    Q_INVOKABLE bool mkpath(const QString &path) const
+    {
+        const QString of = allowedPath(path, true, "TestFiles.mkpath");
+        return !of.isEmpty() && QDir().mkpath(of);
+    }
 
     // Removes a file the test wrote (tst_real_core's imported picture); true when it is gone.
-    Q_INVOKABLE bool remove(const QString &path) const { return QFile::remove(path) || !QFile::exists(path); }
+    Q_INVOKABLE bool remove(const QString &path) const
+    {
+        const QString of = allowedPath(path, true, "TestFiles.remove");
+        return !of.isEmpty() && (QFile::remove(of) || !QFile::exists(of));
+    }
 
     // How many network requests the QML engine has made so far.
     Q_INVOKABLE int networkRequests() const { return s_networkRequests; }
+
+    // How many of them untrusted mode refused.
+    Q_INVOKABLE int refusedRequests() const { return s_refusedRequests; }
+
+    // The URLs Qt.openUrlExternally gave untrusted mode's handler, which opened none of them.
+    Q_INVOKABLE QStringList swallowedUrls() const
+    {
+        QMutexLocker lock(&s_swallowedLock);
+        return s_swallowed;
+    }
 
     // Captures every message logged from now on, until stopCapture (the shell's log lines).
     Q_INVOKABLE void captureMessages()
@@ -337,10 +563,26 @@ public:
         s_captured.clear();
     }
 
+    // The ARGB of pixel (x, y) of the picture file `path`, or null when it can't be read or the
+    // pixel is outside it (tst_notes_capture's masked pictures).
+    Q_INVOKABLE QVariant pixel(const QString &path, int x, int y) const
+    {
+        const QString of = allowedPath(path, false, "TestFiles.pixel");
+        if (of.isEmpty())
+            return {};
+        const QImage image(of);
+        if (image.isNull() || !image.rect().contains(x, y))
+            return {};
+        return QVariant(double(image.pixel(x, y)));
+    }
+
     // A file's bytes as base64, or "" when it can't be read (the benches' preview frames).
     Q_INVOKABLE QString readBase64(const QString &path) const
     {
-        QFile f(path);
+        const QString of = allowedPath(path, false, "TestFiles.readBase64");
+        if (of.isEmpty())
+            return {};
+        QFile f(of);
         if (!f.open(QIODevice::ReadOnly))
             return {};
         return QString::fromLatin1(f.readAll().toBase64());
@@ -350,7 +592,10 @@ public:
     // sealed files: Copy hands out only bytes with the recorded hash).
     Q_INVOKABLE QString sha256(const QString &path) const
     {
-        QFile f(path);
+        const QString of = allowedPath(path, false, "TestFiles.sha256");
+        if (of.isEmpty())
+            return {};
+        QFile f(of);
         QCryptographicHash hash(QCryptographicHash::Sha256);
         if (!f.open(QIODevice::ReadOnly) || !hash.addData(&f))
             return {};
@@ -359,9 +604,16 @@ public:
 
     // Runs `program` with `args` in this process's environment and waits for it (at most 120 s):
     // {code, out} with stdout and stderr together, code -1 when it didn't finish (tst_real_core's
-    // `lil` commands).
+    // `lil` commands). In untrusted mode it starts nothing: {code: -1, out: "", refused: why}.
     Q_INVOKABLE QVariantMap run(const QString &program, const QStringList &args) const
     {
+        if (s_untrusted) {
+            const QString why = QStringLiteral("TestFiles.run refused: %1; no process was started")
+                                    .arg(QLatin1String(s_untrustedWhy));
+            refuse("TestFiles.run", program);
+            return {{QStringLiteral("code"), -1}, {QStringLiteral("out"), QString()},
+                    {QStringLiteral("refused"), why}};
+        }
         QProcess child;
         child.setProcessChannelMode(QProcess::MergedChannels);
         child.start(program, args);
@@ -461,7 +713,9 @@ private:
 // TestLaunch (a context property): lil-image's own launch path for tst_launch (review I-5),
 // on a test channel of the process's own. The second launch is this runner started again with
 // `--forward-launch <rest>`, which runs lil_qt::boot_from and claim_instance as main.cpp's step
-// 3b does and exits with their code (main, below).
+// 3b does and exits with their code (main, below). In untrusted mode every call is refused: a launch
+// reaches another process (the second launch, and through the channel's pipe an instance that
+// already runs).
 class TestLaunch : public QObject
 {
     Q_OBJECT
@@ -471,6 +725,10 @@ public:
     // temporary folder, with roaming, local and profile.
     Q_INVOKABLE bool useTestChannel()
     {
+        if (s_untrusted) {
+            refuse("TestLaunch.useTestChannel");
+            return false;
+        }
         if (!m_root.isValid())
             return false;
         for (const char *dir : {"roaming", "local", "profile"})
@@ -483,6 +741,10 @@ public:
     // This process claims the app's pipe: -1 when it is the instance (main.cpp's step 3b).
     Q_INVOKABLE int claim(const QString &rest)
     {
+        if (s_untrusted) {
+            refuse("TestLaunch.claim");
+            return 2;
+        }
         const QByteArray line = ("\"tst\" " + rest).toUtf8();
         const lil_qt::QtBoot plan = lil_qt::boot_from(rust::Str(line.constData(), size_t(line.size())));
         if (!plan.refused.empty())
@@ -493,6 +755,10 @@ public:
     // Launches go to `window` from now on (main.cpp, once its window is loaded).
     Q_INVOKABLE void deliverTo(QObject *window)
     {
+        if (s_untrusted) {
+            refuse("TestLaunch.deliverTo");
+            return;
+        }
         lil_qt::deliverLaunchesTo(window);
         lil_qt::launches_ready();
     }
@@ -500,12 +766,20 @@ public:
     // A second launch with the command line's rest `rest`: its exit code.
     Q_INVOKABLE int secondLaunch(const QString &rest) const
     {
+        if (s_untrusted) {
+            refuse("TestLaunch.secondLaunch", QStringLiteral("no process was started"));
+            return -1;
+        }
         return QProcess::execute(QCoreApplication::applicationFilePath(), {QStringLiteral("--forward-launch"), rest});
     }
 
     // The instance's end (main.cpp, after the event loop).
     Q_INVOKABLE void release()
     {
+        if (s_untrusted) {
+            refuse("TestLaunch.release");
+            return;
+        }
         lil_qt::deliverLaunchesTo(nullptr);
         lil_qt::release_instance();
     }
@@ -595,6 +869,47 @@ public:
         return true;
     }
 
+    // How many event filters the application has (tst_note_picker): the live ones in its own
+    // list, so a filter left installed shows.
+    Q_INVOKABLE int appEventFilterCount() const
+    {
+        const QObjectPrivate *d = QObjectPrivate::get(QCoreApplication::instance());
+        if (!d->extraData)
+            return 0;
+        int n = 0;
+        for (const QPointer<QObject> &filter : d->extraData->eventFilters) {
+            if (filter)
+                ++n;
+        }
+        return n;
+    }
+
+    // `window` (a QQuickWindow) grabbed offscreen with grabWindow(), cropped at `rect` (device
+    // pixels: {x, y, width, height}) (tst_note_picker): {imageWidth, imageHeight, imageDpr (the
+    // picture's own ratio), width, height, argb: [a QRgb per pixel, row by row]}.
+    Q_INVOKABLE QVariantMap grabCrop(QObject *window, const QVariantMap &rect) const
+    {
+        auto *quick = qobject_cast<QQuickWindow *>(window);
+        if (!quick)
+            return {};
+        const QImage image = quick->grabWindow();
+        const QRect r(rect.value(QStringLiteral("x")).toInt(), rect.value(QStringLiteral("y")).toInt(),
+                      rect.value(QStringLiteral("width")).toInt(), rect.value(QStringLiteral("height")).toInt());
+        const QImage crop = image.copy(r).convertToFormat(QImage::Format_ARGB32);
+        QVariantList argb;
+        argb.reserve(qsizetype(crop.width()) * crop.height());
+        for (int y = 0; y < crop.height(); ++y) {
+            for (int x = 0; x < crop.width(); ++x)
+                argb.append(uint(crop.pixel(x, y)));
+        }
+        return {{QStringLiteral("imageWidth"), image.width()},
+                {QStringLiteral("imageHeight"), image.height()},
+                {QStringLiteral("imageDpr"), image.devicePixelRatio()},
+                {QStringLiteral("width"), crop.width()},
+                {QStringLiteral("height"), crop.height()},
+                {QStringLiteral("argb"), argb}};
+    }
+
 private:
     // A window of this thread, never shown.
     static HWND hiddenWindow()
@@ -622,9 +937,17 @@ class Setup : public QObject
 {
     Q_OBJECT
 
+public:
+    // TestFiles' temporary folder.
+    QString filesRoot() const { return m_files.root(); }
+
 public slots:
     void applicationAvailable()
     {
+        if (s_untrusted) {
+            for (const char *scheme : s_inertSchemes)
+                QDesktopServices::setUrlHandler(QString::fromLatin1(scheme), &m_inert, "open");
+        }
         QCoreApplication::setOrganizationName(QStringLiteral("LILITH-qmltest"));
         QCoreApplication::setApplicationName(QStringLiteral("image"));
         // The writable locations (the WebEngine profile, the QML cache) move to Qt's test
@@ -649,6 +972,8 @@ public slots:
     {
         KDDockWidgets::QtQuick::Platform::instance()->setQmlEngine(engine);
         engine->setNetworkAccessManagerFactory(&m_nam);
+        if (s_untrusted)
+            engine->setOfflineStoragePath(m_files.root() + QStringLiteral("/offline-storage"));
         // Lilith.Web is a dynamic module in <bin>/Lilith/Web, beside this executable.
         engine->addImportPath(QCoreApplication::applicationDirPath());
         engine->addImageProvider(QStringLiteral("lilpreview"), new lilshim::PreviewProvider);
@@ -670,6 +995,7 @@ private:
     BenchProbe m_probe;
     BenchPump m_pump;
     CountingNamFactory m_nam;
+    InertUrlHandler m_inert;
 };
 
 // APP-137: set before the application object, which quick_test_main_with_setup creates, so
@@ -684,6 +1010,16 @@ static const bool s_shareContexts = [] {
 // exits with its code (3 when it became the instance instead, which that test never wants).
 int main(int argc, char **argv)
 {
+    // Untrusted mode (s_untrusted, above), read once, before anything else.
+    s_untrusted = qEnvironmentVariableIsSet("LIL_UNTRUSTED_QML");
+    if (s_untrusted) {
+        if (argc >= 2 && std::strcmp(argv[1], "--forward-launch") == 0)
+            return 2;
+        qunsetenv("QML_XHR_ALLOW_FILE_READ");
+        qunsetenv("QML_XHR_ALLOW_FILE_WRITE");
+        if (!qEnvironmentVariable("QT_QPA_PLATFORM").startsWith(QLatin1String("offscreen")))
+            qputenv("QT_QPA_PLATFORM", "offscreen");
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--forward-launch") == 0) {
         const std::string line = std::string("\"tst\" ") + (argc >= 3 ? argv[2] : "");
         const lil_qt::QtBoot plan = lil_qt::boot_from(rust::Str(line.data(), line.size()));
@@ -695,7 +1031,29 @@ int main(int argc, char **argv)
     // As lil-image does (lil_qt::qt_env_to_clear): QML's local time is Windows', whatever TZ the
     // shell that started the tests has.
     qunsetenv("TZ");
+    // "Try this build" only records what it would start: no test starts an app. Its tried roots
+    // go in this runner's own temporary folder, never in the real one, where the owner's are.
+    QTemporaryDir triedRoots;
+    if (!triedRoots.isValid())
+        return 1;
+    const QByteArray triedFolder = QDir::toNativeSeparators(triedRoots.path()).toUtf8();
+    lil_qt::record_tried_starts(rust::Str(triedFolder.constData(), size_t(triedFolder.size())));
     Setup setup;
+    if (s_untrusted) {
+        // Writes: TestFiles' temporary folder and the build output folders; reads: those and the
+        // worktree. A folder that can't be resolved is left out.
+        QStringList writable{setup.filesRoot(), qEnvironmentVariable("LIL_GRAB_DIR"),
+                             qEnvironmentVariable("LIL_GRAB_DEFAULT_DIR")};
+        for (const QString &dir : writable) {
+            const QString resolved = resolvedPath(dir);
+            if (!resolved.isEmpty())
+                s_writableRoots.append(resolved);
+        }
+        s_readableRoots = s_writableRoots;
+        const QString worktree = resolvedPath(QStringLiteral(LIL_SOURCE_DIR));
+        if (!worktree.isEmpty())
+            s_readableRoots.append(worktree);
+    }
     const int rc = quick_test_main_with_setup(argc, argv, "lil_ui_kit", nullptr, &setup);
     // As lil-image does after its event loop.
     lil_qt::wait_for_exports();

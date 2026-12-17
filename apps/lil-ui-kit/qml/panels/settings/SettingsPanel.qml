@@ -1,6 +1,7 @@
 // The Settings panel (APP-146, APP-022, ARCH-127, CORE-160, APP-038; P4a-R26, P4a-R36, P4c-R27): a
 // switch per notification category, "Quiet while fullscreen", fullscreen auto-pause, keep-awake,
-// the notification path with "Set up", and the Loupe's Speed / Quality setting (LoupeQuality).
+// the notification path with "Set up", "Show Point and note" in a card of its own (QA-091), and the
+// Loupe's Speed / Quality setting (LoupeQuality).
 //
 // The Loupe's setting is the app's own (browser.json in `stateDir`): it is read each time the panel
 // is shown and works without the core. The rest is the core's:
@@ -103,6 +104,7 @@ Rectangle {
     readonly property alias readAgainButton: readAgainButton
     readonly property alias notifications: notificationToggles
     readonly property alias desktopToggles: desktopToggles
+    readonly property alias pointCard: pointCard
     readonly property alias pathCard: pathCard
     readonly property alias scroller: scroller
     readonly property alias loupeQuality: loupeQuality
@@ -151,7 +153,7 @@ Rectangle {
             if (takes("notifications." + key) || !(key in next.notifications))
                 next.notifications[key] = s.notifications[key]
         }
-        for (const field of ["quiet_while_fullscreen", "fullscreen_autopause", "keep_awake_gpu"]) {
+        for (const field of ["quiet_while_fullscreen", "fullscreen_autopause", "keep_awake_gpu", "show_point_and_note"]) {
             if (takes(field) || !(field in next))
                 next[field] = s[field]
         }
@@ -436,12 +438,13 @@ Rectangle {
             readonly property real togglesHeight: notificationToggles.visible ? notificationToggles.height + gap : 0
             readonly property real desktopHeight: desktopToggles.visible ? desktopToggles.height + gap : 0
             readonly property real pathHeight: pathCard.height + gap
+            readonly property real pointHeight: pointCard.visible ? pointCard.height + gap : 0
             readonly property real loupeHeight: loupeQuality.height + gap
             readonly property real rightX: scroller.wide && notificationToggles.visible ? columnWidth + gap : 0
 
             width: scroller.width
-            height: scroller.wide ? Math.max(togglesHeight, desktopHeight + pathHeight + loupeHeight)
-                                  : togglesHeight + desktopHeight + pathHeight + loupeHeight
+            height: scroller.wide ? Math.max(togglesHeight, desktopHeight + pathHeight + pointHeight + loupeHeight)
+                                  : togglesHeight + desktopHeight + pathHeight + pointHeight + loupeHeight
 
             NotificationSetup {
                 id: pathCard
@@ -485,11 +488,31 @@ Rectangle {
                 onFlip: (id, on, label) => root.flip(id, on, label)
             }
 
+            // "Show Point and note" (QA-091): the core's, after the desktop cards.
+            LCard {
+                id: pointCard
+                x: content.rightX
+                y: content.desktopHeight + content.pathHeight + (scroller.wide ? 0 : content.togglesHeight)
+                width: content.columnWidth
+                visible: root.settings !== null
+                opacity: root.fresh ? 1 : 0.5
+                title: "Point and note"
+
+                SettingToggle {
+                    text: "Show Point and note"
+                    value: !!root.settings && root.settings.show_point_and_note !== false
+                    busy: root.setsOut["show_point_and_note"] === true
+                    live: root.fresh
+                    onFlipped: on => root.flip("show_point_and_note", on, text)
+                }
+            }
+
             // The app's own setting: after the others, in both layouts.
             LoupeQuality {
                 id: loupeQuality
                 x: content.rightX
-                y: content.desktopHeight + content.pathHeight + (scroller.wide ? 0 : content.togglesHeight)
+                y: content.desktopHeight + content.pathHeight + content.pointHeight
+                   + (scroller.wide ? 0 : content.togglesHeight)
                 width: content.columnWidth
                 stateDir: root.stateDir
             }

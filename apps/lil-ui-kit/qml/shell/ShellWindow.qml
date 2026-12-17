@@ -20,12 +20,24 @@
 //
 // Keys (APP-011, APP-143): the shortcut map (ShellState.shortcuts). Its global keys are the
 // window's shortcuts: one per panel, F6 and Shift+F6 to the next and previous panel, and
-// Ctrl+Shift+P, which emits gpuPauseToggleRequested() for the top bar's pause control. A scope's
+// Ctrl+Shift+P, which emits gpuPauseToggleRequested() for the top bar's pause control, and
+// Ctrl+Shift+N, which starts Point and note's pointing as the top bar's button does (QA-091), also
+// while a confirmation is open, since pointing works in any of the app's windows. A scope's
 // keys aren't: the panel with the focus dispatches them (ScopeKeys, P4c-R16). Closing a panel
 // announces the key that opens it again (Accessible.announce, a UI Automation notification).
 //
 // Selection (APP-145): one Selection the shell owns, handed to every panel that declares
 // `selection` (createDock), as `shell` is.
+//
+// Point and note (QA-093; plan 4e, Task 8): `notes`, the shell's NotesBridge, turns a finished pick
+// into a saved draft with its pictures, context and recent events, and lists the notes; its
+// `noteContext()` is what the app shows now, for a note's context. (Task 9, QA-092) A finished
+// pick opens the note box (`noteBox`) beside its first pointed part; note markers (`noteMarkers`)
+// show the notes made in the current panel layout; the bridge polls the notes' states while the
+// Point and note panel or a marker is on the screen (P4e-R8). With the tests' FakeCore
+// (`needsNotesDir`) the shell reads and writes notes only once a test has given the bridge a
+// folder of its own (`notes.dir`), so no test reads or writes this PC's notes; a real app does on
+// every channel.
 //
 // Open requests (APP-014, APP-019, APP-020, APP-065, P4a-R21; the block marked "Open requests"
 // below): a launch (handleLaunchJson, from main.cpp: this start's own, then each one a second
@@ -76,6 +88,7 @@ import Lilith.Core
 import Lilith.Shim
 import Lilith.UiKit
 import "Panels.js" as Panels
+import "../notes/NoteStates.js" as NoteStates
 
 Window {
     id: root
@@ -161,6 +174,99 @@ Window {
     readonly property string _thumbsWorkspace: core && core.workspace ? String(core.workspace.id) : ""
     on_ThumbsWorkspaceChanged: Thumbs.reset()
     property var _thumbsDefault: null
+
+    // --- Point and note (plan 4e, Task 8) ---
+    // The notes (NotesBridge): captures, the owner's moves and the list the Point and note panel
+    // shows. Its store is this channel's dev-notes folder; a test sets `dir`.
+    property NotesBridge notes: NotesBridge {
+        core: root.core
+        eventLog: root.eventLog
+        shim: LilShim
+    }
+
+    // Whether the shell may read and write notes: always in a real app, on any channel; with the
+    // tests' FakeCore only once the test has set the bridge's own folder (NoteStates.notesLive).
+    readonly property bool _notesLive: NoteStates.notesLive(notes.dir, core)
+    // The current panel layout, as a note's context records it (NoteMarkers).
+    // (`openCount` and `layoutSettled` are arguments, so the binding depends on them.)
+    readonly property var _noteLayout: _noteLayoutNow(openCount, layoutSettled)
+
+    function _noteLayoutNow(_openCount, _settled) {
+        const open = id => !!docks[id] && docks[id].isOpen && !!docks[id].content
+        return {visiblePanels: Panels.all.filter(p => open(p.id)).map(p => p.id),
+                window: {w: root.width, h: root.height, scale: Screen.devicePixelRatio}}
+    }
+    // (`openCount` first: the docks are made after this binding first runs.)
+    readonly property bool _notesPanelOnScreen: openCount >= 0 && !!docks.notes && docks.notes.isOpen
+                                                && !!docks.notes.content && docks.notes.content.visible
+    Binding {
+        target: root.notes
+        property: "polling"
+        value: root._notesLive && (root._notesPanelOnScreen || noteMarkers.count > 0)
+    }
+
+    // A finished pick: its draft, and the note box beside its first pointed part. An M1 limit: for
+    // a part in a floating dock window or the confirmation window, the box opens centred in this
+    // window, its header naming that window, and the note gets no marker.
+    Connections {
+        target: topBar.picker
+        ignoreUnknownSignals: true
+        function onFinished(picks) {
+            if (root._notesLive && picks && picks.length > 0)
+                root.captureNote(picks)
+        }
+    }
+
+    // A box holding unsaved text saves it first; when it can't, nothing is captured and the box
+    // keeps the text and says why (NoteBox.release).
+    function captureNote(picks) {
+        if (!noteBox.release())
+            return ""
+        const id = notes.capture(JSON.stringify(picks), JSON.stringify(noteContext()), "change")
+        if (id !== "")
+            openNoteBox(id)
+        return id
+    }
+
+    // Opens the note box on the note `id`, beside its first pointed part when that is in this
+    // window, else centred and naming the part's window.
+    function openNoteBox(id) {
+        if (noteBox.noteId !== id && !noteBox.release())
+            return
+        const read = notes.noteJson(id)
+        const note = read !== "" ? JSON.parse(read).note : null
+        const pick = note && note.picks.length > 0 ? note.picks[0] : null
+        const here = pick && NoteStates.inWindow(pick, noteWindowFile)
+        noteBox.open(id, here ? NoteStates.logicalRect(pick, note.context.window.scale) : null,
+                     pick ? NoteStates.windowLabel(pick, noteWindowFile, Panels.all) : "")
+    }
+
+    // This window's own QML file, as a pointed part's chain names it.
+    readonly property string noteWindowFile: "apps/lil-ui-kit/qml/shell/ShellWindow.qml"
+    property alias noteBox: noteBox
+    property alias noteMarkers: noteMarkers
+
+    // A note's context (Appendix K's Context, camelCase; NotesBridge.capture converts it): the open
+    // panels in Panels.js order, the workspace, the active asset and its approved version, Review's
+    // view while Review is open, the Asset browser's filters while it is open, the theme (the app
+    // has one, dark) and this window's logical size and scale.
+    function noteContext() {
+        const active = selection.active
+        const row = active !== "" ? selection.rows.find(r => !!r && String(r.ref) === active) : null
+        const open = id => !!docks[id] && docks[id].isOpen && !!docks[id].content
+        const filters = open("browser") ? docks.browser.content.filters : null
+        return {
+            visiblePanels: Panels.all.filter(p => open(p.id)).map(p => p.id),
+            workspaceId: core && core.workspace ? String(core.workspace.id) : null,
+            selection: row && row.asset_id ? {assetId: String(row.asset_id),
+                                              version: row.approved_version ? String(row.approved_version) : null}
+                                           : null,
+            reviewView: open("review") ? String(docks.review.content.view) : null,
+            filter: filters && Object.keys(filters).length > 0 ? filters : null,
+            theme: "dark",
+            window: {w: root.width, h: root.height, scale: Screen.devicePixelRatio}
+        }
+    }
 
     // --- Open requests (Task 19) ---
     // The shim the window is activated through: LilShim, or a test's fake.
@@ -387,6 +493,22 @@ Window {
         Accessible.name: text
     }
 
+    // Point and note (Task 9): the note markers over the window, and the note box above them.
+    NoteMarkers {
+        id: noteMarkers
+        anchors.fill: parent
+        z: 900
+        notes: root._notesLive ? root.notes : null
+        layout: root._noteLayout
+        windowFile: root.noteWindowFile
+    }
+
+    NoteBox {
+        id: noteBox
+        z: 1000
+        notes: root.notes
+    }
+
     Component {
         id: dockComponent
         DockedPanel {}
@@ -399,8 +521,9 @@ Window {
             required property var modelData
             sequence: modelData.keys
             context: Qt.ApplicationShortcut
-            // App-wide shortcuts fire under a modal popup: they wait while a confirmation is open.
-            enabled: OpenPrompts.count === 0
+            // App-wide shortcuts fire under a modal popup: they wait while a confirmation is open,
+            // but for pointing, which changes nothing.
+            enabled: OpenPrompts.count === 0 || modelData.action === "notes.pick"
             // A held Ctrl+Shift+P would pause GPU work and then resume it.
             autoRepeat: modelData.action !== "gpu.toggle_pause"
             onActivated: root.runAction(modelData.action)
@@ -479,6 +602,11 @@ Window {
             _openRequests = CoreCall.subscribe(core, "open_requests:image", root, onOpenRequest)
         if (core)
             _eventLogSubscriptions = eventLogTopics.map(topic => CoreCall.subscribe(core, topic, root))
+        if (_notesLive) {
+            notes.refresh()
+            // A small note left queued or waiting has no runner yet (P4e-R9).
+            notes.startWorker()
+        }
         if (core)
             _thumbsDefault = CoreCall.subscribe(core, "workspace", root, (kind, seq, data) => {
                 if (kind === "event" && data && data.kind === "default_changed")
@@ -839,8 +967,9 @@ Window {
 
     function runAction(action) {
         // A switcher's list stays where it is when a panel takes the focus, and Escape no longer
-        // reaches it: close both (SwitcherPopup closes for presses, not for keys).
-        if (action !== "gpu.toggle_pause") {
+        // reaches it: close both (SwitcherPopup closes for presses, not for keys). Pointing leaves
+        // them, so an open list can be pointed at.
+        if (action !== "gpu.toggle_pause" && action !== "notes.pick") {
             topBar.workspaceSwitcher.popup.close()
             topBar.projectSwitcher.popup.close()
         }
@@ -850,6 +979,8 @@ Window {
             cyclePanel(-1)
         else if (action === "gpu.toggle_pause")
             gpuPauseToggleRequested()
+        else if (action === "notes.pick")
+            topBar.startPointing()
         else {
             const panel = Panels.byAction(action)
             if (panel)

@@ -61,6 +61,12 @@
 //! Copy and drag-out: [`exports`] (the payload, the exports folder's copies and their eviction,
 //! APP-068 to APP-070, P4c-R19, P4c-R35), served to QML by the bridge's `Exports` singleton and
 //! to the shim's clipboard by `export_file`.
+//!
+//! Point and note's build stamp: [`build_stamp`] (the commit, dirty flag and plan branch the app
+//! was built from, QA-097), served to QML by `Core`; and its capture, [`notes_capture`] (a
+//! finished pick as a saved draft with its pictures, context and recent events, QA-093), served to
+//! QML by the bridge's `NotesBridge`, which starts the runner's build for "Try this build" through
+//! [`notes_try`] (P4e-R10).
 
 #[cfg(feature = "qt")]
 extern crate cxx_qt_lib;
@@ -75,6 +81,7 @@ pub mod asset_detail;
 pub mod asset_list;
 pub mod away;
 pub mod browser_state;
+pub mod build_stamp;
 pub mod confirm_text;
 pub mod counts;
 pub mod csv;
@@ -85,7 +92,10 @@ pub mod jobs_state;
 pub mod layout_file;
 pub mod live_jobs;
 pub mod money;
+pub mod notes_capture;
 pub mod notes_text;
+pub mod notes_try;
+pub mod notes_worker;
 pub mod paging;
 pub mod pointer_gate;
 pub mod preview;

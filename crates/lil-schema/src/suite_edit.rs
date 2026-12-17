@@ -265,16 +265,17 @@ pub struct DesktopEdit {
     pub quiet_while_fullscreen: Option<bool>,
     pub fullscreen_autopause: Option<bool>,
     pub keep_awake_gpu: Option<bool>,
+    pub show_point_and_note: Option<bool>,
 }
 
 /// Applies `edit`: the categories and `quiet_while_fullscreen` under `[notifications]`,
-/// `fullscreen_autopause` under `[jobs]` and `keep_awake_gpu` under `[power]`, each a TOML
-/// boolean; a missing table is added. Comments, key order and every other key and table are
+/// `fullscreen_autopause` under `[jobs]`, `keep_awake_gpu` under `[power]` and
+/// `show_point_and_note` under `[notes]`, each a TOML boolean; a missing table is added. Comments, key order and every other key and table are
 /// kept. Returns the new text; when nothing changes it is `text` itself, byte for byte. A
 /// leading UTF-8 byte-order mark is kept.
 ///
 /// # Errors
-/// The text isn't TOML, or `notifications`, `jobs` or `power` isn't a table.
+/// The text isn't TOML, or `notifications`, `jobs`, `power` or `notes` isn't a table.
 pub fn set_desktop(text: &str, edit: &DesktopEdit) -> Result<String, String> {
     let (bom, body) = match text.strip_prefix(BOM) {
         Some(rest) => (true, rest),
@@ -297,6 +298,7 @@ pub fn set_desktop(text: &str, edit: &DesktopEdit) -> Result<String, String> {
         ),
         ("jobs", "fullscreen_autopause", edit.fullscreen_autopause),
         ("power", "keep_awake_gpu", edit.keep_awake_gpu),
+        ("notes", "show_point_and_note", edit.show_point_and_note),
     ] {
         if let Some(value) = value {
             changes.push((table, key, value));
@@ -353,6 +355,7 @@ mod tests {
             quiet_while_fullscreen: None,
             fullscreen_autopause: Some(true),
             keep_awake_gpu: Some(false),
+            show_point_and_note: Some(false),
         };
         let out = set_desktop(text, &edit).unwrap();
         assert!(out.starts_with("# my suite, by hand\n"), "{out}");
@@ -367,6 +370,7 @@ mod tests {
         let suite = crate::SuiteToml::parse(&out).unwrap();
         let desktop = suite.desktop();
         assert!(desktop.fullscreen_autopause && !desktop.keep_awake_gpu);
+        assert!(!desktop.show_point_and_note);
         assert!(desktop.quiet_while_fullscreen, "left as it was");
         let on = |c: &str| {
             desktop

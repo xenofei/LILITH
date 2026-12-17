@@ -87,7 +87,16 @@ pub mod ffi {
 
         /// The instance's end (module docs, step 4).
         fn release_instance();
+
+        /// A test runner's, before any test: "Try this build" then records its starts and makes
+        /// none, and puts its tried roots in `folder`, the runner's own temporary folder
+        /// (`crate::notes_try::record_only`).
+        fn record_tried_starts(folder: &str);
     }
+}
+
+fn record_tried_starts(folder: &str) {
+    crate::notes_try::record_only(std::path::Path::new(folder));
 }
 
 /// This start's plan, from `boot()` to `claim_instance()`.

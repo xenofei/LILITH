@@ -1293,8 +1293,10 @@ TestCase {
         verify(!panel.visible, "a tab behind")
         wait(200)
         const own = ["diagnostics.recent", "desktop.get", "models.report", "engines.environment"]
+        // The panel's own: the top bar reads `desktop.get` too, never fresh.
+        const panelCalls = name => callsOf(core, name).filter(c => name !== "desktop.get" || c.args.fresh === true)
         for (const name of own)
-            compare(callsOf(core, name), [], name + " isn't read behind a tab")
+            compare(panelCalls(name), [], name + " isn't read behind a tab")
         // The shell keeps the log's topics followed, whatever is shown, and its log is the panel's.
         for (const topic of shell.eventLogTopics)
             verify(core.subscriberCount(topic) >= 1, topic)
@@ -1306,7 +1308,7 @@ TestCase {
         dock.setAsCurrentTab()
         tryVerify(() => panel.visible && panel.width > 0, 5000)
         for (const name of own.slice(0, 2))
-            tryVerify(() => callsOf(core, name).length === 1, 5000, name)
+            tryVerify(() => panelCalls(name).length === 1, 5000, name)
         compare(callsOf(core, "jobs.list").filter(c => c.args.limit === 100 && c.args.status === "queued").length, lists + 1)
         // And behind a tab again it follows no more, but for the log.
         shell.docks.hardware.setAsCurrentTab()

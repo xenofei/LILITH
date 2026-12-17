@@ -372,7 +372,7 @@ function desktopSettings(over) {
     return Object.assign({notifications: {job_finished: true, job_failed: true, confirmation_waiting: true,
                                           cap_alert: true, director_decision: true, agent_activity: true},
                           quiet_while_fullscreen: true, fullscreen_autopause: false, keep_awake_gpu: true,
-                          keep_awake_available: true,
+                          show_point_and_note: true, keep_awake_available: true,
                           notification_path: {toasts: "ready", shortcut: "ok", handlers: "ok"}}, over || {})
 }
 
