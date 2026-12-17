@@ -1871,7 +1871,6 @@ dependencies = [
  "globset",
  "jsonwebtoken",
  "lil-client",
- "lil-notes",
  "lil-platform",
  "lil-protocol",
  "lil-testkit",
@@ -1949,19 +1948,6 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "tracing",
-]
-
-[[package]]
-name = "lil-notes"
-version = "0.0.0"
-dependencies = [
- "clap",
- "lil-parse",
- "lil-platform",
- "lil-schema",
- "serde",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -2057,7 +2043,6 @@ dependencies = [
  "cxx-qt-build",
  "cxx-qt-lib",
  "lil-client",
- "lil-notes",
  "lil-parse",
  "lil-platform",
  "lil-protocol",

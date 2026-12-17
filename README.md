@@ -24,15 +24,6 @@ The shell's panels:
 - **Diagnostics:** the core's state, its event log and diagnostics bundles.
 - **Settings** and **Backups** (the backups themselves come with plan 6c).
 
-## Point and note
-
-Point and note is for working on LILITH itself. In any LILITH app window, press Ctrl+Shift+N (or the Point and note button in the top bar), point at the part that should change and click it, then write what you want in the note box. Shift+click adds more parts to the same note, and Esc stops pointing. "Save for later" keeps the note as a draft; "Send" sends it.
-
-- A **small** note runs Claude Code only when you send it, on a branch of its own, and comes back in the Point and note panel as a before and after. Its change is landed only after you press "Approve"; you can also "Reject" it, "Reply" to it or "Make it big".
-- A **big** note goes to the queue of the Claude Code session that plans and reviews work on the suite.
-
-Notes stay on this PC, one folder per note under `%LOCALAPPDATA%\LILITH\dev-notes\` (`LILITH-dev` for a dev build), and never go into the repository. Turning off "Show Point and note" in Settings hides the button; Ctrl+Shift+N still works.
-
 ## Build and test
 
 Requirements: Windows 11 and the Rust toolchain pinned in `rust-toolchain.toml` (rustup installs it). The crates in this workspace don't need Qt; the throwaway programs under `spikes/` do (see `spikes/README.md`).

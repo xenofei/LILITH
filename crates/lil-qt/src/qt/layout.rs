@@ -14,7 +14,7 @@
 //!   couldn't.
 //! - `clamp(windowJson, savedScreen, screensJson, marginsJson)`: `clamp_client` over JSON (the
 //!   window's client area and its frame margins).
-//! - `shortcuts()`: the plan 4e map ([`ShortcutMap::plan_4e`]) as `[{"keys", "action", "scope"}]`,
+//! - `shortcuts()`: the plan 4c map ([`ShortcutMap::plan_4c`]) as `[{"keys", "action", "scope"}]`,
 //!   every scope's bindings: the shell makes the `global` ones shortcuts, and `ScopeKeys` takes a
 //!   panel's scope from it.
 //! - `lastSeen(dir, workspace)`: when Home was last seen in that workspace (RFC 3339), empty when
@@ -265,7 +265,7 @@ impl qobject::ShellState {
     }
 
     fn shortcuts(&self) -> QString {
-        qs(json!(ShortcutMap::plan_4e().bindings()))
+        qs(json!(ShortcutMap::plan_4c().bindings()))
     }
 
     fn last_seen(self: Pin<&mut Self>, dir: &QString, workspace: &QString) -> QString {

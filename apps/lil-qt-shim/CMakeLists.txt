@@ -56,14 +56,3 @@ target_sources(lil-qt-shim-qml PRIVATE src/QmlTimerWatchBridge.h src/QmlTimerWat
 # own to include); apps/lil-web gives the WebEngine version beside it.
 file(STRINGS ${kddockwidgets_SOURCE_DIR}/version.txt LIL_KDDW_VERSION LIMIT_COUNT 1)
 target_compile_definitions(lil-qt-shim-qml PRIVATE LIL_KDDW_VERSION="${LIL_KDDW_VERSION}")
-# Plan 4e, Task 5: NoteSource, LilShim.describeItem (QA-091, QA-093). It reads QQmlData and the QML
-# type registry (spike 14), so Lilith.Shim links QmlPrivate; NoteSource.cpp is the only file that
-# includes its headers.
-find_package(Qt6 REQUIRED COMPONENTS QmlPrivate)
-target_sources(lil-qt-shim-qml PRIVATE src/NoteSource.h src/NoteSource.cpp)
-target_link_libraries(lil-qt-shim-qml PRIVATE Qt6::QmlPrivate)
-# Plan 4e, Task 6: NotePicker, LilShim.picker (QA-091): one application-wide event filter while
-# picking, and an overlay item in the hovered window.
-target_sources(lil-qt-shim-qml PRIVATE src/NotePicker.h src/NotePicker.cpp)
-# Plan 4e, Task 8: NoteGrab, LilShim.grabWindow and maskPicture (QA-093): a note's pictures.
-target_sources(lil-qt-shim-qml PRIVATE src/NoteGrab.h src/NoteGrab.cpp)

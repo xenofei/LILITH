@@ -4,7 +4,6 @@
 import QtQuick
 import QtTest
 import Lilith.Core
-import Lilith.Shim
 import Lilith.UiKit
 import "ConfirmShapes.js" as Shapes
 
@@ -51,11 +50,6 @@ TestCase {
         fake.calls = []
         fake.connection = "ready"
         fakeShim.activations = []
-    }
-
-    // A test that failed while pointing mustn't leave the picker taking every input.
-    function cleanup() {
-        LilShim.picker.stop()
     }
 
     function makeWindow(pending, history) {
@@ -396,16 +390,5 @@ TestCase {
         verify(dialog.denyButton.enabled)
         scrollThrough(dialog.scroller)
         tryVerify(() => dialog.approveButton.enabled, 1000)
-    }
-
-    function test_ctrl_shift_n_starts_pointing() { // spec: QA-091
-        // No top bar here, so no button: the key alone, from the shortcut map.
-        const w = makeWindow([first])
-        inFront(w)
-        verify(!LilShim.picker.active)
-        keySequence("Ctrl+Shift+N")
-        verify(LilShim.picker.active, "Ctrl+Shift+N starts pointing in the confirm window")
-        keyClick(Qt.Key_Escape)
-        verify(!LilShim.picker.active, "Esc cancels")
     }
 }

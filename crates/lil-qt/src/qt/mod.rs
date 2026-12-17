@@ -25,7 +25,6 @@ pub mod json_list_model;
 pub mod layout;
 pub mod live_jobs_model;
 pub mod money_text;
-pub mod notes_bridge;
 pub mod preview_feed;
 pub mod runtime;
 pub mod setup_bridge;

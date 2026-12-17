@@ -12,9 +12,7 @@
 //!   workspace, else "Core unavailable" and "The core isn't available"; else null),
 //!   `channelScheme`, `startTimes` (`{firstFrameMs, interactiveMs}` of this start, APP-136, as
 //!   they become known), `buildId` (this app's own) and `coreBuildId` (the `build_id` of the core's
-//!   hello; empty until one is in), and the build stamp (`build_stamp`, QA-097): `sourceCommit`
-//!   (the commit this app was built from, empty when unstamped), `sourceDirty`, `planBranch` (its
-//!   `plan-*` branch, else empty) and `sourceStamped`.
+//!   hello; empty until one is in).
 //!   A session state is stored whole before any of these signal, so a handler or a binding never
 //!   reads a half-updated state; `connection` signals last.
 //! - **Requests:** `call(tool, argsJson)`, `appCall(method, paramsJson)`, `setWorkspace(id)` and
@@ -99,11 +97,6 @@ pub mod qobject {
         #[qproperty(QVariant, unavailable, READ, NOTIFY)]
         #[qproperty(QString, channel_scheme, READ, NOTIFY)]
         #[qproperty(QVariant, start_times, READ, NOTIFY)]
-        #[qproperty(QString, source_commit, READ, CONSTANT)]
-        // sourceDirty: dirty when the build script last ran, which edits alone don't rerun: a hint.
-        #[qproperty(bool, source_dirty, READ, CONSTANT)]
-        #[qproperty(QString, plan_branch, READ, CONSTANT)]
-        #[qproperty(bool, source_stamped, READ, CONSTANT)]
         type Core = super::CoreRust;
 
         /// `tools/call` of `tool` with `args_json` (a JSON object; empty for none).
@@ -217,10 +210,6 @@ pub struct CoreRust {
     unavailable_json: String,
     channel_scheme: QString,
     start_times: QVariant,
-    source_commit: QString,
-    source_dirty: bool,
-    plan_branch: QString,
-    source_stamped: bool,
     /// The open requests, with the task to abort on a cancel.
     requests: Requests<Option<AbortHandle>>,
     runtime: Option<Arc<Runtime>>,
@@ -228,7 +217,6 @@ pub struct CoreRust {
 
 impl Default for CoreRust {
     fn default() -> Self {
-        let stamp = crate::build_stamp::current();
         Self {
             build_id: QString::from(lil_protocol::session::BUILD_ID),
             connection: QString::from("connecting"),
@@ -241,10 +229,6 @@ impl Default for CoreRust {
             unavailable_json: "null".to_string(),
             channel_scheme: QString::default(),
             start_times: qobject::json_variant("{}"),
-            source_commit: QString::from(stamp.commit.as_deref().unwrap_or_default()),
-            source_dirty: stamp.dirty,
-            plan_branch: QString::from(stamp.plan_branch.as_deref().unwrap_or_default()),
-            source_stamped: stamp.stamped(),
             requests: Requests::new(),
             runtime: None,
         }

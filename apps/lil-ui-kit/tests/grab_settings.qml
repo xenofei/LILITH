@@ -77,8 +77,7 @@ TestCase {
 
     function answerRead(core, outcome) {
         let call = null
-        // The panel's and the card's reads are fresh; the top bar's isn't.
-        tryVerify(() => (call = core.calls.find(c => c.name === "desktop.get" && c.args.fresh === true && !answered[c.id]) || null) !== null, 5000)
+        tryVerify(() => (call = core.calls.find(c => c.name === "desktop.get" && !answered[c.id]) || null) !== null, 5000)
         answered[call.id] = true
         verify(core.respond(call.id, outcome))
     }

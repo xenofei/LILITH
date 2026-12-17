@@ -3,11 +3,10 @@
 //! Plan 4a has only global keys: one per panel of the Default layout, Ctrl+Shift+P to pause or
 //! resume GPU work, and F6 / Shift+F6 to move between panels. Plan 4c adds Ctrl+7 to Ctrl+0 for its
 //! four panels and the browser and Review scope: APP-143's keys plus `A` and `Shift+A` for notes
-//! (APP-165, Appendix J). Plan 4e adds the global Ctrl+Shift+N, which starts Point and note's
-//! pointing (`notes.pick`, QA-091). The shell makes only the global keys application shortcuts; a
-//! scope's keys are dispatched by the panel that has the focus (`ScopeKeys`, P4c-R16). The canvas
-//! scope (plan 5) is declared empty. The conflict check covers each scope together with the global
-//! keys: a scope may reuse another scope's key, never a global one.
+//! (APP-165, Appendix J). The shell makes only the global keys application shortcuts; a scope's
+//! keys are dispatched by the panel that has the focus (`ScopeKeys`, P4c-R16). The canvas scope
+//! (plan 5) is declared empty. The conflict check covers each scope together with the global keys:
+//! a scope may reuse another scope's key, never a global one.
 
 use serde::Serialize;
 
@@ -90,9 +89,6 @@ const PLAN_4C: [(&str, &str, Scope); 27] = [
     ("Shift+A", "notes.toggle_pins", Scope::BrowserReview),
 ];
 
-/// Plan 4e's keys, after plan 4c's: Ctrl+Shift+N starts pointing (QA-091, APP-143).
-const PLAN_4E: [(&str, &str, Scope); 1] = [("Ctrl+Shift+N", "notes.pick", Scope::Global)];
-
 impl ShortcutMap {
     /// Plan 4a's map: the global keys alone.
     pub fn plan_4a() -> ShortcutMap {
@@ -108,15 +104,6 @@ impl ShortcutMap {
     pub fn plan_4c() -> ShortcutMap {
         let mut map = ShortcutMap::plan_4a();
         for (keys, action, scope) in PLAN_4C {
-            map.add(Binding::new(keys, action, scope));
-        }
-        map
-    }
-
-    /// Plan 4e's map: plan 4c's, then [`PLAN_4E`]'s keys.
-    pub fn plan_4e() -> ShortcutMap {
-        let mut map = ShortcutMap::plan_4c();
-        for (keys, action, scope) in PLAN_4E {
             map.add(Binding::new(keys, action, scope));
         }
         map
@@ -294,18 +281,6 @@ mod tests {
                 ("Ctrl+9", "panel.review"),
                 ("Ctrl+0", "panel.libraries"),
             ]
-        );
-    }
-
-    #[test] // spec: QA-091
-    fn plan_4e_has_no_conflicts() {
-        let map = ShortcutMap::plan_4e();
-        assert_eq!(map.conflicts(), []);
-        let c = ShortcutMap::plan_4c();
-        assert_eq!(&map.bindings()[..c.bindings().len()], c.bindings());
-        assert_eq!(
-            map.bindings()[c.bindings().len()..],
-            [Binding::new("Ctrl+Shift+N", "notes.pick", Scope::Global)]
         );
     }
 

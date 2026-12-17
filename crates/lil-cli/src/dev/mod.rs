@@ -342,10 +342,6 @@ pub enum DevCommand {
         ref_name: Option<String>,
     },
 
-    /// Point and note's small runs and queue (Appendix K): work, list, mark and land.
-    #[command(subcommand)]
-    Notes(lil_notes::cli::NotesCommand),
-
     /// Run a git hook. Git calls this from the scripts in tools/git-hooks; you don't.
     Hook {
         #[command(subcommand)]
@@ -480,7 +476,6 @@ pub fn run(cmd: DevCommand) -> i32 {
                 2
             }
         },
-        DevCommand::Notes(cmd) => lil_notes::cli::run(cmd),
         DevCommand::Hook { hook } => match hook {
             HookCommand::PrePush { remote, url } => {
                 hooks::run_pre_push(hooks::ls_remote_target(remote.as_deref(), url.as_deref()))

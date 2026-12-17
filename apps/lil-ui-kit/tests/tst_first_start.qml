@@ -92,14 +92,9 @@ TestCase {
         }, 5000, "the shell's docks are gone")
     }
 
-    // The card's reads, always fresh: the top bar reads `desktop.get` too, without.
-    function isCardRead(c) {
-        return c.name === "desktop.get" && c.args.fresh === true
-    }
-
     function answerRead(core, path) {
         let call = null
-        tryVerify(() => (call = core.calls.find(c => isCardRead(c) && !answered[c.id]) || null) !== null,
+        tryVerify(() => (call = core.calls.find(c => c.name === "desktop.get" && !answered[c.id]) || null) !== null,
                   5000, "a desktop.get")
         answered[call.id] = true
         compare(call.args.fresh, true, "never the core's 10 s cache")
@@ -107,7 +102,7 @@ TestCase {
     }
 
     function reads(core) {
-        return core.calls.filter(isCardRead).length
+        return core.calls.filter(c => c.name === "desktop.get").length
     }
 
     function test_card_shows_on_the_first_start_while_setup_is_missing() { // spec: APP-022
@@ -298,7 +293,7 @@ TestCase {
         const shell = makeShell(core, dir, fakeSetupComponent.createObject(tc))
         tryVerify(() => reads(core) === 1, 5000)
         verify(!stateFile(dir), "nothing written until the core answers")
-        let call = core.calls.find(isCardRead)
+        let call = core.calls.find(c => c.name === "desktop.get")
         answered[call.id] = true
         core.respond(call.id, Shapes.refusal("core.unreachable", "No core."))
         wait(50)
@@ -584,7 +579,7 @@ TestCase {
         const shell = makeShell(core, TestFiles.newDir("failed"), fakeSetupComponent.createObject(tc))
         const card = shell.firstStartCard
         let call = null
-        tryVerify(() => (call = core.calls.find(isCardRead) || null) !== null, 5000)
+        tryVerify(() => (call = core.calls.find(c => c.name === "desktop.get") || null) !== null, 5000)
         answered[call.id] = true
         core.respond(call.id, Shapes.refusal("core.unreachable", "No core."))
         wait(50)

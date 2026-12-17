@@ -400,12 +400,6 @@ impl Env {
         guard::check_path(self.local_dir().join("logs"))
     }
 
-    /// `local_dir\dev-notes`: Point and note's note folders, never in the repo (QA-094,
-    /// P4e-R5).
-    pub fn dev_notes_dir(&self) -> PathBuf {
-        guard::check_path(self.local_dir().join("dev-notes"))
-    }
-
     /// First 16 lowercase hex characters of SHA-256 over the canonical workspace path.
     ///
     /// `canonical` must already be canonical (`std::fs::canonicalize`); this function only
@@ -771,10 +765,6 @@ mod tests {
         let e = env(Channel::Test("abc".into()));
         assert_eq!(e.local_dir(), PathBuf::from(r"C:\L\LILITH-test-abc"));
         assert_eq!(e.logs_dir(), PathBuf::from(r"C:\L\LILITH-test-abc\logs"));
-        assert_eq!(
-            e.dev_notes_dir(),
-            PathBuf::from(r"C:\L\LILITH-test-abc\dev-notes")
-        );
         assert_eq!(
             e.claude_profiles_dir(),
             PathBuf::from(r"C:\L\LILITH-test-abc\claude-profiles")

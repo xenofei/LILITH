@@ -46,9 +46,6 @@ const all = [
      action: "panel.review", wantsStateDir: true, wantsShown: true},
     {id: "libraries", title: "Libraries", source: "../panels/libraries/LibrariesPanel.qml", area: "",
      action: "panel.libraries", wantsShown: true},
-    // Plan 4e (Appendix K, "In the app"): the Point and note panel, a tab of the right area. It
-    // isn't the Inspector's Notes tab or Review's notes, which are region notes.
-    {id: "notes", title: "Point and note", source: "../notes/NotesPanel.qml", area: "right", action: ""},
 ]
 
 function byId(id) {

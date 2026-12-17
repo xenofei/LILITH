@@ -2,11 +2,8 @@
 // LilShim, the QML singleton of module Lilith.Shim: the shim calls QML may make. The module is
 // static, linked into lil-image.exe and the test executable (Ruling Q8).
 
-#include "NotePicker.h"
-
 #include <QObject>
 #include <QString>
-#include <QVariantList>
 #include <QVariantMap>
 #include <QtQml/qqmlregistration.h>
 
@@ -15,8 +12,6 @@ class LilShim : public QObject
     Q_OBJECT
     QML_ELEMENT
     QML_SINGLETON
-    // Point and note's picker (plan 4e, Task 6; QA-091), one per process: NotePicker.h.
-    Q_PROPERTY(NotePicker *picker READ picker CONSTANT)
 
 public:
     explicit LilShim(QObject *parent = nullptr);
@@ -65,20 +60,4 @@ public:
     // bold), through QFontInfo, and the style name of the face file behind it (QRawFont):
     // {family, weight, style}.
     Q_INVOKABLE QVariantMap resolvedFont(int weight) const;
-
-    // Point and note (plan 4e; QA-091, QA-093): what `item` (a QQuickItem) is, its label path,
-    // QML source line, chain of sources, rect in device pixels, window id and visible state, as
-    // NoteSource.h describes it; an empty map for anything else.
-    Q_INVOKABLE QVariantMap describeItem(QObject *item) const;
-
-    // Point and note's pictures (plan 4e, Task 8; QA-093), as NoteGrab.h describes them: the
-    // window describeItem numbered `windowId` written to `folder` as window-<n>.png, with its
-    // crops (pick-<k>.png) and the rects of the pictures it shows; {error} when it can't.
-    Q_INVOKABLE QVariantMap grabWindow(int windowId, const QString &folder, int n,
-                                       const QVariantList &crops) const;
-    // A copy of `src` in `folder` as `dst`, with `rects` filled black (the masked resend).
-    Q_INVOKABLE bool maskPicture(const QString &folder, const QString &src, const QString &dst,
-                                 const QVariantList &rects) const;
-
-    NotePicker *picker() const;
 };

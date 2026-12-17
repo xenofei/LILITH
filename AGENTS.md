@@ -15,12 +15,6 @@ Run `lil` through cargo from this checkout: a `lil` built in another checkout re
 - **Never run `lil dev approve` or `lil dev merge`** (QA-036). You push and open PRs; the owner approves and merges, with one authentication per batch of PRs (`merge-flow --dir`, owner decision 2026-11-29).
 - Files listed in `dev/protected-paths.txt` need the owner's approval at the PR. Say in the PR which ones you changed.
 
-## The notes queue
-
-- The owner's big notes (Point and note, and `lil note`) wait in a queue. Read it with `lil dev notes list --size big` and update it with `lil dev notes mark <id> <state> [--link <text>] [--detail <text>]` (QA-096). No hook does this.
-- Notes and their queue are kept per channel: read and mark the stable queue with the installed `lil.exe`, and the dev queue with the dev build (`cargo run -q -p lil-cli -- dev notes ...`).
-- `lil dev notes work` and `lil dev notes land` run on dev channels only. `land` lands an approved small note onto a local plan branch and never pushes: run the push it prints, then `lil dev notes mark <id> landed`.
-
 ## Rule ids
 
 - The spec is `docs/superpowers/specs/2026-10-12-lilith-design.md`. Every requirement is a bullet with a stable id such as `CORE-042`, tagged with a milestone and a kind (§0.3).

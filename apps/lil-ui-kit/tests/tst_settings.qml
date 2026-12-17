@@ -116,9 +116,8 @@ TestCase {
         return call
     }
 
-    // The panel's own reads, always fresh: in a shell the top bar reads `desktop.get` too, without.
     function isRead(c) {
-        return c.name === "desktop.get" && c.args.fresh === true
+        return c.name === "desktop.get"
     }
 
     function isSet(c) {
@@ -242,8 +241,7 @@ TestCase {
             ["Claude Code and agent activity", {notifications: {agent_activity: false}}],
             ["Quiet while fullscreen", {quiet_while_fullscreen: false}],
             ["Pause GPU work while a game or video is fullscreen", {fullscreen_autopause: true}],
-            ["Keep this PC awake while GPU work runs", {keep_awake_gpu: false}],
-            ["Show Point and note", {show_point_and_note: false}]   // spec: QA-091
+            ["Keep this PC awake while GPU work runs", {keep_awake_gpu: false}]
         ]
         const core = makeCore()
         let now = Shapes.desktopSettings()
@@ -288,28 +286,6 @@ TestCase {
         const host = loaded(core, Shapes.desktopSettings({keep_awake_available: false}))
         verify(!reallyVisible(toggleNamed(host.panel, "Keep this PC awake while GPU work runs")))
         verify(reallyVisible(toggleNamed(host.panel, "Pause GPU work while a game or video is fullscreen")))
-    }
-
-    function test_show_point_and_note_has_a_card_of_its_own() { // spec: QA-091
-        const core = makeCore()
-        const host = loaded(core, Shapes.desktopSettings({show_point_and_note: false}))
-        const panel = host.panel
-        const card = panel.pointCard
-        verify(card && reallyVisible(card), "a card of its own")
-        compare(card.title, "Point and note")
-        const toggle = toggleNamed(card, "Show Point and note")
-        verify(toggle && reallyVisible(toggle))
-        compare(toggle.checked, false)
-        compare(toggleNamed(panel.desktopToggles, "Show Point and note"), null, "not in GPU work and this PC")
-        verify(card.y >= panel.desktopToggles.y + panel.desktopToggles.height, "after the desktop cards")
-        verify(card.y >= panel.pathCard.y + panel.pathCard.height, "and after the notification path")
-        verify(panel.loupeQuality.y >= card.y + card.height, "the Loupe's card comes after it, not over it")
-        // A core that doesn't know the setting reads as on.
-        tryVerify(() => core.subscriberCount("desktop") > 0, 5000)
-        const older = Shapes.desktopSettings()
-        delete older.show_point_and_note
-        core.emit("desktop", "event", Shapes.settingsChanged(older))
-        tryCompare(toggle, "checked", true)
     }
 
     function test_settings_event_updates_the_toggles() { // spec: APP-146

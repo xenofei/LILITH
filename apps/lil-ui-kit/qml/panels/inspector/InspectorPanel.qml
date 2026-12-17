@@ -984,12 +984,6 @@ FocusScope {
 
     // ---- views --------------------------------------------------------------------------------
 
-    // The panel's background, as the other panels': without it the dock's own white shows.
-    Rectangle {
-        anchors.fill: parent
-        color: Theme.surface
-    }
-
     // The open note (Task 20): how the last open request came out (OpenNote's shape, built by
     // ShellWindow.openTarget), or null. It sits at the top in every mode, above what is shown, and
     // takes no keyboard focus; the shell, not the note, acts on the request's `focus`.

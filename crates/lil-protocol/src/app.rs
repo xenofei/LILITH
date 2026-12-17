@@ -339,7 +339,7 @@ pub struct QueueState {
 }
 
 /// `app/desktop.set {notifications?, quiet_while_fullscreen?, fullscreen_autopause?,
-/// keep_awake_gpu?, show_point_and_note?}` params (Appendix G "Notifications"): a field left out stays as it is;
+/// keep_awake_gpu?}` params (Appendix G "Notifications"): a field left out stays as it is;
 /// `notifications` names categories by their key, only those `desktop.get` lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -352,8 +352,6 @@ pub struct DesktopSetParams {
     pub fullscreen_autopause: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_awake_gpu: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub show_point_and_note: Option<bool>,
 }
 
 /// Whether the channel's toasts can be posted (Appendix G "Ready").
@@ -406,7 +404,6 @@ pub struct DesktopSettings {
     pub quiet_while_fullscreen: bool,
     pub fullscreen_autopause: bool,
     pub keep_awake_gpu: bool,
-    pub show_point_and_note: bool,
     pub keep_awake_available: bool,
     pub notification_path: NotificationPath,
 }
@@ -640,7 +637,6 @@ mod tests {
             quiet_while_fullscreen: true,
             fullscreen_autopause: false,
             keep_awake_gpu: true,
-            show_point_and_note: true,
             keep_awake_available: false,
             notification_path: NotificationPath {
                 toasts: ToastsWire::Unavailable,
@@ -653,7 +649,7 @@ mod tests {
             serde_json::to_value(&settings).unwrap(),
             json!({"notifications": {"job_failed": true}, "quiet_while_fullscreen": true,
                    "fullscreen_autopause": false, "keep_awake_gpu": true,
-                   "show_point_and_note": true, "keep_awake_available": false,
+                   "keep_awake_available": false,
                    "notification_path": {"toasts": "unavailable",
                                          "toasts_reason": "disabled_for_app",
                                          "shortcut": "wrong", "handlers": "other_channel"}})

@@ -26,12 +26,6 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Notification category | One of the toast kinds, each with its own toggle. | notification type | APP-146 |
 | Activation scheme | The URL scheme a channel's toasts and links use: `lil`, `lil-dev` or `lil-test-<id>`. | protocol (the pipe protocol is another thing) | APP-020, Appendix G |
 | Deploy folder | The trimmed `windeployqt` folder that runs with Qt and MSVC off PATH. | install folder (Velopack's) | ARCH-114, OPS-094 |
-| Point and note | Pointing at any part of a running LILITH app window, writing what should change and sending it to Claude Code: a small note runs at once on a branch of its own, a big note goes to the orchestrator's queue. | feedback, bug report, region note (notes on pictures) | QA-091–QA-097, Appendix K |
-| Pointed part | A part of an app window, or a rectangle of it, that a note points at; the contract names it a pick (`picks`, `pick-<n>.png`). | pick, picked part (a pick is Review's pick flag) | QA-091, Appendix K |
-| Point and note button | The top bar's button that starts pointing; Ctrl+Shift+N does the same. | flag (a flag is Review's pick or reject mark) | QA-091, Appendix K |
-| Point and note panel | The panel, id `notes`, that lists every note made with Point and note, with their states, before/afters and actions. | Notes panel, Notes (the Inspector's Notes tab and Review's notes are region notes) | QA-096, Appendix K |
-| Note marker | The mark a note shows on its pointed part, coloured by the note's state. | pin, note pin (a region note's circle on a picture) | QA-092, Appendix K |
-| Orchestrator | The Claude Code session that plans, reviews and lands work on the suite; it takes big notes from the Point and note queue. | controller, main session | QA-096, QA-097, Appendix K |
 
 ## Workspace, assets and documents
 

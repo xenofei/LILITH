@@ -403,7 +403,6 @@ impl DesktopSettingsStore {
             quiet_while_fullscreen: toml.quiet_while_fullscreen,
             fullscreen_autopause: toml.fullscreen_autopause,
             keep_awake_gpu: toml.keep_awake_gpu,
-            show_point_and_note: toml.show_point_and_note,
             keep_awake_available: desktop.power_request_available(),
             notification_path: path.get(false),
         };
@@ -478,7 +477,6 @@ impl DesktopSettingsStore {
             quiet_while_fullscreen: p.quiet_while_fullscreen,
             fullscreen_autopause: p.fullscreen_autopause,
             keep_awake_gpu: p.keep_awake_gpu,
-            show_point_and_note: p.show_point_and_note,
         };
         let settings = {
             let _one_at_a_time = self.setting.lock().await;
@@ -498,9 +496,6 @@ impl DesktopSettingsStore {
             if let Some(on) = p.keep_awake_gpu {
                 next.keep_awake_gpu = on;
             }
-            if let Some(on) = p.show_point_and_note {
-                next.show_point_and_note = on;
-            }
             self.current.send_replace(next.clone());
             next
         };
@@ -508,7 +503,6 @@ impl DesktopSettingsStore {
             quiet_while_fullscreen = settings.quiet_while_fullscreen,
             fullscreen_autopause = settings.fullscreen_autopause,
             keep_awake_gpu = settings.keep_awake_gpu,
-            show_point_and_note = settings.show_point_and_note,
             "the desktop settings changed"
         );
         self.events

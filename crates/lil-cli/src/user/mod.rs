@@ -1,5 +1,5 @@
 //! The `lil` user commands over `lil-client` (ARCH-016, ARCH-018, ARCH-030): `status`, `call`,
-//! `events --follow`, `core stop`, `workspace init|use`, `notify`, `note`, `doctor`, `confirm-window` and `test --real`. Spec Appendix D, "The `lil` user
+//! `events --follow`, `core stop`, `workspace init|use`, `notify`, `doctor`, `confirm-window` and `test --real`. Spec Appendix D, "The `lil` user
 //! commands", and Appendices E and F, "The `lil` commands this plan adds", are the contract for
 //! their flags, output and exit codes. `hook` runs the Claude Code plugin's hooks.
 //!
@@ -25,7 +25,6 @@ mod doctor;
 mod events;
 mod hook;
 mod hook_patterns;
-mod note;
 mod notify;
 mod status;
 mod test_real;
@@ -133,20 +132,6 @@ pub enum UserCommand {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
-    /// Make a big note for the orchestrator's queue, with no picture, and send it: the core's
-    /// last events go with it (none when no core runs), and any attached files are copied in.
-    /// Prints the note's id.
-    Note {
-        /// What the note says.
-        text: String,
-        /// The kind of note: change, broken or idea.
-        #[arg(long, default_value = "change", value_parser = note::parse_kind)]
-        kind: lil_notes::Kind,
-        /// A file to copy into the note (at most 50 MB, not a folder or a link); repeat for
-        /// more.
-        #[arg(long = "attach", value_name = "FILE")]
-        attach: Vec<PathBuf>,
-    },
     /// Check the suite's state database, the workspace registry and the default workspace, and
     /// repair what is safe to repair. Anything persistent beyond that is done only after you
     /// type y.
@@ -239,7 +224,6 @@ pub fn run(cmd: UserCommand, global: &GlobalArgs) -> i32 {
         UserCommand::Notify { by, session, paths } => {
             notify::run(global, &paths, by.as_deref(), session.as_deref())
         }
-        UserCommand::Note { text, kind, attach } => note::run(global, &text, kind, &attach),
         UserCommand::Doctor => doctor::run(global),
         UserCommand::ConfirmWindow { id } => confirm_window::run(global, id.as_deref()),
         UserCommand::Hook { event } => Ok(hook::run(event, global)),
