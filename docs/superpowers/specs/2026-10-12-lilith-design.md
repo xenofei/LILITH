@@ -3811,7 +3811,7 @@ This appendix records the workspace-data names, algorithms and tables that plan 
   | `collection.save` (from plan 4b: Appendix H) | write | `{id?, name?, rule? \| refs? \| add?/remove?}` | `{collection}` |
   | `collection.delete` (from plan 4b: Appendix H) | destructive | `{id}` | `{entry_id}` |
 
-  - `workspace.create`'s `warnings` include the volume check's: a network or cloud-synced folder, and a volume that can't track files by ID. The same check runs at `workspace.set_default`, which returns its warnings, and once at every open of a workspace, which publishes them on `workspace` as `{kind: "volume_warning", warnings}` when there are any.
+  - `workspace.create`'s `warnings` include the volume check's: a network or cloud-synced folder, and a volume that can't track files by ID. The same check runs at `workspace.set_default`, which returns its warnings, and once at every open of a workspace, which publishes them on `workspace` as `{kind: "volume_warning", id, path, warnings}` (the workspace that was opened) when there are any.
   - `AssetSummary` is `{ref, project, asset_id, type, status, version, approved_version, updated, needs_repair}` (plan 4b adds fields: Appendix H); `updated` is the RFC 3339 UTC last-write time of the manifest as last indexed. An asset is identified by its folder, `projects/<project>/assets/<asset_id>/`, whose name is authoritative: `needs_repair` is `true` for a manifest that doesn't parse, or whose `asset_id` or `project` disagrees with its folder (a folder copied or moved outside the suite). Such a manifest is never rewritten automatically.
   - **`assets.query` paging** (APP-025, APP-138):
     - `sort` is `{field, dir}`: `field` is one of `asset_id`, `updated`, `status` and `type`, and `dir` is `asc` or `desc`. The default is `{field:"asset_id", dir:"asc"}`. Ties always break on `project`, then `asset_id`, ascending, so the order is total.
@@ -3833,7 +3833,7 @@ This appendix records the workspace-data names, algorithms and tables that plan 
 - **Topics** (ARCH-044, ARCH-032):
   - `asset:lil://<workspace id>/<project>/<asset_id>` (the ref without `@<version>` and hash, so one topic covers every version) carries `{kind: "manifest"|"candidate_run"|"version_sealed"|"human_edit"|"needs_repair"|"missing"|"status", …}`; its snapshot is the `asset.get` result;
   - `project:<slug>` carries `{kind: "status"|"progress"|"asset"}`; its snapshot is the `project.status` result;
-  - `workspace` carries `{kind: "orphans"|"git_paused"|"git_resumed"|"rescan"|"default_changed"|"watcher_unavailable"|"volume_warning"}`; `volume_warning` also carries `warnings: [string]`.
+  - `workspace` carries `{kind: "orphans"|"git_paused"|"git_resumed"|"rescan"|"default_changed"|"watcher_unavailable"|"volume_warning"}`; `volume_warning` also carries `{id, path, warnings: [string]}`, the workspace that was opened.
 
   History is kept per topic for 600 s and at most 1024 events (ARCH-032 clarification).
 - **The `lil` commands this plan adds.** Exit codes are as in Appendix D. `lil doctor` exits 0 when no problem remains, 1 when one does, and 2 when it couldn't run.
