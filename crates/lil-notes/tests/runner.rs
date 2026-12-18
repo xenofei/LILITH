@@ -956,6 +956,11 @@ fn cli_lists_work_list_mark_land() {
         _ => panic!("not check"),
     }
     assert!(parse(&["check", "n_0123456789ab"]).is_err());
+    match parse(&["restricted-check", "--out", "x"]).unwrap() {
+        NotesCommand::RestrictedCheck { out } => assert_eq!(out, Path::new("x")),
+        _ => panic!("not restricted-check"),
+    }
+    assert!(parse(&["restricted-check"]).is_err());
     match parse(&["land", "dn_0123456789ab", "--onto", "plan-4e"]).unwrap() {
         NotesCommand::Land { id, onto, .. } => {
             assert_eq!(id.as_str(), "dn_0123456789ab");
@@ -976,7 +981,8 @@ fn cli_lists_work_list_mark_land() {
             "check",
             "land",
             "accept-checkout-git",
-            "accept-claude-help"
+            "accept-claude-help",
+            "restricted-check"
         ]
     );
 
