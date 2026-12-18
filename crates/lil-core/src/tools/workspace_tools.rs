@@ -62,8 +62,8 @@
 //! that can't track files by ID (FAT, exFAT, or volume facts that can't be read). Such a
 //! workspace is created and served as one without stable IDs. The same check
 //! ([`volume_warnings`]) runs at `workspace.set_default`, which returns its warnings, and at
-//! every open of a workspace (`WorkspaceHub::open`), which publishes them as a `volume_warning`
-//! event.
+//! every open of a workspace (`WorkspaceHub::open`), which publishes them, with the workspace's id
+//! and path, as a `volume_warning` event.
 //!
 //! **`workspace.set_default`:** the folder must hold a workspace file (`lilith.yaml`, or the
 //! legacy one), and is refused like `workspace.create`'s under an instruction-named component

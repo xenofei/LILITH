@@ -542,7 +542,7 @@ impl WorkspaceHub {
     ///    (plan-2b Minor 9); read-only, `orphans()` walks it;
     ///    5a. the volume check (`workspace.create`'s, Review Focus 4), read-write and read-only
     ///    alike: its warnings, when there are any, are logged and published once on the
-    ///    `workspace` topic as `{kind: "volume_warning", warnings}`;
+    ///    `workspace` topic as `{kind: "volume_warning", id, path, warnings}`;
     /// 6. the index (`index.db` read-write, in memory read-only), set as the store's change
     ///    sink; then (read-write only) the one-time naming of old trust records' sources
     ///    (`Store::name_trust_refs`, [`TRUST_REF_NAMES`]), which never fails the open;
@@ -682,7 +682,12 @@ impl WorkspaceHub {
             tracing::warn!(workspace = %ws.path.display(), ?warnings, "the workspace's volume can't be fully trusted");
             self.events.publish(
                 "workspace",
-                json!({"kind": "volume_warning", "warnings": warnings}),
+                json!({
+                    "kind": "volume_warning",
+                    "id": ws.id,
+                    "path": ws.path.display().to_string(),
+                    "warnings": warnings,
+                }),
             );
         }
         // 6.

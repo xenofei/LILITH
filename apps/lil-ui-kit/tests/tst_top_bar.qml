@@ -672,14 +672,25 @@ TestCase {
     function test_a_volume_warning_shows_until_it_is_closed() { // spec: CORE-041, ARCH-089, APP-006
         const t = load()
         verify(!t.bar.notice.visible)
-        t.core.emit("workspace", "event", Shapes.volumeWarning(["It is a network folder.", "It has no file ids."]))
+        t.core.emit("workspace", "event", Shapes.volumeWarning(t.core.workspace, ["It is a network folder.", "It has no file ids."]))
         verify(t.bar.notice.visible, "the served workspace's warning shows")
         compare(t.bar.notice.text, "It is a network folder. It has no file ids.")
         compare(t.bar.notice.kind, "warning")
         t.bar.notice.closeButton.click()
         tryVerify(() => !t.bar.notice.visible, 2000, "it is closed")
-        t.core.emit("workspace", "event", Shapes.volumeWarning(["It is a network folder."]))
+        t.core.emit("workspace", "event", Shapes.volumeWarning(t.core.workspace, ["It is a network folder."]))
         verify(t.bar.notice.visible, "the next open says it again")
+        compare(t.bar.notice.text, "It is a network folder.")
+    }
+
+    // Another workspace's open (a create from the command line or an agent) isn't about the
+    // served one, and says nothing on the bar.
+    function test_a_volume_warning_of_another_workspace_shows_nothing() { // spec: CORE-041, ARCH-089, APP-006
+        const t = load()
+        t.core.emit("workspace", "event", Shapes.volumeWarning({id: "ws7", path: "N:/elsewhere"}, ["It is a network folder."]))
+        verify(!t.bar.notice.visible, "not about the served workspace")
+        t.core.emit("workspace", "event", Shapes.volumeWarning(t.core.workspace, ["It is a network folder."]))
+        verify(t.bar.notice.visible, "the served one's shows")
         compare(t.bar.notice.text, "It is a network folder.")
     }
 
@@ -704,7 +715,7 @@ TestCase {
         compare(t.bar.notice.text, said)
         compare(t.bar.notice.kind, "warning")
 
-        t.core.emit("workspace", "event", Shapes.volumeWarning(["It is a network folder."]))
+        t.core.emit("workspace", "event", Shapes.volumeWarning(t.core.workspace, ["It is a network folder."]))
         compare(t.bar.notice.text, said, "said once")
         t.bar.notice.closeButton.click()
         tryVerify(() => !t.bar.notice.visible, 2000, "it is closed")

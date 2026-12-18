@@ -469,7 +469,12 @@ fn open_on_a_network_volume_warns_once_on_the_workspace_topic() {
     assert_eq!(event["params"]["topic"], "workspace");
     assert_eq!(
         event["params"]["data"],
-        json!({"kind": "volume_warning", "warnings": [NETWORK_WARNING]})
+        json!({
+            "kind": "volume_warning",
+            "id": ws.id,
+            "path": ws.path.display().to_string(),
+            "warnings": [NETWORK_WARNING],
+        })
     );
     assert_eq!(seq_for(2), 1, "a second subscriber finds it published once");
 

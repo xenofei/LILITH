@@ -147,9 +147,9 @@ function defaultChanged(id, path) {
     return {kind: "default_changed", id: id, path: path}
 }
 
-// An open's volume check (workspace.rs, WorkspaceHub::open).
-function volumeWarning(warnings) {
-    return {kind: "volume_warning", warnings: warnings}
+// An open's volume check (workspace.rs, WorkspaceHub::open): the workspace opened, and its warnings.
+function volumeWarning(workspace, warnings) {
+    return {kind: "volume_warning", id: workspace.id, path: workspace.path, warnings: warnings}
 }
 
 // The core's own words for a session whose workspace isn't the default any more (workspace.rs).
