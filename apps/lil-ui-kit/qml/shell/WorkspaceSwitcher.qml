@@ -10,8 +10,10 @@
 // "Make this the default" is its own click, on its own button, and it moves the app too: in M1 the
 // core serves only the default, so from that answer on it refuses every call of the old session
 // (the list's re-read included) until a new hello. So the answer's id goes straight to
-// `Core.setWorkspace`, and `noticed` says what happened. If that hello fails, `defaultSwitchFailed`
-// says the core refuses this session now, and the list gives way to "Use the default workspace".
+// `Core.setWorkspace`, and `noticed` says what happened, with the answer's `warnings` (the volume
+// check's: a network or cloud-synced folder, a volume without stable ids) after it. If that hello
+// fails, `defaultSwitchFailed` says the core refuses this session now, and the list gives way to
+// "Use the default workspace".
 //
 // While the core refuses the session's workspace, nothing can be listed, but the button stays usable
 // and offers the way out. That is a refused hello (`lil workspace use` elsewhere, then a lost
@@ -174,7 +176,8 @@ Item {
             owner: root,
             ok: r => {
                 root._defaultCall = null
-                root.switchToDefault(String((r.structured || {}).id), name)
+                const made = r.structured || {}
+                root.switchToDefault(String(made.id), name, (made.warnings || []).map(w => root.shown(w, 300)))
             },
             error: e => {
                 root._defaultCall = null
@@ -183,14 +186,18 @@ Item {
         })
     }
 
-    function switchToDefault(id, name) {
+    // `warnings` are shown text, said after what happened.
+    function switchToDefault(id, name, warnings) {
+        const warned = (warnings || []).length > 0
+        const said = words => [words].concat(warnings || []).join(" ")
         // The core serves only this one from now on, whatever the hello below does.
         workspaces = workspaces.map(w => Object.assign({}, w, {default: w.id === id, served: w.id === id}))
         _switchCall = CoreCall.setWorkspace(core, id, {
             owner: root,
             ok: () => {
                 root._switchCall = null
-                root.noticed(name + " is now your default workspace, and the app has switched to it.", "ok")
+                root.noticed(said(name + " is now your default workspace, and the app has switched to it."),
+                             warned ? "warning" : "ok")
                 popup.close()
             },
             error: e => {
@@ -198,7 +205,7 @@ Item {
                 const text = name + " is now your default workspace, but the app couldn't switch to it: "
                              + root.shown(e && e.message ? e.message : "the core didn't answer.", 300)
                 popup.message = text
-                root.noticed(text, "danger")
+                root.noticed(said(text), "danger")
                 root.defaultSwitchFailed(name)
             }
         })

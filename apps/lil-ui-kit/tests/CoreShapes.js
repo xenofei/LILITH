@@ -147,6 +147,11 @@ function defaultChanged(id, path) {
     return {kind: "default_changed", id: id, path: path}
 }
 
+// An open's volume check (workspace.rs, WorkspaceHub::open).
+function volumeWarning(warnings) {
+    return {kind: "volume_warning", warnings: warnings}
+}
+
 // The core's own words for a session whose workspace isn't the default any more (workspace.rs).
 function notServed(served, requested) {
     return refusal("workspace.unsupported", "This core serves only the default workspace, \"" + served

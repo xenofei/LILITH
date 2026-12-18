@@ -667,6 +667,49 @@ TestCase {
         verify(t.bar.notice.visible)
     }
 
+    // An open's volume check reaches the bar's notice, which stays until it is closed; the next
+    // open says it again.
+    function test_a_volume_warning_shows_until_it_is_closed() { // spec: CORE-041, ARCH-089, APP-006
+        const t = load()
+        verify(!t.bar.notice.visible)
+        t.core.emit("workspace", "event", Shapes.volumeWarning(["It is a network folder.", "It has no file ids."]))
+        verify(t.bar.notice.visible, "the served workspace's warning shows")
+        compare(t.bar.notice.text, "It is a network folder. It has no file ids.")
+        compare(t.bar.notice.kind, "warning")
+        t.bar.notice.closeButton.click()
+        tryVerify(() => !t.bar.notice.visible, 2000, "it is closed")
+        t.core.emit("workspace", "event", Shapes.volumeWarning(["It is a network folder."]))
+        verify(t.bar.notice.visible, "the next open says it again")
+        compare(t.bar.notice.text, "It is a network folder.")
+    }
+
+    // "Make this the default" says `workspace.set_default`'s warnings with its answer, and the new
+    // default's open, which says the same words, doesn't say them twice.
+    function test_make_this_the_default_says_its_volume_warnings() { // spec: CORE-041, APP-006, ARCH-090
+        const t = load()
+        const sw = openWorkspaces(t)
+        mouseClick(makeDefaultButton(sw.popup, "ws2"))
+        answer(t.core, named("workspace.set_default"),
+               Shapes.tool({id: "ws2", path: "D:/art/quay", warnings: ["It is a network folder."]}))
+        const hello = open(t.core, c => c.kind === "setWorkspace")
+        compare(hello.length, 1)
+        for (let n = 0; n < 5 && open(t.core, c => c.kind === "call").length > 0; ++n)
+            answer(t.core, c => c.kind === "call", Shapes.refusal("workspace.unsupported", "This core serves only the default workspace, \"D:/art/quay\"."))
+        const moved = {id: "ws2", path: "D:/art/quay"}
+        answered[hello[0].id] = true
+        t.core.respond(hello[0].id, Shapes.hello(moved))
+        t.core.applyState({connection: "ready", workspace: moved})
+        tryVerify(() => !sw.popup.visible)
+        const said = "Quay is now your default workspace, and the app has switched to it. It is a network folder."
+        compare(t.bar.notice.text, said)
+        compare(t.bar.notice.kind, "warning")
+
+        t.core.emit("workspace", "event", Shapes.volumeWarning(["It is a network folder."]))
+        compare(t.bar.notice.text, said, "said once")
+        t.bar.notice.closeButton.click()
+        tryVerify(() => !t.bar.notice.visible, 2000, "it is closed")
+    }
+
     function test_make_this_the_default_then_a_new_hello() { // spec: APP-006, ARCH-030, ARCH-090
         const t = load()
         const failed = createTemporaryObject(spyComponent, tc, {target: t.bar.workspaceSwitcher, signalName: "defaultSwitchFailed"})
