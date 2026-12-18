@@ -3,13 +3,17 @@
 //! its `stream-json` events.
 
 use std::ffi::{OsStr, OsString};
+use std::io::Write as _;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::Duration;
 
+use lil_platform::process::Streamed;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::{NoteError, Result};
+use crate::scrub::Scrubber;
+use crate::{LIL_TEXT, NoteError, Result};
 
 /// The JSON Schema of the report the model ends a run with (`--json-schema`):
 /// - `outcome`: `changed`, `no_change`, `too_big` (it would exceed the small-run limits) or
@@ -85,6 +89,70 @@ pub fn removed_vars() -> Vec<&'static str> {
         "QML_XHR_ALLOW_FILE_WRITE",
     ]);
     vars
+}
+
+/// Starts `claude` in `cwd` the one way the runner does: with [`CLAUDE_ARGS_V1`], `env` added,
+/// [`removed_vars`] taken out and `prompt` on standard input, for at most `within`. Each event
+/// goes to `log` as it arrives, scrubbed by `scrubber` and still one JSON object per line (a
+/// line that isn't JSON becomes a `lil_text` one), and is read into the events returned. A
+/// `rate_limit_event` showing extra usage in use stops the run at once. `lil dev notes work`
+/// and `lil dev notes restricted-check` both start it here, so their arguments can't drift.
+pub fn run_logged(
+    claude: &Path,
+    cwd: &Path,
+    env: &[(OsString, OsString)],
+    prompt: &str,
+    within: Duration,
+    scrubber: &Scrubber,
+    log: &Path,
+) -> Result<(RunEvents, Streamed)> {
+    let mut file = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(crate::runner::SHARE_ALL)
+            .open(log)
+            .map_err(|e| NoteError::Io(log.to_path_buf(), e))?
+    };
+    let mut events = RunEvents::default();
+    let mut on_line = |line: &str| {
+        if line.trim().is_empty() {
+            return ControlFlow::Continue(());
+        }
+        events.take(line);
+        // The log keeps the events scrubbed, still one JSON object per line.
+        let mut value = serde_json::from_str::<Value>(line)
+            .unwrap_or_else(|_| json!({"type": LIL_TEXT, "text": line}));
+        scrubber.value(&mut value);
+        let mut bytes = value.to_string().into_bytes();
+        bytes.push(b'\n');
+        // The log is for the Point and note panel's progress: a failed write never stops
+        // the run.
+        if file.write_all(&bytes).is_ok() {
+            let _ = lil_platform::fs::flush(&file);
+        }
+        // Extra usage in use: the run stops now, before it spends any more.
+        if events.overage.is_some() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let args: Vec<&OsStr> = CLAUDE_ARGS_V1.iter().map(OsStr::new).collect();
+    let streamed = lil_platform::process::run_hidden_streaming(
+        claude,
+        &args,
+        cwd,
+        env,
+        &removed_vars(),
+        prompt.as_bytes(),
+        within,
+        &mut on_line,
+    )
+    .map_err(|e| NoteError::Run(format!("claude didn't start: {e}")))?;
+    Ok((events, streamed))
 }
 
 /// How long `claude --version` and `claude --help` may take.

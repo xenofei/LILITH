@@ -12,8 +12,8 @@
 //! 3. copies the note's pictures (the masked ones after "Resend with pictures masked") into
 //!    `test-results/notes/<id>/`;
 //! 4. writes `note.md`, the prompt, with everything from the note inside one `<note-data>` block;
-//! 5. starts `claude` with [`CLAUDE_ARGS_V1`] and the prompt on stdin, under the time limit,
-//!    writing its events into `run/log.jsonl` as they arrive;
+//! 5. starts `claude` with [`CLAUDE_ARGS_V1`](crate::claude::CLAUDE_ARGS_V1) and the prompt on
+//!    stdin, under the time limit, writing its events into `run/log.jsonl` as they arrive;
 //! 6. right after the model's run, before any git or check: empties the runner's hooks folder
 //!    again, rewrites its global git config, and escalates a run that changed anything the
 //!    runner relies on outside the worktree (its own folder, the landing marker, its build
@@ -36,8 +36,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::io::Write as _;
-use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -51,14 +49,12 @@ use crate::change_view::{VIEW_DIFF, visible};
 use crate::checks::{
     CHECKS_JSON, CheckReport, ChecksRecord, ChecksState, copy_pictures, grabs_for,
 };
-use crate::claude::{
-    CLAUDE_ARGS_V1, RunEvents, removed_vars, restricted_paragraph, supported_help,
-};
+use crate::claude::{RunEvents, removed_vars, restricted_paragraph, run_logged, supported_help};
 use crate::land::report_suites;
 use crate::limits::{CHANGE_VIEW_MAX, DiffStat, Escalate, QUOTA_RETRY, RUN_LIMIT, check_small};
 use crate::scrub::{Scrubber, Terms};
 use crate::store::{NOTE_FILES, ReplyLine, Summary, temp_name, write_json};
-use crate::{LIL_TEXT, NOTE_RESTORED, Note, NoteError, NoteId, Result, Size, State, Store};
+use crate::{NOTE_RESTORED, Note, NoteError, NoteId, Result, Size, State, Store};
 
 /// The channel's worker lock, in its notes folder.
 pub(crate) const WORKER_LOCK: &str = "worker.lock";
@@ -71,7 +67,7 @@ const CHECK_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 /// The sharing `log.jsonl` is opened with: read, write and delete (spike 14, Q4). A reader's
 /// handle never blocks the runner, and the runner's never blocks a reader.
-const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+pub(crate) const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
 
 /// The git commands the runner never runs, refused by name.
 const REFUSED_GIT: [&str; 3] = ["push", "remote", "fetch"];
@@ -1696,62 +1692,24 @@ impl Runner {
         Ok(copied)
     }
 
-    /// Starts `claude` on the worktree with the prompt on stdin, writing each event to
-    /// `log` as it arrives, and reads the events.
+    /// Starts `claude` on the worktree with the prompt on stdin ([`run_logged`]), writing each
+    /// event to `log` as it arrives, and reads the events.
     fn claude_run(
         &mut self,
         log: &Path,
         prompt: &str,
         report: &mut RunReport,
     ) -> Result<RunEvents> {
-        let mut file = {
-            use std::os::windows::fs::OpenOptionsExt as _;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .share_mode(SHARE_ALL)
-                .open(log)
-                .map_err(|e| NoteError::Io(log.to_path_buf(), e))?
-        };
-        let mut events = RunEvents::default();
-        let scrubber = &self.options.scrubber;
-        let mut on_line = |line: &str| {
-            if line.trim().is_empty() {
-                return ControlFlow::Continue(());
-            }
-            events.take(line);
-            // The log keeps the events scrubbed, still one JSON object per line.
-            let mut value = serde_json::from_str::<Value>(line)
-                .unwrap_or_else(|_| json!({"type": LIL_TEXT, "text": line}));
-            scrubber.value(&mut value);
-            let mut bytes = value.to_string().into_bytes();
-            bytes.push(b'\n');
-            // The log is for the Point and note panel's progress: a failed write never stops
-            // the run.
-            if file.write_all(&bytes).is_ok() {
-                let _ = lil_platform::fs::flush(&file);
-            }
-            // Extra usage in use: the run stops now, before it spends any more.
-            if events.overage.is_some() {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        };
-        let args: Vec<&OsStr> = CLAUDE_ARGS_V1.iter().map(OsStr::new).collect();
         let claude = self.claude.as_deref().ok_or_else(not_on_path)?;
-        let streamed = lil_platform::process::run_hidden_streaming(
+        let (events, streamed) = run_logged(
             claude,
-            &args,
             &self.worktree,
             &self.options.env,
-            &removed_vars(),
-            prompt.as_bytes(),
+            prompt,
             self.options.run_limit,
-            &mut on_line,
-        )
-        .map_err(|e| NoteError::Run(format!("claude didn't start: {e}")))?;
+            &self.options.scrubber,
+            log,
+        )?;
         report.claude_exit = streamed.code;
         report.model_report = events.report.clone();
         report.overage_event = events.overage.clone();
