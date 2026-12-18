@@ -1084,6 +1084,12 @@ fn move_outside(from: &Path, to: &Path) {
         .unwrap_or_else(|e| panic!("{} -> {}: {e}", from.display(), to.display()));
 }
 
+/// A move of the folder `from` to `to` as an outside program tries it, which may fail.
+#[allow(clippy::disallowed_methods)] // the test is the outside program
+fn try_move(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
 /// The `[[workspaces]]` entries of the test channel's `suite.toml`, as `(path, id)`.
 fn entries(env: &TestEnv) -> Vec<(String, Option<String>)> {
     let text = std::fs::read_to_string(env.env.suite_toml()).unwrap();
@@ -2536,4 +2542,81 @@ fn the_hook_judges_hundreds_of_staged_files_at_once() {
     let (code, stderr) = commit(&env, &ws, "a newline in a name");
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("  new\nline.bin (51 MiB): "), "{stderr}");
+}
+
+/// Ruling R2-3: a session holds its workspace while the folder would move. Windows refuses
+/// the move while a core serves the folder (the open holds `.lilith\core.lock` in it, even once
+/// the session has gone), so the folder is never gone under a live cell: the session keeps
+/// working on its folder, and a copy registered meanwhile is its own workspace (R5), never
+/// written through the held session. Once the core has stopped, the move goes through and the
+/// next core, once the moved folder is registered (R4), opens a fresh cell on the new path,
+/// with the same id; nothing is written at the old path.
+#[test] // spec: QA-038, CORE-005
+fn a_held_workspace_cant_move_and_the_next_core_serves_the_moved_folder() {
+    let env = TestEnv::new();
+    let first = env.make_workspace("held");
+    let id = path_hash(&first);
+    let moved = env.root().join("moved");
+    let write = |pipe: &mut RawPipe, name: &str| {
+        pipe.tool_ok(
+            "test.store_write",
+            json!({"path": format!("notes/{name}.txt"), "text": name, "expect": "new"}),
+            Some(&key()),
+        );
+    };
+    {
+        let _core = core(&env);
+        let out = create(
+            &mut none(&env),
+            json!({"path": arg(&first), "default": true}),
+        );
+        assert_eq!(out["status"], "ok", "{out}");
+        let mut held = session(&env, &first);
+        write(&mut held, "a");
+        let refused = try_move(&first, &moved).expect_err("a served folder moved");
+        assert_eq!(refused.raw_os_error(), Some(5), "{refused}");
+
+        // A copy registered while the session holds the original: its own id, and the held
+        // session still writes into its own folder only.
+        let copy = env.root().join("copy");
+        // Its workspace file only: the served folder's core.lock can't be copied.
+        write_file(
+            &copy.join("lilith.yaml"),
+            &std::fs::read(first.join("lilith.yaml")).unwrap(),
+        );
+        let out = create(
+            &mut none(&env),
+            json!({"path": arg(&copy), "default": false}),
+        );
+        assert_eq!(out["structured"]["id"], json!(path_hash(&copy)), "{out}");
+        write(&mut held, "b");
+        assert!(first.join(r"notes\b.txt").is_file());
+        assert!(!copy.join(r"notes\b.txt").exists());
+        drop(held);
+        assert!(
+            try_move(&first, &moved).is_err(),
+            "the core keeps the folder open after the session"
+        );
+    }
+
+    // The core stopped: the move goes through, and the next core serves the new folder.
+    move_outside(&first, &moved);
+    let _core = core(&env);
+    // Registered at its new path (R4): the one entry is moved, and it stays the default.
+    let out = none(&env).tool_ok(
+        "workspace.set_default",
+        json!({"path": arg(&moved)}),
+        Some(&key()),
+    );
+    assert_eq!(out["id"], json!(id), "{out}");
+    assert_eq!(registration(&env, &moved), (true, true));
+    let mut pipe = RawPipe::connect(&env);
+    let hello = pipe.hello(json!({"workspace": id}));
+    assert_eq!(hello["result"]["status"], "ok", "{hello}");
+    let path = hello["result"]["workspace"]["path"].as_str().unwrap();
+    assert!(same(Path::new(path), &moved), "{hello}");
+    write(&mut pipe, "c");
+    assert!(moved.join(r"notes\c.txt").is_file());
+    assert!(moved.join(r"notes\a.txt").is_file());
+    assert!(!first.exists(), "nothing is written at the old path");
 }
