@@ -1253,7 +1253,7 @@ fn open_workspace_db(
         return Err(StateError::ActorGone);
     }
     let dir = env
-        .workspace_local_dir_for_canonical(&ws.path)
+        .workspace_local_dir_for(&ws.path, &ws.id)
         .map_err(|e| StateError::Io(e.to_string()))?;
     let path = dir.join("state.db");
     let thread = format!("lil-state-ws-{}", ws.id);
@@ -1399,7 +1399,7 @@ mod tests {
         };
         let db = env
             .env
-            .workspace_local_dir_for_canonical(&ws.path)
+            .workspace_local_dir_for(&ws.path, &ws.id)
             .unwrap()
             .join("state.db");
         reg.close();

@@ -757,7 +757,7 @@ impl WorkspaceHub {
             state,
             store,
             index,
-            local_dir: self.env.workspace_local_dir_for_canonical(&ws.path).ok(),
+            local_dir: self.env.workspace_local_dir_for(&ws.path, &ws.id).ok(),
             watch,
             orphans,
             lock: Mutex::new(taken),
@@ -910,7 +910,7 @@ impl WorkspaceHub {
         let file = match access {
             Access::ReadWrite => self
                 .env
-                .workspace_local_dir_for_canonical(&ws.path)
+                .workspace_local_dir_for(&ws.path, &ws.id)
                 .map(|dir| dir.join("index.db"))
                 .map_err(|e| IndexError::Io(e.to_string())),
             Access::ReadOnly => Err(IndexError::Io("read-only".to_string())),

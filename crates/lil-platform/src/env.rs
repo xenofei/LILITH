@@ -472,7 +472,16 @@ impl Env {
     /// - Same volume as `local_dir`: `<local_dir>\workspaces\<id>`.
     /// - Otherwise: `<volume root>\.lilith-local\<id>` ([`names::LOCAL_DIR`]).
     pub fn workspace_local_dir_for_canonical(&self, canonical: &Path) -> Result<PathBuf, EnvError> {
-        self.local_dir_under(canonical, &self.local_dir(), names::LOCAL_DIR)
+        self.workspace_local_dir_for(canonical, &Self::workspace_id(canonical))
+    }
+
+    /// The local folder of the open workspace at `canonical` whose id is `id`, the id it was
+    /// opened with: the same folder rule as [`Env::workspace_local_dir_for_canonical`], without
+    /// reading `lilith.yaml` again. Everything an open workspace keeps there (its `state.db`,
+    /// `index.db`, thumbnails) follows the id it was opened with, so an `id` edited by hand
+    /// takes effect at the next open (QA-038, ruling R8).
+    pub fn workspace_local_dir_for(&self, canonical: &Path, id: &str) -> Result<PathBuf, EnvError> {
+        self.local_dir_under(canonical, id, &self.local_dir(), names::LOCAL_DIR)
     }
 
     /// `<local>\workspaces\<id>` when `canonical` is on `local`'s volume, else
@@ -480,10 +489,10 @@ impl Env {
     fn local_dir_under(
         &self,
         canonical: &Path,
+        hash: &str,
         local: &Path,
         volume_dir: &str,
     ) -> Result<PathBuf, EnvError> {
-        let hash = Self::workspace_id(canonical);
         let ws = strip_verbatim(canonical);
         let local = local.to_path_buf();
         let ws_volume = self

@@ -2999,3 +2999,64 @@ fn the_original_chunk_changes_no_pixel() {
         assert!(with_chunk == plain, "{text}: the same pixels");
     }
 }
+
+/// Ruling R8 (R2-2): an open workspace keeps its thumbnails in the local folder of the id it
+/// was opened with, so an `id` edited by hand meanwhile doesn't split the cache; after the next
+/// open the cache follows the new id.
+#[tokio::test(flavor = "multi_thread")] // spec: QA-038, APP-038
+async fn the_thumb_cache_follows_the_id_the_workspace_was_opened_with() {
+    let r = Rig::new(fast());
+    let waiting = r.service(ThumbOptions {
+        inline_wait: DEADLINE,
+        ..ThumbOptions::default()
+    });
+    let first = picture_seeded(64, 32, 1);
+    r.put(&work("first.png"), &first);
+    let opened_with = r.env.workspace_id(&r.ws);
+    let open = r.open().await;
+    let yaml = r.ws.join("lilith.yaml");
+    let text = std::fs::read_to_string(&yaml).unwrap();
+    let line = lil_testkit::workspace::workspace_id_line(&opened_with);
+    assert!(text.contains(&line), "the open wrote the id: {text}");
+
+    // The id edited by hand while the workspace is open.
+    let edited = "0123456789abcdef";
+    write_file(
+        &yaml,
+        text.replace(&line, &lil_testkit::workspace::workspace_id_line(edited))
+            .as_bytes(),
+    );
+    let folder = open.ws.path.clone();
+    let local_of = |id: &str| r.env.env.workspace_local_dir_for(&folder, id).unwrap();
+    let state = waiting.request(&[item(&work("first.png"))], 96).await;
+    assert_ready_at(
+        &local_of(&opened_with),
+        &state[0],
+        &sha256_bytes(&first),
+        96,
+    );
+    assert!(
+        !local_of(edited).exists(),
+        "nothing under the edited id yet"
+    );
+
+    // The next open takes the edited id, and the cache follows it.
+    drop(open);
+    r.hub.close(&opened_with).await;
+    r.hub.refresh_default();
+    let second = picture_seeded(64, 32, 2);
+    r.put(&work("second.png"), &second);
+    let open = r
+        .hub
+        .open(&r.hub.default_ref().expect("the default"))
+        .await
+        .unwrap();
+    assert_eq!(open.ws.id, edited);
+    tokio::time::timeout(DEADLINE, open.index.ready())
+        .await
+        .expect("the first reconcile within the deadline");
+    let state = waiting.request(&[item(&work("second.png"))], 96).await;
+    assert_ready_at(&local_of(edited), &state[0], &sha256_bytes(&second), 96);
+    drop((open, waiting));
+    r.shutdown().await;
+}
