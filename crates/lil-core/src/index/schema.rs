@@ -9,8 +9,8 @@
 //! `sealed`, `candidate`, `work` or `other`), `assets` (one row per asset folder, with its marks
 //! and tile fields, its `repair`, the manifest's own `project` and `asset_id`, keyed by its
 //! folder's case-folded path, the runs and versions it records, which `project.status`'s
-//! orphans are judged against, and its counted open region notes and whether it has a counted
-//! note, CORE-180), `asset_tags` (each asset's tags, their fold and their place in the
+//! orphans are judged against, its counted open region notes and whether it has a counted
+//! note, CORE-180, and its derived `stale` flag, CORE-048), `asset_tags` (each asset's tags, their fold and their place in the
 //! manifest's list), `take_marks` (the takes of
 //! every run not trashed, with their flag and rating), `edges` (manifest inputs), `assets_fts`
 //! (FTS5 over each asset's text), `conflicts` (the conflict copies, `*.lil-conflict-*`, which are
@@ -81,6 +81,7 @@ CREATE TABLE assets (
     versions TEXT,
     open_notes INTEGER NOT NULL DEFAULT 0,
     notes_any INTEGER NOT NULL DEFAULT 0,
+    stale INTEGER NOT NULL DEFAULT 0,
     UNIQUE (project, asset_id)
 );
 CREATE INDEX assets_by_status ON assets(COALESCE(status, ''), project, asset_id);
@@ -266,6 +267,8 @@ fn open_existing(path: &Path) -> Result<Connection, String> {
         .map_err(|e| format!("assets' recorded runs and versions: {e}"))?;
     conn.prepare("SELECT open_notes, notes_any FROM assets LIMIT 0")
         .map_err(|e| format!("assets' region notes: {e}"))?;
+    conn.prepare("SELECT stale FROM assets LIMIT 0")
+        .map_err(|e| format!("assets' derived stale flag: {e}"))?;
     configure(&conn, true).map_err(|e| e.to_string())?;
     Ok(conn)
 }

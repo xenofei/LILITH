@@ -348,6 +348,7 @@ mod tests {
             manifest_project: Some(manifest.0.into()),
             manifest_asset_id: Some(manifest.1.into()),
             manifest_parses: true,
+            stale: false,
         }
     }
 

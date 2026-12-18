@@ -14,7 +14,8 @@
 //! or `candidate` file whose SHA-256 another asset's `sealed` or `candidate` file has
 //! (CORE-168); `deprecated` is `show` (no filter, the default), `hide` or `only` (P4b-R11);
 //! `notes` is `open`, `any` or `none` over the asset's counted region notes, which the index
-//! keeps (`open_notes`, `notes_any`; P4c-R6).
+//! keeps (`open_notes`, `notes_any`; P4c-R6); `stale` is `true` (only the derived-stale assets)
+//! or `false` (only the others), over the flag the index derives from the edges (CORE-048).
 //!
 //! **Facets** (`facets: true`): the counts of `status`, `type`, `tags`, `rating`, `label`,
 //! `flag` and `notes`, each over the set filtered by every filter but its own (P4b-R10), by
@@ -29,7 +30,8 @@
 //! `canonical_json({project, status, type, text, sort})`, each argument in the form it was given
 //! (a `status` or `type` string hashes as before plan 4b, a list as the list), plus each new
 //! filter key that is present (`tags`, `rating_min`, `label`, `flag`, `collection`,
-//! `duplicates`, `deprecated`, `notes`), so a cursor made before those keys existed stays valid.
+//! `duplicates`, `deprecated`, `notes`, `stale`), so a cursor made before those keys existed
+//! stays valid.
 //! `collection` hashes as its id when the query carries it (`collection_id`), so a change to
 //! the collection's members or rule between pages keeps the cursor valid. `limit`
 //! and `facets` aren't part of it: neither changes which assets match, so the page size may
@@ -198,6 +200,8 @@ pub struct AssetQuery {
     pub deprecated: Option<DeprecatedFilter>,
     /// Counted region notes (P4c-R6).
     pub notes: Option<NotesFilter>,
+    /// `Some(true)`: only the derived-stale assets; `Some(false)`: only the others (CORE-048).
+    pub stale: Option<bool>,
     pub sort: (SortField, SortDir),
     pub limit: usize,
     /// The position after which the page starts.
@@ -223,6 +227,7 @@ impl Default for AssetQuery {
             duplicates: None,
             deprecated: None,
             notes: None,
+            stale: None,
             sort: (SortField::AssetId, SortDir::Asc),
             limit: 200,
             after: None,
@@ -329,6 +334,9 @@ fn filter_json(q: &AssetQuery) -> serde_json::Map<String, Value> {
     if let Some(n) = q.notes {
         f.insert("notes".into(), json!(n.as_str()));
     }
+    if let Some(s) = q.stale {
+        f.insert("stale".into(), json!(s));
+    }
     f
 }
 
@@ -417,7 +425,7 @@ pub(super) const ASSET_COLUMNS: &str = "a.project, a.asset_id, a.asset_type, a.s
     a.rating, a.label, a.runs_waiting, a.external, a.working_doc, a.display, a.last_change, \
     a.repair, (SELECT json_group_array(t.tag ORDER BY t.pos) FROM asset_tags t \
     WHERE t.project = a.project AND t.asset_id = a.asset_id), a.manifest_project, \
-    a.manifest_asset_id, a.manifest_parses, a.open_notes, a.notes_any";
+    a.manifest_asset_id, a.manifest_parses, a.open_notes, a.notes_any, a.stale";
 
 /// A JSON column: `None` for NULL or text that isn't JSON.
 fn json_column(text: Option<String>) -> Option<Value> {
@@ -455,6 +463,7 @@ pub(super) fn asset_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetRow> {
         manifest_project: r.get(19)?,
         manifest_asset_id: r.get(20)?,
         manifest_parses: r.get::<_, i64>(21)? != 0,
+        stale: r.get::<_, i64>(24)? != 0,
     })
 }
 
@@ -709,6 +718,11 @@ fn conditions(q: &AssetQuery) -> Vec<Cond> {
             sql: sql.into(),
             args: Vec::new(),
         });
+    }
+    match q.stale {
+        None => {}
+        Some(true) => c.push(Cond::other("a.stale <> 0")),
+        Some(false) => c.push(Cond::other("a.stale = 0")),
     }
     c
 }

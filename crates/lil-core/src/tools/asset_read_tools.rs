@@ -5,7 +5,7 @@
 //!
 //! | Tool | Effect | Arguments | `structured` result |
 //! |---|---|---|---|
-//! | `assets.query` | read | `{project?, status?, type?, text?, tags?, rating_min?, label?, flag?, collection?, duplicates?, deprecated?, notes?, facets?, sort?, limit?, cursor?}` | `{assets: [AssetSummary], next_cursor: string\|null, total, facets?, tags_more?}` |
+//! | `assets.query` | read | `{project?, status?, type?, text?, tags?, rating_min?, label?, flag?, collection?, duplicates?, deprecated?, notes?, stale?, facets?, sort?, limit?, cursor?}` | `{assets: [AssetSummary], next_cursor: string\|null, total, facets?, tags_more?}` |
 //! | `asset.get` | read | `{project?, asset_id}` | `AssetDetail` |
 //! | `asset.get_version` | read | `{project?, asset_id, version}` | `{version, ref, files: [{path, sha256, media_kind, primary}], companions, recipe, inputs, signed_off, restored_from?, trust}` |
 //!
@@ -13,7 +13,8 @@
 //! active project never narrows it). `status` and `type` take a string or a list (any of);
 //! `label` takes `none` for an unlabelled asset; `deprecated` defaults to `show` (Appendix H
 //! "`assets.query`"; CORE-152, CORE-168, CORE-170, P4b-R10, P4b-R11); `notes` is `open`, `any`
-//! or `none` over the counted region notes (CORE-180, P4c-R6). `collection` is a saved
+//! or `none` over the counted region notes (CORE-180, P4c-R6); `stale` is `true` or `false` over
+//! the index's derived flag (CORE-048), with no facet. `collection` is a saved
 //! search's or collection's id (CORE-155): a search adds its rule's filters, a collection its
 //! refs, resolved through the redirects (`collection.unknown` for an id no entry has; the
 //! quick collection is known before its first save). [`rule_query`] validates a saved search's
@@ -73,8 +74,10 @@ const QUERY_DESCRIPTION: &str = "List the workspace's assets, a page at a time. 
     candidate file's bytes with another asset), deprecated (show, the default, hide or only), \
     notes (open: at least one counted open region note; any: at least one counted note, open or \
     resolved; none: no counted note; a note counts when it is on a sealed version or on a file \
-    of an open run). facets: true also counts status, type, tags (the 100 largest, with \
-    tags_more), rating, label, flag and notes ([{value: \"open\", count}], or [] when no asset \
+    of an open run), stale (true: only assets with an input that names an older version of an \
+    indexed asset than that asset's approved_version and isn't pinned; false: only the \
+    others). facets: true also counts status, type, tags (the 100 largest, with tags_more), \
+    rating, label, flag and notes ([{value: \"open\", count}], or [] when no asset \
     has a counted open note), each over every filter but its own. sort is {field: \
     asset_id|updated|status|type, dir: asc|desc}, default asset_id asc; ties break on project, \
     then asset_id. limit is 1-1000 (default 200). Pass the previous page's next_cursor as \
@@ -220,6 +223,8 @@ struct QueryArgs {
     deprecated: Option<DeprecatedArg>,
     /// `open`, `any` or `none`: counted region notes.
     notes: Option<NotesArg>,
+    /// `true`: only the derived-stale assets; `false`: only the others.
+    stale: Option<bool>,
     /// Count the facets too.
     facets: Option<bool>,
     sort: Option<SortArg>,
@@ -392,6 +397,7 @@ fn filters(args: &mut QueryArgs) -> Result<AssetQuery, String> {
             NotesArg::Any => NotesFilter::Any,
             NotesArg::None => NotesFilter::None,
         }),
+        stale: args.stale,
         ..AssetQuery::default()
     })
 }

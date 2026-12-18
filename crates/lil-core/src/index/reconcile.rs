@@ -37,7 +37,11 @@
 //! asset, each row's `repair` and `needs_repair` are computed again across the workspace from
 //! `creation_uuid` ([`refresh_repairs`], [`super::repair::detect`]; CORE-154): only the index
 //! changes. A store change (and [`Index::set_state`]) recomputes only the rows near the asset
-//! folders it touched ([`refresh_repairs_near`]), with the same result. With
+//! folders it touched ([`refresh_repairs_near`]), with the same result. Each asset row's
+//! derived `stale` (CORE-048, I6; [`derive_stale`]) is set whenever the row is written, and set
+//! again for the rows whose `input` names an asset whose `approved_version` changed (or whose
+//! row came, went or was respelled), in the same transaction; a cold rebuild sets every row's
+//! once the edges are in ([`derive_all_stale`]). With
 //! [`ReconcileOrder::ManifestsFirst`]
 //! every manifest is looked at, and its results written, before any other file.
 //!
@@ -61,7 +65,7 @@ use lil_platform::names::{
     BAK_MARKER, CONFLICT_MARKER, LEGACY_BAK_MARKER, LEGACY_CONFLICT_MARKER, LEGACY_TMP_MARKER,
     TMP_MARKER, is_workspace_dir,
 };
-use lil_schema::{LinkRef, Manifest, check_rel_path, display_file, fold_tag, takes_of};
+use lil_schema::{LinkRef, Manifest, Version, check_rel_path, display_file, fold_tag, takes_of};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -71,6 +75,7 @@ use super::{
     ParkedPath, ReconcileOrder, ReconcileReport, Scope, asset_folder_on_disk, asset_of, kind_of,
     lock, parked_gap, repair, sql,
 };
+use crate::graph::is_stale;
 use crate::store::{ChangeKind, StoreEvent, WsPath, lfs_pointer_oid, path_key};
 
 /// A cold rebuild clears the index and trusts manifest hashes; a warm reconcile compares.
@@ -1076,6 +1081,9 @@ fn respell_asset(tx: &Transaction<'_>, parsed: &Parsed) -> rusqlite::Result<()> 
             "UPDATE assets SET project = ?2, asset_id = ?3 WHERE id = ?1",
             params![id, new_project, new_asset],
         )?;
+        // The inputs that named either spelling now find another row, or none.
+        derive_stale_of_dependents(tx, &project, &asset_id)?;
+        derive_stale_of_dependents(tx, new_project, new_asset)?;
         for table in ["asset_tags", "take_marks", "expected"] {
             tx.execute(
                 &format!(
@@ -1110,7 +1118,11 @@ fn folder_key(parsed: &Parsed) -> String {
     ))
 }
 
-fn upsert_asset(tx: &Transaction<'_>, parsed: &Parsed) -> rusqlite::Result<()> {
+fn upsert_asset(
+    tx: &Transaction<'_>,
+    parsed: &Parsed,
+    upkeep: StaleUpkeep,
+) -> rusqlite::Result<()> {
     respell_asset(tx, parsed)?;
     let Some(fields) = &parsed.fields else {
         // It doesn't parse: flag the row and keep its last values, edges and expected files, but
@@ -1131,7 +1143,20 @@ fn upsert_asset(tx: &Transaction<'_>, parsed: &Parsed) -> rusqlite::Result<()> {
             parsed.updated,
             folder_key(parsed)
         ])?;
+        if upkeep == StaleUpkeep::Each {
+            derive_stale(tx, &parsed.project, &parsed.asset_id)?;
+        }
         return Ok(());
+    };
+    // The `approved_version` the row had, to tell whether its dependents need their flag again.
+    let before: Option<Option<String>> = match upkeep {
+        StaleUpkeep::Each => tx
+            .prepare_cached(
+                "SELECT approved_version FROM assets WHERE project = ?1 AND asset_id = ?2",
+            )?
+            .query_row(params![parsed.project, parsed.asset_id], |r| r.get(0))
+            .optional()?,
+        StaleUpkeep::AfterAll => None,
     };
     let id: i64 = tx
         .prepare_cached(
@@ -1258,6 +1283,114 @@ fn upsert_asset(tx: &Transaction<'_>, parsed: &Parsed) -> rusqlite::Result<()> {
             i64::from(e.tracked)
         ])?;
     }
+    if upkeep == StaleUpkeep::Each {
+        derive_stale(tx, &parsed.project, &parsed.asset_id)?;
+        if before.flatten() != fields.approved_version {
+            derive_stale_of_dependents(tx, &parsed.project, &parsed.asset_id)?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The derived `stale` flag (CORE-048, I6).
+// ---------------------------------------------------------------------------------------------
+
+/// How a write keeps the derived `stale` flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaleUpkeep {
+    /// Each asset row written gets its flag; when its `approved_version` changed, so do the rows
+    /// whose `input` names it.
+    Each,
+    /// Left to [`derive_all_stale`] once every row and edge is in (a cold rebuild).
+    AfterAll,
+}
+
+/// Whether one input makes its asset stale ([`is_stale`], by semver): `to_version` is the
+/// version the input names, `approved` its target's `approved_version`, `pinned` whether the
+/// asset pins that target. Text that isn't a version makes nothing stale.
+fn input_stale(to_version: Option<&str>, approved: Option<&str>, pinned: bool) -> bool {
+    let (Some(to), Some(approved)) = (to_version, approved) else {
+        return false;
+    };
+    match (to.parse::<Version>(), approved.parse::<Version>()) {
+        (Ok(to), Ok(approved)) => is_stale(&to, Some(&approved), pinned),
+        _ => false,
+    }
+}
+
+/// The `input` edges whose target has a row in the index (one it holds no row for makes nothing
+/// stale), each as `(from_project, from_asset, to_version, the target's approved_version,
+/// whether the source also pins the target)`.
+const STALE_INPUTS: &str = "
+    SELECT e.from_project, e.from_asset, e.to_version, t.approved_version,
+           EXISTS (SELECT 1 FROM edges p WHERE p.kind = 'pinned'
+                   AND p.from_project = e.from_project AND p.from_asset = e.from_asset
+                   AND p.to_project = e.to_project AND p.to_asset = e.to_asset)
+    FROM edges e JOIN assets t ON t.project = e.to_project AND t.asset_id = e.to_asset
+    WHERE e.kind = 'input'";
+
+/// A row of [`STALE_INPUTS`]: its source, and whether it makes the source stale.
+fn stale_input(r: &rusqlite::Row<'_>) -> rusqlite::Result<((String, String), bool)> {
+    let to_version: Option<String> = r.get(2)?;
+    let approved: Option<String> = r.get(3)?;
+    let stale = input_stale(to_version.as_deref(), approved.as_deref(), r.get(4)?);
+    Ok(((r.get(0)?, r.get(1)?), stale))
+}
+
+/// Sets the derived `stale` of the asset row `(project, asset_id)` from its edges.
+fn derive_stale(tx: &Transaction<'_>, project: &str, asset_id: &str) -> rusqlite::Result<()> {
+    let inputs: Vec<((String, String), bool)> = tx
+        .prepare_cached(&format!(
+            "{STALE_INPUTS} AND e.from_project = ?1 AND e.from_asset = ?2"
+        ))?
+        .query_map(params![project, asset_id], stale_input)?
+        .collect::<rusqlite::Result<_>>()?;
+    let stale = inputs.iter().any(|(_, stale)| *stale);
+    tx.prepare_cached(
+        "UPDATE assets SET stale = ?3 WHERE project = ?1 AND asset_id = ?2 AND stale <> ?3",
+    )?
+    .execute(params![project, asset_id, i64::from(stale)])?;
+    Ok(())
+}
+
+/// Sets the derived `stale` again of every asset whose `input` names `(project, asset_id)`: its
+/// `approved_version` changed, or its row came, went or was respelled.
+fn derive_stale_of_dependents(
+    tx: &Transaction<'_>,
+    project: &str,
+    asset_id: &str,
+) -> rusqlite::Result<()> {
+    let dependents: Vec<(String, String)> = tx
+        .prepare_cached(
+            "SELECT DISTINCT from_project, from_asset FROM edges
+             WHERE to_project = ?1 AND to_asset = ?2 AND kind = 'input'",
+        )?
+        .query_map(params![project, asset_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (project, asset_id) in dependents {
+        derive_stale(tx, &project, &asset_id)?;
+    }
+    Ok(())
+}
+
+/// Every asset row's derived `stale`, from every edge at once (a cold rebuild, once the rows
+/// and edges are in).
+fn derive_all_stale(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let stale: HashSet<(String, String)> = tx
+        .prepare(STALE_INPUTS)?
+        .query_map([], stale_input)?
+        .filter_map(|row| match row {
+            Ok((source, true)) => Some(Ok(source)),
+            Ok((_, false)) => None,
+            Err(e) => Some(Err(e)),
+        })
+        .collect::<rusqlite::Result<_>>()?;
+    tx.execute("UPDATE assets SET stale = 0 WHERE stale <> 0", [])?;
+    let mut set = tx.prepare("UPDATE assets SET stale = 1 WHERE project = ?1 AND asset_id = ?2")?;
+    for (project, asset_id) in &stale {
+        set.execute(params![project, asset_id])?;
+    }
     Ok(())
 }
 
@@ -1295,6 +1428,7 @@ fn repair_input(r: &rusqlite::Row<'_>) -> rusqlite::Result<AssetRow> {
         manifest_project: r.get(6)?,
         manifest_asset_id: r.get(7)?,
         manifest_parses: r.get::<_, i64>(8)? != 0,
+        stale: false,
     })
 }
 
@@ -1666,7 +1800,8 @@ fn delete_assets_under(tx: &Transaction<'_>, key: &str) -> rusqlite::Result<()> 
 }
 
 /// Removes the asset row `id` (`project`/`asset_id` as that row spells them) with its tags,
-/// takes, edges, text and expected files.
+/// takes, edges, text and expected files; the assets whose `input` named it get their derived
+/// `stale` again.
 fn delete_asset(
     tx: &Transaction<'_>,
     id: i64,
@@ -1689,7 +1824,7 @@ fn delete_asset(
         "DELETE FROM expected WHERE project = ?1 AND asset_id = ?2",
         params![project, asset_id],
     )?;
-    Ok(())
+    derive_stale_of_dependents(tx, project, asset_id)
 }
 
 /// Whether the suite still expects the file of `key` on disk.
@@ -1818,12 +1953,13 @@ async fn look(
 }
 
 /// Writes `rows` (compare-and-set) and the asset rows of the manifests among them whose row
-/// was written.
+/// was written, keeping their derived `stale` as `upkeep` says.
 fn write_rows(
     tx: &Transaction<'_>,
     rows: &[(DbFile, Option<DbFile>)],
     parsed: &[Parsed],
     cas: bool,
+    upkeep: StaleUpkeep,
 ) -> rusqlite::Result<()> {
     let mut written = HashSet::new();
     for (row, old) in rows {
@@ -1836,7 +1972,7 @@ fn write_rows(
     }
     for p in parsed {
         if written.contains(&path_key(p.manifest.as_str())) {
-            upsert_asset(tx, p)?;
+            upsert_asset(tx, p, upkeep)?;
         }
     }
     Ok(())
@@ -2009,7 +2145,8 @@ pub(super) async fn run(
                 .call(move |conn| {
                     if !rows.is_empty() {
                         let tx = conn.transaction().map_err(|e| sql(&e))?;
-                        write_rows(&tx, &rows, &parsed, true).map_err(|e| sql(&e))?;
+                        write_rows(&tx, &rows, &parsed, true, StaleUpkeep::Each)
+                            .map_err(|e| sql(&e))?;
                         refresh_repairs(&tx, &root).map_err(|e| sql(&e))?;
                         tx.commit().map_err(|e| sql(&e))?;
                     }
@@ -2132,8 +2269,9 @@ fn invalid_names(index: &Index, files: &[Walked], report: &mut ReconcileReport) 
 /// find (`seen`: present or parked) a `missing` row with its recorded SHA-256 (ruling Q25),
 /// except the files of open runs whose folder isn't on this machine (`elsewhere`, ruling Q28); a
 /// warm one writes its rows compare-and-set and settles the rows of files that are gone
-/// (`missing` when the suite still expects them, else deleted). Then the whole scan's start, if
-/// it was one. Returns (removed, missing).
+/// (`missing` when the suite still expects them, else deleted). A cold rebuild derives every
+/// asset row's `stale` once its rows and the replayed changes are in; a warm one, each row's as
+/// it writes it. Then the whole scan's start, if it was one. Returns (removed, missing).
 #[allow(
     clippy::too_many_arguments,
     reason = "one transaction's inputs; the cold rebuild's walk set joined Task 10's list"
@@ -2156,10 +2294,17 @@ fn finish(
              DELETE FROM asset_tags; DELETE FROM take_marks;
              DELETE FROM edges; DELETE FROM expected;",
         )?;
-        write_rows(tx, rows, parsed, false)?;
+        write_rows(tx, rows, parsed, false, StaleUpkeep::AfterAll)?;
         for changes in replay {
-            store_changes(tx, &changes.removed, &changes.rows, &changes.parsed)?;
+            store_changes(
+                tx,
+                &changes.removed,
+                &changes.rows,
+                &changes.parsed,
+                StaleUpkeep::AfterAll,
+            )?;
         }
+        derive_all_stale(tx)?;
         // A recorded file that vanished while no core watched stays listed (Appendix E,
         // ARCH-079 and CORE-038): it was never seen gone, but the manifest still expects it.
         let absent: Vec<(String, String)> = tx
@@ -2185,7 +2330,7 @@ fn finish(
             missing.push(WsPath::from_disk(path));
         }
     } else {
-        write_rows(tx, rows, parsed, true)?;
+        write_rows(tx, rows, parsed, true, StaleUpkeep::Each)?;
         for old in gone {
             if !unchanged_since(tx, &old.key, Some(old))? {
                 continue;
@@ -2258,7 +2403,13 @@ fn write_store_changes(
     if let Some(folders) = &folders {
         before.add_folders(tx, folders)?;
     }
-    store_changes(tx, &changes.removed, &changes.rows, &changes.parsed)?;
+    store_changes(
+        tx,
+        &changes.removed,
+        &changes.rows,
+        &changes.parsed,
+        StaleUpkeep::Each,
+    )?;
     if !changes.parsed.is_empty() || !changes.removed.is_empty() {
         match &folders {
             Some(folders) => refresh_repairs_near(tx, root, before, folders)?,
@@ -2269,12 +2420,13 @@ fn write_store_changes(
 }
 
 /// The store's changes in one transaction: removals (with everything under them, conflict
-/// copies included), then rows, then asset rows.
+/// copies included), then rows, then asset rows (their derived `stale` kept as `upkeep` says).
 fn store_changes(
     tx: &Transaction<'_>,
     removed: &[String],
     rows: &[DbFile],
     parsed: &[Parsed],
+    upkeep: StaleUpkeep,
 ) -> rusqlite::Result<()> {
     for key in removed {
         tx.execute(&format!("DELETE FROM files WHERE {UNDER}"), params![key])?;
@@ -2288,7 +2440,7 @@ fn store_changes(
         upsert_file(tx, row)?;
     }
     for p in parsed {
-        upsert_asset(tx, p)?;
+        upsert_asset(tx, p, upkeep)?;
     }
     Ok(())
 }
@@ -2551,7 +2703,7 @@ pub(super) async fn verify(index: &Index, max_files: usize) -> Result<Vec<Mismat
             .db
             .call(move |conn| {
                 let tx = conn.transaction().map_err(|e| sql(&e))?;
-                write_rows(&tx, &updates, &[], true).map_err(|e| sql(&e))?;
+                write_rows(&tx, &updates, &[], true, StaleUpkeep::Each).map_err(|e| sql(&e))?;
                 tx.commit().map_err(|e| sql(&e))
             })
             .await?;
