@@ -55,6 +55,7 @@ TestCase {
                 required property string refused
                 required property string kept_as
                 required property string metadata
+                required property bool stale
             }
         }
     }
@@ -193,7 +194,7 @@ TestCase {
 
         const full = Shapes.assetSummary("p", "hero", {
             type: "image", status: "approved", approved_version: "1.2.0", runs_waiting: 3, working_doc: true,
-            external: true, needs_repair: true, repair: {kind: "moved"}, tags: ["cat", "night"],
+            external: true, needs_repair: true, stale: true, repair: {kind: "moved"}, tags: ["cat", "night"],
             rating: 4, label: "red", last_change: {to: "approved", by: "agent", utc: "2026-12-01T00:00:00Z"},
             display: {path: "projects/p/assets/hero/hero.mp4", sha256: "c".repeat(64), media_kind: "video"}})
         const old = Shapes.assetSummary("p", "old", {status: "deprecated", display: null})
@@ -219,6 +220,7 @@ TestCase {
         verify(t.working_doc)
         verify(t.external)
         verify(t.needs_repair)
+        verify(t.stale, "the index's derived flag (CORE-048)")
         compare(t.repair_kind, "moved")
         compare(t.tags, ["cat", "night"])
         compare(t.rating, 4)
@@ -241,10 +243,12 @@ TestCase {
         compare(o.thumb.state, "icon")
         compare(o.approved_version, "", "null reads as empty")
         compare(o.label, "")
+        verify(!o.stale)
 
         // get() holds the same, but `thumb`; rowOf finds a ref.
         const row = model.get(0)
         compare(row.asset_id, "hero")
+        verify(row.stale)
         compare(row.tags, ["cat", "night"])
         verify(!("thumb" in row))
         verify(model.get(2) === null || model.get(2) === undefined, "null past the end")

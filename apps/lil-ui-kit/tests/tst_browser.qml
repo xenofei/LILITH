@@ -313,6 +313,7 @@ TestCase {
             s("rated", {rating: 4, label: "green"}),
             s("repair", {needs_repair: true, repair: {kind: "moved"}}),
             s("stale", {status: "stale"}),
+            s("outdated", {status: "approved", approved_version: "1.0.0", stale: true}),
             s("working", {working_doc: true})
         ]
         const panel = makePanel(core)
@@ -359,6 +360,23 @@ TestCase {
         panel.grid.hoveredIndex = panel.assets.rowOf(ref("approved"))
         verify(panel.grid.tooltip.text.indexOf("Status set by agent") >= 0, panel.grid.tooltip.text)
         compare(approved.Accessible.description, "Status set by agent")
+
+        // The index's derived flag (CORE-048): "Out of date" under the status, with why.
+        const outdated = tileOf(panel, "outdated")
+        const label = shownItem(outdated, "outOfDateBadge")
+        verify(label, "an asset made from an older input is labelled")
+        compare(label.text, "Out of date")
+        compare(label.Accessible.name, "Out of date")
+        compare(label.Accessible.description, "Made from an older version of something that has changed since")
+        verify(outdated.Accessible.name.indexOf("Approved, version 1.0.0, out of date") >= 0, outdated.Accessible.name)
+        verify(!shownItem(outdated, "markStale"), "the flag isn't the stale status")
+        for (const id of ["approved", "stale", "repair"])
+            verify(!shownItem(tileOf(panel, id), "outOfDateBadge"), id + " isn't out of date")
+        panel.grid.hoveredIndex = panel.assets.rowOf(ref("outdated"))
+        verify(panel.grid.tooltip.text.indexOf("Made from an older version of something that has changed since") >= 0,
+               panel.grid.tooltip.text)
+        panel.grid.hoveredIndex = panel.assets.rowOf(ref("approved"))
+        verify(panel.grid.tooltip.text.indexOf("changed since") < 0, panel.grid.tooltip.text)
 
         // Selected, with the keyboard's focus ring.
         focusGrid(panel)

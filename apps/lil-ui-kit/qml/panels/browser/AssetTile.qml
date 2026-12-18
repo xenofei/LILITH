@@ -1,5 +1,6 @@
 // One tile per asset (APP-147), as OD-16 chose: the picture with its badges on it, the status top
-// left, the approved version bottom left, the counters top right (rounds waiting for review, open
+// left ("Out of date" under it when the index derives the asset out of date, `stale`, CORE-048),
+// the approved version bottom left, the counters top right (rounds waiting for review, open
 // notes), the marks bottom right (a working document, a linked outside file, stale, blocked, needs
 // repair) beside the stack button of a tile with rounds waiting; the name under the picture, and
 // under it the rating and the label. A deprecated asset is dimmed; an Inbox item says "untrusted"
@@ -60,6 +61,8 @@ Item {
     required property bool working_doc
     required property bool external
     required property bool needs_repair
+    // The index's derived flag (CORE-048), not the `stale` status.
+    required property bool stale
     required property real rating
     required property string label
     required property bool deprecated
@@ -86,7 +89,7 @@ Item {
     readonly property string refusedText: refused === "" ? ""
                                           : grid && typeof grid.refusedWords === "function" ? grid.refusedWords(refused)
                                           : Core.shownText(refused, 60)
-    readonly property bool stale: status === "stale"
+    readonly property bool statusStale: status === "stale"
     readonly property bool blocked: status === "blocked"
     // The counters and the marks it shows: [{id (the item's objectName), text, name, kind or tone}].
     readonly property var counters: {
@@ -105,7 +108,7 @@ Item {
             m.push({id: "markWorkingDoc", text: "¶", name: "has a working document", tone: Theme.text})
         if (external)
             m.push({id: "markExternal", text: "↗", name: "links an outside file", tone: Theme.text})
-        if (stale)
+        if (statusStale)
             m.push({id: "markStale", text: "↻", name: "stale", tone: Theme.warning})
         if (blocked)
             m.push({id: "markBlocked", text: "⊘", name: "blocked", tone: Theme.danger})
@@ -138,6 +141,7 @@ Item {
     Accessible.name: untrusted ? shownName + ", untrusted Inbox item" + (refused !== "" ? ", not copied: " + refusedText : "")
                                : shownName + ", " + shownStatus
                                  + (approved_version !== "" ? ", version " + shownVersion : "")
+                                 + (stale ? ", " + StatusWords.outOfDate.toLowerCase() : "")
                                  + (deprecated ? ", deprecated" : "")
     Accessible.description: last_change_by !== "" ? "Status set by " + Core.shownText(last_change_by, 80) : ""
     Accessible.selected: selected
@@ -200,6 +204,21 @@ Item {
                 : tile.status === "approved" || tile.status === "exported" || tile.status === "released" ? "ok"
                 : tile.status === "blocked" ? "danger"
                 : tile.status === "stale" || tile.status === "in_review" ? "warning" : "info"
+        }
+
+        // Under the status: "Out of date", when the index derives it (CORE-048).
+        Loader {
+            x: 4
+            y: statusBadge.y + statusBadge.height + 2
+            active: tile.stale && !tile.untrusted
+            sourceComponent: LBadge {
+                objectName: "outOfDateBadge"
+                width: Math.min(implicitWidth, frame.width - 8)
+                elide: Text.ElideRight
+                text: StatusWords.outOfDate
+                kind: "warning"
+                Accessible.description: StatusWords.outOfDateWhy
+            }
         }
 
         // The counters: rounds waiting for review and open notes.

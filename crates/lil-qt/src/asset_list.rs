@@ -115,7 +115,7 @@ pub const INBOX_TOPIC: &str = "inbox";
 const OWNED_KEYS: [&str; 6] = ["project", "collection", "sort", "limit", "cursor", "facets"];
 
 /// The model's role names, in role order (`Qt::UserRole` + index).
-pub const ROLES: [&str; 28] = [
+pub const ROLES: [&str; 29] = [
     "ref",
     "project",
     "asset_id",
@@ -144,6 +144,7 @@ pub const ROLES: [&str; 28] = [
     "refused",
     "kept_as",
     "metadata",
+    "stale",
 ];
 /// The index of `thumb` in [`ROLES`].
 pub const THUMB_ROLE: usize = 19;
@@ -279,6 +280,8 @@ pub struct Row {
     pub working_doc: bool,
     pub external: bool,
     pub needs_repair: bool,
+    /// The index's derived `stale` (CORE-048): made from an older version of an input.
+    pub stale: bool,
     /// `repair.kind`.
     pub repair_kind: String,
     pub tags: Vec<String>,
@@ -352,6 +355,7 @@ impl Row {
                 _ => false,
             },
             needs_repair: flag(v, "needs_repair"),
+            stale: flag(v, "stale"),
             repair_kind: v
                 .get("repair")
                 .map_or_else(String::new, |r| text(r, "kind")),
@@ -454,6 +458,7 @@ impl Row {
             "refused" => inbox_text(|i| &i.refused),
             "kept_as" => inbox_text(|i| &i.kept_as),
             "metadata" => inbox_text(|i| &i.metadata),
+            "stale" => Field::Bool(self.stale),
             _ => return None,
         })
     }
@@ -1884,6 +1889,21 @@ mod tests {
         let mut asset = summary("p", "a");
         asset["rating"] = json!(99);
         assert_eq!(Row::from_summary(&asset).expect("row").rating, 99);
+    }
+
+    /// The index's derived `stale` (CORE-048) is a role of its own, for the tile's "Out of date"
+    /// label (APP-147); a summary without it reads as not stale.
+    #[test]
+    fn the_derived_stale_flag_is_carried() {
+        let mut asset = summary("p", "a");
+        assert_eq!(
+            Row::from_summary(&asset).expect("row").to_json()["stale"],
+            json!(false)
+        );
+        asset["stale"] = json!(true);
+        let row = Row::from_summary(&asset).expect("row");
+        assert_eq!(row.to_json()["stale"], json!(true));
+        assert_eq!(row.to_json()["status"], json!("draft"), "not the status");
     }
 
     /// Round 3, M-1: inside a removal batch, `row_of` answers the row an asset has now, as `row`
