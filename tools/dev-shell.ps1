@@ -13,7 +13,7 @@
      that `cl` is 19.44.x (Qt 6.12 supports MSVC 2022's toolset for x64, not 2026's): it exits 2
      otherwise.
   3. The Qt pair's folder is LIL_QT_DIR (CMakePresets.json reads it as CMAKE_PREFIX_PATH); when
-     it isn't set, C:\Qt\6.12.0\msvc2022_64, where the installer and CI's naqt put it. Its bin\
+     it isn't set, C:\Qt\6.12.1\msvc2022_64, where the installer and CI's naqt put it. Its bin\
      goes first on PATH.
   4. Runs the command and exits with its exit code. With no command, it only checks.
   On a GitHub runner it prints the runner image's name and version first.
@@ -57,7 +57,7 @@ if ($banner -notmatch 'Version 19\.44\.') {
 }
 
 # 3. The Qt pair.
-if (-not $env:LIL_QT_DIR) { $env:LIL_QT_DIR = 'C:\Qt\6.12.0\msvc2022_64' }
+if (-not $env:LIL_QT_DIR) { $env:LIL_QT_DIR = 'C:\Qt\6.12.1\msvc2022_64' }
 if (-not (Test-Path -LiteralPath (Join-Path $env:LIL_QT_DIR 'bin\qmake.exe'))) {
     Write-Host "dev-shell: no Qt at LIL_QT_DIR ($env:LIL_QT_DIR)"
     exit 2

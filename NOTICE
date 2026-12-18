@@ -109,7 +109,7 @@ is included in this repository. The binaries it builds combine them with the sui
   cxx-qt-cmake 0.10.0 (https://github.com/KDAB/cxx-qt-cmake), MIT OR Apache-2.0.
   Corrosion v0.5.2 (https://github.com/corrosion-rs/corrosion), MIT.
 
-The deploy folder also carries the Qt 6.12.0 and Qt WebEngine 6.140.0 libraries that
+The deploy folder also carries the Qt 6.12.1 and Qt WebEngine 6.140.1 libraries that
 windeployqt copies (Qt's open-source licences: LGPL-3.0, GPL-2.0 or GPL-3.0 by module) and
 the Microsoft Visual C++ runtime DLLs, which Microsoft permits redistributing app-local.
 
