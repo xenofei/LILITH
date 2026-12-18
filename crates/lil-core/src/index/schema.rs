@@ -15,8 +15,9 @@
 //! every run not trashed, with their flag and rating), `edges` (manifest inputs), `assets_fts`
 //! (FTS5 over each asset's text), `conflicts` (the conflict copies, `*.lil-conflict-*`, which are
 //! never indexed as files), and two of the index's own: `expected` (the hash each manifest
-//! records for a file, and whether the suite still expects that file on disk) and `meta` (the
-//! last scan's start).
+//! records for a file, and whether the suite still expects that file on disk), `redirects`
+//! (for each `from` of `registry/redirects.yaml`, the `to` a resolution follows, which the
+//! derived `stale` flag reads, CORE-048) and `meta` (the last scan's start).
 //!
 //! The connection's page cache is 64 MiB (`cache_size = -65536`; owner decision 2026-11-05,
 //! APP-138, P4b-R23).
@@ -135,6 +136,14 @@ CREATE TABLE conflicts (
     key TEXT PRIMARY KEY,
     path TEXT NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE redirects (
+    from_project TEXT NOT NULL,
+    from_asset TEXT NOT NULL,
+    to_project TEXT NOT NULL,
+    to_asset TEXT NOT NULL,
+    PRIMARY KEY (from_project, from_asset)
+) WITHOUT ROWID;
+CREATE INDEX redirects_to ON redirects(to_project, to_asset);
 CREATE TABLE meta (
     key TEXT PRIMARY KEY,
     value INTEGER
@@ -149,7 +158,7 @@ fn sql(e: &rusqlite::Error) -> IndexError {
 const CACHE_KIB: i64 = -65_536;
 
 /// The tables [`open_existing`] checks for.
-const TABLES: [&str; 9] = [
+const TABLES: [&str; 10] = [
     "files",
     "assets",
     "asset_tags",
@@ -158,6 +167,7 @@ const TABLES: [&str; 9] = [
     "assets_fts",
     "expected",
     "conflicts",
+    "redirects",
     "meta",
 ];
 

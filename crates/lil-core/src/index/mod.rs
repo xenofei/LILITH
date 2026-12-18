@@ -59,11 +59,11 @@ pub use query::{
 /// and versions, and the conflict copies), 4 since a store change refreshes the repairs of the
 /// rows near it alone (the indexes on `lower(creation_uuid)` and on the place a manifest names),
 /// 5 since plan 4c (each asset's counted open region notes and whether it has a counted note,
-/// CORE-180), 6 since each asset's derived `stale` flag (CORE-048). An index of another version
-/// is removed and rebuilt, never migrated in place (the note columns can only be filled from the
-/// manifests, P4c-R34), so a core of either schema never writes into the other's file. A change
-/// to what `lil_schema::notes` counts, or to the staleness rule, raises it too: the counts and
-/// the flag are stored, not derived at query time.
+/// CORE-180), 6 since each asset's derived `stale` flag and the redirects it follows
+/// (CORE-048). An index of another version is removed and rebuilt, never migrated in place (the
+/// note columns can only be filled from the manifests, P4c-R34), so a core of either schema
+/// never writes into the other's file. A change to what `lil_schema::notes` counts, or to the
+/// staleness rule, raises it too: the counts and the flag are stored, not derived at query time.
 pub const INDEX_SCHEMA_VERSION: i64 = 6;
 
 /// Paths parked after an unstable or locked read, at most (beyond that, the next rescan picks

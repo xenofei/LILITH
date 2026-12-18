@@ -57,6 +57,7 @@
 //!    link that leads out is `outside`); only then is the asset's liveness looked at.
 
 use std::collections::{BTreeSet, HashMap};
+use std::convert::Infallible;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -74,15 +75,10 @@ use serde_json::json;
 use tokio::sync::OnceCell;
 
 use super::redirects::{REDIRECTS_YAML, Redirect, name_of, parse_redirects, redirects_path};
+pub use crate::graph::redirects::MAX_HOPS;
+use crate::graph::redirects::{Name, Walk, instant, newest_by_from, walk};
 use crate::index::{EdgeRow, Index};
-use crate::store::trash::parse_rfc3339;
 use crate::store::{Store, TrashRecord, WsPath};
-
-/// The most redirects one resolution follows (Appendix H).
-pub const MAX_HOPS: usize = 64;
-
-/// `(project, asset_id)`.
-type Name = (String, String);
 
 /// Where a name resolved to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,19 +154,6 @@ impl Resolved {
             ..Resolved::outside()
         }
     }
-}
-
-/// How a walk along the redirects ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Walk {
-    /// At a live folder; `chain` is every name visited, `end` last.
-    Live(Vec<Name>),
-    /// At a name with no live folder and no redirect (the last of `chain`).
-    DeadEnd(Vec<Name>),
-    /// A name came again (the last of `chain` is the repeat).
-    Cycle(Vec<Name>),
-    /// A 65th redirect was needed.
-    TooLong(Vec<Name>),
 }
 
 /// The index, the redirects and, on demand, the trash list, read once (module docs).
@@ -267,25 +250,6 @@ async fn check_live(store: &Store, names: Vec<Name>) -> HashMap<Name, bool> {
 
 fn names(chain: &[Name]) -> Vec<String> {
     chain.iter().map(name_of).collect()
-}
-
-/// An RFC 3339 UTC time (`YYYY-MM-DDTHH:MM:SS[.fraction]Z`) as `(seconds, nanoseconds)`, so a
-/// fraction orders too; `None` when it doesn't parse, which sorts before any time.
-fn instant(utc: &str) -> Option<(i64, u32)> {
-    let secs = parse_rfc3339(utc)?;
-    let nanos = match utc.split_once('.') {
-        None => 0,
-        Some((_, fraction)) => {
-            let digits: String = fraction
-                .trim_end_matches('Z')
-                .chars()
-                .chain(std::iter::repeat('0'))
-                .take(9)
-                .collect();
-            digits.parse().ok()?
-        }
-    };
-    Some((secs, nanos))
 }
 
 /// `ref.redirect_broken` for a walk that loops, is too long or ends nowhere.
@@ -388,17 +352,7 @@ impl<'a> Resolver<'a> {
             // aside like a file that doesn't parse, so a live name still resolves.
             Err(e) => (Vec::new(), Some(e.to_error(""))),
         };
-        let mut newest: HashMap<Name, usize> = HashMap::new();
-        let key = |r: &Redirect| instant(&r.moved_utc);
-        for (i, r) in redirects.iter().enumerate() {
-            // Later entries win ties; one whose time doesn't parse never beats one that does.
-            let take = newest
-                .get(&r.from)
-                .is_none_or(|&j| key(r) >= key(&redirects[j]));
-            if take {
-                newest.insert(r.from.clone(), i);
-            }
-        }
+        let newest = newest_by_from(redirects.iter().map(|r| (&r.from, r.moved_utc.as_str())));
         let mentioned: BTreeSet<Name> = redirects
             .iter()
             .flat_map(|r| [r.from.clone(), r.to.clone()])
@@ -498,25 +452,12 @@ impl<'a> Resolver<'a> {
     /// Follows the redirects from `start`, with liveness from the cache (every name after the
     /// first is one the file mentions, checked at load; the caller checked `start`).
     fn walk(&self, start: &Name) -> Walk {
-        let mut chain = vec![start.clone()];
-        loop {
-            let at = chain.last().expect("a chain is never empty");
-            if self.cached_live(at).unwrap_or(false) {
-                return Walk::Live(chain);
-            }
-            let Some(&i) = self.newest.get(at) else {
-                return Walk::DeadEnd(chain);
-            };
-            let next = self.redirects[i].to.clone();
-            if chain.contains(&next) {
-                chain.push(next);
-                return Walk::Cycle(chain);
-            }
-            if chain.len() > MAX_HOPS {
-                return Walk::TooLong(chain);
-            }
-            chain.push(next);
-        }
+        let Ok(walked) = walk(
+            start,
+            |at| Ok::<_, Infallible>(self.cached_live(at).unwrap_or(false)),
+            |at| Ok(self.newest.get(at).map(|&i| self.redirects[i].to.clone())),
+        );
+        walked
     }
 
     /// The trash entry holding `name`'s folder, the newest when several do.

@@ -1980,3 +1980,138 @@ async fn a_junction_is_never_live_beside_cloud_reparse_folders() {
     outside_remove(&asset_dir(&fx.ws, "chr_alias"));
     fx.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------------------------
+// The index's derived `stale` flag follows redirects (CORE-048: Appendix H, I6).
+// ---------------------------------------------------------------------------------------------
+
+/// The lamp, approved, takes `input` and pins `pin` (refs in this project).
+fn lamp_takes(ws: &Path, input: &str, pin: Option<&str>) {
+    edit_manifest(ws, LAMP, |m| {
+        m["status"] = json!("approved");
+        m["approved_version"] = json!("1.0.0");
+        m["inputs"] = json!([{"ref": input, "role": "reference"}]);
+        m["pinned_inputs"] =
+            json!(pin.map_or_else(Vec::new, |p| vec![json!({"ref": p, "reason": "kept"})]));
+    });
+}
+
+fn approve(ws: &Path, asset: &str, version: &str) {
+    edit_manifest(ws, asset, |m| m["approved_version"] = json!(version));
+}
+
+/// The index's derived `stale` of `asset`, after a reconcile of the whole workspace.
+async fn derived_stale(open: &OpenWorkspace, asset: &str) -> bool {
+    open.index
+        .reconcile(lil_core::index::Scope::All)
+        .await
+        .expect("the reconcile");
+    open.index
+        .asset(P, asset)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("no {P}/{asset}"))
+        .stale
+}
+
+#[tokio::test] // spec: CORE-048, ARCH-125
+async fn an_input_by_an_old_name_is_stale_when_its_asset_moves_on() {
+    let fx = Fx::with(|ws| {
+        crane_moved(ws);
+        lamp_takes(ws, &format!("{CRANE}@1.0.0"), None);
+    });
+    let open = fx.open().await;
+    assert!(!derived_stale(&open, LAMP).await);
+    // The renamed asset's next version is approved: the lamp names its old place.
+    approve(&fx.ws, ORIGAMI, "1.1.0");
+    assert!(derived_stale(&open, LAMP).await);
+    drop(open);
+    fx.shutdown().await;
+}
+
+#[tokio::test] // spec: CORE-048, ARCH-125
+async fn a_pin_by_any_name_of_the_asset_holds_its_input() {
+    let fx = Fx::with(|ws| {
+        crane_moved(ws);
+        approve(ws, ORIGAMI, "1.1.0");
+        // Pinned by its new name, taken by its old one.
+        lamp_takes(
+            ws,
+            &format!("{CRANE}@1.0.0"),
+            Some(&format!("{ORIGAMI}@1.0.0")),
+        );
+    });
+    let open = fx.open().await;
+    assert!(!derived_stale(&open, LAMP).await);
+    // Pinned by its old name, taken by its new one.
+    lamp_takes(
+        &fx.ws,
+        &format!("{ORIGAMI}@1.0.0"),
+        Some(&format!("{CRANE}@1.0.0")),
+    );
+    assert!(!derived_stale(&open, LAMP).await);
+    // Without the pin it is stale.
+    lamp_takes(&fx.ws, &format!("{ORIGAMI}@1.0.0"), None);
+    assert!(derived_stale(&open, LAMP).await);
+    drop(open);
+    fx.shutdown().await;
+}
+
+#[tokio::test] // spec: CORE-048, ARCH-125, CORE-153
+async fn a_rename_alone_leaves_the_flag_as_it_was() {
+    let fx = Fx::with(|ws| {
+        approve(ws, CRANE, "1.1.0");
+        lamp_takes(ws, &format!("{CRANE}@1.0.0"), None);
+    });
+    let open = fx.open().await;
+    assert!(derived_stale(&open, LAMP).await);
+    // Renamed outside the suite, then the move accepted (the redirect, then the manifest).
+    outside_rename(&asset_dir(&fx.ws, CRANE), &asset_dir(&fx.ws, ORIGAMI));
+    fx.ok(
+        "asset.accept_move",
+        json!({"project": P, "asset_id": ORIGAMI}),
+    )
+    .await;
+    assert_eq!(read_redirects(&open.store).await.unwrap().len(), 1);
+    assert!(derived_stale(&open, LAMP).await);
+    drop(open);
+    fx.shutdown().await;
+}
+
+#[tokio::test] // spec: CORE-048, ARCH-125
+async fn a_redirect_written_outside_is_followed_after_a_reconcile() {
+    let fx = Fx::with(|ws| {
+        // Moved with no redirect yet: the lamp's input names nothing the index holds.
+        move_asset(ws, CRANE, ORIGAMI);
+        approve(ws, ORIGAMI, "1.1.0");
+        lamp_takes(ws, &format!("{CRANE}@1.0.0"), None);
+    });
+    let open = fx.open().await;
+    assert!(!derived_stale(&open, LAMP).await);
+    write_redirects(&fx.ws, &[(CRANE, ORIGAMI, T1)]);
+    assert!(derived_stale(&open, LAMP).await);
+    // The file goes: so do its redirects.
+    outside_remove(&file(&fx.ws, "registry/redirects.yaml"));
+    assert!(!derived_stale(&open, LAMP).await);
+    drop(open);
+    fx.shutdown().await;
+}
+
+#[tokio::test] // spec: CORE-048, ARCH-125
+async fn a_redirects_file_that_does_not_parse_leads_nowhere() {
+    let fx = Fx::with(|ws| {
+        crane_moved(ws);
+        approve(ws, ORIGAMI, "1.1.0");
+        lamp_takes(ws, &format!("{CRANE}@1.0.0"), None);
+    });
+    let open = fx.open().await;
+    // The cold rebuild follows the redirect.
+    assert!(derived_stale(&open, LAMP).await);
+    write_file(&file(&fx.ws, "registry/redirects.yaml"), b"redirects: [\n");
+    assert!(!derived_stale(&open, LAMP).await);
+    // Each name still resolves to its own row.
+    lamp_takes(&fx.ws, &format!("{ORIGAMI}@1.0.0"), None);
+    assert!(derived_stale(&open, LAMP).await);
+    drop(open);
+    fx.shutdown().await;
+}

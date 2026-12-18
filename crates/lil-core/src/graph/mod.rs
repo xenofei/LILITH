@@ -4,6 +4,9 @@
 //!   than the version in the dependent's ref, and the input isn't pinned.
 //! - [`cycles`]: the cycles of a graph of `(project, asset_id)` nodes. Updates are processed
 //!   in topological order, and a cycle is an error to report, never resolved silently (I6).
+//! - [`redirects`]: `registry/redirects.yaml` read as data, and the walk along it (ARCH-125).
+
+pub mod redirects;
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -39,11 +39,18 @@
 //! changes. A store change (and [`Index::set_state`]) recomputes only the rows near the asset
 //! folders it touched ([`refresh_repairs_near`]), with the same result. Each asset row's
 //! derived `stale` (CORE-048, I6; [`derive_stale`]) is set whenever the row is written, and set
-//! again for the rows whose `input` names an asset whose `approved_version` changed (or whose
-//! row came, went or was respelled), in the same transaction; a cold rebuild sets every row's
-//! once the edges are in ([`derive_all_stale`]). With
-//! [`ReconcileOrder::ManifestsFirst`]
-//! every manifest is looked at, and its results written, before any other file.
+//! again for the rows whose `input` or pin names, directly or through redirects, an asset whose
+//! `approved_version` changed (or whose row came, went or was respelled), in the same
+//! transaction; a cold rebuild sets every row's once the edges are in ([`derive_all_stale`]).
+//! With [`ReconcileOrder::ManifestsFirst`] every manifest is looked at, and its results
+//! written, before any other file.
+//!
+//! **Redirects:** whenever `registry/redirects.yaml`'s row is written (a reconcile or a store
+//! change), `redirects` is rewritten from the file's bytes: for each `from`, the `to` a
+//! resolution follows ([`newest_by_from`]). A file that is cloud-only or doesn't parse gives
+//! none, with one log line; a file whose row goes gives none. Inside the index a name is live
+//! when it has an asset row ([`Resolve`]); every row's derived `stale` is set again when the
+//! redirects are rewritten.
 //!
 //! **Removed files:** a file the suite still expects on disk (a manifest, a file in its
 //! manifest's `hashes`, a file of an open run: no status, or `open`, and not trashed) keeps its
@@ -76,6 +83,9 @@ use super::{
     lock, parked_gap, repair, sql,
 };
 use crate::graph::is_stale;
+use crate::graph::redirects::{
+    MAX_HOPS, Name, REDIRECTS_YAML, Walk, newest_by_from, parse_redirects, walk as walk_redirects,
+};
 use crate::store::{ChangeKind, StoreEvent, WsPath, lfs_pointer_oid, path_key};
 
 /// A cold rebuild clears the index and trusts manifest hashes; a warm reconcile compares.
@@ -677,6 +687,7 @@ impl Judge {
             )));
         }
         let manifest = w.kind == FileKind::Manifest;
+        let keep = manifest || w.key == redirects_key();
         let look = match old {
             None => true,
             Some(o) => {
@@ -697,7 +708,7 @@ impl Judge {
                 bytes: None,
             };
         }
-        match read_stable(self.probe.as_ref(), &w.abs, &id, manifest, !self.fat) {
+        match read_stable(self.probe.as_ref(), &w.abs, &id, keep, !self.fat) {
             Ok(read) => {
                 let (sha, state) = match read.lfs {
                     Some(oid) => (oid, FileState::NotFetched),
@@ -1127,6 +1138,8 @@ fn upsert_asset(
     let Some(fields) = &parsed.fields else {
         // It doesn't parse: flag the row and keep its last values, edges and expected files, but
         // not the runs and versions it recorded: its folders aren't judged for orphans.
+        let existed =
+            upkeep == StaleUpkeep::Each && has_row(tx, &parsed.project, &parsed.asset_id)?;
         tx.prepare_cached(
             "INSERT INTO assets (project, asset_id, manifest, updated, needs_repair,
                  manifest_parses, folder_key)
@@ -1145,10 +1158,15 @@ fn upsert_asset(
         ])?;
         if upkeep == StaleUpkeep::Each {
             derive_stale(tx, &parsed.project, &parsed.asset_id)?;
+            if !existed {
+                // A new row: the names that led past it through redirects now stop here.
+                derive_stale_of_dependents(tx, &parsed.project, &parsed.asset_id)?;
+            }
         }
         return Ok(());
     };
-    // The `approved_version` the row had, to tell whether its dependents need their flag again.
+    // The `approved_version` the row had (`None`: no row), to tell whether its dependents need
+    // their flag again.
     let before: Option<Option<String>> = match upkeep {
         StaleUpkeep::Each => tx
             .prepare_cached(
@@ -1285,7 +1303,11 @@ fn upsert_asset(
     }
     if upkeep == StaleUpkeep::Each {
         derive_stale(tx, &parsed.project, &parsed.asset_id)?;
-        if before.flatten() != fields.approved_version {
+        // A new row also changes what the names that led past it through redirects reach.
+        if before
+            .as_ref()
+            .is_none_or(|b| *b != fields.approved_version)
+        {
             derive_stale_of_dependents(tx, &parsed.project, &parsed.asset_id)?;
         }
     }
@@ -1299,8 +1321,9 @@ fn upsert_asset(
 /// How a write keeps the derived `stale` flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StaleUpkeep {
-    /// Each asset row written gets its flag; when its `approved_version` changed, so do the rows
-    /// whose `input` names it.
+    /// Each asset row written gets its flag; when its `approved_version` changed or the row is
+    /// new, so do the rows whose inputs or pins name it, directly or through redirects; when the
+    /// redirects are rewritten, every row.
     Each,
     /// Left to [`derive_all_stale`] once every row and edge is in (a cold rebuild).
     AfterAll,
@@ -1319,34 +1342,151 @@ fn input_stale(to_version: Option<&str>, approved: Option<&str>, pinned: bool) -
     }
 }
 
-/// The `input` edges whose target has a row in the index (one it holds no row for makes nothing
-/// stale), each as `(from_project, from_asset, to_version, the target's approved_version,
-/// whether the source also pins the target)`.
-const STALE_INPUTS: &str = "
-    SELECT e.from_project, e.from_asset, e.to_version, t.approved_version,
-           EXISTS (SELECT 1 FROM edges p WHERE p.kind = 'pinned'
-                   AND p.from_project = e.from_project AND p.from_asset = e.from_asset
-                   AND p.to_project = e.to_project AND p.to_asset = e.to_asset)
-    FROM edges e JOIN assets t ON t.project = e.to_project AND t.asset_id = e.to_asset
-    WHERE e.kind = 'input'";
+/// Whether `(project, asset_id)` has an asset row.
+fn has_row(tx: &Transaction<'_>, project: &str, asset_id: &str) -> rusqlite::Result<bool> {
+    Ok(tx
+        .prepare_cached("SELECT 1 FROM assets WHERE project = ?1 AND asset_id = ?2")?
+        .query_row(params![project, asset_id], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
 
-/// A row of [`STALE_INPUTS`]: its source, and whether it makes the source stale.
-fn stale_input(r: &rusqlite::Row<'_>) -> rusqlite::Result<((String, String), bool)> {
-    let to_version: Option<String> = r.get(2)?;
-    let approved: Option<String> = r.get(3)?;
-    let stale = input_stale(to_version.as_deref(), approved.as_deref(), r.get(4)?);
-    Ok(((r.get(0)?, r.get(1)?), stale))
+/// Resolves names to asset rows inside the index (module docs): a name with an asset row is
+/// live and resolves to itself; any other follows the `redirects` table as a resolution does
+/// ([`crate::graph::redirects::walk`]), and a loop, a 65th redirect or an end with no row
+/// resolves to nothing. The `Resolver` judges liveness on disk instead, so a folder with no row
+/// yet is passed through here until the next reconcile gives it one.
+struct Resolve<'a, 'c> {
+    tx: &'a Transaction<'c>,
+    /// Whether the index keeps any redirect (most workspaces have none).
+    redirects: bool,
+    /// Each name looked up: the row it resolves to and that row's `approved_version`.
+    seen: HashMap<Name, Option<(Name, Option<String>)>>,
+}
+
+impl<'a, 'c> Resolve<'a, 'c> {
+    fn new(tx: &'a Transaction<'c>) -> rusqlite::Result<Self> {
+        let redirects = tx.query_row("SELECT EXISTS (SELECT 1 FROM redirects)", [], |r| {
+            r.get::<_, bool>(0)
+        })?;
+        Ok(Resolve {
+            tx,
+            redirects,
+            seen: HashMap::new(),
+        })
+    }
+
+    /// The `approved_version` of `name`'s row; `None` when it has no row.
+    fn approved(&self, name: &Name) -> rusqlite::Result<Option<Option<String>>> {
+        self.tx
+            .prepare_cached(
+                "SELECT approved_version FROM assets WHERE project = ?1 AND asset_id = ?2",
+            )?
+            .query_row(params![name.0, name.1], |r| r.get(0))
+            .optional()
+    }
+
+    /// The row `name` resolves to, with its `approved_version`.
+    fn row(&mut self, name: &Name) -> rusqlite::Result<Option<(Name, Option<String>)>> {
+        if let Some(found) = self.seen.get(name) {
+            return Ok(found.clone());
+        }
+        let found = match self.approved(name)? {
+            Some(approved) => Some((name.clone(), approved)),
+            None if !self.redirects => None,
+            None => {
+                let tx = self.tx;
+                let walked = walk_redirects(
+                    name,
+                    |at| has_row(tx, &at.0, &at.1),
+                    |at| {
+                        tx.prepare_cached(
+                            "SELECT to_project, to_asset FROM redirects
+                             WHERE from_project = ?1 AND from_asset = ?2",
+                        )?
+                        .query_row(params![at.0, at.1], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()
+                    },
+                )?;
+                match walked {
+                    Walk::Live(chain) => {
+                        let end = chain.last().expect("a chain is never empty").clone();
+                        self.approved(&end)?.map(|approved| (end, approved))
+                    }
+                    Walk::DeadEnd(_) | Walk::Cycle(_) | Walk::TooLong(_) => None,
+                }
+            }
+        };
+        self.seen.insert(name.clone(), found.clone());
+        Ok(found)
+    }
+}
+
+/// The input and pin edges, of one asset (`of`) or of all, from (`from_project`, `from_asset`).
+const STALE_EDGES: &str = "
+    SELECT from_project, from_asset, to_project, to_asset, to_version, kind FROM edges
+    WHERE kind IN ('input', 'pinned')";
+
+/// The assets the edges make derived-stale, among those of `of` (`None`: every asset): an
+/// `input` whose name resolves to a row ([`Resolve`]) whose `approved_version` is newer than
+/// the version it names, unless a pin of the same asset resolves to that same row.
+fn stale_sources(tx: &Transaction<'_>, of: Option<&Name>) -> rusqlite::Result<HashSet<Name>> {
+    type Edge = (Name, Name, Option<String>, String);
+    let edge = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Edge> {
+        Ok((
+            (r.get(0)?, r.get(1)?),
+            (r.get(2)?, r.get(3)?),
+            r.get(4)?,
+            r.get(5)?,
+        ))
+    };
+    let edges: Vec<Edge> = match of {
+        Some(of) => tx
+            .prepare_cached(&format!(
+                "{STALE_EDGES} AND from_project = ?1 AND from_asset = ?2"
+            ))?
+            .query_map(params![of.0, of.1], edge)?
+            .collect::<rusqlite::Result<_>>()?,
+        None => tx
+            .prepare(STALE_EDGES)?
+            .query_map([], edge)?
+            .collect::<rusqlite::Result<_>>()?,
+    };
+    let mut resolve = Resolve::new(tx)?;
+    // Per source: its inputs (the row reached, the version named, the row's approved version)
+    // and the rows its pins reach.
+    type Inputs = Vec<(Name, Option<String>, Option<String>)>;
+    let mut by_source: HashMap<Name, (Inputs, HashSet<Name>)> = HashMap::new();
+    for (from, to, to_version, kind) in edges {
+        let Some((row, approved)) = resolve.row(&to)? else {
+            continue;
+        };
+        let (inputs, pins) = by_source.entry(from).or_default();
+        if kind == "pinned" {
+            pins.insert(row);
+        } else {
+            inputs.push((row, to_version, approved));
+        }
+    }
+    Ok(by_source
+        .into_iter()
+        .filter(|(_, (inputs, pins))| {
+            inputs.iter().any(|(row, to_version, approved)| {
+                input_stale(
+                    to_version.as_deref(),
+                    approved.as_deref(),
+                    pins.contains(row),
+                )
+            })
+        })
+        .map(|(source, _)| source)
+        .collect())
 }
 
 /// Sets the derived `stale` of the asset row `(project, asset_id)` from its edges.
 fn derive_stale(tx: &Transaction<'_>, project: &str, asset_id: &str) -> rusqlite::Result<()> {
-    let inputs: Vec<((String, String), bool)> = tx
-        .prepare_cached(&format!(
-            "{STALE_INPUTS} AND e.from_project = ?1 AND e.from_asset = ?2"
-        ))?
-        .query_map(params![project, asset_id], stale_input)?
-        .collect::<rusqlite::Result<_>>()?;
-    let stale = inputs.iter().any(|(_, stale)| *stale);
+    let name = (project.to_string(), asset_id.to_string());
+    let stale = stale_sources(tx, Some(&name))?.contains(&name);
     tx.prepare_cached(
         "UPDATE assets SET stale = ?3 WHERE project = ?1 AND asset_id = ?2 AND stale <> ?3",
     )?
@@ -1354,20 +1494,59 @@ fn derive_stale(tx: &Transaction<'_>, project: &str, asset_id: &str) -> rusqlite
     Ok(())
 }
 
-/// Sets the derived `stale` again of every asset whose `input` names `(project, asset_id)`: its
-/// `approved_version` changed, or its row came, went or was respelled.
+/// Every name that resolves to `target` inside the index ([`Resolve`]): `target`, and each name
+/// with no asset row whose redirects lead to it in at most [`MAX_HOPS`].
+fn names_resolving_to(tx: &Transaction<'_>, target: &Name) -> rusqlite::Result<Vec<Name>> {
+    let mut names = vec![target.clone()];
+    let mut seen: HashSet<Name> = HashSet::from([target.clone()]);
+    let mut frontier = vec![target.clone()];
+    for _ in 0..MAX_HOPS {
+        let mut next = Vec::new();
+        for to in &frontier {
+            let froms: Vec<Name> = tx
+                .prepare_cached(
+                    "SELECT r.from_project, r.from_asset FROM redirects r
+                     WHERE r.to_project = ?1 AND r.to_asset = ?2
+                     AND NOT EXISTS (SELECT 1 FROM assets a
+                                     WHERE a.project = r.from_project
+                                     AND a.asset_id = r.from_asset)",
+                )?
+                .query_map(params![to.0, to.1], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for from in froms {
+                if seen.insert(from.clone()) {
+                    names.push(from.clone());
+                    next.push(from);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    Ok(names)
+}
+
+/// Sets the derived `stale` again of every asset whose inputs or pins name `(project,
+/// asset_id)`, directly or through redirects: its `approved_version` changed, or its row came,
+/// went or was respelled.
 fn derive_stale_of_dependents(
     tx: &Transaction<'_>,
     project: &str,
     asset_id: &str,
 ) -> rusqlite::Result<()> {
-    let dependents: Vec<(String, String)> = tx
-        .prepare_cached(
-            "SELECT DISTINCT from_project, from_asset FROM edges
-             WHERE to_project = ?1 AND to_asset = ?2 AND kind = 'input'",
-        )?
-        .query_map(params![project, asset_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
+    let mut dependents: HashSet<Name> = HashSet::new();
+    for name in names_resolving_to(tx, &(project.to_string(), asset_id.to_string()))? {
+        let named: Vec<Name> = tx
+            .prepare_cached(
+                "SELECT DISTINCT from_project, from_asset FROM edges
+                 WHERE to_project = ?1 AND to_asset = ?2 AND kind IN ('input', 'pinned')",
+            )?
+            .query_map(params![name.0, name.1], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        dependents.extend(named);
+    }
     for (project, asset_id) in dependents {
         derive_stale(tx, &project, &asset_id)?;
     }
@@ -1375,21 +1554,81 @@ fn derive_stale_of_dependents(
 }
 
 /// Every asset row's derived `stale`, from every edge at once (a cold rebuild, once the rows
-/// and edges are in).
+/// and edges are in; the redirects rewritten).
 fn derive_all_stale(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-    let stale: HashSet<(String, String)> = tx
-        .prepare(STALE_INPUTS)?
-        .query_map([], stale_input)?
-        .filter_map(|row| match row {
-            Ok((source, true)) => Some(Ok(source)),
-            Ok((_, false)) => None,
-            Err(e) => Some(Err(e)),
-        })
-        .collect::<rusqlite::Result<_>>()?;
+    let stale = stale_sources(tx, None)?;
     tx.execute("UPDATE assets SET stale = 0 WHERE stale <> 0", [])?;
     let mut set = tx.prepare("UPDATE assets SET stale = 1 WHERE project = ?1 AND asset_id = ?2")?;
     for (project, asset_id) in &stale {
         set.execute(params![project, asset_id])?;
+    }
+    Ok(())
+}
+
+/// The key of `registry/redirects.yaml`'s row.
+fn redirects_key() -> String {
+    path_key(REDIRECTS_YAML)
+}
+
+/// The redirects the index keeps, from the redirects file's `bytes` (`None`: cloud-only, never
+/// read): for each `from`, the `to` a resolution follows ([`newest_by_from`]). A file that is
+/// cloud-only, isn't UTF-8 or doesn't parse gives none, with one log line, so every name
+/// resolves to its own row only, as the `Resolver` sets such a file aside.
+fn followed_redirects(bytes: Option<&[u8]>) -> Vec<(Name, Name)> {
+    let read = match bytes {
+        None => Err("it is cloud-only".to_string()),
+        Some(bytes) => std::str::from_utf8(bytes)
+            .map_err(|_| "it is not UTF-8".to_string())
+            .and_then(parse_redirects),
+    };
+    match read {
+        Ok(entries) => {
+            let mut followed: Vec<(Name, Name)> =
+                newest_by_from(entries.iter().map(|r| (&r.from, r.moved_utc.as_str())))
+                    .into_iter()
+                    .map(|(from, i)| (from, entries[i].to.clone()))
+                    .collect();
+            followed.sort();
+            followed
+        }
+        Err(why) => {
+            tracing::warn!(path = REDIRECTS_YAML, why = %why, "the index follows no redirect: the redirects file can't be read");
+            Vec::new()
+        }
+    }
+}
+
+/// Replaces the redirects the index keeps with `followed`; with [`StaleUpkeep::Each`], every
+/// asset row's derived `stale` again.
+fn write_redirects(
+    tx: &Transaction<'_>,
+    followed: &[(Name, Name)],
+    upkeep: StaleUpkeep,
+) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM redirects", [])?;
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO redirects (from_project, from_asset, to_project, to_asset)
+         VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (from, to) in followed {
+        insert.execute(params![from.0, from.1, to.0, to.1])?;
+    }
+    if upkeep == StaleUpkeep::Each {
+        derive_all_stale(tx)?;
+    }
+    Ok(())
+}
+
+/// The index keeps no redirect once the redirects file's row is gone.
+fn drop_redirects_if_gone(tx: &Transaction<'_>, upkeep: StaleUpkeep) -> rusqlite::Result<()> {
+    let gone: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM redirects)
+             AND NOT EXISTS (SELECT 1 FROM files WHERE key = ?1)",
+        params![redirects_key()],
+        |r| r.get(0),
+    )?;
+    if gone {
+        write_redirects(tx, &[], upkeep)?;
     }
     Ok(())
 }
@@ -1848,6 +2087,8 @@ fn tracked(tx: &Transaction<'_>, key: &str, path: &str) -> rusqlite::Result<bool
 struct Looked {
     rows: Vec<(DbFile, Option<DbFile>)>,
     parsed: Vec<Parsed>,
+    /// The redirects file's, when its row is among `rows`.
+    redirects: Option<Vec<(Name, Name)>>,
     /// Keys the walk saw that are still there (or parked).
     present: HashSet<String>,
 }
@@ -1878,15 +2119,24 @@ async fn look(
                 }
                 _ => None,
             };
+            let redirects = match &outcome {
+                _ if w.key != redirects_key() => None,
+                Outcome::Row { bytes, .. } => Some(followed_redirects(bytes.as_deref())),
+                Outcome::Cloud(Some(_)) => Some(followed_redirects(None)),
+                _ => None,
+            };
             let old = judge.rows.get(&w.key).cloned();
-            out.push((w, outcome, parsed, old));
+            out.push((w, outcome, parsed, redirects, old));
         }
         Ok(out)
     })
     .await??;
 
     let mut looked = Looked::default();
-    for (w, outcome, parsed, old) in decided {
+    for (w, outcome, parsed, redirects, old) in decided {
+        if redirects.is_some() {
+            looked.redirects = redirects;
+        }
         match outcome {
             Outcome::Unchanged => {
                 report.unchanged += 1;
@@ -1953,11 +2203,13 @@ async fn look(
 }
 
 /// Writes `rows` (compare-and-set) and the asset rows of the manifests among them whose row
-/// was written, keeping their derived `stale` as `upkeep` says.
+/// was written, keeping their derived `stale` as `upkeep` says; the redirects when the
+/// redirects file's row was written.
 fn write_rows(
     tx: &Transaction<'_>,
     rows: &[(DbFile, Option<DbFile>)],
     parsed: &[Parsed],
+    redirects: Option<&[(Name, Name)]>,
     cas: bool,
     upkeep: StaleUpkeep,
 ) -> rusqlite::Result<()> {
@@ -1974,6 +2226,11 @@ fn write_rows(
         if written.contains(&path_key(p.manifest.as_str())) {
             upsert_asset(tx, p, upkeep)?;
         }
+    }
+    if let Some(redirects) = redirects
+        && written.contains(&redirects_key())
+    {
+        write_redirects(tx, redirects, upkeep)?;
     }
     Ok(())
 }
@@ -2033,6 +2290,8 @@ pub(super) struct StoreChanges {
     removed: Vec<String>,
     rows: Vec<DbFile>,
     parsed: Vec<Parsed>,
+    /// The redirects file's, when its row is among `rows`.
+    redirects: Option<Vec<(Name, Name)>>,
 }
 
 impl StoreChanges {
@@ -2145,7 +2404,7 @@ pub(super) async fn run(
                 .call(move |conn| {
                     if !rows.is_empty() {
                         let tx = conn.transaction().map_err(|e| sql(&e))?;
-                        write_rows(&tx, &rows, &parsed, true, StaleUpkeep::Each)
+                        write_rows(&tx, &rows, &parsed, None, true, StaleUpkeep::Each)
                             .map_err(|e| sql(&e))?;
                         refresh_repairs(&tx, &root).map_err(|e| sql(&e))?;
                         tx.commit().map_err(|e| sql(&e))?;
@@ -2182,6 +2441,7 @@ pub(super) async fn run(
     let mut parsed_all = manifests.parsed;
     rows_all.extend(others.rows);
     parsed_all.extend(others.parsed);
+    let redirects = others.redirects.or(manifests.redirects);
     let cold_log = index.cold_log.clone();
     let seen = present;
     let elsewhere = match mode {
@@ -2219,6 +2479,7 @@ pub(super) async fn run(
                 mode,
                 &rows_all,
                 &parsed_all,
+                redirects.as_deref(),
                 &gone,
                 &seen,
                 &elsewhere,
@@ -2281,6 +2542,7 @@ fn finish(
     mode: Mode,
     rows: &[(DbFile, Option<DbFile>)],
     parsed: &[Parsed],
+    redirects: Option<&[(Name, Name)]>,
     gone: &[DbFile],
     seen: &HashSet<String>,
     elsewhere: &HashSet<String>,
@@ -2292,17 +2554,11 @@ fn finish(
         tx.execute_batch(
             "DELETE FROM files; DELETE FROM assets; DELETE FROM assets_fts;
              DELETE FROM asset_tags; DELETE FROM take_marks;
-             DELETE FROM edges; DELETE FROM expected;",
+             DELETE FROM edges; DELETE FROM expected; DELETE FROM redirects;",
         )?;
-        write_rows(tx, rows, parsed, false, StaleUpkeep::AfterAll)?;
+        write_rows(tx, rows, parsed, redirects, false, StaleUpkeep::AfterAll)?;
         for changes in replay {
-            store_changes(
-                tx,
-                &changes.removed,
-                &changes.rows,
-                &changes.parsed,
-                StaleUpkeep::AfterAll,
-            )?;
+            store_changes(tx, changes, StaleUpkeep::AfterAll)?;
         }
         derive_all_stale(tx)?;
         // A recorded file that vanished while no core watched stays listed (Appendix E,
@@ -2330,7 +2586,7 @@ fn finish(
             missing.push(WsPath::from_disk(path));
         }
     } else {
-        write_rows(tx, rows, parsed, true, StaleUpkeep::Each)?;
+        write_rows(tx, rows, parsed, redirects, true, StaleUpkeep::Each)?;
         for old in gone {
             if !unchanged_since(tx, &old.key, Some(old))? {
                 continue;
@@ -2348,6 +2604,7 @@ fn finish(
                 removed.push(WsPath::from_disk(old.path.clone()));
             }
         }
+        drop_redirects_if_gone(tx, StaleUpkeep::Each)?;
     }
     if let Some(started) = scan_start {
         tx.execute(
@@ -2403,13 +2660,7 @@ fn write_store_changes(
     if let Some(folders) = &folders {
         before.add_folders(tx, folders)?;
     }
-    store_changes(
-        tx,
-        &changes.removed,
-        &changes.rows,
-        &changes.parsed,
-        StaleUpkeep::Each,
-    )?;
+    store_changes(tx, changes, StaleUpkeep::Each)?;
     if !changes.parsed.is_empty() || !changes.removed.is_empty() {
         match &folders {
             Some(folders) => refresh_repairs_near(tx, root, before, folders)?,
@@ -2420,14 +2671,19 @@ fn write_store_changes(
 }
 
 /// The store's changes in one transaction: removals (with everything under them, conflict
-/// copies included), then rows, then asset rows (their derived `stale` kept as `upkeep` says).
+/// copies included), then rows, then asset rows (their derived `stale` kept as `upkeep` says),
+/// then the redirects when the redirects file's row was written or removed.
 fn store_changes(
     tx: &Transaction<'_>,
-    removed: &[String],
-    rows: &[DbFile],
-    parsed: &[Parsed],
+    changes: &StoreChanges,
     upkeep: StaleUpkeep,
 ) -> rusqlite::Result<()> {
+    let StoreChanges {
+        removed,
+        rows,
+        parsed,
+        redirects,
+    } = changes;
     for key in removed {
         tx.execute(&format!("DELETE FROM files WHERE {UNDER}"), params![key])?;
         tx.execute(
@@ -2441,6 +2697,11 @@ fn store_changes(
     }
     for p in parsed {
         upsert_asset(tx, p, upkeep)?;
+    }
+    if let Some(redirects) = redirects {
+        write_redirects(tx, redirects, upkeep)?;
+    } else if !removed.is_empty() {
+        drop_redirects_if_gone(tx, upkeep)?;
     }
     Ok(())
 }
@@ -2531,6 +2792,32 @@ pub(super) async fn apply_events(index: &Index, events: &[StoreEvent]) -> Result
         rows.retain(|r| r.key != key);
         rescan.push(rel);
     }
+    // The redirects file the store wrote is read once more for its entries; one that can't be
+    // read again is left to the rescan, as a manifest is.
+    let redirects = match rows.iter().find(|r| r.key == redirects_key()) {
+        None => None,
+        Some(row) => {
+            let rel = WsPath::from_disk(row.path.clone());
+            let abs = rel.abs(&index.root);
+            let probe = index.probe.clone();
+            let read = blocking(move || {
+                probe.open_read(&abs).and_then(|mut file| {
+                    let mut bytes = Vec::new();
+                    file.read_to_end(&mut bytes).map(|_| bytes)
+                })
+            })
+            .await?;
+            match read {
+                Ok(bytes) => Some(followed_redirects(Some(&bytes))),
+                Err(error) => {
+                    tracing::warn!(path = %rel, error = %error, "the redirects file the store wrote can't be read again; the rescan retries it");
+                    rows.retain(|r| r.key != redirects_key());
+                    rescan.push(rel);
+                    None
+                }
+            }
+        }
+    };
     for p in &parsed {
         let key = path_key(p.manifest.as_str());
         if let Some(row) = rows.iter_mut().find(|r| r.key == key) {
@@ -2547,6 +2834,7 @@ pub(super) async fn apply_events(index: &Index, events: &[StoreEvent]) -> Result
             removed,
             rows,
             parsed,
+            redirects,
         };
         // Logged before it is written: a cold rebuild that commits after this write replays it,
         // and one that commits before it is followed by it.
@@ -2703,7 +2991,8 @@ pub(super) async fn verify(index: &Index, max_files: usize) -> Result<Vec<Mismat
             .db
             .call(move |conn| {
                 let tx = conn.transaction().map_err(|e| sql(&e))?;
-                write_rows(&tx, &updates, &[], true, StaleUpkeep::Each).map_err(|e| sql(&e))?;
+                write_rows(&tx, &updates, &[], None, true, StaleUpkeep::Each)
+                    .map_err(|e| sql(&e))?;
                 tx.commit().map_err(|e| sql(&e))
             })
             .await?;
