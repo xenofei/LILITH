@@ -765,9 +765,9 @@ GridView {
     }
 
     // The hovered tile's tooltip (plain text, as every name is): its name, its status and version,
-    // and who set the status last, a line each. Its size is its text's, at most 360 px wide (a
-    // longer line is elided), and it stays inside the grid: under the tile, or over its foot at the
-    // bottom.
+    // why it is out of date when it is, and who set the status last, a line each. Its size is its
+    // text's, at most 360 px wide (a longer line is elided), and it stays inside the grid: under
+    // the tile, or over its foot at the bottom.
     T.ToolTip {
         id: tip
         objectName: "tileTooltip"
@@ -798,6 +798,8 @@ GridView {
                                            : "\nInbox item (untrusted)")
             const lines = [name, StatusWords.word(row.status, Core.shownText)
                                  + (row.approved_version !== "" ? " · version " + Core.shownText(row.approved_version, 40) : "")]
+            if (row.stale && row.status !== "stale")
+                lines.push(StatusWords.outOfDateWhy)
             if (row.last_change_by !== "")
                 lines.push("Status set by " + Core.shownText(row.last_change_by, 80))
             return lines.join("\n")

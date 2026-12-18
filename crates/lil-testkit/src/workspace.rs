@@ -37,21 +37,44 @@ impl TestEnv {
         to
     }
 
-    /// The workspace id the suite gives `ws`: `Env::workspace_hash` of its canonical path.
+    /// The workspace id the suite gives `ws` (spec QA-038): the top-level `id` of its
+    /// `lilith.yaml` when that is 16 lowercase hex characters, else `Env::workspace_hash` of
+    /// its canonical path.
+    ///
+    /// The `id` is read here by its own small reader, not through `Env::workspace_id`, so a
+    /// test that compares the suite's id with this one checks the resolver against an
+    /// independent oracle (QA-018: the kit never shares the code under test).
     ///
     /// # Panics
     /// If `ws` does not exist.
     pub fn workspace_id(&self, ws: &Path) -> String {
         let canonical = std::fs::canonicalize(ws)
             .unwrap_or_else(|e| panic!("cannot canonicalise {}: {e}", ws.display()));
-        Env::workspace_hash(&canonical)
+        std::fs::read_to_string(canonical.join("lilith.yaml"))
+            .ok()
+            .and_then(|text| top_level_id(&text))
+            .unwrap_or_else(|| Env::workspace_hash(&canonical))
     }
 
-    /// This channel's local data folder for `ws` (where its `state.db` and `index.db` live).
+    /// This channel's local data folder for `ws` (where its `state.db` and `index.db` live):
+    /// `<local_dir>\workspaces\<id>` when `ws` is on the local folder's drive, with the id from
+    /// [`TestEnv::workspace_id`], the kit's own reader (QA-018).
+    ///
+    /// On another drive the folder is `<volume root>\.lilith-local\<id>`, and the volume root
+    /// (a mounted folder is a volume of its own) takes the platform's resolver, so that one
+    /// branch goes through `Env`. The drive is compared by the path's prefix, so a volume
+    /// mounted in a folder of the same drive would count as that drive; test folders are never
+    /// mount points.
     ///
     /// # Panics
     /// If `ws` does not exist or its volume cannot be resolved.
     pub fn workspace_local_dir(&self, ws: &Path) -> PathBuf {
+        let canonical = std::fs::canonicalize(ws)
+            .unwrap_or_else(|e| panic!("cannot canonicalise {}: {e}", ws.display()));
+        let local = self.env.local_dir();
+        if drive_of(&canonical).is_some() && drive_of(&canonical) == drive_of(&local) {
+            return local.join("workspaces").join(self.workspace_id(ws));
+        }
         self.env
             .workspace_local_dir(ws)
             .unwrap_or_else(|e| panic!("no local folder for {}: {e}", ws.display()))
@@ -85,6 +108,59 @@ impl TestEnv {
             .map(PathBuf::from)
             .collect();
         (default, listed)
+    }
+}
+
+/// The line the suite writes for the workspace id `id` in a `lilith.yaml` (spec QA-038), with
+/// its line break: `id: <id>`, double-quoted when YAML would read the bare value as a number
+/// (all digits, or digits around one `e`).
+pub fn workspace_id_line(id: &str) -> String {
+    if id.parse::<f64>().is_ok() {
+        format!("id: \"{id}\"\n")
+    } else {
+        format!("id: {id}\n")
+    }
+}
+
+/// The top-level `id: <value>` of a workspace file, when it is 16 lowercase hex characters
+/// (bare or quoted, a trailing `# comment` allowed). A line-based reader on purpose (QA-018):
+/// only an unindented `id:` line counts, and nothing else of YAML is parsed.
+fn top_level_id(text: &str) -> Option<String> {
+    let line = text.lines().find_map(|l| l.strip_prefix("id:"))?;
+    let raw = line.split(" #").next()?.trim();
+    let (value, quoted) = match ["'", "\""]
+        .iter()
+        .find_map(|q| raw.strip_prefix(q)?.strip_suffix(q))
+    {
+        Some(inner) => (inner, true),
+        None => (raw, false),
+    };
+    // A bare value YAML reads as a finite number (all digits, say) is not an id string.
+    (value.len() == 16
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && (quoted || !value.parse::<f64>().is_ok_and(f64::is_finite)))
+    .then(|| value.to_string())
+}
+
+/// The drive or share `path` starts with, in one spelling (`C:` for `C:\x` and `\\?\C:\x`, the
+/// share lowercased); `None` for a path without one.
+fn drive_of(path: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+    match path.components().next()? {
+        Component::Prefix(p) => Some(match p.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                format!("{}:", d.to_ascii_uppercase() as char)
+            }
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(
+                r"\\{}\{}",
+                server.to_string_lossy().to_lowercase(),
+                share.to_string_lossy().to_lowercase()
+            ),
+            _ => return None,
+        }),
+        _ => None,
     }
 }
 
@@ -323,6 +399,24 @@ mod tests {
             id,
             Env::workspace_hash(&std::fs::canonicalize(&ws).unwrap())
         );
+        // An `id` in `lilith.yaml` is the id, quoted or not; a malformed one is the hash.
+        let yaml = ws.join("lilith.yaml");
+        let original = std::fs::read_to_string(&yaml).unwrap();
+        std::fs::write(&yaml, format!("{original}id: 0f3a9c2e5b7d4186 # mine\n")).unwrap();
+        assert_eq!(t.workspace_id(&ws), "0f3a9c2e5b7d4186");
+        std::fs::write(&yaml, format!("{original}id: '0123456789012345'\n")).unwrap();
+        assert_eq!(t.workspace_id(&ws), "0123456789012345");
+        for bad in ["0123456789012345", "0F3A9C2E5B7D4186", "0f3a9c2e5b7d418"] {
+            std::fs::write(&yaml, format!("{original}id: {bad}\n")).unwrap();
+            assert_eq!(t.workspace_id(&ws), id, "{bad}");
+        }
+        std::fs::write(&yaml, format!("{original}  id: 0f3a9c2e5b7d4186\n")).unwrap();
+        assert_eq!(
+            t.workspace_id(&ws),
+            id,
+            "an indented id is not the workspace's"
+        );
+        std::fs::write(&yaml, original).unwrap();
         // Another spelling of the same folder has the same id.
         let other = PathBuf::from(ws.to_string_lossy().to_uppercase()).join(".");
         assert_eq!(t.workspace_id(&other), id);
@@ -330,6 +424,17 @@ mod tests {
         let local = t.workspace_local_dir(&ws);
         assert!(local.starts_with(t.root()), "{}", local.display());
         assert!(local.ends_with(&id), "{}", local.display());
+        assert_eq!(
+            local,
+            t.env.workspace_local_dir(&ws).unwrap(),
+            "the platform agrees"
+        );
+        assert_eq!(
+            drive_of(Path::new(r"\\?\c:\x")),
+            drive_of(Path::new(r"C:\y"))
+        );
+        assert_ne!(drive_of(Path::new(r"D:\x")), drive_of(Path::new(r"C:\x")));
+        assert_eq!(drive_of(Path::new(r"x\y")), None);
         assert_ne!(t.workspace_id(&t.make_workspace("other")), id);
     }
 

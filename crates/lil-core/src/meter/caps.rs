@@ -558,7 +558,7 @@ impl Caps {
     /// can't be read fails closed.
     fn file_settings(&self) -> CapsSettings {
         let path = self.env.suite_toml_to_read();
-        match std::fs::read_to_string(&path) {
+        match self.env.read_suite_toml() {
             Ok(text) => CapsSettings::from_suite_toml(&text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => CapsSettings::default(),
             Err(e) => {
@@ -1469,7 +1469,7 @@ impl Caps {
             let _one_at_a_time = self.setting.lock().await;
             // A `suite.toml` whose `caps` the editor can't change is your config to fix by
             // hand: a clear error, not the store's.
-            let text = std::fs::read_to_string(self.env.suite_toml_to_read()).unwrap_or_default();
+            let text = self.env.read_suite_toml().unwrap_or_default();
             if let Some(why) = super::caps_settings::shape_problem(&text) {
                 return Err(ErrorBody::new(
                     &codes::CAPS_INVALID,

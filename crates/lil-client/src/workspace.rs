@@ -1,7 +1,8 @@
 //! Which workspace a `lil` call names (ARCH-030, the `cli` chain): the explicit `--workspace`
 //! path, else the workspace containing the current folder, else the default workspace of
-//! `suite.toml`, else none. A workspace is named by its id: the 16-hex hash of its canonical
-//! path (`Env::workspace_hash`), the same id the core computes.
+//! `suite.toml`, else none. A workspace is named by its id (`Env::workspace_id`, QA-038): the
+//! `id` of its `lilith.yaml` when valid, else the 16-hex hash of its canonical path, the same
+//! id the core computes.
 
 use std::fmt;
 use std::io;
@@ -121,7 +122,7 @@ pub fn resolve_default_workspace(env: &Env) -> Result<ResolvedWorkspace, ClientE
         origin: None,
     };
     let file = env.suite_toml_to_read();
-    let text = match std::fs::read_to_string(&file) {
+    let text = match env.read_suite_toml() {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(none()),
         Err(e) => {
@@ -148,7 +149,7 @@ pub fn resolve_default_workspace(env: &Env) -> Result<ResolvedWorkspace, ClientE
             let path = Path::new(default);
             std::fs::canonicalize(path)
                 .map(|canonical| ResolvedWorkspace {
-                    id: Env::workspace_hash(&canonical),
+                    id: Env::workspace_id(&canonical),
                     origin: Some(WorkspaceOrigin {
                         path: path.to_path_buf(),
                         source: WorkspaceSource::Default,
@@ -172,7 +173,7 @@ pub fn resolve_default_workspace(env: &Env) -> Result<ResolvedWorkspace, ClientE
 /// The default workspace `env`'s `suite.toml` names, as written there; `None` when there is
 /// no file, it doesn't parse, or it names none. For messages only.
 pub fn registered_default(env: &Env) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(env.suite_toml_to_read()).ok()?;
+    let text = env.read_suite_toml().ok()?;
     let suite = SuiteToml::parse(&text).ok()?;
     suite
         .default_workspace
@@ -204,7 +205,7 @@ fn id_of(path: &Path) -> Result<String, ClientError> {
             ),
         )
     })?;
-    Ok(Env::workspace_hash(&canonical))
+    Ok(Env::workspace_id(&canonical))
 }
 
 fn plain(kind: io::ErrorKind, message: String) -> ClientError {
@@ -226,6 +227,28 @@ mod tests {
     fn mkdir(path: PathBuf) -> PathBuf {
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    /// A moved workspace keeps the id its `lilith.yaml` names (QA-038), which is not its new
+    /// path's hash: the client says that id, as the core resolves it (the kit's own reader of
+    /// the file is the oracle both are checked against).
+    #[test] // spec: QA-038, ARCH-030
+    fn a_moved_workspace_is_named_by_the_id_in_its_lilith_yaml() {
+        let env = TestEnv::new();
+        let ws = env.make_workspace("moved here");
+        let yaml = ws.join(WORKSPACE_FILE);
+        let text = std::fs::read_to_string(&yaml).unwrap();
+        std::fs::write(&yaml, format!("{text}id: 0f3a9c2e5b7d4186\n")).unwrap();
+        env.register_workspace(&ws, true);
+        let want = "0f3a9c2e5b7d4186";
+        assert_ne!(id(&ws), want);
+        assert_eq!(env.workspace_id(&ws), want);
+        assert_eq!(
+            resolve_workspace_id(&env.env, Some(&ws), env.root()).unwrap(),
+            want
+        );
+        assert_eq!(resolve_workspace_id(&env.env, None, &ws).unwrap(), want);
+        assert_eq!(resolve_default_workspace(&env.env).unwrap().id, want);
     }
 
     #[test] // spec: ARCH-030

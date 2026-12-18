@@ -235,6 +235,9 @@ struct FakeProbe {
     hook: OnceLock<Hook>,
     /// `volume_info` waits while the gate is closed.
     gated: AtomicBool,
+    /// How many `volume_info` calls pass a closed gate first: the open's own volume check
+    /// (`WorkspaceHub::open` step 5a), which comes before the first reconcile starts.
+    passes: AtomicU64,
     open: Mutex<bool>,
     opened: Condvar,
     waiting: Mutex<u32>,
@@ -282,9 +285,12 @@ impl FakeProbe {
         std::mem::take(&mut *self.order.lock().unwrap())
     }
 
+    /// A probe whose gate holds the first reconcile's `volume_info`, after letting the
+    /// open's own volume check through.
     fn gated() -> Arc<FakeProbe> {
         let probe = FakeProbe::new();
         probe.gated.store(true, Ordering::SeqCst);
+        probe.passes.store(1, Ordering::SeqCst);
         probe
     }
 
@@ -353,7 +359,11 @@ impl Probe for FakeProbe {
     }
 
     fn volume_info(&self, path: &Path) -> std::io::Result<VolumeInfo> {
-        if self.gated.load(Ordering::SeqCst) {
+        let passes = self
+            .passes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if self.gated.load(Ordering::SeqCst) && !passes {
             *self.waiting.lock().unwrap() += 1;
             self.waited.notify_all();
             let open = self.open.lock().unwrap();
@@ -516,7 +526,7 @@ async fn fresh_index_is_wal_and_versioned() {
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
     assert_eq!(version, lil_core::index::INDEX_SCHEMA_VERSION);
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     drop(db);
     drop(index);
 
@@ -579,7 +589,7 @@ async fn version_mismatch_or_failed_quick_check_rebuilds() {
         .unwrap()
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
 
     // A damaged page: quick_check fails (or SQLite refuses the file).
     {
@@ -2250,6 +2260,392 @@ async fn manifest_inputs_become_edges_and_dependents() {
     assert_eq!(index.dependents("other", "c").await.unwrap(), [a]);
 }
 
+// ---------------------------------------------------------------------------------------------
+// The derived `stale` flag (CORE-048, I6).
+// ---------------------------------------------------------------------------------------------
+
+const TARGET: &str = "projects/p/assets/target/target.manifest.json";
+const DEP: &str = "projects/p/assets/dep/dep.manifest.json";
+
+/// An approved manifest of `project/asset` at `approved`, with these inputs and pins (refs).
+fn approved_json(
+    project: &str,
+    asset: &str,
+    approved: &str,
+    inputs: &[&str],
+    pins: &[&str],
+) -> Vec<u8> {
+    let inputs: Vec<Value> = inputs
+        .iter()
+        .map(|r| json!({"ref": r, "role": "reference"}))
+        .collect();
+    let pins: Vec<Value> = pins
+        .iter()
+        .map(|r| json!({"ref": r, "reason": "kept"}))
+        .collect();
+    manifest_json(
+        project,
+        asset,
+        json!({
+            // One UUID per asset, so no two are duplicates (CORE-154).
+            "creation_uuid": format!("00000000-0000-4000-8000-{}", &sha256_bytes(asset.as_bytes())[..12]),
+            "status": "approved",
+            "approved_version": approved,
+            "inputs": inputs,
+            "pinned_inputs": pins,
+        }),
+    )
+}
+
+/// `p/<asset>`, approved at 1.0.0, with these inputs and pins.
+fn put_dependent(fx: &Fx, asset: &str, inputs: &[&str], pins: &[&str]) {
+    fx.write(
+        &format!("projects/p/assets/{asset}/{asset}.manifest.json"),
+        &approved_json("p", asset, "1.0.0", inputs, pins),
+    );
+}
+
+/// The derived `stale` of `p/<asset>`.
+async fn stale_of(index: &Index, asset: &str) -> bool {
+    index
+        .asset("p", asset)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("no p/{asset}"))
+        .stale
+}
+
+/// `p/target` approved at 2.0.0 (and `p/t10` at 10.0.0), and dependents: `behind` names
+/// `target@1.0.0`; `pinned` too, and pins it; `current` names `target@2.0.0`; `semver` names
+/// `t10@9.0.0` (older by semver, newer as text); `unindexed` names only assets the index
+/// doesn't hold, and a style.
+fn put_stale_assets(fx: &Fx) {
+    fx.write(TARGET, &approved_json("p", "target", "2.0.0", &[], &[]));
+    fx.write(
+        "projects/p/assets/t10/t10.manifest.json",
+        &approved_json("p", "t10", "10.0.0", &[], &[]),
+    );
+    put_dependent(fx, "behind", &["target@1.0.0"], &[]);
+    put_dependent(fx, "pinned", &["target@1.0.0"], &["target@1.0.0"]);
+    put_dependent(fx, "current", &["target@2.0.0"], &[]);
+    put_dependent(fx, "semver", &["t10@9.0.0"], &[]);
+    put_dependent(
+        fx,
+        "unindexed",
+        &[
+            "gone@1.0.0",
+            "proj:other/x@1.0.0",
+            "lib:item@1.0.0",
+            "style@1",
+        ],
+        &[],
+    );
+}
+
+/// The derived flag: an input behind its target's approved version (by semver), unless pinned;
+/// a target the index doesn't hold makes nothing stale; the stored status is left alone.
+#[tokio::test] // spec: CORE-048
+async fn derived_stale_follows_inputs_pins_and_indexed_targets() {
+    let fx = fx();
+    put_stale_assets(&fx);
+    let index = fx.open(Arc::new(SystemProbe));
+    index.rebuild().await.unwrap();
+    let behind = index.asset("p", "behind").await.unwrap().unwrap();
+    assert!(
+        behind.stale,
+        "an input behind the target's approved version"
+    );
+    assert_eq!(
+        behind.status.as_deref(),
+        Some("approved"),
+        "the stored status is the manifest's"
+    );
+    assert!(!stale_of(&index, "pinned").await, "a pinned target");
+    assert!(
+        !stale_of(&index, "current").await,
+        "the input names the approved version"
+    );
+    assert!(stale_of(&index, "semver").await, "9.0.0 < 10.0.0 by semver");
+    assert!(
+        !stale_of(&index, "unindexed").await,
+        "targets the index doesn't hold"
+    );
+    assert!(!stale_of(&index, "target").await);
+}
+
+/// A newer approved version of the target flips its dependent at the next reconcile or store
+/// change, with no write to the dependent's manifest; an input written up to it clears it.
+#[tokio::test] // spec: CORE-048
+async fn a_newer_approved_target_makes_its_dependent_stale_without_writing_it() {
+    let fx = fx();
+    fx.write(TARGET, &approved_json("p", "target", "1.0.0", &[], &[]));
+    put_dependent(&fx, "dep", &["target@1.0.0"], &[]);
+    let state = Arc::new(
+        StateDb::open(
+            &fx.root.parent().unwrap().join("local-st").join("state.db"),
+            StateScope::Workspace,
+            no_fatal(),
+        )
+        .unwrap(),
+    );
+    let store = Store::new(
+        fx.root.clone(),
+        state,
+        FailPoints::none(),
+        fx.clock.clone(),
+        Arc::new(SeqIds::new()),
+        Arc::new(SystemProbe),
+    );
+    let index = fx.open(Arc::new(SystemProbe));
+    index.rebuild().await.unwrap();
+    store.set_sink(index.clone());
+    assert!(!stale_of(&index, "dep").await);
+    let dep_bytes = std::fs::read(fx.file(DEP)).unwrap();
+
+    // An edit outside the suite approves 2.0.0; a reconcile of the target's manifest alone flips
+    // the dependent.
+    fx.write(
+        TARGET,
+        &manifest_json(
+            "p",
+            "target",
+            json!({"status": "approved", "approved_version": "2.0.0", "description": "again"}),
+        ),
+    );
+    index
+        .reconcile(Scope::Paths(vec![p(TARGET)]))
+        .await
+        .unwrap();
+    assert!(stale_of(&index, "dep").await);
+    let dep = index.asset("p", "dep").await.unwrap().unwrap();
+    assert_eq!(dep.status.as_deref(), Some("approved"));
+    assert_eq!(
+        std::fs::read(fx.file(DEP)).unwrap(),
+        dep_bytes,
+        "the dependent's manifest isn't written"
+    );
+
+    // The store writes the dependent's input up to 2.0.0: not stale.
+    store
+        .write(
+            &p(DEP),
+            approved_json("p", "dep", "1.0.0", &["target@2.0.0"], &[]),
+            Expect::Hash(sha256_bytes(&dep_bytes)),
+            Writer::Other,
+        )
+        .await
+        .unwrap();
+    assert!(!stale_of(&index, "dep").await);
+
+    // The store approves the target at 3.0.0: stale again, the dependent untouched.
+    let dep_bytes = std::fs::read(fx.file(DEP)).unwrap();
+    let target_bytes = std::fs::read(fx.file(TARGET)).unwrap();
+    store
+        .write(
+            &p(TARGET),
+            approved_json("p", "target", "3.0.0", &[], &[]),
+            Expect::Hash(sha256_bytes(&target_bytes)),
+            Writer::Other,
+        )
+        .await
+        .unwrap();
+    assert!(stale_of(&index, "dep").await);
+    assert_eq!(std::fs::read(fx.file(DEP)).unwrap(), dep_bytes);
+}
+
+/// `stale` filters `true` and `false`, by AND with the other filters; absent, the query hash is
+/// as before, and given, it is another query's.
+#[tokio::test] // spec: CORE-048, APP-025
+async fn assets_query_filters_by_derived_stale() {
+    let fx = fx();
+    put_stale_assets(&fx);
+    let index = fx.open(Arc::new(SystemProbe));
+    index.rebuild().await.unwrap();
+    let with = |stale: Option<bool>| AssetQuery { stale, ..query() };
+    assert_eq!(
+        ids_of(&index, with(Some(true))).await,
+        ["p/behind", "p/semver"]
+    );
+    assert_eq!(
+        ids_of(&index, with(Some(false))).await,
+        ["p/current", "p/pinned", "p/t10", "p/target", "p/unindexed"]
+    );
+    assert_eq!(ids_of(&index, with(None)).await.len(), 7);
+    let and = AssetQuery {
+        text: Some("behind".into()),
+        ..with(Some(true))
+    };
+    assert_eq!(ids_of(&index, and).await, ["p/behind"]);
+    let none = AssetQuery {
+        text: Some("behind".into()),
+        ..with(Some(false))
+    };
+    assert!(ids_of(&index, none).await.is_empty());
+
+    assert_eq!(query_hash(&with(None)), "c78b31294f700b74", "as before");
+    let (yes, no) = (
+        query_hash(&with(Some(true))),
+        query_hash(&with(Some(false))),
+    );
+    assert_ne!(yes, "c78b31294f700b74");
+    assert_ne!(no, "c78b31294f700b74");
+    assert_ne!(yes, no);
+    let k = lil_core::index::Keyset {
+        sort_value: json!("behind"),
+        project: "p".into(),
+        asset_id: "behind".into(),
+    };
+    let plain = encode_cursor(&with(None), &k);
+    assert!(decode_cursor(&with(Some(true)), &plain).is_err());
+    let stale = encode_cursor(&with(Some(true)), &k);
+    assert_eq!(decode_cursor(&with(Some(true)), &stale), Ok(k));
+    assert!(decode_cursor(&with(Some(false)), &stale).is_err());
+}
+
+/// Through the tools: `AssetSummary.stale` on `assets.query` and `asset.get`, the `stale`
+/// argument, and a cursor of a query without it refused with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-048, APP-025
+async fn the_tools_report_and_filter_derived_stale() {
+    let env = TestEnv::new();
+    let ws = env.make_workspace("stale");
+    for (asset, bytes) in [
+        (
+            "target",
+            approved_json("sketchbook", "target", "2.0.0", &[], &[]),
+        ),
+        (
+            "behind",
+            approved_json("sketchbook", "behind", "1.0.0", &["target@1.0.0"], &[]),
+        ),
+        (
+            "current",
+            approved_json("sketchbook", "current", "1.0.0", &["target@2.0.0"], &[]),
+        ),
+    ] {
+        write_file(
+            &native(
+                &ws,
+                &format!("projects/sketchbook/assets/{asset}/{asset}.manifest.json"),
+            ),
+            &bytes,
+        );
+    }
+    let ws = workspace_ref(&ws);
+    let hub = hub(&env, Arc::new(SystemProbe));
+    let open = hub.open(&ws).await.unwrap();
+    let c = ctx(&open, &hub);
+    let page = call_ok(&c, "assets.query", json!({"stale": true})).await;
+    assert_eq!(ids(&page), ["sketchbook/behind"]);
+    assert_eq!(page["assets"][0]["stale"], true, "{page}");
+    assert_eq!(page["assets"][0]["status"], "approved", "{page}");
+    let page = call_ok(&c, "assets.query", json!({"stale": false})).await;
+    assert_eq!(ids(&page), ["sketchbook/current", "sketchbook/target"]);
+    assert!(
+        page["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["stale"] == false),
+        "{page}"
+    );
+    let behind = call_ok(
+        &c,
+        "asset.get",
+        json!({"project": "sketchbook", "asset_id": "behind"}),
+    )
+    .await;
+    assert_eq!(behind["stale"], true, "{behind}");
+
+    let plain = call_ok(&c, "assets.query", json!({"limit": 1})).await;
+    let cursor = plain["next_cursor"].as_str().expect("a cursor").to_string();
+    let next = call_ok(&c, "assets.query", json!({"limit": 1, "cursor": cursor})).await;
+    assert_eq!(ids(&next), ["sketchbook/current"]);
+    let refused = call(
+        &c,
+        "assets.query",
+        json!({"stale": false, "limit": 1, "cursor": cursor}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "params.invalid", "{refused:?}");
+    drop(open);
+    hub.close_all().await;
+}
+
+/// `registry/redirects.yaml` with one entry, `p/<from>` to `p/<to>`.
+fn one_redirect(from: &str, to: &str) -> Vec<u8> {
+    format!(
+        "redirects:\n  - from: p/{from}\n    to: p/{to}\n    moved_utc: 2026-11-01T10:00:00Z\n    by: cli\n"
+    )
+    .into_bytes()
+}
+
+/// The background verification reads the redirects file a store change left unverified: when it
+/// takes the file's new content, the redirects the index follows are that content's, at once
+/// and after the next reconcile (which finds the file unchanged).
+#[tokio::test] // spec: CORE-048, ARCH-125, CORE-047
+async fn verify_takes_the_redirects_it_reads() {
+    const REDIRECTS: &str = "registry/redirects.yaml";
+    let fx = fx();
+    fx.write(TARGET, &approved_json("p", "target", "2.0.0", &[], &[]));
+    fx.write(
+        "projects/p/assets/older/older.manifest.json",
+        &approved_json("p", "older", "1.0.0", &[], &[]),
+    );
+    put_dependent(&fx, "dep", &["gone@1.0.0"], &[]);
+    let probe = Arc::new(SystemProbe);
+    let index = fx.open(probe.clone());
+    index.rebuild().await.unwrap();
+    assert!(!stale_of(&index, "dep").await);
+
+    // The store writes the file and reports it without a hash: its row stays unverified.
+    fx.write(REDIRECTS, &one_redirect("gone", "older"));
+    index
+        .applied(&[StoreEvent {
+            path: p(REDIRECTS),
+            kind: ChangeKind::Written,
+            sha256: None,
+            identity: Some(probe.identity(&fx.file(REDIRECTS)).unwrap()),
+        }])
+        .await;
+    assert!(!stale_of(&index, "dep").await, "older is at 1.0.0");
+
+    // The file changes with no event; the verification reads it.
+    fx.write(REDIRECTS, &one_redirect("gone", "target"));
+    assert!(index.verify_pending(100).await.unwrap().is_empty());
+    assert!(stale_of(&index, "dep").await, "after the verification");
+    index.reconcile(Scope::All).await.unwrap();
+    assert!(stale_of(&index, "dep").await, "after the next reconcile");
+}
+
+/// An `index.db` of schema 5 (before the derived `stale` flag) is rebuilt from the manifests,
+/// not migrated, and then answers `stale`.
+#[tokio::test] // spec: ARCH-089, CORE-048
+async fn a_schema_5_index_db_is_rebuilt_with_the_stale_flag() {
+    let fx = fx();
+    put_stale_assets(&fx);
+    let index = fx.open(Arc::new(SystemProbe));
+    index.rebuild().await.unwrap();
+    drop(index);
+    {
+        let db = Connection::open(&fx.db).unwrap();
+        db.execute_batch("ALTER TABLE assets DROP COLUMN stale;")
+            .unwrap();
+        db.pragma_update(None, "user_version", 5).unwrap();
+    }
+    let index = fx.open(Arc::new(SystemProbe));
+    assert!(index.needs_rebuild(), "a schema-5 index.db is rebuilt");
+    assert_eq!(index.asset("p", "behind").await.unwrap(), None, "afresh");
+    index.rebuild().await.unwrap();
+    assert!(stale_of(&index, "behind").await);
+    drop(index);
+    let version: i64 = Connection::open(&fx.db)
+        .unwrap()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 6);
+}
+
 #[tokio::test] // spec: ARCH-079
 async fn invalid_manifest_marks_needs_repair() {
     let fx = fx();
@@ -3190,7 +3586,7 @@ async fn schema_1_index_is_rebuilt_as_2() {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     for table in ["asset_tags", "take_marks"] {
         db.prepare(&format!("SELECT * FROM {table} LIMIT 0"))
             .unwrap_or_else(|e| panic!("{table}: {e}"));
@@ -4389,7 +4785,7 @@ async fn schema_3_and_4_indexes_are_rebuilt() {
             .unwrap()
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(found, 5, "{old}");
+        assert_eq!(found, 6, "{old}");
     }
 }
 

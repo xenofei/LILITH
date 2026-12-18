@@ -859,6 +859,9 @@ async fn crash_between_redirect_and_manifest_is_finished_by_the_retry() {
     let fx = Fx::with_fp(crane_renamed, fp);
     let old_file = asset_dir(&fx.ws, ORIGAMI).join(format!("{CRANE}.manifest.json"));
     let bytes = std::fs::read(&old_file).unwrap();
+    // The workspace's open writes its id into lilith.yaml (QA-038, a replace of its own), so
+    // it is opened before the fail point is armed.
+    fx.ids().await;
     armed.store(true, Ordering::SeqCst);
     let e = error(fx.accept(ORIGAMI).await);
     assert_eq!(e.code, "store.io", "{e:?}");

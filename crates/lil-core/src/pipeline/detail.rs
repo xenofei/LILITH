@@ -1,11 +1,14 @@
 //! `asset.get`'s detail and `assets.query`'s summary (Global Constraints, Product tools;
 //! CORE-027, CORE-033, CORE-047, ARCH-079).
 //!
-//! - `AssetSummary` is `{ref, project, asset_id, type, status, version, approved_version,
+//! - `AssetSummary` is `{ref, project, asset_id, type, status, stale, version, approved_version,
 //!   updated, needs_repair, tags, rating, label, runs_waiting, open_notes, external, working_doc,
 //!   display, last_change, repair}`; `updated` is the RFC 3339 UTC last write of the manifest as
-//!   last indexed. `ref` names the approved version (`lil://<ws>/<project>/<asset_id>@<version>`),
-//!   or the asset without a version when none is approved. The marks and tile fields come from
+//!   last indexed. `stale` is the index's derived flag (CORE-048, I6), beside the stored
+//!   `status`: an input names an older version of an indexed asset than its `approved_version`,
+//!   and the asset doesn't pin it. `ref` names the approved version
+//!   (`lil://<ws>/<project>/<asset_id>@<version>`), or the asset without a version when none is
+//!   approved. The marks and tile fields come from
 //!   the index (Appendix H "`assets.query`"; APP-147, P4b-R30): `runs_waiting` counts the open
 //!   runs, `open_notes` the counted open region notes (CORE-180, P4c-R6), `display` is
 //!   `{path, sha256, media_kind}` with a workspace-relative `path`,
@@ -58,6 +61,10 @@ pub struct AssetSummary {
     #[serde(rename = "type")]
     pub asset_type: Option<String>,
     pub status: Option<String>,
+    /// Derived by the index from the asset's inputs, beside the stored `status` (CORE-048): an
+    /// input names an older version of an indexed asset than its `approved_version`, and the
+    /// asset doesn't pin it.
+    pub stale: bool,
     pub version: Option<String>,
     pub approved_version: Option<String>,
     /// RFC 3339 UTC.
@@ -229,6 +236,7 @@ pub fn asset_summary(ws_id: &str, row: &AssetRow) -> AssetSummary {
         asset_id: row.asset_id.clone(),
         asset_type: row.asset_type.clone(),
         status: row.status.clone(),
+        stale: row.stale,
         version: row.version.clone(),
         approved_version: row.approved_version.clone(),
         updated: lil_schema::time::rfc3339(row.updated),

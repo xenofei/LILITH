@@ -66,6 +66,7 @@ Outside the workspace, the user-level file `%APPDATA%\LILITH\suite.toml` holds t
 ```yaml
 name: My LILITH
 created: 2026-10-12
+id: 0f3a9c2e5b7d4186                # the workspace id; written by the suite, keep it when you move the folder
 defaults:                         # inherited by every project unless it overrides them
   vcs: git+lfs
   models: {}                      # default model per task, e.g. {concept: qwen-image-2512, video: seedance-2.5}
@@ -74,6 +75,8 @@ routing: {litellm_proxy: null}    # e.g. http://127.0.0.1:4000 when configured
 comfyui: {url: "http://127.0.0.1:8188"}
 tools: {}                         # local install locations (not secrets)
 ```
+
+`id` is the workspace id: 16 lowercase hex characters, which the suite writes when it creates the workspace, or the first time it opens or registers an existing one without it (spec QA-038). It names the workspace in `lil://<id>/…` refs and keys its local data folder, so a moved workspace keeps both. A missing or malformed `id` stands for the hash of the folder's path. A copy of a registered workspace, registered beside it, is given its own `id`.
 
 `defaults.models` keys are task names from the routing matrix (Appendix A7) or module IDs; values are `registry/models.yaml` IDs. An empty map means "use the routing matrix".
 
@@ -308,6 +311,8 @@ In `project.yaml` `links`, list sources without versions: `lib:<item_id>` or `pr
 **Staleness rule.** An asset is stale when:
 - an input's `approved_version` is now higher than the version in its ref, and that input isn't listed in `pinned_inputs`; or
 - the project's `style_version` is higher than the N in the asset's `style@N` input.
+
+The index derives the first case from the manifests' `inputs` and `pinned_inputs`, for inputs that name an asset it holds, by its own name or by an old name through `registry/redirects.yaml` (a pin counts by any of the asset's names), and reports it as `stale` on each asset in `assets.query` and `asset.get`, beside the stored `stale` status.
 
 To find dependents, scan manifests for refs to the changed asset: in its own project for a plain ref; in every project for `lib:` refs to a library item and for `proj:<slug>/` refs to an asset in another project. Archived projects are skipped until restored. Process updates in topological order of the graph; a cycle is an error to report, not to resolve silently.
 

@@ -9,6 +9,11 @@ const known = {planned: "Planned", in_progress: "In progress", candidate: "Take 
                approved: "Approved", exported: "Exported", released: "Released", stale: "Stale",
                blocked: "Blocked", deprecated: "Deprecated"}
 
+// The label of an asset the index derives out of date (`AssetSummary.stale`, CORE-048, APP-147),
+// and why, its tooltip and accessible description.
+var outOfDate = "Out of date"
+var outOfDateWhy = "Made from an older version of something that has changed since"
+
 // Why an asset AssetDetail reads as gone can't be shown, by its `goneReason`, in the same words in
 // the Inspector and Review (branch audit L-2): "trashed", "moved", or anything else (unknown).
 function gone(reason) {

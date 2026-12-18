@@ -1,10 +1,11 @@
 //! Which workspace a session works in (ARCH-030 on the core side, ARCH-090, CORE-007):
 //! infrastructure, not a CORE-014 module.
 //!
-//! A hello names a workspace by its id, the 16-hex hash of its canonical path
-//! (`Env::workspace_hash`), or says `"none"`. The core serves only the default workspace of
-//! `suite.toml` (owner decision 2): another registered workspace is `workspace.unsupported`,
-//! with the way to make it the default; anything else is `workspace.unknown`.
+//! A hello names a workspace by its id (`Env::workspace_id`, QA-038): the `id` of its
+//! `lilith.yaml` when valid, else the 16-hex hash of its canonical path; or it says `"none"`.
+//! The core serves only the default workspace of `suite.toml` (owner decision 2): another
+//! registered workspace is `workspace.unsupported`, with the way to make it the default;
+//! anything else is `workspace.unknown`, and so is an id two registered folders claim.
 //!
 //! Before a workspace is used, the harness guard sees its path (`check_workspace`), so a core
 //! on a test channel never opens a workspace registered in a real `suite.toml` (QA-040).
@@ -23,21 +24,23 @@
 //! closes once no call holds it, and until then an open in the same core takes it back as it
 //! is, so this core's own running idempotency rows are never released by a reopen.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use lil_platform::fs::{LockedFile, Probe};
+use lil_platform::fs::{LockedFile, PLACEHOLDER_ATTRIBUTES, Probe};
 use lil_platform::names::{LEGACY_WORKSPACE_DIR, WORKSPACE_DIR};
-use lil_platform::paths::strip_verbatim;
+use lil_platform::paths::{folder_key, strip_verbatim};
 use lil_platform::{Clock, Env, IdSource, check_workspace};
 use lil_protocol::codes::{
     CORE_DRAINING, STATE_UNAVAILABLE, STORE_IO, WORKSPACE_UNKNOWN, WORKSPACE_UNSUPPORTED,
 };
 use lil_protocol::{AgentHint, ErrorBody, Fix, NO_WORKSPACE, UiAction};
 use lil_schema::SuiteToml;
+use lil_schema::workspace_yaml::{WorkspaceIdKey, workspace_id_key};
+use lil_schema::yaml_edit::YamlEdit;
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, watch};
 
@@ -46,11 +49,51 @@ use crate::index::{Index, IndexError};
 pub use crate::state::WorkspaceRef;
 use crate::state::{StateDb, StateError, StateRegistry};
 pub use crate::store::Access;
-use crate::store::{FailPoints, Store, WsPath, fsops};
+use crate::store::{FailPoints, Store, Writer, WsPath, fsops, record_workspace_id};
 use crate::watch::{WatchConfig, Watcher};
 
 /// The UI action and the tool that make another workspace the default (`lil workspace use`).
 pub const SET_DEFAULT_ACTION: &str = "workspace.set_default";
+
+/// `FILE_ATTRIBUTE_PINNED` and `FILE_ATTRIBUTE_UNPINNED` (winnt.h): cloud-files states a
+/// synced folder carries besides the placeholder attributes.
+const CLOUD_PIN_ATTRIBUTES: u32 = 0x0008_0000 | 0x0010_0000;
+
+/// The warning for a folder on a network or cloud-synced volume.
+pub const NETWORK_WARNING: &str = "This folder is on a network or cloud-synced volume. A sync \
+    client can change files there behind LILITH's back, and file IDs there aren't \
+    trusted, so changes are found by size and time. A local disk is safer for a workspace.";
+
+/// The warning for a volume without stable file IDs.
+pub const NO_FILE_IDS_WARNING: &str = "This volume can't track files by ID, so changes are \
+    found by size and time, and a file changed in the last 2 seconds is hashed again.";
+
+/// The volume check's warnings for the workspace folder `path` (Review Focus 4), which
+/// `workspace.create`, `workspace.set_default` and every open run.
+pub(crate) fn volume_warnings(probe: &dyn Probe, path: &Path) -> Vec<String> {
+    let cloud_attributes = probe
+        .identity(path)
+        .is_ok_and(|i| i.attributes & (PLACEHOLDER_ATTRIBUTES | CLOUD_PIN_ATTRIBUTES) != 0);
+    let (synced, no_ids) = match probe.volume_info(path) {
+        Ok(info) => (
+            info.remote || info.cloud_sync_root || cloud_attributes,
+            !(info.fs_name.eq_ignore_ascii_case("NTFS")
+                || info.fs_name.eq_ignore_ascii_case("ReFS")),
+        ),
+        Err(e) => {
+            tracing::info!(folder = %path.display(), error = %e, "the volume facts can't be read; it is served without stable IDs");
+            (cloud_attributes, true)
+        }
+    };
+    let mut warnings = Vec::new();
+    if synced {
+        warnings.push(NETWORK_WARNING.to_string());
+    }
+    if no_ids {
+        warnings.push(NO_FILE_IDS_WARNING.to_string());
+    }
+    warnings
+}
 
 /// Resolves the `workspace` of a hello: `"none"` is `None`; the id of the default workspace
 /// is that workspace.
@@ -58,7 +101,9 @@ pub const SET_DEFAULT_ACTION: &str = "workspace.set_default";
 /// # Errors
 /// - `workspace.unsupported`: the id of another registered workspace; the message names the
 ///   default workspace and how to switch;
-/// - `workspace.unknown`: any other id, including a registered workspace whose folder is gone.
+/// - `workspace.unknown`: any other id, including a registered workspace whose folder is gone,
+///   and an id two registered folders claim (ruling R5): the message names both, and the core
+///   never guesses.
 ///
 /// # Panics
 /// When the harness guard is armed and the workspace is registered in a real `suite.toml`
@@ -79,7 +124,7 @@ pub fn resolve_workspace(
         )
     };
     let file = env.suite_toml_to_read();
-    let suite = match std::fs::read_to_string(&file) {
+    let suite = match env.read_suite_toml() {
         Ok(text) => match SuiteToml::parse(&text) {
             Ok(suite) => suite,
             Err(e) => {
@@ -100,31 +145,46 @@ pub fn resolve_workspace(
         }
     };
 
+    // Every registered folder with the id, once per folder, the default first.
     let default = suite.default_workspace.as_deref().filter(|p| !p.is_empty());
-    if let Some(default) = default
-        && let Some((id, canonical)) = id_of(Path::new(default))
-        && id == requested
-    {
-        // The guard sees the path as registered and as resolved (it compares text).
-        check_workspace(Path::new(default));
-        check_workspace(&canonical);
-        return Ok(Some(WorkspaceRef {
-            id,
-            path: canonical,
-        }));
-    }
-
-    let other = suite
-        .workspaces
-        .iter()
-        .map(|w| w.path.as_str())
-        .filter(|p| !p.is_empty() && Some(*p) != default)
-        .find(|p| id_of(Path::new(p)).is_some_and(|(id, _)| id == requested));
-    match other {
-        Some(path) => Err(unsupported(default, path, trace_id)),
-        None => Err(unknown(
+    let mut seen = HashSet::new();
+    let claims: Vec<(&str, PathBuf)> = default
+        .into_iter()
+        .chain(
+            suite
+                .workspaces
+                .iter()
+                .map(|w| w.path.as_str())
+                .filter(|p| !p.is_empty()),
+        )
+        .filter_map(|p| {
+            let (id, canonical) = id_of(Path::new(p))?;
+            (id == requested && seen.insert(folder_key(&canonical))).then_some((p, canonical))
+        })
+        .collect();
+    match claims.as_slice() {
+        [] => Err(unknown(
             "it is not a registered workspace, or its folder no longer exists",
         )),
+        [(_, a), (_, b), ..] => {
+            tracing::warn!(id = requested, first = %a.display(), second = %b.display(), "two registered workspace folders claim one id");
+            Err(unknown(&format!(
+                "two registered folders claim it, \"{}\" and \"{}\"; remove the `id` line \
+                 from one of their lilith.yaml files, and that folder takes its own id",
+                a.display(),
+                b.display()
+            )))
+        }
+        [(path, canonical)] if Some(*path) == default => {
+            // The guard sees the path as registered and as resolved (it compares text).
+            check_workspace(Path::new(path));
+            check_workspace(canonical);
+            Ok(Some(WorkspaceRef {
+                id: requested.to_string(),
+                path: canonical.clone(),
+            }))
+        }
+        [(path, _)] => Err(unsupported(default, path, trace_id)),
     }
 }
 
@@ -166,7 +226,7 @@ fn id_of(path: &Path) -> Option<(String, PathBuf)> {
     if !canonical.is_dir() {
         return None;
     }
-    let id = Env::workspace_hash(&canonical);
+    let id = Env::workspace_id(&canonical);
     // Shown as `hello.workspace.path`: the prefix goes, the case stays (never `folder_key`).
     Some((id, strip_verbatim(&canonical)))
 }
@@ -496,10 +556,17 @@ impl WorkspaceHub {
     ///    lock, copies a legacy `state.db` forward (D3);
     /// 4. the store, and its `recover()` (read-write only); its `maintenance()` then starts in
     ///    the background and runs every [`MAINTENANCE_PERIOD`] while the workspace stays open;
+    ///    4a. the workspace id (QA-038, [`WorkspaceHub::record_id`]): read-write, a
+    ///    `lilith.yaml` without `id` gets the workspace's id through the store, as a targeted
+    ///    edit; a malformed `id` is logged and left as it is; and, either access, the id is
+    ///    recorded in the workspace's `suite.toml` entry when that lacks it or holds another;
     /// 5. the orphans, published once on the `workspace` topic as
     ///    `{kind: "orphans", paths}` when there are any. Read-write, the conflict copies come
     ///    from recovery's walk, so the open walks the tree once before the index's own walk
     ///    (plan-2b Minor 9); read-only, `orphans()` walks it;
+    ///    5a. the volume check (`workspace.create`'s, Review Focus 4), read-write and read-only
+    ///    alike: its warnings, when there are any, are logged and published once on the
+    ///    `workspace` topic as `{kind: "volume_warning", id, path, warnings}`;
     /// 6. the index (`index.db` read-write, in memory read-only), set as the store's change
     ///    sink; then (read-write only) the one-time naming of old trust records' sources
     ///    (`Store::name_trust_refs`, [`TRUST_REF_NAMES`]), which never fails the open;
@@ -615,6 +682,8 @@ impl WorkspaceHub {
                 }
             }
         }
+        // 4a.
+        self.record_id(ws, &store, access).await;
         // 5. The conflict copies come from recovery's walk (plan-2b Minor 9); only without one
         // (read-only, or a recovery that stopped) does the orphan scan walk the tree itself.
         let orphans = match conflicts {
@@ -629,6 +698,23 @@ impl WorkspaceHub {
             let paths: Vec<Value> = orphans.iter().map(|p| Value::from(p.as_str())).collect();
             self.events
                 .publish("workspace", json!({"kind": "orphans", "paths": paths}));
+        }
+        // 5a.
+        let (root, probe) = (ws.path.clone(), self.probe.clone());
+        let warnings = tokio::task::spawn_blocking(move || volume_warnings(probe.as_ref(), &root))
+            .await
+            .unwrap_or_default();
+        if !warnings.is_empty() {
+            tracing::warn!(workspace = %ws.path.display(), ?warnings, "the workspace's volume can't be fully trusted");
+            self.events.publish(
+                "workspace",
+                json!({
+                    "kind": "volume_warning",
+                    "id": ws.id,
+                    "path": ws.path.display().to_string(),
+                    "warnings": warnings,
+                }),
+            );
         }
         // 6.
         let index = self.open_index(ws, access).await;
@@ -671,7 +757,7 @@ impl WorkspaceHub {
             state,
             store,
             index,
-            local_dir: self.env.workspace_local_dir_for_canonical(&ws.path).ok(),
+            local_dir: self.env.workspace_local_dir_for(&ws.path, &ws.id).ok(),
             watch,
             orphans,
             lock: Mutex::new(taken),
@@ -773,6 +859,48 @@ impl WorkspaceHub {
         }
     }
 
+    /// Step 4a of [`WorkspaceHub::open`]: the workspace id (QA-038, rulings R1 and R3). A
+    /// failure is logged and never fails the open: the id stays what it was read as.
+    async fn record_id(&self, ws: &WorkspaceRef, store: &Store, access: Access) {
+        use lil_platform::names::WORKSPACE_FILE;
+        // Only `lilith.yaml`: a legacy workspace file is never written, nor read for an id.
+        let file = ws.path.join(WORKSPACE_FILE);
+        match std::fs::read_to_string(&file) {
+            Ok(text) => match workspace_id_key(&text) {
+                Ok(WorkspaceIdKey::Valid(_)) => {}
+                Ok(WorkspaceIdKey::Malformed(value)) => {
+                    tracing::warn!(file = %file.display(), %value, id = %ws.id, "the workspace's `id` isn't a workspace id (16 lowercase hex characters); its path's hash stands in, and the file is left as it is");
+                }
+                Ok(WorkspaceIdKey::Absent) if access == Access::ReadWrite => {
+                    let edit = YamlEdit::SetScalar {
+                        path: vec!["id".to_string()],
+                        value: ws.id.clone(),
+                    };
+                    let rel = WsPath::parse(WORKSPACE_FILE).expect("a valid relative path");
+                    match store.edit_yaml(&rel, &[edit], Writer::Other).await {
+                        Ok(_) => {
+                            tracing::info!(file = %file.display(), id = %ws.id, "the workspace id was written");
+                        }
+                        Err(e) => {
+                            tracing::warn!(file = %file.display(), error = %e, "the workspace id can't be written; it is written at the next open");
+                        }
+                    }
+                }
+                Ok(WorkspaceIdKey::Absent) => {}
+                Err(e) => {
+                    tracing::warn!(file = %file.display(), error = %e, "the workspace file can't be read for its id");
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(file = %file.display(), error = %e, "the workspace file can't be read for its id");
+            }
+        }
+        if let Err(e) = record_workspace_id(&self.env, &ws.path, &ws.id, &self.failpoints).await {
+            tracing::warn!(workspace = %ws.path.display(), error = %e, "the workspace id can't be recorded in suite.toml");
+        }
+    }
+
     /// The workspace's index (step 6): read-write, `index.db` in the workspace's local folder,
     /// removed and rebuilt when damaged (ARCH-089); read-only, an in-memory index that never
     /// touches `index.db`, which on a non-system volume both channels share (ARCH-097). When
@@ -782,7 +910,7 @@ impl WorkspaceHub {
         let file = match access {
             Access::ReadWrite => self
                 .env
-                .workspace_local_dir_for_canonical(&ws.path)
+                .workspace_local_dir_for(&ws.path, &ws.id)
                 .map(|dir| dir.join("index.db"))
                 .map_err(|e| IndexError::Io(e.to_string())),
             Access::ReadOnly => Err(IndexError::Io("read-only".to_string())),
@@ -1004,7 +1132,7 @@ pub fn spawn_index_ticks(
 /// The default workspace of `env`'s `suite.toml`, resolved; `None` for no file, a file that
 /// doesn't parse, no default, or a default whose folder is gone.
 pub(crate) fn default_of(env: &Env) -> Option<WorkspaceRef> {
-    let text = std::fs::read_to_string(env.suite_toml_to_read()).ok()?;
+    let text = env.read_suite_toml().ok()?;
     let suite = SuiteToml::parse(&text).ok()?;
     let default = suite.default_workspace.filter(|p| !p.is_empty())?;
     let (id, path) = id_of(Path::new(&default))?;

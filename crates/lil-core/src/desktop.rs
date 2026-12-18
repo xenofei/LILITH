@@ -522,7 +522,7 @@ impl DesktopSettingsStore {
 /// silently).
 fn read_desktop_toml(env: &Env) -> DesktopToml {
     let path = env.suite_toml_to_read();
-    let text = match std::fs::read_to_string(&path) {
+    let text = match env.read_suite_toml() {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DesktopToml::default(),
         Err(e) => {

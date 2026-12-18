@@ -271,7 +271,12 @@ fn read_only_open_without_a_state_db_uses_memory_and_creates_nothing() {
     let yaml = rt
         .block_on(second.store.read(&WsPath::parse("lilith.yaml").unwrap()))
         .unwrap();
-    assert_eq!(yaml.as_deref(), Some(&b"name: shared\n"[..]));
+    // The read-write open (channel A) added the workspace id (QA-038); B read it.
+    let want = format!(
+        "name: shared\n{}",
+        lil_testkit::workspace::workspace_id_line(&ws.id)
+    );
+    assert_eq!(yaml.as_deref(), Some(want.as_bytes()));
     rt.block_on(second.store.orphans()).unwrap();
 
     // Through the dispatcher: a read tool runs, a write tool gets `workspace.read_only`.
@@ -390,6 +395,101 @@ fn open_lists_orphans_once_on_the_workspace_topic() {
     );
 }
 
+/// The real probe on a network volume (Review Focus 4).
+#[derive(Debug)]
+struct NetworkVolume;
+
+impl lil_platform::fs::Probe for NetworkVolume {
+    fn identity(&self, path: &Path) -> std::io::Result<lil_platform::fs::FileIdentity> {
+        SystemProbe.identity(path)
+    }
+
+    fn volume_info(&self, _path: &Path) -> std::io::Result<lil_platform::fs::VolumeInfo> {
+        Ok(lil_platform::fs::VolumeInfo {
+            fs_name: "NTFS".to_string(),
+            remote: true,
+            cloud_sync_root: false,
+        })
+    }
+
+    fn open_read(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        SystemProbe.open_read(path)
+    }
+}
+
+/// The volume check runs once per open, read-write or read-only, and its warnings go out once
+/// on `workspace`, as the orphans do; a later open of the workspace says them again.
+#[test] // spec: CORE-041, ARCH-089
+fn open_on_a_network_volume_warns_once_on_the_workspace_topic() {
+    use lil_core::tools::workspace_tools::NETWORK_WARNING;
+    let env = TestEnv::new();
+    let ws = workspace_ref(&env.make_workspace("shared"));
+    let states = registry(&env.env);
+    let clock: Arc<dyn Clock> = FakeClock::new();
+    let events = Arc::new(EventBus::new(clock.clone()));
+    let hub = WorkspaceHub::new(
+        env.env.clone(),
+        states.clone(),
+        events.clone(),
+        clock,
+        Arc::new(SeqIds::new()),
+        FailPoints::none(),
+        Arc::new(NetworkVolume),
+        lil_core::watch::WatchConfig::default(),
+    );
+    let rt = runtime();
+
+    let (a, b) = rt.block_on(async { tokio::join!(hub.open(&ws), hub.open(&ws)) });
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let again = rt.block_on(hub.open(&ws)).unwrap();
+    assert!(Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&a, &again));
+
+    let seq_for = |client: u64| {
+        rt.block_on(async {
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            events.attach(client, tx);
+            events
+                .subscribe(client, &["workspace".to_string()], &Default::default())
+                .await[0]
+                .seq
+        })
+    };
+    let line = rt.block_on(async {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        events.attach(1, tx);
+        let since = [("workspace".to_string(), 0)].into_iter().collect();
+        let states = events
+            .subscribe(1, &["workspace".to_string()], &since)
+            .await;
+        assert_eq!(states[0].seq, 1, "published once: {states:?}");
+        let line = tokio::time::timeout(DEADLINE, rx.recv())
+            .await
+            .expect("the replayed event")
+            .expect("an event line");
+        let more = rx.try_recv();
+        assert!(more.is_err(), "a second event: {more:?}");
+        line
+    });
+    let event: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(event["params"]["topic"], "workspace");
+    assert_eq!(
+        event["params"]["data"],
+        json!({
+            "kind": "volume_warning",
+            "id": ws.id,
+            "path": ws.path.display().to_string(),
+            "warnings": [NETWORK_WARNING],
+        })
+    );
+    assert_eq!(seq_for(2), 1, "a second subscriber finds it published once");
+
+    // The next open of the workspace says it again.
+    drop((a, b, again));
+    rt.block_on(hub.close(&ws.id));
+    rt.block_on(hub.open(&ws)).unwrap();
+    assert_eq!(seq_for(3), 2, "once more for the new open");
+}
+
 /// The real probe, counting the listings of `root` itself: every whole-tree walk (the
 /// store's recovery and orphan scans, the index's reconcile) starts by listing the root.
 #[derive(Debug)]
@@ -486,6 +586,76 @@ fn legacy_lock(ws: &WorkspaceRef) -> PathBuf {
 fn old_core_takes(path: &Path) -> Option<lil_platform::fs::LockedFile> {
     fsops::ensure_dir(path.parent().unwrap()).unwrap();
     fsops::lock_exclusive(path).unwrap()
+}
+
+/// QA-038, rulings R1 and R3: a read-write open writes the workspace id into a `lilith.yaml`
+/// without one, as a targeted edit that keeps its comments and order; either access records
+/// the id in the workspace's `suite.toml` entry. A read-only open, a malformed id and a legacy
+/// workspace file are never written.
+#[test] // spec: QA-038, ARCH-076
+fn open_writes_the_workspace_id_only_read_write_and_only_when_absent() {
+    use lil_platform::names::LEGACY_WORKSPACE_FILE;
+    let env = TestEnv::new();
+    let root = env.make_workspace("kept");
+    let yaml = root.join("lilith.yaml");
+    let text = "# my settings\nname: kept   # mine\ncreated: 2026-10-01\ndefaults:\n  models: {}\n";
+    write_file(&yaml, text.as_bytes());
+    env.register_workspace(&root, true);
+    let ws = workspace_ref(&root);
+    let states = registry(&env.env);
+    let (hub, _) = hub(&env.env, &states);
+    let rt = runtime();
+    let read = || std::fs::read_to_string(&yaml).unwrap();
+    let recorded = || {
+        let text = std::fs::read_to_string(env.env.suite_toml()).unwrap();
+        let suite = lil_schema::SuiteToml::parse(&text).unwrap();
+        suite.workspaces[0].id().map(str::to_string)
+    };
+    assert_eq!(recorded(), None);
+
+    // Read-only (another core holds core.lock): the file stays as it is; suite.toml, this
+    // core's own file, records the id.
+    let other = old_core_takes(&core_lock(&ws)).expect("the other core's lock");
+    let open = rt.block_on(hub.open(&ws)).unwrap();
+    assert_eq!(open.access, Access::ReadOnly);
+    assert_eq!(read(), text);
+    assert_eq!(recorded().as_deref(), Some(ws.id.as_str()));
+    drop(open);
+    rt.block_on(hub.close(&ws.id));
+    drop(other);
+
+    // Read-write: the id is added as the last line, and nothing else changes.
+    let want = format!(
+        "{text}{}",
+        lil_testkit::workspace::workspace_id_line(&ws.id)
+    );
+    for _ in 0..2 {
+        let open = rt.block_on(hub.open(&ws)).unwrap();
+        assert_eq!(open.access, Access::ReadWrite);
+        assert_eq!(read(), want, "written once");
+        drop(open);
+        rt.block_on(hub.close(&ws.id));
+    }
+    assert_eq!(env.workspace_id(&root), ws.id);
+
+    // A malformed id is left as it is, and the path's hash stands in.
+    let bad = format!("{text}id: Not-An-Id   # by hand\n");
+    write_file(&yaml, bad.as_bytes());
+    let open = rt.block_on(hub.open(&ws)).unwrap();
+    assert_eq!(open.access, Access::ReadWrite);
+    assert_eq!(read(), bad);
+    assert_eq!(env.workspace_id(&root), ws.id);
+    drop(open);
+    rt.block_on(hub.close(&ws.id));
+
+    // A legacy workspace file is never written, and no lilith.yaml is made.
+    let legacy = workspace_ref(&env.make_legacy_workspace("old"));
+    let legacy_file = legacy.path.join(LEGACY_WORKSPACE_FILE);
+    let before = std::fs::read(&legacy_file).unwrap();
+    let open = rt.block_on(hub.open(&legacy)).unwrap();
+    assert_eq!(open.access, Access::ReadWrite);
+    assert_eq!(std::fs::read(&legacy_file).unwrap(), before);
+    assert!(!legacy.path.join("lilith.yaml").exists());
 }
 
 #[test] // spec: ARCH-028
@@ -1096,4 +1266,72 @@ fn a_whole_reconcile_never_waits_on_a_held_version_lock() {
     drop(open);
     rt.block_on(hub.close_all());
     states.close();
+}
+
+/// Ruling R2-1: an open records its workspace id in `suite.toml` by a swap, and a hello that
+/// reads the file meanwhile still resolves; two records at once in one core both land. Without
+/// `Env::read_suite_toml` a read met the swap's sharing violation or the name's absence inside
+/// `ReplaceFileW` (on this machine roughly half the reads of a loop like this one).
+#[test] // spec: QA-038, CORE-005
+fn hellos_resolve_while_id_records_rewrite_suite_toml() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let env = TestEnv::new();
+    let served = env.make_workspace("served");
+    let busy = env.make_workspace("busy");
+    env.register_workspace(&served, true);
+    env.register_workspace(&busy, false);
+    let (served, busy) = (workspace_ref(&served), workspace_ref(&busy));
+    let done = Arc::new(AtomicBool::new(false));
+    let hellos: Vec<_> = (0..3)
+        .map(|_| {
+            let (env, done, id) = (env.env.clone(), done.clone(), served.id.clone());
+            std::thread::spawn(move || {
+                let mut failed = Vec::new();
+                let mut n = 0u32;
+                while !done.load(Ordering::SeqCst) || n == 0 {
+                    n += 1;
+                    match lil_core::workspace::resolve_workspace(&env, &id, "t") {
+                        Ok(Some(ws)) if ws.id == id => {}
+                        other => failed.push(format!("{other:?}")),
+                    }
+                }
+                (n, failed)
+            })
+        })
+        .collect();
+    // Two writers at once, each turning its entry's recorded id back and forth, so every
+    // record is a write.
+    let rt = runtime();
+    let record = |ws: &WorkspaceRef| {
+        let (env, ws) = (env.env.clone(), ws.clone());
+        async move {
+            let mut failed = Vec::new();
+            for i in 0..60 {
+                let id = if i % 2 == 0 {
+                    "0123456789abcdef"
+                } else {
+                    ws.id.as_str()
+                };
+                let recorded =
+                    lil_core::store::record_workspace_id(&env, &ws.path, id, &FailPoints::none())
+                        .await;
+                if !matches!(recorded, Ok(true)) {
+                    failed.push(format!("{i}: {recorded:?}"));
+                }
+            }
+            failed
+        }
+    };
+    let (a, b) = rt.block_on(async { tokio::join!(record(&served), record(&busy)) });
+    done.store(true, Ordering::SeqCst);
+    assert_eq!((a, b), (Vec::new(), Vec::new()), "every record is written");
+    for hello in hellos {
+        let (n, failed) = hello.join().unwrap();
+        assert!(
+            failed.is_empty(),
+            "{} of {n} hellos failed: {:?}",
+            failed.len(),
+            &failed[..failed.len().min(3)]
+        );
+    }
 }

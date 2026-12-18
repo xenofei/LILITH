@@ -147,6 +147,11 @@ function defaultChanged(id, path) {
     return {kind: "default_changed", id: id, path: path}
 }
 
+// An open's volume check (workspace.rs, WorkspaceHub::open): the workspace opened, and its warnings.
+function volumeWarning(workspace, warnings) {
+    return {kind: "volume_warning", id: workspace.id, path: workspace.path, warnings: warnings}
+}
+
 // The core's own words for a session whose workspace isn't the default any more (workspace.rs).
 function notServed(served, requested) {
     return refusal("workspace.unsupported", "This core serves only the default workspace, \"" + served
@@ -201,14 +206,15 @@ function assetsPage(rows) {
 }
 
 // pipeline/detail.rs AssetSummary with every field, as `assets.query` lists it and `asset.get`
-// flattens it into its detail (`open_notes` is left out until the core gives it): `display` is
+// flattens it into its detail (`open_notes` is left out until the core gives it; `stale` is the
+// index's derived flag, CORE-048): `display` is
 // {path (workspace-relative), sha256, media_kind}, `last_change` the newest status-log entry
 // {to, by (lil_schema StatusBy), utc}, `repair` {kind, from?, to?, other?}.
 function assetSummary(project, id, over) {
     return Object.assign({ref: "lil://0123456789abcdef/" + project + "/" + id, project: project, asset_id: id,
                           type: "image", status: "draft", version: null, approved_version: null,
-                          updated: "2026-12-01T00:00:00Z", needs_repair: false, tags: [], rating: 0, label: null,
-                          runs_waiting: 0, external: false, working_doc: false,
+                          updated: "2026-12-01T00:00:00Z", needs_repair: false, stale: false, tags: [], rating: 0,
+                          label: null, runs_waiting: 0, external: false, working_doc: false,
                           display: {path: "projects/" + project + "/assets/" + id + "/" + id + ".png",
                                     sha256: "a".repeat(64), media_kind: "image"},
                           last_change: {to: "draft", by: "user", utc: "2026-12-01T00:00:00Z"}, repair: null},
@@ -402,7 +408,7 @@ function assetGetResult(project, id, over) {
         Object.assign({path: "candidates/" + runId + "/" + name, role: "candidate", sha256: a}, extra || {})
     return Object.assign({
         ref: ws + "@1.1.0", project: project, asset_id: id, type: "image", status: "approved", version: "1.1.0",
-        approved_version: "1.1.0", updated: "2026-12-01T10:00:00Z", needs_repair: false, tags: [], rating: 3,
+        approved_version: "1.1.0", updated: "2026-12-01T10:00:00Z", needs_repair: false, stale: false, tags: [], rating: 3,
         label: null, runs_waiting: 1, working_doc: false,
         display: {path: "projects/" + project + "/assets/" + id + "/v1.1.0/b.png", sha256: b, media_kind: "image"},
         last_change: {to: "approved", by: "user", utc: "2026-12-01T10:00:00Z"}, repair: null,
@@ -499,7 +505,8 @@ function listRow(summary) {
             deprecated: summary.status === "deprecated",
             last_change_by: summary.last_change ? text(summary.last_change.by) : "",
             display_path: text(display.path), media_kind: text(display.media_kind), untrusted: false,
-            name: "", size: 0, detected_utc: "", inbox_state: "", refused: "", kept_as: "", metadata: ""}
+            name: "", size: 0, detected_utc: "", inbox_state: "", refused: "", kept_as: "", metadata: "",
+            stale: summary.stale === true}
 }
 
 // The same for an `inbox.list` entry (Row::from_inbox): `ref` is the import id, `asset_id` the
@@ -513,7 +520,8 @@ function inboxListRow(entry) {
             display_path: copied ? "inbox/" + entry.import_id + "/" + entry.name : "", media_kind: text(entry.media_kind),
             untrusted: true, name: text(entry.name), size: entry.size || 0, detected_utc: text(entry.detected_utc),
             inbox_state: text(entry.state), refused: text(entry.refused), kept_as: text(entry.kept_as),
-            metadata: entry.metadata && typeof entry.metadata === "object" ? JSON.stringify(entry.metadata) : ""}
+            metadata: entry.metadata && typeof entry.metadata === "object" ? JSON.stringify(entry.metadata) : "",
+            stale: false}
 }
 
 // `asset.mark`'s structured result for asset-level marks with their tags (tools/asset_tools.rs MarkResult):

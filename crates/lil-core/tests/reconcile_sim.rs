@@ -899,6 +899,7 @@ fn asset_row(f: &Folder) -> AssetRow {
         manifest_project: f.place.0.map(|i| PROJECTS[i].to_string()),
         manifest_asset_id: f.place.1.map(|i| IDS[i].to_string()),
         manifest_parses: f.parses,
+        stale: false,
     }
 }
 

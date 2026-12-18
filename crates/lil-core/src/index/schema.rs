@@ -9,14 +9,15 @@
 //! `sealed`, `candidate`, `work` or `other`), `assets` (one row per asset folder, with its marks
 //! and tile fields, its `repair`, the manifest's own `project` and `asset_id`, keyed by its
 //! folder's case-folded path, the runs and versions it records, which `project.status`'s
-//! orphans are judged against, and its counted open region notes and whether it has a counted
-//! note, CORE-180), `asset_tags` (each asset's tags, their fold and their place in the
+//! orphans are judged against, its counted open region notes and whether it has a counted
+//! note, CORE-180, and its derived `stale` flag, CORE-048), `asset_tags` (each asset's tags, their fold and their place in the
 //! manifest's list), `take_marks` (the takes of
 //! every run not trashed, with their flag and rating), `edges` (manifest inputs), `assets_fts`
 //! (FTS5 over each asset's text), `conflicts` (the conflict copies, `*.lil-conflict-*`, which are
 //! never indexed as files), and two of the index's own: `expected` (the hash each manifest
-//! records for a file, and whether the suite still expects that file on disk) and `meta` (the
-//! last scan's start).
+//! records for a file, and whether the suite still expects that file on disk), `redirects`
+//! (for each `from` of `registry/redirects.yaml`, the `to` a resolution follows, which the
+//! derived `stale` flag reads, CORE-048) and `meta` (the last scan's start).
 //!
 //! The connection's page cache is 64 MiB (`cache_size = -65536`; owner decision 2026-11-05,
 //! APP-138, P4b-R23).
@@ -81,6 +82,7 @@ CREATE TABLE assets (
     versions TEXT,
     open_notes INTEGER NOT NULL DEFAULT 0,
     notes_any INTEGER NOT NULL DEFAULT 0,
+    stale INTEGER NOT NULL DEFAULT 0,
     UNIQUE (project, asset_id)
 );
 CREATE INDEX assets_by_status ON assets(COALESCE(status, ''), project, asset_id);
@@ -134,6 +136,14 @@ CREATE TABLE conflicts (
     key TEXT PRIMARY KEY,
     path TEXT NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE redirects (
+    from_project TEXT NOT NULL,
+    from_asset TEXT NOT NULL,
+    to_project TEXT NOT NULL,
+    to_asset TEXT NOT NULL,
+    PRIMARY KEY (from_project, from_asset)
+) WITHOUT ROWID;
+CREATE INDEX redirects_to ON redirects(to_project, to_asset);
 CREATE TABLE meta (
     key TEXT PRIMARY KEY,
     value INTEGER
@@ -148,7 +158,7 @@ fn sql(e: &rusqlite::Error) -> IndexError {
 const CACHE_KIB: i64 = -65_536;
 
 /// The tables [`open_existing`] checks for.
-const TABLES: [&str; 9] = [
+const TABLES: [&str; 10] = [
     "files",
     "assets",
     "asset_tags",
@@ -157,6 +167,7 @@ const TABLES: [&str; 9] = [
     "assets_fts",
     "expected",
     "conflicts",
+    "redirects",
     "meta",
 ];
 
@@ -266,6 +277,8 @@ fn open_existing(path: &Path) -> Result<Connection, String> {
         .map_err(|e| format!("assets' recorded runs and versions: {e}"))?;
     conn.prepare("SELECT open_notes, notes_any FROM assets LIMIT 0")
         .map_err(|e| format!("assets' region notes: {e}"))?;
+    conn.prepare("SELECT stale FROM assets LIMIT 0")
+        .map_err(|e| format!("assets' derived stale flag: {e}"))?;
     configure(&conn, true).map_err(|e| e.to_string())?;
     Ok(conn)
 }

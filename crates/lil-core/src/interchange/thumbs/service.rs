@@ -422,7 +422,7 @@ impl ThumbService {
         let local = self
             .hub
             .env()
-            .workspace_local_dir_for_canonical(&open.ws.path)
+            .workspace_local_dir_for(&open.ws.path, &open.ws.id)
             .inspect_err(
                 |e| tracing::warn!(error = %e, "no thumbnails: the workspace has no local folder"),
             )
@@ -435,7 +435,7 @@ impl ThumbService {
         let ws = self.hub.default_ref()?;
         self.hub
             .env()
-            .workspace_local_dir_for_canonical(&ws.path)
+            .workspace_local_dir_for(&ws.path, &ws.id)
             .ok()
     }
 

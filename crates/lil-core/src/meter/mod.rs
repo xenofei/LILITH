@@ -661,8 +661,8 @@ impl Meter {
     /// `suite.toml`'s `[money]` and `[[fixed_costs]]`, read now (a file that can't be read or
     /// parsed gives the defaults, logged).
     pub async fn money_settings(&self) -> MoneySettings {
-        let path = self.env.suite_toml_to_read();
-        let text = tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
+        let env = self.env.clone();
+        let text = tokio::task::spawn_blocking(move || env.read_suite_toml())
             .await
             .ok();
         match text {

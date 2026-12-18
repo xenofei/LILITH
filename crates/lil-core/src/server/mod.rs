@@ -1261,7 +1261,7 @@ fn comfy_output_folder(root: &std::path::Path, extra_args: &[String]) -> std::pa
 /// `suite.toml`'s `[engines.comfyui] watch_output` (default on), read at core start; a file
 /// that can't be read or parsed leaves it on (the engines report the error).
 fn watch_output(env: &Env) -> bool {
-    std::fs::read_to_string(env.suite_toml_to_read())
+    env.read_suite_toml()
         .ok()
         .and_then(|text| ComfyConfig::from_suite_toml(&text).ok().flatten())
         .is_none_or(|c| c.watch_output)
@@ -1269,7 +1269,7 @@ fn watch_output(env: &Env) -> bool {
 
 fn read_suite_toml(env: &Env, section: &str) -> Option<lil_schema::SuiteToml> {
     let path = env.suite_toml_to_read();
-    let text = match std::fs::read_to_string(&path) {
+    let text = match env.read_suite_toml() {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {

@@ -281,12 +281,30 @@ Rectangle {
     }
 
     function onWorkspaceEvent(kind, data) {
+        if (kind === "event" && data && data.kind === "volume_warning") {
+            volumeWarned(data)
+            return
+        }
         if (kind !== "event" || !data || data.kind !== "default_changed" || !core.workspace)
             return
         if (String(data.id) === String(core.workspace.id))
             movedReason = ""
         else if (!workspaceSwitcher.changingDefault())
             refuse(movedWords(folderName(data.path)))
+    }
+
+    // The served workspace's volume check (`volume_warning {id, path, warnings}`, once per open of
+    // it): a network or cloud-synced folder, a volume without stable ids. It stays until it is
+    // closed. Another workspace's open (a create elsewhere) says nothing here, words the notice
+    // already says ("Make this the default" says them with its answer) aren't said again, and a
+    // session with no workspace has the no-workspace banner say its own.
+    function volumeWarned(data) {
+        if (!core.workspace || String(data.id) !== String(core.workspace.id))
+            return
+        const text = (data.warnings || []).map(w => core.shownText(String(w), 300)).join(" ")
+        if (text === "" || (notice.visible && notice.text.indexOf(text) >= 0))
+            return
+        showNotice(text, "warning")
     }
 
     // The hello that follows "Make this the default" failed: the core serves only the new default

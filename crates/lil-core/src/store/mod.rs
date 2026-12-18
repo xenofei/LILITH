@@ -50,7 +50,10 @@ pub use paths::{
 };
 pub use personal::{Personal, list_files};
 pub use staging::{STAGING_DIR, StagingHandle};
-pub use suite_toml::{register_workspace, set_caps, set_desktop};
+pub use suite_toml::{
+    Registered, record_workspace_id, register_workspace, register_workspace_moving, registered_id,
+    set_caps, set_desktop, set_workspace_file_id,
+};
 pub use trash::{
     ASSET_TRASH_REASON, MaintenanceReport, REJECTED_KEEP_DAYS, RestoreRewrite, TRASH_DIR,
     TRASH_KEEP_DAYS, TrashRecord, parse_rfc3339,

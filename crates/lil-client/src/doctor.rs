@@ -204,7 +204,7 @@ pub enum SuiteTomlState {
 /// chain, so a stale default is reported rather than refused.
 pub fn inspect_suite_toml(env: &Env) -> SuiteTomlState {
     let file = env.suite_toml_to_read();
-    let text = match std::fs::read_to_string(&file) {
+    let text = match env.read_suite_toml() {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return SuiteTomlState::Missing,
         Err(e) => {
@@ -223,7 +223,7 @@ pub fn inspect_suite_toml(env: &Env) -> SuiteTomlState {
     let default = PathBuf::from(default);
     match std::fs::canonicalize(&default) {
         Ok(canonical) if canonical.is_dir() => SuiteTomlState::Ok {
-            id: Env::workspace_hash(&canonical),
+            id: Env::workspace_id(&canonical),
             default,
         },
         _ => SuiteTomlState::DefaultMissing(default),
@@ -249,7 +249,7 @@ pub fn comfy_pass_env_warnings(env: &Env) -> Vec<(String, String)> {
 }
 
 fn comfy_pass_env_split(env: &Env) -> (Vec<String>, Vec<(String, String)>) {
-    let Ok(text) = std::fs::read_to_string(env.suite_toml_to_read()) else {
+    let Ok(text) = env.read_suite_toml() else {
         return (Vec::new(), Vec::new());
     };
     let Ok(suite) = SuiteToml::parse(&text) else {

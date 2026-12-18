@@ -42,7 +42,7 @@ pub fn run(record: Option<&Path>) -> Result<i32, Exit> {
     })?;
     let env = Env::from_process()
         .map_err(|e| cannot_run(format!("Cannot tell which LILITH folders to use: {e}")))?;
-    let text = match std::fs::read_to_string(env.suite_toml_to_read()) {
+    let text = match env.read_suite_toml() {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(cannot_run(format!("suite.toml can't be read: {e}"))),
