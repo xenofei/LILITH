@@ -798,7 +798,7 @@ GridView {
                                            : "\nInbox item (untrusted)")
             const lines = [name, StatusWords.word(row.status, Core.shownText)
                                  + (row.approved_version !== "" ? " · version " + Core.shownText(row.approved_version, 40) : "")]
-            if (row.stale)
+            if (row.stale && row.status !== "stale")
                 lines.push(StatusWords.outOfDateWhy)
             if (row.last_change_by !== "")
                 lines.push("Status set by " + Core.shownText(row.last_change_by, 80))

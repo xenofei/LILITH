@@ -312,7 +312,7 @@ TestCase {
             s("notes", {open_notes: 3}),
             s("rated", {rating: 4, label: "green"}),
             s("repair", {needs_repair: true, repair: {kind: "moved"}}),
-            s("stale", {status: "stale"}),
+            s("stale", {status: "stale", stale: true}),
             s("outdated", {status: "approved", approved_version: "1.0.0", stale: true}),
             s("working", {working_doc: true})
         ]
@@ -371,7 +371,11 @@ TestCase {
         verify(outdated.Accessible.name.indexOf("Approved, version 1.0.0, out of date") >= 0, outdated.Accessible.name)
         verify(!shownItem(outdated, "markStale"), "the flag isn't the stale status")
         for (const id of ["approved", "stale", "repair"])
-            verify(!shownItem(tileOf(panel, id), "outOfDateBadge"), id + " isn't out of date")
+            verify(!shownItem(tileOf(panel, id), "outOfDateBadge"), id + " shows no out-of-date label")
+        // One warning only (owner decision 2026-12-18): a Stale status hides the label.
+        verify(tileOf(panel, "stale").Accessible.name.indexOf("out of date") < 0, tileOf(panel, "stale").Accessible.name)
+        panel.grid.hoveredIndex = panel.assets.rowOf(ref("stale"))
+        verify(panel.grid.tooltip.text.indexOf("changed since") < 0, panel.grid.tooltip.text)
         panel.grid.hoveredIndex = panel.assets.rowOf(ref("outdated"))
         verify(panel.grid.tooltip.text.indexOf("Made from an older version of something that has changed since") >= 0,
                panel.grid.tooltip.text)

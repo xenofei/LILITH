@@ -1,5 +1,6 @@
 // One tile per asset (APP-147), as OD-16 chose: the picture with its badges on it, the status top
-// left ("Out of date" under it when the index derives the asset out of date, `stale`, CORE-048),
+// left ("Out of date" under it when the index derives the asset out of date, `stale`, CORE-048,
+// and the status doesn't already say "Stale"),
 // the approved version bottom left, the counters top right (rounds waiting for review, open
 // notes), the marks bottom right (a working document, a linked outside file, stale, blocked, needs
 // repair) beside the stack button of a tile with rounds waiting; the name under the picture, and
@@ -90,6 +91,8 @@ Item {
                                           : grid && typeof grid.refusedWords === "function" ? grid.refusedWords(refused)
                                           : Core.shownText(refused, 60)
     readonly property bool statusStale: status === "stale"
+    // "Out of date" is shown only when the status doesn't already say "Stale" (APP-147).
+    readonly property bool outOfDate: stale && !statusStale && !untrusted
     readonly property bool blocked: status === "blocked"
     // The counters and the marks it shows: [{id (the item's objectName), text, name, kind or tone}].
     readonly property var counters: {
@@ -141,7 +144,7 @@ Item {
     Accessible.name: untrusted ? shownName + ", untrusted Inbox item" + (refused !== "" ? ", not copied: " + refusedText : "")
                                : shownName + ", " + shownStatus
                                  + (approved_version !== "" ? ", version " + shownVersion : "")
-                                 + (stale ? ", " + StatusWords.outOfDate.toLowerCase() : "")
+                                 + (outOfDate ? ", " + StatusWords.outOfDate.toLowerCase() : "")
                                  + (deprecated ? ", deprecated" : "")
     Accessible.description: last_change_by !== "" ? "Status set by " + Core.shownText(last_change_by, 80) : ""
     Accessible.selected: selected
@@ -210,7 +213,7 @@ Item {
         Loader {
             x: 4
             y: statusBadge.y + statusBadge.height + 2
-            active: tile.stale && !tile.untrusted
+            active: tile.outOfDate
             sourceComponent: LBadge {
                 objectName: "outOfDateBadge"
                 width: Math.min(implicitWidth, frame.width - 8)
