@@ -312,6 +312,8 @@ In `project.yaml` `links`, list sources without versions: `lib:<item_id>` or `pr
 - an input's `approved_version` is now higher than the version in its ref, and that input isn't listed in `pinned_inputs`; or
 - the project's `style_version` is higher than the N in the asset's `style@N` input.
 
+The index derives the first case from the manifests' `inputs` and `pinned_inputs`, for inputs that name an asset it holds, and reports it as `stale` on each asset in `assets.query` and `asset.get`, beside the stored `stale` status.
+
 To find dependents, scan manifests for refs to the changed asset: in its own project for a plain ref; in every project for `lib:` refs to a library item and for `proj:<slug>/` refs to an asset in another project. Archived projects are skipped until restored. Process updates in topological order of the graph; a cycle is an error to report, not to resolve silently.
 
 **Pinning.** `"pinned_inputs": [{"ref": "chr_knight_concept@1.2.0", "reason": "keeps the original silhouette", "by": "user", "date": "2026-10-12"}]`.
