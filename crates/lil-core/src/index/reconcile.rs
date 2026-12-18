@@ -2865,7 +2865,8 @@ pub(super) async fn apply_events(index: &Index, events: &[StoreEvent]) -> Result
 /// [`Index::verify_pending`], under the scan lock. It examines at most `max_files` unverified
 /// rows, in key order from where the last call stopped (wrapping round at the end), so a file
 /// already reported (skipped until it changes) never starves the others; every examined row
-/// counts, read or not.
+/// counts, read or not. When it writes the redirects file's row, the redirects are taken from
+/// the bytes it read, in the same transaction (a later reconcile finds the file unchanged).
 pub(super) async fn verify(index: &Index, max_files: usize) -> Result<Vec<Mismatch>, IndexError> {
     if max_files == 0 {
         return Ok(Vec::new());
@@ -2932,7 +2933,9 @@ pub(super) async fn verify(index: &Index, max_files: usize) -> Result<Vec<Mismat
             {
                 continue;
             }
-            match read_stable(probe.as_ref(), &abs, &id, false, !fat) {
+            // The redirects file's bytes are kept: the redirects are taken from them with the row.
+            let keep = row.key == redirects_key();
+            match read_stable(probe.as_ref(), &abs, &id, keep, !fat) {
                 Ok(read) => out.push((row, recorded, read)),
                 Err(ReadFail::Other(e)) => {
                     tracing::debug!(path = %rel, error = %e, "a file can't be verified now");
@@ -2946,6 +2949,7 @@ pub(super) async fn verify(index: &Index, max_files: usize) -> Result<Vec<Mismat
 
     let mut mismatches = Vec::new();
     let mut updates: Vec<(DbFile, Option<DbFile>)> = Vec::new();
+    let mut redirects = None;
     for (row, recorded, read) in checked {
         // The manifest's hash first (ruling Q20: a row whose content differs from it stays
         // unverified until the watcher decides); else the hash the row was given.
@@ -2982,6 +2986,9 @@ pub(super) async fn verify(index: &Index, max_files: usize) -> Result<Vec<Mismat
                     state,
                     true,
                 );
+                if row.key == redirects_key() {
+                    redirects = Some(followed_redirects(read.bytes.as_deref()));
+                }
                 updates.push((new, Some(row)));
             }
         }
@@ -2991,8 +2998,15 @@ pub(super) async fn verify(index: &Index, max_files: usize) -> Result<Vec<Mismat
             .db
             .call(move |conn| {
                 let tx = conn.transaction().map_err(|e| sql(&e))?;
-                write_rows(&tx, &updates, &[], None, true, StaleUpkeep::Each)
-                    .map_err(|e| sql(&e))?;
+                write_rows(
+                    &tx,
+                    &updates,
+                    &[],
+                    redirects.as_deref(),
+                    true,
+                    StaleUpkeep::Each,
+                )
+                .map_err(|e| sql(&e))?;
                 tx.commit().map_err(|e| sql(&e))
             })
             .await?;

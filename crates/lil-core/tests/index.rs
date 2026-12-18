@@ -2572,6 +2572,52 @@ async fn the_tools_report_and_filter_derived_stale() {
     hub.close_all().await;
 }
 
+/// `registry/redirects.yaml` with one entry, `p/<from>` to `p/<to>`.
+fn one_redirect(from: &str, to: &str) -> Vec<u8> {
+    format!(
+        "redirects:\n  - from: p/{from}\n    to: p/{to}\n    moved_utc: 2026-11-01T10:00:00Z\n    by: cli\n"
+    )
+    .into_bytes()
+}
+
+/// The background verification reads the redirects file a store change left unverified: when it
+/// takes the file's new content, the redirects the index follows are that content's, at once
+/// and after the next reconcile (which finds the file unchanged).
+#[tokio::test] // spec: CORE-048, ARCH-125, CORE-047
+async fn verify_takes_the_redirects_it_reads() {
+    const REDIRECTS: &str = "registry/redirects.yaml";
+    let fx = fx();
+    fx.write(TARGET, &approved_json("p", "target", "2.0.0", &[], &[]));
+    fx.write(
+        "projects/p/assets/older/older.manifest.json",
+        &approved_json("p", "older", "1.0.0", &[], &[]),
+    );
+    put_dependent(&fx, "dep", &["gone@1.0.0"], &[]);
+    let probe = Arc::new(SystemProbe);
+    let index = fx.open(probe.clone());
+    index.rebuild().await.unwrap();
+    assert!(!stale_of(&index, "dep").await);
+
+    // The store writes the file and reports it without a hash: its row stays unverified.
+    fx.write(REDIRECTS, &one_redirect("gone", "older"));
+    index
+        .applied(&[StoreEvent {
+            path: p(REDIRECTS),
+            kind: ChangeKind::Written,
+            sha256: None,
+            identity: Some(probe.identity(&fx.file(REDIRECTS)).unwrap()),
+        }])
+        .await;
+    assert!(!stale_of(&index, "dep").await, "older is at 1.0.0");
+
+    // The file changes with no event; the verification reads it.
+    fx.write(REDIRECTS, &one_redirect("gone", "target"));
+    assert!(index.verify_pending(100).await.unwrap().is_empty());
+    assert!(stale_of(&index, "dep").await, "after the verification");
+    index.reconcile(Scope::All).await.unwrap();
+    assert!(stale_of(&index, "dep").await, "after the next reconcile");
+}
+
 /// An `index.db` of schema 5 (before the derived `stale` flag) is rebuilt from the manifests,
 /// not migrated, and then answers `stale`.
 #[tokio::test] // spec: ARCH-089, CORE-048
