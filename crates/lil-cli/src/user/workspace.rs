@@ -12,6 +12,7 @@
 //! stderr. An error
 //! result prints its message on stderr and exits 1.
 
+use std::io::Write;
 use std::path::Path;
 
 use lil_client::blocking::BlockingClient;
@@ -69,13 +70,20 @@ pub(super) fn use_default(global: &GlobalArgs, path: &Path) -> Result<i32, Exit>
     Ok(EXIT_OK)
 }
 
-/// A result's `warnings` (the volume check's, and `workspace.create`'s own), on stderr.
+/// A result's `warnings` (the volume check's, and `workspace.create`'s own), on stderr, never
+/// stdout, which carries only the command's result lines.
 fn print_warnings(structured: &Value) {
+    let _ = write_warnings(&mut std::io::stderr().lock(), structured);
+}
+
+/// Writes each string of `structured`'s `warnings` to `out` as `warning: <text>`, a line each.
+fn write_warnings(out: &mut dyn Write, structured: &Value) -> std::io::Result<()> {
     for warning in structured["warnings"].as_array().into_iter().flatten() {
         if let Some(warning) = warning.as_str() {
-            eprintln!("warning: {warning}");
+            writeln!(out, "warning: {warning}")?;
         }
     }
+    Ok(())
 }
 
 /// What a workspace tool call came to.
@@ -124,4 +132,28 @@ fn absolute(path: &Path) -> Result<String, Exit> {
 /// The string `key` of `structured`.
 fn text<'a>(structured: &'a Value, key: &str) -> &'a str {
     structured[key].as_str().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warnings_are_written_a_line_each() {
+        let mut out = Vec::new();
+        let structured = json!({
+            "path": "C:\\ws",
+            "warnings": ["This folder is on a network volume.", 7, "No file IDs here."],
+        });
+        write_warnings(&mut out, &structured).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "warning: This folder is on a network volume.\nwarning: No file IDs here.\n"
+        );
+        for none in [json!({"path": "C:\\ws"}), json!({"warnings": []})] {
+            let mut out = Vec::new();
+            write_warnings(&mut out, &none).unwrap();
+            assert!(out.is_empty(), "{none}");
+        }
+    }
 }
