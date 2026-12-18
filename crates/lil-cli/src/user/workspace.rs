@@ -8,7 +8,8 @@
 //!
 //! Output (Appendix E, "The `lil` commands this plan adds"): `workspace created at <path>` or
 //! `workspace registered at <path>`, then `default workspace: <path>` when it is the default;
-//! `lil workspace use` prints `default workspace: <path>`. Warnings go to stderr. An error
+//! `lil workspace use` prints `default workspace: <path>`. Warnings (both commands') go to
+//! stderr. An error
 //! result prints its message on stderr and exits 1.
 
 use std::path::Path;
@@ -42,11 +43,7 @@ pub(super) fn init(
         Called::Exit(code) => return Ok(code),
     };
     let path = text(&structured, "path");
-    for warning in structured["warnings"].as_array().into_iter().flatten() {
-        if let Some(warning) = warning.as_str() {
-            eprintln!("warning: {warning}");
-        }
-    }
+    print_warnings(&structured);
     let said = if structured["created"] == json!(true) {
         "created"
     } else {
@@ -67,8 +64,18 @@ pub(super) fn use_default(global: &GlobalArgs, path: &Path) -> Result<i32, Exit>
         Called::Ok(structured) => structured,
         Called::Exit(code) => return Ok(code),
     };
+    print_warnings(&structured);
     let _ = print_line(&format!("default workspace: {}", text(&structured, "path")));
     Ok(EXIT_OK)
+}
+
+/// A result's `warnings` (the volume check's, and `workspace.create`'s own), on stderr.
+fn print_warnings(structured: &Value) {
+    for warning in structured["warnings"].as_array().into_iter().flatten() {
+        if let Some(warning) = warning.as_str() {
+            eprintln!("warning: {warning}");
+        }
+    }
 }
 
 /// What a workspace tool call came to.
