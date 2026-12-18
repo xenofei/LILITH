@@ -19,3 +19,6 @@ The suite's own code is licensed AGPL-3.0-or-later (owner decision 2026-10-20). 
 - Anyone who runs a modified LILITH for others over a network must offer them its source.
 - Dependencies stay compatible: the Rust dependencies are permissive or Apache-2.0; Qt's GPL parts combine with the AGPL through section 13 of both licences; LGPL Qt is linked dynamically. `cargo-deny` doesn't see Qt, so a release checks it by hand.
 - Closed runtimes are still never linked into the suite's binaries (OPS-108).
+
+## Addition (2026-12-18)
+The relicence PR has merged: OPS-108 states AGPL-3.0-or-later and is the binding text. The Decision's sentence about GPL-3.0-or-later until that PR merges no longer applies.

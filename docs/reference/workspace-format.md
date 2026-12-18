@@ -39,7 +39,7 @@ Keep the workspace under git, with LFS (or the configured VCS) for binaries. `.g
 
 Outside the workspace, the user-level file `%APPDATA%\LILITH\suite.toml` holds the user's spending caps (I10). It belongs to the user; agents read it and never write it.
 
-**Inbox entries** (plan 4b clarification: spec Appendix H). The suite copies each new file an owned ComfyUI saves in its output folder to `inbox/<import_id>/<name>` (`import_id` is `in_<16 hex>`), and records it in `inbox/<import_id>/inbox.json`:
+**Inbox entries** (plan 4b clarification: spec Appendix H). The suite copies each new file an owned ComfyUI saves in its output folder to `inbox/<import_id>/<name>` (`import_id` is `in_<16 hex>`), and records it in `inbox/<import_id>/inbox.json` (owner decision 2026-12-12, spec CORE-179: from plan 6a an entry refers to the output file in place, where the engine wrote it, and the file is copied into the workspace only when it is kept; until then the copy described here stands):
 
 ```json
 {"import_id": "in_0123456789abcdef", "source": "comfyui_output", "name": "ComfyUI_00012_.png",
@@ -115,7 +115,7 @@ Every project type uses the same layout; avatars, personal images and videos are
 ```yaml
 name: Ember Knight
 slug: ember-knight
-type: game               # game | asset-pack | vtuber | animation | audio | media | custom
+type: game               # game | asset-pack | vtuber | animation | audio | media | gallery | custom  (gallery: from plan 6a, spec CORE-182)
 status: active           # active | paused | archived
 engine: godot-4.7        # godot-4.x | unity-6.x | unreal-5.x | bevy | defold | web | none
 engine_project_path: ../../../ember-knight-godot   # engine repository Engine Bridge copies exports into (relative to this folder, or absolute); null if none
@@ -274,7 +274,7 @@ Keys that are left out inherit the workspace `defaults`; a project can override 
 - A `human_edits[]` entry with an agent's `actor` is an agent edit, not a hand edit. `relabelled: {utc}` records when you marked an older entry as an AI edit.
 
 **Trust** (plan 4b clarification: spec Appendix H)
-- `trust: {<asset-relative path>: {state, sources, marked_trusted?}}`: `state` is `trusted` or `untrusted`; `sources` is `[{kind, ref}]` with `kind` one of `import`, `collect`, `inbox` or `derived`; `marked_trusted` is `{utc}`.
+- `trust: {<asset-relative path>: {state, sources, sha256?, marked_trusted?}}`: `state` is `trusted` or `untrusted`; `sources` is `[{kind, ref}]` with `kind` one of `import`, `collect`, `inbox` or `derived`; `marked_trusted` is `{utc}`. The `ref` of an `import` or `collect` source is the file name it came in under, never a path, and `sha256` is the hash of the file brought in; an `inbox` record has no `sha256`, and a record without it still reads (spec Appendix H).
 - Imported, collected and inbox files are recorded `untrusted` with their source. Sign-off, restore, copy and derived files carry the record with them. Only your own "Mark as trusted" in the app makes a file trusted.
 - A file with no entry was made by the suite and counts as trusted; so do files imported before plan 4b.
 
@@ -461,7 +461,7 @@ In these lines money (`est_cost`, `cost`, `energy_cost`) is a **decimal string**
 
 **Month-to-date spend** = the sum of `cost` (or `est_cost` where `cost` is `null`) over the latest line per `job_id` with a `ts` in the current calendar month, grouped by project and provider as needed.
 
-**Spending caps (`%APPDATA%\LILITH\suite.toml`).** Optional and set by the user only. Agents read the file and never create, edit or work around it. No file, or no `[caps]` table, means no caps. Format:
+**Spending caps (`%APPDATA%\LILITH\suite.toml`).** Optional and set by the user only. Agents read the file and never create, edit or work around it. Before caps are first set in the app (`app/caps.set`), no file, or no `[caps]` table, means no caps. From then on the caps last set in the app are also kept in the suite `state.db`, so they stay in force if this file is deleted or loosened: a value here counts only when it is tighter (spec CORE-008). Format:
 
 ```toml
 [caps]
