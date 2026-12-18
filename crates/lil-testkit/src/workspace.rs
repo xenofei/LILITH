@@ -56,11 +56,25 @@ impl TestEnv {
             .unwrap_or_else(|| Env::workspace_hash(&canonical))
     }
 
-    /// This channel's local data folder for `ws` (where its `state.db` and `index.db` live).
+    /// This channel's local data folder for `ws` (where its `state.db` and `index.db` live):
+    /// `<local_dir>\workspaces\<id>` when `ws` is on the local folder's drive, with the id from
+    /// [`TestEnv::workspace_id`], the kit's own reader (QA-018).
+    ///
+    /// On another drive the folder is `<volume root>\.lilith-local\<id>`, and the volume root
+    /// (a mounted folder is a volume of its own) takes the platform's resolver, so that one
+    /// branch goes through `Env`. The drive is compared by the path's prefix, so a volume
+    /// mounted in a folder of the same drive would count as that drive; test folders are never
+    /// mount points.
     ///
     /// # Panics
     /// If `ws` does not exist or its volume cannot be resolved.
     pub fn workspace_local_dir(&self, ws: &Path) -> PathBuf {
+        let canonical = std::fs::canonicalize(ws)
+            .unwrap_or_else(|e| panic!("cannot canonicalise {}: {e}", ws.display()));
+        let local = self.env.local_dir();
+        if drive_of(&canonical).is_some() && drive_of(&canonical) == drive_of(&local) {
+            return local.join("workspaces").join(self.workspace_id(ws));
+        }
         self.env
             .workspace_local_dir(ws)
             .unwrap_or_else(|e| panic!("no local folder for {}: {e}", ws.display()))
@@ -128,6 +142,26 @@ fn top_level_id(text: &str) -> Option<String> {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         && (quoted || !value.parse::<f64>().is_ok_and(f64::is_finite)))
     .then(|| value.to_string())
+}
+
+/// The drive or share `path` starts with, in one spelling (`C:` for `C:\x` and `\\?\C:\x`, the
+/// share lowercased); `None` for a path without one.
+fn drive_of(path: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+    match path.components().next()? {
+        Component::Prefix(p) => Some(match p.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                format!("{}:", d.to_ascii_uppercase() as char)
+            }
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => format!(
+                r"\\{}\{}",
+                server.to_string_lossy().to_lowercase(),
+                share.to_string_lossy().to_lowercase()
+            ),
+            _ => return None,
+        }),
+        _ => None,
+    }
 }
 
 /// Copies the folder `from` to the new folder `to`, recursively.
@@ -390,6 +424,17 @@ mod tests {
         let local = t.workspace_local_dir(&ws);
         assert!(local.starts_with(t.root()), "{}", local.display());
         assert!(local.ends_with(&id), "{}", local.display());
+        assert_eq!(
+            local,
+            t.env.workspace_local_dir(&ws).unwrap(),
+            "the platform agrees"
+        );
+        assert_eq!(
+            drive_of(Path::new(r"\\?\c:\x")),
+            drive_of(Path::new(r"C:\y"))
+        );
+        assert_ne!(drive_of(Path::new(r"D:\x")), drive_of(Path::new(r"C:\x")));
+        assert_eq!(drive_of(Path::new(r"x\y")), None);
         assert_ne!(t.workspace_id(&t.make_workspace("other")), id);
     }
 
