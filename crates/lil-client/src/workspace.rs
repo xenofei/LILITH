@@ -122,7 +122,7 @@ pub fn resolve_default_workspace(env: &Env) -> Result<ResolvedWorkspace, ClientE
         origin: None,
     };
     let file = env.suite_toml_to_read();
-    let text = match std::fs::read_to_string(&file) {
+    let text = match env.read_suite_toml() {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(none()),
         Err(e) => {
@@ -173,7 +173,7 @@ pub fn resolve_default_workspace(env: &Env) -> Result<ResolvedWorkspace, ClientE
 /// The default workspace `env`'s `suite.toml` names, as written there; `None` when there is
 /// no file, it doesn't parse, or it names none. For messages only.
 pub fn registered_default(env: &Env) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(env.suite_toml_to_read()).ok()?;
+    let text = env.read_suite_toml().ok()?;
     let suite = SuiteToml::parse(&text).ok()?;
     suite
         .default_workspace

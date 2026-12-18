@@ -1652,7 +1652,7 @@ fn comfyui_engine(
 /// Whether `suite.toml` has an `[engines.comfyui]` table; `None` when it can't be read or
 /// parsed (step 2 reports that).
 fn comfyui_configured(env: &Env) -> Option<bool> {
-    let text = match std::fs::read_to_string(env.suite_toml_to_read()) {
+    let text = match env.read_suite_toml() {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(false),
         Err(_) => return None,

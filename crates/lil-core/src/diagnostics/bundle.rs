@@ -230,7 +230,7 @@ fn write_bundle(
     parts: Parts,
     handed: &Mutex<HashSet<PathBuf>>,
 ) -> std::io::Result<BundleResult> {
-    let suite_toml = match std::fs::read_to_string(env.suite_toml_to_read()) {
+    let suite_toml = match env.read_suite_toml() {
         Ok(text) => Some(text),
         Err(e) => {
             if e.kind() != std::io::ErrorKind::NotFound {

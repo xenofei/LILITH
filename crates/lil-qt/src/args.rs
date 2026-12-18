@@ -546,15 +546,13 @@ fn on_this_pc(
 /// `[[workspaces]]` path); none when the file can't be read, is larger than
 /// [`SUITE_TOML_MAX_BYTES`] or isn't TOML.
 fn registered_workspaces(env: &Env) -> Vec<PathBuf> {
-    let Ok(file) = std::fs::File::open(env.suite_toml_to_read()) else {
+    // The size is checked before the read, so a huge file is never read whole; the read waits
+    // out a core's swap of the file (`Env::read_suite_toml`).
+    if std::fs::metadata(env.suite_toml_to_read()).is_ok_and(|m| m.len() > SUITE_TOML_MAX_BYTES) {
         return Vec::new();
-    };
-    let mut text = String::new();
-    match file
-        .take(SUITE_TOML_MAX_BYTES + 1)
-        .read_to_string(&mut text)
-    {
-        Ok(n) if n as u64 <= SUITE_TOML_MAX_BYTES => {
+    }
+    match env.read_suite_toml() {
+        Ok(text) if text.len() as u64 <= SUITE_TOML_MAX_BYTES => {
             lil_platform::guard::parse_registered_workspaces(&text)
         }
         _ => Vec::new(),

@@ -549,7 +549,7 @@ pub fn register_workspace_tools(
 /// message of a `store.io` error, as the workspace tools that write it give (review M4).
 fn listed(env: &Env, served: Option<&str>) -> Result<Vec<WorkspaceListed>, String> {
     let file = env.suite_toml_to_read();
-    let text = match std::fs::read_to_string(&file) {
+    let text = match env.read_suite_toml() {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {
@@ -780,7 +780,7 @@ async fn adopt(
 /// exists and whose workspace id is `id`. `None` when there is none or `suite.toml` can't be
 /// read.
 fn copy_of(env: &Env, ws: &Path, id: &str) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(env.suite_toml_to_read()).ok()?;
+    let text = env.read_suite_toml().ok()?;
     let suite = SuiteToml::parse(&text).ok()?;
     let own = folder_key(ws);
     suite
@@ -798,7 +798,7 @@ fn copy_of(env: &Env, ws: &Path, id: &str) -> Option<PathBuf> {
 /// The folders registered in `suite.toml` (none when it is missing or doesn't parse; a write
 /// then reports the file itself).
 fn registered(env: &Env) -> Vec<String> {
-    std::fs::read_to_string(env.suite_toml_to_read())
+    env.read_suite_toml()
         .ok()
         .and_then(|text| SuiteToml::parse(&text).ok())
         .map(|suite| {

@@ -129,7 +129,7 @@ impl Diagnostics {
         // The redaction reads suite.toml and asks Windows for one short name, for every error
         // kept (a tool call's or a job's), as the caps read suite.toml at each use: brief, and
         // only on an error path.
-        let suite_toml = std::fs::read_to_string(self.env.suite_toml_to_read()).ok();
+        let suite_toml = self.env.read_suite_toml().ok();
         let (message, _) =
             crate::redact::redactor_for(&self.env, suite_toml.as_deref()).text(message);
         lock(&self.errors).push(code, tool, job_id, &message, at_ms);

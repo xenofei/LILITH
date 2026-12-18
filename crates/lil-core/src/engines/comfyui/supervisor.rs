@@ -1481,7 +1481,7 @@ impl Comfy {
 
 /// `[engines.comfyui]` of `env`'s `suite.toml`; no file is no table.
 fn read_config(env: &Env) -> Result<Option<ComfyConfig>, String> {
-    match std::fs::read_to_string(env.suite_toml_to_read()) {
+    match env.read_suite_toml() {
         Ok(text) => ComfyConfig::from_suite_toml(&text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("suite.toml can't be read: {e}")),

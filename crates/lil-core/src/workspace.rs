@@ -124,7 +124,7 @@ pub fn resolve_workspace(
         )
     };
     let file = env.suite_toml_to_read();
-    let suite = match std::fs::read_to_string(&file) {
+    let suite = match env.read_suite_toml() {
         Ok(text) => match SuiteToml::parse(&text) {
             Ok(suite) => suite,
             Err(e) => {
@@ -1132,7 +1132,7 @@ pub fn spawn_index_ticks(
 /// The default workspace of `env`'s `suite.toml`, resolved; `None` for no file, a file that
 /// doesn't parse, no default, or a default whose folder is gone.
 pub(crate) fn default_of(env: &Env) -> Option<WorkspaceRef> {
-    let text = std::fs::read_to_string(env.suite_toml_to_read()).ok()?;
+    let text = env.read_suite_toml().ok()?;
     let suite = SuiteToml::parse(&text).ok()?;
     let default = suite.default_workspace.filter(|p| !p.is_empty())?;
     let (id, path) = id_of(Path::new(&default))?;

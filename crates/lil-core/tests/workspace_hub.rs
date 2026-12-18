@@ -1267,3 +1267,71 @@ fn a_whole_reconcile_never_waits_on_a_held_version_lock() {
     rt.block_on(hub.close_all());
     states.close();
 }
+
+/// Ruling R2-1: an open records its workspace id in `suite.toml` by a swap, and a hello that
+/// reads the file meanwhile still resolves; two records at once in one core both land. Without
+/// `Env::read_suite_toml` a read met the swap's sharing violation or the name's absence inside
+/// `ReplaceFileW` (on this machine roughly half the reads of a loop like this one).
+#[test] // spec: QA-038, CORE-005
+fn hellos_resolve_while_id_records_rewrite_suite_toml() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let env = TestEnv::new();
+    let served = env.make_workspace("served");
+    let busy = env.make_workspace("busy");
+    env.register_workspace(&served, true);
+    env.register_workspace(&busy, false);
+    let (served, busy) = (workspace_ref(&served), workspace_ref(&busy));
+    let done = Arc::new(AtomicBool::new(false));
+    let hellos: Vec<_> = (0..3)
+        .map(|_| {
+            let (env, done, id) = (env.env.clone(), done.clone(), served.id.clone());
+            std::thread::spawn(move || {
+                let mut failed = Vec::new();
+                let mut n = 0u32;
+                while !done.load(Ordering::SeqCst) || n == 0 {
+                    n += 1;
+                    match lil_core::workspace::resolve_workspace(&env, &id, "t") {
+                        Ok(Some(ws)) if ws.id == id => {}
+                        other => failed.push(format!("{other:?}")),
+                    }
+                }
+                (n, failed)
+            })
+        })
+        .collect();
+    // Two writers at once, each turning its entry's recorded id back and forth, so every
+    // record is a write.
+    let rt = runtime();
+    let record = |ws: &WorkspaceRef| {
+        let (env, ws) = (env.env.clone(), ws.clone());
+        async move {
+            let mut failed = Vec::new();
+            for i in 0..60 {
+                let id = if i % 2 == 0 {
+                    "0123456789abcdef"
+                } else {
+                    ws.id.as_str()
+                };
+                let recorded =
+                    lil_core::store::record_workspace_id(&env, &ws.path, id, &FailPoints::none())
+                        .await;
+                if !matches!(recorded, Ok(true)) {
+                    failed.push(format!("{i}: {recorded:?}"));
+                }
+            }
+            failed
+        }
+    };
+    let (a, b) = rt.block_on(async { tokio::join!(record(&served), record(&busy)) });
+    done.store(true, Ordering::SeqCst);
+    assert_eq!((a, b), (Vec::new(), Vec::new()), "every record is written");
+    for hello in hellos {
+        let (n, failed) = hello.join().unwrap();
+        assert!(
+            failed.is_empty(),
+            "{} of {n} hellos failed: {:?}",
+            failed.len(),
+            &failed[..failed.len().min(3)]
+        );
+    }
+}

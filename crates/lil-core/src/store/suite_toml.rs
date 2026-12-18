@@ -223,7 +223,7 @@ pub async fn record_workspace_id(
     // Only a change is written: an open never creates `suite.toml`, nor the new file from the
     // legacy one, for nothing.
     let file = env.suite_toml_to_read();
-    let text = match std::fs::read_to_string(&file) {
+    let text = match env.read_suite_toml() {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(error(&file, &e)),
@@ -381,6 +381,11 @@ pub async fn set_desktop(
     Ok(written)
 }
 
+/// One `suite.toml` edit at a time in this process: every open records its workspace id, and
+/// two opens at once would otherwise each see the other's write as an outside change. Another
+/// process's write is met by the hash check (module docs, step 4).
+static EDITS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The targeted edit `change` of `suite.toml` (module docs, steps 1–6). Returns whether the
 /// file was written.
 async fn edit(
@@ -388,10 +393,12 @@ async fn edit(
     fp: &FailPoints,
     change: &(dyn Fn(&str) -> Result<String, String> + Sync),
 ) -> Result<bool, StoreError> {
+    let _one_at_a_time = EDITS.lock().await;
     let file = env.suite_toml();
     let mut changed_once = false;
     loop {
-        let read = match std::fs::read(&file) {
+        // Read through `read_replaced`: another core's swap of the file is waited out.
+        let read = match lil_platform::fs::read_replaced(&file) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(error(&file, &e)),

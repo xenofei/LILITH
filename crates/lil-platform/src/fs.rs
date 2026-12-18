@@ -157,6 +157,56 @@ pub fn replace_file(target: &Path, replacement: &Path, backup: &Path) -> io::Res
     .map_err(|e| io_error(&e))
 }
 
+/// How long [`read_replaced`] rides out a replace of its file in all: far longer than a swap
+/// of a small file takes, short enough that a reader never seems to hang.
+pub const REPLACED_READ_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The bytes of `file`, a file a core may be replacing as it is read: its swap (a temp file,
+/// then [`replace_file`] with a backup beside it) holds the file for a moment, and inside
+/// `ReplaceFileW` the name is briefly absent. So a sharing violation is read again, and so are
+/// "not found" and error 5 (`ERROR_ACCESS_DENIED`, the old file pending delete) while a swap's
+/// backup or temp file (`.<name>` + [`crate::names::BAK_MARKER`] or
+/// [`crate::names::TMP_MARKER`]) is beside it, for up to [`REPLACED_READ_BUDGET`]. A file that
+/// is missing with no swap beside it is "not found" at once; every other error is returned at
+/// once too.
+pub fn read_replaced(file: &Path) -> io::Result<Vec<u8>> {
+    let start = std::time::Instant::now();
+    let mut pause = std::time::Duration::from_millis(2);
+    loop {
+        match std::fs::read(file) {
+            Err(e) if in_a_replace(file, &e) && start.elapsed() < REPLACED_READ_BUDGET => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(std::time::Duration::from_millis(50));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Whether `e`, from reading `file`, is a moment of a replace of it ([`read_replaced`]).
+fn in_a_replace(file: &Path, e: &io::Error) -> bool {
+    if classify(e) == RetryClass::SharingViolation {
+        return true;
+    }
+    if e.kind() != io::ErrorKind::NotFound && e.raw_os_error() != Some(5) {
+        return false;
+    }
+    let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
+        return false;
+    };
+    let name = name.to_string_lossy().to_lowercase();
+    let marks = [
+        format!(".{name}{}", crate::names::BAK_MARKER),
+        format!(".{name}{}", crate::names::TMP_MARKER),
+    ];
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let entry = entry.file_name().to_string_lossy().to_lowercase();
+            marks.iter().any(|mark| entry.starts_with(mark.as_str()))
+        })
+    })
+}
+
 /// `MoveFileExW(from, to, MOVEFILE_WRITE_THROUGH)` for files and folders. An existing `to` is
 /// never replaced: the move fails with error 80 or 183 ([`RetryClass::TargetExists`]). This is
 /// the only move in the suite.

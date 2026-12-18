@@ -979,7 +979,7 @@ fn can_post(path: &PathWire) -> bool {
 /// never redacted. It reads `suite.toml` and may ask Windows for a short name: call it off the
 /// runtime.
 fn as_posted(env: &Env, handlers: &HandlersWire, mut text: ToastText) -> ToastText {
-    let suite_toml = std::fs::read_to_string(env.suite_toml_to_read()).ok();
+    let suite_toml = env.read_suite_toml().ok();
     let redactor = crate::redact::redactor_for(env, suite_toml.as_deref()).compile();
     let redact = |s: &str| redactor.text(s);
     let targeted = text.launch.is_some() || text.actions != ToastActions::None;

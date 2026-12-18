@@ -384,6 +384,26 @@ impl Env {
         choose_suite_toml(new, new_exists, legacy, |legacy| legacy.try_exists())
     }
 
+    /// The text of the `suite.toml` to read ([`Env::suite_toml_to_read`]), read through
+    /// [`crate::fs::read_replaced`]: a core writes `suite.toml` by a swap (at a workspace's open
+    /// among others), and a read that meets it waits for it instead of failing, or of taking the
+    /// legacy file while the new one is briefly absent. Every reader of `suite.toml` uses it. A
+    /// missing file is `NotFound` at once, and text that isn't UTF-8 is `InvalidData`, as
+    /// `std::fs::read_to_string` gives.
+    pub fn read_suite_toml(&self) -> std::io::Result<String> {
+        let new = self.suite_toml();
+        let bytes = match crate::fs::read_replaced(&new) {
+            // No new file: the legacy one, if it is there (or the new one, made meanwhile).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                crate::fs::read_replaced(&self.suite_toml_to_read())?
+            }
+            read => read?,
+        };
+        String::from_utf8(bytes).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, e.utf8_error().to_string())
+        })
+    }
+
     /// `<roaming>\<legacy app name>[-<channel>]`: read only, for [`Env::suite_toml_to_read`]
     /// (R4). Nothing is ever written there.
     pub fn legacy_data_dir(&self) -> PathBuf {
