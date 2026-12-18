@@ -66,6 +66,7 @@ Outside the workspace, the user-level file `%APPDATA%\LILITH\suite.toml` holds t
 ```yaml
 name: My LILITH
 created: 2026-10-12
+id: 0f3a9c2e5b7d4186                # the workspace id; written by the suite, keep it when you move the folder
 defaults:                         # inherited by every project unless it overrides them
   vcs: git+lfs
   models: {}                      # default model per task, e.g. {concept: qwen-image-2512, video: seedance-2.5}
@@ -74,6 +75,8 @@ routing: {litellm_proxy: null}    # e.g. http://127.0.0.1:4000 when configured
 comfyui: {url: "http://127.0.0.1:8188"}
 tools: {}                         # local install locations (not secrets)
 ```
+
+`id` is the workspace id: 16 lowercase hex characters, which the suite writes when it creates the workspace, or the first time it opens or registers an existing one without it (spec QA-038). It names the workspace in `lil://<id>/…` refs and keys its local data folder, so a moved workspace keeps both. A missing or malformed `id` stands for the hash of the folder's path. A copy of a registered workspace, registered beside it, is given its own `id`.
 
 `defaults.models` keys are task names from the routing matrix (Appendix A7) or module IDs; values are `registry/models.yaml` IDs. An empty map means "use the routing matrix".
 
