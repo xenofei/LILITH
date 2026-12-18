@@ -595,6 +595,7 @@ try {
     [void](Invoke-Lil @('workspace', 'init', $ws, '--default'))
     [void](Get-CorePid)
     $popup = Start-HandsOff 'runs the note runner canary (points at the top bar and sends one note)' 120 300
+    $sendClicked = $false
     try {
         Use-Automation
         Start-App
@@ -638,17 +639,11 @@ try {
         }
         Pass 'the canary text is typed with the real paths, and reads back exactly'
 
-        Click-Element (Wait-For { & $exact 'Send' $CT::Button } 10 'Send')
+        $send = Wait-For { & $exact 'Send' $CT::Button } 10 'Send'
+        $sendClicked = $true
+        Click-Element $send
         [void](Wait-For { Find-NameStarting 'Sent: ' } 15 'the note box to say the note is sent')
         Pass '"Send" sends the note'
-        # The app starts its note runner on a sent small note (notes_worker.rs): it is this run's.
-        $deadline = (Get-Date).AddSeconds(10)
-        do {
-            foreach ($w in Get-ChildWorkers $script:app.Id) { [void]$workerPids.Add([int]$w.ProcessId) }
-            if ($workerPids.Count) { break }
-            Start-Sleep -Milliseconds 500
-        } while ((Get-Date) -lt $deadline)
-        Say "the app's note runner: $(if ($workerPids.Count) { 'pid ' + ($workerPids -join ', ') } else { 'none seen' })"
     } catch {
         Rethrow-Stretch $_
         try {
@@ -657,6 +652,17 @@ try {
         } catch { Say "the app's logs weren't saved: $_" }
         throw
     } finally {
+        # The app starts its note runner on a sent small note (notes_worker.rs): it is this run's, so it
+        # is recorded even when a step after the click failed, and stopped with the others.
+        if ($sendClicked) {
+            $deadline = (Get-Date).AddSeconds(10)
+            do {
+                try { foreach ($w in Get-ChildWorkers $script:app.Id) { [void]$workerPids.Add([int]$w.ProcessId) } } catch { }
+                if ($workerPids.Count) { break }
+                Start-Sleep -Milliseconds 500
+            } while ((Get-Date) -lt $deadline)
+            Say "the app's note runner: $(if ($workerPids.Count) { 'pid ' + ($workerPids -join ', ') } else { 'none seen' })"
+        }
         try { Close-App } catch { Fail "cleanup: closing lil-image: $_" }
         $script:stopAt = $null
         try { Set-Content -LiteralPath $popup -Value 'done' } catch { Say "note: the pop-up wasn't told: $_" }
