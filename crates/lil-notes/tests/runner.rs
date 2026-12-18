@@ -570,6 +570,67 @@ fn test_files_have_limits_of_their_own() {
     );
 }
 
+/// A commit on a side branch whose `.gitignore` ignores `/test-results/`, as the repository's
+/// own does: the folder the runner copies a note's pictures into is then ignored.
+fn ignoring_test_results(fx: &Fixture) -> String {
+    git_nohooks(fx, &["update-ref", "refs/heads/ignores", &fx.commit]);
+    commit_on(fx, "refs/heads/ignores", ".gitignore", "/test-results/\n")
+}
+
+#[test] // spec: QA-095
+fn pictures_in_an_ignored_test_results_stay_out_of_the_diff() {
+    // The first real run's failure: the repository ignores test-results/, so staging with a
+    // pathspec that names it made git exit 1 although it had staged the right files.
+    let fx = Fixture::new();
+    let base = ignoring_test_results(&fx);
+    let id = fx.note_built_on("Make the label bold.", "Save", Some("plan-4e"), &base);
+    let mut runner = fx.runner("small").unwrap();
+    run_one(&mut runner, &id);
+    let state = fx.state(&id);
+    assert_eq!(state.state, State::Proposed, "{:?}", state.detail);
+    // The pictures were there for the model, and only the real change is in the diff.
+    assert!(fx.fake.join("seen-1").join("pick-1.png").is_file());
+    let diff = std::fs::read_to_string(fx.run_dir(&id).join("diff.patch")).unwrap();
+    assert!(diff.contains("apps/lil-ui-kit/qml/A.qml"), "{diff}");
+    assert!(diff.contains("+// bold"), "{diff}");
+    assert!(!diff.contains("test-results"), "{diff}");
+    let report = fx.report(&id);
+    let paths: Vec<&str> = report["diff"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "apps/lil-ui-kit/qml/A.qml",
+            "apps/lil-ui-kit/tests/tst_a.qml"
+        ]
+    );
+    assert_eq!(report["commit"], base.as_str());
+    // The proposed commit holds the change and no picture.
+    let files = git_nohooks(&fx, &["diff", "--name-only", &base, &format!("note/{id}")]);
+    assert_eq!(
+        files.lines().collect::<Vec<_>>(),
+        [
+            "apps/lil-ui-kit/qml/A.qml",
+            "apps/lil-ui-kit/tests/tst_a.qml"
+        ]
+    );
+
+    // A refusal with no change, as the canary's model may answer, ends refused, not failed by
+    // the staging.
+    drop(runner);
+    let refused = fx.note_built_on("Do something the model won't.", "Save", None, &base);
+    let mut runner = fx.runner("refuse").unwrap();
+    run_one(&mut runner, &refused);
+    let state = fx.state(&refused);
+    assert_eq!(state.state, State::Refused, "{:?}", state.detail);
+    assert_eq!(fx.report(&refused)["state"], "refused");
+    assert_eq!(fx.report(&refused)["diff"]["files"], json!([]));
+}
+
 #[test] // spec: QA-095
 fn a_refusal_ends_refused() {
     let fx = Fixture::new();
@@ -895,6 +956,11 @@ fn cli_lists_work_list_mark_land() {
         _ => panic!("not check"),
     }
     assert!(parse(&["check", "n_0123456789ab"]).is_err());
+    match parse(&["restricted-check", "--out", "x"]).unwrap() {
+        NotesCommand::RestrictedCheck { out } => assert_eq!(out, Path::new("x")),
+        _ => panic!("not restricted-check"),
+    }
+    assert!(parse(&["restricted-check"]).is_err());
     match parse(&["land", "dn_0123456789ab", "--onto", "plan-4e"]).unwrap() {
         NotesCommand::Land { id, onto, .. } => {
             assert_eq!(id.as_str(), "dn_0123456789ab");
@@ -915,7 +981,8 @@ fn cli_lists_work_list_mark_land() {
             "check",
             "land",
             "accept-checkout-git",
-            "accept-claude-help"
+            "accept-claude-help",
+            "restricted-check"
         ]
     );
 

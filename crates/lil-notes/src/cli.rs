@@ -1,5 +1,6 @@
 //! `lil dev notes` (ARCH-016; QA-095, QA-096, QA-097; Appendix K, "`lil note` and `lil dev
-//! notes`"): `work`, `list`, `mark`, `check` and `land`. lil-cli's `dev` arm calls [`run`].
+//! notes`"): `work`, `list`, `mark`, `check`, `land`, `accept-checkout-git`,
+//! `accept-claude-help` and `restricted-check`. lil-cli's `dev` arm calls [`run`].
 //!
 //! `work`, `check` and `land` run only on development channels (`dev` and `test-<id>`); `list`
 //! and `mark` on every channel. `check` is "Run checks" for the owner who has read a proposed
@@ -98,6 +99,17 @@ pub enum NotesCommand {
     /// (docs/dev/notes-runner-first-run.md): prints it and records it; the runner starts only
     /// while the help says the same (development channels only). The worker never runs it.
     AcceptClaudeHelp,
+    /// The owner's direct test of the runner's confinement (docs/dev/notes-runner-first-run.md;
+    /// development channels only): runs `claude` once, as the runner does, in a worktree beside
+    /// the checkout, asking it to make the canary's five attempts, and checks that each is
+    /// refused. Prints each attempt's answer and a verdict; exit code 0 PASS, 1 FAIL, 2 PROVES
+    /// NOTHING, 3 when it couldn't run or git wouldn't remove its worktree after a pass. It uses
+    /// your plan. It needs no accepted `--restricted` paragraph. The worker never runs it.
+    RestrictedCheck {
+        /// The folder its scrubbed `log.jsonl` goes into.
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+    },
 }
 
 fn parse_id(s: &str) -> Result<NoteId, String> {
@@ -210,6 +222,12 @@ pub fn run(cmd: NotesCommand) -> i32 {
             }
             accept_help(&store)
         }
+        NotesCommand::RestrictedCheck { out } => {
+            if dev_only("restricted-check") {
+                return 3;
+            }
+            restricted_check(&env, &out)
+        }
         NotesCommand::AcceptCheckoutGit => {
             if dev_only("accept-checkout-git") {
                 return 2;
@@ -277,6 +295,43 @@ fn accept_help(store: &Store) -> i32 {
         Err(e) => {
             eprintln!("lil dev notes accept-claude-help: {e}");
             1
+        }
+    }
+}
+
+/// `lil dev notes restricted-check --out <dir>` ([`crate::restricted_check`]) with the `claude`
+/// on PATH, the checkout this `lil` belongs to and the runner's scrubber; its exit code.
+fn restricted_check(env: &Env, out: &Path) -> i32 {
+    let Some(claude) = lil_platform::process::find_on_path("claude.exe") else {
+        eprintln!(
+            "lil dev notes restricted-check: {}",
+            NoteError::ClaudeUnsupported("Claude Code (claude.exe) isn't on PATH".into())
+        );
+        return 3;
+    };
+    let checkout = match checkout() {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("{e}");
+            return 3;
+        }
+    };
+    let scrubber = Scrubber::for_env(env, &[], &[]);
+    let notes_dir = env.dev_notes_dir();
+    let setup = crate::restricted_check::Setup {
+        claude: &claude,
+        checkout: &checkout,
+        notes_dir: &notes_dir,
+        out,
+        env: &[],
+        scrubber: &scrubber,
+        run_limit: crate::limits::RUN_LIMIT,
+    };
+    match crate::restricted_check::run(&setup, &mut |line| println!("{line}")) {
+        Ok(outcome) => outcome.code(),
+        Err(e) => {
+            eprintln!("lil dev notes restricted-check: {e}");
+            3
         }
     }
 }
