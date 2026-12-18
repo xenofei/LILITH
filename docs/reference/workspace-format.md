@@ -27,7 +27,7 @@ Path bases:
   library/<kind>/<item_id>/       # promoted reusable items with manifests (I7)
   inbox/<import_id>/              # quarantine for imported files, one directory each; inbox.json (below)
   queue/jobs.jsonl                # asynchronous and long-running jobs (I8)
-  projects/sketchbook/            # default media project for one-off work
+  projects/gallery/               # default project: a gallery project named "Gallery" (spec CORE-182)
   projects/<slug>/                # one folder per project (I3)
 ```
 
@@ -59,7 +59,7 @@ Outside the workspace, the user-level file `%APPDATA%\LILITH\suite.toml` holds t
 - The copy is staged from a handle the inbox opened and checked (`Store::stage_from_file`), never from the path: the open doesn't follow a link at the last component, the file is inside the output folder, it is the file the scan saw, and it isn't a cloud-only placeholder. At most the listed size is staged; a source that grew waits again. A file that keeps changing while it is read is given up after 20 tries in a row, and a file that fails after 5.
 - The name, the file and the metadata are untrusted data. `inbox.keep` imports the copy into an asset as untrusted, with trust source kind `inbox` (I5). Kept and dismissed entries go to the trash 30 days after `state_utc`.
 
-**Local data.** The suite keeps some per-workspace data outside the workspace, in its local data folder; none of it is committed or synced. The pick log, `picks.jsonl`, has one line per pick, reject, clear or sign-off you make in Review (plan 4b clarification: spec Appendix H). A line's `recipe` is a ref, `sha256:<hex>`: the SHA-256 of the run's `recipe` as JSON (`serde_json::to_vec`). The recipe itself is kept once, at `picks\recipes\<hex>.json`; the write is atomic and skipped when the file is already there. A run with no recipe has `recipe: null` and no file.
+**Local data.** The suite keeps some per-workspace data outside the workspace, in its local data folder; none of it is committed or synced. The pick log, `picks.jsonl`, has one line per pick, reject, clear or sign-off you make in Review (plan 4b clarification: spec Appendix H). A line's `recipe` is a ref, `sha256:<hex>`: the SHA-256 of the run's `recipe` as JSON (`serde_json::to_vec`). The recipe itself is kept once, at `picks\recipes\<hex>.json`; the write is atomic and skipped when the file is already there. A run with no recipe has `recipe: null` and no file. When a deleted asset leaves the trash for good, the small copies and recipes of its lines are removed too, except one that another asset's line still names; the lines stay (owner decision 2026-12-18; spec CORE-176).
 
 ## I2. Workspace settings (`lilith.yaml`)
 
@@ -106,6 +106,8 @@ projects/<slug>/
 
 Every project type uses the same layout; avatars, personal images and videos are assets like any other, with `type` set accordingly (for example `avatar_vrm`, `image`, `video`). Folders a project doesn't need can be left out.
 
+**Default project and the `media` type** (owner decision 2026-12-18; spec CORE-182). A new workspace's default project is a gallery project named "Gallery" (`projects/gallery/`), where work lands when no project is chosen. The `media` type is withdrawn: a project whose `type` is `media`, and the `projects/sketchbook/` project an older workspace has, is read as a gallery project and keeps its name.
+
 **Reserved names** (CORE-178; plan 4b clarification: spec Appendix H). `plan/assets.csv`, `plan/schedule.md` and `plan/open-questions.md` are reserved; not read by the core. The asset type names `feature`, `level` and `system` are reserved too.
 
 **Legacy folders.** Asset folders created before the candidates layout may keep candidates, derived files and the chosen file together in `v1.0.0/`, with no `candidate_runs` in the manifest, and may have extra folders from older layouts. Read them as they are. Don't move or restructure their files unless the user asks; new work on such an asset starts a new run in `candidates/`.
@@ -115,7 +117,7 @@ Every project type uses the same layout; avatars, personal images and videos are
 ```yaml
 name: Ember Knight
 slug: ember-knight
-type: game               # game | asset-pack | vtuber | animation | audio | media | gallery | custom  (gallery: from plan 6a, spec CORE-182)
+type: game               # game | asset-pack | vtuber | animation | audio | gallery | custom  (gallery: from plan 6a, spec CORE-182)
 status: active           # active | paused | archived
 engine: godot-4.7        # godot-4.x | unity-6.x | unreal-5.x | bevy | defold | web | none
 engine_project_path: ../../../ember-knight-godot   # engine repository Engine Bridge copies exports into (relative to this folder, or absolute); null if none
@@ -126,7 +128,7 @@ modules: [direction, style, concept, 2d, world, 3d, materials, rig-animation, ty
           audio, voice, narrative-localization, engine-bridge, release]
 pipeline:
   skip_stages: []        # stage IDs: intake, plan, generate, repair, check, review, export, record, report
-                         # e.g. [export] for a media project; check and record can't be skipped
+                         # e.g. [export] for a project with nothing to export; check and record can't be skipped
   extra_reviews: []      # optional extra reviews in the review stage, e.g. [{by: user, types: [character_3d]}]
   auto_approve: []       # asset types the gates may sign off on their own
 links: [lib:pal_ember, proj:ember-knight]   # sources this project may draw on; a new lib: or proj: source
@@ -308,17 +310,15 @@ In `project.yaml` `links`, list sources without versions: `lib:<item_id>` or `pr
 
 **Status values:** `planned`, `in_progress`, `candidate`, `in_review`, `approved` (signed off), `exported`, `released`, plus the side states `stale`, `blocked` and `deprecated`. For `blocked` and `stale`, set `status_reason` (for example `"input chr_knight_concept 1.3.0 signed off"` or `"waiting for the user to pick a palette"`).
 
-**Staleness rule.** An asset is stale when:
-- an input's `approved_version` is now higher than the version in its ref, and that input isn't listed in `pinned_inputs`; or
-- the project's `style_version` is higher than the N in the asset's `style@N` input.
+**Staleness rule.** An asset is stale when an input's `approved_version` is now higher than the version in its ref, and that input isn't listed in `pinned_inputs`. A raised `style_version` makes nothing stale (owner decision 2026-12-18; spec CORE-048): a picture shows the style version it was made under, its `style@N` input, and a prompt compiled under an older version offers "recompile available".
 
-The index derives the first case from the manifests' `inputs` and `pinned_inputs`, for inputs that name an asset it holds, by its own name or by an old name through `registry/redirects.yaml` (a pin counts by any of the asset's names), and reports it as `stale` on each asset in `assets.query` and `asset.get`, beside the stored `stale` status.
+The index derives this from the manifests' `inputs` and `pinned_inputs`, for inputs that name an asset it holds, by its own name or by an old name through `registry/redirects.yaml` (a pin counts by any of the asset's names), and reports it as `stale` on each asset in `assets.query` and `asset.get`, beside the stored `stale` status.
 
 To find dependents, scan manifests for refs to the changed asset: in its own project for a plain ref; in every project for `lib:` refs to a library item and for `proj:<slug>/` refs to an asset in another project. Archived projects are skipped until restored. Process updates in topological order of the graph; a cycle is an error to report, not to resolve silently.
 
 **Pinning.** `"pinned_inputs": [{"ref": "chr_knight_concept@1.2.0", "reason": "keeps the original silhouette", "by": "user", "date": "2026-10-12"}]`.
 
-**Detached transfers** record their source in `origin` instead of `inputs`, so they never go stale: `"origin": {"project": "sketchbook", "asset_id": "img_lighthouse", "version": "1.0.0", "transferred": "2026-10-12"}`.
+**Detached transfers** record their source in `origin` instead of `inputs`, so they never go stale: `"origin": {"project": "gallery", "asset_id": "img_lighthouse", "version": "1.0.0", "transferred": "2026-10-12"}`.
 
 ## I7. Library items
 
@@ -448,7 +448,7 @@ Examples:
 
 ```json
 {"ts": "2026-10-12T14:03:11Z", "workspace": "LILITH", "project": "ember-knight", "asset": "itm_descriptions", "job_id": "c_20261012_140311_1", "tool": "litellm", "provider": "openrouter", "model": "deepseek/deepseek-v4.1-flash", "route": "openrouter", "billing_basis": "prepaid_credits", "input_tokens": 18240, "output_tokens": 6120, "cached_tokens": 0, "reasoning_tokens": 0, "est_cost": 0.01, "cost": 0.0087, "cost_source": "provider_reported", "currency": "USD", "latency_ms": 9400, "status": "succeeded"}
-{"ts": "2026-10-12T15:20:42Z", "workspace": "LILITH", "project": "sketchbook", "asset": "vid_lighthouse", "job_id": "j_20261012_0007", "tool": "curl", "provider": "fal", "model": "bytedance/seedance-2.5/text-to-video", "route": "direct", "billing_basis": "prepaid_credits", "seconds": 15, "est_cost": 1.80, "cost": 1.80, "cost_source": "computed_from_usage", "currency": "USD", "latency_ms": 184000, "status": "succeeded"}
+{"ts": "2026-10-12T15:20:42Z", "workspace": "LILITH", "project": "gallery", "asset": "vid_lighthouse", "job_id": "j_20261012_0007", "tool": "curl", "provider": "fal", "model": "bytedance/seedance-2.5/text-to-video", "route": "direct", "billing_basis": "prepaid_credits", "seconds": 15, "est_cost": 1.80, "cost": 1.80, "cost_source": "computed_from_usage", "currency": "USD", "latency_ms": 184000, "status": "succeeded"}
 ```
 
 **Lines the suite writes** (plan 3 clarification: spec Appendix F). The suite's core writes one line per call to `registry/usage.<machine>.<yyyy-mm>.jsonl` (or to its own `usage-loose.jsonl` for a call without a workspace), with `machine` and `seq` first, then:
