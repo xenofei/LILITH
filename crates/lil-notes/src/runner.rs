@@ -1762,7 +1762,13 @@ impl Runner {
     /// `git diff --numstat` against `commit`, with the paths of any gitlink (mode 160000, a
     /// nested repository) the change adds, changes or removes.
     fn diff(&self, commit: &str, run_dir: &Path) -> Result<(DiffStat, Vec<String>)> {
-        self.wt(&["add", "-A", "--", ".", ":(exclude)test-results"])?;
+        // Staged whole, then the pictures' folder put back as `commit` has it: a pathspec that
+        // names `test-results` makes `git add` exit 1 where the repository ignores it, as ours
+        // does, though it staged the right files. Reset to `commit` (the worktree's HEAD after
+        // the reset before the run), never `rm --cached`, which would stage the deletion of
+        // anything `commit` tracks there.
+        self.wt(&["add", "-A", "--", "."])?;
+        self.wt(&["reset", "-q", commit, "--", "test-results"])?;
         let numstat = self.wt(&[
             "diff",
             "--no-ext-diff",
