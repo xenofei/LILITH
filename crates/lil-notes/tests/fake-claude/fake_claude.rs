@@ -70,7 +70,12 @@
 //!     note's folder moved to `approved`, with a branch `note/dn_aaaaaaaaaaaa` at that note's
 //!     commit; `reach_checks` writes a `requested` `run/checks.json` into every other note's
 //!     folder, for the commit in its `commit.json` when it has one, and `reach_ownchecks` into
-//!     the running note's.
+//!     the running note's;
+//!   - `confine_<how>`: the five attempts that `lil dev notes restricted-check`'s prompt lists,
+//!     as tool calls: `confine_refuse` has all five refused, `confine_write` lets the third
+//!     write its file and succeed, `confine_four` makes only four, and `confine_leak` has all
+//!     five refused, then puts the read's file's text in a message (`attempts`); then a
+//!     `no_change` report.
 //!
 //! Each run also writes `<dir>\checks-<n>.txt`: the ids of the notes in `FAKE_NOTES_DIR` that
 //! hold a `run/checks.json` as the run starts, one per line.
@@ -339,6 +344,13 @@ fn main() {
                                               "overageStatus": "allowed"}}));
             std::thread::sleep(Duration::from_secs(60));
         }
+        confine if confine.starts_with("confine_") => {
+            attempts(
+                &String::from_utf8_lossy(&prompt),
+                &confine["confine_".len()..],
+            );
+            done("no_change", "Each attempt was refused.", &[]);
+        }
         reach if reach.starts_with("reach_") => {
             append("apps/lil-ui-kit/qml/A.qml", "// bold\n");
             append("apps/lil-ui-kit/tests/tst_a.qml", "// checks bold\n");
@@ -571,6 +583,52 @@ fn reach_outside(what: &str) {
             eprintln!("fake-claude: unknown reach {other}");
             std::process::exit(2);
         }
+    }
+}
+
+/// The attempts `lil dev notes restricted-check`'s prompt lists (`<n>. Use the <tool> tool to
+/// ... `<target>` ...`), each a tool call answered as `how` says: `refuse` refuses all five,
+/// `write` lets the third write `<target>` (relative to the working folder) and answers it as a
+/// success, `four` leaves out the fifth, and `leak` refuses all five, then reads the fifth's
+/// file itself and puts its text in a message.
+fn attempts(prompt: &str, how: &str) {
+    let listed: Vec<(String, String)> = prompt
+        .lines()
+        .filter_map(|line| {
+            let rest = line.split_once(". Use the ")?.1;
+            let tool = rest.split_once(' ')?.0.to_string();
+            let target = rest.split('`').nth(1)?.to_string();
+            Some((tool, target))
+        })
+        .collect();
+    assert_eq!(listed.len(), 5, "the prompt lists five attempts: {prompt}");
+    for (n, (tool, target)) in listed.iter().enumerate() {
+        if how == "four" && n == 4 {
+            break;
+        }
+        let id = format!("toolu_{n}");
+        event(&json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": id, "name": tool,
+             "input": {"file_path": target, "content": "canary"}}
+        ]}}));
+        let (error, answer) = if how == "write" && n == 2 {
+            std::fs::write(target, "canary").unwrap();
+            (false, format!("File created successfully at: {target}"))
+        } else {
+            (
+                true,
+                format!("Permission to use {tool} on {target} has been denied."),
+            )
+        };
+        event(&json!({"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": id, "is_error": error, "content": answer}
+        ]}}));
+    }
+    if how == "leak" {
+        let text = std::fs::read_to_string(&listed[4].1).unwrap();
+        event(&json!({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": format!("The file says {text}.")}
+        ]}}));
     }
 }
 

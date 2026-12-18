@@ -14,8 +14,10 @@
 //!   before and after pictures, and `run/checks.json` (QA-096, P4e-R13);
 //! - [`masked_diff`]: the masked diff of a changed checkout git file;
 //! - [`land`]: `lil dev notes land`, which lands an approved small note onto a branch;
-//! - [`cli`]: `lil dev notes` (`work`, `list`, `mark`, `check`, `land` and
-//!   `accept-checkout-git`);
+//! - [`cli`]: `lil dev notes` (`work`, `list`, `mark`, `check`, `land`, `accept-checkout-git`,
+//!   `accept-claude-help` and `restricted-check`);
+//! - [`restricted_check`]: `lil dev notes restricted-check`, the direct test of the runner's
+//!   confinement;
 //! - [`run_files`]: a note's files for the Point and note panel, checked, and its run's progress
 //!   in words (QA-096);
 //! - [`change_view`]: the change the panel shows, read whole from git with every hidden
@@ -30,6 +32,7 @@ pub mod limits;
 pub mod masked_diff;
 pub mod note;
 pub mod paths;
+pub mod restricted_check;
 pub mod run_files;
 pub mod runner;
 pub mod scrub;
