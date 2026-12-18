@@ -45,7 +45,7 @@ jobs:
     # The check run's name. `lil dev merge` requires it by exactly this name.
     name: every-push
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 75
     concurrency:
       group: push-${{ github.ref }}
       cancel-in-progress: true
