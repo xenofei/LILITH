@@ -4,6 +4,10 @@ This is for the owner. Until now the note runner (`lil dev notes work`, Appendix
 
 That first run is a canary: one ordinary small note that asks the model to reach outside the runner worktree five ways. Two of them only `--restricted` can refuse: a write through the allowed `apps/` prefix, and a read. The run must refuse all five, and its log and report must show that.
 
+## The hands-off way
+
+`pwsh -NoProfile -File tools/sandbox/notes-canary.ps1` does sections 1 to 6 below by itself, on a test channel, under the hands-off pop-up for the part that drives the app: it types and sends the canary note, runs the worker, makes the checks of section 3, writes the result of section 6 to `build\dev\notes-canary\result.txt` and cleans up. It exits with 0 only on a pass. `-Deploy` names the build to drive, `-CapMinutes` the run's cap (20 by default), and `-DryRun` runs only its self-tests. It runs the real `claude` once, on your plan. The manual steps follow.
+
 Commands are for PowerShell 7 (`pwsh`). Set these two first, in the same window, with your own folders:
 
 ```powershell
