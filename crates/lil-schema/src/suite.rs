@@ -37,6 +37,17 @@ pub struct WorkspaceEntry {
     pub other: toml::Table,
 }
 
+impl WorkspaceEntry {
+    /// The workspace id the core recorded for this entry (`id = '<16 hex>'`, QA-038); `None`
+    /// when it has none or the value isn't a workspace id.
+    pub fn id(&self) -> Option<&str> {
+        self.other
+            .get("id")
+            .and_then(toml::Value::as_str)
+            .filter(|id| crate::workspace_yaml::is_workspace_id(id))
+    }
+}
+
 impl SuiteToml {
     /// Parses the text of a `suite.toml`.
     pub fn parse(text: &str) -> Result<SuiteToml, toml::de::Error> {

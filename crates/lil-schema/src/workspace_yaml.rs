@@ -83,6 +83,38 @@ impl ProjectYaml {
 /// The `progress.md` of a new project; `<name>` is replaced by the project's name.
 pub const PROGRESS_TEMPLATE: &str = "# <name>\n\n## Done\n\n## Next\n\n## Open questions\n";
 
+/// The top-level `id` key of a workspace file: the workspace id (QA-038, ruling R1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceIdKey {
+    /// No `id` key.
+    Absent,
+    /// A workspace id: 16 lowercase hex characters ([`is_workspace_id`]).
+    Valid(String),
+    /// An `id` that isn't one, as YAML shows it: read as absent, and never rewritten.
+    Malformed(String),
+}
+
+/// Whether `s` is a workspace id: 16 lowercase hex characters, the shape of the workspace
+/// hash (QA-038), so refs keep their format.
+pub fn is_workspace_id(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The `id` key of the workspace file `text`. Only a YAML string can be valid: an id that
+/// YAML reads as a number (all digits, written unquoted) is malformed, which is why the suite
+/// writes it quoted then.
+///
+/// # Errors
+/// When the text isn't a YAML mapping.
+pub fn workspace_id_key(text: &str) -> Result<WorkspaceIdKey, String> {
+    let root = root_map(text, "the workspace file")?;
+    Ok(match root.get("id") {
+        None => WorkspaceIdKey::Absent,
+        Some(Value::String(s)) if is_workspace_id(s) => WorkspaceIdKey::Valid(s.clone()),
+        Some(v) => WorkspaceIdKey::Malformed(v.to_string()),
+    })
+}
+
 pub fn read_workspace_yaml(text: &str) -> Result<WorkspaceYaml, String> {
     let root = root_map(text, "the workspace file")?;
     let defaults = match root.get("defaults") {
@@ -226,15 +258,17 @@ pub(crate) fn to_json(y: &Yaml) -> Value {
     }
 }
 
-/// A new `lilith.yaml`.
-pub fn new_workspace_yaml(name: &str, created: &str) -> String {
+/// A new `lilith.yaml`, with the workspace id `id` (QA-038).
+pub fn new_workspace_yaml(name: &str, created: &str, id: &str) -> String {
     format!(
         "# Workspace settings (I2). Projects inherit `defaults` unless they override them.\n\
          name: {}\n\
          created: {}\n\
+         id: {}\n\
          defaults:\n  models: {{}}\n",
         scalar(name),
-        scalar(created)
+        scalar(created),
+        scalar(id)
     )
 }
 
@@ -394,8 +428,18 @@ hardware: {gpu: none}
         );
         assert_eq!(fixture, text);
 
-        let ws = new_workspace_yaml("Ünïcödé space", "2026-10-01");
+        let ws = new_workspace_yaml("Ünïcödé space", "2026-10-01", "0123456789abcdef");
         let w = read_workspace_yaml(&ws).unwrap();
+        assert_eq!(
+            workspace_id_key(&ws).unwrap(),
+            WorkspaceIdKey::Valid("0123456789abcdef".into())
+        );
+        // An all-digit id is quoted, so it reads back as the string it is.
+        let digits = new_workspace_yaml("x", "2026-10-01", "1234567890123456");
+        assert_eq!(
+            workspace_id_key(&digits).unwrap(),
+            WorkspaceIdKey::Valid("1234567890123456".into())
+        );
         assert_eq!(w.name.as_deref(), Some("Ünïcödé space"));
         assert_eq!(w.defaults["models"], json!({}));
         assert!(ws.lines().any(|l| l.starts_with('#')));
@@ -407,6 +451,38 @@ hardware: {gpu: none}
                 "../../lil-spec-tests/fixtures/sample-workspace/projects/sketchbook/progress.md"
             )
         );
+    }
+
+    #[test] // spec: QA-038
+    fn workspace_id_key_is_valid_only_as_16_lowercase_hex() {
+        use WorkspaceIdKey::{Absent, Malformed, Valid};
+        assert_eq!(workspace_id_key("name: x\n").unwrap(), Absent);
+        assert_eq!(workspace_id_key("").unwrap(), Absent);
+        assert_eq!(
+            workspace_id_key("name: x\nid: 0f3a9c2e5b7d4186\n").unwrap(),
+            Valid("0f3a9c2e5b7d4186".into())
+        );
+        assert_eq!(
+            workspace_id_key("id: '0123456789012345'\n").unwrap(),
+            Valid("0123456789012345".into())
+        );
+        for bad in [
+            "id: 0F3A9C2E5B7D4186",
+            "id: 0f3a9c2e5b7d418",
+            "id: 0f3a9c2e5b7d41860",
+            "id: 0f3a9c2e5b7d418g",
+            "id: 0123456789012345",
+            "id: ~",
+            "id: [a]",
+        ] {
+            assert!(
+                matches!(workspace_id_key(bad).unwrap(), Malformed(_)),
+                "{bad}"
+            );
+        }
+        assert!(workspace_id_key("- a list\n").is_err());
+        assert!(is_workspace_id("0123456789abcdef"));
+        assert!(!is_workspace_id("0123456789ABCDEF"));
     }
 
     #[test] // spec: CORE-067

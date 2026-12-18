@@ -1,7 +1,7 @@
 //! The workspace tools (ARCH-003, ARCH-090, ARCH-094, ARCH-098, CORE-007; owner decisions 1
 //! and 2), module `workspace`: `workspace.create`, `workspace.set_default` and
 //! `workspaces.list`. `lil workspace init|use` are thin wrappers over them, and so is the Home
-//! panel later; the core stays the only writer of `suite.toml` ([`register_workspace`]).
+//! panel later; the core stays the only writer of `suite.toml` ([`register_workspace_moving`]).
 //!
 //! | Tool | Effect | Arguments | `structured` result |
 //! |---|---|---|---|
@@ -12,9 +12,10 @@
 //! **`workspaces.list`** (the top bar's switcher, APP-006; Appendix G "Session and listing
 //! tools") reads `suite.toml` and writes nothing: `default_workspace` first, then each
 //! `[[workspaces]]` entry, each folder once (compared with `folder_key`). An existing folder
-//! has the id of its canonical path and that path, and `name` from its workspace file when the
-//! file has one; a folder that is gone is `missing`, with the path as registered and the id
-//! of that path made absolute. `served` marks the workspace this core serves, the default
+//! has its workspace id (`Env::workspace_id`, QA-038) and canonical path, and `name` from its
+//! workspace file when the file has one; a folder that is gone is `missing`, with the path as
+//! registered and the id recorded in its entry, else the hash of that path made absolute
+//! ([`registered_id`]). `served` marks the workspace this core serves, the default
 //! (owner decision 2), when its folder exists.
 //!
 //! **From an agent** (a caller that isn't `ui:*` or `cli`), both tools first judge the path on
@@ -36,8 +37,11 @@
 //!    install folder or a folder inside it (ARCH-094, [`refuse_inside`]), or a folder inside
 //!    another registered workspace.
 //! 3. A folder that holds a workspace file (`names::workspace_file_in`: `lilith.yaml`, or the
-//!    legacy one, R4) is registered only (`created: false`); nothing
-//!    is written in it.
+//!    legacy one, R4) is registered only (`created: false`); the only write in it is the
+//!    workspace id ([`adopt`], QA-038): a `lilith.yaml` without `id` gets its id as a targeted
+//!    edit, and a copy of a registered workspace (ruling R5: its id is that of a registered
+//!    folder that still exists elsewhere and still carries it) gets its own id, the hash of its
+//!    path, with a warning. A legacy workspace file is never written.
 //! 4. Otherwise the hub opens it and its store writes `projects/sketchbook/project.yaml`,
 //!    `projects/sketchbook/progress.md` (ARCH-098), the five `.gitignore` entries and the
 //!    `.gitattributes` entry `projects/** -text` (CORE-040), each appended to a file that
@@ -55,8 +59,12 @@
 //!    that says to run `lil doctor`. Any other caller's create (an agent, a script, `lil`)
 //!    writes no hook, since installing an executable needs your yes (P4b-R31, plan 4b audit):
 //!    `lil doctor` then reports `git.pre_commit` and offers it.
-//! 5. It is registered (the default when `default` says so, or when none is set), the hub
-//!    re-reads the default, and a workspace that isn't the default is closed again.
+//! 5. It is registered (the default when `default` says so, or when none is set), its id
+//!    recorded in its `[[workspaces]]` entry, the hub re-reads the default, and a workspace
+//!    that isn't the default is closed again. When the folder isn't registered yet and a
+//!    registered workspace whose folder is gone has its id, that registration moves to it
+//!    (ruling R4, `register_workspace_moving`): one entry, a moved default stays the default,
+//!    and the hub lets go of what it had open under the id.
 //!
 //! Warnings, never errors (Review Focus 4): a network or cloud-synced folder, and a volume
 //! that can't track files by ID (FAT, exFAT, or volume facts that can't be read). Such a
@@ -68,7 +76,9 @@
 //! **`workspace.set_default`:** the folder must hold a workspace file (`lilith.yaml`, or the
 //! legacy one), and is refused like `workspace.create`'s under an instruction-named component
 //! (as given and in its long form). Its `warnings` are the volume check's, as for
-//! `workspace.create`. It is registered as the default, the hub re-reads the default,
+//! `workspace.create`. The workspace id is written and a copy re-keyed as in
+//! `workspace.create`'s step 3, and a move is recognised as in its step 5. It is registered as
+//! the default, the hub re-reads the default,
 //! `{kind: "default_changed", id, path}` goes out on the `workspace` topic, and the old default
 //! is let go of: it closes once no call holds it.
 
@@ -94,7 +104,8 @@ use serde_json::json;
 
 use super::registry::{CallCtx, Registry, typed_tool};
 use crate::store::{
-    Store, StoreError, Writer, WsPath, fsops, instruction_component, register_workspace,
+    Store, StoreError, Writer, WsPath, fsops, instruction_component, register_workspace_moving,
+    registered_id, set_workspace_file_id,
 };
 use crate::workspace::{Access, WorkspaceHub, WorkspaceRef, volume_warnings};
 
@@ -564,6 +575,13 @@ fn listed(env: &Env, served: Option<&str>) -> Result<Vec<WorkspaceListed>, Strin
         .iter()
         .chain(suite.workspaces.iter().map(|w| &w.path))
         .filter(|p| !p.is_empty());
+    let recorded = |key: &str| {
+        suite
+            .workspaces
+            .iter()
+            .find(|w| folder_key(Path::new(&w.path)) == key)
+            .and_then(|w| w.id())
+    };
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for registered in paths {
@@ -578,7 +596,7 @@ fn listed(env: &Env, served: Option<&str>) -> Result<Vec<WorkspaceListed>, Strin
                 let path = strip_verbatim(&canonical);
                 check_workspace(&path);
                 WorkspaceListed {
-                    id: Env::workspace_hash(&canonical),
+                    id: Env::workspace_id(&canonical),
                     path: path.display().to_string(),
                     name: None,
                     default: is_default,
@@ -590,7 +608,7 @@ fn listed(env: &Env, served: Option<&str>) -> Result<Vec<WorkspaceListed>, Strin
             Ok(canonical) => {
                 let path = strip_verbatim(&canonical);
                 check_workspace(&path);
-                let id = Env::workspace_hash(&canonical);
+                let id = Env::workspace_id(&canonical);
                 let name = workspace_file_in(&path)
                     .and_then(|file| std::fs::read_to_string(file).ok())
                     .and_then(|text| read_workspace_yaml(&text).ok())
@@ -606,11 +624,9 @@ fn listed(env: &Env, served: Option<&str>) -> Result<Vec<WorkspaceListed>, Strin
                 }
             }
             Err(e) => {
-                let absolute =
-                    std::path::absolute(registered).unwrap_or_else(|_| PathBuf::from(registered));
                 let gone = e.kind() == std::io::ErrorKind::NotFound;
                 WorkspaceListed {
-                    id: Env::workspace_hash(&absolute),
+                    id: registered_id(registered, recorded(&key)),
                     path: registered.clone(),
                     name: None,
                     default: is_default,
@@ -709,9 +725,74 @@ fn resolve(abs: &Path, shown: &str, trace_id: &str) -> Result<WorkspaceRef, Erro
     let path = strip_verbatim(&canonical);
     check_workspace(&path);
     Ok(WorkspaceRef {
-        id: Env::workspace_hash(&canonical),
+        id: Env::workspace_id(&canonical),
         path,
     })
+}
+
+/// Step 3's one write in a workspace that is registered, not created (QA-038; rulings R3 and
+/// R5), before it is registered: a copy of a registered workspace ([`copy_of`]) gets its own
+/// id, the hash of its path, and the warning that says so; otherwise a `lilith.yaml` without
+/// `id` gets `ws.id` (its path's hash). Returns the workspace with the id it now has. A
+/// `lilith.yaml` whose id can't be added is logged and registered as it is (the first
+/// read-write open adds it); a copy whose id can't be changed is refused, since two folders
+/// would claim one id.
+///
+/// # Errors
+/// The store's error for a copy's `lilith.yaml` that can't be written.
+async fn adopt(
+    t: &Tools,
+    ws: WorkspaceRef,
+    trace_id: &str,
+) -> Result<(WorkspaceRef, Option<String>), ErrorBody> {
+    let fp = t.hub.failpoints();
+    let (root, id, env) = (ws.path.clone(), ws.id.clone(), t.env.clone());
+    let original = tokio::task::spawn_blocking(move || copy_of(&env, &root, &id))
+        .await
+        .unwrap_or_default();
+    if let Some(original) = original {
+        let own = Env::workspace_hash(&ws.path);
+        set_workspace_file_id(&ws.path, &own, false, fp)
+            .await
+            .map_err(|e| e.to_error(trace_id))?;
+        tracing::warn!(workspace = %ws.path.display(), original = %original.display(), id = %own, "a copy of a registered workspace was given its own id");
+        let warning = format!(
+            "This folder is a copy of the registered workspace \"{}\" (its lilith.yaml has the \
+             same id), so it was given its own id; the two are separate workspaces.",
+            original.display()
+        );
+        return Ok((
+            WorkspaceRef {
+                id: own,
+                path: ws.path,
+            },
+            Some(warning),
+        ));
+    }
+    if let Err(e) = set_workspace_file_id(&ws.path, &ws.id, true, fp).await {
+        tracing::warn!(workspace = %ws.path.display(), error = %e, "the workspace id can't be written; the first read-write open writes it");
+    }
+    Ok((ws, None))
+}
+
+/// The registered workspace folder `ws` is a copy of (ruling R5): another registered folder
+/// (`default_workspace` or a `[[workspaces]]` entry, compared with `folder_key`) that still
+/// exists and whose workspace id is `id`. `None` when there is none or `suite.toml` can't be
+/// read.
+fn copy_of(env: &Env, ws: &Path, id: &str) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(env.suite_toml_to_read()).ok()?;
+    let suite = SuiteToml::parse(&text).ok()?;
+    let own = folder_key(ws);
+    suite
+        .default_workspace
+        .iter()
+        .chain(suite.workspaces.iter().map(|w| &w.path))
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .filter(|canonical| canonical.is_dir())
+        .map(|canonical| (strip_verbatim(&canonical), Env::workspace_id(&canonical)))
+        .find(|(path, other)| folder_key(path) != own && other == id)
+        .map(|(path, _)| path)
 }
 
 /// The folders registered in `suite.toml` (none when it is missing or doesn't parse; a write
@@ -1014,7 +1095,7 @@ async fn write_layout(
     store
         .edit_text(
             &rel(WORKSPACE_FILE),
-            &keep_or(new_workspace_yaml(name, &today)),
+            &keep_or(new_workspace_yaml(name, &today, &ws.id)),
             Writer::Other,
         )
         .await
@@ -1045,6 +1126,15 @@ async fn default_switched(
     );
     if let Some(old) = old {
         t.hub.close(&old.id).await;
+    }
+}
+
+/// After a registration moved from the gone folder `from` to `ws` (ruling R4): the hub lets go
+/// of what it had open under the id, at the old path, so the next open is at the new one.
+async fn moved(t: &Tools, ws: &WorkspaceRef, from: Option<&str>) {
+    if let Some(from) = from {
+        tracing::info!(workspace = %ws.path.display(), from, id = %ws.id, "a moved workspace's registration followed it");
+        t.hub.close(&ws.id).await;
     }
 }
 
@@ -1171,6 +1261,13 @@ async fn create(
     let mut warnings = volume_warnings(t.probe.as_ref(), &ws.path);
     // 3. and 4.
     let created = workspace_file_in(&ws.path).is_none();
+    let ws = if created {
+        ws
+    } else {
+        let (ws, copied) = adopt(t, ws, trace_id).await?;
+        warnings.extend(copied);
+        ws
+    };
     if created {
         let name = args.name.clone().unwrap_or_else(|| {
             ws.path.file_name().map_or_else(
@@ -1190,10 +1287,15 @@ async fn create(
     t.hub.refresh_default();
     let old = t.hub.default_ref();
     let make_default = args.default.unwrap_or(old.is_none());
-    if let Err(e) = register_workspace(&t.env, &ws.path, make_default, t.hub.failpoints()).await {
-        close_unless_default(t, &ws).await;
-        return Err(e.to_error(trace_id));
-    }
+    let registered =
+        match register_workspace_moving(&t.env, &ws.path, make_default, t.hub.failpoints()).await {
+            Ok(registered) => registered,
+            Err(e) => {
+                close_unless_default(t, &ws).await;
+                return Err(e.to_error(trace_id));
+            }
+        };
+    moved(t, &ws, registered.moved_from.as_deref()).await;
     t.hub.refresh_default();
     let default = t.hub.default_id().as_deref() == Some(ws.id.as_str());
     if default {
@@ -1244,12 +1346,15 @@ async fn set_default(
     if let Some(e) = instruction_refusal(&args.path, &ws.path, trace_id) {
         return Err(e);
     }
-    let warnings = volume_warnings(t.probe.as_ref(), &ws.path);
+    let mut warnings = volume_warnings(t.probe.as_ref(), &ws.path);
+    let (ws, copied) = adopt(t, ws, trace_id).await?;
+    warnings.extend(copied);
     t.hub.refresh_default();
     let old = t.hub.default_ref();
-    register_workspace(&t.env, &ws.path, true, t.hub.failpoints())
+    let registered = register_workspace_moving(&t.env, &ws.path, true, t.hub.failpoints())
         .await
         .map_err(|e| e.to_error(trace_id))?;
+    moved(t, &ws, registered.moved_from.as_deref()).await;
     t.hub.refresh_default();
     default_switched(t, ctx, old.as_ref(), &ws).await;
     let path = ws.path.display().to_string();

@@ -1619,6 +1619,14 @@ fn eol_of(like: &str, text: &str) -> String {
     }
 }
 
+/// The workspace file of `ws` with its workspace id added (QA-038), so the open, which adds
+/// it to a file without one, leaves the file as it is; not written yet.
+fn with_id(env: &TestEnv, ws: &Path) -> String {
+    let text = std::fs::read_to_string(ws.join("lilith.yaml")).unwrap();
+    let line = lil_testkit::workspace::workspace_id_line(&env.workspace_id(ws));
+    format!("{text}{}", eol_of(&text, &line))
+}
+
 /// The workspace file's `hardware` key is rewritten, in place and leaving the rest of the file
 /// as it was, only when `gpu`, `vram_gb` or `ram_gb` differs (CORE-067).
 #[tokio::test(flavor = "multi_thread")] // spec: CORE-067
@@ -1627,7 +1635,7 @@ async fn profile_written_only_on_change_through_a_targeted_yaml_edit() {
     let ws = env.copy_fixture_workspace("hardware");
     env.register_workspace(&ws, true);
     let file = ws.join("lilith.yaml");
-    let original = std::fs::read_to_string(&file).unwrap();
+    let original = with_id(&env, &ws);
     let with_old = format!(
         "{original}{}",
         eol_of(
@@ -1698,7 +1706,8 @@ async fn profile_appends_a_missing_hardware_block() {
     let ws = env.copy_fixture_workspace("hardware-new");
     env.register_workspace(&ws, true);
     let file = ws.join("lilith.yaml");
-    let original = std::fs::read_to_string(&file).unwrap();
+    let original = with_id(&env, &ws);
+    lil_testkit::files::write_file(&file, original.as_bytes());
     let (_hub, open) = open_workspace(&env, &ws).await;
 
     let no_gpu =

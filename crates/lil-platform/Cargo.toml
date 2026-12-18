@@ -9,6 +9,8 @@ publish.workspace = true
 # ARCH-111: lil-platform is the only crate allowed to call Windows APIs.
 [dependencies]
 getrandom.workspace = true
+# The workspace id in a workspace's `lilith.yaml` (Env::workspace_id, QA-038).
+lil-schema = { path = "../lil-schema" }
 # GPU telemetry (CORE-059); loads the driver's nvml.dll at run time, so no NVIDIA GPU is needed
 # to build or test.
 nvml-wrapper.workspace = true

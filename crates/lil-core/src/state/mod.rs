@@ -1394,7 +1394,7 @@ mod tests {
         let folder = std::fs::canonicalize(env.make_workspace("late")).unwrap();
         let text = folder.to_string_lossy().into_owned();
         let ws = WorkspaceRef {
-            id: Env::workspace_hash(&folder),
+            id: Env::workspace_id(&folder),
             path: PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text)),
         };
         let db = env

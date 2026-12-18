@@ -4,6 +4,11 @@
 //! CORE-008), and the desktop settings only through `app/desktop.set` ([`set_desktop`],
 //! APP-146).
 //!
+//! A registration also records the workspace id (QA-038) in the folder's `[[workspaces]]`
+//! entry (`id = '<16 hex>'`), and moves the entry of a registered workspace whose folder is
+//! gone when the new folder carries its id (ruling R4, [`register_workspace_moving`]). An open
+//! records the id too ([`record_workspace_id`]).
+//!
 //! An edit is targeted (`lil_schema::suite_edit::register`, through `toml_edit`), so comments,
 //! key order and unknown keys and tables survive. The write is the store's swap, applied to a
 //! file outside any workspace:
@@ -44,7 +49,7 @@ use lil_platform::Env;
 use lil_platform::fs::{RetryClass, classify};
 use lil_platform::names::{BAK_MARKER, TMP_MARKER};
 use lil_platform::paths::folder_key;
-use lil_schema::{sha256_hex, suite_edit};
+use lil_schema::{SuiteToml, sha256_hex, suite_edit};
 
 use super::failpoints::FailPoints;
 use super::fsops;
@@ -71,6 +76,7 @@ enum Swap {
 /// Registers the workspace folder `path` in `env`'s `suite.toml` unless it is registered
 /// already (folders compared with `folder_key`, ruling Q6: the stored spelling is kept), and
 /// with `make_default` makes it `default_workspace`. Returns whether the file was written.
+/// [`register_workspace_moving`], without saying which registration moved.
 ///
 /// # Errors
 /// - `store.path_invalid`: `path` isn't valid Unicode;
@@ -84,23 +90,259 @@ pub async fn register_workspace(
     make_default: bool,
     fp: &FailPoints,
 ) -> Result<bool, StoreError> {
+    register_workspace_moving(env, path, make_default, fp)
+        .await
+        .map(|r| r.written)
+}
+
+/// What [`register_workspace_moving`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registered {
+    /// Whether `suite.toml` was written.
+    pub written: bool,
+    /// The registered path of the workspace whose registration moved to the new folder
+    /// (ruling R4), as it was written there.
+    pub moved_from: Option<String>,
+}
+
+/// [`register_workspace`], also recording the folder's workspace id (`Env::workspace_id`,
+/// QA-038) in its entry. When `path` isn't registered yet and a registered workspace whose
+/// folder is gone has its id (the `id` recorded in its entry, else the hash of its registered
+/// path), that registration moves to `path` (ruling R4): one entry, and a moved default stays
+/// the default. The id is read before the edit; a copy of a registered workspace must have
+/// been given its own id first (ruling R5).
+///
+/// # Errors
+/// As [`register_workspace`].
+pub async fn register_workspace_moving(
+    env: &Env,
+    path: &Path,
+    make_default: bool,
+    fp: &FailPoints,
+) -> Result<Registered, StoreError> {
+    let spelling = path.to_str().ok_or_else(|| StoreError::PathInvalid {
+        path: path.display().to_string(),
+        why: "a workspace path must be valid Unicode".to_string(),
+    })?;
+    let id = std::fs::canonicalize(path).map_or_else(
+        |_| Env::workspace_hash(path),
+        |canonical| Env::workspace_id(&canonical),
+    );
+    let key = |p: &str| folder_key(Path::new(p));
+    let moved = std::sync::Mutex::new(None);
+    let written = edit(env, fp, &|text| {
+        let from = moved_from(text, spelling, &id, &key);
+        let text = match &from {
+            Some(from) => suite_edit::move_path(text, from, spelling, &key)?,
+            None => text.to_string(),
+        };
+        *moved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = from;
+        let text = suite_edit::register(&text, spelling, make_default, &key)?;
+        suite_edit::record_id(&text, spelling, &id, &key)
+    })
+    .await?;
+    let moved_from = if written {
+        moved
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    } else {
+        None
+    };
+    if written {
+        tracing::info!(
+            workspace = spelling,
+            make_default,
+            moved_from = ?moved_from,
+            "suite.toml: a workspace registered"
+        );
+    }
+    Ok(Registered {
+        written,
+        moved_from,
+    })
+}
+
+/// The registered path, in `text`, of a workspace whose folder is gone and whose id is `id`,
+/// when `path` itself isn't registered (ruling R4); `None` otherwise. The default comes first.
+fn moved_from(text: &str, path: &str, id: &str, key: &dyn Fn(&str) -> String) -> Option<String> {
+    let suite = SuiteToml::parse(text.strip_prefix('\u{feff}').unwrap_or(text)).ok()?;
+    let want = key(path);
+    let default = suite.default_workspace.as_deref().filter(|p| !p.is_empty());
+    let entries = || suite.workspaces.iter().filter(|w| !w.path.is_empty());
+    if default.is_some_and(|d| key(d) == want) || entries().any(|w| key(&w.path) == want) {
+        return None;
+    }
+    let recorded = |p: &str| {
+        entries()
+            .find(|w| key(&w.path) == key(p))
+            .and_then(|w| w.id().map(str::to_string))
+    };
+    default
+        .into_iter()
+        .chain(entries().map(|w| w.path.as_str()))
+        .find(|p| {
+            matches!(std::fs::metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                && registered_id(p, recorded(p).as_deref()) == id
+        })
+        .map(str::to_string)
+}
+
+/// The id of the registered workspace `path` whose folder is gone: `recorded`, the `id` of its
+/// `[[workspaces]]` entry, else the hash of the path as registered (made absolute), as
+/// `workspaces.list` shows it.
+pub fn registered_id(path: &str, recorded: Option<&str>) -> String {
+    recorded.map_or_else(
+        || {
+            let absolute = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path));
+            Env::workspace_hash(&absolute)
+        },
+        str::to_string,
+    )
+}
+
+/// Records the workspace id `id` (QA-038) of the folder `path` in its `[[workspaces]]` entry
+/// when the entry lacks it or holds another one, and gives a `default_workspace` of `path`
+/// without an entry one, as registration does (`suite_edit::record_id`). A folder that isn't
+/// registered, or no `suite.toml`, writes nothing. Returns whether the file was written.
+///
+/// # Errors
+/// As [`register_workspace`].
+pub async fn record_workspace_id(
+    env: &Env,
+    path: &Path,
+    id: &str,
+    fp: &FailPoints,
+) -> Result<bool, StoreError> {
     let spelling = path.to_str().ok_or_else(|| StoreError::PathInvalid {
         path: path.display().to_string(),
         why: "a workspace path must be valid Unicode".to_string(),
     })?;
     let key = |p: &str| folder_key(Path::new(p));
+    // Only a change is written: an open never creates `suite.toml`, nor the new file from the
+    // legacy one, for nothing.
+    let file = env.suite_toml_to_read();
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(error(&file, &e)),
+    };
+    if suite_edit::record_id(&text, spelling, id, &key).is_ok_and(|new| new == text) {
+        return Ok(false);
+    }
     let written = edit(env, fp, &|text| {
-        suite_edit::register(text, spelling, make_default, &key)
+        suite_edit::record_id(text, spelling, id, &key)
     })
     .await?;
     if written {
         tracing::info!(
             workspace = spelling,
-            make_default,
-            "suite.toml: a workspace registered"
+            id,
+            "suite.toml: a workspace id recorded"
         );
     }
     Ok(written)
+}
+
+/// Sets the workspace id of the workspace folder `ws` to `id` in its `lilith.yaml` (QA-038), as
+/// a targeted edit (`yaml_edit`, ARCH-076) that keeps everything else, when the workspace isn't
+/// open in a store: at `workspace.create` registering an existing workspace and at
+/// `workspace.set_default` (ruling R3), and for a copy's own id (ruling R5). The write is this
+/// module's swap (steps 4–6), hash-checked against the text it edited. With `only_if_absent`,
+/// a file that has an `id` (valid or not) is left as it is. No `lilith.yaml` writes nothing.
+/// Returns whether the file was written.
+///
+/// # Errors
+/// As [`register_workspace`] (`store.io` also for a `lilith.yaml` the edit can't change),
+/// naming `lilith.yaml`.
+pub async fn set_workspace_file_id(
+    ws: &Path,
+    id: &str,
+    only_if_absent: bool,
+    fp: &FailPoints,
+) -> Result<bool, StoreError> {
+    use lil_platform::names::WORKSPACE_FILE;
+    use lil_schema::workspace_yaml::{WorkspaceIdKey, workspace_id_key};
+    use lil_schema::yaml_edit::{self, YamlEdit};
+
+    let file = ws.join(WORKSPACE_FILE);
+    let name = WsPath::parse(WORKSPACE_FILE).expect("`lilith.yaml` is a valid relative path");
+    let io = |why: String| StoreError::Io {
+        path: file.display().to_string(),
+        why,
+    };
+    // The swap's errors name `suite.toml`; these name the workspace file.
+    let renamed = |e: StoreError| match e {
+        StoreError::Busy(_) => StoreError::Busy(name.clone()),
+        StoreError::DiskFull(_) => StoreError::DiskFull(name.clone()),
+        StoreError::HashConflict {
+            backup,
+            cloud_only,
+            kept,
+            ..
+        } => StoreError::HashConflict {
+            path: name.clone(),
+            backup,
+            cloud_only,
+            kept,
+        },
+        e => e,
+    };
+    let edits = [YamlEdit::SetScalar {
+        path: vec!["id".to_string()],
+        value: id.to_string(),
+    }];
+    let mut changed_once = false;
+    loop {
+        let bytes = match std::fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(renamed(error(&file, &e))),
+        };
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| io("the file isn't UTF-8 text, so it was left as it is".to_string()))?;
+        if only_if_absent && !matches!(workspace_id_key(text), Ok(WorkspaceIdKey::Absent)) {
+            return Ok(false);
+        }
+        let new = yaml_edit::apply(text, &edits)
+            .map_err(|e| io(format!("its `id` can't be set ({e}); it was left as it is")))?;
+        if new == text {
+            return Ok(false);
+        }
+        let expected = sha256_hex(&bytes);
+        match swap(&file, Some(&expected), new.as_bytes(), fp)
+            .await
+            .map_err(renamed)?
+        {
+            Swap::Done => {
+                tracing::info!(file = %file.display(), id, "the workspace id was written");
+                return Ok(true);
+            }
+            Swap::Changed if !changed_once => changed_once = true,
+            Swap::Changed => {
+                return Err(StoreError::HashConflict {
+                    path: name,
+                    backup: None,
+                    cloud_only: false,
+                    kept: Vec::new(),
+                });
+            }
+            Swap::Kept(copy) => {
+                let kept = copy
+                    .file_name()
+                    .and_then(|n| WsPath::parse(&n.to_string_lossy()).ok())
+                    .into_iter()
+                    .collect();
+                return Err(StoreError::HashConflict {
+                    path: name,
+                    backup: None,
+                    cloud_only: false,
+                    kept,
+                });
+            }
+        }
+    }
 }
 
 /// Applies `caps` to `[caps]` (`app/caps.set`, CORE-008; `lil_schema::suite_edit::set_caps`):

@@ -334,10 +334,10 @@ fn create_writes_layout_and_registers_last() {
 }
 
 #[test] // spec: ARCH-003, CORE-007
-fn create_adopts_an_existing_workspace_without_writing() {
+fn create_adopts_an_existing_workspace_writing_only_its_id() {
     let env = TestEnv::new();
     let ws = env.make_workspace("Ünïcödé adopted");
-    let before = sha256_file(&ws.join("lilith.yaml"));
+    let before = std::fs::read_to_string(ws.join("lilith.yaml")).unwrap();
     let _core = core(&env);
     let mut pipe = none(&env);
 
@@ -345,7 +345,12 @@ fn create_adopts_an_existing_workspace_without_writing() {
     assert_eq!(out["status"], "ok", "{out}");
     assert_eq!(out["structured"]["created"], false, "{out}");
     assert_eq!(out["structured"]["default"], false, "{out}");
-    assert_eq!(sha256_file(&ws.join("lilith.yaml")), before);
+    // The only write: the workspace id (QA-038), its path's hash, added as a line.
+    let id = lil_platform::Env::workspace_hash(&std::fs::canonicalize(&ws).unwrap());
+    assert_eq!(
+        std::fs::read_to_string(ws.join("lilith.yaml")).unwrap(),
+        format!("{before}{}", lil_testkit::workspace::workspace_id_line(&id))
+    );
     for absent in [".gitignore", ".gitattributes", "projects", ".lilith"] {
         assert!(!ws.join(absent).exists(), "{absent} was written");
     }
@@ -1003,6 +1008,10 @@ fn workspaces_list_marks_the_default_and_the_served_one() {
     env.register_workspace(&PathBuf::from(arg(&a).to_uppercase()), false);
     env.register_workspace(&unnamed, false);
     let _core = core(&env);
+    // A session's first call opens `a`, which records its id in suite.toml (QA-038); the
+    // listing itself writes nothing.
+    let mut in_a = session(&env, &a);
+    in_a.tool_ok("workspaces.list", json!({}), None);
     let before = std::fs::read(env.env.suite_toml()).unwrap();
 
     let entry = |ws: &Path, name: Option<&str>, default: bool| {
@@ -1021,7 +1030,7 @@ fn workspaces_list_marks_the_default_and_the_served_one() {
          "served": false, "missing": true},
         entry(&unnamed, None, false),
     ]});
-    for mut pipe in [session(&env, &a), none(&env)] {
+    for mut pipe in [in_a, none(&env)] {
         let listed = pipe.tool_ok("workspaces.list", json!({}), None);
         assert_eq!(listed, expected);
     }
@@ -1062,6 +1071,230 @@ path = ",
     );
     let refused = none(&third).tool("workspaces.list", json!({}), None);
     assert_eq!(refused["error"]["code"], "store.io", "{refused}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The workspace id in lilith.yaml and suite.toml (QA-038)
+// ---------------------------------------------------------------------------------------------
+
+/// Renames `from` to `to` as an outside program would (moving a workspace folder).
+#[allow(clippy::disallowed_methods)]
+fn move_outside(from: &Path, to: &Path) {
+    std::fs::rename(from, to)
+        .unwrap_or_else(|e| panic!("{} -> {}: {e}", from.display(), to.display()));
+}
+
+/// The `[[workspaces]]` entries of the test channel's `suite.toml`, as `(path, id)`.
+fn entries(env: &TestEnv) -> Vec<(String, Option<String>)> {
+    let text = std::fs::read_to_string(env.env.suite_toml()).unwrap();
+    lil_schema::SuiteToml::parse(&text)
+        .unwrap()
+        .workspaces
+        .iter()
+        .map(|w| (w.path.clone(), w.id().map(str::to_string)))
+        .collect()
+}
+
+/// The path hash of the folder `ws` (`Env::workspace_hash` of its canonical path).
+fn path_hash(ws: &Path) -> String {
+    Env::workspace_hash(&std::fs::canonicalize(ws).unwrap())
+}
+
+#[test] // spec: QA-038, CORE-007
+fn create_writes_the_workspace_id_into_lilith_yaml_and_suite_toml() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let _core = core(&env);
+    let mut pipe = none(&env);
+    let ws = env.root().join("Ünïcödé fresh");
+    let out = create(&mut pipe, json!({"path": arg(&ws)}));
+    assert_eq!(out["status"], "ok", "{out}");
+    let id = path_hash(&ws);
+    assert_eq!(out["structured"]["id"], json!(id), "{out}");
+    let yaml = std::fs::read_to_string(ws.join("lilith.yaml")).unwrap();
+    assert!(
+        yaml.contains(&lil_testkit::workspace::workspace_id_line(&id)),
+        "{yaml}"
+    );
+    assert_eq!(env.workspace_id(&ws), id);
+    assert_eq!(
+        entries(&env),
+        [(canonical(&ws).display().to_string(), Some(id))]
+    );
+}
+
+/// Ruling R4: a workspace moved on its volume keeps its id, its single registration (the
+/// default stays the default), its local folder and its sessions; a second move is
+/// recognised through the id recorded in `suite.toml`. Every edit of `suite.toml` keeps its
+/// comments and other tables byte for byte.
+#[test] // spec: QA-038, ARCH-097, CORE-007
+fn a_moved_workspace_keeps_its_id_registration_and_local_folder() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let caps = "# my suite\n[caps]\n# a hand note\nmonthly = \"40.00\" # cap\n";
+    write_file(&env.env.suite_toml(), caps.as_bytes());
+    let first = env.make_workspace("Ünïcödé moved");
+    let id = path_hash(&first);
+    let local = {
+        let _core = core(&env);
+        let out = create(
+            &mut none(&env),
+            json!({"path": arg(&first), "default": true}),
+        );
+        assert_eq!(out["structured"]["id"], json!(id), "{out}");
+        // A session writes a note, so the workspace has its state.db in its local folder.
+        session(&env, &first).tool_ok(
+            "test.store_write",
+            json!({"path": "notes/a.txt", "text": "a", "expect": "new"}),
+            Some(&key()),
+        );
+        env.env.workspace_local_dir(&first).unwrap()
+    };
+    assert!(local.join("state.db").is_file());
+    let before = std::fs::read_to_string(env.env.suite_toml()).unwrap();
+    assert!(before.contains(caps), "{before}");
+    let spelling = |ws: &Path| canonical(ws).display().to_string();
+    let old = spelling(&first);
+    assert_eq!(entries(&env), [(old.clone(), Some(id.clone()))]);
+
+    // Moved on the same volume (the core stopped, as it holds core.lock while it runs).
+    let second = env.root().join("Ünïcödé moved twice").join("here");
+    fsops_dir(second.parent().unwrap());
+    move_outside(&first, &second);
+    {
+        let _core = core(&env);
+        let out = create(&mut none(&env), json!({"path": arg(&second)}));
+        assert_eq!(out["status"], "ok", "{out}");
+        assert_eq!(out["structured"]["created"], false, "{out}");
+        assert_eq!(out["structured"]["id"], json!(id), "{out}");
+        assert_eq!(out["structured"]["default"], true, "{out}");
+        assert_eq!(
+            std::fs::read_to_string(env.env.suite_toml()).unwrap(),
+            before.replace(&old, &spelling(&second)),
+            "only the path changed"
+        );
+        assert_eq!(env.env.workspace_local_dir(&second).unwrap(), local);
+        // A hello with the id is the new folder, with the old state.
+        let mut pipe = RawPipe::connect(&env);
+        let hello = pipe.hello(json!({"workspace": id}));
+        assert_eq!(hello["result"]["status"], "ok", "{hello}");
+        let path = hello["result"]["workspace"]["path"].as_str().unwrap();
+        assert!(same(Path::new(path), &second), "{hello}");
+        pipe.tool_ok("test.echo", json!({"text": "x"}), None);
+    }
+
+    // A second move: the registered path's hash is no longer the id, the recorded id is.
+    let third = env.root().join("Ünïcödé third");
+    move_outside(&second, &third);
+    let _core = core(&env);
+    let out = none(&env).tool_ok(
+        "workspace.set_default",
+        json!({"path": arg(&third)}),
+        Some(&key()),
+    );
+    assert_eq!(out["id"], json!(id), "{out}");
+    assert_eq!(entries(&env), [(spelling(&third), Some(id.clone()))]);
+    assert_eq!(registration(&env, &third), (true, true));
+    let text = std::fs::read_to_string(env.env.suite_toml()).unwrap();
+    assert!(text.contains(caps), "{text}");
+    assert_eq!(env.env.workspace_local_dir(&third).unwrap(), local);
+}
+
+/// Makes the folder `dir` for a test.
+fn fsops_dir(dir: &Path) {
+    lil_core::store::fsops::ensure_dir(dir).unwrap();
+}
+
+/// Ruling R4 with an entry from before ids were recorded: its id is the hash of its
+/// registered path, so a workspace whose `lilith.yaml` carries that id is still recognised.
+#[test] // spec: QA-038, CORE-007
+fn a_moved_workspace_whose_entry_has_no_id_is_still_recognised() {
+    let env = TestEnv::new();
+    let old = env.make_workspace("old place");
+    let id = path_hash(&old);
+    let yaml = old.join("lilith.yaml");
+    let text = std::fs::read_to_string(&yaml).unwrap();
+    write_file(&yaml, format!("{text}id: {id}\n").as_bytes());
+    env.register_workspace(&canonical(&old), true);
+    assert_eq!(entries(&env)[0].1, None, "the kit writes no id");
+    let new = env.root().join("new place");
+    move_outside(&old, &new);
+
+    let _core = core(&env);
+    let out = create(&mut none(&env), json!({"path": arg(&new)}));
+    assert_eq!(out["status"], "ok", "{out}");
+    assert_eq!(out["structured"]["id"], json!(id), "{out}");
+    assert_eq!(
+        entries(&env),
+        [(canonical(&new).display().to_string(), Some(id.clone()))]
+    );
+    assert_eq!(registration(&env, &new), (true, true));
+    session(&env, &new);
+}
+
+/// Ruling R5: a copy of a registered workspace whose folder still exists is given its own id
+/// (written to its lilith.yaml), with a warning; the original is untouched. Two registered
+/// folders that claim one id anyway are refused, naming both.
+#[test] // spec: QA-038, CORE-007
+fn a_copy_gets_its_own_id_and_two_claims_of_one_id_are_refused() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let original = env.make_workspace("Ünïcödé original");
+    let _core = core(&env);
+    let made = create(
+        &mut none(&env),
+        json!({"path": arg(&original), "default": true}),
+    );
+    assert_eq!(made["status"], "ok", "{made}");
+    let id = path_hash(&original);
+    let original_yaml = std::fs::read(original.join("lilith.yaml")).unwrap();
+    assert!(
+        String::from_utf8_lossy(&original_yaml)
+            .contains(&lil_testkit::workspace::workspace_id_line(&id))
+    );
+
+    let copy = env.root().join("Ünïcödé copy");
+    write_file(&copy.join("lilith.yaml"), &original_yaml);
+    let out = create(
+        &mut none(&env),
+        json!({"path": arg(&copy), "default": false}),
+    );
+    assert_eq!(out["status"], "ok", "{out}");
+    let own = path_hash(&copy);
+    assert_ne!(own, id);
+    assert_eq!(out["structured"]["id"], json!(own), "{out}");
+    let warnings = out["structured"]["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w
+            .as_str()
+            .unwrap()
+            .contains("is a copy of the registered workspace")),
+        "{out}"
+    );
+    assert_eq!(env.workspace_id(&copy), own);
+    assert_eq!(
+        std::fs::read_to_string(copy.join("lilith.yaml")).unwrap(),
+        String::from_utf8_lossy(&original_yaml).replace(
+            &lil_testkit::workspace::workspace_id_line(&id),
+            &lil_testkit::workspace::workspace_id_line(&own)
+        )
+    );
+    assert_eq!(
+        std::fs::read(original.join("lilith.yaml")).unwrap(),
+        original_yaml
+    );
+    assert_eq!(env.workspace_id(&original), id);
+
+    // Hand edits make two registered folders claim the id: a hello with it is refused.
+    write_file(&copy.join("lilith.yaml"), &original_yaml);
+    let mut pipe = RawPipe::connect(&env);
+    let hello = pipe.hello(json!({"workspace": id}));
+    let error = &hello["result"]["error"];
+    assert_eq!(error["code"], "workspace.unknown", "{hello}");
+    let message = error["message"].as_str().unwrap();
+    for ws in [&original, &copy] {
+        assert!(
+            message.contains(&canonical(ws).display().to_string()),
+            "{message}"
+        );
+    }
 }
 
 #[test] // spec: QA-003, ARCH-090

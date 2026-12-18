@@ -1409,7 +1409,7 @@ async fn unwired_services_leave_every_existing_tool_working() {
     let text = canonical.to_string_lossy().into_owned();
     let mut s = (*cli()).clone();
     s.workspace = Some(crate::workspace::WorkspaceRef {
-        id: lil_platform::Env::workspace_hash(&canonical),
+        id: lil_platform::Env::workspace_id(&canonical),
         path: std::path::PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text)),
     });
     let s = Arc::new(s);

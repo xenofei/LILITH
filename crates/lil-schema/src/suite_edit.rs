@@ -119,6 +119,155 @@ pub fn register(
     })
 }
 
+/// Records the workspace id `id` (QA-038) in the `[[workspaces]]` entry of `path` (compared
+/// through `key`, as [`register`]): `id = '<id>'`, written beside the entry's other keys and
+/// keeping the decor of an `id` it replaces. A `default_workspace` of `path` with no entry
+/// gets one, as [`register`] gives every default. Any other path changes nothing. Returns the
+/// new text; when nothing changes it is `text` itself, byte for byte. A leading UTF-8
+/// byte-order mark is kept.
+///
+/// # Errors
+/// The text isn't TOML, or `workspaces` or an entry isn't a table.
+pub fn record_id(
+    text: &str,
+    path: &str,
+    id: &str,
+    key: &dyn Fn(&str) -> String,
+) -> Result<String, String> {
+    let want = key(path);
+    let suite = crate::SuiteToml::parse(text.strip_prefix(BOM).unwrap_or(text))
+        .map_err(|e| format!("suite.toml is not valid TOML: {e}"))?;
+    let entry = suite.workspaces.iter().find(|w| key(&w.path) == want);
+    let text = match entry {
+        Some(w) if w.other.get("id").and_then(toml::Value::as_str) == Some(id) => {
+            return Ok(text.to_string());
+        }
+        Some(_) => text.to_string(),
+        None => match suite.default_workspace.as_deref() {
+            // The default's own spelling, as `register` keeps it.
+            Some(d) if key(d) == want => register(text, d, false, key)?,
+            _ => return Ok(text.to_string()),
+        },
+    };
+    edit_entries(&text, &mut |entry| {
+        if entry.get("path").and_then(Item::as_str).map(key) == Some(want.clone()) {
+            replace_string(entry, "id", id);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Moves the registration of `from` to `to` (ruling R4, a moved workspace): the
+/// `[[workspaces]]` entry of `from` (compared through `key`) gets `path = '<to>'`, keeping its
+/// other keys and decor, and a `default_workspace` of `from` becomes `to`, so a moved default
+/// stays the default. Returns the new text; when nothing changes it is `text` itself, byte for
+/// byte. A leading UTF-8 byte-order mark is kept.
+///
+/// # Errors
+/// The text isn't TOML, `default_workspace` isn't a string, or `workspaces` or an entry isn't
+/// a table.
+pub fn move_path(
+    text: &str,
+    from: &str,
+    to: &str,
+    key: &dyn Fn(&str) -> String,
+) -> Result<String, String> {
+    let want = key(from);
+    let text = edit_entries(text, &mut |entry| {
+        if entry.get("path").and_then(Item::as_str).map(key) == Some(want.clone()) {
+            replace_string(entry, "path", to);
+            true
+        } else {
+            false
+        }
+    })?;
+    let (bom, body) = match text.strip_prefix(BOM) {
+        Some(rest) => (true, rest),
+        None => (false, text.as_str()),
+    };
+    let mut doc: DocumentMut = body
+        .parse()
+        .map_err(|e| format!("suite.toml is not valid TOML: {e}"))?;
+    match doc.get("default_workspace").map(Item::as_str) {
+        Some(Some(d)) if key(d) == want => {
+            replace_string(doc.as_table_mut(), "default_workspace", to);
+        }
+        Some(None) => return Err("suite.toml: `default_workspace` is not a string".into()),
+        _ => return Ok(text),
+    }
+    let mut out = doc.to_string();
+    if bom {
+        out.insert(0, BOM);
+    }
+    Ok(out)
+}
+
+/// Sets `key` to the string `s`: an existing value is replaced in place, so the key's own
+/// comments and the value's decor stay; a missing key is added at the end of the table.
+fn replace_string(table: &mut dyn toml_edit::TableLike, key: &str, s: &str) {
+    match table.get_mut(key) {
+        Some(item) => {
+            let decor = item.as_value().map(|v| v.decor().clone());
+            *item = value(s);
+            if let (Some(decor), Some(v)) = (decor, item.as_value_mut()) {
+                *v.decor_mut() = decor;
+            }
+        }
+        None => {
+            table.insert(key, value(s));
+        }
+    }
+}
+
+/// Calls `f` on each `workspaces` entry, `[[workspaces]]` tables or an inline array's tables,
+/// until it returns `true`; the text is rewritten only when it did and the document changed.
+fn edit_entries(
+    text: &str,
+    f: &mut dyn FnMut(&mut dyn toml_edit::TableLike) -> bool,
+) -> Result<String, String> {
+    let (bom, body) = match text.strip_prefix(BOM) {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let mut doc: DocumentMut = body
+        .parse()
+        .map_err(|e| format!("suite.toml is not valid TOML: {e}"))?;
+    let before = doc.to_string();
+    match doc.get_mut("workspaces") {
+        None => {}
+        Some(Item::ArrayOfTables(list)) => {
+            for entry in list.iter_mut() {
+                if f(entry) {
+                    break;
+                }
+            }
+        }
+        Some(Item::Value(Value::Array(list))) => {
+            for v in list.iter_mut() {
+                let Some(entry) = v.as_inline_table_mut() else {
+                    return Err("suite.toml: a `workspaces` entry is not a table".into());
+                };
+                if f(entry) {
+                    break;
+                }
+            }
+        }
+        Some(_) => return Err("suite.toml: `workspaces` is not a list of tables".into()),
+    }
+    let after = doc.to_string();
+    Ok(if after == before {
+        text.to_string()
+    } else {
+        let mut out = after;
+        if bom {
+            out.insert(0, BOM);
+        }
+        out
+    })
+}
+
 /// A change of `[caps]` (`app/caps.set`, CORE-008): each field `None` leaves its key as it is,
 /// `Some(None)` removes it and `Some(Some(amount))` sets it (a decimal string in the display
 /// currency, written as a TOML string).
@@ -544,6 +693,60 @@ monthly_usd = 50\n";
         let suite = crate::SuiteToml::parse(&out).unwrap();
         assert_eq!(suite.default_workspace.as_deref(), Some(r"C:\Work\A"));
         assert_eq!(suite.workspaces.len(), 2);
+    }
+
+    /// Recording an id and moving a registration are targeted edits: every other key,
+    /// comment, table (`[caps]` here) and the order come through byte for byte.
+    #[test] // spec: CORE-007, QA-038
+    fn suite_record_id_and_move_path_keep_everything_else() {
+        let text = "# my suite\ndefault_workspace = 'C:\\Work\\A' # the main one\n\n\
+                    [caps]\n# a hand note\nmonthly = \"40.00\"\n\n\
+                    [[workspaces]]\npath = 'C:\\Work\\A'\npinned = true # mine\n\n\
+                    [[workspaces]]\npath = 'D:\\b'\nid = 'ffffffffffffffff' # old\n";
+        let id = "0f3a9c2e5b7d4186";
+        let out = record_id(text, r"c:\work\a\", id, &fold).unwrap();
+        assert_eq!(
+            out,
+            text.replace(
+                "pinned = true # mine\n",
+                "pinned = true # mine\nid = \"0f3a9c2e5b7d4186\"\n"
+            )
+        );
+        // Recorded again: byte for byte.
+        assert_eq!(record_id(&out, r"C:\Work\A", id, &fold).unwrap(), out);
+        // A different id replaces the old one and keeps its comment.
+        let out = record_id(text, r"D:\b", id, &fold).unwrap();
+        assert_eq!(
+            out,
+            text.replace(
+                "id = 'ffffffffffffffff' # old",
+                "id = \"0f3a9c2e5b7d4186\" # old"
+            )
+        );
+        // A path that is neither registered nor the default: nothing.
+        assert_eq!(record_id(text, r"E:\c", id, &fold).unwrap(), text);
+        // A default without an entry gets one, as registration gives it.
+        let bare = "default_workspace = 'E:\\c'\n[caps]\nmonthly = \"1\"\n";
+        let out = record_id(bare, r"e:\c", id, &fold).unwrap();
+        let suite = crate::SuiteToml::parse(&out).unwrap();
+        assert_eq!(suite.workspaces.len(), 1);
+        assert_eq!(suite.workspaces[0].path, r"E:\c");
+        assert_eq!(suite.workspaces[0].id(), Some(id));
+        assert!(out.starts_with(bare), "{out}");
+        // Inline arrays.
+        let inline = "workspaces = [{path = 'C:\\a', pinned = true}]\n";
+        let out = record_id(inline, r"c:\A", id, &fold).unwrap();
+        let suite = crate::SuiteToml::parse(&out).unwrap();
+        assert_eq!(suite.workspaces[0].id(), Some(id));
+        assert_eq!(suite.workspaces[0].other["pinned"].as_bool(), Some(true));
+
+        // A move: the entry's path and the default change, nothing else.
+        let moved = move_path(text, r"c:\work\a", r"F:\New\A", &fold).unwrap();
+        assert_eq!(moved, text.replace(r"'C:\Work\A'", r"'F:\New\A'"));
+        // A move of another entry leaves the default.
+        let moved = move_path(text, r"D:\b", r"F:\b", &fold).unwrap();
+        assert_eq!(moved, text.replace(r"'D:\b'", r"'F:\b'"));
+        assert_eq!(move_path(text, r"E:\c", r"F:\c", &fold).unwrap(), text);
     }
 
     #[test] // spec: CORE-007, ARCH-090

@@ -223,7 +223,7 @@ pub fn inspect_suite_toml(env: &Env) -> SuiteTomlState {
     let default = PathBuf::from(default);
     match std::fs::canonicalize(&default) {
         Ok(canonical) if canonical.is_dir() => SuiteTomlState::Ok {
-            id: Env::workspace_hash(&canonical),
+            id: Env::workspace_id(&canonical),
             default,
         },
         _ => SuiteTomlState::DefaultMissing(default),

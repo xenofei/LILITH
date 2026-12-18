@@ -980,6 +980,9 @@ async fn a_create_that_stopped_before_progress_is_finished_by_the_retry() {
     let (fp, arm) = fail_replace_once();
     let fx = fx_full(&env, &ws, None, fp);
     let create = json!({"project": "harbor", "name": "Harbor", "type": "game"});
+    // The workspace's open writes its id into lilith.yaml (QA-038, a replace of its own), so
+    // it is opened before the replaces are counted.
+    fx.ok("s_1", "projects.list", json!({})).await;
 
     // project.yaml is written (one replace), then the progress.md write fails.
     arm.store(1, Ordering::SeqCst);

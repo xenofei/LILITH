@@ -271,7 +271,12 @@ fn read_only_open_without_a_state_db_uses_memory_and_creates_nothing() {
     let yaml = rt
         .block_on(second.store.read(&WsPath::parse("lilith.yaml").unwrap()))
         .unwrap();
-    assert_eq!(yaml.as_deref(), Some(&b"name: shared\n"[..]));
+    // The read-write open (channel A) added the workspace id (QA-038); B read it.
+    let want = format!(
+        "name: shared\n{}",
+        lil_testkit::workspace::workspace_id_line(&ws.id)
+    );
+    assert_eq!(yaml.as_deref(), Some(want.as_bytes()));
     rt.block_on(second.store.orphans()).unwrap();
 
     // Through the dispatcher: a read tool runs, a write tool gets `workspace.read_only`.
@@ -581,6 +586,76 @@ fn legacy_lock(ws: &WorkspaceRef) -> PathBuf {
 fn old_core_takes(path: &Path) -> Option<lil_platform::fs::LockedFile> {
     fsops::ensure_dir(path.parent().unwrap()).unwrap();
     fsops::lock_exclusive(path).unwrap()
+}
+
+/// QA-038, rulings R1 and R3: a read-write open writes the workspace id into a `lilith.yaml`
+/// without one, as a targeted edit that keeps its comments and order; either access records
+/// the id in the workspace's `suite.toml` entry. A read-only open, a malformed id and a legacy
+/// workspace file are never written.
+#[test] // spec: QA-038, ARCH-076
+fn open_writes_the_workspace_id_only_read_write_and_only_when_absent() {
+    use lil_platform::names::LEGACY_WORKSPACE_FILE;
+    let env = TestEnv::new();
+    let root = env.make_workspace("kept");
+    let yaml = root.join("lilith.yaml");
+    let text = "# my settings\nname: kept   # mine\ncreated: 2026-10-01\ndefaults:\n  models: {}\n";
+    write_file(&yaml, text.as_bytes());
+    env.register_workspace(&root, true);
+    let ws = workspace_ref(&root);
+    let states = registry(&env.env);
+    let (hub, _) = hub(&env.env, &states);
+    let rt = runtime();
+    let read = || std::fs::read_to_string(&yaml).unwrap();
+    let recorded = || {
+        let text = std::fs::read_to_string(env.env.suite_toml()).unwrap();
+        let suite = lil_schema::SuiteToml::parse(&text).unwrap();
+        suite.workspaces[0].id().map(str::to_string)
+    };
+    assert_eq!(recorded(), None);
+
+    // Read-only (another core holds core.lock): the file stays as it is; suite.toml, this
+    // core's own file, records the id.
+    let other = old_core_takes(&core_lock(&ws)).expect("the other core's lock");
+    let open = rt.block_on(hub.open(&ws)).unwrap();
+    assert_eq!(open.access, Access::ReadOnly);
+    assert_eq!(read(), text);
+    assert_eq!(recorded().as_deref(), Some(ws.id.as_str()));
+    drop(open);
+    rt.block_on(hub.close(&ws.id));
+    drop(other);
+
+    // Read-write: the id is added as the last line, and nothing else changes.
+    let want = format!(
+        "{text}{}",
+        lil_testkit::workspace::workspace_id_line(&ws.id)
+    );
+    for _ in 0..2 {
+        let open = rt.block_on(hub.open(&ws)).unwrap();
+        assert_eq!(open.access, Access::ReadWrite);
+        assert_eq!(read(), want, "written once");
+        drop(open);
+        rt.block_on(hub.close(&ws.id));
+    }
+    assert_eq!(env.workspace_id(&root), ws.id);
+
+    // A malformed id is left as it is, and the path's hash stands in.
+    let bad = format!("{text}id: Not-An-Id   # by hand\n");
+    write_file(&yaml, bad.as_bytes());
+    let open = rt.block_on(hub.open(&ws)).unwrap();
+    assert_eq!(open.access, Access::ReadWrite);
+    assert_eq!(read(), bad);
+    assert_eq!(env.workspace_id(&root), ws.id);
+    drop(open);
+    rt.block_on(hub.close(&ws.id));
+
+    // A legacy workspace file is never written, and no lilith.yaml is made.
+    let legacy = workspace_ref(&env.make_legacy_workspace("old"));
+    let legacy_file = legacy.path.join(LEGACY_WORKSPACE_FILE);
+    let before = std::fs::read(&legacy_file).unwrap();
+    let open = rt.block_on(hub.open(&legacy)).unwrap();
+    assert_eq!(open.access, Access::ReadWrite);
+    assert_eq!(std::fs::read(&legacy_file).unwrap(), before);
+    assert!(!legacy.path.join("lilith.yaml").exists());
 }
 
 #[test] // spec: ARCH-028

@@ -417,6 +417,25 @@ impl Env {
         digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
     }
 
+    /// The workspace id of the folder `canonical` (QA-038): the top-level `id` of its
+    /// `lilith.yaml` when that is a workspace id (16 lowercase hex characters), else
+    /// [`Env::workspace_hash`]. A missing, unreadable or malformed file or `id` is the hash;
+    /// the legacy workspace file is never read (its workspace has no stored id). Reads the
+    /// file, writes nothing and warns about nothing: the core's open warns about a malformed
+    /// `id`.
+    pub fn workspace_id(canonical: &Path) -> String {
+        let file = strip_verbatim(canonical).join(names::WORKSPACE_FILE);
+        std::fs::read_to_string(file)
+            .ok()
+            .and_then(
+                |text| match lil_schema::workspace_yaml::workspace_id_key(&text) {
+                    Ok(lil_schema::workspace_yaml::WorkspaceIdKey::Valid(id)) => Some(id),
+                    _ => None,
+                },
+            )
+            .unwrap_or_else(|| Self::workspace_hash(canonical))
+    }
+
     /// Per-workspace local data folder. Canonicalises `workspace` (so it must exist), then
     /// defers to [`Env::workspace_local_dir_for_canonical`].
     pub fn workspace_local_dir(&self, workspace: &Path) -> Result<PathBuf, EnvError> {
@@ -427,23 +446,24 @@ impl Env {
         self.workspace_local_dir_for_canonical(&canonical)
     }
 
-    /// The pure half of [`Env::workspace_local_dir`]: `canonical` is already canonical.
+    /// [`Env::workspace_local_dir`] for a `canonical` that is already canonical. Keyed by
+    /// [`Env::workspace_id`], so it reads the folder's `lilith.yaml`.
     ///
-    /// - Same volume as `local_dir`: `<local_dir>\workspaces\<hash>`.
-    /// - Otherwise: `<volume root>\.lilith-local\<hash>` ([`names::LOCAL_DIR`]).
+    /// - Same volume as `local_dir`: `<local_dir>\workspaces\<id>`.
+    /// - Otherwise: `<volume root>\.lilith-local\<id>` ([`names::LOCAL_DIR`]).
     pub fn workspace_local_dir_for_canonical(&self, canonical: &Path) -> Result<PathBuf, EnvError> {
         self.local_dir_under(canonical, &self.local_dir(), names::LOCAL_DIR)
     }
 
-    /// `<local>\workspaces\<hash>` when `canonical` is on `local`'s volume, else
-    /// `<volume root>\<volume_dir>\<hash>`.
+    /// `<local>\workspaces\<id>` when `canonical` is on `local`'s volume, else
+    /// `<volume root>\<volume_dir>\<id>`.
     fn local_dir_under(
         &self,
         canonical: &Path,
         local: &Path,
         volume_dir: &str,
     ) -> Result<PathBuf, EnvError> {
-        let hash = Self::workspace_hash(canonical);
+        let hash = Self::workspace_id(canonical);
         let ws = strip_verbatim(canonical);
         let local = local.to_path_buf();
         let ws_volume = self
@@ -1091,6 +1111,58 @@ mod tests {
             e.workspace_local_dir(&missing),
             Err(EnvError::Io { .. })
         ));
+    }
+
+    /// The workspace id is `lilith.yaml`'s `id` when valid, else the path hash, and the local
+    /// folder follows it: a folder moved on one volume keeps its local folder, and one moved
+    /// to another volume gets the same id under that volume's `.lilith-local`.
+    #[test] // spec: QA-038, ARCH-097
+    fn workspace_id_reads_lilith_yaml_and_keys_the_local_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(tmp.path()).unwrap();
+        let hash = Env::workspace_hash(&canonical);
+        // No file, an id-less file, a malformed id, the legacy file only: the hash.
+        assert_eq!(Env::workspace_id(&canonical), hash);
+        let file = canonical.join(names::WORKSPACE_FILE);
+        std::fs::write(&file, "name: a\n").unwrap();
+        assert_eq!(Env::workspace_id(&canonical), hash);
+        std::fs::write(&file, "name: a\nid: 0F3A9C2E5B7D4186\n").unwrap();
+        assert_eq!(Env::workspace_id(&canonical), hash);
+        std::fs::write(&file, "name: a\nid: [\n").unwrap();
+        assert_eq!(Env::workspace_id(&canonical), hash);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(
+            canonical.join(names::LEGACY_WORKSPACE_FILE),
+            "name: a\nid: 0f3a9c2e5b7d4186\n",
+        )
+        .unwrap();
+        assert_eq!(Env::workspace_id(&canonical), hash);
+        // A valid id, also through a `\\?\` spelling.
+        std::fs::write(&file, "name: a\nid: 0f3a9c2e5b7d4186\n").unwrap();
+        assert_eq!(Env::workspace_id(&canonical), "0f3a9c2e5b7d4186");
+
+        // The local folder is keyed by it, on the local volume and on another one.
+        #[derive(Debug)]
+        struct Fixed(&'static str);
+        impl VolumeResolver for Fixed {
+            fn volume_root(&self, p: &Path) -> io::Result<PathBuf> {
+                Ok(PathBuf::from(if p.starts_with(r"C:\L") {
+                    r"C:\"
+                } else {
+                    self.0
+                }))
+            }
+        }
+        let same = env(Channel::Stable).with_volume_resolver(Arc::new(Fixed(r"C:\")));
+        assert_eq!(
+            same.workspace_local_dir_for_canonical(&canonical).unwrap(),
+            PathBuf::from(r"C:\L\LILITH\workspaces\0f3a9c2e5b7d4186")
+        );
+        let other = env(Channel::Stable).with_volume_resolver(Arc::new(Fixed(r"E:\")));
+        assert_eq!(
+            other.workspace_local_dir_for_canonical(&canonical).unwrap(),
+            PathBuf::from(r"E:\.lilith-local\0f3a9c2e5b7d4186")
+        );
     }
 
     #[test] // spec: QA-038
