@@ -2115,3 +2115,90 @@ async fn a_redirects_file_that_does_not_parse_leads_nowhere() {
     drop(open);
     fx.shutdown().await;
 }
+
+/// Hands the store's changes to the index, then reads the derived `stale` of `assets` after
+/// each batch.
+struct FlagsPerBatch {
+    index: Arc<lil_core::index::Index>,
+    assets: [&'static str; 2],
+    seen: std::sync::Mutex<Vec<[bool; 2]>>,
+}
+
+impl lil_core::store::ChangeSink for FlagsPerBatch {
+    fn applied<'a>(
+        &'a self,
+        events: &'a [lil_core::store::StoreEvent],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.index.applied(events).await;
+            let mut flags = [false; 2];
+            for (flag, asset) in flags.iter_mut().zip(self.assets) {
+                *flag = self
+                    .index
+                    .asset(P, asset)
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("no {P}/{asset}"))
+                    .stale;
+            }
+            self.seen.lock().unwrap().push(flags);
+        })
+    }
+}
+
+const SPARE: &str = "prop_spare_lamp";
+
+/// The flags of a dependent that is out of date and one that isn't hold through every change the
+/// store makes for an accepted move (the redirect first, then the manifest's name, then its
+/// `asset_id`).
+#[tokio::test] // spec: CORE-048, ARCH-125, CORE-153
+async fn an_accepted_move_never_flips_a_dependent_flag() {
+    let fx = Fx::with(|ws| {
+        approve(ws, CRANE, "1.1.0");
+        lamp_takes(ws, &format!("{CRANE}@1.0.0"), None);
+        // A second dependent, current: it takes the approved version.
+        let mut spare = read_json(&manifest_file(ws, LAMP));
+        spare["asset_id"] = json!(SPARE);
+        spare["inputs"] = json!([{"ref": format!("{CRANE}@1.1.0"), "role": "reference"}]);
+        for key in ["hashes", "files", "selected", "recipe"] {
+            spare.as_object_mut().unwrap().shift_remove(key);
+        }
+        write_file(
+            &manifest_file(ws, SPARE),
+            serde_json::to_string_pretty(&spare).unwrap().as_bytes(),
+        );
+    });
+    let open = fx.open().await;
+    assert!(derived_stale(&open, LAMP).await);
+    assert!(!derived_stale(&open, SPARE).await);
+
+    // Moved outside the suite: until the move is accepted no redirect exists, and the old name
+    // resolves nowhere, on disk too, so it makes nothing stale.
+    outside_rename(&asset_dir(&fx.ws, CRANE), &asset_dir(&fx.ws, ORIGAMI));
+    assert!(!derived_stale(&open, LAMP).await);
+    assert!(!derived_stale(&open, SPARE).await);
+
+    // The accepted move, read after every batch of changes the store hands the index.
+    let watch = Arc::new(FlagsPerBatch {
+        index: open.index.clone(),
+        assets: [LAMP, SPARE],
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    open.store.set_sink(watch.clone());
+    fx.ok(
+        "asset.accept_move",
+        json!({"project": P, "asset_id": ORIGAMI}),
+    )
+    .await;
+    let seen = watch.seen.lock().unwrap().clone();
+    assert!(
+        seen.len() >= 3,
+        "the redirect, the name, the asset_id: {seen:?}"
+    );
+    assert!(seen.iter().all(|f| *f == [true, false]), "{seen:?}");
+    open.store.set_sink(open.index.clone());
+    assert!(derived_stale(&open, LAMP).await);
+    assert!(!derived_stale(&open, SPARE).await);
+    drop(open);
+    fx.shutdown().await;
+}
