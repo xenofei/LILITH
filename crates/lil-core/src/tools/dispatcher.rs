@@ -1304,8 +1304,8 @@ impl Redispatch {
     }
 
     /// Tells the error sink (the Diagnostics' recent errors, ARCH-121) of an error of a call of
-    /// `tool` that isn't its outcome: the pick log's `pick_log.append_failed` (CORE-176), which
-    /// never fails the call and isn't a protocol error code. Nothing once the core is gone.
+    /// `tool` that isn't its outcome: the pick log's `pick_log.append_failed` (CORE-176), a
+    /// listed code that never fails the call. Nothing once the core is gone.
     pub(crate) fn report_error(&self, code: &str, tool: &str, message: &str) {
         if let Some(inner) = self.inner.upgrade() {
             inner.sink_error(code, tool, message);

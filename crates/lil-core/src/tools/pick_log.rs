@@ -72,7 +72,7 @@ use crate::store::{WsPath, append_local_line, fsops};
 /// The log's file name in the workspace's local data folder.
 pub const PICKS_FILE: &str = "picks.jsonl";
 /// The Diagnostics entry of a failed append (Appendix H "Pick log").
-pub const APPEND_FAILED: &str = "pick_log.append_failed";
+pub const APPEND_FAILED: &str = lil_protocol::codes::PICK_LOG_APPEND_FAILED.code;
 /// The thumbnail tier the copy keeps, at scale 1 (P4b-R13).
 pub const PICK_THUMB_PX: u32 = 96;
 /// How long the copy waits for its thumbnail.

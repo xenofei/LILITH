@@ -105,6 +105,13 @@ pub const PROVIDER_RATE_LIMITED: CodeSpec =
     spec("provider.rate_limited", C::Transient, R::Auto, true);
 pub const PROVIDER_SPEND_LIMIT: CodeSpec =
     spec("provider.spend_limit", C::ExternalDown, R::Never, false);
+/// A hosted provider refused the content (QA-005, round 13); no adapter returns it until plan 6b.
+pub const PROVIDER_CONTENT_REFUSED: CodeSpec = spec(
+    "provider.content_refused",
+    C::UserFixable,
+    R::AfterResolve,
+    true,
+);
 pub const QUOTA_PLAN_LIMIT: CodeSpec =
     spec("quota.plan_limit", C::ExternalDown, R::AfterResolve, true);
 pub const WORKSPACE_UNKNOWN: CodeSpec =
@@ -325,6 +332,10 @@ pub const REPAIR_NOT_NEEDED: CodeSpec = spec("repair.not_needed", C::UserFixable
 pub const REPAIR_NOT_NEEDED_MESSAGE: &str = "This asset doesn't need that repair.";
 /// An inbox entry (`import_id`) the inbox doesn't hold (CORE-179).
 pub const INBOX_UNKNOWN: CodeSpec = spec("inbox.unknown", C::UserFixable, R::AfterResolve, false);
+/// A Review decision the pick log couldn't take (CORE-176): a Diagnostics entry only, never a
+/// call's outcome; the decision stands and nothing appends the line again.
+pub const PICK_LOG_APPEND_FAILED: CodeSpec =
+    spec("pick_log.append_failed", C::Transient, R::Never, false);
 /// A region note `id` the asset's manifest doesn't hold (CORE-180); `data: {id}`.
 pub const NOTE_UNKNOWN: CodeSpec = spec("note.unknown", C::UserFixable, R::AfterResolve, false);
 /// An asset already holds 500 counted region notes (CORE-180, OD-20); `data: {limit: 500}`.
@@ -346,6 +357,7 @@ pub const ALL: &[&CodeSpec] = &[
     &MODEL_MISSING,
     &PROVIDER_RATE_LIMITED,
     &PROVIDER_SPEND_LIMIT,
+    &PROVIDER_CONTENT_REFUSED,
     &QUOTA_PLAN_LIMIT,
     &WORKSPACE_UNKNOWN,
     &WORKSPACE_UNSUPPORTED,
@@ -406,6 +418,7 @@ pub const ALL: &[&CodeSpec] = &[
     &COLLECTION_NAME_TAKEN,
     &REPAIR_NOT_NEEDED,
     &INBOX_UNKNOWN,
+    &PICK_LOG_APPEND_FAILED,
     &NOTE_UNKNOWN,
     &NOTE_LIMIT,
 ];
@@ -462,6 +475,12 @@ mod tests {
         ("model.missing", C::UserFixable, R::AfterResolve, true),
         ("provider.rate_limited", C::Transient, R::Auto, true),
         ("provider.spend_limit", C::ExternalDown, R::Never, false),
+        (
+            "provider.content_refused",
+            C::UserFixable,
+            R::AfterResolve,
+            true,
+        ),
         ("quota.plan_limit", C::ExternalDown, R::AfterResolve, true),
         ("workspace.unknown", C::UserFixable, R::AfterResolve, false),
         (
@@ -622,6 +641,7 @@ mod tests {
         ),
         ("repair.not_needed", C::UserFixable, R::Never, false),
         ("inbox.unknown", C::UserFixable, R::AfterResolve, false),
+        ("pick_log.append_failed", C::Transient, R::Never, false),
         ("note.unknown", C::UserFixable, R::AfterResolve, false),
         ("note.limit", C::UserFixable, R::AfterResolve, false),
     ];
@@ -637,7 +657,7 @@ mod tests {
 
     #[test] // spec: QA-003, QA-004, QA-005
     fn code_specs_follow_the_table() {
-        assert_eq!(TABLE.len(), 76);
+        assert_eq!(TABLE.len(), 78);
         assert_eq!(ALL.len(), TABLE.len());
         for (spec, (code, category, retry, provisional)) in ALL.iter().zip(TABLE) {
             assert_eq!(spec.code, *code);
@@ -753,6 +773,39 @@ mod tests {
             );
         }
         assert_eq!(&ALL[ALL.len() - 2..], &[&NOTE_UNKNOWN, &NOTE_LIMIT]);
+    }
+
+    /// The two codes that were only named elsewhere (Appendix D): `provider.content_refused`
+    /// (provisional) after `provider.spend_limit`, and the pick log's `pick_log.append_failed`
+    /// after `inbox.unknown`.
+    #[test] // spec: QA-005, CORE-176, QA-003
+    fn the_content_refusal_and_pick_log_codes_are_in_the_table() {
+        let want = [
+            (
+                &PROVIDER_CONTENT_REFUSED,
+                &PROVIDER_SPEND_LIMIT,
+                (
+                    "provider.content_refused",
+                    C::UserFixable,
+                    R::AfterResolve,
+                    true,
+                ),
+            ),
+            (
+                &PICK_LOG_APPEND_FAILED,
+                &INBOX_UNKNOWN,
+                ("pick_log.append_failed", C::Transient, R::Never, false),
+            ),
+        ];
+        for (spec, before, row) in want {
+            assert_eq!(
+                (spec.code, spec.category, spec.retry, spec.provisional),
+                row
+            );
+            assert!(TABLE.contains(&row), "{} is in the table", row.0);
+            let at = ALL.iter().position(|a| *a == spec).unwrap();
+            assert_eq!(ALL[at - 1], before, "{} follows {}", row.0, before.code);
+        }
     }
 
     /// Plan 4b's `repair.not_needed` (Appendix D; Task 8): `user_fixable`, `never`, with its
