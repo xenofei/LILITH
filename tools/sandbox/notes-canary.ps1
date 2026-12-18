@@ -706,6 +706,14 @@ $directPaths = @()
 $directFree = $false
 $directOut = Join-Path $resultDir 'direct'
 $overall = $null
+# A run's evidence never mixes with an earlier run's: this script's own outputs in the results
+# folder are cleared first (with -DirectOnly too, so no part A file of an earlier run is left beside it).
+if (-not $DryRun -and (Test-Path -LiteralPath $resultDir)) {
+    foreach ($old in @($Result, (Join-Path $resultDir 'log.jsonl'), (Join-Path $resultDir 'report.json'), $directOut, (Join-Path $resultDir 'diag')) +
+                    @(Get-ChildItem -LiteralPath $resultDir -Directory -Filter 'note-*' | ForEach-Object FullName)) {
+        Remove-Item -LiteralPath $old -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 
 try {
     # --- 1. Before -------------------------------------------------------------------------------
