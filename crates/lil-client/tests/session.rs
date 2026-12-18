@@ -680,6 +680,13 @@ fn set_workspace_rehellos_and_never_changes_the_default() {
     env.register_workspace(&served, true);
     env.register_workspace(&other, false);
     let suite_toml = env.env.suite_toml();
+    // The open records the served workspace's id in its entry (Appendix E); the entry has it
+    // already, so the file is left as it is.
+    let id = env.workspace_id(&served);
+    let text = std::fs::read_to_string(&suite_toml).unwrap();
+    let (head, entries) = text.split_at(text.find("[[workspaces]]").expect("the entries"));
+    let entries = entries.replacen("ws-served'\n", &format!("ws-served'\nid = \"{id}\"\n"), 1);
+    lil_testkit::files::write_file(&suite_toml, format!("{head}{entries}").as_bytes());
     let before = std::fs::read(&suite_toml).unwrap();
     let cfg = config(&env);
 
@@ -690,7 +697,6 @@ fn set_workspace_rehellos_and_never_changes_the_default() {
         let first = wait_ready(&mut state, None).await;
         assert!(first.workspace.is_none(), "{first:?}");
 
-        let id = env.workspace_id(&served);
         let hello = session.set_workspace(&id).await.expect("set_workspace");
         assert_eq!(
             hello.workspace.as_ref().map(|w| w.id.as_str()),
