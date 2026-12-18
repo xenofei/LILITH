@@ -642,7 +642,19 @@ try {
         $send = Wait-For { & $exact 'Send' $CT::Button } 10 'Send'
         $sendClicked = $true
         Click-Element $send
-        [void](Wait-For { Find-NameStarting 'Sent: ' } 15 'the note box to say the note is sent')
+        # The box says "Sent: <state>" only once it has read the note's state back, which can come after
+        # the app has already started its note runner. So the note is sent when either the box says so
+        # or `lil dev notes list` shows it past draft; whichever comes first, within 60 s.
+        [void](Wait-For {
+            if (Find-NameStarting 'Sent: ') { return $true }
+            $r = Invoke-LilTimed @('dev', 'notes', 'list')
+            if ($r.ExitCode -eq 0) {
+                foreach ($line in $r.Output) {
+                    if ($line.StartsWith('{') -and ($line | ConvertFrom-Json -DateKind String).state -notin @('draft', $null)) { return $true }
+                }
+            }
+            return $null
+        } 60 'the note to be sent (the box''s "Sent: " or the note listed past draft)')
         Pass '"Send" sends the note'
     } catch {
         Rethrow-Stretch $_
