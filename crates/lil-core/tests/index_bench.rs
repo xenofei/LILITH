@@ -39,8 +39,11 @@ fn make_dir(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
 }
 
-/// `assets` assets in three projects, each a manifest and two files its `hashes` lists.
-fn workspace(env: &TestEnv, assets: usize) -> PathBuf {
+/// `assets` assets in three projects, each a manifest and two files its `hashes` lists. With
+/// `inputs`, each asset also takes two others of its project as inputs (the first at an older
+/// version on every other asset, so half are derived-stale), and one asset in five names its
+/// first input by an old name that `registry/redirects.yaml` leads on (CORE-048).
+fn workspace(env: &TestEnv, assets: usize, inputs: bool) -> PathBuf {
     // A bare folder: only the asset files.
     let ws = env.root().join("ws-bench");
     make_dir(&ws);
@@ -51,6 +54,7 @@ fn workspace(env: &TestEnv, assets: usize) -> PathBuf {
             .map(str::to_string)
             .unwrap_or_else(|| ws.to_string_lossy().into_owned()),
     );
+    let mut redirects = String::from("redirects:\n");
     for i in 0..assets {
         let project = ["alpha", "beta", "gamma"][i % 3];
         let asset = format!("asset_{i:05}");
@@ -61,7 +65,7 @@ fn workspace(env: &TestEnv, assets: usize) -> PathBuf {
         let notes = format!("notes {i}").into_bytes();
         write_file(&dir.join("v1.0.0").join("image.png"), &image);
         write_file(&dir.join("v1.0.0").join("notes.txt"), &notes);
-        let manifest = json!({
+        let mut manifest = json!({
             "schema_version": 1,
             "asset_id": asset,
             "project": project,
@@ -75,9 +79,34 @@ fn workspace(env: &TestEnv, assets: usize) -> PathBuf {
                 "v1.0.0/notes.txt": format!("sha256:{}", sha256_bytes(&notes)),
             },
         });
+        if inputs {
+            // Two others of the same project: three and six on, past the end the first of it.
+            let same = |k: usize| if k < assets { k } else { k % 3 };
+            let (a, b) = (same(i + 3), same(i + 6));
+            let first = if i % 5 == 0 {
+                redirects.push_str(&format!(
+                    "  - from: {project}/old_{i:05}\n    to: {project}/asset_{a:05}\n    \
+                     moved_utc: 2026-11-01T10:00:00Z\n    by: cli\n"
+                ));
+                format!("old_{i:05}")
+            } else {
+                format!("asset_{a:05}")
+            };
+            let version = if i % 2 == 0 { "0.9.0" } else { "1.0.0" };
+            manifest["inputs"] = json!([
+                {"ref": format!("{first}@{version}"), "role": "reference"},
+                {"ref": format!("asset_{b:05}@1.0.0"), "role": "reference"},
+            ]);
+        }
         write_file(
             &dir.join(format!("{asset}.manifest.json")),
             manifest.to_string().as_bytes(),
+        );
+    }
+    if inputs {
+        write_file(
+            &ws.join("registry").join("redirects.yaml"),
+            redirects.as_bytes(),
         );
     }
     ws
@@ -96,7 +125,7 @@ fn open(env: &TestEnv, ws: &Path) -> Index {
 async fn cold_rebuild_of_2000_assets_fits_the_budget() {
     let env = TestEnv::new();
     let setup = Instant::now();
-    let ws = workspace(&env, 2000);
+    let ws = workspace(&env, 2000, false);
     let index = open(&env, &ws);
     println!("setup of 2,000 assets x 3 files: {:.2?}", setup.elapsed());
 
@@ -125,7 +154,7 @@ async fn cold_rebuild_of_2000_assets_fits_the_budget() {
 async fn warm_reconcile_of_10000_assets_fits_the_budget() {
     let env = TestEnv::new();
     let setup = Instant::now();
-    let ws = workspace(&env, 10_000);
+    let ws = workspace(&env, 10_000, false);
     let index = open(&env, &ws);
     index.rebuild().await.expect("indexed once");
     println!(
@@ -156,6 +185,62 @@ async fn warm_reconcile_of_10000_assets_fits_the_budget() {
         "nothing changed, nothing is hashed: {report:?}"
     );
     assert_eq!(report.unchanged, 30_000);
+    assert!(
+        took <= budget,
+        "the warm reconcile took {took:.3} s; the budget is {budget} s"
+    );
+}
+
+/// The cold rebuild of 2,000 assets, each with two inputs and one in five by a redirected name
+/// (the derived `stale` flags, CORE-048), within the same budget. Ignored like the facet benches:
+/// `-E 'binary(index_bench) & test(/with_inputs/)'`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-042, CORE-048
+#[ignore = "bench"]
+async fn cold_rebuild_of_2000_assets_with_inputs_fits_the_budget() {
+    let env = TestEnv::new();
+    let ws = workspace(&env, 2000, true);
+    let index = open(&env, &ws);
+    let started = Instant::now();
+    let report = index.rebuild().await.expect("the rebuild");
+    let took = started.elapsed().as_secs_f64();
+    let budget = params::budget("index_rebuild_2000_assets_s");
+    println!(
+        "cold rebuild of 2,000 assets with inputs and redirects: {took:.3} s (budget {budget} s)"
+    );
+    let stale = index
+        .assets(AssetQuery {
+            stale: Some(true),
+            ..AssetQuery::default()
+        })
+        .await
+        .unwrap()
+        .total;
+    assert_eq!(report.hashed, 2001, "the manifests and the redirects file");
+    assert_eq!(stale, 1000, "the even assets take an older version");
+    assert!(
+        took <= budget,
+        "the cold rebuild took {took:.3} s; the budget is {budget} s"
+    );
+}
+
+/// The warm reconcile of 10,000 assets with inputs and redirects, nothing changed, within the
+/// same budget. Ignored like the facet benches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: CORE-042, CORE-048
+#[ignore = "bench"]
+async fn warm_reconcile_of_10000_assets_with_inputs_fits_the_budget() {
+    let env = TestEnv::new();
+    let ws = workspace(&env, 10_000, true);
+    let index = open(&env, &ws);
+    index.rebuild().await.expect("indexed once");
+    let started = Instant::now();
+    let report = index.reconcile(Scope::All).await.expect("the reconcile");
+    let took = started.elapsed().as_secs_f64();
+    let budget = params::budget("index_warm_reconcile_10000_assets_s");
+    println!(
+        "warm reconcile of 10,000 assets with inputs and redirects: {took:.3} s (budget {budget} s)"
+    );
+    assert_eq!(report.hashed, 0, "{report:?}");
+    assert_eq!(report.unchanged, 30_001);
     assert!(
         took <= budget,
         "the warm reconcile took {took:.3} s; the budget is {budget} s"
