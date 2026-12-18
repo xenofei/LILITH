@@ -641,6 +641,49 @@ fn set_default_registers_and_switches() {
     assert_eq!(std::fs::read(env.env.suite_toml()).unwrap(), before);
 }
 
+/// `workspace.set_default` runs `workspace.create`'s volume check and returns its warnings,
+/// always as a list (Review Focus 4).
+#[test] // spec: CORE-041, ARCH-089
+fn set_default_warns_on_network_or_cloud_volumes() {
+    let env = TestEnv::new();
+    let volume = FakeVolume::new();
+    let _core = core_with(&env, volume.clone(), FailPoints::none());
+    let mut pipe = none(&env);
+
+    for (name, fake) in [
+        ("network", facts("NTFS", true, false)),
+        ("cloud", facts("NTFS", false, true)),
+        ("pinned", Volume::Pinned),
+    ] {
+        volume.set(fake);
+        let ws = env.make_workspace(name);
+        let out = pipe.tool_ok(
+            "workspace.set_default",
+            json!({"path": arg(&ws)}),
+            Some(&key()),
+        );
+        assert_eq!(out["warnings"], json!([NETWORK_WARNING]), "{name}: {out}");
+        assert_eq!(registration(&env, &ws), (true, true), "{name}");
+    }
+    volume.set(facts("FAT32", false, false));
+    let fat = env.make_workspace("fat");
+    let out = pipe.tool_ok(
+        "workspace.set_default",
+        json!({"path": arg(&fat)}),
+        Some(&key()),
+    );
+    assert_eq!(out["warnings"], json!([NO_FILE_IDS_WARNING]), "{out}");
+    // A local NTFS or ReFS folder has none, and says so with an empty list.
+    volume.set(facts("NTFS", false, false));
+    let local = env.make_workspace("local");
+    let out = pipe.tool_ok(
+        "workspace.set_default",
+        json!({"path": arg(&local)}),
+        Some(&key()),
+    );
+    assert_eq!(out["warnings"], json!([]), "{out}");
+}
+
 #[test] // spec: ARCH-028, ARCH-090
 fn set_default_closes_the_old_workspace() {
     let env = TestEnv::new();

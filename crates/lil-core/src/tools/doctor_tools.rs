@@ -102,8 +102,7 @@ use serde_json::Value;
 use super::registry::{CallCtx, Registry, typed_tool};
 use super::workspace_tools::{
     GITATTRIBUTES_ENTRY, GITIGNORE_ENTRIES, HookState, LFS_BEGIN, LFS_CLASSES, LFS_END, LfsBlock,
-    WORKSPACE_MODULE, hook_state, lfs_block, volume_warnings, with_lfs_block, with_lines,
-    write_hook,
+    WORKSPACE_MODULE, hook_state, lfs_block, with_lfs_block, with_lines, write_hook,
 };
 use crate::index::FileState;
 use crate::projects::active::STATE_JSON;
@@ -113,7 +112,7 @@ use crate::store::{
     DOCTOR_EXEMPT_PATH, Store, StoreError, Writer, WsPath, fsops, instruction_component,
     names_instruction, path_key,
 };
-use crate::workspace::OpenWorkspace;
+use crate::workspace::{OpenWorkspace, volume_warnings};
 
 const DOCTOR_DESCRIPTION: &str = "Check the session's workspace and repair what is safe to \
     repair: the git repository's core.longpaths=true and lfs.setlockablereadonly=false (in the \

@@ -6,7 +6,7 @@
 //! | Tool | Effect | Arguments | `structured` result |
 //! |---|---|---|---|
 //! | `workspace.create` | write | `{path, name?, default?}` | `{id, path, created, default, warnings}` |
-//! | `workspace.set_default` | write | `{path}` | `{id, path}` |
+//! | `workspace.set_default` | write | `{path}` | `{id, path, warnings}` |
 //! | `workspaces.list` | read | `{}` | `{workspaces: [{id, path, name?, default, served, missing}]}` |
 //!
 //! **`workspaces.list`** (the top bar's switcher, APP-006; Appendix G "Session and listing
@@ -60,11 +60,15 @@
 //!
 //! Warnings, never errors (Review Focus 4): a network or cloud-synced folder, and a volume
 //! that can't track files by ID (FAT, exFAT, or volume facts that can't be read). Such a
-//! workspace is created and served as one without stable IDs.
+//! workspace is created and served as one without stable IDs. The same check
+//! ([`volume_warnings`]) runs at `workspace.set_default`, which returns its warnings, and at
+//! every open of a workspace (`WorkspaceHub::open`), which publishes them as a `volume_warning`
+//! event.
 //!
 //! **`workspace.set_default`:** the folder must hold a workspace file (`lilith.yaml`, or the
 //! legacy one), and is refused like `workspace.create`'s under an instruction-named component
-//! (as given and in its long form). It is registered as the default, the hub re-reads the default,
+//! (as given and in its long form). Its `warnings` are the volume check's, as for
+//! `workspace.create`. It is registered as the default, the hub re-reads the default,
 //! `{kind: "default_changed", id, path}` goes out on the `workspace` topic, and the old default
 //! is let go of: it closes once no call holds it.
 
@@ -75,7 +79,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
-use lil_platform::fs::{PLACEHOLDER_ATTRIBUTES, Probe};
+use lil_platform::fs::Probe;
 use lil_platform::names::{WORKSPACE_FILE, workspace_file_in};
 use lil_platform::paths::{folder_key, strip_verbatim};
 use lil_platform::{Env, check_workspace};
@@ -92,7 +96,7 @@ use super::registry::{CallCtx, Registry, typed_tool};
 use crate::store::{
     Store, StoreError, Writer, WsPath, fsops, instruction_component, register_workspace,
 };
-use crate::workspace::{Access, WorkspaceHub, WorkspaceRef};
+use crate::workspace::{Access, WorkspaceHub, WorkspaceRef, volume_warnings};
 
 /// The LILITH module of every product tool: always available, never filtered (CORE-058).
 pub const WORKSPACE_MODULE: &str = "workspace";
@@ -352,18 +356,9 @@ pub const PRE_COMMIT_MARKER: &str = "# lilith-pre-commit v1";
 /// The first project of every workspace (ARCH-098).
 const SKETCHBOOK: &str = "sketchbook";
 
-/// `FILE_ATTRIBUTE_PINNED` and `FILE_ATTRIBUTE_UNPINNED` (winnt.h): cloud-files states a
-/// synced folder carries besides the placeholder attributes.
-const CLOUD_PIN_ATTRIBUTES: u32 = 0x0008_0000 | 0x0010_0000;
-
-/// The warning for a folder on a network or cloud-synced volume.
-pub const NETWORK_WARNING: &str = "This folder is on a network or cloud-synced volume. A sync \
-    client can change files there behind LILITH's back, and file IDs there aren't \
-    trusted, so changes are found by size and time. A local disk is safer for a workspace.";
-
-/// The warning for a volume without stable file IDs.
-pub const NO_FILE_IDS_WARNING: &str = "This volume can't track files by ID, so changes are \
-    found by size and time, and a file changed in the last 2 seconds is hashed again.";
+// The volume check's warnings live with the check, in the workspace module, which every open
+// runs; the tools name them from there.
+pub use crate::workspace::{NETWORK_WARNING, NO_FILE_IDS_WARNING};
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -403,6 +398,8 @@ pub struct SetDefaultArgs {
 pub struct SetDefaultResult {
     pub id: String,
     pub path: String,
+    /// The volume check's warnings (Review Focus 4), as for `workspace.create`.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -751,32 +748,6 @@ fn refusal(path: &Path, env: &Env) -> Option<String> {
             key != other && is_inside(&key, &other)
         })
         .map(|other| format!("it is inside the registered workspace \"{other}\""))
-}
-
-/// The warnings for the workspace folder `path` (Review Focus 4).
-pub(crate) fn volume_warnings(probe: &dyn Probe, path: &Path) -> Vec<String> {
-    let cloud_attributes = probe
-        .identity(path)
-        .is_ok_and(|i| i.attributes & (PLACEHOLDER_ATTRIBUTES | CLOUD_PIN_ATTRIBUTES) != 0);
-    let (synced, no_ids) = match probe.volume_info(path) {
-        Ok(info) => (
-            info.remote || info.cloud_sync_root || cloud_attributes,
-            !(info.fs_name.eq_ignore_ascii_case("NTFS")
-                || info.fs_name.eq_ignore_ascii_case("ReFS")),
-        ),
-        Err(e) => {
-            tracing::info!(folder = %path.display(), error = %e, "the volume facts can't be read; it is served without stable IDs");
-            (cloud_attributes, true)
-        }
-    };
-    let mut warnings = Vec::new();
-    if synced {
-        warnings.push(NETWORK_WARNING.to_string());
-    }
-    if no_ids {
-        warnings.push(NO_FILE_IDS_WARNING.to_string());
-    }
-    warnings
 }
 
 /// `text` with each of `lines` that it lacks appended, in the file's own line ending; the
@@ -1273,6 +1244,7 @@ async fn set_default(
     if let Some(e) = instruction_refusal(&args.path, &ws.path, trace_id) {
         return Err(e);
     }
+    let warnings = volume_warnings(t.probe.as_ref(), &ws.path);
     t.hub.refresh_default();
     let old = t.hub.default_ref();
     register_workspace(&t.env, &ws.path, true, t.hub.failpoints())
@@ -1283,7 +1255,14 @@ async fn set_default(
     let path = ws.path.display().to_string();
     tracing::info!(workspace = %path, "workspace.set_default");
     let summary = format!("default workspace: {path}");
-    Ok((SetDefaultResult { id: ws.id, path }, summary))
+    Ok((
+        SetDefaultResult {
+            id: ws.id,
+            path,
+            warnings,
+        },
+        summary,
+    ))
 }
 
 #[cfg(test)]

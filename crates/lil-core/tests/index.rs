@@ -235,6 +235,9 @@ struct FakeProbe {
     hook: OnceLock<Hook>,
     /// `volume_info` waits while the gate is closed.
     gated: AtomicBool,
+    /// How many `volume_info` calls pass a closed gate first: the open's own volume check
+    /// (`WorkspaceHub::open` step 5a), which comes before the first reconcile starts.
+    passes: AtomicU64,
     open: Mutex<bool>,
     opened: Condvar,
     waiting: Mutex<u32>,
@@ -282,9 +285,12 @@ impl FakeProbe {
         std::mem::take(&mut *self.order.lock().unwrap())
     }
 
+    /// A probe whose gate holds the first reconcile's `volume_info`, after letting the
+    /// open's own volume check through.
     fn gated() -> Arc<FakeProbe> {
         let probe = FakeProbe::new();
         probe.gated.store(true, Ordering::SeqCst);
+        probe.passes.store(1, Ordering::SeqCst);
         probe
     }
 
@@ -353,7 +359,11 @@ impl Probe for FakeProbe {
     }
 
     fn volume_info(&self, path: &Path) -> std::io::Result<VolumeInfo> {
-        if self.gated.load(Ordering::SeqCst) {
+        let passes = self
+            .passes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if self.gated.load(Ordering::SeqCst) && !passes {
             *self.waiting.lock().unwrap() += 1;
             self.waited.notify_all();
             let open = self.open.lock().unwrap();

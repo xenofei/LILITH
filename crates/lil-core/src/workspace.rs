@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use lil_platform::fs::{LockedFile, Probe};
+use lil_platform::fs::{LockedFile, PLACEHOLDER_ATTRIBUTES, Probe};
 use lil_platform::names::{LEGACY_WORKSPACE_DIR, WORKSPACE_DIR};
 use lil_platform::paths::strip_verbatim;
 use lil_platform::{Clock, Env, IdSource, check_workspace};
@@ -51,6 +51,46 @@ use crate::watch::{WatchConfig, Watcher};
 
 /// The UI action and the tool that make another workspace the default (`lil workspace use`).
 pub const SET_DEFAULT_ACTION: &str = "workspace.set_default";
+
+/// `FILE_ATTRIBUTE_PINNED` and `FILE_ATTRIBUTE_UNPINNED` (winnt.h): cloud-files states a
+/// synced folder carries besides the placeholder attributes.
+const CLOUD_PIN_ATTRIBUTES: u32 = 0x0008_0000 | 0x0010_0000;
+
+/// The warning for a folder on a network or cloud-synced volume.
+pub const NETWORK_WARNING: &str = "This folder is on a network or cloud-synced volume. A sync \
+    client can change files there behind LILITH's back, and file IDs there aren't \
+    trusted, so changes are found by size and time. A local disk is safer for a workspace.";
+
+/// The warning for a volume without stable file IDs.
+pub const NO_FILE_IDS_WARNING: &str = "This volume can't track files by ID, so changes are \
+    found by size and time, and a file changed in the last 2 seconds is hashed again.";
+
+/// The volume check's warnings for the workspace folder `path` (Review Focus 4), which
+/// `workspace.create`, `workspace.set_default` and every open run.
+pub(crate) fn volume_warnings(probe: &dyn Probe, path: &Path) -> Vec<String> {
+    let cloud_attributes = probe
+        .identity(path)
+        .is_ok_and(|i| i.attributes & (PLACEHOLDER_ATTRIBUTES | CLOUD_PIN_ATTRIBUTES) != 0);
+    let (synced, no_ids) = match probe.volume_info(path) {
+        Ok(info) => (
+            info.remote || info.cloud_sync_root || cloud_attributes,
+            !(info.fs_name.eq_ignore_ascii_case("NTFS")
+                || info.fs_name.eq_ignore_ascii_case("ReFS")),
+        ),
+        Err(e) => {
+            tracing::info!(folder = %path.display(), error = %e, "the volume facts can't be read; it is served without stable IDs");
+            (cloud_attributes, true)
+        }
+    };
+    let mut warnings = Vec::new();
+    if synced {
+        warnings.push(NETWORK_WARNING.to_string());
+    }
+    if no_ids {
+        warnings.push(NO_FILE_IDS_WARNING.to_string());
+    }
+    warnings
+}
 
 /// Resolves the `workspace` of a hello: `"none"` is `None`; the id of the default workspace
 /// is that workspace.
@@ -500,6 +540,9 @@ impl WorkspaceHub {
     ///    `{kind: "orphans", paths}` when there are any. Read-write, the conflict copies come
     ///    from recovery's walk, so the open walks the tree once before the index's own walk
     ///    (plan-2b Minor 9); read-only, `orphans()` walks it;
+    ///    5a. the volume check (`workspace.create`'s, Review Focus 4), read-write and read-only
+    ///    alike: its warnings, when there are any, are logged and published once on the
+    ///    `workspace` topic as `{kind: "volume_warning", warnings}`;
     /// 6. the index (`index.db` read-write, in memory read-only), set as the store's change
     ///    sink; then (read-write only) the one-time naming of old trust records' sources
     ///    (`Store::name_trust_refs`, [`TRUST_REF_NAMES`]), which never fails the open;
@@ -629,6 +672,18 @@ impl WorkspaceHub {
             let paths: Vec<Value> = orphans.iter().map(|p| Value::from(p.as_str())).collect();
             self.events
                 .publish("workspace", json!({"kind": "orphans", "paths": paths}));
+        }
+        // 5a.
+        let (root, probe) = (ws.path.clone(), self.probe.clone());
+        let warnings = tokio::task::spawn_blocking(move || volume_warnings(probe.as_ref(), &root))
+            .await
+            .unwrap_or_default();
+        if !warnings.is_empty() {
+            tracing::warn!(workspace = %ws.path.display(), ?warnings, "the workspace's volume can't be fully trusted");
+            self.events.publish(
+                "workspace",
+                json!({"kind": "volume_warning", "warnings": warnings}),
+            );
         }
         // 6.
         let index = self.open_index(ws, access).await;

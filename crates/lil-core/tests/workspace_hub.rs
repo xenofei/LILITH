@@ -390,6 +390,96 @@ fn open_lists_orphans_once_on_the_workspace_topic() {
     );
 }
 
+/// The real probe on a network volume (Review Focus 4).
+#[derive(Debug)]
+struct NetworkVolume;
+
+impl lil_platform::fs::Probe for NetworkVolume {
+    fn identity(&self, path: &Path) -> std::io::Result<lil_platform::fs::FileIdentity> {
+        SystemProbe.identity(path)
+    }
+
+    fn volume_info(&self, _path: &Path) -> std::io::Result<lil_platform::fs::VolumeInfo> {
+        Ok(lil_platform::fs::VolumeInfo {
+            fs_name: "NTFS".to_string(),
+            remote: true,
+            cloud_sync_root: false,
+        })
+    }
+
+    fn open_read(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        SystemProbe.open_read(path)
+    }
+}
+
+/// The volume check runs once per open, read-write or read-only, and its warnings go out once
+/// on `workspace`, as the orphans do; a later open of the workspace says them again.
+#[test] // spec: CORE-041, ARCH-089
+fn open_on_a_network_volume_warns_once_on_the_workspace_topic() {
+    use lil_core::tools::workspace_tools::NETWORK_WARNING;
+    let env = TestEnv::new();
+    let ws = workspace_ref(&env.make_workspace("shared"));
+    let states = registry(&env.env);
+    let clock: Arc<dyn Clock> = FakeClock::new();
+    let events = Arc::new(EventBus::new(clock.clone()));
+    let hub = WorkspaceHub::new(
+        env.env.clone(),
+        states.clone(),
+        events.clone(),
+        clock,
+        Arc::new(SeqIds::new()),
+        FailPoints::none(),
+        Arc::new(NetworkVolume),
+        lil_core::watch::WatchConfig::default(),
+    );
+    let rt = runtime();
+
+    let (a, b) = rt.block_on(async { tokio::join!(hub.open(&ws), hub.open(&ws)) });
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let again = rt.block_on(hub.open(&ws)).unwrap();
+    assert!(Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&a, &again));
+
+    let seq_for = |client: u64| {
+        rt.block_on(async {
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            events.attach(client, tx);
+            events
+                .subscribe(client, &["workspace".to_string()], &Default::default())
+                .await[0]
+                .seq
+        })
+    };
+    let line = rt.block_on(async {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        events.attach(1, tx);
+        let since = [("workspace".to_string(), 0)].into_iter().collect();
+        let states = events
+            .subscribe(1, &["workspace".to_string()], &since)
+            .await;
+        assert_eq!(states[0].seq, 1, "published once: {states:?}");
+        let line = tokio::time::timeout(DEADLINE, rx.recv())
+            .await
+            .expect("the replayed event")
+            .expect("an event line");
+        let more = rx.try_recv();
+        assert!(more.is_err(), "a second event: {more:?}");
+        line
+    });
+    let event: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(event["params"]["topic"], "workspace");
+    assert_eq!(
+        event["params"]["data"],
+        json!({"kind": "volume_warning", "warnings": [NETWORK_WARNING]})
+    );
+    assert_eq!(seq_for(2), 1, "a second subscriber finds it published once");
+
+    // The next open of the workspace says it again.
+    drop((a, b, again));
+    rt.block_on(hub.close(&ws.id));
+    rt.block_on(hub.open(&ws)).unwrap();
+    assert_eq!(seq_for(3), 2, "once more for the new open");
+}
+
 /// The real probe, counting the listings of `root` itself: every whole-tree walk (the
 /// store's recovery and orphan scans, the index's reconcile) starts by listing the root.
 #[derive(Debug)]
