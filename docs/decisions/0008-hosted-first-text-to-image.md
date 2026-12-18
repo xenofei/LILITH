@@ -22,3 +22,6 @@ AI-232, with the defaults as settings-cascade values (CORE-057, AI-036).
 - Every route shows its provider's content-policy label, as information only (AI-233). The suite never tries to get around a provider's own rules: a refusal is Declined, a result of its own that is never retried or rerouted silently (AI-010).
 - Adult work runs on local routes, or on hosted routes whose own terms allow it.
 - If the choice is wrong, it is a change of default values, not of code paths.
+
+## Addition (2026-12-18)
+The standing decision behind this record, stated once: the suite has no content rules of its own (no filter, refusal or rewording, §0.1 "Not goals", AI-002, AI-188), labels nothing as adult (a local-only project says nothing about content, AI-256), and shows each provider's own policy as information only, never as a block, a warning before a run or a change of route (AI-233). Adult work is an ordinary use of the suite; which route it runs on is your choice, as the Decision above says.
