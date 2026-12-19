@@ -381,6 +381,14 @@ pub const BACKUP_WRONG_PASSWORD: CodeSpec = spec(
     R::AfterResolve,
     false,
 );
+/// `backup/reconnect`: the recovery sheet's password opens the repository but isn't the
+/// password the suite's other destinations hold (OPS-050: one password for all).
+pub const BACKUP_PASSWORD_DIFFERS: CodeSpec = spec(
+    "backup.password_differs",
+    C::UserFixable,
+    R::AfterResolve,
+    false,
+);
 /// Any other restic failure; the message is restic's last error with paths removed.
 pub const BACKUP_TOOL: CodeSpec = spec("backup.tool", C::ExternalDown, R::AfterResolve, false);
 /// A finding of the integrity pass (OPS-109), never a call's outcome: it repairs nothing.
@@ -474,6 +482,7 @@ pub const ALL: &[&CodeSpec] = &[
     &BACKUP_BUSY,
     &BACKUP_PARTIAL,
     &BACKUP_WRONG_PASSWORD,
+    &BACKUP_PASSWORD_DIFFERS,
     &BACKUP_TOOL,
     &INTEGRITY_MISMATCH,
 ];
@@ -726,6 +735,12 @@ mod tests {
             R::AfterResolve,
             false,
         ),
+        (
+            "backup.password_differs",
+            C::UserFixable,
+            R::AfterResolve,
+            false,
+        ),
         ("backup.tool", C::ExternalDown, R::AfterResolve, false),
         ("integrity.mismatch", C::DataConflict, R::Never, false),
     ];
@@ -741,7 +756,7 @@ mod tests {
 
     #[test] // spec: QA-003, QA-004, QA-005
     fn code_specs_follow_the_table() {
-        assert_eq!(TABLE.len(), 87);
+        assert_eq!(TABLE.len(), 88);
         assert_eq!(ALL.len(), TABLE.len());
         for (spec, (code, category, retry, provisional)) in ALL.iter().zip(TABLE) {
             assert_eq!(spec.code, *code);
@@ -863,10 +878,10 @@ mod tests {
         );
     }
 
-    /// Plan 6c's nine codes (Appendix D, Appendix L), each with its category and retry, not
+    /// Plan 6c's ten codes (Appendix D, Appendix L), each with its category and retry, not
     /// provisional, at the end of the table in Appendix D's order.
     #[test] // spec: QA-003
-    fn the_nine_backup_codes_are_in_the_table() {
+    fn the_ten_backup_codes_are_in_the_table() {
         let want = [
             (
                 &BACKUP_NO_DESTINATION,
@@ -899,6 +914,10 @@ mod tests {
             (
                 &BACKUP_WRONG_PASSWORD,
                 ("backup.wrong_password", C::UserFixable, R::AfterResolve),
+            ),
+            (
+                &BACKUP_PASSWORD_DIFFERS,
+                ("backup.password_differs", C::UserFixable, R::AfterResolve),
             ),
             (
                 &BACKUP_TOOL,
