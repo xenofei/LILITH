@@ -9,13 +9,15 @@
 //! ComfyUI shape fixtures it is checked against ([`comfy_shapes`]), fake
 //! hardware ([`FakeHwScript`]), the `ui:test` app ([`TestApp`]), stdio servers under the fake
 //! `claude` ([`McpStdio`]), `lil-fake-comfy-cli` and free loopback ports ([`ports`]); and the
-//! hand-written PNG builder for images made in a test ([`png`]).
+//! hand-written PNG builder for images made in a test ([`png`]); and the diagnostics build
+//! checks' allow list and the production source they scan ([`diagnostics_allow`], PDF-R3).
 
 pub mod bins;
 pub mod cleanup;
 pub mod clock;
 pub mod comfy_shapes;
 pub mod core;
+pub mod diagnostics_allow;
 pub mod env;
 pub mod failpoints;
 pub mod fake_comfy;

@@ -1,6 +1,7 @@
 //! RPC methods, events, result and error types, effect classes
 //! (`read | write | destructive | exec`), the protocol version, and tool descriptors and
-//! lowering (ARCH-110). [`lowering`] is the MCP lowering (ARCH-039).
+//! lowering (ARCH-110). [`lowering`] is the MCP lowering (ARCH-039). [`events_registry`] declares
+//! every event kind the suite publishes (QA-107, PDF-R4).
 //!
 //! Platform-neutral: this crate has no Qt or Windows dependencies (ARCH-111, QA-027).
 
@@ -10,6 +11,7 @@ pub mod codes;
 pub mod diagnostics_ids;
 pub mod estimate;
 pub mod events;
+pub mod events_registry;
 pub mod jsonrpc;
 pub mod lowering;
 pub mod outcome;

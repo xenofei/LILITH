@@ -3333,7 +3333,8 @@ async fn a_move_is_told_on_the_old_names_topic_too() {
             }
         }
         // A fence after the call: every event it published comes before it.
-        fx.events.publish("workspace", json!({"kind": "fence"}));
+        fx.events
+            .publish_marker("workspace", json!({"kind": "fence"}));
         let mut seen: Vec<(String, Value)> = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while !seen.iter().any(|(_, d)| d["kind"] == "fence") {
@@ -3407,7 +3408,8 @@ async fn a_restore_under_another_name_tells_a_live_old_name_nothing() {
     )
     .await;
     // A fence after the call: every event it published comes before it.
-    fx.events.publish("workspace", json!({"kind": "fence"}));
+    fx.events
+        .publish_marker("workspace", json!({"kind": "fence"}));
     let mut seen: Vec<(String, Value)> = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while !seen.iter().any(|(_, d)| d["kind"] == "fence") {
@@ -3468,7 +3470,7 @@ async fn a_restore_beside_a_same_uuid_copy_tells_the_old_name_nothing() {
         json!({"entry_id": entry_id, "to": ORIGAMI}),
     )
     .await;
-    fx.events.publish(&new, json!({"kind": "fence"}));
+    fx.events.publish_marker(&new, json!({"kind": "fence"}));
     let mut seen: Vec<(String, Value)> = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while !seen.iter().any(|(_, d)| d["kind"] == "fence") {
@@ -3521,7 +3523,7 @@ async fn a_restore_beside_a_same_uuid_folder_writes_no_redirect() {
             json!({"entry_id": entry_id, "to": ORIGAMI}),
         )
         .await;
-    fx.events.publish(&old, json!({"kind": "fence"}));
+    fx.events.publish_marker(&old, json!({"kind": "fence"}));
     assert_eq!(fx.redirects(), before, "no redirect from the old name");
     assert_eq!(
         restored["warnings"],

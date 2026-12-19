@@ -1518,7 +1518,7 @@ fn a_bus_overflow_mid_batch_still_ends_in_one_toast() {
     let mut a = app(&env);
     let noise = |n: usize| {
         for i in 0..n {
-            events.publish("jobs", json!({"kind": "noise", "n": i}));
+            events.publish_marker("jobs", json!({"kind": "noise", "n": i}));
         }
     };
 

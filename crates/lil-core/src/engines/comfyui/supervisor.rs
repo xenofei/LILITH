@@ -82,6 +82,14 @@ pub struct ComfyEndpoint {
     pub root: Option<PathBuf>,
 }
 
+/// The kinds of event the supervisor publishes on [`TOPIC`].
+#[derive(Debug, Clone, Copy)]
+enum Announce {
+    Status,
+    OutsideJob,
+    RestartNeeded,
+}
+
 /// An engine the core started.
 struct Owned {
     job: KillOnCloseJob,
@@ -508,7 +516,7 @@ impl Comfy {
         });
         tracing::info!(catalogue = ?found, settled = answer.is_some(), "ComfyUI's asset catalogue was probed");
         if found != Catalogue::Unknown {
-            self.publish("status");
+            self.publish(Announce::Status);
         }
     }
 
@@ -522,16 +530,21 @@ impl Comfy {
         }
     }
 
-    fn publish(&self, kind: &str) {
-        let status = serde_json::to_value(self.status()).unwrap_or(Value::Null);
-        self.events
-            .publish(TOPIC, json!({"kind": kind, "engine": status}));
+    fn publish(&self, kind: Announce) {
+        let engine = serde_json::to_value(self.status()).unwrap_or(Value::Null);
+        // One literal per kind, so the event registry's scan sees each (PDF-R4).
+        let data = match kind {
+            Announce::Status => json!({"kind": "status", "engine": engine}),
+            Announce::OutsideJob => json!({"kind": "outside_job", "engine": engine}),
+            Announce::RestartNeeded => json!({"kind": "restart_needed", "engine": engine}),
+        };
+        self.events.publish(TOPIC, data);
     }
 
     /// Sets what `engines.status` shows; a change is published.
     fn set_view(&self, v: View) {
         if self.store_view(v) {
-            self.publish("status");
+            self.publish(Announce::Status);
         }
     }
 
@@ -573,7 +586,7 @@ impl Comfy {
             && old.class == EngineClass::Owned
             && self.outside.clear();
         if outside_cleared {
-            self.publish("outside_job");
+            self.publish(Announce::OutsideJob);
         }
         if session || outside_cleared {
             self.push_engine_state();
@@ -675,14 +688,14 @@ impl Comfy {
         *lock(&self.last_inventory) = Some(inventory.clone());
         if epoch == self.ready_epoch() {
             *lock(&self.inventory) = Some((epoch, inventory));
-            self.publish("status");
+            self.publish(Announce::Status);
         }
     }
 
     /// The inventory job kept an environment capture: `engines.environment` has something new,
     /// after the engine's own `ready` event.
     pub(crate) fn capture_kept(&self) {
-        self.publish("status");
+        self.publish(Announce::Status);
     }
 
     /// The newest inventory of this core run, even of an engine that has stopped since.
@@ -784,7 +797,7 @@ impl Comfy {
             )
             .await;
         if changed {
-            self.publish("outside_job");
+            self.publish(Announce::OutsideJob);
             self.push_engine_state();
         }
         // The open `outside_paid` row is the write-ahead record (ruling P3-R27): the line, then
@@ -840,7 +853,7 @@ impl Comfy {
 
     pub(crate) fn set_restart_needed(&self) {
         self.restart_needed.store(true, Ordering::SeqCst);
-        self.publish("restart_needed");
+        self.publish(Announce::RestartNeeded);
     }
 
     fn configured(&self) -> Result<(&ComfyConfig, &ComfyClient), ErrorBody> {
@@ -1019,7 +1032,7 @@ impl Comfy {
         }
         // Its outside prompts went with it (review M5: not at the first missed answer).
         if gone && self.outside.clear() {
-            self.publish("outside_job");
+            self.publish(Announce::OutsideJob);
         }
     }
 
@@ -1688,7 +1701,7 @@ mod tests {
         events: &EventBus,
         rx: &mut tokio::sync::mpsc::Receiver<String>,
     ) -> Vec<String> {
-        events.publish(TOPIC, json!({"kind": "marker"}));
+        events.publish_marker(TOPIC, json!({"kind": "marker"}));
         let mut kinds = Vec::new();
         loop {
             let line = tokio::time::timeout(Duration::from_secs(30), rx.recv())

@@ -134,6 +134,15 @@ impl Ended {
 /// The event topic of the confirmations.
 pub const CONFIRMATIONS_TOPIC: &str = "confirmations";
 
+/// The kinds of event [`CONFIRMATIONS_TOPIC`] carries.
+#[derive(Debug, Clone, Copy)]
+enum Announce {
+    Pending,
+    Answered,
+    Expired,
+    Cancelled,
+}
+
 /// The fail point after an answer is committed and before its `answered` event.
 pub const AFTER_ANSWER: &str = "confirm.after_answer";
 
@@ -635,11 +644,16 @@ impl Confirm {
         }
     }
 
-    fn publish(&self, kind: &str, row: &ConfirmationRow) {
-        self.events.publish(
-            CONFIRMATIONS_TOPIC,
-            json!({"kind": kind, "confirmation": row.view()}),
-        );
+    fn publish(&self, kind: Announce, row: &ConfirmationRow) {
+        let confirmation = row.view();
+        // One literal per kind, so the event registry's scan sees each (PDF-R4).
+        let data = match kind {
+            Announce::Pending => json!({"kind": "pending", "confirmation": confirmation}),
+            Announce::Answered => json!({"kind": "answered", "confirmation": confirmation}),
+            Announce::Expired => json!({"kind": "expired", "confirmation": confirmation}),
+            Announce::Cancelled => json!({"kind": "cancelled", "confirmation": confirmation}),
+        };
+        self.events.publish(CONFIRMATIONS_TOPIC, data);
         if row.state != ConfState::Pending {
             for waiter in lock(&self.end_waiters).remove(&row.id).unwrap_or_default() {
                 let _ = waiter.send(row.state);
@@ -717,7 +731,13 @@ impl Confirm {
         let requested = store::request(&db, new, self.now()).await?;
         if let Some(ended) = &requested.ended {
             self.untrack(&ended.id);
-            self.publish(ended.state.wire(), ended);
+            // `store::request` ends an earlier pending row only as expired or cancelled.
+            let kind = if ended.state == ConfState::Expired {
+                Announce::Expired
+            } else {
+                Announce::Cancelled
+            };
+            self.publish(kind, ended);
         }
         self.track(&requested.row);
         if requested.inserted {
@@ -727,7 +747,7 @@ impl Confirm {
                 caller = %requested.row.caller_kind,
                 "a call waits for your confirmation"
             );
-            self.publish("pending", &requested.row);
+            self.publish(Announce::Pending, &requested.row);
             self.notify.pending(&requested.row.view());
         }
         Ok(requested.row.pending())
@@ -775,7 +795,7 @@ impl Confirm {
             {
                 if let Some(row) = store::expire_approval(db, &row.id).await? {
                     tracing::info!(confirmation = %row.id, "an approval expired before its call ran");
-                    self.publish("expired", &row);
+                    self.publish(Announce::Expired, &row);
                 }
                 Replay::Expired
             }
@@ -795,7 +815,7 @@ impl Confirm {
             .inspect_err(|_| self.end_failed(id))?;
         if let Some(row) = ended {
             tracing::info!(confirmation = %row.id, "a confirmation expired unanswered");
-            self.publish("expired", &row);
+            self.publish(Announce::Expired, &row);
         }
         Ok(())
     }
@@ -812,7 +832,7 @@ impl Confirm {
     ) -> Result<(), StateError> {
         let row = self.row_for(r, ConfState::Approved);
         store::insert_row(db, row.clone()).await?;
-        self.publish("answered", &row);
+        self.publish(Announce::Answered, &row);
         Ok(())
     }
 
@@ -1035,7 +1055,7 @@ impl Confirm {
             tracing::warn!(error = %e, "fail point confirm.after_answer: the answered event is not published");
             return Ok(answered);
         }
-        self.publish("answered", &answered);
+        self.publish(Announce::Answered, &answered);
         Ok(answered)
     }
 
@@ -1070,7 +1090,7 @@ impl Confirm {
                 .map_err(|e| state_error(&e))?;
             for row in &expired {
                 tracing::info!(confirmation = %row.id, "an approval expired before its call ran");
-                self.publish("expired", row);
+                self.publish(Announce::Expired, row);
             }
             let due = store::pending_due(&db, now, self.started_utc)
                 .await
@@ -1146,7 +1166,7 @@ impl Confirm {
             match store::end(&db, &id, ConfState::Cancelled, None, None, None, None).await {
                 Ok(Some(row)) => {
                     tracing::info!(confirmation = %id, "an app's confirmation is cancelled: its app closed");
-                    self.publish("cancelled", &row);
+                    self.publish(Announce::Cancelled, &row);
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -1234,7 +1254,7 @@ impl Confirm {
         lock(&self.ended).add(&row.id);
         if let Some(ended) = &ended {
             tracing::info!(confirmation = %row.id, "an app's confirmation of an earlier core run is cancelled");
-            self.publish("cancelled", ended);
+            self.publish(Announce::Cancelled, ended);
         }
         Ok(ended)
     }

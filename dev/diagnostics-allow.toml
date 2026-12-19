@@ -1,0 +1,48 @@
+# The allow list that only shrinks (PDF-R3, QA-122). One row per check and file: `count` is how
+# many sites in `file` the check lets through. A check fails when a file has more sites than its
+# row allows, when it has fewer (lower the row in the same change), and when a row matches
+# nothing. This file is protected: a new or raised row needs the owner's approval.
+#
+# `plan` names who fixes the row's sites: a task of plan DF ("plan DF Task <n>") or a later plan
+# ("plan <id>"). `plan = "none"` is only for sites that are not what the check looks for, and
+# then the row's `reason` begins "not an event"; the parser refuses any other `none` row.
+#
+# check = "background-warning" | "event-kind" | "error-catalogue" | "failure-mode"
+
+# event-kind (build check 1, PDF-R4): a `"kind": …` in lil-core/src whose value is built at run
+# time, or a literal the event registry doesn't declare.
+
+[[allow]]
+check = "event-kind"
+file = "crates/lil-core/src/index/repair.rs"
+count = 2
+plan = "none"
+reason = "not an event: a repair's wire form (copy, duplicate_uuid)"
+
+[[allow]]
+check = "event-kind"
+file = "crates/lil-core/src/jobs/record.rs"
+count = 1
+plan = "none"
+reason = "not an event: a job record's job kind"
+
+[[allow]]
+check = "event-kind"
+file = "crates/lil-core/src/jobs/runner.rs"
+count = 2
+plan = "none"
+reason = "not an event: the job kind in a job spec's arguments hash"
+
+[[allow]]
+check = "event-kind"
+file = "crates/lil-core/src/resources/mod.rs"
+count = 3
+plan = "none"
+reason = "not an event: the resource kind in an error's data"
+
+[[allow]]
+check = "event-kind"
+file = "crates/lil-core/src/telemetry/sampler.rs"
+count = 1
+plan = "none"
+reason = "not an event: the kind of the alert object inside a telemetry alert event"

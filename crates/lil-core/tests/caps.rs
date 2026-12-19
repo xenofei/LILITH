@@ -385,7 +385,8 @@ struct Watch {
 impl Watch {
     /// The events published since the last call (a marker event ends the read).
     async fn events(&self, rig: &Rig) -> Vec<Value> {
-        rig.events.publish("caps", json!({"kind": "end_of_read"}));
+        rig.events
+            .publish_marker("caps", json!({"kind": "end_of_read"}));
         let mut rx = self.rx.lock().await;
         let mut out = Vec::new();
         let read = async {

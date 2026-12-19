@@ -69,6 +69,11 @@
 //!   asset is announced on `workspace` like any other change (`change: "created"`). Its
 //!   publishers are the Record stage (`pipeline::apply_record`, for a copy-mode `asset.import`
 //!   and so `inbox.keep`) and a link-mode `asset.import` (`tools::asset_tools`).
+//! - **The event registry** (QA-107, PDF-R4). Every event is looked up in
+//!   `lil_protocol::events_registry` by its topic and its data's string `kind` (none is
+//!   `NO_KIND`) before it is recorded. One the registry doesn't declare (or has retired) is
+//!   counted ([`EventBus::unknown_count`], QA-117); then a test or dev build panics
+//!   (`debug_assert!`), while a stable build (`LIL_BUILD_CHANNEL=stable`) delivers it.
 //!
 //! **Locks.** One `std` mutex guards the topics and the clients; each client's queue has its
 //! own, taken after the bus lock when both are needed. Nothing is awaited while either is
@@ -82,7 +87,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use lil_platform::Clock;
+use lil_platform::{BUILD_CHANNEL, Clock};
+use lil_protocol::events_registry;
 use lil_protocol::{
     CLIENT_QUEUE, CLIENT_QUEUE_BYTES, EventKind, EventParams, HISTORY_MAX_EVENTS, HISTORY_SECS,
     TopicState, encode_notification, fits_line, method,
@@ -126,6 +132,10 @@ struct Inner {
     swept: Duration,
     /// The seqs of the per-job topics the sweep forgot.
     forgotten: Forgotten,
+    /// The events published that the registry doesn't declare (QA-117).
+    unknown: u64,
+    /// Whether an undeclared event is only counted, as in a stable build (module docs).
+    stable: bool,
 }
 
 /// The seqs of forgotten per-job topics, as tombstones (re-review fix I-1): a topic published
@@ -347,7 +357,10 @@ impl EventBus {
     pub fn new(clock: Arc<dyn Clock>) -> EventBus {
         EventBus {
             clock,
-            inner: Mutex::new(Inner::default()),
+            inner: Mutex::new(Inner {
+                stable: BUILD_CHANNEL == "stable",
+                ..Inner::default()
+            }),
         }
     }
 
@@ -362,13 +375,32 @@ impl EventBus {
     /// an asset's topic is followed by its `asset_changed` on `workspace`, under the same hold
     /// of the bus lock ([`asset_changed`]).
     pub fn publish(&self, topic: &str, data: Value) -> u64 {
+        self.publish_announced(topic, data, Check::Registry)
+    }
+
+    /// Tests only: [`EventBus::publish`] of a marker a test reads back to know that every
+    /// event published before it was delivered (a fence), or of filler for a queue. Its kind
+    /// is no event's, so the registry isn't asked (module docs); its `asset_changed`
+    /// announcement is.
+    #[doc(hidden)]
+    pub fn publish_marker(&self, topic: &str, data: Value) -> u64 {
+        self.publish_announced(topic, data, Check::Skip)
+    }
+
+    fn publish_announced(&self, topic: &str, data: Value, check: Check) -> u64 {
         debug_assert!(lil_protocol::is_valid_topic(topic), "{topic:?}");
         let announcement = asset_changed(topic, &data);
         let now = self.clock.monotonic();
         let mut guard = self.lock();
-        let seq = publish_locked(&mut guard, now, topic, data);
+        let seq = publish_locked(&mut guard, now, topic, data, check);
         if let Some(announcement) = announcement {
-            publish_locked(&mut guard, now, WORKSPACE_TOPIC, announcement);
+            publish_locked(
+                &mut guard,
+                now,
+                WORKSPACE_TOPIC,
+                announcement,
+                Check::Registry,
+            );
         }
         seq
     }
@@ -380,7 +412,19 @@ impl EventBus {
         debug_assert!(lil_protocol::is_valid_topic(topic), "{topic:?}");
         let now = self.clock.monotonic();
         let mut guard = self.lock();
-        publish_locked(&mut guard, now, topic, data)
+        publish_locked(&mut guard, now, topic, data, Check::Registry)
+    }
+
+    /// How many events published so far the registry doesn't declare (QA-117; module docs).
+    pub fn unknown_count(&self) -> u64 {
+        self.lock().unknown
+    }
+
+    /// Tests only: this bus treats an undeclared event as a stable build does, delivering
+    /// and counting it, never panicking (module docs). A stable build already does.
+    #[doc(hidden)]
+    pub fn behave_as_stable(&self) {
+        self.lock().stable = true;
     }
 
     /// Starts `client`'s forwarder, which sends its queued events into `outbound` as
@@ -725,10 +769,22 @@ fn asset_changed(topic: &str, data: &Value) -> Option<Value> {
     }))
 }
 
+/// Whether a publish asks the registry (module docs).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    Registry,
+    /// A test's marker, which the registry isn't asked about.
+    Skip,
+}
+
 /// [`EventBus::publish`]'s body, with the bus lock held by the caller (`inner` is its state):
-/// records `data` as `topic`'s next event, prunes, and queues it for each subscriber. Returns
-/// the new seq. It takes each client's queue lock after the bus lock, never the bus lock.
-fn publish_locked(inner: &mut Inner, now: Duration, topic: &str, data: Value) -> u64 {
+/// checks `data` against the registry (`check`), records it as `topic`'s next event, prunes,
+/// and queues it for each subscriber. Returns the new seq. It takes each client's queue lock
+/// after the bus lock, never the bus lock.
+fn publish_locked(inner: &mut Inner, now: Duration, topic: &str, data: Value, check: Check) -> u64 {
+    if check == Check::Registry {
+        check_declared(inner, topic, &data);
+    }
     let log = live(&mut inner.topics, &mut inner.forgotten, topic);
     log.seq += 1;
     let seq = log.seq;
@@ -786,6 +842,25 @@ fn publish_locked(inner: &mut Inner, now: Duration, topic: &str, data: Value) ->
         }
     }
     seq
+}
+
+/// Counts an event the registry doesn't declare, or has retired, on `topic` (QA-117); a test
+/// or dev build then panics (module docs). The panic leaves the bus as it was: nothing of the
+/// event is recorded yet, and the poisoned lock stays usable ([`EventBus::lock`]).
+fn check_declared(inner: &mut Inner, topic: &str, data: &Value) {
+    let kind = data
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or(events_registry::NO_KIND);
+    if events_registry::lookup(topic, kind).is_some_and(|k| k.retired.is_none()) {
+        return;
+    }
+    inner.unknown += 1;
+    debug_assert!(
+        inner.stable,
+        "an event the registry doesn't declare: topic {topic:?}, kind {kind:?} \
+         (declare it in lil-protocol's events_registry.rs, PDF-R4)"
+    );
 }
 
 /// Queues `item` unless the queue is full ([`CLIENT_QUEUE`] events, or `item` would take it
@@ -908,9 +983,12 @@ mod tests {
     /// A failure deadline only, never a measurement (QA-031).
     const DEADLINE: Duration = Duration::from_secs(30);
 
+    /// A bus for the tests of the bus itself, which publish any data on any topic: an
+    /// undeclared event is counted, not fatal (module docs).
     fn bus() -> (Arc<FakeClock>, EventBus) {
         let clock = FakeClock::new();
         let bus = EventBus::new(clock.clone());
+        bus.behave_as_stable();
         (clock, bus)
     }
 
