@@ -785,6 +785,7 @@ impl FakeSteps {
                 protected: protected.iter().map(|s| s.to_string()).collect(),
                 checks: vec![("every-push".into(), "success".into())],
                 already_approved: false,
+                bug_fixes: Vec::new(),
             },
             rereads: RefCell::default(),
             reads: std::cell::Cell::new(0),
@@ -1540,6 +1541,43 @@ fn a_failed_check_stops_the_flow_before_anything_is_asked() {
     }
 }
 
+/// Plan DF's bug-fix check (PDF-R2): a bug fix in the PR that lacks its regression test or
+/// detector stops `lil dev merge` and `lil dev merge-flow` before anything is asked.
+#[test] // spec: QA-122
+fn a_bug_fix_lacking_its_trailers_stops_the_flow_before_anything_is_asked() {
+    for alone in [false, true] {
+        let l = log();
+        let auth = FakeAuth::new(&l, Ok(()));
+        let mut steps = FakeSteps::new(&l, &[]);
+        steps.facts.bug_fixes = vec![
+            "abcdef0 Fix the stall: no line `Regression-test: <test name>`".into(),
+            "1234567 Fix the cap: `No-detector:` gives no reason".into(),
+        ];
+        let e = if alone {
+            merge_alone(&steps, &auth)
+        } else {
+            merge_flow("s", "a", &steps, &auth)
+        }
+        .unwrap_err();
+        let e = format!("{e:#}");
+        assert!(
+            e.starts_with("a bug fix in PR #42 lacks its regression test or detector; nothing was asked, approved or merged. Add to each commit message a line `Regression-test: <test name>`"),
+            "{e}"
+        );
+        // One failure per line.
+        let lines: Vec<&str> = e.lines().skip(1).collect();
+        assert_eq!(
+            lines,
+            [
+                "abcdef0 Fix the stall: no line `Regression-test: <test name>`",
+                "1234567 Fix the cap: `No-detector:` gives no reason"
+            ],
+            "{e}"
+        );
+        assert_eq!(events(&l), ["steps:facts"]);
+    }
+}
+
 /// Review round 2, I-2: the approval comes at the last moment. Every other required check is
 /// waited on first, after your authentication; only once they are green is the approval posted
 /// and the guard check waited on. A failure or the wait running out before that posts nothing
@@ -2240,11 +2278,21 @@ fn a_batch_of_three_merges_all_three_in_order_after_one_authentication() {
 #[test] // spec: QA-036, QA-033
 fn a_pr_that_fails_before_authentication_is_left_out_and_the_rest_merge() {
     type Setup = fn(&mut FakeSteps);
-    let cases: [(&str, Setup, &str); 4] = [
+    let cases: [(&str, Setup, &str); 5] = [
         (
             "a check that already failed",
             |s| s.facts.checks = vec![("pr-ready".into(), "failure".into())],
             "CI check pr-ready finished as failure on 0000102; nothing was asked, approved or merged",
+        ),
+        (
+            "a bug fix lacking its trailers",
+            |s| {
+                s.facts.bug_fixes = vec![
+                    "abcdef0 Fix the stall: no line `Detector: <id>` or `No-detector: <reason>`"
+                        .into(),
+                ]
+            },
+            "a bug fix in PR #102 lacks its regression test or detector; nothing was asked, approved or merged",
         ),
         (
             "a check that failed during the wait",

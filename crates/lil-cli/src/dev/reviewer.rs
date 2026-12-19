@@ -1790,6 +1790,11 @@ impl MergeFlowSteps for FlowSteps<'_, '_> {
         } else {
             blocker_lines(&verdict)
         };
+        let bug_fixes = super::fix_check::check(self.repo, &base, &head)
+            .with_context(|| format!("the bug-fix check could not read {base}..{}", short(&head)))?
+            .iter()
+            .map(super::fix_check::Failure::line)
+            .collect();
         let already_approved =
             merge::app_approved(&gh.reviews(self.pr)?, &cfg.reviewer_login(), &head);
         let mut checks = Vec::new();
@@ -1814,6 +1819,7 @@ impl MergeFlowSteps for FlowSteps<'_, '_> {
             protected,
             checks,
             already_approved,
+            bug_fixes,
         })
     }
 
@@ -2118,6 +2124,18 @@ pub fn run_merge_alone(pr: u64, passphrase_only: bool) -> i32 {
     run_flow(pr, None, passphrase_only)
 }
 
+/// A refusal or outcome for the terminal, one line of it per line of `message` (the bug-fix
+/// check's failures, one refusal per line): each line's whitespace collapsed and its control
+/// characters escaped, the lines after the first indented, so none reads as a line of lil's own.
+fn message_lines(message: &str) -> String {
+    message
+        .lines()
+        .map(|l| guard::escape_controls(&one_line(l)))
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n  ")
+}
+
 /// The flow's wiring: `texts` is the summary and the audit for `lil dev merge-flow`, `None` for
 /// `lil dev merge` on its own.
 fn run_flow(pr: u64, texts: Option<(String, String)>, passphrase_only: bool) -> i32 {
@@ -2127,10 +2145,7 @@ fn run_flow(pr: u64, texts: Option<(String, String)>, passphrase_only: bool) -> 
         "lil dev merge"
     };
     let refuse = |message: &str| {
-        eprintln!(
-            "{command} refused PR #{pr}: {}",
-            guard::escape_controls(&one_line(message))
-        );
+        eprintln!("{command} refused PR #{pr}: {}", message_lines(message));
         1
     };
     let repo = match super::root::repo_root() {
@@ -2194,7 +2209,7 @@ fn run_batch(files: &[(u64, PathBuf, PathBuf)], passphrase_only: bool) -> i32 {
     let refuse = |message: &str| {
         eprintln!(
             "lil dev merge-flow refused the batch ({list}): {}",
-            guard::escape_controls(&one_line(message))
+            message_lines(message)
         );
         1
     };
@@ -2266,7 +2281,7 @@ fn run_batch(files: &[(u64, PathBuf, PathBuf)], passphrase_only: bool) -> i32 {
                     println!("{line}");
                 } else {
                     all_merged = false;
-                    eprintln!("{}", guard::escape_controls(&one_line(&line)));
+                    eprintln!("{}", message_lines(&line));
                 }
             }
             // An internal error goes on as one, once every PR's outcome was told (review m-3).
@@ -5748,6 +5763,52 @@ mod tests {
             _: &str,
         ) -> std::result::Result<Zeroizing<Vec<u8>>, KeyError> {
             panic!("asked for your authentication")
+        }
+    }
+
+    /// Plan DF's bug-fix check (PDF-R2), through the real steps and git: a PR whose bug fix
+    /// has no `Regression-test` or `Detector` line stops `lil dev merge` and `lil dev merge-flow`
+    /// before your authentication; nothing is asked, approved or merged.
+    #[test] // spec: QA-122
+    fn a_bare_bug_fix_stops_the_real_flow_before_anything_is_asked() {
+        for alone in [true, false] {
+            let (tmp, work, _, _) = glue_fixture();
+            // The second clone is on PR 43's branch: a bare bug fix goes on top.
+            let other = tmp.path().join("other");
+            write_t(&other, "README.md", "hello, fixed\n");
+            let fix = commit_t(&other, "Fix the greeting");
+            git_t(&other, &["push", "-q", "origin", "HEAD:refs/pull/43/head"]);
+            let fake = FakeGitHub::new();
+            fake.add_pr(43, &fix, "main");
+            green(&fake, &fix);
+            let github = |_: &MergeGuardConfig| -> Result<Box<dyn GitHubApi + '_>> {
+                Ok(Box::new(FakeRef(&fake)))
+            };
+            let (checked, key, exchange) = (cfg(), key_file(), Exchange::default());
+            let mut steps = flow_steps(&work, &checked, &key, &github, &exchange, &|_| {});
+            steps.pr = 43;
+            let e = if alone {
+                steps.via = ApprovedVia::Merge;
+                merge_alone(&steps, &NeverAsked)
+            } else {
+                merge_flow("the greeting", "the audit", &steps, &NeverAsked)
+            }
+            .unwrap_err();
+            let e = format!("{e:#}");
+            assert!(
+                e.contains("nothing was asked, approved or merged"),
+                "alone {alone}: {e}"
+            );
+            assert!(
+                e.lines().any(|l| l
+                    == format!(
+                        "{} Fix the greeting: no line `Regression-test: <test name>`; no line `Detector: <id>` or `No-detector: <reason>`",
+                        short(&fix)
+                    )),
+                "alone {alone}: {e}"
+            );
+            assert!(fake.posted_reviews().is_empty(), "alone {alone}");
+            assert_eq!(fake.pr(43).unwrap().state, "open");
         }
     }
 

@@ -46,6 +46,7 @@
 //! check, so GitHub refuses a merge you didn't authenticate.
 
 use super::agent_access::GIT_CREDENTIAL_HELPER;
+use super::fix_check;
 use super::github::{
     BASE_BRANCH, CheckState, GitHubApi, MergeOutcome, RestClient, Review, github_token,
 };
@@ -139,6 +140,9 @@ pub enum Refusal {
     },
     /// One plain-language line per guard blocker.
     ProtectedNeedsApproval(Vec<String>),
+    /// One line per bug-fix commit that lacks its regression test or detector
+    /// ([`fix_check::Failure::line`]; plan DF, PDF-R2).
+    BugFixesIncomplete(Vec<String>),
     PrNotOpen {
         state: String,
     },
@@ -257,12 +261,16 @@ pub(crate) fn credential_helper_refusal(
 /// Order: the hooks (local, before any GitHub call); then the PR (open, not a draft, into
 /// `base_branch`); then every required check on the head SHA; then the guard verdict for
 /// `origin/<base_branch>`...head, with the reviewer App's approval of that SHA when protected
-/// files changed. Hook and PR problems stop at once; the rest are all collected and reported.
+/// files changed; then the bug-fix check on `origin/<base_branch>..head` (`bug_fixes_for`: one
+/// line per bug fix lacking its regression test or detector, PDF-R2), asked after the verdict,
+/// which fetched the head. Hook and PR problems stop at once; the rest are all collected and
+/// reported.
 pub fn merge_conditions(
     cfg: &MergeGuardConfig,
     gh: &dyn GitHubApi,
     pr: u64,
     verdict_for: &dyn Fn(&str, &str) -> Result<guard::Verdict>,
+    bug_fixes_for: &dyn Fn(&str, &str) -> Result<Vec<String>>,
     hooks_path_configured: Option<String>,
 ) -> Result<String, Vec<Refusal>> {
     if let Some(r) = hooks_refusal(cfg, hooks_path_configured.as_deref()) {
@@ -336,6 +344,14 @@ pub fn merge_conditions(
         },
         Ok(_) => {}
     }
+    match bug_fixes_for(&base, &head) {
+        Err(e) => refusals.push(could_not(
+            &format!("the bug-fix check could not read {base}..{}", short(&head)),
+            &e,
+        )),
+        Ok(lines) if !lines.is_empty() => refusals.push(Refusal::BugFixesIncomplete(lines)),
+        Ok(_) => {}
+    }
 
     if refusals.is_empty() {
         Ok(head)
@@ -352,10 +368,18 @@ pub fn merge_pr(
     gh: &dyn GitHubApi,
     pr: u64,
     verdict_for: &dyn Fn(&str, &str) -> Result<Verdict>,
+    bug_fixes_for: &dyn Fn(&str, &str) -> Result<Vec<String>>,
     hooks_path_configured: Option<String>,
     gate: &dyn MergeGate,
 ) -> Result<String, Vec<Refusal>> {
-    let head = merge_conditions(cfg, gh, pr, verdict_for, hooks_path_configured)?;
+    let head = merge_conditions(
+        cfg,
+        gh,
+        pr,
+        verdict_for,
+        bug_fixes_for,
+        hooks_path_configured,
+    )?;
     // What the gate shows of the PR (re-review m5): its title and author, escaped, from a read
     // at the checked head; nothing is decided on them.
     let (title, author) = match gh.pr(pr) {
@@ -422,6 +446,11 @@ fn explain_one(r: &Refusal) -> String {
         Refusal::ProtectedNeedsApproval(lines) => format!(
             "Protected files changed and the reviewer app hasn't approved this exact commit: {}",
             lines.join(" ")
+        ),
+        Refusal::BugFixesIncomplete(lines) => format!(
+            "A bug fix lacks its regression test or detector: {} {}",
+            lines.join(" "),
+            fix_check::NEEDS
         ),
         Refusal::PrNotOpen { state } => {
             format!("The PR is {state}, not open, so there is nothing to merge.")
@@ -679,7 +708,8 @@ pub(crate) fn fetch(repo: &Path, refspecs: &[&str]) -> Result<()> {
 /// Everything after [`preflight`] and the origin check: fetches `origin/main`, re-reads the
 /// committed settings from it, builds the GitHub client from those settings with `github`, and
 /// runs [`merge_pr`] with `gate`. The verdict closure fetches `refs/pull/<pr>/head` and judges
-/// `origin/main...<head sha>`.
+/// `origin/main...<head sha>`; the bug-fix check ([`fix_check::check`]) reads
+/// `origin/main..<head sha>`.
 ///
 /// `checked` is the settings `origin` was verified against; fresh settings naming a different
 /// owner or repo are refused.
@@ -713,11 +743,18 @@ pub(crate) fn merge_in_repo<'g>(
         fetch(repo, &[&pr_spec])?;
         guard::verdict(repo, base, head)
     };
+    let bug_fixes_for = |base: &str, head: &str| -> Result<Vec<String>> {
+        Ok(fix_check::check(repo, base, head)?
+            .iter()
+            .map(fix_check::Failure::line)
+            .collect())
+    };
     merge_pr(
         &cfg,
         gh.as_ref(),
         pr,
         &verdict_for,
+        &bug_fixes_for,
         hooks_path_configured,
         gate,
     )
@@ -878,6 +915,10 @@ mod tests {
         Ok(Verdict::default())
     }
 
+    fn no_bug_fixes(_: &str, _: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// The gate for the tests that aren't about authentication: it lets every merge through.
     struct Allow;
 
@@ -1003,11 +1044,11 @@ mod tests {
     fn all_green_merges_at_checked_sha() {
         let fake = green();
         assert_eq!(
-            merge_conditions(&cfg(), &fake, PR, &clean, hooks()),
+            merge_conditions(&cfg(), &fake, PR, &clean, &no_bug_fixes, hooks()),
             Ok(HEAD.to_string())
         );
         assert_eq!(
-            merge_pr(&cfg(), &fake, PR, &clean, hooks(), &Allow),
+            merge_pr(&cfg(), &fake, PR, &clean, &no_bug_fixes, hooks(), &Allow),
             Ok(format!("merge-of-{HEAD}"))
         );
         assert_eq!(fake.pr(PR).unwrap().state, "closed");
@@ -1017,7 +1058,15 @@ mod tests {
     fn missing_check_refuses() {
         let fake = green();
         fake.set_check(HEAD, "pr-ready", CheckState::Missing);
-        let r = refusals(merge_pr(&cfg(), &fake, PR, &clean, hooks(), &Allow));
+        let r = refusals(merge_pr(
+            &cfg(),
+            &fake,
+            PR,
+            &clean,
+            &no_bug_fixes,
+            hooks(),
+            &Allow,
+        ));
         assert_eq!(
             r,
             vec![Refusal::CheckNotGreen {
@@ -1038,7 +1087,15 @@ mod tests {
     fn pending_check_refuses() {
         let fake = green();
         fake.set_check(HEAD, "every-push", CheckState::Pending);
-        let r = refusals(merge_pr(&cfg(), &fake, PR, &clean, hooks(), &Allow));
+        let r = refusals(merge_pr(
+            &cfg(),
+            &fake,
+            PR,
+            &clean,
+            &no_bug_fixes,
+            hooks(),
+            &Allow,
+        ));
         assert_eq!(
             r,
             vec![Refusal::CheckNotGreen {
@@ -1063,7 +1120,15 @@ mod tests {
             "protected-test-check",
             CheckState::Failure("failure".into()),
         );
-        let r = refusals(merge_pr(&cfg(), &fake, PR, &clean, hooks(), &Allow));
+        let r = refusals(merge_pr(
+            &cfg(),
+            &fake,
+            PR,
+            &clean,
+            &no_bug_fixes,
+            hooks(),
+            &Allow,
+        ));
         let msg = explain(&r);
         assert!(msg.contains("protected-test-check"), "{msg}");
         assert!(msg.contains("failure"), "{msg}");
@@ -1083,7 +1148,7 @@ mod tests {
                 asked: RefCell::default(),
                 answer: Ok(()),
             };
-            assert!(merge_pr(&cfg(), &fake, PR, verdict, hooks(), &gate).is_ok());
+            assert!(merge_pr(&cfg(), &fake, PR, verdict, &no_bug_fixes, hooks(), &gate).is_ok());
             assert_eq!(gate.asked.borrow().clone(), [(PR, HEAD.to_string())]);
             assert_eq!(fake.pr(PR).unwrap().state, "closed");
 
@@ -1094,7 +1159,15 @@ mod tests {
                 asked: RefCell::default(),
                 answer: Err("cancelled; nothing was merged".into()),
             };
-            let r = refusals(merge_pr(&cfg(), &fake, PR, verdict, hooks(), &gate));
+            let r = refusals(merge_pr(
+                &cfg(),
+                &fake,
+                PR,
+                verdict,
+                &no_bug_fixes,
+                hooks(),
+                &gate,
+            ));
             assert!(matches!(&r[..], [Refusal::NotAuthenticated(_)]), "{r:?}");
             assert!(explain(&r).contains("cancelled"), "{}", explain(&r));
             assert_eq!(fake.pr(PR).unwrap().state, "open");
@@ -1106,14 +1179,30 @@ mod tests {
             asked: RefCell::default(),
             answer: Ok(()),
         };
-        refusals(merge_pr(&cfg(), &fake, PR, &clean, hooks(), &gate));
+        refusals(merge_pr(
+            &cfg(),
+            &fake,
+            PR,
+            &clean,
+            &no_bug_fixes,
+            hooks(),
+            &gate,
+        ));
         assert!(gate.asked.borrow().is_empty());
     }
 
     #[test]
     fn protected_change_without_app_approval_refuses() {
         let fake = green();
-        let r = refusals(merge_pr(&cfg(), &fake, PR, &protected, hooks(), &Allow));
+        let r = refusals(merge_pr(
+            &cfg(),
+            &fake,
+            PR,
+            &protected,
+            &no_bug_fixes,
+            hooks(),
+            &Allow,
+        ));
         assert!(
             matches!(&r[..], [Refusal::ProtectedNeedsApproval(lines)]
                 if lines.iter().any(|l| l.contains("crates/lil-spec-tests/tests/smoke.rs"))),
@@ -1130,7 +1219,15 @@ mod tests {
         // The same change with the app's approval of the head commit goes through.
         fake.add_review(PR, BOT, "APPROVED", HEAD);
         assert_eq!(
-            merge_pr(&cfg(), &fake, PR, &protected, hooks(), &Allow),
+            merge_pr(
+                &cfg(),
+                &fake,
+                PR,
+                &protected,
+                &no_bug_fixes,
+                hooks(),
+                &Allow
+            ),
             Ok(format!("merge-of-{HEAD}"))
         );
     }
@@ -1139,7 +1236,15 @@ mod tests {
     fn approval_on_older_commit_does_not_count() {
         let fake = green();
         fake.add_review(PR, BOT, "APPROVED", OLD);
-        let r = refusals(merge_pr(&cfg(), &fake, PR, &protected, hooks(), &Allow));
+        let r = refusals(merge_pr(
+            &cfg(),
+            &fake,
+            PR,
+            &protected,
+            &no_bug_fixes,
+            hooks(),
+            &Allow,
+        ));
         assert!(
             matches!(&r[..], [Refusal::ProtectedNeedsApproval(_)]),
             "{r:?}"
@@ -1153,7 +1258,15 @@ mod tests {
         // Neither does the app slug without the `[bot]` suffix, or another app.
         fake.add_review(PR, "lilith-reviewer", "APPROVED", HEAD);
         fake.add_review(PR, "lilith-app[bot]", "APPROVED", HEAD);
-        let r = refusals(merge_pr(&cfg(), &fake, PR, &protected, hooks(), &Allow));
+        let r = refusals(merge_pr(
+            &cfg(),
+            &fake,
+            PR,
+            &protected,
+            &no_bug_fixes,
+            hooks(),
+            &Allow,
+        ));
         assert!(
             matches!(&r[..], [Refusal::ProtectedNeedsApproval(_)]),
             "{r:?}"
@@ -1169,6 +1282,7 @@ mod tests {
                 &NoNetwork,
                 PR,
                 &panics,
+                &no_bug_fixes,
                 found.clone(),
                 &Allow,
             ));
@@ -1182,7 +1296,14 @@ mod tests {
             let msg = explain(&r);
             assert!(msg.contains("hooks"), "{msg}");
             assert!(msg.contains("tools/git-hooks"), "{msg}");
-            let r = refusals(merge_conditions(&cfg(), &NoNetwork, PR, &panics, found));
+            let r = refusals(merge_conditions(
+                &cfg(),
+                &NoNetwork,
+                PR,
+                &panics,
+                &no_bug_fixes,
+                found,
+            ));
             assert!(matches!(&r[..], [Refusal::HooksNotInstalled { .. }]));
         }
     }
@@ -1195,7 +1316,15 @@ mod tests {
             fail: None,
             move_head_on_merge_to: Some(NEW),
         };
-        let r = refusals(merge_pr(&cfg(), &gh, PR, &clean, hooks(), &Allow));
+        let r = refusals(merge_pr(
+            &cfg(),
+            &gh,
+            PR,
+            &clean,
+            &no_bug_fixes,
+            hooks(),
+            &Allow,
+        ));
         assert_eq!(r, vec![Refusal::HeadMoved]);
         let msg = explain(&r);
         assert!(msg.contains("moved"), "{msg}");
@@ -1214,18 +1343,87 @@ mod tests {
             seen.borrow_mut().push((base.to_string(), head.to_string()));
             Ok(Verdict::default())
         };
-        assert!(merge_conditions(&cfg(), &fake, PR, &spy, hooks()).is_ok());
+        assert!(merge_conditions(&cfg(), &fake, PR, &spy, &no_bug_fixes, hooks()).is_ok());
         assert_eq!(
             seen.into_inner(),
             vec![("refs/remotes/origin/main".to_string(), HEAD.to_string())]
         );
     }
 
+    /// Plan DF's bug-fix check (PDF-R2): a bug fix lacking its regression test or detector
+    /// refuses the merge with its line; a check that can't read the range refuses too.
+    #[test] // spec: QA-122
+    fn a_bug_fix_lacking_its_trailers_refuses_the_merge() {
+        let fake = green();
+        let seen = RefCell::new(Vec::new());
+        let lacking = |base: &str, head: &str| -> Result<Vec<String>> {
+            seen.borrow_mut().push((base.to_string(), head.to_string()));
+            Ok(vec![
+                "abcdef0 Fix the stall: no line `Regression-test: <test name>`".to_string(),
+            ])
+        };
+        let r = refusals(merge_pr(
+            &cfg(),
+            &fake,
+            PR,
+            &clean,
+            &lacking,
+            hooks(),
+            &Allow,
+        ));
+        assert_eq!(
+            r,
+            vec![Refusal::BugFixesIncomplete(vec![
+                "abcdef0 Fix the stall: no line `Regression-test: <test name>`".into()
+            ])]
+        );
+        assert_eq!(
+            seen.into_inner(),
+            vec![("refs/remotes/origin/main".to_string(), HEAD.to_string())]
+        );
+        let msg = explain(&r);
+        assert!(
+            msg.starts_with(
+                "A bug fix lacks its regression test or detector: abcdef0 Fix the stall"
+            ),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("a line `Detector: <id>` or `No-detector: <reason>`"),
+            "{msg}"
+        );
+        assert_eq!(fake.pr(PR).unwrap().state, "open", "nothing merged");
+
+        let broken = |_: &str, _: &str| -> Result<Vec<String>> { bail!("git log failed") };
+        let r = refusals(merge_pr(
+            &cfg(),
+            &fake,
+            PR,
+            &clean,
+            &broken,
+            hooks(),
+            &Allow,
+        ));
+        assert!(
+            matches!(&r[..], [Refusal::CouldNotCheck(m)] if m.contains("bug-fix check") && m.contains("git log failed")),
+            "{r:?}"
+        );
+        assert_eq!(fake.pr(PR).unwrap().state, "open");
+    }
+
     #[test]
     fn draft_pr_refuses() {
         let fake = green();
         fake.set_draft(PR, true);
-        let r = refusals(merge_pr(&cfg(), &fake, PR, &clean, hooks(), &Allow));
+        let r = refusals(merge_pr(
+            &cfg(),
+            &fake,
+            PR,
+            &clean,
+            &no_bug_fixes,
+            hooks(),
+            &Allow,
+        ));
         assert_eq!(r, vec![Refusal::PrIsDraft]);
         assert!(explain(&r).contains("draft"));
         assert_eq!(fake.pr(PR).unwrap().state, "open");
@@ -1235,7 +1433,15 @@ mod tests {
     fn closed_pr_refuses() {
         let fake = green();
         fake.set_state(PR, "closed");
-        let r = refusals(merge_pr(&cfg(), &fake, PR, &clean, hooks(), &Allow));
+        let r = refusals(merge_pr(
+            &cfg(),
+            &fake,
+            PR,
+            &clean,
+            &no_bug_fixes,
+            hooks(),
+            &Allow,
+        ));
         assert_eq!(
             r,
             vec![Refusal::PrNotOpen {
@@ -1252,7 +1458,15 @@ mod tests {
         for name in cfg().required_checks {
             fake.set_check(HEAD, &name, CheckState::Success);
         }
-        let r = refusals(merge_pr(&cfg(), &fake, PR, &clean, hooks(), &Allow));
+        let r = refusals(merge_pr(
+            &cfg(),
+            &fake,
+            PR,
+            &clean,
+            &no_bug_fixes,
+            hooks(),
+            &Allow,
+        ));
         assert_eq!(
             r,
             vec![Refusal::WrongBase {
@@ -1268,7 +1482,15 @@ mod tests {
             let fake = green();
             fake.add_review(PR, BOT, "APPROVED", HEAD);
             let gh = Scripted::failing(&fake, method);
-            let r = refusals(merge_pr(&cfg(), &gh, PR, &protected, hooks(), &Allow));
+            let r = refusals(merge_pr(
+                &cfg(),
+                &gh,
+                PR,
+                &protected,
+                &no_bug_fixes,
+                hooks(),
+                &Allow,
+            ));
             assert!(
                 r.iter()
                     .any(|x| matches!(x, Refusal::CouldNotCheck(m) if m.contains("502"))),
@@ -1282,7 +1504,15 @@ mod tests {
     fn verdict_error_is_a_refusal() {
         let fake = green();
         let broken = |_: &str, _: &str| -> Result<Verdict> { Err(anyhow!("unknown revision")) };
-        let r = refusals(merge_pr(&cfg(), &fake, PR, &broken, hooks(), &Allow));
+        let r = refusals(merge_pr(
+            &cfg(),
+            &fake,
+            PR,
+            &broken,
+            &no_bug_fixes,
+            hooks(),
+            &Allow,
+        ));
         assert!(
             matches!(&r[..], [Refusal::CouldNotCheck(m)] if m.contains("unknown revision")),
             "{r:?}"
@@ -1294,7 +1524,15 @@ mod tests {
     fn failed_merge_call_is_reported_as_uncertain() {
         let fake = green();
         let gh = Scripted::failing(&fake, "merge");
-        let r = refusals(merge_pr(&cfg(), &gh, PR, &clean, hooks(), &Allow));
+        let r = refusals(merge_pr(
+            &cfg(),
+            &gh,
+            PR,
+            &clean,
+            &no_bug_fixes,
+            hooks(),
+            &Allow,
+        ));
         assert!(matches!(&r[..], [Refusal::MergeCallFailed(_)]), "{r:?}");
         assert!(explain(&r).contains("may or may not"), "{}", explain(&r));
     }
@@ -1303,7 +1541,15 @@ mod tests {
     fn not_mergeable_is_explained() {
         let fake = green();
         fake.set_not_mergeable(PR, "Merge conflict");
-        let r = refusals(merge_pr(&cfg(), &fake, PR, &clean, hooks(), &Allow));
+        let r = refusals(merge_pr(
+            &cfg(),
+            &fake,
+            PR,
+            &clean,
+            &no_bug_fixes,
+            hooks(),
+            &Allow,
+        ));
         assert_eq!(r, vec![Refusal::NotMergeable("Merge conflict".into())]);
         assert!(explain(&r).contains("Merge conflict"));
     }
@@ -1312,7 +1558,15 @@ mod tests {
     fn every_failing_condition_is_reported() {
         let fake = FakeGitHub::new();
         fake.add_pr(PR, HEAD, "main");
-        let r = refusals(merge_pr(&cfg(), &fake, PR, &protected, hooks(), &Allow));
+        let r = refusals(merge_pr(
+            &cfg(),
+            &fake,
+            PR,
+            &protected,
+            &no_bug_fixes,
+            hooks(),
+            &Allow,
+        ));
         // Four missing checks and the missing approval.
         assert_eq!(r.len(), 5, "{r:?}");
         assert_eq!(explain(&r).lines().count(), 5);
@@ -1371,7 +1625,15 @@ mod tests {
         let fake = green();
         fake.add_review(PR, BOT, "APPROVED", HEAD);
         fake.add_review(PR, BOT, "DISMISSED", HEAD);
-        let r = refusals(merge_pr(&cfg(), &fake, PR, &protected, hooks(), &Allow));
+        let r = refusals(merge_pr(
+            &cfg(),
+            &fake,
+            PR,
+            &protected,
+            &no_bug_fixes,
+            hooks(),
+            &Allow,
+        ));
         assert!(
             matches!(&r[..], [Refusal::ProtectedNeedsApproval(_)]),
             "{r:?}"
@@ -1391,7 +1653,7 @@ mod tests {
             })
         };
         assert_eq!(
-            merge_conditions(&cfg(), &fake, PR, &warned, hooks()),
+            merge_conditions(&cfg(), &fake, PR, &warned, &no_bug_fixes, hooks()),
             Ok(HEAD.to_string())
         );
     }
@@ -1849,6 +2111,63 @@ mod tests {
         );
     }
 
+    /// The merge reads the real range `origin/main..<PR head>`: a bug fix without its trailers
+    /// is refused, and the same fix with them merges.
+    #[test] // spec: QA-122
+    fn the_merge_runs_the_bug_fix_check_on_the_prs_range() {
+        let f = fixture();
+        write_t(
+            &f.work,
+            "crates/lil-spec-tests/tests/smoke.rs",
+            "#[test]\nfn spec_harness_runs() { assert_eq!(1 + 1, 2) }\n",
+        );
+        commit_t(&f.work, "Fix the smoke harness");
+        let bare = git_t(&f.work, &["rev-parse", "HEAD"]);
+        git_t(
+            &f.work,
+            &["push", "-q", "-f", "origin", "HEAD:refs/pull/42/head"],
+        );
+        let fake = FakeGitHub::new();
+        fake.add_pr(42, &bare, "main");
+        for name in cfg().required_checks {
+            fake.set_check(&bare, &name, CheckState::Success);
+        }
+        fake.add_review(42, BOT, "APPROVED", &bare);
+        let github = |_: &MergeGuardConfig| -> Result<Box<dyn GitHubApi + '_>> { Ok(boxed(&fake)) };
+        let r = refusals(merge_in_repo(&f.work, 42, &cfg(), hooks(), &github, &Allow));
+        let want = format!(
+            "{} Fix the smoke harness: no line `Regression-test: <test name>`; no line `Detector: <id>` or `No-detector: <reason>`",
+            short(&bare)
+        );
+        assert_eq!(r, vec![Refusal::BugFixesIncomplete(vec![want])]);
+        assert_eq!(fake.pr(42).unwrap().state, "open", "nothing merged");
+
+        git_t(
+            &f.work,
+            &[
+                "commit",
+                "-q",
+                "--amend",
+                "-m",
+                "Fix the smoke harness\n\nRegression-test: spec_harness_runs\nNo-detector: a test harness change; nothing runs it in the app",
+            ],
+        );
+        let fixed = git_t(&f.work, &["rev-parse", "HEAD"]);
+        git_t(
+            &f.work,
+            &["push", "-q", "-f", "origin", "HEAD:refs/pull/42/head"],
+        );
+        fake.set_head(42, &fixed);
+        for name in cfg().required_checks {
+            fake.set_check(&fixed, &name, CheckState::Success);
+        }
+        fake.add_review(42, BOT, "APPROVED", &fixed);
+        assert_eq!(
+            merge_in_repo(&f.work, 42, &cfg(), hooks(), &github, &Allow),
+            Ok(format!("merge-of-{fixed}"))
+        );
+    }
+
     #[test]
     fn a_local_branch_named_origin_main_does_not_shadow_the_base() {
         let f = fixture();
@@ -2103,7 +2422,15 @@ mod tests {
         ] {
             fake.add_review(PR, login, "APPROVED", HEAD);
         }
-        let r = refusals(merge_pr(&cfg(), &fake, PR, &protected, hooks(), &Allow));
+        let r = refusals(merge_pr(
+            &cfg(),
+            &fake,
+            PR,
+            &protected,
+            &no_bug_fixes,
+            hooks(),
+            &Allow,
+        ));
         assert!(
             matches!(&r[..], [Refusal::ProtectedNeedsApproval(_)]),
             "{r:?}"

@@ -2,6 +2,7 @@
 
 pub mod agent_access;
 pub mod desktop_tests;
+pub mod fix_check;
 pub mod github;
 #[cfg(test)]
 pub mod github_fake;
@@ -342,6 +343,30 @@ pub enum DevCommand {
         ref_name: Option<String>,
     },
 
+    /// Check that every bug fix in a range carries a regression test and a detector (PDF-R2).
+    ///
+    /// A bug fix is a commit whose subject starts with the word fix, fixes or fixed (any letter
+    /// case), or with fix: or fix(<scope>):, or whose message has a line `Fixes: F-<id>`.
+    /// Merge commits are skipped. Each bug fix needs these lines in its commit message,
+    /// anywhere in the body (each key at a line's start, in any letter case):
+    ///
+    ///   Regression-test: <test name>  a test this range adds or changes: the name is on an
+    ///                                 added line (renames detected) of a test file: one under
+    ///                                 a tests/ directory, a file named tests.rs, a tst_*.qml,
+    ///                                 a file other than .rs named *_test.* or test_*.*, or a
+    ///                                 Rust file's #[cfg(test)] module
+    ///   Detector: <id>                a known detector, or instead
+    ///   No-detector: <reason>         why there is none
+    ///
+    /// `lil dev merge` and `lil dev merge-flow` run the same check on the PR's range. Exits 0
+    /// when every bug fix has them, 1 listing each one that doesn't, and 2 when it couldn't run.
+    #[command(verbatim_doc_comment)]
+    FixCheck {
+        /// The commits to check: <base>..<head>.
+        #[arg(long, value_name = "BASE..HEAD")]
+        range: String,
+    },
+
     /// Point and note's small runs and queue (Appendix K): work, list, mark and land.
     #[command(subcommand)]
     Notes(lil_notes::cli::NotesCommand),
@@ -480,6 +505,7 @@ pub fn run(cmd: DevCommand) -> i32 {
                 2
             }
         },
+        DevCommand::FixCheck { range } => fix_check::run(&range),
         DevCommand::Notes(cmd) => lil_notes::cli::run(cmd),
         DevCommand::Hook { hook } => match hook {
             HookCommand::PrePush { remote, url } => {
@@ -684,6 +710,15 @@ mod tests {
         assert!(parse(&["privacy-scan"]).is_err());
         assert!(parse(&["privacy-scan", "--tree", "HEAD", "--range", "a..b"]).is_err());
         assert!(parse(&["privacy-scan", "--tree", "HEAD", "--commits", "HEAD"]).is_err());
+    }
+
+    #[test] // spec: QA-122
+    fn fix_check_cli() {
+        assert!(matches!(
+            parse(&["fix-check", "--range", "a..b"]).unwrap(),
+            DevCommand::FixCheck { range } if range == "a..b"
+        ));
+        assert!(parse(&["fix-check"]).is_err());
     }
 
     #[test] // spec: QA-042

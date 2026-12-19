@@ -108,6 +108,9 @@ pub struct Facts {
     /// Whether the reviewer App already approved `head` (shown only: every merge posts the
     /// approval again).
     pub already_approved: bool,
+    /// One line per bug-fix commit of the PR that lacks its regression test or detector (plan
+    /// DF's bug-fix check, PDF-R2); empty when none does.
+    pub bug_fixes: Vec<String>,
 }
 
 fn short(sha: &str) -> &str {
@@ -270,12 +273,21 @@ pub fn failed_check(facts: &Facts) -> Option<(&str, &str)> {
 }
 
 /// Stops the flow, asking nothing, when another required check already failed on the head
-/// (review round 1, I-3).
+/// (review round 1, I-3), or when a bug fix of the PR lacks its regression test or detector
+/// (plan DF's bug-fix check, PDF-R2).
 fn refuse_failed(facts: &Facts) -> Result<()> {
     if let Some((name, state)) = failed_check(facts) {
         bail!(
             "CI check {name} finished as {state} on {}; nothing was asked, approved or merged. Fix it, then run the merge again",
             short(&facts.head)
+        );
+    }
+    if !facts.bug_fixes.is_empty() {
+        bail!(
+            "a bug fix in PR #{} lacks its regression test or detector; nothing was asked, approved or merged. Add to each commit message a line `Regression-test: <test name>` and a line `Detector: <id>` or `No-detector: <reason>` (`lil dev fix-check --range origin/main..{}` lists them), then run the merge again. One line per commit:\n{}",
+            facts.pr,
+            short(&facts.head),
+            facts.bug_fixes.join("\n")
         );
     }
     Ok(())
