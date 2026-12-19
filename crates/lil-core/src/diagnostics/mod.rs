@@ -6,6 +6,9 @@
 //! |---|---|---|---|
 //! | `diagnostics.recent` | read | `{limit?}` (1–200, default 50) | `{errors: [ErrorGroup]}` |
 //! | `diagnostics.bundle` | write | `{job_id?}` | [`BundleResult`] |
+//! | `diagnostics.health` | read | `{}` | [`Health`] |
+//!
+//! [`tools`] registers them.
 //!
 //! - **Recent errors** ([`recent`]): the dispatcher tells [`Diagnostics::record_error`] of
 //!   every error outcome of a `tools/call` (through `tools`' `ErrorSink`, so `tools` names no
@@ -21,6 +24,10 @@
 //!   when you hand it on.
 //! - **Versions**: the apps whose `core/hello` this core answered, by app, with the
 //!   `build_id` each gave (a [`ConnObserver`]).
+//! - **Its own health** (QA-117; Appendix M "Diagnostics watches itself"): the events the bus
+//!   dropped, by reason, and those of a kind the event registry doesn't declare
+//!   ([`Diagnostics::health`]). The test kit reads it at the end of every core test (build
+//!   check 5). The rest of Appendix M's health comes with plan DF Task 18.
 //!
 //! The server builds it with the telemetry and the engines' slot, registers its tools, sets
 //! it as the dispatcher's error sink and adds it to the router's observers. No other module
@@ -28,15 +35,16 @@
 
 pub mod bundle;
 pub mod recent;
+pub mod tools;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lil_platform::{Clock, Env};
-use lil_protocol::{CallerKind, EffectClass, ErrorBody, Outcome, ToolOutput, codes};
+use lil_protocol::{CallerKind, ErrorBody, Outcome, ToolOutput};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::json;
 
 pub use crate::redact::Redactor;
@@ -44,21 +52,34 @@ pub use bundle::{BundleResult, LOG_TAIL_BYTES};
 pub use recent::{
     DEFAULT_RECENT, ErrorGroup, MAX_MESSAGE_CHARS, MAX_RECENT, RECENT_CAPACITY, cut_message,
 };
+pub use tools::register_diagnostics_tools;
 
 use crate::engines::tools::EnginesSlot;
 use crate::events::EventBus;
 use crate::jobs::{
-    JobCompletion, JobCtx, JobDone, JobFuture, JobId, is_cancelled, never_started, resolved_unknown,
+    JobCompletion, JobCtx, JobDone, JobFuture, is_cancelled, never_started, resolved_unknown,
 };
 use crate::session::Session;
 use crate::telemetry::{Telemetry, format_ts};
-use crate::tools::{ErrorSink, Registry, typed_tool};
+use crate::tools::ErrorSink;
 use crate::transport::ConnObserver;
 
 /// The module of the diagnostics tools (always available, P4a-R24); `tools` defines it.
 pub use crate::tools::DIAGNOSTICS_MODULE;
 /// The topic each recorded error is published on.
 pub const DIAGNOSTICS_TOPIC: &str = "diagnostics";
+
+/// Diagnostics' own health (QA-117), as `diagnostics.health` returns it: the fields plan DF
+/// Task 6 fills. Appendix M's other fields (the store, the heartbeats, the clock jumps) come
+/// with Task 18.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Health {
+    /// The events the core dropped since it started, by reason: `client_queue_full` and
+    /// `payload_too_large`, each listed.
+    pub dropped: BTreeMap<String, u64>,
+    /// The events the core published of a kind the event registry doesn't declare.
+    pub unknown_kinds: u64,
+}
 
 /// Where the bundle reads the hardware and the engines; either may be missing (tests).
 #[derive(Clone, Default)]
@@ -180,6 +201,18 @@ impl Diagnostics {
     pub(crate) fn apps(&self) -> BTreeMap<String, String> {
         lock(&self.apps).clone()
     }
+
+    /// Diagnostics' own health now (module docs).
+    pub fn health(&self) -> Health {
+        let dropped = self.events.dropped().by_reason();
+        Health {
+            dropped: dropped
+                .into_iter()
+                .map(|(reason, n)| (reason.to_string(), n))
+                .collect(),
+            unknown_kinds: self.events.unknown_count(),
+        }
+    }
 }
 
 impl JobCompletion for Diagnostics {
@@ -216,97 +249,4 @@ impl ConnObserver for Diagnostics {
     }
 
     fn closed(&self, _conn_id: u64) {}
-}
-
-const RECENT_DESCRIPTION: &str = "Returns the core's recent errors grouped by code, the code \
-    whose last error is newest first: for each, the code, how many of the core's last 1,000 \
-    error outcomes had it, when the first and the last of them were (RFC 3339 UTC), the last \
-    one's message (redacted as a diagnostics bundle is) and the tool it came from, or for a \
-    job's failure the job's kind and id. `limit` is 1-200 (default 50).";
-
-const BUNDLE_DESCRIPTION: &str = "Writes a diagnostics bundle, one zip in the suite's \
-    diagnostics folder, and returns its path, its size in bytes, the files in it and how many \
-    values were redacted. It holds the component versions, the redacted suite.toml, the recent \
-    errors, a hardware snapshot, the engines' status and environment, and the newest 5 MiB of \
-    each process's newest log; with job_id, that job's summary and its tool arguments \
-    (untrusted). Secrets, Claude Code profile labels, e-mail addresses and Credential Manager \
-    names, Windows SIDs, well-known token formats and open/ link targets are redacted, the \
-    user-profile folder becomes %USERPROFILE%, the account name <user> and the computer name \
-    <machine>. Still in it: the names of other programs and network adapters (the hardware \
-    snapshot), the job's arguments with any prompt text, your folder names and any file a log \
-    or an error mentions (only the start of a path in the user-profile folder is replaced), \
-    ComfyUI's folder and node packs, and your hardware. It never holds a workspace file; a bundle \
-    made in the same second as another gets a name of its own, the folder keeps the newest 10 \
-    (and every bundle made in the last minute, and the one before the newest), and nothing is \
-    sent anywhere: the bundle leaves \
-    this PC only when you hand it on.";
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct RecentArgs {
-    /// 1–200 (default 50).
-    #[serde(default)]
-    #[schemars(range(min = 1, max = 200))]
-    limit: Option<u32>,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-struct RecentResult {
-    errors: Vec<ErrorGroup>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct BundleArgs {
-    /// A job (`j_<16 hex>`) whose summary and tool arguments the bundle adds.
-    #[serde(default)]
-    job_id: Option<String>,
-}
-
-/// Registers `diagnostics.recent` and `diagnostics.bundle` on `reg`.
-pub fn register_diagnostics_tools(reg: &mut Registry, diagnostics: &Arc<Diagnostics>) {
-    let d = diagnostics.clone();
-    reg.register(typed_tool(
-        "diagnostics.recent",
-        RECENT_DESCRIPTION,
-        EffectClass::Read,
-        DIAGNOSTICS_MODULE,
-        move |ctx, args: RecentArgs| {
-            let d = d.clone();
-            Box::pin(async move {
-                let limit = args.limit.unwrap_or(DEFAULT_RECENT);
-                if !(1..=MAX_RECENT).contains(&limit) {
-                    return Err(ErrorBody::new(
-                        &codes::PARAMS_INVALID,
-                        format!("limit is 1-{MAX_RECENT}, not {limit}"),
-                        ctx.trace_id.clone(),
-                    ));
-                }
-                let errors = d.recent(limit);
-                let summary = format!("{} error code(s)", errors.len());
-                Ok((RecentResult { errors }, summary))
-            })
-        },
-    ));
-    let d = diagnostics.clone();
-    reg.register(typed_tool(
-        "diagnostics.bundle",
-        BUNDLE_DESCRIPTION,
-        EffectClass::Write,
-        DIAGNOSTICS_MODULE,
-        move |ctx, args: BundleArgs| {
-            let d = d.clone();
-            Box::pin(async move {
-                let job = args.job_id.map(JobId);
-                let result = d.bundle(ctx, job.as_ref()).await?;
-                let summary = format!(
-                    "diagnostics bundle {} ({} files, {} redactions)",
-                    result.path,
-                    result.files.len(),
-                    result.redactions
-                );
-                Ok((result, summary))
-            })
-        },
-    ));
 }

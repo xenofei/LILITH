@@ -9,10 +9,20 @@
 //! - [`CoreFixture`]'s drop connects, says hello and sends `core/drain`. A core that answers
 //!   with a JSON-RPC error (-32601 or -32001 before the drain exists) or does not exit within
 //!   5 s is killed.
+//! - Before the drain, unless the test is already panicking, the drop reads the core's
+//!   `diagnostics.health` (build check 5, QA-122, QA-117) on the same connection; once the core
+//!   is gone it fails the test when the core dropped an event for a reason the test didn't
+//!   declare with [`CoreFixture::expect_drops`], or published one of a kind the event registry
+//!   doesn't declare. A core that already exited is not checked. A health the core answered
+//!   with an error or in another shape fails the test (the check is broken). A health that
+//!   can't be read (no connection, a hello that isn't `ok`, a timeout or a broken pipe) is
+//!   skipped with one line on stderr. `lil_core::CoreThread` checks an in-process core the
+//!   same way.
 //! - [`KillOnDrop`] kills its process on drop.
 //! - `TestEnv`'s drop drains any core still on its channel ([`drain_channel`]), which covers
-//!   cores that `lil` started.
+//!   cores that `lil` started. Build check 5 doesn't check those: nothing reads their health.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
@@ -48,6 +58,8 @@ const POLL: Duration = Duration::from_millis(20);
 pub struct CoreFixture {
     handle: ProcessHandle,
     pipe: String,
+    /// The drop reasons the test forces ([`CoreFixture::expect_drops`]).
+    expected_drops: BTreeSet<String>,
 }
 
 impl CoreFixture {
@@ -123,7 +135,18 @@ impl CoreFixture {
         let handle = spawn_core(env, exe, extra);
         let pipe = env.env.pipe_name();
         wait_for_pipe(&handle, &pipe, exe);
-        CoreFixture { handle, pipe }
+        CoreFixture {
+            handle,
+            pipe,
+            expected_drops: BTreeSet::new(),
+        }
+    }
+
+    /// Declares that this test makes the core drop events for `reason` (`client_queue_full`
+    /// or `payload_too_large`, as `diagnostics.health` names them), so the end-of-test check
+    /// lets those drops through (module docs). The drops need not happen.
+    pub fn expect_drops(&mut self, reason: &str) {
+        self.expected_drops.insert(reason.to_string());
     }
 
     pub fn pid(&self) -> u32 {
@@ -142,14 +165,96 @@ impl Drop for CoreFixture {
         if matches!(self.handle.exit_code(), Ok(Some(_))) {
             return;
         }
+        // A test that is already failing keeps its own failure (a second panic would abort).
+        let check = !std::thread::panicking();
         let pipe = self.pipe.clone();
-        let asked = off_runtime(move || ask_drain(&pipe, FIXTURE_CONNECT));
-        if asked == Some(DrainAsk::Accepted) && wait_handle(&self.handle, DRAIN_WAIT).is_some() {
-            return;
+        let (asked, health) = off_runtime(move || ask_drain(&pipe, FIXTURE_CONNECT, check))
+            .unwrap_or_else(|| {
+                let why = "the drain's helper thread panicked".to_string();
+                (DrainAsk::Refused, Health::Unreadable(why))
+            });
+        if asked != DrainAsk::Accepted || wait_handle(&self.handle, DRAIN_WAIT).is_none() {
+            let _ = self.handle.kill();
+            let _ = wait_handle(&self.handle, DRAIN_WAIT);
         }
-        let _ = self.handle.kill();
-        let _ = wait_handle(&self.handle, DRAIN_WAIT);
+        match health {
+            Health::NotRead => {}
+            Health::Unreadable(why) => eprintln!(
+                "lil-testkit: build check 5 skipped, the core's diagnostics.health could not be \
+                 read at the end of the test: {why}"
+            ),
+            Health::Broken(why) => panic!(
+                "build check 5 is broken: the core's diagnostics.health at the end of the test \
+                 {why}"
+            ),
+            Health::Read(health) => {
+                let failures = health_failures(&health, &self.expected_drops);
+                assert!(
+                    failures.is_empty(),
+                    "the core's diagnostics.health at the end of the test (build check 5, \
+                     QA-117): {}; declare a drop the test forces with CoreFixture::expect_drops. \
+                     Health: {health}",
+                    failures.join("; ")
+                );
+            }
+        }
     }
+}
+
+/// What the fixture's drop learnt of the core's `diagnostics.health` (module docs).
+#[derive(Debug, Clone, PartialEq)]
+enum Health {
+    /// Not asked for (the test is panicking, or `TestEnv`'s drain), or an in-process core.
+    NotRead,
+    /// Its `structured`, in the shape the check reads.
+    Read(Value),
+    /// The core answered it with an error, or in another shape: the check is broken.
+    Broken(String),
+    /// It couldn't be asked or answered: no connection, a hello that isn't `ok`, a timeout or a
+    /// broken pipe.
+    Unreadable(String),
+}
+
+/// Why `health` (`diagnostics.health`'s `structured`) isn't in the shape the check reads:
+/// `dropped`, an object of counts, and `unknown_kinds`, a count. `None` when it is.
+fn malformed(health: &Value) -> Option<String> {
+    let counts = health["dropped"]
+        .as_object()
+        .is_some_and(|d| d.values().all(Value::is_u64));
+    if !counts {
+        return Some(format!("has no dropped counts: {health}"));
+    }
+    if !health["unknown_kinds"].is_u64() {
+        return Some(format!("has no unknown_kinds count: {health}"));
+    }
+    None
+}
+
+/// What the end-of-test check finds wrong in `health` (`diagnostics.health`'s `structured`),
+/// with the drop reasons in `expected` let through. Empty when nothing is.
+fn health_failures(health: &Value, expected: &BTreeSet<String>) -> Vec<String> {
+    let mut failures = Vec::new();
+    let dropped = health["dropped"].as_object();
+    for (reason, n) in dropped.into_iter().flatten() {
+        let n = n.as_u64().unwrap_or(u64::MAX);
+        if n > 0 && !expected.contains(reason) {
+            failures.push(format!("{n} event(s) dropped for {reason}"));
+        }
+    }
+    for reason in expected {
+        if !dropped.is_some_and(|d| d.contains_key(reason)) {
+            failures.push(format!(
+                "expect_drops({reason:?}) names no reason the core counts"
+            ));
+        }
+    }
+    let unknown = health["unknown_kinds"].as_u64().unwrap_or(u64::MAX);
+    if unknown > 0 {
+        failures.push(format!(
+            "{unknown} event(s) published of a kind the event registry doesn't declare"
+        ));
+    }
+    failures
 }
 
 /// A process that is killed when this is dropped.
@@ -278,36 +383,80 @@ enum DrainAsk {
     Refused,
 }
 
-/// Connects to `pipe`, says hello and asks for `core/drain`. Never panics.
-fn ask_drain(pipe: &str, connect_within: Duration) -> DrainAsk {
+/// Connects to `pipe`, says hello, reads `diagnostics.health` when `health` is set and asks
+/// for `core/drain`. Never panics.
+fn ask_drain(pipe: &str, connect_within: Duration, health: bool) -> (DrainAsk, Health) {
     let Some(conn) = RawPipe::connect_name(pipe, connect_within) else {
-        return DrainAsk::NoCore;
+        let read = if health {
+            Health::Unreadable(format!("no connection within {connect_within:?}"))
+        } else {
+            Health::NotRead
+        };
+        return (DrainAsk::NoCore, read);
     };
-    drain_over(conn, None)
+    drain_over(conn, None, health)
 }
 
-/// Says hello on `conn` and asks for `core/drain`, counting the hello in `counts`. Never
-/// panics.
-fn drain_over(mut conn: RawPipe, counts: Option<&DrainCounts>) -> DrainAsk {
+/// Says hello on `conn`, reads `diagnostics.health` when `health` is set, and asks for
+/// `core/drain`, counting the hello in `counts`. Never panics.
+fn drain_over(mut conn: RawPipe, counts: Option<&DrainCounts>, health: bool) -> (DrainAsk, Health) {
     if conn.server_pid() == Some(std::process::id()) {
-        return DrainAsk::InProcess;
+        return (DrainAsk::InProcess, Health::NotRead);
     }
     if let Some(counts) = counts {
         counts.hellos.fetch_add(1, Ordering::Relaxed);
     }
-    if conn
-        .try_call(
-            lil_protocol::method::HELLO,
-            merge_hello(Value::Null),
-            CLEANUP_CALL,
-        )
-        .is_err()
-    {
-        return DrainAsk::Refused;
-    }
-    match conn.try_call(lil_protocol::method::DRAIN, json!({}), CLEANUP_CALL) {
+    let hello = match conn.try_call(
+        lil_protocol::method::HELLO,
+        merge_hello(Value::Null),
+        CLEANUP_CALL,
+    ) {
+        Ok(hello) => hello,
+        Err(e) => {
+            let read = if health {
+                Health::Unreadable(format!("hello: {e}"))
+            } else {
+                Health::NotRead
+            };
+            return (DrainAsk::Refused, read);
+        }
+    };
+    let health = match (health, hello["result"]["status"] == "ok") {
+        (false, _) => Health::NotRead,
+        (true, false) => Health::Unreadable(format!("the hello wasn't ok: {hello}")),
+        (true, true) => read_health(&mut conn),
+    };
+    let asked = match conn.try_call(lil_protocol::method::DRAIN, json!({}), CLEANUP_CALL) {
         Ok(response) if response["result"]["status"] == "ok" => DrainAsk::Accepted,
         _ => DrainAsk::Refused,
+    };
+    (asked, health)
+}
+
+/// `diagnostics.health` on `conn`, after an `ok` hello (module docs).
+fn read_health(conn: &mut RawPipe) -> Health {
+    let params = json!({"name": "diagnostics.health", "arguments": {}});
+    match conn.try_call(lil_protocol::method::TOOLS_CALL, params, CLEANUP_CALL) {
+        Ok(response) => health_of(&response),
+        Err(e) => Health::Unreadable(e),
+    }
+}
+
+/// What a `tools/call` `response` of `diagnostics.health` says. A `core.draining` error is
+/// [`Health::Unreadable`]: a drain that began after the hello (the test's own, or the idle
+/// exit) is no broken check.
+fn health_of(response: &Value) -> Health {
+    let result = &response["result"];
+    if result["status"] != "ok" {
+        if result["error"]["code"] == lil_protocol::codes::CORE_DRAINING.code {
+            return Health::Unreadable(format!("the core is draining: {response}"));
+        }
+        return Health::Broken(format!("was not ok: {response}"));
+    }
+    let structured = &result["structured"];
+    match malformed(structured) {
+        Some(why) => Health::Broken(why),
+        None => Health::Read(structured.clone()),
     }
 }
 
@@ -352,7 +501,7 @@ pub(crate) fn drain_channel(pipe: &str, launched: bool, counts: Arc<DrainCounts>
             }
             Err(_) => return,
         };
-        if drain_over(conn, Some(&counts)) != DrainAsk::Accepted {
+        if drain_over(conn, Some(&counts), false).0 != DrainAsk::Accepted {
             return;
         }
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -401,6 +550,64 @@ mod tests {
         for _ in 0..600 {
             std::thread::sleep(Duration::from_secs(1));
         }
+    }
+
+    /// The end-of-test check's reading of `diagnostics.health` (build check 5): an undeclared
+    /// drop, an unknown kind and an `expect_drops` reason the core doesn't count each fail; a
+    /// declared drop passes; a health in another shape is malformed; a `core.draining` answer
+    /// is unreadable, any other error broken. The fixture tests (`tests/dropped_events.rs`)
+    /// drive a real core.
+    #[test] // spec: QA-122, QA-117
+    fn health_failures_names_each_problem() {
+        let health = |queue: u64, unknown: u64| {
+            json!({
+                "dropped": {"client_queue_full": queue, "payload_too_large": 0},
+                "unknown_kinds": unknown,
+            })
+        };
+        let none = BTreeSet::new();
+        let queue_full = BTreeSet::from(["client_queue_full".to_string()]);
+        assert!(health_failures(&health(0, 0), &none).is_empty());
+        assert_eq!(
+            health_failures(&health(3, 0), &none),
+            ["3 event(s) dropped for client_queue_full"]
+        );
+        assert!(health_failures(&health(3, 0), &queue_full).is_empty());
+        assert_eq!(
+            health_failures(&health(0, 2), &queue_full),
+            ["2 event(s) published of a kind the event registry doesn't declare"]
+        );
+        assert_eq!(
+            health_failures(&health(0, 0), &BTreeSet::from(["queue_full".to_string()])),
+            ["expect_drops(\"queue_full\") names no reason the core counts"]
+        );
+        // A health in another shape is a broken check, never a pass.
+        assert_eq!(malformed(&health(0, 0)), None);
+        assert!(malformed(&json!({"unknown_kinds": 0})).is_some());
+        assert!(
+            malformed(&json!({"dropped": {"client_queue_full": "1"}, "unknown_kinds": 0}))
+                .is_some()
+        );
+        assert!(malformed(&json!({"dropped": {}})).is_some());
+        // A drain that began after the hello skips the check; any other error breaks it.
+        let answer = |result: Value| json!({"jsonrpc": "2.0", "id": 2, "result": result});
+        let error = |code: &str| answer(json!({"status": "error", "error": {"code": code}}));
+        assert!(matches!(
+            health_of(&error("core.draining")),
+            Health::Unreadable(_)
+        ));
+        assert!(matches!(
+            health_of(&error("tool.unknown")),
+            Health::Broken(_)
+        ));
+        assert!(matches!(
+            health_of(&json!({"jsonrpc": "2.0", "id": 2, "error": {"code": -32601}})),
+            Health::Broken(_)
+        ));
+        assert_eq!(
+            health_of(&answer(json!({"status": "ok", "structured": health(0, 0)}))),
+            Health::Read(health(0, 0))
+        );
     }
 
     #[test] // spec: QA-056

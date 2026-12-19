@@ -270,10 +270,11 @@ fn diagnostics(env: &TestEnv, events: &Arc<EventBus>) -> Arc<Diagnostics> {
     )
 }
 
-/// The diagnostics tools' rows (CORE-146, P4a-R24): `diagnostics.recent` reads and
-/// `diagnostics.bundle` writes, both in the always-available module `diagnostics`. Pinned
-/// here, not in the `tools` unit tests, so `tools` names no `diagnostics` type.
-#[test] // spec: ARCH-121, CORE-058
+/// The diagnostics tools' rows (CORE-146, P4a-R24): `diagnostics.recent` and
+/// `diagnostics.health` read and `diagnostics.bundle` writes, all in the always-available
+/// module `diagnostics`. Pinned here, not in the `tools` unit tests, so `tools` names no
+/// `diagnostics` type.
+#[test] // spec: ARCH-121, CORE-058, QA-117
 fn the_diagnostics_tools_are_pinned() {
     let env = TestEnv::new();
     let mut reg = Registry::new();
@@ -291,6 +292,7 @@ fn the_diagnostics_tools_are_pinned() {
         tools,
         [
             row("diagnostics.bundle", EffectClass::Write),
+            row("diagnostics.health", EffectClass::Read),
             row("diagnostics.recent", EffectClass::Read),
         ]
     );

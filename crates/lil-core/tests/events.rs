@@ -488,3 +488,41 @@ fn asset_and_project_topics_carry_kinds_and_snapshots() {
     assert_eq!(status["project"], "sketchbook", "{status}");
     assert_eq!(status["assets_by_status"]["approved"], 1, "{status}");
 }
+
+/// Overflows the queue of a subscriber of `test:flood` that never reads, publishing on the
+/// in-process core's bus until it counts a `client_queue_full` drop. Returns the subscriber.
+fn overflow(env: &TestEnv, core: &CoreThread) -> RawPipe {
+    let mut stuck = connect(env);
+    let subscribed = stuck.call("lil/subscribe", json!({"topics": ["test:flood"]}));
+    assert_eq!(subscribed["result"]["status"], "ok", "{subscribed}");
+    let bus = core.core().events();
+    let data = "x".repeat(16 * 1024);
+    for _ in 0..20_000 {
+        bus.publish("test:flood", json!(data));
+        if bus.dropped().client_queue_full > 0 {
+            return stuck;
+        }
+    }
+    panic!("20,000 events never overflowed a subscriber that doesn't read");
+}
+
+/// Build check 5 for in-process cores (QA-122, QA-117): a test whose `CoreThread` dropped an
+/// event fails when the core stops, unless it declared the reason with `expect_drops`.
+#[test] // spec: QA-122, QA-117
+fn core_thread_fails_a_test_that_dropped_an_event_unless_it_expects_drops() {
+    let env = TestEnv::new();
+    let first = core(&env);
+    drop(overflow(&env, &first));
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(first)));
+    let payload = failed.expect_err("the check failed the test");
+    let text = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(text.contains("client_queue_full"), "{text}");
+
+    let mut second = core(&env);
+    second.expect_drops("client_queue_full");
+    drop(overflow(&env, &second));
+    drop(second);
+}

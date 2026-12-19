@@ -74,6 +74,14 @@
 //!   `NO_KIND`) before it is recorded. One the registry doesn't declare (or has retired) is
 //!   counted ([`EventBus::unknown_count`], QA-117); then a test or dev build panics
 //!   (`debug_assert!`), while a stable build (`LIL_BUILD_CHANNEL=stable`) delivers it.
+//! - **Dropped events** (QA-117). The bus counts the events it drops, by reason
+//!   ([`EventBus::dropped`]): [`DROP_CLIENT_QUEUE_FULL`], the events a full client queue lost
+//!   when it overflowed (the events it held and the one that didn't fit; the snapshots and
+//!   `resync_required` lines it held are not counted, nor the rest of a replay the overflow
+//!   stopped: the `resync_required` it queues covers those), and
+//!   [`DROP_PAYLOAD_TOO_LARGE`], each event whose line passed the 4 MiB cap and was replaced
+//!   by `resync_required` (once, when it was published or its snapshot taken). `diagnostics.health`
+//!   reports them, and the test kit fails a core test that dropped one.
 //!
 //! **Locks.** One `std` mutex guards the topics and the clients; each client's queue has its
 //! own, taken after the bus lock when both are needed. Nothing is awaited while either is
@@ -108,6 +116,30 @@ pub const TOMBSTONES: usize = 4096;
 /// A client of the bus: the connection's `ConnCtx::conn_id`.
 pub type ClientId = u64;
 
+/// The reason a full client queue drops events (module docs, QA-117).
+pub const DROP_CLIENT_QUEUE_FULL: &str = "client_queue_full";
+/// The reason an event whose line would pass 4 MiB is dropped (module docs, QA-117).
+pub const DROP_PAYLOAD_TOO_LARGE: &str = "payload_too_large";
+
+/// The events the bus dropped since it was made, by reason (module docs, QA-117).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Dropped {
+    /// [`DROP_CLIENT_QUEUE_FULL`]: each client's lost events count.
+    pub client_queue_full: u64,
+    /// [`DROP_PAYLOAD_TOO_LARGE`].
+    pub payload_too_large: u64,
+}
+
+impl Dropped {
+    /// Every reason with its count, in a fixed order.
+    pub fn by_reason(&self) -> [(&'static str, u64); 2] {
+        [
+            (DROP_CLIENT_QUEUE_FULL, self.client_queue_full),
+            (DROP_PAYLOAD_TOO_LARGE, self.payload_too_large),
+        ]
+    }
+}
+
 /// Gives the current state of a topic, for a subscriber whose cursor the history no longer
 /// covers. It runs with no bus lock held (module docs).
 pub trait SnapshotProvider: Send + Sync {
@@ -134,6 +166,8 @@ struct Inner {
     forgotten: Forgotten,
     /// The events published that the registry doesn't declare (QA-117).
     unknown: u64,
+    /// The events dropped, by reason (QA-117).
+    dropped: Dropped,
     /// Whether an undeclared event is only counted, as in a stable build (module docs).
     stable: bool,
 }
@@ -249,6 +283,9 @@ struct Wanted {
 struct Queued {
     topic: Arc<str>,
     line: Arc<str>,
+    /// An event (published or replayed from the history), which a full queue counts as lost;
+    /// not a snapshot or a `resync_required` (module docs).
+    event: bool,
 }
 
 struct Client {
@@ -420,6 +457,11 @@ impl EventBus {
         self.lock().unknown
     }
 
+    /// The events dropped so far, by reason (QA-117; module docs).
+    pub fn dropped(&self) -> Dropped {
+        self.lock().dropped
+    }
+
     /// Tests only: this bus treats an undeclared event as a stable build does, delivering
     /// and counting it, never panicking (module docs). A stable build already does.
     #[doc(hidden)]
@@ -483,7 +525,14 @@ impl EventBus {
             let shared: Arc<str> = Arc::from(want.topic.as_str());
             let mut items = vec![Queued {
                 topic: shared.clone(),
-                line: event_line(&want.topic, want.s0, EventKind::Snapshot, data),
+                line: event_line(
+                    &want.topic,
+                    want.s0,
+                    EventKind::Snapshot,
+                    data,
+                    &mut inner.dropped,
+                ),
+                event: false,
             }];
             let log = inner.topics.get(&want.topic);
             let current = seq_of(&inner.topics, &inner.forgotten, &want.topic);
@@ -496,16 +545,13 @@ impl EventBus {
                     items.extend(history.filter(|r| r.seq > want.s0).map(|r| Queued {
                         topic: shared.clone(),
                         line: r.line.clone(),
+                        event: true,
                     }));
                 } else {
                     items.push(Queued {
                         topic: shared.clone(),
-                        line: event_line(
-                            &want.topic,
-                            current,
-                            EventKind::ResyncRequired,
-                            Value::Null,
-                        ),
+                        line: resync_line(&want.topic, current),
+                        event: false,
                     });
                 }
             }
@@ -516,6 +562,7 @@ impl EventBus {
                     &entry.topics,
                     &inner.topics,
                     &inner.forgotten,
+                    &mut inner.dropped,
                 ) {
                     tracing::info!(
                         client,
@@ -594,6 +641,7 @@ impl EventBus {
                     items.push(Queued {
                         topic: shared_topic.clone(),
                         line: retained.line.clone(),
+                        event: true,
                     });
                 }
             } else {
@@ -615,7 +663,8 @@ impl EventBus {
                     }
                     None => items.push(Queued {
                         topic: shared_topic,
-                        line: event_line(topic, current, EventKind::ResyncRequired, Value::Null),
+                        line: resync_line(topic, current),
+                        event: false,
                     }),
                 }
             }
@@ -626,6 +675,7 @@ impl EventBus {
                     &entry.topics,
                     &inner.topics,
                     &inner.forgotten,
+                    &mut inner.dropped,
                 ) {
                     tracing::info!(
                         client,
@@ -788,7 +838,7 @@ fn publish_locked(inner: &mut Inner, now: Duration, topic: &str, data: Value, ch
     let log = live(&mut inner.topics, &mut inner.forgotten, topic);
     log.seq += 1;
     let seq = log.seq;
-    let line = event_line(topic, seq, EventKind::Event, data);
+    let line = event_line(topic, seq, EventKind::Event, data, &mut inner.dropped);
     log.history.push_back(Retained {
         at: now,
         seq,
@@ -818,6 +868,7 @@ fn publish_locked(inner: &mut Inner, now: Duration, topic: &str, data: Value, ch
     let item = Queued {
         topic: Arc::from(topic),
         line,
+        event: true,
     };
     for (id, client) in &inner.clients {
         if client.topics.contains(topic) && !client.snapshots.contains_key(topic) {
@@ -829,6 +880,7 @@ fn publish_locked(inner: &mut Inner, now: Duration, topic: &str, data: Value, ch
                     &client.topics,
                     &inner.topics,
                     &inner.forgotten,
+                    &mut inner.dropped,
                 )
             };
             if overflowed {
@@ -864,25 +916,37 @@ fn check_declared(inner: &mut Inner, topic: &str, data: &Value) {
 }
 
 /// Queues `item` unless the queue is full ([`CLIENT_QUEUE`] events, or `item` would take it
-/// past [`CLIENT_QUEUE_BYTES`]); a full queue is cleared and gets one `resync_required` per
-/// topic in `subscribed`, at its current seq in `logs`. Returns whether it overflowed.
+/// past [`CLIENT_QUEUE_BYTES`]); a full queue is cleared, the events it held and `item` (each
+/// one that is an event, not a snapshot or a `resync_required`) are counted in `dropped`, and it
+/// gets one `resync_required` per topic in `subscribed`, at its current seq in `logs`. Returns
+/// whether it overflowed.
 fn enqueue(
     queue: &mut EventQueue,
     item: Queued,
     subscribed: &BTreeSet<String>,
     logs: &HashMap<String, Topic>,
     forgotten: &Forgotten,
+    dropped: &mut Dropped,
 ) -> bool {
     if queue.len() < CLIENT_QUEUE && queue.bytes + item.line.len() <= CLIENT_QUEUE_BYTES {
         queue.push_back(item);
         return false;
     }
+    let lost = queue
+        .items
+        .iter()
+        .chain([&item])
+        .filter(|q| q.event)
+        .count();
+    let lost = u64::try_from(lost).unwrap_or(u64::MAX);
+    dropped.client_queue_full = dropped.client_queue_full.saturating_add(lost);
     queue.clear();
     for topic in subscribed {
         let seq = seq_of(logs, forgotten, topic);
         queue.push_back(Queued {
             topic: Arc::from(topic.as_str()),
-            line: event_line(topic, seq, EventKind::ResyncRequired, Value::Null),
+            line: resync_line(topic, seq),
+            event: false,
         });
     }
     true
@@ -914,30 +978,48 @@ fn prune(history: &mut VecDeque<Retained>, now: Duration, max: usize) {
 }
 
 /// The `lil/event` notification line of one event. A line that would pass the 4 MiB cap
-/// (ARCH-025) is never sent: it is logged and replaced by `resync_required` for the same topic
-/// and seq, so the subscriber knows it missed something.
-fn event_line(topic: &str, seq: u64, kind: EventKind, data: Value) -> Arc<str> {
-    let encode = |kind: EventKind, data: Value| {
-        let params = EventParams {
-            topic: topic.to_string(),
-            seq,
-            kind,
-            data,
-        };
-        let params = serde_json::to_value(&params).expect("EventParams serialise");
-        encode_notification(method::EVENT, &params)
-    };
-    let line = encode(kind, data);
+/// (ARCH-025) is never sent: it is logged, counted in `dropped` and replaced by
+/// `resync_required` for the same topic and seq, so the subscriber knows it missed something.
+fn event_line(
+    topic: &str,
+    seq: u64,
+    kind: EventKind,
+    data: Value,
+    dropped: &mut Dropped,
+) -> Arc<str> {
+    let line = encode_event(topic, seq, kind, data);
     if fits_line(&line) {
         return Arc::from(line);
     }
+    dropped.payload_too_large = dropped.payload_too_large.saturating_add(1);
     tracing::warn!(
         topic,
         seq,
         bytes = line.len(),
         "an event was too large to send; subscribers get resync_required instead"
     );
-    Arc::from(encode(EventKind::ResyncRequired, Value::Null))
+    resync_line(topic, seq)
+}
+
+/// The `lil/event` line of a `resync_required` for `topic` at `seq` (it always fits).
+fn resync_line(topic: &str, seq: u64) -> Arc<str> {
+    Arc::from(encode_event(
+        topic,
+        seq,
+        EventKind::ResyncRequired,
+        Value::Null,
+    ))
+}
+
+fn encode_event(topic: &str, seq: u64, kind: EventKind, data: Value) -> String {
+    let params = EventParams {
+        topic: topic.to_string(),
+        seq,
+        kind,
+        data,
+    };
+    let params = serde_json::to_value(&params).expect("EventParams serialise");
+    encode_notification(method::EVENT, &params)
 }
 
 /// A client's forwarder: moves its queued events into `outbound`, in order, until `stop` is
@@ -1239,6 +1321,25 @@ mod tests {
         // Later events queue normally behind them.
         bus.publish("test:b", json!("after"));
         assert_eq!(bus.queued(7), 3);
+        // The events the full queue held and the one that didn't fit are counted (QA-117).
+        assert_eq!(
+            bus.dropped(),
+            Dropped {
+                client_queue_full: u64::try_from(CLIENT_QUEUE).unwrap() + 1,
+                payload_too_large: 0,
+            }
+        );
+        // A second overflow counts only the events it loses, not the two resyncs it held.
+        for n in 0..CLIENT_QUEUE - 3 {
+            bus.publish("test:a", json!(n));
+        }
+        assert_eq!(bus.queued(7), CLIENT_QUEUE);
+        bus.publish("test:a", json!("overflow again"));
+        let events_lost = u64::try_from(CLIENT_QUEUE - 2).unwrap() + 1;
+        assert_eq!(
+            bus.dropped().client_queue_full,
+            u64::try_from(CLIENT_QUEUE).unwrap() + 1 + events_lost
+        );
     }
 
     /// The queue is bounded in bytes as well as in events: large events overflow it long
@@ -1354,6 +1455,7 @@ mod tests {
         // An event whose line would pass the 4 MiB cap is never sent: the subscriber gets
         // resync_required for its topic and seq instead, and later events flow as usual.
         let seq = bus.publish("test:a", json!("x".repeat(lil_protocol::MAX_LINE_BYTES)));
+        assert_eq!(bus.dropped().payload_too_large, 1, "counted (QA-117)");
         let line = next_line(&mut rx).await.unwrap();
         assert!(lil_protocol::fits_line(&line), "{} bytes", line.len());
         assert_eq!(
@@ -1375,6 +1477,14 @@ mod tests {
                 event("test:a", seq, EventKind::ResyncRequired, Value::Null),
                 event("test:a", seq + 1, EventKind::Event, json!("small")),
             ]
+        );
+        // The replay reuses the replaced line: still one event dropped, none by a full queue.
+        assert_eq!(
+            bus.dropped(),
+            Dropped {
+                client_queue_full: 0,
+                payload_too_large: 1,
+            }
         );
     }
 

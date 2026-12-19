@@ -75,7 +75,7 @@
 //!   becomes ready or stops, and gives the thumbnail clean-up its entries' hashes. Its watch
 //!   and its daily retention pass end at the drain.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -98,7 +98,7 @@ use crate::diagnostics::{Diagnostics, DiagnosticsSources, register_diagnostics_t
 use crate::docs::{Holds, TestHolds, register_doc_tools, register_test_hold};
 use crate::engines::tools::{EnginesSlot, register_engine_test_tools, register_engine_tools};
 use crate::engines::{ComfyConfig, EngineClass, EngineState, Engines};
-use crate::events::EventBus;
+use crate::events::{Dropped, EventBus};
 use crate::inbox::{EngineOutput, Inbox, InboxOptions, STABLE_WAIT, register_inbox_tools};
 use crate::interchange::thumbs::{ThumbOptions, ThumbService, register_thumbs_tools};
 use crate::interchange::{Interchange, Notifier, NotifierParts, register_interchange_tools};
@@ -1487,15 +1487,30 @@ async fn watch_test_parent(pid: u32, lifecycle: Arc<Lifecycle>, fault: Option<Pa
 
 /// A core on its own multi-thread runtime, for in-process tests. Dropping it stops the core
 /// (as a test whose parent is gone: running calls get at most `FATAL_BUDGET`).
+///
+/// Build check 5 (QA-122, QA-117): when it stops, by drop or [`CoreThread::wait_stopped`], it
+/// reads its bus's dropped and unknown-kind counts before the drain, unless the test is
+/// already panicking, and once the runtime is shut down fails the test on a drop whose reason
+/// the test didn't declare with [`CoreThread::expect_drops`], or on an event of a kind the
+/// registry doesn't declare. The test kit's `CoreFixture` does the same for a core process.
 #[derive(Debug)]
 pub struct CoreThread {
     core: Option<RunningCore>,
     rt: Option<tokio::runtime::Runtime>,
+    /// The drop reasons the test forces ([`CoreThread::expect_drops`]).
+    expected_drops: BTreeSet<String>,
 }
 
 impl CoreThread {
     pub fn core(&self) -> &RunningCore {
         self.core.as_ref().expect("the core runs until drop")
+    }
+
+    /// Declares that this test makes the bus drop events for `reason` (`client_queue_full` or
+    /// `payload_too_large`, [`crate::events::Dropped`]), so the check when the core stops lets
+    /// those drops through (type docs). The drops need not happen.
+    pub fn expect_drops(&mut self, reason: &str) {
+        self.expected_drops.insert(reason.to_string());
     }
 
     /// Waits up to `within` for the core to shut down by itself (a drain something else
@@ -1506,6 +1521,7 @@ impl CoreThread {
     /// If called inside a tokio runtime.
     pub fn wait_stopped(mut self, within: Duration) -> Option<ShutdownReport> {
         let (core, rt) = (self.core.take()?, self.rt.take()?);
+        let counts = bus_counts(&core);
         let lifecycle = core.lifecycle().clone();
         let report = rt.block_on(async {
             let mut shutdown = std::pin::pin!(core.wait());
@@ -1519,6 +1535,7 @@ impl CoreThread {
             }
         });
         rt.shutdown_timeout(STOP_WAIT);
+        check_bus(counts, &self.expected_drops);
         report
     }
 }
@@ -1528,15 +1545,56 @@ impl Drop for CoreThread {
         let (Some(core), Some(rt)) = (self.core.take(), self.rt.take()) else {
             return;
         };
+        let counts = bus_counts(&core);
         core.lifecycle().begin_drain(DrainReason::TestParentGone);
         if tokio::runtime::Handle::try_current().is_ok() {
             // Inside another runtime blocking is not allowed; let it wind down by itself.
             rt.shutdown_background();
-            return;
+        } else {
+            let _ = rt.block_on(async { tokio::time::timeout(STOP_WAIT, core.wait()).await });
+            rt.shutdown_timeout(STOP_WAIT);
         }
-        let _ = rt.block_on(async { tokio::time::timeout(STOP_WAIT, core.wait()).await });
-        rt.shutdown_timeout(STOP_WAIT);
+        check_bus(counts, &self.expected_drops);
     }
+}
+
+/// `core`'s bus counts now, the dropped events and those of an unknown kind; `None` while the
+/// test is already panicking, which keeps its own failure (a second panic would abort).
+fn bus_counts(core: &RunningCore) -> Option<(Dropped, u64)> {
+    (!std::thread::panicking()).then(|| (core.events.dropped(), core.events.unknown_count()))
+}
+
+/// Fails the test on what [`bus_counts`] read: a drop whose reason isn't in `expected`, an
+/// event of an unknown kind, or an `expected` reason the bus doesn't count ([`CoreThread`]).
+fn check_bus(counts: Option<(Dropped, u64)>, expected: &BTreeSet<String>) {
+    let Some((dropped, unknown)) = counts else {
+        return;
+    };
+    let by_reason = dropped.by_reason();
+    let mut failures = Vec::new();
+    for (reason, n) in by_reason {
+        if n > 0 && !expected.contains(reason) {
+            failures.push(format!("{n} event(s) dropped for {reason}"));
+        }
+    }
+    for reason in expected {
+        if !by_reason.iter().any(|(r, _)| r == reason) {
+            failures.push(format!(
+                "expect_drops({reason:?}) names no reason the bus counts"
+            ));
+        }
+    }
+    if unknown > 0 {
+        failures.push(format!(
+            "{unknown} event(s) published of a kind the event registry doesn't declare"
+        ));
+    }
+    assert!(
+        failures.is_empty(),
+        "the in-process core's event bus at the end of the test (build check 5, QA-117): {}; \
+         declare a drop the test forces with CoreThread::expect_drops",
+        failures.join("; ")
+    );
 }
 
 /// How long dropping a [`CoreThread`] waits for its core to stop: past `FATAL_BUDGET`.
@@ -1558,6 +1616,7 @@ pub fn start_in_thread(cfg: CoreConfig) -> CoreThread {
     CoreThread {
         core: Some(core),
         rt: Some(rt),
+        expected_drops: BTreeSet::new(),
     }
 }
 
