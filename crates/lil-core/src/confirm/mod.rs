@@ -57,7 +57,10 @@
 //!   `EveryCaller` tool carries no marker and gets the core's confirmation either way.
 //! - **Events** on the `confirmations` topic: `{kind: "pending" | "answered" | "expired" |
 //!   "cancelled", confirmation}`, each once per confirmation (every change is one
-//!   `UPDATE … WHERE state = 'pending'`).
+//!   `UPDATE … WHERE state = 'pending'`), except that an approval whose call isn't retried by
+//!   its original `expires_at` is `expired` after its `answered` (CORE-115; one
+//!   `UPDATE … WHERE state = 'approved'`), marked by the retry or by a list, whichever comes
+//!   first.
 //! - **Idle** (ARCH-020): [`Confirm::busy`] while a confirmation this core knows of is pending
 //!   and not yet expired. [`Confirm::sweep`] (every second) marks the expired ones.
 //! - **Known limit.** After a restart the core knows the suite database's pending
@@ -758,17 +761,20 @@ impl Confirm {
                 }
                 Replay::StillPending(row.pending())
             }
-            // An approval holds for the lifetime from its answer (Appendix F: a confirmation
-            // expires after 30 minutes); after that the call needs a fresh one. An answer dated
-            // after now (the wall clock moved back) counts as expired too, so moving the clock
-            // can never stretch an approval.
+            // An approval holds until the confirmation's original `expires_at` (CORE-115); a
+            // call not retried by then needs a fresh one, and the approval becomes `expired`. An
+            // answer dated after now (the wall clock moved back) counts as expired too, so
+            // moving the clock can never stretch an approval.
             ConfState::Approved
                 if {
                     let (answered, now) = (row.answered_utc.unwrap_or(row.created_utc), self.now());
-                    answered > now || answered.saturating_add(self.lifetime_secs()) <= now
+                    answered > now || row.expires_utc <= now
                 } =>
             {
-                tracing::info!(confirmation = %row.id, "an approval expired before its call ran");
+                if let Some(row) = store::expire_approval(db, &row.id).await? {
+                    tracing::info!(confirmation = %row.id, "an approval expired before its call ran");
+                    self.publish("expired", &row);
+                }
                 Replay::Expired
             }
             ConfState::Approved => Replay::Run(Box::new(row)),
@@ -1032,7 +1038,8 @@ impl Confirm {
     }
 
     /// At most `limit` confirmations of every writable database open now, newest first: the
-    /// pending ones (expired ones are marked so first), or the history.
+    /// pending ones (expired ones are marked so first), or the history (approvals whose call
+    /// wasn't retried by their `expires_at` are marked expired first).
     ///
     /// # Errors
     /// `state.unavailable`.
@@ -1052,6 +1059,14 @@ impl Confirm {
         let now = self.now();
         let mut rows = Vec::new();
         for (_, db) in self.states.writable_dbs() {
+            // Approvals whose call wasn't retried by their `expires_at` (CORE-115).
+            let expired = store::expire_unused_approvals(&db, now)
+                .await
+                .map_err(|e| state_error(&e))?;
+            for row in &expired {
+                tracing::info!(confirmation = %row.id, "an approval expired before its call ran");
+                self.publish("expired", row);
+            }
             let found = store::list(&db, state == ListState::Pending, limit)
                 .await
                 .map_err(|e| state_error(&e))?;

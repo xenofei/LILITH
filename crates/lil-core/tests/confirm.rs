@@ -898,39 +898,66 @@ async fn deny_and_expiry_return_their_codes_and_release_the_key() {
     assert_eq!(fx.destructive_runs().await, 0, "nothing ran");
 }
 
-/// I1: an approval holds for the lifetime from its answer; a retry after that needs a fresh
-/// confirmation.
+/// An approval holds until the confirmation's original `expires_at`, not for a lifetime from
+/// its answer: a call not retried by then gets `confirm.expired`, and the confirmation becomes
+/// `expired`, marked by the retry or by a list of the history, whichever comes first. An
+/// approval whose call ran stays `approved`.
 #[tokio::test] // spec: CORE-115, CORE-091
-async fn an_approval_expires_unused() {
+async fn an_approval_expires_at_its_original_expires_at() {
     let fx = fixture(McpConfirmation::Core);
     fx.confirm.presence().opened();
+    let state_of = |history: &[lil_core::confirm::ConfirmationRow], id: &str| -> String {
+        history
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.state.wire().to_string())
+            .unwrap_or_else(|| panic!("no {id} in the history"))
+    };
+    // Retried before its expires_at: the call runs.
     let k = next_key();
     let p = pending(&fx.call(&cli(), "test.destructive", json!({}), &k).await);
-    fx.clock.advance(LIFETIME - Duration::from_secs(1));
+    fx.clock.advance(LIFETIME - Duration::from_secs(2));
     fx.answer(&p.confirmation_id, Answer::Approve).await;
-    // Still within the lifetime from the answer (though past the prompt's own).
-    fx.clock.advance(LIFETIME - Duration::from_secs(1));
+    fx.clock.advance(Duration::from_secs(1));
+    let ran = fx.call(&cli(), "test.destructive", json!({}), &k).await;
+    assert_eq!(ok(&ran)["count"], 1, "{ran:?}");
+
+    // Approved a second before its expires_at, retried at it: expired, though only just
+    // answered.
     let k2 = next_key();
     let q = pending(&fx.call(&cli(), "test.destructive", json!({}), &k2).await);
+    fx.clock.advance(LIFETIME - Duration::from_secs(1));
     fx.answer(&q.confirmation_id, Answer::Approve).await;
-    fx.clock.advance(LIFETIME);
+    fx.clock.advance(Duration::from_secs(1));
     let expired = fx.call(&cli(), "test.destructive", json!({}), &k2).await;
     assert_eq!(code(&expired), "confirm.expired");
+    assert_eq!(state_of(&fx.history().await, &q.confirmation_id), "expired");
     let fresh = pending(&fx.call(&cli(), "test.destructive", json!({}), &k2).await);
     assert_ne!(
         fresh.confirmation_id, q.confirmation_id,
         "a fresh confirmation"
     );
+
+    // Approved and never retried: the history shows it expired once its time has passed.
+    let k3 = next_key();
+    let r = pending(&fx.call(&cli(), "test.destructive", json!({}), &k3).await);
+    fx.answer(&r.confirmation_id, Answer::Approve).await;
+    assert_eq!(
+        state_of(&fx.history().await, &r.confirmation_id),
+        "approved"
+    );
+    fx.clock.advance(LIFETIME);
+    let history = fx.history().await;
+    assert_eq!(state_of(&history, &r.confirmation_id), "expired");
+    // The one whose call ran stays approved.
+    assert_eq!(state_of(&history, &p.confirmation_id), "approved");
+    let late = fx.call(&cli(), "test.destructive", json!({}), &k3).await;
+    assert_eq!(code(&late), "confirm.expired");
     assert_eq!(
         fx.destructive_runs().await,
-        0,
-        "the stale approval ran nothing"
+        1,
+        "only the call retried in time ran"
     );
-    // 29 days later (the reviewer's probe): still expired, never run.
-    fx.clock.advance(Duration::from_secs(29 * 24 * 3600));
-    let stale = fx.call(&cli(), "test.destructive", json!({}), &k).await;
-    assert_eq!(code(&stale), "confirm.expired");
-    assert_eq!(fx.destructive_runs().await, 1, "only the probe ran");
 }
 
 /// N1: moving the wall clock back never stretches an approval: an answer dated after now

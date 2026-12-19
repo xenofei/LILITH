@@ -1,8 +1,9 @@
 //! The `confirmations` table (suite migration 6, workspace migration 5; `facts`,
 //! `facts_sha256` and `files` from suite migration 12 and workspace migration 9), through a
 //! database's actor.
-//! Every state change is one `UPDATE … WHERE state = 'pending'`, so of two racing changes to
-//! one confirmation exactly one happens (and only that one publishes its event).
+//! Every state change is one `UPDATE … WHERE state = 'pending'` (an unused approval's expiry,
+//! `… WHERE state = 'approved'`), so of two racing changes to one confirmation exactly one
+//! happens (and only that one publishes its event).
 
 use lil_protocol::Cover;
 use rusqlite::{OptionalExtension as _, Row, TransactionBehavior, params};
@@ -265,6 +266,79 @@ pub(super) async fn list(
             .collect()
         };
         read().map_err(|e| sql(&e))
+    })
+    .await
+}
+
+/// Marks the approved confirmation `id` expired (CORE-115: its call wasn't retried by its
+/// `expires_at`): the row after the change, or `None` when it was not approved (any more).
+pub(super) async fn expire_approval(
+    db: &StateDb,
+    id: &str,
+) -> Result<Option<ConfirmationRow>, StateError> {
+    let id = id.to_string();
+    db.call(move |conn| {
+        let mut run = || -> rusqlite::Result<Option<ConfirmationRow>> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE confirmations SET state = 'expired' WHERE id = ?1 AND state = 'approved'",
+                params![id],
+            )?;
+            let row = if changed == 1 {
+                tx.query_row(
+                    &format!("SELECT {COLUMNS} FROM confirmations WHERE id = ?1"),
+                    params![id],
+                    read_row,
+                )
+                .optional()?
+            } else {
+                None
+            };
+            tx.commit()?;
+            Ok(row)
+        };
+        run().map_err(|e| sql(&e))
+    })
+    .await
+}
+
+/// Marks expired every approved confirmation whose `expires_utc` is at or before `now` and
+/// whose call wasn't retried: its key's idempotency row still holds the stored
+/// `pending_confirmation` (a retry takes the row back, `StateDb::idem_reclaim`). The rows after
+/// the change. One transaction.
+pub(super) async fn expire_unused_approvals(
+    db: &StateDb,
+    now: i64,
+) -> Result<Vec<ConfirmationRow>, StateError> {
+    db.call(move |conn| {
+        let mut run = || -> rusqlite::Result<Vec<ConfirmationRow>> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let due: Vec<ConfirmationRow> = tx
+                .prepare(&format!(
+                    "SELECT {COLUMNS} FROM confirmations c
+                     WHERE c.state = 'approved' AND c.expires_utc <= ?1
+                       AND EXISTS (SELECT 1 FROM idempotency i
+                                   WHERE i.scope = c.scope AND i.key = c.idem_key
+                                     AND i.args_hash = c.args_hash AND i.state = 'done'
+                                     AND json_valid(i.outcome)
+                                     AND json_extract(i.outcome, '$.status')
+                                         = 'pending_confirmation')"
+                ))?
+                .query_map(params![now], read_row)?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut expired = Vec::with_capacity(due.len());
+            for mut row in due {
+                tx.execute(
+                    "UPDATE confirmations SET state = 'expired' WHERE id = ?1 AND state = 'approved'",
+                    params![row.id],
+                )?;
+                row.state = ConfState::Expired;
+                expired.push(row);
+            }
+            tx.commit()?;
+            Ok(expired)
+        };
+        run().map_err(|e| sql(&e))
     })
     .await
 }
