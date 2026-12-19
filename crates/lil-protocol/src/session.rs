@@ -697,8 +697,11 @@ mod tests {
         // description names the renamed `JSON_LISTED_BYTES`, `10f759cda38bcf7b` before. Also
         // unreleased within 1.4: the listed rows' backstop (ARCH-025) made each of
         // `ConfirmationsListResult.confirmations` a `Listed` (the view, or a `RowStub` of its
-        // `id` and `state` with `row_cut`), `55d598549493d1b6` before.
-        assert_eq!(h, "870d94c6b94750e9");
+        // `id` and `state` with `row_cut`), `55d598549493d1b6` before. Also unreleased within
+        // 1.4: `app/confirmation.get` pages within the line cap (ARCH-025), with
+        // `ConfirmationGetParams.cursor` and `ConfirmationGetResult.next_cursor`,
+        // `870d94c6b94750e9` before.
+        assert_eq!(h, "534ae80f73ba1792");
     }
 
     #[test] // spec: ARCH-029

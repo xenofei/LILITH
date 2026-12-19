@@ -972,6 +972,75 @@ TestCase {
         closeDialog(panel)
     }
 
+    // ARCH-025: the whole read comes in pages within the line cap. The dialog follows
+    // `next_cursor`, puts `files` and `facts.versions` together, and only then hands the view on
+    // and lets Approve on; a page that fails keeps Approve off, and Deny works.
+    function test_the_whole_read_follows_its_pages_before_approve() { // spec: ARCH-025, APP-115
+        const paths = n => {
+            const out = []
+            for (let i = 0; i < n; ++i)
+                out.push({path: "projects/p/assets/a" + i + "/", access: "delete"})
+            return out
+        }
+        const listed = Shapes.view({id: "cf_00000000000000c4", tool: "asset.trash", files: paths(100),
+                                    files_truncated: true})
+        const panel = makePanel([listed])
+        const gets = () => fake.calls.filter(c => c.kind === "appCall" && c.name === "app/confirmation.get")
+        openDialog(panel, listed.id)
+        const dialog = panel.dialog
+        const all = paths(250)
+        const versions = ["1.0.0", "1.0.1", "1.0.2"]
+        const pageOf = (files, vers, next) => {
+            const out = {status: "ok", confirmation: Shapes.view({id: listed.id, tool: "asset.trash", files: files,
+                                                                  facts: {dependents: [], dependents_total: 0,
+                                                                          versions: vers}})}
+            if (next)
+                out.next_cursor = next
+            return out
+        }
+        tryVerify(() => gets().length === 1, 2000, "the first page is read")
+        compare(gets()[0].args, {confirmation_id: listed.id})
+        fake.respond(gets()[0].id, pageOf(all.slice(0, 200), [], "200"))
+        tryVerify(() => gets().length === 2, 2000, "the next page is read")
+        compare(gets()[1].args, {confirmation_id: listed.id, cursor: "200"})
+        verify(dialog.cut, "not whole before the last page")
+        verify(!dialog.approveButton.enabled)
+        fake.respond(gets()[1].id, pageOf(all.slice(200), versions.slice(0, 1), "251"))
+        tryVerify(() => gets().length === 3, 2000, "the last page is read")
+        fake.respond(gets()[2].id, pageOf([], versions.slice(1)))
+        tryVerify(() => !dialog.cut, 2000, "the whole one is in")
+        compare(plain(dialog.card.factItems.itemAt(0).headingItem.text), "It touches 250 paths:")
+        compare(dialog.view.files.length, 250)
+        compare(dialog.view.facts.versions, versions)
+        scrollThrough(dialog.scroller)
+        tryVerify(() => dialog.approvable, 3000, "approvable once the pages are in and seen")
+        closeDialog(panel)
+
+        // A page that fails: Approve stays off, Deny works.
+        const other = Shapes.view({id: "cf_00000000000000c5", files: paths(100), files_truncated: true})
+        const panel2 = makePanel([other], [], undefined)
+        const gets2 = () => fake.calls.filter(c => c.kind === "appCall" && c.name === "app/confirmation.get"
+                                                   && c.args.confirmation_id === other.id)
+        openDialog(panel2, other.id)
+        const dialog2 = panel2.dialog
+        tryVerify(() => gets2().length === 1, 2000)
+        fake.respond(gets2()[0].id, pageOf(all.slice(0, 200), [], "200"))
+        tryVerify(() => gets2().length === 2, 2000)
+        fake.respond(gets2()[1].id, {status: "error", error: {code: "state.unavailable", category: "transient",
+                                                             message: "The core's state database is not available; read it again.",
+                                                             trace_id: "t_0123456789abcdef", retry: "safe"}})
+        tryVerify(() => dialog2.wholeError !== null, 2000, "the page failed")
+        verify(dialog2.cut)
+        verify(dialog2.blockedLine.text.indexOf("Couldn't read the whole request") === 0, dialog2.blockedLine.text)
+        scrollThrough(dialog2.scroller)
+        wait(50)
+        verify(!dialog2.approvable)
+        mouseClick(dialog2.denyButton)
+        const denies = Shapes.answers(fake).filter(c => c.args.confirmation_id === other.id)
+        compare(denies.length, 1, "Deny works")
+        compare(denies[0].args.answer, "deny")
+    }
+
     function test_a_failed_whole_read_keeps_approve_off_and_deny_works() { // spec: ARCH-025, APP-115
         const listed = Shapes.view({id: "cf_00000000000000c2", arguments: '{"a":"' + "y".repeat(4000),
                                     arguments_truncated: true})

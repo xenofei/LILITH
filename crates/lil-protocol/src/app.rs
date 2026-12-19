@@ -14,7 +14,10 @@
 //! facts' `versions`) are cut to their first [`ITEMS_LISTED`], with `files_truncated: true` or
 //! `facts.versions_truncated: true`, so no one row passes the budget; `app/confirmation.get`
 //! reads the whole confirmation. The rows end before their JSON passes `LIST_ROWS_BYTES`, with
-//! a `next_cursor` for the rest.
+//! a `next_cursor` for the rest. `app/confirmation.get` pages too: each page is the whole
+//! view, its arguments whole, with as much of `files`, then of `facts.versions`, as keeps the
+//! response line within `MAX_LINE_BYTES`, and a `next_cursor` (an offset across the two lists)
+//! while any are left; the pages together hold all of both, in order.
 //!
 //! Every `app/*` method is for verified `ui:*` connections only, except the read-only
 //! `app/confirmations.list` and `app/confirmation.get`, which `cli` may call too; the confirmation methods need
@@ -279,12 +282,22 @@ pub struct ConfirmationsListResult {
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationGetParams {
     pub confirmation_id: String,
+    /// A `next_cursor` an earlier page gave; none for the first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
-/// `app/confirmation.get` result: the confirmation with its whole arguments.
+/// `app/confirmation.get` result: one page of the confirmation (module docs). `confirmation`
+/// is the whole view, its arguments whole, with this page's part of `files` and of
+/// `facts.versions` (the files first, then the versions). Only when the arguments with the
+/// view's other fields can't fit a line are they cut, with `arguments_truncated`: the request
+/// can then be denied, never approved.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ConfirmationGetResult {
     pub confirmation: ConfirmationView,
+    /// The next page's cursor while `files` or `facts.versions` have more; absent on the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// An answer.
