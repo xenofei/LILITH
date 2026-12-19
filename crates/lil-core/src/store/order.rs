@@ -271,6 +271,11 @@ impl Store {
     /// records them; one that couldn't be read back, by its path alone) and the files the
     /// caller moved (`op.moved`, a seal's orphan version folder, and `op.removed`).
     pub async fn commit(&self, op: CommitOp) -> Result<CommitReport, StoreError> {
+        crate::write_gate::writing(self.commit_held(op)).await
+    }
+
+    /// [`Store::commit`], under the write gate's permit (ARCH-084).
+    async fn commit_held(&self, op: CommitOp) -> Result<CommitReport, StoreError> {
         self.writable_store()?;
         let subject = op
             .manifest

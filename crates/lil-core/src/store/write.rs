@@ -53,6 +53,7 @@ use super::failpoints::FailPoints;
 use super::fsops;
 use super::git_gate::{GIT_WAIT, GitGate};
 use super::paths::{Writer, WsPath, instruction_on_disk, long_rel, reserved_on_disk, writable};
+use crate::write_gate;
 
 /// The first pause of a retry.
 pub const RETRY_FIRST: Duration = Duration::from_millis(10);
@@ -1745,6 +1746,16 @@ impl Store {
         to: &WsPath,
         who: Writer,
     ) -> Result<Written, StoreError> {
+        write_gate::writing(self.rename_new_held(from, to, who)).await
+    }
+
+    /// [`Store::rename_new`], under the write gate's permit (ARCH-084).
+    async fn rename_new_held(
+        &self,
+        from: &WsPath,
+        to: &WsPath,
+        who: Writer,
+    ) -> Result<Written, StoreError> {
         self.writable_store()?;
         for rel in [from, to] {
             writable(rel, who)?;
@@ -2190,8 +2201,20 @@ impl Store {
         Ok(want)
     }
 
-    /// Steps 1–8 without telling the sink; returns what the write was to the index.
+    /// Steps 1–8 without telling the sink; returns what the write was to the index. It runs
+    /// under a permit of the core's write gate (ARCH-084), so a backup's pause holds it back.
     pub(crate) async fn write_quiet(
+        &self,
+        rel: &WsPath,
+        bytes: Vec<u8>,
+        expect: Expect,
+        who: Writer,
+    ) -> Result<(Written, ChangeKind), StoreError> {
+        write_gate::writing(self.write_quiet_held(rel, bytes, expect, who)).await
+    }
+
+    /// [`Store::write_quiet`], under the write gate's permit.
+    async fn write_quiet_held(
         &self,
         rel: &WsPath,
         bytes: Vec<u8>,
@@ -2730,6 +2753,11 @@ impl Store {
     /// No content is deleted that isn't the core's own or a duplicate. A read-only store
     /// recovers nothing (`workspace.read_only`).
     pub async fn recover(&self) -> Result<RecoveryReport, StoreError> {
+        write_gate::writing(self.recover_held()).await
+    }
+
+    /// [`Store::recover`], under the write gate's permit (ARCH-084).
+    async fn recover_held(&self) -> Result<RecoveryReport, StoreError> {
         self.writable_store()?;
         let mut report = RecoveryReport::default();
         let root_rel = WsPath::from_disk(String::new());

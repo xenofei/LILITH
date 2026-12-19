@@ -482,6 +482,11 @@ impl Store {
     /// it stays held, also a folder with a handle open inside it past the retries; nothing
     /// moves then).
     pub async fn trash(&self, rel: &WsPath, reason: &str) -> Result<TrashRecord, StoreError> {
+        crate::write_gate::writing(self.trash_held(rel, reason)).await
+    }
+
+    /// [`Store::trash`], under the write gate's permit (ARCH-084).
+    async fn trash_held(&self, rel: &WsPath, reason: &str) -> Result<TrashRecord, StoreError> {
         self.writable_store()?;
         let long = self.reserved_on_disk(rel, "moved to the trash").await?;
         // Moving a file away creates none: never refused for an instruction-file name, so the
@@ -703,6 +708,11 @@ impl Store {
 
     /// [`Store::trash`] after its checks.
     async fn trash_now(&self, rel: &WsPath, reason: &str) -> Result<TrashRecord, StoreError> {
+        crate::write_gate::writing(self.trash_now_held(rel, reason)).await
+    }
+
+    /// [`Store::trash_now`], under the write gate's permit (ARCH-084).
+    async fn trash_now_held(&self, rel: &WsPath, reason: &str) -> Result<TrashRecord, StoreError> {
         let abs = rel.abs(self.root());
         let _held = self.lock_path(rel).await;
         let (root, probe) = (self.root().to_path_buf(), self.probe().clone());
@@ -849,6 +859,17 @@ impl Store {
         original: &WsPath,
         reason: &str,
     ) -> Result<TrashRecord, StoreError> {
+        crate::write_gate::writing(self.trash_bytes_held(name, bytes, original, reason)).await
+    }
+
+    /// [`Store::trash_bytes`], under the write gate's permit (ARCH-084).
+    async fn trash_bytes_held(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        original: &WsPath,
+        reason: &str,
+    ) -> Result<TrashRecord, StoreError> {
         self.writable_store()?;
         if name.is_empty()
             || name.starts_with('.')
@@ -915,6 +936,11 @@ impl Store {
     /// `trash.unknown` for no such entry; `store.hash_conflict` when the payload's bytes
     /// changed; `store.io` when a file call fails.
     pub async fn trash_drop_merged(&self, entry_id: &str, sha256: &str) -> Result<(), StoreError> {
+        crate::write_gate::writing(self.trash_drop_merged_held(entry_id, sha256)).await
+    }
+
+    /// [`Store::trash_drop_merged`], under the write gate's permit (ARCH-084).
+    async fn trash_drop_merged_held(&self, entry_id: &str, sha256: &str) -> Result<(), StoreError> {
         self.writable_store()?;
         let entry = self.find_entry(entry_id).await?;
         let (file, rel) = self.payload_file(&entry).await?;
@@ -1119,6 +1145,17 @@ impl Store {
     /// such an entry may refuse a restore it would never name: write the long name in `locks`
     /// instead.
     pub async fn trash_restore_to(
+        &self,
+        entry_id: &str,
+        to: Option<&str>,
+        rewrite: Option<RestoreRewrite>,
+        who: Writer,
+    ) -> Result<WsPath, StoreError> {
+        crate::write_gate::writing(self.trash_restore_to_held(entry_id, to, rewrite, who)).await
+    }
+
+    /// [`Store::trash_restore_to`], under the write gate's permit (ARCH-084).
+    async fn trash_restore_to_held(
         &self,
         entry_id: &str,
         to: Option<&str>,
@@ -1378,7 +1415,11 @@ impl Store {
             }
             let (dir, day) = (entry.dir.clone(), entry.day.clone());
             let (root, probe) = (root.clone(), self.probe().clone());
-            match blocking(move || purge_entry(&root, probe.as_ref(), &dir, &day)).await {
+            let purged = crate::write_gate::writing(blocking(move || {
+                purge_entry(&root, probe.as_ref(), &dir, &day)
+            }))
+            .await;
+            match purged {
                 Ok(()) => {
                     tracing::info!(entry = %entry.record.entry_id, "trash entry purged");
                     report.purged.push(entry.record.entry_id.clone());

@@ -262,6 +262,16 @@ pub async fn set_workspace_file_id(
     only_if_absent: bool,
     fp: &FailPoints,
 ) -> Result<bool, StoreError> {
+    crate::write_gate::writing(set_workspace_file_id_held(ws, id, only_if_absent, fp)).await
+}
+
+/// [`set_workspace_file_id`], under the write gate's permit (ARCH-084).
+async fn set_workspace_file_id_held(
+    ws: &Path,
+    id: &str,
+    only_if_absent: bool,
+    fp: &FailPoints,
+) -> Result<bool, StoreError> {
     use lil_platform::names::WORKSPACE_FILE;
     use lil_schema::workspace_yaml::{WorkspaceIdKey, workspace_id_key};
     use lil_schema::yaml_edit::{self, YamlEdit};
@@ -389,6 +399,15 @@ static EDITS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// The targeted edit `change` of `suite.toml` (module docs, steps 1–6). Returns whether the
 /// file was written.
 async fn edit(
+    env: &Env,
+    fp: &FailPoints,
+    change: &(dyn Fn(&str) -> Result<String, String> + Sync),
+) -> Result<bool, StoreError> {
+    crate::write_gate::writing(edit_held(env, fp, change)).await
+}
+
+/// [`edit`], under the write gate's permit (ARCH-084).
+async fn edit_held(
     env: &Env,
     fp: &FailPoints,
     change: &(dyn Fn(&str) -> Result<String, String> + Sync),
