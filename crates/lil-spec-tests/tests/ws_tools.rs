@@ -105,8 +105,8 @@ fn workspace_init_writes_layout_and_registers_default() {
         "lilith.yaml",
         ".gitignore",
         ".gitattributes",
-        r"projects\sketchbook\project.yaml",
-        r"projects\sketchbook\progress.md",
+        r"projects\gallery\project.yaml",
+        r"projects\gallery\progress.md",
     ] {
         assert!(ws.join(rel).is_file(), "{rel} is missing after init");
     }
