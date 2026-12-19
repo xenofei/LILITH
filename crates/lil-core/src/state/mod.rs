@@ -32,6 +32,12 @@
 //! and the open fails with the reason. Nothing is copied when nothing is pending, nor for a new
 //! file, which holds nothing yet.
 //!
+//! **Parked for a backup** (ARCH-084, OPS-074). A backup's stage parks an actor
+//! ([`StateDb::park`]): after the jobs queued before it, the actor runs only the copies it is
+//! given ([`Parked::vacuum_into`]: `VACUUM INTO` on its own connection, then
+//! `PRAGMA quick_check` on the copy), and every other job waits in its queue until the
+//! [`Parked`] is dropped.
+//!
 //! **Stale rows.** On a read-write open, `running` idempotency rows (calls that died with an
 //! earlier core) are deleted. For the suite database that is safe: it is per channel, and only
 //! the core that owns the channel's pipe opens it (startup order: pipe, log, state). A
@@ -841,6 +847,30 @@ impl StateDb {
         .await
     }
 
+    /// Parks the actor for a backup's pause (ARCH-084, OPS-074): once the jobs queued before
+    /// it have run, the actor holds its connection and runs nothing else (reads and writes wait
+    /// in its queue) until the returned [`Parked`] is dropped. [`StateDb::close`] waits for
+    /// that too.
+    ///
+    /// # Errors
+    /// [`StateError::ActorGone`] when the actor has stopped.
+    pub async fn park(&self) -> Result<Parked, StateError> {
+        let (parked, is_parked) = oneshot::channel();
+        let (orders, inbox) = std::sync::mpsc::channel::<ParkOrder>();
+        let job: Job = Box::new(move |conn| {
+            let _ = parked.send(());
+            // Until the `Parked` is dropped (or never was taken: the receiver is gone at once).
+            while let Ok(ParkOrder::VacuumInto(path, reply)) = inbox.recv() {
+                let _ = reply.send(vacuum_checked(conn, &path));
+            }
+        });
+        let jobs = lock(&self.jobs).clone().ok_or(StateError::ActorGone)?;
+        jobs.send(job).await.map_err(|_| StateError::ActorGone)?;
+        drop(jobs);
+        is_parked.await.map_err(|_| StateError::ActorGone)?;
+        Ok(Parked { orders })
+    }
+
     /// Makes the actor panic. Used only by the test-channel tool `test.state_panic` (QA-012).
     pub async fn panic_actor(&self) {
         let Some(jobs) = lock(&self.jobs).clone() else {
@@ -877,6 +907,63 @@ impl Drop for StateDb {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// A parked database actor ([`StateDb::park`]): it runs only the orders given here; dropping
+/// this lets it go on with its queue.
+#[derive(Debug)]
+pub struct Parked {
+    orders: std::sync::mpsc::Sender<ParkOrder>,
+}
+
+enum ParkOrder {
+    VacuumInto(PathBuf, oneshot::Sender<Result<(), StateError>>),
+}
+
+impl std::fmt::Debug for ParkOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ParkOrder")
+    }
+}
+
+impl Parked {
+    /// Copies the database, on the parked connection, to `path` (a file that must not exist
+    /// yet) with `VACUUM INTO`, then runs `PRAGMA quick_check` on the copy, opened read-only
+    /// (OPS-071, OPS-074).
+    ///
+    /// # Errors
+    /// [`StateError::Corrupt`] when the copy's check isn't `ok`; [`StateError::Io`] when the
+    /// copy or the check fails; [`StateError::ActorGone`] when the actor has stopped.
+    pub async fn vacuum_into(&self, path: &Path) -> Result<(), StateError> {
+        let (reply, answer) = oneshot::channel();
+        self.orders
+            .send(ParkOrder::VacuumInto(path.to_path_buf(), reply))
+            .map_err(|_| StateError::ActorGone)?;
+        answer.await.map_err(|_| StateError::ActorGone)?
+    }
+}
+
+/// [`Parked::vacuum_into`] on the actor's thread.
+fn vacuum_checked(conn: &Connection, path: &Path) -> Result<(), StateError> {
+    let into = path
+        .to_str()
+        .ok_or_else(|| StateError::Io("the copy's path isn't Unicode".to_string()))?;
+    conn.execute("VACUUM INTO ?1", [into])
+        .map_err(|e| StateError::Io(format!("VACUUM INTO failed: {e}")))?;
+    let copy = sqlite_files::open_untouched(path, true).map_err(|e| sql_error(&e))?;
+    let report = copy
+        .prepare("PRAGMA quick_check")
+        .and_then(|mut q| {
+            q.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|e| sql_error(&e));
+    copy.close().map_err(|(_, e)| sql_error(&e))?;
+    let report = report?;
+    if report != ["ok"] {
+        return Err(StateError::Corrupt(report.join("; ")));
+    }
+    Ok(())
 }
 
 /// Locks `m`; its value (an `Option` taken at most once) stays usable after a panic.

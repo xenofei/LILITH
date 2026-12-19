@@ -10,7 +10,11 @@
 //! - [`secret`]: the repository password, the secret store (Credential Manager, or memory on a
 //!   test channel), and the guard that answers `backup/password` only to a restic the core
 //!   started for an open operation (OPS-050).
+//! - [`stage`]: phase 1 of a run, the stage folder and `stage-map.json` made while the core's
+//!   writes are paused (OPS-074), and the overlay a whole-workspace restore puts it back with
+//!   (OPS-075, OPS-087).
 
 pub mod drive;
 pub mod restic;
 pub mod secret;
+pub mod stage;
