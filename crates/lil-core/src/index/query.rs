@@ -16,8 +16,10 @@
 //! `notes` is `open`, `any` or `none` over the asset's counted region notes, which the index
 //! keeps (`open_notes`, `notes_any`; P4c-R6); `stale` is `true` (only the derived-stale assets)
 //! or `false` (only the others), over the flag the index derives from the edges (CORE-048);
-//! `runs_waiting` is `true` (assets with an open run not trashed: `runs_waiting > 0`) or
-//! `false` (the others), over the count the index keeps (CORE-023).
+//! `runs_waiting` is `true` (assets with an open run: `runs_waiting > 0`) or `false` (the
+//! others), over the count the index keeps (CORE-023); an open run is one
+//! `CandidateRun::is_open` says is, whose status is absent or `open` and which has no
+//! `trashed_utc`, so a trashed run never counts.
 //!
 //! **Facets** (`facets: true`): the counts of `status`, `type`, `tags`, `rating`, `label`,
 //! `flag` and `notes`, each over the set filtered by every filter but its own (P4b-R10), by
