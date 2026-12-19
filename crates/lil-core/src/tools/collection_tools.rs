@@ -3,7 +3,7 @@
 //!
 //! | Tool | Effect | Arguments | `structured` result |
 //! |---|---|---|---|
-//! | `collections.list` | read | `{}` | `{collections: [{id, name, kind: "search" \| "collection", builtin?: "quick", rule?, refs?: [{ref, state: "ok" \| "redirected" \| "missing" \| "trashed", to?}]}]}` |
+//! | `collections.list` | read | `{cursor?}` | `{collections: [{id, name, kind: "search" \| "collection", builtin?: "quick", rule?, refs?: [{ref, state: "ok" \| "redirected" \| "missing" \| "trashed", to?}]}], next_cursor?}` |
 //! | `collection.save` | write | `{id?, name?, rule? \| refs? \| add?/remove?}` | `{collection, replaced_entry_id?, warnings?}` |
 //! | `collection.delete` | destructive | `{id}` | `{entry_id}` |
 //!
@@ -18,7 +18,9 @@
 //! (`collection.delete` of it is `params.invalid`, P4b-R27). `collection.delete` is
 //! `destructive`, as `resource.delete` is: an agent's call waits for a confirmation, which lists
 //! `registry/collections.yaml` (`write`). The deleted entry goes to the trash and comes back with
-//! `trash.restore` (`tools/trash_tools.rs`).
+//! `trash.restore` (`tools/trash_tools.rs`). `collections.list` pages by offset
+//! ([`super::paging`]: a page ends before its entries' JSON passes `LIST_ROWS_BYTES`, ARCH-025;
+//! a collection holds up to [`MAX_REFS`] refs).
 //!
 //! **A replaced list** (plan 4c, CORE-155, Appendix J): a save that sets an entry's `refs` or
 //! `rule` to another one puts the stored entry in the trash first (reason `collection.save`),
@@ -37,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::asset_read_tools::rule_query;
+use super::paging::{offset_of, offset_page};
 use super::registry::{CallCtx, Registry, ToolMeta, TouchDecl, typed_tool};
 use super::workspace_tools::WORKSPACE_MODULE;
 use crate::index::CollectionFilter;
@@ -52,7 +55,8 @@ const LIST_DESCRIPTION: &str = "List the workspace's saved searches and collecti
     (registry/collections.yaml), the quick collection first: each with its id, name and kind \
     (search or collection); a search with its rule (an assets.query filter set), a collection \
     with its refs and each ref's state (ok, redirected with to, missing, trashed). Pass an id to \
-    assets.query as collection to list its assets.";
+    assets.query as collection to list its assets. A page may end before the list does (under \
+    3 MiB): pass its next_cursor as cursor for the rest.";
 
 const SAVE_DESCRIPTION: &str = "Save a saved search or a collection. Without id: a new entry, \
     with name and exactly one of rule (assets.query filters without sort, limit, cursor and \
@@ -67,7 +71,10 @@ const DELETE_DESCRIPTION: &str = "Delete a saved search or collection by id: it 
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct ListArgs {}
+struct ListArgs {
+    /// The previous page's `next_cursor`.
+    cursor: Option<String>,
+}
 
 /// An entry as `collections.list` gives it.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -93,6 +100,9 @@ struct ListResult {
     /// none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
+    /// Pass it as `cursor` for the next page; absent on the last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -211,7 +221,8 @@ fn view_unresolved(c: Collection) -> CollectionView {
     }
 }
 
-async fn list(ctx: &CallCtx, _args: ListArgs) -> Result<(ListResult, String), ErrorBody> {
+async fn list(ctx: &CallCtx, args: ListArgs) -> Result<(ListResult, String), ErrorBody> {
+    let skip = offset_of(args.cursor.as_deref(), "collections.list", &ctx.trace_id)?;
     let open = ctx.workspace()?;
     let file = collections::read_collections(&open.store)
         .await
@@ -228,6 +239,7 @@ async fn list(ctx: &CallCtx, _args: ListArgs) -> Result<(ListResult, String), Er
                 .map_err(|e| traced(ctx, e))?,
         );
     }
+    let (out, next_cursor) = offset_page(out, skip);
     let summary = format!(
         "{} saved search{} and collection{}",
         out.len(),
@@ -238,6 +250,7 @@ async fn list(ctx: &CallCtx, _args: ListArgs) -> Result<(ListResult, String), Er
         ListResult {
             collections: out,
             warnings,
+            next_cursor,
         },
         summary,
     ))

@@ -1105,3 +1105,59 @@ async fn a_restore_record_naming_the_trash_by_its_short_name_is_refused() {
 fn write_outside_overwrite(path: &Path, bytes: &[u8]) {
     std::fs::write(path, bytes).unwrap();
 }
+
+/// ARCH-025 ("bounded in bytes"): `trash.list` pages its entries by bytes. Five entries whose
+/// records are 1 MiB each (a long `reason`, written as a restore.json would hold it) list two
+/// to a page, each page under the line cap, and the cursors reach every entry once, in order;
+/// a cursor no page gave is `params.invalid`.
+#[tokio::test] // spec: ARCH-025
+async fn trash_list_pages_large_entries_by_bytes() {
+    const MIB: usize = 1024 * 1024;
+    let fx = Fx::new();
+    let ids: Vec<String> = (0..5).map(|n| format!("te_{n:016x}")).collect();
+    for (n, id) in ids.iter().enumerate() {
+        let dir = fx.ws.join(".trash").join("2026-01-01").join(id);
+        let record = json!({
+            "entry_id": id,
+            "original_path": format!("notes/{n}.txt"),
+            "moved_utc": format!("2026-01-01T00:00:0{n}Z"),
+            "purge_after": "2999-01-01T00:00:00Z",
+            "reason": "r".repeat(MIB),
+        });
+        lil_testkit::files::write_file(&dir.join("restore.json"), record.to_string().as_bytes());
+    }
+    let mut seen = Vec::new();
+    let mut sizes = Vec::new();
+    let mut args = json!({"scope": "workspace"});
+    loop {
+        let page = fx.ok("trash.list", args.clone()).await;
+        let bytes = page.to_string().len();
+        assert!(bytes < lil_protocol::MAX_LINE_BYTES, "{bytes}");
+        let entries = page["entries"].as_array().unwrap();
+        sizes.push(entries.len());
+        seen.extend(
+            entries
+                .iter()
+                .map(|e| e["entry_id"].as_str().unwrap().to_string()),
+        );
+        match page.get("next_cursor") {
+            Some(cursor) => args["cursor"] = cursor.clone(),
+            None => break,
+        }
+    }
+    assert_eq!(
+        sizes,
+        [2, 2, 1],
+        "two 1 MiB entries fit 3 MiB, a third doesn't"
+    );
+    assert_eq!(seen, ids);
+
+    let e = fx
+        .err(
+            "trash.list",
+            json!({"scope": "workspace", "cursor": "later"}),
+        )
+        .await;
+    assert_eq!(e.code, "params.invalid", "{e:?}");
+    fx.shutdown().await;
+}

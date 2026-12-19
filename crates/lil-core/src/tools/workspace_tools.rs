@@ -7,7 +7,7 @@
 //! |---|---|---|---|
 //! | `workspace.create` | write | `{path, name?, default?}` | `{id, path, created, default, warnings}` |
 //! | `workspace.set_default` | write | `{path}` | `{id, path, warnings}` |
-//! | `workspaces.list` | read | `{}` | `{workspaces: [{id, path, name?, default, served, missing}]}` |
+//! | `workspaces.list` | read | `{cursor?}` | `{workspaces: [{id, path, name?, default, served, missing}], next_cursor?}` |
 //!
 //! **`workspaces.list`** (the top bar's switcher, APP-006; Appendix G "Session and listing
 //! tools") reads `suite.toml` and writes nothing: `default_workspace` first, then each
@@ -16,7 +16,8 @@
 //! workspace file when the file has one; a folder that is gone is `missing`, with the path as
 //! registered and the id recorded in its entry, else the hash of that path made absolute
 //! ([`registered_id`]). `served` marks the workspace this core serves, the default
-//! (owner decision 2), when its folder exists.
+//! (owner decision 2), when its folder exists. It pages by offset ([`super::paging`]: a page
+//! ends before its rows' JSON passes `LIST_ROWS_BYTES`, ARCH-025).
 //!
 //! **From an agent** (a caller that isn't `ui:*` or `cli`), both tools first judge the path on
 //! its text, before anything looks it up (`lil_platform::paths::may_hand_on`, no folder given):
@@ -103,6 +104,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::paging::{offset_of, offset_page};
 use super::registry::{CallCtx, Registry, typed_tool};
 use crate::store::{
     Store, StoreError, Writer, WsPath, fsops, instruction_component, register_workspace_moving,
@@ -416,7 +418,10 @@ pub struct SetDefaultResult {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ListArgs {}
+pub struct ListArgs {
+    /// The previous page's `next_cursor`.
+    pub cursor: Option<String>,
+}
 
 /// One workspace of `workspaces.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -449,12 +454,16 @@ pub enum WorkspaceProblem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ListResult {
     pub workspaces: Vec<WorkspaceListed>,
+    /// Pass it as `cursor` for the next page; absent on the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 const LIST_DESCRIPTION: &str = "The registered workspaces: the default first, each with its \
     id, folder, name, whether it is the default, whether this core serves it (only the default \
-    is served) and whether its folder is missing. Takes no arguments; workspace.set_default \
-    changes the default.";
+    is served) and whether its folder is missing. workspace.set_default changes the default. \
+    A page may end before the list does (under 3 MiB): pass its next_cursor as cursor for the \
+    rest.";
 
 /// What the workspace tools share.
 struct Tools {
@@ -518,10 +527,11 @@ pub fn register_workspace_tools(
         LIST_DESCRIPTION,
         EffectClass::Read,
         WORKSPACE_MODULE,
-        move |ctx, _args: ListArgs| {
+        move |ctx, args: ListArgs| {
             let t = t.clone();
             let ctx_trace = ctx.trace_id.clone();
             Box::pin(async move {
+                let skip = offset_of(args.cursor.as_deref(), "workspaces.list", &ctx_trace)?;
                 t.hub.refresh_default();
                 let served = t.hub.default_id();
                 let env = t.env.clone();
@@ -538,8 +548,15 @@ pub fn register_workspace_tools(
                             )
                         })?
                         .map_err(|why| ErrorBody::new(&codes::STORE_IO, why, &ctx_trace))?;
+                let (workspaces, next_cursor) = offset_page(workspaces, skip);
                 let summary = format!("{} workspace(s)", workspaces.len());
-                Ok((ListResult { workspaces }, summary))
+                Ok((
+                    ListResult {
+                        workspaces,
+                        next_cursor,
+                    },
+                    summary,
+                ))
             })
         },
     ));

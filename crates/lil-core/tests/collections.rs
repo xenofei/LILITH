@@ -2241,3 +2241,55 @@ async fn restoring_a_list_identical_to_the_live_one_swaps_nothing() {
     assert_eq!(*event, json!({"kind": "collection", "id": id}));
     fx.shutdown().await;
 }
+
+/// ARCH-025 ("bounded in bytes"): `collections.list` pages its entries by bytes. Five saved
+/// searches whose rules are 1 MiB each (written in the file by hand; a rule is listed as the
+/// file holds it) list after the quick collection two or three to a page, each page under the
+/// line cap, and the cursors reach every entry once, in order; a cursor no page gave is
+/// `params.invalid`.
+#[tokio::test] // spec: ARCH-025, CORE-155
+async fn collections_list_pages_large_entries_by_bytes() {
+    const MIB: usize = 1024 * 1024;
+    let ids: Vec<String> = (0..5)
+        .map(|n| format!("aaaaaaaa-aaaa-4aaa-8aaa-{n:012}"))
+        .collect();
+    let mut text = String::from("collections:\n");
+    for (n, id) in ids.iter().enumerate() {
+        text.push_str(&format!(
+            "  - id: {id}\n    name: Search {n}\n    rule: {{text: {}}}\n",
+            "s".repeat(MIB)
+        ));
+    }
+    let fx = Fx::new(|ws| write_file(&ws_file(ws, FILE), text.as_bytes())).await;
+    let mut seen = Vec::new();
+    let mut sizes = Vec::new();
+    let mut args = json!({});
+    loop {
+        let page = fx.ok("collections.list", args.clone()).await;
+        let bytes = page.to_string().len();
+        assert!(bytes < lil_protocol::MAX_LINE_BYTES, "{bytes}");
+        let entries = page["collections"].as_array().unwrap();
+        sizes.push(entries.len());
+        seen.extend(
+            entries
+                .iter()
+                .map(|e| e["id"].as_str().unwrap().to_string()),
+        );
+        match page.get("next_cursor") {
+            Some(cursor) => args["cursor"] = cursor.clone(),
+            None => break,
+        }
+    }
+    assert_eq!(
+        sizes,
+        [3, 2, 1],
+        "the small quick collection, then two 1 MiB rules a page"
+    );
+    let mut all = vec![QUICK.to_string()];
+    all.extend(ids);
+    assert_eq!(seen, all);
+
+    let e = fx.err("collections.list", json!({"cursor": "x"})).await;
+    assert_eq!(e.code, "params.invalid", "{e:?}");
+    fx.shutdown().await;
+}

@@ -3,7 +3,7 @@
 //!
 //! | Tool | Effect | Arguments | `structured` result |
 //! |---|---|---|---|
-//! | `trash.list` | read | `{scope?}` | `{entries: [restore record + scope]}` |
+//! | `trash.list` | read | `{scope?, cursor?}` | `{entries: [restore record + scope], next_cursor?}` |
 //! | `trash.restore` | write | `{entry_id, scope?, to?}` | `{path, warnings?}` |
 //!
 //! A restore record is the entry's `restore.json` (`entry_id`, `original_path`, `moved_utc`,
@@ -13,7 +13,9 @@
 //! workspace's, then the personal one), each row naming its `scope`, and `trash.restore` tries the
 //! workspace trash (when the session has one) and then the personal trash, where
 //! `resource.delete` puts a personal resource (`workspace.required` for an explicit `workspace`
-//! without one). Restoring a resource file publishes it on the `resources` topic as `saved`
+//! without one). `trash.list` pages by offset ([`super::paging`]: a page ends before its
+//! entries' JSON passes `LIST_ROWS_BYTES`, ARCH-025). Restoring a resource file publishes it on
+//! the `resources` topic as `saved`
 //! with `restored_entry_id`. A restore never replaces what is at the
 //! original path now: that is `trash.restore_conflict`, and an unknown `entry_id` is
 //! `trash.unknown`.
@@ -74,6 +76,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::asset_tools::takeover_warnings_for;
+use super::paging::{offset_of, offset_page};
 use super::registry::{CallCtx, Registry, typed_tool};
 use super::services::{AssetServices, ResourceIds};
 use super::workspace_tools::WORKSPACE_MODULE;
@@ -86,7 +89,8 @@ use crate::workspace::OpenWorkspace;
 const LIST_DESCRIPTION: &str = "List the entries in the trash, oldest first: each with its \
     entry_id, the path it came from, when it was moved, when it is purged (30 days later) and \
     why it was moved, and which trash it is in (scope: workspace, or personal for personal \
-    resources). Pass scope to list one trash; without it every trash is listed.";
+    resources). Pass scope to list one trash; without it every trash is listed. A page may end \
+    before the list does (under 3 MiB): pass its next_cursor as cursor for the rest.";
 
 const RESTORE_DESCRIPTION: &str = "Move a trash entry back to the path it came from. Nothing \
     is ever replaced: when that path is taken now, the call fails with trash.restore_conflict \
@@ -132,6 +136,8 @@ struct TrashRow {
 #[serde(deny_unknown_fields)]
 struct ListArgs {
     scope: Option<TrashScope>,
+    /// The previous page's `next_cursor`.
+    cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -141,6 +147,9 @@ struct ListResult {
     /// another could be.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
+    /// Pass it as `cursor` for the next page; absent on the last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -178,6 +187,7 @@ async fn list(
     personal: &Personal,
     args: ListArgs,
 ) -> Result<(ListResult, String), ErrorBody> {
+    let skip = offset_of(args.cursor.as_deref(), "trash.list", &ctx.trace_id)?;
     // Without a scope, every trash the session can see: a `model_profile` delete lands in the
     // personal one even in a workspace session.
     let scopes = match args.scope {
@@ -218,12 +228,20 @@ async fn list(
     entries.sort_by(|a, b| {
         (&a.record.moved_utc, &a.record.entry_id).cmp(&(&b.record.moved_utc, &b.record.entry_id))
     });
+    let (entries, next_cursor) = offset_page(entries, skip);
     let summary = format!(
         "{} trash entr{}",
         entries.len(),
         if entries.len() == 1 { "y" } else { "ies" }
     );
-    Ok((ListResult { entries, warnings }, summary))
+    Ok((
+        ListResult {
+            entries,
+            warnings,
+            next_cursor,
+        },
+        summary,
+    ))
 }
 
 async fn restore(

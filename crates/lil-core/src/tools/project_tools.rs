@@ -8,7 +8,7 @@
 //! | `project.set_status` | write | `{project, status: "active"\|"paused"\|"archived"}` | `{project, status, stale: [ref]}` |
 //! | `project.status` | read | `{project?}` | `{project, status, assets_by_status, orphans: [path], needs_repair: [path], missing: [path], moved: [{from, to}], duplicates: [[path]]}` |
 //! | `project.context` | read | `{project?}` | `{project, settings, links, suggested_tools: [name]}` |
-//! | `projects.list` | read | `{}` | `{projects: [{project, name, status, assets}]}` (module `projects`) |
+//! | `projects.list` | read | `{cursor?}` | `{projects: [{project, name, status, assets}], next_cursor?}` (module `projects`) |
 //!
 //! - `project.create` writes `projects/<slug>/project.yaml` from the template (`status:
 //!   active`, `links: []`), then `progress.md` (the template, or the file that is there) with
@@ -33,7 +33,8 @@
 //!   lists each `projects/<slug>/` that holds a `project.yaml`, by slug: its `name` (else the
 //!   slug), its status as `project.status` reads it (`unknown` when the file doesn't parse) and
 //!   the number of its assets in the index, once the first reconcile is done. It names no
-//!   project, so it never changes the session's active project.
+//!   project, so it never changes the session's active project. It pages by offset
+//!   ([`super::paging`]: a page ends before its rows' JSON passes `LIST_ROWS_BYTES`, ARCH-025).
 //!
 //! An omitted `project` is the call's resolved project (`CallCtx::project`). Changes are
 //! published on the topic `project:<slug>` as `{kind: "status"}` and `{kind: "progress"}`;
@@ -51,6 +52,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::paging::{offset_of, offset_page};
 use super::registry::{CallCtx, Registry, typed_tool};
 use super::stages::Settings;
 use super::workspace_tools::WORKSPACE_MODULE;
@@ -174,7 +176,10 @@ struct ContextResult {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct NoArgs {}
+struct ListArgs {
+    /// The previous page's `next_cursor`.
+    cursor: Option<String>,
+}
 
 #[derive(Debug, Serialize, JsonSchema)]
 struct ProjectEntry {
@@ -189,10 +194,14 @@ struct ProjectEntry {
 #[derive(Debug, Serialize, JsonSchema)]
 struct ListResult {
     projects: Vec<ProjectEntry>,
+    /// Pass it as `cursor` for the next page; absent on the last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
 }
 
 const LIST_DESCRIPTION: &str = "The workspace's projects, by slug, with each one's name, \
-    status (active, paused or archived) and number of assets. Takes no arguments.";
+    status (active, paused or archived) and number of assets. A page may end before the list \
+    does (under 3 MiB): pass its next_cursor as cursor for the rest.";
 
 fn invalid(ctx: &CallCtx, why: String) -> ErrorBody {
     ErrorBody::new(&PARAMS_INVALID, why, ctx.trace_id.clone())
@@ -447,7 +456,8 @@ async fn context(
     ))
 }
 
-async fn list(ctx: &CallCtx) -> Result<(ListResult, String), ErrorBody> {
+async fn list(ctx: &CallCtx, args: ListArgs) -> Result<(ListResult, String), ErrorBody> {
+    let skip = offset_of(args.cursor.as_deref(), "projects.list", &ctx.trace_id)?;
     let open = ctx.workspace()?;
     let error = |e: StoreError| e.to_error(&ctx.trace_id);
     let dir = open.ws.path.join("projects");
@@ -517,8 +527,15 @@ async fn list(ctx: &CallCtx) -> Result<(ListResult, String), ErrorBody> {
             assets,
         });
     }
+    let (projects, next_cursor) = offset_page(projects, skip);
     let summary = format!("{} project(s)", projects.len());
-    Ok((ListResult { projects }, summary))
+    Ok((
+        ListResult {
+            projects,
+            next_cursor,
+        },
+        summary,
+    ))
 }
 
 /// Registers the project tools (module `workspace`; `projects.list` in `projects`).
@@ -544,7 +561,7 @@ pub fn register_project_tools(reg: &mut Registry, tools: Arc<OnceLock<Vec<ToolDe
         LIST_DESCRIPTION,
         EffectClass::Read,
         PROJECTS_MODULE,
-        |ctx, _args: NoArgs| Box::pin(list(ctx)),
+        |ctx, args: ListArgs| Box::pin(list(ctx, args)),
     ));
     reg.register(typed_tool(
         "project.status",

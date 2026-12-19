@@ -1162,7 +1162,12 @@ fn the_collection_tools_are_pinned() {
     let states = Arc::new(StateRegistry::open(&env.env, no_fatal()).unwrap());
     let reg = registry_for(&env, false, &Arc::new(TestGates::new()), &states);
     for (name, effect, props, required) in [
-        ("collections.list", EffectClass::Read, vec![], json!(null)),
+        (
+            "collections.list",
+            EffectClass::Read,
+            vec!["cursor"],
+            json!(null),
+        ),
         (
             "collection.save",
             EffectClass::Write,
@@ -1211,6 +1216,44 @@ fn the_collection_tools_are_pinned() {
         }]
     );
     assert!(meta.facts.is_none());
+}
+
+/// ARCH-025 ("bounded in bytes"): the list tools that had no pages take an optional `cursor`
+/// and give `next_cursor` (`tools::paging`); `resource.list` and `doc.list_open` are
+/// registered outside the core registry and page the same way.
+#[test] // spec: ARCH-025
+fn the_unpaged_list_tools_take_a_cursor() {
+    let env = TestEnv::new();
+    let states = Arc::new(StateRegistry::open(&env.env, no_fatal()).unwrap());
+    let reg = registry_for(&env, false, &Arc::new(TestGates::new()), &states);
+    for name in [
+        "collections.list",
+        "projects.list",
+        "trash.list",
+        "workspaces.list",
+    ] {
+        let d = reg
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == name)
+            .unwrap_or_else(|| panic!("{name} is registered"));
+        assert!(
+            d.input_schema["properties"].get("cursor").is_some(),
+            "{name}: {}",
+            d.input_schema
+        );
+        let required = d.input_schema.get("required").cloned().unwrap_or(json!([]));
+        assert!(
+            !required.as_array().unwrap().contains(&json!("cursor")),
+            "{name}"
+        );
+        assert!(
+            d.output_schema["properties"].get("next_cursor").is_some(),
+            "{name}: {}",
+            d.output_schema
+        );
+        assert!(d.description.contains("next_cursor"), "{name}");
+    }
 }
 
 /// The plan-4b `ref.resolve` row (CORE-146, P4b-R25; Appendix H "`ref.resolve`"): it reads, in
