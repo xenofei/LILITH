@@ -4900,7 +4900,7 @@ Plan 6c builds the drive destination, started by you, with no schedule (OPS-078;
   - `restic forget --group-by host,tags --tag manual --keep-daily 7 --keep-weekly 4 --keep-monthly 12` (the same policy, when they exist, for the *reserved* `scheduled` and `models` tags);
   - `restic forget --group-by host,tags --tag pre-migration --tag pre-risky --keep-within 90d` (one `--tag` for each: restic reads `--tag a,b` as backups carrying both);
   - `restic prune`;
-  - `restic check --read-data-subset=<CHECK_SAMPLE>` when a check is due: no check has passed on that repository, the last one failed, or the last one that passed ended 30 days ago or more. `CHECK_SAMPLE` is a constant of the run module.
+  - `restic check --read-data-subset=<CHECK_SAMPLE>` when a check is due: no check has passed on that repository, the last one failed, or the last one that passed ended 30 days ago or more. `CHECK_SAMPLE` is `<n>/12`, a twelfth of the repository's packs: `n` goes from 1 to 12 and moves on by one each time a check passes on that repository (after 12 it is 1 again), so twelve passing checks, about a year of monthly ones, read every pack once; a failed check is run again on the same twelfth.
 
   Retention, prune or the check failing doesn't undo the backup: the run's `outcome` stays the backup's, and the destination's `last_run` records the step that failed (`failed_step`: `retention`, `prune` or `check`), its `code` and its `message`. Such a run makes the destination's state `warning` (`backup.status`, below). A failed check means the repository may be damaged; it is due again at the next run, so the warning stays until a check passes.
 - **restic's exit codes** (OPS-076, OPS-081). For every restic call:
