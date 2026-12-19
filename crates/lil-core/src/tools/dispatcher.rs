@@ -66,8 +66,9 @@
 //!
 //! [`ConfirmStage::on_replay`]: super::stages::ConfirmStage::on_replay
 //!
-//! Then the line cap (ARCH-025): an outcome too large to send in one line (with room for its
-//! response envelope) becomes `core.bug`. Then the idempotency row is finished: `ok` and
+//! Then the line cap (ARCH-025): a mutating tool's `ok` too large to send in one line (with
+//! room for its response envelope) becomes `ok` with `structured: {truncated: true}` and its
+//! artifacts; any other outcome too large to send becomes `core.bug`. Then the idempotency row is finished: `ok` and
 //! `pending_confirmation` outcomes are stored, an error releases the key, except the
 //! too-large `core.bug`, which is stored (the tool ran; a retry must not run it again). The
 //! size is decided before the row is written, so the stored outcome and every replay agree.
@@ -685,11 +686,29 @@ impl Inner {
             )
             .await;
 
-        // The line cap (ARCH-025), decided once, before anything is stored: an outcome too
-        // large to send becomes `core.bug`, and that error is what the row keeps, so every
-        // replay gets it too. The tool has run, so the key is not released.
+        // The line cap (ARCH-025), decided once, before anything is stored: a mutating tool's
+        // `ok` too large to send is cut to `structured: {truncated: true}` with its artifacts
+        // (the work is done and recorded, and a retry must not repeat it); any other outcome
+        // too large to send becomes `core.bug`. What the row keeps is what every replay gets.
+        // The tool has run, so the key is not released.
         let encoded = serde_json::to_string(&outcome).expect("an Outcome serialises");
-        let (outcome, encoded, keep) = if fits_response_result(&encoded) {
+        let cut = match &outcome {
+            Outcome::Ok(output)
+                if effect != EffectClass::Read && !fits_response_result(&encoded) =>
+            {
+                truncated(output)
+            }
+            _ => None,
+        };
+        let (outcome, encoded, keep) = if let Some((cut, cut_encoded)) = cut {
+            tracing::warn!(
+                tool = %p.name,
+                trace_id,
+                bytes = encoded.len(),
+                "a tool's result was too large to send; the caller gets it cut (truncated: true)"
+            );
+            (cut, cut_encoded, true)
+        } else if fits_response_result(&encoded) {
             let keep = !matches!(outcome, Outcome::Error { .. });
             (outcome, encoded, keep)
         } else {
@@ -1503,6 +1522,25 @@ impl Drop for Claim {
             });
         }
     }
+}
+
+/// A mutating tool's `ok` cut to fit one line (ARCH-025, "bounded in bytes"):
+/// `structured: {truncated: true}`, its artifacts, and its summary (a short one if the summary
+/// is what doesn't fit). `None` when even that doesn't fit.
+fn truncated(output: &ToolOutput) -> Option<(Outcome<ToolOutput>, String)> {
+    let summaries = [
+        output.summary_text.clone(),
+        "The result was too large to send, so it was cut; the work is done.".to_string(),
+    ];
+    summaries.into_iter().find_map(|summary_text| {
+        let cut = Outcome::Ok(ToolOutput {
+            structured: json!({"truncated": true}),
+            artifacts: output.artifacts.clone(),
+            summary_text,
+        });
+        let encoded = serde_json::to_string(&cut).expect("an Outcome serialises");
+        fits_response_result(&encoded).then_some((cut, encoded))
+    })
 }
 
 /// `core.bug` for an outcome of `tool` too large to send in one line (ARCH-025).
