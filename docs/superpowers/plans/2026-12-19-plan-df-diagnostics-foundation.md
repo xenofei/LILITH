@@ -141,7 +141,7 @@ Read on `main` at Task 1, which stops if any "Now" value differs from what its f
 
 ## Diagnostics this plan adds
 
-The events, codes, detectors and checks of the Number registry; the six detectors of QA-109 (`frozen_interface`, `disk_filling`, `job_held`, `engine_exited`, `telemetry_memory_only`, `log_capped`); the checks `git_floor` and `torch_build`, and the existing workspace checks as named checks.
+The events, codes, detectors and checks of the Number registry; the six detectors of QA-109 (`frozen_interface`, `disk_filling`, `job_held`, `engine_exited`, `telemetry_memory_only`, `log_capped`) and `git_lock` (raises `git.lock_stale`, ARCH-083); the checks `git_floor` and `torch_build`, and the existing workspace checks as named checks.
 
 ---
 
