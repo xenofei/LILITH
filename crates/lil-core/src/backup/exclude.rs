@@ -72,10 +72,14 @@ fn pattern(path: &Path, tail: &str) -> String {
     }
 }
 
-/// The patterns that leave out each of `paths` exactly (the staged originals, OPS-074): one
-/// line each, as `--iexclude-file` reads them.
+/// The lines of an `--iexclude-file` that leaves out each of `paths` exactly (the staged
+/// originals, OPS-074): one pattern each, where restic also reads `$` as the start of a
+/// variable's name, so each `$` of a path is written `$$`.
 pub fn exactly(paths: &[std::path::PathBuf]) -> Vec<String> {
-    paths.iter().map(|p| pattern(p, "")).collect()
+    paths
+        .iter()
+        .map(|p| pattern(p, "").replace('$', "$$"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -186,8 +190,8 @@ mod tests {
             r"C:\w\.git\*.lock"
         );
         assert_eq!(
-            exactly(&[PathBuf::from(r"C:\[x]\m.json")]),
-            [r"C:\[[]x]\m.json".to_string()]
+            exactly(&[PathBuf::from(r"C:\[x]\m.json"), PathBuf::from(r"C:\a$b\c")]),
+            [r"C:\[[]x]\m.json".to_string(), r"C:\a$$b\c".to_string()]
         );
     }
 }

@@ -218,6 +218,16 @@ pub fn candidates(
         .collect()
 }
 
+/// Whether the volume `v` can't be shown to be on another physical disk than `protected`'s
+/// folder ([`WhyNot::SameDisk`]): one of its disks is one of `protected`'s, or Windows names no
+/// disk for it, or for a local `protected` folder (see [`Protected`]). A run checks it too,
+/// before restic runs (Appendix L "restic's exit codes").
+pub fn same_disk(protected: &Protected, v: &Volume) -> bool {
+    let unknown =
+        v.disks.is_empty() || (protected.location == Location::Local && protected.disks.is_empty());
+    unknown || v.disks.iter().any(|d| protected.disks.contains(d))
+}
+
 fn why_not(
     protected: &Protected,
     v: &Volume,
@@ -226,9 +236,7 @@ fn why_not(
     if !v.fixed {
         return Some(WhyNot::NotFixedOrRemovable);
     }
-    let unknown =
-        v.disks.is_empty() || (protected.location == Location::Local && protected.disks.is_empty());
-    if unknown || v.disks.iter().any(|d| protected.disks.contains(d)) {
+    if same_disk(protected, v) {
         return Some(WhyNot::SameDisk);
     }
     if let Some(provider) = synced_by(&v.root).or_else(|| synced_by(&v.root.join(BACKUPS_FOLDER))) {

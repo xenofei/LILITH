@@ -16,6 +16,10 @@
 //! - [`records`]: the destination records in `suite.toml`, and what runs learn about each in the
 //!   suite `state.db` (Appendix L "Destination record").
 //! - [`exclude`]: what a backup leaves out (OPS-071, OPS-072).
+//! - [`run`]: a whole run, from the checks before restic to the record of its end (OPS-074 to
+//!   OPS-076).
+//! - [`retention`]: what follows a run in the drive's repository: retention, prune and the
+//!   monthly check (OPS-080, OPS-081).
 //!
 //! **One run at a time** ([`BackupLock`]): the core holds one lock for a run, whichever caller
 //! started it, so a run from `lil` and one from the app exclude each other, and Sync (OPS-037)
@@ -31,6 +35,8 @@ pub mod drive;
 pub mod exclude;
 pub mod records;
 pub mod restic;
+pub mod retention;
+pub mod run;
 pub mod secret;
 pub mod stage;
 
