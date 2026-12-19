@@ -155,9 +155,11 @@ pub fn gate() -> &'static WriteGate {
     &GATE
 }
 
-/// Runs `write` under a permit of the core's gate ([`WriteGate::write`]).
-pub async fn writing<F: Future>(write: F) -> F::Output {
-    gate().write(write).await
+/// Runs `write` under a permit of the core's gate ([`WriteGate::write`]). `write` is boxed
+/// as soon as it is given: [`WriteGate::write`] holds the future it runs in more than one of
+/// its states, which would put a large write on its caller's stack about twice over.
+pub fn writing<F: Future>(write: F) -> impl Future<Output = F::Output> {
+    gate().write(Box::pin(write))
 }
 
 #[cfg(test)]

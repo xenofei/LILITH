@@ -1580,9 +1580,8 @@ impl Store {
         }
         // Resolving the stopped swap moves files and clears its row: a write, so it runs under
         // the write gate's permit (ARCH-084), taken before the path lock so that no task waits
-        // at a paused gate holding a path lock a permit holder needs. Boxed: the resolve's
-        // future is large, and the gate's wrapper would put it on the reader's stack again.
-        write_gate::writing(Box::pin(async {
+        // at a paused gate holding a path lock a permit holder needs.
+        write_gate::writing(async {
             let _held = self.lock_path(rel).await;
             let pending = self
                 .state
@@ -1595,7 +1594,7 @@ impl Store {
                 return Err(self.held_in_backup(rel, &e.to_string()).await);
             }
             self.see_bytes(rel).await
-        }))
+        })
         .await
     }
 
