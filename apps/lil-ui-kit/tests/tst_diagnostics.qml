@@ -1201,6 +1201,18 @@ TestCase {
         tryVerify(() => shows(panel.status, "This start: first frame in 377 ms, interactive in 1,414 ms"), 5000, texts(panel.status).join(" | "))
     }
 
+    function test_a_core_that_didnt_prove_its_pipe_is_warned_of() { // spec: ARCH-027
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        verify(!shows(panel.status, "didn't prove"), texts(panel.status).join(" | "))
+        const warning = "The LILITH core (pid 4242) didn't prove that it holds its pipe; LILITH carries on with it."
+        core.proofWarning = warning
+        tryVerify(() => shows(panel.status, warning), 5000, texts(panel.status).join(" | "))
+        core.proofWarning = ""
+        tryVerify(() => !shows(panel.status, "didn't prove"), 5000, texts(panel.status).join(" | "))
+    }
+
     function test_backup_status_line_and_the_backups_panel_empty_state() { // spec: APP-133, APP-134
         const line = "No backups yet: backups arrive in a later version of LILITH"
         const core = makeCore()

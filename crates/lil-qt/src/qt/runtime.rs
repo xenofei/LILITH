@@ -132,6 +132,9 @@ pub struct StateView {
     pub workspace: Option<Option<String>>,
     /// While unavailable, why as JSON: `{reason, cause, code?, retry?, label, lead}`.
     pub unavailable: Option<String>,
+    /// On `ready`, the connection's warning that its core didn't prove it holds its pipe
+    /// (`Session::proof_warning`, ARCH-027), empty when it did.
+    pub proof_warning: Option<String>,
 }
 
 impl StateView {
@@ -142,6 +145,7 @@ impl StateView {
             core_build_id: None,
             workspace: None,
             unavailable: None,
+            proof_warning: None,
         };
         match state {
             SessionState::Connecting => only("connecting"),
@@ -157,6 +161,7 @@ impl StateView {
                 core_build_id: Some(String::new()),
                 workspace: None,
                 unavailable: None,
+                proof_warning: None,
             },
             SessionState::Ready(hello) => StateView {
                 connection: "ready",
@@ -164,6 +169,8 @@ impl StateView {
                 core_build_id: Some(hello.build_id.clone()),
                 workspace: Some(hello.workspace.as_ref().map(to_json)),
                 unavailable: None,
+                // The session's, set by `watch_state`.
+                proof_warning: Some(String::new()),
             },
         }
     }
@@ -389,6 +396,7 @@ impl Runtime {
                            "label": UNAVAILABLE_LABEL, "lead": UNAVAILABLE_LEAD})
                     .to_string(),
                 ),
+                proof_warning: None,
             })),
         }
         rt.spawn(flusher(shared.clone()));
@@ -683,6 +691,17 @@ async fn watch_state(shared: Arc<Shared>, mut state: tokio::sync::watch::Receive
             }
             (StateView::of(&st), matches!(*st, SessionState::Ready(_)))
         };
+        let mut view = view;
+        if ready {
+            // The session holds the connection before it says it is ready.
+            view.proof_warning = Some(
+                shared
+                    .session
+                    .as_ref()
+                    .and_then(Session::proof_warning)
+                    .unwrap_or_default(),
+            );
+        }
         shared.gui.push(Delivery::State(view));
         if ready {
             // A new connection: the subscribes that failed are sent again (re-review R-M1).
@@ -1186,7 +1205,7 @@ mod tests {
         assert!(matches!(got, ClientError::Closed), "{got:?}");
     }
 
-    #[test] // spec: ARCH-121
+    #[test] // spec: ARCH-121, ARCH-027
     fn the_core_build_id_is_the_hello_s_and_goes_with_an_incompatible_core() {
         let hello = HelloResult {
             session_id: "s_0000000000000001".into(),
@@ -1205,10 +1224,14 @@ mod tests {
         };
         let ready = StateView::of(&SessionState::Ready(Box::new(hello)));
         assert_eq!(ready.core_build_id.as_deref(), Some("9.9.9+another-build"));
+        // A new connection sets the proof warning (`watch_state` fills it in), so an earlier
+        // connection's never stays; no other state touches it (ARCH-027).
+        assert_eq!(ready.proof_warning.as_deref(), Some(""));
         let other = StateView::of(&SessionState::Incompatible {
             core_protocol: "2.0".into(),
         });
         assert_eq!(other.core_build_id.as_deref(), Some(""));
+        assert_eq!(other.proof_warning, None);
         assert_eq!(StateView::of(&SessionState::Connecting).core_build_id, None);
     }
 

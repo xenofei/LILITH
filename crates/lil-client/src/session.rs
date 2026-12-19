@@ -281,6 +281,15 @@ impl Session {
         self.shared.state.subscribe()
     }
 
+    /// The current connection's [`Client::proof_warning`] (ARCH-027): its core didn't prove it
+    /// holds its pipe, and the session carries on with it. `None` with no connection, or when
+    /// the core proved it.
+    pub fn proof_warning(&self) -> Option<String> {
+        lock(&self.shared.client)
+            .as_ref()
+            .and_then(|client| client.proof_warning().map(str::to_string))
+    }
+
     /// `tools/call` on the current connection ([`Client::call_tool`]: without `key`, a fresh
     /// idempotency key is minted), carrying `trace_id` when given (ARCH-118). Never sent again
     /// by the session (module docs).
@@ -1398,6 +1407,55 @@ mod tests {
             assert_reload_mark(&next_event(&mut events).await, "test:r");
             assert_eq!(next(&mut events).await, ("test:r".to_string(), 1));
             assert_eq!(session.last_seq("test:r"), Some(1));
+            session.close().await;
+            drop(fake);
+        });
+    }
+
+    /// ARCH-027: a core that doesn't prove it holds its pipe is used, and the session says so
+    /// for Diagnostics; the next connection, to a core that proves it, has no warning.
+    #[test] // spec: ARCH-027
+    fn a_connection_whose_core_didnt_prove_it_carries_the_warning() {
+        let env = lil_testkit::TestEnv::new();
+        let mut cfg = ClientConfig::for_env(env.env.clone(), CallerKind::Cli).unwrap();
+        cfg.start = StartPolicy::NoStart;
+        // The fake core is this process.
+        cfg.server_dirs = vec![current_exe_dir().unwrap()];
+        let pipe = env.env.pipe_name();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = lil_platform::pipe::create_instance(&pipe, true).expect("the pipe");
+            let session = Session::start(cfg, Vec::new());
+            let mut state = session.state();
+            assert_eq!(session.proof_warning(), None, "no connection");
+
+            // It answers `core/prove` without setting the event.
+            server.connect().await.expect("accept");
+            let (read, write) = tokio::io::split(server);
+            let mut fake = FakeCore {
+                lines: BufReader::new(read).lines(),
+                write,
+            };
+            let prove = fake.request("core/prove").await;
+            let proved = lil_protocol::ProveResult { proved: true };
+            fake.reply(&prove, &Outcome::Ok(proved)).await;
+            let hello = fake.request("core/hello").await;
+            fake.reply(&hello, &Outcome::Ok(hello_result("c_0000000000000001")))
+                .await;
+            wait_until(&mut state, |s| matches!(s, SessionState::Ready(_))).await;
+            let warning = session.proof_warning().expect("the warning");
+            assert!(warning.contains("didn't prove"), "{warning}");
+
+            // A core that proves it: no warning.
+            let server = lil_platform::pipe::create_instance(&pipe, false).expect("the pipe");
+            drop(fake);
+            wait_until(&mut state, |s| !matches!(s, SessionState::Ready(_))).await;
+            let fake = FakeCore::accept(server, "c_0000000000000002").await;
+            wait_until(&mut state, |s| matches!(s, SessionState::Ready(_))).await;
+            assert_eq!(session.proof_warning(), None);
             session.close().await;
             drop(fake);
         });
