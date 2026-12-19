@@ -796,6 +796,172 @@ fn migration_10_adds_family_and_captures() {
     insert(2).unwrap();
 }
 
+/// Writes `path` as a `state.db` at schema `version` (the first `version` of `migrations`)
+/// holding one idempotency row, key `old`.
+fn old_state_db(env: &TestEnv, path: &Path, migrations: &[&str], version: usize) {
+    env.write_state_db_version(path, i64::try_from(version).unwrap(), true);
+    let db = Connection::open(path).expect("open the old database");
+    for m in &migrations[..version] {
+        db.execute_batch(m).expect("an earlier migration");
+    }
+    db.execute(
+        "INSERT INTO idempotency (scope, key, args_hash, state, created_utc)
+         VALUES ('cli|none', 'old', 'h', 'done', 1)",
+        [],
+    )
+    .expect("an old row");
+    db.close().expect("close");
+}
+
+/// The files under `pre-migration`, as `(folder, file)`, sorted.
+fn pre_migration_copies(env: &TestEnv) -> Vec<(String, String)> {
+    let root = env.env.pre_migration_dir();
+    let mut found = Vec::new();
+    let Ok(folders) = std::fs::read_dir(&root) else {
+        return found;
+    };
+    for folder in folders {
+        let folder = folder.unwrap();
+        for file in std::fs::read_dir(folder.path()).unwrap() {
+            found.push((
+                folder.file_name().to_string_lossy().into_owned(),
+                file.unwrap().file_name().to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// `user_version` and the idempotency keys of `path`, read-only.
+fn version_and_keys(path: &Path) -> (i64, Vec<String>) {
+    let db = read_only(path);
+    let version = db
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    let keys = db
+        .prepare("SELECT key FROM idempotency ORDER BY key")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    (version, keys)
+}
+
+/// Before a pending migration, the suite's and a workspace's `state.db` are copied to
+/// `pre-migration\<utc>\` under names that don't collide; each copy opens at the old schema
+/// with the old rows. With nothing pending, nothing is copied.
+#[test] // spec: OPS-082, OPS-083, CORE-004
+fn a_pending_migration_is_copied_first() {
+    let env = TestEnv::new();
+    let suite = env.env.suite_state_db();
+    old_state_db(&env, &suite, SUITE_MIGRATIONS, 8);
+    let ws = workspace_ref(&env.make_workspace("alpha"));
+    let ws_db = env
+        .env
+        .workspace_local_dir(&ws.path)
+        .unwrap()
+        .join("state.db");
+    old_state_db(&env, &ws_db, WORKSPACE_MIGRATIONS, 8);
+
+    let reg = StateRegistry::open(&env.env, no_fatal()).expect("migrate the suite db");
+    assert_eq!(reg.suite().schema_version(), known());
+    let copies = pre_migration_copies(&env);
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    let (stamp, file) = &copies[0];
+    assert_eq!(file, "suite-state.db");
+    assert_eq!(stamp.len(), 16, "a compact UTC stamp: {stamp}");
+    assert!(
+        stamp.ends_with('Z') && stamp.as_bytes()[8] == b'T',
+        "{stamp}"
+    );
+    let copy = env.env.pre_migration_dir().join(stamp).join(file);
+    assert_eq!(version_and_keys(&copy), (8, vec!["old".to_string()]));
+
+    let db = runtime()
+        .block_on(reg.for_workspace(&ws, lil_core::workspace::Access::ReadWrite))
+        .expect("migrate the workspace db");
+    assert_eq!(
+        db.schema_version(),
+        i64::try_from(WORKSPACE_MIGRATIONS.len()).unwrap()
+    );
+    let copies = pre_migration_copies(&env);
+    let ws_file = format!("workspace-{}-state.db", ws.id);
+    let (stamp, _) = copies
+        .iter()
+        .find(|(_, f)| *f == ws_file)
+        .unwrap_or_else(|| panic!("no workspace copy: {copies:?}"));
+    let copy = env.env.pre_migration_dir().join(stamp).join(&ws_file);
+    assert_eq!(version_and_keys(&copy), (8, vec!["old".to_string()]));
+    reg.close();
+
+    // Nothing pending: nothing copied.
+    let reg = StateRegistry::open(&env.env, no_fatal()).expect("reopen");
+    runtime()
+        .block_on(reg.for_workspace(&ws, lil_core::workspace::Access::ReadWrite))
+        .expect("reopen the workspace db");
+    reg.close();
+    assert_eq!(pre_migration_copies(&env), copies);
+}
+
+/// A copy that can't be made (here the `pre-migration` folder's place is taken by a file)
+/// stops the open before any migration: the database keeps its bytes and schema, and the
+/// error says why.
+#[test] // spec: OPS-083, OPS-082
+fn a_failed_copy_leaves_the_database_unmigrated() {
+    let env = TestEnv::new();
+    let suite = env.env.suite_state_db();
+    old_state_db(&env, &suite, SUITE_MIGRATIONS, 8);
+    let before = sha256_file(&suite);
+    write_file(
+        &env.env.pre_migration_dir(),
+        b"a file where the folder goes",
+    );
+
+    let err = StateRegistry::open(&env.env, no_fatal()).expect_err("the copy fails");
+    let StateError::Io(why) = &err else {
+        panic!("not an Io error: {err:?}");
+    };
+    assert!(why.contains("the migration didn't start"), "{why}");
+    assert!(why.contains("before its migration"), "{why}");
+    assert_eq!(version_and_keys(&suite), (8, vec!["old".to_string()]));
+    assert_eq!(sha256_file(&suite), before, "the database is untouched");
+}
+
+/// A migration's copy removes the copies older than 90 days, and leaves younger ones and
+/// folders that aren't copies.
+#[test] // spec: OPS-082
+fn copies_older_than_90_days_are_pruned() {
+    const DAY: i64 = 24 * 60 * 60;
+    let env = TestEnv::new();
+    let root = env.env.pre_migration_dir();
+    let old = lil_schema::time::compact(now_secs() - 91 * DAY);
+    let young = lil_schema::time::compact(now_secs() - 89 * DAY);
+    for folder in [old.as_str(), young.as_str(), "20000101 notes"] {
+        write_file(
+            &root.join(folder).join("suite-state.db"),
+            b"an earlier copy",
+        );
+    }
+    old_state_db(&env, &env.env.suite_state_db(), SUITE_MIGRATIONS, 8);
+
+    StateRegistry::open(&env.env, no_fatal())
+        .expect("migrate")
+        .close();
+    let folders: Vec<String> = pre_migration_copies(&env)
+        .into_iter()
+        .map(|(folder, _)| folder)
+        .collect();
+    assert!(!folders.contains(&old), "{folders:?}");
+    assert!(folders.contains(&young), "{folders:?}");
+    assert!(
+        folders.contains(&"20000101 notes".to_string()),
+        "{folders:?}"
+    );
+    assert_eq!(folders.len(), 3, "the new copy too: {folders:?}");
+}
+
 /// Suite migration 12 and workspace migration 9 (`CONFIRM_FACTS`, P4b-R9, P4b-R33): a
 /// confirmation row written before them reads back with no files, no facts and no facts hash,
 /// and its approval still runs (no hash, no facts check).

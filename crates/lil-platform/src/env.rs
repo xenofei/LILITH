@@ -415,6 +415,12 @@ impl Env {
         self.local_dir().join("state.db")
     }
 
+    /// `local_dir\pre-migration`: the copies of a `state.db` taken before its schema
+    /// migrations, one `<utc>` folder per copy, kept 90 days (OPS-082).
+    pub fn pre_migration_dir(&self) -> PathBuf {
+        guard::check_path(self.local_dir().join("pre-migration"))
+    }
+
     /// `local_dir\logs`
     pub fn logs_dir(&self) -> PathBuf {
         guard::check_path(self.local_dir().join("logs"))

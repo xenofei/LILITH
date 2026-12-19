@@ -24,6 +24,14 @@
 //! damaged file is never modified, and `lil-core` never deletes, renames or truncates a
 //! `state.db` (owner decision 5).
 //!
+//! **The copy before a migration** (OPS-082, OPS-083). When the core opens an existing
+//! `state.db` through [`StateRegistry`] (the suite's, or a workspace's read-write) and a
+//! migration is pending, it first copies the file with `VACUUM INTO` to
+//! `Env::pre_migration_dir()\<utc>\` (`suite-state.db`, or `workspace-<id>-state.db`), then
+//! removes the `<utc>` folders there older than 90 days. If the copy fails, no migration runs
+//! and the open fails with the reason. Nothing is copied when nothing is pending, nor for a new
+//! file, which holds nothing yet.
+//!
 //! **Stale rows.** On a read-write open, `running` idempotency rows (calls that died with an
 //! earlier core) are deleted. For the suite database that is safe: it is per channel, and only
 //! the core that owns the channel's pipe opens it (startup order: pipe, log, state). A
@@ -81,6 +89,8 @@ pub const IN_MEMORY: &str = ":memory:";
 
 /// `PRAGMA busy_timeout`.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+/// How long a copy before a migration is kept (OPS-082).
+const PRE_MIGRATION_KEPT_SECS: i64 = 90 * 24 * 60 * 60;
 /// `done` idempotency rows older than this are pruned by `idem_begin`.
 const DONE_KEPT_SECS: i64 = 30 * 24 * 60 * 60;
 /// A finished key (its outcome stored, not a `pending_confirmation`) expires this long after
@@ -262,6 +272,31 @@ pub enum IdemBegin {
     Conflict,
 }
 
+/// Where the copy before a migration goes (OPS-082): `<root>\<utc>\<file>`.
+#[derive(Debug, Clone)]
+struct PreMigration {
+    /// `Env::pre_migration_dir()`.
+    root: PathBuf,
+    /// The copy's file name, distinct per database.
+    file: String,
+}
+
+impl PreMigration {
+    fn suite(env: &Env) -> PreMigration {
+        PreMigration {
+            root: env.pre_migration_dir(),
+            file: "suite-state.db".to_string(),
+        }
+    }
+
+    fn workspace(env: &Env, id: &str) -> PreMigration {
+        PreMigration {
+            root: env.pre_migration_dir(),
+            file: format!("workspace-{id}-state.db"),
+        }
+    }
+}
+
 /// The connection's settings, read through the actor (ruling P8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateDiagnostics {
@@ -298,19 +333,24 @@ impl std::fmt::Debug for StateDb {
 
 impl StateDb {
     /// Opens (creating it and its folder if needed), checks and migrates the database at
-    /// `path`, then starts its actor. A newer or damaged existing file is left as it is.
+    /// `path`, then starts its actor. A newer or damaged existing file is left as it is. It
+    /// takes no copy before a migration: the core's opens go through [`StateRegistry`], which
+    /// does (OPS-082).
     ///
     /// # Errors
     /// [`StateError::TooNew`], [`StateError::Corrupt`], or [`StateError::Io`] for anything
     /// else (the folder cannot be created, the file cannot be opened, ...).
     pub fn open(path: &Path, scope: StateScope, on_fatal: OnFatal) -> Result<StateDb, StateError> {
-        StateDb::open_named(path, scope, scope.thread_name().to_string(), on_fatal)
+        StateDb::open_named(path, scope, scope.thread_name().to_string(), None, on_fatal)
     }
 
+    /// With `copy`, an existing file with a migration pending is first copied there (OPS-082);
+    /// a copy that fails stops the open before any migration (OPS-083).
     fn open_named(
         path: &Path,
         scope: StateScope,
         thread_name: String,
+        copy: Option<&PreMigration>,
         on_fatal: OnFatal,
     ) -> Result<StateDb, StateError> {
         let migrations = scope.migrations();
@@ -322,13 +362,19 @@ impl StateDb {
         let exists = path
             .try_exists()
             .map_err(|e| StateError::Io(format!("cannot look at {}: {e}", path.display())))?;
+        let mut found = None;
         if exists {
             refuse_hot_journal(path)?;
             // Only this core may write the file (the suite's pipe owner, or the holder of the
             // workspace's `core.lock`), so no writer is live: `immutable=1` is safe here.
-            check_existing(path, known, Quiet::Yes)?;
+            found = Some(check_existing(path, known, Quiet::Yes)?);
         }
         let mut conn = open_read_write(path)?;
+        if let (Some(copy), Some(version)) = (copy, found)
+            && version < known
+        {
+            copy_before_migration(&conn, path, copy, now_secs())?;
+        }
         let schema_version = migrate(&mut conn, migrations).map_err(Migrate::into_state)?;
         release_running(&mut conn, scope).map_err(|e| sql_error(&e))?;
         StateDb::start(
@@ -878,8 +924,8 @@ enum Quiet {
 }
 
 /// Step 2 of the open order: an existing file, read-only (`sqlite_files::open_untouched`).
-/// `quick_check` must say `ok`, and `user_version` must be between 0 and `known`.
-fn check_existing(path: &Path, known: i64, quiet: Quiet) -> Result<(), StateError> {
+/// `quick_check` must say `ok`, and `user_version` must be between 0 and `known`; returns it.
+fn check_existing(path: &Path, known: i64, quiet: Quiet) -> Result<i64, StateError> {
     let conn =
         sqlite_files::open_untouched(path, quiet == Quiet::Yes).map_err(|e| sql_error(&e))?;
     let checked = (|| -> rusqlite::Result<(Vec<String>, i64)> {
@@ -903,7 +949,85 @@ fn check_existing(path: &Path, known: i64, quiet: Quiet) -> Result<(), StateErro
             "user_version {found} is not a schema version"
         )));
     }
+    Ok(found)
+}
+
+/// Seconds since the Unix epoch, UTC.
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Before step 4 (OPS-082, OPS-083): copies the database `conn` has open (`path`) with
+/// `VACUUM INTO` to `<root>\<utc>\<file>`, then prunes the copies older than 90 days. A copy
+/// that fails is an error, and the caller migrates nothing; a prune that fails is only logged.
+fn copy_before_migration(
+    conn: &Connection,
+    path: &Path,
+    copy: &PreMigration,
+    now: i64,
+) -> Result<(), StateError> {
+    let target = copy
+        .root
+        .join(lil_schema::time::compact(now))
+        .join(&copy.file);
+    let failed = |why: String| {
+        StateError::Io(format!(
+            "the copy of {} before its migration to {} failed ({why}); the migration didn't \
+             start",
+            path.display(),
+            target.display()
+        ))
+    };
+    let dir = target.parent().expect("a file in a folder");
+    fsops::ensure_dir(dir).map_err(|e| failed(e.to_string()))?;
+    let into = target
+        .to_str()
+        .ok_or_else(|| failed("the path isn't Unicode".to_string()))?;
+    conn.execute("VACUUM INTO ?1", [into])
+        .map_err(|e| failed(e.to_string()))?;
+    tracing::info!(path = %path.display(), copy = %target.display(), "state.db copied before its migration");
+    prune_pre_migration(&copy.root, now);
     Ok(())
+}
+
+/// Removes the `<utc>` folders of `root` older than 90 days (OPS-082). A name that isn't a
+/// `lil_schema::time::compact` stamp is left alone; those stamps sort as their times do.
+fn prune_pre_migration(root: &Path, now: i64) {
+    let cutoff = lil_schema::time::compact(now - PRE_MIGRATION_KEPT_SECS);
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) => {
+            tracing::warn!(root = %root.display(), error = %e, "the old pre-migration copies can't be listed");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !is_compact_stamp(name) || name >= cutoff.as_str() {
+            continue;
+        }
+        let old = root.join(name);
+        match fsops::remove_dir_all(&old) {
+            Ok(()) => {
+                tracing::info!(copy = %old.display(), "a pre-migration copy older than 90 days removed")
+            }
+            Err(e) => {
+                tracing::warn!(copy = %old.display(), error = %e, "an old pre-migration copy can't be removed")
+            }
+        }
+    }
+}
+
+/// `yyyymmddThhmmssZ`, as `lil_schema::time::compact` writes it.
+fn is_compact_stamp(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() == 16
+        && b[8] == b'T'
+        && b[15] == b'Z'
+        && b[..8].iter().chain(&b[9..15]).all(u8::is_ascii_digit)
 }
 
 /// Step 3: read-write (created if new), WAL, `synchronous=FULL`, `busy_timeout=5000`,
@@ -1102,7 +1226,8 @@ impl std::fmt::Debug for StateRegistry {
 }
 
 impl StateRegistry {
-    /// Opens the suite `state.db` at `env.suite_state_db()` (CORE-005).
+    /// Opens the suite `state.db` at `env.suite_state_db()` (CORE-005), copying it first when a
+    /// migration is pending (OPS-082).
     ///
     /// # Errors
     /// As [`StateDb::open`].
@@ -1111,6 +1236,7 @@ impl StateRegistry {
             &env.suite_state_db(),
             StateScope::Suite,
             StateScope::Suite.thread_name().to_string(),
+            Some(&PreMigration::suite(env)),
             on_fatal.clone(),
         )?;
         Ok(StateRegistry {
@@ -1286,7 +1412,13 @@ fn open_workspace_db(
     let path = dir.join("state.db");
     let thread = format!("lil-state-ws-{}", ws.id);
     match access {
-        Access::ReadWrite => StateDb::open_named(&path, StateScope::Workspace, thread, on_fatal),
+        Access::ReadWrite => StateDb::open_named(
+            &path,
+            StateScope::Workspace,
+            thread,
+            Some(&PreMigration::workspace(env, &ws.id)),
+            on_fatal,
+        ),
         Access::ReadOnly => {
             StateDb::open_read_only_named(&path, StateScope::Workspace, thread, on_fatal)
         }
