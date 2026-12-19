@@ -45,7 +45,7 @@ use lil_platform::Env;
 use lil_platform::fs::DriveKind;
 use lil_platform::paths::{may_hand_on, relative_inside};
 use lil_protocol::app::ListWhich;
-use lil_protocol::{CallerKind, NO_WORKSPACE, Outcome};
+use lil_protocol::{CallerKind, Listed, NO_WORKSPACE, Outcome};
 use serde_json::{Map, Value, json};
 
 use super::GlobalArgs;
@@ -404,7 +404,13 @@ fn session_context(client: &BlockingClient) -> String {
         Ok(Outcome::Ok(list)) => list
             .confirmations
             .iter()
-            .map(|c| format!("{} ({})", c.id, c.tool))
+            .map(|c| match c {
+                Listed::Row(c) => format!("{} ({})", c.id, c.tool),
+                Listed::Cut(stub) => format!(
+                    "{} (too large to list)",
+                    stub.ids.get("id").and_then(|v| v.as_str()).unwrap_or("?")
+                ),
+            })
             .collect(),
         _ => Vec::new(),
     };

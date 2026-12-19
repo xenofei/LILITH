@@ -45,7 +45,9 @@
 // States, in words: loading ("Reading the assets…"), empty ("Nothing here yet.", or with filters
 // "Nothing here matches the filters."; each saying it may be out of date while the core isn't
 // connected), a read that failed with nothing to show (the core's message, and "Try again"), and
-// stale rows (a line over the grid). With no workspace or no project it says so.
+// stale rows (a line over the grid). With no workspace or no project it says so. Changes the list
+// ignored, to assets it doesn't list, are counted: "n changes: refresh" over the grid reloads the
+// source (Appendix J "Following events").
 //
 // Keys: the panel's root is a ScopeKeys (P4c-R16, scope "browser_review"), so the browser and Review
 // scope's keys reach it only through the focus chain, never while the search field has the focus.
@@ -145,7 +147,8 @@ ScopeKeys {
 
     required property var core
     required property string title
-    // The app's state folder (Panels.js wantsStateDir), where browser.json is kept.
+    // The shared panels' state folder (Panels.js wantsStateDir, sharedState), where browser.json
+    // is kept for every app.
     property string stateDir
     // True from the first time the panel is on the screen, then for good (P4c-R18).
     property bool shown
@@ -173,6 +176,7 @@ ScopeKeys {
     readonly property alias detail: detail
     readonly property alias stateLine: stateLine
     readonly property alias staleLine: staleLine
+    readonly property alias changesLine: changesLine
     readonly property alias sources: sourceList
     readonly property alias facets: facetPanel
     readonly property alias chips: chips
@@ -970,18 +974,56 @@ ScopeKeys {
         }
         if (_stillSaving(quick))
             return
-        const stored = _stored(quick)
-        if (names.every(n => stored[n])) {
-            // Every stored name of each, so nothing of the asset stays behind; one array, in one pass.
-            const remove = []
-            for (const n of names)
-                for (const s of stored[n])
-                    remove.push(s)
-            _saveCollection(quick, {remove: remove}, names.length)
-        } else {
-            const add = names.filter(n => !stored[n])
-            _saveCollection(quick, {add: add}, add.length)
+        _whole(quick, quick => {
+            const stored = _stored(quick)
+            if (names.every(n => stored[n])) {
+                // Every stored name of each, so nothing of the asset stays behind; one array, in one pass.
+                const remove = []
+                for (const n of names)
+                    for (const s of stored[n])
+                        remove.push(s)
+                _saveCollection(quick, {remove: remove}, names.length)
+            } else {
+                const add = names.filter(n => !stored[n])
+                _saveCollection(quick, {add: add}, add.length)
+            }
+        })
+    }
+
+    // `then(c)` on the whole collection `c`: as held, or, when `collections.list` cut its refs
+    // (`refs_truncated`, more than 100: ARCH-025) or listed it as a stub (`row_cut`, too large to
+    // list: no refs at all), as `collection.get` reads it, which then replaces
+    // the held entry. While that read is out, B and the menu on it send nothing (`_saving`); a read
+    // that fails changes nothing and says why.
+    function _whole(c, then) {
+        if (!c.refs_truncated && !c.row_cut) {
+            then(c)
+            return
         }
+        const What = _collectionName(c).charAt(0).toUpperCase() + _collectionName(c).slice(1)
+        const asked = sourceList.workspaceId()
+        const saving = asked + "/" + c.id
+        _saving[saving] = true
+        CoreCall.call(core, "collection.get", {id: c.id}, {
+            owner: root,
+            ok: r => {
+                delete root._saving[saving]
+                const whole = r && r.structured ? r.structured.collection : null
+                if (sourceList.workspaceId() !== asked) {
+                    root._say(What + " wasn't changed: the workspace changed.")
+                } else if (!whole || whole.id !== c.id || whole.refs_truncated || whole.row_cut) {
+                    root._say(What + " wasn't changed: the core's answer held no whole collection.")
+                } else {
+                    sourceList.replaceCollection(whole)
+                    then(whole)
+                }
+            },
+            error: e => {
+                delete root._saving[saving]
+                root._say(What + " wasn't changed: "
+                          + Core.shownText(String(e && e.message ? e.message : "the core didn't answer."), 200))
+            }
+        })
     }
 
     // How lines name the collection `c`.
@@ -1753,12 +1795,14 @@ ScopeKeys {
         const names = _names(_menu.rows)
         if (!c || names.length === 0 || _stillSaving(c))
             return
-        const stored = _stored(c)
-        const add = names.filter(n => !stored[n])
-        if (add.length === 0)
-            _say("Already in " + _collectionName(c) + ".")
-        else
-            _saveCollection(c, {add: add}, add.length)
+        _whole(c, c => {
+            const stored = _stored(c)
+            const add = names.filter(n => !stored[n])
+            if (add.length === 0)
+                _say("Already in " + _collectionName(c) + ".")
+            else
+                _saveCollection(c, {add: add}, add.length)
+        })
     }
 
     Component {
@@ -2093,10 +2137,33 @@ ScopeKeys {
         }
     }
 
+    // Changes to assets the list doesn't show were ignored: a reload shows them.
+    Rectangle {
+        id: changesLine
+        objectName: "changesLine"
+        anchors.top: staleLine.bottom
+        anchors.left: leftColumn.right
+        anchors.right: parent.right
+        height: visible ? changesRefresh.implicitHeight + Theme.spacing : 0
+        visible: assets.ignoredChanges > 0
+        color: Theme.surfaceRaised
+
+        LButton {
+            id: changesRefresh
+            objectName: "changesRefresh"
+            x: Theme.spacing
+            anchors.verticalCenter: parent.verticalCenter
+            text: MoneyText.count(String(assets.ignoredChanges))
+                  + (assets.ignoredChanges === 1 ? " change" : " changes") + ": refresh"
+            Accessible.description: "Reads the source again, to show the changes to assets it doesn't list"
+            onClicked: assets.reload()
+        }
+    }
+
     // The Inbox bar: made only while the Inbox is shown.
     Loader {
         id: inboxBarLoader
-        anchors.top: staleLine.bottom
+        anchors.top: changesLine.bottom
         anchors.left: leftColumn.right
         anchors.right: parent.right
         height: item ? item.implicitHeight : 0

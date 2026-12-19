@@ -30,6 +30,14 @@
 //!    The first source found is the denylist: one with text but no entries (only comments) is
 //!    refused, not skipped. A missing or empty denylist is a refusal, never an empty pass.
 //!
+//! 4. **Names in recorded fixtures** (QA-067): in a text file under [`RECORDED_FIXTURES`], a
+//!    model or LoRA file name (a name ending in one of [`MODEL_EXTENSIONS`]) or a custom-node
+//!    name (the name after `custom_nodes/`, `custom_nodes\` or `custom_nodes.`) that isn't on
+//!    the fixtures' allow-list, [`FIXTURE_ALLOW_LIST`] (read at the scanned commit; none there
+//!    is an empty list), is a finding. A name runs back to the nearest quote, backtick, path
+//!    separator, `:`, `=`, `,`, `;`, `<`, `>` or `|`, or the start of the line; an allow-list
+//!    entry is such a whole name (case is ignored).
+//!
 //! Before paths and addresses are matched, `%5C`, `%2F`, `%40` and `%3A` are decoded, so a
 //! percent-encoded path or address is still seen.
 //!
@@ -720,6 +728,9 @@ pub enum What {
     TaggerEmail(String),
     /// A user-profile path inside a binary file (never shown).
     BinaryProfilePath,
+    /// A model, LoRA or custom-node name in a recorded fixture that isn't on the fixtures'
+    /// allow-list (masked).
+    FixtureName(String),
 }
 
 impl fmt::Display for What {
@@ -747,6 +758,11 @@ impl fmt::Display for What {
             What::BinaryProfilePath => write!(
                 f,
                 "a user-profile path in binary content (not shown); write %USERPROFILE%"
+            ),
+            What::FixtureName(m) => write!(
+                f,
+                "a model, LoRA or custom-node name ({m}) that isn't on the fixtures' allow-list \
+                 ({FIXTURE_ALLOW_LIST}); scrub it or list it there"
             ),
         }
     }
@@ -1239,6 +1255,163 @@ fn each_object(repo: &Path, shas: &[String], mut each: impl FnMut(&str, &[u8])) 
 }
 
 // ---------------------------------------------------------------------------------------------
+// Recorded fixtures (QA-067).
+// ---------------------------------------------------------------------------------------------
+
+/// The folder of the recorded fixtures (`lil test --real --record`), as a tree path prefix.
+pub const RECORDED_FIXTURES: &str = "crates/lil-testkit/fixtures/";
+
+/// The fixtures' allow-list: one model, LoRA or custom-node name per line; blank lines and `#`
+/// lines are ignored.
+pub const FIXTURE_ALLOW_LIST: &str = "crates/lil-testkit/fixtures/allow-list.txt";
+
+/// The file name endings of model and LoRA files, lowercase.
+pub const MODEL_EXTENSIONS: [&str; 8] = [
+    ".safetensors",
+    ".ckpt",
+    ".pt",
+    ".pth",
+    ".bin",
+    ".gguf",
+    ".sft",
+    ".onnx",
+];
+
+/// The fixtures' allow-list: names, ASCII-lowercased.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AllowList {
+    names: Vec<String>,
+}
+
+impl AllowList {
+    pub fn parse(text: &str) -> AllowList {
+        AllowList {
+            names: text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(str::to_ascii_lowercase)
+                .collect(),
+        }
+    }
+
+    /// Whether the name that ends at byte `end` of `lower` (an ASCII-lowercased line) is listed: an
+    /// entry is the text just before `end`, and starts at the line's start or after a
+    /// [`ends_fixture_name`] character.
+    fn allows(&self, lower: &str, end: usize) -> bool {
+        let before = &lower[..end];
+        self.names.iter().any(|name| {
+            before
+                .strip_suffix(name.as_str())
+                .is_some_and(|rest| rest.chars().next_back().is_none_or(ends_fixture_name))
+        })
+    }
+}
+
+/// `true` for a character that ends a name in a fixture line (looking back from it):
+/// whitespace among them, so `ckpt_name: name.safetensors` is read as the name alone.
+fn ends_fixture_name(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\'' | '`' | '/' | '\\' | ':' | '=' | ',' | ';' | '<' | '>' | '|'
+        )
+}
+
+/// `true` for a file under [`RECORDED_FIXTURES`] other than the allow-list itself.
+pub fn is_recorded_fixture(path: &str) -> bool {
+    path.starts_with(RECORDED_FIXTURES) && path != FIXTURE_ALLOW_LIST
+}
+
+/// The unlisted model, LoRA and custom-node names in one fixture line, masked.
+pub fn fixture_names(line: &str, allow: &AllowList) -> Vec<What> {
+    // ASCII case only, so byte offsets stay those of `line`.
+    let lower = &line.to_ascii_lowercase();
+    let name_start = |end: usize| {
+        lower[..end]
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| ends_fixture_name(c))
+            .map_or(0, |(i, c)| i + c.len_utf8())
+    };
+    let mut out = Vec::new();
+    for ext in MODEL_EXTENSIONS {
+        for (at, _) in lower.match_indices(ext) {
+            let end = at + ext.len();
+            let next = lower[end..].chars().next();
+            if next.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-') {
+                continue;
+            }
+            let start = name_start(at);
+            if start == at || allow.allows(lower, end) {
+                continue;
+            }
+            out.push(What::FixtureName(format!(
+                "{}{ext}",
+                first_then_stars(&lower[start..at])
+            )));
+        }
+    }
+    const NODES: &str = "custom_nodes";
+    for (at, _) in lower.match_indices(NODES) {
+        let rest = &lower[at + NODES.len()..];
+        let Some(sep) = rest
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '/' | '\\' | '.'))
+        else {
+            continue;
+        };
+        let skipped = rest.len() - rest.trim_start_matches(sep).len();
+        let start = at + NODES.len() + skipped;
+        let end = lower[start..]
+            .char_indices()
+            .find(|&(_, c)| ends_fixture_name(c) || (sep == '.' && c == '.'))
+            .map_or(lower.len(), |(i, _)| start + i);
+        if start == end || allow.names.iter().any(|n| *n == lower[start..end]) {
+            continue;
+        }
+        out.push(What::FixtureName(format!(
+            "{NODES}{sep}{}",
+            first_then_stars(&lower[start..end])
+        )));
+    }
+    out
+}
+
+/// The fixtures' allow-list at `commit` (already a SHA): empty when there is none.
+fn fixture_allow_list(repo: &Path, commit: &str) -> Result<AllowList> {
+    let listing = git(repo, &["ls-tree", "-z", commit, "--", FIXTURE_ALLOW_LIST])?;
+    let listing = String::from_utf8_lossy(&listing);
+    let Some(entry) = listing.split('\0').find(|e| !e.is_empty()) else {
+        return Ok(AllowList::default());
+    };
+    let sha = entry
+        .split_once('\t')
+        .and_then(|(meta, _)| meta.split_whitespace().nth(2))
+        .with_context(|| format!("git ls-tree: unexpected entry `{}`", escape_controls(entry)))?
+        .to_string();
+    let mut text = String::new();
+    each_object(repo, std::slice::from_ref(&sha), |_, bytes| {
+        text = String::from_utf8_lossy(bytes).into_owned();
+    })?;
+    Ok(AllowList::parse(&text))
+}
+
+/// The unlisted names in a recorded fixture's bytes, by 1-based line, read as (lossy) UTF-8.
+fn fixture_findings(bytes: &[u8], allow: &AllowList) -> Vec<(usize, What)> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .enumerate()
+        .flat_map(|(i, line)| {
+            fixture_names(line, allow)
+                .into_iter()
+                .map(move |what| (i + 1, what))
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
 // Modes.
 // ---------------------------------------------------------------------------------------------
 
@@ -1596,6 +1769,7 @@ fn scan_tree(repo: &Path, rev: &str, deny: &Denylist) -> Result<Vec<Finding>> {
             paths.push(path);
         }
     }
+    let allow = fixture_allow_list(repo, &commit)?;
     let mut content = Vec::new();
     each_object(repo, &blobs, |sha, bytes| {
         let hits = blob_findings(bytes, deny);
@@ -1606,6 +1780,14 @@ fn scan_tree(repo: &Path, rev: &str, deny: &Denylist) -> Result<Vec<Finding>> {
                     place: hit.place(&shown, ""),
                     what: hit.what.clone(),
                 });
+            }
+            if is_recorded_fixture(path) {
+                for (line, what) in fixture_findings(bytes, &allow) {
+                    content.push(Finding {
+                        place: format!("{shown}:{line}"),
+                        what,
+                    });
+                }
             }
         }
     })?;
@@ -1971,11 +2153,26 @@ fn scan_history(
             }
         }
     }
+    // The recorded fixtures' added lines are judged by the allow-list of the head commit.
+    let allow = match revs.first() {
+        Some(head) if added.iter().any(|a| is_recorded_fixture(&a.path)) => {
+            fixture_allow_list(repo, head)?
+        }
+        _ => AllowList::default(),
+    };
     for a in &added {
+        let shown = redact(&a.path, deny);
+        if is_recorded_fixture(&a.path) {
+            for what in fixture_names(&a.text, &allow) {
+                out.push(Finding {
+                    place: format!("{shown}:{} (commit {})", a.line_no, short(&a.commit)),
+                    what,
+                });
+            }
+        }
         if a.blob.as_ref().is_some_and(|b| whole.contains_key(b)) {
             continue;
         }
-        let shown = redact(&a.path, deny);
         for what in scan_line(&a.text, deny) {
             out.push(Finding {
                 place: format!("{shown}:{} (commit {})", a.line_no, short(&a.commit)),
@@ -3994,5 +4191,177 @@ mod tests {
         assert_eq!(paths_in(&format!("file://{paths}")), 12_000);
         let took = start.elapsed();
         assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    }
+
+    // ---- recorded fixtures (QA-067) ----------------------------------------------------------
+
+    fn fixture_hits(line: &str, allow: &AllowList) -> Vec<String> {
+        fixture_names(line, allow)
+            .into_iter()
+            .map(|w| match w {
+                What::FixtureName(m) => m,
+                other => panic!("not a fixture name: {other:?}"),
+            })
+            .collect()
+    }
+
+    fn test_allow_list() -> AllowList {
+        AllowList::parse("# synthetic names\n\nFixture_Model.safetensors\nlil-test-nodes\n")
+    }
+
+    #[test] // spec: QA-067, QA-086
+    fn unlisted_model_lora_and_node_names_in_a_fixture_are_findings() {
+        let allow = test_allow_list();
+        for (line, masked) in [
+            (
+                r#"{"ckpt_name": "dreamy_mix_v3.safetensors"}"#,
+                "d***.safetensors",
+            ),
+            (
+                r#"{"lora_name": "loras/Some_Style.SAFETENSORS"}"#,
+                "s***.safetensors",
+            ),
+            (
+                r#"{"unet": "C:\\comfy\\models\\flux-q8.gguf"}"#,
+                "f***.gguf",
+            ),
+            (r#"["vae", "kl-f8.pt", 0]"#, "k***.pt"),
+            (
+                r#"{"name": "my_fixture_model.safetensors"}"#,
+                "m***.safetensors",
+            ),
+            (
+                r#"{"python_module": "custom_nodes.ComfyUI-Some-Pack"}"#,
+                "custom_nodes.c***",
+            ),
+            (
+                r#""path": "C:\\comfy\\custom_nodes\\other-pack\\nodes.py""#,
+                "custom_nodes\\o***",
+            ),
+        ] {
+            assert_eq!(fixture_hits(line, &allow), [masked], "{line}");
+        }
+        let both = r#"{"a": "one.ckpt", "b": "custom_nodes/two-pack/x.py"}"#;
+        assert_eq!(fixture_hits(both, &allow).len(), 2, "{both}");
+    }
+
+    #[test] // spec: QA-067, QA-086
+    fn listed_names_and_other_text_in_a_fixture_pass() {
+        let allow = test_allow_list();
+        for line in [
+            r#"{"ckpt_name": "fixture_model.safetensors"}"#,
+            r#"{"ckpt_name": "models/checkpoints/FIXTURE_MODEL.safetensors"}"#,
+            r#""C:\\comfy\\models\\Fixture_Model.safetensors""#,
+            r#"{"python_module": "custom_nodes.lil-test-nodes"}"#,
+            "custom_nodes/lil-test-nodes/nodes.py",
+            r#"{"filename": "<string>", "type": "<string>"}"#,
+            "/usr/bin/env and weights.binary and a.safetensors_index",
+            "the custom_nodes folder",
+            r#""/.safetensors""#,
+        ] {
+            assert_eq!(fixture_hits(line, &allow), Vec::<String>::new(), "{line}");
+        }
+    }
+
+    /// Whitespace ends a name too: a YAML-like `key: name` line is read as the name alone, so a
+    /// listed one passes and an unlisted one is masked from its own first letter.
+    #[test] // spec: QA-067, QA-086
+    fn a_name_after_whitespace_is_read_alone() {
+        let allow = test_allow_list();
+        for line in [
+            "ckpt_name: fixture_model.safetensors",
+            "ckpt_name:\tFixture_Model.safetensors",
+            "- fixture_model.safetensors",
+        ] {
+            assert_eq!(fixture_hits(line, &allow), Vec::<String>::new(), "{line}");
+        }
+        assert_eq!(
+            fixture_hits("ckpt_name: dreamy_mix.safetensors", &allow),
+            ["d***.safetensors"]
+        );
+        assert_eq!(
+            fixture_hits("models: custom_nodes/other-pack and more", &allow),
+            ["custom_nodes/o***"]
+        );
+    }
+
+    #[test] // spec: QA-067, QA-086
+    fn tree_and_range_scan_recorded_fixtures_against_their_allow_list() {
+        let r = Repo::new();
+        let base = r.commit("base");
+        let fixture = format!("{RECORDED_FIXTURES}comfyui/9.9.9/history.json");
+        let text = "{\n  \"ckpt_name\": \"dreamy_mix_v3.safetensors\",\n  \
+                    \"vae\": \"fixture_model.safetensors\"\n}\n";
+        r.write(&fixture, text.as_bytes());
+        r.write(
+            FIXTURE_ALLOW_LIST,
+            b"# synthetic\nfixture_model.safetensors\n",
+        );
+        // The same text outside the recorded fixtures is not checked.
+        r.write("docs/notes.json", text.as_bytes());
+        r.commit("record");
+        for (mode, place) in [
+            (Mode::Tree("HEAD".into()), format!("{fixture}:2")),
+            (
+                Mode::Range(format!("{base}..HEAD")),
+                format!("{fixture}:2 (commit "),
+            ),
+        ] {
+            let found = scan(&r.dir, &mode, &none()).unwrap();
+            assert_eq!(found.len(), 1, "{mode:?}: {}", rendered(&found));
+            assert!(found[0].place.starts_with(&place), "{:?}", found[0]);
+            assert_eq!(found[0].what, What::FixtureName("d***.safetensors".into()));
+            assert!(!rendered(&found).contains("dreamy"), "the name is masked");
+        }
+
+        // Listed, it passes.
+        r.write(
+            FIXTURE_ALLOW_LIST,
+            b"# synthetic\nfixture_model.safetensors\ndreamy_mix_v3.safetensors\n",
+        );
+        r.commit("list it");
+        for mode in [
+            Mode::Tree("HEAD".into()),
+            Mode::Range(format!("{base}..HEAD")),
+        ] {
+            let found = scan(&r.dir, &mode, &none()).unwrap();
+            assert!(found.is_empty(), "{mode:?}: {}", rendered(&found));
+        }
+    }
+
+    /// The recorded fixtures in this repository name no model, LoRA or custom node that isn't
+    /// on their allow-list.
+    #[test] // spec: QA-067, QA-086
+    fn the_committed_fixtures_pass() {
+        let root = workspace_root();
+        let allow = std::fs::read_to_string(root.join(FIXTURE_ALLOW_LIST))
+            .map(|t| AllowList::parse(&t))
+            .unwrap_or_default();
+        let mut stack = vec![root.join(RECORDED_FIXTURES)];
+        let mut files = 0;
+        let mut found = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if !is_recorded_fixture(&rel) {
+                    continue;
+                }
+                files += 1;
+                for (line, what) in fixture_findings(&std::fs::read(&path).unwrap(), &allow) {
+                    found.push(format!("{rel}:{line}: {what}"));
+                }
+            }
+        }
+        assert!(files > 0, "no recorded fixtures under {RECORDED_FIXTURES}");
+        assert!(found.is_empty(), "{found:#?}");
     }
 }

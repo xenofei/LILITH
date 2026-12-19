@@ -213,6 +213,34 @@ TestCase {
         tryVerify(() => host.panel.resourceList.count === 1, 5000, "the list is loaded")
     }
 
+    // ARCH-025: `resource.list` pages by bytes. The panel reads to the last page, each resource once,
+    // before it lists; a later page that fails keeps the resources read and says why.
+    function test_the_list_is_read_to_its_last_page() { // spec: ARCH-025, APP-078
+        const core = makeCore()
+        const host = makeHost(core)
+        host.panel.shown = true
+        const first = listAnswer([swatchWs, swatchMine])
+        first.structured.next_cursor = "2"
+        answer(core, "resource.list", first)
+        wait(50)
+        verify(!host.panel.listRead.loaded, "not before the last page")
+        const next = answer(core, "resource.list", listAnswer([swatchMine, palette]))
+        compare(next.args, {cursor: "2"})
+        tryVerify(() => host.panel.fresh, 5000, "the list is in")
+        compare(host.panel.resources.map(r => host.panel.key(r)),
+                [swatchWs, swatchMine, palette].map(r => host.panel.key(r)), "each once")
+
+        // Read again, and the next page fails.
+        host.panel.listRead.request()
+        const again = listAnswer([swatchSand])
+        again.structured.next_cursor = "1"
+        answer(core, "resource.list", again)
+        answer(core, "resource.list", failure("store.io", "The registry couldn't be read."))
+        tryVerify(() => !!host.panel.listRead.error, 5000)
+        compare(host.panel.resources.map(r => host.panel.key(r)), [host.panel.key(swatchSand)], "the resources read so far")
+        verify(host.panel.statusLine.text.indexOf("The resources couldn't be read: ") === 0, host.panel.statusLine.text)
+    }
+
     function test_kinds_with_counts() { // spec: APP-078, APP-079, APP-080
         const core = makeCore()
         const host = shownWith(core, [swatchSand, swatchWs, swatchMine, palette,
@@ -253,6 +281,22 @@ TestCase {
         tryVerify(() => panel.resourceList.headerItem && panel.resourceList.headerItem.line.visible, 5000)
         compare(panel.resourceList.headerItem.line.text, "Prompt presets: none yet in the workspace or your personal resources.")
         verify(!panel.view.noneLine.visible, "nothing to choose: the list's words are enough")
+    }
+
+    // ARCH-025's backstop: a resource too large to list comes as a stub of its scope, kind and id.
+    // Its row names it by its id and says it is too large to list in place of a time it doesn't
+    // have; chosen, resource.get reads it whole.
+    function test_a_stub_resource_is_listed_by_its_id_and_read_whole() { // spec: ARCH-025, APP-078
+        const core = makeCore()
+        const stub = {scope: "workspace", kind: "swatch", id: "huge", row_cut: true}
+        const host = shownWith(core, [swatchSand, stub])
+        const panel = host.panel
+        tryVerify(() => panel.resourceList.count === 2, 5000)
+        compare(rowNames(panel)[1], "huge, Workspace, too large to list")
+        compare(panel.resourceList.itemAtIndex(1).children[0].children[1].text, "Workspace · too large to list")
+        selectRow(core, host, 1, {hex: "#123456"})
+        compare(panel.selected.id, "huge")
+        verify(panel.view.dataView.text.indexOf("#123456") >= 0, panel.view.dataView.text)
     }
 
     function test_data_is_read_only_formatted_text() { // spec: APP-078

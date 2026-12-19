@@ -848,13 +848,16 @@ mod tests {
         assert_eq!(keys.last().unwrap().as_str(), "created");
     }
 
-    #[test] // spec: CORE-027
+    #[test] // spec: CORE-027, CORE-023
     fn new_work_after_approval_bumps_minor_once() {
         let mut m = Manifest::new("sketchbook", "prop_kite", "image", "u");
         m.set("approved_version", json!("1.0.0"));
         m.set("status", json!("approved"));
         start_candidate_run(&mut m, run("r_1"), &StatusBy::Cli, &cli(), 0).unwrap();
         assert_eq!(m.view().version, Some(Version::new(1, 1, 0)));
+        // The status describes the approved line (CORE-023): it stays `approved`, unlogged.
+        assert_eq!(m.view().status, Some(Status::Approved));
+        assert!(m.status_log().is_empty());
         // A second run while the first still targets 1.1.0 doesn't bump again.
         start_candidate_run(&mut m, run("r_2"), &StatusBy::Cli, &cli(), 0).unwrap();
         let v = m.view();

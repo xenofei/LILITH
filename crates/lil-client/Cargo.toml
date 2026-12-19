@@ -18,6 +18,8 @@ serde_json.workspace = true
 # macros: `select!` in the session task.
 tokio = { workspace = true, features = ["rt", "net", "io-util", "sync", "time", "macros"] }
 tokio-util.workspace = true
+# A failed `core/prove` is logged (ARCH-027).
+tracing.workspace = true
 lil-platform = { path = "../lil-platform" }
 lil-protocol = { path = "../lil-protocol" }
 lil-schema = { path = "../lil-schema" }

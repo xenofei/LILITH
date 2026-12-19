@@ -27,8 +27,8 @@ use lil_core::index::Scope as IndexScope;
 use lil_core::session::Session;
 use lil_core::state::{StateDb, StateRegistry, StateScope};
 use lil_core::store::{
-    ASSET_TRASH_REASON, FailPoints, SealRequest, Store, StoreError, TRASH_KEEP_DAYS, TrashRecord,
-    Writer, WsPath,
+    ASSET_TRASH_REASON, FailPoints, PurgedAsset, SealRequest, Store, StoreError, TRASH_KEEP_DAYS,
+    TrashRecord, Writer, WsPath,
 };
 use lil_core::tools::{
     AssetServices, AssetSnapshots, AssetUse, Dispatcher, InUse, PipelineHooks, TestGates,
@@ -465,6 +465,7 @@ async fn trash_purges_after_30_days_only() {
 
     let purged = store.maintenance(ws.after_days(2)).await.unwrap();
     assert_eq!(purged.purged, std::slice::from_ref(&record.entry_id));
+    assert!(purged.purged_assets.is_empty(), "not an asset: {purged:?}");
     assert!(!dir.exists());
     assert!(
         !dir.parent().unwrap().exists(),
@@ -1442,11 +1443,16 @@ fn hard_deletes_happen_only_in_purge_temp_cleanup_and_index_rebuild() {
     let mut files = Vec::new();
     rust_files(&src, &mut files);
     // Whole-file and whole-tree deletes: the purge, temps, settled backups, recovery, empty
-    // staging handles and the index rebuild.
+    // staging handles, the index rebuild, and the 90-day prune of the core's own copies of a
+    // `state.db` made before a migration (OPS-083).
     let deletes = |rel: &str| {
         matches!(
             rel,
-            "store/fsops.rs" | "store/trash.rs" | "store/write.rs" | "store/staging.rs"
+            "store/fsops.rs"
+                | "store/trash.rs"
+                | "store/write.rs"
+                | "store/staging.rs"
+                | "state/mod.rs"
         ) || rel.starts_with("index/")
     };
     // Hash-checked deletes of the core's own bytes through one unshared handle: settled
@@ -1642,6 +1648,85 @@ async fn maintenance_runs_at_open_and_every_24_hours() {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     assert!(!later.exists(), "the daily maintenance didn't run");
+    drop(open);
+    hub.close_all().await;
+}
+
+/// What a purged-assets hook was given: the store's root, the local data folder, the assets.
+type HookCall = (PathBuf, PathBuf, Vec<PurgedAsset>);
+
+#[tokio::test(start_paused = true)] // spec: CORE-176
+async fn maintenance_hands_purged_assets_to_the_hub_hook() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let ws = canonical(&env.make_workspace("purge-hook"));
+    let clock = FakeClock::new();
+    // A deleted asset's entry, due, and a plain file's entry, due too: only the asset is
+    // handed on.
+    let asset = ws
+        .join(".trash")
+        .join("2027-01-01")
+        .join("te_00000000000000b1");
+    write_file(&asset.join("payload").join("kite.manifest.json"), b"{}");
+    let record = json!({
+        "entry_id": "te_00000000000000b1",
+        "original_path": "projects/sketchbook/assets/kite",
+        "moved_utc": "2027-01-01T00:00:00Z",
+        "purge_after": "2027-01-15T07:59:59Z",
+        "reason": ASSET_TRASH_REASON,
+    });
+    write_file(&asset.join("restore.json"), record.to_string().as_bytes());
+    let plain = hand_entry(&ws, "te_00000000000000b2", "2027-01-15T07:59:59Z");
+
+    let states = Arc::new(StateRegistry::open(&env.env, no_fatal()).unwrap());
+    let dyn_clock: Arc<dyn Clock> = clock.clone();
+    let hub = WorkspaceHub::new(
+        env.env.clone(),
+        states,
+        Arc::new(EventBus::new(dyn_clock.clone())),
+        dyn_clock,
+        Arc::new(SeqIds::new()),
+        FailPoints::none(),
+        Arc::new(SystemProbe),
+        lil_core::watch::WatchConfig::default(),
+    );
+    let calls: Arc<Mutex<Vec<HookCall>>> = Arc::default();
+    let seen = calls.clone();
+    hub.set_purged_assets_hook(Arc::new(move |store, local, purged| {
+        let seen = seen.clone();
+        Box::pin(async move {
+            seen.lock()
+                .unwrap()
+                .push((store.root().to_path_buf(), local, purged));
+        })
+    }));
+    let reference = WorkspaceRef {
+        id: Env::workspace_hash(&ws),
+        path: ws.clone(),
+    };
+    let open = hub.open(&reference).await.expect("the open");
+    for _ in 0..1000 {
+        if !calls.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !asset.exists() && !plain.exists(),
+        "the first pass didn't purge both entries"
+    );
+    let calls = calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![(
+            ws.clone(),
+            env.env.workspace_local_dir(&ws).unwrap(),
+            vec![PurgedAsset {
+                project: "sketchbook".to_string(),
+                asset_id: "kite".to_string(),
+                moved_utc: "2027-01-01T00:00:00Z".to_string(),
+            }],
+        )],
+    );
     drop(open);
     hub.close_all().await;
 }
@@ -3797,8 +3882,9 @@ async fn a_held_handle_makes_the_restore_of_a_folder_busy() {
 }
 
 /// CORE-157, ARCH-058: a whole asset's entry is purged after 30 days like any entry, its
-/// read-only sealed files included (the purge clears read-only first); not a day before.
-#[tokio::test(start_paused = true)] // spec: CORE-157, ARCH-058, CORE-110
+/// read-only sealed files included (the purge clears read-only first); not a day before. The
+/// report names the asset that left the trash for good (CORE-176: its pick copies go next).
+#[tokio::test(start_paused = true)] // spec: CORE-157, ARCH-058, CORE-110, CORE-176
 async fn purge_clears_read_only_after_30_days() {
     let ws = workspace();
     let store = ws.store();
@@ -3809,9 +3895,18 @@ async fn purge_clears_read_only_after_30_days() {
     assert!(read_only(&sealed));
     let report = store.maintenance(ws.after_days(29)).await.unwrap();
     assert!(report.purged.is_empty(), "{report:?}");
+    assert!(report.purged_assets.is_empty(), "{report:?}");
     assert!(sealed.exists());
     let report = store.maintenance(ws.after_days(1)).await.unwrap();
     assert_eq!(report.purged, std::slice::from_ref(&record.entry_id));
+    assert_eq!(
+        report.purged_assets,
+        [PurgedAsset {
+            project: "sketchbook".into(),
+            asset_id: "crane".into(),
+            moved_utc: record.moved_utc.clone(),
+        }]
+    );
     assert!(!sealed.exists());
     assert!(!entry_dir(&ws, &record).exists());
 }

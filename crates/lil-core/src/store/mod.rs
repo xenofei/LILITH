@@ -55,8 +55,8 @@ pub use suite_toml::{
     set_caps, set_desktop, set_workspace_file_id,
 };
 pub use trash::{
-    ASSET_TRASH_REASON, MaintenanceReport, REJECTED_KEEP_DAYS, RestoreRewrite, TRASH_DIR,
-    TRASH_KEEP_DAYS, TrashRecord, parse_rfc3339,
+    ASSET_TRASH_REASON, MaintenanceReport, PurgedAsset, REJECTED_KEEP_DAYS, RestoreRewrite,
+    TRASH_DIR, TRASH_KEEP_DAYS, TrashRecord, parse_rfc3339,
 };
 pub use trust_names::NamedTrustRefs;
 pub use versions::{SNAPSHOT, SealRequest, Sealed, VersionDir};

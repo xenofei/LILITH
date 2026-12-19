@@ -41,12 +41,13 @@ use super::record::{self, Change, Inserted, JobRow, LiveView, RunReport};
 use super::scheduler::watchdog_limit;
 use super::{
     Admission, Admit, AlwaysAdmit, COMPLETION_GRACE, CancelSelector, DISK_MARGIN_BYTES, EngineKind,
-    ExecWindow, FINISHED, JOB_CANCELLED, JOB_NOT_STARTED, JOB_RESOLVED_UNKNOWN, JobCaller,
-    JobCompletion, JobCtx, JobDone, JobEndHook, JobFailure, JobFilter, JobFuture, JobHandler,
-    JobId, JobOrigin, JobResult, JobSpec, JobStatus, JobSummary, Lane, ListOrder, MAX_ATTEMPTS,
-    MAX_CANCEL_IDS, MAX_WAIT, MoveTo, NOTHING_CHANGED, NoReservations, Priority, Progress,
-    RefusedJob, Reservations, RestartHoldSink, RetriedJob, RetryBatch, RetryPlan, STATUS_NAMES,
-    StartedBy, StatusSel, Substatus, Subtask, Surface, Withdraw, WithdrawOutcome, backoff,
+    ExecWindow, FINISHED, JOB_CANCELLED, JOB_LISTED_IDS, JOB_NOT_STARTED, JOB_RESOLVED_UNKNOWN,
+    JobCaller, JobCompletion, JobCtx, JobDone, JobEndHook, JobFailure, JobFilter, JobFuture,
+    JobHandler, JobId, JobOrigin, JobResult, JobSpec, JobStatus, JobSummary, Lane, ListOrder,
+    MAX_ATTEMPTS, MAX_CANCEL_IDS, MAX_WAIT, MoveTo, NOTHING_CHANGED, NoReservations, Priority,
+    Progress, RefusedJob, Reservations, RestartHoldSink, RetriedJob, RetryBatch, RetryPlan,
+    STATUS_NAMES, StartedBy, StatusSel, Substatus, Subtask, Surface, Withdraw, WithdrawOutcome,
+    backoff,
 };
 use crate::events::{EventBus, SnapshotProvider};
 use crate::lifecycle::{IdleBlocker, ShutdownPhase, ShutdownStep};
@@ -699,13 +700,15 @@ impl Shared {
     }
 
     /// The summaries of `rows`' first jobs, at most `limit`, ending before their JSON passes
-    /// [`LIST_PAGE_BYTES`] (always at least one when there is one): ARCH-025's line cap.
+    /// [`LIST_PAGE_BYTES`] (always at least one when there is one): ARCH-025's line cap. Each is
+    /// [`JobSummary::listed`], its unbounded fields cut, and is measured as `jobs.list` shows it
+    /// (a stub of [`JOB_LISTED_IDS`] past `ROW_LISTED_BYTES`), so no one row passes the budget.
     fn page(&self, rows: &[JobRow], limit: usize) -> Vec<JobSummary> {
         let mut page = Vec::new();
         let mut bytes = 0;
         for row in rows.iter().take(limit) {
-            let summary = self.summary(row);
-            let size = serde_json::to_string(&summary)
+            let summary = self.summary(row).listed();
+            let size = serde_json::to_string(&lil_protocol::listed_row(&summary, JOB_LISTED_IDS))
                 .expect("a job summary serialises")
                 .len()
                 + 1;
@@ -2050,6 +2053,8 @@ impl Shared {
             c.result = Some(JobResult {
                 structured: done.structured.clone(),
                 artifacts: done.artifacts.clone(),
+                structured_truncated: false,
+                artifacts_truncated: false,
             });
             self.apply(id, &info.scope, c, None).await;
         }
@@ -2140,6 +2145,8 @@ impl Shared {
                 c.result = Some(JobResult {
                     structured: json!({}),
                     artifacts: salvaged,
+                    structured_truncated: false,
+                    artifacts_truncated: false,
                 });
                 c.finished_utc = Some(now);
                 c
@@ -2252,6 +2259,8 @@ impl Shared {
         c.result = Some(JobResult {
             structured,
             artifacts: done.artifacts,
+            structured_truncated: false,
+            artifacts_truncated: false,
         });
         c.finished_utc = Some(now);
         Some(c)

@@ -13,6 +13,13 @@
 //   })
 //   call.cancel()                 // drops the callbacks (and Core's request); false once settled
 //
+//   const read = CoreCall.callPages(Core, "projects.list", {}, "projects", p => p.project, {
+//       owner: root,
+//       ok: result => ...,          // the output, `structured.projects` holding every page's rows
+//       error: (error, partial) => ..., // partial: the rows read before a later page failed, or null
+//   })
+//   read.cancel()                 // ends the page that is out; false once settled
+//
 //   CoreCall.setWorkspace(Core, id, {owner: root, ok: hello => ..., error: error => ...})
 //                                 // a new hello naming workspace `id` (P4a-R34)
 //   CoreCall.useDefaultWorkspace(Core, {owner: root, ok: hello => ..., error: error => ...})
@@ -73,6 +80,76 @@ function call(core, tool, args, handlers) {
     const h = handlers || {}
     const watcher = watch(h.owner)
     return track(core, core.call(tool, JSON.stringify(args || {})), h, false, watcher)
+}
+
+// Every page of a list tool that pages with `next_cursor` (ARCH-025: a page ends by bytes as well
+// as by count). Each next page is asked with the last one's cursor; `ok` gets the first page's
+// output with `structured[key]` holding the rows of every page, each kept once by `idOf(row)` (the
+// cursor is an offset, so a row added or removed between two pages can bring one back), and no
+// `next_cursor` (an answer with no list under `key` is handed on as it came, for the caller to judge).
+// When a later page fails, `error` gets the rows read so far in that shape as its
+// second argument (null when the first page failed). One handle for the whole read: `cancel()` ends
+// the page that is out.
+function callPages(core, tool, args, key, idOf, handlers) {
+    const h = handlers || {}
+    const rows = []
+    const seen = Object.create(null)
+    let first = null
+    let listed = false
+    let out = null
+    let settled = false
+    function joined() {
+        const structured = Object.assign({}, first.structured)
+        if (listed)
+            structured[key] = rows.slice()
+        delete structured.next_cursor
+        return Object.assign({}, first, {structured: structured})
+    }
+    function page(cursor) {
+        const pageArgs = Object.assign({}, args || {})
+        if (cursor !== "")
+            pageArgs.cursor = cursor
+        out = call(core, tool, pageArgs, {
+            owner: h.owner,
+            ok: r => {
+                const s = (r && r.structured) || {}
+                if (!first)
+                    first = Object.assign({}, r, {structured: s})
+                listed = listed || Array.isArray(s[key])
+                for (const row of Array.isArray(s[key]) ? s[key] : []) {
+                    const id = idOf(row)
+                    if (id !== undefined && id !== null) {
+                        if (String(id) in seen)
+                            continue
+                        seen[String(id)] = true
+                    }
+                    rows.push(row)
+                }
+                const next = typeof s.next_cursor === "string" ? s.next_cursor : ""
+                if (next !== "") {
+                    page(next)
+                    return
+                }
+                settled = true
+                if (h.ok)
+                    h.ok(joined())
+            },
+            error: e => {
+                settled = true
+                if (h.error)
+                    h.error(e, first ? joined() : null)
+            }
+        })
+    }
+    page("")
+    return {
+        cancel: function () {
+            if (settled)
+                return false
+            settled = true
+            return out.cancel()
+        }
+    }
 }
 
 // The same for an `app/*` method.

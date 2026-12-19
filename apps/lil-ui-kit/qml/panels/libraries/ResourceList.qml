@@ -105,6 +105,9 @@ ListView {
                                                                    && modelData.name.trim() !== "" ? modelData.name
                                                                                                    : modelData.id, 200)
         readonly property string scopeText: root.scopeWord(modelData.scope)
+        // A resource too large to list comes as a stub of its scope, kind and id (`row_cut`,
+        // ARCH-025): it says so where the others say when they were updated.
+        readonly property bool rowCut: !!modelData.row_cut
         readonly property string updatedText: Words.when(root.core, modelData.updated)
         // The row shows the day only, so nothing is cut at the panel's usual width; its name and the
         // detail have the full time.
@@ -121,7 +124,7 @@ ListView {
         border.color: Theme.focus
 
         Accessible.role: Accessible.ListItem
-        Accessible.name: nameText + ", " + scopeText + ", updated " + updatedText
+        Accessible.name: nameText + ", " + scopeText + (rowCut ? ", too large to list" : ", updated " + updatedText)
         Accessible.selected: ListView.isCurrentItem
 
         Column {
@@ -143,7 +146,7 @@ ListView {
 
             Text {
                 width: parent.width
-                text: row.scopeText + " · updated " + row.updatedDay
+                text: row.scopeText + (row.rowCut ? " · too large to list" : " · updated " + row.updatedDay)
                 textFormat: Text.PlainText
                 color: Theme.textMuted
                 font.pixelSize: Theme.fontSize - 1

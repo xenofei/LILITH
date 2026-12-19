@@ -3,7 +3,8 @@
 //!
 //! | Tool | Effect | Arguments | `structured` result |
 //! |---|---|---|---|
-//! | `collections.list` | read | `{}` | `{collections: [{id, name, kind: "search" \| "collection", builtin?: "quick", rule?, refs?: [{ref, state: "ok" \| "redirected" \| "missing" \| "trashed", to?}]}]}` |
+//! | `collections.list` | read | `{cursor?}` | `{collections: [{id, name, kind: "search" \| "collection", builtin?: "quick", rule?: {…filters, text_truncated?}, refs?: [{ref, state: "ok" \| "redirected" \| "missing" \| "trashed", to?}], refs_truncated?}], next_cursor?}` |
+//! | `collection.get` | read | `{id}` | `{collection, warnings?}`: one entry, its refs whole |
 //! | `collection.save` | write | `{id?, name?, rule? \| refs? \| add?/remove?}` | `{collection, replaced_entry_id?, warnings?}` |
 //! | `collection.delete` | destructive | `{id}` | `{entry_id}` |
 //!
@@ -18,7 +19,15 @@
 //! (`collection.delete` of it is `params.invalid`, P4b-R27). `collection.delete` is
 //! `destructive`, as `resource.delete` is: an agent's call waits for a confirmation, which lists
 //! `registry/collections.yaml` (`write`). The deleted entry goes to the trash and comes back with
-//! `trash.restore` (`tools/trash_tools.rs`).
+//! `trash.restore` (`tools/trash_tools.rs`). `collections.list` pages by offset
+//! ([`super::paging`]: a page ends before its entries' JSON passes `LIST_ROWS_BYTES`, ARCH-025;
+//! a collection holds up to [`MAX_REFS`] refs). So that no one entry breaks a page's budget, a
+//! listed collection's `refs` are its first [`ITEMS_LISTED`], with `refs_truncated: true`, and
+//! a listed saved search's `rule.text` longer than `JSON_LISTED_BYTES` (only a file edited by
+//! hand holds one) is its first bytes, stopped on a character boundary, with
+//! `rule.text_truncated: true`; an entry whose JSON still passes `ROW_LISTED_BYTES` is listed as
+//! a stub of its `id`, `name`, `kind` and `builtin` with `row_cut: true`; `collection.get {id}`
+//! gives the whole entry (ARCH-025).
 //!
 //! **A replaced list** (plan 4c, CORE-155, Appendix J): a save that sets an entry's `refs` or
 //! `rule` to another one puts the stored entry in the trash first (reason `collection.save`),
@@ -30,13 +39,15 @@
 //! replaced_entry_id?}` (`previous`: the entry before the change, `{id, name, kind, builtin?,
 //! rule? | refs?}`; absent for a new entry; `replaced_entry_id` as in the result).
 
+use lil_protocol::app::{ITEMS_LISTED, str_cut};
 use lil_protocol::codes::PARAMS_INVALID;
-use lil_protocol::{EffectClass, ErrorBody};
+use lil_protocol::{EffectClass, ErrorBody, Listed};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::asset_read_tools::rule_query;
+use super::paging::{offset_of, offset_page};
 use super::registry::{CallCtx, Registry, ToolMeta, TouchDecl, typed_tool};
 use super::workspace_tools::WORKSPACE_MODULE;
 use crate::index::CollectionFilter;
@@ -51,8 +62,17 @@ pub const MAX_REFS: usize = 10_000;
 const LIST_DESCRIPTION: &str = "List the workspace's saved searches and collections \
     (registry/collections.yaml), the quick collection first: each with its id, name and kind \
     (search or collection); a search with its rule (an assets.query filter set), a collection \
-    with its refs and each ref's state (ok, redirected with to, missing, trashed). Pass an id to \
-    assets.query as collection to list its assets.";
+    with its refs and each ref's state (ok, redirected with to, missing, trashed). A collection \
+    lists its first 100 refs, with refs_truncated when it holds more, and a rule's text over \
+    4 KiB is cut, with rule.text_truncated, and an entry still over 64 KiB of JSON is listed as \
+    its id, name (cut to 4 KiB), kind and builtin with row_cut: true: collection.get gives the \
+    whole entry. Pass an id \
+    to assets.query as collection to list its assets. A page may end before the list does \
+    (under 3 MiB): pass its next_cursor as cursor for the rest.";
+
+const GET_DESCRIPTION: &str = "Read one saved search or collection by id, whole: as \
+    collections.list gives it, with every ref and its state and the rule's whole text \
+    (collections.list cuts a collection's refs to its first 100 and a rule's text to 4 KiB).";
 
 const SAVE_DESCRIPTION: &str = "Save a saved search or a collection. Without id: a new entry, \
     with name and exactly one of rule (assets.query filters without sort, limit, cursor and \
@@ -67,7 +87,14 @@ const DELETE_DESCRIPTION: &str = "Delete a saved search or collection by id: it 
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct ListArgs {}
+struct ListArgs {
+    /// The previous page's `next_cursor`.
+    cursor: Option<String>,
+}
+
+/// What an entry too large to list keeps (`lil_protocol::RowStub`, ARCH-025); `builtin` (the
+/// quick collection's only) so the quick collection is still known as such.
+const LISTED_IDS: &[&str] = &["id", "name", "kind", "builtin"];
 
 /// An entry as `collections.list` gives it.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -79,20 +106,64 @@ struct CollectionView {
     /// `quick` for the quick collection.
     #[serde(skip_serializing_if = "Option::is_none")]
     builtin: Option<String>,
-    /// A saved search's `assets.query` filters.
+    /// A saved search's `assets.query` filters; in `collections.list`, a `text` longer than
+    /// `JSON_LISTED_BYTES` is cut, with `text_truncated: true` beside it.
     #[serde(skip_serializing_if = "Option::is_none")]
     rule: Option<Map<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     refs: Option<Vec<RefState>>,
+    /// `true` when `refs` is cut (in `collections.list` only): it then holds the first
+    /// [`ITEMS_LISTED`]; `collection.get` gives them all.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    refs_truncated: bool,
+}
+
+impl CollectionView {
+    /// The entry as `collections.list` shows it: its `refs` cut to the first [`ITEMS_LISTED`],
+    /// with `refs_truncated`, and its `rule.text` cut by [`str_cut`], with
+    /// `rule.text_truncated` (ARCH-025).
+    fn listed(mut self) -> CollectionView {
+        if let Some(refs) = self.refs.as_mut()
+            && refs.len() > ITEMS_LISTED
+        {
+            refs.truncate(ITEMS_LISTED);
+            self.refs_truncated = true;
+        }
+        if let Some(rule) = self.rule.as_mut()
+            && let Some(cut) = rule.get("text").and_then(Value::as_str).and_then(str_cut)
+        {
+            rule.insert("text".to_string(), Value::String(cut));
+            rule.insert("text_truncated".to_string(), Value::Bool(true));
+        }
+        self
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct GetArgs {
+    /// The saved search's or collection's id.
+    id: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct GetResult {
+    collection: CollectionView,
+    /// As `collections.list`'s; absent when none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 struct ListResult {
-    collections: Vec<CollectionView>,
+    collections: Vec<Listed<CollectionView>>,
     /// Why some refs are shown as `missing` (a redirects file that doesn't read); absent when
     /// none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
+    /// Pass it as `cursor` for the next page; absent on the last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -180,6 +251,7 @@ async fn view(
         builtin: c.builtin,
         rule,
         refs,
+        refs_truncated: false,
     })
 }
 
@@ -208,10 +280,12 @@ fn view_unresolved(c: Collection) -> CollectionView {
         builtin: c.builtin,
         rule,
         refs,
+        refs_truncated: false,
     }
 }
 
-async fn list(ctx: &CallCtx, _args: ListArgs) -> Result<(ListResult, String), ErrorBody> {
+async fn list(ctx: &CallCtx, args: ListArgs) -> Result<(ListResult, String), ErrorBody> {
+    let skip = offset_of(args.cursor.as_deref(), "collections.list", &ctx.trace_id)?;
     let open = ctx.workspace()?;
     let file = collections::read_collections(&open.store)
         .await
@@ -225,9 +299,11 @@ async fn list(ctx: &CallCtx, _args: ListArgs) -> Result<(ListResult, String), Er
         out.push(
             view(&resolver, c, &mut warnings)
                 .await
-                .map_err(|e| traced(ctx, e))?,
+                .map_err(|e| traced(ctx, e))?
+                .listed(),
         );
     }
+    let (out, next_cursor) = offset_page(out, skip, LISTED_IDS);
     let summary = format!(
         "{} saved search{} and collection{}",
         out.len(),
@@ -237,6 +313,32 @@ async fn list(ctx: &CallCtx, _args: ListArgs) -> Result<(ListResult, String), Er
     Ok((
         ListResult {
             collections: out,
+            warnings,
+            next_cursor,
+        },
+        summary,
+    ))
+}
+
+async fn get(ctx: &CallCtx, args: GetArgs) -> Result<(GetResult, String), ErrorBody> {
+    let open = ctx.workspace()?;
+    if !is_uuid(&args.id) {
+        return Err(traced(ctx, collections::unknown(&args.id)));
+    }
+    let c = collections::find(&open.store, &args.id)
+        .await
+        .map_err(|e| traced(ctx, e))?;
+    let resolver = Resolver::load(&open.index, &open.store)
+        .await
+        .map_err(|e| traced(ctx, e))?;
+    let mut warnings = Vec::new();
+    let collection = view(&resolver, c, &mut warnings)
+        .await
+        .map_err(|e| traced(ctx, e))?;
+    let summary = format!("{} ({})", collection.name, collection.kind);
+    Ok((
+        GetResult {
+            collection,
             warnings,
         },
         summary,
@@ -510,8 +612,8 @@ fn delete_meta() -> ToolMeta {
     }
 }
 
-/// Registers `collections.list`, `collection.save` and `collection.delete` (module
-/// `workspace`).
+/// Registers `collections.list`, `collection.get`, `collection.save` and `collection.delete`
+/// (module `workspace`).
 pub fn register_collection_tools(reg: &mut Registry) {
     reg.register(typed_tool(
         "collections.list",
@@ -519,6 +621,13 @@ pub fn register_collection_tools(reg: &mut Registry) {
         EffectClass::Read,
         WORKSPACE_MODULE,
         |ctx, args: ListArgs| Box::pin(list(ctx, args)),
+    ));
+    reg.register(typed_tool(
+        "collection.get",
+        GET_DESCRIPTION,
+        EffectClass::Read,
+        WORKSPACE_MODULE,
+        |ctx, args: GetArgs| Box::pin(get(ctx, args)),
     ));
     reg.register(typed_tool(
         "collection.save",

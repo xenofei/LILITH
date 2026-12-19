@@ -2555,6 +2555,17 @@ async fn the_tools_report_and_filter_derived_stale() {
     )
     .await;
     assert_eq!(behind["stale"], true, "{behind}");
+    // `runs_waiting` (CORE-023): none of these has a run, so the facet lists no count.
+    let page = call_ok(
+        &c,
+        "assets.query",
+        json!({"runs_waiting": false, "facets": true}),
+    )
+    .await;
+    assert_eq!(page["total"], 3, "{page}");
+    assert_eq!(page["facets"]["runs_waiting"], json!([]), "{page}");
+    let page = call_ok(&c, "assets.query", json!({"runs_waiting": true})).await;
+    assert_eq!(page["total"], 0, "{page}");
 
     let plain = call_ok(&c, "assets.query", json!({"limit": 1})).await;
     let cursor = plain["next_cursor"].as_str().expect("a cursor").to_string();
@@ -2722,7 +2733,10 @@ async fn asset_get_reports_legacy_versions_and_next_versions() {
     let ws = workspace_ref(&env.copy_fixture_workspace("get"));
     let hub = hub(&env, Arc::new(SystemProbe));
     let open = hub.open(&ws).await.unwrap();
-    let c = ctx(&open, &hub);
+    let mut c = ctx(&open, &hub);
+    // As the dispatcher resolves an omitted project: the workspace's default project, here an
+    // older workspace's `sketchbook` (CORE-182).
+    c.project = Some(lil_core::projects::default_project(&open.store).await);
 
     let lamp = call_ok(
         &c,
@@ -2752,7 +2766,7 @@ async fn asset_get_reports_legacy_versions_and_next_versions() {
     let crane = call_ok(&c, "asset.get", json!({"asset_id": "chr_paper_crane"})).await;
     assert_eq!(
         crane["project"], "sketchbook",
-        "an omitted project is sketchbook"
+        "an omitted project is the workspace's default project"
     );
     assert_eq!(crane["versions"][0]["legacy"], false, "{crane}");
     assert_eq!(
@@ -4739,6 +4753,113 @@ async fn notes_facet_counts_over_the_other_filters() {
     })
     .await;
     assert_eq!(in_review.facets.unwrap().notes, []);
+}
+
+/// CORE-023: `runs_waiting` filters on the derived count of open runs not trashed (`true`: at
+/// least one, `false`: none), by AND with the other filters, and is in the cursor's query hash
+/// only when given; `facets.runs_waiting` is `[{value: true, count}]` over every filter but its
+/// own, with no zero count listed.
+#[tokio::test] // spec: CORE-023, CORE-152
+async fn runs_waiting_filters_and_counts_as_a_facet() {
+    let fx = fx();
+    let run = |id: &str, status: &str, trashed: bool| {
+        run_json(
+            id,
+            status,
+            &[json!({"path": "a.png", "role": "candidate"})],
+            trashed,
+        )
+    };
+    // Approved with a repair run waiting: still approved (CORE-023), and waiting.
+    put_manifest(
+        &fx,
+        "p",
+        "a_repair",
+        json!({"status": "approved", "approved_version": "1.0.0",
+               "candidate_runs": [run("r1", "selected", false), run("r2", "open", false)]}),
+    );
+    put_manifest(
+        &fx,
+        "p",
+        "b_candidate",
+        json!({"status": "candidate", "candidate_runs": [run("r1", "open", false)]}),
+    );
+    put_manifest(
+        &fx,
+        "p",
+        "c_trashed_run",
+        json!({"status": "approved", "approved_version": "1.0.0",
+               "candidate_runs": [run("r1", "open", true)]}),
+    );
+    put_manifest(&fx, "p", "d_plain", json!({"status": "approved"}));
+    let index = fx.open(Arc::new(SystemProbe));
+    index.rebuild().await.unwrap();
+    let with = |runs_waiting: Option<bool>| AssetQuery {
+        runs_waiting,
+        ..query()
+    };
+    assert_eq!(
+        ids_of(&index, with(Some(true))).await,
+        ["p/a_repair", "p/b_candidate"]
+    );
+    assert_eq!(
+        ids_of(&index, with(Some(false))).await,
+        ["p/c_trashed_run", "p/d_plain"]
+    );
+    assert_eq!(ids_of(&index, with(None)).await.len(), 4);
+    let approved_waiting = AssetQuery {
+        status: Some(Choice::One("approved".into())),
+        ..with(Some(true))
+    };
+    assert_eq!(ids_of(&index, approved_waiting).await, ["p/a_repair"]);
+
+    let facets = |q: AssetQuery| {
+        let index = index.clone();
+        async move {
+            index
+                .assets(AssetQuery { facets: true, ..q })
+                .await
+                .unwrap()
+                .facets
+                .unwrap()
+        }
+    };
+    let waiting = |n: u64| {
+        vec![FacetCount {
+            value: json!(true),
+            count: n,
+        }]
+    };
+    assert_eq!(facets(query()).await.runs_waiting, waiting(2));
+    assert_eq!(
+        facets(with(Some(false))).await.runs_waiting,
+        waiting(2),
+        "the facet leaves its own filter out"
+    );
+    let approved = facets(AssetQuery {
+        status: Some(Choice::One("approved".into())),
+        ..query()
+    })
+    .await;
+    assert_eq!(approved.runs_waiting, waiting(1), "the other filters count");
+    let none = facets(AssetQuery {
+        status: Some(Choice::One("planned".into())),
+        ..query()
+    })
+    .await;
+    assert_eq!(none.runs_waiting, [], "no zero count");
+    // The other facets count with `runs_waiting`.
+    let narrowed = facets(with(Some(true))).await;
+    assert_eq!(count_of(&narrowed.status, &json!("approved")), 1);
+    assert_eq!(count_of(&narrowed.status, &json!("candidate")), 1);
+
+    let plain = query_hash(&with(None));
+    assert_ne!(query_hash(&with(Some(true))), plain);
+    assert_ne!(
+        query_hash(&with(Some(true))),
+        query_hash(&with(Some(false)))
+    );
+    assert_eq!(plain, query_hash(&query()), "absent, the hash is as before");
 }
 
 /// P4c-R34: an index.db of schema 3 or 4 is rebuilt, not migrated, and then answers `notes`:

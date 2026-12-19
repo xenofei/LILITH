@@ -8,7 +8,7 @@
 //! | `project.set_status` | write | `{project, status: "active"\|"paused"\|"archived"}` | `{project, status, stale: [ref]}` |
 //! | `project.status` | read | `{project?}` | `{project, status, assets_by_status, orphans: [path], needs_repair: [path], missing: [path], moved: [{from, to}], duplicates: [[path]]}` |
 //! | `project.context` | read | `{project?}` | `{project, settings, links, suggested_tools: [name]}` |
-//! | `projects.list` | read | `{}` | `{projects: [{project, name, status, assets}]}` (module `projects`) |
+//! | `projects.list` | read | `{cursor?}` | `{projects: [{project, name, status, assets}], next_cursor?}` (module `projects`) |
 //!
 //! - `project.create` writes `projects/<slug>/project.yaml` from the template (`status:
 //!   active`, `links: []`), then `progress.md` (the template, or the file that is there) with
@@ -27,13 +27,14 @@
 //!   is not marked again. `stale` lists the assets this call marked.
 //! - `project.status` is [`project_status`].
 //! - `project.context` gives the call's settings with their sources, the project's `links`,
-//!   and `suggested_tools`: the tools whose module is `workspace` or one of the project's
-//!   `modules` (CORE-058).
+//!   and `suggested_tools`: the tools whose module is `workspace`, `desktop`, `diagnostics`
+//!   (never filtered, [`ALWAYS_SUGGESTED`]) or one of the project's `modules` (CORE-058).
 //! - `projects.list` (the top bar's switcher, APP-006; Appendix G "Session and listing tools")
 //!   lists each `projects/<slug>/` that holds a `project.yaml`, by slug: its `name` (else the
 //!   slug), its status as `project.status` reads it (`unknown` when the file doesn't parse) and
 //!   the number of its assets in the index, once the first reconcile is done. It names no
-//!   project, so it never changes the session's active project.
+//!   project, so it never changes the session's active project. It pages by offset
+//!   ([`super::paging`]: a page ends before its rows' JSON passes `LIST_ROWS_BYTES`, ARCH-025).
 //!
 //! An omitted `project` is the call's resolved project (`CallCtx::project`). Changes are
 //! published on the topic `project:<slug>` as `{kind: "status"}` and `{kind: "progress"}`;
@@ -44,16 +45,18 @@ use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use lil_protocol::codes::{CORE_BUG, PARAMS_INVALID, PROJECT_EXISTS, STORE_IO};
-use lil_protocol::{EffectClass, ErrorBody, ToolDescriptor};
+use lil_protocol::{EffectClass, ErrorBody, Listed, ToolDescriptor};
 use lil_schema::workspace_yaml::{PROGRESS_TEMPLATE, new_project_yaml};
 use lil_schema::{SCHEME, Status, YamlEdit};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::paging::{offset_of, offset_page};
 use super::registry::{CallCtx, Registry, typed_tool};
 use super::stages::Settings;
 use super::workspace_tools::WORKSPACE_MODULE;
+use crate::desktop::DESKTOP_MODULE;
 use crate::pipeline::asset_topic;
 use crate::projects::{
     PROJECT_STATUSES, ProjectFile, ProjectStatus, add_done_entry, apply_staleness, plan_staleness,
@@ -64,21 +67,30 @@ use crate::store::{Expect, StoreError, Writer};
 /// The LILITH module of `projects.list` (Appendix G).
 pub const PROJECTS_MODULE: &str = "projects";
 
-/// I4's project types.
+/// The module of the diagnostics tools (always available). It is defined here, and
+/// `diagnostics` re-exports it, because `diagnostics` sits above `tools` (CORE-014).
+pub const DIAGNOSTICS_MODULE: &str = "diagnostics";
+
+/// The modules whose tools `project.context` always suggests, whatever the project's `modules`
+/// say (CORE-058).
+pub const ALWAYS_SUGGESTED: &[&str] = &[WORKSPACE_MODULE, DESKTOP_MODULE, DIAGNOSTICS_MODULE];
+
+/// I4's project types. `media` is withdrawn (CORE-182): a project of that type is read as a
+/// gallery project, and no new one is made.
 pub const PROJECT_TYPES: &[&str] = &[
     "game",
     "asset-pack",
     "vtuber",
     "animation",
     "audio",
-    "media",
+    "gallery",
     "custom",
 ];
 
 const CREATE_DESCRIPTION: &str = "Create a project in the workspace: projects/<project>/ with \
     project.yaml (name, type, status active, no links) and progress.md, whose Done list gets \
     the entry 'project created'. project is the slug (lowercase letters, digits and '-'); \
-    type is one of game, asset-pack, vtuber, animation, audio, media and custom (default \
+    type is one of game, asset-pack, vtuber, animation, audio, gallery and custom (default \
     custom). A slug that is taken fails with project.exists.";
 
 const SET_STATUS_DESCRIPTION: &str = "Set a project's status to active, paused or archived in \
@@ -95,8 +107,8 @@ const STATUS_DESCRIPTION: &str = "A project's status (active, paused or archived
 
 const CONTEXT_DESCRIPTION: &str = "A project's context: the settings that apply to it (each \
     value with its source: workspace, project or request), the sources it links to, and the \
-    tools suggested for it (those of the workspace module and of the project's enabled \
-    modules). project defaults to the session's active project.";
+    tools suggested for it (those of the workspace, desktop and diagnostics modules and of the \
+    project's enabled modules). project defaults to the session's active project.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -167,7 +179,10 @@ struct ContextResult {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct NoArgs {}
+struct ListArgs {
+    /// The previous page's `next_cursor`.
+    cursor: Option<String>,
+}
 
 #[derive(Debug, Serialize, JsonSchema)]
 struct ProjectEntry {
@@ -179,13 +194,21 @@ struct ProjectEntry {
     assets: u64,
 }
 
+/// What a project too large to list keeps (`lil_protocol::RowStub`, ARCH-025).
+const LISTED_IDS: &[&str] = &["project"];
+
 #[derive(Debug, Serialize, JsonSchema)]
 struct ListResult {
-    projects: Vec<ProjectEntry>,
+    projects: Vec<Listed<ProjectEntry>>,
+    /// Pass it as `cursor` for the next page; absent on the last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
 }
 
 const LIST_DESCRIPTION: &str = "The workspace's projects, by slug, with each one's name, \
-    status (active, paused or archived) and number of assets. Takes no arguments.";
+    status (active, paused or archived) and number of assets. A row over 64 KiB of JSON is \
+    listed as its slug (project) with row_cut: true. A page may end before the list does \
+    (under 3 MiB): pass its next_cursor as cursor for the rest.";
 
 fn invalid(ctx: &CallCtx, why: String) -> ErrorBody {
     ErrorBody::new(&PARAMS_INVALID, why, ctx.trace_id.clone())
@@ -425,7 +448,7 @@ async fn context(
         .map(Vec::as_slice)
         .unwrap_or_default()
         .iter()
-        .filter(|d| d.module == WORKSPACE_MODULE || modules.contains(&d.module))
+        .filter(|d| ALWAYS_SUGGESTED.contains(&d.module.as_str()) || modules.contains(&d.module))
         .map(|d| d.name.clone())
         .collect();
     let summary = format!("{project}: {} suggested tools", suggested_tools.len());
@@ -440,7 +463,8 @@ async fn context(
     ))
 }
 
-async fn list(ctx: &CallCtx) -> Result<(ListResult, String), ErrorBody> {
+async fn list(ctx: &CallCtx, args: ListArgs) -> Result<(ListResult, String), ErrorBody> {
+    let skip = offset_of(args.cursor.as_deref(), "projects.list", &ctx.trace_id)?;
     let open = ctx.workspace()?;
     let error = |e: StoreError| e.to_error(&ctx.trace_id);
     let dir = open.ws.path.join("projects");
@@ -510,8 +534,15 @@ async fn list(ctx: &CallCtx) -> Result<(ListResult, String), ErrorBody> {
             assets,
         });
     }
+    let (projects, next_cursor) = offset_page(projects, skip, LISTED_IDS);
     let summary = format!("{} project(s)", projects.len());
-    Ok((ListResult { projects }, summary))
+    Ok((
+        ListResult {
+            projects,
+            next_cursor,
+        },
+        summary,
+    ))
 }
 
 /// Registers the project tools (module `workspace`; `projects.list` in `projects`).
@@ -537,7 +568,7 @@ pub fn register_project_tools(reg: &mut Registry, tools: Arc<OnceLock<Vec<ToolDe
         LIST_DESCRIPTION,
         EffectClass::Read,
         PROJECTS_MODULE,
-        |ctx, _args: NoArgs| Box::pin(list(ctx)),
+        |ctx, args: ListArgs| Box::pin(list(ctx, args)),
     ));
     reg.register(typed_tool(
         "project.status",

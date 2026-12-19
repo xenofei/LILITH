@@ -898,39 +898,66 @@ async fn deny_and_expiry_return_their_codes_and_release_the_key() {
     assert_eq!(fx.destructive_runs().await, 0, "nothing ran");
 }
 
-/// I1: an approval holds for the lifetime from its answer; a retry after that needs a fresh
-/// confirmation.
+/// An approval holds until the confirmation's original `expires_at`, not for a lifetime from
+/// its answer: a call not retried by then gets `confirm.expired`, and the confirmation becomes
+/// `expired`, marked by the retry or by a list of the history, whichever comes first. An
+/// approval whose call ran stays `approved`.
 #[tokio::test] // spec: CORE-115, CORE-091
-async fn an_approval_expires_unused() {
+async fn an_approval_expires_at_its_original_expires_at() {
     let fx = fixture(McpConfirmation::Core);
     fx.confirm.presence().opened();
+    let state_of = |history: &[lil_core::confirm::ConfirmationRow], id: &str| -> String {
+        history
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.state.wire().to_string())
+            .unwrap_or_else(|| panic!("no {id} in the history"))
+    };
+    // Retried before its expires_at: the call runs.
     let k = next_key();
     let p = pending(&fx.call(&cli(), "test.destructive", json!({}), &k).await);
-    fx.clock.advance(LIFETIME - Duration::from_secs(1));
+    fx.clock.advance(LIFETIME - Duration::from_secs(2));
     fx.answer(&p.confirmation_id, Answer::Approve).await;
-    // Still within the lifetime from the answer (though past the prompt's own).
-    fx.clock.advance(LIFETIME - Duration::from_secs(1));
+    fx.clock.advance(Duration::from_secs(1));
+    let ran = fx.call(&cli(), "test.destructive", json!({}), &k).await;
+    assert_eq!(ok(&ran)["count"], 1, "{ran:?}");
+
+    // Approved a second before its expires_at, retried at it: expired, though only just
+    // answered.
     let k2 = next_key();
     let q = pending(&fx.call(&cli(), "test.destructive", json!({}), &k2).await);
+    fx.clock.advance(LIFETIME - Duration::from_secs(1));
     fx.answer(&q.confirmation_id, Answer::Approve).await;
-    fx.clock.advance(LIFETIME);
+    fx.clock.advance(Duration::from_secs(1));
     let expired = fx.call(&cli(), "test.destructive", json!({}), &k2).await;
     assert_eq!(code(&expired), "confirm.expired");
+    assert_eq!(state_of(&fx.history().await, &q.confirmation_id), "expired");
     let fresh = pending(&fx.call(&cli(), "test.destructive", json!({}), &k2).await);
     assert_ne!(
         fresh.confirmation_id, q.confirmation_id,
         "a fresh confirmation"
     );
+
+    // Approved and never retried: the history shows it expired once its time has passed.
+    let k3 = next_key();
+    let r = pending(&fx.call(&cli(), "test.destructive", json!({}), &k3).await);
+    fx.answer(&r.confirmation_id, Answer::Approve).await;
+    assert_eq!(
+        state_of(&fx.history().await, &r.confirmation_id),
+        "approved"
+    );
+    fx.clock.advance(LIFETIME);
+    let history = fx.history().await;
+    assert_eq!(state_of(&history, &r.confirmation_id), "expired");
+    // The one whose call ran stays approved.
+    assert_eq!(state_of(&history, &p.confirmation_id), "approved");
+    let late = fx.call(&cli(), "test.destructive", json!({}), &k3).await;
+    assert_eq!(code(&late), "confirm.expired");
     assert_eq!(
         fx.destructive_runs().await,
-        0,
-        "the stale approval ran nothing"
+        1,
+        "only the call retried in time ran"
     );
-    // 29 days later (the reviewer's probe): still expired, never run.
-    fx.clock.advance(Duration::from_secs(29 * 24 * 3600));
-    let stale = fx.call(&cli(), "test.destructive", json!({}), &k).await;
-    assert_eq!(code(&stale), "confirm.expired");
-    assert_eq!(fx.destructive_runs().await, 1, "only the probe ran");
 }
 
 /// N1: moving the wall clock back never stretches an approval: an answer dated after now
@@ -993,7 +1020,8 @@ async fn workspace_confirmations_live_there_and_bind_the_project() {
     let listed = fx.pending().await;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].scope, format!("cli|{}", ws.id));
-    assert_eq!(listed[0].project.as_deref(), Some("sketchbook"));
+    // A workspace without projects: its default project (CORE-182).
+    assert_eq!(listed[0].project.as_deref(), Some("gallery"));
     assert!(fx.confirm.busy());
     let suite_rows: i64 = rusqlite::Connection::open_with_flags(
         fx.env.env.suite_state_db(),
@@ -1427,6 +1455,7 @@ fn app_methods_need_the_capability() {
     assert_eq!(old.hello()["caller_kind"], "ui:test");
     for (method, params) in [
         ("app/confirmations.list", json!({"state": "pending"})),
+        ("app/confirmation.get", json!({"confirmation_id": "cf_1"})),
         (
             "app/confirmation.answer",
             json!({"confirmation_id": "cf_1", "answer": "approve"}),
@@ -1455,6 +1484,71 @@ fn app_methods_need_the_capability() {
     assert_eq!(bad["error"]["code"], -32602, "{bad}");
     let out = agent.tool("test.destructive", json!({}), Some(&next_key()));
     pending_id(&out);
+}
+
+/// ARCH-025 ("bounded in bytes"; Appendix H `app/confirmations.list`): the list pages with
+/// `next_cursor`, and `app/confirmation.get` reads one confirmation with its whole arguments,
+/// for the app and `cli` alike. (The cuts by bytes are `rpc`'s unit test.)
+#[test] // spec: ARCH-025, APP-043
+fn the_list_pages_and_get_reads_one_whole() {
+    let env = TestEnv::new();
+    let _core = core(&env);
+    let mut app = TestApp::start(&env, None, &[]);
+    let mut agent = connect(&env, json!({}));
+    let older = pending_id(&agent.tool("test.destructive", json!({}), Some(&next_key())));
+    let newer =
+        pending_id(&agent.tool("test.destructive", json!({"cost": "0"}), Some(&next_key())));
+
+    let first = app.call(
+        "app/confirmations.list",
+        json!({"state": "pending", "limit": 1}),
+    );
+    assert_eq!(first["result"]["status"], "ok", "{first}");
+    let listed = first["result"]["confirmations"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{first}");
+    let cursor = first["result"]["next_cursor"].as_str().expect("a cursor");
+    let second = app.call(
+        "app/confirmations.list",
+        json!({"state": "pending", "limit": 1, "cursor": cursor}),
+    );
+    assert_eq!(second["result"]["status"], "ok", "{second}");
+    assert!(second["result"].get("next_cursor").is_none(), "{second}");
+    let mut ids = vec![
+        listed[0]["id"].as_str().unwrap().to_string(),
+        second["result"]["confirmations"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    ];
+    ids.sort();
+    let mut want = vec![older, newer.clone()];
+    want.sort();
+    assert_eq!(ids, want);
+    let bad = app.call(
+        "app/confirmations.list",
+        json!({"state": "pending", "cursor": "nope"}),
+    );
+    assert_eq!(bad["error"]["code"], -32602, "{bad}");
+
+    let params = json!({"confirmation_id": newer});
+    for got in [
+        app.call("app/confirmation.get", params.clone()),
+        agent.call("app/confirmation.get", params),
+    ] {
+        assert_eq!(got["result"]["status"], "ok", "{got}");
+        let confirmation = &got["result"]["confirmation"];
+        assert_eq!(confirmation["id"], newer.as_str());
+        assert_eq!(confirmation["arguments"], json!({"cost": "0"}));
+        assert!(confirmation.get("arguments_truncated").is_none(), "{got}");
+    }
+    let unknown = app.call(
+        "app/confirmation.get",
+        json!({"confirmation_id": "cf_0000000000000000"}),
+    );
+    assert_eq!(
+        unknown["result"]["error"]["code"], "confirm.unknown",
+        "{unknown}"
+    );
 }
 
 #[test] // spec: CORE-091, CORE-115, QA-007

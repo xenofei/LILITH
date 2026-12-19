@@ -7,7 +7,7 @@
 //! |---|---|---|---|
 //! | `workspace.create` | write | `{path, name?, default?}` | `{id, path, created, default, warnings}` |
 //! | `workspace.set_default` | write | `{path}` | `{id, path, warnings}` |
-//! | `workspaces.list` | read | `{}` | `{workspaces: [{id, path, name?, default, served, missing}]}` |
+//! | `workspaces.list` | read | `{cursor?}` | `{workspaces: [{id, path, name?, default, served, missing}], next_cursor?}` |
 //!
 //! **`workspaces.list`** (the top bar's switcher, APP-006; Appendix G "Session and listing
 //! tools") reads `suite.toml` and writes nothing: `default_workspace` first, then each
@@ -16,7 +16,8 @@
 //! workspace file when the file has one; a folder that is gone is `missing`, with the path as
 //! registered and the id recorded in its entry, else the hash of that path made absolute
 //! ([`registered_id`]). `served` marks the workspace this core serves, the default
-//! (owner decision 2), when its folder exists.
+//! (owner decision 2), when its folder exists. It pages by offset ([`super::paging`]: a page
+//! ends before its rows' JSON passes `LIST_ROWS_BYTES`, ARCH-025).
 //!
 //! **From an agent** (a caller that isn't `ui:*` or `cli`), both tools first judge the path on
 //! its text, before anything looks it up (`lil_platform::paths::may_hand_on`, no folder given):
@@ -42,8 +43,9 @@
 //!    edit, and a copy of a registered workspace (ruling R5: its id is that of a registered
 //!    folder that still exists elsewhere and still carries it) gets its own id, the hash of its
 //!    path, with a warning. A legacy workspace file is never written.
-//! 4. Otherwise the hub opens it and its store writes `projects/sketchbook/project.yaml`,
-//!    `projects/sketchbook/progress.md` (ARCH-098), the five `.gitignore` entries and the
+//! 4. Otherwise the hub opens it and its store writes `projects/gallery/project.yaml` (the
+//!    default project, a gallery project named "Gallery"), `projects/gallery/progress.md`
+//!    (ARCH-098, CORE-182), the five `.gitignore` entries and the
 //!    `.gitattributes` entry `projects/** -text` (CORE-040), each appended to a file that
 //!    exists, then the LFS baseline block ([`LFS_BASELINE_V1`], ARCH-086), appended as the
 //!    caller's write when `.gitattributes` has neither of its marker lines (with only one, or
@@ -93,7 +95,7 @@ use lil_platform::fs::Probe;
 use lil_platform::names::{WORKSPACE_FILE, workspace_file_in};
 use lil_platform::paths::{folder_key, strip_verbatim};
 use lil_platform::{Env, check_workspace};
-use lil_protocol::{CallerKind, EffectClass, ErrorBody, codes};
+use lil_protocol::{CallerKind, EffectClass, ErrorBody, Listed, codes};
 use lil_schema::SuiteToml;
 use lil_schema::workspace_yaml::{
     PROGRESS_TEMPLATE, new_project_yaml, new_workspace_yaml, read_workspace_yaml,
@@ -102,6 +104,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::paging::{offset_of, offset_page};
 use super::registry::{CallCtx, Registry, typed_tool};
 use crate::store::{
     Store, StoreError, Writer, WsPath, fsops, instruction_component, register_workspace_moving,
@@ -364,8 +367,8 @@ exit 0
 /// Line 2 of [`PRE_COMMIT_V1`], by which `lil doctor` recognises the suite's hook (PF-31).
 pub const PRE_COMMIT_MARKER: &str = "# lilith-pre-commit v1";
 
-/// The first project of every workspace (ARCH-098).
-const SKETCHBOOK: &str = "sketchbook";
+/// The first project of every new workspace, its default project (ARCH-098, CORE-182).
+const GALLERY: &str = crate::projects::DEFAULT_PROJECT;
 
 // The volume check's warnings live with the check, in the workspace module, which every open
 // runs; the tools name them from there.
@@ -415,7 +418,10 @@ pub struct SetDefaultResult {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ListArgs {}
+pub struct ListArgs {
+    /// The previous page's `next_cursor`.
+    pub cursor: Option<String>,
+}
 
 /// One workspace of `workspaces.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -445,15 +451,24 @@ pub enum WorkspaceProblem {
     Unreadable,
 }
 
+/// What a workspace too large to list keeps (`lil_protocol::RowStub`, ARCH-025): its id, and
+/// whether it is the default, so the default is still known.
+const LISTED_IDS: &[&str] = &["id", "default"];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ListResult {
-    pub workspaces: Vec<WorkspaceListed>,
+    pub workspaces: Vec<Listed<WorkspaceListed>>,
+    /// Pass it as `cursor` for the next page; absent on the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 const LIST_DESCRIPTION: &str = "The registered workspaces: the default first, each with its \
     id, folder, name, whether it is the default, whether this core serves it (only the default \
-    is served) and whether its folder is missing. Takes no arguments; workspace.set_default \
-    changes the default.";
+    is served) and whether its folder is missing. workspace.set_default changes the default. \
+    A row over 64 KiB of JSON is listed as its id and default with row_cut: true. A page may \
+    end before the \
+    list does (under 3 MiB): pass its next_cursor as cursor for the rest.";
 
 /// What the workspace tools share.
 struct Tools {
@@ -466,7 +481,7 @@ struct Tools {
 
 const CREATE_DESCRIPTION: &str = "Create a LILITH workspace in a folder, or register a \
     folder that already is one, in suite.toml. A new workspace gets lilith.yaml, the \
-    sketchbook project, .gitignore and .gitattributes entries. It becomes the default \
+    Gallery project (its default project), .gitignore and .gitattributes entries. It becomes the default \
     workspace when `default` is true, or when no default is set; the core serves only the \
     default workspace. Warnings name volumes where files can't be tracked by ID.";
 
@@ -517,10 +532,11 @@ pub fn register_workspace_tools(
         LIST_DESCRIPTION,
         EffectClass::Read,
         WORKSPACE_MODULE,
-        move |ctx, _args: ListArgs| {
+        move |ctx, args: ListArgs| {
             let t = t.clone();
             let ctx_trace = ctx.trace_id.clone();
             Box::pin(async move {
+                let skip = offset_of(args.cursor.as_deref(), "workspaces.list", &ctx_trace)?;
                 t.hub.refresh_default();
                 let served = t.hub.default_id();
                 let env = t.env.clone();
@@ -537,8 +553,15 @@ pub fn register_workspace_tools(
                             )
                         })?
                         .map_err(|why| ErrorBody::new(&codes::STORE_IO, why, &ctx_trace))?;
+                let (workspaces, next_cursor) = offset_page(workspaces, skip, LISTED_IDS);
                 let summary = format!("{} workspace(s)", workspaces.len());
-                Ok((ListResult { workspaces }, summary))
+                Ok((
+                    ListResult {
+                        workspaces,
+                        next_cursor,
+                    },
+                    summary,
+                ))
             })
         },
     ));
@@ -1042,19 +1065,19 @@ async fn write_layout(
             })
         }
     };
-    let project = new_project_yaml(SKETCHBOOK, "Sketchbook", "media", &today);
+    let project = new_project_yaml(GALLERY, "Gallery", "gallery", &today);
     store
         .edit_text(
-            &rel("projects/sketchbook/project.yaml"),
+            &rel("projects/gallery/project.yaml"),
             &keep_or(project),
             Writer::Other,
         )
         .await
         .map_err(error)?;
-    let progress = PROGRESS_TEMPLATE.replace("<name>", "Sketchbook");
+    let progress = PROGRESS_TEMPLATE.replace("<name>", "Gallery");
     store
         .edit_text(
-            &rel("projects/sketchbook/progress.md"),
+            &rel("projects/gallery/progress.md"),
             &keep_or(progress),
             Writer::Other,
         )

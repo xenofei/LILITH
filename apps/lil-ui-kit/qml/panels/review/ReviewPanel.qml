@@ -191,7 +191,8 @@ ScopeKeys {
 
     required property var core
     required property string title
-    // The app's state folder (Panels.js wantsStateDir): the Loupe's setting is read there.
+    // The shared panels' state folder (Panels.js wantsStateDir, sharedState): the Loupe's setting
+    // is read there.
     property string stateDir
     // True from the first time the panel is on the screen, then for good (P4c-R18).
     property bool shown
@@ -596,38 +597,62 @@ ScopeKeys {
             root._say("The quick collection wasn't changed: "
                       + Core.shownText(String(e && e.message ? e.message : "the core didn't answer."), 200))
         }
+        // Adds the asset to the whole quick collection `quick`, or takes out every stored name that
+        // leads to it now (a `redirected` entry by its `to`).
+        const save = quick => {
+            const stored = []
+            for (const e of Array.isArray(quick.refs) ? quick.refs : []) {
+                if (!e || typeof e.ref !== "string")
+                    continue
+                const live = e.state === "redirected" && typeof e.to === "string" ? e.to : e.ref
+                if (live === name)
+                    stored.push(e.ref)
+            }
+            const change = stored.length > 0 ? {remove: stored} : {add: [name]}
+            CoreCall.call(root.core, "collection.save", Object.assign({id: quick.id}, change), {
+                owner: root,
+                error: failed,
+                ok: () => {
+                    root._quickOut = false
+                    root._say(change.add ? "Added to the quick collection." : "Removed from the quick collection.")
+                }
+            })
+        }
+        // B decides on the whole quick collection: listed with more than 100 refs it comes cut
+        // (`refs_truncated`, ARCH-025), or as a stub when too large to list (`row_cut`), and is
+        // then read whole with `collection.get`.
+        const decide = quick => {
+            if (root._workspaceId() !== asked) {
+                failed({message: "the workspace changed."})
+                return
+            }
+            if (!quick.refs_truncated && !quick.row_cut) {
+                save(quick)
+                return
+            }
+            CoreCall.call(root.core, "collection.get", {id: quick.id}, {
+                owner: root,
+                error: failed,
+                ok: r => {
+                    const whole = r && r.structured ? r.structured.collection : null
+                    if (!whole || whole.id !== quick.id || whole.refs_truncated || whole.row_cut)
+                        failed({message: "the core's answer held no whole collection."})
+                    else
+                        decide(whole)
+                }
+            })
+        }
+        // Only the first page (ARCH-025): the core lists the quick collection first, so it is there.
         CoreCall.call(core, "collections.list", {}, {
             owner: root,
             error: failed,
             ok: r => {
-                if (root._workspaceId() !== asked) {
-                    failed({message: "the workspace changed."})
-                    return
-                }
                 const list = r && r.structured && Array.isArray(r.structured.collections) ? r.structured.collections : []
                 const quick = list.find(c => !!c && c.builtin === "quick")
-                if (!quick || typeof quick.id !== "string") {
+                if (root._workspaceId() === asked && (!quick || typeof quick.id !== "string"))
                     failed({message: "the core listed no quick collection."})
-                    return
-                }
-                // Every stored name that leads to the asset now: a `redirected` entry by its `to`.
-                const stored = []
-                for (const e of Array.isArray(quick.refs) ? quick.refs : []) {
-                    if (!e || typeof e.ref !== "string")
-                        continue
-                    const live = e.state === "redirected" && typeof e.to === "string" ? e.to : e.ref
-                    if (live === name)
-                        stored.push(e.ref)
-                }
-                const change = stored.length > 0 ? {remove: stored} : {add: [name]}
-                CoreCall.call(root.core, "collection.save", Object.assign({id: quick.id}, change), {
-                    owner: root,
-                    error: failed,
-                    ok: () => {
-                        root._quickOut = false
-                        root._say(change.add ? "Added to the quick collection." : "Removed from the quick collection.")
-                    }
-                })
+                else
+                    decide(quick)
             }
         })
     }

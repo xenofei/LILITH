@@ -262,7 +262,7 @@ fn runtime() -> tokio::runtime::Runtime {
 // workspace.create
 // ---------------------------------------------------------------------------------------------
 
-#[test] // spec: CORE-007, ARCH-098, ARCH-075
+#[test] // spec: CORE-007, ARCH-098, ARCH-075, CORE-182
 fn create_writes_layout_and_registers_last() {
     let env = TestEnv::with_label("Ünïcödé space");
     // `store.suite_toml=io`, once: the next attempt goes through.
@@ -289,8 +289,8 @@ fn create_writes_layout_and_registers_last() {
     assert!(failed.load(Ordering::SeqCst));
     // The folder has its files, lilith.yaml included, and isn't registered.
     for rel in [
-        r"projects\sketchbook\project.yaml",
-        r"projects\sketchbook\progress.md",
+        r"projects\gallery\project.yaml",
+        r"projects\gallery\progress.md",
         ".gitignore",
         ".gitattributes",
         "lilith.yaml",
@@ -302,13 +302,14 @@ fn create_writes_layout_and_registers_last() {
         lock_is_free(&ws),
         "the failed create still holds the workspace's core.lock"
     );
-    let progress = std::fs::read_to_string(ws.join(r"projects\sketchbook\progress.md")).unwrap();
+    let progress = std::fs::read_to_string(ws.join(r"projects\gallery\progress.md")).unwrap();
+    assert!(progress.starts_with("# Gallery"), "{progress}");
     assert!(progress.contains("## Done"), "{progress}");
-    let project = lines(&ws.join(r"projects\sketchbook\project.yaml"));
-    assert!(
-        project.iter().any(|l| l == "slug: sketchbook"),
-        "{project:?}"
-    );
+    // The default project is a gallery project named "Gallery" (CORE-182).
+    let project = lines(&ws.join(r"projects\gallery\project.yaml"));
+    for line in ["name: Gallery", "slug: gallery", "type: gallery"] {
+        assert!(project.iter().any(|l| l == line), "{line}: {project:?}");
+    }
     assert!(project.iter().any(|l| l == "status: active"), "{project:?}");
     let yaml = lines(&ws.join("lilith.yaml"));
     assert!(

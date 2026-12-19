@@ -1105,3 +1105,138 @@ async fn a_restore_record_naming_the_trash_by_its_short_name_is_refused() {
 fn write_outside_overwrite(path: &Path, bytes: &[u8]) {
     std::fs::write(path, bytes).unwrap();
 }
+
+/// Writes a trash entry's `restore.json` by hand under `<ws>/.trash/2026-01-01/<id>/`, never
+/// purged (its `purge_after` is in 2999).
+fn hand_trash_entry(ws: &Path, id: &str, n: usize, reason: &str) {
+    let dir = ws.join(".trash").join("2026-01-01").join(id);
+    let record = json!({
+        "entry_id": id,
+        "original_path": format!("notes/{n}.txt"),
+        "moved_utc": format!("2026-01-01T00:{:02}:{:02}Z", n / 60, n % 60),
+        "purge_after": "2999-01-01T00:00:00Z",
+        "reason": reason,
+    });
+    lil_testkit::files::write_file(&dir.join("restore.json"), record.to_string().as_bytes());
+}
+
+/// ARCH-025 ("bounded in bytes"): `trash.list` pages its entries by bytes. 800 entries whose
+/// `reason`s are 8 KiB each (written in restore.json by hand) list each cut to 4 KiB, more than
+/// 3 MiB in all: they take two pages, each under the line cap, and the cursors reach every entry
+/// once, in order; a cursor no page gave is `params.invalid`.
+#[tokio::test] // spec: ARCH-025
+async fn trash_list_pages_large_entries_by_bytes() {
+    let fx = Fx::new();
+    let ids: Vec<String> = (0..800).map(|n| format!("te_{n:016x}")).collect();
+    for (n, id) in ids.iter().enumerate() {
+        hand_trash_entry(&fx.ws, id, n, &"r".repeat(8 * 1024));
+    }
+    let mut seen = Vec::new();
+    let mut sizes = Vec::new();
+    let mut args = json!({"scope": "workspace"});
+    loop {
+        let page = fx.ok("trash.list", args.clone()).await;
+        let bytes = page.to_string().len();
+        assert!(bytes < lil_protocol::MAX_LINE_BYTES, "{bytes}");
+        let entries = page["entries"].as_array().unwrap();
+        sizes.push(entries.len());
+        seen.extend(
+            entries
+                .iter()
+                .map(|e| e["entry_id"].as_str().unwrap().to_string()),
+        );
+        match page.get("next_cursor") {
+            Some(cursor) => args["cursor"] = cursor.clone(),
+            None => break,
+        }
+    }
+    assert_eq!(
+        sizes.len(),
+        2,
+        "800 rows of over 4 KiB pass 3 MiB once: {sizes:?}"
+    );
+    assert_eq!(seen, ids);
+
+    let e = fx
+        .err(
+            "trash.list",
+            json!({"scope": "workspace", "cursor": "later"}),
+        )
+        .await;
+    assert_eq!(e.code, "params.invalid", "{e:?}");
+    fx.shutdown().await;
+}
+
+/// ARCH-025's backstop: a trash entry whose JSON still passes `ROW_LISTED_BYTES` after the
+/// `reason` cut (a 1 MiB `original_path`, written in restore.json by hand) is listed as a stub of
+/// its `entry_id`, `original_path` (cut to 4 KiB) and `scope`, with `row_cut: true`; the entries
+/// around it list whole. There is no read-one tool for the trash: the stub names the entry.
+#[tokio::test] // spec: ARCH-025
+async fn trash_list_stubs_a_huge_entry() {
+    let fx = Fx::new();
+    hand_trash_entry(&fx.ws, "te_0000000000000001", 1, "asset.trash");
+    let dir = fx
+        .ws
+        .join(".trash")
+        .join("2026-01-01")
+        .join("te_0000000000000002");
+    let path = format!("notes/{}.txt", "p".repeat(1024 * 1024));
+    let record = json!({
+        "entry_id": "te_0000000000000002",
+        "original_path": path,
+        "moved_utc": "2026-01-01T00:00:02Z",
+        "purge_after": "2999-01-01T00:00:00Z",
+        "reason": "asset.trash",
+    });
+    lil_testkit::files::write_file(&dir.join("restore.json"), record.to_string().as_bytes());
+    hand_trash_entry(&fx.ws, "te_0000000000000003", 3, "asset.trash");
+    let page = fx.ok("trash.list", json!({"scope": "workspace"})).await;
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3, "{page:.300}");
+    assert_eq!(entries[0]["original_path"], "notes/1.txt");
+    assert_eq!(
+        entries[1],
+        json!({
+            "entry_id": "te_0000000000000002",
+            "original_path": &path[..4096],
+            "scope": "workspace",
+            "row_cut": true,
+        })
+    );
+    assert_eq!(entries[2]["original_path"], "notes/3.txt");
+    assert!(entries[2].get("row_cut").is_none());
+    fx.shutdown().await;
+}
+
+/// ARCH-025 ("no one row breaks the budget"): a trash entry's `reason` (any length in a
+/// restore.json edited by hand) is listed in `trash.list` as its first 4 KiB, stopped on a
+/// character boundary, with `reason_truncated`; a reason of exactly 4 KiB lists whole, with no
+/// flag.
+#[tokio::test] // spec: ARCH-025
+async fn trash_list_cuts_a_long_reason() {
+    let fx = Fx::new();
+    // 3-byte characters: byte 4096 falls inside the 1366th.
+    hand_trash_entry(
+        &fx.ws,
+        "te_0000000000000001",
+        1,
+        &"\u{2603}".repeat(1_000_000),
+    );
+    hand_trash_entry(&fx.ws, "te_0000000000000002", 2, &"r".repeat(4096));
+    let page = fx.ok("trash.list", json!({"scope": "workspace"})).await;
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{page}");
+    assert_eq!(entries[0]["reason_truncated"], true);
+    assert_eq!(entries[0]["reason"], "\u{2603}".repeat(1365));
+    assert_eq!(
+        entries[0]["original_path"], "notes/1.txt",
+        "the rest of the row stays"
+    );
+    assert!(
+        entries[1].get("reason_truncated").is_none(),
+        "{}",
+        entries[1]
+    );
+    assert_eq!(entries[1]["reason"], "r".repeat(4096));
+    fx.shutdown().await;
+}

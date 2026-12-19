@@ -21,3 +21,6 @@ TETHER and MAGI Core default to Engine A; a new ORACLE chat starts on the local 
 - The suite depends on Claude Code's headless interface: it accepts a tested version range only, and the M0 spike pins the flags (§4.8).
 - Plan limits are Claude Code's; when one is reached, you choose to wait for the reset, switch to Engine B or use a local model (AI-104).
 - Engines B and C share one turn loop in the core (AI-199), so a change of engine keeps the tools, confirmations and conversation store.
+
+## Addition (2026-12-18)
+Since 2026-10-23, TETHER and MAGI Core have no default engine until the Engine A plan ships: until then you pick a route for each, and any route that passes the suite's tool test may run them, Claude Code, the Anthropic API or an `openai_chat` route (AI-046, AI-152). Engine A becomes their default when that plan ships, as the Decision above says. The spike that pins Claude Code's headless flags (§4.8) is now an M1b spike, run before the Engine A plan; it gates only that plan.

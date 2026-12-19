@@ -983,6 +983,76 @@ TestCase {
     }
 
     // M-3: a list whose read failed can be read again from its message.
+    // ARCH-025: a list tool's page ends by bytes too. The projects and the collections are read to
+    // their last page, each row once, before the list counts as read; a later page that fails keeps
+    // the rows read so far, with the line that says which list failed.
+    function test_the_lists_are_read_to_their_last_page() { // spec: ARCH-025, APP-157
+        const core = makeCore()
+        const panel = makePanel(core)
+        const sources = panel.sources
+        const paged = (rows, key, cursor) => {
+            const out = Shapes.tool({[key]: rows})
+            out.structured.next_cursor = cursor
+            return out
+        }
+        tryVerify(() => open(core, "projects.list").length === 1 && open(core, "collections.list").length === 1, 2000)
+        const rows = projectRows(), cols = collectionRows()
+        answer(core, open(core, "projects.list")[0], paged([rows[0]], "projects", "1"))
+        answer(core, open(core, "collections.list")[0], paged(cols.slice(0, 2), "collections", "2"))
+        verify(!sources.projectsRead && !sources.collectionsRead, "not before the last page")
+        tryVerify(() => open(core, "projects.list").length === 1, 2000, "the next page")
+        compare(open(core, "projects.list")[0].args, {cursor: "1"})
+        compare(open(core, "collections.list")[0].args, {cursor: "2"})
+        answer(core, open(core, "projects.list")[0], Shapes.projectsList(rows))
+        answer(core, open(core, "collections.list")[0], Shapes.collectionsList(cols.slice(1)))
+        answerLists(core)
+        tryVerify(() => sources.projectsRead && sources.collectionsRead, 2000)
+        compare(sources.projects.map(p => p.project), ["p", "q"], "each once")
+        compare(sources.collections.map(c => c.id), cols.map(c => c.id))
+
+        // Read again, and the next page fails: the rows read stay, with the words.
+        sources.reread("projects")
+        tryVerify(() => open(core, "projects.list").length === 1, 2000)
+        answer(core, open(core, "projects.list")[0], paged([rows[1]], "projects", "1"))
+        tryVerify(() => open(core, "projects.list").length === 1, 2000)
+        answer(core, open(core, "projects.list")[0], Shapes.refusal("store.io", "The disk is busy."))
+        const readLine = find(sources, "sourceReadMessage")
+        tryVerify(() => readLine.visible, 2000)
+        compare(readLine.text, "The projects couldn't be read: The disk is busy.")
+        compare(sources.projects.map(p => p.project), ["q"], "the rows read so far")
+        verify(sources.tryAgainButton.visible)
+    }
+
+    // ARCH-025's backstop: rows too large to list come as stubs of their ids. A project or a
+    // collection is listed by its name (a project's slug) with "(too large to list)", the quick
+    // collection still as the quick one; an asset's tile says "too large to list" in place of a
+    // status it doesn't have, and `asset.get` reads it whole, which then replaces it.
+    function test_stub_rows_are_named_and_an_asset_is_read_whole() { // spec: ARCH-025, APP-157
+        const core = makeCore()
+        const panel = makePanel(core)
+        const quick = Shapes.quickCollection()
+        const lists = {projects: [{project: "p", row_cut: true}, projectRows()[1]],
+                       collections: [{id: quick.id, name: quick.name, kind: "collection", builtin: "quick", row_cut: true},
+                                     {id: c1, name: "Moodboard", kind: "collection", row_cut: true}]}
+        const big = {ref: ws + "p/big", project: "p", asset_id: "big", row_cut: true}
+        ready(core, panel, [Shapes.assetSummary("p", "a1"), big], null, lists)
+        const rows = panel.sources.rows
+        compare(rows.find(r => r.key === "project:p").name, "p (too large to list)")
+        compare(rows.find(r => r.key === "project:q").name, "Quay")
+        const q = rows.find(r => r.key === "collection:" + quick.id)
+        compare(q.kind, "quick")
+        compare(q.name, "Quick collection (too large to list)")
+        compare(rows.find(r => r.key === "collection:" + c1).name, "Moodboard (too large to list)")
+
+        tryVerify(() => find(panel, "rowCutBadge") !== null, 2000, "the stub's tile")
+        compare(find(panel, "rowCutBadge").text, "too large to list")
+        const gets = () => open(core, "asset.get").filter(c => c.args.asset_id === "big")
+        tryVerify(() => gets().length === 1, 2000, "the stub is read whole")
+        compare(gets()[0].args, {project: "p", asset_id: "big"})
+        answer(core, gets()[0], Shapes.tool(Shapes.assetSummary("p", "big")))
+        tryVerify(() => find(panel, "rowCutBadge") === null, 2000, "the whole row replaces it")
+    }
+
     function test_a_failed_list_can_be_tried_again() { // spec: APP-157, P4c-R15
         const core = makeCore()
         const panel = makePanel(core)

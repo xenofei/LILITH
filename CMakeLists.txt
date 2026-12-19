@@ -1,6 +1,6 @@
 # LILITH's CMake build (ARCH-114): Corrosion and cxx-qt build the Rust crates, KDDockWidgets
 # comes from source, and the C++ shim, the QML modules and lil-image.exe are built against the
-# Qt pair (Qt 6.12.0 with Qt WebEngine 6.140.0, QA-077). Every exe and DLL lands in one bin/
+# Qt pair (Qt 6.12.1 with Qt WebEngine 6.140.1, QA-077). Every exe and DLL lands in one bin/
 # folder; `cmake --build --preset dev --target deploy` makes build/dev/deploy.
 #
 #   pwsh -NoProfile -File tools/dev-shell.ps1 cmake --preset dev
@@ -30,7 +30,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(QT_QML_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 # WebEngineQuick is found only in apps/lil-web/ (APP-137).
-find_package(Qt6 6.12.0 EXACT REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 QuickTest)
+find_package(Qt6 6.12.1 EXACT REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 QuickTest)
 message(STATUS "Qt ${Qt6_VERSION} at ${Qt6_DIR}")
 qt_standard_project_setup(REQUIRES 6.12)
 

@@ -312,4 +312,63 @@ TestCase {
         compare(failedSpy.signalArguments[0][0], after)
         compare(JSON.parse(failedSpy.signalArguments[0][1]).code, "core.unreachable")
     }
+
+    // ARCH-025: a list tool's page ends by bytes too, with a `next_cursor` for the rest. callPages
+    // reads every page, each row once (a cursor is an offset, so a row can come twice), and hands on
+    // one answer with no cursor; a later page that fails hands on the rows read so far with the error.
+    function test_call_pages_reads_every_page_once_and_keeps_what_came_before_a_failure() { // spec: ARCH-025
+        const core = fake()
+        const got = {ok: [], error: []}
+        const handle = CoreCall.callPages(core, "projects.list", {}, "projects", p => p.project, {
+            owner: tc,
+            ok: r => got.ok.push(r),
+            error: (e, partial) => got.error.push({e: e, partial: partial})
+        })
+        compare(core.calls.length, 1)
+        verify(!("cursor" in core.calls[0].args), "the first page has no cursor")
+        core.respond(core.calls[0].id, {status: "ok", structured: {projects: [{project: "a"}, {project: "b"}], next_cursor: "2"}})
+        compare(got.ok.length, 0, "not before every page is in")
+        compare(core.calls.length, 2)
+        compare(core.calls[1].name, "projects.list")
+        compare(core.calls[1].args, {cursor: "2"})
+        // A new project shifted the rows: b comes again, and is kept once.
+        core.respond(core.calls[1].id, {status: "ok", structured: {projects: [{project: "b"}, {project: "c"}]}})
+        compare(got.ok.length, 1)
+        compare(got.ok[0].structured.projects.map(p => p.project), ["a", "b", "c"])
+        verify(!("next_cursor" in got.ok[0].structured))
+        compare(got.error.length, 0)
+
+        // A later page fails: the rows read so far come with the error.
+        const failing = {ok: [], error: []}
+        CoreCall.callPages(core, "workspaces.list", {}, "workspaces", w => w.id, {
+            owner: tc,
+            ok: r => failing.ok.push(r),
+            error: (e, partial) => failing.error.push({e: e, partial: partial})
+        })
+        core.respond(core.calls[2].id, {status: "ok", structured: {workspaces: [{id: "ws_1"}], next_cursor: "1"}})
+        core.respond(core.calls[3].id, {status: "error", error: {code: "store.io", message: "Busy."}})
+        compare(failing.ok.length, 0)
+        compare(failing.error.length, 1)
+        compare(failing.error[0].e.code, "store.io")
+        compare(failing.error[0].partial.structured.workspaces.map(w => w.id), ["ws_1"])
+        // The first page failing: nothing read.
+        const first = {error: []}
+        CoreCall.callPages(core, "collections.list", {}, "collections", c => c.id, {
+            owner: tc,
+            error: (e, partial) => first.error.push(partial)
+        })
+        core.respond(core.calls[4].id, {status: "error", error: {code: "store.io", message: "Busy."}})
+        compare(first.error, [null])
+
+        // A cancel ends the page that is open, and no answer comes.
+        const cancelled = {ok: []}
+        const c = CoreCall.callPages(core, "projects.list", {}, "projects", p => p.project,
+                                     {owner: tc, ok: r => cancelled.ok.push(r)})
+        core.respond(core.calls[5].id, {status: "ok", structured: {projects: [{project: "a"}], next_cursor: "1"}})
+        verify(c.cancel())
+        verify(core.cancelled.indexOf(core.calls[6].id) >= 0)
+        compare(core.calls.length, 7)
+        compare(cancelled.ok.length, 0)
+        verify(!handle.cancel(), "a settled read can't be cancelled")
+    }
 }

@@ -64,6 +64,7 @@ The repository is public, so every file, path and commit is public. The scan loo
 - E-mail addresses other than GitHub no-reply addresses, the `noreply@anthropic.com` co-author trailer and reserved test domains.
 - Commit author and committer identities that aren't GitHub no-reply addresses.
 - Anything in the **private denylist**: your real e-mail addresses, name and username forms, one per line. A denylist finding names only the entry's number and the place, never the entry.
+- In a recorded fixture (`crates/lil-testkit/fixtures/`), a model, LoRA or custom-node name that isn't on the fixtures' allow-list, `crates/lil-testkit/fixtures/allow-list.txt` (QA-067).
 
 The denylist is kept in two places that you keep in sync (section 6): the file `%USERPROFILE%\.lilith\privacy-denylist.txt` on your machine, and the Actions secret `LIL_PRIVACY_DENYLIST` for CI. It is never committed.
 

@@ -1,7 +1,9 @@
 //! The `rmcp` stdio server `lil` (ARCH-012): protocol adaptation only. `tools/list` is the
 //! core's list for this `mcp` session, lowered, plus `lil_status`, which `lil-mcp` answers
-//! itself; `tools/call` takes `retry_token` out of the arguments and uses it as the call's
-//! idempotency key (a fresh key otherwise); results are lowered as Appendix F says, and an
+//! itself; `tools/call` takes `retry_token` out of the arguments and uses it, prefixed with this
+//! server's session id, as the call's idempotency key (a fresh token otherwise), so two Claude
+//! Code sessions that pick the same token never meet (CORE-016); a `pending_confirmation`
+//! gives the token back without the prefix. Results are lowered as Appendix F says, and an
 //! `open_in` or `ui.show` that started a stopped app says so in one more text block
 //! ([`crate::launch`]). On an incompatible or unreachable core only `lil_status` is listed
 //! (ARCH-014).
@@ -40,11 +42,37 @@ Takes no arguments.";
 
 pub struct LilServer {
     link: CoreLink,
+    /// This server's session id, minted once: each call's idempotency key is
+    /// `<session>:<retry_token>` (CORE-016). It outlives a core connection, so a call sent once
+    /// more on a new connection ([`CoreLink::call`]) keeps its key.
+    session: String,
 }
 
 impl LilServer {
     pub fn new(link: CoreLink) -> LilServer {
-        LilServer { link }
+        LilServer {
+            link,
+            session: lil_client::mint_id("ms"),
+        }
+    }
+
+    /// The idempotency key of a call with `token`: the token prefixed with the session id.
+    fn key(&self, token: &str) -> String {
+        format!("{}:{token}", self.session)
+    }
+
+    /// `outcome` as the agent sees it: a `pending_confirmation`'s `retry_token` without the
+    /// session prefix [`LilServer::key`] added, so a retry with it gets the same key.
+    fn own_token(&self, outcome: Outcome<ToolOutput>) -> Outcome<ToolOutput> {
+        match outcome {
+            Outcome::PendingConfirmation(mut p) => {
+                if let Some(token) = p.retry_token.strip_prefix(&self.key("")) {
+                    p.retry_token = token.to_string();
+                }
+                Outcome::PendingConfirmation(p)
+            }
+            other => other,
+        }
     }
 
     /// `lil_status` (Appendix F): always an `ok` result.
@@ -177,8 +205,8 @@ impl ServerHandler for LilServer {
     ) -> Result<CallToolResponse, McpError> {
         let mut args = request.arguments.unwrap_or_default();
         let key = match args.remove(RETRY_TOKEN) {
-            None | Some(Value::Null) => lil_client::mint_id("ik"),
-            Some(Value::String(token)) if !token.is_empty() => token,
+            None | Some(Value::Null) => self.key(&lil_client::mint_id("ik")),
+            Some(Value::String(token)) if !token.is_empty() => self.key(&token),
             Some(_) => {
                 let refused = local_error(
                     &PARAMS_INVALID,
@@ -219,6 +247,7 @@ impl ServerHandler for LilServer {
                 }
             }
         };
+        let outcome = self.own_token(outcome);
         let mut result = lower(&outcome, linked.as_deref());
         if let Some(line) = started {
             result.content.push(ContentBlock::text(line));

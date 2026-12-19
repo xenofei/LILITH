@@ -27,7 +27,10 @@ LCard {
     readonly property alias rows: rows
     readonly property alias noteText: noteText
 
+    // A project too large to list comes as a stub of its slug (`row_cut`, ARCH-025): no count.
     function rowText(p) {
+        if (p.row_cut)
+            return panel.shown(p.project) + " · too large to list"
         const n = Number(p.assets) || 0
         const assets = n === 1 ? "1 asset" : MoneyText.count(String(n)) + " assets"
         const status = p.status && p.status !== "active" ? " · " + panel.shown(p.status, 24) : ""

@@ -30,6 +30,102 @@ pub fn fits_response_result(encoded_result: &str) -> bool {
         .is_some_and(|n| n <= MAX_LINE_BYTES)
 }
 
+/// The most JSON a list answer's rows take (ARCH-025, "bounded in bytes"): a list stops adding
+/// rows before this and returns a cursor for the rest, so the rest of the answer and its
+/// envelope keep the line under [`MAX_LINE_BYTES`].
+pub const LIST_ROWS_BYTES: usize = 3 * 1024 * 1024;
+
+/// How many of `rows`, from the first, a list answer takes: as many as keep their JSON (each
+/// row and its comma) within `budget` bytes, and always the first one there is.
+pub fn rows_within<T: Serialize>(rows: &[T], budget: usize) -> usize {
+    let mut bytes = 0usize;
+    for (n, row) in rows.iter().enumerate() {
+        let size = serde_json::to_string(row)
+            .expect("a list row serialises")
+            .len()
+            + 1;
+        bytes = bytes.saturating_add(size);
+        if n > 0 && bytes > budget {
+            return n;
+        }
+    }
+    rows.len()
+}
+
+/// The most JSON one listed row shows (ARCH-025, "bounded in bytes"): the backstop after a
+/// list's own field cuts (`JSON_LISTED_BYTES`, `ITEMS_LISTED`). A row still longer is listed as
+/// a [`RowStub`] by [`listed_row`], so no one row, whatever a hand-edited file holds, takes a
+/// page's budget.
+pub const ROW_LISTED_BYTES: usize = 64 * 1024;
+
+/// A row of a list answer: the row itself, or its [`RowStub`] when its JSON passes
+/// [`ROW_LISTED_BYTES`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum Listed<T> {
+    Row(T),
+    Cut(RowStub),
+}
+
+impl<T> Listed<T> {
+    /// The row, unless it is a stub.
+    pub fn row(&self) -> Option<&T> {
+        match self {
+            Listed::Row(row) => Some(row),
+            Listed::Cut(_) => None,
+        }
+    }
+
+    /// The row, unless it is a stub.
+    pub fn into_row(self) -> Option<T> {
+        match self {
+            Listed::Row(row) => Some(row),
+            Listed::Cut(_) => None,
+        }
+    }
+}
+
+/// A row too large to list (ARCH-025): its identifying fields only, each cut to
+/// `JSON_LISTED_BYTES` (a string by `str_cut`, any other value by `json_cut`), with
+/// `row_cut: true`. The list's read-one tool, where it has one, gives the whole row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RowStub {
+    #[serde(flatten)]
+    pub ids: Map<String, Value>,
+    /// Always `true`.
+    pub row_cut: bool,
+}
+
+/// `row` as a list shows it: the row itself while its JSON is within [`ROW_LISTED_BYTES`],
+/// otherwise a [`RowStub`] of its top-level fields named in `ids` (a field the row lacks is
+/// left out).
+pub fn listed_row<T: Serialize>(row: T, ids: &[&str]) -> Listed<T> {
+    let size = serde_json::to_string(&row)
+        .expect("a list row serialises")
+        .len();
+    if size <= ROW_LISTED_BYTES {
+        return Listed::Row(row);
+    }
+    let Value::Object(mut fields) = serde_json::to_value(&row).expect("a list row serialises")
+    else {
+        return Listed::Cut(RowStub {
+            ids: Map::new(),
+            row_cut: true,
+        });
+    };
+    let ids = ids
+        .iter()
+        .filter_map(|key| {
+            let value = match fields.remove(*key)? {
+                Value::String(text) => Value::String(crate::app::str_cut(&text).unwrap_or(text)),
+                other => crate::app::json_cut(&other).unwrap_or(other),
+            };
+            Some(((*key).to_string(), value))
+        })
+        .collect();
+    Listed::Cut(RowStub { ids, row_cut: true })
+}
+
 /// JSON-RPC protocol-fault codes (QA-010).
 pub mod rpc_code {
     /// Not JSON (the id is `null`).
@@ -320,6 +416,76 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A list takes rows while their JSON fits the budget, and always the first one.
+    #[test] // spec: ARCH-025
+    fn rows_within_stops_before_the_budget() {
+        let rows: Vec<String> = (0..5).map(|_| "a".repeat(98)).collect();
+        // Each row is 100 bytes of JSON plus its comma.
+        assert_eq!(rows_within(&rows, 1000), 5);
+        assert_eq!(rows_within(&rows, 303), 3);
+        assert_eq!(rows_within(&rows, 302), 2);
+        assert_eq!(rows_within(&rows, 0), 1, "always the first");
+        assert_eq!(rows_within::<String>(&[], 0), 0);
+    }
+
+    /// ARCH-025's backstop: a row within [`ROW_LISTED_BYTES`] of JSON is listed as it is; a
+    /// longer one becomes a stub of the named fields it has, each cut to `JSON_LISTED_BYTES`
+    /// (a string on a character boundary, another value as its JSON text), with
+    /// `row_cut: true`; the stub reads back as `Listed::Cut`, the row as `Listed::Row`.
+    #[test] // spec: ARCH-025
+    fn listed_row_stubs_a_row_past_the_backstop() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Row {
+            id: String,
+            state: Value,
+            body: String,
+        }
+        let small = Row {
+            id: "r1".into(),
+            state: json!("open"),
+            body: "b".repeat(1000),
+        };
+        let row = listed_row(&small, &["id", "state"]);
+        assert_eq!(row, Listed::Row(&small));
+        let at = Row {
+            id: "r2".into(),
+            state: json!("open"),
+            body: String::new(),
+        };
+        let pad = ROW_LISTED_BYTES - serde_json::to_string(&at).unwrap().len();
+        let at = Row {
+            body: "b".repeat(pad),
+            ..at
+        };
+        assert!(
+            matches!(listed_row(&at, &["id"]), Listed::Row(_)),
+            "exactly the figure"
+        );
+
+        let big = Row {
+            id: "\u{2603}".repeat(2000),
+            state: json!({"n": "x".repeat(5000)}),
+            body: "b".repeat(ROW_LISTED_BYTES),
+        };
+        let stub = serde_json::to_value(listed_row(&big, &["id", "state", "missing"])).unwrap();
+        assert_eq!(stub["row_cut"], true);
+        assert_eq!(
+            stub["id"],
+            "\u{2603}".repeat(1365),
+            "a string cut on a boundary"
+        );
+        let state = stub["state"].as_str().unwrap();
+        assert!(state.starts_with("{\"n\":\"x"), "{state}");
+        assert_eq!(state.len(), crate::app::JSON_LISTED_BYTES);
+        assert_eq!(stub.as_object().unwrap().len(), 3, "{stub}");
+
+        let back: Listed<Row> = serde_json::from_value(stub).unwrap();
+        assert!(matches!(back, Listed::Cut(RowStub { row_cut: true, .. })));
+        let whole: Listed<Row> =
+            serde_json::from_value(serde_json::to_value(&small).unwrap()).unwrap();
+        assert_eq!(whole, Listed::Row(small));
+    }
+
     #[test] // spec: ARCH-025, QA-010
     fn parse_request_classifies_lines() {
         // Not JSON: parse error, id null.
@@ -459,6 +625,7 @@ mod tests {
             ["lil/subscribe", "lil/unsubscribe", "lil/event", "app/"]
         );
         assert_eq!(MAX_LINE_BYTES, 4 * 1024 * 1024);
+        const { assert!(LIST_ROWS_BYTES + RESPONSE_ENVELOPE_RESERVE < MAX_LINE_BYTES) };
     }
 
     #[test] // spec: ARCH-031

@@ -7,9 +7,10 @@
 // (`workspace.unsupported`) changes nothing shown but the message; `Core.workspace`, which the hello
 // sets, says what is current.
 //
-// "Make this the default" is its own click, on its own button, and it moves the app too: in M1 the
-// core serves only the default, so from that answer on it refuses every call of the old session
-// (the list's re-read included) until a new hello. So the answer's id goes straight to
+// "Make this the default" is its own click, on its own button, which says under it that it also
+// changes where agents and the inbox work (the default is suite-wide), and it moves the app too: in
+// M1 the core serves only the default, so from that answer on it refuses every call of the old
+// session (the list's re-read included) until a new hello. So the answer's id goes straight to
 // `Core.setWorkspace`, and `noticed` says what happened, with the answer's `warnings` (the volume
 // check's: a network or cloud-synced folder, a volume without stable ids) after it. If that hello
 // fails, `defaultSwitchFailed` says the core refuses this session now, and the list gives way to
@@ -87,8 +88,11 @@ Item {
         return parts.length > 0 ? parts[parts.length - 1] : String(path || "")
     }
 
-    // Why a row can't be chosen, or "".
+    // Why a row can't be chosen, or "". A workspace too large to list comes as a stub of its id
+    // and default (`row_cut`, ARCH-025): it is listed by its id and can't be chosen here.
     function unavailableReason(w) {
+        if (w.row_cut)
+            return "It is too large to list"
         if (w.missing)
             return "The folder is gone"
         if (w.problem === "not_a_folder")
@@ -102,9 +106,13 @@ Item {
         return ""
     }
 
+    // What "Make this the default" says under it, before you click: the default is suite-wide, so
+    // it moves the `mcp` and `cli` fallbacks and the inbox too (ARCH-030).
+    readonly property string defaultAlsoText: "also changes where agents and the inbox work"
+
     // The folder is there, so it can be the default.
     function canBeDefault(w) {
-        return !w.default && !w.missing && !w.problem
+        return !w.default && !w.missing && !w.problem && !w.row_cut
     }
 
     function refusedText(what, error) {
@@ -126,16 +134,22 @@ Item {
         if (_listCall)
             _listCall.cancel()
         const asked = currentId
-        _listCall = CoreCall.call(core, "workspaces.list", {}, {
+        // Every page (ARCH-025); a later page that fails leaves the rows read so far listed.
+        const listed = r => {
+            const rows = (r.structured || {}).workspaces || []
+            root.workspaces = rows
+            popup.view.currentIndex = rows.findIndex(w => w.id === root.currentId)
+        }
+        _listCall = CoreCall.callPages(core, "workspaces.list", {}, "workspaces", w => w && w.id, {
             owner: root,
             ok: r => {
                 root._listCall = null
-                const rows = (r.structured || {}).workspaces || []
-                root.workspaces = rows
-                popup.view.currentIndex = rows.findIndex(w => w.id === root.currentId)
+                listed(r)
             },
-            error: e => {
+            error: (e, partial) => {
                 root._listCall = null
+                if (partial)
+                    listed(partial)
                 if (e && e.code === "workspace.unsupported" && asked === root.currentId) {
                     root.workspaceRefused(String(e.message))
                     popup.message = root.refusedReason
@@ -244,7 +258,7 @@ Item {
             id: row
             required property var modelData
             required property int index
-            readonly property string name: root.shown(modelData.name || root.folderName(modelData.path), 60)
+            readonly property string name: root.shown(modelData.name || root.folderName(modelData.path) || modelData.id, 60)
             readonly property string reason: root.unavailableReason(modelData)
             readonly property bool isCurrent: modelData.id === root.currentId
             readonly property string stateWords: {
@@ -258,7 +272,7 @@ Item {
                 return out.join(", ")
             }
             width: ListView.view.width
-            height: Math.max(rowText.implicitHeight, defaultButton.visible ? defaultButton.height : 0) + 8
+            height: Math.max(rowText.implicitHeight, defaultBox.visible ? defaultBox.height : 0) + 8
             radius: Theme.radius
             color: ListView.isCurrentItem ? Theme.bg : "transparent"
             Accessible.role: Accessible.ListItem
@@ -278,7 +292,7 @@ Item {
                 x: Theme.spacing
                 y: 4
                 width: parent.width - 2 * Theme.spacing
-                       - (defaultButton.visible ? defaultButton.width + Theme.spacing : 0)
+                       - (defaultBox.visible ? defaultBox.width + Theme.spacing : 0)
 
                 Text {
                     width: parent.width
@@ -300,17 +314,33 @@ Item {
                 }
             }
 
-            LButton {
-                id: defaultButton
-                requiresCore: true
-                core: root.core
+            // The button says before the click what else it moves: the default is suite-wide.
+            Column {
+                id: defaultBox
                 anchors.right: parent.right
                 anchors.rightMargin: Theme.spacing
                 anchors.verticalCenter: parent.verticalCenter
                 visible: root.canBeDefault(row.modelData)
-                text: "Make this the default"
-                Accessible.name: "Make " + row.name + " the default"
-                onClicked: root.makeDefault(row.modelData)
+                spacing: 2
+
+                LButton {
+                    id: defaultButton
+                    requiresCore: true
+                    core: root.core
+                    text: "Make this the default"
+                    Accessible.name: "Make " + row.name + " the default"
+                    Accessible.description: root.defaultAlsoText
+                    onClicked: root.makeDefault(row.modelData)
+                }
+                Text {
+                    width: defaultButton.width
+                    text: root.defaultAlsoText
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    horizontalAlignment: Text.AlignHCenter
+                    color: Theme.textMuted
+                    font.pixelSize: Theme.fontSize - 1
+                }
             }
         }
     }

@@ -27,7 +27,7 @@ Path bases:
   library/<kind>/<item_id>/       # promoted reusable items with manifests (I7)
   inbox/<import_id>/              # quarantine for imported files, one directory each; inbox.json (below)
   queue/jobs.jsonl                # asynchronous and long-running jobs (I8)
-  projects/sketchbook/            # default media project for one-off work
+  projects/gallery/               # default project: a gallery project named "Gallery" (spec CORE-182)
   projects/<slug>/                # one folder per project (I3)
 ```
 
@@ -39,7 +39,7 @@ Keep the workspace under git, with LFS (or the configured VCS) for binaries. `.g
 
 Outside the workspace, the user-level file `%APPDATA%\LILITH\suite.toml` holds the user's spending caps (I10). It belongs to the user; agents read it and never write it.
 
-**Inbox entries** (plan 4b clarification: spec Appendix H). The suite copies each new file an owned ComfyUI saves in its output folder to `inbox/<import_id>/<name>` (`import_id` is `in_<16 hex>`), and records it in `inbox/<import_id>/inbox.json`:
+**Inbox entries** (plan 4b clarification: spec Appendix H). The suite copies each new file an owned ComfyUI saves in its output folder to `inbox/<import_id>/<name>` (`import_id` is `in_<16 hex>`), and records it in `inbox/<import_id>/inbox.json` (owner decision 2026-12-12, spec CORE-179: from plan 6a an entry refers to the output file in place, where the engine wrote it, and the file is copied into the workspace only when it is kept; until then the copy described here stands):
 
 ```json
 {"import_id": "in_0123456789abcdef", "source": "comfyui_output", "name": "ComfyUI_00012_.png",
@@ -59,7 +59,7 @@ Outside the workspace, the user-level file `%APPDATA%\LILITH\suite.toml` holds t
 - The copy is staged from a handle the inbox opened and checked (`Store::stage_from_file`), never from the path: the open doesn't follow a link at the last component, the file is inside the output folder, it is the file the scan saw, and it isn't a cloud-only placeholder. At most the listed size is staged; a source that grew waits again. A file that keeps changing while it is read is given up after 20 tries in a row, and a file that fails after 5.
 - The name, the file and the metadata are untrusted data. `inbox.keep` imports the copy into an asset as untrusted, with trust source kind `inbox` (I5). Kept and dismissed entries go to the trash 30 days after `state_utc`.
 
-**Local data.** The suite keeps some per-workspace data outside the workspace, in its local data folder; none of it is committed or synced. The pick log, `picks.jsonl`, has one line per pick, reject, clear or sign-off you make in Review (plan 4b clarification: spec Appendix H). A line's `recipe` is a ref, `sha256:<hex>`: the SHA-256 of the run's `recipe` as JSON (`serde_json::to_vec`). The recipe itself is kept once, at `picks\recipes\<hex>.json`; the write is atomic and skipped when the file is already there. A run with no recipe has `recipe: null` and no file.
+**Local data.** The suite keeps some per-workspace data outside the workspace, in its local data folder; none of it is committed, and spec OPS-071 says which of it is backed up. The pick log, `picks.jsonl`, has one line per pick, reject, clear or sign-off you make in Review (plan 4b clarification: spec Appendix H). A line's `recipe` is a ref, `sha256:<hex>`: the SHA-256 of the run's `recipe` as JSON (`serde_json::to_vec`). The recipe itself is kept once, at `picks\recipes\<hex>.json`; the write is atomic and skipped when the file is already there. A run with no recipe has `recipe: null` and no file. When a deleted asset leaves the trash for good, the small copies and recipes of its lines are removed too, except one that another asset's line still names; the lines stay (owner decision 2026-12-18; spec CORE-176).
 
 ## I2. Workspace settings (`lilith.yaml`)
 
@@ -106,6 +106,8 @@ projects/<slug>/
 
 Every project type uses the same layout; avatars, personal images and videos are assets like any other, with `type` set accordingly (for example `avatar_vrm`, `image`, `video`). Folders a project doesn't need can be left out.
 
+**Default project and the `media` type** (owner decision 2026-12-18; spec CORE-182). A new workspace's default project has type `gallery`, slug `gallery` and name "Gallery" (`projects/gallery/`), where work lands when no project is chosen; that holds already, before plan 6a. The gallery behaviour (keeping a take with one key, no export or release steps) comes with plan 6a. A workspace with only `projects/sketchbook/project.yaml` (an older workspace, with no `projects/gallery/project.yaml`) keeps using `sketchbook` as its default project. The `media` type is withdrawn: `project.create` doesn't accept it for a new project, and a project whose `type` is `media`, and the `projects/sketchbook/` project an older workspace has, is read as a gallery project and keeps its name (before plan 6a the core reads no project type, so it is simply read as it is); nothing on disk is rewritten, and there is no migration step.
+
 **Reserved names** (CORE-178; plan 4b clarification: spec Appendix H). `plan/assets.csv`, `plan/schedule.md` and `plan/open-questions.md` are reserved; not read by the core. The asset type names `feature`, `level` and `system` are reserved too.
 
 **Legacy folders.** Asset folders created before the candidates layout may keep candidates, derived files and the chosen file together in `v1.0.0/`, with no `candidate_runs` in the manifest, and may have extra folders from older layouts. Read them as they are. Don't move or restructure their files unless the user asks; new work on such an asset starts a new run in `candidates/`.
@@ -115,7 +117,7 @@ Every project type uses the same layout; avatars, personal images and videos are
 ```yaml
 name: Ember Knight
 slug: ember-knight
-type: game               # game | asset-pack | vtuber | animation | audio | media | custom
+type: game               # game | asset-pack | vtuber | animation | audio | gallery | custom  (gallery: already the default project's type; its behaviour from plan 6a, spec CORE-182)
 status: active           # active | paused | archived
 engine: godot-4.7        # godot-4.x | unity-6.x | unreal-5.x | bevy | defold | web | none
 engine_project_path: ../../../ember-knight-godot   # engine repository Engine Bridge copies exports into (relative to this folder, or absolute); null if none
@@ -126,13 +128,13 @@ modules: [direction, style, concept, 2d, world, 3d, materials, rig-animation, ty
           audio, voice, narrative-localization, engine-bridge, release]
 pipeline:
   skip_stages: []        # stage IDs: intake, plan, generate, repair, check, review, export, record, report
-                         # e.g. [export] for a media project; check and record can't be skipped
+                         # e.g. [export] for a project with nothing to export; check and record can't be skipped
   extra_reviews: []      # optional extra reviews in the review stage, e.g. [{by: user, types: [character_3d]}]
   auto_approve: []       # asset types the gates may sign off on their own
 links: [lib:pal_ember, proj:ember-knight]   # sources this project may draw on; a new lib: or proj: source
                          # needs the user's OK the first time, and is then added here
 vcs: git+lfs             # git+lfs | perforce | unity-vc | diversion | none
-hardware: inherit        # or a profile like the workspace's, e.g. for a project rendered on another machine
+hardware: inherit        # or a profile like the workspace's, e.g. to plan a project for a smaller GPU than this PC's
 created: 2026-10-12
 ```
 
@@ -240,6 +242,7 @@ Keys that are left out inherit the workspace `defaults`; a project can override 
 - File roles: `candidate` (straight from the generator), `derived` (made from another file in the run: cutouts, upscales, conversions, exports), `repair` (a fixed version of another file) and `preview` (an image that stands for its take's primary when that file has no thumbnail of its own).
 - Run status: `open` (still in play), `selected` (a file from it was signed off) or `rejected`. A run with no `status` is read as open.
 - Runs are never edited after sign-off, apart from their status and `trashed_utc`, which the suite sets when it moves a rejected run's folder to trash (plan 2b clarification: spec Appendix E).
+- From plan 6a (design review 2026-12, spec CORE-023), a run's heavy parts, its `recipe`, `qa` and `usage`, go in one tracked file per run beside the manifest, `runs/<run_id>.json`, and the manifest keeps `run_id`, `status`, `signed_off` and `files[]` with their marks. A manifest that still holds them inline is read as before.
 
 **Takes** (plan 4b clarification: spec Appendix H)
 - A take is one output of a run: its primary file plus optional companions. A file's `take` (1-based) groups it, and `primary: true` marks one file per take.
@@ -274,7 +277,7 @@ Keys that are left out inherit the workspace `defaults`; a project can override 
 - A `human_edits[]` entry with an agent's `actor` is an agent edit, not a hand edit. `relabelled: {utc}` records when you marked an older entry as an AI edit.
 
 **Trust** (plan 4b clarification: spec Appendix H)
-- `trust: {<asset-relative path>: {state, sources, marked_trusted?}}`: `state` is `trusted` or `untrusted`; `sources` is `[{kind, ref}]` with `kind` one of `import`, `collect`, `inbox` or `derived`; `marked_trusted` is `{utc}`.
+- `trust: {<asset-relative path>: {state, sources, sha256?, marked_trusted?}}`: `state` is `trusted` or `untrusted`; `sources` is `[{kind, ref}]` with `kind` one of `import`, `collect`, `inbox` or `derived`; `marked_trusted` is `{utc}`. The `ref` of an `import` or `collect` source is the file name it came in under, never a path, and `sha256` is the hash of the file brought in; an `inbox` record has no `sha256`, and a record without it still reads (spec Appendix H).
 - Imported, collected and inbox files are recorded `untrusted` with their source. Sign-off, restore, copy and derived files carry the record with them. Only your own "Mark as trusted" in the app makes a file trusted.
 - A file with no entry was made by the suite and counts as trusted; so do files imported before plan 4b.
 
@@ -306,19 +309,17 @@ Keys that are left out inherit the workspace `defaults`; a project can override 
 
 In `project.yaml` `links`, list sources without versions: `lib:<item_id>` or `proj:<slug>`. `links` only declares which sources a project may use; dependencies are always found from the manifests' `inputs`.
 
-**Status values:** `planned`, `in_progress`, `candidate`, `in_review`, `approved` (signed off), `exported`, `released`, plus the side states `stale`, `blocked` and `deprecated`. For `blocked` and `stale`, set `status_reason` (for example `"input chr_knight_concept 1.3.0 signed off"` or `"waiting for the user to pick a palette"`).
+**Status values:** `planned`, `in_progress`, `candidate`, `in_review`, `approved` (signed off), `exported`, `released`, plus the side states `stale`, `blocked` and `deprecated`. `candidate` is for an asset with no `approved_version` whose runs await review; once an asset has an `approved_version`, a new or open run leaves its status as it is, and the suite's index counts its waiting runs instead (design review 2026-12, spec CORE-023). For `blocked` and `stale`, set `status_reason` (for example `"input chr_knight_concept 1.3.0 signed off"` or `"waiting for the user to pick a palette"`).
 
-**Staleness rule.** An asset is stale when:
-- an input's `approved_version` is now higher than the version in its ref, and that input isn't listed in `pinned_inputs`; or
-- the project's `style_version` is higher than the N in the asset's `style@N` input.
+**Staleness rule.** An asset is stale when an input's `approved_version` is now higher than the version in its ref, and that input isn't listed in `pinned_inputs`. A raised `style_version` makes nothing stale (owner decision 2026-12-18; spec CORE-048): a picture shows the style version it was made under, its `style@N` input, and a prompt compiled under an older version offers "recompile available".
 
-The index derives the first case from the manifests' `inputs` and `pinned_inputs`, for inputs that name an asset it holds, by its own name or by an old name through `registry/redirects.yaml` (a pin counts by any of the asset's names), and reports it as `stale` on each asset in `assets.query` and `asset.get`, beside the stored `stale` status.
+The index derives this from the manifests' `inputs` and `pinned_inputs`, for inputs that name an asset it holds, by its own name or by an old name through `registry/redirects.yaml` (a pin counts by any of the asset's names), and reports it as `stale` on each asset in `assets.query` and `asset.get`, beside the stored `stale` status.
 
 To find dependents, scan manifests for refs to the changed asset: in its own project for a plain ref; in every project for `lib:` refs to a library item and for `proj:<slug>/` refs to an asset in another project. Archived projects are skipped until restored. Process updates in topological order of the graph; a cycle is an error to report, not to resolve silently.
 
 **Pinning.** `"pinned_inputs": [{"ref": "chr_knight_concept@1.2.0", "reason": "keeps the original silhouette", "by": "user", "date": "2026-10-12"}]`.
 
-**Detached transfers** record their source in `origin` instead of `inputs`, so they never go stale: `"origin": {"project": "sketchbook", "asset_id": "img_lighthouse", "version": "1.0.0", "transferred": "2026-10-12"}`.
+**Detached transfers** record their source in `origin` instead of `inputs`, so they never go stale: `"origin": {"project": "gallery", "asset_id": "img_lighthouse", "version": "1.0.0", "transferred": "2026-10-12"}`.
 
 ## I7. Library items
 
@@ -347,7 +348,7 @@ One JSON object per line; append a new line for every state change, and read the
 
 Status values: `queued`, `running`, `succeeded`, `failed`, `cancelled`, `downloaded`. The optional `substatus` is free text that adds detail without changing the status, for example `waiting_for_gpu`, `rendering`, `polling`, `downloading` or `retry_2`. Before resubmitting a job, check its status with the provider using `external_id`. Download outputs into the job's run folder as soon as it succeeds, since many hosts expire output URLs. Every paid job also gets a line in the usage log (I10) with the same `job_id`.
 
-**Lines the suite writes** (plan 3 clarification: spec Appendix F). The suite's core writes one line per job state change to `queue/jobs.<machine>.<yyyy-mm>.jsonl`, with `machine` and `seq` first, then `job_id`, `kind`, `lane`, `priority`, `project`, `asset_id`, `module`, `run_id`, `doc_id`, `status`, `substatus`, `attempt`, `submitted`, `updated`, `outputs`, `error`, `idempotency_key`, `trace_id`, `usage` and `hardware`. Its job ids are `j_<16 hex>`, its lanes `gpu-heavy` and `cpu`, and its priorities `interactive`, `user` and `agent`. Its `status` is one of `queued`, `running`, `succeeded`, `failed` and `cancelled`, and each `substatus` belongs to one status:
+**Lines the suite writes** (plan 3 clarification: spec Appendix F). The suite's core writes one line per job state change to `queue/jobs.<machine>.<yyyy-mm>.jsonl` (plan 6a replaces `<machine>` with the per-folder id, spec CORE-009), with `machine` and `seq` first, then `job_id`, `kind`, `lane`, `priority`, `project`, `asset_id`, `module`, `run_id`, `doc_id`, `status`, `substatus`, `attempt`, `submitted`, `updated`, `outputs`, `error`, `idempotency_key`, `trace_id`, `usage` and `hardware`. Its job ids are `j_<16 hex>`, its lanes `gpu-heavy` and `cpu`, and its priorities `interactive`, `user` and `agent`. Its `status` is one of `queued`, `running`, `succeeded`, `failed` and `cancelled`, and each `substatus` belongs to one status:
 
 | `substatus` | `status` |
 |---|---|
@@ -448,10 +449,10 @@ Examples:
 
 ```json
 {"ts": "2026-10-12T14:03:11Z", "workspace": "LILITH", "project": "ember-knight", "asset": "itm_descriptions", "job_id": "c_20261012_140311_1", "tool": "litellm", "provider": "openrouter", "model": "deepseek/deepseek-v4.1-flash", "route": "openrouter", "billing_basis": "prepaid_credits", "input_tokens": 18240, "output_tokens": 6120, "cached_tokens": 0, "reasoning_tokens": 0, "est_cost": 0.01, "cost": 0.0087, "cost_source": "provider_reported", "currency": "USD", "latency_ms": 9400, "status": "succeeded"}
-{"ts": "2026-10-12T15:20:42Z", "workspace": "LILITH", "project": "sketchbook", "asset": "vid_lighthouse", "job_id": "j_20261012_0007", "tool": "curl", "provider": "fal", "model": "bytedance/seedance-2.5/text-to-video", "route": "direct", "billing_basis": "prepaid_credits", "seconds": 15, "est_cost": 1.80, "cost": 1.80, "cost_source": "computed_from_usage", "currency": "USD", "latency_ms": 184000, "status": "succeeded"}
+{"ts": "2026-10-12T15:20:42Z", "workspace": "LILITH", "project": "gallery", "asset": "vid_lighthouse", "job_id": "j_20261012_0007", "tool": "curl", "provider": "fal", "model": "bytedance/seedance-2.5/text-to-video", "route": "direct", "billing_basis": "prepaid_credits", "seconds": 15, "est_cost": 1.80, "cost": 1.80, "cost_source": "computed_from_usage", "currency": "USD", "latency_ms": 184000, "status": "succeeded"}
 ```
 
-**Lines the suite writes** (plan 3 clarification: spec Appendix F). The suite's core writes one line per call to `registry/usage.<machine>.<yyyy-mm>.jsonl` (or to its own `usage-loose.jsonl` for a call without a workspace), with `machine` and `seq` first, then:
+**Lines the suite writes** (plan 3 clarification: spec Appendix F). The suite's core writes one line per call to `registry/usage.<machine>.<yyyy-mm>.jsonl` (plan 6a replaces `<machine>` with the per-folder id, spec CORE-009; or to its own `usage-loose.jsonl` for a call without a workspace), with `machine` and `seq` first, then:
 - context: `ts`, `workspace` (the workspace id, or `"loose"`), `project`, `asset`, `job_id`, `tool`, `caller_kind`, `account` (an opaque id, never a label or an e-mail address);
 - `provider`, `model`, `route`, `service_tier`, `region` and `billing_basis` (`payg`, `prepaid_credits`, `subscription_quota`, `free_tier`, `byok` or `local`);
 - the usage units that apply: `input_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cache_ttl`, `output_tokens`, `reasoning_tokens`, `images`, `seconds`, `characters`, `requests`, `gpu_seconds`, `energy_wh_gross`, `energy_wh_above_idle`, and `idle_unknown: true` when no idle baseline existed;
@@ -461,7 +462,7 @@ In these lines money (`est_cost`, `cost`, `energy_cost`) is a **decimal string**
 
 **Month-to-date spend** = the sum of `cost` (or `est_cost` where `cost` is `null`) over the latest line per `job_id` with a `ts` in the current calendar month, grouped by project and provider as needed.
 
-**Spending caps (`%APPDATA%\LILITH\suite.toml`).** Optional and set by the user only. Agents read the file and never create, edit or work around it. No file, or no `[caps]` table, means no caps. Format:
+**Spending caps (`%APPDATA%\LILITH\suite.toml`).** Optional and set by the user only. Agents read the file and never create, edit or work around it. Before caps are first set in the app (`app/caps.set`), no file, or no `[caps]` table, means no caps. From then on the caps last set in the app are also kept in the suite `state.db`, so they stay in force if this file is deleted or loosened: a value here counts only when it is tighter (spec CORE-008). Format:
 
 ```toml
 [caps]

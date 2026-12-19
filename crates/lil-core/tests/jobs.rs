@@ -208,9 +208,13 @@ impl TestHandler {
                 structured[k] = v.clone();
             }
         }
+        let artifacts = args
+            .get("artifacts")
+            .map(|a| serde_json::from_value(a.clone()).expect("test artifacts are FileRefs"))
+            .unwrap_or_default();
         Ok(JobDone {
             structured,
-            artifacts: Vec::new(),
+            artifacts,
             record,
             windows: Vec::new(),
         })
@@ -2756,21 +2760,29 @@ async fn a_summary_leaves_out_the_executed_graph() {
 }
 
 /// Checkpoint A I4: a `jobs.list` page ends before 3 MiB of summaries, with a cursor, so it
-/// stays under the line cap; the pages together list every job once.
+/// stays under the line cap; the pages together list every job once. Each listed row is cut
+/// (ARCH-025, "no one row breaks the budget": `structured` to 4 KiB, `artifacts` to 100), each
+/// row so cut still under the `ROW_LISTED_BYTES` backstop, and the job as it finished is whole.
 #[tokio::test(start_paused = true)] // spec: ARCH-025, CORE-146
 async fn a_jobs_list_page_stays_under_the_line_cap() {
     let fx = Fx::suite().await;
     let blob = "x".repeat(64 * 1024);
+    let artifacts: Vec<Value> = (0..150)
+        .map(|i| json!({"path": format!("out/{}{i:03}.png", "a".repeat(450))}))
+        .collect();
     let mut made = HashSet::new();
     for _ in 0..100 {
         let job = fx
             .submit(spec(
                 Lane::Cpu,
                 Priority::Agent,
-                json!({"structured": {"blob": blob}}),
+                json!({"structured": {"blob": blob}, "artifacts": artifacts}),
             ))
             .await;
-        fx.finished(&job.job_id).await;
+        let whole = fx.finished(&job.job_id).await;
+        let result = whole.result.expect("a result");
+        assert_eq!(result.artifacts.len(), 150);
+        assert_eq!(result.structured["blob"], blob.as_str());
         made.insert(job.job_id);
     }
     let (mut seen, mut cursor, mut pages) = (HashSet::new(), None, 0);
@@ -2786,6 +2798,14 @@ async fn a_jobs_list_page_stays_under_the_line_cap() {
         assert!(!jobs.is_empty());
         pages += 1;
         for job in jobs {
+            let row = serde_json::to_string(&job).unwrap().len();
+            assert!(
+                row <= lil_protocol::ROW_LISTED_BYTES,
+                "a row of {row} bytes"
+            );
+            let result = job.result.as_ref().expect("a result");
+            assert!(result.structured_truncated && result.artifacts_truncated);
+            assert_eq!(result.artifacts.len(), 100);
             assert!(seen.insert(job.job_id), "listed twice");
         }
         match next {
@@ -2793,7 +2813,7 @@ async fn a_jobs_list_page_stays_under_the_line_cap() {
             None => break,
         }
     }
-    assert!(pages >= 3, "{pages} pages");
+    assert!(pages >= 2, "{pages} pages");
     assert_eq!(seen, made);
     fx.shutdown().await;
 }

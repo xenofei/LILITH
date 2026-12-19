@@ -3,8 +3,9 @@
 // the notification path with "Set up", "Show Point and note" in a card of its own (QA-091), and the
 // Loupe's Speed / Quality setting (LoupeQuality).
 //
-// The Loupe's setting is the app's own (browser.json in `stateDir`): it is read each time the panel
-// is shown and works without the core. The rest is the core's:
+// The Loupe's setting is the shared panels' (browser.json in `stateDir`, the shared panels' state
+// folder): it is read each time the panel is shown and works without the core. The rest is the
+// core's:
 //
 // Everything it shows is the core's word. `settings` holds `desktop.get`'s last answer; each switch
 // sends one key (`app/desktop.set`) and shows the answer, never its own guess. While a set of a switch

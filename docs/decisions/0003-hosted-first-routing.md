@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: superseded by 0008
 date: 2026-10-20
 governs: AI-232, AI-002, AI-233, AI-036, CORE-057
 ---
@@ -20,3 +20,6 @@ AI-232, with the defaults as settings-cascade values (CORE-057, AI-036).
 - More work is metered and paid; the meter, optional caps and the dashboard track it (§2.6).
 - Every route shows its provider's content-policy label, as information only (AI-233).
 - If the choice is wrong, it is a change of default values, not of code paths.
+
+## Addition (2026-12-18)
+Superseded by 0008, which states the same decision with its reason worded about a user and narrows hosted first to text-to-image (owner decision 2026-12-12). The text above stays as it was written.

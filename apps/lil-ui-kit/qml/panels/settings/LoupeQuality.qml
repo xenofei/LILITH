@@ -12,7 +12,7 @@ import Lilith.UiKit
 LCard {
     id: root
 
-    // The app's state folder; "" when there is none.
+    // The shared panels' state folder, where browser.json is; "" when there is none.
     property string stateDir
     // "quality" or "speed", as stored.
     property string value: "quality"

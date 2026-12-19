@@ -104,7 +104,7 @@ jobs:
 
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
 
-      - name: Install the Qt pair with naqt (Qt 6.12.0 + Qt WebEngine 6.140.0)
+      - name: Install the Qt pair with naqt (Qt 6.12.1 + Qt WebEngine 6.140.1)
         shell: pwsh
         env:
           # As ci-pr-ready.yml: only a zip with this sha256 is run (QA-078).
@@ -116,11 +116,11 @@ jobs:
           if ($sha -ne $env:NAQT_ZIP_SHA256) { Write-Host "::error::naqt.zip sha256 is $sha, not the pinned $env:NAQT_ZIP_SHA256; not running it"; exit 1 }
           Expand-Archive $zip (Join-Path $env:RUNNER_TEMP 'naqt')
           $dll = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'naqt') -Recurse -Filter naqt.dll | Select-Object -First 1
-          dotnet $dll.FullName install-qt windows desktop 6.12.0 win64_msvc2022_64 --outputdir C:\Qt `
+          dotnet $dll.FullName install-qt windows desktop 6.12.1 win64_msvc2022_64 --outputdir C:\Qt `
             --modules qtwebchannel qtpositioning qtshadertools qtimageformats `
-            --extensions qtwebengine@6.140.0
+            --extensions qtwebengine@6.140.1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          'LIL_QT_DIR=C:\Qt\6.12.0\msvc2022_64' | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          'LIL_QT_DIR=C:\Qt\6.12.1\msvc2022_64' | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       - name: Check the Qt pair (QA-077)
         shell: pwsh

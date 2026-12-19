@@ -14,9 +14,11 @@
 //!   `params.invalid` for `filtersJson` or `sortJson` that isn't an object; none, which QML
 //!   reads as `undefined`, once a page is in), `total` (`assets.query`'s `total`; for the Inbox,
 //!   the rows listed), `facetsJson` (the last facets, with `tags_more` beside them, as JSON text,
-//!   written when they change; empty before any and for the Inbox) and `stale` (rows are shown
+//!   written when they change; empty before any and for the Inbox), `stale` (rows are shown
 //!   that may be out of date: the core isn't connected, a `snapshot` or `resync_required` came
-//!   and no load started after it is in, or the last page failed).
+//!   and no load started after it is in, or the last page failed) and `ignoredChanges` (the
+//!   `asset_changed` events for assets not listed that were ignored since the last load started,
+//!   for the browser's "n changes: refresh": `crate::asset_list`, "Events").
 //! - **Invokables:** `reload()`, `get(row)` (every role but `thumb`, as a map; null past the end),
 //!   `rowOf(ref)` (the row of the asset `ref` names, whatever version it names, so a ref from
 //!   before a seal still finds it, in the workspace it names; an Inbox row by its `import_id`;
@@ -124,6 +126,7 @@ pub mod qobject {
         #[qproperty(i32, total, READ, NOTIFY)]
         #[qproperty(QString, facets_json, READ, NOTIFY)]
         #[qproperty(bool, stale, READ, NOTIFY)]
+        #[qproperty(i32, ignored_changes, READ, NOTIFY)]
         type AssetListModel = super::AssetListModelRust;
 
         /// Asks the first page again (module docs).
@@ -286,6 +289,7 @@ pub struct AssetListModelRust {
     total: i32,
     facets_json: QString,
     stale: bool,
+    ignored_changes: i32,
     /// The rows; none without a source.
     list: Option<AssetList>,
     /// The requests out, by request id.
@@ -329,6 +333,7 @@ impl Default for AssetListModelRust {
             total: 0,
             facets_json: QString::default(),
             stale: false,
+            ignored_changes: 0,
             list: None,
             asked: HashMap::new(),
             followed: Vec::new(),
@@ -597,7 +602,8 @@ impl qobject::AssetListModel {
         self.error_changed();
     }
 
-    /// `loaded`, `total` and `facetsJson` from the list (the facets only when they changed).
+    /// `loaded`, `total`, `ignoredChanges` and `facetsJson` from the list (the facets only when
+    /// they changed).
     fn sync_list_props(mut self: Pin<&mut Self>) {
         let loaded = self.list.as_ref().is_some_and(AssetList::committed);
         self.as_mut().set_loaded_to(loaded);
@@ -608,6 +614,13 @@ impl qobject::AssetListModel {
         if self.total != total {
             self.as_mut().rust_mut().total = total;
             self.as_mut().total_changed();
+        }
+        let ignored = self.list.as_ref().map_or(0, |list| {
+            i32::try_from(list.ignored_changes()).unwrap_or(i32::MAX)
+        });
+        if self.ignored_changes != ignored {
+            self.as_mut().rust_mut().ignored_changes = ignored;
+            self.as_mut().ignored_changes_changed();
         }
         let version = self.list.as_ref().map(AssetList::facets_version);
         if self.facets_seen.is_some() && self.facets_seen == version {

@@ -272,6 +272,7 @@ Rectangle {
                 cardMaxHeight: popup.parent ? Math.max(120, popup.parent.height - 320) : 400
                 bannerBehind: true
                 onAnswered: confirmation => list.apply(confirmation)
+                onRead: confirmation => list.apply(confirmation)
                 onLiveAgain: if (popup.opened) Qt.callLater(dialog.focusDenyIfLost)
             }
 

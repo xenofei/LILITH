@@ -1,5 +1,7 @@
 //! `lil status [--json]`: whether the core runs, and what its `core/hello` said (ARCH-016,
 //! ARCH-018). Without `--no-start` it starts the core, which keeps running after `lil` exits.
+//! A failed `core/prove` is shown too (ARCH-027): a `proof:` line, and `proof_warning` in the
+//! JSON, only when the core didn't prove that it holds its pipe.
 
 use lil_protocol::HelloResult;
 use serde_json::json;
@@ -20,23 +22,29 @@ pub(super) fn run(global: &GlobalArgs, json: bool) -> Result<i32, Exit> {
         return Ok(EXIT_NOT_RUNNING);
     };
     let hello = client.hello();
+    let warning = client.proof_warning();
     let text = if json {
-        serde_json::to_string_pretty(&json!({ "running": true, "hello": hello }))
+        let mut status = json!({ "running": true, "hello": hello });
+        if let Some(warning) = warning {
+            status["proof_warning"] = json!(warning);
+        }
+        serde_json::to_string_pretty(&status)
             .map_err(|e| cannot_run(format!("Cannot print the core's answer: {e}")))?
     } else {
-        human(hello)
+        human(hello, warning)
     };
     let _ = print_line(&text);
     Ok(EXIT_OK)
 }
 
-/// The human lines of Appendix D.
-fn human(hello: &HelloResult) -> String {
+/// The human lines of Appendix D, and a `proof:` line with `warning` when the core's proof
+/// failed (ARCH-027).
+fn human(hello: &HelloResult, warning: Option<&str>) -> String {
     let workspace = hello
         .workspace
         .as_ref()
         .map_or("none", |ws| ws.path.as_str());
-    format!(
+    let mut text = format!(
         "core: running (pid {}, channel {})\npipe: {}\nprotocol: {} (build {})\nworkspace: {workspace}\ncaller: {}",
         hello.core.pid,
         hello.core.channel,
@@ -44,7 +52,11 @@ fn human(hello: &HelloResult) -> String {
         hello.protocol,
         hello.build_id,
         hello.caller_kind
-    )
+    );
+    if let Some(warning) = warning {
+        text.push_str(&format!("\nproof: {warning}"));
+    }
+    text
 }
 
 #[cfg(test)]
@@ -71,7 +83,7 @@ mod tests {
             },
         };
         assert_eq!(
-            human(&hello),
+            human(&hello, None),
             "core: running (pid 42, channel test-0a1b2c3d)\n\
              pipe: \\\\.\\pipe\\lilith-core-S-1-test-0a1b2c3d\n\
              protocol: 1.0 (build 0.0.0+local)\n\
@@ -82,6 +94,12 @@ mod tests {
             id: "0123456789abcdef".into(),
             path: r"C:\ws\Ünïcödé space".into(),
         });
-        assert!(human(&hello).contains("\nworkspace: C:\\ws\\Ünïcödé space\n"));
+        assert!(human(&hello, None).contains("\nworkspace: C:\\ws\\Ünïcödé space\n"));
+        // A failed proof (ARCH-027) is its own last line.
+        let shown = human(&hello, Some("The LILITH core (pid 42) didn't prove it."));
+        assert!(
+            shown.ends_with("\ncaller: cli\nproof: The LILITH core (pid 42) didn't prove it."),
+            "{shown}"
+        );
     }
 }

@@ -37,6 +37,8 @@ QtObject {
     property var startTimes: ({})
     readonly property string buildId: "0.0.0+fake"
     property string coreBuildId: "0.0.0+fakecore"
+    // ARCH-027: the connection's core didn't prove it holds its pipe; empty when it did.
+    property string proofWarning: ""
     // The build stamp (QA-097), unstamped by default; a test sets what it needs.
     property string sourceCommit: ""
     property bool sourceDirty: false

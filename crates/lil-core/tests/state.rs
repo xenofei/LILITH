@@ -182,7 +182,7 @@ fn wal_left_by_a_crashed_core_is_recovered() {
                 .unwrap(),
             IdemBegin::Fresh
         );
-        db.idem_finish("cli|none", "k", Some("{}".into()))
+        db.idem_finish("cli|none", "k", Some(("{}".into(), now_secs())))
             .await
             .unwrap();
     });
@@ -225,7 +225,7 @@ fn idempotency_lifecycle() {
             db.idem_begin("cli|none", "k1", "h1", now).await.unwrap(),
             IdemBegin::Fresh
         );
-        db.idem_finish("cli|none", "k1", Some(outcome.to_string()))
+        db.idem_finish("cli|none", "k1", Some((outcome.to_string(), now)))
             .await
             .unwrap();
         match db.idem_begin("cli|none", "k1", "h1", now).await.unwrap() {
@@ -265,6 +265,69 @@ fn idempotency_lifecycle() {
     );
 }
 
+/// A finished key expires 7 days after it finished, not after it began: a retry then is a new
+/// call. A key whose call still runs, or whose stored outcome waits on a confirmation, never
+/// expires this way.
+#[test] // spec: CORE-016
+fn a_finished_key_expires_7_days_after_it_finished() {
+    const SEVEN_DAYS: i64 = 7 * 24 * 60 * 60;
+    let env = TestEnv::new();
+    let path = env.root().join("state.db");
+    let db = StateDb::open(&path, StateScope::Suite, no_fatal()).expect("open");
+    let began = now_secs();
+    // Each call finishes a day after it began.
+    let finished = began + 24 * 60 * 60;
+    let pending = r#"{"status":"pending_confirmation","confirmation_id":"c1","retry_token":"w","expires_at":"x","covers":["confirm"]}"#;
+    runtime().block_on(async {
+        for (key, outcome) in [("done", "{}"), ("waits", pending)] {
+            assert_eq!(
+                db.idem_begin("cli|none", key, "h", began).await.unwrap(),
+                IdemBegin::Fresh
+            );
+            db.idem_finish("cli|none", key, Some((outcome.into(), finished)))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            db.idem_begin("cli|none", "runs", "h", began).await.unwrap(),
+            IdemBegin::Fresh
+        );
+
+        let last = finished + SEVEN_DAYS - 1;
+        assert_eq!(
+            db.idem_begin("cli|none", "done", "h", last).await.unwrap(),
+            IdemBegin::Replay("{}".into()),
+            "7 days from its start, but not from its finish"
+        );
+        let later = finished + SEVEN_DAYS;
+        assert_eq!(
+            db.idem_begin("cli|none", "done", "h", later).await.unwrap(),
+            IdemBegin::Fresh,
+            "a retry 7 days after it finished is a new call"
+        );
+        // Even with other arguments: the old call is gone.
+        db.idem_finish("cli|none", "done", None).await.unwrap();
+        assert_eq!(
+            db.idem_begin("cli|none", "done", "h2", later)
+                .await
+                .unwrap(),
+            IdemBegin::Fresh
+        );
+        assert_eq!(
+            db.idem_begin("cli|none", "waits", "h", later)
+                .await
+                .unwrap(),
+            IdemBegin::Replay(pending.into()),
+            "a key waiting on a confirmation stays"
+        );
+        assert_eq!(
+            db.idem_begin("cli|none", "runs", "h", later).await.unwrap(),
+            IdemBegin::InProgress,
+            "a running key stays"
+        );
+    });
+}
+
 #[test] // spec: CORE-016
 fn running_rows_are_released_on_reopen() {
     let env = TestEnv::new();
@@ -284,7 +347,7 @@ fn running_rows_are_released_on_reopen() {
                     db.idem_begin("cli|none", key, "h", at).await.unwrap(),
                     IdemBegin::Fresh
                 );
-                db.idem_finish("cli|none", key, Some("{}".into()))
+                db.idem_finish("cli|none", key, Some(("{}".into(), at)))
                     .await
                     .unwrap();
             }
@@ -329,19 +392,21 @@ fn prune_uses_the_callers_clock() {
     let path = env.root().join("state.db");
     let db = StateDb::open(&path, StateScope::Suite, no_fatal()).expect("open");
     let fake_now = now_secs() + 400 * 24 * 60 * 60;
+    // A stored `pending_confirmation`, which the 7-day expiry of a finished key leaves alone.
+    let pending = r#"{"status":"pending_confirmation","confirmation_id":"c1","retry_token":"k","expires_at":"x","covers":["confirm"]}"#;
     runtime().block_on(async {
         assert_eq!(
             db.idem_begin("cli|none", "k", "h", fake_now).await.unwrap(),
             IdemBegin::Fresh
         );
-        db.idem_finish("cli|none", "k", Some("{}".into()))
+        db.idem_finish("cli|none", "k", Some((pending.into(), fake_now)))
             .await
             .unwrap();
         // 29 days later by the same clock: still replayed.
         let later = fake_now + THIRTY_DAYS - 24 * 60 * 60;
         assert_eq!(
             db.idem_begin("cli|none", "k", "h", later).await.unwrap(),
-            IdemBegin::Replay("{}".into())
+            IdemBegin::Replay(pending.into())
         );
         // 31 days later: pruned, so the key is fresh.
         let much_later = fake_now + THIRTY_DAYS + 24 * 60 * 60;
@@ -360,7 +425,7 @@ fn prune_uses_the_callers_clock() {
             db.idem_begin("cli|none", "j", "h", fake_now).await.unwrap(),
             IdemBegin::Fresh
         );
-        db.idem_finish("cli|none", "j", Some("{}".into()))
+        db.idem_finish("cli|none", "j", Some(("{}".into(), fake_now)))
             .await
             .unwrap();
     });
@@ -601,7 +666,7 @@ fn idem_finish_on_a_missing_row_is_an_error() {
     let db = StateDb::open(&path, StateScope::Suite, no_fatal()).expect("open");
     let now = now_secs();
     runtime().block_on(async {
-        for outcome in [None, Some("{}".to_string())] {
+        for outcome in [None, Some(("{}".to_string(), now))] {
             let err = db
                 .idem_finish("cli|none", "never-begun", outcome.clone())
                 .await
@@ -616,7 +681,7 @@ fn idem_finish_on_a_missing_row_is_an_error() {
             db.idem_begin("cli|none", "k", "h", now).await.unwrap(),
             IdemBegin::Fresh
         );
-        db.idem_finish("cli|none", "k", Some("{}".into()))
+        db.idem_finish("cli|none", "k", Some(("{}".into(), now)))
             .await
             .unwrap();
         assert!(matches!(
@@ -696,10 +761,10 @@ fn migration_10_adds_family_and_captures() {
     db.close().expect("close");
 
     let migrated = StateDb::open(&path, StateScope::Suite, no_fatal()).expect("migrate");
-    // Migrated through 10 to the newest (13, the caps last set).
-    assert_eq!(migrated.schema_version(), 13);
-    assert_eq!(known(), 13);
-    assert_eq!(lil_schema::SUITE_STATE_SCHEMA, 13);
+    // Migrated through 10 to the newest (14, the idempotency rows' finish time).
+    assert_eq!(migrated.schema_version(), 14);
+    assert_eq!(known(), 14);
+    assert_eq!(lil_schema::SUITE_STATE_SCHEMA, 14);
     migrated.close();
     let db = read_only(&path);
     let row: (String, Option<String>, i64) = db
@@ -729,6 +794,172 @@ fn migration_10_adds_family_and_captures() {
     insert(1).unwrap();
     assert!(insert(1).is_err(), "one capture per engine and time");
     insert(2).unwrap();
+}
+
+/// Writes `path` as a `state.db` at schema `version` (the first `version` of `migrations`)
+/// holding one idempotency row, key `old`.
+fn old_state_db(env: &TestEnv, path: &Path, migrations: &[&str], version: usize) {
+    env.write_state_db_version(path, i64::try_from(version).unwrap(), true);
+    let db = Connection::open(path).expect("open the old database");
+    for m in &migrations[..version] {
+        db.execute_batch(m).expect("an earlier migration");
+    }
+    db.execute(
+        "INSERT INTO idempotency (scope, key, args_hash, state, created_utc)
+         VALUES ('cli|none', 'old', 'h', 'done', 1)",
+        [],
+    )
+    .expect("an old row");
+    db.close().expect("close");
+}
+
+/// The files under `pre-migration`, as `(folder, file)`, sorted.
+fn pre_migration_copies(env: &TestEnv) -> Vec<(String, String)> {
+    let root = env.env.pre_migration_dir();
+    let mut found = Vec::new();
+    let Ok(folders) = std::fs::read_dir(&root) else {
+        return found;
+    };
+    for folder in folders {
+        let folder = folder.unwrap();
+        for file in std::fs::read_dir(folder.path()).unwrap() {
+            found.push((
+                folder.file_name().to_string_lossy().into_owned(),
+                file.unwrap().file_name().to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// `user_version` and the idempotency keys of `path`, read-only.
+fn version_and_keys(path: &Path) -> (i64, Vec<String>) {
+    let db = read_only(path);
+    let version = db
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    let keys = db
+        .prepare("SELECT key FROM idempotency ORDER BY key")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    (version, keys)
+}
+
+/// Before a pending migration, the suite's and a workspace's `state.db` are copied to
+/// `pre-migration\<utc>\` under names that don't collide; each copy opens at the old schema
+/// with the old rows. With nothing pending, nothing is copied.
+#[test] // spec: OPS-082, OPS-083, CORE-004
+fn a_pending_migration_is_copied_first() {
+    let env = TestEnv::new();
+    let suite = env.env.suite_state_db();
+    old_state_db(&env, &suite, SUITE_MIGRATIONS, 8);
+    let ws = workspace_ref(&env.make_workspace("alpha"));
+    let ws_db = env
+        .env
+        .workspace_local_dir(&ws.path)
+        .unwrap()
+        .join("state.db");
+    old_state_db(&env, &ws_db, WORKSPACE_MIGRATIONS, 8);
+
+    let reg = StateRegistry::open(&env.env, no_fatal()).expect("migrate the suite db");
+    assert_eq!(reg.suite().schema_version(), known());
+    let copies = pre_migration_copies(&env);
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    let (stamp, file) = &copies[0];
+    assert_eq!(file, "suite-state.db");
+    assert_eq!(stamp.len(), 16, "a compact UTC stamp: {stamp}");
+    assert!(
+        stamp.ends_with('Z') && stamp.as_bytes()[8] == b'T',
+        "{stamp}"
+    );
+    let copy = env.env.pre_migration_dir().join(stamp).join(file);
+    assert_eq!(version_and_keys(&copy), (8, vec!["old".to_string()]));
+
+    let db = runtime()
+        .block_on(reg.for_workspace(&ws, lil_core::workspace::Access::ReadWrite))
+        .expect("migrate the workspace db");
+    assert_eq!(
+        db.schema_version(),
+        i64::try_from(WORKSPACE_MIGRATIONS.len()).unwrap()
+    );
+    let copies = pre_migration_copies(&env);
+    let ws_file = format!("workspace-{}-state.db", ws.id);
+    let (stamp, _) = copies
+        .iter()
+        .find(|(_, f)| *f == ws_file)
+        .unwrap_or_else(|| panic!("no workspace copy: {copies:?}"));
+    let copy = env.env.pre_migration_dir().join(stamp).join(&ws_file);
+    assert_eq!(version_and_keys(&copy), (8, vec!["old".to_string()]));
+    reg.close();
+
+    // Nothing pending: nothing copied.
+    let reg = StateRegistry::open(&env.env, no_fatal()).expect("reopen");
+    runtime()
+        .block_on(reg.for_workspace(&ws, lil_core::workspace::Access::ReadWrite))
+        .expect("reopen the workspace db");
+    reg.close();
+    assert_eq!(pre_migration_copies(&env), copies);
+}
+
+/// A copy that can't be made (here the `pre-migration` folder's place is taken by a file)
+/// stops the open before any migration: the database keeps its bytes and schema, and the
+/// error says why.
+#[test] // spec: OPS-083, OPS-082
+fn a_failed_copy_leaves_the_database_unmigrated() {
+    let env = TestEnv::new();
+    let suite = env.env.suite_state_db();
+    old_state_db(&env, &suite, SUITE_MIGRATIONS, 8);
+    let before = sha256_file(&suite);
+    write_file(
+        &env.env.pre_migration_dir(),
+        b"a file where the folder goes",
+    );
+
+    let err = StateRegistry::open(&env.env, no_fatal()).expect_err("the copy fails");
+    let StateError::Io(why) = &err else {
+        panic!("not an Io error: {err:?}");
+    };
+    assert!(why.contains("the migration didn't start"), "{why}");
+    assert!(why.contains("before its migration"), "{why}");
+    assert_eq!(version_and_keys(&suite), (8, vec!["old".to_string()]));
+    assert_eq!(sha256_file(&suite), before, "the database is untouched");
+}
+
+/// A migration's copy removes the copies older than 90 days, and leaves younger ones and
+/// folders that aren't copies.
+#[test] // spec: OPS-082
+fn copies_older_than_90_days_are_pruned() {
+    const DAY: i64 = 24 * 60 * 60;
+    let env = TestEnv::new();
+    let root = env.env.pre_migration_dir();
+    let old = lil_schema::time::compact(now_secs() - 91 * DAY);
+    let young = lil_schema::time::compact(now_secs() - 89 * DAY);
+    for folder in [old.as_str(), young.as_str(), "20000101 notes"] {
+        write_file(
+            &root.join(folder).join("suite-state.db"),
+            b"an earlier copy",
+        );
+    }
+    old_state_db(&env, &env.env.suite_state_db(), SUITE_MIGRATIONS, 8);
+
+    StateRegistry::open(&env.env, no_fatal())
+        .expect("migrate")
+        .close();
+    let folders: Vec<String> = pre_migration_copies(&env)
+        .into_iter()
+        .map(|(folder, _)| folder)
+        .collect();
+    assert!(!folders.contains(&old), "{folders:?}");
+    assert!(folders.contains(&young), "{folders:?}");
+    assert!(
+        folders.contains(&"20000101 notes".to_string()),
+        "{folders:?}"
+    );
+    assert_eq!(folders.len(), 3, "the new copy too: {folders:?}");
 }
 
 /// Suite migration 12 and workspace migration 9 (`CONFIRM_FACTS`, P4b-R9, P4b-R33): a
@@ -799,7 +1030,8 @@ async fn old_confirmation_rows_read_after_the_migration() {
     db.close().expect("close");
 
     // A workspace database at 8 with one too: it migrates to the newest (9 added the three
-    // columns, NULL here; 10 the inbox's seen files; 11 the one-time passes).
+    // columns, NULL here; 10 the inbox's seen files; 11 the one-time passes; 12 the
+    // idempotency rows' finish time).
     let ws_db = env.root().join("ws-local").join("state.db");
     env.write_state_db_version(&ws_db, 8, true);
     let db = Connection::open(&ws_db).expect("open the old workspace database");
@@ -809,8 +1041,8 @@ async fn old_confirmation_rows_read_after_the_migration() {
     insert_row(&db, "cf_00000000000000b1", "cli|ws1");
     db.close().expect("close");
     let migrated = StateDb::open(&ws_db, StateScope::Workspace, no_fatal()).expect("migrate");
-    assert_eq!(migrated.schema_version(), 11);
-    assert_eq!(lil_schema::WORKSPACE_STATE_SCHEMA, 11);
+    assert_eq!(migrated.schema_version(), 12);
+    assert_eq!(lil_schema::WORKSPACE_STATE_SCHEMA, 12);
     migrated.close();
     let nulls: (Option<String>, Option<String>, Option<String>) = read_only(&ws_db)
         .query_row(
@@ -823,7 +1055,7 @@ async fn old_confirmation_rows_read_after_the_migration() {
 
     // The suite one, through the core: the row reads, and the retry with its key runs.
     let states = Arc::new(StateRegistry::open(&env.env, no_fatal()).expect("migrate"));
-    assert_eq!(states.suite().schema_version(), 13);
+    assert_eq!(states.suite().schema_version(), 14);
     let dyn_clock: Arc<dyn Clock> = clock.clone();
     let ids: Arc<dyn IdSource> = Arc::new(SeqIds::new());
     let events = Arc::new(lil_core::events::EventBus::new(dyn_clock.clone()));

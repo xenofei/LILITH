@@ -777,22 +777,26 @@ fn wait_until_idle(lifecycle: &lil_core::Lifecycle) {
 }
 
 #[test] // spec: ARCH-025, CORE-016
-fn oversized_result_is_an_error_that_replays_and_connection_stays() {
+fn oversized_write_result_is_cut_ok_that_replays_and_connection_stays() {
     let env = TestEnv::new();
     let _core = core(&env);
     let mut pipe = connect(&env, json!({}));
     let big = json!({"label": "big", "pad": lil_protocol::MAX_LINE_BYTES});
 
-    // The result would not fit in a line: the caller gets core.bug, plainly worded.
+    // The result of a write would not fit in a line: the work is done, so the caller gets
+    // `ok` cut to `structured: {truncated: true}`, never core.bug.
     let first = pipe.tool("test.write", big.clone(), Some("k-big"));
-    // (Only the error is printed: a failing result is 4 MiB.)
-    assert_eq!(first["status"], "error", "error: {}", first["error"]);
-    assert_eq!(first["error"]["code"], "core.bug", "{}", first["error"]);
-    assert_eq!(first["error"]["category"], "bug", "{}", first["error"]);
-    let message = first["error"]["message"].as_str().unwrap_or_default();
-    assert!(message.contains("too large to send"), "{message}");
+    // (Only the status and structured are printed: a failing result is 4 MiB.)
+    assert_eq!(first["status"], "ok", "status: {}", first["status"]);
+    assert_eq!(
+        first["structured"],
+        json!({"truncated": true}),
+        "{}",
+        first["structured"]
+    );
+    assert_eq!(first["artifacts"], json!([]));
 
-    // The stored outcome is that error: a retry with the same key replays it, byte for byte,
+    // The stored outcome is the cut one: a retry with the same key replays it, byte for byte,
     // and does not run the tool again.
     let replay = pipe.tool("test.write", big, Some("k-big"));
     assert_eq!(replay, first);

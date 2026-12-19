@@ -521,6 +521,64 @@ TestCase {
         compare(line(panel), "Already in “Fire set”.")
     }
 
+    // ARCH-025: `collections.list` cuts a collection's refs to its first 100 (`refs_truncated`).
+    // B and "Add to collection" then read the collection whole (`collection.get`) and decide on that:
+    // an asset stored past the first 100 is in, so B takes it out and the menu adds nothing.
+    function test_a_cut_collection_is_read_whole_before_b_or_the_menu_decide() { // spec: ARCH-025, APP-143, APP-147, CORE-155
+        const core = makeCore()
+        const all = plain(2)
+        const panel = makePanel(core)
+        const many = []
+        for (let i = 0; i < 150; ++i)
+            many.push({ref: "q/x" + i, state: "ok"})
+        many.push({ref: "p/a0000", state: "ok"})
+        const quick = Shapes.quickCollection(many)
+        const fire = Shapes.collection(c1, "Fire set", many)
+        loadPanel(core, panel, all, [Shapes.listedCut(quick), Shapes.listedCut(fire)])
+        focusGrid(panel)
+        panel.grid.selectRow(0, "only")
+        const gets = () => core.calls.filter(c => c.name === "collection.get")
+
+        keyClick(Qt.Key_B)
+        compare(callsOf(core, "collection.save").length, 0, "nothing saved on a cut list")
+        compare(gets().length, 1)
+        compare(gets()[0].args, {id: Shapes.quickId})
+        keyClick(Qt.Key_B)
+        compare(gets().length, 1, "a second B while the read is out sends nothing")
+        core.respond(gets()[0].id, Shapes.collectionGot(quick))
+        compare(callsOf(core, "collection.save").map(c => c.args), [{id: Shapes.quickId, remove: ["p/a0000"]}],
+                "in past the first 100: taken out")
+        core.respond(open(core, "collection.save")[0].id, Shapes.collectionSaved(Shapes.quickCollection(many.slice(0, 150))))
+        compare(line(panel), "Removed 1 from the quick collection.")
+
+        // The menu on a cut collection: read whole, and the asset is in already.
+        const menu = menuAtCurrent(panel)
+        menu.collectionsMenu.itemAt(1).triggered()
+        tryVerify(() => !menu.visible, 2000)
+        compare(gets().length, 2)
+        compare(gets()[1].args, {id: c1})
+        core.respond(gets()[1].id, Shapes.collectionGot(fire))
+        compare(callsOf(core, "collection.save").length, 1, "nothing more sent")
+        compare(line(panel), "Already in “Fire set”.")
+
+        // A read that fails changes nothing and says why.
+        focusGrid(panel)
+        keyClick(Qt.Key_B)
+        compare(gets().length, 2, "the quick collection the save answered is whole: no read")
+        core.respond(open(core, "collection.save")[0].id, Shapes.collectionSaved(quick))
+        // The whole entry read replaced the held one; the list read again holds it cut once more.
+        core.emit("workspace", "event", Shapes.collectionEvent(c1, fire))
+        tryVerify(() => open(core, "collections.list").length === 1, 2000)
+        answerLists(core, [Shapes.listedCut(quick), Shapes.listedCut(fire)])
+        tryVerify(() => !!panel.sources.collections[1].refs_truncated, 2000)
+        panel.grid.selectRow(1, "only")
+        const again = menuAtCurrent(panel)
+        again.collectionsMenu.itemAt(1).triggered()
+        tryVerify(() => !again.visible, 2000)
+        core.respond(gets()[2].id, Shapes.refusal("store.io", "The disk is busy."))
+        compare(line(panel), "“Fire set” wasn't changed: The disk is busy.")
+    }
+
     // A save's answer that comes after the workspace changed isn't held in the new list. [R14]
     function test_an_answer_for_another_workspace_isnt_held() { // spec: CORE-155
         const core = makeCore()

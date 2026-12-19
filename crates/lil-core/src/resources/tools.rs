@@ -3,22 +3,24 @@
 //! | Tool | Effect | Arguments | `structured` result |
 //! |---|---|---|---|
 //! | `resource.save` | write | `{kind, id, name, data, scope?}` | `{resource, path, replaced_entry_id?}` |
-//! | `resource.list` | read | `{kind?, scope?}` | `{resources: [{kind, id, name, scope, updated}]}` |
+//! | `resource.list` | read | `{kind?, scope?, cursor?}` | `{resources: [{kind, id, name, scope, updated}], next_cursor?}` |
 //! | `resource.get` | read | `{kind, id, scope?}` | `{resource, path, scope}` |
 //! | `resource.delete` | destructive | `{kind, id, scope?}` | `{entry_id, scope}` |
 //!
 //! `path` is relative to the scope's resources folder, `<kind>/<id>.json` with a forward slash
 //! (ruling P3-R13). `replaced_entry_id` is the trash entry of the version a save replaced.
+//! `resource.list` pages by offset (`tools::paging`: a page ends before its rows' JSON passes
+//! `LIST_ROWS_BYTES`, ARCH-025).
 
 use std::sync::Arc;
 
-use lil_protocol::EffectClass;
+use lil_protocol::{EffectClass, Listed};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{RESOURCES_MODULE, Resource, ResourceScope, ResourceSummary, Resources, default_scope};
-use crate::tools::{Registry, typed_tool};
+use crate::tools::{Registry, offset_of, offset_page, typed_tool};
 
 const SAVE_DESCRIPTION: &str = "Save a Library resource: a swatch, palette, prompt_preset, \
     style_preset, model_profile, prompt_brief or workflow, as one JSON file. scope is workspace \
@@ -29,7 +31,10 @@ const SAVE_DESCRIPTION: &str = "Save a Library resource: a swatch, palette, prom
     time.";
 
 const LIST_DESCRIPTION: &str = "List Library resources: kind, id, name, scope and last update, \
-    for one kind or all, in the workspace, the personal scope or (without scope) both.";
+    for one kind or all, in the workspace, the personal scope or (without scope) both. A row \
+    over 64 KiB of JSON is listed as its scope, kind and id with row_cut: true (resource.get \
+    reads it). A page may end before the list does (under 3 MiB): pass its next_cursor as \
+    cursor for the rest.";
 
 const GET_DESCRIPTION: &str = "Read one Library resource by kind and id. Without scope \
     both scopes are searched; an id that exists in both needs scope \
@@ -68,11 +73,19 @@ struct SaveResult {
 struct ListArgs {
     kind: Option<String>,
     scope: Option<ResourceScope>,
+    /// The previous page's `next_cursor`.
+    cursor: Option<String>,
 }
+
+/// What a resource too large to list keeps (`lil_protocol::RowStub`, ARCH-025).
+const LISTED_IDS: &[&str] = &["scope", "kind", "id"];
 
 #[derive(Debug, Serialize, JsonSchema)]
 struct ListResult {
-    resources: Vec<ResourceSummary>,
+    resources: Vec<Listed<ResourceSummary>>,
+    /// Pass it as `cursor` for the next page; absent on the last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -154,9 +167,17 @@ pub fn register_resource_tools(reg: &mut Registry, resources: &Arc<Resources>) {
         move |ctx, args: ListArgs| {
             let r = r.clone();
             Box::pin(async move {
+                let skip = offset_of(args.cursor.as_deref(), "resource.list", &ctx.trace_id)?;
                 let resources = r.list(ctx, args.kind.as_deref(), args.scope).await?;
+                let (resources, next_cursor) = offset_page(resources, skip, LISTED_IDS);
                 let summary = format!("{} resource(s)", resources.len());
-                Ok((ListResult { resources }, summary))
+                Ok((
+                    ListResult {
+                        resources,
+                        next_cursor,
+                    },
+                    summary,
+                ))
             })
         },
     ));

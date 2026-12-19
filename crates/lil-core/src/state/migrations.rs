@@ -348,6 +348,11 @@ const CAPS_SET: &str = "CREATE TABLE caps_set (
     currency TEXT NOT NULL
 );";
 
+/// Suite migration 14 and workspace migration 12: when a call's outcome was stored (CORE-016:
+/// a finished key expires 7 days after it finished). `NULL` on rows finished before it, which
+/// read as their `created_utc`.
+const IDEMPOTENCY_FINISHED: &str = "ALTER TABLE idempotency ADD COLUMN finished_utc INTEGER;";
+
 /// The suite `state.db` (`Env::local_dir()\state.db`).
 pub const SUITE_MIGRATIONS: &[&str] = &[
     IDEMPOTENCY_V1,
@@ -363,6 +368,7 @@ pub const SUITE_MIGRATIONS: &[&str] = &[
     RESTART_HOLD_TOASTS,
     CONFIRM_FACTS,
     CAPS_SET,
+    IDEMPOTENCY_FINISHED,
 ];
 
 /// A workspace's `state.db` (`Env::workspace_local_dir(ws)\state.db`).
@@ -378,6 +384,7 @@ pub const WORKSPACE_MIGRATIONS: &[&str] = &[
     CONFIRM_FACTS,
     INBOX_SEEN,
     DONE_ONCE,
+    IDEMPOTENCY_FINISHED,
 ];
 
 #[cfg(test)]
@@ -406,11 +413,12 @@ mod tests {
                     "args_hash",
                     "state",
                     "outcome",
-                    "created_utc"
+                    "created_utc",
+                    "finished_utc"
                 ]
             );
             let bad = db.execute(
-                "INSERT INTO idempotency VALUES ('s', 'k', 'h', 'lost', NULL, 0)",
+                "INSERT INTO idempotency VALUES ('s', 'k', 'h', 'lost', NULL, 0, NULL)",
                 [],
             );
             assert!(bad.is_err(), "the state CHECK constraint is missing");
@@ -450,7 +458,11 @@ mod tests {
             columns("generated_pending"),
             ["key", "path", "old_sha256", "new_sha256", "started_utc"]
         );
-        assert_eq!(SUITE_MIGRATIONS.len(), 13);
+        assert_eq!(SUITE_MIGRATIONS.len(), 14);
+        assert_eq!(
+            SUITE_MIGRATIONS[13], IDEMPOTENCY_FINISHED,
+            "appended, never inserted"
+        );
         assert_eq!(SUITE_MIGRATIONS[12], CAPS_SET, "appended, never inserted");
         assert_eq!(
             SUITE_MIGRATIONS[11], CONFIRM_FACTS,
@@ -468,7 +480,11 @@ mod tests {
             SUITE_MIGRATIONS[9], ENGINE_RECORDS,
             "appended, never inserted"
         );
-        assert_eq!(WORKSPACE_MIGRATIONS.len(), 11);
+        assert_eq!(WORKSPACE_MIGRATIONS.len(), 12);
+        assert_eq!(
+            WORKSPACE_MIGRATIONS[11], IDEMPOTENCY_FINISHED,
+            "appended, never inserted"
+        );
         assert_eq!(
             WORKSPACE_MIGRATIONS[9], INBOX_SEEN,
             "appended, never inserted"

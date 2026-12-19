@@ -25,7 +25,9 @@
 //! is, so this core's own running idempotency rows are never released by a reopen.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -49,7 +51,7 @@ use crate::index::{Index, IndexError};
 pub use crate::state::WorkspaceRef;
 use crate::state::{StateDb, StateError, StateRegistry};
 pub use crate::store::Access;
-use crate::store::{FailPoints, Store, Writer, WsPath, fsops, record_workspace_id};
+use crate::store::{FailPoints, PurgedAsset, Store, Writer, WsPath, fsops, record_workspace_id};
 use crate::watch::{WatchConfig, Watcher};
 
 /// The UI action and the tool that make another workspace the default (`lil workspace use`).
@@ -438,7 +440,21 @@ pub struct WorkspaceHub {
     /// The default workspace of `suite.toml`, as last read.
     default: Mutex<Option<WorkspaceRef>>,
     opens: Mutex<Opens>,
+    /// Given the deleted assets each maintenance pass purged (`set_purged_assets_hook`); read
+    /// at purge time, so it applies to workspaces opened before it was set too.
+    purged_assets_hook: Arc<Mutex<Option<PurgedAssetsHook>>>,
 }
+
+/// Given, after a maintenance pass of a read-write workspace purged deleted assets
+/// ([`MaintenanceReport::purged_assets`](crate::store::MaintenanceReport)), the workspace's
+/// store, its local data folder (`OpenWorkspace::local_dir`) and those assets. The server sets
+/// it (`WorkspaceHub::set_purged_assets_hook`): the pick log's clean-up (CORE-176). The
+/// maintenance task waits for its future before the next pass.
+pub type PurgedAssetsHook = Arc<
+    dyn Fn(Arc<Store>, PathBuf, Vec<PurgedAsset>) -> Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 impl std::fmt::Debug for WorkspaceHub {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -475,9 +491,15 @@ impl WorkspaceHub {
             watch,
             default: Mutex::new(None),
             opens: Mutex::new(Opens::default()),
+            purged_assets_hook: Arc::new(Mutex::new(None)),
         });
         hub.refresh_default();
         hub
+    }
+
+    /// Sets the hook each maintenance pass hands the deleted assets it purged to.
+    pub fn set_purged_assets_hook(&self, hook: PurgedAssetsHook) {
+        *lock(&self.purged_assets_hook) = Some(hook);
     }
 
     /// The core's paths.
@@ -766,7 +788,7 @@ impl WorkspaceHub {
             gone: watch::Sender::new(()),
         });
         if access == Access::ReadWrite {
-            spawn_daily_maintenance(&open);
+            spawn_daily_maintenance(&open, self.purged_assets_hook.clone());
         }
         spawn_verify_ticks(&open);
         Ok(open)
@@ -1010,12 +1032,16 @@ pub const MAINTENANCE_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
 /// The task holds no reference to the [`OpenWorkspace`], only a weak one to its store and the
 /// workspace's `shut` flag, so a close (or a reopen, which waits for the close) is never held
 /// up by a pass. A pass stops between trash entries and between assets once the workspace is
-/// closed, and a closed workspace ends the task.
-fn spawn_daily_maintenance(open: &Arc<OpenWorkspace>) {
-    let (store, shut, path) = (
+/// closed, and a closed workspace ends the task. The deleted assets the pass purged go next to
+/// the hook the server sets ([`PurgedAssetsHook`], CORE-176: the pick log's clean-up), read from
+/// `hook` at that moment, with the store and the local data folder; without a hook, or without
+/// a local data folder, nothing more happens.
+fn spawn_daily_maintenance(open: &Arc<OpenWorkspace>, hook: Arc<Mutex<Option<PurgedAssetsHook>>>) {
+    let (store, shut, path, local) = (
         Arc::downgrade(&open.store),
         open.shut.clone(),
         open.ws.path.clone(),
+        open.local_dir.clone(),
     );
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(MAINTENANCE_PERIOD);
@@ -1034,6 +1060,14 @@ fn spawn_daily_maintenance(open: &Arc<OpenWorkspace>) {
                 Ok(report) => {
                     if !report.purged.is_empty() || !report.runs_trashed.is_empty() {
                         tracing::info!(workspace = %path.display(), ?report, "workspace maintenance");
+                    }
+                    if let Some(local) = local.clone()
+                        && !report.purged_assets.is_empty()
+                    {
+                        let hook = lock(&hook).clone();
+                        if let Some(hook) = hook {
+                            hook(store.clone(), local, report.purged_assets).await;
+                        }
                     }
                 }
                 Err(e) => {

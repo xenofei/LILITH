@@ -1,5 +1,6 @@
 //! The Asset browser's own state (APP-157, APP-038; P4c-R27, Appendix J "App state"):
-//! `<local dir>\apps\<app>\browser.json`,
+//! `<local dir>\shell\browser.json`, one for every app that shows the panel
+//! ([`crate::shared_state`]),
 //! `{"version": 1, "sources": {"<source key>": {"filters", "sort", "tile_px"}}, "last_source", "loupe"}`.
 //!
 //! Each browser source keeps its own filters, sort and thumbnail size; `last_source` is the one
@@ -32,7 +33,7 @@ use crate::layout_file::{retry_shared, set_aside, write_replacing};
 /// The `version` this build reads and writes.
 pub const BROWSER_VERSION: u64 = 1;
 
-/// The file's name in the app's state folder.
+/// The file's name in the shared panels' state folder.
 pub const BROWSER_FILE: &str = "browser.json";
 
 /// The thumbnail size of a source never seen (APP-038's second tier).

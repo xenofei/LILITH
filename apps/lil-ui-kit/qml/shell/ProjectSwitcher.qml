@@ -95,20 +95,26 @@ Item {
         if (_listCall)
             _listCall.cancel()
         const asked = workspaceId()
-        _listCall = CoreCall.call(core, "projects.list", {}, {
+        // Every page (ARCH-025); a later page that fails leaves the rows read so far listed.
+        const listed = r => {
+            const rows = (r.structured || {}).projects || []
+            const names = Object.create(null)
+            for (const p of rows)
+                names[p.project] = p.name
+            root._names = names
+            root.projects = rows
+            popup.view.currentIndex = rows.findIndex(p => p.project === root.current)
+        }
+        _listCall = CoreCall.callPages(core, "projects.list", {}, "projects", p => p && p.project, {
             owner: root,
             ok: r => {
                 root._listCall = null
-                const rows = (r.structured || {}).projects || []
-                const names = Object.create(null)
-                for (const p of rows)
-                    names[p.project] = p.name
-                root._names = names
-                root.projects = rows
-                popup.view.currentIndex = rows.findIndex(p => p.project === root.current)
+                listed(r)
             },
-            error: e => {
+            error: (e, partial) => {
                 root._listCall = null
+                if (partial)
+                    listed(partial)
                 if (e && e.code === "workspace.unsupported" && asked === root.workspaceId()) {
                     root.workspaceRefused(String(e.message))
                     popup.message = root.movedReason
@@ -267,6 +273,10 @@ Item {
             required property int index
             readonly property string name: root.shown(modelData.name || modelData.project, 60)
             readonly property string detail: {
+                // A project too large to list comes as a stub of its slug (`row_cut`, ARCH-025): it
+                // can still be chosen by it.
+                if (modelData.row_cut)
+                    return "too large to list"
                 const n = Number(modelData.assets) || 0
                 const assets = n === 1 ? "1 asset" : MoneyText.count(n) + " assets"
                 return modelData.status ? assets + " · " + root.shown(modelData.status, 24) : assets

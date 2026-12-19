@@ -112,8 +112,39 @@ pub struct TrashRecord {
 pub struct MaintenanceReport {
     /// The `entry_id`s of the purged trash entries.
     pub purged: Vec<String>,
+    /// The deleted assets among them (reason [`ASSET_TRASH_REASON`], a whole asset folder):
+    /// they left the trash for good, so their pick log copies can go (CORE-176).
+    pub purged_assets: Vec<PurgedAsset>,
     /// The rejected run folders moved to the trash.
     pub runs_trashed: Vec<WsPath>,
+}
+
+/// A deleted asset whose trash entry was purged (CORE-176).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurgedAsset {
+    pub project: String,
+    pub asset_id: String,
+    /// When it went to the trash (RFC 3339 UTC, the entry's `moved_utc`).
+    pub moved_utc: String,
+}
+
+impl PurgedAsset {
+    /// The asset of `record`, when it is a deleted asset's entry.
+    fn of(record: &TrashRecord) -> Option<PurgedAsset> {
+        if record.reason != ASSET_TRASH_REASON {
+            return None;
+        }
+        let rel = WsPath::parse(&record.original_path).ok()?;
+        if !is_asset_folder(&rel) {
+            return None;
+        }
+        let parts: Vec<&str> = record.original_path.split('/').collect();
+        Some(PurgedAsset {
+            project: parts[1].to_string(),
+            asset_id: parts[3].to_string(),
+            moved_utc: record.moved_utc.clone(),
+        })
+    }
 }
 
 /// A trash entry found on disk.
@@ -1351,6 +1382,7 @@ impl Store {
                 Ok(()) => {
                     tracing::info!(entry = %entry.record.entry_id, "trash entry purged");
                     report.purged.push(entry.record.entry_id.clone());
+                    report.purged_assets.extend(PurgedAsset::of(&entry.record));
                 }
                 Err(e) => {
                     tracing::warn!(entry = %entry.dir.display(), error = %e, "a trash entry couldn't be purged; the next run tries again");

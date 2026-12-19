@@ -63,6 +63,9 @@ pub const NO_ACTIVATE: &str = "--no-activate";
 pub const INTENT: &str = "--intent";
 
 /// `--confirm [<id>]`: the confirm window, on one confirmation or (with no id) every pending one.
+/// Only `lil confirm-window` starts the app with it, a command an agent's shell can run, so the
+/// window it opens never takes the focus, as under [`NO_ACTIVATE`], whoever started it (ARCH-053).
+/// A `confirm/` link you clicked still comes to the front.
 pub const CONFIRM: &str = "--confirm";
 
 /// The largest `.lilref` file read (Appendix G).
@@ -306,6 +309,8 @@ fn read(args: &[String], env: &Env) -> Result<BootPlan, &'static str> {
             return Err(TWO_ARGUMENTS);
         }
         plan.mode = Mode::Confirm { id };
+        // `lil confirm-window`'s window never takes the focus (ARCH-053).
+        plan.no_activate = true;
     }
     if let Some(arg) = positional {
         match classify(arg, env) {
@@ -894,6 +899,7 @@ mod tests {
         let p = plan(CONFIRM);
         assert_eq!(p.mode, Mode::Confirm { id: None });
         assert_eq!(p.opened, None);
+        assert!(p.no_activate, "lil confirm-window's start takes no focus");
         let p = plan(&format!("--confirm {CF}"));
         assert_eq!(
             p.mode,
@@ -901,6 +907,8 @@ mod tests {
                 id: Some(CF.into())
             }
         );
+        assert!(p.no_activate, "lil confirm-window's start takes no focus");
+        assert_eq!(p.args, ["--confirm", CF], "forwarded as it came");
 
         let p = plan(&format!("lil-dev:confirm/{CF}"));
         assert_eq!(
@@ -910,6 +918,7 @@ mod tests {
             }
         );
         assert_eq!(p.opened, Some(Opened::Confirm(CF.into())));
+        assert!(!p.no_activate, "a link you clicked comes to the front");
         let p = plan(&format!("\"LIL-DEV:deny/{CF}/{TOKEN}/\""));
         assert_eq!(
             p.opened,
@@ -1126,6 +1135,10 @@ mod tests {
         assert_eq!(kind("")["focus"], true);
         assert_eq!(kind("--confirm")["kind"], "confirm_list");
         assert_eq!(kind(&format!("--confirm {CF}"))["id"], CF);
+        // `lil confirm-window`'s window never takes the focus; a clicked link's still does.
+        assert_eq!(kind("--confirm")["focus"], false);
+        assert_eq!(kind(&format!("--confirm {CF}"))["focus"], false);
+        assert_eq!(kind(&format!("lil-dev:confirm/{CF}"))["focus"], true);
         assert_eq!(
             kind("lil-dev:task/j_0123456789abcdef")["job"],
             "j_0123456789abcdef"

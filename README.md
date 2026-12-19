@@ -48,7 +48,7 @@ cargo run -q -p lil-cli -- dev spec-report
 
 ## Build and run the app
 
-The Image app (`lil-image`) also needs Visual Studio or its Build Tools with the MSVC 14.44 x64 toolset, CMake 3.24 or later, Ninja, and Qt 6.12.0 with Qt WebEngine 6.140.0 for MSVC 2022 x64, in `C:\Qt\6.12.0\msvc2022_64` or the folder `LIL_QT_DIR` names. Run every CMake and CTest command through `tools/dev-shell.ps1`: it finds Visual Studio with vswhere, pins the MSVC 14.44 toolset (and stops if `cl` isn't 19.44) and puts the Qt folder first on `PATH`.
+The Image app (`lil-image`) also needs Visual Studio or its Build Tools with the MSVC 14.44 x64 toolset, CMake 3.24 or later, Ninja, and Qt 6.12.1 with Qt WebEngine 6.140.1 for MSVC 2022 x64, in `C:\Qt\6.12.1\msvc2022_64` or the folder `LIL_QT_DIR` names. Run every CMake and CTest command through `tools/dev-shell.ps1`: it finds Visual Studio with vswhere, pins the MSVC 14.44 toolset (and stops if `cl` isn't 19.44) and puts the Qt folder first on `PATH`.
 
 ```powershell
 pwsh -NoProfile -File tools/dev-shell.ps1 cmake --preset dev

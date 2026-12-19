@@ -51,7 +51,7 @@
 //! order (a new manifest if there is none, status by `change_status(…, CandidateRun)`, each run
 //! file with its `sha256`, and a jobs log line when `job_line` is true). An omitted `project`
 //! is the call's resolved project (`CallCtx::project`: the session's active project, else the
-//! workspace's hint, else `sketchbook`).
+//! workspace's hint, else its default project).
 //!
 //! `test.watch_fence` is the watcher fence (Global Constraints, Tests): `RawPipe::fence` writes
 //! `<ws>\.lilith\fence\<name>` (`<name>` is `<pid>-<n>`), then calls it, and it returns

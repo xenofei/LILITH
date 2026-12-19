@@ -111,7 +111,9 @@ impl Rows {
     }
 
     /// Inserts `row` first when its id is new, else updates it in place; `None` when it has no
-    /// id under `id_key`, or when it is older than the row held (module docs).
+    /// id under `id_key`, or when it is older than the row held (module docs). A stub
+    /// (`row_cut`, a row too large to list, ARCH-025) of a row held whole updates only its
+    /// `status`: the whole row stays.
     pub fn upsert(&mut self, row: Value, id_key: &str) -> Option<Change> {
         let id = row_id(&row, id_key)?;
         match self.index.get(&id) {
@@ -119,7 +121,15 @@ impl Rows {
                 if is_older(&row, &self.rows[at]) {
                     return None;
                 }
-                self.rows[at] = row;
+                let held = &mut self.rows[at];
+                if is_stub(&row) && !is_stub(held) {
+                    if let (Some(status), Some(fields)) = (row.get("status"), held.as_object_mut())
+                    {
+                        fields.insert("status".to_string(), status.clone());
+                    }
+                } else {
+                    *held = row;
+                }
                 Some(Change::Updated(at))
             }
             None => {
@@ -183,6 +193,11 @@ pub fn row_id(row: &Value, id_key: &str) -> Option<String> {
     }
 }
 
+/// Whether `row` is a stub of a row too large to list (`row_cut`, ARCH-025).
+pub fn is_stub(row: &Value) -> bool {
+    row.get("row_cut").and_then(Value::as_bool) == Some(true)
+}
+
 /// Whether `row` carries an earlier `updated` time than `held`.
 fn is_older(row: &Value, held: &Value) -> bool {
     let time = |v: &Value| v.get("updated").and_then(Value::as_str).map(str::to_string);
@@ -224,6 +239,39 @@ fn utc_parts(t: &str) -> Option<(&str, &str)> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// ARCH-025: a stub (`row_cut`) of a row held whole, from a page or a live insert, keeps
+    /// the whole row and takes only its `status`; a stub of a row not held, or of a stub, is
+    /// held as it comes.
+    #[test] // spec: ARCH-025, APP-114
+    fn a_stub_never_replaces_a_whole_row() {
+        let mut rows = Rows::default();
+        let whole = json!({"job_id": "j1", "kind": "comfy.prompt", "status": "queued",
+                           "updated": "2026-10-29T02:00:00Z"});
+        rows.replace(vec![whole.clone()], "job_id");
+        let stub = json!({"job_id": "j1", "status": "running", "row_cut": true});
+        assert_eq!(
+            rows.upsert(stub.clone(), "job_id"),
+            Some(Change::Updated(0))
+        );
+        let mut want = whole.clone();
+        want["status"] = json!("running");
+        assert_eq!(rows.get(0), Some(&want));
+        // From a page, the same.
+        let stub2 = json!({"job_id": "j1", "status": "failed", "row_cut": true});
+        let _ = rows.append_page(vec![stub2], "job_id");
+        want["status"] = json!("failed");
+        assert_eq!(rows.get(0), Some(&want));
+        // A stub of a row not held is held as it comes; a whole row replaces it.
+        let _ = rows.append_page(
+            vec![json!({"job_id": "j2", "status": "queued", "row_cut": true})],
+            "job_id",
+        );
+        assert_eq!(rows.get(1).unwrap()["row_cut"], true);
+        let whole2 = json!({"job_id": "j2", "kind": "comfy.prompt", "status": "running"});
+        rows.upsert(whole2.clone(), "job_id");
+        assert_eq!(rows.get(1), Some(&whole2));
+    }
 
     #[test] // spec: APP-025
     fn page_state_fetches_until_the_cursor_is_null() {

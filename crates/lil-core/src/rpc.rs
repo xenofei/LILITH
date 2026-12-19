@@ -25,8 +25,12 @@
 //!   `tools/call` go to the [`Dispatcher`] (the `tools` module; a draining core answers new
 //!   calls with `core.draining`); `lil/subscribe` and `lil/unsubscribe` go to the [`EventBus`];
 //!   `app/*` is refused with `caller.not_allowed` for anyone but a verified `ui:*` caller
-//!   (ARCH-031, APP-040), except `app/confirmations.list`, which `cli` may call too; protocol
-//!   1.1's `app/confirmations.list` and `app/confirmation.answer` go to the [`Confirm`]
+//!   (ARCH-031, APP-040), except `app/confirmations.list` and `app/confirmation.get`, which
+//!   `cli` may call too; protocol 1.1's `app/confirmations.list` (a page bounded in bytes,
+//!   its long `arguments` cut, with an offset `next_cursor`; ARCH-025), `app/confirmation.get`
+//!   (one confirmation with its whole arguments, its `files` and `facts.versions` paged within
+//!   the line cap, [`confirmation_get_page`]) and `app/confirmation.answer` go to the
+//!   [`Confirm`]
 //!   (they need `confirmations.v1` or `caps.v1` in the shared capabilities, else
 //!   `caller.not_allowed`), `app/caps.set` goes to the [`Caps`] (it needs `caps.v1`, else
 //!   `caller.not_allowed`; CORE-008), protocol 1.2's `app/queue.pause` and `app/queue.resume`
@@ -559,7 +563,7 @@ impl RpcRouter {
     }
 
     /// An `app/*` method (module docs). A verified `ui:*` caller may call each; `cli` only
-    /// `app/confirmations.list`; anyone else gets `caller.not_allowed`. Each needs
+    /// `app/confirmations.list` and `app/confirmation.get`; anyone else gets `caller.not_allowed`. Each needs
     /// `confirmations.v1` or `caps.v1` in the session's shared capabilities (`app/caps.set`:
     /// `caps.v1`), else `caller.not_allowed`. One this core does not define is -32601 for an
     /// app.
@@ -584,8 +588,9 @@ impl RpcRouter {
             outcome::<ToolOutput>(id.clone(), Outcome::Error { error })
         };
         let is_app = matches!(session.caller, CallerKind::Ui(_));
-        let may_call =
-            is_app || (m == app::CONFIRMATIONS_LIST && session.caller == CallerKind::Cli);
+        let may_call = is_app
+            || (matches!(m, app::CONFIRMATIONS_LIST | app::CONFIRMATION_GET)
+                && session.caller == CallerKind::Cli);
         if !may_call {
             return refuse(format!("{m} is for LILITH apps only."));
         }
@@ -738,7 +743,10 @@ impl RpcRouter {
             }
             return not_found(id);
         }
-        if !matches!(m, app::CONFIRMATIONS_LIST | app::CONFIRMATION_ANSWER) {
+        if !matches!(
+            m,
+            app::CONFIRMATIONS_LIST | app::CONFIRMATION_GET | app::CONFIRMATION_ANSWER
+        ) {
             return not_found(id);
         }
         if !has_confirmation_capability(session) {
@@ -765,18 +773,42 @@ impl RpcRouter {
                     ));
                 }
             };
+            // The cursor is the number of rows the earlier pages listed.
+            let skip = match p.cursor.as_deref().map(str::parse::<u32>) {
+                None => 0,
+                Some(Ok(n)) => n,
+                Some(Err(_)) => {
+                    return invalid(RpcError::new(
+                        rpc_code::INVALID_PARAMS,
+                        "invalid params: cursor is a next_cursor app/confirmations.list gave",
+                    ));
+                }
+            };
             let which = match p.state {
                 app::ListWhich::Pending => ListState::Pending,
                 app::ListWhich::History => ListState::History,
             };
-            let listed =
-                self.confirm
-                    .list(which, limit)
-                    .await
-                    .map(|rows| app::ConfirmationsListResult {
-                        confirmations: rows.iter().map(ConfirmationRow::view).collect(),
-                    });
+            // One row past the page says whether rows are left after it.
+            let listed = self
+                .confirm
+                .list(which, skip.saturating_add(limit).saturating_add(1))
+                .await
+                .map(|rows| confirmations_page(&rows, skip, limit));
             return outcome(id, into_outcome(listed));
+        }
+        if m == app::CONFIRMATION_GET {
+            let p: app::ConfirmationGetParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(error) => return invalid(error),
+            };
+            return match self.confirm.get(&p.confirmation_id).await {
+                Ok(row) => match confirmation_get_page(&id, row.view(), p.cursor.as_deref(), || {
+                    self.ids.id("t")
+                }) {
+                    Ok(page) | Err(page) => page,
+                },
+                Err(error) => outcome(id, Outcome::<app::ConfirmationGetResult>::Error { error }),
+            };
         }
         let p: app::ConfirmationAnswerParams = match parse_params(params) {
             Ok(p) => p,
@@ -1475,6 +1507,137 @@ fn not_found(id: Id) -> Response {
     fault(id, rpc_code::METHOD_NOT_FOUND, "method not found")
 }
 
+/// What a confirmation too large to list keeps ([`lil_protocol::RowStub`], ARCH-025).
+const CONFIRMATION_IDS: &[&str] = &["id", "state"];
+
+/// One `app/confirmations.list` page of `rows` (newest first, `skip` + `limit` + 1 of them at
+/// most): the rows after the first `skip`, at most `limit`, their `arguments` cut
+/// ([`app::ConfirmationView::listed`]) and a row still past `ROW_LISTED_BYTES` a stub, ending before their JSON passes `LIST_ROWS_BYTES`
+/// (ARCH-025, "bounded in bytes"); `next_cursor` is the count listed so far when rows are
+/// left. The cursor is an offset: a confirmation made, or answered, between two pages shifts
+/// the rows after it by one.
+pub(crate) fn confirmations_page(
+    rows: &[ConfirmationRow],
+    skip: u32,
+    limit: u32,
+) -> app::ConfirmationsListResult {
+    let rest = rows.get(skip as usize..).unwrap_or_default();
+    let views: Vec<lil_protocol::Listed<app::ConfirmationView>> = rest
+        .iter()
+        .take(limit as usize)
+        .map(|row| lil_protocol::listed_row(row.view().listed(), CONFIRMATION_IDS))
+        .collect();
+    let take = lil_protocol::rows_within(&views, lil_protocol::LIST_ROWS_BYTES);
+    let mut confirmations = views;
+    confirmations.truncate(take);
+    let next_cursor = (rest.len() > take).then(|| (skip as usize + take).to_string());
+    app::ConfirmationsListResult {
+        confirmations,
+        next_cursor,
+    }
+}
+
+/// One page of `app/confirmation.get` for `view`, the response to request `id` (ARCH-025,
+/// "bounded in bytes"; `lil_protocol::app` module docs): the whole view, its arguments whole,
+/// with `files` from the offset `cursor` names, then `facts.versions`, as many as keep the
+/// encoded response line within `MAX_LINE_BYTES`, and `next_cursor` while any are left. The
+/// budget is measured on the response itself, its envelope and `id` included.
+///
+/// The arguments came in one request line, but the view's other fields may take them past a
+/// line, or leave no room for the next entry: then this page holds them cut ([`app::json_cut`],
+/// `arguments_truncated`), so the line is always sent and the pages always move on. An entry
+/// that can't fit a line even then is `core.bug`, with the trace id `trace` gives.
+///
+/// # Errors
+/// -32602 (as `Err`, the response to send) for a `cursor` no page gave.
+fn confirmation_get_page(
+    id: &Id,
+    mut view: app::ConfirmationView,
+    cursor: Option<&str>,
+    trace: impl FnOnce() -> String,
+) -> Result<Response, Response> {
+    let files = view.files.as_mut().map(std::mem::take).unwrap_or_default();
+    let versions = view
+        .facts
+        .as_mut()
+        .map(|f| std::mem::take(&mut f.versions))
+        .unwrap_or_default();
+    let total = files.len() + versions.len();
+    let skip = match cursor.map(str::parse::<usize>) {
+        None => 0,
+        Some(Ok(n)) if n > 0 && n < total => n,
+        Some(_) => {
+            return Err(Response::Error {
+                id: Some(id.clone()),
+                error: RpcError::new(
+                    rpc_code::INVALID_PARAMS,
+                    "invalid params: cursor is a next_cursor app/confirmation.get gave",
+                ),
+            });
+        }
+    };
+    // Entry `i` across the two lists, as JSON: its bytes in its array.
+    let entry = |i: usize| -> usize {
+        if i < files.len() {
+            serde_json::to_string(&files[i]).map_or(usize::MAX, |t| t.len())
+        } else {
+            serde_json::to_string(&versions[i - files.len()]).map_or(usize::MAX, |t| t.len())
+        }
+    };
+    // The page without entries, with the longest cursor it may carry.
+    let base = |view: &app::ConfirmationView| {
+        let page = app::ConfirmationGetResult {
+            confirmation: view.clone(),
+            next_cursor: Some(total.to_string()),
+        };
+        lil_protocol::encode_response(&outcome(id.clone(), Outcome::Ok(page))).len()
+    };
+    let room = |used: usize| lil_protocol::MAX_LINE_BYTES.saturating_sub(used);
+    let mut used = base(&view);
+    let first = if skip < total { entry(skip) } else { 0 };
+    if (used > lil_protocol::MAX_LINE_BYTES || first > room(used))
+        && let Some(cut) = app::json_cut(&view.arguments)
+    {
+        view.arguments = cut;
+        view.arguments_truncated = true;
+        used = base(&view);
+    }
+    if used > lil_protocol::MAX_LINE_BYTES || first > room(used) {
+        let error = ErrorBody::new(
+            &codes::CORE_BUG,
+            "The confirmation can't be sent: one of its entries is longer than a line.",
+            trace(),
+        );
+        return Ok(outcome(
+            id.clone(),
+            Outcome::<app::ConfirmationGetResult>::Error { error },
+        ));
+    }
+    let mut end = skip;
+    while end < total {
+        // A comma before each entry but the first of its list.
+        let comma = usize::from(end != skip && end != files.len());
+        let cost = entry(end).saturating_add(comma);
+        if cost > room(used) {
+            break;
+        }
+        used += cost;
+        end += 1;
+    }
+    let split = files.len();
+    if let Some(page) = view.files.as_mut() {
+        *page = files[skip.min(split)..end.min(split)].to_vec();
+    }
+    if let Some(facts) = view.facts.as_mut() {
+        facts.versions = versions[skip.max(split) - split..end.max(split) - split].to_vec();
+    }
+    let page = app::ConfirmationGetResult {
+        confirmation: view,
+        next_cursor: (end < total).then(|| end.to_string()),
+    };
+    Ok(outcome(id.clone(), Outcome::Ok(page)))
+}
+
 fn into_outcome<T>(result: Result<T, ErrorBody>) -> Outcome<T> {
     match result {
         Ok(value) => Outcome::Ok(value),
@@ -1505,6 +1668,268 @@ mod tests {
             px: 96,
             original: None,
         }
+    }
+
+    /// A pending confirmation `n` whose arguments are a `bytes`-long string.
+    fn confirmation(n: usize, bytes: usize) -> ConfirmationRow {
+        ConfirmationRow {
+            id: format!("cf_{n:016x}"),
+            scope: "agent:test|none".into(),
+            idem_key: format!("k{n}"),
+            tool: "x.exec".into(),
+            args_hash: "ab".repeat(32),
+            arguments: json!({"text": "t".repeat(bytes)}),
+            caller_kind: "agent:test".into(),
+            covers: vec![Cover::Confirm],
+            cap: None,
+            state: ConfState::Pending,
+            confirmed_via: None,
+            created_utc: 1_000_000 - i64::try_from(n).unwrap(),
+            expires_utc: 2_000_000,
+            answered_utc: None,
+            cap_action: None,
+            session_id: "s1".into(),
+            project: None,
+            files: None,
+            facts: None,
+            facts_sha256: None,
+        }
+    }
+
+    /// ARCH-025 ("bounded in bytes"; Appendix H `app/confirmations.list`): arguments over 4 KiB
+    /// are cut with `arguments_truncated`, and a page of large rows ends under the budget with
+    /// a cursor that reaches every row once; the line limit is never what fails.
+    #[test] // spec: ARCH-025
+    fn a_confirmation_page_is_bounded_in_bytes() {
+        // 500 rows of 40 KiB arguments: 20 MB whole, a few hundred KiB listed.
+        let rows: Vec<ConfirmationRow> = (0..500).map(|n| confirmation(n, 40 * 1024)).collect();
+        let page = confirmations_page(&rows, 0, 500);
+        assert_eq!(page.confirmations.len(), 500, "cut arguments fit");
+        assert!(page.next_cursor.is_none());
+        let first = page.confirmations[0].row().expect("a row, not a stub");
+        assert!(first.arguments_truncated);
+        let shown = first.arguments.as_str().expect("the cut text");
+        assert!(shown.len() <= app::JSON_LISTED_BYTES, "{}", shown.len());
+        assert!(shown.starts_with(r#"{"text":"ttt"#), "{shown}");
+        let line = serde_json::to_string(&page).unwrap().len();
+        assert!(line < lil_protocol::MAX_LINE_BYTES, "{line}");
+
+        // Small arguments are shown whole.
+        let small = confirmations_page(&[confirmation(0, 10)], 0, 100);
+        let shown = small.confirmations[0].row().unwrap();
+        assert!(!shown.arguments_truncated);
+        assert_eq!(shown.arguments, json!({"text": "t".repeat(10)}));
+
+        // Rows past the byte budget: each page ends under it, and the cursors reach each row
+        // once, in order. (Here a `cap` of 60 KiB, a field the list doesn't cut: each row is
+        // under the backstop, 100 of them pass the budget.)
+        let big: Vec<ConfirmationRow> = (0..100)
+            .map(|n| ConfirmationRow {
+                cap: Some(json!({"note": "c".repeat(60 * 1024)})),
+                ..confirmation(n, 10)
+            })
+            .collect();
+        let mut seen = Vec::new();
+        let mut skip = 0u32;
+        loop {
+            let page = confirmations_page(&big, skip, 100);
+            let line = serde_json::to_string(&page).unwrap().len();
+            assert!(line < lil_protocol::MAX_LINE_BYTES, "{line}");
+            assert!(
+                page.confirmations.len() < big.len(),
+                "the budget cut the page"
+            );
+            seen.extend(
+                page.confirmations
+                    .iter()
+                    .map(|c| c.row().unwrap().id.clone()),
+            );
+            match page.next_cursor {
+                Some(cursor) => skip = cursor.parse().unwrap(),
+                None => break,
+            }
+        }
+        let all: Vec<String> = big.iter().map(|r| r.id.clone()).collect();
+        assert_eq!(seen, all);
+
+        // A row still past `ROW_LISTED_BYTES` after the cuts (a 1 MiB `cap`) is a stub of its
+        // `id` and `state`, with `row_cut`.
+        let huge = ConfirmationRow {
+            cap: Some(json!({"note": "c".repeat(1024 * 1024)})),
+            ..confirmation(7, 10)
+        };
+        let page = confirmations_page(std::slice::from_ref(&huge), 0, 100);
+        let wire = serde_json::to_value(&page.confirmations[0]).unwrap();
+        assert_eq!(
+            wire,
+            json!({"id": huge.id, "state": huge.view().state, "row_cut": true})
+        );
+
+        // The limit ends a page too, with a cursor when rows are left.
+        let rows: Vec<ConfirmationRow> = (0..3).map(|n| confirmation(n, 10)).collect();
+        let page = confirmations_page(&rows, 0, 2);
+        assert_eq!(page.confirmations.len(), 2);
+        assert_eq!(page.next_cursor.as_deref(), Some("2"));
+        let page = confirmations_page(&rows, 2, 2);
+        assert_eq!((page.confirmations.len(), page.next_cursor), (1, None));
+    }
+
+    /// ARCH-025 ("bounded in bytes": no one row breaks the budget): a confirmation whose `files`
+    /// (and facts' `versions`) are huge lists under the line cap with its first 100 of each and
+    /// `files_truncated` / `versions_truncated`. By its id (`app/confirmation.get`), each
+    /// encoded response line stays under the cap too: every page has the whole view, its
+    /// arguments whole and no flag, with a slice of `files`, then of `facts.versions`, and the
+    /// pages, followed by `next_cursor`, hold all 200,000 of each in order.
+    #[test] // spec: ARCH-025
+    fn a_huge_files_list_is_cut_in_the_list_and_whole_by_its_id() {
+        let huge = ConfirmationRow {
+            files: Some(
+                (0..200_000)
+                    .map(|i| lil_protocol::app::Touch {
+                        path: format!("projects/p/assets/a{i:06}/"),
+                        access: lil_protocol::app::TouchAccess::Delete,
+                    })
+                    .collect(),
+            ),
+            facts: Some(lil_protocol::app::ConfirmFacts {
+                versions: (0..200_000).map(|i| format!("1.0.{i}")).collect(),
+                ..lil_protocol::app::ConfirmFacts::default()
+            }),
+            ..confirmation(0, 10)
+        };
+        let whole = serde_json::to_string(&huge.view()).unwrap().len();
+        assert!(whole > lil_protocol::MAX_LINE_BYTES, "{whole}");
+
+        let page = confirmations_page(std::slice::from_ref(&huge), 0, 100);
+        let line = serde_json::to_string(&page).unwrap().len();
+        assert!(line < lil_protocol::MAX_LINE_BYTES, "{line}");
+        let listed = page.confirmations[0].row().expect("cut under the backstop");
+        assert!(listed.files_truncated);
+        let files = listed.files.as_ref().unwrap();
+        assert_eq!(files.len(), app::ITEMS_LISTED);
+        assert_eq!(
+            files[0].path, "projects/p/assets/a000000/",
+            "the first ones"
+        );
+        let facts = listed.facts.as_ref().unwrap();
+        assert!(facts.versions_truncated);
+        assert_eq!(facts.versions.len(), app::ITEMS_LISTED);
+        let wire = serde_json::to_value(listed).unwrap();
+        assert_eq!(wire["files_truncated"], true);
+        assert_eq!(wire["facts"]["versions_truncated"], true);
+
+        // By its id: page after page, each encoded line under the cap, all of both lists.
+        let id = Id::Str("a request id".to_string());
+        let (mut files, mut versions, mut cursor, mut pages) = (Vec::new(), Vec::new(), None, 0);
+        loop {
+            let response =
+                confirmation_get_page(&id, huge.view(), cursor.as_deref(), || "t_1".into())
+                    .expect("a cursor the pages gave");
+            let line = lil_protocol::encode_response(&response);
+            assert!(line.len() <= lil_protocol::MAX_LINE_BYTES, "{}", line.len());
+            let Response::Result { result, .. } = response else {
+                panic!("not a result");
+            };
+            assert_eq!(result["status"], "ok");
+            let view = &result["confirmation"];
+            assert_eq!(view["id"], huge.id.as_str());
+            assert_eq!(view["arguments"], huge.arguments, "whole on every page");
+            assert!(view.get("files_truncated").is_none(), "{pages}");
+            assert!(view.get("arguments_truncated").is_none(), "{pages}");
+            assert!(view["facts"].get("versions_truncated").is_none(), "{pages}");
+            files.extend(
+                view["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|f| f["path"].clone()),
+            );
+            versions.extend(
+                view["facts"]["versions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .cloned(),
+            );
+            pages += 1;
+            match result.get("next_cursor").and_then(Value::as_str) {
+                Some(next) => cursor = Some(next.to_string()),
+                None => break,
+            }
+        }
+        assert!(pages >= 2, "{pages}");
+        let want_files: Vec<Value> = huge
+            .files
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|f| json!(f.path))
+            .collect();
+        assert_eq!(files, want_files);
+        let want_versions: Vec<Value> = huge
+            .facts
+            .as_ref()
+            .unwrap()
+            .versions
+            .iter()
+            .map(|v| json!(v))
+            .collect();
+        assert_eq!(versions, want_versions);
+        // A cursor no page gave is refused.
+        for bad in ["nope", "400001"] {
+            let Err(Response::Error { error, .. }) =
+                confirmation_get_page(&id, huge.view(), Some(bad), || "t_1".into())
+            else {
+                panic!("{bad} accepted");
+            };
+            assert_eq!(error.code, rpc_code::INVALID_PARAMS, "{bad}");
+        }
+
+        // A list at the count is shown whole.
+        let at = ConfirmationRow {
+            files: Some(huge.files.as_ref().unwrap()[..app::ITEMS_LISTED].to_vec()),
+            facts: None,
+            ..confirmation(1, 10)
+        };
+        let page = confirmations_page(&[at], 0, 100);
+        assert!(!page.confirmations[0].row().unwrap().files_truncated);
+    }
+
+    /// The arguments came within a request line, so they fit a line, but the view's other
+    /// fields may take them past it: the one page that can't hold them whole holds them cut, with
+    /// `arguments_truncated`, never a line the transport refuses; and a page always lists at
+    /// least one path, so the pages end.
+    #[test] // spec: ARCH-025
+    fn a_get_whose_arguments_fill_the_line_still_fits() {
+        let row = ConfirmationRow {
+            files: Some(vec![
+                lil_protocol::app::Touch {
+                    path: "projects/p/assets/a/".to_string(),
+                    access: lil_protocol::app::TouchAccess::Delete,
+                };
+                3
+            ]),
+            ..confirmation(2, lil_protocol::MAX_LINE_BYTES - 200)
+        };
+        let id = Id::Num(7);
+        let (mut cursor, mut listed) = (None, 0);
+        loop {
+            let response =
+                confirmation_get_page(&id, row.view(), cursor.as_deref(), || "t_1".into()).unwrap();
+            assert!(lil_protocol::encode_response(&response).len() <= lil_protocol::MAX_LINE_BYTES);
+            let Response::Result { result, .. } = response else {
+                panic!("not a result");
+            };
+            assert_eq!(result["confirmation"]["arguments_truncated"], true);
+            let n = result["confirmation"]["files"].as_array().unwrap().len();
+            assert!(n > 0);
+            listed += n;
+            match result.get("next_cursor").and_then(Value::as_str) {
+                Some(next) => cursor = Some(next.to_string()),
+                None => break,
+            }
+        }
+        assert_eq!(listed, 3);
     }
 
     /// Ruling 3 (Task 12): each of the three states maps to its wire value; any other string is
