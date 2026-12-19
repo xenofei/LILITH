@@ -401,14 +401,23 @@ where
     Arc::new(f)
 }
 
+/// What the idempotency row keeps of a tool's `ok` answer, when that differs from what the
+/// caller gets once ([`ToolMeta::stored`]).
+pub type StoredFn = fn(&ToolOutput) -> ToolOutput;
+
 /// What the core keeps beside a tool's descriptor and never puts on the wire (P4b-R33): its
-/// confirmation policy, the paths its calls touch and its facts function. The default:
-/// `AgentsOnly`, no touches, no facts.
+/// confirmation policy, the paths its calls touch, its facts function, and what its stored
+/// outcome keeps. The default: `AgentsOnly`, no touches, no facts, the answer stored as given.
 #[derive(Clone, Default)]
 pub struct ToolMeta {
     pub confirm_policy: ConfirmPolicy,
     pub touches: Vec<TouchDecl>,
     pub facts: Option<FactsFn>,
+    /// What the dispatcher writes to the idempotency row for an `ok` answer, in place of the
+    /// answer itself: every replay of the key gets that, while the call that ran got the
+    /// whole answer once (Appendix L: `backup.destination_add`'s recovery sheet is stored as
+    /// `null`). `None`: the answer is stored as given.
+    pub stored: Option<StoredFn>,
 }
 
 impl std::fmt::Debug for ToolMeta {
@@ -417,6 +426,7 @@ impl std::fmt::Debug for ToolMeta {
             .field("confirm_policy", &self.confirm_policy)
             .field("touches", &self.touches)
             .field("facts", &self.facts.is_some())
+            .field("stored", &self.stored.is_some())
             .finish()
     }
 }
@@ -426,6 +436,7 @@ static DEFAULT_META: ToolMeta = ToolMeta {
     confirm_policy: ConfirmPolicy::AgentsOnly,
     touches: Vec::new(),
     facts: None,
+    stored: None,
 };
 
 /// Every tool the core serves, by name.
@@ -500,6 +511,7 @@ impl Registry {
         if meta.confirm_policy != ConfirmPolicy::AgentsOnly
             || !meta.touches.is_empty()
             || meta.facts.is_some()
+            || meta.stored.is_some()
         {
             self.metas.insert(name.clone(), meta);
         }

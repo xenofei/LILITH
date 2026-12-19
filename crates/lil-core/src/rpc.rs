@@ -1768,6 +1768,7 @@ fn confirmation_get_page(
     let versions = view
         .facts
         .as_mut()
+        .and_then(app::ConfirmFacts::trash_mut)
         .map(|f| std::mem::take(&mut f.versions))
         .unwrap_or_default();
     let total = files.len() + versions.len();
@@ -1836,7 +1837,7 @@ fn confirmation_get_page(
     if let Some(page) = view.files.as_mut() {
         *page = files[skip.min(split)..end.min(split)].to_vec();
     }
-    if let Some(facts) = view.facts.as_mut() {
+    if let Some(facts) = view.facts.as_mut().and_then(app::ConfirmFacts::trash_mut) {
         facts.versions = versions[skip.max(split) - split..end.max(split) - split].to_vec();
     }
     let page = app::ConfirmationGetResult {
@@ -1999,10 +2000,12 @@ mod tests {
                     })
                     .collect(),
             ),
-            facts: Some(lil_protocol::app::ConfirmFacts {
-                versions: (0..200_000).map(|i| format!("1.0.{i}")).collect(),
-                ..lil_protocol::app::ConfirmFacts::default()
-            }),
+            facts: Some(lil_protocol::app::ConfirmFacts::Trash(
+                lil_protocol::app::TrashFacts {
+                    versions: (0..200_000).map(|i| format!("1.0.{i}")).collect(),
+                    ..lil_protocol::app::TrashFacts::default()
+                },
+            )),
             ..confirmation(0, 10)
         };
         let whole = serde_json::to_string(&huge.view()).unwrap().len();
@@ -2019,7 +2022,11 @@ mod tests {
             files[0].path, "projects/p/assets/a000000/",
             "the first ones"
         );
-        let facts = listed.facts.as_ref().unwrap();
+        let facts = listed
+            .facts
+            .as_ref()
+            .and_then(app::ConfirmFacts::trash)
+            .unwrap();
         assert!(facts.versions_truncated);
         assert_eq!(facts.versions.len(), app::ITEMS_LISTED);
         let wire = serde_json::to_value(listed).unwrap();
@@ -2077,6 +2084,7 @@ mod tests {
         let want_versions: Vec<Value> = huge
             .facts
             .as_ref()
+            .and_then(app::ConfirmFacts::trash)
             .unwrap()
             .versions
             .iter()

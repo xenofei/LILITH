@@ -729,8 +729,11 @@ mod tests {
         // `ConfirmationGetParams.cursor` and `ConfirmationGetResult.next_cursor`,
         // `870d94c6b94750e9` before. 1.5 (plan 6c, Appendix L) added `backup/password`'s
         // `BackupPasswordParams` and `BackupPasswordResult` and `backup/reconnect`'s
-        // `BackupReconnectParams` and `BackupReconnectResult`, `534ae80f73ba1792` before.
-        assert_eq!(h, "122cde268010c58f");
+        // `BackupReconnectParams` and `BackupReconnectResult`, `534ae80f73ba1792` before. Also
+        // unreleased within 1.5 (plan 6c, Appendix L "Their confirmations"): `ConfirmFacts`
+        // became an untagged choice of `TrashFacts` (`asset.trash`'s, its wire unchanged),
+        // `BackupAddFacts` (with `SheetTo`) and `BackupRemoveFacts`, `122cde268010c58f` before.
+        assert_eq!(h, "d0c4046d42c1672e");
     }
 
     #[test] // spec: ARCH-029

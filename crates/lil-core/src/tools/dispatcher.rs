@@ -723,6 +723,15 @@ impl Inner {
             (outcome, encoded, true)
         };
 
+        // What the row keeps: the outcome as sent, or for a tool whose meta says so, what its
+        // `stored` function keeps of an `ok` (a secret the caller gets once, Appendix L).
+        let encoded = match (&outcome, self.reg.meta(&p.name).stored) {
+            (Outcome::Ok(output), Some(stored)) if keep => {
+                serde_json::to_string(&Outcome::Ok(stored(output))).expect("an Outcome serialises")
+            }
+            _ => encoded,
+        };
+
         // Finish the idempotency row: `ok` and `pending_confirmation` are stored, an error
         // releases the key (except the one above). A row that can't be finished after the
         // tool ran stays `running`: the tool must not run again for this key.

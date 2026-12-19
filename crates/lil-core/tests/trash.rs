@@ -2773,7 +2773,15 @@ async fn the_result_names_the_dependents_found_at_the_move() {
     );
     let history = fx.confirm.list(ListState::History, 10).await.unwrap();
     assert_eq!(history.len(), 1, "it was asked once");
-    assert_eq!(history[0].facts.as_ref().unwrap().dependents_total, 0);
+    assert_eq!(
+        history[0]
+            .facts
+            .as_ref()
+            .and_then(lil_protocol::app::ConfirmFacts::trash)
+            .unwrap()
+            .dependents_total,
+        0
+    );
     fx.shutdown().await;
 }
 

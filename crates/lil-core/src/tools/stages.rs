@@ -208,20 +208,40 @@ pub struct SealedFacts {
 }
 
 /// `facts` as a confirmation stores them, and their hash (P4b-R9, P4b-R33): the hash is the
-/// retry binding's [`lil_protocol::args_hash`] (SHA-256 of the canonical JSON) of
-/// `{dependents, versions}` (with `locked` too when there are locked paths, owner decision
-/// 2026-11-07, so a lock added or removed before the approved retry asks again), each full and
-/// sorted (Appendix H: "the full sorted
-/// dependents list and versions"), so neither list's order counts; facts `None` hash as
-/// `args_hash(null)`, the SHA-256 of `null`. Then the shown dependents are sorted and cut to
+/// retry binding's [`lil_protocol::args_hash`] (SHA-256 of the canonical JSON) of what the
+/// facts say; facts `None` hash as `args_hash(null)`, the SHA-256 of `null`.
+///
+/// `asset.trash`'s facts hash as `{dependents, versions}` (with `locked` too when there are
+/// locked paths, owner decision 2026-11-07, so a lock added or removed before the approved
+/// retry asks again), each full and sorted (Appendix H: "the full sorted dependents list and
+/// versions"), so neither list's order counts. Then the shown dependents are sorted and cut to
 /// the first [`FACTS_SHOWN`], with `dependents_total` the full count; the versions are shown in
 /// the tool's order.
+///
+/// A backup confirmation's facts (Appendix L "Their confirmations") are shown whole and hash
+/// as their JSON, except `backup.destination_add`'s `free_bytes`: a drive's free space moves
+/// while you read the card, and asking again for that alone would never end.
 pub fn seal_facts(facts: Option<ConfirmFacts>) -> SealedFacts {
-    let Some(mut facts) = facts else {
+    let Some(facts) = facts else {
         return SealedFacts {
             shown: None,
             sha256: lil_protocol::args_hash(&Value::Null),
         };
+    };
+    let mut facts = match facts {
+        ConfirmFacts::Trash(facts) => facts,
+        other => {
+            let mut hashed = serde_json::to_value(&other).expect("facts serialise");
+            if let ConfirmFacts::BackupAdd(_) = other
+                && let Some(map) = hashed.as_object_mut()
+            {
+                map.remove("free_bytes");
+            }
+            return SealedFacts {
+                sha256: lil_protocol::args_hash(&hashed),
+                shown: Some(other),
+            };
+        }
     };
     facts.dependents.sort();
     facts.locked.sort();
@@ -242,7 +262,7 @@ pub fn seal_facts(facts: Option<ConfirmFacts>) -> SealedFacts {
     facts.locked_total = u32::try_from(facts.locked.len()).unwrap_or(u32::MAX);
     facts.locked.truncate(FACTS_SHOWN);
     SealedFacts {
-        shown: Some(facts),
+        shown: Some(ConfirmFacts::Trash(facts)),
         sha256,
     }
 }
