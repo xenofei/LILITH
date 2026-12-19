@@ -153,7 +153,8 @@ fn ledger_id_len(s: &str) -> Option<usize> {
 
 /// A plan-numbered ruling id at the start of `s`: `P<digits>-R<digits>`. The plan number may
 /// carry one lowercase letter (`P2b-R4`, plan 2b) and the ruling number any (`P3-R16b`, an
-/// amendment of P3-R16). Returns the id's length.
+/// amendment of P3-R16). A plan the roadmap names by two capital letters instead of a number
+/// gives `P<letters>-R<digits>` (`PDF-R3`, plan DF). Returns the id's length.
 fn plan_ruling_len(s: &str) -> Option<usize> {
     let b = s.as_bytes();
     let count = |from: usize, f: fn(&u8) -> bool| b[from..].iter().take_while(|c| f(c)).count();
@@ -168,6 +169,11 @@ fn plan_ruling_len(s: &str) -> Option<usize> {
         at += sep.len();
         let digits = count(at, u8::is_ascii_digit);
         if digits == 0 {
+            // A lettered plan (`DF`): exactly two capitals, then the ruling number.
+            if i == 0 && count(at, u8::is_ascii_uppercase) == 2 {
+                at += 2;
+                continue;
+            }
             return None;
         }
         at += digits;
@@ -546,6 +552,12 @@ mod tests {
             at(&["R15", "R17", "R30"])
         );
         assert_eq!(found("ledger Q34 carry"), at(&["Q34"]));
+        // A plan the roadmap names by two capitals (plan DF); one or three capitals is no plan.
+        assert_eq!(
+            found("as PDF-R3 and PDU-R12b say"),
+            at(&["PDF-R3", "PDU-R12b"])
+        );
+        assert!(found("PD-R3, PDFX-R3, Pdf-R3").is_empty());
         assert_eq!(
             found("(plan 1, R18: they control how the hooks run) and (plan 2b, Q32)"),
             at(&["Q32", "R18"])

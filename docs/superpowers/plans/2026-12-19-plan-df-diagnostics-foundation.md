@@ -76,7 +76,7 @@ All of 2026-12-12 (the additions confirmed the same day):
 
 ## Rulings (plan-writer, 2026-12-19)
 
-Format: what, why, cost if wrong. The ids `PDF-R<n>` are cited only in this plan and in code comments; `lil dev spec-report`'s ruling pattern needs a plan number and doesn't read them, so Task 1 widens it (PDF-R21).
+Format: what, why, cost if wrong. `lil dev spec-report` reads the ids `PDF-R<n>` like `P6c-R<n>` (the B–H batch widened its pattern to plans named by two capitals).
 
 - **PDF-R1** The spec is completed first (Task 1): a new appendix, "Diagnostics (plan DF clarification)", the next free letter (L, or M if plan 6c took L first), fixes every value, name and shape below; Appendix D gains the new codes; §2.11's tool table gains the new tools. No new rule id. Why: QA-029, spec before code. Cost if wrong: a later docs change.
 - **PDF-R2** **Where the build checks run.** Five run as tests in the targeted packages, which CI's every-push run already includes: the event registry (`lil-core`), the error catalogue (`lil-protocol`), the failure-mode table (`lil-core`), the background-warning scan and the feature-plan check (`lil-testkit`, beside `no_stale_names`). The dropped-event check runs at the end of every core test through the test kit (Task 6). The bug-fix check reads commits, which CI's test job doesn't fetch (it checks out one commit), and workflow files are the owner's: it runs in `lil dev merge` and `lil dev merge-flow` before a merge, on the PR's range (protected file, named in the PR). Why: no workflow change is needed for six of seven. Cost if wrong: the owner adds one CI step ("Needs the owner", item 4).
@@ -98,7 +98,7 @@ Format: what, why, cost if wrong. The ids `PDF-R<n>` are cited only in this plan
 - **PDF-R18** **Where a bundle is going.** The synced-folder test is OPS-061's: `lil_platform::fs::volume_info(path).cloud_sync_root` and the workspace guard's synced-folder attributes (`workspace.rs`); if plan 6c's `fs::synced_by` has merged first, that. The public-issue warning is one line shown on every save of the shareable form.
 - **PDF-R19** **Orphans.** `orphan.put_back {orphan}` matches every file of the orphan by SHA-256 against the outputs the open run recorded (read at dispatch: where a run's staged outputs record their hashes) and moves them back through the store's write path; at recovery, an orphan whose every hash matches is put back without asking, and the put-back is recorded as a fix run you can undo. `orphan.trash {orphan}` moves it to the trash (CORE-037) after you confirm; undo is the trash's restore.
 - **PDF-R20** **Existing code that fails a check.** Each of Tasks 2 to 7 lists what fails in its hand-back; rows go into the allow list naming the task of this plan that fixes them, or a later plan. The tasks named here remove their rows. What remains at Task 31 is listed in the PR with its plans.
-- **PDF-R21** Task 1 widens `lil dev spec-report`'s ruling pattern to accept `PDF-R<n>` (protected, named in the PR), so a ruling cited in code is checked like `P6c-R<n>`.
+- **PDF-R21** `lil dev spec-report` already accepts `PDF-R<n>` (widened in the B–H batch), so a ruling cited in code is checked like `P6c-R<n>`; Task 1 changes nothing there.
 
 ## Number registry
 
@@ -149,14 +149,13 @@ The events, codes, detectors and checks of the Number registry; the six detector
 
 ### Task 1: The spec, the appendix and the codes
 
-**Files:** Modify: `docs/superpowers/specs/2026-10-12-lilith-design.md` (the new appendix; Appendix D's new rows; §2.11's tool table; §1.6 if the store's file name changes), `docs/GLOSSARY.md` (only if a name in the appendix is new), `crates/lil-protocol/src/codes.rs` (the new codes and `code_specs_follow_the_table`'s table), `crates/lil-cli/src/dev/spec_report.rs` (PDF-R21; protected), `crates/lil-spec-tests` (one ignored test per QA-105 to QA-122, named for it, where none exists).
+**Files:** Modify: `docs/superpowers/specs/2026-10-12-lilith-design.md` (the new appendix; Appendix D's new rows; §2.11's tool table; §1.6 if the store's file name changes), `docs/GLOSSARY.md` (only if a name in the appendix is new), `crates/lil-protocol/src/codes.rs` (the new codes and `code_specs_follow_the_table`'s table), `crates/lil-spec-tests` (one ignored test per QA-105 to QA-122, named for it, where none exists).
 
 **Interfaces:** Produces: every name in "Names that are contracts" and every value in Global Constraints, as spec text; the codes; the wording rules for explanation pages (PDF-R13); the Number registry's "Now" column verified.
 
 - [ ] Verify the Number registry; stop if a value moved.
 - [ ] Write the appendix from the sections above, and the new Appendix D rows with category and retry.
 - [ ] Add the codes to `codes::ALL` and the table; `code_specs_follow_the_table` asserts the new count.
-- [ ] Widen the ruling pattern; test `ruling_citations_finds_plan_ids_and_keyword_lists` gains a `PDF-R3` case.
 - [ ] `cargo run -q -p lil-cli -- dev spec-report`: 0 dangling, 0 private; the rule count is unchanged.
 - [ ] Commit: `docs: diagnostics, as plan DF builds them (Appendix <letter>)`.
 
@@ -409,7 +408,7 @@ The events, codes, detectors and checks of the Number registry; the six detector
 - [ ] The side-by-side comparison (QA-104): first research the register's Diagnostics row (`docs/reference/reference-products.md`: two or three of the best problem-reporting and diagnostics tools for a desktop app on one PC, and how they keep, group, explain and fix problems), fill the row, then compare them with this plan's result step by step (a failure happening, the finding and its page, what changed, a fix and its undo, the notification, a bundle and its preview), noting what each side offers that the other lacks. The owner judges it; gaps come back as questions or backlog rows.
 - [ ] The desktop group in the Sandbox runner (after the owner's go-ahead): a frozen interface, a Qt warning, an engine that exits, the panel, a Diagnostics toast and a bundle preview, in the real app.
 - [ ] `lil dev spec-report`, `privacy-scan`, `cargo deny`; every build check green; the allow list's remaining rows listed in the PR with their plans (PDF-R20).
-- [ ] The merge summary states the protected files (`dev/protected-paths.txt`, `dev/diagnostics-allow.toml`, `crates/lil-cli/src/dev/merge.rs`, `merge_flow.rs`, `spec_report.rs`).
+- [ ] The merge summary states the protected files (`dev/protected-paths.txt`, `dev/diagnostics-allow.toml`, `crates/lil-cli/src/dev/merge.rs`, `merge_flow.rs`).
 
 ## Needs the owner (collected)
 
