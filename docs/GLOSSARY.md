@@ -39,7 +39,7 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 |---|---|---|---|
 | Workspace | A folder holding projects, assets, registries and logs, versioned with git and LFS; `suite.toml` lists the known ones, and in M1 the core serves one. | project (one level down), repo | Appendix E (workspace format I1), ARCH-090, ARCH-123 |
 | Project | A folder of assets inside a workspace, with its own `project.yaml` settings; the active project is per client session. | workspace | ARCH-088, CORE-057 |
-| Gallery project | A project of type `gallery`, for pictures with no game attached: the same machinery as every project, with keeping a take as one key and no export or release steps. A new workspace's default project, "Gallery", is one. | sketchbook, media project | CORE-182 |
+| Gallery project | A project of type `gallery`, for pictures with no game attached: the same machinery as every project, with keeping a take as one key and no export or release steps. A new workspace's default project, "Gallery", is one; an older workspace's `sketchbook` project, its default, is read as one. | sketchbook, media project | CORE-182 |
 | Local-only project | A project whose switch makes the core refuse every hosted route for its calls, helper calls included. | adult project, private project, NSFW | AI-256 |
 | Project module | One value of a project's `modules` list (`direction`, `style`, `concept`, `2d` and so on), which turns that part of the suite on for the project; tool suggestions are filtered by it. | module (alone: a core part), feature flag | CORE-057, CORE-058, workspace format I4 |
 | Style bible | A project's versioned art and audio direction file (`style/bible.md`, at its `style_version`); every run records it as a `style@<n>` input. | style guide, style preset (a Library resource) | CORE-025, workspace format I4 |
@@ -88,7 +88,7 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Term | Meaning | Avoid | Defined in |
 |---|---|---|---|
 | Tool | A typed core operation (for example `image.generate`) that apps, `lil`, MCP clients and the assistant call through one dispatcher. | command, endpoint, action | ARCH-003, ARCH-037 |
-| Tool module | The LILITH module a tool declares (for example `engines` or `desktop`; `workspace` is always available), matched against the project's modules to filter tool suggestions. | module (alone: a core part) | CORE-058, Appendix E |
+| Tool module | The LILITH module a tool declares (for example `engines` or `desktop`; `workspace`, `desktop` and `diagnostics` are always suggested), matched against the project's modules to filter tool suggestions. | module (alone: a core part) | CORE-058, Appendix E |
 | Path guard | The core's one check of every path argument from an agent session: canonicalised first, then allowed only inside the session's workspace, the suite's scratch and attachment folders, or a path you picked. | sandbox, path filter | CORE-181 |
 | Taint | The mark a conversation or task gets once untrusted-tagged content enters it. | untrusted (a file's trust record says that), quarantine | AI-220 |
 | Caller kind | Who is calling: exactly one of `ui:<app>`, `assistant`, `mcp` or `cli`, decided by the core; it decides confirmations and permissions. | client type, role | ARCH-045, ARCH-047 |
@@ -98,7 +98,7 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Confirmation | Your yes or no to an agent's `destructive` or `exec` call (or an egress or large-expansion call), answered only in an app, never in Claude Code's own prompt. | approval, permission prompt (Claude Code's own), sign-off | ARCH-052, ARCH-053, ARCH-055, CORE-109, CORE-112 |
 | Cap confirmation | A confirmation that lets a call go over a spending cap. | cap override | ARCH-053, ARCH-055, APP-054 |
 | Confirm window | The minimal `lil-image --confirm` window that answers confirmations without the shell. | dialog (alone), popup | APP-048, APP-049 |
-| Retry token | The token a `pending_confirmation` result carries; a retry with it re-evaluates the stored confirmation, and it is the call's idempotency key. | confirmation id | CORE-017, CORE-016 |
+| Retry token | The token a `pending_confirmation` result carries; a retry with it re-evaluates the stored confirmation, and it is the call's idempotency key (through `lil-mcp`, prefixed with that process's session id). | confirmation id | CORE-017, CORE-016 |
 | Idempotency key | The key that makes the same call with the same arguments give the same job, result or confirmation. | request id | CORE-016 |
 
 ## Jobs, engines and the GPU
