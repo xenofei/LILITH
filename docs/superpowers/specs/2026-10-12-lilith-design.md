@@ -3542,20 +3542,21 @@ Destination presets (prices as of 2026-10-12, refreshed in `providers.yaml`):
 
 **Sequence.** M0 (spikes that prove risky assumptions) → **M1a** (first usable Image studio on the core platform) → **M1b** (completes the studio; the assistant's three surfaces, with local LLMs for chat) → **M1.5** (cloud stores, local LLMs for tool use and per-task work, interactive-session telemetry and the other deferred extras) → **Later**.
 
-- `[M1]` rules in §1–4, 6 and 7 are the platform for milestone 1. The plan orders them so each M1a feature has what it needs, and all of them are done by the end of M1b. §5 splits its own rules into `[M1a]` and `[M1b]`.
-- An `[M0]` rule is a spike. Work that depends on it doesn't start until it passes, and a failed spike comes back for review as a design change.
+- `[M1]` rules are the platform for milestone 1. The plan orders them so each M1a feature has what it needs, and all of them are done by the end of M1b. A rule in any section is tagged `[M1a]` or `[M1b]` when the plans of that half build it: §5 splits its own rules this way, and §4's Prompt Studio and assistant rules are tagged the same way.
+- An `[M0]` rule is a spike that ran in M0, with its result in the rule (Appendix B.1). A failed spike comes back for review as a design change. The spikes M0 didn't run are tagged `[M1b]` and run first in the M1b series.
 - Each section ends with its own milestone-scope subsection listing the features in each milestone.
+- The table counts every rule id the spec defines, 1117 (regenerated 2026-12-18 from the rule lines, the count `lil dev spec-report` reports), each under the tag it carries: the 19 withdrawn rules and the 46 pointers ("As <ID>.", §0.3) are counted under the tag they keep. CORE-162, CORE-167 and APP-144 were never used: the numbering skipped them, and no rule has had those ids.
 
 | Section | M0 | M1 | M1a | M1b | M1.5 | Later | Total |
 |---|---|---|---|---|---|---|---|
-| §1 Processes, connections, trust and repo layout | 1 | 114 | 1 | 0 | 4 | 6 | 126 |
-| §2 Core modules | 0 | 158 | 1 | 2 | 5 | 9 | 175 |
-| §3 Core ↔ app interface, interchange, documents and dashboards | 1 | 130 | 11 | 3 | 3 | 13 | 161 |
-| §4 AI layer: providers, metering, assistant, Claude Code | 16 | 48 | 38 | 108 | 18 | 5 | 233 |
-| §5 Image studio | 8 | 3 | 122 | 32 | 9 | 8 | 182 |
-| §6 Errors, testing and quality | 1 | 85 | 0 | 1 | 0 | 1 | 88 |
-| §7 Sync, backup and builds | 2 | 83 | 0 | 0 | 20 | 3 | 108 |
-| **All** | **29** | **621** | **173** | **146** | **59** | **45** | **1073** |
+| §1 Processes, connections, trust and repo layout | 1 | 116 | 1 | 1 | 3 | 6 | 128 |
+| §2 Core modules | 0 | 158 | 2 | 7 | 4 | 9 | 180 |
+| §3 Core ↔ app interface, interchange, documents and dashboards | 1 | 133 | 12 | 3 | 3 | 13 | 165 |
+| §4 AI layer: providers, metering, assistant, Claude Code | 0 | 48 | 40 | 147 | 16 | 5 | 256 |
+| §5 Image studio | 7 | 3 | 122 | 33 | 9 | 8 | 182 |
+| §6 Errors, testing and quality | 1 | 94 | 1 | 1 | 0 | 1 | 98 |
+| §7 Sync, backup and builds | 1 | 83 | 0 | 1 | 20 | 3 | 108 |
+| **All** | **11** | **635** | **178** | **193** | **55** | **45** | **1117** |
 
 ## Appendix B. Spike checklist and facts to re-verify
 
