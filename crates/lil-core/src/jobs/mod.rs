@@ -505,7 +505,8 @@ impl JobSummary {
     /// over [`LISTED_JSON_BYTES`] of JSON becomes the string of its first bytes, with
     /// `result.structured_truncated`; `result.artifacts` and `cache_hit_nodes` keep their first
     /// [`LISTED_ITEMS`], and `subtasks` its newest (the current phase is last), each with
-    /// `<field>_truncated: true`. `job.wait` gives the whole job.
+    /// `<field>_truncated: true`; `error.data` is cut as `result.structured` is, with
+    /// `error.data_truncated`. `job.wait` gives the whole job.
     #[must_use]
     pub fn listed(mut self) -> JobSummary {
         if let Some(result) = self.result.as_mut() {
@@ -517,6 +518,15 @@ impl JobSummary {
                 result.artifacts.truncate(LISTED_ITEMS);
                 result.artifacts_truncated = true;
             }
+        }
+        if let Some(error) = self.error.as_mut()
+            && let Some(cut) = error
+                .data
+                .as_ref()
+                .and_then(|data| json_prefix(data, LISTED_JSON_BYTES))
+        {
+            error.data = Some(cut);
+            error.data_truncated = true;
         }
         if let Some(nodes) = self.cache_hit_nodes.as_mut()
             && nodes.len() > LISTED_ITEMS

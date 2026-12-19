@@ -69,6 +69,10 @@ pub struct ErrorBody {
     pub fix: Option<Fix>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
+    /// `true` when `data` is cut (in a `jobs.list` row only; ARCH-025): it is then the first
+    /// 4 KiB of its JSON text, as a string. `job.wait` gives the whole error.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub data_truncated: bool,
     pub trace_id: String,
     pub retry: RetryPolicy,
 }
@@ -186,6 +190,7 @@ mod tests {
                     user_hint: None,
                 }),
                 data: Some(json!({"port": 8188})),
+                data_truncated: false,
                 trace_id: "t1".into(),
                 retry: RetryPolicy::Auto,
             },

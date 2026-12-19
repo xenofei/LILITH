@@ -691,8 +691,9 @@ mod tests {
         // `ConfirmationGetParams` and `ConfirmationGetResult`, `5a485f81b6633d75` before. Also
         // unreleased within 1.4: no listed row breaks the budget (ARCH-025) added
         // `ConfirmationView.files_truncated` and `ConfirmFacts.versions_truncated`,
-        // `5d29729826eebee1` before.
-        assert_eq!(h, "8cee48b3f8939cd1");
+        // `5d29729826eebee1` before. Also unreleased within 1.4: a listed job's long `error.data`
+        // cut (ARCH-025) added `ErrorBody.data_truncated`, `8cee48b3f8939cd1` before.
+        assert_eq!(h, "10f759cda38bcf7b");
     }
 
     #[test] // spec: ARCH-029

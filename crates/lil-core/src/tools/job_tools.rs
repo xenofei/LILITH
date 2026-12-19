@@ -11,7 +11,7 @@
 //! | `job.estimate` | read | `{tool, args?}` (default `{}`) | the `Estimate` of that call (CORE-161) |
 //!
 //! A `jobs.list` row is [`JobSummary::listed`](crate::jobs::JobSummary::listed): its unbounded
-//! fields cut (`result.structured` over 4 KiB to a string, `result.artifacts`,
+//! fields cut (`result.structured` and `error.data` over 4 KiB to a string, `result.artifacts`,
 //! `cache_hit_nodes` and `subtasks` to 100), each with `<field>_truncated: true`, so no one row
 //! passes the page's byte budget (ARCH-025); `job.wait` gives the whole job.
 //!
@@ -199,7 +199,7 @@ fn params_invalid(message: String, trace_id: &str) -> ErrorBody {
 pub fn register_job_tools(reg: &mut Registry) {
     reg.register(typed_tool(
         "jobs.list",
-        "Lists jobs, newest first, or with `order: \"queue\"` the queued jobs in queue order (by lane, then `queue_position`): `status` (a status, a list of them, or \"finished\": succeeded, failed, cancelled, interrupted and interrupted_unknown), `origin` (the surface that started it, such as panel, mcp, agent_session, cli or core, or a list), `dispatched` (true: running or holding an engine id; false: neither), `kind`, `project`, `ids`, `since` (RFC 3339: updated later) and `batch_id` filter them, all together; `limit` (1–500, default 100; a page may end sooner, under 3 MiB) and `cursor` (the previous page's `next_cursor`) page through them. `lanes` gives each lane's pause. A listed job's long `result.structured` is cut to its first 4 KB as a string (`result.structured_truncated`), and `result.artifacts`, `cache_hit_nodes` and `subtasks` to 100 entries (`<field>_truncated`; the newest subtasks); `job.wait` gives the whole job.",
+        "Lists jobs, newest first, or with `order: \"queue\"` the queued jobs in queue order (by lane, then `queue_position`): `status` (a status, a list of them, or \"finished\": succeeded, failed, cancelled, interrupted and interrupted_unknown), `origin` (the surface that started it, such as panel, mcp, agent_session, cli or core, or a list), `dispatched` (true: running or holding an engine id; false: neither), `kind`, `project`, `ids`, `since` (RFC 3339: updated later) and `batch_id` filter them, all together; `limit` (1–500, default 100; a page may end sooner, under 3 MiB) and `cursor` (the previous page's `next_cursor`) page through them. `lanes` gives each lane's pause. A listed job's long `result.structured` is cut to its first 4 KB as a string (`result.structured_truncated`), and `result.artifacts`, `cache_hit_nodes` and `subtasks` to 100 entries (`<field>_truncated`; the newest subtasks), and a long `error.data` as `result.structured` is (`error.data_truncated`); `job.wait` gives the whole job.",
         EffectClass::Read,
         JOBS_MODULE,
         |ctx, f: JobFilter| {
@@ -412,6 +412,40 @@ mod tests {
             wait_summary(&job("waiting", &[]), false),
             "job j_1 is queued"
         );
+    }
+
+    /// ARCH-025: a listed failed job's `error.data` over 4 KiB of JSON is the string of its first
+    /// bytes, cut on a character boundary, with `error.data_truncated`; `job.wait`'s whole job and a
+    /// small `data` carry no flag.
+    #[test] // spec: ARCH-025
+    fn a_listed_job_cuts_its_error_data() {
+        use crate::jobs::LISTED_JSON_BYTES;
+        let mut failed = job("waiting", &[]);
+        let mut error = ErrorBody::new(&lil_protocol::codes::STORE_IO, "no", "t_1");
+        // Two-byte characters, so 4096 falls inside one: the cut ends before it.
+        error.data = Some(serde_json::json!({"log": "é".repeat(5000)}));
+        failed.error = Some(error);
+        let wire = serde_json::to_value(failed.clone().listed()).unwrap();
+        assert_eq!(wire["error"]["data_truncated"], true);
+        let text = wire["error"]["data"].as_str().unwrap();
+        assert!(
+            text.len() <= LISTED_JSON_BYTES && text.len() > LISTED_JSON_BYTES - 4,
+            "{}",
+            text.len()
+        );
+        assert!(text.starts_with(r#"{"log":"éé"#), "{text}");
+
+        let whole = serde_json::to_value(&failed).unwrap();
+        assert!(whole["error"].get("data_truncated").is_none());
+        assert_eq!(
+            whole["error"]["data"]["log"].as_str().unwrap().len(),
+            10_000
+        );
+        let mut small = failed;
+        small.error.as_mut().unwrap().data = Some(serde_json::json!({"node": "3"}));
+        let wire = serde_json::to_value(small.listed()).unwrap();
+        assert!(wire["error"].get("data_truncated").is_none());
+        assert_eq!(wire["error"]["data"]["node"], "3");
     }
 
     /// ARCH-025 ("bounded in bytes": no one row breaks the budget): a `jobs.list` row cuts a

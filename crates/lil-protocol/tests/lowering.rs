@@ -81,6 +81,7 @@ fn error_outcome(untrusted: bool) -> Outcome<ToolOutput> {
                 user_hint: None,
             }),
             data: None,
+            data_truncated: false,
             trace_id: "t_0123456789abcdef".into(),
             retry: RetryPolicy::AfterResolve,
         },
