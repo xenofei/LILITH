@@ -1308,12 +1308,14 @@ impl AllowList {
     }
 }
 
-/// `true` for a character that ends a name in a fixture line (looking back from it).
+/// `true` for a character that ends a name in a fixture line (looking back from it):
+/// whitespace among them, so `ckpt_name: name.safetensors` is read as the name alone.
 fn ends_fixture_name(c: char) -> bool {
-    matches!(
-        c,
-        '"' | '\'' | '`' | '/' | '\\' | ':' | '=' | ',' | ';' | '<' | '>' | '|'
-    )
+    c.is_whitespace()
+        || matches!(
+            c,
+            '"' | '\'' | '`' | '/' | '\\' | ':' | '=' | ',' | ';' | '<' | '>' | '|'
+        )
 }
 
 /// `true` for a file under [`RECORDED_FIXTURES`] other than the allow-list itself.
@@ -4259,6 +4261,28 @@ mod tests {
         ] {
             assert_eq!(fixture_hits(line, &allow), Vec::<String>::new(), "{line}");
         }
+    }
+
+    /// Whitespace ends a name too: a YAML-like `key: name` line is read as the name alone, so a
+    /// listed one passes and an unlisted one is masked from its own first letter.
+    #[test] // spec: QA-067, QA-086
+    fn a_name_after_whitespace_is_read_alone() {
+        let allow = test_allow_list();
+        for line in [
+            "ckpt_name: fixture_model.safetensors",
+            "ckpt_name:\tFixture_Model.safetensors",
+            "- fixture_model.safetensors",
+        ] {
+            assert_eq!(fixture_hits(line, &allow), Vec::<String>::new(), "{line}");
+        }
+        assert_eq!(
+            fixture_hits("ckpt_name: dreamy_mix.safetensors", &allow),
+            ["d***.safetensors"]
+        );
+        assert_eq!(
+            fixture_hits("models: custom_nodes/other-pack and more", &allow),
+            ["custom_nodes/o***"]
+        );
     }
 
     #[test] // spec: QA-067, QA-086
