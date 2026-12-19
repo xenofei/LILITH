@@ -583,6 +583,8 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     );
     // The live topics' snapshots (ARCH-044): `asset:` and `project:`.
     crate::tools::register_snapshots(&events, &hub);
+    // A deleted asset's pick log copies go when maintenance purges it (CORE-176).
+    crate::tools::pick_log::register_purge_hook(&hub);
     let telemetry = start_telemetry(&cfg, &events).await;
     telemetry::register_snapshot(&events, &telemetry);
     // The asset services' late-bound slots (P4b-R32): the asset tools keep them; `asset_use`

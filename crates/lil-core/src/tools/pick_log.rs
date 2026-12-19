@@ -52,7 +52,8 @@
 //!   workspace; the hash it answers must equal the line's, so a copy is always of those bytes.
 //!   The copies stay when candidates are purged (the log stays usable after that, CORE-032).
 //! - **A deleted asset's copies go** (CORE-176, owner decision 2026-12-18): when its trash
-//!   entry is purged, the daily maintenance calls [`forget_asset_copies`], which removes the
+//!   entry is purged, the daily maintenance hands it to the hook [`register_purge_hook`] sets,
+//!   which calls [`forget_asset_copies`], which removes the
 //!   thumbnail copies and recipes its lines name, except those a line of another asset still
 //!   names. Its lines are those of its name and of the names it had before, found through
 //!   `registry/redirects.yaml` (CORE-153), since a line holds nothing that outlives a rename.
@@ -77,7 +78,8 @@ use crate::pipeline::Chosen;
 
 /// An RFC 3339 time as [`instant`] reads it.
 type Instant = (i64, u32);
-use crate::store::{WsPath, append_local_line, fsops};
+use crate::store::{PurgedAsset, WsPath, append_local_line, fsops};
+use crate::workspace::WorkspaceHub;
 
 /// The log's file name in the workspace's local data folder.
 pub const PICKS_FILE: &str = "picks.jsonl";
@@ -388,6 +390,57 @@ fn copy_path(local: &Path, sha: &str) -> PathBuf {
         .join("picks")
         .join("thumbs")
         .join(format!("{sha}.png"))
+}
+
+/// Sets `hub`'s purged-assets hook (`WorkspaceHub::set_purged_assets_hook`) to the pick log's
+/// clean-up (CORE-176): after a maintenance pass purged deleted assets, the pick log's copies
+/// of each go ([`forget_asset_copies`]) from the workspace's local data folder, under the names
+/// `registry/redirects.yaml` says it had too (CORE-153; when they can't be read, a warning, and
+/// only its last name's lines are found), off the async threads. A failure is a warning, and
+/// the copies stay.
+pub fn register_purge_hook(hub: &WorkspaceHub) {
+    hub.set_purged_assets_hook(Arc::new(|store, local, purged| {
+        Box::pin(async move {
+            // The names each asset had before (CORE-153); without them only the lines of its
+            // last name are found.
+            let redirects = crate::projects::read_redirects(&store)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(workspace = %store.root().display(), error = %e, "the redirects couldn't be read; only the pick log lines of a deleted asset's last name are cleaned up");
+                    Vec::new()
+                });
+            forget_pick_copies(local, purged, redirects).await;
+        })
+    }));
+}
+
+/// Removes the pick log's copies of each of `purged` from the local data folder `local`
+/// (CORE-176), under its names now and before (`redirects`), off the async threads; a failure
+/// is a warning.
+async fn forget_pick_copies(local: PathBuf, purged: Vec<PurgedAsset>, redirects: Vec<Redirect>) {
+    let done = tokio::task::spawn_blocking(move || {
+        for asset in purged {
+            match forget_asset_copies(
+                &local,
+                &asset.project,
+                &asset.asset_id,
+                &asset.moved_utc,
+                &redirects,
+            ) {
+                Ok(0) => {}
+                Ok(removed) => {
+                    tracing::info!(project = %asset.project, asset = %asset.asset_id, removed, "a deleted asset's pick log copies removed");
+                }
+                Err(e) => {
+                    tracing::warn!(project = %asset.project, asset = %asset.asset_id, error = %e, "a deleted asset's pick log copies couldn't be removed");
+                }
+            }
+        }
+    })
+    .await;
+    if let Err(e) = done {
+        tracing::warn!(error = %e, "the pick log clean-up stopped");
+    }
 }
 
 /// Removes the pick log's copies of a deleted asset that left the trash for good (CORE-176):

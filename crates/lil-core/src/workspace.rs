@@ -25,7 +25,9 @@
 //! is, so this core's own running idempotency rows are never released by a reopen.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -49,7 +51,7 @@ use crate::index::{Index, IndexError};
 pub use crate::state::WorkspaceRef;
 use crate::state::{StateDb, StateError, StateRegistry};
 pub use crate::store::Access;
-use crate::store::{FailPoints, Store, Writer, WsPath, fsops, record_workspace_id};
+use crate::store::{FailPoints, PurgedAsset, Store, Writer, WsPath, fsops, record_workspace_id};
 use crate::watch::{WatchConfig, Watcher};
 
 /// The UI action and the tool that make another workspace the default (`lil workspace use`).
@@ -438,7 +440,21 @@ pub struct WorkspaceHub {
     /// The default workspace of `suite.toml`, as last read.
     default: Mutex<Option<WorkspaceRef>>,
     opens: Mutex<Opens>,
+    /// Given the deleted assets each maintenance pass purged (`set_purged_assets_hook`); read
+    /// at purge time, so it applies to workspaces opened before it was set too.
+    purged_assets_hook: Arc<Mutex<Option<PurgedAssetsHook>>>,
 }
+
+/// Given, after a maintenance pass of a read-write workspace purged deleted assets
+/// ([`MaintenanceReport::purged_assets`](crate::store::MaintenanceReport)), the workspace's
+/// store, its local data folder (`OpenWorkspace::local_dir`) and those assets. The server sets
+/// it (`WorkspaceHub::set_purged_assets_hook`): the pick log's clean-up (CORE-176). The
+/// maintenance task waits for its future before the next pass.
+pub type PurgedAssetsHook = Arc<
+    dyn Fn(Arc<Store>, PathBuf, Vec<PurgedAsset>) -> Pin<Box<dyn Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 impl std::fmt::Debug for WorkspaceHub {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -475,9 +491,15 @@ impl WorkspaceHub {
             watch,
             default: Mutex::new(None),
             opens: Mutex::new(Opens::default()),
+            purged_assets_hook: Arc::new(Mutex::new(None)),
         });
         hub.refresh_default();
         hub
+    }
+
+    /// Sets the hook each maintenance pass hands the deleted assets it purged to.
+    pub fn set_purged_assets_hook(&self, hook: PurgedAssetsHook) {
+        *lock(&self.purged_assets_hook) = Some(hook);
     }
 
     /// The core's paths.
@@ -766,7 +788,7 @@ impl WorkspaceHub {
             gone: watch::Sender::new(()),
         });
         if access == Access::ReadWrite {
-            spawn_daily_maintenance(&open);
+            spawn_daily_maintenance(&open, self.purged_assets_hook.clone());
         }
         spawn_verify_ticks(&open);
         Ok(open)
@@ -1010,11 +1032,11 @@ pub const MAINTENANCE_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
 /// The task holds no reference to the [`OpenWorkspace`], only a weak one to its store and the
 /// workspace's `shut` flag, so a close (or a reopen, which waits for the close) is never held
 /// up by a pass. A pass stops between trash entries and between assets once the workspace is
-/// closed, and a closed workspace ends the task. The pick log's copies of each deleted asset
-/// the pass purged go next (`pick_log::forget_asset_copies`, CORE-176), under the names
-/// `registry/redirects.yaml` says it had too; a failure there is a warning, and the copies
-/// stay.
-fn spawn_daily_maintenance(open: &Arc<OpenWorkspace>) {
+/// closed, and a closed workspace ends the task. The deleted assets the pass purged go next to
+/// the hook the server sets ([`PurgedAssetsHook`], CORE-176: the pick log's clean-up), read from
+/// `hook` at that moment, with the store and the local data folder; without a hook, or without
+/// a local data folder, nothing more happens.
+fn spawn_daily_maintenance(open: &Arc<OpenWorkspace>, hook: Arc<Mutex<Option<PurgedAssetsHook>>>) {
     let (store, shut, path, local) = (
         Arc::downgrade(&open.store),
         open.shut.clone(),
@@ -1042,15 +1064,10 @@ fn spawn_daily_maintenance(open: &Arc<OpenWorkspace>) {
                     if let Some(local) = local.clone()
                         && !report.purged_assets.is_empty()
                     {
-                        // The names each asset had before (CORE-153); without them only the
-                        // lines of its last name are found.
-                        let redirects = crate::projects::read_redirects(&store)
-                            .await
-                            .unwrap_or_else(|e| {
-                                tracing::warn!(workspace = %path.display(), error = %e, "the redirects couldn't be read; only the pick log lines of a deleted asset's last name are cleaned up");
-                                Vec::new()
-                            });
-                        forget_pick_copies(local, report.purged_assets, redirects).await;
+                        let hook = lock(&hook).clone();
+                        if let Some(hook) = hook {
+                            hook(store.clone(), local, report.purged_assets).await;
+                        }
                     }
                 }
                 Err(e) => {
@@ -1059,39 +1076,6 @@ fn spawn_daily_maintenance(open: &Arc<OpenWorkspace>) {
             }
         }
     });
-}
-
-/// Removes the pick log's copies of each of `purged` from the local data folder `local`
-/// (CORE-176), under its names now and before (`redirects`), off the async threads; a failure
-/// is a warning.
-async fn forget_pick_copies(
-    local: PathBuf,
-    purged: Vec<crate::store::PurgedAsset>,
-    redirects: Vec<crate::projects::Redirect>,
-) {
-    let done = tokio::task::spawn_blocking(move || {
-        for asset in purged {
-            match crate::tools::pick_log::forget_asset_copies(
-                &local,
-                &asset.project,
-                &asset.asset_id,
-                &asset.moved_utc,
-                &redirects,
-            ) {
-                Ok(0) => {}
-                Ok(removed) => {
-                    tracing::info!(project = %asset.project, asset = %asset.asset_id, removed, "a deleted asset's pick log copies removed");
-                }
-                Err(e) => {
-                    tracing::warn!(project = %asset.project, asset = %asset.asset_id, error = %e, "a deleted asset's pick log copies couldn't be removed");
-                }
-            }
-        }
-    })
-    .await;
-    if let Err(e) = done {
-        tracing::warn!(error = %e, "the pick log clean-up stopped");
-    }
 }
 
 /// How often the index hashes files whose hash it took on trust (a cold rebuild's manifest

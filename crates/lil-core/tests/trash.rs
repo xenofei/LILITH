@@ -1652,6 +1652,85 @@ async fn maintenance_runs_at_open_and_every_24_hours() {
     hub.close_all().await;
 }
 
+/// What a purged-assets hook was given: the store's root, the local data folder, the assets.
+type HookCall = (PathBuf, PathBuf, Vec<PurgedAsset>);
+
+#[tokio::test(start_paused = true)] // spec: CORE-176
+async fn maintenance_hands_purged_assets_to_the_hub_hook() {
+    let env = TestEnv::with_label("Ünïcödé space");
+    let ws = canonical(&env.make_workspace("purge-hook"));
+    let clock = FakeClock::new();
+    // A deleted asset's entry, due, and a plain file's entry, due too: only the asset is
+    // handed on.
+    let asset = ws
+        .join(".trash")
+        .join("2027-01-01")
+        .join("te_00000000000000b1");
+    write_file(&asset.join("payload").join("kite.manifest.json"), b"{}");
+    let record = json!({
+        "entry_id": "te_00000000000000b1",
+        "original_path": "projects/sketchbook/assets/kite",
+        "moved_utc": "2027-01-01T00:00:00Z",
+        "purge_after": "2027-01-15T07:59:59Z",
+        "reason": ASSET_TRASH_REASON,
+    });
+    write_file(&asset.join("restore.json"), record.to_string().as_bytes());
+    let plain = hand_entry(&ws, "te_00000000000000b2", "2027-01-15T07:59:59Z");
+
+    let states = Arc::new(StateRegistry::open(&env.env, no_fatal()).unwrap());
+    let dyn_clock: Arc<dyn Clock> = clock.clone();
+    let hub = WorkspaceHub::new(
+        env.env.clone(),
+        states,
+        Arc::new(EventBus::new(dyn_clock.clone())),
+        dyn_clock,
+        Arc::new(SeqIds::new()),
+        FailPoints::none(),
+        Arc::new(SystemProbe),
+        lil_core::watch::WatchConfig::default(),
+    );
+    let calls: Arc<Mutex<Vec<HookCall>>> = Arc::default();
+    let seen = calls.clone();
+    hub.set_purged_assets_hook(Arc::new(move |store, local, purged| {
+        let seen = seen.clone();
+        Box::pin(async move {
+            seen.lock()
+                .unwrap()
+                .push((store.root().to_path_buf(), local, purged));
+        })
+    }));
+    let reference = WorkspaceRef {
+        id: Env::workspace_hash(&ws),
+        path: ws.clone(),
+    };
+    let open = hub.open(&reference).await.expect("the open");
+    for _ in 0..1000 {
+        if !calls.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !asset.exists() && !plain.exists(),
+        "the first pass didn't purge both entries"
+    );
+    let calls = calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![(
+            ws.clone(),
+            env.env.workspace_local_dir(&ws).unwrap(),
+            vec![PurgedAsset {
+                project: "sketchbook".to_string(),
+                asset_id: "kite".to_string(),
+                moved_utc: "2027-01-01T00:00:00Z".to_string(),
+            }],
+        )],
+    );
+    drop(open);
+    hub.close_all().await;
+}
+
 /// The real probe, except that every `restore.json` it is asked about waits until the gate
 /// opens, announcing each wait first: a maintenance pass stalls inside the trash.
 #[derive(Debug, Default)]
