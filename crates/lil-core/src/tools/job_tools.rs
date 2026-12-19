@@ -419,7 +419,7 @@ mod tests {
     /// small `data` carry no flag.
     #[test] // spec: ARCH-025
     fn a_listed_job_cuts_its_error_data() {
-        use lil_protocol::app::ARGUMENTS_LISTED_BYTES;
+        use lil_protocol::app::JSON_LISTED_BYTES;
         let mut failed = job("waiting", &[]);
         let mut error = ErrorBody::new(&lil_protocol::codes::STORE_IO, "no", "t_1");
         // Two-byte characters, so 4096 falls inside one: the cut ends before it.
@@ -429,7 +429,7 @@ mod tests {
         assert_eq!(wire["error"]["data_truncated"], true);
         let text = wire["error"]["data"].as_str().unwrap();
         assert!(
-            text.len() <= ARGUMENTS_LISTED_BYTES && text.len() > ARGUMENTS_LISTED_BYTES - 4,
+            text.len() <= JSON_LISTED_BYTES && text.len() > JSON_LISTED_BYTES - 4,
             "{}",
             text.len()
         );
@@ -454,7 +454,7 @@ mod tests {
     /// `<field>_truncated` flag; a small job lists as it is, with no flag on the wire.
     #[test] // spec: ARCH-025
     fn a_listed_job_cuts_its_unbounded_fields() {
-        use lil_protocol::app::{ARGUMENTS_LISTED_BYTES, ITEMS_LISTED};
+        use lil_protocol::app::{ITEMS_LISTED, JSON_LISTED_BYTES};
         let mut big = job("waiting", &[]);
         big.result = Some(serde_json::from_value(serde_json::json!({
             "structured": {"text": "s".repeat(10_000)},
@@ -473,7 +473,7 @@ mod tests {
         let result = &wire["result"];
         assert_eq!(result["structured_truncated"], true);
         let text = result["structured"].as_str().unwrap();
-        assert_eq!(text.len(), ARGUMENTS_LISTED_BYTES);
+        assert_eq!(text.len(), JSON_LISTED_BYTES);
         assert!(text.starts_with(r#"{"text":"sss"#), "{text}");
         assert_eq!(result["artifacts_truncated"], true);
         assert_eq!(result["artifacts"].as_array().unwrap().len(), ITEMS_LISTED);

@@ -9,7 +9,7 @@
 //! `app/asset.ai_edit`, which need `assets.v1`, and a confirmation's `files` and `facts`.
 //!
 //! The confirmation list is bounded in bytes (Appendix D "Framing", "bounded in bytes"): a
-//! row's `arguments` longer than [`ARGUMENTS_LISTED_BYTES`] of JSON are cut, with
+//! row's `arguments` longer than [`JSON_LISTED_BYTES`] of JSON are cut, with
 //! `arguments_truncated: true`, and the lists that can grow without bound (`files` and the
 //! facts' `versions`) are cut to their first [`ITEMS_LISTED`], with `files_truncated: true` or
 //! `facts.versions_truncated: true`, so no one row passes the budget; `app/confirmation.get`
@@ -34,10 +34,25 @@ pub const CONFIRMATION_ANSWER: &str = "app/confirmation.answer";
 /// `app/confirmation.get`: one confirmation with its whole arguments, by id.
 pub const CONFIRMATION_GET: &str = "app/confirmation.get";
 
-/// The most JSON of a confirmation's `arguments` that `app/confirmations.list` shows: longer
-/// ones are cut, with `arguments_truncated: true`. `jobs.list` cuts a job's `result.structured`
-/// and `error.data` at the same figure (ARCH-025, "bounded in bytes").
-pub const ARGUMENTS_LISTED_BYTES: usize = 4096;
+/// The most JSON of one value a listed row shows (ARCH-025, "bounded in bytes"): a
+/// confirmation's `arguments` in `app/confirmations.list` (`arguments_truncated`), a job's
+/// `result.structured` and `error.data` in `jobs.list`. Longer is cut by [`json_cut`].
+pub const JSON_LISTED_BYTES: usize = 4096;
+
+/// `value`'s JSON text cut to its first [`JSON_LISTED_BYTES`], stopped before a character that
+/// figure would split, as a string; `None` when the text is no longer than that.
+#[must_use]
+pub fn json_cut(value: &serde_json::Value) -> Option<serde_json::Value> {
+    let text = value.to_string();
+    if text.len() <= JSON_LISTED_BYTES {
+        return None;
+    }
+    let mut end = JSON_LISTED_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(serde_json::Value::String(text[..end].to_string()))
+}
 
 /// The most entries of a confirmation's `files`, or of its facts' `versions`, that
 /// `app/confirmations.list` shows: longer lists are cut, with `files_truncated: true` or
@@ -157,7 +172,7 @@ pub struct ConfirmationView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts: Option<ConfirmFacts>,
     /// `true` when `arguments` is cut (in `app/confirmations.list` only): it is then the
-    /// first [`ARGUMENTS_LISTED_BYTES`] of the arguments' JSON text, as a string.
+    /// first [`JSON_LISTED_BYTES`] of the arguments' JSON text, as a string.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub arguments_truncated: bool,
     /// `true` when `files` is cut (in `app/confirmations.list` only): it then holds the first
@@ -168,7 +183,7 @@ pub struct ConfirmationView {
 
 impl ConfirmationView {
     /// The view as `app/confirmations.list` shows it: `arguments` whose JSON is longer than
-    /// [`ARGUMENTS_LISTED_BYTES`] become the string of its first bytes (cut on a character
+    /// [`JSON_LISTED_BYTES`] become the string of its first bytes (cut on a character
     /// boundary), with `arguments_truncated: true`; `files` and the facts' `versions` longer
     /// than [`ITEMS_LISTED`] keep their first ones, with `files_truncated: true` or
     /// `versions_truncated: true`.
@@ -186,13 +201,8 @@ impl ConfirmationView {
             facts.versions.truncate(ITEMS_LISTED);
             facts.versions_truncated = true;
         }
-        let text = self.arguments.to_string();
-        if text.len() > ARGUMENTS_LISTED_BYTES {
-            let mut end = ARGUMENTS_LISTED_BYTES;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            self.arguments = serde_json::Value::String(text[..end].to_string());
+        if let Some(cut) = json_cut(&self.arguments) {
+            self.arguments = cut;
             self.arguments_truncated = true;
         }
         self
@@ -634,6 +644,24 @@ pub struct AiEditResult {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// ARCH-025: the one JSON cut every listed row uses: `None` for JSON of at most
+    /// [`JSON_LISTED_BYTES`]; past that, the string of its first bytes, stopped before a
+    /// character the figure would split.
+    #[test] // spec: ARCH-025
+    fn json_cut_stops_on_a_character_boundary() {
+        assert_eq!(
+            json_cut(&json!({"t": "a".repeat(JSON_LISTED_BYTES - 8)})),
+            None
+        );
+        // `{"t":"` is 6 bytes, then 3-byte characters: byte 4096 falls inside one.
+        let cut = json_cut(&json!({"t": "\u{2603}".repeat(2000)})).unwrap();
+        let text = cut.as_str().unwrap();
+        assert_eq!(text.len(), JSON_LISTED_BYTES - 1);
+        assert!(text.starts_with("{\"t\":\"\u{2603}"));
+        let ascii = json_cut(&json!("b".repeat(10_000))).unwrap();
+        assert_eq!(ascii.as_str().unwrap().len(), JSON_LISTED_BYTES);
+    }
 
     /// A listed view cuts arguments over 4 KiB of JSON on a character boundary, and marks it.
     #[test] // spec: ARCH-025

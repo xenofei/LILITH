@@ -1604,11 +1604,7 @@ mod tests {
         let first = &page.confirmations[0];
         assert!(first.arguments_truncated);
         let shown = first.arguments.as_str().expect("the cut text");
-        assert!(
-            shown.len() <= app::ARGUMENTS_LISTED_BYTES,
-            "{}",
-            shown.len()
-        );
+        assert!(shown.len() <= app::JSON_LISTED_BYTES, "{}", shown.len());
         assert!(shown.starts_with(r#"{"text":"ttt"#), "{shown}");
         let line = serde_json::to_string(&page).unwrap().len();
         assert!(line < lil_protocol::MAX_LINE_BYTES, "{line}");

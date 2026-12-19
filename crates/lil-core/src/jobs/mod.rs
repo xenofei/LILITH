@@ -113,7 +113,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use lil_protocol::app::{ARGUMENTS_LISTED_BYTES, ITEMS_LISTED};
+use lil_protocol::app::{ITEMS_LISTED, json_cut};
 use lil_protocol::estimate::Estimate;
 use lil_protocol::{CallerKind, ErrorBody, FileRef, Outcome, ToolOutput};
 use schemars::JsonSchema;
@@ -470,7 +470,7 @@ pub struct JobResult {
     pub structured: serde_json::Value,
     pub artifacts: Vec<FileRef>,
     /// `true` when `structured` is cut (in `jobs.list` only, [`JobSummary::listed`]): it is
-    /// then the first [`ARGUMENTS_LISTED_BYTES`] of its JSON text, as a string.
+    /// then the first [`lil_protocol::app::JSON_LISTED_BYTES`] of its JSON text, as a string.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub structured_truncated: bool,
     /// `true` when `artifacts` is cut (in `jobs.list` only): it then holds the first
@@ -479,23 +479,9 @@ pub struct JobResult {
     pub artifacts_truncated: bool,
 }
 
-/// `value`'s JSON text cut to its first `max` bytes on a character boundary, as a string;
-/// `None` when it is no longer than that.
-fn json_prefix(value: &serde_json::Value, max: usize) -> Option<serde_json::Value> {
-    let text = value.to_string();
-    if text.len() <= max {
-        return None;
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    Some(serde_json::Value::String(text[..end].to_string()))
-}
-
 impl JobSummary {
     /// The summary as `jobs.list` shows it (ARCH-025, "bounded in bytes"): `result.structured`
-    /// over [`ARGUMENTS_LISTED_BYTES`] of JSON becomes the string of its first bytes, with
+    /// over [`lil_protocol::app::JSON_LISTED_BYTES`] of JSON becomes the string of its first bytes, with
     /// `result.structured_truncated`; `result.artifacts` and `cache_hit_nodes` keep their first
     /// [`ITEMS_LISTED`], and `subtasks` its newest (the current phase is last), each with
     /// `<field>_truncated: true`; `error.data` is cut as `result.structured` is, with
@@ -503,7 +489,7 @@ impl JobSummary {
     #[must_use]
     pub fn listed(mut self) -> JobSummary {
         if let Some(result) = self.result.as_mut() {
-            if let Some(cut) = json_prefix(&result.structured, ARGUMENTS_LISTED_BYTES) {
+            if let Some(cut) = json_cut(&result.structured) {
                 result.structured = cut;
                 result.structured_truncated = true;
             }
@@ -513,10 +499,7 @@ impl JobSummary {
             }
         }
         if let Some(error) = self.error.as_mut()
-            && let Some(cut) = error
-                .data
-                .as_ref()
-                .and_then(|data| json_prefix(data, ARGUMENTS_LISTED_BYTES))
+            && let Some(cut) = error.data.as_ref().and_then(json_cut)
         {
             error.data = Some(cut);
             error.data_truncated = true;
