@@ -20,7 +20,7 @@
 
 **Execution method:** subagent-driven, as plan 4c: a fresh implementer per task, a task review, an independent audit, one integration branch (`plan-df`) and one PR for the plan.
 
-**Starts after:** the B–H documentation batch has merged. It carries §6.12 and the text this plan relies on: QA-098's pointer, APP-134's event log reading the store, §1.6's `diagnostics.db`, ARCH-120 moved to plan 6a, and the design-review sub-bullets of CORE-038, ARCH-083 and APP-034. In the roadmap's order of work, plan DF runs now, beside 6c, 4f, DU and the canvas plans.
+**Starts after:** roadmap row DR (the design review 2026-12) has merged. It carries §6.12 and the text this plan relies on: QA-098's pointer, APP-134's event log reading the store, §1.6's `diagnostics.db`, ARCH-120 moved to plan 6a, and the design-review sub-bullets of CORE-038, ARCH-083 and APP-034. In the roadmap's order of work, plan DF runs now, beside 6c, 4f, DU and the canvas plans.
 
 The rules this plan implements, fully or in the part named:
 - §6.12: QA-105 to QA-122 and QA-125 (QA-123's parts go with the plans it names; QA-124 is Later); QA-098;
@@ -76,7 +76,7 @@ All of 2026-12-12 (the additions confirmed the same day):
 
 ## Rulings (plan-writer, 2026-12-19)
 
-Format: what, why, cost if wrong. `lil dev spec-report` reads the ids `PDF-R<n>` like `P6c-R<n>` (the B–H batch widened its pattern to plans named by two capitals).
+Format: what, why, cost if wrong. `lil dev spec-report` reads the ids `PDF-R<n>` like `P6c-R<n>` (the design review 2026-12 widened its pattern to plans named by two capitals).
 
 - **PDF-R1** The spec is completed first (Task 1): a new appendix, "Diagnostics (plan DF clarification)", the next free letter (L, or M if plan 6c took L first), fixes every value, name and shape below; Appendix D gains the new codes; §2.11's tool table gains the new tools. No new rule id. Why: QA-029, spec before code. Cost if wrong: a later docs change.
 - **PDF-R2** **Where the build checks run.** Five run as tests in the targeted packages, which CI's every-push run already includes: the event registry (`lil-core`), the error catalogue (`lil-protocol`), the failure-mode table (`lil-core`), the background-warning scan and the feature-plan check (`lil-testkit`, beside `no_stale_names`). The dropped-event check runs at the end of every core test through the test kit (Task 6). The bug-fix check reads commits, which CI's test job doesn't fetch (it checks out one commit), and workflow files are the owner's: it runs in `lil dev merge` and `lil dev merge-flow` before a merge, on the PR's range (protected file, named in the PR). Why: no workflow change is needed for six of seven. Cost if wrong: the owner adds one CI step ("Needs the owner", item 4).
@@ -98,7 +98,7 @@ Format: what, why, cost if wrong. `lil dev spec-report` reads the ids `PDF-R<n>`
 - **PDF-R18** **Where a bundle is going.** The synced-folder test is OPS-061's: `lil_platform::fs::volume_info(path).cloud_sync_root` and the workspace guard's synced-folder attributes (`workspace.rs`); if plan 6c's `fs::synced_by` has merged first, that. The public-issue warning is one line shown on every save of the shareable form.
 - **PDF-R19** **Orphans.** `orphan.put_back {orphan}` matches every file of the orphan by SHA-256 against the outputs the open run recorded (read at dispatch: where a run's staged outputs record their hashes) and moves them back through the store's write path; at recovery, an orphan whose every hash matches is put back without asking, and the put-back is recorded as a fix run you can undo. `orphan.trash {orphan}` moves it to the trash (CORE-037) after you confirm; undo is the trash's restore.
 - **PDF-R20** **Existing code that fails a check.** Each of Tasks 2 to 7 lists what fails in its hand-back; rows go into the allow list naming the task of this plan that fixes them, or a later plan. The tasks named here remove their rows. What remains at Task 31 is listed in the PR with its plans.
-- **PDF-R21** `lil dev spec-report` already accepts `PDF-R<n>` (widened in the B–H batch), so a ruling cited in code is checked like `P6c-R<n>`; Task 1 changes nothing there.
+- **PDF-R21** `lil dev spec-report` already accepts `PDF-R<n>` (widened in roadmap row DR), so a ruling cited in code is checked like `P6c-R<n>`; Task 1 changes nothing there.
 
 ## Number registry
 
