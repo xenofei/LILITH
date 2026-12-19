@@ -1030,7 +1030,8 @@ pub fn google_drive_folders(
 /// provider sets on what it syncs.
 const PIN_ATTRIBUTES: u32 = 0x0008_0000 | 0x0010_0000;
 
-/// [`synced_by_in`] with this user's sync programs' settings ([`SyncSources::read`]).
+/// [`synced_by_in`] with this user's sync programs' settings ([`SyncSources::read`]), read
+/// again on every call: to check several paths, read them once and call [`synced_by_in`].
 pub fn synced_by(path: &Path) -> Option<SyncProvider> {
     synced_by_in(path, &SyncSources::read())
 }
@@ -1043,7 +1044,8 @@ pub fn synced_by(path: &Path) -> Option<SyncProvider> {
 ///   repository never goes where that can't be ruled out (OPS-061);
 /// - it is inside a folder of `sources` (OneDrive, then Dropbox, then Google Drive), at any
 ///   depth;
-/// - it is on a volume labelled as Google Drive's drive (best effort);
+/// - it is on a volume labelled as Google Drive's drive (best effort; known limit: a drive the
+///   owner happens to label "Google Drive" is refused too);
 /// - the folder or one above it carries an online-only or pin attribute
 ///   (`RECALL_ON_DATA_ACCESS`, `RECALL_ON_OPEN`, `OFFLINE`, `PINNED`, `UNPINNED`):
 ///   [`SyncProvider::Other`].
@@ -1060,7 +1062,7 @@ pub fn synced_by_in(path: &Path, sources: &SyncSources) -> Option<SyncProvider> 
         }
         Ok(_) => {}
         Err(e) => {
-            tracing::info!(error = %e, "the sync root facts can't be read; the folder counts as synced");
+            tracing::warn!(error = %e, "the sync root facts can't be read; the folder counts as synced");
             return Some(SyncProvider::Other);
         }
     }

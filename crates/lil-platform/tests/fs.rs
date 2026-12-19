@@ -510,16 +510,16 @@ fn google_drive_folders_come_from_its_settings() {
     let mirror = dir.path().join("My Drive");
     let per_account = serde_json::json!({
         "per_account_preferences": [
-            {"key": "1", "value": {"mount_point_path": "H"}},
+            {"key": "1", "value": {"mount_point_path": "R"}},
             {"key": "2", "value": {"mount_point_path": mirror}},
             {"key": "3", "value": {}},
         ]
     })
     .to_string();
-    let got = google_drive_folders(Some("G"), Some(&per_account));
+    let got = google_drive_folders(Some("Q"), Some(&per_account));
     assert_eq!(
         got,
-        vec![PathBuf::from(r"G:\"), PathBuf::from(r"H:\"), mirror.clone()]
+        vec![PathBuf::from(r"Q:\"), PathBuf::from(r"R:\"), mirror.clone()]
     );
     assert_eq!(
         google_drive_folders(Some(&mirror.to_string_lossy()), None),

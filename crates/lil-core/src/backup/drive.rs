@@ -67,12 +67,12 @@ enum Read {
     Unreadable,
 }
 
-/// The repository folder `path` under `root`, when `path` is a plain relative folder: no
-/// drive, root, `.` or `..` part, so it never leads off the volume.
-fn folder_on(root: &Path, path: &str) -> Option<PathBuf> {
+/// `path` when it is a plain relative folder: no drive, root, `.` or `..` part, so joined to
+/// a volume's root it never leads off the volume.
+fn plain_relative(path: &str) -> Option<&Path> {
     let rel = Path::new(path);
     let plain = rel.components().all(|c| matches!(c, Component::Normal(_)));
-    (plain && rel.components().next().is_some()).then(|| root.join(rel))
+    (plain && rel.components().next().is_some()).then_some(rel)
 }
 
 fn read_marker(folder: &Path) -> Read {
@@ -100,11 +100,13 @@ fn read_marker(folder: &Path) -> Read {
 pub fn find(record: &DriveRecord, volumes: &[Volume]) -> Found {
     let ours = |m: &Marker| m.id == record.marker && m.repo_id == record.repo_id;
     let copied = |m: &Marker| m.id == record.marker || m.repo_id == record.repo_id;
+    // A path that isn't a plain relative folder finds nothing on any volume.
+    let Some(rel) = plain_relative(&record.path) else {
+        return Found::Absent;
+    };
     let mut imposter = false;
     for v in volumes {
-        let Some(folder) = folder_on(&v.root, &record.path) else {
-            return Found::Absent;
-        };
+        let folder = v.root.join(rel);
         let read = read_marker(&folder);
         if v.guid.eq_ignore_ascii_case(&record.volume_guid) {
             match read {
@@ -148,11 +150,27 @@ impl WhyNot {
     }
 }
 
+/// Where the protected folder lies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Location {
+    /// On a disk of this PC.
+    Local,
+    /// On a network share (`lil_platform::fs::volume_info`'s `remote`): no disk of this PC holds
+    /// it, so any local disk can hold its backups.
+    Remote,
+}
+
 /// What a backup drive must not share, and must have room for.
+///
+/// Same disk (Review Focus 2): a candidate is refused when one of its disks is one of
+/// `disks`. A [`Location::Local`] folder whose `disks` Windows can't name refuses every
+/// candidate, since none can be shown to be on another disk; a [`Location::Remote`] one is on no
+/// local disk, so its empty `disks` refuse none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Protected {
-    /// The physical disks of the workspace folder, or, with no workspace open, of the local
-    /// data folder ([`lil_platform::volume::disks_of`]).
+    /// Where the workspace folder lies, or, with no workspace open, the local data folder.
+    pub location: Location,
+    /// The physical disks of that folder ([`lil_platform::volume::disks_of`]).
     pub disks: Vec<u32>,
     /// The bytes a backup would read now: the workspace folder, the settings and the local
     /// data items.
@@ -172,10 +190,13 @@ pub struct Candidate {
 /// that applies, in this order (Appendix L):
 /// - [`WhyNot::NotFixedOrRemovable`]: not a fixed or removable drive;
 /// - [`WhyNot::SameDisk`]: one of its disks is one of `protected`'s (a second partition, or one
-///   extent of a volume that spans disks, is enough), or Windows names no disk for it, since
-///   it then can't be shown to be another disk;
+///   extent of a volume that spans disks, is enough), or Windows names no disk for it, or for
+///   a local `protected` folder, since it then can't be shown to be another disk (see
+///   [`Protected`]);
 /// - [`WhyNot::Synced`]: `synced_by` names a program for its root or its `LILITH-Backups`
-///   folder ([`lil_platform::fs::synced_by`] in production);
+///   folder. In production the sync programs' settings are read once per listing:
+///   `let sources = SyncSources::read();` then `|p| synced_by_in(p, &sources)`
+///   (`lil_platform::fs`);
 /// - [`WhyNot::NoRoom`]: less free space than `protected.needed_bytes`.
 pub fn candidates(
     protected: &Protected,
@@ -205,7 +226,9 @@ fn why_not(
     if !v.fixed {
         return Some(WhyNot::NotFixedOrRemovable);
     }
-    if v.disks.is_empty() || v.disks.iter().any(|d| protected.disks.contains(d)) {
+    let unknown =
+        v.disks.is_empty() || (protected.location == Location::Local && protected.disks.is_empty());
+    if unknown || v.disks.iter().any(|d| protected.disks.contains(d)) {
         return Some(WhyNot::SameDisk);
     }
     if let Some(provider) = synced_by(&v.root).or_else(|| synced_by(&v.root.join(BACKUPS_FOLDER))) {
@@ -376,6 +399,7 @@ mod tests {
 
     fn protected(disks: &[u32]) -> Protected {
         Protected {
+            location: Location::Local,
             disks: disks.to_vec(),
             needed_bytes: 1000,
         }
@@ -426,6 +450,26 @@ mod tests {
         let got = candidates(&protected(&[0]), &[], &vols, not_synced);
         assert_eq!(got[0].why_not, Some(WhyNot::SameDisk));
         let got = candidates(&protected(&[]), &[], &vols, not_synced);
+        assert_eq!(got[0].why_not, Some(WhyNot::SameDisk));
+    }
+
+    /// A local workspace whose disks can't be read refuses every candidate as the same disk;
+    /// one on a network share is on no local disk, so a candidate with a known disk is allowed.
+    #[test] // spec: OPS-051
+    fn unknown_workspace_disks_refuse_only_when_the_workspace_is_local() {
+        let (_dir, one, _two) = roots();
+        let vols = [volume(GUID_A, &one, &[1])];
+        let got = candidates(&protected(&[]), &[], &vols, not_synced);
+        assert_eq!(got[0].why_not, Some(WhyNot::SameDisk));
+        let remote = Protected {
+            location: Location::Remote,
+            ..protected(&[])
+        };
+        let got = candidates(&remote, &[], &vols, not_synced);
+        assert_eq!(got[0].why_not, None);
+        // A candidate whose own disk is unknown is still refused.
+        let vols = [volume(GUID_A, &one, &[])];
+        let got = candidates(&remote, &[], &vols, not_synced);
         assert_eq!(got[0].why_not, Some(WhyNot::SameDisk));
     }
 

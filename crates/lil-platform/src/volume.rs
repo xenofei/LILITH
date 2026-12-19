@@ -77,6 +77,9 @@ pub struct Volume {
     pub label: String,
     /// The physical disks it lies on (one disk number per extent, deduplicated): one for a
     /// partition, several for a volume that spans disks, none when Windows can't say.
+    /// Known limit: a volume on a Storage Spaces virtual disk or a mounted VHD reports the
+    /// virtual disk's number, not the physical disks beneath it, so a volume on a physical disk
+    /// that also backs such a virtual disk isn't seen as sharing it.
     pub disks: Vec<u32>,
     /// A fixed or removable drive (`DRIVE_FIXED` or `DRIVE_REMOVABLE`): not a network, optical
     /// or RAM drive.
@@ -91,7 +94,7 @@ const DRIVE_FIXED: u32 = 3;
 
 /// The mounted volumes (`FindFirstVolumeW` / `FindNextVolumeW`), each with a mount path. A
 /// volume mounted nowhere (no letter, no mount folder) can't hold a destination and is left
-/// out. Read-only: nothing on a volume is opened but the volume device itself, with no access
+/// out, and so is a drive with no media in it (see `label_or_no_media`). Read-only: nothing on a volume is opened but the volume device itself, with no access
 /// rights, for its disk extents.
 pub fn volumes() -> Vec<Volume> {
     let mut name = vec![0u16; 64];
@@ -163,7 +166,7 @@ fn describe(volume_name: &str) -> Option<Volume> {
     let kind = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
     let mut label = vec![0u16; 261];
     // SAFETY: `wide` is NUL-terminated; `label` is a writable slice; nothing else is requested.
-    let label = match unsafe {
+    let got = unsafe {
         GetVolumeInformationW(
             PCWSTR(wide.as_ptr()),
             Some(&mut label),
@@ -172,13 +175,11 @@ fn describe(volume_name: &str) -> Option<Volume> {
             None,
             None,
         )
-    } {
-        Ok(()) => {
-            let len = label.iter().position(|&c| c == 0).unwrap_or(label.len());
-            String::from_utf16_lossy(&label[..len])
-        }
-        Err(_) => String::new(),
     };
+    let label = label_or_no_media(got.map(|()| {
+        let len = label.iter().position(|&c| c == 0).unwrap_or(label.len());
+        String::from_utf16_lossy(&label[..len])
+    }))?;
     let mut free = 0u64;
     // SAFETY: `wide` is NUL-terminated; `free` is a valid u64 to write.
     let free_bytes = match unsafe {
@@ -195,6 +196,26 @@ fn describe(volume_name: &str) -> Option<Volume> {
         fixed: kind == DRIVE_FIXED || kind == DRIVE_REMOVABLE,
         free_bytes,
     })
+}
+
+/// `ERROR_NOT_READY` and `ERROR_NO_MEDIA_IN_DRIVE` (winerror.h): a drive with no media in it.
+const ERROR_NOT_READY: u32 = 21;
+const ERROR_NO_MEDIA_IN_DRIVE: u32 = 1112;
+
+/// The volume's label from `GetVolumeInformationW`'s result, or `None` when the drive has no
+/// media in it (an empty card-reader slot or disc drive): such a volume is left out of
+/// [`volumes`], since it can hold nothing, and its unreadable disk would otherwise list it with
+/// a false reason. Any other failure keeps the volume, with no label.
+fn label_or_no_media(got: windows::core::Result<String>) -> Option<String> {
+    match got {
+        Ok(label) => Some(label),
+        Err(e) => {
+            let no_media = [ERROR_NOT_READY, ERROR_NO_MEDIA_IN_DRIVE]
+                .iter()
+                .any(|&code| e.code() == windows::core::HRESULT::from_win32(code));
+            (!no_media).then(String::new)
+        }
+    }
 }
 
 /// Where the volume is mounted (`GetVolumePathNamesForVolumeNameW`): its drive letter's root
@@ -265,7 +286,11 @@ fn disks(volume_name: &str) -> Vec<u32> {
         let count = unsafe { (*head).NumberOfDiskExtents } as usize;
         match got {
             Ok(()) => {
-                let count = count.min(extents + 1);
+                // Only the extents Windows wrote (`returned` bytes) are read.
+                let written = (returned as usize)
+                    .saturating_sub(std::mem::offset_of!(VOLUME_DISK_EXTENTS, Extents))
+                    / size_of::<DISK_EXTENT>();
+                let count = count.min(written).min(extents + 1);
                 // SAFETY: Windows wrote `count` extents from `Extents` on, inside the buffer.
                 let first = unsafe { std::ptr::addr_of!((*head).Extents).cast::<DISK_EXTENT>() };
                 let mut numbers: Vec<u32> = (0..count)
@@ -370,5 +395,21 @@ mod tests {
         );
         assert_eq!(guid_of(r"C:\"), None);
         assert_eq!(guid_of(r"\\?\Volume{short}\"), None);
+    }
+
+    /// A drive with no media in it (an empty card-reader slot) is left out; any other failure
+    /// to read the label keeps the volume, unlabelled.
+    #[test] // spec: OPS-051
+    fn a_drive_with_no_media_is_left_out() {
+        use windows::core::{Error, HRESULT};
+        let err = |code: u32| Err(Error::from_hresult(HRESULT::from_win32(code)));
+        assert_eq!(
+            label_or_no_media(Ok("Backups".into())),
+            Some("Backups".into())
+        );
+        assert_eq!(label_or_no_media(err(ERROR_NOT_READY)), None);
+        assert_eq!(label_or_no_media(err(ERROR_NO_MEDIA_IN_DRIVE)), None);
+        // ERROR_ACCESS_DENIED: the volume is there, its label unknown.
+        assert_eq!(label_or_no_media(err(5)), Some(String::new()));
     }
 }
