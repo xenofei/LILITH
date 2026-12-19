@@ -3119,7 +3119,7 @@ Each layer states what it covers and when it runs. "Every push", "PR-ready", "ni
   - Must hold: no outside edit is ever overwritten; invalid manifests are marked, not rewritten; the index converges; no orphan is deleted; writes wait for `.git/index.lock`.
 - **QA-047** [M1] **Concurrency** (every push): multi-threaded stress of cap reserve/settle against real SQLite (`BEGIN IMMEDIATE`) in the suite-level `state.db`, including calls made with no workspace; crash mid-reservation; month boundary and DST resets.
 - **QA-048** [M1] **Golden / corpus** (every push):
-  - manifest round-trip on real workspace files, including the lantern manifest;
+  - manifest round-trip on synthetic workspace files with the lantern manifest's structure (sub-bullet below);
   - chunk hashes stable across zstd levels and versions;
   - CPU compositor references (GPU output is compared with the CPU reference rather than with screenshots);
   - provider usage/cost parsing;
