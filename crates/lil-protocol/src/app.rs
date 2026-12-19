@@ -10,8 +10,11 @@
 //!
 //! The confirmation list is bounded in bytes (Appendix D "Framing", "bounded in bytes"): a
 //! row's `arguments` longer than [`ARGUMENTS_LISTED_BYTES`] of JSON are cut, with
-//! `arguments_truncated: true`, and read whole with `app/confirmation.get`; the rows end
-//! before their JSON passes `LIST_ROWS_BYTES`, with a `next_cursor` for the rest.
+//! `arguments_truncated: true`, and the lists that can grow without bound (`files` and the
+//! facts' `versions`) are cut to their first [`ITEMS_LISTED`], with `files_truncated: true` or
+//! `facts.versions_truncated: true`, so no one row passes the budget; `app/confirmation.get`
+//! reads the whole confirmation. The rows end before their JSON passes `LIST_ROWS_BYTES`, with
+//! a `next_cursor` for the rest.
 //!
 //! Every `app/*` method is for verified `ui:*` connections only, except the read-only
 //! `app/confirmations.list` and `app/confirmation.get`, which `cli` may call too; the confirmation methods need
@@ -34,6 +37,11 @@ pub const CONFIRMATION_GET: &str = "app/confirmation.get";
 /// The most JSON of a confirmation's `arguments` that `app/confirmations.list` shows: longer
 /// ones are cut, with `arguments_truncated: true`.
 pub const ARGUMENTS_LISTED_BYTES: usize = 4096;
+
+/// The most entries of a confirmation's `files`, or of its facts' `versions`, that
+/// `app/confirmations.list` shows: longer lists are cut, with `files_truncated: true` or
+/// `versions_truncated: true` (ARCH-025, "bounded in bytes").
+pub const ITEMS_LISTED: usize = 100;
 
 /// `app/caps.set`.
 pub const CAPS_SET: &str = "app/caps.set";
@@ -150,14 +158,32 @@ pub struct ConfirmationView {
     /// first [`ARGUMENTS_LISTED_BYTES`] of the arguments' JSON text, as a string.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub arguments_truncated: bool,
+    /// `true` when `files` is cut (in `app/confirmations.list` only): it then holds the first
+    /// [`ITEMS_LISTED`] paths.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files_truncated: bool,
 }
 
 impl ConfirmationView {
     /// The view as `app/confirmations.list` shows it: `arguments` whose JSON is longer than
     /// [`ARGUMENTS_LISTED_BYTES`] become the string of its first bytes (cut on a character
-    /// boundary), with `arguments_truncated: true`.
+    /// boundary), with `arguments_truncated: true`; `files` and the facts' `versions` longer
+    /// than [`ITEMS_LISTED`] keep their first ones, with `files_truncated: true` or
+    /// `versions_truncated: true`.
     #[must_use]
     pub fn listed(mut self) -> ConfirmationView {
+        if let Some(files) = self.files.as_mut()
+            && files.len() > ITEMS_LISTED
+        {
+            files.truncate(ITEMS_LISTED);
+            self.files_truncated = true;
+        }
+        if let Some(facts) = self.facts.as_mut()
+            && facts.versions.len() > ITEMS_LISTED
+        {
+            facts.versions.truncate(ITEMS_LISTED);
+            facts.versions_truncated = true;
+        }
         let text = self.arguments.to_string();
         if text.len() > ARGUMENTS_LISTED_BYTES {
             let mut end = ARGUMENTS_LISTED_BYTES;
@@ -205,6 +231,10 @@ pub struct ConfirmFacts {
     pub locked: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub locked_total: u32,
+    /// `true` when `versions` is cut (in `app/confirmations.list` only): it then holds the first
+    /// [`ITEMS_LISTED`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub versions_truncated: bool,
 }
 
 fn is_zero_u32(n: &u32) -> bool {
@@ -622,6 +652,7 @@ mod tests {
             files: None,
             facts: None,
             arguments_truncated: false,
+            files_truncated: false,
         };
         // `{"t":"` is 6 bytes, then 3-byte characters: byte 4096 falls inside one.
         let long = view(json!({"t": "\u{2603}".repeat(2000)})).listed();

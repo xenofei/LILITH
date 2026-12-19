@@ -699,12 +699,13 @@ impl Shared {
     }
 
     /// The summaries of `rows`' first jobs, at most `limit`, ending before their JSON passes
-    /// [`LIST_PAGE_BYTES`] (always at least one when there is one): ARCH-025's line cap.
+    /// [`LIST_PAGE_BYTES`] (always at least one when there is one): ARCH-025's line cap. Each is
+    /// [`JobSummary::listed`], its unbounded fields cut, so no one row passes the budget.
     fn page(&self, rows: &[JobRow], limit: usize) -> Vec<JobSummary> {
         let mut page = Vec::new();
         let mut bytes = 0;
         for row in rows.iter().take(limit) {
-            let summary = self.summary(row);
+            let summary = self.summary(row).listed();
             let size = serde_json::to_string(&summary)
                 .expect("a job summary serialises")
                 .len()
@@ -2050,6 +2051,8 @@ impl Shared {
             c.result = Some(JobResult {
                 structured: done.structured.clone(),
                 artifacts: done.artifacts.clone(),
+                structured_truncated: false,
+                artifacts_truncated: false,
             });
             self.apply(id, &info.scope, c, None).await;
         }
@@ -2140,6 +2143,8 @@ impl Shared {
                 c.result = Some(JobResult {
                     structured: json!({}),
                     artifacts: salvaged,
+                    structured_truncated: false,
+                    artifacts_truncated: false,
                 });
                 c.finished_utc = Some(now);
                 c
@@ -2252,6 +2257,8 @@ impl Shared {
         c.result = Some(JobResult {
             structured,
             artifacts: done.artifacts,
+            structured_truncated: false,
+            artifacts_truncated: false,
         });
         c.finished_utc = Some(now);
         Some(c)

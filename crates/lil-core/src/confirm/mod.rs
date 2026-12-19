@@ -237,6 +237,7 @@ impl ConfirmationRow {
             files: self.files.clone(),
             facts: self.facts.clone(),
             arguments_truncated: false,
+            files_truncated: false,
         }
     }
 

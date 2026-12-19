@@ -10,6 +10,11 @@
 //! | `job.move` | write | `{job_id, to: "next" \| "last"}` | `{job}` |
 //! | `job.estimate` | read | `{tool, args?}` (default `{}`) | the `Estimate` of that call (CORE-161) |
 //!
+//! A `jobs.list` row is [`JobSummary::listed`](crate::jobs::JobSummary::listed): its unbounded
+//! fields cut (`result.structured` over 4 KiB to a string, `result.artifacts`,
+//! `cache_hit_nodes` and `subtasks` to 100), each with `<field>_truncated: true`, so no one row
+//! passes the page's byte budget (ARCH-025); `job.wait` gives the whole job.
+//!
 //! `job.estimate` checks `args` as a call of `tool` would (`tool.unknown` for a tool the
 //! caller can't call, `params.invalid` for arguments it refuses) and estimates the job that
 //! call would submit from its history (Appendix G "Estimates"); a tool with no estimate key
@@ -194,7 +199,7 @@ fn params_invalid(message: String, trace_id: &str) -> ErrorBody {
 pub fn register_job_tools(reg: &mut Registry) {
     reg.register(typed_tool(
         "jobs.list",
-        "Lists jobs, newest first, or with `order: \"queue\"` the queued jobs in queue order (by lane, then `queue_position`): `status` (a status, a list of them, or \"finished\": succeeded, failed, cancelled, interrupted and interrupted_unknown), `origin` (the surface that started it, such as panel, mcp, agent_session, cli or core, or a list), `dispatched` (true: running or holding an engine id; false: neither), `kind`, `project`, `ids`, `since` (RFC 3339: updated later) and `batch_id` filter them, all together; `limit` (1–500, default 100; a page may end sooner, under 3 MiB) and `cursor` (the previous page's `next_cursor`) page through them. `lanes` gives each lane's pause.",
+        "Lists jobs, newest first, or with `order: \"queue\"` the queued jobs in queue order (by lane, then `queue_position`): `status` (a status, a list of them, or \"finished\": succeeded, failed, cancelled, interrupted and interrupted_unknown), `origin` (the surface that started it, such as panel, mcp, agent_session, cli or core, or a list), `dispatched` (true: running or holding an engine id; false: neither), `kind`, `project`, `ids`, `since` (RFC 3339: updated later) and `batch_id` filter them, all together; `limit` (1–500, default 100; a page may end sooner, under 3 MiB) and `cursor` (the previous page's `next_cursor`) page through them. `lanes` gives each lane's pause. A listed job's long `result.structured` is cut to its first 4 KB as a string (`result.structured_truncated`), and `result.artifacts`, `cache_hit_nodes` and `subtasks` to 100 entries (`<field>_truncated`; the newest subtasks); `job.wait` gives the whole job.",
         EffectClass::Read,
         JOBS_MODULE,
         |ctx, f: JobFilter| {
@@ -406,6 +411,81 @@ mod tests {
         assert_eq!(
             wait_summary(&job("waiting", &[]), false),
             "job j_1 is queued"
+        );
+    }
+
+    /// ARCH-025 ("bounded in bytes": no one row breaks the budget): a `jobs.list` row cuts a
+    /// long `result.structured` to its first 4 KiB as a string, and `result.artifacts`,
+    /// `cache_hit_nodes` and `subtasks` to 100 (the newest subtasks), each with its
+    /// `<field>_truncated` flag; a small job lists as it is, with no flag on the wire.
+    #[test] // spec: ARCH-025
+    fn a_listed_job_cuts_its_unbounded_fields() {
+        use crate::jobs::{LISTED_ITEMS, LISTED_JSON_BYTES};
+        let mut big = job("waiting", &[]);
+        big.result = Some(serde_json::from_value(serde_json::json!({
+            "structured": {"text": "s".repeat(10_000)},
+            "artifacts": (0..5000).map(|i| serde_json::json!({"path": format!("out/{i:05}.png")}))
+                .collect::<Vec<_>>(),
+        })).unwrap());
+        big.cache_hit_nodes = Some((0..5000).map(|i| format!("node{i}")).collect());
+        big.subtasks = serde_json::from_value(serde_json::json!(
+            (0..300)
+                .map(|i| serde_json::json!({"name": format!("phase{i}")}))
+                .collect::<Vec<_>>()
+        ))
+        .unwrap();
+        let listed = big.clone().listed();
+        let wire = serde_json::to_value(&listed).unwrap();
+        let result = &wire["result"];
+        assert_eq!(result["structured_truncated"], true);
+        let text = result["structured"].as_str().unwrap();
+        assert_eq!(text.len(), LISTED_JSON_BYTES);
+        assert!(text.starts_with(r#"{"text":"sss"#), "{text}");
+        assert_eq!(result["artifacts_truncated"], true);
+        assert_eq!(result["artifacts"].as_array().unwrap().len(), LISTED_ITEMS);
+        assert_eq!(
+            result["artifacts"][0]["path"], "out/00000.png",
+            "the first ones"
+        );
+        assert_eq!(wire["cache_hit_nodes_truncated"], true);
+        assert_eq!(
+            wire["cache_hit_nodes"].as_array().unwrap().len(),
+            LISTED_ITEMS
+        );
+        assert_eq!(wire["subtasks_truncated"], true);
+        let subtasks = wire["subtasks"].as_array().unwrap();
+        assert_eq!(subtasks.len(), LISTED_ITEMS);
+        assert_eq!(subtasks[0]["name"], "phase200", "the newest ones");
+        assert_eq!(
+            subtasks[LISTED_ITEMS - 1]["name"],
+            "phase299",
+            "the current phase is kept"
+        );
+        assert!(
+            wire.to_string().len() < 64 * 1024,
+            "{}",
+            wire.to_string().len()
+        );
+
+        // The whole job, as job.wait gives it, and a small one listed: no flag.
+        for whole in [
+            serde_json::to_value(&big).unwrap(),
+            serde_json::to_value(job("waiting", &[]).listed()).unwrap(),
+        ] {
+            for flag in ["cache_hit_nodes_truncated", "subtasks_truncated"] {
+                assert!(whole.get(flag).is_none(), "{flag}");
+            }
+            if let Some(result) = whole.get("result") {
+                assert!(result.get("structured_truncated").is_none());
+                assert!(result.get("artifacts_truncated").is_none());
+            }
+        }
+        assert_eq!(
+            serde_json::to_value(&big).unwrap()["result"]["artifacts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5000
         );
     }
 }

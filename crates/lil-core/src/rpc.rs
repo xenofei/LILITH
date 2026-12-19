@@ -1622,17 +1622,10 @@ mod tests {
         );
 
         // Rows past the byte budget: each page ends under it, and the cursors reach each row
-        // once, in order. (A row's other fields can't be cut: here a long `files` list.)
+        // once, in order. (Here a long `cap`, a field the list doesn't cut.)
         let big: Vec<ConfirmationRow> = (0..6)
             .map(|n| ConfirmationRow {
-                files: Some(
-                    (0..20_000)
-                        .map(|i| lil_protocol::app::Touch {
-                            path: format!("projects/p/assets/a{i:05}/"),
-                            access: lil_protocol::app::TouchAccess::Write,
-                        })
-                        .collect(),
-                ),
+                cap: Some(json!({"note": "c".repeat(1024 * 1024)})),
                 ..confirmation(n, 10)
             })
             .collect();
@@ -1662,6 +1655,75 @@ mod tests {
         assert_eq!(page.next_cursor.as_deref(), Some("2"));
         let page = confirmations_page(&rows, 2, 2);
         assert_eq!((page.confirmations.len(), page.next_cursor), (1, None));
+    }
+
+    /// ARCH-025 ("bounded in bytes": no one row breaks the budget): a confirmation whose `files`
+    /// (and facts' `versions`) are huge lists under the line cap with its first 100 of each and
+    /// `files_truncated` / `versions_truncated`; its own view, as `app/confirmation.get` gives
+    /// it, is whole and carries neither flag.
+    #[test] // spec: ARCH-025
+    fn a_huge_files_list_is_cut_in_the_list_and_whole_by_its_id() {
+        let huge = ConfirmationRow {
+            files: Some(
+                (0..200_000)
+                    .map(|i| lil_protocol::app::Touch {
+                        path: format!("projects/p/assets/a{i:06}/"),
+                        access: lil_protocol::app::TouchAccess::Delete,
+                    })
+                    .collect(),
+            ),
+            facts: Some(lil_protocol::app::ConfirmFacts {
+                versions: (0..200_000).map(|i| format!("1.0.{i}")).collect(),
+                ..lil_protocol::app::ConfirmFacts::default()
+            }),
+            ..confirmation(0, 10)
+        };
+        let whole = serde_json::to_string(&huge.view()).unwrap().len();
+        assert!(whole > lil_protocol::MAX_LINE_BYTES, "{whole}");
+
+        let page = confirmations_page(std::slice::from_ref(&huge), 0, 100);
+        let line = serde_json::to_string(&page).unwrap().len();
+        assert!(line < lil_protocol::MAX_LINE_BYTES, "{line}");
+        let listed = &page.confirmations[0];
+        assert!(listed.files_truncated);
+        let files = listed.files.as_ref().unwrap();
+        assert_eq!(files.len(), app::ITEMS_LISTED);
+        assert_eq!(
+            files[0].path, "projects/p/assets/a000000/",
+            "the first ones"
+        );
+        let facts = listed.facts.as_ref().unwrap();
+        assert!(facts.versions_truncated);
+        assert_eq!(facts.versions.len(), app::ITEMS_LISTED);
+        let wire = serde_json::to_value(listed).unwrap();
+        assert_eq!(wire["files_truncated"], true);
+        assert_eq!(wire["facts"]["versions_truncated"], true);
+
+        // By its id: whole, no flags on the wire.
+        let got = app::ConfirmationGetResult {
+            confirmation: huge.view(),
+        };
+        assert_eq!(got.confirmation.files.as_ref().unwrap().len(), 200_000);
+        assert_eq!(
+            got.confirmation.facts.as_ref().unwrap().versions.len(),
+            200_000
+        );
+        let wire = serde_json::to_value(&got).unwrap();
+        assert!(wire["confirmation"].get("files_truncated").is_none());
+        assert!(
+            wire["confirmation"]["facts"]
+                .get("versions_truncated")
+                .is_none()
+        );
+
+        // A list at the count is shown whole.
+        let at = ConfirmationRow {
+            files: Some(huge.files.as_ref().unwrap()[..app::ITEMS_LISTED].to_vec()),
+            facts: None,
+            ..confirmation(1, 10)
+        };
+        let page = confirmations_page(&[at], 0, 100);
+        assert!(!page.confirmations[0].files_truncated);
     }
 
     /// Ruling 3 (Task 12): each of the three states maps to its wire value; any other string is

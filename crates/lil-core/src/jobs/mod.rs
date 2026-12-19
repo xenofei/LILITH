@@ -468,6 +468,68 @@ pub struct Progress {
 pub struct JobResult {
     pub structured: serde_json::Value,
     pub artifacts: Vec<FileRef>,
+    /// `true` when `structured` is cut (in `jobs.list` only, [`JobSummary::listed`]): it is
+    /// then the first [`LISTED_JSON_BYTES`] of its JSON text, as a string.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub structured_truncated: bool,
+    /// `true` when `artifacts` is cut (in `jobs.list` only): it then holds the first
+    /// [`LISTED_ITEMS`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub artifacts_truncated: bool,
+}
+
+/// The most JSON of a job result's `structured` that `jobs.list` shows (ARCH-025, "bounded in
+/// bytes": no one row breaks a page's budget); longer is cut, with `structured_truncated`.
+pub const LISTED_JSON_BYTES: usize = 4096;
+
+/// The most entries of a job's `result.artifacts`, `cache_hit_nodes` or `subtasks` that
+/// `jobs.list` shows; longer lists are cut, with `<field>_truncated: true`.
+pub const LISTED_ITEMS: usize = 100;
+
+/// `value`'s JSON text cut to its first `max` bytes on a character boundary, as a string;
+/// `None` when it is no longer than that.
+fn json_prefix(value: &serde_json::Value, max: usize) -> Option<serde_json::Value> {
+    let text = value.to_string();
+    if text.len() <= max {
+        return None;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(serde_json::Value::String(text[..end].to_string()))
+}
+
+impl JobSummary {
+    /// The summary as `jobs.list` shows it (ARCH-025, "bounded in bytes"): `result.structured`
+    /// over [`LISTED_JSON_BYTES`] of JSON becomes the string of its first bytes, with
+    /// `result.structured_truncated`; `result.artifacts` and `cache_hit_nodes` keep their first
+    /// [`LISTED_ITEMS`], and `subtasks` its newest (the current phase is last), each with
+    /// `<field>_truncated: true`. `job.wait` gives the whole job.
+    #[must_use]
+    pub fn listed(mut self) -> JobSummary {
+        if let Some(result) = self.result.as_mut() {
+            if let Some(cut) = json_prefix(&result.structured, LISTED_JSON_BYTES) {
+                result.structured = cut;
+                result.structured_truncated = true;
+            }
+            if result.artifacts.len() > LISTED_ITEMS {
+                result.artifacts.truncate(LISTED_ITEMS);
+                result.artifacts_truncated = true;
+            }
+        }
+        if let Some(nodes) = self.cache_hit_nodes.as_mut()
+            && nodes.len() > LISTED_ITEMS
+        {
+            nodes.truncate(LISTED_ITEMS);
+            self.cache_hit_nodes_truncated = true;
+        }
+        if self.subtasks.len() > LISTED_ITEMS {
+            self.subtasks.drain(..self.subtasks.len() - LISTED_ITEMS);
+            self.subtasks_truncated = true;
+        }
+        self
+    }
 }
 
 /// A job as tools and events show it (Appendix F `JobSummary`); times are RFC 3339 UTC.
@@ -525,6 +587,10 @@ pub struct JobSummary {
     pub phase: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subtasks: Vec<Subtask>,
+    /// `true` when `subtasks` is cut (in `jobs.list` only): it then holds the newest
+    /// [`LISTED_ITEMS`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub subtasks_truncated: bool,
     /// Present (and `true`) while the executing node has sent no progress.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub indeterminate: bool,
@@ -532,6 +598,10 @@ pub struct JobSummary {
     pub last_progress_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_hit_nodes: Option<Vec<String>>,
+    /// `true` when `cache_hit_nodes` is cut (in `jobs.list` only): it then holds the first
+    /// [`LISTED_ITEMS`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_hit_nodes_truncated: bool,
     /// Present (and `true`) when ComfyUI served from its cache every node of the prompt that the
     /// suite judges, which leaves out the save steps whose file prefix the suite sets: those always
     /// run again. So it means the job reused its work and only saved again, never that nothing

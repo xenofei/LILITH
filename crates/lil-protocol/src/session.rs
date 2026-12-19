@@ -688,8 +688,11 @@ mod tests {
         // within 1.4: the confirmation list bounded in bytes (ARCH-025) added
         // `ConfirmationsListParams.cursor`, `ConfirmationsListResult.next_cursor`,
         // `ConfirmationView.arguments_truncated` and `app/confirmation.get`'s
-        // `ConfirmationGetParams` and `ConfirmationGetResult`, `5a485f81b6633d75` before.
-        assert_eq!(h, "5d29729826eebee1");
+        // `ConfirmationGetParams` and `ConfirmationGetResult`, `5a485f81b6633d75` before. Also
+        // unreleased within 1.4: no listed row breaks the budget (ARCH-025) added
+        // `ConfirmationView.files_truncated` and `ConfirmFacts.versions_truncated`,
+        // `5d29729826eebee1` before.
+        assert_eq!(h, "8cee48b3f8939cd1");
     }
 
     #[test] // spec: ARCH-029
