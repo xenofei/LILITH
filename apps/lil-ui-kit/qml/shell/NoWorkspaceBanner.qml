@@ -87,7 +87,8 @@ LBanner {
     function readDefault() {
         if (_readCall)
             _readCall.cancel()
-        _readCall = CoreCall.call(core, "workspaces.list", {}, {
+        // Every page (ARCH-025); a later page that fails keeps a default the pages before it held.
+        _readCall = CoreCall.callPages(core, "workspaces.list", {}, "workspaces", w => w && w.id, {
             owner: root,
             ok: r => {
                 root._readCall = null
@@ -97,9 +98,13 @@ LBanner {
                 if (root._defaultRow)
                     root.announce()
             },
-            error: () => {
+            error: (e, partial) => {
                 root._readCall = null
+                const rows = partial ? (partial.structured.workspaces || []) : []
+                root._defaultRow = rows.find(w => w.default) || null
                 root._listRead = "failed"
+                if (root._defaultRow)
+                    root.announce()
             }
         })
     }

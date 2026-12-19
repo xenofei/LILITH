@@ -327,6 +327,32 @@ TestCase {
         verify(banner.text.startsWith("The core refused this workspace: other became the default workspace"), banner.text)
     }
 
+    // ARCH-025: `workspaces.list` pages by bytes. The banner reads to the last page for the default;
+    // a later page that fails keeps what the pages read so far said.
+    function test_the_banner_finds_the_default_on_a_later_page() { // spec: ARCH-025, APP-016
+        const t = load(null)
+        const banner = t.shell.noWorkspaceBanner
+        const other = {id: "ws2", path: "D:/art/quay", name: "Quay", default: false, served: false, missing: false}
+        const home = {id: "ws1", path: "D:/art/harbor", name: "Harbor", default: true, served: true, missing: false}
+        const first = Shapes.tool({workspaces: [other]})
+        first.structured.next_cursor = "1"
+        answer(t.core, named("workspaces.list"), first)
+        verify(!banner.defaultButton.visible, "not before the last page")
+        const next = answer(t.core, named("workspaces.list"), Shapes.tool({workspaces: [other, home]}), "the next page")
+        compare(next.args, {cursor: "1"})
+        verify(banner.defaultButton.visible)
+        verify(banner.text.indexOf("Your default workspace is Harbor") === 0, banner.text)
+
+        // The default on the first page, and the next page failing: the default read is kept.
+        const again = Shapes.tool({workspaces: [home]})
+        again.structured.next_cursor = "1"
+        t.core.emit("workspace", "event", Shapes.defaultChanged("ws1", "D:/art/harbor"))
+        answer(t.core, named("workspaces.list"), again, "read again")
+        answer(t.core, named("workspaces.list"), Shapes.refusal("store.io", "Busy."), "its next page")
+        verify(banner.defaultButton.visible)
+        verify(banner.text.indexOf("Your default workspace is Harbor") === 0, banner.text)
+    }
+
     function test_a_no_workspace_answer_that_lands_before_ready_is_not_lost() { // spec: APP-016
         // Core.useDefaultWorkspace's hello answers before the state reaches `ready` again (SH-05).
         const t = load(null)

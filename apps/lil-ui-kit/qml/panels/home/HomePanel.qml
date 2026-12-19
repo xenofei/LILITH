@@ -495,14 +495,17 @@ Rectangle {
             if (--open === 0)
                 root.landed("cards")
         }
-        track("cards", CoreCall.call(core, "projects.list", {}, {
+        // Every page (ARCH-025); a later page that fails leaves the projects read so far shown.
+        track("cards", CoreCall.callPages(core, "projects.list", {}, "projects", p => p && p.project, {
             owner: root,
             ok: r => {
                 root.projects = (r.structured || {}).projects || []
                 root.setRead("projects", "ok")
                 done()
             },
-            error: e => {
+            error: (e, partial) => {
+                if (partial)
+                    root.projects = partial.structured.projects || []
                 root.setRead("projects", "failed", e)
                 done()
             }

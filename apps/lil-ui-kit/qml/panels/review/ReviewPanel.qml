@@ -597,6 +597,7 @@ ScopeKeys {
             root._say("The quick collection wasn't changed: "
                       + Core.shownText(String(e && e.message ? e.message : "the core didn't answer."), 200))
         }
+        // Only the first page (ARCH-025): the core lists the quick collection first, so it is there.
         CoreCall.call(core, "collections.list", {}, {
             owner: root,
             error: failed,

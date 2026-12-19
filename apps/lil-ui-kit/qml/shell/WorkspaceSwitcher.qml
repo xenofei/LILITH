@@ -131,16 +131,22 @@ Item {
         if (_listCall)
             _listCall.cancel()
         const asked = currentId
-        _listCall = CoreCall.call(core, "workspaces.list", {}, {
+        // Every page (ARCH-025); a later page that fails leaves the rows read so far listed.
+        const listed = r => {
+            const rows = (r.structured || {}).workspaces || []
+            root.workspaces = rows
+            popup.view.currentIndex = rows.findIndex(w => w.id === root.currentId)
+        }
+        _listCall = CoreCall.callPages(core, "workspaces.list", {}, "workspaces", w => w && w.id, {
             owner: root,
             ok: r => {
                 root._listCall = null
-                const rows = (r.structured || {}).workspaces || []
-                root.workspaces = rows
-                popup.view.currentIndex = rows.findIndex(w => w.id === root.currentId)
+                listed(r)
             },
-            error: e => {
+            error: (e, partial) => {
                 root._listCall = null
+                if (partial)
+                    listed(partial)
                 if (e && e.code === "workspace.unsupported" && asked === root.currentId) {
                     root.workspaceRefused(String(e.message))
                     popup.message = root.refusedReason

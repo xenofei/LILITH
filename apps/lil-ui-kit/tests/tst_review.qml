@@ -493,6 +493,21 @@ TestCase {
         compare(panel.message.text, "The quick collection wasn't changed: The registry couldn't be read.")
     }
 
+    // ARCH-025: `collections.list` pages by bytes, and the core lists the quick collection first, so
+    // its first page always holds it: B reads that page only, never the rest.
+    function test_quick_toggle_reads_only_the_first_page() { // spec: ARCH-025, APP-143, CORE-155
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        keyClick(Qt.Key_B)
+        const page = Shapes.collectionsList([Shapes.quickCollection([])])
+        page.structured.next_cursor = "1"
+        core.respond(open(core, "collections.list")[0].id, page)
+        compare(callsOf(core, "collections.list").length, 1, "no next page asked")
+        compare(lastArgs(core, "collection.save"), {id: Shapes.quickId, add: ["p/img_dock"]})
+    }
+
     // B pressed, then the workspace changes before the quick collection is read: nothing is saved,
     // in the new workspace or any (the read's answer comes after the switch).
     function test_quick_toggle_answered_after_a_switch_saves_nothing() { // spec: APP-143, CORE-155, ARCH-030

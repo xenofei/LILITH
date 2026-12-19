@@ -213,6 +213,34 @@ TestCase {
         tryVerify(() => host.panel.resourceList.count === 1, 5000, "the list is loaded")
     }
 
+    // ARCH-025: `resource.list` pages by bytes. The panel reads to the last page, each resource once,
+    // before it lists; a later page that fails keeps the resources read and says why.
+    function test_the_list_is_read_to_its_last_page() { // spec: ARCH-025, APP-078
+        const core = makeCore()
+        const host = makeHost(core)
+        host.panel.shown = true
+        const first = listAnswer([swatchWs, swatchMine])
+        first.structured.next_cursor = "2"
+        answer(core, "resource.list", first)
+        wait(50)
+        verify(!host.panel.listRead.loaded, "not before the last page")
+        const next = answer(core, "resource.list", listAnswer([swatchMine, palette]))
+        compare(next.args, {cursor: "2"})
+        tryVerify(() => host.panel.fresh, 5000, "the list is in")
+        compare(host.panel.resources.map(r => host.panel.key(r)),
+                [swatchWs, swatchMine, palette].map(r => host.panel.key(r)), "each once")
+
+        // Read again, and the next page fails.
+        host.panel.listRead.request()
+        const again = listAnswer([swatchSand])
+        again.structured.next_cursor = "1"
+        answer(core, "resource.list", again)
+        answer(core, "resource.list", failure("store.io", "The registry couldn't be read."))
+        tryVerify(() => !!host.panel.listRead.error, 5000)
+        compare(host.panel.resources.map(r => host.panel.key(r)), [host.panel.key(swatchSand)], "the resources read so far")
+        verify(host.panel.statusLine.text.indexOf("The resources couldn't be read: ") === 0, host.panel.statusLine.text)
+    }
+
     function test_kinds_with_counts() { // spec: APP-078, APP-079, APP-080
         const core = makeCore()
         const host = shownWith(core, [swatchSand, swatchWs, swatchMine, palette,

@@ -1257,6 +1257,53 @@ TestCase {
         verify(sw.popup.view.contentHeight > sw.popup.view.height, "the list scrolls within it")
     }
 
+    // ARCH-025: a list tool's page ends by bytes too. The project and workspace switchers read every
+    // page before they list, each row once; a later page that fails keeps the rows read and says why.
+    function test_the_switchers_read_every_page() { // spec: ARCH-025, APP-016
+        const t = load()
+        const pages = (name, key, first, second) => {
+            const one = Shapes.tool({[key]: first})
+            one.structured.next_cursor = String(first.length)
+            const c = answer(t.core, named(name), one, name)
+            verify(!("cursor" in c.args))
+            const two = answer(t.core, named(name), second, name + "'s next page")
+            compare(two.args.cursor, String(first.length))
+        }
+        const rows = Shapes.projectRows()
+        const sw = t.bar.projectSwitcher
+        mouseClick(sw.button)
+        tryVerify(() => sw.popup.opened)
+        pages("projects.list", "projects", [rows[0]], Shapes.tool({projects: [rows[0], rows[1]]}))
+        answer(t.core, isContextRead, Shapes.context(t.core.workspace, null, "sketchbook"), "the context read")
+        tryCompare(sw.popup.view, "count", 2)
+        compare(sw.projects.map(p => p.project), ["sketchbook", "harbor"])
+        sw.popup.close()
+        tryVerify(() => !sw.popup.visible)
+        // The next page fails: the first page's rows stay, with the words.
+        mouseClick(sw.button)
+        tryVerify(() => sw.popup.opened)
+        pages("projects.list", "projects", [rows[1]], Shapes.refusal("store.io", "Busy."))
+        tryCompare(sw.popup, "message", "Couldn't list the projects: Busy.")
+        compare(sw.projects.map(p => p.project), ["harbor"])
+        sw.popup.close()
+        tryVerify(() => !sw.popup.visible)
+
+        const ws = Shapes.workspaceRows()
+        const wsw = t.bar.workspaceSwitcher
+        mouseClick(wsw.button)
+        tryVerify(() => wsw.popup.opened)
+        pages("workspaces.list", "workspaces", ws.slice(0, 3), Shapes.tool({workspaces: ws.slice(2)}))
+        tryCompare(wsw.popup.view, "count", ws.length)
+        compare(wsw.workspaces.map(w => w.id), ws.map(w => w.id))
+        wsw.popup.close()
+        tryVerify(() => !wsw.popup.visible)
+        mouseClick(wsw.button)
+        tryVerify(() => wsw.popup.opened)
+        pages("workspaces.list", "workspaces", ws.slice(0, 2), Shapes.refusal("store.io", "Busy."))
+        tryCompare(wsw.popup, "message", "Couldn't list the workspaces: Busy.")
+        compare(wsw.workspaces.map(w => w.id), ["ws1", "ws2"])
+    }
+
     function test_app_switcher_leads_with_the_plain_name() { // spec: APP-164, APP-006
         const t = load()
         compare(t.bar.appName.children[0].text, "Image studio")

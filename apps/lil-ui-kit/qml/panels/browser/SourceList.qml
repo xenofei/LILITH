@@ -10,7 +10,8 @@
 // the keyboard goes to the list, on the row of the source shown), and a "Recently deleted" line
 // that brings back the latest deleted or replaced list with `trash.restore {entry_id}`.
 //
-// Reads: `projects.list`, `collections.list` and `inbox.list {state: "new", limit: 500}` (its rows
+// Reads: `projects.list` and `collections.list` (each to its last page: ARCH-025), and
+// `inbox.list {state: "new", limit: 500}` (its rows
 // counted, "500+" when there is a next page; its answer, unparsed, is counted by InboxCount in
 // Rust, and one that isn't such an answer is a failed read), when it is first `active` (the panel
 // shown) and again on the events that change them, never on a timer:
@@ -206,12 +207,26 @@ Column {
         if (w === "collections")
             _named = {}
         // The Inbox's answer (up to 500 entries, only counted) is read in Rust, not parsed here.
-        _calls[w] = CoreCall.call(core, _tools[w], args, {
+        if (w === "inbox") {
+            _calls[w] = CoreCall.call(core, _tools[w], args, {
+                owner: root,
+                raw: true,
+                ok: r => root._landed(w, asked, InboxCount.read(r), named),
+                error: e => root._readFailed(w, e, asked, named)
+            })
+            return
+        }
+        // The projects and the collections: every page (ARCH-025). A later page that fails leaves the
+        // rows read so far listed, with the words; it says nothing of what was deleted.
+        const key = w === "projects" ? "project" : "id"
+        _calls[w] = CoreCall.callPages(core, _tools[w], args, w, row => row && row[key], {
             owner: root,
-            raw: w === "inbox",
-            ok: r => w === "inbox" ? root._landed(w, asked, InboxCount.read(r), named)
-                                   : root._landed(w, asked, (r && r.structured) || {}, named),
-            error: e => root._readFailed(w, e, asked, named)
+            ok: r => root._landed(w, asked, (r && r.structured) || {}, named),
+            error: (e, partial) => {
+                if (partial && Array.isArray(partial.structured[w]) && asked === root.workspaceId())
+                    root._applyRows(w, partial.structured)
+                root._readFailed(w, e, asked, named)
+            }
         })
     }
 
@@ -235,12 +250,10 @@ Column {
         _setFailed(w, false)
         if (asked === workspaceId()) {
             if (w === "projects") {
-                projects = Array.isArray(s.projects) ? s.projects.filter(p => p && typeof p.project === "string" && p.project !== "") : []
+                _applyRows(w, s)
                 projectsRead = true
             } else if (w === "collections") {
-                const all = Array.isArray(s.collections) ? s.collections.filter(c => c && typeof c.id === "string" && c.id !== "") : []
-                // The quick collection first, as the core lists it; the others in the file's order.
-                collections = all.filter(c => c.builtin === "quick").concat(all.filter(c => c.builtin !== "quick"))
+                const all = _applyRows(w, s)
                 collectionsRead = true
                 for (const id of named) {
                     if (!all.some(c => c.id === id))
@@ -252,6 +265,18 @@ Column {
             }
         }
         _done(w)
+    }
+
+    // The rows of a projects or collections answer, listed; the collections' are returned.
+    function _applyRows(w, s) {
+        if (w === "projects") {
+            projects = Array.isArray(s.projects) ? s.projects.filter(p => p && typeof p.project === "string" && p.project !== "") : []
+            return projects
+        }
+        const all = Array.isArray(s.collections) ? s.collections.filter(c => c && typeof c.id === "string" && c.id !== "") : []
+        // The quick collection first, as the core lists it; the others in the file's order.
+        collections = all.filter(c => c.builtin === "quick").concat(all.filter(c => c.builtin !== "quick"))
+        return all
     }
 
     // `named`: the collections events named before the read, kept for the next one (in the same
