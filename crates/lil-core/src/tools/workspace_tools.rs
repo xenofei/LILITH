@@ -95,7 +95,7 @@ use lil_platform::fs::Probe;
 use lil_platform::names::{WORKSPACE_FILE, workspace_file_in};
 use lil_platform::paths::{folder_key, strip_verbatim};
 use lil_platform::{Env, check_workspace};
-use lil_protocol::{CallerKind, EffectClass, ErrorBody, codes};
+use lil_protocol::{CallerKind, EffectClass, ErrorBody, Listed, codes};
 use lil_schema::SuiteToml;
 use lil_schema::workspace_yaml::{
     PROGRESS_TEMPLATE, new_project_yaml, new_workspace_yaml, read_workspace_yaml,
@@ -451,9 +451,13 @@ pub enum WorkspaceProblem {
     Unreadable,
 }
 
+/// What a workspace too large to list keeps (`lil_protocol::RowStub`, ARCH-025): its id, and
+/// whether it is the default, so the default is still known.
+const LISTED_IDS: &[&str] = &["id", "default"];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ListResult {
-    pub workspaces: Vec<WorkspaceListed>,
+    pub workspaces: Vec<Listed<WorkspaceListed>>,
     /// Pass it as `cursor` for the next page; absent on the last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
@@ -462,8 +466,9 @@ pub struct ListResult {
 const LIST_DESCRIPTION: &str = "The registered workspaces: the default first, each with its \
     id, folder, name, whether it is the default, whether this core serves it (only the default \
     is served) and whether its folder is missing. workspace.set_default changes the default. \
-    A page may end before the list does (under 3 MiB): pass its next_cursor as cursor for the \
-    rest.";
+    A row over 64 KiB of JSON is listed as its id and default with row_cut: true. A page may \
+    end before the \
+    list does (under 3 MiB): pass its next_cursor as cursor for the rest.";
 
 /// What the workspace tools share.
 struct Tools {
@@ -548,7 +553,7 @@ pub fn register_workspace_tools(
                             )
                         })?
                         .map_err(|why| ErrorBody::new(&codes::STORE_IO, why, &ctx_trace))?;
-                let (workspaces, next_cursor) = offset_page(workspaces, skip);
+                let (workspaces, next_cursor) = offset_page(workspaces, skip, LISTED_IDS);
                 let summary = format!("{} workspace(s)", workspaces.len());
                 Ok((
                     ListResult {

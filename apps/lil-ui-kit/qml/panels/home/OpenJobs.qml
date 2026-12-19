@@ -75,9 +75,11 @@ LCard {
                 width: ListView.view.width
                 height: root.rowHeight
                 verticalAlignment: Text.AlignVCenter
-                text: [JobText.kindWord(model.kind || "") || root.panel.shown(model.kind || "Job"),
-                       model.project ? root.panel.shown(model.project) : "no project",
-                       root.stateWords(model.status, model.substatus, model.pause_reasons)].join(" · ")
+                // A job too large to list comes as a stub of its id and status (`row_cut`, ARCH-025).
+                text: (model.row_cut ? ["Job " + root.panel.shown(jobId), "too large to list"]
+                       : [JobText.kindWord(model.kind || "") || root.panel.shown(model.kind || "Job"),
+                          model.project ? root.panel.shown(model.project) : "no project"])
+                      .concat([root.stateWords(model.status, model.substatus, model.pause_reasons)]).join(" · ")
                 textFormat: Text.PlainText
                 color: root.panel.isStale("jobs") ? Theme.textMuted : Theme.text
                 font.pixelSize: Theme.fontSize

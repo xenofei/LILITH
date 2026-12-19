@@ -1167,6 +1167,47 @@ async fn trash_list_pages_large_entries_by_bytes() {
     fx.shutdown().await;
 }
 
+/// ARCH-025's backstop: a trash entry whose JSON still passes `ROW_LISTED_BYTES` after the
+/// `reason` cut (a 1 MiB `original_path`, written in restore.json by hand) is listed as a stub of
+/// its `entry_id`, `original_path` (cut to 4 KiB) and `scope`, with `row_cut: true`; the entries
+/// around it list whole. There is no read-one tool for the trash: the stub names the entry.
+#[tokio::test] // spec: ARCH-025
+async fn trash_list_stubs_a_huge_entry() {
+    let fx = Fx::new();
+    hand_trash_entry(&fx.ws, "te_0000000000000001", 1, "asset.trash");
+    let dir = fx
+        .ws
+        .join(".trash")
+        .join("2026-01-01")
+        .join("te_0000000000000002");
+    let path = format!("notes/{}.txt", "p".repeat(1024 * 1024));
+    let record = json!({
+        "entry_id": "te_0000000000000002",
+        "original_path": path,
+        "moved_utc": "2026-01-01T00:00:02Z",
+        "purge_after": "2999-01-01T00:00:00Z",
+        "reason": "asset.trash",
+    });
+    lil_testkit::files::write_file(&dir.join("restore.json"), record.to_string().as_bytes());
+    hand_trash_entry(&fx.ws, "te_0000000000000003", 3, "asset.trash");
+    let page = fx.ok("trash.list", json!({"scope": "workspace"})).await;
+    let entries = page["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3, "{page:.300}");
+    assert_eq!(entries[0]["original_path"], "notes/1.txt");
+    assert_eq!(
+        entries[1],
+        json!({
+            "entry_id": "te_0000000000000002",
+            "original_path": &path[..4096],
+            "scope": "workspace",
+            "row_cut": true,
+        })
+    );
+    assert_eq!(entries[2]["original_path"], "notes/3.txt");
+    assert!(entries[2].get("row_cut").is_none());
+    fx.shutdown().await;
+}
+
 /// ARCH-025 ("no one row breaks the budget"): a trash entry's `reason` (any length in a
 /// restore.json edited by hand) is listed in `trash.list` as its first 4 KiB, stopped on a
 /// character boundary, with `reason_truncated`; a reason of exactly 4 KiB lists whole, with no

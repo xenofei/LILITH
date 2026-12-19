@@ -16,6 +16,10 @@
 //!   names, whatever version, when the row's `ref` names the same workspace (an Inbox row by its
 //!   `import_id`); a ref that doesn't parse, or names no workspace, finds none. An Inbox row has `ref` = `import_id`, `asset_id` = the entry's name,
 //!   `untrusted: true` and no marks.
+//!   A row too large to list comes as a stub (`row_cut`, ARCH-025: an asset's `ref`, `project`
+//!   and `asset_id`, an Inbox entry's `import_id`): it is listed with role `row_cut`, an asset's
+//!   queued for a re-read (`asset.get` gives it whole) once it is committed; an Inbox stub is shown
+//!   by its `import_id`.
 //! - **Loads** ([`AssetList::start`]) read their pages aside, from the first, while the rows
 //!   shown stay as they are, and swap them in as one reset ([`Change::reset`]) once the anchor
 //!   (the selection's `ref`, by its asset) is listed, the last page is in, a page with a cursor
@@ -117,7 +121,7 @@ pub const INBOX_TOPIC: &str = "inbox";
 const OWNED_KEYS: [&str; 6] = ["project", "collection", "sort", "limit", "cursor", "facets"];
 
 /// The model's role names, in role order (`Qt::UserRole` + index).
-pub const ROLES: [&str; 29] = [
+pub const ROLES: [&str; 30] = [
     "ref",
     "project",
     "asset_id",
@@ -147,6 +151,7 @@ pub const ROLES: [&str; 29] = [
     "kept_as",
     "metadata",
     "stale",
+    "row_cut",
 ];
 /// The index of `thumb` in [`ROLES`].
 pub const THUMB_ROLE: usize = 19;
@@ -306,6 +311,10 @@ pub struct Row {
     /// RFC 3339 UTC (an asset's; empty for an Inbox row).
     pub updated: String,
     pub inbox: Option<InboxFields>,
+    /// The row came as a stub (`row_cut`, ARCH-025: too large to list): its ids only. An asset's
+    /// is re-read whole through `asset.get` once it is listed; an Inbox entry's stays (no read of
+    /// one entry), named by its `import_id`.
+    pub row_cut: bool,
 }
 
 /// A role's value ([`Row::field`]).
@@ -383,13 +392,20 @@ impl Row {
             untrusted: false,
             updated: text(v, "updated"),
             inbox: None,
+            row_cut: flag(v, "row_cut"),
         })
     }
 
     /// An `inbox.list` entry; `None` without a string `import_id`.
     pub fn from_inbox(v: &Value) -> Option<Row> {
         let import_id = v.get("import_id")?.as_str()?.to_string();
-        let name = text(v, "name");
+        let row_cut = flag(v, "row_cut");
+        // A stub has no name: it is shown by its id.
+        let name = if row_cut {
+            import_id.clone()
+        } else {
+            text(v, "name")
+        };
         let sha256 = text(v, "sha256");
         let refused = text(v, "refused");
         // Only a copied entry has a file the thumbnail service can read.
@@ -419,6 +435,7 @@ impl Row {
                 kept_as: text(v, "kept_as"),
                 metadata,
             }),
+            row_cut,
             ..Row::default()
         })
     }
@@ -461,6 +478,7 @@ impl Row {
             "kept_as" => inbox_text(|i| &i.kept_as),
             "metadata" => inbox_text(|i| &i.metadata),
             "stale" => Field::Bool(self.stale),
+            "row_cut" => Field::Bool(self.row_cut),
             _ => return None,
         })
     }
@@ -1262,10 +1280,22 @@ impl AssetList {
     /// A swap hands back the rows it replaced, for the caller to drop where it likes.
     pub fn commit(&mut self) -> Option<Retired> {
         let mut retired = None;
+        let mut cut = Vec::new();
         match self.staged.take() {
-            Some(Staged::Reset(load)) => retired = Some(self.swap_in(*load)),
+            Some(Staged::Reset(load)) => {
+                retired = Some(self.swap_in(*load));
+                cut.extend(
+                    self.rows
+                        .iter()
+                        .filter(|r| r.row_cut)
+                        .map(|r| r.key.clone()),
+                );
+            }
             Some(Staged::Append(rows)) => {
                 for row in rows {
+                    if row.row_cut {
+                        cut.push(row.key.clone());
+                    }
                     self.by_key.insert(row.key.clone(), self.rows.len());
                     self.rows.push(row);
                 }
@@ -1274,6 +1304,13 @@ impl AssetList {
                 }
             }
             None => {}
+        }
+        // A stub (too large to list, ARCH-025) is read whole by `asset.get`; the Inbox has no
+        // read of one entry, so its stubs stay as they are.
+        if self.source != Source::Inbox {
+            for key in cut {
+                self.queue_reread(key);
+            }
         }
         if self.out.is_none() && self.load.is_none() {
             let named = std::mem::take(&mut self.since_ask);
@@ -3195,6 +3232,43 @@ mod tests {
         assert!(!list.add_facets(ask.serial, &answer));
         land(&mut list, &load, &page(named("a", 0..2), None, 2));
         assert!(!list.facets_due(9000));
+    }
+
+    /// ARCH-025's backstop: an asset too large to list comes as a stub of its ids with
+    /// `row_cut`: it is listed in its place by its id, with no status, picture or marks taken from
+    /// what it lacks, and once committed is re-read whole through `asset.get`. An Inbox stub is
+    /// shown by its `import_id` and stays (there is no read of one entry).
+    #[test] // spec: ARCH-025
+    fn a_stub_row_is_listed_by_its_ids_and_read_whole() {
+        let mut list = AssetList::new(Source::All, json!({}), Value::Null);
+        let ask = list.start(0, None);
+        let stub = json!({"ref": format!("{WS}/p/big"), "project": "p", "asset_id": "big",
+                          "row_cut": true});
+        land(
+            &mut list,
+            &ask,
+            &page(vec![summary("p", "a0"), stub], None, 2),
+        );
+        assert_eq!(ids(&list), ["a0", "big"]);
+        let row = &list.rows()[1];
+        assert!(row.row_cut && row.status.is_empty() && row.display_path.is_empty());
+        assert_eq!(row.to_json()["row_cut"], true);
+        assert_eq!(list.rows()[0].to_json()["row_cut"], false);
+        assert_eq!(list.take_rereads(), ["p/big"]);
+        assert_eq!(list.apply_reread("p/big", &summary("p", "big")), Some(1));
+        assert!(!list.rows()[1].row_cut);
+        assert_eq!(list.rows()[1].status, "draft");
+
+        let mut inbox = AssetList::new(Source::Inbox, json!({}), Value::Null);
+        let ask = inbox.start(0, None);
+        let entries = json!({"entries": [{"import_id": "in_0123456789abcdef", "row_cut": true}],
+                             "next_cursor": null});
+        land(&mut inbox, &ask, &entries);
+        let row = inbox.rows()[0].to_json();
+        assert_eq!(row["row_cut"], true);
+        assert_eq!(row["name"], "in_0123456789abcdef");
+        assert_eq!(row["display_path"], "", "no copy to show");
+        assert!(inbox.take_rereads().is_empty());
     }
 
     #[test]

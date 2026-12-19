@@ -2345,6 +2345,36 @@ async fn a_long_rule_text_lists_cut_and_reads_whole_by_its_id() {
     fx.shutdown().await;
 }
 
+/// ARCH-025's backstop: an entry whose JSON still passes `ROW_LISTED_BYTES` after the list's
+/// cuts (a 1 MiB `name`, written in the file by hand) is listed as a stub of its `id`, `name`
+/// (cut to 4 KiB on a character boundary) and `kind`, with `row_cut: true`, between whole rows;
+/// `collection.get {id}` gives it whole.
+#[tokio::test] // spec: ARCH-025, CORE-155
+async fn a_huge_entry_lists_as_a_stub_and_reads_whole_by_its_id() {
+    const HUGE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-000000000001";
+    const SMALL: &str = "aaaaaaaa-aaaa-4aaa-8aaa-000000000002";
+    let name = "\u{2603}".repeat(350_000);
+    let text = format!(
+        "collections:\n  - id: {HUGE}\n    name: {name}\n    refs: [sketchbook/a_0001]\n  - id: {SMALL}\n    name: Small\n    rule: {{text: cat}}\n"
+    );
+    let fx = Fx::new(|ws| write_file(&ws_file(ws, FILE), text.as_bytes())).await;
+    let list = fx.ok("collections.list", json!({})).await;
+    let rows = list["collections"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{list:.300}");
+    assert_eq!(rows[0]["id"], QUICK);
+    assert_eq!(
+        rows[1],
+        json!({"id": HUGE, "name": "\u{2603}".repeat(1365), "kind": "collection", "row_cut": true})
+    );
+    assert_eq!(rows[2]["name"], "Small");
+    assert!(rows[2].get("row_cut").is_none());
+
+    let got = fx.ok("collection.get", json!({"id": HUGE})).await;
+    assert_eq!(got["collection"]["name"], name);
+    assert!(got["collection"].get("row_cut").is_none());
+    fx.shutdown().await;
+}
+
 /// ARCH-025 ("no one row breaks the budget"): a collection's `refs` in `collections.list` are
 /// its first 100, with `refs_truncated`; `collection.get {id}` gives the whole entry, refs and
 /// states and all, with no flag. A collection of 100 lists whole; an unknown id is

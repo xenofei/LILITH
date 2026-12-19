@@ -12,7 +12,10 @@
 // under "It touches N paths:", each "<access>: <path>", in the same form.
 // A row of the list may come cut (ARCH-025): arguments the core cut show as the text it sent with
 // "Cut: showing the first 4 KB of the request.", and a list it cut (`files`, the facts' `versions`)
-// ends with "and more" and says so. The dialog reads the whole confirmation and shows that.
+// ends with "and more" and says so. A row too large to list comes as a stub of its id and state
+// (`row_cut`): the card names it by its id and says it is too large to list, with no action, kind
+// or countdown, and nothing taken from what it lacks. The dialog reads the whole confirmation and
+// shows that.
 // Children go under the facts (the panel's button).
 import QtQuick
 import Lilith.Core
@@ -32,21 +35,24 @@ LCard {
     property bool factsOutside: false
     default property alias footer: footerSlot.data
 
+    // The row came as a stub (ARCH-025: too large to list): its id and state only.
+    readonly property bool rowCut: !!view && !!view.row_cut
     // The arguments as shown: [{key, text, cut}].
     readonly property var argumentRows: view && view.shown ? view.shown.rows : []
-    readonly property string whoText: view ? Words.who(view.caller_kind, _shown) : ""
-    readonly property string actionText: view ? _shown(view.tool, 200) : ""
-    readonly property string kindText: !view ? ""
+    readonly property string whoText: view && !rowCut ? Words.who(view.caller_kind, _shown) : ""
+    readonly property string actionText: view && !rowCut ? _shown(view.tool, 200) : ""
+    readonly property string kindText: !view || rowCut ? ""
         : Words.coversCap(view) && Words.coversConfirm(view) ? "Agent request and spending cap"
         : Words.coversCap(view) ? "Spending cap" : "Agent request"
     property real nowMs: Date.now()
-    readonly property string leftText: view && view.state === "pending" ? Words.timeLeft(view.expires_at, nowMs) : ""
-    readonly property bool ranOut: !!view && view.state === "pending" && leftText === ""
+    readonly property string leftText: view && !rowCut && view.state === "pending" ? Words.timeLeft(view.expires_at, nowMs) : ""
+    readonly property bool ranOut: !!view && !rowCut && view.state === "pending" && leftText === ""
     readonly property string countdownText: leftText !== "" ? "Expires in " + leftText : ""
     readonly property alias factsLine: factsLine
     readonly property alias rowRepeater: rowRepeater
     readonly property alias factItems: factItems
     readonly property alias argumentsCutLine: argumentsCutLine
+    readonly property alias rowCutLine: rowCutLine
     // The core sent the arguments cut: the first 4 KB of their JSON text.
     readonly property bool argumentsCut: !!view && !!view.shown && !!view.shown.truncated
 
@@ -96,6 +102,7 @@ LCard {
 
     // Each name from outside is isolated: its own letters can't reorder the words beside it.
     readonly property string actionTitle: !view ? _shown(confirmationId, 60)
+                                          : rowCut ? Words.ltr("Request " + Words.isolate(_shown(view.id, 60)))
                                                 : Words.ltr(Words.isolate(whoText) + " asks to run " + Words.isolate(actionText))
     readonly property string factsText: kindText + (view && view.project ? " · project " + Words.isolate(_shown(view.project, 100)) : "")
                                         + (countdownText !== "" ? " · " + countdownText : "")
@@ -191,6 +198,20 @@ LCard {
             textFormat: Text.PlainText
             color: Theme.textMuted
             font.pixelSize: Theme.fontSize
+        }
+
+        Text {
+            id: rowCutLine
+            width: parent.width
+            visible: root.rowCut
+            text: "This request is too large to list. "
+                  + (root.previewChars > 0 ? "Review and answer reads all of it." : "LILITH is reading all of it.")
+            textFormat: Text.PlainText
+            color: Theme.warning
+            font.pixelSize: Theme.fontSize
+            wrapMode: Text.Wrap
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
         }
 
         Text {

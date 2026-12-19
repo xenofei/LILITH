@@ -113,20 +113,22 @@ Column {
     signal inboxResynced()
 
     // The rows: [{key, group, heading, kind, id, name, count}]; `heading` is the group's name on its
-    // first row, else "".
+    // first row, else "". A project or a collection too large to list comes as a stub of its ids
+    // (`row_cut`, ARCH-025): it is listed by its name (a project's slug) with "(too large to list)".
     readonly property var rows: {
         const out = []
+        const cut = r => r.row_cut ? " (too large to list)" : ""
         const row = (key, group, kind, id, name, count) => out.push({key: key, group: group, kind: kind, id: id,
                                                                      name: name, count: count || ""})
         row("all", "Projects", "all", "", "All")
         for (const p of projects) {
             const name = typeof p.name === "string" && p.name.trim() !== "" ? p.name : p.project
-            row("project:" + p.project, "Projects", "project", p.project, shown(name, 200))
+            row("project:" + p.project, "Projects", "project", p.project, shown(name, 200) + cut(p))
         }
         for (const c of collections.filter(c => c.kind !== "search"))
-            row("collection:" + c.id, "Collections", c.builtin === "quick" ? "quick" : "collection", c.id, shown(c.name, 200))
+            row("collection:" + c.id, "Collections", c.builtin === "quick" ? "quick" : "collection", c.id, shown(c.name, 200) + cut(c))
         for (const c of collections.filter(c => c.kind === "search"))
-            row("collection:" + c.id, "Saved searches", "search", c.id, shown(c.name, 200))
+            row("collection:" + c.id, "Saved searches", "search", c.id, shown(c.name, 200) + cut(c))
         row("inbox", "Inbox", "inbox", "", "Inbox",
             inboxCount < 0 ? "" : inboxMore || inboxCount > 500 ? "500+" : String(inboxCount))
         for (let i = 0; i < out.length; ++i)

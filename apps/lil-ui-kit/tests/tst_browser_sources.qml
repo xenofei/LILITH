@@ -1023,6 +1023,36 @@ TestCase {
         verify(sources.tryAgainButton.visible)
     }
 
+    // ARCH-025's backstop: rows too large to list come as stubs of their ids. A project or a
+    // collection is listed by its name (a project's slug) with "(too large to list)", the quick
+    // collection still as the quick one; an asset's tile says "too large to list" in place of a
+    // status it doesn't have, and `asset.get` reads it whole, which then replaces it.
+    function test_stub_rows_are_named_and_an_asset_is_read_whole() { // spec: ARCH-025, APP-157
+        const core = makeCore()
+        const panel = makePanel(core)
+        const quick = Shapes.quickCollection()
+        const lists = {projects: [{project: "p", row_cut: true}, projectRows()[1]],
+                       collections: [{id: quick.id, name: quick.name, kind: "collection", builtin: "quick", row_cut: true},
+                                     {id: c1, name: "Moodboard", kind: "collection", row_cut: true}]}
+        const big = {ref: ws + "p/big", project: "p", asset_id: "big", row_cut: true}
+        ready(core, panel, [Shapes.assetSummary("p", "a1"), big], null, lists)
+        const rows = panel.sources.rows
+        compare(rows.find(r => r.key === "project:p").name, "p (too large to list)")
+        compare(rows.find(r => r.key === "project:q").name, "Quay")
+        const q = rows.find(r => r.key === "collection:" + quick.id)
+        compare(q.kind, "quick")
+        compare(q.name, "Quick collection (too large to list)")
+        compare(rows.find(r => r.key === "collection:" + c1).name, "Moodboard (too large to list)")
+
+        tryVerify(() => find(panel, "rowCutBadge") !== null, 2000, "the stub's tile")
+        compare(find(panel, "rowCutBadge").text, "too large to list")
+        const gets = () => open(core, "asset.get").filter(c => c.args.asset_id === "big")
+        tryVerify(() => gets().length === 1, 2000, "the stub is read whole")
+        compare(gets()[0].args, {project: "p", asset_id: "big"})
+        answer(core, gets()[0], Shapes.tool(Shapes.assetSummary("p", "big")))
+        tryVerify(() => find(panel, "rowCutBadge") === null, 2000, "the whole row replaces it")
+    }
+
     function test_a_failed_list_can_be_tried_again() { // spec: APP-157, P4c-R15
         const core = makeCore()
         const panel = makePanel(core)

@@ -283,6 +283,22 @@ TestCase {
         verify(!panel.view.noneLine.visible, "nothing to choose: the list's words are enough")
     }
 
+    // ARCH-025's backstop: a resource too large to list comes as a stub of its scope, kind and id.
+    // Its row names it by its id and says it is too large to list in place of a time it doesn't
+    // have; chosen, resource.get reads it whole.
+    function test_a_stub_resource_is_listed_by_its_id_and_read_whole() { // spec: ARCH-025, APP-078
+        const core = makeCore()
+        const stub = {scope: "workspace", kind: "swatch", id: "huge", row_cut: true}
+        const host = shownWith(core, [swatchSand, stub])
+        const panel = host.panel
+        tryVerify(() => panel.resourceList.count === 2, 5000)
+        compare(rowNames(panel)[1], "huge, Workspace, too large to list")
+        compare(panel.resourceList.itemAtIndex(1).children[0].children[1].text, "Workspace · too large to list")
+        selectRow(core, host, 1, {hex: "#123456"})
+        compare(panel.selected.id, "huge")
+        verify(panel.view.dataView.text.indexOf("#123456") >= 0, panel.view.dataView.text)
+    }
+
     function test_data_is_read_only_formatted_text() { // spec: APP-078
         const core = makeCore()
         const host = shownWith(core, [swatchWs])

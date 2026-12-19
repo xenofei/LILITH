@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use lil_protocol::{CallerKind, EffectClass, ErrorBody, codes};
+use lil_protocol::{CallerKind, EffectClass, ErrorBody, Listed, codes};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -30,9 +30,12 @@ struct ListOpenArgs {
     cursor: Option<String>,
 }
 
+/// What a document too large to list keeps (`lil_protocol::RowStub`, ARCH-025).
+const LISTED_IDS: &[&str] = &["doc_id"];
+
 #[derive(Debug, Serialize, JsonSchema)]
 struct ListOpenResult {
-    documents: Vec<HoldView>,
+    documents: Vec<Listed<HoldView>>,
     /// Pass it as `cursor` for the next page; absent on the last.
     #[serde(skip_serializing_if = "Option::is_none")]
     next_cursor: Option<String>,
@@ -47,8 +50,9 @@ pub fn register_doc_tools(reg: &mut Registry, holds: &Arc<Holds>) {
          belong to none: each has a doc_id, its path and held_by, the app \
          that holds it (the first app to open a document holds it, and others open it \
          read-only), or `core` while the core is operating on a closed document. A write to a \
-         held document from anyone but its holder fails with doc.held_elsewhere. A page may \
-         end before the list does (under 3 MiB): pass its next_cursor as cursor for the rest.",
+         held document from anyone but its holder fails with doc.held_elsewhere. A row over \
+         64 KiB of JSON is listed as its doc_id with row_cut: true. A page may end before the \
+         list does (under 3 MiB): pass its next_cursor as cursor for the rest.",
         EffectClass::Read,
         DOCS_MODULE,
         move |ctx, args: ListOpenArgs| {
@@ -56,7 +60,8 @@ pub fn register_doc_tools(reg: &mut Registry, holds: &Arc<Holds>) {
             Box::pin(async move {
                 let skip = offset_of(args.cursor.as_deref(), "doc.list_open", &ctx.trace_id)?;
                 let workspace = ctx.session.workspace.as_ref().map(|w| w.id.as_str());
-                let (documents, next_cursor) = offset_page(holds.list_for(workspace), skip);
+                let (documents, next_cursor) =
+                    offset_page(holds.list_for(workspace), skip, LISTED_IDS);
                 let summary = format!("{} open document(s)", documents.len());
                 Ok((
                     ListOpenResult {
@@ -136,7 +141,7 @@ pub fn register_test_hold(reg: &mut Registry, holds: &Arc<Holds>, test: &Arc<Tes
                 lock(&test.guards).push(guard);
                 Ok((
                     ListOpenResult {
-                        documents: holds.list(),
+                        documents: holds.list().into_iter().map(Listed::Row).collect(),
                         next_cursor: None,
                     },
                     "held".to_string(),

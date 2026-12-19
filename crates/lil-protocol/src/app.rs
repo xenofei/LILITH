@@ -265,8 +265,9 @@ fn is_zero_u32(n: &u32) -> bool {
 /// `app/confirmations.list` result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ConfirmationsListResult {
-    /// Newest first.
-    pub confirmations: Vec<ConfirmationView>,
+    /// Newest first. A row whose JSON still passes `ROW_LISTED_BYTES` after its cuts is a
+    /// `RowStub` of its `id` and `state` (`row_cut: true`); `app/confirmation.get` reads it whole.
+    pub confirmations: Vec<crate::jsonrpc::Listed<ConfirmationView>>,
     /// The next page's cursor, when the list stopped before the limit's end or the limit left
     /// rows; absent on the last page.
     #[serde(default, skip_serializing_if = "Option::is_none")]

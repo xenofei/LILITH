@@ -38,14 +38,14 @@ use std::time::Duration;
 
 use lil_protocol::app::QueueState;
 use lil_protocol::estimate::Estimate;
-use lil_protocol::{EffectClass, ErrorBody, codes};
+use lil_protocol::{EffectClass, ErrorBody, Listed, codes, listed_row};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::registry::{Registry, typed_tool};
 use crate::jobs::{
-    CancelSelector, JOBS_MODULE, JobFilter, JobId, JobSummary, Lane, MAX_WAIT, MoveTo,
-    NOTHING_CHANGED, RetryBatch,
+    CancelSelector, JOB_LISTED_IDS, JOBS_MODULE, JobFilter, JobId, JobSummary, Lane, MAX_WAIT,
+    MoveTo, NOTHING_CHANGED, RetryBatch,
 };
 
 /// The retry tool's name: the dispatcher re-dispatches the call it retries.
@@ -53,7 +53,9 @@ pub const JOB_RETRY: &str = "job.retry";
 
 #[derive(Debug, Serialize, JsonSchema)]
 struct ListResult {
-    jobs: Vec<JobSummary>,
+    /// A job whose JSON still passes `ROW_LISTED_BYTES` after its cuts is a stub of its
+    /// `job_id` and `status` (`row_cut: true`); `job.wait` gives it whole.
+    jobs: Vec<Listed<JobSummary>>,
     /// Pass it as `cursor` for the next page; `null` on the last.
     next_cursor: Option<String>,
     /// Each lane's pause (Appendix G `QueueState`).
@@ -199,7 +201,7 @@ fn params_invalid(message: String, trace_id: &str) -> ErrorBody {
 pub fn register_job_tools(reg: &mut Registry) {
     reg.register(typed_tool(
         "jobs.list",
-        "Lists jobs, newest first, or with `order: \"queue\"` the queued jobs in queue order (by lane, then `queue_position`): `status` (a status, a list of them, or \"finished\": succeeded, failed, cancelled, interrupted and interrupted_unknown), `origin` (the surface that started it, such as panel, mcp, agent_session, cli or core, or a list), `dispatched` (true: running or holding an engine id; false: neither), `kind`, `project`, `ids`, `since` (RFC 3339: updated later) and `batch_id` filter them, all together; `limit` (1–500, default 100; a page may end sooner, under 3 MiB) and `cursor` (the previous page's `next_cursor`) page through them. `lanes` gives each lane's pause. A listed job's long `result.structured` is cut to its first 4 KB as a string (`result.structured_truncated`), and `result.artifacts`, `cache_hit_nodes` and `subtasks` to 100 entries (`<field>_truncated`; the newest subtasks), and a long `error.data` as `result.structured` is (`error.data_truncated`); `job.wait` gives the whole job.",
+        "Lists jobs, newest first, or with `order: \"queue\"` the queued jobs in queue order (by lane, then `queue_position`): `status` (a status, a list of them, or \"finished\": succeeded, failed, cancelled, interrupted and interrupted_unknown), `origin` (the surface that started it, such as panel, mcp, agent_session, cli or core, or a list), `dispatched` (true: running or holding an engine id; false: neither), `kind`, `project`, `ids`, `since` (RFC 3339: updated later) and `batch_id` filter them, all together; `limit` (1–500, default 100; a page may end sooner, under 3 MiB) and `cursor` (the previous page's `next_cursor`) page through them. `lanes` gives each lane's pause. A listed job's long `result.structured` is cut to its first 4 KB as a string (`result.structured_truncated`), and `result.artifacts`, `cache_hit_nodes` and `subtasks` to 100 entries (`<field>_truncated`; the newest subtasks), and a long `error.data` as `result.structured` is (`error.data_truncated`); a job still over 64 KiB of JSON is listed as its `job_id` and `status` with `row_cut: true`; `job.wait` gives the whole job.",
         EffectClass::Read,
         JOBS_MODULE,
         |ctx, f: JobFilter| {
@@ -212,7 +214,10 @@ pub fn register_job_tools(reg: &mut Registry) {
                 let summary = format!("{} job(s)", jobs.len());
                 Ok((
                     ListResult {
-                        jobs,
+                        jobs: jobs
+                            .into_iter()
+                            .map(|job| listed_row(job, JOB_LISTED_IDS))
+                            .collect(),
                         next_cursor,
                         lanes,
                     },
@@ -446,6 +451,29 @@ mod tests {
         let wire = serde_json::to_value(small.listed()).unwrap();
         assert!(wire["error"].get("data_truncated").is_none());
         assert_eq!(wire["error"]["data"]["node"], "3");
+    }
+
+    /// ARCH-025's backstop: a job whose JSON still passes `ROW_LISTED_BYTES` after
+    /// [`JobSummary::listed`]'s cuts (here a 1 MiB error message) is listed as a stub of its
+    /// `job_id` and `status`, with `row_cut: true`; `job.wait` gives the whole job.
+    #[test] // spec: ARCH-025
+    fn a_huge_listed_job_is_a_stub() {
+        let mut failed = job("waiting", &[]);
+        failed.error = Some(ErrorBody::new(
+            &lil_protocol::codes::STORE_IO,
+            "m".repeat(1024 * 1024),
+            "t_1",
+        ));
+        let wire =
+            serde_json::to_value(listed_row(failed.clone().listed(), JOB_LISTED_IDS)).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"job_id": "j_1", "status": failed.status, "row_cut": true})
+        );
+        let small =
+            serde_json::to_value(listed_row(job("waiting", &[]).listed(), JOB_LISTED_IDS)).unwrap();
+        assert_eq!(small["job_id"], "j_1");
+        assert!(small.get("row_cut").is_none() && small.get("kind").is_some());
     }
 
     /// ARCH-025 ("bounded in bytes": no one row breaks the budget): a `jobs.list` row cuts a

@@ -25,7 +25,9 @@
 //! listed collection's `refs` are its first [`ITEMS_LISTED`], with `refs_truncated: true`, and
 //! a listed saved search's `rule.text` longer than `JSON_LISTED_BYTES` (only a file edited by
 //! hand holds one) is its first bytes, stopped on a character boundary, with
-//! `rule.text_truncated: true`; `collection.get {id}` gives the whole entry (ARCH-025).
+//! `rule.text_truncated: true`; an entry whose JSON still passes `ROW_LISTED_BYTES` is listed as
+//! a stub of its `id`, `name`, `kind` and `builtin` with `row_cut: true`; `collection.get {id}`
+//! gives the whole entry (ARCH-025).
 //!
 //! **A replaced list** (plan 4c, CORE-155, Appendix J): a save that sets an entry's `refs` or
 //! `rule` to another one puts the stored entry in the trash first (reason `collection.save`),
@@ -39,7 +41,7 @@
 
 use lil_protocol::app::{ITEMS_LISTED, str_cut};
 use lil_protocol::codes::PARAMS_INVALID;
-use lil_protocol::{EffectClass, ErrorBody};
+use lil_protocol::{EffectClass, ErrorBody, Listed};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -62,7 +64,9 @@ const LIST_DESCRIPTION: &str = "List the workspace's saved searches and collecti
     (search or collection); a search with its rule (an assets.query filter set), a collection \
     with its refs and each ref's state (ok, redirected with to, missing, trashed). A collection \
     lists its first 100 refs, with refs_truncated when it holds more, and a rule's text over \
-    4 KiB is cut, with rule.text_truncated: collection.get gives the whole entry. Pass an id \
+    4 KiB is cut, with rule.text_truncated, and an entry still over 64 KiB of JSON is listed as \
+    its id, name (cut to 4 KiB), kind and builtin with row_cut: true: collection.get gives the \
+    whole entry. Pass an id \
     to assets.query as collection to list its assets. A page may end before the list does \
     (under 3 MiB): pass its next_cursor as cursor for the rest.";
 
@@ -87,6 +91,10 @@ struct ListArgs {
     /// The previous page's `next_cursor`.
     cursor: Option<String>,
 }
+
+/// What an entry too large to list keeps (`lil_protocol::RowStub`, ARCH-025); `builtin` (the
+/// quick collection's only) so the quick collection is still known as such.
+const LISTED_IDS: &[&str] = &["id", "name", "kind", "builtin"];
 
 /// An entry as `collections.list` gives it.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -148,7 +156,7 @@ struct GetResult {
 
 #[derive(Debug, Serialize, JsonSchema)]
 struct ListResult {
-    collections: Vec<CollectionView>,
+    collections: Vec<Listed<CollectionView>>,
     /// Why some refs are shown as `missing` (a redirects file that doesn't read); absent when
     /// none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -295,7 +303,7 @@ async fn list(ctx: &CallCtx, args: ListArgs) -> Result<(ListResult, String), Err
                 .listed(),
         );
     }
-    let (out, next_cursor) = offset_page(out, skip);
+    let (out, next_cursor) = offset_page(out, skip, LISTED_IDS);
     let summary = format!(
         "{} saved search{} and collection{}",
         out.len(),

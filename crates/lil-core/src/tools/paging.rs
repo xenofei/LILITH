@@ -4,10 +4,11 @@
 //! before, and a page ends before its rows' JSON passes `LIST_ROWS_BYTES` (always at least one
 //! row), with a `next_cursor` when rows are left. The cursor is the count of rows the earlier
 //! pages listed, as `app/confirmations.list`'s: a row added or removed between two pages shifts
-//! the rows after it by one. Callers treat it as opaque.
+//! the rows after it by one. Callers treat it as opaque. A row whose JSON passes
+//! `ROW_LISTED_BYTES` is listed as a stub of its identifying fields (`listed_row`, ARCH-025).
 
 use lil_protocol::codes::PARAMS_INVALID;
-use lil_protocol::{ErrorBody, LIST_ROWS_BYTES, rows_within};
+use lil_protocol::{ErrorBody, LIST_ROWS_BYTES, Listed, listed_row, rows_within};
 use serde::Serialize;
 
 /// The rows `cursor` skips: none without one. `params.invalid` for a cursor that isn't a
@@ -28,15 +29,28 @@ pub fn offset_of(cursor: Option<&str>, tool: &str, trace_id: &str) -> Result<usi
     }
 }
 
-/// The page of `rows` after the first `skip`, ending before their JSON passes
-/// `LIST_ROWS_BYTES`, and the cursor of the rest (`None` on the last page).
-pub fn offset_page<T: Serialize>(rows: Vec<T>, skip: usize) -> (Vec<T>, Option<String>) {
-    page_within(rows, skip, LIST_ROWS_BYTES)
+/// The page of `rows` after the first `skip`, each through [`listed_row`] with the row's
+/// identifying fields `ids`, ending before their JSON passes `LIST_ROWS_BYTES`, and the cursor
+/// of the rest (`None` on the last page).
+pub fn offset_page<T: Serialize>(
+    rows: Vec<T>,
+    skip: usize,
+    ids: &[&str],
+) -> (Vec<Listed<T>>, Option<String>) {
+    let rest = rows
+        .into_iter()
+        .skip(skip)
+        .map(|row| listed_row(row, ids))
+        .collect();
+    page_within(rest, skip, LIST_ROWS_BYTES)
 }
 
-/// [`offset_page`] with a budget of `budget` bytes.
-fn page_within<T: Serialize>(rows: Vec<T>, skip: usize, budget: usize) -> (Vec<T>, Option<String>) {
-    let mut rest: Vec<T> = rows.into_iter().skip(skip).collect();
+/// The page of `rest`, the rows after the first `skip`, with a budget of `budget` bytes.
+fn page_within<T: Serialize>(
+    mut rest: Vec<T>,
+    skip: usize,
+    budget: usize,
+) -> (Vec<T>, Option<String>) {
     let take = rows_within(&rest, budget);
     let next_cursor = (rest.len() > take).then(|| (skip + take).to_string());
     rest.truncate(take);
@@ -61,7 +75,7 @@ mod tests {
         let mut cursor = None;
         loop {
             let skip = offset_of(cursor.as_deref(), "x.list", "t").unwrap();
-            let (page, next) = page_within(rows.clone(), skip, 303);
+            let (page, next) = page_within(rows[skip..].to_vec(), skip, 303);
             assert!(!page.is_empty() && page.len() <= 3);
             seen.extend(page);
             match next {
@@ -72,11 +86,12 @@ mod tests {
         assert_eq!(seen, rows);
 
         // A row larger than the budget is a page of its own.
-        let (page, next) = page_within(rows.clone(), 2, 10);
+        let (page, next) = page_within(rows[2..].to_vec(), 2, 10);
         assert_eq!((page, next.as_deref()), (vec![rows[2].clone()], Some("3")));
         // Everything fits: one page, no cursor; past the end: none.
-        assert_eq!(offset_page(rows.clone(), 0), (rows.clone(), None));
-        assert_eq!(offset_page(rows, 9), (Vec::<String>::new(), None));
+        let whole: Vec<Listed<String>> = rows.iter().cloned().map(Listed::Row).collect();
+        assert_eq!(offset_page(rows.clone(), 0, &[]), (whole, None));
+        assert_eq!(offset_page(rows, 9, &[]), (Vec::new(), None));
     }
 
     /// A cursor no page gave is `params.invalid`.

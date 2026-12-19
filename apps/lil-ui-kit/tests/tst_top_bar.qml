@@ -1038,6 +1038,32 @@ TestCase {
         tryVerify(() => !sw.popup.visible)
     }
 
+    // ARCH-025's backstop: a workspace or a project too large to list comes as a stub of its ids.
+    // A workspace stub is listed by its id, says why it can't be chosen and is never offered as the
+    // default; a project stub is listed by its slug, says it is too large to list, and can still be
+    // chosen by it.
+    function test_stub_workspaces_and_projects_are_listed_by_their_ids() { // spec: ARCH-025, APP-006
+        const t = load()
+        const ws = openWorkspaces(t, Shapes.workspaceRows().slice(0, 2).concat([{id: "ws9", default: false, row_cut: true}]))
+        const w = row(ws.popup, w => w.id === "ws9")
+        const name = LilShim.accessibleOf(w).name
+        verify(name.indexOf("ws9") === 0, name)
+        verify(name.indexOf("It is too large to list") >= 0, name)
+        verify(!makeDefaultButton(ws.popup, "ws9"))
+        mouseClick(w, 5, 5)
+        compare(t.core.calls.filter(c => c.kind === "setWorkspace").length, 0, "it can't be chosen")
+        ws.popup.close()
+        tryVerify(() => !ws.popup.visible)
+
+        const ps = openProjects(t, [Shapes.projectRows()[0], {project: "vast", row_cut: true}])
+        const p = row(ps.popup, p => p.project === "vast")
+        compare(LilShim.accessibleOf(p).name, "vast, too large to list")
+        mouseClick(p, 5, 5)
+        const calls = t.core.calls.filter(isProjectSet)
+        compare(calls.length, 1)
+        compare(calls[0].args, {project: "vast"})
+    }
+
     function test_project_switch_calls_set_context() { // spec: APP-006, ARCH-088
         const t = load()
         const sw = openProjects(t)

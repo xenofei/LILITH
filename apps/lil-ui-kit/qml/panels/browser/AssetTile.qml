@@ -6,7 +6,9 @@
 // repair) beside the stack button of a tile with rounds waiting; the name under the picture, and
 // under it the rating and the label. A deprecated asset is dimmed; an Inbox item says "untrusted"
 // where an asset shows its status ("not copied" when it was refused, its accessible name saying why
-// in the panel's words, `grid.refusedWords`), and has no version.
+// in the panel's words, `grid.refusedWords`), and has no version. A row too large to list (`row_cut`,
+// ARCH-025) is a stub of its ids: its badge says "too large to list" in place of a status it
+// doesn't have (an asset's is read whole and replaces it; an Inbox item's stays).
 //
 // It is AssetGrid's delegate: its data are the AssetListModel roles it declares (required
 // properties, so only those are read), and the grid gives it its size, its selection and the
@@ -64,6 +66,8 @@ Item {
     required property bool needs_repair
     // The index's derived flag (CORE-048), not the `stale` status.
     required property bool stale
+    // A stub (ARCH-025): too large to list, its ids only.
+    required property bool row_cut
     required property real rating
     required property string label
     required property bool deprecated
@@ -196,14 +200,15 @@ Item {
         // The status, or "untrusted" on an Inbox item (which has none): "not copied" on a refused one.
         LBadge {
             id: statusBadge
-            objectName: tile.untrusted ? "untrustedBadge" : "statusBadge"
+            objectName: tile.row_cut ? "rowCutBadge" : tile.untrusted ? "untrustedBadge" : "statusBadge"
             x: 4
             y: 4
             // Cut to the space left of the counters (of the tile with none).
             width: Math.max(0, Math.min(implicitWidth, (countersRow.width > 0 ? countersRow.x - 2 : frame.width - 4) - x))
             elide: Text.ElideRight
-            text: tile.untrusted ? (tile.refused !== "" ? "not copied" : "untrusted") : tile.shownStatus
-            kind: tile.untrusted ? "warning"
+            text: tile.row_cut ? "too large to list"
+                : tile.untrusted ? (tile.refused !== "" ? "not copied" : "untrusted") : tile.shownStatus
+            kind: tile.row_cut || tile.untrusted ? "warning"
                 : tile.status === "approved" || tile.status === "exported" || tile.status === "released" ? "ok"
                 : tile.status === "blocked" ? "danger"
                 : tile.status === "stale" || tile.status === "in_review" ? "warning" : "info"

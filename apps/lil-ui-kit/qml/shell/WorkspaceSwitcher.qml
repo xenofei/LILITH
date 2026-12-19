@@ -88,8 +88,11 @@ Item {
         return parts.length > 0 ? parts[parts.length - 1] : String(path || "")
     }
 
-    // Why a row can't be chosen, or "".
+    // Why a row can't be chosen, or "". A workspace too large to list comes as a stub of its id
+    // and default (`row_cut`, ARCH-025): it is listed by its id and can't be chosen here.
     function unavailableReason(w) {
+        if (w.row_cut)
+            return "It is too large to list"
         if (w.missing)
             return "The folder is gone"
         if (w.problem === "not_a_folder")
@@ -109,7 +112,7 @@ Item {
 
     // The folder is there, so it can be the default.
     function canBeDefault(w) {
-        return !w.default && !w.missing && !w.problem
+        return !w.default && !w.missing && !w.problem && !w.row_cut
     }
 
     function refusedText(what, error) {
@@ -255,7 +258,7 @@ Item {
             id: row
             required property var modelData
             required property int index
-            readonly property string name: root.shown(modelData.name || root.folderName(modelData.path), 60)
+            readonly property string name: root.shown(modelData.name || root.folderName(modelData.path) || modelData.id, 60)
             readonly property string reason: root.unavailableReason(modelData)
             readonly property bool isCurrent: modelData.id === root.currentId
             readonly property string stateWords: {

@@ -1127,7 +1127,7 @@ Rectangle {
         roleNames: ["job_id", "kind", "lane", "priority", "status", "substatus", "created", "updated",
                     "started", "finished", "attempt", "progress", "error", "retry_of", "batch_id", "index",
                     "status_seq", "origin", "phase", "subtasks", "indeterminate", "unresponsive",
-                    "pause_reasons", "estimate", "queue_position", "watchdog", "all_cached"]
+                    "pause_reasons", "estimate", "queue_position", "watchdog", "all_cached", "row_cut"]
 
         onLoadedChanged: {
             root._historyPages = 0

@@ -1506,9 +1506,12 @@ fn not_found(id: Id) -> Response {
     fault(id, rpc_code::METHOD_NOT_FOUND, "method not found")
 }
 
+/// What a confirmation too large to list keeps ([`lil_protocol::RowStub`], ARCH-025).
+const CONFIRMATION_IDS: &[&str] = &["id", "state"];
+
 /// One `app/confirmations.list` page of `rows` (newest first, `skip` + `limit` + 1 of them at
 /// most): the rows after the first `skip`, at most `limit`, their `arguments` cut
-/// ([`app::ConfirmationView::listed`]), ending before their JSON passes `LIST_ROWS_BYTES`
+/// ([`app::ConfirmationView::listed`]) and a row still past `ROW_LISTED_BYTES` a stub, ending before their JSON passes `LIST_ROWS_BYTES`
 /// (ARCH-025, "bounded in bytes"); `next_cursor` is the count listed so far when rows are
 /// left. The cursor is an offset: a confirmation made, or answered, between two pages shifts
 /// the rows after it by one.
@@ -1518,10 +1521,10 @@ fn confirmations_page(
     limit: u32,
 ) -> app::ConfirmationsListResult {
     let rest = rows.get(skip as usize..).unwrap_or_default();
-    let views: Vec<app::ConfirmationView> = rest
+    let views: Vec<lil_protocol::Listed<app::ConfirmationView>> = rest
         .iter()
         .take(limit as usize)
-        .map(|row| row.view().listed())
+        .map(|row| lil_protocol::listed_row(row.view().listed(), CONFIRMATION_IDS))
         .collect();
     let take = lil_protocol::rows_within(&views, lil_protocol::LIST_ROWS_BYTES);
     let mut confirmations = views;
@@ -1601,7 +1604,7 @@ mod tests {
         let page = confirmations_page(&rows, 0, 500);
         assert_eq!(page.confirmations.len(), 500, "cut arguments fit");
         assert!(page.next_cursor.is_none());
-        let first = &page.confirmations[0];
+        let first = page.confirmations[0].row().expect("a row, not a stub");
         assert!(first.arguments_truncated);
         let shown = first.arguments.as_str().expect("the cut text");
         assert!(shown.len() <= app::JSON_LISTED_BYTES, "{}", shown.len());
@@ -1611,17 +1614,16 @@ mod tests {
 
         // Small arguments are shown whole.
         let small = confirmations_page(&[confirmation(0, 10)], 0, 100);
-        assert!(!small.confirmations[0].arguments_truncated);
-        assert_eq!(
-            small.confirmations[0].arguments,
-            json!({"text": "t".repeat(10)})
-        );
+        let shown = small.confirmations[0].row().unwrap();
+        assert!(!shown.arguments_truncated);
+        assert_eq!(shown.arguments, json!({"text": "t".repeat(10)}));
 
         // Rows past the byte budget: each page ends under it, and the cursors reach each row
-        // once, in order. (Here a long `cap`, a field the list doesn't cut.)
-        let big: Vec<ConfirmationRow> = (0..6)
+        // once, in order. (Here a `cap` of 60 KiB, a field the list doesn't cut: each row is
+        // under the backstop, 100 of them pass the budget.)
+        let big: Vec<ConfirmationRow> = (0..100)
             .map(|n| ConfirmationRow {
-                cap: Some(json!({"note": "c".repeat(1024 * 1024)})),
+                cap: Some(json!({"note": "c".repeat(60 * 1024)})),
                 ..confirmation(n, 10)
             })
             .collect();
@@ -1635,7 +1637,11 @@ mod tests {
                 page.confirmations.len() < big.len(),
                 "the budget cut the page"
             );
-            seen.extend(page.confirmations.iter().map(|c| c.id.clone()));
+            seen.extend(
+                page.confirmations
+                    .iter()
+                    .map(|c| c.row().unwrap().id.clone()),
+            );
             match page.next_cursor {
                 Some(cursor) => skip = cursor.parse().unwrap(),
                 None => break,
@@ -1643,6 +1649,19 @@ mod tests {
         }
         let all: Vec<String> = big.iter().map(|r| r.id.clone()).collect();
         assert_eq!(seen, all);
+
+        // A row still past `ROW_LISTED_BYTES` after the cuts (a 1 MiB `cap`) is a stub of its
+        // `id` and `state`, with `row_cut`.
+        let huge = ConfirmationRow {
+            cap: Some(json!({"note": "c".repeat(1024 * 1024)})),
+            ..confirmation(7, 10)
+        };
+        let page = confirmations_page(std::slice::from_ref(&huge), 0, 100);
+        let wire = serde_json::to_value(&page.confirmations[0]).unwrap();
+        assert_eq!(
+            wire,
+            json!({"id": huge.id, "state": huge.view().state, "row_cut": true})
+        );
 
         // The limit ends a page too, with a cursor when rows are left.
         let rows: Vec<ConfirmationRow> = (0..3).map(|n| confirmation(n, 10)).collect();
@@ -1680,7 +1699,7 @@ mod tests {
         let page = confirmations_page(std::slice::from_ref(&huge), 0, 100);
         let line = serde_json::to_string(&page).unwrap().len();
         assert!(line < lil_protocol::MAX_LINE_BYTES, "{line}");
-        let listed = &page.confirmations[0];
+        let listed = page.confirmations[0].row().expect("cut under the backstop");
         assert!(listed.files_truncated);
         let files = listed.files.as_ref().unwrap();
         assert_eq!(files.len(), app::ITEMS_LISTED);
@@ -1719,7 +1738,7 @@ mod tests {
             ..confirmation(1, 10)
         };
         let page = confirmations_page(&[at], 0, 100);
-        assert!(!page.confirmations[0].files_truncated);
+        assert!(!page.confirmations[0].row().unwrap().files_truncated);
     }
 
     /// Ruling 3 (Task 12): each of the three states maps to its wire value; any other string is

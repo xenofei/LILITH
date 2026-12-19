@@ -94,10 +94,15 @@ fn job_item(job: &Value, since: i64) -> Option<AwayItem> {
         "queued" if held => ("needs_you", Some("Held after a restart")),
         _ => return None,
     };
-    let what = text(job, "kind").unwrap_or("Job");
-    let what = kind_word(what).unwrap_or(what);
-    let project = text(job, "project").unwrap_or("no project");
-    let mut title = format!("{what} · {project}");
+    let mut title = if job.get("row_cut") == Some(&Value::Bool(true)) {
+        // A stub of a job too large to list (ARCH-025): its id and status, nothing more.
+        format!("Job {} · too large to list", text(job, "job_id")?)
+    } else {
+        let what = text(job, "kind").unwrap_or("Job");
+        let what = kind_word(what).unwrap_or(what);
+        let project = text(job, "project").unwrap_or("no project");
+        format!("{what} · {project}")
+    };
     if let Some(note) = note {
         title.push_str(&format!(" · {note}"));
     }
@@ -127,7 +132,10 @@ fn confirmation_item(row: &Value) -> Option<AwayItem> {
         .and_then(|c| c.get(0))
         .and_then(|hit| text(hit, "cap"))
         .unwrap_or("spending");
-    let title = if covers("confirm") {
+    let title = if row.get("row_cut") == Some(&Value::Bool(true)) {
+        // A stub of a request too large to list (ARCH-025): its id and state, nothing more.
+        "A request too large to list waits for you".to_string()
+    } else if covers("confirm") {
         let caller = text(row, "caller_kind").unwrap_or_default();
         let who = match caller {
             "mcp" => "Claude Code",
@@ -169,6 +177,30 @@ mod tests {
     fn pending(id: &str, created: &str) -> Value {
         json!({"id": id, "tool": "comfy.run", "caller_kind": "mcp", "covers": ["confirm"],
                "state": "pending", "created": created, "arguments": {}})
+    }
+
+    /// ARCH-025's backstop: a job or a confirmation too large to list comes as a stub (its ids
+    /// and `row_cut`); its line names it as that, never with a kind, project or cap it lacks.
+    #[test] // spec: ARCH-025, APP-111
+    fn a_stub_row_is_named_too_large_to_list() {
+        let jobs = [json!({"job_id": "j_big", "status": "failed", "row_cut": true})];
+        let waiting = [json!({"id": "cf_big", "state": "pending", "row_cut": true})];
+        let items = away_items(&jobs, &waiting, Some(SEEN));
+        let lines: Vec<(&str, &str, &str)> = items
+            .iter()
+            .map(|i| (i.id.as_str(), i.kind, i.title.as_str()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (
+                    "cf_big",
+                    "confirmation",
+                    "A request too large to list waits for you"
+                ),
+                ("j_big", "failed", "Job j_big · too large to list"),
+            ]
+        );
     }
 
     fn ids(items: &[AwayItem]) -> Vec<&str> {

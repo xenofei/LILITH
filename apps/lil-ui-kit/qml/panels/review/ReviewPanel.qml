@@ -619,13 +619,14 @@ ScopeKeys {
             })
         }
         // B decides on the whole quick collection: listed with more than 100 refs it comes cut
-        // (`refs_truncated`, ARCH-025), and is then read whole with `collection.get`.
+        // (`refs_truncated`, ARCH-025), or as a stub when too large to list (`row_cut`), and is
+        // then read whole with `collection.get`.
         const decide = quick => {
             if (root._workspaceId() !== asked) {
                 failed({message: "the workspace changed."})
                 return
             }
-            if (!quick.refs_truncated) {
+            if (!quick.refs_truncated && !quick.row_cut) {
                 save(quick)
                 return
             }
@@ -634,7 +635,7 @@ ScopeKeys {
                 error: failed,
                 ok: r => {
                     const whole = r && r.structured ? r.structured.collection : null
-                    if (!whole || whole.id !== quick.id || whole.refs_truncated)
+                    if (!whole || whole.id !== quick.id || whole.refs_truncated || whole.row_cut)
                         failed({message: "the core's answer held no whole collection."})
                     else
                         decide(whole)

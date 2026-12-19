@@ -273,6 +273,10 @@ Item {
             required property int index
             readonly property string name: root.shown(modelData.name || modelData.project, 60)
             readonly property string detail: {
+                // A project too large to list comes as a stub of its slug (`row_cut`, ARCH-025): it
+                // can still be chosen by it.
+                if (modelData.row_cut)
+                    return "too large to list"
                 const n = Number(modelData.assets) || 0
                 const assets = n === 1 ? "1 asset" : MoneyText.count(n) + " assets"
                 return modelData.status ? assets + " · " + root.shown(modelData.status, 24) : assets

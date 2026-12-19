@@ -939,6 +939,39 @@ TestCase {
         closeDialog(panel)
     }
 
+    // ARCH-025's backstop: a row too large to list comes as a stub of its id and state. The card
+    // names it by its id and says it is too large to list, with no action, kind or countdown
+    // made up from what it lacks; the dialog reads it whole, and only then can it be approved.
+    function test_a_stub_row_is_named_by_its_id_and_the_dialog_reads_it_whole() { // spec: ARCH-025, APP-115
+        const stub = {id: "cf_00000000000000c3", state: "pending", row_cut: true}
+        const panel = makePanel([stub])
+        const card = panel.cardRepeater.itemAt(0)
+        verify(card.rowCut)
+        compare(plain(card.actionTitle).replace(/[\u2068\u2069]/g, ""), "Request cf_00000000000000c3")
+        verify(card.rowCutLine.visible)
+        compare(card.rowCutLine.text, "This request is too large to list. Review and answer reads all of it.")
+        compare(card.kindText, "")
+        compare(card.countdownText, "")
+        verify(!card.ranOut, "no expiry is made up")
+        compare(card.argumentRows.length, 0)
+
+        const gets = () => fake.calls.filter(c => c.kind === "appCall" && c.name === "app/confirmation.get")
+        openDialog(panel, stub.id)
+        const dialog = panel.dialog
+        tryVerify(() => gets().length === 1, 2000, "the dialog reads the whole confirmation")
+        verify(dialog.cut)
+        verify(!dialog.approveButton.enabled)
+        verify(dialog.blockedLine.text.indexOf("Reading the whole request") === 0, dialog.blockedLine.text)
+        const whole = Shapes.view({id: stub.id, tool: "asset.trash", arguments: {note: "n".repeat(70000)}})
+        fake.respond(gets()[0].id, {status: "ok", confirmation: whole})
+        tryVerify(() => !dialog.cut, 2000, "the whole one is in")
+        verify(!dialog.card.rowCut)
+        verify(!dialog.card.rowCutLine.visible)
+        compare(dialog.card.argumentRows.map(r => r.key), ["note"])
+        verify(!panel.cardRepeater.itemAt(0).rowCut, "the panel's card has the whole one too")
+        closeDialog(panel)
+    }
+
     function test_a_failed_whole_read_keeps_approve_off_and_deny_works() { // spec: ARCH-025, APP-115
         const listed = Shapes.view({id: "cf_00000000000000c2", arguments: '{"a":"' + "y".repeat(4000),
                                     arguments_truncated: true})

@@ -57,8 +57,10 @@ function clock(iso) {
 }
 
 // What has become of it, once it isn't pending. `fromToast`: the core took a notification's Deny
-// for it.
+// for it. A row too large to list (`row_cut`, ARCH-025) holds only its state, so only that is said.
 function outcome(view, fromToast) {
+    if (view.row_cut && view.state !== "pending")
+        return "It is " + view.state + "."
     switch (view.state) {
     case "approved":
     case "denied":

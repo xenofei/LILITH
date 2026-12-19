@@ -10,7 +10,8 @@
 // When anything that is shown changes, the gate re-arms (`shownKey`).
 //
 // A row of the list may come cut (ARCH-025: `arguments_truncated`, `files_truncated`,
-// `facts.versions_truncated`). The dialog then reads the whole confirmation by its id
+// `facts.versions_truncated`), or as a stub of its id and state (`row_cut`, a row too large to
+// list). The dialog then reads the whole confirmation by its id
 // (`app/confirmation.get`, pending or answered) and hands it on (`read`), for the list to apply: what
 // is shown, and approved, is always the whole of it. Until it is in, Approve stays off and says why;
 // Deny works.
@@ -42,7 +43,8 @@ Column {
 
     // The listed row came cut: the dialog reads the whole confirmation before it can be approved.
     readonly property bool cut: !!view && (!!view.arguments_truncated || !!view.files_truncated
-                                           || (!!view.facts && !!view.facts.versions_truncated))
+                                           || (!!view.facts && !!view.facts.versions_truncated)
+                                           || !!view.row_cut)
     // The last failed read of the whole confirmation, until one comes in.
     property var wholeError: null
     // The confirmation whose whole read is out, or empty.

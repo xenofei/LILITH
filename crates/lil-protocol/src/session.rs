@@ -694,8 +694,11 @@ mod tests {
         // `5d29729826eebee1` before. Also unreleased within 1.4: a listed job's long `error.data`
         // cut (ARCH-025) added `ErrorBody.data_truncated`, `8cee48b3f8939cd1` before. Also
         // unreleased within 1.4, no change of shape: `ConfirmationView.arguments_truncated`'s
-        // description names the renamed `JSON_LISTED_BYTES`, `10f759cda38bcf7b` before.
-        assert_eq!(h, "55d598549493d1b6");
+        // description names the renamed `JSON_LISTED_BYTES`, `10f759cda38bcf7b` before. Also
+        // unreleased within 1.4: the listed rows' backstop (ARCH-025) made each of
+        // `ConfirmationsListResult.confirmations` a `Listed` (the view, or a `RowStub` of its
+        // `id` and `state` with `row_cut`), `55d598549493d1b6` before.
+        assert_eq!(h, "870d94c6b94750e9");
     }
 
     #[test] // spec: ARCH-029

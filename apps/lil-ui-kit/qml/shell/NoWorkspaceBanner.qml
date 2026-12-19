@@ -44,7 +44,9 @@ LBanner {
     text: {
         if (_defaultRow) {
             const row = _defaultRow
-            const named = core.shownText(row.name || folderName(row.path), 60) + " (" + core.shownText(String(row.path), 120) + ")"
+            // A default too large to list comes as a stub of its id and default (`row_cut`, ARCH-025).
+            const named = row.row_cut ? core.shownText(String(row.id), 60) + " (too large to list)"
+                        : core.shownText(row.name || folderName(row.path), 60) + " (" + core.shownText(String(row.path), 120) + ")"
             const said = row.missing || row.problem
                 ? "Your default workspace, " + named + ", can't be found. If its drive is unplugged, plug it in and use"
                   + " it again. Choosing another folder makes that one the default instead, for the command line and agents too."

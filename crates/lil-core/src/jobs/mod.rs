@@ -479,6 +479,11 @@ pub struct JobResult {
     pub artifacts_truncated: bool,
 }
 
+/// What a job too large to list keeps after [`JobSummary::listed`]'s cuts
+/// (`lil_protocol::RowStub`, ARCH-025): `jobs.list` shows such a row as these fields with
+/// `row_cut: true`, and `job.wait` gives the whole job.
+pub const JOB_LISTED_IDS: &[&str] = &["job_id", "status"];
+
 impl JobSummary {
     /// The summary as `jobs.list` shows it (ARCH-025, "bounded in bytes"): `result.structured`
     /// over [`lil_protocol::app::JSON_LISTED_BYTES`] of JSON becomes the string of its first bytes, with

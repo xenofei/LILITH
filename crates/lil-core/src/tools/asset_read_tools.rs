@@ -42,7 +42,7 @@
 //! an unknown version is `asset.unknown`.
 
 use lil_protocol::codes::{ASSET_UNKNOWN, PARAMS_INVALID};
-use lil_protocol::{EffectClass, ErrorBody, LIST_ROWS_BYTES, rows_within};
+use lil_protocol::{EffectClass, ErrorBody, LIST_ROWS_BYTES, Listed, listed_row, rows_within};
 use lil_schema::{AssetRef, Flag, Label, Manifest, Version, media_kind_of};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -87,7 +87,8 @@ const QUERY_DESCRIPTION: &str = "List the workspace's assets, a page at a time. 
     then asset_id. limit is 1-1000 (default 200; a page may end sooner, under 3 MiB). Pass the \
     previous page's next_cursor as \
     cursor, with the same filters, to get the next page; next_cursor is null on the last page. \
-    total counts every matching asset.";
+    total counts every matching asset. A row over 64 KiB of JSON is listed as its ref, project \
+    and asset_id with row_cut: true; asset.get reads it whole.";
 
 const GET_DESCRIPTION: &str = "Get one asset by project and asset_id: its summary, sealed \
     versions (with legacy and content-hash refs), the next version of each bump and the \
@@ -292,7 +293,9 @@ impl From<Facets> for FacetsResult {
 
 #[derive(Debug, Serialize, JsonSchema)]
 struct QueryResult {
-    assets: Vec<AssetSummary>,
+    /// A row whose JSON passes `ROW_LISTED_BYTES` is a stub of its `ref`, `project` and
+    /// `asset_id` (`row_cut: true`, ARCH-025); `asset.get` reads it whole.
+    assets: Vec<Listed<AssetSummary>>,
     next_cursor: Option<String>,
     total: u64,
     /// With `facets: true`.
@@ -487,13 +490,18 @@ async fn query(ctx: &CallCtx, mut args: QueryArgs) -> Result<(QueryResult, Strin
         .assets(q.clone())
         .await
         .map_err(|e| e.to_error(&ctx.trace_id))?;
-    let mut assets: Vec<AssetSummary> = page
+    let mut assets: Vec<Listed<AssetSummary>> = page
         .rows
         .iter()
-        .map(|row| asset_summary(&open.ws.id, row))
+        .map(|row| {
+            listed_row(
+                asset_summary(&open.ws.id, row),
+                &["ref", "project", "asset_id"],
+            )
+        })
         .collect();
     // A page also ends before its rows' JSON passes the list budget (ARCH-025), with the
-    // cursor just after its last row.
+    // cursor just after its last row; a row past `ROW_LISTED_BYTES` is a stub.
     let take = rows_within(&assets, LIST_ROWS_BYTES);
     let next = if take < assets.len() {
         assets.truncate(take);

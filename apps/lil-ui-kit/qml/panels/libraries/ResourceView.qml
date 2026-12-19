@@ -184,7 +184,8 @@ Item {
             width: parent.width
             text: !root.row ? ""
                   : root.kindLabel + " · " + Words.shown(root.core, root.row.id, 80) + " · " + root.scopeText
-                    + " · updated " + Words.when(root.core, root.detail ? root.detail.resource.updated : root.row.updated)
+                    + (root.detail ? " · updated " + Words.when(root.core, root.detail.resource.updated)
+                       : root.row.row_cut ? " · too large to list" : " · updated " + Words.when(root.core, root.row.updated))
             textFormat: Text.PlainText
             color: Theme.textMuted
             font.pixelSize: Theme.fontSize

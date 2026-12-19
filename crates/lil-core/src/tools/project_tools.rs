@@ -45,7 +45,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use lil_protocol::codes::{CORE_BUG, PARAMS_INVALID, PROJECT_EXISTS, STORE_IO};
-use lil_protocol::{EffectClass, ErrorBody, ToolDescriptor};
+use lil_protocol::{EffectClass, ErrorBody, Listed, ToolDescriptor};
 use lil_schema::workspace_yaml::{PROGRESS_TEMPLATE, new_project_yaml};
 use lil_schema::{SCHEME, Status, YamlEdit};
 use schemars::JsonSchema;
@@ -191,17 +191,21 @@ struct ProjectEntry {
     assets: u64,
 }
 
+/// What a project too large to list keeps (`lil_protocol::RowStub`, ARCH-025).
+const LISTED_IDS: &[&str] = &["project"];
+
 #[derive(Debug, Serialize, JsonSchema)]
 struct ListResult {
-    projects: Vec<ProjectEntry>,
+    projects: Vec<Listed<ProjectEntry>>,
     /// Pass it as `cursor` for the next page; absent on the last.
     #[serde(skip_serializing_if = "Option::is_none")]
     next_cursor: Option<String>,
 }
 
 const LIST_DESCRIPTION: &str = "The workspace's projects, by slug, with each one's name, \
-    status (active, paused or archived) and number of assets. A page may end before the list \
-    does (under 3 MiB): pass its next_cursor as cursor for the rest.";
+    status (active, paused or archived) and number of assets. A row over 64 KiB of JSON is \
+    listed as its slug (project) with row_cut: true. A page may end before the list does \
+    (under 3 MiB): pass its next_cursor as cursor for the rest.";
 
 fn invalid(ctx: &CallCtx, why: String) -> ErrorBody {
     ErrorBody::new(&PARAMS_INVALID, why, ctx.trace_id.clone())
@@ -527,7 +531,7 @@ async fn list(ctx: &CallCtx, args: ListArgs) -> Result<(ListResult, String), Err
             assets,
         });
     }
-    let (projects, next_cursor) = offset_page(projects, skip);
+    let (projects, next_cursor) = offset_page(projects, skip, LISTED_IDS);
     let summary = format!("{} project(s)", projects.len());
     Ok((
         ListResult {

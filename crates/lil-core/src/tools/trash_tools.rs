@@ -19,7 +19,10 @@
 //! character boundary, with `reason_truncated: true`. The core writes only short fixed reasons
 //! (`asset.trash`, `collection.save`, …), so only a restore.json edited by hand holds a longer
 //! one, and no tool reads it whole: `trash.restore` reads the entry's own restore.json, never the
-//! listed row. Restoring a resource file publishes it on the `resources` topic as `saved`
+//! listed row. An entry whose JSON still passes `ROW_LISTED_BYTES` (a hand-edited
+//! `original_path`, say) is listed as a stub of its `entry_id`, `original_path` and `scope` with
+//! `row_cut: true`; there is no read of one entry, and the stub names it for `trash.restore`.
+//! Restoring a resource file publishes it on the `resources` topic as `saved`
 //! with `restored_entry_id`. A restore never replaces what is at the
 //! original path now: that is `trash.restore_conflict`, and an unknown `entry_id` is
 //! `trash.unknown`.
@@ -74,7 +77,7 @@ use std::sync::Arc;
 
 use lil_protocol::app::str_cut;
 use lil_protocol::codes::{PARAMS_INVALID, STATE_UNAVAILABLE};
-use lil_protocol::{EffectClass, ErrorBody};
+use lil_protocol::{EffectClass, ErrorBody, Listed};
 use lil_schema::is_asset_id;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -95,8 +98,9 @@ const LIST_DESCRIPTION: &str = "List the entries in the trash, oldest first: eac
     entry_id, the path it came from, when it was moved, when it is purged (30 days later) and \
     why it was moved, and which trash it is in (scope: workspace, or personal for personal \
     resources). Pass scope to list one trash; without it every trash is listed. A reason over \
-    4 KiB is cut, with reason_truncated. A page may end before the list does (under 3 MiB): \
-    pass its next_cursor as cursor for the rest.";
+    4 KiB is cut, with reason_truncated, and an entry still over 64 KiB of JSON is listed as \
+    its entry_id, original_path (cut to 4 KiB) and scope with row_cut: true. A page may end \
+    before the list does (under 3 MiB): pass its next_cursor as cursor for the rest.";
 
 const RESTORE_DESCRIPTION: &str = "Move a trash entry back to the path it came from. Nothing \
     is ever replaced: when that path is taken now, the call fails with trash.restore_conflict \
@@ -129,6 +133,9 @@ impl TrashScope {
 /// The topic `resources` publishes its changes on (APP-078); named here, not imported, so that
 /// `tools` names no `resources` item.
 const RESOURCES_TOPIC: &str = "resources";
+
+/// What a trash entry too large to list keeps (`lil_protocol::RowStub`, ARCH-025).
+const LISTED_IDS: &[&str] = &["entry_id", "original_path", "scope"];
 
 /// A trash entry and the trash it is in.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -169,7 +176,7 @@ struct ListArgs {
 
 #[derive(Debug, Serialize, JsonSchema)]
 struct ListResult {
-    entries: Vec<TrashRow>,
+    entries: Vec<Listed<TrashRow>>,
     /// A trash that couldn't be listed (a link in its path, say) when no scope was given and
     /// another could be.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -259,7 +266,7 @@ async fn list(
     entries.sort_by(|a, b| {
         (&a.record.moved_utc, &a.record.entry_id).cmp(&(&b.record.moved_utc, &b.record.entry_id))
     });
-    let (entries, next_cursor) = offset_page(entries, skip);
+    let (entries, next_cursor) = offset_page(entries, skip, LISTED_IDS);
     let summary = format!(
         "{} trash entr{}",
         entries.len(),

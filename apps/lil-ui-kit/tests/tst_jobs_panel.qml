@@ -918,6 +918,18 @@ TestCase {
                   2000, known.titleText)
     }
 
+    // ARCH-025's backstop: a job too large to list comes as a stub of its id and status. Its row
+    // names it by its id with "too large to list", no kind or origin made up; the job's next
+    // event, whole, replaces it.
+    function test_a_stub_job_is_named_by_its_id() { // spec: ARCH-025, APP-114
+        const stub = {job_id: "j9", status: "running", row_cut: true}
+        const t = load({jobs: [stub]})
+        const r = row(t.panel, "j9")
+        compare(r.titleText, "Job j9 · too large to list")
+        t.core.emit("jobs", "event", {kind: "job", job: job("j9", {updated: iso()})})
+        tryVerify(() => r.titleText.indexOf("ComfyUI prompt") === 0, 2000, r.titleText)
+    }
+
     function test_retry_shows_the_cost_chip_from_the_jobs_estimate() { // spec: APP-114, APP-140
         const failed = job("j6", {status: "failed", substatus: null, finished: iso(1000), estimate: localEstimate,
                                   error: {code: "comfyui.out_of_memory", category: "resource",

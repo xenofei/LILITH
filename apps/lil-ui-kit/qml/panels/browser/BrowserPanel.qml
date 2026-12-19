@@ -991,11 +991,12 @@ ScopeKeys {
     }
 
     // `then(c)` on the whole collection `c`: as held, or, when `collections.list` cut its refs
-    // (`refs_truncated`, more than 100: ARCH-025), as `collection.get` reads it, which then replaces
+    // (`refs_truncated`, more than 100: ARCH-025) or listed it as a stub (`row_cut`, too large to
+    // list: no refs at all), as `collection.get` reads it, which then replaces
     // the held entry. While that read is out, B and the menu on it send nothing (`_saving`); a read
     // that fails changes nothing and says why.
     function _whole(c, then) {
-        if (!c.refs_truncated) {
+        if (!c.refs_truncated && !c.row_cut) {
             then(c)
             return
         }
@@ -1010,7 +1011,7 @@ ScopeKeys {
                 const whole = r && r.structured ? r.structured.collection : null
                 if (sourceList.workspaceId() !== asked) {
                     root._say(What + " wasn't changed: the workspace changed.")
-                } else if (!whole || whole.id !== c.id || whole.refs_truncated) {
+                } else if (!whole || whole.id !== c.id || whole.refs_truncated || whole.row_cut) {
                     root._say(What + " wasn't changed: the core's answer held no whole collection.")
                 } else {
                     sourceList.replaceCollection(whole)
