@@ -508,6 +508,36 @@ TestCase {
         compare(lastArgs(core, "collection.save"), {id: Shapes.quickId, add: ["p/img_dock"]})
     }
 
+    // ARCH-025: the quick collection listed cut (more than 100 refs, `refs_truncated`) is read whole
+    // with `collection.get` before B decides: the asset stored past the first 100 is in, so B takes it
+    // out under its stored name.
+    function test_quick_toggle_on_a_cut_quick_collection_reads_it_whole() { // spec: ARCH-025, APP-143, CORE-155
+        const core = makeCore()
+        const panel = makePanel(core)
+        showAsset(core, panel, "img_dock", twoRounds("img_dock"))
+        focusGrid(panel)
+        const many = []
+        for (let i = 0; i < 150; ++i)
+            many.push({ref: "q/x" + i, state: "ok"})
+        many.push({ref: "p/img_old", state: "redirected", to: "p/img_dock"})
+        const quick = Shapes.quickCollection(many)
+        keyClick(Qt.Key_B)
+        core.respond(open(core, "collections.list")[0].id, Shapes.collectionsList([Shapes.listedCut(quick)]))
+        compare(callsOf(core, "collection.save").length, 0, "nothing saved on the cut list")
+        compare(open(core, "collection.get").length, 1)
+        compare(lastArgs(core, "collection.get"), {id: Shapes.quickId})
+        core.respond(open(core, "collection.get")[0].id, Shapes.collectionGot(quick))
+        compare(lastArgs(core, "collection.save"), {id: Shapes.quickId, remove: ["p/img_old"]})
+        core.respond(open(core, "collection.save")[0].id, Shapes.collectionSaved(Shapes.quickCollection(many.slice(0, 150))))
+        compare(panel.message.text, "Removed from the quick collection.")
+        // The whole read refused: nothing saved, the core's words.
+        keyClick(Qt.Key_B)
+        core.respond(open(core, "collections.list")[0].id, Shapes.collectionsList([Shapes.listedCut(quick)]))
+        core.respond(open(core, "collection.get")[0].id, Shapes.refusal("store.io", "The registry couldn't be read."))
+        compare(panel.message.text, "The quick collection wasn't changed: The registry couldn't be read.")
+        compare(callsOf(core, "collection.save").length, 1)
+    }
+
     // B pressed, then the workspace changes before the quick collection is read: nothing is saved,
     // in the new workspace or any (the read's answer comes after the switch).
     function test_quick_toggle_answered_after_a_switch_saves_nothing() { // spec: APP-143, CORE-155, ARCH-030

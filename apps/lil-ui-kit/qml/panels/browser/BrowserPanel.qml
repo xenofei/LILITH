@@ -974,18 +974,55 @@ ScopeKeys {
         }
         if (_stillSaving(quick))
             return
-        const stored = _stored(quick)
-        if (names.every(n => stored[n])) {
-            // Every stored name of each, so nothing of the asset stays behind; one array, in one pass.
-            const remove = []
-            for (const n of names)
-                for (const s of stored[n])
-                    remove.push(s)
-            _saveCollection(quick, {remove: remove}, names.length)
-        } else {
-            const add = names.filter(n => !stored[n])
-            _saveCollection(quick, {add: add}, add.length)
+        _whole(quick, quick => {
+            const stored = _stored(quick)
+            if (names.every(n => stored[n])) {
+                // Every stored name of each, so nothing of the asset stays behind; one array, in one pass.
+                const remove = []
+                for (const n of names)
+                    for (const s of stored[n])
+                        remove.push(s)
+                _saveCollection(quick, {remove: remove}, names.length)
+            } else {
+                const add = names.filter(n => !stored[n])
+                _saveCollection(quick, {add: add}, add.length)
+            }
+        })
+    }
+
+    // `then(c)` on the whole collection `c`: as held, or, when `collections.list` cut its refs
+    // (`refs_truncated`, more than 100: ARCH-025), as `collection.get` reads it, which then replaces
+    // the held entry. While that read is out, B and the menu on it send nothing (`_saving`); a read
+    // that fails changes nothing and says why.
+    function _whole(c, then) {
+        if (!c.refs_truncated) {
+            then(c)
+            return
         }
+        const What = _collectionName(c).charAt(0).toUpperCase() + _collectionName(c).slice(1)
+        const asked = sourceList.workspaceId()
+        const saving = asked + "/" + c.id
+        _saving[saving] = true
+        CoreCall.call(core, "collection.get", {id: c.id}, {
+            owner: root,
+            ok: r => {
+                delete root._saving[saving]
+                const whole = r && r.structured ? r.structured.collection : null
+                if (sourceList.workspaceId() !== asked) {
+                    root._say(What + " wasn't changed: the workspace changed.")
+                } else if (!whole || whole.id !== c.id || whole.refs_truncated) {
+                    root._say(What + " wasn't changed: the core's answer held no whole collection.")
+                } else {
+                    sourceList.replaceCollection(whole)
+                    then(whole)
+                }
+            },
+            error: e => {
+                delete root._saving[saving]
+                root._say(What + " wasn't changed: "
+                          + Core.shownText(String(e && e.message ? e.message : "the core didn't answer."), 200))
+            }
+        })
     }
 
     // How lines name the collection `c`.
@@ -1757,12 +1794,14 @@ ScopeKeys {
         const names = _names(_menu.rows)
         if (!c || names.length === 0 || _stillSaving(c))
             return
-        const stored = _stored(c)
-        const add = names.filter(n => !stored[n])
-        if (add.length === 0)
-            _say("Already in " + _collectionName(c) + ".")
-        else
-            _saveCollection(c, {add: add}, add.length)
+        _whole(c, c => {
+            const stored = _stored(c)
+            const add = names.filter(n => !stored[n])
+            if (add.length === 0)
+                _say("Already in " + _collectionName(c) + ".")
+            else
+                _saveCollection(c, {add: add}, add.length)
+        })
     }
 
     Component {

@@ -330,6 +330,17 @@ function collectionSaved(view, replacedEntryId) {
     return tool(s)
 }
 
+// `view` as `collections.list` lists it when it holds more than 100 refs (ARCH-025): its first 100,
+// with `refs_truncated`.
+function listedCut(view) {
+    return Object.assign({}, view, {refs: view.refs.slice(0, 100), refs_truncated: true})
+}
+
+// `collection.get`'s (collection_tools.rs GetResult): `{collection, warnings?}`, the entry whole.
+function collectionGot(view) {
+    return tool({collection: view})
+}
+
 // `collection.delete`'s (collection_tools.rs module docs' table: `{entry_id}`).
 function collectionDeleted(entryId) {
     return tool({entry_id: entryId})

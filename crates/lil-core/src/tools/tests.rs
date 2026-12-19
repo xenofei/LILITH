@@ -1169,6 +1169,12 @@ fn the_collection_tools_are_pinned() {
             json!(null),
         ),
         (
+            "collection.get",
+            EffectClass::Read,
+            vec!["id"],
+            json!(["id"]),
+        ),
+        (
             "collection.save",
             EffectClass::Write,
             vec!["id", "name", "rule", "refs", "add", "remove"],

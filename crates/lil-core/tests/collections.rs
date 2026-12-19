@@ -2293,3 +2293,70 @@ async fn collections_list_pages_large_entries_by_bytes() {
     assert_eq!(e.code, "params.invalid", "{e:?}");
     fx.shutdown().await;
 }
+
+/// ARCH-025 ("no one row breaks the budget"): a collection's `refs` in `collections.list` are
+/// its first 100, with `refs_truncated`; `collection.get {id}` gives the whole entry, refs and
+/// states and all, with no flag. A collection of 100 lists whole; an unknown id is
+/// `collection.unknown`.
+#[tokio::test] // spec: ARCH-025, CORE-155
+async fn a_long_collection_lists_cut_and_reads_whole_by_its_id() {
+    let refs: Vec<String> = (0..250).map(|n| format!("sketchbook/a_{n:04}")).collect();
+    let at: Vec<String> = refs[..100].to_vec();
+    let mut text = String::from("collections:\n");
+    for (id, name, list) in [
+        ("aaaaaaaa-aaaa-4aaa-8aaa-000000000001", "Long", &refs),
+        ("aaaaaaaa-aaaa-4aaa-8aaa-000000000002", "At", &at),
+    ] {
+        text.push_str(&format!("  - id: {id}\n    name: {name}\n    refs:\n"));
+        for r in list {
+            text.push_str(&format!("      - {r}\n"));
+        }
+    }
+    let fx = Fx::new(|ws| write_file(&ws_file(ws, FILE), text.as_bytes())).await;
+    let list = fx.ok("collections.list", json!({})).await;
+    let long = list["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Long")
+        .unwrap()
+        .clone();
+    assert_eq!(long["refs_truncated"], true);
+    let listed = long["refs"].as_array().unwrap();
+    assert_eq!(listed.len(), 100);
+    assert_eq!(listed[0]["ref"], "sketchbook/a_0000", "the first ones");
+    let at_row = list["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "At")
+        .unwrap()
+        .clone();
+    assert!(at_row.get("refs_truncated").is_none(), "{at_row}");
+    assert_eq!(at_row["refs"].as_array().unwrap().len(), 100);
+
+    let got = fx
+        .ok(
+            "collection.get",
+            json!({"id": "aaaaaaaa-aaaa-4aaa-8aaa-000000000001"}),
+        )
+        .await;
+    let whole = &got["collection"];
+    assert_eq!(whole["name"], "Long");
+    assert!(whole.get("refs_truncated").is_none());
+    let all = whole["refs"].as_array().unwrap();
+    assert_eq!(all.len(), 250);
+    assert_eq!(all[249]["ref"], "sketchbook/a_0249");
+    assert_eq!(all[249]["state"], "missing");
+    // The quick collection before its first save is there too, empty.
+    let quick = fx.ok("collection.get", json!({"id": QUICK})).await;
+    assert_eq!(quick["collection"]["builtin"], "quick");
+    let e = fx
+        .err(
+            "collection.get",
+            json!({"id": "aaaaaaaa-aaaa-4aaa-8aaa-000000000009"}),
+        )
+        .await;
+    assert_eq!(e.code, "collection.unknown", "{e:?}");
+    fx.shutdown().await;
+}
