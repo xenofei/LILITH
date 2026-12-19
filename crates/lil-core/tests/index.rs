@@ -2722,7 +2722,10 @@ async fn asset_get_reports_legacy_versions_and_next_versions() {
     let ws = workspace_ref(&env.copy_fixture_workspace("get"));
     let hub = hub(&env, Arc::new(SystemProbe));
     let open = hub.open(&ws).await.unwrap();
-    let c = ctx(&open, &hub);
+    let mut c = ctx(&open, &hub);
+    // As the dispatcher resolves an omitted project: the workspace's default project, here an
+    // older workspace's `sketchbook` (CORE-182).
+    c.project = Some(lil_core::projects::default_project(&open.store).await);
 
     let lamp = call_ok(
         &c,
@@ -2752,7 +2755,7 @@ async fn asset_get_reports_legacy_versions_and_next_versions() {
     let crane = call_ok(&c, "asset.get", json!({"asset_id": "chr_paper_crane"})).await;
     assert_eq!(
         crane["project"], "sketchbook",
-        "an omitted project is sketchbook"
+        "an omitted project is the workspace's default project"
     );
     assert_eq!(crane["versions"][0]["legacy"], false, "{crane}");
     assert_eq!(

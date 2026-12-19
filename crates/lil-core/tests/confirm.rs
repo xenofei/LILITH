@@ -993,7 +993,8 @@ async fn workspace_confirmations_live_there_and_bind_the_project() {
     let listed = fx.pending().await;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].scope, format!("cli|{}", ws.id));
-    assert_eq!(listed[0].project.as_deref(), Some("sketchbook"));
+    // A workspace without projects: its default project (CORE-182).
+    assert_eq!(listed[0].project.as_deref(), Some("gallery"));
     assert!(fx.confirm.busy());
     let suite_rows: i64 = rusqlite::Connection::open_with_flags(
         fx.env.env.suite_state_db(),

@@ -962,7 +962,8 @@ fn after_set_default_the_old_session_is_refused_until_a_new_hello() {
             assert_eq!(rig.probe.finished(&id)["structured"]["text"], "new");
             let id = rig.probe.app_call("app/set_context", json!({}));
             let context = rig.probe.finished(&id);
-            assert_eq!(context["effective_project"], "sketchbook", "{context}");
+            // A workspace without projects: its default project (CORE-182).
+            assert_eq!(context["effective_project"], "gallery", "{context}");
         },
     );
 }
