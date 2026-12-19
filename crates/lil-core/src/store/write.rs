@@ -1578,18 +1578,25 @@ impl Store {
                 )
                 .await);
         }
-        let _held = self.lock_path(rel).await;
-        let pending = self
-            .state
-            .pending(rel.as_str())
-            .await
-            .map_err(|e| StoreError::state(rel, &e))?;
-        if let Some(row) = pending
-            && let Err(e) = self.resolve_row(&row, &mut RecoveryReport::default()).await
-        {
-            return Err(self.held_in_backup(rel, &e.to_string()).await);
-        }
-        self.see_bytes(rel).await
+        // Resolving the stopped swap moves files and clears its row: a write, so it runs under
+        // the write gate's permit (ARCH-084), taken before the path lock so that no task waits
+        // at a paused gate holding a path lock a permit holder needs. Boxed: the resolve's
+        // future is large, and the gate's wrapper would put it on the reader's stack again.
+        write_gate::writing(Box::pin(async {
+            let _held = self.lock_path(rel).await;
+            let pending = self
+                .state
+                .pending(rel.as_str())
+                .await
+                .map_err(|e| StoreError::state(rel, &e))?;
+            if let Some(row) = pending
+                && let Err(e) = self.resolve_row(&row, &mut RecoveryReport::default()).await
+            {
+                return Err(self.held_in_backup(rel, &e.to_string()).await);
+            }
+            self.see_bytes(rel).await
+        }))
+        .await
     }
 
     /// `store.io` for a missing `rel` whose content a stopped write left in a backup, naming

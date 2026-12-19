@@ -9,30 +9,40 @@
 //! too, and only the small mutable set is copied:
 //!
 //! - each `state.db` by `VACUUM INTO` on its parked connection, then `PRAGMA quick_check` on
-//!   the copy (kind `sqlite`);
+//!   the copy (kind `sqlite`); the actors are let go as soon as both copies are made, so
+//!   their jobs wait only for those;
 //! - from the workspace, its manifests (`projects/<p>/assets/<a>/*.manifest.json`), logs
 //!   (`queue/*.jsonl`, `registry/*.jsonl`), YAML files (`lilith.yaml` and the other YAML
 //!   files at the workspace's top, in `registry/`, in each project folder and in each asset
 //!   folder) and each project's `progress.md` (kind `file`);
 //! - from the local data, `usage-loose.jsonl` and the pick log's `picks.jsonl` (kind `file`).
 //!
-//! `stage-map.json` is written, the actors are let go and the writes resume; the pause's
-//! length is logged in milliseconds, with no path. Nothing large is copied during the pause:
-//! the append-only or content-addressed folders of the workspace's local data (the rolling
-//! document snapshots `snapshots\`, the assistant's conversations `assistant\` and the pick
-//! log's `picks\`) are listed in the map as `live` items, for phase 2 to back up where they
-//! are. A copy or a check that fails removes the stage, and the run ends with `store.io`.
+//! Each `.jsonl` log is copied while its append lock is held (ARCH-081), so a line another
+//! process is appending is in the copy whole or not at all.
+//!
+//! `stage-map.json` is written and the writes resume; the pause's length is logged in
+//! milliseconds, with no path. Nothing large is copied during the pause: the append-only or
+//! content-addressed folders of the workspace's local data (the rolling document snapshots
+//! `snapshots\`, the assistant's conversations `assistant\` and the pick log's `picks\`) are
+//! listed in the map as `live` items, for phase 2 to back up where they are. A copy or a check
+//! that fails removes the stage, and the run ends with `store.io`.
 //!
 //! **The map** gives each item's `restores_to` as a token path (`<workspace>`, `<data>`,
 //! `<local>`, `<workspace-local>` and a `/`-separated rest), never an absolute path; `roots`
 //! holds the folder each token stood for.
 //!
 //! **Overlay** ([`overlay`]): each item is copied to its token path under the restore's
-//! targets, a staged one from the stage (its SHA-256 checked against the map) and a live one
-//! from where the restore put the folders the backup held. Every path is checked before
-//! anything is written: a path that would leave its target, or a target outside the restore's
-//! side folder and the restored workspace's new local data folder, is refused. Nothing is
-//! replaced: a file already at a target is an error.
+//! targets, a staged one from the stage and a live one from where the restore put the folders
+//! the backup held. Every path is checked, and every staged copy's SHA-256 compared with the
+//! map's, before anything is written: a path that would leave its target, or a target outside
+//! the folders a restore may write (any token's in the restore's side folder; only
+//! `<workspace-local>`'s in the restored workspace's new local data folder), is refused, and a
+//! mismatch fails the overlay. Nothing is replaced: a file already at a target is an error.
+//!
+//! **Cancelling.** [`make`] dropped mid-copy (its run cancelled) resumes the writes and lets
+//! the actors go, as the drop of each guard does, but leaves a partial stage with no
+//! `stage-map.json` in it. Nothing reads a stage without its map, and the next run empties the
+//! stage folder first.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -133,6 +143,7 @@ impl Tokens {
 }
 
 /// Run while the writes are paused, after the databases are parked: a test's hook.
+#[doc(hidden)]
 pub type WhilePaused = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
 
 /// What [`make`] stages.
@@ -150,6 +161,8 @@ pub struct StageCtx {
     pub clock: Arc<dyn Clock>,
     /// How long the pause waits for running writes: [`write_gate::DRAIN_WITHIN`].
     pub drain_within: Duration,
+    /// A test's hook; `None` outside the tests.
+    #[doc(hidden)]
     pub while_paused: Option<WhilePaused>,
 }
 
@@ -220,12 +233,18 @@ pub fn folder(env: &Env) -> PathBuf {
     env.local_dir().join(STAGE_DIR)
 }
 
-/// Removes the stage folder and everything in it; a folder that isn't there is no error.
+/// Removes the stage folder ([`folder`]) and everything in it; a folder that isn't there is
+/// no error.
 ///
 /// # Errors
 /// The file call's error.
-pub fn remove(folder: &Path) -> io::Result<()> {
-    match fsops::remove_dir_all(folder) {
+pub fn remove(env: &Env) -> io::Result<()> {
+    remove_stage(&folder(env))
+}
+
+/// [`remove`] on the stage folder `stage` already worked out from the [`Env`].
+fn remove_stage(stage: &Path) -> io::Result<()> {
+    match fsops::remove_dir_all(stage) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
     }
@@ -267,7 +286,7 @@ pub async fn make(ctx: StageCtx) -> Result<Staged, StageError> {
     blocking({
         let stage = stage.clone();
         move || {
-            remove(&stage)?;
+            remove_stage(&stage)?;
             fsops::ensure_dir(&stage)
         }
     })
@@ -291,7 +310,7 @@ pub async fn make(ctx: StageCtx) -> Result<Staged, StageError> {
     .await;
     if result.is_err() {
         let stage = stage.clone();
-        if let Err(e) = blocking(move || remove(&stage)).await {
+        if let Err(e) = blocking(move || remove_stage(&stage)).await {
             tracing::warn!(error = %e.kind(), "the backup stage couldn't be removed after a failed stage");
         }
     }
@@ -352,13 +371,22 @@ async fn staged(
                 kind: ItemKind::Sqlite,
             });
         }
+        // Both copies are made: the actors are let go before the files are copied, so state
+        // reads stall only for the two `VACUUM INTO`s.
+        drop((suite, workspace));
         let (stage, roots) = (stage.to_path_buf(), roots.clone());
         blocking(move || {
             let mut copies = small_files(&roots)?;
             for copy in &mut copies {
                 let to = stage.join(&copy.staged);
                 fsops::ensure_dir(to.parent().expect("a file in the stage"))?;
-                fsops::copy_new(&copy.from, &to)?;
+                // A log is copied under its append lock, so no other process's half-written
+                // line is in the copy.
+                if ends_with_ci(&copy.staged, ".jsonl") {
+                    fsops::copy_new_locked(&copy.from, &to)?;
+                } else {
+                    fsops::copy_new(&copy.from, &to)?;
+                }
                 copy.from = to;
             }
             items.extend(copies);
@@ -396,7 +424,8 @@ async fn staged(
         .map_err(|e| io_error("a file couldn't be copied to the backup stage", &e))
     };
     let map = inside.await;
-    // The actors were let go when `inside` ended; this resumes the store's writes.
+    // The actors were let go after the second copy (or when `inside` failed); this resumes the
+    // store's writes.
     drop(paused);
     let paused_ms = millis(started.elapsed());
     tracing::info!(paused_ms, "suite writes were paused for the backup stage");
@@ -591,9 +620,10 @@ fn sha256_file(path: &Path) -> io::Result<String> {
 /// Where an overlay may write (OPS-075, OPS-087).
 #[derive(Debug, Clone, Copy)]
 pub struct Within<'a> {
-    /// The restore's side folder.
+    /// The restore's side folder: any token's target may lie in it.
     pub side_folder: &'a Path,
-    /// The restored workspace's new local data folder, when it has one.
+    /// The restored workspace's new local data folder, when it has one: only the
+    /// `<workspace-local>` target may lie in it.
     pub new_local_data: Option<&'a Path>,
 }
 
@@ -601,12 +631,16 @@ pub struct Within<'a> {
 /// from `live_from` (the folder the restore put each token's backed-up folder in), each to its
 /// token path under `targets`.
 ///
+/// Every path is checked and every staged copy's SHA-256 is compared with the map's before
+/// anything is written. Error messages name an item by its kind and token, never by a path.
+///
 /// # Errors
 /// [`StageError::Refused`] for a token path or a staged path that would leave its folder, an
 /// unknown token, an item with both or neither of `staged` and `live`, a `live` that isn't its
 /// `restores_to`, or a target outside `within` (nothing is written then);
-/// [`StageError::Io`] for a staged copy whose SHA-256 isn't the map's, a source that is
-/// missing, a file already at a target, or a failed file call.
+/// [`StageError::Io`] for a staged copy that can't be read or whose SHA-256 isn't the map's
+/// (nothing is written then), a source that is missing, a file already at a target, or a
+/// failed file call.
 pub fn overlay(
     map: &StageMap,
     staged_folder: &Path,
@@ -621,9 +655,9 @@ pub fn overlay(
         let base = targets
             .get(token)
             .ok_or_else(|| StageError::Refused(format!("{token} isn't a token")))?;
-        if !inside_either(base, within) {
+        if !may_write(token, base, within) {
             return Err(StageError::Refused(format!(
-                "the target of {token} is outside the restore's folders"
+                "the target of {token} is outside the folders a restore may write it to"
             )));
         }
         let to = base.join(&rest);
@@ -644,21 +678,29 @@ pub fn overlay(
                 ));
             }
         };
-        plan.push((item, from, to));
+        plan.push((item, token, from, to));
     }
-    for (item, from, to) in plan {
+    // Then every staged copy's SHA-256, so a damaged stage writes nothing.
+    for (item, token, from, _) in &plan {
         if let Some(want) = &item.sha256
             && item.staged.is_some()
         {
-            let found =
-                sha256_file(&from).map_err(|e| io_error("a staged copy can't be read", &e))?;
+            let found = sha256_file(from).map_err(|e| {
+                StageError::Io(format!(
+                    "a staged {} of {token} can't be read ({})",
+                    kind_word(item.kind),
+                    e.kind()
+                ))
+            })?;
             if !found.eq_ignore_ascii_case(want) {
                 return Err(StageError::Io(format!(
-                    "a staged copy ({}) doesn't match its SHA-256 in the map",
-                    item.restores_to
+                    "a staged {} of {token} doesn't match its SHA-256 in the map",
+                    kind_word(item.kind)
                 )));
             }
         }
+    }
+    for (item, token, from, to) in plan {
         let copied = match item.kind {
             ItemKind::Folder => copy_tree(&from, &to),
             ItemKind::File | ItemKind::Sqlite => to
@@ -668,13 +710,22 @@ pub fn overlay(
         };
         copied.map_err(|e| {
             StageError::Io(format!(
-                "{} couldn't be put in place ({})",
-                item.restores_to,
+                "a {} of {token} couldn't be put in place ({})",
+                kind_word(item.kind),
                 e.kind()
             ))
         })?;
     }
     Ok(())
+}
+
+/// An item's kind in an error message.
+fn kind_word(kind: ItemKind) -> &'static str {
+    match kind {
+        ItemKind::Sqlite => "database",
+        ItemKind::File => "file",
+        ItemKind::Folder => "folder",
+    }
 }
 
 /// `<token>/<rest>`: the token and the checked rest.
@@ -705,13 +756,13 @@ fn relative(rest: &str) -> Result<PathBuf, StageError> {
     Ok(out)
 }
 
-/// Whether `path` is `within`'s side folder or new local data folder, or inside one, compared
-/// by components without regard to case. A path with `.` or `..` in it is never inside.
-fn inside_either(path: &Path, within: &Within<'_>) -> bool {
-    [Some(within.side_folder), within.new_local_data]
-        .into_iter()
-        .flatten()
-        .any(|folder| inside(path, folder))
+/// Whether `token`'s target `path` may be written: it is `within`'s side folder or inside it,
+/// or, for `<workspace-local>` only, the new local data folder or inside it (a restore writes
+/// the workspace's local data there and nothing else). Compared by components without regard
+/// to case; a path with `.` or `..` in it is never inside.
+fn may_write(token: &str, path: &Path, within: &Within<'_>) -> bool {
+    inside(path, within.side_folder)
+        || (token == WORKSPACE_LOCAL && within.new_local_data.is_some_and(|f| inside(path, f)))
 }
 
 fn inside(path: &Path, folder: &Path) -> bool {
@@ -780,16 +831,34 @@ mod tests {
             side_folder: side,
             new_local_data: Some(local),
         };
-        assert!(inside_either(
-            Path::new(r"C:\restore\side\workspace"),
+        for token in [WORKSPACE, DATA, LOCAL, WORKSPACE_LOCAL] {
+            assert!(may_write(
+                token,
+                Path::new(r"C:\restore\side\workspace"),
+                &within
+            ));
+            assert!(may_write(token, Path::new(r"c:\RESTORE\Side"), &within));
+            assert!(!may_write(token, Path::new(r"C:\restore\sidecar"), &within));
+            assert!(!may_write(
+                token,
+                Path::new(r"C:\restore\side\..\x"),
+                &within
+            ));
+            assert!(!may_write(token, Path::new(r"C:\restore"), &within));
+        }
+        assert!(may_write(
+            WORKSPACE_LOCAL,
+            Path::new(r"D:\.lilith-local\abc"),
             &within
         ));
-        assert!(inside_either(Path::new(r"c:\RESTORE\Side"), &within));
-        assert!(inside_either(Path::new(r"D:\.lilith-local\abc"), &within));
-        assert!(!inside_either(Path::new(r"C:\restore\sidecar"), &within));
-        assert!(!inside_either(Path::new(r"C:\restore\side\..\x"), &within));
-        assert!(!inside_either(Path::new(r"C:\restore"), &within));
-        assert!(!inside_either(
+        for token in [WORKSPACE, DATA, LOCAL] {
+            assert!(
+                !may_write(token, Path::new(r"D:\.lilith-local\abc"), &within),
+                "{token} never goes to the new local data folder"
+            );
+        }
+        assert!(!may_write(
+            WORKSPACE_LOCAL,
             Path::new(r"D:\.lilith-local\abd"),
             &Within {
                 side_folder: side,

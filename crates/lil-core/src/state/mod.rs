@@ -943,24 +943,39 @@ impl Parked {
     }
 }
 
-/// [`Parked::vacuum_into`] on the actor's thread.
+/// [`Parked::vacuum_into`] on the actor's thread. Its errors carry SQLite's error code only,
+/// never SQLite's message, which can name the file (a backup's errors hold no path).
 fn vacuum_checked(conn: &Connection, path: &Path) -> Result<(), StateError> {
+    let coded = |step: &str, e: &rusqlite::Error| {
+        let code = e
+            .sqlite_error_code()
+            .map_or_else(|| "no SQLite code".to_string(), |c| format!("{c:?}"));
+        match e.sqlite_error_code() {
+            Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
+                StateError::Corrupt(format!("{step} failed ({code})"))
+            }
+            _ => StateError::Io(format!("{step} failed ({code})")),
+        }
+    };
     let into = path
         .to_str()
         .ok_or_else(|| StateError::Io("the copy's path isn't Unicode".to_string()))?;
     conn.execute("VACUUM INTO ?1", [into])
-        .map_err(|e| StateError::Io(format!("VACUUM INTO failed: {e}")))?;
-    let copy = sqlite_files::open_untouched(path, true).map_err(|e| sql_error(&e))?;
+        .map_err(|e| coded("VACUUM INTO", &e))?;
+    let copy =
+        sqlite_files::open_untouched(path, true).map_err(|e| coded("opening the copy", &e))?;
     let report = copy
         .prepare("PRAGMA quick_check")
         .and_then(|mut q| {
             q.query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()
         })
-        .map_err(|e| sql_error(&e));
-    copy.close().map_err(|(_, e)| sql_error(&e))?;
+        .map_err(|e| coded("the copy's quick_check", &e));
+    copy.close()
+        .map_err(|(_, e)| coded("closing the copy", &e))?;
     let report = report?;
     if report != ["ok"] {
+        // quick_check names pages, tables and indexes, never the file.
         return Err(StateError::Corrupt(report.join("; ")));
     }
     Ok(())

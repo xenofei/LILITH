@@ -961,6 +961,36 @@ pub fn copy_new(from: &Path, to: &Path) -> std::io::Result<u64> {
     lil_platform::fs::copy_new(from, to)
 }
 
+/// [`copy_new`] of the log `from` while holding its append lock ([`append_locked`],
+/// [`append_line_locked`]), so the copy never holds half of a line another process is
+/// appending. The lock is polled with the store's backoff for [`super::write::RETRY_BUDGET`];
+/// on a blocking thread, since it sleeps. `from` is never made: a missing one is `NotFound`.
+///
+/// # Errors
+/// `WouldBlock` when the lock stayed held past the budget; then the open's or the copy's error.
+#[allow(clippy::disallowed_methods)]
+pub fn copy_new_locked(from: &Path, to: &Path) -> std::io::Result<u64> {
+    use super::write::{RETRY_BUDGET, RETRY_CAP, RETRY_FIRST};
+    let file = OpenOptions::new().read(true).open(long_path(from))?;
+    let start = std::time::Instant::now();
+    let mut pause = RETRY_FIRST;
+    loop {
+        if let Some(lock) = lil_platform::fs::try_lock_append(&file)? {
+            let copied = lil_platform::fs::copy_new(from, to);
+            drop(lock);
+            return copied;
+        }
+        if start.elapsed() >= RETRY_BUDGET {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "the log's append lock stayed held past the retry budget",
+            ));
+        }
+        std::thread::sleep(pause.min(RETRY_BUDGET.saturating_sub(start.elapsed())));
+        pause = (pause * 2).min(RETRY_CAP);
+    }
+}
+
 /// Sets a damaged or foreign-version `telemetry.db` aside: it and its `-wal`, `-shm` and
 /// `-journal` files are renamed to `<name>.damaged-<utc>` (`lil_platform::sqlite_files::set_aside`),
 /// and nothing is deleted or replaced. For the disposable `telemetry.db` only (CORE-004): a

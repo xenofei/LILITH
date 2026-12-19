@@ -7,6 +7,7 @@
 //! writer the chance to run (it must not), never measurements (QA-031).
 
 use std::collections::BTreeSet;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -16,11 +17,12 @@ use lil_core::backup::stage::{
     self, ItemKind, StageCtx, StageError, StageMap, Staged, Tokens, Within,
 };
 use lil_core::state::{StateDb, StateScope};
-use lil_core::store::{append_loose_usage, fsops};
+use lil_core::store::{Expect, FailPoints, Store, Writer, WsPath, append_loose_usage, fsops};
 use lil_core::write_gate::{self, DRAIN_WITHIN};
 use lil_platform::SystemClock;
+use lil_platform::fs::SystemProbe;
 use lil_testkit::files::write_file;
-use lil_testkit::{TestEnv, sha256_file};
+use lil_testkit::{FakeClock, SeqIds, TestEnv, sha256_file};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value, json};
 
@@ -243,8 +245,10 @@ fn restores(map: &StageMap) -> BTreeSet<String> {
     map.items.iter().map(|i| i.restores_to.clone()).collect()
 }
 
+/// Every OPS-071 item the suite has a folder for so far is in the map. The local proposals
+/// storage has none yet: the plan that makes that folder adds its live entry (Appendix L).
 #[test] // spec: OPS-071, OPS-072, OPS-074
-fn every_ops_071_item_is_in_the_map_and_nothing_of_ops_072_is() {
+fn every_ops_071_item_that_has_a_folder_yet_is_in_the_map_and_nothing_of_ops_072_is() {
     let _one = serial();
     let f = Fixture::new();
     let Staged {
@@ -538,6 +542,127 @@ fn a_failed_copy_removes_the_stage_and_fails_the_run() {
     });
 }
 
+/// A state database whose copy can't be made fails the stage with `store.io`, in words that
+/// name no path (SQLite's own message would), and the stage is removed.
+#[test] // spec: OPS-074
+fn a_database_copy_that_fails_names_no_path() {
+    let _one = serial();
+    let f = Fixture::new();
+    let mut ctx = f.ctx();
+    let target = f.stage_folder().join("local").join("state.db");
+    ctx.while_paused = Some(Box::new(move || {
+        Box::pin(async move {
+            // A folder where the suite database's copy goes: VACUUM INTO can't open it.
+            fsops::ensure_dir(&target.join("x")).unwrap();
+        })
+    }));
+    let err = runtime().block_on(stage::make(ctx)).unwrap_err();
+    assert!(matches!(err, StageError::Io(_)), "{err:?}");
+    assert_eq!(err.code(), "store.io");
+    let message = err.message();
+    for path in [f.env.root().display().to_string(), stage::STAGE_DIR.into()] {
+        assert!(!message.contains(&path), "{message}");
+    }
+    assert!(!f.stage_folder().exists(), "the stage was left behind");
+    assert!(!write_gate::gate().is_paused());
+}
+
+/// Another process appending to a log holds its append lock: the stage copies the log only
+/// once the line is whole.
+#[test] // spec: OPS-074, ARCH-081
+fn a_log_is_copied_under_its_append_lock() {
+    let _one = serial();
+    let f = Fixture::new();
+    let log = f.ws_local.join("picks.jsonl");
+    let (held, wait_held) = std::sync::mpsc::channel();
+    let appender = std::thread::spawn(move || {
+        let file = open_log(&log);
+        let lock = hold_append_lock(&file);
+        (&file).write_all(b"{\"half\":").unwrap();
+        held.send(()).unwrap();
+        std::thread::sleep(A_WHILE);
+        (&file).write_all(b"1}\n").unwrap();
+        drop(lock);
+    });
+    wait_held.recv().unwrap();
+    let staged = runtime().block_on(stage::make(f.ctx())).unwrap();
+    appender.join().unwrap();
+    let copy = std::fs::read_to_string(staged.folder.join("workspace-local/picks.jsonl")).unwrap();
+    assert!(copy.ends_with("{\"half\":1}\n"), "{copy}");
+}
+
+/// Opens `path` as another process appending to the log would.
+#[allow(clippy::disallowed_methods)] // an outside appender holding the log's append lock
+fn open_log(path: &Path) -> std::fs::File {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(path)
+        .unwrap()
+}
+
+/// Takes the append lock of `file`, the lock the core's appends take.
+#[allow(clippy::disallowed_methods)] // the outside appender's lock
+fn hold_append_lock(file: &std::fs::File) -> lil_platform::fs::AppendLock<'_> {
+    lil_platform::fs::try_lock_append(file)
+        .unwrap()
+        .expect("the lock is free")
+}
+
+/// A read that finds a stopped swap puts the backup back: a write, so it waits for a pause.
+#[test] // spec: ARCH-074, ARCH-084
+fn a_read_that_resolves_a_stopped_swap_waits_for_the_pause() {
+    let _one = serial();
+    let f = Fixture::new();
+    let store = |fp: Arc<FailPoints>| {
+        Arc::new(Store::new(
+            f.ws.clone(),
+            f.ws_db.clone(),
+            fp,
+            FakeClock::new(),
+            Arc::new(SeqIds::new()),
+            Arc::new(SystemProbe),
+        ))
+    };
+    let rel = WsPath::parse("notes/a.txt").unwrap();
+    let target = f.ws.join("notes").join("a.txt");
+    runtime().block_on(async {
+        store(FailPoints::none())
+            .write(&rel, b"v1".to_vec(), Expect::New, Writer::Other)
+            .await
+            .unwrap();
+        // The write stops between the fallback's renames: the old content is in the backup.
+        let fp = Arc::new(FailPoints::parse("store.replace=unsupported").unwrap());
+        fp.on(
+            "store.between_renames",
+            Box::new(|| Err(io::Error::other("the process stops here"))),
+        );
+        store(fp)
+            .write(&rel, b"v2".to_vec(), Expect::Generated, Writer::Other)
+            .await
+            .expect_err("the write stops");
+        assert!(!target.exists());
+        let paused = write_gate::gate().pause(DRAIN_WITHIN).await.unwrap();
+        let reader = tokio::spawn({
+            let (store, rel) = (store(FailPoints::none()), rel.clone());
+            async move { store.read(&rel).await }
+        });
+        tokio::time::sleep(A_WHILE).await;
+        assert!(
+            !reader.is_finished(),
+            "the swap was resolved during the pause"
+        );
+        assert!(!target.exists());
+        drop(paused);
+        let read = tokio::time::timeout(DEADLINE, reader)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.as_deref(), Some(&b"v1"[..]));
+    });
+}
+
 #[test] // spec: OPS-074
 fn the_pause_is_logged_in_milliseconds_with_no_path() {
     let _one = serial();
@@ -729,6 +854,21 @@ fn overlay_refuses_a_target_outside_the_side_folder_and_the_new_local_data_folde
         ),
         // No new local data folder: the workspace's local items have nowhere to go.
         (r.targets.clone(), None),
+        // Only `<workspace-local>` may go to the new local data folder.
+        (
+            Tokens {
+                workspace: r.new_local.join("workspace"),
+                ..r.targets.clone()
+            },
+            Some(r.new_local.as_path()),
+        ),
+        (
+            Tokens {
+                local: r.new_local.join("suite"),
+                ..r.targets.clone()
+            },
+            Some(r.new_local.as_path()),
+        ),
     ] {
         let within = Within {
             side_folder: &r.side,
@@ -755,7 +895,8 @@ fn overlay_checks_each_staged_copy_against_the_map() {
     let f = Fixture::new();
     let staged = runtime().block_on(stage::make(f.ctx())).unwrap();
     let mut map = staged.map.clone();
-    let item = map.items.iter().position(|i| i.staged.is_some()).unwrap();
+    // The last staged item, so every other item would be written first if the check came late.
+    let item = map.items.iter().rposition(|i| i.staged.is_some()).unwrap();
     map.items[item].sha256 = Some("0".repeat(64));
     let r = restore_in(&f.env.root().join("restore"));
     let within = Within {
@@ -765,4 +906,10 @@ fn overlay_checks_each_staged_copy_against_the_map() {
     let err =
         stage::overlay(&map, &staged.folder, &live_from(&f), &r.targets, &within).unwrap_err();
     assert!(matches!(err, StageError::Io(_)), "{err:?}");
+    assert!(
+        !f.env.root().join("restore").exists(),
+        "a mismatch writes nothing"
+    );
+    let root = f.env.root().display().to_string();
+    assert!(!err.message().contains(&root), "{}", err.message());
 }
