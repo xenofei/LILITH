@@ -57,7 +57,6 @@ use super::registry::{CallCtx, Registry, typed_tool};
 use super::stages::Settings;
 use super::workspace_tools::WORKSPACE_MODULE;
 use crate::desktop::DESKTOP_MODULE;
-use crate::diagnostics::DIAGNOSTICS_MODULE;
 use crate::pipeline::asset_topic;
 use crate::projects::{
     PROJECT_STATUSES, ProjectFile, ProjectStatus, add_done_entry, apply_staleness, plan_staleness,
@@ -67,6 +66,10 @@ use crate::store::{Expect, StoreError, Writer};
 
 /// The LILITH module of `projects.list` (Appendix G).
 pub const PROJECTS_MODULE: &str = "projects";
+
+/// The module of the diagnostics tools (always available). It is defined here, and
+/// `diagnostics` re-exports it, because `diagnostics` sits above `tools` (CORE-014).
+pub const DIAGNOSTICS_MODULE: &str = "diagnostics";
 
 /// The modules whose tools `project.context` always suggests, whatever the project's `modules`
 /// say (CORE-058).

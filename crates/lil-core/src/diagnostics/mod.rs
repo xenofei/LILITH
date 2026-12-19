@@ -55,8 +55,8 @@ use crate::telemetry::{Telemetry, format_ts};
 use crate::tools::{ErrorSink, Registry, typed_tool};
 use crate::transport::ConnObserver;
 
-/// The module of the diagnostics tools (always available, P4a-R24).
-pub const DIAGNOSTICS_MODULE: &str = "diagnostics";
+/// The module of the diagnostics tools (always available, P4a-R24); `tools` defines it.
+pub use crate::tools::DIAGNOSTICS_MODULE;
 /// The topic each recorded error is published on.
 pub const DIAGNOSTICS_TOPIC: &str = "diagnostics";
 

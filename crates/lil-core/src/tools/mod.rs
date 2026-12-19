@@ -41,7 +41,7 @@ pub use doctor_tools::{DoctorArgs, DoctorCheck, register_doctor_tools};
 pub use job_tools::{JOB_RETRY, register_job_tools};
 pub use note_tools::register_note_tools;
 pub use paging::{offset_of, offset_page};
-pub use project_tools::register_project_tools;
+pub use project_tools::{DIAGNOSTICS_MODULE, register_project_tools};
 pub use record_stage::WorkspaceRecord;
 pub use ref_tools::register_ref_tools;
 pub use registry::{
