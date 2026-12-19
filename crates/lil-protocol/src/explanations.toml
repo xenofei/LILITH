@@ -1,0 +1,10 @@
+# Explanation pages (QA-111, PDF-R13; Appendix M "Explanation pages"): one table per error code
+# of `codes::ALL`, named by the code in quotes, with three strings:
+#
+#   ["store.busy"]
+#   happened = "What happened."
+#   matters = "Why it matters."
+#   todo = "What to do."
+#
+# The wording rules of Appendix M hold for every page. Plan DF Task 21 writes the pages; until
+# then the error catalogue's allow-list row for this file counts the codes without one.

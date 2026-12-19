@@ -46,3 +46,57 @@ file = "crates/lil-core/src/telemetry/sampler.rs"
 count = 1
 plan = "none"
 reason = "not an event: the kind of the alert object inside a telemetry alert event"
+
+# error-catalogue (build check 2, QA-122; crates/lil-protocol/tests/error_catalogue.rs): a code of
+# `codes::ALL` without an explanation page, or that no test makes. A site is one code, counted in
+# the file where what it lacks belongs, so one page or one test written (or removed) moves one
+# count by exactly one:
+# - `crates/lil-protocol/src/explanations.toml`: the codes it has no page for;
+# - `crates/lil-protocol/src/codes.rs`: the codes it defines whose string or constant no test
+#   names (a file under `crates/*/tests/`, a `#[cfg(test)]` module or the file of one, leaving out
+#   the catalogue's own test and `codes.rs`'s table test).
+# Every code is defined in `codes.rs`, and a file has one row per check, so the second row names
+# plan DF, whose Tasks 8 to 30 make 45 of its codes; the other 6 come with later plans. Its
+# reason names every code it lets through with its task or plan, and the test holds the reason to
+# exactly those codes: a task that adds a test making a code lowers the count and takes the code
+# out of the reason.
+
+[[allow]]
+check = "error-catalogue"
+file = "crates/lil-protocol/src/explanations.toml"
+count = 124
+plan = "plan DF Task 21"
+reason = "the explanation pages are written by plan DF Task 21"
+
+[[allow]]
+check = "error-catalogue"
+file = "crates/lil-protocol/src/codes.rs"
+count = 51
+plan = "plan DF"
+reason = '''
+codes no test makes yet, each named by the task or plan that first returns it:
+plan DF Task 8: diagnostics.store_unavailable;
+plan DF Task 9: diagnostics.finding_unknown;
+plan DF Task 10: index.unavailable, watch.lost, watch.rescan_failed, inbox.watch_failed,
+thumbs.failed, cap.alert, hardware.alert;
+plan DF Task 13: check.git.repository, check.git.core_longpaths,
+check.git.lfs_setlockablereadonly, check.git.core_autocrlf, check.gitignore.entries,
+check.gitattributes.entries, check.lfs.baseline, check.git.pre_commit, check.git.plain_binaries,
+check.sealed.readonly, check.workspace.volume, check.workspace.watcher, check.workspace.orphans,
+check.workspace.needs_repair, check.workspace.missing, check.legacy.names,
+check.legacy.unreadable, check.legacy.stray_file, check.legacy.sealed_refs, check.claude.rules,
+check.instruction.workspace_folder, check.instruction.files;
+plan DF Task 14: check.git_floor, check.torch_build;
+plan DF Task 15: telemetry.memory_only, log.capped, engine.exited, disk.filling, job.held;
+plan DF Task 16: ui.frozen;
+plan DF Task 17: ui.qt_warning;
+plan DF Task 18: diagnostics.heartbeat_missed;
+plan DF Task 23: diagnostics.fix_failed;
+plan DF Task 28: git.lock_stale;
+plan DF Task 29: store.orphan;
+plan DF Task 30: core.not_answering;
+plan 6a: model.missing;
+plan 6b: provider.spend_limit, provider.content_refused;
+the M1b series' Engine A plan (AI-074, AI-100, AI-194): engine.claude_code.untested_version,
+engine.claude_code.not_signed_in, quota.plan_limit
+'''
