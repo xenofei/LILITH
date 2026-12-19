@@ -38,7 +38,9 @@
 //! A workspace database also empties its `hold_markers` on that open (APP-104: holds live in
 //! memory, so none outlives its core).
 //! `done` rows older than 30 days are pruned by `idem_begin`, against the caller's `now`: the
-//! same clock that stamped the rows.
+//! same clock that stamped the rows. A key whose outcome was stored 7 days ago or more (by
+//! `finished_utc`, else `created_utc`) is expired there too, unless that outcome is a
+//! `pending_confirmation` (CORE-016).
 //!
 //! **Workspace databases** are opened on first use, on a blocking thread
 //! (`spawn_blocking`), each behind its own once-cell: opening one workspace's database never
@@ -81,6 +83,9 @@ pub const IN_MEMORY: &str = ":memory:";
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 /// `done` idempotency rows older than this are pruned by `idem_begin`.
 const DONE_KEPT_SECS: i64 = 30 * 24 * 60 * 60;
+/// A finished key (its outcome stored, not a `pending_confirmation`) expires this long after
+/// it finished (CORE-016).
+const FINISHED_KEY_SECS: i64 = 7 * 24 * 60 * 60;
 
 /// Which kind of database: it decides the migrations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -482,7 +487,9 @@ impl StateDb {
 
     /// Looks up `(scope_key, key)`: no row → a `running` row is inserted ([`IdemBegin::Fresh`]);
     /// the same `args_hash` and `done` → [`IdemBegin::Replay`]; the same hash and `running` →
-    /// [`IdemBegin::InProgress`]; another hash → [`IdemBegin::Conflict`].
+    /// [`IdemBegin::InProgress`]; another hash → [`IdemBegin::Conflict`]. A `done` row whose
+    /// outcome was stored 7 days or more before `now_utc_secs`, and isn't a
+    /// `pending_confirmation`, has expired (CORE-016): it is replaced as if there were none.
     ///
     /// First, in the same transaction, `done` rows created more than 30 days before
     /// `now_utc_secs` are pruned, so rows and pruning use the caller's clock, and so are the
@@ -505,23 +512,24 @@ impl StateDb {
         .await
     }
 
-    /// Ends the `running` row `(scope_key, key)`: `Some(outcome)` stores it as `done`; `None`
-    /// deletes the row, so the key can be used again. A row that is not `running` is left as
+    /// Ends the `running` row `(scope_key, key)`: `Some((outcome, now_utc_secs))` stores it as
+    /// `done`, finished at that time (the caller's clock); `None` deletes the row, so the key
+    /// can be used again. A row that is not `running` is left as
     /// it is, and the call is [`StateError::Io`] ("no idempotency row …"), logged: the claim it
     /// ends was lost (another core released it), so the outcome was not stored.
     pub async fn idem_finish(
         &self,
         scope_key: &str,
         key: &str,
-        outcome_json: Option<String>,
+        outcome: Option<(String, i64)>,
     ) -> Result<(), StateError> {
         let (scope_key, key) = (scope_key.to_string(), key.to_string());
         self.call(move |conn| {
-            let changed = match outcome_json {
-                Some(outcome) => conn.execute(
-                    "UPDATE idempotency SET state = 'done', outcome = ?3
+            let changed = match outcome {
+                Some((outcome, finished_utc)) => conn.execute(
+                    "UPDATE idempotency SET state = 'done', outcome = ?3, finished_utc = ?4
                      WHERE scope = ?1 AND key = ?2 AND state = 'running'",
-                    params![scope_key, key, outcome],
+                    params![scope_key, key, outcome, finished_utc],
                 ),
                 None => conn.execute(
                     "DELETE FROM idempotency
@@ -1017,6 +1025,26 @@ fn idem_begin(
     )?;
     if pruned > 0 {
         tracing::info!(pruned, "confirmations older than 30 days pruned");
+    }
+    // A finished key expires 7 days after it finished (CORE-016); one waiting on a
+    // confirmation doesn't.
+    let expired = tx.execute(
+        "DELETE FROM idempotency
+         WHERE scope = ?1 AND key = ?2 AND state = 'done'
+           AND COALESCE(finished_utc, created_utc) <= ?3
+           AND CASE WHEN json_valid(outcome) THEN json_extract(outcome, '$.status') END
+               IS NOT 'pending_confirmation'",
+        params![
+            scope_key,
+            key,
+            now_utc_secs.saturating_sub(FINISHED_KEY_SECS)
+        ],
+    )?;
+    if expired > 0 {
+        tracing::info!(
+            key,
+            "an idempotency key finished 7 days ago or more expired"
+        );
     }
     let row: Option<(String, String, Option<String>)> = tx
         .query_row(

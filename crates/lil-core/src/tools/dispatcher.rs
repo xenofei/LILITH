@@ -534,6 +534,14 @@ impl Inner {
         self.sink_error(&error.code, tool, &error.message);
     }
 
+    /// The clock's now in Unix seconds: the idempotency rows' times.
+    fn now_secs(&self) -> i64 {
+        self.clock
+            .utc_now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    }
+
     /// Hands `code` and `message`, of a call of `tool`, to the error sink, at the clock's now.
     fn sink_error(&self, code: &str, tool: &str, message: &str) {
         if let Some(sink) = self.errors.get() {
@@ -701,7 +709,7 @@ impl Inner {
         // tool ran stays `running`: the tool must not run again for this key.
         match claim {
             None => outcome,
-            Some(claim) => match claim.finish(keep.then_some(encoded)).await {
+            Some(claim) => match claim.finish(keep.then(|| (encoded, self.now_secs()))).await {
                 Ok(()) => outcome,
                 Err(e) if keep => ran_but_not_saved(&e, &p.name, trace_id),
                 Err(e) => state_unavailable(&e, trace_id),
@@ -748,11 +756,7 @@ impl Inner {
             Some(open) => DbHandle::Workspace(open.clone()),
             None => DbHandle::Suite(self.states.clone()),
         };
-        let now = self
-            .clock
-            .utc_now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        let now = self.now_secs();
         Ok(match db.get().idem_begin(&scope, &key, hash, now).await? {
             IdemBegin::Fresh => Begun::Fresh(Claim {
                 db,
@@ -1471,8 +1475,8 @@ struct Claim {
 }
 
 impl Claim {
-    /// Stores `outcome` (`Some`) or releases the key (`None`).
-    async fn finish(mut self, outcome: Option<String>) -> Result<(), StateError> {
+    /// Stores `outcome`, finished at the given time (`Some`), or releases the key (`None`).
+    async fn finish(mut self, outcome: Option<(String, i64)>) -> Result<(), StateError> {
         self.finished = true;
         self.db
             .get()

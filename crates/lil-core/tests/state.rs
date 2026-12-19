@@ -182,7 +182,7 @@ fn wal_left_by_a_crashed_core_is_recovered() {
                 .unwrap(),
             IdemBegin::Fresh
         );
-        db.idem_finish("cli|none", "k", Some("{}".into()))
+        db.idem_finish("cli|none", "k", Some(("{}".into(), now_secs())))
             .await
             .unwrap();
     });
@@ -225,7 +225,7 @@ fn idempotency_lifecycle() {
             db.idem_begin("cli|none", "k1", "h1", now).await.unwrap(),
             IdemBegin::Fresh
         );
-        db.idem_finish("cli|none", "k1", Some(outcome.to_string()))
+        db.idem_finish("cli|none", "k1", Some((outcome.to_string(), now)))
             .await
             .unwrap();
         match db.idem_begin("cli|none", "k1", "h1", now).await.unwrap() {
@@ -265,6 +265,69 @@ fn idempotency_lifecycle() {
     );
 }
 
+/// A finished key expires 7 days after it finished, not after it began: a retry then is a new
+/// call. A key whose call still runs, or whose stored outcome waits on a confirmation, never
+/// expires this way.
+#[test] // spec: CORE-016
+fn a_finished_key_expires_7_days_after_it_finished() {
+    const SEVEN_DAYS: i64 = 7 * 24 * 60 * 60;
+    let env = TestEnv::new();
+    let path = env.root().join("state.db");
+    let db = StateDb::open(&path, StateScope::Suite, no_fatal()).expect("open");
+    let began = now_secs();
+    // Each call finishes a day after it began.
+    let finished = began + 24 * 60 * 60;
+    let pending = r#"{"status":"pending_confirmation","confirmation_id":"c1","retry_token":"w","expires_at":"x","covers":["confirm"]}"#;
+    runtime().block_on(async {
+        for (key, outcome) in [("done", "{}"), ("waits", pending)] {
+            assert_eq!(
+                db.idem_begin("cli|none", key, "h", began).await.unwrap(),
+                IdemBegin::Fresh
+            );
+            db.idem_finish("cli|none", key, Some((outcome.into(), finished)))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            db.idem_begin("cli|none", "runs", "h", began).await.unwrap(),
+            IdemBegin::Fresh
+        );
+
+        let last = finished + SEVEN_DAYS - 1;
+        assert_eq!(
+            db.idem_begin("cli|none", "done", "h", last).await.unwrap(),
+            IdemBegin::Replay("{}".into()),
+            "7 days from its start, but not from its finish"
+        );
+        let later = finished + SEVEN_DAYS;
+        assert_eq!(
+            db.idem_begin("cli|none", "done", "h", later).await.unwrap(),
+            IdemBegin::Fresh,
+            "a retry 7 days after it finished is a new call"
+        );
+        // Even with other arguments: the old call is gone.
+        db.idem_finish("cli|none", "done", None).await.unwrap();
+        assert_eq!(
+            db.idem_begin("cli|none", "done", "h2", later)
+                .await
+                .unwrap(),
+            IdemBegin::Fresh
+        );
+        assert_eq!(
+            db.idem_begin("cli|none", "waits", "h", later)
+                .await
+                .unwrap(),
+            IdemBegin::Replay(pending.into()),
+            "a key waiting on a confirmation stays"
+        );
+        assert_eq!(
+            db.idem_begin("cli|none", "runs", "h", later).await.unwrap(),
+            IdemBegin::InProgress,
+            "a running key stays"
+        );
+    });
+}
+
 #[test] // spec: CORE-016
 fn running_rows_are_released_on_reopen() {
     let env = TestEnv::new();
@@ -284,7 +347,7 @@ fn running_rows_are_released_on_reopen() {
                     db.idem_begin("cli|none", key, "h", at).await.unwrap(),
                     IdemBegin::Fresh
                 );
-                db.idem_finish("cli|none", key, Some("{}".into()))
+                db.idem_finish("cli|none", key, Some(("{}".into(), at)))
                     .await
                     .unwrap();
             }
@@ -329,19 +392,21 @@ fn prune_uses_the_callers_clock() {
     let path = env.root().join("state.db");
     let db = StateDb::open(&path, StateScope::Suite, no_fatal()).expect("open");
     let fake_now = now_secs() + 400 * 24 * 60 * 60;
+    // A stored `pending_confirmation`, which the 7-day expiry of a finished key leaves alone.
+    let pending = r#"{"status":"pending_confirmation","confirmation_id":"c1","retry_token":"k","expires_at":"x","covers":["confirm"]}"#;
     runtime().block_on(async {
         assert_eq!(
             db.idem_begin("cli|none", "k", "h", fake_now).await.unwrap(),
             IdemBegin::Fresh
         );
-        db.idem_finish("cli|none", "k", Some("{}".into()))
+        db.idem_finish("cli|none", "k", Some((pending.into(), fake_now)))
             .await
             .unwrap();
         // 29 days later by the same clock: still replayed.
         let later = fake_now + THIRTY_DAYS - 24 * 60 * 60;
         assert_eq!(
             db.idem_begin("cli|none", "k", "h", later).await.unwrap(),
-            IdemBegin::Replay("{}".into())
+            IdemBegin::Replay(pending.into())
         );
         // 31 days later: pruned, so the key is fresh.
         let much_later = fake_now + THIRTY_DAYS + 24 * 60 * 60;
@@ -360,7 +425,7 @@ fn prune_uses_the_callers_clock() {
             db.idem_begin("cli|none", "j", "h", fake_now).await.unwrap(),
             IdemBegin::Fresh
         );
-        db.idem_finish("cli|none", "j", Some("{}".into()))
+        db.idem_finish("cli|none", "j", Some(("{}".into(), fake_now)))
             .await
             .unwrap();
     });
@@ -601,7 +666,7 @@ fn idem_finish_on_a_missing_row_is_an_error() {
     let db = StateDb::open(&path, StateScope::Suite, no_fatal()).expect("open");
     let now = now_secs();
     runtime().block_on(async {
-        for outcome in [None, Some("{}".to_string())] {
+        for outcome in [None, Some(("{}".to_string(), now))] {
             let err = db
                 .idem_finish("cli|none", "never-begun", outcome.clone())
                 .await
@@ -616,7 +681,7 @@ fn idem_finish_on_a_missing_row_is_an_error() {
             db.idem_begin("cli|none", "k", "h", now).await.unwrap(),
             IdemBegin::Fresh
         );
-        db.idem_finish("cli|none", "k", Some("{}".into()))
+        db.idem_finish("cli|none", "k", Some(("{}".into(), now)))
             .await
             .unwrap();
         assert!(matches!(
@@ -696,10 +761,10 @@ fn migration_10_adds_family_and_captures() {
     db.close().expect("close");
 
     let migrated = StateDb::open(&path, StateScope::Suite, no_fatal()).expect("migrate");
-    // Migrated through 10 to the newest (13, the caps last set).
-    assert_eq!(migrated.schema_version(), 13);
-    assert_eq!(known(), 13);
-    assert_eq!(lil_schema::SUITE_STATE_SCHEMA, 13);
+    // Migrated through 10 to the newest (14, the idempotency rows' finish time).
+    assert_eq!(migrated.schema_version(), 14);
+    assert_eq!(known(), 14);
+    assert_eq!(lil_schema::SUITE_STATE_SCHEMA, 14);
     migrated.close();
     let db = read_only(&path);
     let row: (String, Option<String>, i64) = db
@@ -799,7 +864,8 @@ async fn old_confirmation_rows_read_after_the_migration() {
     db.close().expect("close");
 
     // A workspace database at 8 with one too: it migrates to the newest (9 added the three
-    // columns, NULL here; 10 the inbox's seen files; 11 the one-time passes).
+    // columns, NULL here; 10 the inbox's seen files; 11 the one-time passes; 12 the
+    // idempotency rows' finish time).
     let ws_db = env.root().join("ws-local").join("state.db");
     env.write_state_db_version(&ws_db, 8, true);
     let db = Connection::open(&ws_db).expect("open the old workspace database");
@@ -809,8 +875,8 @@ async fn old_confirmation_rows_read_after_the_migration() {
     insert_row(&db, "cf_00000000000000b1", "cli|ws1");
     db.close().expect("close");
     let migrated = StateDb::open(&ws_db, StateScope::Workspace, no_fatal()).expect("migrate");
-    assert_eq!(migrated.schema_version(), 11);
-    assert_eq!(lil_schema::WORKSPACE_STATE_SCHEMA, 11);
+    assert_eq!(migrated.schema_version(), 12);
+    assert_eq!(lil_schema::WORKSPACE_STATE_SCHEMA, 12);
     migrated.close();
     let nulls: (Option<String>, Option<String>, Option<String>) = read_only(&ws_db)
         .query_row(
@@ -823,7 +889,7 @@ async fn old_confirmation_rows_read_after_the_migration() {
 
     // The suite one, through the core: the row reads, and the retry with its key runs.
     let states = Arc::new(StateRegistry::open(&env.env, no_fatal()).expect("migrate"));
-    assert_eq!(states.suite().schema_version(), 13);
+    assert_eq!(states.suite().schema_version(), 14);
     let dyn_clock: Arc<dyn Clock> = clock.clone();
     let ids: Arc<dyn IdSource> = Arc::new(SeqIds::new());
     let events = Arc::new(lil_core::events::EventBus::new(dyn_clock.clone()));
