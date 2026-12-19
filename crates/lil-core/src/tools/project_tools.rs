@@ -27,8 +27,8 @@
 //!   is not marked again. `stale` lists the assets this call marked.
 //! - `project.status` is [`project_status`].
 //! - `project.context` gives the call's settings with their sources, the project's `links`,
-//!   and `suggested_tools`: the tools whose module is `workspace` or one of the project's
-//!   `modules` (CORE-058).
+//!   and `suggested_tools`: the tools whose module is `workspace`, `desktop`, `diagnostics`
+//!   (never filtered, [`ALWAYS_SUGGESTED`]) or one of the project's `modules` (CORE-058).
 //! - `projects.list` (the top bar's switcher, APP-006; Appendix G "Session and listing tools")
 //!   lists each `projects/<slug>/` that holds a `project.yaml`, by slug: its `name` (else the
 //!   slug), its status as `project.status` reads it (`unknown` when the file doesn't parse) and
@@ -54,6 +54,8 @@ use serde_json::json;
 use super::registry::{CallCtx, Registry, typed_tool};
 use super::stages::Settings;
 use super::workspace_tools::WORKSPACE_MODULE;
+use crate::desktop::DESKTOP_MODULE;
+use crate::diagnostics::DIAGNOSTICS_MODULE;
 use crate::pipeline::asset_topic;
 use crate::projects::{
     PROJECT_STATUSES, ProjectFile, ProjectStatus, add_done_entry, apply_staleness, plan_staleness,
@@ -63,6 +65,10 @@ use crate::store::{Expect, StoreError, Writer};
 
 /// The LILITH module of `projects.list` (Appendix G).
 pub const PROJECTS_MODULE: &str = "projects";
+
+/// The modules whose tools `project.context` always suggests, whatever the project's `modules`
+/// say (CORE-058).
+pub const ALWAYS_SUGGESTED: &[&str] = &[WORKSPACE_MODULE, DESKTOP_MODULE, DIAGNOSTICS_MODULE];
 
 /// I4's project types. `media` is withdrawn (CORE-182): a project of that type is read as a
 /// gallery project, and no new one is made.
@@ -96,8 +102,8 @@ const STATUS_DESCRIPTION: &str = "A project's status (active, paused or archived
 
 const CONTEXT_DESCRIPTION: &str = "A project's context: the settings that apply to it (each \
     value with its source: workspace, project or request), the sources it links to, and the \
-    tools suggested for it (those of the workspace module and of the project's enabled \
-    modules). project defaults to the session's active project.";
+    tools suggested for it (those of the workspace, desktop and diagnostics modules and of the \
+    project's enabled modules). project defaults to the session's active project.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -426,7 +432,7 @@ async fn context(
         .map(Vec::as_slice)
         .unwrap_or_default()
         .iter()
-        .filter(|d| d.module == WORKSPACE_MODULE || modules.contains(&d.module))
+        .filter(|d| ALWAYS_SUGGESTED.contains(&d.module.as_str()) || modules.contains(&d.module))
         .map(|d| d.name.clone())
         .collect();
     let summary = format!("{project}: {} suggested tools", suggested_tools.len());

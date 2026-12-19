@@ -1207,6 +1207,9 @@ async fn project_context_suggests_tools_of_enabled_modules() {
         reg.register(module_tool("x.sprite_slice", "2d"));
         reg.register(module_tool("x.voice_line", "voice"));
         reg.register(module_tool("x.probe", "test"));
+        reg.register(module_tool("x.screen_capture", "desktop"));
+        reg.register(module_tool("x.bundle", "diagnostics"));
+        reg.register(module_tool("x.gpu_sample", "telemetry"));
         let tools = Arc::new(OnceLock::new());
         register_project_tools(&mut reg, tools.clone());
         tools.set(reg.descriptors()).unwrap();
@@ -1238,20 +1241,23 @@ async fn project_context_suggests_tools_of_enabled_modules() {
         "workspace.create",
         "x.concept_sketch",
         "x.sprite_slice",
+        "x.screen_capture",
+        "x.bundle",
     ] {
         assert!(
             suggested.contains(&want),
             "{want} is not suggested: {suggested:?}"
         );
     }
-    for not in ["x.voice_line", "x.probe"] {
+    for not in ["x.voice_line", "x.probe", "x.gpu_sample"] {
         assert!(
             !suggested.contains(&not),
             "{not} is suggested: {suggested:?}"
         );
     }
 
-    // Without `modules`, only the workspace module's tools are suggested.
+    // Without `modules`, only the tools of the modules never filtered are suggested:
+    // `workspace`, `desktop` and `diagnostics` (CORE-058).
     let path = file(&ws, "projects/sketchbook/project.yaml");
     let yaml = read_text(&path).replace("modules: [concept, 2d]\n", "");
     write_file(&path, yaml.as_bytes());
@@ -1262,8 +1268,15 @@ async fn project_context_suggests_tools_of_enabled_modules() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert!(
-        suggested.iter().all(|t| !t.starts_with("x.")),
+    let mut module_tools: Vec<&str> = suggested
+        .iter()
+        .copied()
+        .filter(|t| t.starts_with("x."))
+        .collect();
+    module_tools.sort_unstable();
+    assert_eq!(
+        module_tools,
+        ["x.bundle", "x.screen_capture"],
         "{suggested:?}"
     );
     assert!(suggested.contains(&"project.status"));
