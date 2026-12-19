@@ -960,18 +960,18 @@ fn now_secs() -> i64 {
 }
 
 /// Before step 4 (OPS-082, OPS-083): copies the database `conn` has open (`path`) with
-/// `VACUUM INTO` to `<root>\<utc>\<file>`, then prunes the copies older than 90 days. A copy
-/// that fails is an error, and the caller migrates nothing; a prune that fails is only logged.
+/// `VACUUM INTO` to `<root>\<utc>\<file>`, then prunes the copies older than 90 days. A second
+/// copy within the same second takes the next free `-<n>` suffix (`suite-state-1.db`), never
+/// the first one's place. A copy that fails is an error, and the caller migrates nothing; a
+/// prune that fails is only logged.
 fn copy_before_migration(
     conn: &Connection,
     path: &Path,
     copy: &PreMigration,
     now: i64,
 ) -> Result<(), StateError> {
-    let target = copy
-        .root
-        .join(lil_schema::time::compact(now))
-        .join(&copy.file);
+    let folder = copy.root.join(lil_schema::time::compact(now));
+    let target = free_copy_name(&folder, &copy.file);
     let failed = |why: String| {
         StateError::Io(format!(
             "the copy of {} before its migration to {} failed ({why}); the migration didn't \
@@ -990,6 +990,25 @@ fn copy_before_migration(
     tracing::info!(path = %path.display(), copy = %target.display(), "state.db copied before its migration");
     prune_pre_migration(&copy.root, now);
     Ok(())
+}
+
+/// `folder\file`, or, when that is taken, `folder\<stem>-<n>.<ext>` with the least free `n`.
+fn free_copy_name(folder: &Path, file: &str) -> PathBuf {
+    let first = folder.join(file);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = file.rsplit_once('.').unwrap_or((file, ""));
+    (1_u32..)
+        .map(|n| {
+            folder.join(if ext.is_empty() {
+                format!("{stem}-{n}")
+            } else {
+                format!("{stem}-{n}.{ext}")
+            })
+        })
+        .find(|p| !p.exists())
+        .expect("a free name")
 }
 
 /// Removes the `<utc>` folders of `root` older than 90 days (OPS-082). A name that isn't a
@@ -1436,6 +1455,44 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
+    }
+
+    /// Two copies within one second (one `<utc>` folder) never overwrite each other: the second
+    /// takes the next free `-<n>` suffix, and the stamp folder stays prunable.
+    #[test] // spec: OPS-082, OPS-083
+    fn copies_within_one_second_take_the_next_free_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = PreMigration {
+            root: dir.path().join("pre-migration"),
+            file: "suite-state.db".to_string(),
+        };
+        let now = 1_800_000_000;
+        let conn = Connection::open_in_memory().unwrap();
+        for n in 0..3 {
+            conn.execute_batch(&format!("CREATE TABLE t{n} (x INTEGER);"))
+                .unwrap();
+            copy_before_migration(&conn, Path::new("state.db"), &copy, now).unwrap();
+        }
+        let folder = copy.root.join(lil_schema::time::compact(now));
+        let mut names: Vec<String> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["suite-state-1.db", "suite-state-2.db", "suite-state.db"]
+        );
+        // Each is its own copy: the first holds one table, the third three.
+        let tables = |name: &str| -> i64 {
+            Connection::open(folder.join(name))
+                .unwrap()
+                .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(tables("suite-state.db"), 1);
+        assert_eq!(tables("suite-state-1.db"), 2);
+        assert_eq!(tables("suite-state-2.db"), 3);
     }
 
     #[test] // spec: QA-012
