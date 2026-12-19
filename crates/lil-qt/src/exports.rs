@@ -892,6 +892,7 @@ struct Token {
     name: String,
 }
 
+#[cfg(not(test))]
 static TOKENS: Mutex<Option<HashMap<String, Token>>> = Mutex::new(None);
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
@@ -899,7 +900,7 @@ static SERIAL: AtomicU64 = AtomicU64::new(0);
 /// ([`crate::requests::ShownWorkspace::apply`]), and a file of the workspace left is no longer
 /// exported. A forgotten token is answered as an unknown one.
 pub fn forget_tokens() {
-    *tokens() = None;
+    with_tokens(|m| *m = None);
 }
 
 /// The path of the exported copy behind `token`, made now when it wasn't made at prepare; "" on
@@ -918,7 +919,7 @@ pub fn export_file(token: &str) -> String {
 /// [`inside_workspace`]; its attributes), then [`materialize`]d. A file over the eager limit is never copied or hashed here
 /// (the asking thread): only its entry known unchanged is handed out.
 fn export(token: &str) -> Result<PathBuf, Failure> {
-    let Some(t) = tokens().as_ref().and_then(|m| m.get(token).cloned()) else {
+    let Some(t) = with_tokens(|m| m.as_ref().and_then(|m| m.get(token).cloned())) else {
         return Err(Failure::Other(io::ErrorKind::NotFound.into()));
     };
     inside_workspace(&t.src, &t.workspace).map_err(Failure::Why)?;
@@ -1032,42 +1033,57 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// A copy held in the middle (tests): the next copy whose file's name holds `name` says where it
-/// is writing on `reached`, then waits for `go`.
+/// A copy held in the middle (tests): the next copy of `src` says where it is writing on
+/// `reached`, then waits for `go`.
 #[cfg(test)]
 struct Pause {
-    name: String,
+    src: PathBuf,
     reached: std::sync::mpsc::Sender<PathBuf>,
     go: std::sync::mpsc::Receiver<()>,
 }
 
+/// The copies to hold. The copy runs on a thread of its own, so this is shared by every test
+/// running at once: each adds its own, and none replaces another's.
 #[cfg(test)]
-static PAUSE: Mutex<Option<Pause>> = Mutex::new(None);
+static PAUSES: Mutex<Vec<Pause>> = Mutex::new(Vec::new());
 
 // Seams for the tests, on the test's own thread: the eager limit lowered (no test makes a file
-// over 64 MiB), the app closing, and the log lines written.
+// over 64 MiB), the app closing, the log lines written, and the tokens handed out (so a test that
+// forgets them, as a workspace switch does, never forgets another test's).
 #[cfg(test)]
 thread_local! {
     static TEST_EAGER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static TEST_CLOSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static LOGGED: std::cell::RefCell<Vec<(String, Value)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TEST_TOKENS: std::cell::RefCell<Option<HashMap<String, Token>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 fn paused(src: &Path, tmp: &Path) {
-    let file = src.file_name().unwrap_or_default().to_string_lossy();
-    let pause = PAUSE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take_if(|p| file == p.name.as_str());
+    let pause = {
+        let mut pauses = PAUSES.lock().unwrap_or_else(PoisonError::into_inner);
+        pauses
+            .iter()
+            .position(|p| p.src == src)
+            .map(|i| pauses.swap_remove(i))
+    };
     if let Some(p) = pause {
         let _ = p.reached.send(tmp.to_path_buf());
         let _ = p.go.recv();
     }
 }
 
-fn tokens() -> MutexGuard<'static, Option<HashMap<String, Token>>> {
-    TOKENS.lock().unwrap_or_else(PoisonError::into_inner)
+/// Runs `f` on the tokens handed out: the app's one map, shared by its threads ([`prepare`] runs
+/// off the GUI thread, [`export_file`] on it).
+#[cfg(not(test))]
+fn with_tokens<R>(f: impl FnOnce(&mut Option<HashMap<String, Token>>) -> R) -> R {
+    f(&mut TOKENS.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Runs `f` on the tokens handed out on this test's thread.
+#[cfg(test)]
+fn with_tokens<R>(f: impl FnOnce(&mut Option<HashMap<String, Token>>) -> R) -> R {
+    TEST_TOKENS.with_borrow_mut(f)
 }
 
 /// A new token for `t`: random, and never a path.
@@ -1076,9 +1092,7 @@ fn remember(t: Token) -> String {
     let mut h = std::hash::RandomState::new().build_hasher();
     h.write_u64(n);
     let token = format!("x{:016x}{n:x}", h.finish());
-    tokens()
-        .get_or_insert_with(HashMap::new)
-        .insert(token.clone(), t);
+    with_tokens(|m| m.get_or_insert_with(HashMap::new).insert(token.clone(), t));
     token
 }
 
@@ -1611,8 +1625,8 @@ mod tests {
         let exports = tempfile::tempdir().unwrap();
         let (reached_tx, reached) = std::sync::mpsc::channel();
         let (go, go_rx) = std::sync::mpsc::channel();
-        *PAUSE.lock().unwrap() = Some(Pause {
-            name: "held.png".into(),
+        PAUSES.lock().unwrap().push(Pause {
+            src: src.clone(),
             reached: reached_tx,
             go: go_rx,
         });
@@ -1752,8 +1766,8 @@ mod tests {
         let exports = tempfile::tempdir().unwrap();
         let (reached_tx, reached) = std::sync::mpsc::channel();
         let (go, go_rx) = std::sync::mpsc::channel();
-        *PAUSE.lock().unwrap() = Some(Pause {
-            name: "race.png".into(),
+        PAUSES.lock().unwrap().push(Pause {
+            src: src.clone(),
             reached: reached_tx,
             go: go_rx,
         });
@@ -2053,8 +2067,8 @@ mod tests {
         let exports = tempfile::tempdir().unwrap();
         let (reached_tx, reached) = std::sync::mpsc::channel();
         let (go, go_rx) = std::sync::mpsc::channel();
-        *PAUSE.lock().unwrap() = Some(Pause {
-            name: "slow.png".into(),
+        PAUSES.lock().unwrap().push(Pause {
+            src: slow.clone(),
             reached: reached_tx,
             go: go_rx,
         });
