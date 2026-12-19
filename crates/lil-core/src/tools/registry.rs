@@ -134,6 +134,46 @@ pub trait Tool: Send + Sync + 'static {
     fn estimate_key(&self, _args: &serde_json::Value) -> Option<EstimateKey> {
         None
     }
+    /// Whether a call waits by design (`job.wait`, the test channel's gates): its span has no
+    /// slow-operation budget (QA-107; Appendix M "Spans"). `false` (the default): it has its
+    /// kind's.
+    fn waits_by_design(&self) -> bool {
+        false
+    }
+}
+
+/// `tool` marked as waiting by design ([`Tool::waits_by_design`]).
+pub fn waiting(tool: Arc<dyn Tool>) -> Arc<dyn Tool> {
+    Arc::new(Waiting(tool))
+}
+
+/// A tool that waits by design ([`waiting`]).
+struct Waiting(Arc<dyn Tool>);
+
+impl Tool for Waiting {
+    fn descriptor(&self) -> &ToolDescriptor {
+        self.0.descriptor()
+    }
+
+    fn visible_to(&self, caller: &CallerKind) -> bool {
+        self.0.visible_to(caller)
+    }
+
+    fn validate(&self, args: &serde_json::Value) -> Result<(), String> {
+        self.0.validate(args)
+    }
+
+    fn run<'a>(&'a self, ctx: &'a CallCtx, args: serde_json::Value) -> ToolFuture<'a> {
+        self.0.run(ctx, args)
+    }
+
+    fn estimate_key(&self, args: &serde_json::Value) -> Option<EstimateKey> {
+        self.0.estimate_key(args)
+    }
+
+    fn waits_by_design(&self) -> bool {
+        true
+    }
 }
 
 /// `tool` with an estimate key: `key` gives it from a call's arguments
@@ -170,6 +210,10 @@ impl Tool for Keyed {
 
     fn estimate_key(&self, args: &serde_json::Value) -> Option<EstimateKey> {
         (self.key)(args)
+    }
+
+    fn waits_by_design(&self) -> bool {
+        self.tool.waits_by_design()
     }
 }
 

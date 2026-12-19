@@ -227,6 +227,8 @@ mod tests {
             seq,
             kind: EventKind::Event,
             data,
+            v: None,
+            span: None,
         }
     }
 
@@ -399,6 +401,8 @@ mod tests {
             seq: 10,
             kind: EventKind::ResyncRequired,
             data: Value::Null,
+            v: None,
+            span: None,
         };
         let out = c.push(resync, t0 + ms(170));
         assert_eq!(out.len(), 1);

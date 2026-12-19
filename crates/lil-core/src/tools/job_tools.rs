@@ -42,7 +42,7 @@ use lil_protocol::{EffectClass, ErrorBody, Listed, codes, listed_row};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::registry::{Registry, typed_tool};
+use super::registry::{Registry, typed_tool, waiting};
 use crate::jobs::{
     CancelSelector, JOB_LISTED_IDS, JOBS_MODULE, JobFilter, JobId, JobSummary, Lane, MAX_WAIT,
     MoveTo, NOTHING_CHANGED, RetryBatch,
@@ -227,7 +227,8 @@ pub fn register_job_tools(reg: &mut Registry) {
         },
     ));
 
-    reg.register(typed_tool(
+    // It waits by design, up to 90 s: its span has no slow-operation budget.
+    reg.register(waiting(typed_tool(
         "job.wait",
         "Waits until a job is succeeded, failed or cancelled (or interrupted_unknown, which only the person can resolve), or for `timeout_s` seconds (1–90, default 90), and returns it with `done`. Call it again while `done` is false.",
         EffectClass::Read,
@@ -245,7 +246,7 @@ pub fn register_job_tools(reg: &mut Registry) {
                 Ok((WaitResult { job, done }, summary))
             })
         },
-    ));
+    )));
 
     reg.register(typed_tool(
         "job.cancel",

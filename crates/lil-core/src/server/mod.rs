@@ -1036,6 +1036,8 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     let mut helpers = vec![
         tokio::spawn(tick_idle(lifecycle.clone(), cfg.idle_after)),
         tokio::spawn(sweep_confirmations(confirm.clone())),
+        // Slow operations: one watchdog over the open spans with a budget (QA-107, PDF-R5).
+        tokio::spawn(crate::events::span::watch_span_budgets(events.clone())),
     ];
     if let Some(pid) = cfg.test_parent_pid.filter(|_| cfg.test_tools) {
         helpers.push(tokio::spawn(watch_test_parent(

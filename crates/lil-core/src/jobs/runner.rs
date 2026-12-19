@@ -28,7 +28,9 @@ use lil_platform::{Clock, IdSource};
 use lil_protocol::app::{QueueLane, QueueState};
 use lil_protocol::codes::{self, CodeSpec};
 use lil_protocol::estimate::{Estimate, UnknownReason, WallPart};
-use lil_protocol::{ErrorBody, ErrorCategory, Outcome, RetryPolicy, ToolOutput, args_hash};
+use lil_protocol::{
+    ErrorBody, ErrorCategory, Outcome, RetryPolicy, SpanKind, SpanStatus, ToolOutput, args_hash,
+};
 use serde_json::{Value, json};
 use tokio::sync::{OnceCell, watch};
 use tokio_util::sync::CancellationToken;
@@ -49,7 +51,7 @@ use super::{
     STATUS_NAMES, StartedBy, StatusSel, Substatus, Subtask, Surface, Withdraw, WithdrawOutcome,
     backoff,
 };
-use crate::events::{EventBus, SnapshotProvider};
+use crate::events::{EventBus, SnapshotProvider, span as event_span};
 use crate::lifecycle::{IdleBlocker, ShutdownPhase, ShutdownStep};
 use crate::pipeline::apply_record;
 use crate::state::{StateDb, StateError, StateRegistry};
@@ -172,6 +174,9 @@ struct Info {
     /// The `wall_s` part of the estimate it took at submission: the watchdog's bound
     /// (ARCH-072).
     wall: Option<WallPart>,
+    /// The span it was submitted in, the tool call that queued it: each run's span links to
+    /// it (QA-107, PDF-R5). `None` for a job this run of the core didn't queue.
+    queued_by: Option<String>,
 }
 
 /// Where a withdrawal of a job's pending prompt stands (CORE-160).
@@ -225,6 +230,8 @@ struct Active {
     exec_start: Option<Duration>,
     /// The watchdog flagged it.
     slow: bool,
+    /// Its run's event span, once it runs: what the periodic checks publish its events in.
+    span: Option<Arc<event_span::Span>>,
 }
 
 #[derive(Default)]
@@ -1017,6 +1024,7 @@ impl Shared {
             batch: (row.batch_id.clone(), row.batch_index),
             windows: Arc::default(),
             wall: row.estimate.as_ref().and_then(|e| e.wall_s.clone()),
+            queued_by: None,
         };
         if !self.enqueue_held(info, row) {
             return Ok(false);
@@ -1077,6 +1085,7 @@ impl Shared {
             batch: (row.batch_id.clone(), row.batch_index),
             windows: Arc::default(),
             wall: row.estimate.as_ref().and_then(|e| e.wall_s.clone()),
+            queued_by: None,
         };
         self.enqueue(info, false, row.order_key)
     }
@@ -1237,6 +1246,7 @@ impl Shared {
                 batch: (batch_id, batch_index),
                 windows: Arc::default(),
                 wall: estimate.and_then(|e| e.wall_s),
+                queued_by: event_span::current().map(|s| s.id().to_string()),
             });
         }
         // Each job's lock is held from its insert to its first announcement.
@@ -1409,6 +1419,7 @@ impl Shared {
             waiting_for_vram: false,
             exec_start: None,
             slow: false,
+            span: None,
         }
     }
 
@@ -1611,7 +1622,7 @@ impl Shared {
         self.publish_queues();
         for (id, scope) in held {
             let shared = self.clone();
-            tokio::spawn(async move {
+            tokio::spawn(event_span::in_current(async move {
                 // Only while it is still held and not shown so already.
                 let still_held: Guard = |a| {
                     a.held_shown
@@ -1627,11 +1638,11 @@ impl Shared {
                         Some(still_held),
                     )
                     .await;
-            });
+            }));
         }
         for (id, scope) in released {
             let shared = self.clone();
-            tokio::spawn(async move {
+            tokio::spawn(event_span::in_current(async move {
                 // Only while it is still released, not picked since, and shown held.
                 let still_released: Guard = |a| {
                     !a.held_shown
@@ -1648,15 +1659,17 @@ impl Shared {
                         Some(still_released),
                     )
                     .await;
-            });
+            }));
         }
         for (id, scope) in reasons_changed {
             let shared = self.clone();
-            tokio::spawn(async move { shared.announce_live(&id, &scope).await });
+            tokio::spawn(event_span::in_current(async move {
+                shared.announce_live(&id, &scope).await;
+            }));
         }
         for (id, scope) in wait {
             let shared = self.clone();
-            tokio::spawn(async move {
+            tokio::spawn(event_span::in_current(async move {
                 // Only while it still waits: a job admitted meanwhile is `submitting` already.
                 let still_waiting: Guard = |a| a.waiting_for_vram && !a.running && !a.completing;
                 shared
@@ -1667,11 +1680,11 @@ impl Shared {
                         Some(still_waiting),
                     )
                     .await;
-            });
+            }));
         }
         for (id, scope) in rewait {
             let shared = self.clone();
-            tokio::spawn(async move {
+            tokio::spawn(event_span::in_current(async move {
                 // Only while it still waits for its turn: not picked and waiting again since,
                 // and not held meanwhile.
                 let overtaken: Guard =
@@ -1679,7 +1692,7 @@ impl Shared {
                 shared
                     .apply(&id, &scope, Change::to(Substatus::Waiting), Some(overtaken))
                     .await;
-            });
+            }));
         }
         for (id, unchecked) in start {
             let shared = self.clone();
@@ -1769,7 +1782,15 @@ impl Shared {
             return;
         };
         let span = tracing::info_span!("job", job_id = %id, trace_id = %info.trace_id);
-        async move {
+        // Its event span (QA-107, PDF-R5): a `consumer` linked to the call that queued it.
+        let job = self
+            .events
+            .open_span(SpanKind::Consumer, info.queued_by.iter().cloned().collect());
+        if let Some(a) = self.queue().jobs.get_mut(&id) {
+            a.span = Some(job.clone());
+        }
+        let events = self.events.clone();
+        let body = async move {
             let Some(handler) = self.handler(info.spec.kind) else {
                 let error = ErrorBody::new(&codes::CORE_BUG, "The job's handler is gone.", &info.trace_id);
                 return self.complete(&info, 1, End::Failed(error)).await;
@@ -1837,7 +1858,9 @@ impl Shared {
                 };
                 let result = if proceed {
                     let (h, c) = (handler.clone(), ctx.clone());
-                    let run = tokio::spawn(async move { h.run(&c).await }.in_current_span());
+                    let run = tokio::spawn(event_span::in_current(
+                        async move { h.run(&c).await }.in_current_span(),
+                    ));
                     match run.await {
                         Ok(result) => result,
                         Err(e) => {
@@ -1914,8 +1937,9 @@ impl Shared {
                 return self.complete(&info, attempt, end).await;
             }
         }
-        .instrument(span)
-        .await;
+        .instrument(span);
+        job.clone().scope(body).await;
+        events.end_span(&job);
     }
 
     /// A job whose attempt couldn't be persisted (I8, CORE-120): its handler never ran. It is
@@ -2037,6 +2061,15 @@ impl Shared {
             }
         }
         let id = info.id.as_str();
+        // The run's span, when it ends in its own run (a `consumer` span, run_job's), takes
+        // the end's status; a queued job cancelled by a call leaves the call's span alone.
+        if let Some(run) = event_span::current().filter(|s| s.kind() == SpanKind::Consumer) {
+            run.set_status(match end {
+                End::Succeeded(_) => SpanStatus::Ok,
+                End::Cancelled => SpanStatus::Unset,
+                End::Failed(_) | End::Interrupted { .. } | End::Unknown(_) => SpanStatus::Error,
+            });
+        }
         self.tell_end(&info.id);
         // CORE-128, ARCH-022: only local work is re-run automatically, and never while the
         // core drains. The re-run takes the reservation over.
@@ -2607,7 +2640,9 @@ impl Shared {
             a.info.scope.clone()
         };
         let (shared, id) = (self.clone(), id.to_string());
-        tokio::spawn(async move { shared.announce_live(&id, &scope).await });
+        tokio::spawn(event_span::in_current(async move {
+            shared.announce_live(&id, &scope).await;
+        }));
     }
 
     /// Changes what a running job's run reported (`JobCtx::mark_cached` and the like).
@@ -2678,12 +2713,16 @@ impl Shared {
                     });
                 if stalled != a.unresponsive {
                     a.unresponsive = stalled;
-                    flips.push((id.clone(), stalled));
+                    flips.push((id.clone(), stalled, a.span.clone()));
                 }
             }
         }
-        for (id, on) in flips {
-            self.publish_unresponsive(&id, on);
+        // In the job's span: this runs from the periodic check, outside it.
+        for (id, on, span) in flips {
+            match span {
+                Some(span) => span.enter(|| self.publish_unresponsive(&id, on)),
+                None => self.publish_unresponsive(&id, on),
+            }
         }
     }
 
@@ -2692,7 +2731,7 @@ impl Shared {
     /// on `job:<id>`. It never cancels.
     fn watchdog(self: &Arc<Self>) {
         let now = self.clock.monotonic();
-        let slow: Vec<(String, Scope)> = {
+        let slow: Vec<(String, Scope, Option<Arc<event_span::Span>>)> = {
             let mut q = self.queue();
             q.jobs
                 .iter_mut()
@@ -2705,13 +2744,14 @@ impl Shared {
                 })
                 .map(|(id, a)| {
                     a.slow = true;
-                    (id.clone(), a.info.scope.clone())
+                    (id.clone(), a.info.scope.clone(), a.span.clone())
                 })
                 .collect()
         };
-        for (id, scope) in slow {
+        for (id, scope, span) in slow {
             let shared = self.clone();
-            tokio::spawn(async move {
+            // In the job's span: this runs from the periodic check, outside it.
+            tokio::spawn(event_span::in_span(span, async move {
                 tracing::info!(job_id = %id, "a job runs past its watchdog bound (3 times its expected time, or its history's); it keeps running");
                 let c = Change {
                     watchdog: Some("slow".to_string()),
@@ -2725,7 +2765,7 @@ impl Shared {
                         json!({"kind": "watchdog", "watchdog": "slow"}),
                     );
                 }
-            });
+            }));
         }
     }
 

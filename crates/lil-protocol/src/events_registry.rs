@@ -13,10 +13,16 @@
 //! - **Fields.** The data's keys besides `kind`; a name ending in `?` is sometimes left out.
 //! - **Versions.** A kind keeps its entry for good: a retired one is marked with the
 //!   [`REGISTRY_VERSION`] that retired it, and no kind's name is ever declared again on its
-//!   topic. Adding or retiring a kind raises [`REGISTRY_VERSION`].
+//!   topic. Adding or retiring a kind raises [`REGISTRY_VERSION`]. Every event carries the
+//!   version it was written under (`v`, QA-107).
+//! - **Span budgets** ([`SPAN_BUDGETS`], QA-107, PDF-R5). A span kind may declare a
+//!   slow-operation budget in milliseconds; the first time a span of that kind runs past it,
+//!   the core publishes one `diagnostics` `slow_operation`.
 
-/// The registry's version: raised by each change to [`EVENTS`].
-pub const REGISTRY_VERSION: u32 = 1;
+use crate::events::SpanKind;
+
+/// The registry's version: raised by each change to [`EVENTS`]. 2 added `slow_operation`.
+pub const REGISTRY_VERSION: u32 = 2;
 
 /// The kind of a topic whose events carry no `kind` (module docs).
 pub const NO_KIND: &str = "";
@@ -54,6 +60,14 @@ const fn kind(
         rule,
         added: 1,
         retired: None,
+    }
+}
+
+/// `k`, added in registry version `version` rather than 1.
+const fn since(version: u32, k: EventKind) -> EventKind {
+    EventKind {
+        added: version,
+        ..k
     }
 }
 
@@ -267,9 +281,54 @@ pub const EVENTS: &[EventKind] = &[
         &["code", "tool?", "job_id?", "at"],
         "ARCH-121",
     ),
+    since(
+        2,
+        kind(
+            "diagnostics",
+            "slow_operation",
+            &["span", "span_kind", "budget_ms", "took_ms"],
+            "QA-107",
+        ),
+    ),
     // `test.emit`'s topics, on test channels only (QA-066).
     kind("test:*", ANY_KIND, &[], "QA-066"),
 ];
+
+/// A span kind's slow-operation budget (module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpanBudget {
+    /// The span kind it applies to.
+    pub kind: SpanKind,
+    /// How long a span of the kind may run, in milliseconds, before it is slow.
+    pub budget_ms: u64,
+    /// The spec rule that owns it.
+    pub rule: &'static str,
+}
+
+/// The span kinds that declare a slow-operation budget (module docs). A tool call is a
+/// `server` span; a detector run, a check run and a core start are `internal` ones. A job
+/// (`consumer`) declares none: an engine job's length is its work's.
+pub const SPAN_BUDGETS: &[SpanBudget] = &[
+    SpanBudget {
+        kind: SpanKind::Server,
+        budget_ms: 5_000,
+        rule: "QA-107",
+    },
+    SpanBudget {
+        kind: SpanKind::Internal,
+        budget_ms: 10_000,
+        rule: "QA-107",
+    },
+];
+
+/// The slow-operation budget of a span of `kind`, in milliseconds; `None` when its kind
+/// declares none.
+pub fn span_budget(kind: SpanKind) -> Option<u64> {
+    SPAN_BUDGETS
+        .iter()
+        .find(|b| b.kind == kind)
+        .map(|b| b.budget_ms)
+}
 
 /// Whether `topic` is `pattern`'s topic: the same name, or for a pattern `<name>:*`,
 /// `<name>:` and a non-empty id.

@@ -74,6 +74,10 @@
 //!   `NO_KIND`) before it is recorded. One the registry doesn't declare (or has retired) is
 //!   counted ([`EventBus::unknown_count`], QA-117); then a test or dev build panics
 //!   (`debug_assert!`), while a stable build (`LIL_BUILD_CHANNEL=stable`) delivers it.
+//! - **Version and span** (QA-107, PDF-R5). Each event a publish records carries `v`, the
+//!   registry's version ([`events_registry::REGISTRY_VERSION`]), and, when it is published in a
+//!   span ([`span`]), that span's fields as they are at the publish; an `asset_changed`
+//!   announcement carries its event's. A snapshot and a `resync_required` carry neither.
 //! - **Dropped events** (QA-117). The bus counts the events it drops, by reason
 //!   ([`EventBus::dropped`]): [`DROP_CLIENT_QUEUE_FULL`], the events a full client queue lost
 //!   when it overflowed (the events it held and the one that didn't fit; the snapshots and
@@ -108,12 +112,14 @@ use lil_platform::{BUILD_CHANNEL, Clock};
 use lil_protocol::events_registry;
 use lil_protocol::{
     CLIENT_QUEUE, CLIENT_QUEUE_BYTES, EventKind, EventParams, HISTORY_MAX_EVENTS, HISTORY_SECS,
-    TopicState, encode_notification, fits_line, method,
+    SpanFields, TopicState, encode_notification, fits_line, method,
 };
 use lil_schema::SCHEME;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
+
+pub mod span;
 
 /// The history a `preview:` topic keeps (Appendix G "Events").
 pub const PREVIEW_HISTORY: usize = 1;
@@ -172,6 +178,8 @@ pub trait EventSink: Send + Sync {
 pub struct EventBus {
     clock: Arc<dyn Clock>,
     inner: Mutex<Inner>,
+    /// The open spans whose kind has a slow-operation budget ([`span`]).
+    budgeted: span::Budgeted,
 }
 
 #[derive(Default)]
@@ -422,6 +430,7 @@ impl EventBus {
                 stable: BUILD_CHANNEL == "stable",
                 ..Inner::default()
             }),
+            budgeted: span::Budgeted::default(),
         }
     }
 
@@ -451,9 +460,10 @@ impl EventBus {
     fn publish_announced(&self, topic: &str, data: Value, check: Check) -> u64 {
         debug_assert!(lil_protocol::is_valid_topic(topic), "{topic:?}");
         let announcement = asset_changed(topic, &data);
+        let span = span::current().map(|s| s.fields());
         let now = self.clock.monotonic();
         let mut guard = self.lock();
-        let seq = publish_locked(&mut guard, now, topic, data, check);
+        let seq = publish_locked(&mut guard, now, topic, data, check, span.as_ref());
         if let Some(announcement) = announcement {
             publish_locked(
                 &mut guard,
@@ -461,6 +471,7 @@ impl EventBus {
                 WORKSPACE_TOPIC,
                 announcement,
                 Check::Registry,
+                span.as_ref(),
             );
         }
         seq
@@ -471,9 +482,10 @@ impl EventBus {
     /// `workspace` hears of the move once, for the new name.
     pub fn publish_unannounced(&self, topic: &str, data: Value) -> u64 {
         debug_assert!(lil_protocol::is_valid_topic(topic), "{topic:?}");
+        let span = span::current().map(|s| s.fields());
         let now = self.clock.monotonic();
         let mut guard = self.lock();
-        publish_locked(&mut guard, now, topic, data, Check::Registry)
+        publish_locked(&mut guard, now, topic, data, Check::Registry, span.as_ref())
     }
 
     /// How many events published so far the registry doesn't declare (QA-117; module docs).
@@ -560,6 +572,7 @@ impl EventBus {
                     want.s0,
                     EventKind::Snapshot,
                     data,
+                    None,
                     &mut inner.dropped,
                 ),
                 event: false,
@@ -858,17 +871,25 @@ enum Check {
 }
 
 /// [`EventBus::publish`]'s body, with the bus lock held by the caller (`inner` is its state):
-/// checks `data` against the registry (`check`), records it as `topic`'s next event, prunes,
-/// and queues it for each subscriber. Returns the new seq. It takes each client's queue lock
-/// after the bus lock, never the bus lock.
-fn publish_locked(inner: &mut Inner, now: Duration, topic: &str, data: Value, check: Check) -> u64 {
+/// checks `data` against the registry (`check`), records it as `topic`'s next event (with the
+/// registry version and `span`, module docs), prunes, and queues it for each subscriber.
+/// Returns the new seq. It takes each client's queue lock after the bus lock, never the bus
+/// lock.
+fn publish_locked(
+    inner: &mut Inner,
+    now: Duration,
+    topic: &str,
+    data: Value,
+    check: Check,
+    span: Option<&SpanFields>,
+) -> u64 {
     if check == Check::Registry {
         check_declared(inner, topic, &data);
     }
     let log = live(&mut inner.topics, &mut inner.forgotten, topic);
     log.seq += 1;
     let seq = log.seq;
-    let line = event_line(topic, seq, EventKind::Event, data, &mut inner.dropped);
+    let line = event_line(topic, seq, EventKind::Event, data, span, &mut inner.dropped);
     let topic_name: Arc<str> = Arc::from(topic);
     if let Some(sink) = &inner.sink
         && !sink.published(&topic_name, seq, &line)
@@ -1016,14 +1037,16 @@ fn prune(history: &mut VecDeque<Retained>, now: Duration, max: usize) {
 /// The `lil/event` notification line of one event. A line that would pass the 4 MiB cap
 /// (ARCH-025) is never sent: it is logged, counted in `dropped` and replaced by
 /// `resync_required` for the same topic and seq, so the subscriber knows it missed something.
+/// An event (`kind` [`EventKind::Event`]) carries the registry version and `span`.
 fn event_line(
     topic: &str,
     seq: u64,
     kind: EventKind,
     data: Value,
+    span: Option<&SpanFields>,
     dropped: &mut Dropped,
 ) -> Arc<str> {
-    let line = encode_event(topic, seq, kind, data);
+    let line = encode_event(topic, seq, kind, data, span);
     if fits_line(&line) {
         return Arc::from(line);
     }
@@ -1044,15 +1067,27 @@ fn resync_line(topic: &str, seq: u64) -> Arc<str> {
         seq,
         EventKind::ResyncRequired,
         Value::Null,
+        None,
     ))
 }
 
-fn encode_event(topic: &str, seq: u64, kind: EventKind, data: Value) -> String {
+/// The `lil/event` line of `data`; an event (`kind` [`EventKind::Event`]) carries `v` and
+/// `span` (module docs), a snapshot and a `resync_required` neither.
+fn encode_event(
+    topic: &str,
+    seq: u64,
+    kind: EventKind,
+    data: Value,
+    span: Option<&SpanFields>,
+) -> String {
+    let is_event = kind == EventKind::Event;
     let params = EventParams {
         topic: topic.to_string(),
         seq,
         kind,
         data,
+        v: is_event.then_some(events_registry::REGISTRY_VERSION),
+        span: span.filter(|_| is_event).cloned(),
     };
     let params = serde_json::to_value(&params).expect("EventParams serialise");
     encode_notification(method::EVENT, &params)
@@ -1125,12 +1160,16 @@ mod tests {
         }
     }
 
+    /// An event as the bus sends it outside any span: an event (not a snapshot or a
+    /// `resync_required`) carries the registry version.
     fn event(topic: &str, seq: u64, kind: EventKind, data: Value) -> EventParams {
         EventParams {
             topic: topic.into(),
             seq,
             kind,
             data,
+            v: (kind == EventKind::Event).then_some(events_registry::REGISTRY_VERSION),
+            span: None,
         }
     }
 

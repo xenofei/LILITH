@@ -86,7 +86,9 @@
 //!
 //! **Tracing.** The pipeline and the tool's own task run in a `tool_call` span with `tool` and
 //! `trace_id`, so every line they log, the panic hook's among them (ARCH-119), carries the
-//! call's trace id.
+//! call's trace id. They also run in the call's event span (`server`, QA-107, PDF-R5;
+//! [`crate::events::span`]), so every event they publish carries it; it ends with the call,
+//! `error` for an error outcome and `ok` for any other.
 //!
 //! **Cancellation.** [`Dispatcher::call`] runs the pipeline in a task of its own, so a caller
 //! that goes away (a client killed mid-call) cannot stop it between `idem_begin` and
@@ -100,8 +102,8 @@ use std::time::UNIX_EPOCH;
 use lil_platform::{Clock, IdSource};
 use lil_protocol::app::SetContextResult;
 use lil_protocol::{
-    CallerKind, CodeSpec, Detail, EffectClass, ErrorBody, Outcome, PendingConfirmation,
-    ToolCallParams, ToolDescriptor, ToolOutput, WorkspaceInfo, args_hash, codes,
+    CallerKind, CodeSpec, Detail, EffectClass, ErrorBody, Outcome, PendingConfirmation, SpanKind,
+    SpanStatus, ToolCallParams, ToolDescriptor, ToolOutput, WorkspaceInfo, args_hash, codes,
     fits_response_result,
 };
 use serde_json::{Value, json};
@@ -113,7 +115,7 @@ use super::stages::{
     Approval, ConfirmDecision, ConfirmInput, IdemRef, PipelineHooks, ReplayDecision, ReserveInput,
     ReserveOutcome, SettingsInput, SettleInput,
 };
-use crate::events::EventBus;
+use crate::events::{EventBus, span as event_span};
 use crate::jobs::{JobId, JobSummary, Jobs, RetryPlan, SubmittedSlot};
 use crate::lifecycle::{CallGuard, FollowUp, Lifecycle};
 use crate::pipeline::RecordSlot;
@@ -487,10 +489,30 @@ impl Dispatcher {
         // ERROR level, so the span and its `trace_id` stay on every line even under a raised
         // level filter.
         let span = tracing::error_span!("tool_call", tool = %name, trace_id = %trace_id);
+        // A tool that waits by design gets a span with no slow-operation budget.
+        let call = if self
+            .inner
+            .reg
+            .get(&name)
+            .is_some_and(|t| t.waits_by_design())
+        {
+            self.inner
+                .events
+                .open_unbudgeted_span(SpanKind::Server, Vec::new())
+        } else {
+            self.inner.events.open_span(SpanKind::Server, Vec::new())
+        };
+        let ended = call.clone();
         // Its own task: a caller that goes away cannot cut the pipeline short. The call stays
         // in flight until the pipeline ends.
         let pipeline = tokio::spawn(
-            async move { inner.pipeline(&in_flight, session, p, trace).await }.instrument(span),
+            call.clone()
+                .scope(async move {
+                    let outcome = inner.pipeline(&in_flight, &call, session, p, trace).await;
+                    inner.events.end_span(&call);
+                    outcome
+                })
+                .instrument(span),
         );
         match pipeline.await {
             Ok(outcome) => outcome,
@@ -500,7 +522,10 @@ impl Dispatcher {
                 let panicked = Outcome::Error {
                     error: core_bug(&name, text, &trace_id),
                 };
-                self.inner.record_error(&name, &panicked);
+                // In the call's span, ended with `error`, so the `core.bug` event carries it.
+                ended.set_status(SpanStatus::Error);
+                ended.enter(|| self.inner.record_error(&name, &panicked));
+                self.inner.events.end_span(&ended);
                 panicked
             }
         }
@@ -558,6 +583,7 @@ impl Inner {
     async fn pipeline(
         &self,
         in_flight: &CallGuard,
+        call: &event_span::Span,
         session: Arc<Session>,
         p: ToolCallParams,
         trace_id: String,
@@ -575,6 +601,8 @@ impl Inner {
                 tool = %name, caller = %session.caller, trace_id, code = %error.code, "tool call failed"
             ),
         }
+        // The status first, so the error event carries the call's final one.
+        call.set_status(status_of(&outcome));
         self.record_error(&name, &outcome);
         outcome
     }
@@ -1098,9 +1126,12 @@ impl Inner {
         };
         let running = tool.clone();
         let run_ctx = ctx.clone();
-        // In the pipeline's span: a panic in the tool is logged with the call's trace id.
-        let joined =
-            tokio::spawn(async move { running.run(&run_ctx, args).await }.in_current_span()).await;
+        // In the pipeline's spans: a panic in the tool is logged with the call's trace id, and
+        // its events carry the call's span.
+        let joined = tokio::spawn(event_span::in_current(
+            async move { running.run(&run_ctx, args).await }.in_current_span(),
+        ))
+        .await;
         let mut outcome = match joined {
             Ok(Ok(output)) => Outcome::Ok(output),
             Ok(Err(mut error)) => {
@@ -1607,6 +1638,14 @@ fn state_unavailable(e: &StateError, trace_id: &str) -> Outcome<ToolOutput> {
             "The core's state database is not available; retry with the same idempotency key.",
             trace_id,
         ),
+    }
+}
+
+/// The status a call's span ends with: `error` for an error outcome, `ok` for any other.
+fn status_of(outcome: &Outcome<ToolOutput>) -> SpanStatus {
+    match outcome {
+        Outcome::Error { .. } => SpanStatus::Error,
+        _ => SpanStatus::Ok,
     }
 }
 

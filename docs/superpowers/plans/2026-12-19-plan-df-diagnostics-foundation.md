@@ -257,7 +257,7 @@ The events, codes, detectors and checks of the Number registry; the six detector
 
 ### Task 12: Registry version, spans and slow-operation budgets
 
-**Files:** Create: `crates/lil-core/src/diagnostics/span.rs`. Modify: `crates/lil-protocol/src/events.rs` (`EventParams` gains optional `v` and `span`), `crates/lil-protocol/src/session.rs` (`PROTOCOL` 1.5), `events_registry.rs` (span kinds and budgets), `events.rs` (stamps each event), `tools/dispatcher.rs` and `jobs/runner.rs` (open spans; a job links to its call's span).
+**Files:** Create: `crates/lil-core/src/events/span.rs` (part of `events`, not `diagnostics`: `tools` and `jobs` open spans and may not name `diagnostics`, CORE-014). Modify: `crates/lil-protocol/src/events.rs` (`EventParams` gains optional `v` and `span`), `crates/lil-protocol/src/session.rs` (`PROTOCOL` 1.5), `events_registry.rs` (span kinds and budgets), `events.rs` (stamps each event), `tools/dispatcher.rs` and `jobs/runner.rs` (open spans; a job links to its call's span), `server/mod.rs` (starts the slow-operation watchdog).
 
 - [ ] Tests: `every_event_carries_registry_version_and_span`; `job_span_links_to_the_call_that_queued_it`; `span_past_its_budget_publishes_one_slow_operation`; `a_1_4_client_ignores_the_new_fields` (an old-shape parse of a new event).
 - [ ] Commit.

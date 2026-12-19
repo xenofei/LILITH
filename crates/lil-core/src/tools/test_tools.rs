@@ -80,7 +80,8 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::registry::{
-    CallCtx, ConfirmPolicy, Registry, ToolMeta, TouchDecl, facts_fn, typed_tool, with_estimate_key,
+    CallCtx, ConfirmPolicy, Registry, ToolMeta, TouchDecl, facts_fn, typed_tool, waiting,
+    with_estimate_key,
 };
 use crate::jobs::{
     EngineKind, EstimateKey, JobCtx, JobDone, JobFailure, JobFuture, JobHandler, JobSpec,
@@ -1107,7 +1108,8 @@ pub fn register_test_tools(reg: &mut Registry, gates: Arc<TestGates>, states: Ar
     ));
 
     let block_counters = counters.clone();
-    reg.register(typed_tool(
+    // It waits on its gate by design: its span has no slow-operation budget.
+    reg.register(waiting(typed_tool(
         "test.block",
         "Test channels only: a write that waits until an in-process test opens its gate.",
         EffectClass::Write,
@@ -1127,7 +1129,7 @@ pub fn register_test_tools(reg: &mut Registry, gates: Arc<TestGates>, states: Ar
                 ))
             })
         },
-    ));
+    )));
 
     reg.register(typed_tool(
         "test.panic",

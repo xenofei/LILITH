@@ -49,13 +49,67 @@ pub struct UnsubscribeResult {
     pub topics: Vec<String>,
 }
 
-/// `lil/event` notification params (core → client).
+/// `lil/event` notification params (core → client). From protocol 1.5 an event may carry `v`
+/// and `span` (QA-107; Appendix M "Protocol 1.5"); an older client ignores them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EventParams {
     pub topic: String,
     pub seq: u64,
     pub kind: EventKind,
     pub data: serde_json::Value,
+    /// The event registry's version the event was written under (`REGISTRY_VERSION`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<u32>,
+    /// The span the event was published in, when it was published in one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<SpanFields>,
+}
+
+/// An event's span fields, in OpenTelemetry's words (QA-107, PDF-R5; Appendix M "Spans"):
+/// its id (16 lowercase hex digits), its parent's id, the spans that caused it without
+/// containing it, its kind and its status when the event was published.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SpanFields {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
+    pub kind: SpanKind,
+    pub status: SpanStatus,
+}
+
+/// A span's kind (OpenTelemetry's five).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SpanKind {
+    Internal,
+    Server,
+    Client,
+    Producer,
+    Consumer,
+}
+
+impl SpanKind {
+    /// The wire word: `internal`, `server`, `client`, `producer` or `consumer`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpanKind::Internal => "internal",
+            SpanKind::Server => "server",
+            SpanKind::Client => "client",
+            SpanKind::Producer => "producer",
+            SpanKind::Consumer => "consumer",
+        }
+    }
+}
+
+/// A span's status (OpenTelemetry's three): `unset` until it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SpanStatus {
+    Unset,
+    Ok,
+    Error,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -112,6 +166,8 @@ mod tests {
             seq: 3,
             kind: EventKind::ResyncRequired,
             data: json!(null),
+            v: None,
+            span: None,
         };
         assert_eq!(
             serde_json::to_value(&ev).unwrap(),
@@ -136,5 +192,80 @@ mod tests {
         assert!(
             serde_json::from_value::<UnsubscribeParams>(json!({"topics": [], "extra": 1})).is_err()
         );
+    }
+
+    /// A 1.5 event parsed by a 1.4 client: protocol 1.4's `EventParams`, which had no `v` and
+    /// no `span`, reads the new line and ignores both (QA-107; Appendix M "Protocol 1.5").
+    #[test] // spec: QA-107
+    fn a_1_4_client_ignores_the_new_fields() {
+        /// `lil/event` params as protocol 1.4 had them.
+        #[derive(Debug, PartialEq, Deserialize)]
+        struct EventParams14 {
+            topic: String,
+            seq: u64,
+            kind: EventKind,
+            data: serde_json::Value,
+        }
+        let new = EventParams {
+            topic: "jobs".into(),
+            seq: 7,
+            kind: EventKind::Event,
+            data: json!({"kind": "job", "job": {"job_id": "j_1"}}),
+            v: Some(2),
+            span: Some(SpanFields {
+                id: "0123456789abcdef".into(),
+                parent: Some("fedcba9876543210".into()),
+                links: vec!["00112233445566ff".into()],
+                kind: SpanKind::Consumer,
+                status: SpanStatus::Unset,
+            }),
+        };
+        let wire = serde_json::to_value(&new).unwrap();
+        assert_eq!(
+            wire,
+            json!({"topic": "jobs", "seq": 7, "kind": "event",
+                   "data": {"kind": "job", "job": {"job_id": "j_1"}}, "v": 2,
+                   "span": {"id": "0123456789abcdef", "parent": "fedcba9876543210",
+                            "links": ["00112233445566ff"], "kind": "consumer",
+                            "status": "unset"}})
+        );
+        let line = serde_json::to_string(&wire).unwrap();
+        let old: EventParams14 = serde_json::from_str(&line).expect("a 1.4 client reads it");
+        assert_eq!(
+            old,
+            EventParams14 {
+                topic: new.topic.clone(),
+                seq: new.seq,
+                kind: new.kind,
+                data: new.data.clone(),
+            }
+        );
+        // And the other way: a 1.4 core's event, with neither field, reads as `None`s.
+        let from_1_4: EventParams = serde_json::from_value(
+            json!({"topic": "jobs", "seq": 7, "kind": "event", "data": null}),
+        )
+        .unwrap();
+        assert_eq!((from_1_4.v, from_1_4.span), (None, None));
+        // A span with no parent and no links leaves both out.
+        let root = SpanFields {
+            id: "0123456789abcdef".into(),
+            parent: None,
+            links: Vec::new(),
+            kind: SpanKind::Server,
+            status: SpanStatus::Error,
+        };
+        assert_eq!(
+            serde_json::to_value(&root).unwrap(),
+            json!({"id": "0123456789abcdef", "kind": "server", "status": "error"})
+        );
+        for k in [
+            SpanKind::Internal,
+            SpanKind::Server,
+            SpanKind::Client,
+            SpanKind::Producer,
+            SpanKind::Consumer,
+        ] {
+            assert_eq!(serde_json::to_value(k).unwrap(), json!(k.as_str()));
+        }
     }
 }

@@ -1903,6 +1903,65 @@ fn job_tools_run_through_the_core() {
     );
 }
 
+/// A job's run has its own `consumer` span, linked to the span of the tool call that queued
+/// it, not its child (QA-107, PDF-R5): the `jobs` event the call published carries the call's
+/// span, and every later one the job's, which ends `ok` when the job succeeds.
+#[test] // spec: QA-107
+fn job_span_links_to_the_call_that_queued_it() {
+    use lil_protocol::{EventParams, SpanKind, SpanStatus};
+    const DEADLINE: Duration = Duration::from_secs(30);
+    let env = TestEnv::new();
+    let _core = lil_core::start_in_thread(lil_core::CoreConfig {
+        clock: FakeClock::new(),
+        ids: Arc::new(SeqIds::new()),
+        test_parent_pid: None,
+        ..lil_core::CoreConfig::for_env(env.env.clone()).unwrap()
+    });
+    let mut pipe = lil_testkit::RawPipe::connect(&env);
+    assert_eq!(pipe.hello(json!({}))["result"]["status"], "ok");
+    let response = pipe.call("lil/subscribe", json!({"topics": ["jobs"]}));
+    assert_eq!(response["result"]["status"], "ok", "{response}");
+    let job = pipe.tool_ok("test.job", json!({"lane": "cpu"}), Some("k1"))["job"].clone();
+    let id = job["job_id"].as_str().unwrap().to_string();
+
+    // The job's `jobs` events, until it succeeded.
+    let mut events: Vec<EventParams> = Vec::new();
+    while events
+        .last()
+        .is_none_or(|e| e.data["job"]["status"] != "succeeded")
+    {
+        let params = pipe.next_event(DEADLINE).expect("a jobs event");
+        let event: EventParams = serde_json::from_value(params).unwrap();
+        if event.data["job"]["job_id"] == id.as_str() {
+            events.push(event);
+        }
+    }
+    let spans: Vec<_> = events
+        .iter()
+        .map(|e| e.span.clone().unwrap_or_else(|| panic!("no span: {e:?}")))
+        .collect();
+    let call = &spans[0];
+    assert_eq!(events[0].data["job"]["status"], "queued", "{events:?}");
+    assert_eq!(call.kind, SpanKind::Server, "the call queued it: {call:?}");
+    assert!(spans.len() > 1, "{events:?}");
+    for run in &spans[1..] {
+        assert_eq!(run.kind, SpanKind::Consumer, "{run:?}");
+        assert_ne!(run.id, call.id, "{run:?}");
+        assert_eq!(
+            run.links,
+            std::slice::from_ref(&call.id),
+            "linked to the call: {run:?}"
+        );
+        assert_eq!(run.parent, None, "the call doesn't contain it: {run:?}");
+        assert_eq!(run.id, spans[1].id, "one run, one span");
+    }
+    assert_eq!(
+        spans.last().map(|s| s.status),
+        Some(SpanStatus::Ok),
+        "{events:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Re-runs, reservations, interruptions, the drain and the crash windows.
 // ---------------------------------------------------------------------------------------------

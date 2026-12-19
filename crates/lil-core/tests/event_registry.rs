@@ -317,6 +317,7 @@ const EVER_DECLARED: &[(&str, &str)] = &[
     ("desktop", "resumed"),
     ("desktop", "settings"),
     ("diagnostics", "error"),
+    ("diagnostics", "slow_operation"),
     ("test:*", ANY_KIND),
 ];
 

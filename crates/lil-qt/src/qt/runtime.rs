@@ -283,6 +283,8 @@ fn fold(st: &mut GuiState) {
             seq,
             kind: EventKind::ResyncRequired,
             data: Value::Null,
+            v: None,
+            span: None,
         };
         st.event_bytes += event_bytes(&ev);
         st.waiting.push_back(Delivery::Event(ev));
@@ -1236,6 +1238,8 @@ mod tests {
             seq,
             kind: EventKind::Event,
             data: json!({"pad": "p".repeat(bytes)}),
+            v: None,
+            span: None,
         })
     }
 
@@ -1862,6 +1866,8 @@ mod tests {
                     kind: EventKind::Event,
                     data: json!({"kind": "answered",
                                  "confirmation": {"id": "cf_1", "state": "approved"}}),
+                    v: None,
+                    span: None,
                 };
                 shared.confirmations.send(approved).expect("the call listens");
                 fake.answer("tools/call", tool_output()).await

@@ -31,9 +31,9 @@ pub struct ProtocolVersion {
     pub minor: u16,
 }
 
-/// The protocol this build speaks: 1.4 (Appendix D; plan 4b, P4b-R7). 1.0 to 1.3 clients keep
-/// working.
-pub const PROTOCOL: ProtocolVersion = ProtocolVersion { major: 1, minor: 4 };
+/// The protocol this build speaks: 1.5 (Appendix D, Appendix M; plan DF, PDF-R5): a `lil/event`
+/// may carry `v` and `span`, which an older client ignores. 1.0 to 1.4 clients keep working.
+pub const PROTOCOL: ProtocolVersion = ProtocolVersion { major: 1, minor: 5 };
 
 /// The capabilities this build offers. A minor version adds features only as new strings:
 /// 1.0 had `events.v1` and `tools.v1`; 1.1 adds `jobs.v1`, `confirmations.v1` and `caps.v1`
@@ -510,10 +510,12 @@ mod tests {
     }
 
     /// Protocol 1.4 (Appendix D, P4b-R7): 1.3's list, then `assets.v1`, by content and in
-    /// order; a 1.3 client keeps working and never shares `assets.v1`.
-    #[test] // spec: ARCH-029, APP-039, APP-043
-    fn protocol_is_1_4_and_offers_assets_v1() {
-        assert_eq!(PROTOCOL.to_string(), "1.4");
+    /// order; a 1.3 client keeps working and never shares `assets.v1`. Protocol 1.5 (plan DF,
+    /// PDF-R5) adds the optional `v` and `span` on events; its `diagnostics.v1` comes with
+    /// `core/ping` (PDF-R16).
+    #[test] // spec: ARCH-029, APP-039, APP-043, QA-107
+    fn protocol_is_1_5_and_offers_assets_v1() {
+        assert_eq!(PROTOCOL.to_string(), "1.5");
         assert_eq!(
             CAPABILITIES,
             [
@@ -700,8 +702,9 @@ mod tests {
         // `id` and `state` with `row_cut`), `55d598549493d1b6` before. Also unreleased within
         // 1.4: `app/confirmation.get` pages within the line cap (ARCH-025), with
         // `ConfirmationGetParams.cursor` and `ConfirmationGetResult.next_cursor`,
-        // `870d94c6b94750e9` before.
-        assert_eq!(h, "534ae80f73ba1792");
+        // `870d94c6b94750e9` before. 1.5 (plan DF, PDF-R5) added `EventParams`' optional `v`
+        // and `span` (`SpanFields`, `SpanKind`, `SpanStatus`), `534ae80f73ba1792` before.
+        assert_eq!(h, "5d2dc9eed5c0162e");
     }
 
     #[test] // spec: ARCH-029

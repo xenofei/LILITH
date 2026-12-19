@@ -1110,6 +1110,8 @@ impl Outbox {
                 seq,
                 kind: EventKind::ResyncRequired,
                 data: Value::Null,
+                v: None,
+                span: None,
             }));
         self.backlog_bytes = self.backlog.iter().map(event_bytes).sum();
     }
@@ -1123,6 +1125,8 @@ impl Outbox {
                 seq: 0,
                 kind: EventKind::ResyncRequired,
                 data: Value::Null,
+                v: None,
+                span: None,
             });
         }
     }
@@ -1525,6 +1529,8 @@ mod tests {
             seq,
             kind: EventKind::Event,
             data: json!({"n": seq}),
+            v: None,
+            span: None,
         }
     }
 
@@ -1581,6 +1587,8 @@ mod tests {
             seq,
             kind: EventKind::Event,
             data: json!({"frame": "p".repeat(1024 * 1024)}),
+            v: None,
+            span: None,
         };
         let fits = BACKLOG_BYTES_MAX / (1024 * 1024) - 1;
         for n in 0..fits as u64 {
@@ -2055,6 +2063,8 @@ mod tests {
                     seq: position,
                     kind: EventKind::Event,
                     data: Value::Null,
+                    v: None,
+                    span: None,
                 };
                 took(&session.shared, &event, position)
             };
@@ -2282,6 +2292,8 @@ mod tests {
                     seq,
                     kind,
                     data: Value::Null,
+                    v: None,
+                    span: None,
                 };
                 took(&session.shared, &event, position)
             };
