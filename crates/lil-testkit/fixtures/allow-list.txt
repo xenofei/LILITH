@@ -1,0 +1,4 @@
+# The fixtures' allow-list (QA-067, QA-086): the model, LoRA and custom-node names a
+# recorded fixture under this folder may contain. One name per line, as the fixture writes it
+# (case is ignored); blank lines and lines starting with # are ignored. `lil dev privacy-scan`
+# reports any other such name in a fixture. List only synthetic names, never one of yours.
