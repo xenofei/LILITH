@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 
 /// Every module of the crate (`pub mod` in `src/lib.rs`): the CORE-014 modules and the
 /// infrastructure.
-const MODULES: [&str; 30] = [
+const MODULES: [&str; 31] = [
     "store",
     "index",
     "watch",
@@ -64,6 +64,7 @@ const MODULES: [&str; 30] = [
     "interchange",
     "docs",
     "inbox",
+    "backup",
     "state",
     "workspace",
     "server",

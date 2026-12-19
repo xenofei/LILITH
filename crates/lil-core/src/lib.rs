@@ -13,6 +13,7 @@
     reason = "ErrorBody is the wire error result the plan's signatures return; see the crate docs"
 )]
 
+pub mod backup;
 pub mod config;
 pub mod confirm;
 pub mod desktop;

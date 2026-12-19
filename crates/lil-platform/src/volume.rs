@@ -1,13 +1,24 @@
 //! Volume lookup behind a trait so tests can inject a fake (`GetVolumePathNameW` in production),
-//! and the free space of a volume (`GetDiskFreeSpaceExW`).
+//! the free space of a volume (`GetDiskFreeSpaceExW`), and the mounted volumes with their GUIDs
+//! and physical disks, which find a backup drive by identity, never by letter (OPS-051).
 
 use std::ffi::OsString;
 use std::fmt::Debug;
+use std::fs::OpenOptions;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetVolumePathNameW};
+use windows::Win32::Foundation::{ERROR_MORE_DATA, HANDLE};
+use windows::Win32::Storage::FileSystem::{
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose,
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNameW, GetVolumePathNamesForVolumeNameW, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+};
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::Ioctl::{DISK_EXTENT, VOLUME_DISK_EXTENTS};
 use windows::core::PCWSTR;
 
 /// Finds the root of the volume a path lives on (`C:\`, `\server\share\`, or a mount point).
@@ -52,6 +63,227 @@ pub fn free_bytes(path: &Path) -> io::Result<u64> {
     Ok(free)
 }
 
+/// A mounted volume, as the backup drive list sees it (OPS-051; Appendix L "Drives that could
+/// be a destination").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Volume {
+    /// The volume GUID as Windows names the volume (`\\?\Volume{…}\`), braces included:
+    /// `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}`. It is what identifies a drive; the root isn't.
+    pub guid: String,
+    /// Where it is mounted now: a drive letter's root (`X:\`), else its first mount folder.
+    /// Used for the moment only, never stored.
+    pub root: PathBuf,
+    /// Its volume label, `""` when it has none.
+    pub label: String,
+    /// The physical disks it lies on (one disk number per extent, deduplicated): one for a
+    /// partition, several for a volume that spans disks, none when Windows can't say.
+    pub disks: Vec<u32>,
+    /// A fixed or removable drive (`DRIVE_FIXED` or `DRIVE_REMOVABLE`): not a network, optical
+    /// or RAM drive.
+    pub fixed: bool,
+    /// The bytes free to this user on it (`0` when that can't be read).
+    pub free_bytes: u64,
+}
+
+/// `GetDriveTypeW`'s `DRIVE_REMOVABLE` and `DRIVE_FIXED` (winbase.h).
+const DRIVE_REMOVABLE: u32 = 2;
+const DRIVE_FIXED: u32 = 3;
+
+/// The mounted volumes (`FindFirstVolumeW` / `FindNextVolumeW`), each with a mount path. A
+/// volume mounted nowhere (no letter, no mount folder) can't hold a destination and is left
+/// out. Read-only: nothing on a volume is opened but the volume device itself, with no access
+/// rights, for its disk extents.
+pub fn volumes() -> Vec<Volume> {
+    let mut name = vec![0u16; 64];
+    // SAFETY: `name` is a writable slice; the handle is closed below.
+    let Ok(find) = (unsafe { FindFirstVolumeW(&mut name) }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    loop {
+        let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        let volume_name = String::from_utf16_lossy(&name[..len]);
+        if let Some(v) = describe(&volume_name) {
+            out.push(v);
+        }
+        // SAFETY: `find` is open; `name` is a writable slice.
+        if unsafe { FindNextVolumeW(find, &mut name) }.is_err() {
+            break;
+        }
+    }
+    // SAFETY: `find` came from FindFirstVolumeW and is closed once.
+    let _ = unsafe { FindVolumeClose(find) };
+    out
+}
+
+/// The physical disks of the volume that holds `path` (or would hold it: a missing path is
+/// resolved through its nearest existing folder, with links and `subst` drives followed).
+/// Empty when Windows can't say (a network share among the cases).
+pub fn disks_of(path: &Path) -> Vec<u32> {
+    let existing = path
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .find_map(|p| std::fs::canonicalize(p).ok());
+    let Some(existing) = existing else {
+        return Vec::new();
+    };
+    let Ok(root) = volume_root(&existing) else {
+        return Vec::new();
+    };
+    let mut root_text = crate::paths::strip_verbatim(&root)
+        .to_string_lossy()
+        .into_owned();
+    if !root_text.ends_with('\\') {
+        root_text.push('\\');
+    }
+    let wide: Vec<u16> = root_text.encode_utf16().chain(Some(0)).collect();
+    let mut name = vec![0u16; 64];
+    // SAFETY: `wide` is NUL-terminated and outlives the call; `name` is a writable slice.
+    if unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(wide.as_ptr()), &mut name) }.is_err() {
+        return Vec::new();
+    }
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    disks(&String::from_utf16_lossy(&name[..len]))
+}
+
+/// The `{…}` GUID of a volume name `\\?\Volume{…}\`; `None` for anything else.
+fn guid_of(volume_name: &str) -> Option<String> {
+    let rest = volume_name.strip_prefix(r"\\?\Volume")?;
+    let guid = rest.strip_suffix('\\').unwrap_or(rest);
+    (guid.len() == 38 && guid.starts_with('{') && guid.ends_with('}')).then(|| guid.to_string())
+}
+
+/// The [`Volume`] for the volume name `\\?\Volume{…}\`, or `None` when it has no GUID or is
+/// mounted nowhere.
+fn describe(volume_name: &str) -> Option<Volume> {
+    let guid = guid_of(volume_name)?;
+    let root = mount_path(volume_name)?;
+    let wide: Vec<u16> = volume_name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call.
+    let kind = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+    let mut label = vec![0u16; 261];
+    // SAFETY: `wide` is NUL-terminated; `label` is a writable slice; nothing else is requested.
+    let label = match unsafe {
+        GetVolumeInformationW(
+            PCWSTR(wide.as_ptr()),
+            Some(&mut label),
+            None,
+            None,
+            None,
+            None,
+        )
+    } {
+        Ok(()) => {
+            let len = label.iter().position(|&c| c == 0).unwrap_or(label.len());
+            String::from_utf16_lossy(&label[..len])
+        }
+        Err(_) => String::new(),
+    };
+    let mut free = 0u64;
+    // SAFETY: `wide` is NUL-terminated; `free` is a valid u64 to write.
+    let free_bytes = match unsafe {
+        GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&raw mut free), None, None)
+    } {
+        Ok(()) => free,
+        Err(_) => 0,
+    };
+    Some(Volume {
+        guid,
+        root,
+        label,
+        disks: disks(volume_name),
+        fixed: kind == DRIVE_FIXED || kind == DRIVE_REMOVABLE,
+        free_bytes,
+    })
+}
+
+/// Where the volume is mounted (`GetVolumePathNamesForVolumeNameW`): its drive letter's root
+/// when it has one, else its first mount folder.
+fn mount_path(volume_name: &str) -> Option<PathBuf> {
+    let wide: Vec<u16> = volume_name.encode_utf16().chain(Some(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    let mut needed = 0u32;
+    // SAFETY: `wide` is NUL-terminated; `buf` is a writable slice; `needed` a valid u32.
+    let mut got = unsafe {
+        GetVolumePathNamesForVolumeNameW(PCWSTR(wide.as_ptr()), Some(&mut buf), &raw mut needed)
+    };
+    if got.is_err() && needed as usize > buf.len() {
+        buf = vec![0u16; needed as usize];
+        // SAFETY: as above, with a buffer of the size Windows asked for.
+        got = unsafe {
+            GetVolumePathNamesForVolumeNameW(PCWSTR(wide.as_ptr()), Some(&mut buf), &raw mut needed)
+        };
+    }
+    got.ok()?;
+    // A list of NUL-terminated strings, ended by an empty one.
+    let paths: Vec<String> = buf
+        .split(|&c| c == 0)
+        .take_while(|p| !p.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect();
+    let letter = paths.iter().find(|p| p.len() == 3 && p.ends_with(":\\"));
+    letter.or(paths.first()).map(PathBuf::from)
+}
+
+/// The disk numbers of the volume `\\?\Volume{…}\` (`IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` on
+/// the volume device, opened with no access rights, which needs no elevation): one per extent,
+/// sorted and deduplicated. Empty when the volume has no disk extents (an optical or RAM drive)
+/// or the call fails.
+fn disks(volume_name: &str) -> Vec<u32> {
+    // The device is the volume name without its trailing backslash.
+    let device = volume_name.strip_suffix('\\').unwrap_or(volume_name);
+    let Ok(file) = OpenOptions::new()
+        .access_mode(0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+        .open(device)
+    else {
+        return Vec::new();
+    };
+    let handle = HANDLE(file.as_raw_handle());
+    // Room for 32 extents first; a volume on more disks says how many it has.
+    let mut extents = 32usize;
+    loop {
+        let bytes = size_of::<VOLUME_DISK_EXTENTS>() + extents * size_of::<DISK_EXTENT>();
+        // u64 words keep the buffer aligned for DISK_EXTENT's i64 fields.
+        let mut buf = vec![0u64; bytes.div_ceil(8)];
+        let mut returned = 0u32;
+        // SAFETY: the handle is open while `file` lives; `buf` is writable for the size passed.
+        let got = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                None,
+                0,
+                Some(buf.as_mut_ptr().cast()),
+                (buf.len() * 8) as u32,
+                Some(&raw mut returned),
+                None,
+            )
+        };
+        let head = buf.as_ptr().cast::<VOLUME_DISK_EXTENTS>();
+        // SAFETY: the buffer is at least one VOLUME_DISK_EXTENTS long and aligned for it.
+        let count = unsafe { (*head).NumberOfDiskExtents } as usize;
+        match got {
+            Ok(()) => {
+                let count = count.min(extents + 1);
+                // SAFETY: Windows wrote `count` extents from `Extents` on, inside the buffer.
+                let first = unsafe { std::ptr::addr_of!((*head).Extents).cast::<DISK_EXTENT>() };
+                let mut numbers: Vec<u32> = (0..count)
+                    // SAFETY: `i < count`, each extent inside the buffer, as above.
+                    .map(|i| unsafe { (*first.add(i)).DiskNumber })
+                    .collect();
+                numbers.sort_unstable();
+                numbers.dedup();
+                return numbers;
+            }
+            Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() && count > extents => {
+                extents = count;
+            }
+            Err(_) => return Vec::new(),
+        }
+    }
+}
+
 fn query(path: &Path) -> io::Result<PathBuf> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     // 32768 UTF-16 units is the maximum extended-length path size.
@@ -94,5 +326,49 @@ mod tests {
         let tmp = std::env::temp_dir();
         assert!(free_bytes(&tmp).unwrap() > 0);
         assert!(free_bytes(&tmp.join("lil-platform-no-such-dir").join("child")).unwrap() > 0);
+    }
+
+    /// Read-only: the temp folder's volume is listed by its GUID, with its current root, as a
+    /// fixed or removable drive on at least one disk, and `disks_of` a path on it, even one that
+    /// doesn't exist yet, names the same disks.
+    #[test] // spec: OPS-051
+    fn volumes_list_the_temp_volume_by_guid_with_its_disks() {
+        let tmp = std::env::temp_dir();
+        let root = volume_root(&tmp).unwrap();
+        let all = volumes();
+        let here = all
+            .iter()
+            .find(|v| same_root(&v.root, &root))
+            .unwrap_or_else(|| panic!("{root:?} not in {all:?}"));
+        assert!(
+            here.guid.starts_with('{') && here.guid.ends_with('}') && here.guid.len() == 38,
+            "{here:?}"
+        );
+        assert!(here.fixed, "{here:?}");
+        assert!(!here.disks.is_empty(), "{here:?}");
+        assert!(here.free_bytes > 0, "{here:?}");
+        assert_eq!(disks_of(&tmp), here.disks);
+        assert_eq!(
+            disks_of(&tmp.join("lil-platform-no-such-dir").join("child")),
+            here.disks
+        );
+        let guids: std::collections::BTreeSet<&str> = all.iter().map(|v| v.guid.as_str()).collect();
+        assert_eq!(guids.len(), all.len(), "one entry per volume: {all:?}");
+    }
+
+    fn same_root(a: &Path, b: &Path) -> bool {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+
+    /// The GUID out of a volume name, as Windows writes it.
+    #[test] // spec: OPS-051
+    fn guid_of_a_volume_name() {
+        assert_eq!(
+            guid_of(r"\\?\Volume{0a1b2c3d-0000-1111-2222-333344445555}\"),
+            Some("{0a1b2c3d-0000-1111-2222-333344445555}".to_string())
+        );
+        assert_eq!(guid_of(r"C:\"), None);
+        assert_eq!(guid_of(r"\\?\Volume{short}\"), None);
     }
 }
