@@ -229,12 +229,23 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 
 | Term | Meaning | Avoid | Defined in |
 |---|---|---|---|
-| Finding | A problem the suite noticed by itself and keeps until it is fixed or you dismiss it. An alert opens one; an error stays the answer to one failed call. | error (it answers one call), alert (it opens a finding), issue | QA-098 |
-| Detector | The rule that raises a finding. | monitor, watchdog (ARCH-072's job flag), check (a diagnostics check tests the setup) | QA-098 |
-| Diagnostics check | A test of the setup that runs on request or by itself. | check (alone: the spec's checks are QA checks, CORE-172), health check | QA-098 |
-| Known issue | An entry in a shipped list of problems that can still happen on a machine, with the fix. | bug, finding, known issues (alone: a milestone test report's, QA-080) | QA-098 |
-| Event viewer | The live timeline in Diagnostics of every event, with per-job traces. | debugger, event log (APP-134's, which it grows from) | QA-098 |
-| Shareable bundle, full bundle | The diagnostics bundle without, and with, prompts, names and paths; the shareable one is the default. | redacted bundle, debug dump | QA-084, QA-098, ARCH-121 |
+| Finding | A problem the suite noticed by itself and keeps until it is fixed or you dismiss it. An alert opens one; an error stays the answer to one failed call. One finding is one code at one place; a repeat is an occurrence of it. | error (it answers one call), alert (it opens a finding), issue | QA-098, QA-105, QA-113 |
+| Finding id | A finding's short id, `F-` and 6 hex digits, the same on every channel. | issue number, ticket | QA-113, QA-114 |
+| Occurrence | One time a finding's problem happened, kept with its time and details. | event (an event is one message on a topic), error (it answers one call) | QA-105, QA-113 |
+| Finding states | New (not yet seen by you), ongoing (seen and still open), came back (it happened again after it was closed) and snoozed (by you, for a time). | open/closed (alone), resolved (a known issue's state), regressed | QA-113 |
+| Needs you | Said of a finding the suite can't recover from by itself, so something must be done. | urgent, critical, alert | QA-113, QA-115 |
+| Fix lifecycle | A finding's fix states: fix claimed, verifying, verified fixed, and came back after a named fix. | resolved (a known issue's state), closed, auto-resolved | QA-114 |
+| Detector | The rule that raises a finding. | monitor, watchdog (ARCH-072's job flag), check (a diagnostics check tests the setup) | QA-098, QA-109 |
+| Detector heartbeat | When a detector or a diagnostics check last ran. | watchdog, health ping | QA-117 |
+| Diagnostics check | A test of the setup that runs on request or by itself. | check (alone: the spec's checks are QA checks, CORE-172), health check | QA-098, QA-108 |
+| Environment record | What the suite recorded about itself and this PC at a core start or a job (versions, driver, engine and node packs, model hashes, a hash per setting); its difference from the last run that worked is "what changed". | snapshot (an autosave's), system info | QA-110 |
+| Explanation page | A code's short page in plain words: what happened, why it matters, what to do. | error page, help article, runbook | QA-111 |
+| Event registry | The one checked-in list of every event kind, with its topic, fields and owning rule. | event schema (alone), catalogue | QA-107, QA-122 |
+| Build check (diagnostics) | One of the seven checks that fail the build when diagnostics fall behind the code. | gate, check (alone) | QA-122 |
+| Known issue | An entry in a shipped list of problems that can still happen on a machine, with the fix, and a state: Confirmed, Mitigated or Resolved. | bug, finding, known issues (alone: a milestone test report's, QA-080) | QA-098, QA-119 |
+| Event viewer | The live timeline in Diagnostics of every event, with per-job traces. | debugger, event log (APP-134's, which it grows from) | QA-098, QA-123 |
+| Shareable bundle, full bundle | The diagnostics bundle without, and with, prompts, names and paths; the shareable one is the default. | redacted bundle, debug dump | QA-084, QA-098, QA-120, ARCH-121 |
+| Redaction preview | What you see before a bundle is saved: every file, what was removed from each, and where the bundle is going. | sanitizer, scrub report | QA-120, QA-121 |
 
 ## Planning and records
 
