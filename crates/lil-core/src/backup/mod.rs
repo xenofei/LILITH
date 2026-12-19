@@ -15,6 +15,7 @@
 //!   (OPS-075, OPS-087).
 //! - [`records`]: the destination records in `suite.toml`, and what runs learn about each in the
 //!   suite `state.db` (Appendix L "Destination record").
+//! - [`exclude`]: what a backup leaves out (OPS-071, OPS-072).
 //!
 //! **One run at a time** ([`BackupLock`]): the core holds one lock for a run, whichever caller
 //! started it, so a run from `lil` and one from the app exclude each other, and Sync (OPS-037)
@@ -27,6 +28,7 @@ use lil_platform::Env;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 pub mod drive;
+pub mod exclude;
 pub mod records;
 pub mod restic;
 pub mod secret;
