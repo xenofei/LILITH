@@ -112,7 +112,7 @@ Rectangle {
     // job end works the pages over again, so 5 (500 jobs) keeps that work short.
     readonly property int awayPages: 5
     // The most pending confirmations `app/confirmations.list` gives (lil_protocol::app::LIST_LIMIT_MAX):
-    // asked for in full, and when that many come back there may be more.
+    // asked for in full, and when that many come back, or the page has a next one, there may be more.
     readonly property int confirmationsMax: 500
     // The least time between two reads of the counts after job ends.
     property int statusGapMs: 30000
@@ -476,7 +476,8 @@ Rectangle {
             ok: r => {
                 const rows = r.confirmations || []
                 root._pendingJson = JSON.stringify(rows)
-                root.pendingCut = rows.length >= root.confirmationsMax
+                // A page ends by bytes too (ARCH-025): a next page means there are more.
+                root.pendingCut = rows.length >= root.confirmationsMax || !!r.next_cursor
                 root.setRead("confirmations", "ok")
                 root.landed("confirmations")
             },

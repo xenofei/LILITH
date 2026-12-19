@@ -8,6 +8,12 @@
 // the buttons that approve stay off until all of it has been on screen, with the reason next to them.
 // One too long to show in full (lil_qt::confirm_text) can't be approved here at all; Deny always works.
 // When anything that is shown changes, the gate re-arms (`shownKey`).
+//
+// A row of the list may come cut (ARCH-025: `arguments_truncated`, `files_truncated`,
+// `facts.versions_truncated`). The dialog then reads the whole confirmation by its id
+// (`app/confirmation.get`, pending or answered) and hands it on (`read`), for the list to apply: what
+// is shown, and approved, is always the whole of it. Until it is in, Approve stays off and says why;
+// Deny works.
 import QtQuick
 import QtQuick.Controls.Basic as QQC
 import Lilith.Core
@@ -31,6 +37,50 @@ Column {
 
     // The core's row after an answer given here.
     signal answered(var confirmation)
+    // The whole confirmation, read because the listed row came cut, with its `shown`.
+    signal read(var confirmation)
+
+    // The listed row came cut: the dialog reads the whole confirmation before it can be approved.
+    readonly property bool cut: !!view && (!!view.arguments_truncated || !!view.files_truncated
+                                           || (!!view.facts && !!view.facts.versions_truncated))
+    // The last failed read of the whole confirmation, until one comes in.
+    property var wholeError: null
+    // The confirmation whose whole read is out, or empty.
+    property string _readingId: ""
+
+    function _readWhole() {
+        if (!cut || confirmationId === "" || _readingId === confirmationId)
+            return
+        const id = confirmationId
+        _readingId = id
+        wholeError = null
+        CoreCall.appCall(core, "app/confirmation.get", {confirmation_id: id}, {
+            owner: root,
+            ok: (result, raw) => {
+                if (id !== root.confirmationId)
+                    return
+                root._readingId = ""
+                const whole = result.confirmation
+                const shown = JSON.parse(ConfirmInput.shownActions(raw))
+                whole.shown = shown[whole.id] || {rows: [], over: true, digest: "", truncated: false}
+                root.read(whole)
+            },
+            error: e => {
+                if (id !== root.confirmationId)
+                    return
+                root._readingId = ""
+                root.wholeError = e
+            }
+        })
+    }
+
+    onCutChanged: Qt.callLater(_readWhole)
+    onConfirmationIdChanged: {
+        wholeError = null
+        _readingId = ""
+        Qt.callLater(_readWhole)
+    }
+    Component.onCompleted: Qt.callLater(_readWhole)
 
     readonly property bool pending: !!view && view.state === "pending"
     readonly property bool isCap: Words.coversCap(view)
@@ -41,8 +91,13 @@ Column {
     readonly property int unseenPercent: seenAll ? 0
         : Math.max(1, Math.round(100 * (scroller.contentHeight - scroller.seenTo) / scroller.contentHeight))
     readonly property bool tooLong: !!view && (!view.shown || view.shown.over)
-    readonly property bool approvable: pending && seenAll && !tooLong
-    readonly property string blockedWhy: tooLong
+    readonly property bool approvable: pending && seenAll && !tooLong && !cut
+    readonly property string blockedWhy: cut
+        ? (wholeError ? "Couldn't read the whole request, so it can't be approved yet ("
+                        + (wholeError.message ? ConfirmInput.shownLine(String(wholeError.message), 300) : "no answer from the core")
+                        + "). Deny works."
+                      : "Reading the whole request. Approve turns on once all of it is here.")
+        : tooLong
         ? "This request is too long to show in full, so it can't be approved here. Deny works."
         : seenAll ? ""
         : scroller.contentY > scroller.seenTo
@@ -76,8 +131,11 @@ Column {
     // It could answer, couldn't for a while, and can again.
     signal liveAgain()
     onLiveChanged: {
-        if (live && _wasLive)
+        if (live && _wasLive) {
             liveAgain()
+            if (wholeError)
+                _readWhole()
+        }
         if (live)
             _wasLive = true
     }

@@ -2,12 +2,17 @@
 // the time left. The tool and every argument are what the core sent, not a summary, as plain text
 // (lil_qt::confirm_text, P4a-R8): every invisible character is a marker, a value's extra lines carry a
 // continuation mark and its key stands apart, so a value can't pass for another argument, and a value
-// that isn't all shown says so. No list of files: until a tool declares its paths, the exact arguments
-// are what is true. A tool's own facts (`facts`, the workspace's: asset.trash's dependents, sealed
+// that isn't all shown says so. The paths a call touches are listed when the tool declares them
+// (`files`, Appendix H "Confirmations"; APP-115), never guessed from the arguments' names; a tool that
+// declares none shows only its arguments. A tool's own facts (`facts`, the workspace's: asset.trash's dependents, sealed
 // versions and locked files) go under the facts line: each list under its heading ("Used by N
 // assets:", "Sealed versions:", "This asset holds N locked files:" in the warning colour, the core's
 // words), at most `factsShown` values, one per line and set apart as the arguments are, then "and N
-// more" (from the core's total where it gives one, else from the list's length).
+// more" (from the core's total where it gives one, else from the list's length). The paths come first,
+// under "It touches N paths:", each "<access>: <path>", in the same form.
+// A row of the list may come cut (ARCH-025): arguments the core cut show as the text it sent with
+// "Cut: showing the first 4 KB of the request.", and a list it cut (`files`, the facts' `versions`)
+// ends with "and more" and says so. The dialog reads the whole confirmation and shows that.
 // Children go under the facts (the panel's button).
 import QtQuick
 import Lilith.Core
@@ -41,6 +46,9 @@ LCard {
     readonly property alias factsLine: factsLine
     readonly property alias rowRepeater: rowRepeater
     readonly property alias factItems: factItems
+    readonly property alias argumentsCutLine: argumentsCutLine
+    // The core sent the arguments cut: the first 4 KB of their JSON text.
+    readonly property bool argumentsCut: !!view && !!view.shown && !!view.shown.truncated
 
     // The most values of each facts list shown.
     readonly property int factsShown: 10
@@ -48,10 +56,9 @@ LCard {
     // empty or missing list.
     readonly property var factRows: {
         const f = view && view.facts ? view.facts : null
-        if (!f)
-            return []
         const rows = []
-        const list = (key, name, heading, warn, given, total) => {
+        // `cut`: the core listed only the first entries (ARCH-025), so how many there are isn't known.
+        const list = (key, name, heading, warn, given, total, cut) => {
             // A list given to the card as a property comes as a list-like, not an Array.
             const length = given !== null && typeof given === "object" ? Number(given.length) || 0 : 0
             if (length === 0)
@@ -60,12 +67,24 @@ LCard {
             for (let i = 0; i < Math.min(length, factsShown); ++i)
                 values.push(Words.ltr(Words.isolate(_shown(given[i], 200))))
             const n = Number(total) > length ? Number(total) : length
-            rows.push({key: key, name: name, heading: Words.ltr(heading(n)), warn: warn, values: values,
-                       more: n > values.length ? "and " + (n - values.length) + " more" : ""})
+            rows.push({key: key, name: name, heading: Words.ltr(heading(n, !!cut)), warn: warn, values: values,
+                       more: cut ? "and more: the list came cut, and " + (previewChars > 0 ? "Review and answer reads all of it."
+                                                                                           : "LILITH is reading all of it.")
+                           : n > values.length ? "and " + (n - values.length) + " more" : ""})
         }
+        const files = view && view.files ? view.files : null
+        if (files) {
+            const touches = []
+            for (let i = 0; i < (Number(files.length) || 0); ++i)
+                touches.push(String(files[i].access) + ": " + String(files[i].path))
+            list("files", "factFiles", (n, cut) => "It touches " + (cut ? "more than " : "") + n + (n === 1 && !cut ? " path:" : " paths:"),
+                 false, touches, 0, view.files_truncated)
+        }
+        if (!f)
+            return rows
         list("dependents", "factDependents", n => "Used by " + n + (n === 1 ? " asset:" : " assets:"), false,
              f.dependents, f.dependents_total)
-        list("versions", "factVersions", () => "Sealed versions:", false, f.versions, 0)
+        list("versions", "factVersions", () => "Sealed versions:", false, f.versions, 0, f.versions_truncated)
         list("locked", "factLocked", n => "This asset holds " + n + (n === 1 ? " locked file:" : " locked files:"), true,
              f.locked, f.locked_total)
         return rows
@@ -172,6 +191,20 @@ LCard {
             textFormat: Text.PlainText
             color: Theme.textMuted
             font.pixelSize: Theme.fontSize
+        }
+
+        Text {
+            id: argumentsCutLine
+            width: parent.width
+            visible: root.argumentsCut
+            text: "Cut: showing the first 4 KB of the request. "
+                  + (root.previewChars > 0 ? "Review and answer shows all of it." : "LILITH is reading all of it.")
+            textFormat: Text.PlainText
+            color: Theme.warning
+            font.pixelSize: Theme.fontSize
+            wrapMode: Text.Wrap
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
         }
 
         Repeater {

@@ -91,6 +91,24 @@ TestCase {
         verify(walk.interactiveCount(w.contentItem) >= 2)
     }
 
+    // ARCH-025: a listed row that came cut is read whole by its id, and the window's dialog shows that.
+    function test_a_cut_row_is_read_whole() { // spec: ARCH-025, APP-115
+        const cut = Shapes.view({id: "cf_0000000000000103", tool: "cut.tool", arguments: '{"path":"C:\\o',
+                                 arguments_truncated: true})
+        const w = makeWindow([cut])
+        launch(w, {kind: "confirm", id: cut.id})
+        tryVerify(() => w.dialogOf(cut.id), 2000)
+        const dialog = w.dialogOf(cut.id)
+        const gets = () => fake.calls.filter(c => c.kind === "appCall" && c.name === "app/confirmation.get")
+        tryVerify(() => gets().length === 1, 2000, "the dialog reads the whole confirmation")
+        verify(!dialog.approvable)
+        fake.respond(gets()[0].id, {status: "ok", confirmation: Shapes.view({id: cut.id, tool: "cut.tool",
+                                                                             arguments: {path: "C:\\one"}})})
+        tryVerify(() => !dialog.cut, 2000, "the whole one is in")
+        compare(dialog.card.argumentRows.map(r => r.key), ["path"])
+        compare(w.list.view(cut.id).arguments.path, "C:\\one")
+    }
+
     function test_initial_focus_is_deny_and_enter_never_approves() { // spec: P4a-R10
         const w = makeWindow([first])
         inFront(w)

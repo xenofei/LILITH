@@ -1,6 +1,7 @@
 // The Confirmations panel's History tab (APP-046): past answers, newest first, each with how it was
 // given (`confirmed_via`). One tab stop; its rows are named for a screen reader. While the lists
-// can't be read (a history too large for the core to send, say), the tab says so above its rows.
+// can't be read (a history too large for the core to send, say), the tab says so above its rows. The
+// history comes a page at a time (ARCH-025): "Show more" under the rows reads the next one.
 import QtQuick
 import QtQuick.Controls.Basic as QQC
 import Lilith.Core
@@ -17,6 +18,9 @@ ListView {
         : ""
     // The line that says so (a Text), inside the list's header.
     readonly property Item errorItem: headerItem ? headerItem.line : null
+    // The button that reads the next page, and the line under it, inside the list's footer.
+    readonly property Item moreButton: footerItem ? footerItem.button : null
+    readonly property Item moreLine: footerItem ? footerItem.line : null
 
     activeFocusOnTab: true
     clip: true
@@ -41,6 +45,37 @@ ListView {
             width: parent.width
             visible: text !== ""
             text: root.errorText
+            textFormat: Text.PlainText
+            color: Theme.textMuted
+            font.pixelSize: Theme.fontSize
+            wrapMode: Text.Wrap
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
+        }
+    }
+
+    footer: Column {
+        readonly property alias button: moreButton
+        readonly property alias line: moreLine
+        width: ListView.view.width
+        topPadding: visible ? Theme.spacing / 2 : 0
+        spacing: Theme.spacing / 2
+        visible: root.list.historyMore
+
+        LButton {
+            id: moreButton
+            text: root.list.historyLoading ? "Reading more…" : "Show more"
+            enabled: !root.list.historyLoading
+            onClicked: root.list.loadMoreHistory()
+        }
+
+        Text {
+            id: moreLine
+            width: parent.width
+            visible: text !== ""
+            text: root.list.historyMoreError
+                  ? "Couldn't read more: " + Words.errorWords(root.list.historyMoreError, (t, n) => ConfirmInput.shownLine(t, n))
+                  : ""
             textFormat: Text.PlainText
             color: Theme.textMuted
             font.pixelSize: Theme.fontSize
