@@ -2242,22 +2242,21 @@ async fn restoring_a_list_identical_to_the_live_one_swaps_nothing() {
     fx.shutdown().await;
 }
 
-/// ARCH-025 ("bounded in bytes"): `collections.list` pages its entries by bytes. Five saved
-/// searches whose rules are 1 MiB each (written in the file by hand; a rule is listed as the
-/// file holds it) list after the quick collection two or three to a page, each page under the
+/// ARCH-025 ("bounded in bytes"): `collections.list` pages its entries by bytes. 800 saved
+/// searches whose rule texts are 8 KiB each (written in the file by hand) list each cut to
+/// 4 KiB, more than 3 MiB in all: after the quick collection they take two pages, each under the
 /// line cap, and the cursors reach every entry once, in order; a cursor no page gave is
 /// `params.invalid`.
 #[tokio::test] // spec: ARCH-025, CORE-155
 async fn collections_list_pages_large_entries_by_bytes() {
-    const MIB: usize = 1024 * 1024;
-    let ids: Vec<String> = (0..5)
+    let ids: Vec<String> = (0..800)
         .map(|n| format!("aaaaaaaa-aaaa-4aaa-8aaa-{n:012}"))
         .collect();
     let mut text = String::from("collections:\n");
     for (n, id) in ids.iter().enumerate() {
         text.push_str(&format!(
             "  - id: {id}\n    name: Search {n}\n    rule: {{text: {}}}\n",
-            "s".repeat(MIB)
+            "s".repeat(8 * 1024)
         ));
     }
     let fx = Fx::new(|ws| write_file(&ws_file(ws, FILE), text.as_bytes())).await;
@@ -2281,9 +2280,9 @@ async fn collections_list_pages_large_entries_by_bytes() {
         }
     }
     assert_eq!(
-        sizes,
-        [3, 2, 1],
-        "the small quick collection, then two 1 MiB rules a page"
+        sizes.len(),
+        2,
+        "801 rows of over 4 KiB pass 3 MiB once: {sizes:?}"
     );
     let mut all = vec![QUICK.to_string()];
     all.extend(ids);
@@ -2291,6 +2290,58 @@ async fn collections_list_pages_large_entries_by_bytes() {
 
     let e = fx.err("collections.list", json!({"cursor": "x"})).await;
     assert_eq!(e.code, "params.invalid", "{e:?}");
+    fx.shutdown().await;
+}
+
+/// ARCH-025 ("no one row breaks the budget"): a saved search's `rule.text` (any length in a
+/// file edited by hand) is listed in `collections.list` as its first 4 KiB, stopped on a
+/// character boundary, with `rule.text_truncated`; `collection.get {id}` gives it whole, with
+/// no flag. A text of exactly 4 KiB lists whole.
+#[tokio::test] // spec: ARCH-025, CORE-155
+async fn a_long_rule_text_lists_cut_and_reads_whole_by_its_id() {
+    const LONG: &str = "aaaaaaaa-aaaa-4aaa-8aaa-000000000001";
+    const AT: &str = "aaaaaaaa-aaaa-4aaa-8aaa-000000000002";
+    // 3-byte characters: byte 4096 falls inside the 1366th.
+    let long = "\u{2603}".repeat(100_000);
+    let at = "s".repeat(4096);
+    let text = format!(
+        "collections:\n  - id: {LONG}\n    name: Long\n    rule: {{text: {long}, tags: [x]}}\n  - id: {AT}\n    name: At\n    rule: {{text: {at}}}\n"
+    );
+    let fx = Fx::new(|ws| write_file(&ws_file(ws, FILE), text.as_bytes())).await;
+    let list = fx.ok("collections.list", json!({})).await;
+    let row = |id: &str| {
+        list["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    let cut = row(LONG);
+    assert_eq!(
+        cut["rule"]["text_truncated"], true,
+        "{}",
+        cut["rule"]["tags"]
+    );
+    assert_eq!(cut["rule"]["text"], "\u{2603}".repeat(1365));
+    assert_eq!(
+        cut["rule"]["tags"],
+        json!(["x"]),
+        "the rest of the rule stays"
+    );
+    let whole_at = row(AT);
+    assert!(
+        whole_at["rule"].get("text_truncated").is_none(),
+        "{}",
+        whole_at["rule"]
+    );
+    assert_eq!(whole_at["rule"]["text"], at);
+
+    let got = fx.ok("collection.get", json!({"id": LONG})).await;
+    let rule = &got["collection"]["rule"];
+    assert!(rule.get("text_truncated").is_none());
+    assert_eq!(rule["text"], long);
     fx.shutdown().await;
 }
 

@@ -3,7 +3,7 @@
 //!
 //! | Tool | Effect | Arguments | `structured` result |
 //! |---|---|---|---|
-//! | `trash.list` | read | `{scope?, cursor?}` | `{entries: [restore record + scope], next_cursor?}` |
+//! | `trash.list` | read | `{scope?, cursor?}` | `{entries: [restore record + scope + reason_truncated?], next_cursor?}` |
 //! | `trash.restore` | write | `{entry_id, scope?, to?}` | `{path, warnings?}` |
 //!
 //! A restore record is the entry's `restore.json` (`entry_id`, `original_path`, `moved_utc`,
@@ -14,8 +14,12 @@
 //! workspace trash (when the session has one) and then the personal trash, where
 //! `resource.delete` puts a personal resource (`workspace.required` for an explicit `workspace`
 //! without one). `trash.list` pages by offset ([`super::paging`]: a page ends before its
-//! entries' JSON passes `LIST_ROWS_BYTES`, ARCH-025). Restoring a resource file publishes it on
-//! the `resources` topic as `saved`
+//! entries' JSON passes `LIST_ROWS_BYTES`, ARCH-025); so that no one entry breaks a page's
+//! budget, a listed `reason` longer than `JSON_LISTED_BYTES` is its first bytes, stopped on a
+//! character boundary, with `reason_truncated: true`. The core writes only short fixed reasons
+//! (`asset.trash`, `collection.save`, …), so only a restore.json edited by hand holds a longer
+//! one, and no tool reads it whole: `trash.restore` reads the entry's own restore.json, never the
+//! listed row. Restoring a resource file publishes it on the `resources` topic as `saved`
 //! with `restored_entry_id`. A restore never replaces what is at the
 //! original path now: that is `trash.restore_conflict`, and an unknown `entry_id` is
 //! `trash.unknown`.
@@ -68,6 +72,7 @@
 
 use std::sync::Arc;
 
+use lil_protocol::app::str_cut;
 use lil_protocol::codes::{PARAMS_INVALID, STATE_UNAVAILABLE};
 use lil_protocol::{EffectClass, ErrorBody};
 use lil_schema::is_asset_id;
@@ -89,8 +94,9 @@ use crate::workspace::OpenWorkspace;
 const LIST_DESCRIPTION: &str = "List the entries in the trash, oldest first: each with its \
     entry_id, the path it came from, when it was moved, when it is purged (30 days later) and \
     why it was moved, and which trash it is in (scope: workspace, or personal for personal \
-    resources). Pass scope to list one trash; without it every trash is listed. A page may end \
-    before the list does (under 3 MiB): pass its next_cursor as cursor for the rest.";
+    resources). Pass scope to list one trash; without it every trash is listed. A reason over \
+    4 KiB is cut, with reason_truncated. A page may end before the list does (under 3 MiB): \
+    pass its next_cursor as cursor for the rest.";
 
 const RESTORE_DESCRIPTION: &str = "Move a trash entry back to the path it came from. Nothing \
     is ever replaced: when that path is taken now, the call fails with trash.restore_conflict \
@@ -130,6 +136,27 @@ struct TrashRow {
     #[serde(flatten)]
     record: TrashRecord,
     scope: TrashScope,
+    /// `true` when `reason` is cut: it then holds its first `JSON_LISTED_BYTES`, stopped on a
+    /// character boundary (ARCH-025).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    reason_truncated: bool,
+}
+
+impl TrashRow {
+    /// The entry as `trash.list` shows it: its `reason` cut by [`str_cut`], with
+    /// `reason_truncated` (ARCH-025).
+    fn listed(mut record: TrashRecord, scope: TrashScope) -> TrashRow {
+        let cut = str_cut(&record.reason);
+        let reason_truncated = cut.is_some();
+        if let Some(cut) = cut {
+            record.reason = cut;
+        }
+        TrashRow {
+            record,
+            scope,
+            reason_truncated,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -206,7 +233,11 @@ async fn list(
         };
         match records {
             Ok(records) => {
-                entries.extend(records.into_iter().map(|record| TrashRow { record, scope }));
+                entries.extend(
+                    records
+                        .into_iter()
+                        .map(|record| TrashRow::listed(record, scope)),
+                );
             }
             // With no scope given, the trash that works is listed and the other is named.
             Err(e @ StoreError::Io { .. }) if several => {

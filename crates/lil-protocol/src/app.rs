@@ -36,14 +36,23 @@ pub const CONFIRMATION_GET: &str = "app/confirmation.get";
 
 /// The most JSON of one value a listed row shows (ARCH-025, "bounded in bytes"): a
 /// confirmation's `arguments` in `app/confirmations.list` (`arguments_truncated`), a job's
-/// `result.structured` and `error.data` in `jobs.list`. Longer is cut by [`json_cut`].
+/// `result.structured` and `error.data` in `jobs.list`. Longer is cut by [`json_cut`]. The
+/// same figure bounds a listed row's long text, cut by [`str_cut`]: a saved search's
+/// `rule.text` in `collections.list` (`rule.text_truncated`) and a trash entry's `reason` in
+/// `trash.list` (`reason_truncated`).
 pub const JSON_LISTED_BYTES: usize = 4096;
 
 /// `value`'s JSON text cut to its first [`JSON_LISTED_BYTES`], stopped before a character that
 /// figure would split, as a string; `None` when the text is no longer than that.
 #[must_use]
 pub fn json_cut(value: &serde_json::Value) -> Option<serde_json::Value> {
-    let text = value.to_string();
+    str_cut(&value.to_string()).map(serde_json::Value::String)
+}
+
+/// `text` cut to its first [`JSON_LISTED_BYTES`], stopped before a character that figure would
+/// split; `None` when the text is no longer than that.
+#[must_use]
+pub fn str_cut(text: &str) -> Option<String> {
     if text.len() <= JSON_LISTED_BYTES {
         return None;
     }
@@ -51,7 +60,7 @@ pub fn json_cut(value: &serde_json::Value) -> Option<serde_json::Value> {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    Some(serde_json::Value::String(text[..end].to_string()))
+    Some(text[..end].to_string())
 }
 
 /// The most entries of a confirmation's `files`, or of its facts' `versions`, that
@@ -661,6 +670,22 @@ mod tests {
         assert!(text.starts_with("{\"t\":\"\u{2603}"));
         let ascii = json_cut(&json!("b".repeat(10_000))).unwrap();
         assert_eq!(ascii.as_str().unwrap().len(), JSON_LISTED_BYTES);
+    }
+
+    /// ARCH-025: the string cut a listed row's long text field uses (a saved search's
+    /// `rule.text`, a trash entry's `reason`): `None` for a string of at most
+    /// [`JSON_LISTED_BYTES`]; past that, its first bytes, stopped before a character the figure
+    /// would split.
+    #[test] // spec: ARCH-025
+    fn str_cut_stops_on_a_character_boundary() {
+        assert_eq!(str_cut(&"a".repeat(JSON_LISTED_BYTES)), None);
+        assert_eq!(str_cut(""), None);
+        let cut = str_cut(&"\u{2603}".repeat(2000)).unwrap();
+        // 3-byte characters: byte 4096 falls inside the 1366th, so 1365 are kept.
+        assert_eq!(cut.len(), JSON_LISTED_BYTES - 1);
+        assert_eq!(cut, "\u{2603}".repeat(1365));
+        let ascii = str_cut(&"b".repeat(JSON_LISTED_BYTES + 1)).unwrap();
+        assert_eq!(ascii, "b".repeat(JSON_LISTED_BYTES));
     }
 
     /// A listed view cuts arguments over 4 KiB of JSON on a character boundary, and marks it.

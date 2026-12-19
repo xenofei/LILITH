@@ -3,7 +3,7 @@
 //!
 //! | Tool | Effect | Arguments | `structured` result |
 //! |---|---|---|---|
-//! | `collections.list` | read | `{cursor?}` | `{collections: [{id, name, kind: "search" \| "collection", builtin?: "quick", rule?, refs?: [{ref, state: "ok" \| "redirected" \| "missing" \| "trashed", to?}], refs_truncated?}], next_cursor?}` |
+//! | `collections.list` | read | `{cursor?}` | `{collections: [{id, name, kind: "search" \| "collection", builtin?: "quick", rule?: {…filters, text_truncated?}, refs?: [{ref, state: "ok" \| "redirected" \| "missing" \| "trashed", to?}], refs_truncated?}], next_cursor?}` |
 //! | `collection.get` | read | `{id}` | `{collection, warnings?}`: one entry, its refs whole |
 //! | `collection.save` | write | `{id?, name?, rule? \| refs? \| add?/remove?}` | `{collection, replaced_entry_id?, warnings?}` |
 //! | `collection.delete` | destructive | `{id}` | `{entry_id}` |
@@ -22,8 +22,10 @@
 //! `trash.restore` (`tools/trash_tools.rs`). `collections.list` pages by offset
 //! ([`super::paging`]: a page ends before its entries' JSON passes `LIST_ROWS_BYTES`, ARCH-025;
 //! a collection holds up to [`MAX_REFS`] refs). So that no one entry breaks a page's budget, a
-//! listed collection's `refs` are its first [`ITEMS_LISTED`], with `refs_truncated: true`;
-//! `collection.get {id}` gives the whole entry (ARCH-025).
+//! listed collection's `refs` are its first [`ITEMS_LISTED`], with `refs_truncated: true`, and
+//! a listed saved search's `rule.text` longer than `JSON_LISTED_BYTES` (only a file edited by
+//! hand holds one) is its first bytes, stopped on a character boundary, with
+//! `rule.text_truncated: true`; `collection.get {id}` gives the whole entry (ARCH-025).
 //!
 //! **A replaced list** (plan 4c, CORE-155, Appendix J): a save that sets an entry's `refs` or
 //! `rule` to another one puts the stored entry in the trash first (reason `collection.save`),
@@ -35,7 +37,7 @@
 //! replaced_entry_id?}` (`previous`: the entry before the change, `{id, name, kind, builtin?,
 //! rule? | refs?}`; absent for a new entry; `replaced_entry_id` as in the result).
 
-use lil_protocol::app::ITEMS_LISTED;
+use lil_protocol::app::{ITEMS_LISTED, str_cut};
 use lil_protocol::codes::PARAMS_INVALID;
 use lil_protocol::{EffectClass, ErrorBody};
 use schemars::JsonSchema;
@@ -59,13 +61,14 @@ const LIST_DESCRIPTION: &str = "List the workspace's saved searches and collecti
     (registry/collections.yaml), the quick collection first: each with its id, name and kind \
     (search or collection); a search with its rule (an assets.query filter set), a collection \
     with its refs and each ref's state (ok, redirected with to, missing, trashed). A collection \
-    lists its first 100 refs, with refs_truncated when it holds more: collection.get gives the \
-    whole entry. Pass an id to assets.query as collection to list its assets. A page may end \
-    before the list does (under 3 MiB): pass its next_cursor as cursor for the rest.";
+    lists its first 100 refs, with refs_truncated when it holds more, and a rule's text over \
+    4 KiB is cut, with rule.text_truncated: collection.get gives the whole entry. Pass an id \
+    to assets.query as collection to list its assets. A page may end before the list does \
+    (under 3 MiB): pass its next_cursor as cursor for the rest.";
 
 const GET_DESCRIPTION: &str = "Read one saved search or collection by id, whole: as \
-    collections.list gives it, with every ref and its state (collections.list cuts a collection's \
-    refs to its first 100).";
+    collections.list gives it, with every ref and its state and the rule's whole text \
+    (collections.list cuts a collection's refs to its first 100 and a rule's text to 4 KiB).";
 
 const SAVE_DESCRIPTION: &str = "Save a saved search or a collection. Without id: a new entry, \
     with name and exactly one of rule (assets.query filters without sort, limit, cursor and \
@@ -95,7 +98,8 @@ struct CollectionView {
     /// `quick` for the quick collection.
     #[serde(skip_serializing_if = "Option::is_none")]
     builtin: Option<String>,
-    /// A saved search's `assets.query` filters.
+    /// A saved search's `assets.query` filters; in `collections.list`, a `text` longer than
+    /// `JSON_LISTED_BYTES` is cut, with `text_truncated: true` beside it.
     #[serde(skip_serializing_if = "Option::is_none")]
     rule: Option<Map<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -108,13 +112,20 @@ struct CollectionView {
 
 impl CollectionView {
     /// The entry as `collections.list` shows it: its `refs` cut to the first [`ITEMS_LISTED`],
-    /// with `refs_truncated` (ARCH-025).
+    /// with `refs_truncated`, and its `rule.text` cut by [`str_cut`], with
+    /// `rule.text_truncated` (ARCH-025).
     fn listed(mut self) -> CollectionView {
         if let Some(refs) = self.refs.as_mut()
             && refs.len() > ITEMS_LISTED
         {
             refs.truncate(ITEMS_LISTED);
             self.refs_truncated = true;
+        }
+        if let Some(rule) = self.rule.as_mut()
+            && let Some(cut) = rule.get("text").and_then(Value::as_str).and_then(str_cut)
+        {
+            rule.insert("text".to_string(), Value::String(cut));
+            rule.insert("text_truncated".to_string(), Value::Bool(true));
         }
         self
     }
