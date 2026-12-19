@@ -965,10 +965,15 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     lifecycle.add_shutdown_step(jobs.persist_interrupted_step());
     lifecycle.add_shutdown_step(engines.stop_engines_step());
     let tools_dispatcher = dispatcher.clone();
+    // The backup operations and the secret store: `backup/password`'s guard (Appendix L). A
+    // test channel's store is in memory, so no test core reaches Credential Manager (OPS-090).
+    let backup_operations = crate::backup::secret::Operations::new();
+    let backup_secrets = crate::backup::secret::store_for(&cfg.env);
     let mut router = RpcRouter::new(&cfg, &pipe, dispatcher, confirm.clone())
         .with_caps(caps.clone())
         .with_desktop(desktop_settings.clone())
         .with_thumbs(thumbs.clone())
+        .with_backup(backup_operations, backup_secrets)
         .with_observer(ui_apps.clone())
         .with_observer(holds)
         .with_observer(interchange)

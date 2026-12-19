@@ -5,5 +5,12 @@
 //!
 //! - [`drive`]: finding a drive destination by identity (volume GUID and marker file, never a
 //!   drive letter, OPS-051) and the drives that could become one (OPS-061, OPS-062).
+//! - [`restic`]: the restic runner, the only code that starts restic (OPS-049), and how its
+//!   messages and exit codes map (OPS-076, OPS-081).
+//! - [`secret`]: the repository password, the secret store (Credential Manager, or memory on a
+//!   test channel), and the guard that answers `backup/password` only to a restic the core
+//!   started for an open operation (OPS-050).
 
 pub mod drive;
+pub mod restic;
+pub mod secret;

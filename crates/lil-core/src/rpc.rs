@@ -51,6 +51,12 @@
 //!   outcome goes to the dispatcher's error sink (the recent errors) with the method as its
 //!   tool. A verified `ui:*` session that can answer confirmations counts in the
 //!   [`crate::confirm::UiPresence`] while its connection is open.
+//!   Protocol 1.5's `backup/password` (Appendix L "The password") is not a tool and not an
+//!   `app/*` method: it goes to the backup module's guard ([`Operations::answer`]) for a `cli`
+//!   session that shares `backups.v1`, and every other session gets `caller.not_allowed` with
+//!   [`NOT_ALLOWED`]. It is outside the dispatcher, so outside the call journal, idempotency
+//!   and the recent errors; a refusal is logged with the destination id and the client's
+//!   process id, and the answer, which holds the password, never is.
 //!   `core/drain` and `lil/*` run on the connection's reader ([`Router::runs_inline`]): they
 //!   are cheap and take no in-flight permit, so they are not refused or delayed for want of
 //!   one. Reading stays in order, though: one read after a request that waits for a permit
@@ -126,6 +132,7 @@ use serde::{Deserialize as _, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
+use crate::backup::secret::{NOT_ALLOWED, Operations, Refusal, Store, is_destination_id};
 use crate::config::CoreConfig;
 use crate::confirm::{
     ConfState, Confirm, ConfirmRequest, ConfirmationRow, ListState, can_answer,
@@ -211,6 +218,9 @@ pub struct RpcRouter {
     desktop: Option<Arc<DesktopSettingsStore>>,
     /// The thumbnail cache `app/thumbs.request` asks; `None`: the method is -32601.
     thumbs: Option<Arc<dyn Thumbnails>>,
+    /// The backup operations and the secret store `backup/password` reads; `None`: the method
+    /// is -32601.
+    backup: Option<(Arc<Operations>, Arc<dyn Store>)>,
     /// Told when a session is established and when its connection ends.
     observers: Vec<Arc<dyn ConnObserver>>,
     /// Unit tests only: requests with this method panic (`CoreConfig::panic_on_method`).
@@ -252,6 +262,7 @@ impl RpcRouter {
             caps: None,
             desktop: None,
             thumbs: None,
+            backup: None,
             observers: Vec::new(),
             #[cfg(test)]
             panic_on_method: cfg.panic_on_method,
@@ -276,6 +287,17 @@ impl RpcRouter {
     #[must_use]
     pub fn with_thumbs(mut self, thumbs: Arc<dyn Thumbnails>) -> RpcRouter {
         self.thumbs = Some(thumbs);
+        self
+    }
+
+    /// Serves `backup/password` from `operations` and `secrets` (Appendix L "The password").
+    #[must_use]
+    pub fn with_backup(
+        mut self,
+        operations: Arc<Operations>,
+        secrets: Arc<dyn Store>,
+    ) -> RpcRouter {
+        self.backup = Some((operations, secrets));
         self
     }
 
@@ -521,6 +543,9 @@ impl RpcRouter {
             (ConnState::Ready(_), method::UNSUBSCRIBE) => self.unsubscribe(conn, id, req.params),
             (ConnState::Ready(session), m) if m.starts_with(method::APP_PREFIX) => {
                 self.admitted_app(conn, id, &session, m, req.params).await
+            }
+            (ConnState::Ready(session), lil_protocol::backup::PASSWORD) => {
+                self.backup_password(conn, id, &session, req.params).await
             }
             (ConnState::Ready(_), _) => not_found(id),
         };
@@ -883,6 +908,129 @@ impl RpcRouter {
             _ => jobs.resume(lane, PauseReason::Manual).await,
         };
         outcome(id, Outcome::Ok(state))
+    }
+
+    /// `backup/password` (module docs; Appendix L "The password"): the guard's answer for a
+    /// `cli` session sharing `backups.v1`. A refusal is `caller.not_allowed` with
+    /// [`NOT_ALLOWED`], logged with the destination id and the client's process id; a
+    /// destination that isn't an id is `params.invalid`; the right restic with no password on
+    /// this PC is `backup.wrong_password`; a store that fails is `store.io`. The answer is never
+    /// logged.
+    async fn backup_password(
+        &self,
+        conn: &ConnCtx,
+        id: Id,
+        session: &Session,
+        params: Option<Value>,
+    ) -> Response {
+        use lil_protocol::backup::{
+            BACKUPS_CAPABILITY, BackupPasswordParams, BackupPasswordResult,
+        };
+        let Some((operations, secrets)) = self.backup.clone() else {
+            return not_found(id);
+        };
+        let trace_id = self.ids.id("t");
+        let refuse = |why: &str, destination: &str| {
+            tracing::warn!(
+                conn_id = conn.conn_id,
+                client_pid = session.client_pid,
+                caller = %session.caller,
+                destination,
+                why,
+                trace_id,
+                "backup/password refused"
+            );
+            let error = ErrorBody::new(&codes::CALLER_NOT_ALLOWED, NOT_ALLOWED, trace_id.clone());
+            outcome::<BackupPasswordResult>(id.clone(), Outcome::Error { error })
+        };
+        if session.caller != CallerKind::Cli {
+            return refuse("the caller isn't cli", "-");
+        }
+        if !session.capabilities.iter().any(|c| c == BACKUPS_CAPABILITY) {
+            return refuse("the session doesn't share backups.v1", "-");
+        }
+        let p: BackupPasswordParams = match parse_params(params) {
+            Ok(p) => p,
+            Err(error) => {
+                return Response::Error {
+                    id: Some(id),
+                    error,
+                };
+            }
+        };
+        if !is_destination_id(&p.destination) {
+            let error = ErrorBody::new(
+                &codes::PARAMS_INVALID,
+                "destination: a destination id is dst_ and 8 lowercase hex characters.",
+                trace_id,
+            );
+            return outcome::<BackupPasswordResult>(id, Outcome::Error { error });
+        }
+        let destination = p.destination.clone();
+        let inspector = self.inspector.clone();
+        let client_pid = session.client_pid;
+        let answered = tokio::task::spawn_blocking(move || {
+            operations.answer(&destination, client_pid, &*inspector, &*secrets)
+        })
+        .await;
+        let answered = match answered {
+            Ok(answered) => answered,
+            // A panic there is this handler's panic (see `transport::conn`).
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => {
+                let error = hello_stopped(&e, trace_id);
+                return outcome::<BackupPasswordResult>(id, Outcome::Error { error });
+            }
+        };
+        let error = match answered {
+            Ok(password) => {
+                tracing::info!(
+                    conn_id = conn.conn_id,
+                    client_pid,
+                    destination = p.destination,
+                    trace_id,
+                    "backup/password answered"
+                );
+                let result = BackupPasswordResult {
+                    password: password.expose().to_string(),
+                };
+                return outcome(id, Outcome::Ok(result));
+            }
+            Err(Refusal::NotAllowed(why)) => return refuse(why, &p.destination),
+            Err(Refusal::NoPassword) => {
+                tracing::warn!(
+                    conn_id = conn.conn_id,
+                    client_pid,
+                    destination = p.destination,
+                    trace_id,
+                    "backup/password: no password for the destination on this PC"
+                );
+                ErrorBody::new(
+                    &codes::BACKUP_WRONG_PASSWORD,
+                    format!(
+                        "The backup password on this PC doesn't open the backups on {}. Reconnect them with your recovery sheet: lil backup reconnect.",
+                        p.destination
+                    ),
+                    trace_id,
+                )
+            }
+            Err(Refusal::Store(e)) => {
+                tracing::warn!(
+                    conn_id = conn.conn_id,
+                    client_pid,
+                    destination = p.destination,
+                    error = %e,
+                    trace_id,
+                    "backup/password: the secret store failed"
+                );
+                ErrorBody::new(
+                    &codes::STORE_IO,
+                    "The backup password could not be read from Credential Manager.",
+                    trace_id,
+                )
+            }
+        };
+        outcome::<BackupPasswordResult>(id, Outcome::Error { error })
     }
 
     /// `core/hello`, in the order of the module docs. `None`: the reply is already queued

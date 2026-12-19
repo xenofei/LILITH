@@ -1935,6 +1935,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
  "zip",
 ]
 

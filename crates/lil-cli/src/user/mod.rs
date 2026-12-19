@@ -1,7 +1,8 @@
 //! The `lil` user commands over `lil-client` (ARCH-016, ARCH-018, ARCH-030): `status`, `call`,
 //! `events --follow`, `core stop`, `workspace init|use`, `notify`, `note`, `doctor`, `confirm-window` and `test --real`. Spec Appendix D, "The `lil` user
 //! commands", and Appendices E and F, "The `lil` commands this plan adds", are the contract for
-//! their flags, output and exit codes. `hook` runs the Claude Code plugin's hooks.
+//! their flags, output and exit codes. `hook` runs the Claude Code plugin's hooks. `backup
+//! password-command` is restic's (Appendix L "`lil backup`").
 //!
 //! Every command builds its [`ClientConfig`] for the process's channel as a `cli` caller
 //! ([`config`]). `status`, `call` and `events` name the workspace the `cli` chain resolves
@@ -18,6 +19,7 @@
 //! A [`ClientError`] (about 250 bytes) never crosses a function boundary here: each command
 //! maps it where it occurs to its plain message on stderr and exit code 2 ([`cannot_run`]).
 
+mod backup;
 mod call;
 mod confirm_window;
 mod core;
@@ -165,6 +167,9 @@ pub enum UserCommand {
         #[arg(value_enum)]
         event: hook::HookEvent,
     },
+    /// Backups (Appendix L). This version has restic's own command only.
+    #[command(subcommand)]
+    Backup(BackupCommand),
     /// Run the tests that need real engines and hardware, from the source checkout: the
     /// `real_*` tests, attached to the ComfyUI on the configured port. Exits 2 outside the
     /// checkout.
@@ -196,6 +201,16 @@ pub enum WorkspaceCommand {
     Use {
         /// A workspace folder (it holds lilith.yaml).
         path: PathBuf,
+    },
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum BackupCommand {
+    /// restic's password command, not for people: prints the backup password for a restic
+    /// LILITH started, and nothing for anyone else.
+    PasswordCommand {
+        /// The destination id (dst_ and 8 lowercase hex characters).
+        destination: String,
     },
 }
 
@@ -245,6 +260,9 @@ pub fn run(cmd: UserCommand, global: &GlobalArgs) -> i32 {
         UserCommand::ConfirmWindow { id } => confirm_window::run(global, id.as_deref()),
         UserCommand::Hook { event } => Ok(hook::run(event, global)),
         UserCommand::Test { real: _, record } => test_real::run(record.as_deref()),
+        UserCommand::Backup(BackupCommand::PasswordCommand { destination }) => {
+            Ok(backup::password_command(global, &destination))
+        }
     };
     match result {
         Ok(code) | Err(Exit(code)) => code,

@@ -98,6 +98,15 @@ impl BlockingClient {
         self.rt.block_on(self.client.app_call(method, params))
     }
 
+    /// [`Client::backup_password`].
+    pub fn backup_password(
+        &self,
+        destination: &str,
+    ) -> Result<Outcome<lil_protocol::backup::BackupPasswordResult>, ClientError> {
+        not_on_gui_thread("blocking::BlockingClient::backup_password");
+        self.rt.block_on(self.client.backup_password(destination))
+    }
+
     /// [`Client::list_tools`].
     pub fn list_tools(&self) -> Result<Vec<ToolDescriptor>, ClientError> {
         not_on_gui_thread("blocking::BlockingClient::list_tools");

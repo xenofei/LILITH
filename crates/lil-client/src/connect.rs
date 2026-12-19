@@ -228,6 +228,23 @@ impl Client {
         decode(result, method)
     }
 
+    /// `backup/password` (protocol 1.5, Appendix L): the repository password of `destination`,
+    /// which the core gives only to a `cli` session whose process restic started for an
+    /// operation of the core that is open. A refusal (`caller.not_allowed`) is an error
+    /// outcome, not a [`ClientError`]. Needs `backups.v1` in the shared capabilities, which
+    /// this client offers; the caller checks the hello first. The answer is never logged.
+    pub async fn backup_password(
+        &self,
+        destination: &str,
+    ) -> Result<Outcome<lil_protocol::backup::BackupPasswordResult>, ClientError> {
+        let params = lil_protocol::backup::BackupPasswordParams {
+            destination: destination.to_string(),
+        };
+        let method = lil_protocol::backup::PASSWORD;
+        let result = self.conn.call(method, to_value(&params)).await?;
+        decode(result, method)
+    }
+
     /// The connection, for the session's own event sink.
     pub(crate) fn conn(&self) -> &Arc<Conn> {
         &self.conn
