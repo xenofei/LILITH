@@ -652,7 +652,7 @@ impl qobject::JsonListModel {
                 } else if self.held.len() < EVENT_BUFFER_MAX {
                     self.as_mut().rust_mut().held.push(row);
                 } else {
-                    tracing::warn!(topic = %self.topic, "too many events during a load: it loads once more when it lands");
+                    tracing::info!(topic = %self.topic, "too many events during a load: it loads once more when it lands");
                     let mut rust = self.as_mut().rust_mut();
                     rust.held.clear();
                     rust.overflowed = true;

@@ -2036,7 +2036,7 @@ async fn signoff_locked(
                 .iter()
                 .any(|(path, hex)| *path == key && recorded == Some(hex.as_str()));
             if !agrees {
-                tracing::warn!(path = %rel, file = %key, "a chosen file's hash differs from the sealed file");
+                tracing::warn!(answered = true, path = %rel, file = %key, "a chosen file's hash differs from the sealed file");
                 return Err(conflict(&rel));
             }
         }
@@ -2050,7 +2050,7 @@ async fn signoff_locked(
             .collect();
         let expected: BTreeSet<&str> = sealed_files.iter().map(|(p, _)| p.as_str()).collect();
         if recorded != expected {
-            tracing::warn!(path = %rel, "the sealed version's keys in `hashes` aren't exactly its files");
+            tracing::warn!(answered = true, path = %rel, "the sealed version's keys in `hashes` aren't exactly its files");
             return Err(conflict(&rel));
         }
         out.set("hashes", Value::Object(hashes));

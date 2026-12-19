@@ -439,7 +439,7 @@ async fn edit(
                 tracing::info!(file = %file.display(), "suite.toml changed outside the core; re-reading");
             }
             Swap::Changed => {
-                tracing::warn!(file = %file.display(), "suite.toml changed outside the core again; not written");
+                tracing::warn!(answered = true, file = %file.display(), "suite.toml changed outside the core again; not written");
                 return Err(StoreError::HashConflict {
                     path: label(),
                     backup: None,
@@ -507,13 +507,13 @@ async fn swap(
             Ok(swap) => return Ok(swap),
             Err(SwapError::Before(e)) if retryable(&e) => {
                 if !backoff.wait().await {
-                    tracing::warn!(file = %file.display(), error = %e, "suite.toml stayed held past the retry budget");
+                    tracing::warn!(answered = true, file = %file.display(), error = %e, "suite.toml stayed held past the retry budget");
                     return Err(StoreError::Busy(label()));
                 }
             }
             Err(SwapError::Before(e)) => return Err(error(file, &e)),
             Err(SwapError::After { backup, error }) => {
-                tracing::warn!(file = %file.display(), backup = %backup.display(), %error, "a suite.toml swap stopped after the replace; the backup stays");
+                tracing::warn!(answered = true, file = %file.display(), backup = %backup.display(), %error, "a suite.toml swap stopped after the replace; the backup stays");
                 return Err(StoreError::Io {
                     path: backup.display().to_string(),
                     why: format!(
@@ -631,7 +631,7 @@ async fn place(
     match retrying(|| remove_if_hash(b1, expected)).await {
         Ok(true) => return Ok(Swap::Done),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            tracing::warn!(backup = %b1.display(), "the suite.toml backup vanished before it was checked");
+            tracing::info!(backup = %b1.display(), "the suite.toml backup vanished before it was checked");
             return Ok(Swap::Done);
         }
         Err(e) => return Err(after(b1)(e)),
@@ -639,7 +639,7 @@ async fn place(
     }
     // An outside edit landed between the check and the replace: it goes back under its name,
     // and the target (this core's bytes, or a newer outside save) goes to the second backup.
-    tracing::warn!(file = %file.display(), "an outside edit landed during a suite.toml write; putting it back");
+    tracing::info!(file = %file.display(), "an outside edit landed during a suite.toml write; putting it back");
     match retrying(|| fsops::replace(file, b1, b2)).await {
         Ok(()) => {}
         // The target went to the second backup; the outside edit is still in the first.
@@ -659,7 +659,7 @@ async fn place(
             let kept = retrying(|| set_aside(b2, names.dir, names.name, &stamp))
                 .await
                 .map_err(after(b2))?;
-            tracing::warn!(kept = %kept.display(), "a newer outside save of suite.toml met the put-back; kept beside it");
+            tracing::info!(kept = %kept.display(), "a newer outside save of suite.toml met the put-back; kept beside it");
             Ok(Swap::Kept(kept))
         }
         Err(e) => Err(after(b2)(e)),

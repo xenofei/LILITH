@@ -238,7 +238,7 @@ pub(super) fn refuse_link_at(trash: &Path, probe: &dyn Probe) -> io::Result<()> 
             .reparse_tag(trash)?
             .is_some_and(lil_platform::fs::is_name_surrogate)
     {
-        tracing::warn!(trash = %trash.display(), "a folder in the trash path is a link, so the trash is not used; remove the link");
+        tracing::warn!(answered = true, trash = %trash.display(), "a folder in the trash path is a link, so the trash is not used; remove the link");
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -624,7 +624,7 @@ impl Store {
         .await
         .map_err(|e| StoreError::io(rel, &e))?;
         if let Some(entry) = conflict {
-            tracing::warn!(path = %rel, entry = %entry, "a locks entry with an 8.3 alias that names nothing on disk could name this path once restored; the restore is refused");
+            tracing::warn!(answered = true, path = %rel, entry = %entry, "a locks entry with an 8.3 alias that names nothing on disk could name this path once restored; the restore is refused");
             return Err(StoreError::Locked(rel.clone()));
         }
         Ok(())
@@ -664,7 +664,7 @@ impl Store {
                 .ok()
                 .and_then(|t| Manifest::parse(t).ok())
             else {
-                tracing::warn!(manifest = %manifest, "a manifest that doesn't parse; its locks aren't known, so its folder isn't trashed");
+                tracing::warn!(answered = true, manifest = %manifest, "a manifest that doesn't parse; its locks aren't known, so its folder isn't trashed");
                 return Err(StoreError::LocksUnreadable(manifest));
             };
             found.push((manifest, m.view().locks));
@@ -758,7 +758,7 @@ impl Store {
         if reason == ASSET_TRASH_REASON
             && let Err(e) = self.failpoints().hit("store.after_asset_trash")
         {
-            tracing::warn!(path = %rel, error = %e, "fail point store.after_asset_trash");
+            tracing::info!(path = %rel, error = %e, "fail point store.after_asset_trash");
         }
         self.emit(vec![StoreEvent {
             path: rel.clone(),

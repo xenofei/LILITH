@@ -155,20 +155,20 @@ fn from_file(mut file: Map<String, Value>) -> BrowserState {
             .into_iter()
             .filter_map(|(key, entry)| {
                 if !is_source_key(&key) {
-                    tracing::warn!(key = %key, "a browser state entry isn't a source key, so it is left out");
+                    tracing::info!(key = %key, "a browser state entry isn't a source key, so it is left out");
                     return None;
                 }
                 match serde_json::from_value::<SourceState>(entry) {
                     Ok(state) => Some((key, state)),
                     Err(e) => {
-                        tracing::warn!(key = %key, error = %e, "a browser source's state isn't the shape, so it is left out");
+                        tracing::info!(key = %key, error = %e, "a browser source's state isn't the shape, so it is left out");
                         None
                     }
                 }
             })
             .collect(),
         Some(_) => {
-            tracing::warn!("the browser state's sources aren't a map, so they are left out");
+            tracing::info!("the browser state's sources aren't a map, so they are left out");
             BTreeMap::new()
         }
     };
@@ -176,7 +176,7 @@ fn from_file(mut file: Map<String, Value>) -> BrowserState {
         Some(Value::String(key)) if is_source_key(&key) => Some(key),
         None | Some(Value::Null) => None,
         Some(other) => {
-            tracing::warn!(last_source = %other, "the browser's last source isn't a source key, so it is left out");
+            tracing::info!(last_source = %other, "the browser's last source isn't a source key, so it is left out");
             None
         }
     };
@@ -184,7 +184,7 @@ fn from_file(mut file: Map<String, Value>) -> BrowserState {
         Some(Value::String(loupe)) => Some(loupe),
         None | Some(Value::Null) => None,
         Some(other) => {
-            tracing::warn!(loupe = %other, "the browser's loupe setting isn't text, so it is left out");
+            tracing::info!(loupe = %other, "the browser's loupe setting isn't text, so it is left out");
             None
         }
     };

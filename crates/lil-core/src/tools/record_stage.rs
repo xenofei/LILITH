@@ -47,7 +47,7 @@ impl RecordStage for WorkspaceRecord {
                 return;
             };
             let Some(open) = ctx.workspace.as_ref() else {
-                tracing::error!(tool = %d.name, "a record plan without a workspace");
+                tracing::error!(answered = true, tool = %d.name, "a record plan without a workspace");
                 *out = Outcome::Error {
                     error: ErrorBody::new(
                         &codes::CORE_BUG,
@@ -94,7 +94,7 @@ impl RecordStage for WorkspaceRecord {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(tool = %d.name, trace_id = %ctx.trace_id, error = %e, "the Record stage failed");
+                    tracing::warn!(answered = true, tool = %d.name, trace_id = %ctx.trace_id, error = %e, "the Record stage failed");
                     *out = Outcome::Error {
                         error: e.to_error(&ctx.trace_id),
                     };

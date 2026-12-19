@@ -940,7 +940,7 @@ impl RpcRouter {
         };
         let trace_id = self.ids.id("t");
         if p.schema_hash != schema_hash() {
-            tracing::warn!(
+            tracing::info!(
                 conn_id = conn.conn_id,
                 client_schema_hash = %p.schema_hash,
                 core_schema_hash = %schema_hash(),
@@ -1111,7 +1111,7 @@ impl RpcRouter {
         let pending = match self.confirm.request(request).await {
             Ok(pending) => pending,
             Err(e) => {
-                tracing::error!(error = %e, trace_id, "core/drain's confirmation could not be stored");
+                tracing::error!(answered = true, error = %e, trace_id, "core/drain's confirmation could not be stored");
                 let error = ErrorBody::new(
                     &codes::STATE_UNAVAILABLE,
                     "The core's state database is not available, so stopping it can't be confirmed; try again.",
@@ -1336,6 +1336,7 @@ impl Router for RpcRouter {
     fn panicked(&self, conn: &ConnCtx, id: Id) -> Response {
         let trace_id = self.ids.id("t");
         tracing::error!(
+            answered = true,
             conn_id = conn.conn_id,
             trace_id,
             "a request handler panicked; answered with core.bug"
@@ -1476,7 +1477,7 @@ fn thumb_view(s: ThumbState, trace_id: &str) -> Result<app::ThumbView, ErrorBody
         "pending" => app::ThumbStateWire::Pending,
         "icon" => app::ThumbStateWire::Icon,
         other => {
-            tracing::error!(state = other, path = %s.path, "a thumbnail state the wire doesn't have");
+            tracing::error!(answered = true, state = other, path = %s.path, "a thumbnail state the wire doesn't have");
             return Err(ErrorBody::new(
                 &codes::CORE_BUG,
                 format!("The thumbnail cache answered the state {other:?}, which isn't one."),

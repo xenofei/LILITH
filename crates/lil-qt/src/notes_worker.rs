@@ -60,7 +60,7 @@ pub fn request(app_dir: &Path) -> SpawnRequest {
 pub fn start_worker(app_dir: &Path, start: Start<'_>) -> Result<(), String> {
     let req = request(app_dir);
     if !req.exe.is_file() {
-        tracing::warn!(exe = %req.exe.display(), "the note runner isn't beside the app");
+        tracing::warn!(answered = true, exe = %req.exe.display(), "the note runner isn't beside the app");
         return Err(MISSING.into());
     }
     start(&req).map_err(|e| {

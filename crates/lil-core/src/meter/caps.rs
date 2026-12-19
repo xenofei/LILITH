@@ -272,7 +272,7 @@ fn sql(e: &rusqlite::Error) -> StateError {
 }
 
 fn state_unavailable(e: &StateError) -> ErrorBody {
-    tracing::error!(error = %e, "the caps' state.db failed; the call is refused (caps fail closed)");
+    tracing::error!(answered = true, error = %e, "the caps' state.db failed; the call is refused (caps fail closed)");
     ErrorBody::new(
         &codes::STATE_UNAVAILABLE,
         "The core's state database is not available, so the caps can't be checked; retry with the same idempotency key.",
@@ -611,7 +611,7 @@ impl Caps {
             changed
         };
         if outside_changed && !outside.is_empty() {
-            tracing::warn!(caps = ?outside, "suite.toml lost or loosened caps set in the app; the caps set stay");
+            tracing::info!(caps = ?outside, "suite.toml lost or loosened caps set in the app; the caps set stay");
             self.events
                 .publish(TOPIC, json!({"kind": "changed_outside"}));
         }
@@ -1245,7 +1245,7 @@ impl Caps {
                     if job.external_side_effects
                         && job.substatus == Some(Substatus::Interrupted) =>
                 {
-                    tracing::warn!(reservation = %r.id, job_id = %job.job_id, "an interrupted job with external side effects may have been charged; its reservation stays held");
+                    tracing::info!(reservation = %r.id, job_id = %job.job_id, "an interrupted job with external side effects may have been charged; its reservation stays held");
                     self.keep(&r.id).await?;
                 }
                 _ => self.settle(&r.id, None, false).await?,
@@ -1282,14 +1282,14 @@ impl Caps {
             .await
             .map_err(|e| state_unavailable(&e))?;
         if let Some(job) = job {
-            tracing::warn!(reservation = %r.id, job_id = %job.job_id, "a dead call's reservation was never handed over to its job; the jobs' repair decides it");
+            tracing::info!(reservation = %r.id, job_id = %job.job_id, "a dead call's reservation was never handed over to its job; the jobs' repair decides it");
             return Ok(false);
         }
         let rows = record::of_reservation(usage, &r.id)
             .await
             .map_err(|e| state_unavailable(&e))?;
         if rows.iter().any(|row| !row.logging) {
-            tracing::warn!(reservation = %r.id, "a dead call's usage was pending; its reservation stays held");
+            tracing::info!(reservation = %r.id, "a dead call's usage was pending; its reservation stays held");
             self.keep(&r.id).await?;
         } else if rows.is_empty() {
             // The meter never removes a call's row while its reservation is undecided
@@ -1301,7 +1301,7 @@ impl Caps {
             let billed = records
                 .iter()
                 .all(|rec| rec.get("status").and_then(Value::as_str) == Some("succeeded"));
-            tracing::warn!(reservation = %r.id, billed, "a dead call's usage line was written; its reservation is settled");
+            tracing::info!(reservation = %r.id, billed, "a dead call's usage line was written; its reservation is settled");
             self.settle_from_records(&r.id, &records, billed).await?;
         }
         Ok(true)
@@ -1426,7 +1426,7 @@ impl Caps {
         if !matches!(by.caller, CallerKind::Ui(_))
             || !by.capabilities.iter().any(|c| c == CAPS_CAPABILITY)
         {
-            tracing::warn!(caller = %by.caller, session = %by.id, "a caps change from a session that may not make one; refused");
+            tracing::warn!(answered = true, caller = %by.caller, session = %by.id, "a caps change from a session that may not make one; refused");
             return Err(ErrorBody::new(
                 &codes::CALLER_NOT_ALLOWED,
                 "Only the LILITH app can change the caps.",

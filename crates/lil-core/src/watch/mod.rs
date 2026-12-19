@@ -1392,7 +1392,7 @@ impl Shared {
                 if let Err(e) = self.index.set_state(&path, FileState::NeedsRepair).await {
                     tracing::warn!(path = %path, error = %e, "a manifest's needs-repair state couldn't be recorded");
                 }
-                tracing::warn!(path = %path, "a manifest needs repair; it is never rewritten");
+                tracing::info!(path = %path, "a manifest needs repair; it is never rewritten");
                 self.publish_asset(
                     &path,
                     json!({"kind": "needs_repair", "path": Self::in_asset(&path)}),
@@ -1410,7 +1410,7 @@ impl Shared {
                 if let Err(e) = self.index.set_state(&path, FileState::Missing).await {
                     tracing::warn!(path = %path, error = %e, "a missing file couldn't be recorded");
                 }
-                tracing::warn!(path = %path, "a file the suite expects disappeared outside it");
+                tracing::info!(path = %path, "a file the suite expects disappeared outside it");
                 self.publish_asset(
                     &path,
                     json!({"kind": "missing", "path": Self::in_asset(&path)}),

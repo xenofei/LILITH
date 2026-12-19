@@ -883,7 +883,7 @@ impl Confirm {
         let fail = |spec: &CodeSpec, message: String| ErrorBody::new(spec, message, &trace_id);
         let id = p.confirmation_id.clone();
         if !can_answer(by) {
-            tracing::warn!(caller = %by.caller, session = %by.id, "a toast deny from a session that can't answer; refused");
+            tracing::warn!(answered = true, caller = %by.caller, session = %by.id, "a toast deny from a session that can't answer; refused");
             return Err(fail(
                 &codes::CALLER_NOT_ALLOWED,
                 "Only the LILITH app can answer a confirmation.".into(),
@@ -937,7 +937,7 @@ impl Confirm {
             )
         };
         if !can_answer(by) {
-            tracing::warn!(caller = %by.caller, session = %by.id, "a confirmation answer from a session that can't answer; refused");
+            tracing::warn!(answered = true, caller = %by.caller, session = %by.id, "a confirmation answer from a session that can't answer; refused");
             return Err(fail(
                 &codes::CALLER_NOT_ALLOWED,
                 "Only the LILITH app can answer a confirmation.".into(),
@@ -1052,7 +1052,7 @@ impl Confirm {
         self.untrack(&id);
         tracing::info!(confirmation = %id, answer = answered.state.wire(), by = %by.caller, "a confirmation was answered");
         if let Err(e) = self.failpoints.hit(AFTER_ANSWER) {
-            tracing::warn!(error = %e, "fail point confirm.after_answer: the answered event is not published");
+            tracing::info!(error = %e, "fail point confirm.after_answer: the answered event is not published");
             return Ok(answered);
         }
         self.publish(Announce::Answered, &answered);
@@ -1074,7 +1074,7 @@ impl Confirm {
         limit: u32,
     ) -> Result<Vec<ConfirmationRow>, ErrorBody> {
         let state_error = |e: &StateError| {
-            tracing::error!(error = %e, "state.db failed while listing confirmations");
+            tracing::error!(answered = true, error = %e, "state.db failed while listing confirmations");
             ErrorBody::new(
                 &codes::STATE_UNAVAILABLE,
                 "The core's state database is not available; list again.",
@@ -1136,7 +1136,7 @@ impl Confirm {
                 self.ids.id("t"),
             )),
             Err(e) => {
-                tracing::error!(error = %e, "state.db failed while reading a confirmation");
+                tracing::error!(answered = true, error = %e, "state.db failed while reading a confirmation");
                 Err(ErrorBody::new(
                     &codes::STATE_UNAVAILABLE,
                     "The core's state database is not available; read it again.",

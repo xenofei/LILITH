@@ -1414,7 +1414,7 @@ impl Store {
         if let Err(e) = self.remove(&names.temp).await {
             tracing::warn!(path = %rel, error = %e, "a temp file could not be removed");
         }
-        tracing::warn!(path = %rel, "a write stopped mid-swap; recovery resolves it");
+        tracing::info!(path = %rel, "a write stopped mid-swap; recovery resolves it");
         if !self.path_exists(&names.b1).await {
             return error;
         }
@@ -1843,7 +1843,7 @@ impl Store {
                     match Manifest::parse(text) {
                         Ok((manifest, _warnings)) => manifest,
                         Err(e) => {
-                            tracing::warn!(path = %rel, error = %e, "manifest doesn't parse");
+                            tracing::warn!(answered = true, path = %rel, error = %e, "manifest doesn't parse");
                             return Err(StoreError::NeedsRepair(rel.clone()));
                         }
                     }
@@ -2124,7 +2124,7 @@ impl Store {
     /// (`probe.long_form`), so an entry recorded as an 8.3 alias comes back by its long name.
     /// Each component is read as Win32 opens it first (`PROMPT~1.` is `PROMPT~1`). An empty
     /// entry and the manifest itself are left out, and an entry that isn't a valid path is
-    /// skipped with a warning.
+    /// skipped and logged.
     ///
     /// # Errors
     /// `store.io` (naming the manifest) or `store.path_invalid` when a long form can't be read.
@@ -2144,7 +2144,7 @@ impl Store {
                 }
                 Ok(_) => {}
                 Err(_) => {
-                    tracing::warn!(manifest = %manifest, entry = %entry, "a locks entry that isn't a workspace path is skipped");
+                    tracing::info!(manifest = %manifest, entry = %entry, "a locks entry that isn't a workspace path is skipped");
                 }
             }
         }
@@ -2497,7 +2497,7 @@ impl Store {
                 return Err(
                     match self.move_aside(&names.b1, &names.dir, &names.name).await {
                         Ok(kept) => {
-                            tracing::warn!(path = %rel, kept = %kept, "an outside file took the target name; the old content was set aside");
+                            tracing::info!(path = %rel, kept = %kept, "an outside file took the target name; the old content was set aside");
                             if let Err(e) = self.state.finish_pending(rel.as_str(), None).await {
                                 tracing::warn!(path = %rel, error = %e, "a pending row could not be cleared");
                             }
@@ -2542,13 +2542,13 @@ impl Store {
             Ok(true) => Ok(true),
             Ok(false) => Err(self.put_back(rel, abs, names, fallback).await),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                tracing::warn!(path = %rel, "the backup of a replace vanished before it was checked");
+                tracing::info!(path = %rel, "the backup of a replace vanished before it was checked");
                 Ok(true)
             }
             Err(e) => {
                 // Unchecked: the backup may hold an outside edit. It stays, with the row, and
                 // the error names it.
-                tracing::warn!(path = %rel, error = %e, "the backup could not be checked; recovery checks it");
+                tracing::warn!(answered = true, path = %rel, error = %e, "the backup could not be checked; recovery checks it");
                 Err(StoreError::held_backup(rel, self.rel_of(&names.b1)))
             }
         }
@@ -2565,7 +2565,7 @@ impl Store {
         fallback: bool,
     ) -> StoreError {
         let held = || StoreError::held_backup(rel, self.rel_of(&names.b1));
-        tracing::warn!(path = %rel, "an outside edit landed during a write; putting it back");
+        tracing::info!(path = %rel, "an outside edit landed during a write; putting it back");
         if !fallback {
             let mut backoff = Backoff::new();
             loop {
@@ -2689,7 +2689,7 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Ok(false) => match self.move_aside(&names.b2, &names.dir, &names.name).await {
                 Ok(kept) => {
-                    tracing::warn!(path = %rel, kept = %kept, "a newer outside save met the put-back; kept beside the target");
+                    tracing::info!(path = %rel, kept = %kept, "a newer outside save met the put-back; kept beside the target");
                     vec![kept]
                 }
                 Err(e) => {
@@ -2854,7 +2854,7 @@ impl Store {
         // A row whose target the store wouldn't write (it never journals one): nothing is
         // restored onto it; its backups are set aside and the row cleared (audit H-2).
         if let Err(problem) = check_component(&name) {
-            tracing::warn!(path = %rel, why = %problem, "a pending row's target is no name the store writes; its backups are set aside");
+            tracing::info!(path = %rel, why = %problem, "a pending row's target is no name the store writes; its backups are set aside");
             for backup in backups {
                 let kept = self
                     .move_aside(&backup, &dir, &name)
@@ -2897,7 +2897,7 @@ impl Store {
                     continue;
                 }
                 // It changed since it was hashed: what it holds now is resolved below.
-                tracing::warn!(backup = %backup.display(), "a backup changed while recovery looked at it; it is kept");
+                tracing::info!(backup = %backup.display(), "a backup changed while recovery looked at it; it is kept");
                 if let Some(now) = self
                     .hash_of(&backup)
                     .await
@@ -2944,7 +2944,7 @@ impl Store {
                         continue;
                     }
                     // It changed since it was hashed: an outside edit, put back below.
-                    tracing::warn!(backup = %backup.display(), "a backup changed while recovery looked at it; it is an outside edit");
+                    tracing::info!(backup = %backup.display(), "a backup changed while recovery looked at it; it is an outside edit");
                 }
                 // An outside edit: the core's bytes are set aside, the edit goes back.
                 if self.path_exists(&abs).await {
@@ -3004,7 +3004,7 @@ impl Store {
                 .map(|e| e.to_string()),
         };
         if let Some(why) = refused {
-            tracing::warn!(backup = %backup.display(), path = %rel, why = %why, "a backup whose target the store wouldn't write is set aside, not restored");
+            tracing::info!(backup = %backup.display(), path = %rel, why = %why, "a backup whose target the store wouldn't write is set aside, not restored");
             let kept = self
                 .move_aside(backup, dir, name)
                 .await

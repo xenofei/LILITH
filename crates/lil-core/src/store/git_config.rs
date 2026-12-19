@@ -49,7 +49,7 @@ impl Store {
             why: format!("`{shown}` could not run: {e}"),
         })?;
         if captured.code.is_none() {
-            tracing::warn!(command = %shown, "git ran past its time limit and was stopped");
+            tracing::warn!(answered = true, command = %shown, "git ran past its time limit and was stopped");
             return Err(StoreError::Io {
                 path: ".git".to_string(),
                 why: format!(
@@ -96,7 +96,7 @@ impl Store {
             why: format!("`{shown}` could not run: {e}"),
         })?;
         if captured.code.is_none() {
-            tracing::warn!(command = %shown, "git ran past its time limit and was stopped");
+            tracing::warn!(answered = true, command = %shown, "git ran past its time limit and was stopped");
             return Err(StoreError::Io {
                 path: ".git".to_string(),
                 why: format!(

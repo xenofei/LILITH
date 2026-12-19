@@ -423,10 +423,10 @@ impl RefusalLog {
     fn refused(&mut self, why: &str) {
         let (line, report) = self.note(Instant::now());
         if report > 0 {
-            tracing::warn!(count = report, "more launches were counted out of the log");
+            tracing::info!(count = report, "more launches were counted out of the log");
         }
         if line {
-            tracing::warn!(why, "a launch's arguments were refused");
+            tracing::info!(why, "a launch's arguments were refused");
         }
     }
 }
@@ -434,7 +434,7 @@ impl RefusalLog {
 impl Drop for RefusalLog {
     fn drop(&mut self) {
         if self.counted > 0 {
-            tracing::warn!(
+            tracing::info!(
                 count = self.counted,
                 "more launches were counted out of the log"
             );
@@ -690,14 +690,14 @@ fn forward_as(
                     // Every instance busy for the whole budget: nothing serves the pipe (a hung
                     // instance, or a squatter that never answers).
                     Err(ConnectError::Busy) if Instant::now() + BUSY_RETRY >= deadline => {
-                        tracing::warn!("every instance of the app's pipe stayed busy for 2 s");
+                        tracing::warn!(answered = true, "every instance of the app's pipe stayed busy for 2 s");
                         return Err(ForwardError::Busy);
                     }
                     Err(ConnectError::Busy) => tokio::time::sleep(BUSY_RETRY).await,
                     // Held by a pipe whose DACL, or whose integrity label, leaves this launch
                     // out (review I-2).
                     Err(ConnectError::Io(e)) => {
-                        tracing::warn!(error = %e, "the app's pipe can't be opened");
+                        tracing::warn!(answered = true, error = %e, "the app's pipe can't be opened");
                         return Err(ForwardError::Untrusted);
                     }
                 }
@@ -707,6 +707,7 @@ fn forward_as(
             // Before a byte is written (I-1, I-6).
             if let Some(why) = judged(pid, me, |peer, me| server_refusal(peer, me, opened_at)) {
                 tracing::warn!(
+                    answered = true,
                     pid,
                     why,
                     "the app's pipe has a server this launch won't take"
@@ -718,7 +719,7 @@ fn forward_as(
             let hello = read_line(&mut reader).await.map_err(after_trust)?;
             if hello["untrusted"] == true {
                 // LILITH's own instance, checked above, refused this launch (review M-21).
-                tracing::warn!(pid, "the running LILITH didn't accept this launch");
+                tracing::warn!(answered = true, pid, "the running LILITH didn't accept this launch");
                 return Err(ForwardError::NotAccepted);
             }
             if hello["app"] != app || hello["pid"].as_u64() != Some(u64::from(pid)) {
@@ -732,6 +733,7 @@ fn forward_as(
             let answer = read_line(&mut reader).await.map_err(after_trust)?;
             if answer["proved"] != true || !proof.is_set() {
                 tracing::warn!(
+                    answered = true,
                     pid,
                     "the app's pipe is held by a process that can't prove it is its server"
                 );
@@ -1059,7 +1061,7 @@ pub fn route_then(
 ) -> Routed {
     let plan = crate::args::plan_args(&forwarded.args, env);
     if plan.refused.is_some() {
-        tracing::warn!("a launch's command line was refused by the running instance");
+        tracing::info!("a launch's command line was refused by the running instance");
         return Routed::Nothing;
     }
     let Some(Opened::Deny { id, token }) = plan.opened.clone() else {

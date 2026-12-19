@@ -1262,7 +1262,7 @@ pub fn elapsed_text(secs: i64) -> String {
 /// other channel nothing changes (`false`).
 fn hold_job_events(channel: &Channel, held: &watch::Sender<bool>, on: bool) -> bool {
     if !matches!(channel, Channel::Test(_)) {
-        tracing::warn!(%channel, "the job events lever is for test channels only; refused");
+        tracing::info!(%channel, "the job events lever is for test channels only; refused");
         return false;
     }
     held.send_replace(on);

@@ -444,7 +444,7 @@ fn read<T: Clone>(m: &RwLock<T>) -> T {
 }
 
 fn state_unavailable(e: &StateError, trace_id: &str) -> ErrorBody {
-    tracing::error!(trace_id, error = %e, "state.db failed during a job operation");
+    tracing::error!(answered = true, trace_id, error = %e, "state.db failed during a job operation");
     ErrorBody::new(
         &codes::STATE_UNAVAILABLE,
         "The core's state database is not available; retry with the same idempotency key.",
@@ -828,7 +828,7 @@ impl Shared {
             && before != Some(Substatus::Submitting)
             && let Err(e) = self.failpoints.hit("jobs.after_submitting")
         {
-            tracing::warn!(job_id = id, error = %e, "fail point jobs.after_submitting");
+            tracing::info!(job_id = id, error = %e, "fail point jobs.after_submitting");
         }
         Ok(Some(row))
     }
@@ -980,7 +980,7 @@ impl Shared {
             if let Some((before, after)) =
                 record::update(scope.db(), &row.job_id, c, self.now()).await?
             {
-                tracing::warn!(job_id = %after.job_id, substatus = ?after.substatus, "a job of an earlier core run is interrupted; it doesn't run again");
+                tracing::info!(job_id = %after.job_id, substatus = ?after.substatus, "a job of an earlier core run is interrupted; it doesn't run again");
                 self.announce(scope.workspace(), &after).await;
                 if never_ran(before)
                     && let Some(ctx) = self.ctx_from_row(&after, scope).await
@@ -1059,7 +1059,7 @@ impl Shared {
         let Some(kind) = self.static_kind(&row.kind) else {
             return false;
         };
-        tracing::warn!(job_id = %row.job_id, external_id = ?row.external_id, "a job with external side effects of an earlier core run is taken up again in its engine");
+        tracing::info!(job_id = %row.job_id, external_id = ?row.external_id, "a job with external side effects of an earlier core run is taken up again in its engine");
         if let Some(id) = &row.external_id {
             lock(&self.adopted).insert(id.clone());
         }
@@ -1815,7 +1815,7 @@ impl Shared {
                         if preempted {
                             return self.requeue(&info).await;
                         }
-                        tracing::warn!("a job's row is final or gone before its attempt; it doesn't run");
+                        tracing::info!("a job's row is final or gone before its attempt; it doesn't run");
                         self.leave(&info);
                         return self.pump();
                     }
@@ -1841,7 +1841,7 @@ impl Shared {
                     match run.await {
                         Ok(result) => result,
                         Err(e) => {
-                            tracing::error!(error = %e, "a job handler panicked");
+                            tracing::error!(answered = true, error = %e, "a job handler panicked");
                             Err(JobFailure::Final(ErrorBody::new(
                                 &codes::CORE_BUG,
                                 format!("The {} job failed with an internal error. This is a bug in LILITH.", info.spec.kind),
@@ -2099,7 +2099,7 @@ impl Shared {
             self.run_completions(&ctx, &outcome, done).await;
         }
         if !self.still_completing(id) {
-            tracing::warn!(
+            tracing::info!(
                 job_id = id,
                 "the shutdown step marked the job interrupted during its completions; its end is not recorded"
             );
@@ -2110,7 +2110,7 @@ impl Shared {
             End::Succeeded(done) => match self.recorded(info, done, now).await {
                 Some(c) => c,
                 None => {
-                    tracing::warn!(
+                    tracing::info!(
                         job_id = id,
                         "the shutdown step marked the job interrupted before its Record step; its end is not recorded"
                     );
@@ -2645,7 +2645,7 @@ impl Shared {
     /// `{kind: "unresponsive", on}` on `job:<id>` (ARCH-072).
     fn publish_unresponsive(&self, id: &str, on: bool) {
         if on {
-            tracing::warn!(
+            tracing::info!(
                 job_id = id,
                 "a running job has reported nothing for the stall time; it keeps running"
             );
@@ -2712,7 +2712,7 @@ impl Shared {
         for (id, scope) in slow {
             let shared = self.clone();
             tokio::spawn(async move {
-                tracing::warn!(job_id = %id, "a job runs past its watchdog bound (3 times its expected time, or its history's); it keeps running");
+                tracing::info!(job_id = %id, "a job runs past its watchdog bound (3 times its expected time, or its history's); it keeps running");
                 let c = Change {
                     watchdog: Some("slow".to_string()),
                     ..Change::default()
@@ -2846,7 +2846,7 @@ impl Shared {
             return outcome;
         }
         if let Err(e) = self.failpoints.hit("jobs.after_withdraw") {
-            tracing::warn!(job_id = id, error = %e, "fail point jobs.after_withdraw");
+            tracing::info!(job_id = id, error = %e, "fail point jobs.after_withdraw");
         }
         // Only while still deciding: a late "gone" may have taken the withdrawal over (M1),
         // and then its row and count are that path's.
@@ -2988,7 +2988,7 @@ impl Shared {
             late
         };
         for info in &late {
-            tracing::warn!(job_id = %info.id, "a job's completions did not finish before the shutdown; it is marked interrupted");
+            tracing::info!(job_id = %info.id, "a job's completions did not finish before the shutdown; it is marked interrupted");
             self.persist_one(info, true).await;
         }
     }

@@ -171,7 +171,7 @@ fn allowed_once(id: &str, action: Option<&str>, cap: Option<&Value>) -> Option<A
 }
 
 fn state_unavailable(e: &StateError) -> ErrorBody {
-    tracing::error!(error = %e, "state.db failed in the confirm stage");
+    tracing::error!(answered = true, error = %e, "state.db failed in the confirm stage");
     ErrorBody::new(
         &codes::STATE_UNAVAILABLE,
         "The core's state database is not available; retry with the same idempotency key.",

@@ -339,7 +339,7 @@ impl crate::tools::AssetUse for ServerAssetUse {
             let open = crate::jobs::record::open_rows(&workspace.state)
                 .await
                 .map_err(|e| {
-                    tracing::error!(error = %e, "the jobs couldn't be read for asset.trash's in-use check");
+                    tracing::error!(answered = true, error = %e, "the jobs couldn't be read for asset.trash's in-use check");
                     lil_protocol::ErrorBody::new(
                         &lil_protocol::codes::STATE_UNAVAILABLE,
                         "Whether a job uses this asset can't be told (the workspace's state \
@@ -911,7 +911,7 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     let start = caps.repair_then_recover(&meter).await;
     match start.repaired {
         Ok(0) => {}
-        Ok(n) => tracing::warn!(
+        Ok(n) => tracing::info!(
             count = n,
             "cap reservations of an earlier core run were repaired"
         ),
@@ -930,7 +930,7 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         }
     }
     match jobs.recover_suite().await {
-        Ok(marked) if !marked.is_empty() => tracing::warn!(
+        Ok(marked) if !marked.is_empty() => tracing::info!(
             count = marked.len(),
             "suite jobs of an earlier core run are interrupted; none runs again"
         ),
@@ -942,7 +942,7 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     // A dead core's held job reservations, decided by their jobs once those are recovered.
     match caps.repair_jobs().await {
         Ok(0) => {}
-        Ok(n) => tracing::warn!(
+        Ok(n) => tracing::info!(
             count = n,
             "job cap reservations of an earlier core run were repaired"
         ),
@@ -1428,7 +1428,7 @@ async fn watch_session_end(
         match msg {
             SessionEnd::QueryEnd => tracing::info!("the Windows session may end"),
             SessionEnd::CloseIgnored => {
-                tracing::warn!("the session-end window was sent WM_CLOSE from outside; ignored");
+                tracing::info!("the session-end window was sent WM_CLOSE from outside; ignored");
             }
             SessionEnd::End => {
                 tracing::info!("the Windows session ends");

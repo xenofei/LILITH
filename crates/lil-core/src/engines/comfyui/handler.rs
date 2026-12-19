@@ -1072,7 +1072,7 @@ async fn earlier_prompt(job: &JobCtx) -> Result<Earlier, JobFailure> {
     match read.await {
         Ok(earlier) => Ok(earlier),
         Err(e) => {
-            tracing::error!(job_id = %job.id, error = %e, "the job's row can't be read before its attempt");
+            tracing::error!(answered = true, job_id = %job.id, error = %e, "the job's row can't be read before its attempt");
             let e = error(
                 &codes::STATE_UNAVAILABLE,
                 "The job's state can't be read, so whether an earlier attempt sent its prompt \

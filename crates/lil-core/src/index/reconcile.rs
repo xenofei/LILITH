@@ -2190,7 +2190,7 @@ async fn look(
                         due: index.clock.monotonic() + parked_gap(0),
                     });
                 } else {
-                    tracing::warn!(path = %w.rel, "too many parked files; the next rescan looks at this one");
+                    tracing::info!(path = %w.rel, "too many parked files; the next rescan looks at this one");
                 }
             }
             Outcome::Skip => {

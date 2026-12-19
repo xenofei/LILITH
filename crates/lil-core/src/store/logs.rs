@@ -122,7 +122,7 @@ pub async fn append_local_line(
             Err(e) => return Err(StoreError::io(&shown, &e)),
         }
         if !backoff.wait().await {
-            tracing::warn!(log = %shown, "the append lock stayed held past the retry budget");
+            tracing::warn!(answered = true, log = %shown, "the append lock stayed held past the retry budget");
             return Err(StoreError::Busy(shown));
         }
     }
@@ -159,7 +159,7 @@ async fn append_line(
             Err(e) => return Err(StoreError::io(&shown, &e)),
         };
         if held && !backoff.wait().await {
-            tracing::warn!(log = %shown, "the append lock stayed held past the retry budget");
+            tracing::warn!(answered = true, log = %shown, "the append lock stayed held past the retry budget");
             return Err(StoreError::Busy(shown));
         }
     }

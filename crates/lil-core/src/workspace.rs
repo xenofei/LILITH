@@ -130,7 +130,7 @@ pub fn resolve_workspace(
         Ok(text) => match SuiteToml::parse(&text) {
             Ok(suite) => suite,
             Err(e) => {
-                tracing::warn!(file = %file.display(), error = %e, "suite.toml is not valid");
+                tracing::warn!(answered = true, file = %file.display(), error = %e, "suite.toml is not valid");
                 return Err(unknown(
                     "the workspace registry (suite.toml) cannot be read",
                 ));
@@ -140,7 +140,7 @@ pub fn resolve_workspace(
             return Err(unknown("no workspace is registered"));
         }
         Err(e) => {
-            tracing::warn!(file = %file.display(), error = %e, "cannot read suite.toml");
+            tracing::warn!(answered = true, file = %file.display(), error = %e, "cannot read suite.toml");
             return Err(unknown(
                 "the workspace registry (suite.toml) cannot be read",
             ));
@@ -169,7 +169,7 @@ pub fn resolve_workspace(
             "it is not a registered workspace, or its folder no longer exists",
         )),
         [(_, a), (_, b), ..] => {
-            tracing::warn!(id = requested, first = %a.display(), second = %b.display(), "two registered workspace folders claim one id");
+            tracing::warn!(answered = true, id = requested, first = %a.display(), second = %b.display(), "two registered workspace folders claim one id");
             Err(unknown(&format!(
                 "two registered folders claim it, \"{}\" and \"{}\"; remove the `id` line \
                  from one of their lilith.yaml files, and that folder takes its own id",
@@ -657,7 +657,7 @@ impl WorkspaceHub {
                 })
             })
             .map_err(|LockError { file, error: e }| {
-                tracing::error!(workspace = %ws.path.display(), file = %file.display(), error = %e, "core.lock can't be opened");
+                tracing::error!(answered = true, workspace = %ws.path.display(), file = %file.display(), error = %e, "core.lock can't be opened");
                 ErrorBody::new(
                     &STORE_IO,
                     format!(
@@ -727,7 +727,7 @@ impl WorkspaceHub {
             .await
             .unwrap_or_default();
         if !warnings.is_empty() {
-            tracing::warn!(workspace = %ws.path.display(), ?warnings, "the workspace's volume can't be fully trusted");
+            tracing::info!(workspace = %ws.path.display(), ?warnings, "the workspace's volume can't be fully trusted");
             self.events.publish(
                 "workspace",
                 json!({
@@ -1176,7 +1176,7 @@ pub(crate) fn default_of(env: &Env) -> Option<WorkspaceRef> {
 /// `state.unavailable` for a workspace `state.db` that can't be opened. A damaged, newer or
 /// mid-write file needs the person: a retry can't help, and `lil doctor` offers the repair.
 fn state_unavailable(ws: &WorkspaceRef, e: &StateError) -> ErrorBody {
-    tracing::error!(workspace = %ws.path.display(), error = %e, "the workspace state.db can't be opened");
+    tracing::error!(answered = true, workspace = %ws.path.display(), error = %e, "the workspace state.db can't be opened");
     let next = match e {
         StateError::TooNew { .. } | StateError::Corrupt(_) | StateError::HotJournal => {
             "this needs you: run `lil doctor` in a terminal; it explains what it found and asks \

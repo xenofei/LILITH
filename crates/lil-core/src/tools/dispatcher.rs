@@ -496,7 +496,7 @@ impl Dispatcher {
             Ok(outcome) => outcome,
             Err(e) => {
                 let text = join_error_text(e);
-                tracing::error!(tool = %name, trace_id, panic = %text, "the dispatcher pipeline panicked");
+                tracing::error!(answered = true, tool = %name, trace_id, panic = %text, "the dispatcher pipeline panicked");
                 let panicked = Outcome::Error {
                     error: core_bug(&name, text, &trace_id),
                 };
@@ -1109,7 +1109,7 @@ impl Inner {
             }
             Err(e) => {
                 let text = join_error_text(e);
-                tracing::error!(tool = %d.name, trace_id, panic = %text, "a tool panicked");
+                tracing::error!(answered = true, tool = %d.name, trace_id, panic = %text, "a tool panicked");
                 Outcome::Error {
                     error: core_bug(&d.name, text, trace_id),
                 }
@@ -1510,7 +1510,7 @@ impl Drop for Claim {
             return;
         }
         let (db, scope, key) = (self.db.clone(), self.scope.clone(), self.key.clone());
-        tracing::warn!(scope, key, "an unfinished idempotency claim is released");
+        tracing::info!(scope, key, "an unfinished idempotency claim is released");
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let in_flight = self.follow_up.take().map(FollowUp::start);
             rt.spawn(async move {
@@ -1559,6 +1559,7 @@ fn too_large(tool: &str, trace_id: &str) -> Outcome<ToolOutput> {
 fn replay(stored: &str, key: &str, trace_id: &str) -> Outcome<ToolOutput> {
     if !fits_response_result(stored) {
         tracing::error!(
+            answered = true,
             key,
             bytes = stored.len(),
             "a stored outcome is too large to send; the caller gets core.bug"
@@ -1572,7 +1573,7 @@ fn replay(stored: &str, key: &str, trace_id: &str) -> Outcome<ToolOutput> {
         };
     }
     serde_json::from_str(stored).unwrap_or_else(|e| {
-        tracing::error!(key, error = %e, "a stored outcome does not parse");
+        tracing::error!(answered = true, key, error = %e, "a stored outcome does not parse");
         Outcome::Error {
             error: ErrorBody::new(
                 &codes::CORE_BUG,
@@ -1586,7 +1587,7 @@ fn replay(stored: &str, key: &str, trace_id: &str) -> Outcome<ToolOutput> {
 /// `state.unavailable` for a call whose tool ran but whose outcome couldn't be stored: its row
 /// stays `running` until the core restarts, and `data.ran` is `true`.
 fn ran_but_not_saved(e: &StateError, tool: &str, trace_id: &str) -> Outcome<ToolOutput> {
-    tracing::error!(tool, trace_id, error = %e, "a tool ran, but its outcome could not be stored; its idempotency row stays running");
+    tracing::error!(answered = true, tool, trace_id, error = %e, "a tool ran, but its outcome could not be stored; its idempotency row stays running");
     let mut error = ErrorBody::new(
         &codes::STATE_UNAVAILABLE,
         "The call ran, but the core could not save its result. Until the core restarts, a retry \
@@ -1599,7 +1600,7 @@ fn ran_but_not_saved(e: &StateError, tool: &str, trace_id: &str) -> Outcome<Tool
 }
 
 fn state_unavailable(e: &StateError, trace_id: &str) -> Outcome<ToolOutput> {
-    tracing::error!(trace_id, error = %e, "state.db failed during a tool call");
+    tracing::error!(answered = true, trace_id, error = %e, "state.db failed during a tool call");
     Outcome::Error {
         error: ErrorBody::new(
             &codes::STATE_UNAVAILABLE,

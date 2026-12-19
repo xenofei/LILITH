@@ -194,7 +194,7 @@ impl Store {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => {
-                tracing::warn!(handle = %rel, error = %e, "a released staging handle still holds files; it stays as an orphan");
+                tracing::warn!(answered = true, handle = %rel, error = %e, "a released staging handle still holds files; it stays as an orphan");
                 Err(StoreError::Io {
                     path: rel.as_str().to_string(),
                     why: format!("the staging handle can't be removed: {e}"),

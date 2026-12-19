@@ -138,7 +138,7 @@ impl FailAction {
     fn fire(self, name: &str) -> io::Error {
         match self {
             FailAction::Abort => {
-                tracing::warn!(point = name, "fail point: abort");
+                tracing::info!(point = name, "fail point: abort");
                 lil_platform::process::terminate_self(ABORT_EXIT_CODE)
             }
             FailAction::DiskFull => io::Error::from_raw_os_error(112),
@@ -220,7 +220,7 @@ impl FailPoints {
         match FailPoints::parse(&spec) {
             Ok(points) => {
                 if !points.actions.is_empty() {
-                    tracing::warn!(spec = %spec, "fail points armed");
+                    tracing::info!(spec = %spec, "fail points armed");
                 }
                 Arc::new(points)
             }

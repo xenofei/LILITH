@@ -476,7 +476,7 @@ impl Meter {
                 && let Some(rv) = &row.reservation
                 && caps::undecided(&self.states.suite_db(), rv).await
             {
-                tracing::warn!(usage_id = %row.id, reservation = %rv, "a usage row of an earlier core run waits for its cap reservation's repair");
+                tracing::info!(usage_id = %row.id, reservation = %rv, "a usage row of an earlier core run waits for its cap reservation's repair");
                 continue;
             }
             if row.logging && self.logged(scope, &row).await {
@@ -1009,7 +1009,7 @@ impl UsageSink for Meter {
                     ctx,
                 }),
                 Err(e) => {
-                    tracing::error!(call_id = %ctx.call_id, code = %e.code, error = %e.message, "a write-ahead usage row could not be written; the call is not sent");
+                    tracing::error!(answered = true, call_id = %ctx.call_id, code = %e.code, error = %e.message, "a write-ahead usage row could not be written; the call is not sent");
                     Err(e)
                 }
             }

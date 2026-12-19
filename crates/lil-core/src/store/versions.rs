@@ -498,7 +498,7 @@ impl Store {
                     });
                 }
                 Seen::Missing | Seen::Folder => {
-                    tracing::warn!(path = %rel, "a derived file of the run isn't there; it isn't sealed");
+                    tracing::info!(path = %rel, "a derived file of the run isn't there; it isn't sealed");
                 }
             }
         }
@@ -647,7 +647,7 @@ impl Store {
                 }
             };
             if found != expected {
-                tracing::warn!(path = %rel, "a file changed outside the suite during its seal; it goes back to the run");
+                tracing::warn!(answered = true, path = %rel, "a file changed outside the suite during its seal; it goes back to the run");
                 return Err(StoreError::Changed {
                     path: rel,
                     expected,
@@ -923,7 +923,7 @@ impl Store {
     ) -> Result<Option<Sealed>, StoreError> {
         let version_rel = found.version;
         let refuse = |why: &str| {
-            tracing::warn!(version = %version_rel, why, "an existing version folder isn't this sign-off's; it is left as it is");
+            tracing::info!(version = %version_rel, why, "an existing version folder isn't this sign-off's; it is left as it is");
             Ok(None)
         };
         // Recorded in the manifest: a real collision.

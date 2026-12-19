@@ -585,7 +585,7 @@ impl StateDb {
             };
             match changed.map_err(|e| sql_error(&e))? {
                 0 => {
-                    tracing::error!(scope = %scope_key, key = %key, "no running idempotency row to finish");
+                    tracing::error!(answered = true, scope = %scope_key, key = %key, "no running idempotency row to finish");
                     Err(StateError::Io(format!(
                         "no idempotency row ({scope_key}, {key}) is running, so its outcome was \
                          not recorded"

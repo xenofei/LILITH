@@ -883,7 +883,7 @@ impl Index {
             if let Some(entry) = parked.get_mut(&key) {
                 entry.retries += 1;
                 if entry.retries >= PARKED_RETRIES {
-                    tracing::warn!(path = %path, "a file stayed unstable through every re-check; the next rescan looks at it again");
+                    tracing::info!(path = %path, "a file stayed unstable through every re-check; the next rescan looks at it again");
                     parked.remove(&key);
                 } else {
                     entry.due = now + parked_gap(entry.retries);

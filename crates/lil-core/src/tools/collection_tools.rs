@@ -594,7 +594,7 @@ pub async fn collection_filter(
             let resolver = Resolver::load(&open.index, &open.store).await?;
             let (live, warnings) = collections::live_refs(&resolver, &refs).await?;
             for w in warnings {
-                tracing::warn!(collection = %c.id, warning = %w, "assets.query by a collection");
+                tracing::info!(collection = %c.id, warning = %w, "assets.query by a collection");
             }
             Ok(CollectionFilter::Refs(live))
         }
