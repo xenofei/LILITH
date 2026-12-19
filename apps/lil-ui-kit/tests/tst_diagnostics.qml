@@ -1,8 +1,9 @@
 // The Diagnostics and Backups panels (ARCH-121, ARCH-126, ARCH-127, APP-133, APP-134, APP-136,
-// CORE-164, QA-083, ARCH-116) on FakeCore's scripted answers: versions, engines and their launch
-// profile, the queue, errors by code, the event log, the model inventory, the notification path,
-// the status lines, the bundle's export (into this process's temporary folder only, with a fake
-// shim: no window of Explorer's opens), floating and re-docking, and the accessibility walk.
+// CORE-164, QA-083, ARCH-116, APP-038) on FakeCore's scripted answers: versions, engines and their
+// launch profile, the queue, errors by code, the event log, the model inventory, the thumbnail
+// cache's size and "Clear", the notification path, the status lines, the bundle's export (into
+// this process's temporary folder only, with a fake shim: no window of Explorer's opens), floating
+// and re-docking, and the accessibility walk.
 import QtQuick
 import QtQuick.Dialogs
 import QtTest
@@ -985,6 +986,32 @@ TestCase {
         tryVerify(() => panel.models.view.itemAtIndex(3) !== null, 5000)
         for (const [row, size] of [[0, "500 B"], [1, "30 KiB"], [2, "144 MiB"], [3, "6.5 GiB"]])
             verify(shows(panel.models.view.itemAtIndex(row), size), size + ": " + texts(panel.models.view.itemAtIndex(row)).join(" | "))
+    }
+
+    // --- The thumbnail cache --------------------------------------------------------------------
+
+    function test_the_thumbnail_cache_shows_its_size_and_clears() { // spec: APP-038
+        const core = makeCore()
+        const panel = makePanel(core)
+        const card = panel.thumbCache
+        const forgot = {count: 0}
+        card.thumbs = {reset: () => { forgot.count += 1 }}
+        answer(core, isTool("diagnostics.thumbs"), ok({bytes: 144 * 1048576, entries: 1200, cap_bytes: 4096 * 1048576}))
+        tryVerify(() => shows(card, "Size: 144 MiB in 1,200 thumbnails, of a 4 GiB cap"), 5000, texts(card).join(" | "))
+        verify(shows(card, "[thumbnails] cache_cap_mib in suite.toml"), texts(card).join(" | "))
+
+        verify(button(card, "Clear"), "Clear is offered")
+        mouseClick(card.clearButton)
+        const call = answer(core, isTool("diagnostics.clear_thumbs"), ok({removed: 1200, bytes: 0, entries: 0, cap_bytes: 4096 * 1048576}))
+        compare(JSON.stringify(call.args), "{}")
+        tryVerify(() => shows(card, "Size: 0 B in 0 thumbnails"), 5000, texts(card).join(" | "))
+        compare(forgot.count, 1, "the app's thumbnails are forgotten, to be asked for again")
+
+        // A clear that fails says why, and forgets nothing.
+        mouseClick(card.clearButton)
+        answer(core, isTool("diagnostics.clear_thumbs"), failed({code: "workspace.not_found", message: "No default workspace."}))
+        tryVerify(() => shows(card, "The thumbnail cache wasn't cleared"), 5000, texts(card).join(" | "))
+        compare(forgot.count, 1)
     }
 
     function test_no_configured_comfyui_means_no_report_read() { // spec: CORE-164

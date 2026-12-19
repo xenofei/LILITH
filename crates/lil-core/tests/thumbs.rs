@@ -2383,6 +2383,97 @@ async fn clean_up_keeps_entries_touched_within_7_days() {
     r.shutdown().await;
 }
 
+/// The size cap (APP-038): over it, a clean-up pass removes the least recently used entries
+/// first, large renders (over 512 px) before tiers, until the rest fits.
+#[tokio::test(flavor = "multi_thread")] // spec: APP-038
+async fn over_its_cap_the_cache_drops_large_renders_then_tiers_least_recently_used_first() {
+    let r = Rig::new(fast());
+    let local = r.local();
+    let v = ImageRenderer.version();
+    let hour = Duration::from_secs(3600);
+    let at = |name: &[u8], px, old| {
+        plant_as(&local, &r.clock, &sha256_bytes(name), ("image", v, px), old)
+    };
+    let tier_old = at(b"t1", 96, 5 * hour);
+    let tier_new = at(b"t2", 256, hour);
+    let large_old = at(b"l1", 4096, 4 * hour);
+    let large_new = at(b"l2", 1024, 2 * hour);
+    let one = std::fs::metadata(&tier_old).unwrap().len();
+    let all_live = |_: &str| true;
+    let capped = |entries: u64| {
+        r.service(ThumbOptions {
+            cap_bytes: entries * one,
+            ..fast()
+        })
+    };
+
+    // Within the cap nothing goes, and every entry is live and recent.
+    assert_eq!(capped(4).clean_up(&all_live, true).await, 0);
+    // One entry too many: the least recently used large render goes, though a tier is older.
+    assert_eq!(capped(3).clean_up(&all_live, true).await, 1);
+    assert!(!large_old.exists() && large_new.exists() && tier_old.exists());
+    // The other large render goes before any tier.
+    assert_eq!(capped(2).clean_up(&all_live, true).await, 1);
+    assert!(!large_new.exists() && tier_old.exists() && tier_new.exists());
+    // Then the tiers, the least recently used first.
+    assert_eq!(capped(1).clean_up(&all_live, true).await, 1);
+    assert!(!tier_old.exists() && tier_new.exists());
+    r.shutdown().await;
+}
+
+/// A write that takes the cache over its cap trims it in the background (APP-038).
+#[tokio::test(flavor = "multi_thread")] // spec: APP-038
+async fn a_write_over_the_cap_trims_the_cache() {
+    let r = Rig::new(ThumbOptions {
+        cap_bytes: 1,
+        ..fast()
+    });
+    let local = r.local();
+    let old = plant(&local, &r.clock, &sha256_bytes(b"old"), DAY);
+    let bytes = picture(64, 64);
+    r.put(&work("fresh.png"), &bytes);
+    let _open = r.open().await;
+    let state = r
+        .thumbs
+        .ensure(&ws_path(&work("fresh.png")), None, 96)
+        .await;
+    assert_eq!(state.state, "ready", "{state:?}");
+    let until = Instant::now() + DEADLINE;
+    while old.exists() {
+        assert!(Instant::now() < until, "the trim never came");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(_open);
+    r.shutdown().await;
+}
+
+/// Diagnostics' size and "Clear" (APP-038): the cache's bytes and entries, and a clear that
+/// removes every entry.
+#[tokio::test(flavor = "multi_thread")] // spec: APP-038
+async fn the_cache_size_is_read_and_clear_removes_every_entry() {
+    let r = Rig::new(fast());
+    let local = r.local();
+    let a = plant(&local, &r.clock, &sha256_bytes(b"a"), DAY);
+    let b = plant_as(
+        &local,
+        &r.clock,
+        &sha256_bytes(b"b"),
+        ("image", ImageRenderer.version(), 2048),
+        Duration::ZERO,
+    );
+    // Not an entry: never counted, never removed.
+    let other = local.join("thumbs").join("notes.txt");
+    write_file(&other, b"x");
+    let bytes = std::fs::metadata(&a).unwrap().len() + std::fs::metadata(&b).unwrap().len();
+    let size = r.thumbs.cache_size().await.expect("a default workspace");
+    assert_eq!((size.bytes, size.entries), (bytes, 2));
+    let (removed, after) = r.thumbs.clear().await.expect("a default workspace");
+    assert_eq!(removed, 2);
+    assert_eq!((after.bytes, after.entries), (0, 0));
+    assert!(!a.exists() && !b.exists() && other.exists());
+    r.shutdown().await;
+}
+
 #[test] // spec: APP-038, APP-043
 fn paths_outside_the_workspace_are_params_invalid() {
     let env = TestEnv::new();
@@ -2445,6 +2536,53 @@ fn paths_outside_the_workspace_are_params_invalid() {
         matches!(thumb["state"].as_str(), Some("ready" | "pending" | "icon")),
         "{result}"
     );
+}
+
+/// Diagnostics' tools through the core (APP-038): `diagnostics.thumbs` reads the cache with the
+/// cap `suite.toml` sets (a test's own file), `diagnostics.clear_thumbs` empties it.
+#[test] // spec: APP-038
+fn the_core_serves_the_cache_size_with_its_cap_and_clears_it() {
+    let env = TestEnv::new();
+    let ws = env.copy_fixture_workspace("router");
+    env.register_workspace(&ws, true);
+    env.suite_toml_set("[thumbnails]\ncache_cap_mib = 3\n");
+    let clock = FakeClock::new();
+    let planted = plant(
+        &env.workspace_local_dir(&ws),
+        &clock,
+        &sha256_bytes(b"x"),
+        Duration::ZERO,
+    );
+    let bytes = std::fs::metadata(&planted).unwrap().len();
+    let base = CoreConfig::for_env(env.env.clone()).expect("core config");
+    let _core = start_in_thread(CoreConfig {
+        clock,
+        ids: Arc::new(SeqIds::new()),
+        test_parent_pid: None,
+        trusted: lil_core::identity::TrustedDirs {
+            app_dirs: vec![lil_testkit::ensure_built().dir.clone()],
+            test_app: true,
+            ..base.trusted.clone()
+        },
+        ..base
+    });
+    let mut app =
+        TestApp::start_with_capabilities(&env, Some(&ws), &[], lil_protocol::CAPABILITIES);
+    let read = app.tool("diagnostics.thumbs", json!({}), None);
+    assert_eq!(read["status"], "ok", "{read}");
+    assert_eq!(
+        read["structured"],
+        json!({"bytes": bytes, "entries": 1, "cap_bytes": 3 * 1024 * 1024}),
+        "{read}"
+    );
+    let cleared = app.tool("diagnostics.clear_thumbs", json!({}), Some("ik_clear"));
+    assert_eq!(cleared["status"], "ok", "{cleared}");
+    assert_eq!(
+        cleared["structured"],
+        json!({"removed": 1, "bytes": 0, "entries": 0, "cap_bytes": 3 * 1024 * 1024}),
+        "{cleared}"
+    );
+    assert!(!planted.exists());
 }
 
 #[test] // spec: APP-038, ARCH-112, ARCH-097

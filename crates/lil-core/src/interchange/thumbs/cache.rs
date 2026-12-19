@@ -4,6 +4,10 @@
 //! `.png` is reserved for a video's poster time; plan 4b writes none, and [`parse_entry`]
 //! reads it. Writes go through `fsops::write_workspace_local_file`, removals through
 //! `fsops::remove_workspace_local_file`.
+//!
+//! **The size cap** (APP-038): [`over_cap`] picks the entries that go when the cache is over its
+//! cap: the least recently used first (the oldest last write: a hit touches its entry), large
+//! renders (over [`LARGE_ABOVE_PX`]) before tiers.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -12,6 +16,9 @@ use std::time::{Duration, SystemTime};
 pub const THUMBS_DIR: &str = "thumbs";
 /// Clean-up keeps an entry whose hash nothing live holds while it was written within this.
 pub const KEEP_UNTOUCHED: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// An entry drawn above this size is a large render, which goes before the tiers when the cache
+/// is over its cap (APP-038).
+pub const LARGE_ABOVE_PX: u32 = 512;
 
 /// The cache folder of the local data folder `local_dir`.
 pub fn thumbs_dir(local_dir: &Path) -> PathBuf {
@@ -72,8 +79,41 @@ pub struct Entry {
     pub renderer: String,
     /// The renderer version its name holds; `None` when it doesn't fit a `u32`.
     pub version: Option<u32>,
+    /// The size in px its name holds; `None` when it doesn't fit a `u32`.
+    pub px: Option<u32>,
+    /// Its length in bytes.
+    pub bytes: u64,
     /// Its last write.
     pub modified: SystemTime,
+}
+
+impl Entry {
+    /// Whether it is a large render (over [`LARGE_ABOVE_PX`]); an entry whose size doesn't read
+    /// counts as one.
+    pub fn is_large(&self) -> bool {
+        self.px.is_none_or(|px| px > LARGE_ABOVE_PX)
+    }
+}
+
+/// The entries that go so that the rest of `entries` fit in `cap` bytes (APP-038): none when
+/// they fit already; else large renders before tiers, each the least recently used (the oldest
+/// last write) first, until what is left fits.
+pub fn over_cap(mut entries: Vec<Entry>, cap: u64) -> Vec<Entry> {
+    let mut total: u64 = entries.iter().map(|e| e.bytes).sum();
+    if total <= cap {
+        return Vec::new();
+    }
+    entries.sort_by(|a, b| {
+        (!a.is_large(), a.modified, &a.path).cmp(&(!b.is_large(), b.modified, &b.path))
+    });
+    entries
+        .into_iter()
+        .take_while(|e| {
+            let going = total > cap;
+            total = total.saturating_sub(e.bytes);
+            going
+        })
+        .collect()
 }
 
 /// Every cache file under `<local dir>\thumbs\<shard>\` whose name [`parse_entry`] reads and
@@ -117,10 +157,10 @@ pub fn list_entries(local_dir: &Path) -> Vec<Entry> {
             let Ok(modified) = meta.modified() else {
                 continue;
             };
-            // `parse_entry` read `<sha256>.<id>@<version>.`: the second part is there.
-            let (renderer, version) = name
-                .split('.')
-                .nth(1)
+            // `parse_entry` read `<sha256>.<id>@<version>.<px>`: those parts are there.
+            let mut parts = name.split('.').skip(1);
+            let (renderer, version) = parts
+                .next()
                 .and_then(|label| label.split_once('@'))
                 .unwrap_or_default();
             out.push(Entry {
@@ -128,9 +168,74 @@ pub fn list_entries(local_dir: &Path) -> Vec<Entry> {
                 sha256: sha.to_string(),
                 renderer: renderer.to_string(),
                 version: version.parse().ok(),
+                px: parts.next().and_then(|px| px.parse().ok()),
+                bytes: meta.len(),
                 modified,
             });
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, px: u32, bytes: u64, age_s: u64) -> Entry {
+        Entry {
+            path: PathBuf::from(name),
+            sha256: "0".repeat(64),
+            renderer: "image".into(),
+            version: Some(2),
+            px: Some(px),
+            bytes,
+            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 - age_s),
+        }
+    }
+
+    fn names(gone: &[Entry]) -> Vec<&str> {
+        gone.iter().map(|e| e.path.to_str().unwrap()).collect()
+    }
+
+    #[test] // spec: APP-038
+    fn under_the_cap_nothing_goes() {
+        let all = vec![entry("a", 256, 10, 9), entry("b", 2048, 20, 99)];
+        assert!(over_cap(all.clone(), 30).is_empty());
+        assert!(over_cap(Vec::new(), 0).is_empty());
+        assert_eq!(names(&over_cap(all, 29)), ["b"]);
+    }
+
+    #[test] // spec: APP-038
+    fn large_renders_go_before_tiers_each_least_recently_used_first() {
+        let all = vec![
+            entry("old-tier", 256, 10, 500),
+            entry("new-large", 1024, 30, 1),
+            entry("old-large", 4096, 30, 100),
+            entry("new-tier", 512, 10, 2),
+            entry("tier-at-scale", 640, 10, 50),
+        ];
+        // 90 bytes in all: the large ones go first, oldest first, then the tiers.
+        assert_eq!(names(&over_cap(all.clone(), 89)), ["old-large"]);
+        assert_eq!(
+            names(&over_cap(all.clone(), 30)),
+            ["old-large", "tier-at-scale", "new-large"]
+        );
+        assert_eq!(
+            names(&over_cap(all.clone(), 10)),
+            ["old-large", "tier-at-scale", "new-large", "old-tier"]
+        );
+        assert_eq!(over_cap(all, 0).len(), 5);
+    }
+
+    #[test] // spec: APP-038
+    fn an_entry_is_read_with_its_size_and_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let sha = "ab".repeat(32);
+        let path = entry_path(dir.path(), &sha, "image", 2, 1024);
+        lil_testkit::files::write_file(&path, &[0u8; 7]);
+        let found = list_entries(dir.path());
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].px, found[0].bytes), (Some(1024), 7));
+        assert!(found[0].is_large());
+    }
 }

@@ -63,6 +63,17 @@ impl SuiteToml {
             .unwrap_or(false)
     }
 
+    /// `[thumbnails] cache_cap_mib` (APP-038): the thumbnail cache's size cap in MiB, when it is
+    /// a whole number from 1 up; `None` (the default applies) when it is missing or isn't.
+    pub fn thumbnail_cache_cap_mib(&self) -> Option<u64> {
+        self.other
+            .get("thumbnails")
+            .and_then(|t| t.get("cache_cap_mib"))
+            .and_then(toml::Value::as_integer)
+            .and_then(|mib| u64::try_from(mib).ok())
+            .filter(|mib| *mib > 0)
+    }
+
     /// The `[power]` table (CORE-064): each value as the decimal text it was written as (a TOML
     /// string, integer or float); a key of another type is left out.
     pub fn power(&self) -> PowerToml {
@@ -199,6 +210,20 @@ impl SuiteToml {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test] // spec: APP-038
+    fn the_thumbnail_cache_cap_is_a_whole_number_of_mib() {
+        let cap = |text: &str| SuiteToml::parse(text).unwrap().thumbnail_cache_cap_mib();
+        assert_eq!(cap(""), None);
+        assert_eq!(cap("[thumbnails]\ncache_cap_mib = 512\n"), Some(512));
+        for odd in ["0", "-1", "\"512\"", "1.5", "true"] {
+            assert_eq!(
+                cap(&format!("[thumbnails]\ncache_cap_mib = {odd}\n")),
+                None,
+                "{odd}"
+            );
+        }
+    }
 
     #[test] // spec: APP-146, CORE-160, ARCH-127
     fn desktop_settings_default_and_ignore_unknown_or_odd_keys() {

@@ -62,7 +62,9 @@
 //!   built with the hub, before the registry: it fills the asset services' `thumbs` slot and
 //!   serves the router's `app/thumbs.request`. Its clean-up runs after the default workspace's
 //!   first finished reconcile and every 24 h, until the drain. Each render waits
-//!   `LIL_TEST_THUMB_SLOW_MS` first on a test channel.
+//!   `LIL_TEST_THUMB_SLOW_MS` first on a test channel. Its size cap is `suite.toml`'s
+//!   `[thumbnails] cache_cap_mib` as read at start, and its Diagnostics tools are registered
+//!   with Diagnostics' own.
 //! - The diagnostics ([`crate::diagnostics`], P4a-R24) are built with the telemetry and the
 //!   engines' slot before the dispatcher; they are its error sink (each error outcome is a
 //!   recent error) and a router observer (the apps' build ids for the bundle).
@@ -98,7 +100,7 @@ use crate::engines::tools::{EnginesSlot, register_engine_test_tools, register_en
 use crate::engines::{ComfyConfig, EngineClass, EngineState, Engines};
 use crate::events::EventBus;
 use crate::inbox::{EngineOutput, Inbox, InboxOptions, STABLE_WAIT, register_inbox_tools};
-use crate::interchange::thumbs::{ThumbOptions, ThumbService};
+use crate::interchange::thumbs::{ThumbOptions, ThumbService, register_thumbs_tools};
 use crate::interchange::{Interchange, Notifier, NotifierParts, register_interchange_tools};
 use crate::jobs::Estimator;
 use crate::jobs::scheduler::GpuScheduler;
@@ -591,6 +593,7 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         events.clone(),
         ThumbOptions {
             slow: cfg.thumb_slow,
+            cap_bytes: crate::interchange::thumbs::cap_bytes(thumbnail_cache_cap_mib(&cfg.env)),
             ..ThumbOptions::default()
         },
     );
@@ -682,6 +685,7 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         },
     );
     register_diagnostics_tools(&mut registry, &diagnostics);
+    register_thumbs_tools(&mut registry, &thumbs);
     // The desktop (P4a-R24): the real one on stable and dev, the fake on test channels, so no
     // test reads the real desktop or holds a real power request (QA-038).
     let fake_desktop = cfg.test_tools.then(|| {
@@ -1298,6 +1302,12 @@ fn core_dir() -> std::path::PathBuf {
 /// doesn't parse (logged), or no such key. Read once, at start.
 fn preempt_agent_batches(env: &Env) -> bool {
     read_suite_toml(env, "[jobs]").is_some_and(|suite| suite.preempt_agent_batches())
+}
+
+/// `[thumbnails] cache_cap_mib` of `suite.toml` (APP-038): `None` (the default cap) for no
+/// file, a file that doesn't parse (logged), or no such whole number. Read once, at start.
+fn thumbnail_cache_cap_mib(env: &Env) -> Option<u64> {
+    read_suite_toml(env, "[thumbnails]").and_then(|suite| suite.thumbnail_cache_cap_mib())
 }
 
 /// The `[power]` settings of `suite.toml` (CORE-064); the defaults where there are none.
