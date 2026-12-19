@@ -246,3 +246,8 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Plan | A numbered implementation plan in `docs/superpowers/plans/`, written only when it is next. | sprint, milestone | roadmap |
 | Ruling | A decision made while a plan runs. | decision (a `(decision)` rule is binding spec text) | QA-090 |
 | Decision record | A short file in `docs/decisions/` about one cross-cutting decision. | decision log, ledger | §0.3, `docs/decisions/README.md` |
+| Reference-products register | `docs/reference/reference-products.md`: for each task the suite does, the two or three best products it is compared with. | competitor list, benchmark (a measured test) | QA-104 |
+| Dependency list | `dev/dependencies.toml`: everything the suite depends on, each with its pinned version, the file that holds the pin, and where its releases and security notices are read. | lockfile (`Cargo.lock` is one source of it), SBOM | QA-099 |
+| Dependency check | `lil dev deps-check`: the developer command that reads the dependency list's sources and writes an update report. | update check, add-on check (the hubs' check), audit (`cargo-audit`'s) | QA-100 |
+| Update report | The dated report of the dependency check: newer releases with links to their notes, and security notices. | changelog, release notes (a product's own) | QA-100 |
+| Update lane | One of the three ways an update report's item is handled: the security lane, the major lane and the routine lane. | update channel (a channel is a build's, OPS-092), hotfix | QA-102, QA-103 |
