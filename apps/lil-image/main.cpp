@@ -35,8 +35,10 @@
 // ui:image, starting a core if none runs, and the engine makes Core at once. Under --smoke-exit
 // Core is made without a session, so it starts no core: the deploy check measures the start
 // and reads the `core_object` line, which says the deployed Lilith.Core module loaded.
-// The shell (APP-001, P4a-R16): ShellWindow gets Core and the app's state folder
-// (lil_qt::app_state_dir), where it restores and saves its layout. The GUI-thread stall watchdog
+// The shell (APP-001, P4a-R16): ShellWindow gets Core, the app's state folder
+// (lil_qt::app_state_dir), where it restores and saves its layout, and the shared panels' state
+// folder (lil_qt::shared_state_dir, Appendix J "Shared panels keep one state"), where the Asset
+// browser's and the Jobs panel's state live for every app. The GUI-thread stall watchdog
 // logs stalls once the window is interactive (lilshim/StallWatchdog.h), and the font database is
 // filled off the GUI thread.
 //
@@ -265,15 +267,17 @@ int main(int, char **)
         lilshim::applyThemeFont(theme->property("fontFamily").toString());
     QObject *core = engine.singletonInstance<QObject *>("Lilith.Core", "Core");
     lilshim::logEvent(QStringLiteral("core_object"), {{"loaded", core != nullptr}});
-    // The shell takes the core and the app's state folder, where its layout lives (P4a-R16);
-    // under --smoke-exit none, so the deploy check neither reads nor writes the app's state.
-    // A confirm-window start doesn't own the app's state, and has no shell.
+    // The shell takes the core, the app's state folder, where its layout lives (P4a-R16), and the
+    // shared panels' state folder; under --smoke-exit neither, so the deploy check neither reads
+    // nor writes any state. A confirm-window start doesn't own the app's state, and has no shell.
     if (plan.confirm_mode) {
         engine.setInitialProperties({{QStringLiteral("core"), QVariant::fromValue(core)}});
     } else {
         const QString stateDir = plan.smoke_exit ? QString() : fromRust(lil_qt::app_state_dir());
+        const QString sharedStateDir = plan.smoke_exit ? QString() : fromRust(lil_qt::shared_state_dir());
         engine.setInitialProperties({{QStringLiteral("core"), QVariant::fromValue(core)},
-                                     {QStringLiteral("stateDir"), stateDir}});
+                                     {QStringLiteral("stateDir"), stateDir},
+                                     {QStringLiteral("sharedStateDir"), sharedStateDir}});
     }
     const char *const windowType = plan.confirm_mode ? "ConfirmWindow" : "ShellWindow";
     engine.loadFromModule("Lilith.UiKit", windowType);

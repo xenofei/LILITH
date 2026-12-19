@@ -33,7 +33,7 @@
 //   started it go to `jobs.list` as `status`, `kind` and `origin`, and the same test keeps the
 //   `jobs` events that don't match out of the list (the model takes every event). The live list
 //   isn't filtered: its places and ETAs are the whole queue's. "Clear inactive" (P4c-R22) keeps a
-//   time per workspace in the app's `jobs.json` (`ShellState.setClearedBefore`, through
+//   time per workspace in the shared `jobs.json` (`ShellState.setClearedBefore`, through
 //   `stateDir`) and hides the finished jobs that ended before it (to the whole second, as the
 //   core's `finished`); no record is deleted and no core call is made. "Show cleared" shows them
 //   again for as long as the panel is open. The loads after it (start, a workspace's, "Show
@@ -91,8 +91,8 @@ Rectangle {
     required property string title
     // The app whose own jobs "Cancel all from this app" cancels (its jobs' `origin.id`).
     property string app: "image"
-    // The app's state folder (Panels.js wantsStateDir): where "Clear inactive" keeps its time;
-    // empty, it holds only while the panel is open.
+    // The shared panels' state folder (Panels.js wantsStateDir, sharedState): where "Clear
+    // inactive" keeps its time for every app; empty, it holds only while the panel is open.
     property string stateDir
 
     // The Finished list's filters: a finished status, a kind and an origin surface ("" is any).

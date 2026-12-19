@@ -11,6 +11,9 @@
 //   front   (optional) true: its area's front tab in the Default layout, and when a restore docks
 //           it there
 //   wantsStateDir  (optional) true: the panel takes the shell's `stateDir`, if it declares it
+//   sharedState    (optional) true: its state is a shared panel's (`browser.json`, `jobs.json`),
+//                  kept for every app in the shell's `sharedStateDir`, `<local dir>\shell`
+//                  (Appendix J "Shared panels keep one state"); the `stateDir` it takes is that one
 //   wantsShown     (optional) true: the panel takes its dock's `shown` (true from the first time
 //                  the panel is on the screen (visible in front of its tabs, in a shown window),
 //                  then for good, P4c-R18), if it declares it. Plan 4a's panels don't ask:
@@ -22,7 +25,7 @@ const all = [
     {id: "home", title: "Home", source: "../panels/home/HomePanel.qml", area: "centre", action: "panel.home",
      wantsStateDir: true},
     {id: "jobs", title: "Jobs", source: "../panels/jobs/JobsPanel.qml", area: "right",
-     action: "panel.jobs", wantsStateDir: true},
+     action: "panel.jobs", wantsStateDir: true, sharedState: true},
     {id: "confirmations", title: "Confirmations", source: "../panels/confirmations/ConfirmationsPanel.qml", area: "right",
      action: "panel.confirmations"},
     {id: "hardware", title: "Hardware", source: "../panels/hardware/HardwarePanel.qml", area: "bottom",
@@ -32,18 +35,18 @@ const all = [
     {id: "diagnostics", title: "Diagnostics", source: "../panels/diagnostics/DiagnosticsPanel.qml", area: "bottom",
      action: "panel.diagnostics"},
     {id: "settings", title: "Settings", source: "../panels/settings/SettingsPanel.qml", area: "bottom",
-     action: "panel.settings", wantsStateDir: true},
+     action: "panel.settings", wantsStateDir: true, sharedState: true},
     // Opened from Diagnostics' backup status line (APP-008, APP-133): the Default layout leaves it
     // closed, and it has no shortcut.
     {id: "backups", title: "Backups", source: "../panels/backups/BackupsPanel.qml", area: "", action: ""},
     // Plan 4c (P4c-R30): the Asset browser and Review as tabs beside Home, the Inspector as the right
     // area's front tab, Libraries closed.
     {id: "browser", title: "Asset browser", source: "../panels/browser/BrowserPanel.qml", area: "centre",
-     action: "panel.browser", wantsStateDir: true, wantsShown: true},
+     action: "panel.browser", wantsStateDir: true, sharedState: true, wantsShown: true},
     {id: "inspector", title: "Inspector", source: "../panels/inspector/InspectorPanel.qml", area: "right",
      action: "panel.inspector", front: true, wantsShown: true},
     {id: "review", title: "Review", source: "../panels/review/ReviewPanel.qml", area: "centre",
-     action: "panel.review", wantsStateDir: true, wantsShown: true},
+     action: "panel.review", wantsStateDir: true, sharedState: true, wantsShown: true},
     {id: "libraries", title: "Libraries", source: "../panels/libraries/LibrariesPanel.qml", area: "",
      action: "panel.libraries", wantsShown: true},
     // Plan 4e (Appendix K, "In the app"): the Point and note panel, a tab of the right area. It

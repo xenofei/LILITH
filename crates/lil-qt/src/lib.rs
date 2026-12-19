@@ -103,6 +103,7 @@ pub mod requests;
 pub mod retry;
 pub mod series;
 pub mod setup;
+pub mod shared_state;
 pub mod shortcuts;
 pub mod single_instance;
 pub mod throttle;

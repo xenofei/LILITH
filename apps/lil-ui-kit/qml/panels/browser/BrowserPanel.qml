@@ -145,7 +145,8 @@ ScopeKeys {
 
     required property var core
     required property string title
-    // The app's state folder (Panels.js wantsStateDir), where browser.json is kept.
+    // The shared panels' state folder (Panels.js wantsStateDir, sharedState), where browser.json
+    // is kept for every app.
     property string stateDir
     // True from the first time the panel is on the screen, then for good (P4c-R18).
     property bool shown

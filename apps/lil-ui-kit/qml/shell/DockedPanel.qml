@@ -29,7 +29,8 @@ KDDW.DockWidget {
     // A Panels.js entry.
     required property var panel
     required property var core
-    // The shell's state folder, for a panel that asks for it (Panels.js `wantsStateDir`).
+    // The shell's state folder, for a panel that asks for it (Panels.js `wantsStateDir`): the
+    // shared panels' folder for one Panels.js marks `sharedState`, else the app's.
     property string stateDir
     // False until the panel is first on the screen, then true for good: plan 4c's panels start their
     // reads then, not at the shell's start (P4c-R18).

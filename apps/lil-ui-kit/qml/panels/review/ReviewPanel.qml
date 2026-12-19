@@ -191,7 +191,8 @@ ScopeKeys {
 
     required property var core
     required property string title
-    // The app's state folder (Panels.js wantsStateDir): the Loupe's setting is read there.
+    // The shared panels' state folder (Panels.js wantsStateDir, sharedState): the Loupe's setting
+    // is read there.
     property string stateDir
     // True from the first time the panel is on the screen, then for good (P4c-R18).
     property bool shown
