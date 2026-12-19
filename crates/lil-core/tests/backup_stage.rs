@@ -591,6 +591,34 @@ fn a_log_is_copied_under_its_append_lock() {
     assert!(copy.ends_with("{\"half\":1}\n"), "{copy}");
 }
 
+/// A log whose append lock another process holds past the store's retry budget (10 s) ends the
+/// stage with `backup.busy`, as writes that don't drain do, not `store.io`: the stage is
+/// removed and the writes resume.
+#[test] // spec: OPS-074, ARCH-081
+fn a_log_locked_past_the_retry_budget_ends_the_stage_busy() {
+    let _one = serial();
+    let f = Fixture::new();
+    let log = f.ws_local.join("picks.jsonl");
+    let (held, wait_held) = std::sync::mpsc::channel();
+    let (done, wait_done) = std::sync::mpsc::channel::<()>();
+    let appender = std::thread::spawn(move || {
+        let file = open_log(&log);
+        let lock = hold_append_lock(&file);
+        held.send(()).unwrap();
+        // Held until the stage has given up.
+        let _ = wait_done.recv_timeout(Duration::from_secs(60));
+        drop(lock);
+    });
+    wait_held.recv().unwrap();
+    let error = runtime().block_on(stage::make(f.ctx())).unwrap_err();
+    done.send(()).unwrap();
+    appender.join().unwrap();
+    assert_eq!(error, StageError::Busy);
+    assert_eq!(error.code(), "backup.busy");
+    assert!(!stage::folder(&f.env.env).exists(), "the stage is removed");
+    assert!(!write_gate::gate().is_paused(), "the writes resumed");
+}
+
 /// Opens `path` as another process appending to the log would.
 #[allow(clippy::disallowed_methods)] // an outside appender holding the log's append lock
 fn open_log(path: &Path) -> std::fs::File {

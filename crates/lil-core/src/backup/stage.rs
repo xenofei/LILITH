@@ -39,10 +39,15 @@
 //! `<workspace-local>`'s in the restored workspace's new local data folder), is refused, and a
 //! mismatch fails the overlay. Nothing is replaced: a file already at a target is an error.
 //!
-//! **Cancelling.** [`make`] dropped mid-copy (its run cancelled) resumes the writes and lets
-//! the actors go, as the drop of each guard does, but leaves a partial stage with no
-//! `stage-map.json` in it. Nothing reads a stage without its map, and the next run empties the
-//! stage folder first.
+//! **Cancelling.** [`make`] dropped mid-copy resumes the writes and lets the actors go, as the
+//! drop of each guard does, but the blocking copy it was waiting on keeps running to its end,
+//! and may still copy files and write `stage-map.json`. So [`make`] must not be dropped while a
+//! later run could start: a run calls it in a task it owns, which always awaits it, and holds
+//! the backup lock until that task has ended ([`super::run`]), so the next run, which empties
+//! the stage folder first, can't meet a copy still going.
+//!
+//! **Contention.** A log whose append lock another process holds past the store's retry budget
+//! (10 s) ends the stage like writes that don't drain: `backup.busy`, not `store.io`.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -421,7 +426,18 @@ async fn staged(
             Ok(map)
         })
         .await
-        .map_err(|e| io_error("a file couldn't be copied to the backup stage", &e))
+        .map_err(|e| {
+            // Only a log's append lock held past the retry budget gives `WouldBlock`
+            // (`fsops::copy_new_locked`): contention, like writes that don't drain.
+            if e.kind() == io::ErrorKind::WouldBlock {
+                tracing::warn!(
+                    "a log stayed locked past the retry budget; the backup stage ends busy"
+                );
+                StageError::Busy
+            } else {
+                io_error("a file couldn't be copied to the backup stage", &e)
+            }
+        })
     };
     let map = inside.await;
     // The actors were let go after the second copy (or when `inside` failed); this resumes the
