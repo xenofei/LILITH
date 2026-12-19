@@ -130,12 +130,13 @@ impl StatusEvent {
 /// Applies `ev` to an asset in status `from`. `before_stale`, `before_blocked` and
 /// `before_deprecated` are the manifest's `status_before_stale`, `status_before_blocked` and
 /// `status_before_deprecated`; `log` is its status log (newest last) and `approved` whether it
-/// has an `approved_version`. Only `Undeprecate` reads the last three.
+/// has an `approved_version`. Only `Undeprecate` reads the last three, and `CandidateRun`
+/// `approved`.
 ///
 /// | From | Event | To |
 /// |---|---|---|
 /// | `planned` | `StartWork` | `in_progress` |
-/// | any but `blocked`, `deprecated` | `CandidateRun` | `candidate` |
+/// | any but `blocked`, `deprecated` | `CandidateRun` | `candidate`; the status as it is once the asset has an `approved_version` (CORE-023) |
 /// | `in_progress`, `candidate` | `RequestSignoff` | `in_review` |
 /// | `in_progress`, `candidate`, `in_review` | `Signoff` | `approved` |
 /// | `approved` | `Export` | `exported` |
@@ -177,7 +178,8 @@ pub fn transition(
     let active = !matches!(from, Blocked | Deprecated);
     match ev {
         StatusEvent::StartWork if from == Planned => Ok(plain(InProgress)),
-        StatusEvent::CandidateRun if active => Ok(plain(Candidate)),
+        // Status describes the approved line (CORE-023): once there is one, a run leaves it.
+        StatusEvent::CandidateRun if active => Ok(plain(if approved { from } else { Candidate })),
         StatusEvent::RequestSignoff if matches!(from, InProgress | Candidate) => {
             Ok(plain(InReview))
         }
@@ -234,8 +236,9 @@ pub fn transition(
 }
 
 /// The status an asset with an open run is in for a sign-off or a sign-off request (ruling
-/// Q23): `approved`, `exported` and `released` take `CandidateRun` first (the open run, kept
-/// at an earlier sign-off, is new work); every other status, `stale` included, is as it is.
+/// Q23): `approved`, `exported` and `released` take `CandidateRun` first, as for an asset with
+/// no approved version (the open run, kept at an earlier sign-off, is new work); every other
+/// status, `stale` included, is as it is.
 ///
 /// # Errors
 /// The status machine's refusal.
@@ -275,7 +278,8 @@ pub fn reopened(
 ///   (ruling PF-22). Any other event logs `reason` as given (`{code: "input_changed", ref}`
 ///   when the core sets `stale`).
 /// - `Deprecate` of an asset that is already `deprecated`, and `CandidateRun` on an asset
-///   already `candidate`, aren't status changes: nothing is written and no entry is logged.
+///   already `candidate` or with an `approved_version` (CORE-023), aren't status changes:
+///   nothing is written and no entry is logged.
 ///   Sign-off events always log their entry, `approved → approved` included (ruling PF-5).
 ///
 /// # Errors
@@ -326,6 +330,9 @@ pub fn change_status(
     )?;
     let unchanged = view.status == Some(moved.to);
     if unchanged && matches!(ev, StatusEvent::Deprecate | StatusEvent::CandidateRun) {
+        return Ok(moved);
+    }
+    if matches!(ev, StatusEvent::CandidateRun) && view.approved_version.is_some() {
         return Ok(moved);
     }
     m.set("status", Value::from(moved.to.as_str()));
@@ -916,10 +923,45 @@ mod tests {
         assert!(m.get("status_log").is_none());
     }
 
+    /// CORE-023: once an asset has an `approved_version`, a run leaves its status as it is
+    /// (`approved`, `exported` and `released` stay); it becomes `candidate` only without one.
+    #[test] // spec: CORE-023, CORE-048
+    fn a_candidate_run_keeps_the_status_of_an_approved_line() {
+        for from in Status::ALL {
+            let got = transition(from, None, None, None, &[], true, &E::CandidateRun);
+            if matches!(from, Blocked | Deprecated) {
+                assert!(got.is_err(), "{from}");
+            } else {
+                assert_eq!(got.map(|t| t.to), Ok(from), "{from}");
+            }
+        }
+        // Through `change_status`: nothing is written and no entry is logged.
+        for status in ["approved", "exported", "released"] {
+            let mut m = approved_manifest();
+            m.set("status", serde_json::json!(status));
+            let text = m.to_text();
+            let kept = change_status(&mut m, &E::CandidateRun, StatusBy::Cli, None, None, "x");
+            assert_eq!(kept.map(|t| t.to.as_str()), Ok(status));
+            assert_eq!(m.to_text(), text, "{status}");
+            assert!(m.status_log().is_empty(), "{status}");
+        }
+        // A sign-off of the open run still reopens it (ruling Q23).
+        let mut m = approved_manifest();
+        m.push(
+            "candidate_runs",
+            serde_json::json!({"run_id": "r_2", "status": "open", "files": []}),
+        )
+        .unwrap();
+        let e = change(&mut m, &E::RequestSignoff, None);
+        assert_eq!((e.from, e.to), (Some(Approved), InReview));
+    }
+
     #[test] // spec: CORE-156, CORE-048
     fn a_candidate_run_on_a_candidate_asset_logs_nothing() {
         use serde_json::json;
         let mut m = approved_manifest();
+        // Without an approved version, a run makes the asset `candidate` (CORE-023).
+        m.remove("approved_version");
         let e = change(&mut m, &E::CandidateRun, None);
         assert_eq!((e.from, e.to), (Some(Approved), Candidate));
         // A second run keeps the status: no status change, nothing written.
