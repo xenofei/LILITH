@@ -1421,6 +1421,9 @@ mod tests {
         cfg.start = StartPolicy::NoStart;
         // The fake core is this process.
         cfg.server_dirs = vec![current_exe_dir().unwrap()];
+        // A client that isn't elevated, whatever this process is (CI runs elevated): an
+        // elevated one refuses the unproved core instead (connect's tests).
+        cfg.proof_required = false;
         let pipe = env.env.pipe_name();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
