@@ -353,6 +353,25 @@ const CAPS_SET: &str = "CREATE TABLE caps_set (
 /// read as their `created_utc`.
 const IDEMPOTENCY_FINISHED: &str = "ALTER TABLE idempotency ADD COLUMN finished_utc INTEGER;";
 
+/// Suite migration 15: what the core learns about each backup destination from its runs
+/// (plan 6c; Appendix L "Destination record": kept here under the destination's id, never in
+/// `suite.toml`). Times are Unix seconds, `NULL` for never: `last_seen_utc` when the run last
+/// found the drive, `last_ok_utc` when its last backup was saved, `check_ok_utc` when the last
+/// `restic check` that passed ended. `last_run` is the JSON of the newest run's record
+/// (`backup::records::LastRun`), `size_bytes` the repository folder's size after it.
+/// `check_failed` is 1 while the newest check failed (it is due again), and `check_round` the
+/// twelfth of the packs the last passing check read (0: none yet).
+const BACKUP_DESTINATIONS: &str = "CREATE TABLE backup_destinations (
+    id TEXT PRIMARY KEY,
+    last_seen_utc INTEGER,
+    last_ok_utc INTEGER,
+    last_run TEXT,
+    size_bytes INTEGER,
+    check_ok_utc INTEGER,
+    check_failed INTEGER NOT NULL DEFAULT 0,
+    check_round INTEGER NOT NULL DEFAULT 0
+);";
+
 /// The suite `state.db` (`Env::local_dir()\state.db`).
 pub const SUITE_MIGRATIONS: &[&str] = &[
     IDEMPOTENCY_V1,
@@ -369,6 +388,7 @@ pub const SUITE_MIGRATIONS: &[&str] = &[
     CONFIRM_FACTS,
     CAPS_SET,
     IDEMPOTENCY_FINISHED,
+    BACKUP_DESTINATIONS,
 ];
 
 /// A workspace's `state.db` (`Env::workspace_local_dir(ws)\state.db`).
@@ -458,7 +478,11 @@ mod tests {
             columns("generated_pending"),
             ["key", "path", "old_sha256", "new_sha256", "started_utc"]
         );
-        assert_eq!(SUITE_MIGRATIONS.len(), 14);
+        assert_eq!(SUITE_MIGRATIONS.len(), 15);
+        assert_eq!(
+            SUITE_MIGRATIONS[14], BACKUP_DESTINATIONS,
+            "appended, never inserted"
+        );
         assert_eq!(
             SUITE_MIGRATIONS[13], IDEMPOTENCY_FINISHED,
             "appended, never inserted"

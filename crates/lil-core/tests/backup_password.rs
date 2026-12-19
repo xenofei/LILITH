@@ -71,6 +71,16 @@ fn captured() -> &'static Captured {
     })
 }
 
+/// Gives `env`'s `suite.toml` a drive destination record with the id [`DST`].
+fn with_record(env: &TestEnv) {
+    env.suite_toml_set(&format!(
+        "[backup.destinations.{DST}]\nkind = 'drive'\nlabel = 'Blue drive'\n\
+         created = '2026-12-19T10:00:00Z'\nrepo_id = '5f1e'\n\
+         volume_guid = '{{aaaaaaaa-0000-0000-0000-000000000001}}'\nmarker = '{DST}'\n\
+         path = 'LILITH-Backups\\5f1e'\n"
+    ));
+}
+
 fn password(pipe: &mut RawPipe, destination: &str) -> Value {
     pipe.call("backup/password", json!({ "destination": destination }))
 }
@@ -82,6 +92,7 @@ fn password(pipe: &mut RawPipe, destination: &str) -> Value {
 fn a_process_that_isnt_the_cores_restic_is_refused_and_logged() {
     let captured = captured();
     let env = TestEnv::new();
+    with_record(&env);
     let _core = core(&env);
     let mut pipe = RawPipe::connect(&env);
     let hello = pipe.hello(json!({"capabilities": lil_protocol::CAPABILITIES}));
@@ -120,9 +131,11 @@ fn a_process_that_isnt_the_cores_restic_is_refused_and_logged() {
     );
 }
 
-/// A session whose hello didn't offer `backups.v1` (a 1.4 client) is refused the same way.
+/// A session whose hello didn't offer `backups.v1` (a 1.4 client) is refused the same way, and
+/// the refusal names the destination asked for.
 #[test] // spec: OPS-050, ARCH-029
 fn a_session_without_backups_v1_is_refused() {
+    let captured = captured();
     let env = TestEnv::new();
     let _core = core(&env);
     let mut pipe = RawPipe::connect(&env);
@@ -141,6 +154,41 @@ fn a_session_without_backups_v1_is_refused() {
     assert_eq!(
         response["result"]["error"]["message"], NOT_ALLOWED,
         "{response}"
+    );
+    let events = captured.0.lock().unwrap().clone();
+    assert!(
+        events.iter().any(|(message, fields)| {
+            message == "backup/password refused"
+                && fields
+                    .iter()
+                    .any(|(k, v)| k == "why" && v.contains("backups.v1"))
+                && fields
+                    .iter()
+                    .any(|(k, v)| k == "destination" && *v == format!("{DST:?}"))
+        }),
+        "the early refusal names the destination: {events:?}"
+    );
+}
+
+/// A well-formed id that no record in `suite.toml` and no open operation knows is
+/// `params.invalid` (Appendix D), before the guard looks at the caller.
+#[test] // spec: OPS-050
+fn an_unknown_destination_is_params_invalid() {
+    let env = TestEnv::new();
+    with_record(&env);
+    let _core = core(&env);
+    let mut pipe = RawPipe::connect(&env);
+    pipe.hello(json!({"capabilities": lil_protocol::CAPABILITIES}));
+    let response = password(&mut pipe, "dst_ffffffff");
+    assert_eq!(
+        response["result"]["error"]["code"], "params.invalid",
+        "{response}"
+    );
+    // The known one reaches the guard.
+    let known = password(&mut pipe, DST);
+    assert_eq!(
+        known["result"]["error"]["code"], "caller.not_allowed",
+        "{known}"
     );
 }
 

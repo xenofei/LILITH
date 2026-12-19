@@ -351,6 +351,14 @@ impl Operations {
         }
     }
 
+    /// Whether an operation is open for `destination` now.
+    pub fn is_open(&self, destination: &str) -> bool {
+        self.lock()
+            .open
+            .values()
+            .any(|o| o.destination == destination)
+    }
+
     fn started(&self, id: u64, started: Started) {
         let mut inner = self.lock();
         if let Some(open) = inner.open.get_mut(&id) {

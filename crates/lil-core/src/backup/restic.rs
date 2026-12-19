@@ -9,7 +9,8 @@
 //! `--password-command` (the core's guard answers it, [`super::secret::Operations`]); an
 //! access key only as a variable of that one child's environment ([`SecretEnv`]). Neither is
 //! ever an argument. Each restic's process id and creation time go to the operation that
-//! started it ([`Restic::in_operation`]) for the guard, and leave it when restic exits.
+//! started it (the [`super::secret::Operation`] every [`Restic`] is made with, so no restic runs
+//! outside one) for the guard, and leave it when restic exits.
 //!
 //! restic's `--json` lines on stdout become [`Message`]s (`status`, `summary`, `error`); its exit
 //! code becomes an [`Outcome`]. [`Outcome::Failed`]'s message is restic's last JSON error (an
@@ -106,6 +107,8 @@ pub enum Outcome {
     Locked,
     /// Exit code 12: the password doesn't open the repository (`backup.wrong_password`).
     WrongPassword,
+    /// Stopped by its cancellation ([`Restic::cancelled_by`]) at a line it printed, and killed.
+    Cancelled,
     /// Any other end (`backup.tool`): restic's last JSON error, with no path in it.
     Failed { message: String },
 }
@@ -318,20 +321,23 @@ pub struct Restic {
     cache_dir: PathBuf,
     password_command: Vec<String>,
     extra_env: SecretEnv,
-    recorder: Option<Recorder>,
+    recorder: Recorder,
     within: Duration,
+    cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl Restic {
     /// restic at `exe` for `repo`, its cache in `cache_dir` (`<local>\cache\restic\`, Appendix
     /// L), its password from `password_command` ([`password_command`]), and `extra_env` in its
-    /// environment only.
+    /// environment only. Each restic it runs is recorded with `operation`, so its password
+    /// command is answered while the operation is open, and only then.
     pub fn new(
         exe: PathBuf,
         repo: RepoAddr,
         cache_dir: PathBuf,
         password_command: Vec<String>,
         extra_env: SecretEnv,
+        operation: &super::secret::Operation,
     ) -> Restic {
         Restic {
             exe,
@@ -339,16 +345,45 @@ impl Restic {
             cache_dir,
             password_command,
             extra_env,
-            recorder: None,
+            recorder: operation.recorder(),
             within: RUN_LIMIT,
+            cancel: None,
         }
     }
 
-    /// Records each restic this runs with `operation`, so its password command is answered.
+    /// Stops each call, killing restic, at the first line it prints once `cancel` is
+    /// cancelled ([`Outcome::Cancelled`]).
     #[must_use]
-    pub fn in_operation(mut self, operation: &super::secret::Operation) -> Restic {
-        self.recorder = Some(operation.recorder());
+    pub fn cancelled_by(mut self, cancel: tokio_util::sync::CancellationToken) -> Restic {
+        self.cancel = Some(cancel);
         self
+    }
+
+    /// [`Restic::run`] under OPS-081: on a stale lock (exit code 11) `restic unlock`, never with
+    /// `--remove-all`, then one retry of the call; a second 11 is [`Outcome::Failed`]
+    /// (`backup.tool`).
+    pub fn run_unlocking<A: AsRef<OsStr>>(
+        &self,
+        args: &[A],
+        mut on_message: impl FnMut(Message),
+    ) -> Outcome {
+        match self.run(args, &mut on_message) {
+            Outcome::Locked => {}
+            other => return other,
+        }
+        let unlocked = self.run(&["unlock"], |_| {});
+        tracing::info!(
+            unlocked = matches!(unlocked, Outcome::Ok),
+            "restic met a stale lock; unlocked it, and the call runs once more"
+        );
+        match self.run(args, &mut on_message) {
+            Outcome::Locked => Outcome::Failed {
+                message: "The backup repository is still locked after restic unlock: another \
+                          backup tool may be using it."
+                    .to_string(),
+            },
+            other => other,
+        }
     }
 
     /// A shorter limit than [`RUN_LIMIT`] (tests).
@@ -431,11 +466,16 @@ impl Restic {
             self.within,
             &mut |p, created| {
                 pid = Some(p);
-                if let Some(r) = &self.recorder {
-                    r.started(Started { pid: p, created });
-                }
+                self.recorder.started(Started { pid: p, created });
             },
             &mut |line| {
+                if self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+                {
+                    return ControlFlow::Break(());
+                }
                 decoder.push(line, &mut deliver);
                 decoder.push("\n", &mut deliver);
                 ControlFlow::Continue(())
@@ -443,8 +483,8 @@ impl Restic {
         );
         decoder.finish(&mut deliver);
         drop(env);
-        if let (Some(r), Some(p)) = (&self.recorder, pid) {
-            r.ended(p);
+        if let Some(p) = pid {
+            self.recorder.ended(p);
         }
         let ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let streamed = match ran {
@@ -455,6 +495,9 @@ impl Restic {
             }
         };
         tracing::info!(subcommand, code = ?streamed.code, ms, "restic ran");
+        if streamed.stopped {
+            return Outcome::Cancelled;
+        }
         let last = last_stderr_error(&streamed.stderr).or(last_error);
         match streamed.code {
             Some(0) => Outcome::Ok,
@@ -482,6 +525,8 @@ mod tests {
     /// cache folder.
     struct StandIn {
         dir: tempfile::TempDir,
+        /// The operation its restics run in.
+        op: crate::backup::secret::Operation,
     }
 
     impl StandIn {
@@ -492,10 +537,17 @@ mod tests {
                 script.to_string().as_bytes(),
             )
             .unwrap();
-            StandIn { dir }
+            StandIn {
+                dir,
+                op: Operations::new().open(DST, None),
+            }
         }
 
         fn restic(&self, extra: SecretEnv) -> Restic {
+            self.restic_in(extra, &self.op)
+        }
+
+        fn restic_in(&self, extra: SecretEnv, op: &crate::backup::secret::Operation) -> Restic {
             let extra = extra
                 .with(
                     "LIL_TEST_RESTIC_SCRIPT",
@@ -511,6 +563,7 @@ mod tests {
                 self.dir.path().join("cache").join("restic"),
                 password_command(Path::new(r"C:\Program Files\LILITH\lil.exe"), DST),
                 extra,
+                op,
             )
             .within(Duration::from_secs(60))
         }
@@ -705,7 +758,7 @@ mod tests {
         )]));
         let ops = Operations::new();
         let op = ops.open(DST, Some(Secret::new("P".into())));
-        let restic = stand_in.restic(SecretEnv::none()).in_operation(&op);
+        let restic = stand_in.restic_in(SecretEnv::none(), &op);
         let mut during = Vec::new();
         assert_eq!(
             restic.run(&["snapshots"], |_| during = ops.restics_of(DST)),
@@ -756,6 +809,8 @@ mod tests {
         );
         let wrong = script("wrong.json", "SOMETHINGELSEENTIRELY");
         let log = dir.path().join("calls.jsonl");
+        let ops = Operations::new();
+        let op = ops.open(DST, None);
         let restic = |script: &Path| {
             Restic::new(
                 exe.clone(),
@@ -771,15 +826,11 @@ mod tests {
                         "LIL_TEST_RESTIC_LOG",
                         Secret::new(log.display().to_string()),
                     ),
+                &op,
             )
             .within(Duration::from_secs(120))
         };
-        let ops = Operations::new();
-        let op = ops.open(DST, None);
-        assert_eq!(
-            restic(&right).in_operation(&op).run(&["init"], |_| {}),
-            Outcome::Ok
-        );
+        assert_eq!(restic(&right).run(&["init"], |_| {}), Outcome::Ok);
         let started = ops.history_of(DST);
         assert_eq!(started.len(), 1, "{started:?}");
         let calls: Vec<Value> = std::fs::read_to_string(&log)

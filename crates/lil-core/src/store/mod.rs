@@ -52,7 +52,8 @@ pub use personal::{Personal, list_files};
 pub use staging::{STAGING_DIR, StagingHandle};
 pub use suite_toml::{
     Registered, record_workspace_id, register_workspace, register_workspace_moving, registered_id,
-    set_caps, set_desktop, set_workspace_file_id,
+    remove_backup_destination, set_backup_destination, set_caps, set_desktop,
+    set_workspace_file_id,
 };
 pub use trash::{
     ASSET_TRASH_REASON, MaintenanceReport, PurgedAsset, REJECTED_KEEP_DAYS, RestoreRewrite,

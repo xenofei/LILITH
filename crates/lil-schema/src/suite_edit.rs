@@ -490,6 +490,136 @@ pub fn set_desktop(text: &str, edit: &DesktopEdit) -> Result<String, String> {
     })
 }
 
+/// The `backup` table's key that holds the destinations, `[backup.destinations.<id>]`
+/// (Appendix L "Destination record").
+const BACKUP: &str = "backup";
+const DESTINATIONS: &str = "destinations";
+
+/// One destination table: its id and its string keys with their values, in the table's order.
+pub type DestinationTable = (String, Vec<(String, String)>);
+
+/// The destination tables `[backup.destinations.<id>]` of `text` (Appendix L "Destination
+/// record"), in the file's order: each id with its string keys and their values, in the
+/// table's order. A key whose value isn't a string is left out, and so is an entry of
+/// `destinations` that isn't a table. No `backup` or no `destinations` table is no
+/// destination.
+///
+/// # Errors
+/// The text isn't TOML, or `backup` or `backup.destinations` isn't a table.
+pub fn backup_destinations(text: &str) -> Result<Vec<DestinationTable>, String> {
+    let body = text.strip_prefix(BOM).unwrap_or(text);
+    let doc: DocumentMut = body
+        .parse()
+        .map_err(|e| format!("suite.toml is not valid TOML: {e}"))?;
+    let Some(backup) = doc.get(BACKUP) else {
+        return Ok(Vec::new());
+    };
+    let backup = backup
+        .as_table_like()
+        .ok_or_else(|| format!("suite.toml: `{BACKUP}` is not a table"))?;
+    let Some(destinations) = backup.get(DESTINATIONS) else {
+        return Ok(Vec::new());
+    };
+    let destinations = destinations
+        .as_table_like()
+        .ok_or_else(|| format!("suite.toml: `{BACKUP}.{DESTINATIONS}` is not a table"))?;
+    Ok(destinations
+        .iter()
+        .filter_map(|(id, item)| {
+            let table = item.as_table_like()?;
+            let fields = table
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.to_string(), s.to_string())))
+                .collect();
+            Some((id.to_string(), fields))
+        })
+        .collect())
+}
+
+/// Sets each of `fields` (a key and its string value) in the table
+/// `[backup.destinations.<id>]`, adding the table (after the other destinations) when it isn't
+/// there. Comments, key order and every other key and table are kept, and a value it replaces
+/// keeps its comments. Returns the new text; when nothing changes it is `text` itself, byte for
+/// byte. A leading UTF-8 byte-order mark is kept.
+///
+/// # Errors
+/// The text isn't TOML, or `backup`, `backup.destinations` or the destination isn't a table.
+pub fn set_backup_destination(
+    text: &str,
+    id: &str,
+    fields: &[(&str, &str)],
+) -> Result<String, String> {
+    edit_backup(text, &mut |destinations| {
+        if destinations.get(id).is_none() {
+            destinations.insert(id, Item::Table(Table::new()));
+        }
+        let table = destinations
+            .get_mut(id)
+            .and_then(Item::as_table_like_mut)
+            .ok_or_else(|| format!("suite.toml: the destination `{id}` is not a table"))?;
+        for (key, v) in fields {
+            if table.get(key).and_then(Item::as_str) != Some(*v) {
+                set_value(table, key, v);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Removes the table `[backup.destinations.<id>]` with every key in it. Everything else is
+/// kept; an id that isn't there changes nothing (the text itself is returned). A leading UTF-8
+/// byte-order mark is kept.
+///
+/// # Errors
+/// The text isn't TOML, or `backup` or `backup.destinations` isn't a table.
+pub fn remove_backup_destination(text: &str, id: &str) -> Result<String, String> {
+    edit_backup(text, &mut |destinations| {
+        destinations.remove(id);
+        Ok(())
+    })
+}
+
+/// Runs `change` on the `backup.destinations` table (made, implicit, when it isn't there) and
+/// gives the new text, or `text` itself when nothing changed.
+fn edit_backup(
+    text: &str,
+    change: &mut dyn FnMut(&mut dyn toml_edit::TableLike) -> Result<(), String>,
+) -> Result<String, String> {
+    let (bom, body) = match text.strip_prefix(BOM) {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let mut doc: DocumentMut = body
+        .parse()
+        .map_err(|e| format!("suite.toml is not valid TOML: {e}"))?;
+    let before = doc.to_string();
+    if doc.get(BACKUP).is_none() {
+        doc.insert(BACKUP, Item::Table(implicit()));
+    }
+    let backup = doc
+        .get_mut(BACKUP)
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| format!("suite.toml: `{BACKUP}` is not a table"))?;
+    if backup.get(DESTINATIONS).is_none() {
+        backup.insert(DESTINATIONS, Item::Table(implicit()));
+    }
+    let destinations = backup
+        .get_mut(DESTINATIONS)
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| format!("suite.toml: `{BACKUP}.{DESTINATIONS}` is not a table"))?;
+    change(destinations)?;
+    let after = doc.to_string();
+    Ok(if after == before {
+        text.to_string()
+    } else {
+        let mut out = after;
+        if bom {
+            out.insert(0, BOM);
+        }
+        out
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,5 +905,90 @@ monthly_usd = 50\n";
         assert!(out.starts_with("\u{feff}# note:"), "{out:?}");
         assert_eq!(out.matches('\u{feff}').count(), 1);
         assert_eq!(register(&bom, r"C:\work\first", false, &fold).unwrap(), bom);
+    }
+
+    const DST_A: &str = "dst_0a1b2c3d";
+    const DST_B: &str = "dst_0a1b2c3e";
+
+    /// A destination table is added after the file's other tables and keeps them, their
+    /// comments and every unknown key; the destinations read back in the file's order.
+    #[test] // spec: OPS-051, CORE-007
+    fn backup_destinations_are_added_read_in_order_and_keep_the_rest() {
+        let text = "# by hand\ndefault_workspace = 'C:\\w'\n\n[jobs]\npreempt_agent_batches = true # mine\n";
+        let a = set_backup_destination(
+            text,
+            DST_A,
+            &[
+                ("kind", "drive"),
+                ("label", "Blue"),
+                ("path", "LILITH-Backups\\r1"),
+            ],
+        )
+        .unwrap();
+        let b = set_backup_destination(&a, DST_B, &[("kind", "drive"), ("label", "Red")]).unwrap();
+        assert!(b.starts_with("# by hand\n"), "{b}");
+        assert!(b.contains("preempt_agent_batches = true # mine\n"), "{b}");
+        assert!(b.contains("[backup.destinations.dst_0a1b2c3d]\n"), "{b}");
+        assert!(!b.contains("[backup]\n"), "implicit parents: {b}");
+        let read = backup_destinations(&b).unwrap();
+        let ids: Vec<&str> = read.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, [DST_A, DST_B]);
+        assert_eq!(
+            read[0].1,
+            [
+                ("kind".to_string(), "drive".to_string()),
+                ("label".to_string(), "Blue".to_string()),
+                ("path".to_string(), "LILITH-Backups\\r1".to_string()),
+            ]
+        );
+        // Setting the values a table already has changes nothing, byte for byte.
+        assert_eq!(
+            set_backup_destination(&b, DST_B, &[("label", "Red")]).unwrap(),
+            b
+        );
+        // A changed value keeps its comment, and an unknown key in the table stays.
+        let hand = format!("{b}reserved = 7\n");
+        let hand = hand.replace("label = \"Red\"", "label = \"Red\" # the red one");
+        let relabelled = set_backup_destination(&hand, DST_B, &[("label", "Green")]).unwrap();
+        assert!(
+            relabelled.contains("label = \"Green\" # the red one"),
+            "{relabelled}"
+        );
+        assert!(relabelled.contains("reserved = 7"), "{relabelled}");
+    }
+
+    /// Removing a destination removes its table only; an unknown id changes nothing.
+    #[test] // spec: OPS-051, CORE-007
+    fn a_backup_destination_is_removed_alone() {
+        let text = set_backup_destination("[jobs]\nx = 1\n", DST_A, &[("kind", "drive")]).unwrap();
+        let text = set_backup_destination(&text, DST_B, &[("kind", "drive")]).unwrap();
+        let out = remove_backup_destination(&text, DST_A).unwrap();
+        assert!(!out.contains(DST_A), "{out}");
+        assert!(out.contains(DST_B), "{out}");
+        assert!(out.contains("[jobs]\nx = 1\n"), "{out}");
+        assert_eq!(
+            remove_backup_destination(&out, "dst_ffffffff").unwrap(),
+            out
+        );
+    }
+
+    /// No `backup` table is no destination; a `backup` that isn't a table is an error, and a
+    /// destination entry that isn't a table is left out.
+    #[test] // spec: CORE-007
+    fn backup_destinations_read_what_is_there() {
+        assert!(backup_destinations("x = 1\n").unwrap().is_empty());
+        assert!(backup_destinations("backup = 3\n").is_err());
+        assert!(set_backup_destination("backup = 3\n", DST_A, &[]).is_err());
+        let read = backup_destinations(
+            "[backup.destinations]\nodd = 1\n[backup.destinations.dst_0a1b2c3d]\nkind = 'b2'\ninclude_models = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read,
+            [(
+                DST_A.to_string(),
+                vec![("kind".to_string(), "b2".to_string())]
+            )]
+        );
     }
 }

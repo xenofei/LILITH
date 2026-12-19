@@ -228,6 +228,14 @@ pub struct RpcRouter {
     panic_on_method: Option<&'static str>,
 }
 
+/// Why `backup/password` gave no password: an unknown destination, records that can't be read,
+/// or the guard's refusal (with the destination's label, when it has a record).
+enum Unanswered {
+    Unknown,
+    Records(String),
+    Refused(Refusal, Option<String>),
+}
+
 impl RpcRouter {
     /// A router for the core configured by `cfg`, serving the pipe `pipe`, whose tool calls go
     /// to `dispatcher`, whose subscriptions to the dispatcher's event bus, and whose
@@ -912,10 +920,11 @@ impl RpcRouter {
 
     /// `backup/password` (module docs; Appendix L "The password"): the guard's answer for a
     /// `cli` session sharing `backups.v1`. A refusal is `caller.not_allowed` with
-    /// [`NOT_ALLOWED`], logged with the destination id and the client's process id; a
-    /// destination that isn't an id is `params.invalid`; the right restic with no password on
-    /// this PC is `backup.wrong_password`; a store that fails is `store.io`. The answer is never
-    /// logged.
+    /// [`NOT_ALLOWED`], logged with the destination id (when the params hold one) and the
+    /// client's process id; a destination that isn't an id, or an id that no record in
+    /// `suite.toml` and no open operation knows, is `params.invalid`; the right restic with no
+    /// password on this PC is `backup.wrong_password`, naming the destination's label; a store
+    /// that fails is `store.io`. The answer is never logged.
     async fn backup_password(
         &self,
         conn: &ConnCtx,
@@ -930,6 +939,14 @@ impl RpcRouter {
             return not_found(id);
         };
         let trace_id = self.ids.id("t");
+        // An early refusal still names the destination asked for, when it is an id.
+        let asked = params
+            .as_ref()
+            .and_then(|p| p.get("destination"))
+            .and_then(Value::as_str)
+            .filter(|d| is_destination_id(d))
+            .unwrap_or("-")
+            .to_string();
         let refuse = |why: &str, destination: &str| {
             tracing::warn!(
                 conn_id = conn.conn_id,
@@ -944,10 +961,10 @@ impl RpcRouter {
             outcome::<BackupPasswordResult>(id.clone(), Outcome::Error { error })
         };
         if session.caller != CallerKind::Cli {
-            return refuse("the caller isn't cli", "-");
+            return refuse("the caller isn't cli", &asked);
         }
         if !session.capabilities.iter().any(|c| c == BACKUPS_CAPABILITY) {
-            return refuse("the session doesn't share backups.v1", "-");
+            return refuse("the session doesn't share backups.v1", &asked);
         }
         let p: BackupPasswordParams = match parse_params(params) {
             Ok(p) => p,
@@ -969,8 +986,20 @@ impl RpcRouter {
         let destination = p.destination.clone();
         let inspector = self.inspector.clone();
         let client_pid = session.client_pid;
+        let env = self.env.clone();
+        // A destination is known when `suite.toml` holds its record, or when an operation is
+        // open for it (an add or a reconnect runs restic before the record is saved).
         let answered = tokio::task::spawn_blocking(move || {
-            operations.answer(&destination, client_pid, &*inspector, &*secrets)
+            let record = crate::backup::records::find(&env, &destination);
+            let label = match record {
+                Ok(Some(record)) => Some(record.label),
+                Ok(None) if operations.is_open(&destination) => None,
+                Ok(None) => return Err(Unanswered::Unknown),
+                Err(e) => return Err(Unanswered::Records(e.to_string())),
+            };
+            operations
+                .answer(&destination, client_pid, &*inspector, &*secrets)
+                .map_err(|refusal| Unanswered::Refused(refusal, label))
         })
         .await;
         let answered = match answered {
@@ -983,6 +1012,35 @@ impl RpcRouter {
             }
         };
         let error = match answered {
+            Err(Unanswered::Unknown) => {
+                tracing::warn!(
+                    conn_id = conn.conn_id,
+                    client_pid,
+                    destination = p.destination,
+                    trace_id,
+                    "backup/password: no backup destination has this id"
+                );
+                ErrorBody::new(
+                    &codes::PARAMS_INVALID,
+                    "destination: no backup destination has this id.",
+                    trace_id,
+                )
+            }
+            Err(Unanswered::Records(why)) => {
+                tracing::warn!(
+                    conn_id = conn.conn_id,
+                    client_pid,
+                    destination = p.destination,
+                    error = %why,
+                    trace_id,
+                    "backup/password: the backup destinations can't be read"
+                );
+                ErrorBody::new(
+                    &codes::STORE_IO,
+                    "The backup destinations in suite.toml can't be read.",
+                    trace_id,
+                )
+            }
             Ok(password) => {
                 tracing::info!(
                     conn_id = conn.conn_id,
@@ -996,8 +1054,10 @@ impl RpcRouter {
                 };
                 return outcome(id, Outcome::Ok(result));
             }
-            Err(Refusal::NotAllowed(why)) => return refuse(why, &p.destination),
-            Err(Refusal::NoPassword) => {
+            Err(Unanswered::Refused(Refusal::NotAllowed(why), _)) => {
+                return refuse(why, &p.destination);
+            }
+            Err(Unanswered::Refused(Refusal::NoPassword, label)) => {
                 tracing::warn!(
                     conn_id = conn.conn_id,
                     client_pid,
@@ -1009,12 +1069,12 @@ impl RpcRouter {
                     &codes::BACKUP_WRONG_PASSWORD,
                     format!(
                         "The backup password on this PC doesn't open the backups on {}. Reconnect them with your recovery sheet: lil backup reconnect.",
-                        p.destination
+                        label.as_deref().unwrap_or(&p.destination)
                     ),
                     trace_id,
                 )
             }
-            Err(Refusal::Store(e)) => {
+            Err(Unanswered::Refused(Refusal::Store(e), _)) => {
                 tracing::warn!(
                     conn_id = conn.conn_id,
                     client_pid,

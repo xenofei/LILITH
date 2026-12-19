@@ -209,6 +209,10 @@ pub struct CoreConfig {
     /// only the test profile's config, never the system or user one (QA-038). A spawned core
     /// needs nothing here: it inherits the variables from its parent.
     pub git_env: Vec<(OsString, OsString)>,
+    /// What the core's backup operations share: the operations that run restic, the secret
+    /// store `backup/password` reads and the one `BackupLock` (Appendix L). [`CoreConfig::for_env`]
+    /// makes new ones; an in-process test may give its core ones it holds too.
+    pub backup: crate::backup::Shared,
     /// In-process tests only (`None` from [`CoreConfig::for_env`]): runs before each pipe
     /// instance after the claimed first one is created, and an `Err` is that instance's
     /// creation error. The core then stops as after a fatal error (exit 4).
@@ -247,6 +251,7 @@ impl CoreConfig {
         let test_tools = matches!(env.channel(), Channel::Test(_));
         let trusted = TrustedDirs::for_env(&env, &current_exe_dir()?);
         let failpoints = FailPoints::from_env(&env, &|name| std::env::var(name).ok());
+        let backup = crate::backup::Shared::for_env(&env);
         Ok(CoreConfig {
             env,
             clock: Arc::new(SystemClock::new()),
@@ -273,6 +278,7 @@ impl CoreConfig {
             probe: Arc::new(SystemProbe),
             watch: WatchConfig::default(),
             git_env: Vec::new(),
+            backup,
             pipe_instance_fault: None,
             parent_watch_fault: None,
             #[cfg(test)]
