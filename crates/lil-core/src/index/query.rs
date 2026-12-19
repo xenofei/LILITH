@@ -253,6 +253,18 @@ pub struct Keyset {
     pub asset_id: String,
 }
 
+impl Keyset {
+    /// The position just after `row` in a list sorted on `field`: a page that ends at `row`
+    /// gives it as its next cursor.
+    pub fn after(row: &AssetRow, field: SortField) -> Keyset {
+        Keyset {
+            sort_value: sort_value(row, field),
+            project: row.project.clone(),
+            asset_id: row.asset_id.clone(),
+        }
+    }
+}
+
 /// One value of a facet and how many assets have it; `value` is `null` for none.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FacetCount {
@@ -992,11 +1004,7 @@ pub(super) fn page(conn: &mut Connection, q: &AssetQuery) -> rusqlite::Result<As
 
     let next = if rows.len() > limit {
         rows.truncate(limit);
-        rows.last().map(|last| Keyset {
-            sort_value: sort_value(last, field),
-            project: last.project.clone(),
-            asset_id: last.asset_id.clone(),
-        })
+        rows.last().map(|last| Keyset::after(last, field))
     } else {
         None
     };

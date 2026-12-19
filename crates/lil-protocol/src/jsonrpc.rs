@@ -30,6 +30,28 @@ pub fn fits_response_result(encoded_result: &str) -> bool {
         .is_some_and(|n| n <= MAX_LINE_BYTES)
 }
 
+/// The most JSON a list answer's rows take (ARCH-025, "bounded in bytes"): a list stops adding
+/// rows before this and returns a cursor for the rest, so the rest of the answer and its
+/// envelope keep the line under [`MAX_LINE_BYTES`].
+pub const LIST_ROWS_BYTES: usize = 3 * 1024 * 1024;
+
+/// How many of `rows`, from the first, a list answer takes: as many as keep their JSON (each
+/// row and its comma) within `budget` bytes, and always the first one there is.
+pub fn rows_within<T: Serialize>(rows: &[T], budget: usize) -> usize {
+    let mut bytes = 0usize;
+    for (n, row) in rows.iter().enumerate() {
+        let size = serde_json::to_string(row)
+            .expect("a list row serialises")
+            .len()
+            + 1;
+        bytes = bytes.saturating_add(size);
+        if n > 0 && bytes > budget {
+            return n;
+        }
+    }
+    rows.len()
+}
+
 /// JSON-RPC protocol-fault codes (QA-010).
 pub mod rpc_code {
     /// Not JSON (the id is `null`).
@@ -320,6 +342,18 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A list takes rows while their JSON fits the budget, and always the first one.
+    #[test] // spec: ARCH-025
+    fn rows_within_stops_before_the_budget() {
+        let rows: Vec<String> = (0..5).map(|_| "a".repeat(98)).collect();
+        // Each row is 100 bytes of JSON plus its comma.
+        assert_eq!(rows_within(&rows, 1000), 5);
+        assert_eq!(rows_within(&rows, 303), 3);
+        assert_eq!(rows_within(&rows, 302), 2);
+        assert_eq!(rows_within(&rows, 0), 1, "always the first");
+        assert_eq!(rows_within::<String>(&[], 0), 0);
+    }
+
     #[test] // spec: ARCH-025, QA-010
     fn parse_request_classifies_lines() {
         // Not JSON: parse error, id null.
@@ -459,6 +493,7 @@ mod tests {
             ["lil/subscribe", "lil/unsubscribe", "lil/event", "app/"]
         );
         assert_eq!(MAX_LINE_BYTES, 4 * 1024 * 1024);
+        const { assert!(LIST_ROWS_BYTES + RESPONSE_ENVELOPE_RESERVE < MAX_LINE_BYTES) };
     }
 
     #[test] // spec: ARCH-031

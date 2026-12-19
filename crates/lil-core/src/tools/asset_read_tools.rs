@@ -42,7 +42,7 @@
 //! an unknown version is `asset.unknown`.
 
 use lil_protocol::codes::{ASSET_UNKNOWN, PARAMS_INVALID};
-use lil_protocol::{EffectClass, ErrorBody};
+use lil_protocol::{EffectClass, ErrorBody, LIST_ROWS_BYTES, rows_within};
 use lil_schema::{AssetRef, Flag, Label, Manifest, Version, media_kind_of};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -52,8 +52,8 @@ use super::collection_tools::collection_filter;
 use super::registry::{CallCtx, Registry, typed_tool};
 use super::workspace_tools::WORKSPACE_MODULE;
 use crate::index::{
-    AssetQuery, Choice, DeprecatedFilter, FacetCount, Facets, NotesFilter, SortDir, SortField,
-    decode_cursor, encode_cursor,
+    AssetQuery, Choice, DeprecatedFilter, FacetCount, Facets, Keyset, NotesFilter, SortDir,
+    SortField, decode_cursor, encode_cursor,
 };
 use crate::pipeline::detail::not_indexed;
 use crate::pipeline::{AssetDetail, AssetSummary, asset_detail, asset_summary};
@@ -84,7 +84,8 @@ const QUERY_DESCRIPTION: &str = "List the workspace's assets, a page at a time. 
     has a counted open note) and runs_waiting ([{value: true, count}] or []), each over every \
     filter but its own. sort is {field: \
     asset_id|updated|status|type, dir: asc|desc}, default asset_id asc; ties break on project, \
-    then asset_id. limit is 1-1000 (default 200). Pass the previous page's next_cursor as \
+    then asset_id. limit is 1-1000 (default 200; a page may end sooner, under 3 MiB). Pass the \
+    previous page's next_cursor as \
     cursor, with the same filters, to get the next page; next_cursor is null on the last page. \
     total counts every matching asset.";
 
@@ -486,16 +487,25 @@ async fn query(ctx: &CallCtx, mut args: QueryArgs) -> Result<(QueryResult, Strin
         .assets(q.clone())
         .await
         .map_err(|e| e.to_error(&ctx.trace_id))?;
-    let assets: Vec<AssetSummary> = page
+    let mut assets: Vec<AssetSummary> = page
         .rows
         .iter()
         .map(|row| asset_summary(&open.ws.id, row))
         .collect();
+    // A page also ends before its rows' JSON passes the list budget (ARCH-025), with the
+    // cursor just after its last row.
+    let take = rows_within(&assets, LIST_ROWS_BYTES);
+    let next = if take < assets.len() {
+        assets.truncate(take);
+        Some(Keyset::after(&page.rows[take - 1], q.sort.0))
+    } else {
+        page.next
+    };
     let summary = format!("{} of {} assets", assets.len(), page.total);
     let tags_more = page.facets.as_ref().map(|f| f.tags_more);
     Ok((
         QueryResult {
-            next_cursor: page.next.as_ref().map(|k| encode_cursor(&q, k)),
+            next_cursor: next.as_ref().map(|k| encode_cursor(&q, k)),
             assets,
             total: page.total,
             facets: page.facets.map(FacetsResult::from),
