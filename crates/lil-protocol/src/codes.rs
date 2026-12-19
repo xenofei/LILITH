@@ -342,6 +342,138 @@ pub const NOTE_UNKNOWN: CodeSpec = spec("note.unknown", C::UserFixable, R::After
 /// An asset already holds 500 counted region notes (CORE-180, OD-20); `data: {limit: 500}`.
 pub const NOTE_LIMIT: CodeSpec = spec("note.limit", C::UserFixable, R::AfterResolve, false);
 
+// Plan DF (Appendix D, Appendix M), in table order. Every one but `diagnostics.finding_unknown`
+// and `diagnostics.fix_failed` is a Diagnostics entry only, never a call's outcome.
+
+/// The diagnostics store can't be opened or written, so this run's diagnostics are kept in memory
+/// (QA-105). A Diagnostics entry only.
+pub const DIAGNOSTICS_STORE_UNAVAILABLE: CodeSpec = spec(
+    "diagnostics.store_unavailable",
+    C::Transient,
+    R::Never,
+    false,
+);
+/// A detector or diagnostics check hasn't run for twice its interval (QA-117).
+pub const DIAGNOSTICS_HEARTBEAT_MISSED: CodeSpec =
+    spec("diagnostics.heartbeat_missed", C::Bug, R::Never, false);
+/// A finding id, fix run, check or bundle preview that Diagnostics doesn't hold (Appendix M).
+pub const DIAGNOSTICS_FINDING_UNKNOWN: CodeSpec = spec(
+    "diagnostics.finding_unknown",
+    C::UserFixable,
+    R::Never,
+    false,
+);
+/// A fix ran and failed (QA-112).
+pub const DIAGNOSTICS_FIX_FAILED: CodeSpec = spec(
+    "diagnostics.fix_failed",
+    C::UserFixable,
+    R::AfterResolve,
+    false,
+);
+/// Background failure (QA-106): the index closed or is rebuilding.
+pub const INDEX_UNAVAILABLE: CodeSpec = spec("index.unavailable", C::Transient, R::Never, false);
+/// Background failure (QA-106): the folder watcher was lost.
+pub const WATCH_LOST: CodeSpec = spec("watch.lost", C::Transient, R::Never, false);
+/// Background failure (QA-106): a rescan failed.
+pub const WATCH_RESCAN_FAILED: CodeSpec =
+    spec("watch.rescan_failed", C::Transient, R::Never, false);
+/// Background failure (QA-106): `telemetry.db` couldn't be opened (CORE-059).
+pub const TELEMETRY_MEMORY_ONLY: CodeSpec =
+    spec("telemetry.memory_only", C::Transient, R::Never, false);
+/// Background failure (QA-106): the inbox can't watch its folder.
+pub const INBOX_WATCH_FAILED: CodeSpec = spec("inbox.watch_failed", C::Transient, R::Never, false);
+/// Background failure (QA-106): usage rows left `pending`.
+pub const USAGE_PENDING: CodeSpec = spec("usage.pending", C::Transient, R::Never, false);
+/// Background failure (QA-106): a thumbnail can't be made.
+pub const THUMBS_FAILED: CodeSpec = spec("thumbs.failed", C::Transient, R::Never, false);
+/// Background failure (QA-106): a process wrote its `log_capped` line today (ARCH-117).
+pub const LOG_CAPPED: CodeSpec = spec("log.capped", C::Transient, R::Never, false);
+/// Background failure (QA-106): an engine exited when the suite didn't stop it (QA-109).
+pub const ENGINE_EXITED: CodeSpec = spec("engine.exited", C::ExternalDown, R::Never, false);
+/// A volume the suite writes to is about to fill (QA-109).
+pub const DISK_FILLING: CodeSpec = spec("disk.filling", C::UserFixable, R::Never, false);
+/// A queued job held by a paused or held queue (QA-109).
+pub const JOB_HELD: CodeSpec = spec("job.held", C::UserFixable, R::Never, false);
+/// An app's interface thread didn't answer (QA-109).
+pub const UI_FROZEN: CodeSpec = spec("ui.frozen", C::Bug, R::Never, false);
+/// A Qt message of warning level or above, or a QML warning (QA-118).
+pub const UI_QT_WARNING: CodeSpec = spec("ui.qt_warning", C::Bug, R::Never, false);
+/// The core is connected but doesn't answer (APP-034).
+pub const CORE_NOT_ANSWERING: CodeSpec = spec("core.not_answering", C::Transient, R::Never, false);
+/// A stale `index.lock` (ARCH-083).
+pub const GIT_LOCK_STALE: CodeSpec = spec("git.lock_stale", C::UserFixable, R::Never, false);
+/// An orphan to put back or move to the trash (CORE-038).
+pub const STORE_ORPHAN: CodeSpec = spec("store.orphan", C::DataConflict, R::Never, false);
+/// A cap alert opens a finding (QA-098).
+pub const CAP_ALERT: CodeSpec = spec("cap.alert", C::UserFixable, R::Never, false);
+/// A Hardware alert opens a finding (QA-098).
+pub const HARDWARE_ALERT: CodeSpec = spec("hardware.alert", C::UserFixable, R::Never, false);
+/// The diagnostics check `git_floor` (OPS-006).
+pub const CHECK_GIT_FLOOR: CodeSpec = spec("check.git_floor", C::UserFixable, R::Never, false);
+/// The diagnostics check `torch_build` (IMG-116).
+pub const CHECK_TORCH_BUILD: CodeSpec = spec("check.torch_build", C::UserFixable, R::Never, false);
+// The workspace checks of `workspace.doctor`, as diagnostics checks (QA-108), in its order.
+pub const CHECK_GIT_REPOSITORY: CodeSpec =
+    spec("check.git.repository", C::UserFixable, R::Never, false);
+pub const CHECK_GIT_CORE_LONGPATHS: CodeSpec =
+    spec("check.git.core_longpaths", C::UserFixable, R::Never, false);
+pub const CHECK_GIT_LFS_SETLOCKABLEREADONLY: CodeSpec = spec(
+    "check.git.lfs_setlockablereadonly",
+    C::UserFixable,
+    R::Never,
+    false,
+);
+pub const CHECK_GIT_CORE_AUTOCRLF: CodeSpec =
+    spec("check.git.core_autocrlf", C::UserFixable, R::Never, false);
+pub const CHECK_GITIGNORE_ENTRIES: CodeSpec =
+    spec("check.gitignore.entries", C::UserFixable, R::Never, false);
+pub const CHECK_GITATTRIBUTES_ENTRIES: CodeSpec = spec(
+    "check.gitattributes.entries",
+    C::UserFixable,
+    R::Never,
+    false,
+);
+pub const CHECK_LFS_BASELINE: CodeSpec =
+    spec("check.lfs.baseline", C::UserFixable, R::Never, false);
+pub const CHECK_GIT_PRE_COMMIT: CodeSpec =
+    spec("check.git.pre_commit", C::UserFixable, R::Never, false);
+pub const CHECK_GIT_PLAIN_BINARIES: CodeSpec =
+    spec("check.git.plain_binaries", C::UserFixable, R::Never, false);
+pub const CHECK_SEALED_READONLY: CodeSpec =
+    spec("check.sealed.readonly", C::UserFixable, R::Never, false);
+pub const CHECK_WORKSPACE_VOLUME: CodeSpec =
+    spec("check.workspace.volume", C::UserFixable, R::Never, false);
+pub const CHECK_WORKSPACE_WATCHER: CodeSpec =
+    spec("check.workspace.watcher", C::UserFixable, R::Never, false);
+pub const CHECK_WORKSPACE_ORPHANS: CodeSpec =
+    spec("check.workspace.orphans", C::UserFixable, R::Never, false);
+pub const CHECK_WORKSPACE_NEEDS_REPAIR: CodeSpec = spec(
+    "check.workspace.needs_repair",
+    C::UserFixable,
+    R::Never,
+    false,
+);
+pub const CHECK_WORKSPACE_MISSING: CodeSpec =
+    spec("check.workspace.missing", C::UserFixable, R::Never, false);
+pub const CHECK_LEGACY_NAMES: CodeSpec =
+    spec("check.legacy.names", C::UserFixable, R::Never, false);
+pub const CHECK_LEGACY_UNREADABLE: CodeSpec =
+    spec("check.legacy.unreadable", C::UserFixable, R::Never, false);
+pub const CHECK_LEGACY_STRAY_FILE: CodeSpec =
+    spec("check.legacy.stray_file", C::UserFixable, R::Never, false);
+pub const CHECK_LEGACY_SEALED_REFS: CodeSpec =
+    spec("check.legacy.sealed_refs", C::UserFixable, R::Never, false);
+pub const CHECK_CLAUDE_RULES: CodeSpec =
+    spec("check.claude.rules", C::UserFixable, R::Never, false);
+pub const CHECK_INSTRUCTION_WORKSPACE_FOLDER: CodeSpec = spec(
+    "check.instruction.workspace_folder",
+    C::UserFixable,
+    R::Never,
+    false,
+);
+pub const CHECK_INSTRUCTION_FILES: CodeSpec =
+    spec("check.instruction.files", C::UserFixable, R::Never, false);
+
 /// Every code, in table order.
 pub const ALL: &[&CodeSpec] = &[
     &CONFIRM_DENIED,
@@ -422,6 +554,52 @@ pub const ALL: &[&CodeSpec] = &[
     &PICK_LOG_APPEND_FAILED,
     &NOTE_UNKNOWN,
     &NOTE_LIMIT,
+    &DIAGNOSTICS_STORE_UNAVAILABLE,
+    &DIAGNOSTICS_HEARTBEAT_MISSED,
+    &DIAGNOSTICS_FINDING_UNKNOWN,
+    &DIAGNOSTICS_FIX_FAILED,
+    &INDEX_UNAVAILABLE,
+    &WATCH_LOST,
+    &WATCH_RESCAN_FAILED,
+    &TELEMETRY_MEMORY_ONLY,
+    &INBOX_WATCH_FAILED,
+    &USAGE_PENDING,
+    &THUMBS_FAILED,
+    &LOG_CAPPED,
+    &ENGINE_EXITED,
+    &DISK_FILLING,
+    &JOB_HELD,
+    &UI_FROZEN,
+    &UI_QT_WARNING,
+    &CORE_NOT_ANSWERING,
+    &GIT_LOCK_STALE,
+    &STORE_ORPHAN,
+    &CAP_ALERT,
+    &HARDWARE_ALERT,
+    &CHECK_GIT_FLOOR,
+    &CHECK_TORCH_BUILD,
+    &CHECK_GIT_REPOSITORY,
+    &CHECK_GIT_CORE_LONGPATHS,
+    &CHECK_GIT_LFS_SETLOCKABLEREADONLY,
+    &CHECK_GIT_CORE_AUTOCRLF,
+    &CHECK_GITIGNORE_ENTRIES,
+    &CHECK_GITATTRIBUTES_ENTRIES,
+    &CHECK_LFS_BASELINE,
+    &CHECK_GIT_PRE_COMMIT,
+    &CHECK_GIT_PLAIN_BINARIES,
+    &CHECK_SEALED_READONLY,
+    &CHECK_WORKSPACE_VOLUME,
+    &CHECK_WORKSPACE_WATCHER,
+    &CHECK_WORKSPACE_ORPHANS,
+    &CHECK_WORKSPACE_NEEDS_REPAIR,
+    &CHECK_WORKSPACE_MISSING,
+    &CHECK_LEGACY_NAMES,
+    &CHECK_LEGACY_UNREADABLE,
+    &CHECK_LEGACY_STRAY_FILE,
+    &CHECK_LEGACY_SEALED_REFS,
+    &CHECK_CLAUDE_RULES,
+    &CHECK_INSTRUCTION_WORKSPACE_FOLDER,
+    &CHECK_INSTRUCTION_FILES,
 ];
 
 #[cfg(test)]
@@ -645,6 +823,87 @@ mod tests {
         ("pick_log.append_failed", C::Transient, R::Never, false),
         ("note.unknown", C::UserFixable, R::AfterResolve, false),
         ("note.limit", C::UserFixable, R::AfterResolve, false),
+        (
+            "diagnostics.store_unavailable",
+            C::Transient,
+            R::Never,
+            false,
+        ),
+        ("diagnostics.heartbeat_missed", C::Bug, R::Never, false),
+        (
+            "diagnostics.finding_unknown",
+            C::UserFixable,
+            R::Never,
+            false,
+        ),
+        (
+            "diagnostics.fix_failed",
+            C::UserFixable,
+            R::AfterResolve,
+            false,
+        ),
+        ("index.unavailable", C::Transient, R::Never, false),
+        ("watch.lost", C::Transient, R::Never, false),
+        ("watch.rescan_failed", C::Transient, R::Never, false),
+        ("telemetry.memory_only", C::Transient, R::Never, false),
+        ("inbox.watch_failed", C::Transient, R::Never, false),
+        ("usage.pending", C::Transient, R::Never, false),
+        ("thumbs.failed", C::Transient, R::Never, false),
+        ("log.capped", C::Transient, R::Never, false),
+        ("engine.exited", C::ExternalDown, R::Never, false),
+        ("disk.filling", C::UserFixable, R::Never, false),
+        ("job.held", C::UserFixable, R::Never, false),
+        ("ui.frozen", C::Bug, R::Never, false),
+        ("ui.qt_warning", C::Bug, R::Never, false),
+        ("core.not_answering", C::Transient, R::Never, false),
+        ("git.lock_stale", C::UserFixable, R::Never, false),
+        ("store.orphan", C::DataConflict, R::Never, false),
+        ("cap.alert", C::UserFixable, R::Never, false),
+        ("hardware.alert", C::UserFixable, R::Never, false),
+        ("check.git_floor", C::UserFixable, R::Never, false),
+        ("check.torch_build", C::UserFixable, R::Never, false),
+        ("check.git.repository", C::UserFixable, R::Never, false),
+        ("check.git.core_longpaths", C::UserFixable, R::Never, false),
+        (
+            "check.git.lfs_setlockablereadonly",
+            C::UserFixable,
+            R::Never,
+            false,
+        ),
+        ("check.git.core_autocrlf", C::UserFixable, R::Never, false),
+        ("check.gitignore.entries", C::UserFixable, R::Never, false),
+        (
+            "check.gitattributes.entries",
+            C::UserFixable,
+            R::Never,
+            false,
+        ),
+        ("check.lfs.baseline", C::UserFixable, R::Never, false),
+        ("check.git.pre_commit", C::UserFixable, R::Never, false),
+        ("check.git.plain_binaries", C::UserFixable, R::Never, false),
+        ("check.sealed.readonly", C::UserFixable, R::Never, false),
+        ("check.workspace.volume", C::UserFixable, R::Never, false),
+        ("check.workspace.watcher", C::UserFixable, R::Never, false),
+        ("check.workspace.orphans", C::UserFixable, R::Never, false),
+        (
+            "check.workspace.needs_repair",
+            C::UserFixable,
+            R::Never,
+            false,
+        ),
+        ("check.workspace.missing", C::UserFixable, R::Never, false),
+        ("check.legacy.names", C::UserFixable, R::Never, false),
+        ("check.legacy.unreadable", C::UserFixable, R::Never, false),
+        ("check.legacy.stray_file", C::UserFixable, R::Never, false),
+        ("check.legacy.sealed_refs", C::UserFixable, R::Never, false),
+        ("check.claude.rules", C::UserFixable, R::Never, false),
+        (
+            "check.instruction.workspace_folder",
+            C::UserFixable,
+            R::Never,
+            false,
+        ),
+        ("check.instruction.files", C::UserFixable, R::Never, false),
     ];
 
     /// `^[a-z_]+(\.[a-z_]+)+$`
@@ -658,7 +917,7 @@ mod tests {
 
     #[test] // spec: QA-003, QA-004, QA-005
     fn code_specs_follow_the_table() {
-        assert_eq!(TABLE.len(), 78);
+        assert_eq!(TABLE.len(), 124);
         assert_eq!(ALL.len(), TABLE.len());
         for (spec, (code, category, retry, provisional)) in ALL.iter().zip(TABLE) {
             assert_eq!(spec.code, *code);
@@ -754,7 +1013,7 @@ mod tests {
     }
 
     /// Plan 4c's two region-note codes (Appendix D): `user_fixable`, `after_resolve`, not
-    /// provisional, at the end of the table in Appendix D's order.
+    /// provisional, right after the pick log's code in Appendix D's order.
     #[test] // spec: CORE-180, QA-003
     fn the_two_note_codes_are_in_the_table() {
         let want = [
@@ -773,7 +1032,11 @@ mod tests {
                 "{code} is in the table"
             );
         }
-        assert_eq!(&ALL[ALL.len() - 2..], &[&NOTE_UNKNOWN, &NOTE_LIMIT]);
+        let at = ALL
+            .iter()
+            .position(|a| *a == &PICK_LOG_APPEND_FAILED)
+            .unwrap();
+        assert_eq!(&ALL[at + 1..at + 3], &[&NOTE_UNKNOWN, &NOTE_LIMIT]);
     }
 
     /// The two codes that were only named elsewhere (Appendix D): `provider.content_refused`

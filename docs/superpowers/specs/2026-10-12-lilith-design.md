@@ -59,7 +59,7 @@ Terms live in [`docs/GLOSSARY.md`](../../GLOSSARY.md), their only home (QA-089).
 
 ### 0.5 Document map
 
-§1 Processes, connections, trust and repo layout · §2 Core modules · §3 Core ↔ app interface, interchange, documents and dashboards · §4 AI layer (including §4.6b ORACLE, §4.6c TETHER and MAGI Core, §4.6d rules shared by the AI surfaces, §4.7a Prompt Studio) · §5 Image studio · §6 Errors, testing and quality · §7 Sync, backup and builds · Appendix A Milestones · Appendix B Spike checklist and facts to re-verify · Appendix C Research notes · Appendix D Core protocol (plan 2 clarification) · Appendix E Workspace data (plan 2b clarification) · Appendix F Jobs, engines, metering and agents (plan 3 clarification) · Appendix G App shell and plumbing (plan 4a clarification) · Appendix H Browse and review core (plan 4b clarification) · Appendix J Browse and review panels (plan 4c clarification) · Appendix K Point and note formats (plan 4e clarification). Outside this document: terms in `docs/GLOSSARY.md`, decision records in `docs/decisions/`.
+§1 Processes, connections, trust and repo layout · §2 Core modules · §3 Core ↔ app interface, interchange, documents and dashboards · §4 AI layer (including §4.6b ORACLE, §4.6c TETHER and MAGI Core, §4.6d rules shared by the AI surfaces, §4.7a Prompt Studio) · §5 Image studio · §6 Errors, testing and quality · §7 Sync, backup and builds · Appendix A Milestones · Appendix B Spike checklist and facts to re-verify · Appendix C Research notes · Appendix D Core protocol (plan 2 clarification) · Appendix E Workspace data (plan 2b clarification) · Appendix F Jobs, engines, metering and agents (plan 3 clarification) · Appendix G App shell and plumbing (plan 4a clarification) · Appendix H Browse and review core (plan 4b clarification) · Appendix J Browse and review panels (plan 4c clarification) · Appendix K Point and note formats (plan 4e clarification) · Appendix M Diagnostics (plan DF clarification). Outside this document: terms in `docs/GLOSSARY.md`, decision records in `docs/decisions/`.
 
 ---
 
@@ -969,6 +969,13 @@ This section describes the modules inside `lil-core`, the headless Rust core ser
 | `engines.environment`, `diagnostics.recent` | read | M1 | the newest two engine captures compared (CORE-130); recent errors by code (ARCH-121) |
 | `diagnostics.thumbs` | read | M1 | the thumbnail cache's size, entries and cap (APP-038) |
 | `diagnostics.clear_thumbs` | write | M1 | removes every entry of the thumbnail cache, which the suite draws again on demand (APP-038) |
+| `diagnostics.findings`, `diagnostics.finding`, `diagnostics.events`, `diagnostics.health`, `diagnostics.checks` | read | M1a | findings by state, code and place (QA-113); the event log's history from the diagnostics store (QA-106); Diagnostics' own health (QA-117); the diagnostics checks (QA-108) |
+| `diagnostics.seen`, `diagnostics.snooze`, `diagnostics.dismiss`, `diagnostics.mark_fixed` | write | M1a | a finding's states and "Mark as fixed" (QA-113, QA-114) |
+| `diagnostics.check_run` | write | M1a | runs one diagnostics check by its id (QA-108) |
+| `diagnostics.fix`, `diagnostics.undo` | write | M1a | runs a fix, asking first where it must, and undoes a fix run (QA-112) |
+| `diagnostics.bundle_save`, `diagnostics.bundle_discard` | write | M1a | saves or discards a previewed bundle (QA-120, QA-121) |
+| `orphan.put_back` | write | M1a | returns an orphan's files to the run they match (CORE-038) |
+| `orphan.trash` | destructive | M1a | moves an orphan to the trash (CORE-037, CORE-038) |
 | `image.stage_settings` | write | M1a | fills a labelled settings card without running (IMG-164) |
 | `jobs.list`, `job.wait`, `engines.status` | read | M1 | `job.wait` waits ≤ ~90 s per call (§4) |
 | `engines.start` | write | M1 | |
@@ -993,6 +1000,8 @@ The plan-4b rows `ref.resolve`, `asset.get_version`, `inbox.list`, `inbox.keep` 
 The thumbnail cache's rows `diagnostics.thumbs` and `diagnostics.clear_thumbs` (design review 2026-12) declare the module `diagnostics`, so they are always suggested (CORE-058), and their arguments and results are fixed in Appendix H, "Thumbnails".
 
 The row `collection.get` (design review 2026-12) declares the module `workspace`, as the other collection tools do, and its arguments and result are fixed in Appendix H, "Organising tools".
+
+The plan-DF rows (§6.12) declare the module `diagnostics`, except `orphan.put_back` and `orphan.trash`, which declare `workspace`; their arguments and results, and `diagnostics.bundle`'s new `finding?` and `preview?`, are fixed in Appendix M (plan DF clarification: Appendix M).
 
 **Example — "generate 3 lantern candidates" from Claude Code:** resolve (caller `mcp`, project `gallery`) → validate → settings → estimate $0 (local) → no confirmation or cap prompt → job in the `gpu-heavy` lane with core-minted prompt ids, the three prompts submitted one after another as each finishes → `/history` + `/view` → `candidates/<run_id>/` → QA → meter ($0; about 20 s of GPU time at up to 360 W ≈ 2 Wh GPU, ~3 Wh whole system) → run recorded → events. The Image studio shows the candidates live; Claude Code gets JSON text with the file paths and a hand-off note.
 
@@ -3311,7 +3320,7 @@ Like §6.10, this is developer tooling for the suite itself (owner decision 2026
 
 ### 6.12 Diagnostics foundation
 
-These rules carry QA-098's decision into detail (owner decision 2026-12-12, with the additions confirmed the same day). Plan DF builds them, its build checks first (QA-122), so every later part of it, and every later plan, is held by them. The parts that need later work come with the plans QA-123 names. The words (finding, detector, diagnostics check, known issue and the rest) are the glossary's. Nothing here reads or sends anything over the network: everything stays on this PC until you hand a bundle on (ARCH-122, QA-085). Where a rule says plan DF sets a value, the plan fixes it in its spec appendix before any code uses it (QA-029).
+These rules carry QA-098's decision into detail (owner decision 2026-12-12, with the additions confirmed the same day). Plan DF builds them, its build checks first (QA-122), so every later part of it, and every later plan, is held by them. The parts that need later work come with the plans QA-123 names. The words (finding, detector, diagnostics check, known issue and the rest) are the glossary's. Nothing here reads or sends anything over the network: everything stays on this PC until you hand a bundle on (ARCH-122, QA-085). Where a rule says plan DF sets a value, the plan fixes it in its spec appendix before any code uses it (QA-029). (plan DF clarification: Appendix M)
 
 - **QA-105** [M1a] (invariant) **Findings that last** (owner decision 2026-12-12; plan DF). The core keeps diagnostics in one database on this PC, `diagnostics.db` in the suite's local folder (§1.6), which outlasts restarts and the core's idle exit (ARCH-020):
   - **what it holds:** every finding, with each of its occurrences; every error outcome that `diagnostics.recent` reports (Appendix G), so recent errors outlast the core that answered them; and the event log's events (QA-106);
@@ -3860,7 +3869,7 @@ The research behind each section is kept in [`docs/research/`](../../research/).
 
 ## Appendix D. Core protocol (plan 2 clarification)
 
-This appendix records the protocol names, tables and exit codes that plan 2 implements. They are contracts. It adds no rule IDs; it clarifies ARCH-021, ARCH-023, ARCH-024, ARCH-029, ARCH-031, ARCH-036, CORE-014 and QA-005. Plan 3 adds protocol 1.1, its `app/*` methods (Appendix F) and the error codes marked "plan 3". Plan 4a adds protocol 1.2, its four `app/*` methods (Appendix G), the error code marked "plan 4a" and two `lil` commands. Protocol 1.3 (plan 4a ruling, 2026-10-31) adds `core/prove` (Appendix G "Connections"). Plan 4b adds protocol 1.4, its capability `assets.v1`, its three `app/*` methods (Appendix H) and the error codes marked "plan 4b".
+This appendix records the protocol names, tables and exit codes that plan 2 implements. They are contracts. It adds no rule IDs; it clarifies ARCH-021, ARCH-023, ARCH-024, ARCH-029, ARCH-031, ARCH-036, CORE-014 and QA-005. Plan 3 adds protocol 1.1, its `app/*` methods (Appendix F) and the error codes marked "plan 3". Plan 4a adds protocol 1.2, its four `app/*` methods (Appendix G), the error code marked "plan 4a" and two `lil` commands. Protocol 1.3 (plan 4a ruling, 2026-10-31) adds `core/prove` (Appendix G "Connections"). Plan 4b adds protocol 1.4, its capability `assets.v1`, its three `app/*` methods (Appendix H) and the error codes marked "plan 4b". Plan DF adds protocol 1.5, its capability `diagnostics.v1`, `core/ping`, `app/diagnostics.report` and the error codes marked "plan DF" (Appendix M).
 
 - **Pipe:** `\\.\pipe\lilith-core-<userSID>-<channel>` (ARCH-024). Test channels (`test-<id>`) use the fixed SID `S-1-5-21-1000-2000-3000-1001` in the *name*, so test processes agree on it without querying the token. The pipe's DACL always grants the real user SID and SYSTEM (ARCH-026).
 - **Process environment:**
@@ -4037,6 +4046,52 @@ This appendix records the protocol names, tables and exit codes that plan 2 impl
   | `pick_log.append_failed` | `transient` | `never` | CORE-176; a Diagnostics entry only, never a call's outcome: the decision stands and nothing appends the line again |
   | `note.unknown` | `user_fixable` | `after_resolve` | plan 4c |
   | `note.limit` | `user_fixable` | `after_resolve` | plan 4c |
+  | `diagnostics.store_unavailable` | `transient` | `never` | plan DF; the diagnostics store can't be opened or written, so this run's diagnostics are kept in memory (QA-105); a Diagnostics entry only, never a call's outcome |
+  | `diagnostics.heartbeat_missed` | `bug` | `never` | plan DF; a detector or diagnostics check hasn't run for twice its interval (QA-117); a Diagnostics entry only, never a call's outcome |
+  | `diagnostics.finding_unknown` | `user_fixable` | `never` | plan DF; a finding id, fix run, check or bundle preview that Diagnostics doesn't hold (Appendix M) |
+  | `diagnostics.fix_failed` | `user_fixable` | `after_resolve` | plan DF; a fix ran and failed, and changed nothing more; its code's page says what to do (QA-112) |
+  | `index.unavailable` | `transient` | `never` | plan DF; the index closed or is rebuilding; background failure (QA-106), a Diagnostics entry only, never a call's outcome |
+  | `watch.lost` | `transient` | `never` | plan DF; the folder watcher was lost; background failure (QA-106), a Diagnostics entry only, never a call's outcome |
+  | `watch.rescan_failed` | `transient` | `never` | plan DF; a rescan failed; background failure (QA-106), a Diagnostics entry only, never a call's outcome |
+  | `telemetry.memory_only` | `transient` | `never` | plan DF; `telemetry.db` couldn't be opened, so readings are kept in memory only (CORE-059); background failure (QA-106), a Diagnostics entry only, never a call's outcome |
+  | `inbox.watch_failed` | `transient` | `never` | plan DF; the inbox can't watch its folder; background failure (QA-106), a Diagnostics entry only, never a call's outcome |
+  | `usage.pending` | `transient` | `never` | plan DF; usage rows left `pending`; background failure (QA-106), a Diagnostics entry only, never a call's outcome |
+  | `thumbs.failed` | `transient` | `never` | plan DF; a thumbnail can't be made; background failure (QA-106), a Diagnostics entry only, never a call's outcome |
+  | `log.capped` | `transient` | `never` | plan DF; a process wrote its `log_capped` line today (ARCH-117); background failure (QA-106), a Diagnostics entry only, never a call's outcome |
+  | `engine.exited` | `external_down` | `never` | plan DF; an engine exited when the suite didn't stop it, or an attached one stopped answering (QA-109); background failure (QA-106), a Diagnostics entry only, never a call's outcome |
+  | `disk.filling` | `user_fixable` | `never` | plan DF; a volume the suite writes to is about to fill (QA-109); a Diagnostics entry only, never a call's outcome |
+  | `job.held` | `user_fixable` | `never` | plan DF; a queued job held by a paused or held queue (QA-109); a Diagnostics entry only, never a call's outcome |
+  | `ui.frozen` | `bug` | `never` | plan DF; an app's interface thread didn't answer (QA-109); a Diagnostics entry only, never a call's outcome |
+  | `ui.qt_warning` | `bug` | `never` | plan DF; a Qt message of warning level or above, or a QML warning (QA-118); a Diagnostics entry only, never a call's outcome |
+  | `core.not_answering` | `transient` | `never` | plan DF; the core is connected but doesn't answer (APP-034); a Diagnostics entry only, never a call's outcome |
+  | `git.lock_stale` | `user_fixable` | `never` | plan DF; a stale `index.lock` (ARCH-083); a Diagnostics entry only, never a call's outcome |
+  | `store.orphan` | `data_conflict` | `never` | plan DF; an orphan to put back or move to the trash (CORE-038); a Diagnostics entry only, never a call's outcome |
+  | `cap.alert` | `user_fixable` | `never` | plan DF; a cap alert opens a finding (QA-098); a Diagnostics entry only, never a call's outcome |
+  | `hardware.alert` | `user_fixable` | `never` | plan DF; a Hardware alert opens a finding (QA-098); a Diagnostics entry only, never a call's outcome |
+  | `check.git_floor` | `user_fixable` | `never` | plan DF; the diagnostics check `git_floor` (OPS-006); a Diagnostics entry only, never a call's outcome |
+  | `check.torch_build` | `user_fixable` | `never` | plan DF; the diagnostics check `torch_build` (IMG-116); a Diagnostics entry only, never a call's outcome |
+  | `check.git.repository` | `user_fixable` | `never` | plan DF; the diagnostics check `git.repository` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.git.core_longpaths` | `user_fixable` | `never` | plan DF; the diagnostics check `git.core_longpaths` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.git.lfs_setlockablereadonly` | `user_fixable` | `never` | plan DF; the diagnostics check `git.lfs_setlockablereadonly` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.git.core_autocrlf` | `user_fixable` | `never` | plan DF; the diagnostics check `git.core_autocrlf` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.gitignore.entries` | `user_fixable` | `never` | plan DF; the diagnostics check `gitignore.entries` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.gitattributes.entries` | `user_fixable` | `never` | plan DF; the diagnostics check `gitattributes.entries` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.lfs.baseline` | `user_fixable` | `never` | plan DF; the diagnostics check `lfs.baseline` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.git.pre_commit` | `user_fixable` | `never` | plan DF; the diagnostics check `git.pre_commit` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.git.plain_binaries` | `user_fixable` | `never` | plan DF; the diagnostics check `git.plain_binaries` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.sealed.readonly` | `user_fixable` | `never` | plan DF; the diagnostics check `sealed.readonly` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.workspace.volume` | `user_fixable` | `never` | plan DF; the diagnostics check `workspace.volume` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.workspace.watcher` | `user_fixable` | `never` | plan DF; the diagnostics check `workspace.watcher` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.workspace.orphans` | `user_fixable` | `never` | plan DF; the diagnostics check `workspace.orphans` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.workspace.needs_repair` | `user_fixable` | `never` | plan DF; the diagnostics check `workspace.needs_repair` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.workspace.missing` | `user_fixable` | `never` | plan DF; the diagnostics check `workspace.missing` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.legacy.names` | `user_fixable` | `never` | plan DF; the diagnostics check `legacy.names` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.legacy.unreadable` | `user_fixable` | `never` | plan DF; the diagnostics check `legacy.unreadable` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.legacy.stray_file` | `user_fixable` | `never` | plan DF; the diagnostics check `legacy.stray_file` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.legacy.sealed_refs` | `user_fixable` | `never` | plan DF; the diagnostics check `legacy.sealed_refs` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.claude.rules` | `user_fixable` | `never` | plan DF; the diagnostics check `claude.rules` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.instruction.workspace_folder` | `user_fixable` | `never` | plan DF; the diagnostics check `instruction.workspace_folder` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
+  | `check.instruction.files` | `user_fixable` | `never` | plan DF; the diagnostics check `instruction.files` (`workspace.doctor`'s, QA-108); a Diagnostics entry only, never a call's outcome |
 
 - **Events** (ARCH-032).
   - `lil/subscribe` params: `{"topics":[…], "since_seq":{"<topic>": <seq>, …}}`. The map is per topic; a topic missing from it means live events only.
@@ -4799,3 +4854,174 @@ This appendix records the names and formats that plan 4e implements for Point an
   - "Try this build" starts the runner's build of this note's proposed commit, which changes only QML and JS under `apps/`, and only while the runner's build holds the note's (above). It opens beside the running app on a test channel of its own, `test-try-<the note id without dn_>`, with an empty test root made for it at each start in the user's temporary folder (a test root can't be inside the channel's own folders), so through the suite's own paths it doesn't open the owner's workspaces, `suite.toml` or caps. Nothing is stopped: the running app stays open and its core is never drained. A second start while that build still runs hands over to its window (APP-013). The tried build runs with the owner's rights, so the owner reads the change before trying it, as before Approve; beside the button the panel says so in one line.
 - **Words** (QA-091, QA-092, QA-096): "Point and note", "Point and note button" (never "flag"), "Point and note panel", "pointed part" (never "pick", which is Review's pick flag), "note marker" (never "pin": a note pin is a region note's, APP-165), "Send", "Save for later", "Approve", "Reject", "Reply", "Make it big", "Run checks", "Try this build" and "Resend with pictures masked", used verbatim. Error messages follow the kit's existing style.
 - **Clarifications recorded in Appendix K** (no new rule IDs): ARCH-016, `lil note` and `lil dev notes`; APP-143, the global key `notes.pick`.
+
+## Appendix M. Diagnostics (plan DF clarification)
+
+This appendix records the names, shapes and values that plan DF implements for the diagnostics foundation (§6.12): the values the spec left to the plan, the diagnostics store, findings and their places, the `diagnostics` topic's events, the event registry and spans, Diagnostics' own health, each code's diagnostics metadata, the diagnostics checks, the detectors, fixes, claims from commits, notifications, explanation pages, known issues, app reports, `core/ping`, protocol 1.5, bundles and the redaction preview, orphans, the build checks and the tools. They are contracts. Its rules are §6.12's QA-105–QA-122 and QA-125, with QA-098; the appendix adds no other rule IDs. It clarifies QA-003, QA-084, ARCH-083, ARCH-121, CORE-038, APP-034, APP-134, APP-146, IMG-116 and OPS-006. Plan DF's rulings (`PDF-R1` to `PDF-R21`) are recorded in `docs/superpowers/plans/2026-12-19-plan-df-diagnostics-foundation.md`. The error codes are in Appendix D, marked "plan DF". Nothing in this appendix opens a network connection: everything stays on this PC until you hand a bundle on (ARCH-122, QA-085).
+
+- **Values** (PDF-R8). The spec's own values, and the values it leaves to plan DF, are these. Changing one is a change to this table and to one constant.
+
+  | Value | What it is | Rule |
+  |---|---|---|
+  | 90 days and 100 MB in all | How long occurrences, error outcomes and events are kept, and their cap; the oldest go first | QA-105 |
+  | 50 MB | The cap on open findings' evidence, which the 90 days and 100 MB don't prune | QA-105 |
+  | 14 days | How long a finding's evidence stays pinned after it is verified fixed | QA-105, QA-114 |
+  | `F-` and 6 lowercase hex digits | A finding id | QA-113 |
+  | `KI-<n>` | A known issue's id, never reused | QA-119 |
+  | Twice its interval | When a detector's or check's heartbeat is late and raises a finding | QA-117 |
+  | 60 s | The age past which an `index.lock` that no process holds, while no git runs, is stale | ARCH-083 |
+  | At most every 6 hours | How often each check runs by itself, at app start and when idle | QA-108 |
+  | 5 minutes | Idle: no tool call, job or backup for this long while an app is connected | QA-108 |
+  | 5 s | A frozen interface: an app's interface thread that doesn't answer for this long | QA-109 |
+  | 1 hour, at the rate of the last 15 minutes; or under 1 GiB free | A disk about to fill | QA-109 |
+  | 10 minutes | A job held: queued and not started for this long because the queue is paused or held | QA-109 |
+  | 5 runs | Verified fixed, for a finding no detector or check can test: the failed operation ran this many times, in builds that hold the fix, without it | QA-114 |
+  | One per 10 minutes | The rate cap on Diagnostics notifications | QA-115 |
+  | 15 s; or 2 cheap reads in a row with no answer within 3 s each | "Not answering": the app's oldest call has waited this long, or `core/ping` failed so | APP-034 |
+  | More than 2 s | A clock jump: the wall clock and the monotonic clock disagree by this much | QA-117 |
+  | Every 250 ms or 500 rows | How often the store's writer takes a batch | QA-105 |
+  | 100 ms | The repeats of one finding within this time are one occurrence row | QA-113 |
+  | One per place per second | App reports accepted; the rest are counted | QA-118 |
+  | 10 minutes | The frozen-interface detector's heartbeat report, while the stall watcher runs | QA-117 |
+
+- **The store** (QA-105; PDF-R6). `diagnostics.db` in the local folder (`Env::local_dir()`, §1.6), SQLite in WAL mode, `user_version` 1. One writer task owns it and takes its rows in batches (Values, above), so publishing an event never waits on the disk.
+  - Tables: `findings`, `occurrences`, `errors` (the error outcomes `diagnostics.recent` reports), `events` (the event log's events), `env_records`, `runs`, `fix_runs`, `heartbeats` and `meta`.
+  - **Migration:** forward only. Before a migration the writer makes a copy, `diagnostics.db.v<old version>`, with `VACUUM INTO`.
+  - **Pruning** runs at start and every hour: first the rows older than 90 days, then the oldest rows until the file's pages are under 100 MB. A pinned row is never pruned by these: an open finding's rows and evidence, and those of a finding verified fixed less than 14 days ago. When pinned evidence passes 50 MB, the largest finding's middle occurrences go first: each finding keeps its first 20 and its last 20 occurrences.
+  - **A store that can't open or write:** `Diagnostics` keeps the same tables in memory (SQLite `:memory:`) for that run, counts the failed writes and raises `diagnostics.store_unavailable`. The core goes on, and the status line says "Diagnostics itself has a problem" (QA-116).
+  - Every other module reports through one call, `Diagnostics::report`, and never names the store.
+- **Places and finding ids** (QA-113; PDF-R7).
+  - A place is `<component>:<subject>`: `engine:comfyui`, `volume:<volume GUID>`, `workspace:<workspace id>`, `process:<process name>` (such as `process:lil-image`), `qml:<file>:<line>` and `check:<check id>`. `<file>` is repo-relative as Appendix K's source paths make it, else the file name alone.
+  - A place is built only by `Place::new` from typed parts. It drops job ids, temporary names and the numbers in file names, and never holds a path under the user profile or a project title, so one problem never splits into many findings.
+  - A finding id is `F-` and the first 6 hex digits of the SHA-256 of the code, a line feed (`\n`) and the place. The store's key is the whole hash. Two findings whose short ids collide keep the same short id, and a `Fixes:` trailer claims both.
+- **A finding** (QA-113, QA-114, QA-115, QA-119), as a `diagnostics.findings` row:
+
+  | Field | Type | Meaning |
+  |---|---|---|
+  | `id` | string | `F-xxxxxx`. |
+  | `code` | string | Its error code (Appendix D). |
+  | `place` | string | Its place (above). |
+  | `state` | string | `new`, `ongoing`, `came_back`, `snoozed`, `verifying`, `verified_fixed` or `dismissed`. |
+  | `needs_you` | boolean | Its code's `needs_you` (Codes' diagnostics metadata, below). |
+  | `first_at`, `last_at` | string | Its first and newest occurrence, RFC 3339 in UTC. |
+  | `occurrences` | integer | How many times it happened, repeats included. |
+  | `snoozed_until` | string, optional | Set while it is `snoozed`. |
+  | `claim` | object, optional | `{by: "button" \| "you" \| "build", fix?, build?, at}`: who claimed its fix, with the fix or the build. |
+  | `came_back_after` | object, optional | `{fix?, build?}`: the fix or build it came back after. |
+  | `caused_by` | string, optional | The id of the finding that caused it (inhibition, below). |
+  | `causes` | list of strings | The ids of the findings it caused. |
+  | `known_issue` | string, optional | `KI-<n>`, when it matches a known issue (below). |
+  | `explanation` | string | The code whose explanation page it links to (QA-111). |
+
+  - **States.** `new` until you have seen it in Diagnostics (`diagnostics.seen`), then `ongoing` while it stays open; `came_back` when it occurs after it was closed; `snoozed` until the time you picked. These four are QA-113's. `verifying` and `verified_fixed` are the fix lifecycle's (QA-114): a claim makes it `verifying`, and its detector or check passing again, or the 5 runs of Values, makes it `verified_fixed`; a passing detector or check verifies it with or without a claim. `dismissed` is yours. A finding is open until it is `verified_fixed` or `dismissed`; nothing is verified fixed by time alone.
+  - Diagnostics lists findings grouped by code and place, those that need you first.
+- **An occurrence** (QA-105, QA-113): `{finding, at, seq, message, data, env_record, span}`, where `env_record` is the hash of the environment record it happened under and `span` its span id. The repeats of one finding within 100 ms are stored as one occurrence row that counts them (`repeats`), so a fault that repeats a thousand times a second fills neither the store nor the panel, and the finding's `occurrences` still counts every one. A message is redacted as a bundle's entries are before it is kept.
+- **The environment record and runs** (QA-110).
+  - A record: `{suite: {version, commit}, apps: [{name, version, commit}], windows_build, driver, comfyui: {version, nodes: [{name, version}]}, torch: {version, cuda}, git, git_lfs, models: [{id, sha256}], settings: {"<key>": "<SHA-256 of the value>"}}`. It is stored once per distinct hash. The model hashes are the model inventory's (CORE-164), never read again for a job; ComfyUI's part is the engine capture (CORE-130). It holds no user path, project title or prompt.
+  - A run (`runs` row): `{kind: "core_start" | "job:<kind>", key, started, ended, env_hash, ok, findings}`, recorded at each core start and each job.
+  - **"What changed"** is the field-by-field difference between the record of a finding's first occurrence and the record of the newest earlier run of the same kind that ended without that finding. A setting appears by its key, never its value.
+- **The `diagnostics` topic** (QA-106, QA-113, QA-117). Beside the existing `error` (Appendix G), its kinds are:
+
+  | Kind | Fields | When |
+  |---|---|---|
+  | `failure` | `code`, `place`, `finding`, `message` | once per occurrence, background failures (QA-106) included |
+  | `finding_changed` | `finding`, `state`, `was` | once per change of a finding's state |
+  | `check_ran` | `check`, `state`, `finding?` | once per diagnostics check run |
+  | `fix_ran` | `fix_run`, `finding`, `fix`, `result` | once per fix run and undo |
+  | `slow_operation` | `span`, `span_kind`, `budget_ms`, `took_ms` | the first time a span runs past its budget |
+  | `clock_jump` | `wall_ms`, `monotonic_ms` | a clock jump: a marker in the event log, not a finding |
+  | `health` | the fields of `diagnostics.health` | when Diagnostics' own health changes |
+
+  **The event log** (APP-134, QA-106): the core keeps every event it publishes in the store's `events` table, except APP-134's leave-outs (`telemetry` `sample`, `job:<id>` `progress` and `status`, and the frames of `preview:<job_id>`), and the event log reads its history from there with `diagnostics.events`.
+- **The event registry** (QA-107, QA-122; PDF-R4). `crates/lil-protocol/src/events_registry.rs`: `EVENTS: &[EventKind {topic, kind, fields, rule, added, retired}]` and `REGISTRY_VERSION: u32`. A per-id topic is declared once by its pattern (such as `job:*` and `preview:*`). `EventBus` checks every publish against it: in test and dev builds an undeclared topic or kind panics (`debug_assert!`); in a `stable` build it is delivered and counted as unknown (QA-117). The first version declares every kind published before plan DF, with `added` 1. A retired kind keeps its row, with the version that retired it, and its name is never used again.
+- **Spans** (QA-107; PDF-R5). Spans use OpenTelemetry's words and none of its code: a span id (16 hex digits), the parent's id, links (the spans that caused it without containing it), a kind (`internal`, `server`, `client`, `producer` or `consumer`) and a status (`unset`, `ok` or `error`). The core opens a span for each tool call, each job (linked to the call that queued it), each detector and check run and each core start. A task-local holds the current span, and `publish` writes it on the event. A span kind may declare a slow-operation budget in milliseconds in the registry; the first overrun of a span publishes one `slow_operation` event. The trace id (ARCH-118) stays as it is.
+- **Protocol 1.5** (QA-107; PDF-R5, PDF-R15, PDF-R16). `PROTOCOL` goes from 1.4 to 1.5, and `CAPABILITIES` gains `diagnostics.v1` after `assets.v1`. `lil/event` params gain two optional fields: `v`, the registry version the event was written under, and `span`, `{id, parent?, links?: [id], kind, status}`. An older app ignores them. The methods `core/ping` and `app/diagnostics.report` (below) are new.
+- **`core/ping`** (APP-034; PDF-R16). Params `{}`, result `Outcome<{}>` (`{"status":"ok"}`), after hello, for every caller kind. The connection's own task answers it without the dispatcher, so it is the cheap read of "Not answering". A stuck dispatcher is caught by the oldest call's age instead (Values, above).
+- **Diagnostics watches itself** (QA-117). `diagnostics.health` → `{dropped: {"<reason>": n}, unknown_kinds: n, store_write_failures: n, store_bytes, store_cap: 100000000, pinned_bytes, pinned_cap: 50000000, heartbeats: [{id, last_run, interval_s, late: bool}], clock_jumps: n, store: "ok" | "memory_only"}`. A heartbeat is `late` at twice its interval, and a late heartbeat raises `diagnostics.heartbeat_missed` for that detector or check. The same fields head every bundle and fill one card in Diagnostics.
+- **The status line** (QA-116): "All checks pass", "1 thing needs you" or "<n> things need you", or "Diagnostics itself has a problem" (QA-117), as when the store is `memory_only` (QA-105). There is no score.
+- **Codes' diagnostics metadata** (QA-106, QA-113, QA-115; PDF-R9). Every code of Appendix D has a row in `crates/lil-protocol/src/codes_meta.rs`; a code without one fails the build (QA-122):
+  - `needs_you: bool`: its findings need you (the suite can't recover by itself);
+  - `causes: &[&str]`: the codes whose findings it holds back (inhibition, below);
+  - `imminent_loss: bool`: it warns of work about to be lost, so its notification passes the rate cap; `true` for `disk.filling` and `diagnostics.store_unavailable`;
+  - `fix: Option<FixId>`: its fix (Fixes, below);
+  - `background: bool`: a background failure (QA-106), never a call's outcome; `true` for `index.unavailable`, `watch.lost`, `watch.rescan_failed`, `telemetry.memory_only`, `inbox.watch_failed`, `usage.pending`, `thumbs.failed`, `log.capped`, `engine.exited` and `pick_log.append_failed`.
+- **Diagnostics checks** (QA-108, OPS-006, IMG-116; PDF-R10). One registry, `crates/lil-core/src/diagnostics/checks.rs`: `Check {id, code, severity, runs, needs_engine, interval, run}`, where `runs` is `start` (at app start and when idle), `idle` (when idle) or `doctor_only` (only from `lil doctor`, `diagnostics.check_run` or a fix). Each check's code is `check.<id>`, and its failing result opens a finding at `check:<id>`; the same check passing verifies it (QA-114).
+  - The checks are `workspace.doctor`'s, with the same ids and the same result shape (`{id, state, detail}`): `git.repository`, `git.core_longpaths`, `git.lfs_setlockablereadonly`, `git.core_autocrlf`, `gitignore.entries`, `gitattributes.entries`, `lfs.baseline`, `git.pre_commit`, `git.plain_binaries`, `sealed.readonly`, `workspace.volume`, `workspace.watcher`, `workspace.orphans`, `workspace.needs_repair`, `workspace.missing`, `legacy.names`, `legacy.unreadable`, `legacy.stray_file`, `legacy.sealed_refs`, `claude.rules`, `instruction.workspace_folder` and `instruction.files`; and two new ones:
+    - `git_floor` (OPS-006): Git 2.38 or later and git-lfs 3.8 or later. The upgrade stays OPS-007's offer, made only after you confirm;
+    - `torch_build` (IMG-116): ComfyUI's PyTorch version and CUDA build, read from `/system_stats`; a build for a CUDA version below 13 is a `problem` (IMG-116, IMG-111). `needs_engine` is set, so it returns `skipped` while the engine is stopped.
+  - A check that runs by itself changes nothing: the workspace checks run as `workspace.doctor {fix: false}` does. Every git command a check runs carries `GIT_OPTIONAL_LOCKS=0` and `--no-optional-locks`, so a check never takes a git lock.
+  - Checks never keep the core running (ARCH-020): a check run when idle is not activity, and the 10-minute idle exit is unchanged.
+  - `lil doctor` runs every check as before; `lil doctor --list` lists them (id, code, when it runs); `lil doctor --check <id>` runs one.
+- **Detectors** (QA-109). The six are `frozen_interface`, `disk_filling`, `job_held`, `engine_exited`, `telemetry_memory_only` and `log_capped`, at the thresholds of Values (above), raising `ui.frozen`, `disk.filling`, `job.held`, `engine.exited`, `telemetry.memory_only` and `log.capped`. A detector only reports: it calls no tool that writes, and it measures times, sizes, counts, codes and versions, never what a picture or a text shows. `disk_filling` watches the volumes of the workspace, the local data and the model folder. `engine_exited`, for an owned engine, records its exit code and the last lines of its error output with paths left out; for an attached one, that it stopped answering. `frozen_interface` runs in the app (App reports, below).
+- **Fixes** (QA-003, QA-112; PDF-R11). One registry, `crates/lil-core/src/diagnostics/fixes.rs`: `Fix {id, label, asks, undo, run}`. `diagnostics.fix {finding, fix}` runs one; a fix with `asks` creates a confirmation first through the existing flow (`confirm/`, `ConfirmWindow.qml`), naming what it will do, and runs only on its answer. `diagnostics.undo {fix_run}` undoes a recorded run while its finding is kept.
+
+  | Id | Label | Asks | Undo |
+  |---|---|---|---|
+  | `remove_stale_lock` | "Remove the stale lock" | yes | none: it checks again that the lock is unheld and no git runs, and removes only that file (ARCH-083) |
+  | `orphan_put_back` | "Put the orphan back" | no | moves the files back where they were |
+  | `orphan_trash` | "Move the orphan to the trash" | yes | the trash's restore (CORE-037) |
+  | `restart_core` | "Restart the core" | yes | none: it first names its cost, what the core is running is interrupted and not run again (QA-009, APP-034) |
+  | `run_check_again` | "Run the check again" | no | nothing to undo |
+  | `show_job` | "Show the job" | no | nothing to undo |
+  | `lfs_baseline`, `pre_commit`, `legacy_names`, `claude_rules` | `workspace.doctor`'s offers | as `workspace.doctor` already says | none |
+
+  A fix run: `{id, finding, fix, at, result: "done" | "failed" | "undone", undo?: {…}}`. A fix that ran and failed is `diagnostics.fix_failed`. A code with no safe button shows its page's "what to do" as steps (QA-111).
+- **Claims from commits** (QA-114; PDF-R12). A build script, `crates/lil-core/build.rs`, reads the `Fixes: F-<id>` trailers of the commits reachable from HEAD, from the commit that adds the script on, and records the ids as `LIL_FIX_CLAIMS`, in every channel (a finding id is not personal). With no git, the list is empty, and claims come only from fix buttons and "Mark as fixed". At start the core marks each open finding the list names as claimed by this build (`claim: {by: "build", build, at}`).
+- **Notifications** (QA-115, APP-146). The category `diagnostics` ("Diagnostics") is added to `NOTIFICATION_CATEGORIES` and `suite.toml` `[notifications]`, on by default. A toast goes out only for a finding whose code needs you, when it becomes `new` or `came_back`: one per finding and change of state, never one per occurrence.
+  - **Inhibition:** a finding whose code lists another code in `causes` holds back the notifications of the findings of that code that it caused, and lists them under itself (`causes`, `caused_by`).
+  - **Rate cap:** at most one Diagnostics notification in 10 minutes, except for a code with `imminent_loss`.
+  - APP-146's rules hold: quiet while fullscreen, none while a suite window is in front, and the plain option. Qt and QML warnings never notify (QA-118).
+- **Explanation pages** (QA-111; PDF-R13). `crates/lil-protocol/src/explanations.toml`: one table per code, with three strings, `happened`, `matters` and `todo`. They ship with the suite and are read with no network. The wording rules, which a test checks on every page (you approve their wording):
+  1. each part is 1 to 3 sentences, each of at most 25 words;
+  2. no code names, file paths or internal names;
+  3. `todo` starts with a verb, or is "Nothing to do: the suite recovers by itself.";
+  4. none of the glossary's "Avoid" words;
+  5. no blame ("you broke"), and no "simply" or "just".
+- **Known issues** (QA-119; PDF-R14). `crates/lil-protocol/src/known_issues.toml`, one entry each: `id` (`KI-<n>`, never reused), `title` (the problem in plain words), `matches` (codes, and conditions on environment-record fields: equals, below or at least a version), `fix`, `state` (`confirmed`, `mitigated` or `resolved`) and, for a resolved one, `resolved_in` (the suite version). A match never holds a user path. A finding that matches one shows its fix and state.
+- **App reports** (QA-118, APP-034; PDF-R15). `app/diagnostics.report {code, place, message, data}` → `{}`, needing `diagnostics.v1`, from `ui:*` callers only, for the codes an app may raise: `ui.frozen`, `ui.qt_warning` and `core.not_answering`. Any other code is `params.invalid`. The core accepts at most one per place per second and counts the rest. The core turns each into an occurrence of a finding; grouping, states, notifications and fixes are the core's.
+  - Each app redacts paths in a message before it sends it.
+  - **Qt and QML warnings** (QA-118): every message of warning level or above that the app's message handler receives, and every warning its QML engine reports, is a `ui.qt_warning` report at `qml:<file>:<line>`, with its category in `data`. It never notifies, and QA-015 still fails a test on one.
+  - **A frozen interface:** the report is sent from the stall watcher's thread through the Rust core link, never from the frozen interface thread. Its heartbeat is a report `{heartbeat: "frozen_interface"}` with no code, sent every 10 minutes while the stall watcher runs.
+  - **"Not answering":** the app keeps it while the core doesn't answer and reports it once the core does; if the core is restarted first, it writes it to the app's log.
+- **Bundles and the redaction preview** (QA-084, QA-120, QA-121, ARCH-121; PDF-R17, PDF-R18).
+  - `diagnostics.bundle {job_id?, finding?, preview?}`: with `preview: true` it builds the bundle into a temporary folder under the local folder and returns `{preview, files: [{name, bytes, redactions: {"<kind>": n}, marks: [{kind, start, len}]}]}`. Nothing is written outside the local folder until you save. Without `preview`, it writes the shareable bundle at once (ARCH-121), into the diagnostics folder of Appendix G.
+  - `diagnostics.bundle_save {preview, form: "shareable" | "full", to?}` writes the zip, to `to` or to the diagnostics folder (Appendix G); `diagnostics.bundle_discard {preview}` removes the temporary folder.
+  - **The shareable bundle** holds a job's kind, status, code and times, never its arguments or prompts; the **full bundle** holds them, and is made only when you ask for it by name.
+  - **A bundle made from a finding** holds every process's logs for the time around its occurrences, from as many day files as that time covers; the finding's occurrences one by one, each with its environment record, its "what changed" difference and a matching known issue; and Diagnostics' health at the top.
+  - **The marked pass:** `Redactor` returns `(text, Vec<Removed {kind, start, len}>)`, and the counts and marks come from it. The preview's search box searches the whole bundle for the text you type; that text is never logged or stored.
+  - **Where it is going:** the preview warns when `to` is in a folder another program syncs to the cloud, tested as OPS-061 tests a folder (`lil_platform::fs::volume_info(path).cloud_sync_root` and the workspace guard's synced-folder attributes), and every save of the shareable form shows one line saying that a bundle attached to a public issue can be downloaded by anyone.
+- **Orphans** (CORE-038; PDF-R19). `orphan.put_back {orphan}` matches every file of the orphan by SHA-256 against the outputs the open run recorded, and moves them back through the store's write path; at recovery, an orphan whose every hash matches is put back without asking, and that put-back is a fix run you can undo. `orphan.trash {orphan}` moves the orphan to the trash (CORE-037) after you confirm; its undo is the trash's restore. `orphan` names the orphan as `workspace.doctor`'s `workspace.orphans` lists it. An orphan that matches no run stays listed; neither tool removes anything for good. A found orphan is a `store.orphan` finding.
+- **The build checks** (QA-122; PDF-R2, PDF-R3, PDF-R20). The build fails for:
+  1. **the event registry** (`lil-core` test): a published topic or kind the registry doesn't declare, and any `"kind": "<literal>"` in `lil-core/src` the registry doesn't hold;
+  2. **the error catalogue** (`lil-protocol` test): a code of `codes::ALL` without an Appendix D row, an explanation page, a diagnostics metadata row or a test that makes it happen, and an Appendix D row with no code;
+  3. **the failure-mode table** (`lil-core` test): a forced failure (a fault the table lists, with its fail point, QA-055) that doesn't open exactly one finding with its code, or a healthy run that opens one;
+  4. **the background-warning scan** (`lil-testkit` test, beside `no_stale_names`): a `tracing::warn!` or `tracing::error!` in `lil-core` without a coded report beside it;
+  5. **dropped events** (the test kit, at the end of every core test): an event the test run dropped, or whose kind it didn't recognise;
+  6. **the bug-fix check**: `lil dev fix-check --range <base>..<head>`, run on a pull request's range by `lil dev merge` and `lil dev merge-flow` before a merge and by one step of CI's `ci-pr-ready.yml` Rust job on every pull request: a bug fix without a `Regression-test:` trailer, or without a `Detector:` or `No-detector:` trailer;
+  7. **the feature-plan check** (`lil-testkit` test): a feature plan without its diagnostics section (below).
+  - **The allow list:** `dev/diagnostics-allow.toml`, rows of `[[allow]] check = "background-warning" | "event-kind" | "error-catalogue" | "failure-mode"`, `file`, `count`, `plan`, `reason`, one per check and file, where `count` is how many sites in that file the check lets through. A check fails when a file has more sites than its row allows, when it has fewer (the row is lowered in the same change) and when a row matches nothing. The file is one of the protected paths (`dev/protected-paths.txt`), so a new or raised row needs your approval in the pull request.
+  - **Commit trailers:** `Fixes: F-<id>` claims a finding's fix; a bug fix carries `Regression-test: <test name>` and either `Detector: <detector id>` or `No-detector: <reason>`.
+  - **A feature plan's diagnostics section:** a heading `## Diagnostics this plan adds` that lists the events, error codes, detectors and diagnostics checks the plan adds, or says "None."
+- **Tools** (§2.11). Module `diagnostics` (always callable, CORE-058), except `orphan.*`, module `workspace`. A list answer pages as Appendix D's "Bounded in bytes" says.
+
+  | Tool | Effect | Arguments | Result |
+  |---|---|---|---|
+  | `diagnostics.findings` | read | `{cursor?}` | `{findings: [Finding], next_cursor?}`: the findings not yet aged out, those that need you first |
+  | `diagnostics.finding` | read | `{finding}` | the finding with its occurrences, its environment records, its "what changed" difference and its fix runs |
+  | `diagnostics.seen` | write | `{findings: [id]}` | each `new` one becomes `ongoing` |
+  | `diagnostics.snooze` | write | `{finding, until}` | `snoozed` until `until` (RFC 3339) |
+  | `diagnostics.dismiss` | write | `{finding}` | `dismissed` |
+  | `diagnostics.mark_fixed` | write | `{finding}` | claimed by you ("Mark as fixed"); `verifying` |
+  | `diagnostics.events` | read | `{topics?, since?, cursor?}` | the event log's history from the store |
+  | `diagnostics.health` | read | `{}` | Diagnostics' own health (above) |
+  | `diagnostics.checks` | read | `{}` | `{checks: [{id, code, runs, needs_engine, interval_s, last_run?, state?}]}` |
+  | `diagnostics.check_run` | write | `{id}` | `{check: {id, state, detail}, finding?}` |
+  | `diagnostics.fix` | write | `{finding, fix}` | the fix run, or `pending_confirmation` for a fix that asks |
+  | `diagnostics.undo` | write | `{fix_run}` | the fix run, `undone` |
+  | `diagnostics.bundle_save` | write | `{preview, form, to?}` | `{path, bytes, files, redactions}`, as `diagnostics.bundle` (Appendix G) |
+  | `diagnostics.bundle_discard` | write | `{preview}` | `{}` |
+  | `orphan.put_back` | write | `{orphan}` | the fix run |
+  | `orphan.trash` | destructive | `{orphan}` | the trash entry; asks every caller |
+
+  A finding id, fix run, check or preview that Diagnostics doesn't hold is `diagnostics.finding_unknown`.
+- **Clarifications recorded in Appendix M** (no new rule IDs): QA-003, a fix as a working button; QA-084 and ARCH-121, the shareable and full bundles and the preview; ARCH-083, the stale lock and its fix; CORE-038, `orphan.put_back` and `orphan.trash`; APP-034, "Not answering" and `core/ping`; APP-134, the event log's history from the store; APP-146, the `diagnostics` category; IMG-116 and OPS-006, the checks `torch_build` and `git_floor`.
