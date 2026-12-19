@@ -287,6 +287,7 @@ Backups are started by the owner (owner decision 2026-12-12, P6c-R16), so this p
 - [ ] The desktop group in the Sandbox runner (after the owner's go-ahead): add a drive destination on a second virtual disk, back up, change files, back up, restore to a side folder, open it.
 - [ ] `lil dev spec-report`, `privacy-scan`, `cargo deny`, the license list gains restic's notice.
 - [ ] The merge summary states the protected files (the CI workflow's fetch step, P6c-R15) and the owner's own check (the first real backup to the second drive and one restore).
+- [ ] The side-by-side comparison (QA-104): first research the register's Backups row (`docs/reference/reference-products.md`, two or three of the best backup tools for one PC), then compare them with this plan's result step by step (setting up a drive, a backup, a restore, what the status shows), noting what each side offers that the other lacks; the owner judges it, and gaps come back as questions or backlog rows.
 
 ## Needs the owner (collected)
 
