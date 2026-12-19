@@ -113,6 +113,9 @@ pub struct ClientConfig {
     /// Added to the started core's environment: empty in production, `TestEnv::child_env()`
     /// in tests.
     pub spawn_env: Vec<(OsString, OsString)>,
+    /// Whether a failed `core/prove` refuses the core ([`ClientError::Untrusted`]) rather than
+    /// warning (ARCH-027, owner decision 2026-12-18): only an elevated client's is.
+    pub proof_required: bool,
 }
 
 impl ClientConfig {
@@ -123,7 +126,8 @@ impl ClientConfig {
     /// - `protocol` and `build_id` are this build's (on a test channel `protocol` may come
     ///   from `LIL_TEST_CLIENT_PROTOCOL`); no workspace (`"none"`), interactive,
     ///   [`StartPolicy::StartIfNeeded`], 10 s to start (60 s at most), nothing added to the
-    ///   core's environment.
+    ///   core's environment;
+    /// - `proof_required` when this process is elevated (ARCH-027).
     ///
     /// # Errors
     /// When this executable's folder cannot be found.
@@ -148,6 +152,7 @@ impl ClientConfig {
             start_hard_cap: Duration::from_secs(60),
             build_id: BUILD_ID.to_string(),
             spawn_env: Vec::new(),
+            proof_required: lil_platform::desktop::is_elevated(),
         })
     }
 

@@ -63,6 +63,11 @@ impl BlockingClient {
         self.client.hello()
     }
 
+    /// [`Client::proof_warning`].
+    pub fn proof_warning(&self) -> Option<&str> {
+        self.client.proof_warning()
+    }
+
     /// [`Client::call_tool`]: mints an idempotency key when `key` is `None`.
     pub fn call_tool(
         &self,
