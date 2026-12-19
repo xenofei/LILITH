@@ -26,13 +26,14 @@
 //!   answer or a batch at a switch, so a call it made for the workspace it still shows is
 //!   refused before anything is sent, `core.unreachable`, instead of running in the other one.
 //!   The resend is bound to the same workspace as the first send, after the rule above. The
-//!   runtime's own calls (the confirmations snapshot) are not bound.
+//!   runtime's own calls (the read of a pending call's confirmation) are not bound.
 //! - **Confirmations.** The session is always subscribed to `confirmations`, which the pending
 //!   calls watch. A `resync_required` on it (a reconnect to another core, an overflow) makes a
-//!   pending call read `app/confirmations.list`, so an answer given while the app was away is
-//!   still found (Review Focus 1). That read-only list is the one `app_call` the bridge makes
-//!   again: after a failure, 1 s later at first, doubling to 30 s, until it is read. A protocol
-//!   fault (a list too large to send) would only come again, so the call ends with it instead.
+//!   pending call read its own confirmation, `app/confirmation.get` by its id, so an answer
+//!   given while the app was away is still found (Review Focus 1), wherever it would sit in the
+//!   lists' pages. That read-only read is the one `app_call` the bridge makes again: after a
+//!   failure, 1 s later at first, doubling to 30 s, until it is read. A protocol fault would
+//!   only come again, so the call ends with it instead.
 //! - **Events.** Each topic counts its QML subscribers ([`Runtime::subscribe`], [`Topics`]): the
 //!   session subscribes it for the first and unsubscribes it after the last (`confirmations`
 //!   never), so a panel that stops following a topic never stops another's events. A subscribe
@@ -75,7 +76,7 @@ pub const RESEND_ATTEMPTS: u32 = 3;
 /// Events waiting for the GUI before they fold into resyncs, as the session's own backlog.
 const GUI_EVENTS_MAX: usize = CLIENT_QUEUE;
 const GUI_EVENT_BYTES_MAX: usize = 64 * 1024 * 1024;
-/// A pending call whose snapshot of the confirmations failed tries again after this, doubling
+/// A pending call whose read of its confirmation failed tries again after this, doubling
 /// up to [`SNAPSHOT_RETRY_MAX`].
 const SNAPSHOT_RETRY_FIRST: Duration = Duration::from_secs(1);
 const SNAPSHOT_RETRY_MAX: Duration = Duration::from_secs(30);
@@ -978,7 +979,9 @@ async fn wait_for_answer(
         match ready.as_deref() {
             Some(ws) if ws != workspace => return left_workspace(trace),
             Some(_) if need_snapshot => {
-                match after_snapshot(&mut call, snapshot(session).await, trace) {
+                let id = call.confirmation_id().to_string();
+                let read = |method: &'static str, params: Value| session.app_call(method, params);
+                match after_snapshot(&mut call, confirmation_state(read, &id).await, trace) {
                     AfterSnapshot::End(step) => return step,
                     AfterSnapshot::Read => {
                         need_snapshot = false;
@@ -1022,7 +1025,7 @@ async fn wait_for_answer(
     }
 }
 
-/// What a snapshot read of the confirmations means for a pending call.
+/// What a read of a pending call's confirmation means for it.
 #[derive(Debug, PartialEq)]
 enum AfterSnapshot {
     /// The wait is over: an answer was found, or the list can't be read ([`snapshot_failed`]).
@@ -1036,11 +1039,11 @@ enum AfterSnapshot {
 /// `call`'s step after the snapshot read `got` ([`wait_for_answer`]).
 fn after_snapshot(
     call: &mut PendingCall,
-    got: Result<Snapshot, ClientError>,
+    got: Result<Option<String>, ClientError>,
     trace: &str,
 ) -> AfterSnapshot {
     match got {
-        Ok((pending, answered)) => match call.on_snapshot(&pending, &answered) {
+        Ok(state) => match call.on_read(state.as_deref()) {
             PendingStep::Wait => AfterSnapshot::Read,
             step => AfterSnapshot::End(step),
         },
@@ -1055,10 +1058,10 @@ fn after_snapshot(
     }
 }
 
-/// What a pending call does when its snapshot of the confirmations failed with `e`. A protocol
-/// fault (above all a list too large to send, which the core answers -32603, ARCH-025) would
-/// fail the same way at every read, so the call ends with it; anything else (a lost connection,
-/// a busy state database) is `None`: read it again later.
+/// What a pending call does when the read of its confirmation failed with `e`. A protocol fault
+/// (a response the core can't send answers -32603, ARCH-025) would fail the same way at every
+/// read, so the call ends with it; anything else (a lost connection, a busy state database) is
+/// `None`: read it again later.
 fn snapshot_failed(e: &ClientError, trace: &str) -> Option<PendingStep> {
     let ClientError::Protocol(_) = e else {
         return None;
@@ -1074,31 +1077,23 @@ fn snapshot_failed(e: &ClientError, trace: &str) -> Option<PendingStep> {
     ))
 }
 
-/// The ids of the pending confirmations, and the answered ones with their state.
-type Snapshot = (Vec<String>, Vec<(String, String)>);
-
-/// [`Snapshot`], read from the core.
-async fn snapshot(session: &Session) -> Result<Snapshot, ClientError> {
-    let list = async |which: &str| -> Result<Vec<Value>, ClientError> {
-        let params = json!({"state": which, "limit": 500});
-        match session.app_call("app/confirmations.list", params).await? {
-            Outcome::Ok(v) => Ok(v["confirmations"].as_array().cloned().unwrap_or_default()),
-            Outcome::Error { error } => Err(ClientError::Refused(error)),
-            Outcome::PendingConfirmation(_) => Ok(Vec::new()),
+/// The state of confirmation `id`, read by its id with `app/confirmation.get` through
+/// `app_call` (`Session::app_call`, or a test's fake): never through the lists, whose first
+/// page may not hold it. `None` when the core doesn't know it (`confirm.unknown`: pruned, or
+/// another workspace's), which the call waits on; any other refusal is an error, read again.
+async fn confirmation_state<F, Fut>(app_call: F, id: &str) -> Result<Option<String>, ClientError>
+where
+    F: Fn(&'static str, Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Outcome<Value>, ClientError>>,
+{
+    match app_call("app/confirmation.get", json!({"confirmation_id": id})).await? {
+        Outcome::Ok(v) => Ok(v["confirmation"]["state"].as_str().map(str::to_string)),
+        Outcome::Error { error } if error.code == lil_protocol::codes::CONFIRM_UNKNOWN.code => {
+            Ok(None)
         }
-    };
-    let field = |c: &Value, name: &str| c[name].as_str().unwrap_or_default().to_string();
-    let pending = list("pending")
-        .await?
-        .iter()
-        .map(|c| field(c, "id"))
-        .collect();
-    let answered = list("history")
-        .await?
-        .iter()
-        .map(|c| (field(c, "id"), field(c, "state")))
-        .collect();
-    Ok((pending, answered))
+        Outcome::Error { error } => Err(ClientError::Refused(error)),
+        Outcome::PendingConfirmation(_) => Ok(None),
+    }
 }
 
 /// Sends the approved call again with its retry token, in `workspace` only (module docs,
@@ -1427,21 +1422,66 @@ mod tests {
             after_snapshot(&mut call, Err(ClientError::Closed), "tr_1"),
             AfterSnapshot::ReadAgain
         );
-        let still = Ok((vec!["cf_1".to_string()], Vec::new()));
+        let still = Ok(Some("pending".to_string()));
         assert_eq!(
             after_snapshot(&mut call, still, "tr_1"),
             AfterSnapshot::Read
         );
-        let approved = Ok((
-            Vec::new(),
-            vec![("cf_1".to_string(), "approved".to_string())],
-        ));
+        // Not known (pruned, another workspace's): wait, never guess.
+        assert_eq!(
+            after_snapshot(&mut call, Ok(None), "tr_1"),
+            AfterSnapshot::Read
+        );
+        let approved = Ok(Some("approved".to_string()));
         assert_eq!(
             after_snapshot(&mut call, approved, "tr_1"),
             AfterSnapshot::End(PendingStep::Resend {
                 retry_token: "ik_1".into()
             })
         );
+    }
+
+    /// APP-029, ARCH-025: a pending call reads its own confirmation by id, not the lists, so an
+    /// answer that sits past the lists' first page is still found and the call proceeds. The
+    /// fake core's lists hold 500 other confirmations on page 1; only `app/confirmation.get`
+    /// knows `cf_1` answered. An id the core doesn't know is waited on; another refusal is read
+    /// again.
+    #[tokio::test] // spec: APP-029, ARCH-025
+    async fn a_pending_call_reads_its_own_confirmation_by_id() {
+        let fake = |method: &'static str, params: Value| async move {
+            let refused = |code| Outcome::Error {
+                error: lil_protocol::ErrorBody::new(code, "refused", "t_1".to_string()),
+            };
+            Ok(match method {
+                "app/confirmations.list" => {
+                    let rows: Vec<Value> = (0..500)
+                        .map(|i| json!({"id": format!("cf_other{i}"), "state": "denied"}))
+                        .collect();
+                    Outcome::Ok(json!({"confirmations": rows, "next_cursor": "500"}))
+                }
+                "app/confirmation.get" => match params["confirmation_id"].as_str() {
+                    Some("cf_1") => {
+                        Outcome::Ok(json!({"confirmation": {"id": "cf_1", "state": "approved"}}))
+                    }
+                    Some("cf_busy") => refused(&lil_protocol::codes::STATE_UNAVAILABLE),
+                    _ => refused(&lil_protocol::codes::CONFIRM_UNKNOWN),
+                },
+                other => panic!("not a read a pending call makes: {other}"),
+            })
+        };
+        let mut call = PendingCall::new("cf_1".into(), "ik_1".into());
+        let got = confirmation_state(fake, "cf_1").await;
+        assert_eq!(
+            after_snapshot(&mut call, got, "tr_1"),
+            AfterSnapshot::End(PendingStep::Resend {
+                retry_token: "ik_1".into()
+            })
+        );
+        assert_eq!(confirmation_state(fake, "cf_gone").await.unwrap(), None);
+        assert!(matches!(
+            confirmation_state(fake, "cf_busy").await,
+            Err(ClientError::Refused(_))
+        ));
     }
 
     #[test] // spec: APP-028
