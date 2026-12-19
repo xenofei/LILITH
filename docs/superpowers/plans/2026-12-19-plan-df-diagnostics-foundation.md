@@ -233,7 +233,7 @@ The events, codes, detectors and checks of the Number registry; the six detector
 
 **Files:** Create: `crates/lil-core/src/diagnostics/findings.rs`, `crates/lil-core/src/diagnostics/place.rs`. Modify: `diagnostics/mod.rs` (`Diagnostics::report(code, place, message, data)`), `diagnostics/tools.rs`, `tools/dispatcher.rs` (`ErrorSink` gains `report`), `crates/lil-core/tests/failure_modes.rs` (the harness reads findings now).
 
-**Interfaces:** Produces: `Place::new(component, subject)`; `finding_id(code, place) -> String`; `diagnostics.findings {state?, needs_you?}` (grouped by code and place, needs-you first), `diagnostics.finding {id}` (with occurrences), `diagnostics.seen {ids}`, `diagnostics.snooze {id, until}`, `diagnostics.dismiss {id}`; events `failure` and `finding_changed`.
+**Interfaces:** Produces: `Place::new(component, subject)`; `finding_id(code, place) -> String`; `diagnostics.findings {state?, needs_you?}` (grouped by code and place, needs-you first), `diagnostics.finding {id}` (with occurrences), `diagnostics.seen {ids}`, `diagnostics.snooze {id, until}`, `diagnostics.dismiss {id}`; events `failure` and `finding_changed`. Consumed later by plan 6c's Task 19, which reports the integrity pass's mismatches through `Diagnostics::report` (QA-123) and lands after this task.
 
 - [ ] Tests: `finding_id_is_f_and_6_hex_of_code_and_place` (a fixed vector); `a_repeat_is_an_occurrence_not_a_finding`; `new_until_seen_then_ongoing`; `occurring_after_close_is_came_back`; `snoozed_until_the_time_picked`; `needs_you_first_in_the_list`; Review Focus 2.
 - [ ] Commit.
