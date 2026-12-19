@@ -865,7 +865,7 @@ mod tests {
 
     /// Plan 6c's nine codes (Appendix D, Appendix L), each with its category and retry, not
     /// provisional, at the end of the table in Appendix D's order.
-    #[test] // spec: OPS-051, OPS-061, OPS-076, OPS-078, OPS-109, QA-003
+    #[test] // spec: QA-003
     fn the_nine_backup_codes_are_in_the_table() {
         let want = [
             (
