@@ -199,7 +199,11 @@ impl Client {
         &self,
         state: lil_protocol::app::ListWhich,
     ) -> Result<Outcome<lil_protocol::app::ConfirmationsListResult>, ClientError> {
-        let params = lil_protocol::app::ConfirmationsListParams { state, limit: None };
+        let params = lil_protocol::app::ConfirmationsListParams {
+            state,
+            limit: None,
+            cursor: None,
+        };
         let method = lil_protocol::app::CONFIRMATIONS_LIST;
         let result = self.conn.call(method, to_value(&params)).await?;
         decode(result, method)

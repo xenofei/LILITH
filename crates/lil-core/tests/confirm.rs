@@ -1455,6 +1455,7 @@ fn app_methods_need_the_capability() {
     assert_eq!(old.hello()["caller_kind"], "ui:test");
     for (method, params) in [
         ("app/confirmations.list", json!({"state": "pending"})),
+        ("app/confirmation.get", json!({"confirmation_id": "cf_1"})),
         (
             "app/confirmation.answer",
             json!({"confirmation_id": "cf_1", "answer": "approve"}),
@@ -1483,6 +1484,71 @@ fn app_methods_need_the_capability() {
     assert_eq!(bad["error"]["code"], -32602, "{bad}");
     let out = agent.tool("test.destructive", json!({}), Some(&next_key()));
     pending_id(&out);
+}
+
+/// ARCH-025 ("bounded in bytes"; Appendix H `app/confirmations.list`): the list pages with
+/// `next_cursor`, and `app/confirmation.get` reads one confirmation with its whole arguments,
+/// for the app and `cli` alike. (The cuts by bytes are `rpc`'s unit test.)
+#[test] // spec: ARCH-025, APP-043
+fn the_list_pages_and_get_reads_one_whole() {
+    let env = TestEnv::new();
+    let _core = core(&env);
+    let mut app = TestApp::start(&env, None, &[]);
+    let mut agent = connect(&env, json!({}));
+    let older = pending_id(&agent.tool("test.destructive", json!({}), Some(&next_key())));
+    let newer =
+        pending_id(&agent.tool("test.destructive", json!({"cost": "0"}), Some(&next_key())));
+
+    let first = app.call(
+        "app/confirmations.list",
+        json!({"state": "pending", "limit": 1}),
+    );
+    assert_eq!(first["result"]["status"], "ok", "{first}");
+    let listed = first["result"]["confirmations"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{first}");
+    let cursor = first["result"]["next_cursor"].as_str().expect("a cursor");
+    let second = app.call(
+        "app/confirmations.list",
+        json!({"state": "pending", "limit": 1, "cursor": cursor}),
+    );
+    assert_eq!(second["result"]["status"], "ok", "{second}");
+    assert!(second["result"].get("next_cursor").is_none(), "{second}");
+    let mut ids = vec![
+        listed[0]["id"].as_str().unwrap().to_string(),
+        second["result"]["confirmations"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    ];
+    ids.sort();
+    let mut want = vec![older, newer.clone()];
+    want.sort();
+    assert_eq!(ids, want);
+    let bad = app.call(
+        "app/confirmations.list",
+        json!({"state": "pending", "cursor": "nope"}),
+    );
+    assert_eq!(bad["error"]["code"], -32602, "{bad}");
+
+    let params = json!({"confirmation_id": newer});
+    for got in [
+        app.call("app/confirmation.get", params.clone()),
+        agent.call("app/confirmation.get", params),
+    ] {
+        assert_eq!(got["result"]["status"], "ok", "{got}");
+        let confirmation = &got["result"]["confirmation"];
+        assert_eq!(confirmation["id"], newer.as_str());
+        assert_eq!(confirmation["arguments"], json!({"cost": "0"}));
+        assert!(confirmation.get("arguments_truncated").is_none(), "{got}");
+    }
+    let unknown = app.call(
+        "app/confirmation.get",
+        json!({"confirmation_id": "cf_0000000000000000"}),
+    );
+    assert_eq!(
+        unknown["result"]["error"]["code"], "confirm.unknown",
+        "{unknown}"
+    );
 }
 
 #[test] // spec: CORE-091, CORE-115, QA-007

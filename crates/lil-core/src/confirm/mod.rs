@@ -236,6 +236,7 @@ impl ConfirmationRow {
             answered: self.answered_utc.map(time),
             files: self.files.clone(),
             facts: self.facts.clone(),
+            arguments_truncated: false,
         }
     }
 
@@ -1100,6 +1101,29 @@ impl Confirm {
         rows.sort_by_key(|r| std::cmp::Reverse(r.created_utc));
         rows.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
         Ok(rows)
+    }
+
+    /// The confirmation `id`, with its whole arguments (`app/confirmation.get`).
+    ///
+    /// # Errors
+    /// `confirm.unknown`; `state.unavailable`.
+    pub async fn get(&self, id: &str) -> Result<ConfirmationRow, ErrorBody> {
+        match self.find(id).await {
+            Ok(Some((_, row))) => Ok(row),
+            Ok(None) => Err(ErrorBody::new(
+                &codes::CONFIRM_UNKNOWN,
+                format!("There is no confirmation {id}."),
+                self.ids.id("t"),
+            )),
+            Err(e) => {
+                tracing::error!(error = %e, "state.db failed while reading a confirmation");
+                Err(ErrorBody::new(
+                    &codes::STATE_UNAVAILABLE,
+                    "The core's state database is not available; read it again.",
+                    self.ids.id("t"),
+                ))
+            }
+        }
     }
 
     /// Cancels the pending confirmations the `ui:*` session `session_id` made, whose

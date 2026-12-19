@@ -190,6 +190,9 @@ pub fn schema_hash() -> String {
             schemars::schema_for!(crate::app::AssetTrustResult),
             schemars::schema_for!(crate::app::AiEditParams),
             schemars::schema_for!(crate::app::AiEditResult),
+            // Unreleased within 1.4: the confirmation list bounded in bytes (ARCH-025).
+            schemars::schema_for!(crate::app::ConfirmationGetParams),
+            schemars::schema_for!(crate::app::ConfirmationGetResult),
         ];
         let all = serde_json::Value::Array(
             schemas
@@ -681,8 +684,12 @@ mod tests {
         // plan 4c's Task 32 added `ThumbView`'s optional `original: ThumbOriginal` (`{w, h}`, the
         // original picture's size on a large `ready` answer), `bcfd75e2ddd70f2b` before. Also
         // unreleased within 1.4: plan 4e's Task 7 added `DesktopSettings.show_point_and_note` and
-        // `DesktopSetParams.show_point_and_note`, `b6dfc9040f795cc9` before.
-        assert_eq!(h, "5a485f81b6633d75");
+        // `DesktopSetParams.show_point_and_note`, `b6dfc9040f795cc9` before. Also unreleased
+        // within 1.4: the confirmation list bounded in bytes (ARCH-025) added
+        // `ConfirmationsListParams.cursor`, `ConfirmationsListResult.next_cursor`,
+        // `ConfirmationView.arguments_truncated` and `app/confirmation.get`'s
+        // `ConfirmationGetParams` and `ConfirmationGetResult`, `5a485f81b6633d75` before.
+        assert_eq!(h, "5d29729826eebee1");
     }
 
     #[test] // spec: ARCH-029

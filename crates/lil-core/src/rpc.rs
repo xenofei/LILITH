@@ -25,8 +25,11 @@
 //!   `tools/call` go to the [`Dispatcher`] (the `tools` module; a draining core answers new
 //!   calls with `core.draining`); `lil/subscribe` and `lil/unsubscribe` go to the [`EventBus`];
 //!   `app/*` is refused with `caller.not_allowed` for anyone but a verified `ui:*` caller
-//!   (ARCH-031, APP-040), except `app/confirmations.list`, which `cli` may call too; protocol
-//!   1.1's `app/confirmations.list` and `app/confirmation.answer` go to the [`Confirm`]
+//!   (ARCH-031, APP-040), except `app/confirmations.list` and `app/confirmation.get`, which
+//!   `cli` may call too; protocol 1.1's `app/confirmations.list` (a page bounded in bytes,
+//!   its long `arguments` cut, with an offset `next_cursor`; ARCH-025), `app/confirmation.get`
+//!   (one confirmation with its whole arguments) and `app/confirmation.answer` go to the
+//!   [`Confirm`]
 //!   (they need `confirmations.v1` or `caps.v1` in the shared capabilities, else
 //!   `caller.not_allowed`), `app/caps.set` goes to the [`Caps`] (it needs `caps.v1`, else
 //!   `caller.not_allowed`; CORE-008), protocol 1.2's `app/queue.pause` and `app/queue.resume`
@@ -559,7 +562,7 @@ impl RpcRouter {
     }
 
     /// An `app/*` method (module docs). A verified `ui:*` caller may call each; `cli` only
-    /// `app/confirmations.list`; anyone else gets `caller.not_allowed`. Each needs
+    /// `app/confirmations.list` and `app/confirmation.get`; anyone else gets `caller.not_allowed`. Each needs
     /// `confirmations.v1` or `caps.v1` in the session's shared capabilities (`app/caps.set`:
     /// `caps.v1`), else `caller.not_allowed`. One this core does not define is -32601 for an
     /// app.
@@ -584,8 +587,9 @@ impl RpcRouter {
             outcome::<ToolOutput>(id.clone(), Outcome::Error { error })
         };
         let is_app = matches!(session.caller, CallerKind::Ui(_));
-        let may_call =
-            is_app || (m == app::CONFIRMATIONS_LIST && session.caller == CallerKind::Cli);
+        let may_call = is_app
+            || (matches!(m, app::CONFIRMATIONS_LIST | app::CONFIRMATION_GET)
+                && session.caller == CallerKind::Cli);
         if !may_call {
             return refuse(format!("{m} is for LILITH apps only."));
         }
@@ -738,7 +742,10 @@ impl RpcRouter {
             }
             return not_found(id);
         }
-        if !matches!(m, app::CONFIRMATIONS_LIST | app::CONFIRMATION_ANSWER) {
+        if !matches!(
+            m,
+            app::CONFIRMATIONS_LIST | app::CONFIRMATION_GET | app::CONFIRMATION_ANSWER
+        ) {
             return not_found(id);
         }
         if !has_confirmation_capability(session) {
@@ -765,18 +772,42 @@ impl RpcRouter {
                     ));
                 }
             };
+            // The cursor is the number of rows the earlier pages listed.
+            let skip = match p.cursor.as_deref().map(str::parse::<u32>) {
+                None => 0,
+                Some(Ok(n)) => n,
+                Some(Err(_)) => {
+                    return invalid(RpcError::new(
+                        rpc_code::INVALID_PARAMS,
+                        "invalid params: cursor is a next_cursor app/confirmations.list gave",
+                    ));
+                }
+            };
             let which = match p.state {
                 app::ListWhich::Pending => ListState::Pending,
                 app::ListWhich::History => ListState::History,
             };
-            let listed =
-                self.confirm
-                    .list(which, limit)
-                    .await
-                    .map(|rows| app::ConfirmationsListResult {
-                        confirmations: rows.iter().map(ConfirmationRow::view).collect(),
-                    });
+            // One row past the page says whether rows are left after it.
+            let listed = self
+                .confirm
+                .list(which, skip.saturating_add(limit).saturating_add(1))
+                .await
+                .map(|rows| confirmations_page(&rows, skip, limit));
             return outcome(id, into_outcome(listed));
+        }
+        if m == app::CONFIRMATION_GET {
+            let p: app::ConfirmationGetParams = match parse_params(params) {
+                Ok(p) => p,
+                Err(error) => return invalid(error),
+            };
+            let got =
+                self.confirm
+                    .get(&p.confirmation_id)
+                    .await
+                    .map(|row| app::ConfirmationGetResult {
+                        confirmation: row.view(),
+                    });
+            return outcome(id, into_outcome(got));
         }
         let p: app::ConfirmationAnswerParams = match parse_params(params) {
             Ok(p) => p,
@@ -1475,6 +1506,33 @@ fn not_found(id: Id) -> Response {
     fault(id, rpc_code::METHOD_NOT_FOUND, "method not found")
 }
 
+/// One `app/confirmations.list` page of `rows` (newest first, `skip` + `limit` + 1 of them at
+/// most): the rows after the first `skip`, at most `limit`, their `arguments` cut
+/// ([`app::ConfirmationView::listed`]), ending before their JSON passes `LIST_ROWS_BYTES`
+/// (ARCH-025, "bounded in bytes"); `next_cursor` is the count listed so far when rows are
+/// left. The cursor is an offset: a confirmation made, or answered, between two pages shifts
+/// the rows after it by one.
+fn confirmations_page(
+    rows: &[ConfirmationRow],
+    skip: u32,
+    limit: u32,
+) -> app::ConfirmationsListResult {
+    let rest = rows.get(skip as usize..).unwrap_or_default();
+    let views: Vec<app::ConfirmationView> = rest
+        .iter()
+        .take(limit as usize)
+        .map(|row| row.view().listed())
+        .collect();
+    let take = lil_protocol::rows_within(&views, lil_protocol::LIST_ROWS_BYTES);
+    let mut confirmations = views;
+    confirmations.truncate(take);
+    let next_cursor = (rest.len() > take).then(|| (skip as usize + take).to_string());
+    app::ConfirmationsListResult {
+        confirmations,
+        next_cursor,
+    }
+}
+
 fn into_outcome<T>(result: Result<T, ErrorBody>) -> Outcome<T> {
     match result {
         Ok(value) => Outcome::Ok(value),
@@ -1505,6 +1563,105 @@ mod tests {
             px: 96,
             original: None,
         }
+    }
+
+    /// A pending confirmation `n` whose arguments are a `bytes`-long string.
+    fn confirmation(n: usize, bytes: usize) -> ConfirmationRow {
+        ConfirmationRow {
+            id: format!("cf_{n:016x}"),
+            scope: "agent:test|none".into(),
+            idem_key: format!("k{n}"),
+            tool: "x.exec".into(),
+            args_hash: "ab".repeat(32),
+            arguments: json!({"text": "t".repeat(bytes)}),
+            caller_kind: "agent:test".into(),
+            covers: vec![Cover::Confirm],
+            cap: None,
+            state: ConfState::Pending,
+            confirmed_via: None,
+            created_utc: 1_000_000 - i64::try_from(n).unwrap(),
+            expires_utc: 2_000_000,
+            answered_utc: None,
+            cap_action: None,
+            session_id: "s1".into(),
+            project: None,
+            files: None,
+            facts: None,
+            facts_sha256: None,
+        }
+    }
+
+    /// ARCH-025 ("bounded in bytes"; Appendix H `app/confirmations.list`): arguments over 4 KiB
+    /// are cut with `arguments_truncated`, and a page of large rows ends under the budget with
+    /// a cursor that reaches every row once; the line limit is never what fails.
+    #[test] // spec: ARCH-025
+    fn a_confirmation_page_is_bounded_in_bytes() {
+        // 500 rows of 40 KiB arguments: 20 MB whole, a few hundred KiB listed.
+        let rows: Vec<ConfirmationRow> = (0..500).map(|n| confirmation(n, 40 * 1024)).collect();
+        let page = confirmations_page(&rows, 0, 500);
+        assert_eq!(page.confirmations.len(), 500, "cut arguments fit");
+        assert!(page.next_cursor.is_none());
+        let first = &page.confirmations[0];
+        assert!(first.arguments_truncated);
+        let shown = first.arguments.as_str().expect("the cut text");
+        assert!(
+            shown.len() <= app::ARGUMENTS_LISTED_BYTES,
+            "{}",
+            shown.len()
+        );
+        assert!(shown.starts_with(r#"{"text":"ttt"#), "{shown}");
+        let line = serde_json::to_string(&page).unwrap().len();
+        assert!(line < lil_protocol::MAX_LINE_BYTES, "{line}");
+
+        // Small arguments are shown whole.
+        let small = confirmations_page(&[confirmation(0, 10)], 0, 100);
+        assert!(!small.confirmations[0].arguments_truncated);
+        assert_eq!(
+            small.confirmations[0].arguments,
+            json!({"text": "t".repeat(10)})
+        );
+
+        // Rows past the byte budget: each page ends under it, and the cursors reach each row
+        // once, in order. (A row's other fields can't be cut: here a long `files` list.)
+        let big: Vec<ConfirmationRow> = (0..6)
+            .map(|n| ConfirmationRow {
+                files: Some(
+                    (0..20_000)
+                        .map(|i| lil_protocol::app::Touch {
+                            path: format!("projects/p/assets/a{i:05}/"),
+                            access: lil_protocol::app::TouchAccess::Write,
+                        })
+                        .collect(),
+                ),
+                ..confirmation(n, 10)
+            })
+            .collect();
+        let mut seen = Vec::new();
+        let mut skip = 0u32;
+        loop {
+            let page = confirmations_page(&big, skip, 100);
+            let line = serde_json::to_string(&page).unwrap().len();
+            assert!(line < lil_protocol::MAX_LINE_BYTES, "{line}");
+            assert!(
+                page.confirmations.len() < big.len(),
+                "the budget cut the page"
+            );
+            seen.extend(page.confirmations.iter().map(|c| c.id.clone()));
+            match page.next_cursor {
+                Some(cursor) => skip = cursor.parse().unwrap(),
+                None => break,
+            }
+        }
+        let all: Vec<String> = big.iter().map(|r| r.id.clone()).collect();
+        assert_eq!(seen, all);
+
+        // The limit ends a page too, with a cursor when rows are left.
+        let rows: Vec<ConfirmationRow> = (0..3).map(|n| confirmation(n, 10)).collect();
+        let page = confirmations_page(&rows, 0, 2);
+        assert_eq!(page.confirmations.len(), 2);
+        assert_eq!(page.next_cursor.as_deref(), Some("2"));
+        let page = confirmations_page(&rows, 2, 2);
+        assert_eq!((page.confirmations.len(), page.next_cursor), (1, None));
     }
 
     /// Ruling 3 (Task 12): each of the three states maps to its wire value; any other string is

@@ -8,8 +8,13 @@
 //! project; and of protocol 1.4 (Appendix H), `app/thumbs.request`, `app/asset.trust` and
 //! `app/asset.ai_edit`, which need `assets.v1`, and a confirmation's `files` and `facts`.
 //!
+//! The confirmation list is bounded in bytes (Appendix D "Framing", "bounded in bytes"): a
+//! row's `arguments` longer than [`ARGUMENTS_LISTED_BYTES`] of JSON are cut, with
+//! `arguments_truncated: true`, and read whole with `app/confirmation.get`; the rows end
+//! before their JSON passes `LIST_ROWS_BYTES`, with a `next_cursor` for the rest.
+//!
 //! Every `app/*` method is for verified `ui:*` connections only, except the read-only
-//! `app/confirmations.list`, which `cli` may call too; the confirmation methods need
+//! `app/confirmations.list` and `app/confirmation.get`, which `cli` may call too; the confirmation methods need
 //! `confirmations.v1` or `caps.v1` in the session's shared capabilities, and `app/caps.set`
 //! needs `caps.v1`. Params are parsed strictly: an unknown field
 //! is -32602 (a caller-supplied `confirm: true` is never accepted anywhere, CORE-111).
@@ -23,6 +28,12 @@ use crate::outcome::Cover;
 pub const CONFIRMATIONS_LIST: &str = "app/confirmations.list";
 /// `app/confirmation.answer`.
 pub const CONFIRMATION_ANSWER: &str = "app/confirmation.answer";
+/// `app/confirmation.get`: one confirmation with its whole arguments, by id.
+pub const CONFIRMATION_GET: &str = "app/confirmation.get";
+
+/// The most JSON of a confirmation's `arguments` that `app/confirmations.list` shows: longer
+/// ones are cut, with `arguments_truncated: true`.
+pub const ARGUMENTS_LISTED_BYTES: usize = 4096;
 
 /// `app/caps.set`.
 pub const CAPS_SET: &str = "app/caps.set";
@@ -73,7 +84,7 @@ pub enum ListWhich {
     History,
 }
 
-/// `app/confirmations.list` params: `{state, limit? (1–500, default 100)}`.
+/// `app/confirmations.list` params: `{state, limit? (1–500, default 100), cursor?}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationsListParams {
@@ -81,6 +92,9 @@ pub struct ConfirmationsListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 500))]
     pub limit: Option<u32>,
+    /// The `next_cursor` of the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 impl ConfirmationsListParams {
@@ -132,6 +146,29 @@ pub struct ConfirmationView {
     /// sealed versions), as the confirmation stored it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts: Option<ConfirmFacts>,
+    /// `true` when `arguments` is cut (in `app/confirmations.list` only): it is then the
+    /// first [`ARGUMENTS_LISTED_BYTES`] of the arguments' JSON text, as a string.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub arguments_truncated: bool,
+}
+
+impl ConfirmationView {
+    /// The view as `app/confirmations.list` shows it: `arguments` whose JSON is longer than
+    /// [`ARGUMENTS_LISTED_BYTES`] become the string of its first bytes (cut on a character
+    /// boundary), with `arguments_truncated: true`.
+    #[must_use]
+    pub fn listed(mut self) -> ConfirmationView {
+        let text = self.arguments.to_string();
+        if text.len() > ARGUMENTS_LISTED_BYTES {
+            let mut end = ARGUMENTS_LISTED_BYTES;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.arguments = serde_json::Value::String(text[..end].to_string());
+            self.arguments_truncated = true;
+        }
+        self
+    }
 }
 
 /// How a call touches a path (Appendix H "Confirmations"): wire `read`, `write`, `move`,
@@ -179,6 +216,23 @@ fn is_zero_u32(n: &u32) -> bool {
 pub struct ConfirmationsListResult {
     /// Newest first.
     pub confirmations: Vec<ConfirmationView>,
+    /// The next page's cursor, when the list stopped before the limit's end or the limit left
+    /// rows; absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// `app/confirmation.get` params.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmationGetParams {
+    pub confirmation_id: String,
+}
+
+/// `app/confirmation.get` result: the confirmation with its whole arguments.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfirmationGetResult {
+    pub confirmation: ConfirmationView,
 }
 
 /// An answer.
@@ -548,6 +602,41 @@ pub struct AiEditResult {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A listed view cuts arguments over 4 KiB of JSON on a character boundary, and marks it.
+    #[test] // spec: ARCH-025
+    fn listed_arguments_are_cut_on_a_character_boundary() {
+        let view = |arguments| ConfirmationView {
+            id: "cf_1".into(),
+            tool: "x".into(),
+            arguments,
+            caller_kind: "agent:test".into(),
+            project: None,
+            covers: vec![],
+            cap: None,
+            state: "pending".into(),
+            confirmed_via: None,
+            created: String::new(),
+            expires_at: String::new(),
+            answered: None,
+            files: None,
+            facts: None,
+            arguments_truncated: false,
+        };
+        // `{"t":"` is 6 bytes, then 3-byte characters: byte 4096 falls inside one.
+        let long = view(json!({"t": "\u{2603}".repeat(2000)})).listed();
+        assert!(long.arguments_truncated);
+        let text = long.arguments.as_str().unwrap();
+        assert_eq!(text.len(), 4095, "the cut stops before the split character");
+        assert!(text.starts_with(r#"{"t":""#));
+        let wire = serde_json::to_value(&long).unwrap();
+        assert_eq!(wire["arguments_truncated"], true);
+
+        let exact = view(json!({"t": "a".repeat(4096 - 8)})).listed();
+        assert!(!exact.arguments_truncated, "4096 bytes are shown whole");
+        let wire = serde_json::to_value(&exact).unwrap();
+        assert!(wire.get("arguments_truncated").is_none());
+    }
 
     #[test] // spec: ARCH-088, APP-043
     fn set_context_params_are_strict_and_the_result_serialises() {
