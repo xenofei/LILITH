@@ -100,3 +100,20 @@ plan 6b: provider.spend_limit, provider.content_refused;
 the M1b series' Engine A plan (AI-074, AI-100, AI-194): engine.claude_code.untested_version,
 engine.claude_code.not_signed_in, quota.plan_limit
 '''
+
+# failure-mode (build check 3, QA-122; crates/lil-core/tests/failure_modes.rs): a background code
+# (`codes_meta`'s `background`, QA-106) without a row in the failure-mode table. Each is counted
+# in the table's file; the reason names every code it lets through with the task that adds its
+# row, and the test holds the reason to exactly those codes.
+
+[[allow]]
+check = "failure-mode"
+file = "crates/lil-core/tests/failure_modes.toml"
+count = 10
+plan = "plan DF"
+reason = '''
+background codes without a failure mode yet, each named by the task that adds its row:
+plan DF Task 10: index.unavailable, watch.lost, watch.rescan_failed, inbox.watch_failed,
+usage.pending, thumbs.failed, pick_log.append_failed;
+plan DF Task 15: engine.exited, telemetry.memory_only, log.capped
+'''

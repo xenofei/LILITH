@@ -1,0 +1,29 @@
+# The failure-mode table (build check 3; QA-122, QA-055; Appendix M "The build checks"), read by
+# `failure_modes.rs`. Each row forces one fault and proves it opens exactly one finding, with
+# its code at its place; a healthy run opens none.
+#
+#   [[mode]]
+#   code = "<code>"                   # a code of `codes::ALL` that can become a finding
+#   place = "<component>:<subject>"   # the finding's place (Appendix M, "Places")
+#   fail_point = "<name>=<action>"    # one fail point, as `LIL_TEST_FAILPOINTS` arms it
+#   # or, for a fault no fail point makes:
+#   fixture = "<name>"                # one of the harness's `FIXTURES`
+#   detector = "<detector id>"        # optional: the detector that raises it
+#
+# - A row has a fail point or a fixture, never both, and no two rows have the same code, place
+#   and fault.
+# - The place's component is one of Appendix M's: engine, volume, workspace, process, qml, qt,
+#   check. `{workspace}` in a place stands for the run's workspace id (`workspace:{workspace}`);
+#   no other `{...}` is accepted. `{volume}` (the workspace's volume GUID) comes with plan DF
+#   Task 15, which first reads one.
+# - The fail point's action is never `abort`: the harness has no step that starts the core again.
+# - A code Appendix M calls a call's outcome, never a finding of its own, has no row.
+# - Each run: the fixture workspace is copied and registered; a fixture's `before_start(env,
+#   workspace)` plants its fault; the core starts (with the fail point armed); a session opens
+#   the workspace and waits for the watcher fence; a fixture's optional `after_fence(env,
+#   workspace, pipe)` makes the calls that meet the fault (a `thumbs.request`, a pick); then
+#   the findings are read.
+#
+# Every background code (`codes_meta`'s `background`) has a row, or is named in the
+# `failure-mode` row of `dev/diagnostics-allow.toml` with the task that adds its row. The first
+# rows come with plan DF Task 10, once Task 9 lets the harness read findings.
