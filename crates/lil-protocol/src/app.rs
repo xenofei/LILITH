@@ -35,12 +35,14 @@ pub const CONFIRMATION_ANSWER: &str = "app/confirmation.answer";
 pub const CONFIRMATION_GET: &str = "app/confirmation.get";
 
 /// The most JSON of a confirmation's `arguments` that `app/confirmations.list` shows: longer
-/// ones are cut, with `arguments_truncated: true`.
+/// ones are cut, with `arguments_truncated: true`. `jobs.list` cuts a job's `result.structured`
+/// and `error.data` at the same figure (ARCH-025, "bounded in bytes").
 pub const ARGUMENTS_LISTED_BYTES: usize = 4096;
 
 /// The most entries of a confirmation's `files`, or of its facts' `versions`, that
 /// `app/confirmations.list` shows: longer lists are cut, with `files_truncated: true` or
-/// `versions_truncated: true` (ARCH-025, "bounded in bytes").
+/// `versions_truncated: true` (ARCH-025, "bounded in bytes"). `jobs.list` cuts a job's
+/// `result.artifacts`, `cache_hit_nodes` and `subtasks` at the same count.
 pub const ITEMS_LISTED: usize = 100;
 
 /// `app/caps.set`.

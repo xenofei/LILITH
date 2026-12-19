@@ -113,6 +113,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use lil_protocol::app::{ARGUMENTS_LISTED_BYTES, ITEMS_LISTED};
 use lil_protocol::estimate::Estimate;
 use lil_protocol::{CallerKind, ErrorBody, FileRef, Outcome, ToolOutput};
 use schemars::JsonSchema;
@@ -469,22 +470,14 @@ pub struct JobResult {
     pub structured: serde_json::Value,
     pub artifacts: Vec<FileRef>,
     /// `true` when `structured` is cut (in `jobs.list` only, [`JobSummary::listed`]): it is
-    /// then the first [`LISTED_JSON_BYTES`] of its JSON text, as a string.
+    /// then the first [`ARGUMENTS_LISTED_BYTES`] of its JSON text, as a string.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub structured_truncated: bool,
     /// `true` when `artifacts` is cut (in `jobs.list` only): it then holds the first
-    /// [`LISTED_ITEMS`].
+    /// [`ITEMS_LISTED`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub artifacts_truncated: bool,
 }
-
-/// The most JSON of a job result's `structured` that `jobs.list` shows (ARCH-025, "bounded in
-/// bytes": no one row breaks a page's budget); longer is cut, with `structured_truncated`.
-pub const LISTED_JSON_BYTES: usize = 4096;
-
-/// The most entries of a job's `result.artifacts`, `cache_hit_nodes` or `subtasks` that
-/// `jobs.list` shows; longer lists are cut, with `<field>_truncated: true`.
-pub const LISTED_ITEMS: usize = 100;
 
 /// `value`'s JSON text cut to its first `max` bytes on a character boundary, as a string;
 /// `None` when it is no longer than that.
@@ -502,20 +495,20 @@ fn json_prefix(value: &serde_json::Value, max: usize) -> Option<serde_json::Valu
 
 impl JobSummary {
     /// The summary as `jobs.list` shows it (ARCH-025, "bounded in bytes"): `result.structured`
-    /// over [`LISTED_JSON_BYTES`] of JSON becomes the string of its first bytes, with
+    /// over [`ARGUMENTS_LISTED_BYTES`] of JSON becomes the string of its first bytes, with
     /// `result.structured_truncated`; `result.artifacts` and `cache_hit_nodes` keep their first
-    /// [`LISTED_ITEMS`], and `subtasks` its newest (the current phase is last), each with
+    /// [`ITEMS_LISTED`], and `subtasks` its newest (the current phase is last), each with
     /// `<field>_truncated: true`; `error.data` is cut as `result.structured` is, with
     /// `error.data_truncated`. `job.wait` gives the whole job.
     #[must_use]
     pub fn listed(mut self) -> JobSummary {
         if let Some(result) = self.result.as_mut() {
-            if let Some(cut) = json_prefix(&result.structured, LISTED_JSON_BYTES) {
+            if let Some(cut) = json_prefix(&result.structured, ARGUMENTS_LISTED_BYTES) {
                 result.structured = cut;
                 result.structured_truncated = true;
             }
-            if result.artifacts.len() > LISTED_ITEMS {
-                result.artifacts.truncate(LISTED_ITEMS);
+            if result.artifacts.len() > ITEMS_LISTED {
+                result.artifacts.truncate(ITEMS_LISTED);
                 result.artifacts_truncated = true;
             }
         }
@@ -523,19 +516,19 @@ impl JobSummary {
             && let Some(cut) = error
                 .data
                 .as_ref()
-                .and_then(|data| json_prefix(data, LISTED_JSON_BYTES))
+                .and_then(|data| json_prefix(data, ARGUMENTS_LISTED_BYTES))
         {
             error.data = Some(cut);
             error.data_truncated = true;
         }
         if let Some(nodes) = self.cache_hit_nodes.as_mut()
-            && nodes.len() > LISTED_ITEMS
+            && nodes.len() > ITEMS_LISTED
         {
-            nodes.truncate(LISTED_ITEMS);
+            nodes.truncate(ITEMS_LISTED);
             self.cache_hit_nodes_truncated = true;
         }
-        if self.subtasks.len() > LISTED_ITEMS {
-            self.subtasks.drain(..self.subtasks.len() - LISTED_ITEMS);
+        if self.subtasks.len() > ITEMS_LISTED {
+            self.subtasks.drain(..self.subtasks.len() - ITEMS_LISTED);
             self.subtasks_truncated = true;
         }
         self
@@ -598,7 +591,7 @@ pub struct JobSummary {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subtasks: Vec<Subtask>,
     /// `true` when `subtasks` is cut (in `jobs.list` only): it then holds the newest
-    /// [`LISTED_ITEMS`].
+    /// [`ITEMS_LISTED`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub subtasks_truncated: bool,
     /// Present (and `true`) while the executing node has sent no progress.
@@ -609,7 +602,7 @@ pub struct JobSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_hit_nodes: Option<Vec<String>>,
     /// `true` when `cache_hit_nodes` is cut (in `jobs.list` only): it then holds the first
-    /// [`LISTED_ITEMS`].
+    /// [`ITEMS_LISTED`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cache_hit_nodes_truncated: bool,
     /// Present (and `true`) when ComfyUI served from its cache every node of the prompt that the

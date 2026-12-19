@@ -419,7 +419,7 @@ mod tests {
     /// small `data` carry no flag.
     #[test] // spec: ARCH-025
     fn a_listed_job_cuts_its_error_data() {
-        use crate::jobs::LISTED_JSON_BYTES;
+        use lil_protocol::app::ARGUMENTS_LISTED_BYTES;
         let mut failed = job("waiting", &[]);
         let mut error = ErrorBody::new(&lil_protocol::codes::STORE_IO, "no", "t_1");
         // Two-byte characters, so 4096 falls inside one: the cut ends before it.
@@ -429,7 +429,7 @@ mod tests {
         assert_eq!(wire["error"]["data_truncated"], true);
         let text = wire["error"]["data"].as_str().unwrap();
         assert!(
-            text.len() <= LISTED_JSON_BYTES && text.len() > LISTED_JSON_BYTES - 4,
+            text.len() <= ARGUMENTS_LISTED_BYTES && text.len() > ARGUMENTS_LISTED_BYTES - 4,
             "{}",
             text.len()
         );
@@ -454,7 +454,7 @@ mod tests {
     /// `<field>_truncated` flag; a small job lists as it is, with no flag on the wire.
     #[test] // spec: ARCH-025
     fn a_listed_job_cuts_its_unbounded_fields() {
-        use crate::jobs::{LISTED_ITEMS, LISTED_JSON_BYTES};
+        use lil_protocol::app::{ARGUMENTS_LISTED_BYTES, ITEMS_LISTED};
         let mut big = job("waiting", &[]);
         big.result = Some(serde_json::from_value(serde_json::json!({
             "structured": {"text": "s".repeat(10_000)},
@@ -473,10 +473,10 @@ mod tests {
         let result = &wire["result"];
         assert_eq!(result["structured_truncated"], true);
         let text = result["structured"].as_str().unwrap();
-        assert_eq!(text.len(), LISTED_JSON_BYTES);
+        assert_eq!(text.len(), ARGUMENTS_LISTED_BYTES);
         assert!(text.starts_with(r#"{"text":"sss"#), "{text}");
         assert_eq!(result["artifacts_truncated"], true);
-        assert_eq!(result["artifacts"].as_array().unwrap().len(), LISTED_ITEMS);
+        assert_eq!(result["artifacts"].as_array().unwrap().len(), ITEMS_LISTED);
         assert_eq!(
             result["artifacts"][0]["path"], "out/00000.png",
             "the first ones"
@@ -484,14 +484,14 @@ mod tests {
         assert_eq!(wire["cache_hit_nodes_truncated"], true);
         assert_eq!(
             wire["cache_hit_nodes"].as_array().unwrap().len(),
-            LISTED_ITEMS
+            ITEMS_LISTED
         );
         assert_eq!(wire["subtasks_truncated"], true);
         let subtasks = wire["subtasks"].as_array().unwrap();
-        assert_eq!(subtasks.len(), LISTED_ITEMS);
+        assert_eq!(subtasks.len(), ITEMS_LISTED);
         assert_eq!(subtasks[0]["name"], "phase200", "the newest ones");
         assert_eq!(
-            subtasks[LISTED_ITEMS - 1]["name"],
+            subtasks[ITEMS_LISTED - 1]["name"],
             "phase299",
             "the current phase is kept"
         );
