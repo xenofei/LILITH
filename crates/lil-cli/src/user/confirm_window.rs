@@ -2,12 +2,14 @@
 //! adds", P4a-R4): starts the channel's `lil-image.exe` from `lil.exe`'s folder with
 //! `--confirm [<id>]`, which opens the minimal confirmation window on that confirmation, or on
 //! every pending one without an id. It is for a person at a terminal: with `--non-interactive`
-//! it refuses. The app is started detached, inheriting no handle of `lil`'s, and shown as
-//! Windows shows any program a person starts.
+//! it refuses. The app is started detached, inheriting no handle of `lil`'s, and without the
+//! focus (`SW_SHOWNOACTIVATE`; the app itself takes none in `--confirm` mode either): an agent's
+//! shell can run this command as a `cli` caller, so a key meant for another window never lands in
+//! the confirm window (ARCH-053). Its taskbar button flashes.
 
 use std::path::Path;
 
-use lil_platform::process::{SpawnRequest, current_exe_dir, spawn_detached};
+use lil_platform::process::{current_exe_dir, spawn_no_activate};
 
 use super::{EXIT_OK, Exit, GlobalArgs, cannot_run, print_line};
 
@@ -49,15 +51,9 @@ fn is_confirmation_id(id: &str) -> bool {
     })
 }
 
-/// Starts `app --confirm [<id>]`; its pid.
+/// Starts `app --confirm [<id>]` without the focus; its pid.
 fn start(app: &Path, id: Option<&str>) -> std::io::Result<u32> {
-    let mut args = vec!["--confirm".into()];
-    args.extend(id.map(Into::into));
-    let child = spawn_detached(&SpawnRequest {
-        exe: app.to_path_buf(),
-        args,
-        extra_env: Vec::new(),
-        remove_env: Vec::new(),
-    })?;
-    Ok(child.pid())
+    let mut args = vec!["--confirm".to_string()];
+    args.extend(id.map(str::to_string));
+    spawn_no_activate(app, &args)
 }

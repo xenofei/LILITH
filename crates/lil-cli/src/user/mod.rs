@@ -152,7 +152,8 @@ pub enum UserCommand {
     /// type y.
     Doctor,
     /// Open the confirmation window: starts lil-image.exe beside lil.exe on the confirmation
-    /// <ID>, or on every pending one. For use at a terminal, not in scripts.
+    /// <ID>, or on every pending one. It opens without taking the focus (its taskbar button
+    /// flashes). For use at a terminal, not in scripts.
     ConfirmWindow {
         /// The confirmation to show (cf_ and 16 hex digits); without it, every pending one.
         id: Option<String>,
