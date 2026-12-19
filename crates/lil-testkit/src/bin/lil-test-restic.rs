@@ -11,9 +11,12 @@
 //! It then reads the script `LIL_TEST_RESTIC_SCRIPT` names, a JSON array of rows
 //! `{ "args_contain": [...], "stdout": [...], "exit": n }`, takes the first row each of whose
 //! `args_contain` strings is one of its arguments (an empty list matches any call), writes that
-//! row's `stdout` lines to its standard output and exits with its `exit`. When a variable is
-//! unset, the log or the script can't be used, or no row matches, it says so on its standard
-//! error and exits 2.
+//! row's `stdout` lines to its standard output and exits with its `exit`. A row may also have
+//! `"stderr": [...]`, lines written to its standard error; `"line_ms": n`, a wait before each
+//! `stdout` line (a call that runs a while, printing as it goes); and `"times": n`, after which
+//! the row matches no more calls (its uses are counted in the file `<script>.used`, so a
+//! first call can fail and the retry succeed). When a variable is unset, the log or the script
+//! can't be used, or no row matches, it says so on its standard error and exits 2.
 
 use std::io::Write as _;
 
@@ -56,7 +59,16 @@ fn run(args: &[String]) -> Result<i32, String> {
     let rows: Value =
         serde_json::from_str(&text).map_err(|e| format!("the script isn't JSON: {e}"))?;
     let rows = rows.as_array().ok_or("the script isn't a JSON array")?;
-    for row in rows {
+    let used_file = {
+        let mut name = script.clone();
+        name.push(".used");
+        std::path::PathBuf::from(name)
+    };
+    let mut used: serde_json::Map<String, Value> = std::fs::read_to_string(&used_file)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    for (i, row) in rows.iter().enumerate() {
         let wanted = row["args_contain"]
             .as_array()
             .ok_or("a row has no args_contain list")?;
@@ -66,12 +78,36 @@ fn run(args: &[String]) -> Result<i32, String> {
         if !matches {
             continue;
         }
+        if let Some(times) = row["times"].as_u64() {
+            let count = used
+                .get(&i.to_string())
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if count >= times {
+                continue;
+            }
+            used.insert(i.to_string(), Value::from(count + 1));
+            std::fs::write(&used_file, Value::Object(used.clone()).to_string())
+                .map_err(|e| format!("can't count the row's uses: {e}"))?;
+        }
+        let line_ms = row["line_ms"].as_u64().unwrap_or(0);
         let mut out = std::io::stdout().lock();
         for l in row["stdout"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
             let l = l.as_str().ok_or("a stdout line isn't a string")?;
+            if line_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(line_ms));
+            }
             writeln!(out, "{l}").map_err(|e| format!("can't write: {e}"))?;
+            out.flush().map_err(|e| format!("can't write: {e}"))?;
         }
         out.flush().map_err(|e| format!("can't write: {e}"))?;
+        drop(out);
+        let mut err = std::io::stderr().lock();
+        for l in row["stderr"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+            let l = l.as_str().ok_or("a stderr line isn't a string")?;
+            writeln!(err, "{l}").map_err(|e| format!("can't write: {e}"))?;
+        }
+        drop(err);
         let code = row["exit"].as_i64().ok_or("a row has no exit code")?;
         return i32::try_from(code).map_err(|_| "a row's exit code is out of range".to_string());
     }
