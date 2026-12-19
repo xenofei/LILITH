@@ -15,7 +15,8 @@ use std::path::Path;
 
 use lil_platform::Env;
 
-/// The restic `--iexclude` patterns of a backup of `workspace` (module docs), in the order of
+/// The restic `--iexclude` patterns of a backup of `workspace`, whose local data folder is
+/// `workspace_local` (module docs), in the order of
 /// OPS-071 then OPS-072 and Appendix L:
 /// - the workspace's `.lilith\core.lock`, `.lilith\staging` and `.git\*.lock` (OPS-071);
 /// - `index.db` in the workspace's local data folder and `telemetry.db` in the local data
@@ -30,25 +31,18 @@ use lil_platform::Env;
 ///   folders `dev-notes`.
 ///
 /// Model files are out because they lie in the engines' folders, which no backup reads; the
-/// set of model files with no download source is the off-site part's (reserved). The rows of
-/// the workspace's local data folder are left out when that folder can't be worked out (the
-/// workspace isn't there), since nothing of it is backed up then.
-pub fn list(workspace: &Path, env: &Env) -> Vec<String> {
+/// set of model files with no download source is the off-site part's (reserved).
+pub fn list(workspace: &Path, workspace_local: &Path, env: &Env) -> Vec<String> {
     let local = env.local_dir();
     let mut out = vec![
         pattern(&workspace.join(".lilith").join("core.lock"), ""),
         pattern(&workspace.join(".lilith").join("staging"), ""),
         pattern(&workspace.join(".git"), "*.lock"),
+        pattern(&workspace_local.join("index.db"), "*"),
     ];
-    let workspace_local = env.workspace_local_dir(workspace).ok();
-    if let Some(wl) = &workspace_local {
-        out.push(pattern(&wl.join("index.db"), "*"));
-    }
     out.push(pattern(&local.join("telemetry.db"), "*"));
     out.push(pattern(&local.join("cache"), ""));
-    if let Some(wl) = &workspace_local {
-        out.push(pattern(&wl.join("thumbs"), ""));
-    }
+    out.push(pattern(&workspace_local.join("thumbs"), ""));
     out.push(pattern(&local.join("recovery"), ""));
     out.push(pattern(&env.claude_profiles_dir(), ""));
     out.push(pattern(&env.claude_default_profile_dir(), ""));
@@ -115,9 +109,9 @@ mod tests {
     fn each_line_of_ops_071_and_ops_072_is_left_out() {
         let env = lil_testkit::TestEnv::new();
         let ws = env.make_workspace("ws [one]");
-        let list = list(&ws, &env.env);
-        let local = env.env.local_dir();
         let wl = env.env.workspace_local_dir(&ws).unwrap();
+        let list = list(&ws, &wl, &env.env);
+        let local = env.env.local_dir();
         let rows: [(&str, PathBuf); 18] = [
             // OPS-071: the workspace, but these.
             ("core.lock", ws.join(".lilith").join("core.lock")),
@@ -175,6 +169,35 @@ mod tests {
             env.env.data_dir().join("suite.toml"),
         ] {
             assert!(!left_out(&list, &kept), "{} is kept", kept.display());
+        }
+    }
+
+    /// OPS-072's "model files that can be downloaded again": they lie in an engine's folder
+    /// (ComfyUI's `<root>\models`, its root wherever `[engines.comfyui]` puts it), and no folder a
+    /// backup reads holds one: the workspace, the settings folder, the stage and the live folders
+    /// of the workspace's local data (Appendix L "What a backup holds").
+    #[test] // spec: OPS-072
+    fn no_folder_a_backup_reads_holds_the_engines_model_folders() {
+        let env = lil_testkit::TestEnv::new();
+        let ws = env.make_workspace("w");
+        let wl = env.env.workspace_local_dir(&ws).unwrap();
+        let mut read = vec![
+            ws.clone(),
+            env.env.data_dir(),
+            super::super::stage::folder(&env.env),
+        ];
+        read.extend(["snapshots", "assistant", "picks"].map(|name| wl.join(name)));
+        for models in [
+            env.env.user_profile().join("ComfyUI").join("models"),
+            env.env.local_dir().join("ComfyUI").join("models"),
+            env.root().join("ComfyUI").join("models"),
+        ] {
+            let file = models.join("checkpoints").join("a.safetensors");
+            assert!(
+                !read.iter().any(|root| file.starts_with(root)),
+                "{} is read by a backup",
+                file.display()
+            );
         }
     }
 

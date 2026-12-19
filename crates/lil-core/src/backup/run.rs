@@ -18,11 +18,19 @@
 //!    `--iexclude`, and the staged originals in an `--iexclude-file` written into the stage.
 //! 4. **The second pass**: the same with `--parent <first>`; its snapshot is the one kept, the
 //!    run's `backup_id`.
-//! 5. **`restic forget <first>`**, once the second is saved. When the second pass fails, the first
-//!    is forgotten too, so no snapshot of a run that failed stays to be kept by retention.
+//! 5. **`restic forget <first>`**, only once the second is saved (OPS-074). When the second pass
+//!    fails, the first pass's backup is the run's: it is kept and recorded (`last_ok`, its
+//!    outcome), with `failed_step` `second pass` and the second pass's code and message (a
+//!    `warning`).
 //! 6. **The record**: `last_run` and `last_ok` in the suite database, then
 //!    [`retention::run`](super::retention::run); a failed step is recorded as `failed_step`
-//!    with its code and message, the backup kept. Then the repository folder's size.
+//!    with its code and message, the backup kept. Only the first step that failed is recorded:
+//!    a failed retention, prune or check after a failed second pass leaves `second pass`. Then
+//!    the repository folder's size.
+//!
+//! A run is `partial` when the pass whose backup it keeps ended with restic's exit code 3
+//! (OPS-076), whatever it said about the files: `partial_count` is the files it named (each once),
+//! and at least 1.
 //!
 //! Every restic call follows OPS-081 (exit code 11: `unlock`, then one retry). The stage is
 //! removed when the run ends, whatever the end.
@@ -30,10 +38,12 @@
 //! **Cancelling.** The run's own task does the work and holds the lock until it ends: dropping
 //! the future [`backup`] returns doesn't stop it, so a stage still being copied never meets the
 //! next run. Cancelling [`RunCtx::cancel`] stops the restic that runs at its next output line
-//! (restic's `--json` progress comes several times a second during a backup) and ends the run
-//! with [`Cancelled`]: nothing is recorded, and a first snapshot already saved is forgotten.
-//! Once the second pass is saved, a cancel only skips the rest of retention; the backup is
-//! kept and recorded.
+//! (restic's `--json` progress comes several times a second during a backup). A cancel before
+//! the first pass is saved ends the run with [`Cancelled`]: nothing is recorded. A cancel during
+//! the second pass keeps the first pass's backup, recorded like a failed second pass (code
+//! `null`, Appendix L gives a cancel none; its message says it was cancelled), and retention
+//! doesn't run. Once the second pass is saved, a cancel only skips the rest of retention; the
+//! backup is kept and recorded.
 //!
 //! Secrets: the password reaches restic only through its password command (`lil backup
 //! password-command`, answered by `backup/password` while the run's operation is open). No
@@ -374,8 +384,25 @@ struct Saved {
     repo: PathBuf,
     backup_id: String,
     bytes_added: u64,
+    /// The kept pass ended with exit code 3.
+    partial: bool,
     files_unread: Vec<PathBuf>,
+    /// The second pass didn't save its backup, so the first's is kept: how it ended.
+    second_pass: Option<SecondPassEnd>,
 }
+
+/// Why the second pass saved no backup.
+enum SecondPassEnd {
+    Failed {
+        spec: &'static CodeSpec,
+        message: String,
+    },
+    Cancelled,
+}
+
+/// The message of a second pass that was cancelled.
+pub const SECOND_PASS_CANCELLED: &str =
+    "The second pass was cancelled; the backup from the first pass is kept.";
 
 enum Attempt {
     Failed {
@@ -537,7 +564,7 @@ async fn attempt(
         }
     };
     let restic = make(Some(&ctx.cancel));
-    // The forget of a first snapshot runs even when the run is being cancelled.
+    // The forget of the first snapshot comes once the second is saved: a cancel doesn't stop it.
     let cleanup = make(None);
 
     (ctx.on_progress)(Phase::Backup, None);
@@ -546,15 +573,6 @@ async fn attempt(
         Pass::Saved(saved) => saved,
         Pass::Cancelled => return Err(Cancelled),
         Pass::Failed(attempt) => return Ok(attempt),
-    };
-    let first_id = first.id.clone();
-    let forget_first = || async {
-        let id_arg = first_id.clone();
-        let outcome = call(&cleanup, vec!["forget".to_string(), id_arg]).await;
-        if outcome != Outcome::Ok {
-            tracing::warn!(destination = id, outcome = ?outcome, "the first pass's snapshot couldn't be forgotten");
-        }
-        outcome
     };
     (ctx.on_progress)(Phase::SecondPass, None);
     let second = pass(
@@ -566,31 +584,47 @@ async fn attempt(
         &record.label,
     )
     .await;
-    let second = match second {
-        Pass::Saved(saved) => saved,
-        Pass::Cancelled => {
-            forget_first().await;
-            return Err(Cancelled);
-        }
-        Pass::Failed(attempt) => {
-            forget_first().await;
-            return Ok(attempt);
+    // The first is forgotten only once the second is saved (OPS-074); else the first's backup
+    // is the run's.
+    let ended = match second {
+        Pass::Saved(second) => second,
+        Pass::Cancelled | Pass::Failed(_) => {
+            // A pass fails only with `Attempt::Failed`.
+            let end = match second {
+                Pass::Failed(Attempt::Failed { spec, message }) => {
+                    SecondPassEnd::Failed { spec, message }
+                }
+                _ => SecondPassEnd::Cancelled,
+            };
+            tracing::warn!(
+                destination = id,
+                cancelled = matches!(end, SecondPassEnd::Cancelled),
+                "the second pass saved no backup; the first pass's is kept"
+            );
+            drop(operation);
+            return Ok(Attempt::Saved(Saved {
+                repo,
+                backup_id: first.id,
+                bytes_added: first.bytes_added,
+                partial: first.partial,
+                files_unread: to_tokens(&first.unread, &tokens, &staged),
+                second_pass: Some(end),
+            }));
         }
     };
-    let forgot = forget_first().await;
+    let forgot = call(&cleanup, vec!["forget".to_string(), first.id.clone()]).await;
     if forgot != Outcome::Ok {
         // The second is saved and kept; the first stays until retention removes it.
-        tracing::info!(
-            destination = id,
-            "the first pass's snapshot stays for retention"
-        );
+        tracing::warn!(destination = id, outcome = ?forgot, "the first pass's snapshot couldn't be forgotten; it stays for retention");
     }
     drop(operation);
     Ok(Attempt::Saved(Saved {
         repo,
-        backup_id: second.id,
-        bytes_added: first.bytes_added.saturating_add(second.bytes_added),
-        files_unread: to_tokens(&second.unread, &tokens, &staged),
+        backup_id: ended.id,
+        bytes_added: first.bytes_added.saturating_add(ended.bytes_added),
+        partial: ended.partial,
+        files_unread: to_tokens(&ended.unread, &tokens, &staged),
+        second_pass: None,
     }))
 }
 
@@ -603,8 +637,12 @@ async fn finish(
     now: i64,
 ) -> RunResult {
     let id = record.id.as_str();
-    let partial_count = saved.files_unread.len() as u64;
-    let (outcome, code, message) = if partial_count > 0 {
+    let partial_count = if saved.partial {
+        (saved.files_unread.len() as u64).max(1)
+    } else {
+        0
+    };
+    let (outcome, mut code, mut message) = if saved.partial {
         (
             RunOutcome::Partial,
             Some(codes::BACKUP_PARTIAL.code.to_string()),
@@ -613,12 +651,28 @@ async fn finish(
     } else {
         (RunOutcome::Ok, None, None)
     };
+    let mut failed_step = None;
+    let mut cancelled = false;
+    match saved.second_pass {
+        None => {}
+        Some(SecondPassEnd::Failed { spec, message: m }) => {
+            failed_step = Some(Step::SecondPass);
+            code = Some(spec.code.to_string());
+            message = Some(m);
+        }
+        Some(SecondPassEnd::Cancelled) => {
+            failed_step = Some(Step::SecondPass);
+            cancelled = true;
+            code = None;
+            message = Some(SECOND_PASS_CANCELLED.to_string());
+        }
+    }
     let mut result = RunResult {
         destination: id.to_string(),
         outcome,
         code,
         message,
-        failed_step: None,
+        failed_step,
         backup_id: Some(saved.backup_id),
         bytes_added: Some(saved.bytes_added),
         files_unread: saved.files_unread,
@@ -626,6 +680,11 @@ async fn finish(
         ms: 0,
     };
     record_run(suite_db, &result, now, Some(now)).await;
+    if cancelled {
+        // The run was cancelled: the backup is kept and recorded, and nothing more runs.
+        size(suite_db, id, saved.repo).await;
+        return result;
+    }
 
     // Retention, in a new operation: the backup's ended with its passes.
     let operation = ctx.shared.operations.open(id, None);
@@ -661,12 +720,20 @@ async fn finish(
     drop(operation);
     if let Retained::Failed(step) = retained {
         tracing::warn!(destination = id, step = ?step.step, code = step.code, "a step after the backup failed; the backup is kept");
-        result.failed_step = Some(step.step);
-        result.code = Some(step.code.to_string());
-        result.message = Some(step.message);
-        record_run(suite_db, &result, now, None).await;
+        // Only the first step that failed is recorded.
+        if result.failed_step.is_none() {
+            result.failed_step = Some(step.step);
+            result.code = Some(step.code.to_string());
+            result.message = Some(step.message);
+            record_run(suite_db, &result, now, None).await;
+        }
     }
-    let repo = saved.repo;
+    size(suite_db, id, saved.repo).await;
+    result
+}
+
+/// Records the size of the repository folder `repo`.
+async fn size(suite_db: &StateDb, id: &str, repo: PathBuf) {
     match tokio::task::spawn_blocking(move || folder_size(&repo)).await {
         Ok(Ok(bytes)) => {
             if let Err(e) = records::set_size(suite_db, id, bytes).await {
@@ -675,7 +742,6 @@ async fn finish(
         }
         _ => tracing::info!(destination = id, "the backups' size couldn't be read"),
     }
-    result
 }
 
 /// Records `result` as the destination's `last_run` (and `last_ok` with `saved_at`).
@@ -710,7 +776,7 @@ fn backup_args(ctx: &RunCtx, tokens: &Tokens, staged: &Staged, tag: &str) -> Opt
         "--tag".to_string(),
         format!("ws-{}", ctx.workspace.id),
     ];
-    for pattern in exclude::list(&ctx.workspace.path, &ctx.env) {
+    for pattern in exclude::list(&ctx.workspace.path, &tokens.workspace_local, &ctx.env) {
         args.push("--iexclude".to_string());
         args.push(pattern);
     }
@@ -780,7 +846,9 @@ enum Pass {
 struct PassSaved {
     id: String,
     bytes_added: u64,
-    /// The files restic couldn't read, as it named them.
+    /// It ended with exit code 3.
+    partial: bool,
+    /// The files restic couldn't read, as it named them, each once.
     unread: Vec<PathBuf>,
 }
 
@@ -828,9 +896,17 @@ async fn pass(
             ));
         }
     };
-    let unread = match outcome {
-        Outcome::Ok => Vec::new(),
-        Outcome::Partial(unread) => unread,
+    let (partial, unread) = match outcome {
+        Outcome::Ok => (false, Vec::new()),
+        Outcome::Partial(named) => {
+            let mut unread: Vec<PathBuf> = Vec::new();
+            for path in named {
+                if !unread.contains(&path) {
+                    unread.push(path);
+                }
+            }
+            (true, unread)
+        }
         Outcome::Cancelled => return Pass::Cancelled,
         Outcome::NoRepo => {
             return Pass::Failed(failed(
@@ -858,6 +934,7 @@ async fn pass(
         Some((id, bytes_added)) => Pass::Saved(PassSaved {
             id,
             bytes_added,
+            partial,
             unread,
         }),
         None => Pass::Failed(failed(
@@ -879,8 +956,8 @@ async fn call(restic: &Restic, args: Vec<String>) -> Outcome {
 
 /// `unread` (the paths restic named) as token paths: a file of the stage as the path it was
 /// staged from (`restores_to`), any other by the folder it is in, the longest first. restic may
-/// name a path in its own form (`/C/a/b`); one that is under none of the folders is kept as
-/// restic named it, for the Backups panel of this PC only.
+/// name a path in its own form (`/C/a/b`). One that is under none of the folders is
+/// [`restic::PATH_MARK`] (`<path>`): it is counted, but no path with a drive letter is kept.
 fn to_tokens(unread: &[PathBuf], tokens: &Tokens, staged: &Staged) -> Vec<PathBuf> {
     let mut roots: Vec<(String, PathBuf)> = [
         (stage::WORKSPACE, &tokens.workspace),
@@ -917,7 +994,7 @@ fn to_tokens(unread: &[PathBuf], tokens: &Tokens, staged: &Staged) -> Vec<PathBu
                     });
                 }
             }
-            path
+            PathBuf::from(restic::PATH_MARK)
         })
         .collect()
 }
@@ -977,7 +1054,7 @@ mod tests {
     }
 
     /// A file of the stage is named by the path it was staged from; any other by its folder's
-    /// token, the longest folder first; one outside every folder stays as restic named it.
+    /// token, the longest folder first; one outside every folder is `<path>`.
     #[test] // spec: OPS-075, OPS-076
     fn unread_files_are_named_by_token_paths() {
         let tokens = Tokens {
@@ -1020,7 +1097,7 @@ mod tests {
                 PathBuf::from("<workspace-local>/picks/a.png"),
                 PathBuf::from("<workspace>/notes/a.txt"),
                 PathBuf::from("<data>/suite.toml"),
-                PathBuf::from(r"E:\elsewhere\x"),
+                PathBuf::from("<path>"),
             ]
         );
     }

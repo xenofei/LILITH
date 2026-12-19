@@ -105,6 +105,8 @@ struct Fixture {
     synced: Arc<Mutex<Vec<PathBuf>>>,
     /// Whether the drive's volume is mounted, and its disks.
     volume: Arc<Mutex<Option<Vec<u32>>>>,
+    /// The GUID of the volume the drive folder is on.
+    guid: Arc<Mutex<&'static str>>,
     phases: Arc<Mutex<Vec<Heard>>>,
     env: TestEnv,
 }
@@ -164,6 +166,7 @@ impl Fixture {
             clock: FakeClock::new(),
             synced: Arc::default(),
             volume: Arc::new(Mutex::new(Some(vec![DRIVE_DISK]))),
+            guid: Arc::new(Mutex::new(GUID)),
             phases: Arc::default(),
             env,
         };
@@ -183,8 +186,12 @@ impl Fixture {
     }
 
     fn facts(&self) -> Facts {
-        let (drive, volume, synced) =
-            (self.drive.clone(), self.volume.clone(), self.synced.clone());
+        let (drive, volume, guid, synced) = (
+            self.drive.clone(),
+            self.volume.clone(),
+            self.guid.clone(),
+            self.synced.clone(),
+        );
         Facts {
             volumes: Arc::new(move || {
                 volume
@@ -192,7 +199,7 @@ impl Fixture {
                     .unwrap()
                     .clone()
                     .map(|disks| Volume {
-                        guid: GUID.into(),
+                        guid: (*guid.lock().unwrap()).into(),
                         root: drive.clone(),
                         label: "BLUE".into(),
                         disks,
@@ -305,7 +312,12 @@ impl Fixture {
             "--tag".to_string(),
             format!("ws-{}", self.ws.id),
         ]);
-        for pattern in exclude::list(&self.ws.path, &self.env.env) {
+        let local = self
+            .env
+            .env
+            .workspace_local_dir_for(&self.ws.path, &self.ws.id)
+            .unwrap();
+        for pattern in exclude::list(&self.ws.path, &local, &self.env.env) {
             args.extend(["--iexclude".to_string(), pattern]);
         }
         let stage = stage::folder(&self.env.env);
@@ -466,11 +478,19 @@ async fn a_second_run_is_busy_and_a_cancelled_first_pass_leaves_nothing_behind()
     assert_eq!(f.calls().len(), 1, "the busy run started no restic");
 
     cancel.cancel();
+    let cancelled = Instant::now();
     let ended = tokio::time::timeout(DEADLINE, first)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(ended, Err(Cancelled));
+    // The stand-in's output would take 30 s: the run ending well before shows restic was
+    // stopped at its next line, not waited for (a failure bound, QA-031).
+    assert!(
+        cancelled.elapsed() < Duration::from_secs(10),
+        "the cancel took {:?}",
+        cancelled.elapsed()
+    );
     assert_eq!(
         f.calls().len(),
         1,
@@ -612,6 +632,15 @@ async fn the_checks_before_restic_stop_the_run_with_their_codes() {
     assert_eq!(last.code.as_deref(), Some("backup.destination_missing"));
     *f.volume.lock().unwrap() = Some(vec![DRIVE_DISK]);
 
+    // The record's marker on a volume with another GUID: a copied folder, never written to.
+    *f.guid.lock().unwrap() = "{bbbbbbbb-0000-0000-0000-000000000002}";
+    expect(
+        &f.run().await,
+        "backup.destination_missing",
+        "The backup drive Blue drive isn't connected. Connect it, then back up again.",
+    );
+    *f.guid.lock().unwrap() = GUID;
+
     f.synced.lock().unwrap().push(f.drive.clone());
     expect(
         &f.run().await,
@@ -726,28 +755,126 @@ async fn a_failed_step_after_the_backup_is_a_warning_and_a_failed_check_is_due_a
     );
 }
 
-/// A second pass that fails ends the run `failed` and forgets the first pass's snapshot, so no
-/// snapshot of a failed run stays for retention to keep; nothing after it runs.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)] // spec: OPS-074
-async fn a_failed_second_pass_forgets_the_first() {
+/// A second pass that fails doesn't undo the first (OPS-074: the first is forgotten only once
+/// the second is saved): the run keeps the first pass's backup, `ok`, `last_ok` set, with
+/// `failed_step` `second pass` and the second pass's code and message (a `warning`). Retention
+/// still runs, and its own failure doesn't replace the second pass's: the first step that
+/// failed is the one recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)] // spec: OPS-074, OPS-080
+async fn a_failed_second_pass_keeps_the_first() {
     let _one = serial().await;
     let f = Fixture::new().await;
-    f.script(&[row(&["backup", "--parent"], &[], 1)]);
+    f.script(&[
+        row(&["backup", "--parent"], &[], 1),
+        json!({"args_contain": ["prune"], "stdout": [], "exit": 1,
+               "stderr": ["prune went wrong"]}),
+    ]);
     let result = f.run().await;
-    assert_eq!(result.outcome, RunOutcome::Failed, "{result:?}");
+    assert_eq!(result.outcome, RunOutcome::Ok, "{result:?}");
+    assert_eq!(result.backup_id.as_deref(), Some(FIRST));
+    assert_eq!(result.bytes_added, Some(100));
+    assert_eq!(result.failed_step, Some(Step::SecondPass));
     assert_eq!(result.code.as_deref(), Some("backup.tool"));
-    assert_eq!(result.backup_id, None);
+    let message = result.message.clone().unwrap();
+    assert!(message.starts_with("The backup tool failed: "), "{message}");
+    assert!(!message.contains("prune"), "{message}");
     assert_eq!(
         f.calls(),
         [
             f.backup_args(None),
             f.backup_args(Some(FIRST)),
-            strs(&["forget", FIRST]),
-        ]
+            forget_manual(),
+            forget_pre(),
+            strs(&["prune"]),
+        ],
+        "no forget of the first; retention runs and stops at the failed prune"
     );
     let learned = f.learned().await;
-    assert_eq!(learned.last_ok, None);
-    assert_eq!(learned.last_run.unwrap().outcome, RunOutcome::Failed);
+    assert!(learned.last_ok.is_some(), "the first pass's backup is kept");
+    let last = learned.last_run.unwrap();
+    assert_eq!(last.outcome, RunOutcome::Ok);
+    assert_eq!(last.failed_step, Some(Step::SecondPass));
+    assert_eq!(last.code.as_deref(), Some("backup.tool"));
+    assert_eq!(last.message, Some(message));
+}
+
+/// A cancel during the second pass keeps the first pass's backup too, recorded like a failed
+/// second pass: `failed_step` `second pass`, no code, a message saying it was cancelled. Nothing
+/// more runs (no forget, no retention); the stage is removed and the lock let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)] // spec: OPS-074
+async fn a_cancelled_second_pass_keeps_the_first() {
+    let _one = serial().await;
+    let f = Fixture::new().await;
+    let slow: Vec<String> = (0..600).map(|i| status(f64::from(i) / 600.0)).collect();
+    f.script(&[
+        json!({"args_contain": ["backup", "--parent"], "stdout": slow, "exit": 0,
+               "line_ms": 50}),
+    ]);
+    let ctx = f.ctx();
+    let cancel = ctx.cancel.clone();
+    let running = tokio::spawn(run::backup(ctx, DST, run::TAG_MANUAL));
+    let started = Instant::now();
+    while f.calls().len() < 2 {
+        assert!(
+            started.elapsed() < DEADLINE,
+            "the second pass never started"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cancel.cancel();
+    let result = tokio::time::timeout(DEADLINE, running)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the first pass's backup is kept, not a cancelled run");
+    assert_eq!(result.outcome, RunOutcome::Ok, "{result:?}");
+    assert_eq!(result.backup_id.as_deref(), Some(FIRST));
+    assert_eq!(result.failed_step, Some(Step::SecondPass));
+    assert_eq!(result.code, None);
+    assert_eq!(result.message.as_deref(), Some(run::SECOND_PASS_CANCELLED));
+    assert_eq!(f.calls(), [f.backup_args(None), f.backup_args(Some(FIRST))]);
+    let learned = f.learned().await;
+    assert!(learned.last_ok.is_some());
+    let last = learned.last_run.unwrap();
+    assert_eq!(last.failed_step, Some(Step::SecondPass));
+    assert_eq!(last.code, None);
+    assert!(!stage::folder(&f.env.env).exists(), "the stage is removed");
+    assert!(!f.shared.lock.is_held());
+    assert!(!f.shared.operations.is_open(DST));
+}
+
+/// Exit code 3 makes a run partial even when restic named no file: `partial_count` is then 1.
+/// A file named twice counts once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)] // spec: OPS-076
+async fn exit_code_3_is_partial_even_with_no_file_named() {
+    let _one = serial().await;
+    let f = Fixture::new().await;
+    f.script(&[row(&["backup", "--parent"], &[summary(SECOND, 20)], 3)]);
+    let result = f.run().await;
+    assert_eq!(result.outcome, RunOutcome::Partial, "{result:?}");
+    assert_eq!(result.partial_count, 1);
+    assert_eq!(result.code.as_deref(), Some("backup.partial"));
+    assert_eq!(
+        result.message.as_deref(),
+        Some("Partial backup: 1 file could not be read")
+    );
+    assert!(result.files_unread.is_empty());
+
+    let held = f.ws.path.join("notes").join("held.psd");
+    let error = json!({"message_type": "error", "error": {"message": "locked"},
+                       "during": "archival", "item": held.display().to_string()})
+    .to_string();
+    f.script(&[row(
+        &["backup", "--parent"],
+        &[error.clone(), error, summary(SECOND, 20)],
+        3,
+    )]);
+    let result = f.run().await;
+    assert_eq!(result.partial_count, 1, "{result:?}");
+    assert_eq!(
+        result.files_unread,
+        [PathBuf::from("<workspace>/notes/held.psd")]
+    );
 }
 
 /// Refused before anything, with nothing recorded: an unknown destination, a tag other than

@@ -269,11 +269,14 @@ pub enum RunOutcome {
     Failed,
 }
 
-/// The step after a backup that failed, though the backup was kept (Appendix L "Retention and
-/// the monthly check").
+/// The step that failed, though a backup was kept (Appendix L "The stage folder and the two
+/// phases", "Retention and the monthly check"): the second pass (the first pass's backup is
+/// kept), or a step after the backup. A run records only the first that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Step {
+    #[serde(rename = "second pass")]
+    SecondPass,
     Retention,
     Prune,
     Check,
@@ -566,7 +569,17 @@ mod tests {
                 "partial_count": 1, "files_unread": ["<workspace>/a.txt"]
             })
         );
+        for (step, name) in [
+            (Step::SecondPass, "second pass"),
+            (Step::Retention, "retention"),
+            (Step::Prune, "prune"),
+            (Step::Check, "check"),
+        ] {
+            assert_eq!(serde_json::to_value(step).unwrap(), name);
+            assert_eq!(serde_json::from_value::<Step>(name.into()).unwrap(), step);
+        }
     }
+
     /// `add`, `save`, `load` and `remove` through `suite.toml`: records come back in the file's
     /// order, a record of another kind and a broken one stay in the file and are listed
     /// nowhere, an id already there can't be added again, and removing one keeps the rest.
