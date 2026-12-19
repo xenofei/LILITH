@@ -730,8 +730,14 @@ TestCase {
         verify(!sw.popup.message)
         compare(t.core.calls.filter(c => c.kind === "setWorkspace").length, 0, "nothing without a click")
 
+        // The button says before the click that the default is suite-wide.
+        const said = "also changes where agents and the inbox work"
+        const make = makeDefaultButton(sw.popup, "ws2")
+        verify(findItem(make.parent, i => i.text === said && i.visible), "said under the button")
+        compare(make.Accessible.description, said)
+
         // "Make this the default" is its own click.
-        mouseClick(makeDefaultButton(sw.popup, "ws2"))
+        mouseClick(make)
         const calls = t.core.calls.filter(named("workspace.set_default"))
         compare(calls.length, 1)
         compare(calls[0].args, {path: "D:/art/quay"})

@@ -7,9 +7,10 @@
 // (`workspace.unsupported`) changes nothing shown but the message; `Core.workspace`, which the hello
 // sets, says what is current.
 //
-// "Make this the default" is its own click, on its own button, and it moves the app too: in M1 the
-// core serves only the default, so from that answer on it refuses every call of the old session
-// (the list's re-read included) until a new hello. So the answer's id goes straight to
+// "Make this the default" is its own click, on its own button, which says under it that it also
+// changes where agents and the inbox work (the default is suite-wide), and it moves the app too: in
+// M1 the core serves only the default, so from that answer on it refuses every call of the old
+// session (the list's re-read included) until a new hello. So the answer's id goes straight to
 // `Core.setWorkspace`, and `noticed` says what happened, with the answer's `warnings` (the volume
 // check's: a network or cloud-synced folder, a volume without stable ids) after it. If that hello
 // fails, `defaultSwitchFailed` says the core refuses this session now, and the list gives way to
@@ -101,6 +102,10 @@ Item {
             return "This core serves only the default workspace"
         return ""
     }
+
+    // What "Make this the default" says under it, before you click: the default is suite-wide, so
+    // it moves the `mcp` and `cli` fallbacks and the inbox too (ARCH-030).
+    readonly property string defaultAlsoText: "also changes where agents and the inbox work"
 
     // The folder is there, so it can be the default.
     function canBeDefault(w) {
@@ -258,7 +263,7 @@ Item {
                 return out.join(", ")
             }
             width: ListView.view.width
-            height: Math.max(rowText.implicitHeight, defaultButton.visible ? defaultButton.height : 0) + 8
+            height: Math.max(rowText.implicitHeight, defaultBox.visible ? defaultBox.height : 0) + 8
             radius: Theme.radius
             color: ListView.isCurrentItem ? Theme.bg : "transparent"
             Accessible.role: Accessible.ListItem
@@ -278,7 +283,7 @@ Item {
                 x: Theme.spacing
                 y: 4
                 width: parent.width - 2 * Theme.spacing
-                       - (defaultButton.visible ? defaultButton.width + Theme.spacing : 0)
+                       - (defaultBox.visible ? defaultBox.width + Theme.spacing : 0)
 
                 Text {
                     width: parent.width
@@ -300,17 +305,33 @@ Item {
                 }
             }
 
-            LButton {
-                id: defaultButton
-                requiresCore: true
-                core: root.core
+            // The button says before the click what else it moves: the default is suite-wide.
+            Column {
+                id: defaultBox
                 anchors.right: parent.right
                 anchors.rightMargin: Theme.spacing
                 anchors.verticalCenter: parent.verticalCenter
                 visible: root.canBeDefault(row.modelData)
-                text: "Make this the default"
-                Accessible.name: "Make " + row.name + " the default"
-                onClicked: root.makeDefault(row.modelData)
+                spacing: 2
+
+                LButton {
+                    id: defaultButton
+                    requiresCore: true
+                    core: root.core
+                    text: "Make this the default"
+                    Accessible.name: "Make " + row.name + " the default"
+                    Accessible.description: root.defaultAlsoText
+                    onClicked: root.makeDefault(row.modelData)
+                }
+                Text {
+                    width: defaultButton.width
+                    text: root.defaultAlsoText
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    horizontalAlignment: Text.AlignHCenter
+                    color: Theme.textMuted
+                    font.pixelSize: Theme.fontSize - 1
+                }
             }
         }
     }
