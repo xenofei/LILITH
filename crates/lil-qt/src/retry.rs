@@ -2,10 +2,10 @@
 //! `pending_confirmation` does next.
 //!
 //! [`PendingCall`] watches one confirmation through the `confirmations` topic, and through a
-//! snapshot of `app/confirmations.list` when the topic's events may have been missed (a
+//! read of it by its id (`app/confirmation.get`) when the topic's events may have been missed (a
 //! `resync_required`, or a reconnect). It answers each step with a [`PendingStep`]:
 //! - approved: [`PendingStep::Resend`] with the call's retry token, **once**, however many ways
-//!   the answer is learnt (an event and a snapshot, or the event replayed after a reconnect);
+//!   the answer is learnt (an event and a read, or the event replayed after a reconnect);
 //! - denied: [`PendingStep::Settle`] with `confirm.denied`; expired, or cancelled by the core (a
 //!   workspace switch, the app's process gone): `confirm.expired`, which is what the core
 //!   answers a retry of a cancelled confirmation with. Neither is sent again;
@@ -67,7 +67,8 @@ impl PendingCall {
     }
 
     /// Whether `ev` means the `confirmations` topic's events may have been missed, so the
-    /// caller should read `app/confirmations.list` and call [`PendingCall::on_snapshot`].
+    /// caller should read the confirmation (`app/confirmation.get`) and call
+    /// [`PendingCall::on_read`].
     pub fn wants_snapshot(ev: &EventParams) -> bool {
         ev.topic == CONFIRMATIONS && ev.kind != EventKind::Event
     }
@@ -90,20 +91,13 @@ impl PendingCall {
         }
     }
 
-    /// A snapshot of the confirmations: the ids still pending, and the answered ones with
-    /// their state (`approved`, `denied`, `expired` or `cancelled`).
-    pub fn on_snapshot(
-        &mut self,
-        pending_ids: &[String],
-        answered: &[(String, String)],
-    ) -> PendingStep {
-        if self.done || pending_ids.contains(&self.confirmation_id) {
-            return PendingStep::Wait;
-        }
-        match answered.iter().find(|(id, _)| *id == self.confirmation_id) {
-            Some((_, state)) => self.answered(state),
-            // Not listed (pruned, or another workspace's): keep waiting, never guess.
-            None => PendingStep::Wait,
+    /// The confirmation's state as a read of it by its id found it (`pending`, `approved`,
+    /// `denied`, `expired` or `cancelled`), or `None` when the core doesn't know it (pruned, or
+    /// another workspace's): then keep waiting, never guess.
+    pub fn on_read(&mut self, state: Option<&str>) -> PendingStep {
+        match state {
+            Some(state) if !self.done && state != "pending" => self.answered(state),
+            _ => PendingStep::Wait,
         }
     }
 
@@ -209,10 +203,7 @@ mod tests {
             p.on_event(&change("answered", me, "approved")),
             PendingStep::Wait
         );
-        assert_eq!(
-            p.on_snapshot(&[], &[(me.into(), "approved".into())]),
-            PendingStep::Wait
-        );
+        assert_eq!(p.on_read(Some("approved")), PendingStep::Wait);
     }
 
     #[test] // spec: APP-029
@@ -240,16 +231,16 @@ mod tests {
             "confirm.expired"
         );
 
-        // The same from a snapshot.
-        let mut from_list = call();
+        // The same from a read by its id.
+        let mut from_read = call();
         assert_eq!(
-            settled_code(&from_list.on_snapshot(&[], &[(me.into(), "denied".into())])),
+            settled_code(&from_read.on_read(Some("denied"))),
             "confirm.denied"
         );
     }
 
-    /// Review Focus 1: the answered event is missed during a reconnect. The snapshot taken on
-    /// the topic's `resync_required` shows it answered: one resend. The event, replayed or late,
+    /// Review Focus 1: the answered event is missed during a reconnect. The read taken on the
+    /// topic's `resync_required` shows it answered: one resend. The event, replayed or late,
     /// then makes no second one.
     #[test] // spec: APP-029, ARCH-100
     fn pending_call_retries_once_after_an_answer_across_a_reconnect() {
@@ -270,21 +261,17 @@ mod tests {
         assert!(!PendingCall::wants_snapshot(&change(
             "pending", me, "pending"
         )));
-        // Still pending in a first snapshot: wait.
-        assert_eq!(p.on_snapshot(&[me.into()], &[]), PendingStep::Wait);
-        // Not listed at all: wait, never guess.
-        assert_eq!(p.on_snapshot(&[], &[]), PendingStep::Wait);
+        // Still pending in a first read: wait.
+        assert_eq!(p.on_read(Some("pending")), PendingStep::Wait);
+        // Not known at all: wait, never guess.
+        assert_eq!(p.on_read(None), PendingStep::Wait);
         // Answered while the app was away.
-        let answered = [
-            ("cf_0000000000000002".to_string(), "denied".to_string()),
-            (me.to_string(), "approved".to_string()),
-        ];
-        assert_eq!(p.on_snapshot(&[], &answered), resend());
+        assert_eq!(p.on_read(Some("approved")), resend());
         assert_eq!(
             p.on_event(&change("answered", me, "approved")),
             PendingStep::Wait
         );
-        assert_eq!(p.on_snapshot(&[], &answered), PendingStep::Wait);
+        assert_eq!(p.on_read(Some("approved")), PendingStep::Wait);
     }
 
     /// ARCH-118: a settled call's error carries the call's own trace id.

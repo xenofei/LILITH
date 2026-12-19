@@ -17,6 +17,10 @@
 //!   and Approve stays off.
 //! - **Exact.** It reads the JSON text as the core sent it, before QML's numbers (which lose integers
 //!   past 2^53) and QML's key order (which puts integer-like keys first).
+//! - **Cut by the core says so.** A row of `app/confirmations.list` whose `arguments_truncated` is
+//!   true carries the first 4 KiB of the arguments' JSON as a string (ARCH-025): it is shown as
+//!   that string, and the action is `truncated`, so the card says it is cut and the dialog reads
+//!   the whole confirmation (`app/confirmation.get`) before anything can be approved.
 
 use std::hash::{Hash as _, Hasher as _};
 
@@ -235,6 +239,8 @@ pub struct ShownAction {
     pub over: bool,
     /// Changes with what is shown: a dialog re-arms when this does.
     pub digest: String,
+    /// The core cut the arguments (`arguments_truncated`): this is the first 4 KiB of their JSON.
+    pub truncated: bool,
 }
 
 /// Adds to `out` until `left` runs out; whether all of `text` went in.
@@ -356,6 +362,7 @@ pub fn shown_action_within(arguments: &Value, bound: usize) -> ShownAction {
         rows,
         over,
         digest: format!("{:016x}", hasher.finish()),
+        truncated: false,
     }
 }
 
@@ -434,7 +441,10 @@ pub fn shown_actions_json(json: &str) -> String {
     let mut out = Map::new();
     let mut add = |row: &Value| {
         if let (Some(id), Some(arguments)) = (row["id"].as_str(), row.get("arguments"))
-            && let Ok(shown) = serde_json::to_value(shown_action(arguments))
+            && let Ok(shown) = serde_json::to_value(ShownAction {
+                truncated: row["arguments_truncated"] == true,
+                ..shown_action(arguments)
+            })
         {
             out.insert(id.to_string(), shown);
         }
@@ -797,6 +807,23 @@ mod tests {
         let shown: Value = serde_json::from_str(&shown_actions_json(answer)).unwrap();
         assert_eq!(shown["cf_c"]["rows"][0]["key"], "");
         assert_eq!(shown_actions_json("not json"), "{}");
+    }
+
+    /// ARCH-025: a listed row whose arguments the core cut shows the cut text as it came, says
+    /// it is cut, and its digest differs from the whole one's, so a dialog re-arms when the whole
+    /// confirmation replaces it.
+    #[test] // spec: ARCH-025, APP-115
+    fn arguments_the_core_cut_show_as_cut() {
+        let cut = r#"{"confirmations": [{"id": "cf_1", "arguments_truncated": true,
+            "arguments": "{\"text\":\"ttt"}]}"#;
+        let shown: Value = serde_json::from_str(&shown_actions_json(cut)).unwrap();
+        assert_eq!(shown["cf_1"]["truncated"], true);
+        assert_eq!(shown["cf_1"]["rows"][0]["key"], "");
+        assert_eq!(shown["cf_1"]["rows"][0]["text"], r#"{"text":"ttt"#);
+        let whole = r#"{"confirmation": {"id": "cf_1", "arguments": {"text": "tttt"}}}"#;
+        let whole: Value = serde_json::from_str(&shown_actions_json(whole)).unwrap();
+        assert_eq!(whole["cf_1"]["truncated"], false);
+        assert_ne!(whole["cf_1"]["digest"], shown["cf_1"]["digest"]);
     }
 
     #[test] // spec: APP-115

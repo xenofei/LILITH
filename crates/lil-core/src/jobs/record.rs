@@ -173,11 +173,13 @@ impl JobRow {
             engine_device: report.engine_device.clone(),
             phase: report.phase.clone(),
             subtasks,
+            subtasks_truncated: false,
             indeterminate: report.indeterminate && !self.status.is_final(),
             last_progress_at: report
                 .last_progress_ms
                 .map(|ms| time_of(ms.div_euclid(1000))),
             cache_hit_nodes: report.cache_hit_nodes.clone(),
+            cache_hit_nodes_truncated: false,
             all_cached: report.all_cached,
             unresponsive: live.is_some_and(|l| l.unresponsive),
             pause_reasons: if self.substatus == Some(Substatus::QueuePaused) {

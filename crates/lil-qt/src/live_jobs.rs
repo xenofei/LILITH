@@ -61,6 +61,7 @@ use lil_protocol::estimate::Spread;
 use serde_json::Value;
 
 use crate::format;
+use crate::paging::is_stub;
 
 /// The queue read's page size.
 pub const QUEUE_PAGE: u32 = 100;
@@ -433,9 +434,20 @@ impl LiveJobs {
                 && !ended(&job)
                 && as_new(&job, jobs.get(&id).map(Arc::as_ref))
             {
-                // A job the rows show as it is keeps its pointer: its row isn't sent again.
+                // A job the rows show as it is keeps its pointer: its row isn't sent again. A stub
+                // (`row_cut`, too large to list, ARCH-025) of a job held whole keeps the whole
+                // job, with the stub's status.
                 let job = match self.jobs.get(&id) {
                     Some(held) if **held == job => held.clone(),
+                    Some(held) if is_stub(&job) && !is_stub(held) => {
+                        let mut whole = (**held).clone();
+                        whole["status"] = job["status"].clone();
+                        if whole == **held {
+                            held.clone()
+                        } else {
+                            Arc::new(whole)
+                        }
+                    }
                     _ => Arc::new(job),
                 };
                 jobs.insert(id, job);
@@ -900,6 +912,23 @@ mod tests {
             apply(&mut shown, op);
         }
         assert_eq!(shown, after);
+    }
+
+    /// ARCH-025: a read that lists a job held whole as a stub (`row_cut`, too large to list)
+    /// keeps the whole row and takes only its status; a job first seen as a stub is shown as one.
+    #[test] // spec: ARCH-025, APP-114
+    fn a_stub_from_a_read_keeps_the_whole_row_held() {
+        let mut live = LiveJobs::new();
+        let whole = queued("j1", Some(0), Some(30.0));
+        read(&mut live, &[], &[vec![whole.clone()]]);
+        let stub = json!({"job_id": "j1", "status": "running", "row_cut": true});
+        let fresh = json!({"job_id": "j2", "status": "running", "row_cut": true});
+        read(&mut live, &[stub, fresh.clone()], &[vec![]]);
+        let held = &row(&live, "j1").job;
+        let mut want = whole;
+        want["status"] = json!("running");
+        assert_eq!(**held, want);
+        assert_eq!(*row(&live, "j2").job, fresh);
     }
 
     #[test] // spec: APP-114, CORE-160

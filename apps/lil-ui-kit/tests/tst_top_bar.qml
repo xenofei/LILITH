@@ -730,8 +730,14 @@ TestCase {
         verify(!sw.popup.message)
         compare(t.core.calls.filter(c => c.kind === "setWorkspace").length, 0, "nothing without a click")
 
+        // The button says before the click that the default is suite-wide.
+        const said = "also changes where agents and the inbox work"
+        const make = makeDefaultButton(sw.popup, "ws2")
+        verify(findItem(make.parent, i => i.text === said && i.visible), "said under the button")
+        compare(make.Accessible.description, said)
+
         // "Make this the default" is its own click.
-        mouseClick(makeDefaultButton(sw.popup, "ws2"))
+        mouseClick(make)
         const calls = t.core.calls.filter(named("workspace.set_default"))
         compare(calls.length, 1)
         compare(calls[0].args, {path: "D:/art/quay"})
@@ -1032,6 +1038,32 @@ TestCase {
         tryVerify(() => !sw.popup.visible)
     }
 
+    // ARCH-025's backstop: a workspace or a project too large to list comes as a stub of its ids.
+    // A workspace stub is listed by its id, says why it can't be chosen and is never offered as the
+    // default; a project stub is listed by its slug, says it is too large to list, and can still be
+    // chosen by it.
+    function test_stub_workspaces_and_projects_are_listed_by_their_ids() { // spec: ARCH-025, APP-006
+        const t = load()
+        const ws = openWorkspaces(t, Shapes.workspaceRows().slice(0, 2).concat([{id: "ws9", default: false, row_cut: true}]))
+        const w = row(ws.popup, w => w.id === "ws9")
+        const name = LilShim.accessibleOf(w).name
+        verify(name.indexOf("ws9") === 0, name)
+        verify(name.indexOf("It is too large to list") >= 0, name)
+        verify(!makeDefaultButton(ws.popup, "ws9"))
+        mouseClick(w, 5, 5)
+        compare(t.core.calls.filter(c => c.kind === "setWorkspace").length, 0, "it can't be chosen")
+        ws.popup.close()
+        tryVerify(() => !ws.popup.visible)
+
+        const ps = openProjects(t, [Shapes.projectRows()[0], {project: "vast", row_cut: true}])
+        const p = row(ps.popup, p => p.project === "vast")
+        compare(LilShim.accessibleOf(p).name, "vast, too large to list")
+        mouseClick(p, 5, 5)
+        const calls = t.core.calls.filter(isProjectSet)
+        compare(calls.length, 1)
+        compare(calls[0].args, {project: "vast"})
+    }
+
     function test_project_switch_calls_set_context() { // spec: APP-006, ARCH-088
         const t = load()
         const sw = openProjects(t)
@@ -1249,6 +1281,53 @@ TestCase {
         verify(at.y + sw.popup.contentItem.height <= t.window.height, "ends at " + (at.y + sw.popup.contentItem.height))
         verify(at.x + sw.popup.contentItem.width <= t.window.width, "ends at " + (at.x + sw.popup.contentItem.width))
         verify(sw.popup.view.contentHeight > sw.popup.view.height, "the list scrolls within it")
+    }
+
+    // ARCH-025: a list tool's page ends by bytes too. The project and workspace switchers read every
+    // page before they list, each row once; a later page that fails keeps the rows read and says why.
+    function test_the_switchers_read_every_page() { // spec: ARCH-025, APP-016
+        const t = load()
+        const pages = (name, key, first, second) => {
+            const one = Shapes.tool({[key]: first})
+            one.structured.next_cursor = String(first.length)
+            const c = answer(t.core, named(name), one, name)
+            verify(!("cursor" in c.args))
+            const two = answer(t.core, named(name), second, name + "'s next page")
+            compare(two.args.cursor, String(first.length))
+        }
+        const rows = Shapes.projectRows()
+        const sw = t.bar.projectSwitcher
+        mouseClick(sw.button)
+        tryVerify(() => sw.popup.opened)
+        pages("projects.list", "projects", [rows[0]], Shapes.tool({projects: [rows[0], rows[1]]}))
+        answer(t.core, isContextRead, Shapes.context(t.core.workspace, null, "sketchbook"), "the context read")
+        tryCompare(sw.popup.view, "count", 2)
+        compare(sw.projects.map(p => p.project), ["sketchbook", "harbor"])
+        sw.popup.close()
+        tryVerify(() => !sw.popup.visible)
+        // The next page fails: the first page's rows stay, with the words.
+        mouseClick(sw.button)
+        tryVerify(() => sw.popup.opened)
+        pages("projects.list", "projects", [rows[1]], Shapes.refusal("store.io", "Busy."))
+        tryCompare(sw.popup, "message", "Couldn't list the projects: Busy.")
+        compare(sw.projects.map(p => p.project), ["harbor"])
+        sw.popup.close()
+        tryVerify(() => !sw.popup.visible)
+
+        const ws = Shapes.workspaceRows()
+        const wsw = t.bar.workspaceSwitcher
+        mouseClick(wsw.button)
+        tryVerify(() => wsw.popup.opened)
+        pages("workspaces.list", "workspaces", ws.slice(0, 3), Shapes.tool({workspaces: ws.slice(2)}))
+        tryCompare(wsw.popup.view, "count", ws.length)
+        compare(wsw.workspaces.map(w => w.id), ws.map(w => w.id))
+        wsw.popup.close()
+        tryVerify(() => !wsw.popup.visible)
+        mouseClick(wsw.button)
+        tryVerify(() => wsw.popup.opened)
+        pages("workspaces.list", "workspaces", ws.slice(0, 2), Shapes.refusal("store.io", "Busy."))
+        tryCompare(wsw.popup, "message", "Couldn't list the workspaces: Busy.")
+        compare(wsw.workspaces.map(w => w.id), ["ws1", "ws2"])
     }
 
     function test_app_switcher_leads_with_the_plain_name() { // spec: APP-164, APP-006

@@ -304,6 +304,58 @@ async fn resolve_explicit_then_session_then_hint_then_sketchbook() {
     assert_removed(env);
 }
 
+/// The default project (CORE-182, ARCH-098): `gallery`, unless the workspace has no `gallery`
+/// project and an older workspace's `sketchbook` one, which is then its default.
+#[tokio::test] // spec: CORE-182, ARCH-098
+async fn the_default_project_is_gallery_else_an_older_workspaces_sketchbook() {
+    let default_of = |setup: &dyn Fn(&Path)| {
+        let env = TestEnv::new();
+        let ws = workspace(&env, setup);
+        (env, ws)
+    };
+    let gallery = new_project_yaml("gallery", "Gallery", "gallery", "2026-12-18");
+    for (setup, expected) in [
+        // The fixture is an older workspace: `sketchbook` only.
+        (&(|_: &Path| {}) as &dyn Fn(&Path), "sketchbook"),
+        (
+            &|ws: &Path| {
+                write_file(
+                    &file(ws, "projects/gallery/project.yaml"),
+                    gallery.as_bytes(),
+                )
+            },
+            "gallery",
+        ),
+        (
+            &|ws: &Path| outside_remove(&file(ws, "projects/sketchbook/project.yaml")),
+            "gallery",
+        ),
+    ] {
+        let (env, ws) = default_of(setup);
+        let fx = fx_with(&env, &ws, None);
+        let read = fx
+            .dispatcher
+            .set_context(
+                &Session {
+                    id: "s_d".into(),
+                    caller: CallerKind::Cli,
+                    non_interactive: false,
+                    workspace: Some(fx.ws.clone()),
+                    capabilities: Vec::new(),
+                    client_pid: 1,
+                    profile_id: None,
+                },
+                None,
+                "t_1",
+            )
+            .await
+            .expect("app/set_context");
+        assert_eq!(read.effective_project.as_deref(), Some(expected));
+        fx.shutdown().await;
+        assert_removed(env);
+    }
+}
+
 #[test] // spec: ARCH-088
 fn active_project_is_forgotten_when_the_connection_closes() {
     let env = TestEnv::new();
@@ -482,7 +534,7 @@ async fn progress_entry_goes_first_under_done_and_other_sections_are_untouched()
     assert_removed(env);
 }
 
-#[tokio::test] // spec: CORE-055
+#[tokio::test] // spec: CORE-055, CORE-182
 async fn project_create_refuses_existing_and_bad_slugs() {
     let env = TestEnv::new();
     let ws = workspace(&env, |_| {});
@@ -518,6 +570,8 @@ async fn project_create_refuses_existing_and_bad_slugs() {
         ("", "game"),
         ("Two\nlines", "game"),
         ("Harbor", "spaceship"),
+        // Withdrawn: an existing one is read as a gallery project (CORE-182).
+        ("Harbor", "media"),
     ] {
         assert_eq!(
             fx.code(
@@ -560,6 +614,12 @@ async fn project_create_refuses_existing_and_bad_slugs() {
         .await,
         "project.exists"
     );
+    fx.ok(
+        "s_1",
+        "project.create",
+        json!({"project": "pictures", "name": "Pictures", "type": "gallery"}),
+    )
+    .await;
     // Unknown arguments are refused.
     assert_eq!(
         fx.code(
@@ -1147,6 +1207,9 @@ async fn project_context_suggests_tools_of_enabled_modules() {
         reg.register(module_tool("x.sprite_slice", "2d"));
         reg.register(module_tool("x.voice_line", "voice"));
         reg.register(module_tool("x.probe", "test"));
+        reg.register(module_tool("x.screen_capture", "desktop"));
+        reg.register(module_tool("x.bundle", "diagnostics"));
+        reg.register(module_tool("x.gpu_sample", "telemetry"));
         let tools = Arc::new(OnceLock::new());
         register_project_tools(&mut reg, tools.clone());
         tools.set(reg.descriptors()).unwrap();
@@ -1178,20 +1241,23 @@ async fn project_context_suggests_tools_of_enabled_modules() {
         "workspace.create",
         "x.concept_sketch",
         "x.sprite_slice",
+        "x.screen_capture",
+        "x.bundle",
     ] {
         assert!(
             suggested.contains(&want),
             "{want} is not suggested: {suggested:?}"
         );
     }
-    for not in ["x.voice_line", "x.probe"] {
+    for not in ["x.voice_line", "x.probe", "x.gpu_sample"] {
         assert!(
             !suggested.contains(&not),
             "{not} is suggested: {suggested:?}"
         );
     }
 
-    // Without `modules`, only the workspace module's tools are suggested.
+    // Without `modules`, only the tools of the modules never filtered are suggested:
+    // `workspace`, `desktop` and `diagnostics` (CORE-058).
     let path = file(&ws, "projects/sketchbook/project.yaml");
     let yaml = read_text(&path).replace("modules: [concept, 2d]\n", "");
     write_file(&path, yaml.as_bytes());
@@ -1202,8 +1268,15 @@ async fn project_context_suggests_tools_of_enabled_modules() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert!(
-        suggested.iter().all(|t| !t.starts_with("x.")),
+    let mut module_tools: Vec<&str> = suggested
+        .iter()
+        .copied()
+        .filter(|t| t.starts_with("x."))
+        .collect();
+    module_tools.sort_unstable();
+    assert_eq!(
+        module_tools,
+        ["x.bundle", "x.screen_capture"],
         "{suggested:?}"
     );
     assert!(suggested.contains(&"project.status"));

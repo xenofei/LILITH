@@ -230,6 +230,7 @@ Window {
                 fromToast: root.toastDenied[cid] === true
                 cardMaxHeight: Math.max(160, root.height / 2)
                 onAnswered: confirmation => list.apply(confirmation)
+                onRead: confirmation => list.apply(confirmation)
                 onLiveAgain: Qt.callLater(root._focusBack)
             }
         }

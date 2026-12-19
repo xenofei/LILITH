@@ -12,7 +12,9 @@
 //!   workspace, else "Core unavailable" and "The core isn't available"; else null),
 //!   `channelScheme`, `startTimes` (`{firstFrameMs, interactiveMs}` of this start, APP-136, as
 //!   they become known), `buildId` (this app's own) and `coreBuildId` (the `build_id` of the core's
-//!   hello; empty until one is in), and the build stamp (`build_stamp`, QA-097): `sourceCommit`
+//!   hello; empty until one is in), `proofWarning` (ARCH-027: the connection's core didn't prove
+//!   it holds its pipe and the session carried on with it, in words; set at each `ready`, empty
+//!   when the core proved it), and the build stamp (`build_stamp`, QA-097): `sourceCommit`
 //!   (the commit this app was built from, empty when unstamped), `sourceDirty`, `planBranch` (its
 //!   `plan-*` branch, else empty) and `sourceStamped`.
 //!   A session state is stored whole before any of these signal, so a handler or a binding never
@@ -94,6 +96,7 @@ pub mod qobject {
         #[qproperty(QString, connection, READ, NOTIFY)]
         #[qproperty(QString, core_protocol, READ, NOTIFY)]
         #[qproperty(QString, core_build_id, READ, NOTIFY)]
+        #[qproperty(QString, proof_warning, READ, NOTIFY)]
         #[qproperty(QVariant, workspace, READ, NOTIFY)]
         #[qproperty(QString, project, READ, NOTIFY)]
         #[qproperty(QVariant, unavailable, READ, NOTIFY)]
@@ -208,6 +211,7 @@ pub struct CoreRust {
     connection: QString,
     core_protocol: QString,
     core_build_id: QString,
+    proof_warning: QString,
     workspace: QVariant,
     /// The id of `workspace`, which each `call` and `app_call` is bound to.
     shown_workspace: ShownWorkspace,
@@ -234,6 +238,7 @@ impl Default for CoreRust {
             connection: QString::from("connecting"),
             core_protocol: QString::default(),
             core_build_id: QString::default(),
+            proof_warning: QString::default(),
             workspace: QVariant::default(),
             shown_workspace: ShownWorkspace::default(),
             project: QString::default(),
@@ -313,6 +318,11 @@ fn apply(mut core: Pin<&mut Core>, batch: Vec<Delivery>) {
                 if let (true, Some(build_id)) = (build_id_changed, build_id) {
                     core.as_mut().rust_mut().core_build_id = build_id;
                 }
+                let warning = view.proof_warning.map(|w| QString::from(w.as_str()));
+                let warning_changed = warning.as_ref().is_some_and(|w| core.proof_warning != *w);
+                if let (true, Some(warning)) = (warning_changed, warning) {
+                    core.as_mut().rust_mut().proof_warning = warning;
+                }
                 let workspace_changed = view.workspace.is_some();
                 core.as_mut()
                     .rust_mut()
@@ -333,6 +343,9 @@ fn apply(mut core: Pin<&mut Core>, batch: Vec<Delivery>) {
                 }
                 if build_id_changed {
                     core.as_mut().core_build_id_changed();
+                }
+                if warning_changed {
+                    core.as_mut().proof_warning_changed();
                 }
                 if unavailable_changed {
                     core.as_mut().unavailable_changed();

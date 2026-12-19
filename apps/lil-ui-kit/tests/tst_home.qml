@@ -160,7 +160,7 @@ TestCase {
             if (s.fail[c.name])
                 outcome = s.fail[c.name]
             else if (c.name === "projects.list")
-                outcome = Shapes.tool({projects: s.projects})
+                outcome = s.projectsPage ? s.projectsPage(c.args) : Shapes.tool({projects: s.projects})
             else if (c.name === "project.status")
                 outcome = s.status
             else if (c.name === "assets.query")
@@ -259,6 +259,32 @@ TestCase {
 
     // --- The cards. ---
 
+    // ARCH-025: `projects.list`'s page ends by bytes too. Home reads to the last page, each project
+    // once; a later page that fails keeps the projects read, with the card's note.
+    function test_the_projects_are_read_to_their_last_page() { // spec: ARCH-025, APP-111
+        const core = makeCore()
+        const panel = makeHome(core)
+        const rows = scene().projects
+        const paged = fail => args => {
+            if (args.cursor === undefined) {
+                const first = Shapes.tool({projects: [rows[0]]})
+                first.structured.next_cursor = "1"
+                return first
+            }
+            compare(args.cursor, "1")
+            return fail ? Shapes.refusal("store.io", "Busy.") : Shapes.tool({projects: rows})
+        }
+        settle(core, panel, scene({projectsPage: paged(false)}))
+        compare(callsOf(core, "projects.list").length, 2, "two pages")
+        compare(rowTexts(panel.projectsCard.rows), ["sketchbook · 12 assets", "lantern · 3 assets"])
+        compare(panel.projectsCard.note, "")
+
+        core.emit("jobs", "resync_required", {})
+        settle(core, panel, scene({projectsPage: paged(true)}))
+        compare(panel.projectsCard.note, "Couldn't read the projects: Busy. Trying again…")
+        compare(rowTexts(panel.projectsCard.rows), ["sketchbook · 12 assets"], "the projects read so far")
+    }
+
     function test_projects_and_status_counts() { // spec: APP-111
         const core = makeCore()
         const panel = makeHome(core)
@@ -276,6 +302,24 @@ TestCase {
         compare(panel.recentAssets.title, "Recent assets")
         compare(panel.statusCounts.note, "")
         compare(panel.projectsCard.note, "")
+    }
+
+    // ARCH-025's backstop: rows too large to list come as stubs of their ids. Each card names a
+    // stub by its ids with "too large to list", with no count, status or kind made up.
+    function test_stub_rows_say_too_large_to_list() { // spec: ARCH-025, APP-111
+        const core = makeCore()
+        const panel = makeHome(core)
+        settle(core, panel, scene({
+            projects: [{project: "sketchbook", row_cut: true}, {project: "lantern", name: "lantern", status: "active", assets: 3}],
+            assets: [{ref: "lil://0123456789abcdef/sketchbook/huge", project: "sketchbook", asset_id: "huge", row_cut: true}],
+            jobs: [{job_id: "j_0000000000000009", status: "running", row_cut: true}]
+        }))
+        compare(rowTexts(panel.projectsCard.rows), ["sketchbook · too large to list", "lantern · 3 assets"])
+        compare(rowTexts(panel.recentAssets.rows), ["huge · sketchbook · too large to list"])
+        const view = panel.openJobs.view
+        tryVerify(() => view.count === 1 && !!view.itemAtIndex(0), 5000, "the row is made")
+        compare(view.itemAtIndex(0).text, "Job j_0000000000000009 · too large to list · Running")
+        settle(core, panel, scene())
     }
 
     function test_planned_bucket_count() { // spec: APP-111

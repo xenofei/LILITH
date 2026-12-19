@@ -97,6 +97,10 @@ Window {
     required property var core
     // The app's state folder (ShellState's `dir`); empty: no layout is read or saved.
     property string stateDir
+    // The shared panels' state folder (`<local dir>\shell`, Appendix J "Shared panels keep one
+    // state"), handed to the panels Panels.js marks `sharedState`; a test that gives none has them
+    // keep their state in `stateDir`.
+    property string sharedStateDir: stateDir
 
     property alias dockingArea: dockingArea
     property alias layoutBanner: layoutBanner
@@ -639,7 +643,8 @@ Window {
         const panel = Panels.byId(id)
         if (!panel)
             return null
-        const dock = dockComponent.createObject(root, {panel: panel, core: root.core, stateDir: root.stateDir})
+        const dock = dockComponent.createObject(root, {panel: panel, core: root.core,
+                                                       stateDir: panel.sharedState ? root.sharedStateDir : root.stateDir})
         docks[id] = dock
         // Diagnostics reaches the shell (it opens Backups and Jobs), and takes the shell's event
         // log when it keeps one.

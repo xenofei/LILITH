@@ -81,6 +81,15 @@
 //! core's clock, is removed through `fsops::remove_workspace_local_file`; so is an entry
 //! untouched as long whose renderer is registered at a higher version than the entry's (an
 //! `image@1` entry once `image@2` draws), whatever its hash.
+//!
+//! **The size cap** (APP-038): `suite.toml` `[thumbnails] cache_cap_mib`, read when the core
+//! starts ([`ThumbOptions::cap_bytes`], [`DEFAULT_CAP_MIB`] by default). The service keeps a
+//! count of the default workspace's cache in bytes: a listing sets it (the first write's, a
+//! clean-up pass's, [`ThumbService::cache_size`]'s) and each write adds to it. When a write takes
+//! it over the cap, a trim runs in the background ([`cache::over_cap`]: the least recently used
+//! entries go first, large renders before tiers) until the rest fits; one trim at a time, and a
+//! write while one runs is counted by the next listing. Each clean-up pass trims too.
+//! [`ThumbService::clear`] (Diagnostics' "Clear") removes every entry.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
@@ -100,7 +109,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::cache::{Entry, KEEP_UNTOUCHED, entry_path, is_sha256, list_entries};
+use super::cache::{self, Entry, KEEP_UNTOUCHED, entry_path, is_sha256, list_entries};
 use super::renderers::{
     ICON, MAX_FILE_BYTES, ORIGINAL_SCAN_BYTES, Renderer, default_renderers, png_original,
 };
@@ -143,6 +152,10 @@ pub const TOUCH_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const HASH_CHUNK: usize = 64 * 1024;
 /// The topic the results of `pending` items are announced on.
 pub const THUMBS_TOPIC: &str = "thumbs";
+/// The cache's size cap when `suite.toml` sets none, in MiB (APP-038).
+pub const DEFAULT_CAP_MIB: u64 = 4096;
+/// A MiB in bytes.
+const MIB: u64 = 1024 * 1024;
 
 /// How many decodes run at once: `min(4, cores / 2)`, at least one.
 pub fn default_permits() -> usize {
@@ -166,6 +179,9 @@ pub struct ThumbOptions {
     pub slow: Option<Duration>,
     /// How long a request waits for its renders ([`INLINE_WAIT`]).
     pub inline_wait: Duration,
+    /// The cache's size cap in bytes ([`DEFAULT_CAP_MIB`]; `suite.toml` `[thumbnails]
+    /// cache_cap_mib`).
+    pub cap_bytes: u64,
 }
 
 impl Default for ThumbOptions {
@@ -176,8 +192,24 @@ impl Default for ThumbOptions {
             deadline: DECODE_DEADLINE,
             slow: None,
             inline_wait: INLINE_WAIT,
+            cap_bytes: DEFAULT_CAP_MIB * MIB,
         }
     }
+}
+
+/// The cache's size cap in bytes from `suite.toml`'s `[thumbnails] cache_cap_mib` (`None`: the
+/// file sets none, or none that reads), else [`DEFAULT_CAP_MIB`].
+pub fn cap_bytes(cap_mib: Option<u64>) -> u64 {
+    cap_mib.unwrap_or(DEFAULT_CAP_MIB).saturating_mul(MIB)
+}
+
+/// The default workspace's thumbnail cache, as [`ThumbService::cache_size`] and
+/// [`ThumbService::clear`] find it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheSize {
+    /// The entries' bytes.
+    pub bytes: u64,
+    pub entries: u64,
 }
 
 /// The thumbnail cache (module docs).
@@ -202,6 +234,12 @@ pub struct ThumbService {
     /// Set at the drain ([`ThumbService::stop_on`]): every read, hash and render stops at its
     /// next check.
     stopping: Arc<AtomicBool>,
+    /// The size cap in bytes.
+    cap_bytes: u64,
+    /// The bytes of a local data folder's cache as last counted (module docs, "The size cap").
+    cache_bytes: Mutex<Option<(PathBuf, u64)>>,
+    /// A trim runs.
+    trimming: AtomicBool,
 }
 
 impl std::fmt::Debug for ThumbService {
@@ -378,7 +416,15 @@ impl ThumbService {
             inflight: Mutex::new(HashMap::new()),
             live_sources: Mutex::new(Vec::new()),
             stopping: Arc::new(AtomicBool::new(false)),
+            cap_bytes: options.cap_bytes,
+            cache_bytes: Mutex::new(None),
+            trimming: AtomicBool::new(false),
         })
+    }
+
+    /// The cache's size cap in bytes.
+    pub fn cap_bytes(&self) -> u64 {
+        self.cap_bytes
     }
 
     /// How many renders run at once.
@@ -801,13 +847,17 @@ impl ThumbService {
                     job.px,
                 );
                 let (local, target) = (job.local.clone(), entry.clone());
+                let len = u64::try_from(png.len()).unwrap_or(u64::MAX);
                 let written = tokio::task::spawn_blocking(move || {
                     fsops::write_workspace_local_file(&local, &target, &png)
                 })
                 .await
                 .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
                 match written {
-                    Ok(()) => (sha, Some(entry), original),
+                    Ok(()) => {
+                        self.grew(&job.local, len);
+                        (sha, Some(entry), original)
+                    }
                     Err(e) => {
                         tracing::warn!(path = %job.path, error = %e, "a thumbnail could not be written to the cache; the item gets the icon");
                         (sha, None, None)
@@ -922,7 +972,8 @@ impl ThumbService {
         };
         let entries = entries_of(&local).await;
         let doomed = self.doomed(entries, live);
-        remove_entries(&local, doomed).await
+        let removed = remove_entries(&local, doomed).await;
+        removed + self.trim(&local).await
     }
 
     /// The entries clean-up removes, of those last written more than [`KEEP_UNTOUCHED`] ago on
@@ -959,6 +1010,50 @@ async fn entries_of(local: &Path) -> Vec<Entry> {
         .unwrap_or_default()
 }
 
+/// A write of `bytes` to the cache of `local`, added to `count`: the new count, or `None` when
+/// the count isn't `local`'s (not known yet, or another workspace's).
+fn wrote(count: &mut Option<(PathBuf, u64)>, local: &Path, bytes: u64) -> Option<u64> {
+    match count.as_mut() {
+        Some((dir, n)) if dir == local => {
+            *n = n.saturating_add(bytes);
+            Some(*n)
+        }
+        _ => None,
+    }
+}
+
+/// A trim of `local` freed `freed` bytes: taken off the live `count`, so a write that landed
+/// during the trim stays counted. A count of another workspace is left as it is.
+fn less_freed(count: &mut Option<(PathBuf, u64)>, local: &Path, freed: u64) {
+    if let Some((dir, n)) = count.as_mut()
+        && dir == local
+    {
+        *n = n.saturating_sub(freed);
+    }
+}
+
+/// Removes `doomed` from the cache of `local`; how many went, and their bytes.
+async fn remove_counted(local: &Path, doomed: Vec<Entry>) -> (u64, u64) {
+    if doomed.is_empty() {
+        return (0, 0);
+    }
+    let dir = local.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut gone = (0u64, 0u64);
+        for e in &doomed {
+            match fsops::remove_workspace_local_file(&dir, &e.path) {
+                Ok(()) => gone = (gone.0 + 1, gone.1.saturating_add(e.bytes)),
+                Err(e2) => {
+                    tracing::warn!(file = %e.path.display(), error = %e2, "a thumbnail cache entry could not be removed");
+                }
+            }
+        }
+        gone
+    })
+    .await
+    .unwrap_or((0, 0))
+}
+
 /// Removes `doomed` from the cache of `local`; returns how many went.
 async fn remove_entries(local: &Path, doomed: Vec<PathBuf>) -> u64 {
     if doomed.is_empty() {
@@ -984,6 +1079,100 @@ async fn remove_entries(local: &Path, doomed: Vec<PathBuf>) -> u64 {
 }
 
 impl ThumbService {
+    /// A write of `bytes` to the cache of `local`: added to the count, and a trim in the
+    /// background when the count is over the cap or not known for `local` yet.
+    fn grew(&self, local: &Path, bytes: u64) {
+        let over =
+            wrote(&mut lock(&self.cache_bytes), local, bytes).is_none_or(|n| n > self.cap_bytes);
+        if over && !self.trimming.swap(true, Ordering::AcqRel) {
+            let (me, local) = (self.me.clone(), local.to_path_buf());
+            tokio::spawn(async move {
+                if let Some(service) = me.upgrade() {
+                    service.trim_now(&local).await;
+                    service.trimming.store(false, Ordering::Release);
+                }
+            });
+        }
+    }
+
+    /// Lists the cache of `local`, counts it, and removes what [`cache::over_cap`] picks so the
+    /// rest fits in the cap; how many entries went. The count is the listing's, less what the
+    /// removals freed, plus any write that landed meanwhile ([`less_freed`]).
+    async fn trim_now(&self, local: &Path) -> u64 {
+        let entries = entries_of(local).await;
+        let size = CacheSize {
+            bytes: entries.iter().map(|e| e.bytes).sum(),
+            entries: u64::try_from(entries.len()).unwrap_or(u64::MAX),
+        };
+        self.counted(local, size.bytes);
+        let doomed = cache::over_cap(entries, self.cap_bytes);
+        if doomed.is_empty() {
+            return 0;
+        }
+        tracing::info!(
+            bytes = size.bytes,
+            cap_bytes = self.cap_bytes,
+            entries = doomed.len(),
+            "the thumbnail cache is over its cap; its least recently used entries go"
+        );
+        let (removed, freed) = remove_counted(local, doomed).await;
+        less_freed(&mut lock(&self.cache_bytes), local, freed);
+        removed
+    }
+
+    /// [`ThumbService::trim_now`], unless a trim runs already.
+    async fn trim(&self, local: &Path) -> u64 {
+        if self.trimming.swap(true, Ordering::AcqRel) {
+            return 0;
+        }
+        let removed = self.trim_now(local).await;
+        self.trimming.store(false, Ordering::Release);
+        removed
+    }
+
+    /// Sets the count of `local`'s cache.
+    fn counted(&self, local: &Path, bytes: u64) {
+        *lock(&self.cache_bytes) = Some((local.to_path_buf(), bytes));
+    }
+
+    /// The default workspace's cache as listed now (Diagnostics); `None` without a default
+    /// workspace.
+    pub async fn cache_size(&self) -> Option<CacheSize> {
+        let local = self.default_local_dir()?;
+        let entries = entries_of(&local).await;
+        let size = CacheSize {
+            bytes: entries.iter().map(|e| e.bytes).sum(),
+            entries: u64::try_from(entries.len()).unwrap_or(u64::MAX),
+        };
+        self.counted(&local, size.bytes);
+        Some(size)
+    }
+
+    /// Diagnostics' "Clear": removes every entry of the default workspace's cache (a hard delete
+    /// of local cache files, restricted to `thumbs\`); how many went, and the cache as it is
+    /// then. `None` without a default workspace.
+    ///
+    /// It holds the `trimming` flag as a trim does, so the two never list and remove at once: a
+    /// trim that would start meanwhile is skipped, and a clear waits for a trim that runs.
+    pub async fn clear(&self) -> Option<(u64, CacheSize)> {
+        let local = self.default_local_dir()?;
+        while self.trimming.swap(true, Ordering::AcqRel) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Let go of the flag however this ends (a cancelled call included).
+        struct Release<'a>(&'a AtomicBool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _held = Release(&self.trimming);
+        let entries = entries_of(&local).await;
+        let (removed, _) = remove_counted(&local, entries).await;
+        tracing::info!(removed, "the thumbnail cache was cleared");
+        Some((removed, self.cache_size().await?))
+    }
+
     /// One scheduled clean-up pass over the default workspace: once its index has finished its
     /// first reconcile, with the index's file hashes (unverified rows included) and every
     /// [`LiveSource`]'s as live. `None` when it was skipped: no default workspace, an index
@@ -1034,7 +1223,8 @@ impl ThumbService {
         drop(ctx);
         let entries = entries_of(&local).await;
         let doomed = self.doomed(entries, &|sha| live.contains(sha));
-        Pass::Ran(remove_entries(&local, doomed).await)
+        let removed = remove_entries(&local, doomed).await;
+        Pass::Ran(removed + self.trim(&local).await)
     }
 
     /// Runs [`ThumbService::clean_up_pass`] in the background until `stop`: every
@@ -1455,6 +1645,28 @@ impl Thumbnails for ThumbService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A write that lands while a trim removes entries stays counted: the trim takes off only
+    /// what it freed from the live count, rather than setting it to the listing less that.
+    #[test] // spec: APP-038
+    fn a_write_during_a_trim_stays_counted() {
+        let local = Path::new("C:/ws/.lilith-local");
+        let mut count = Some((local.to_path_buf(), 100));
+        // The write, between the trim's listing and its removals.
+        assert_eq!(wrote(&mut count, local, 30), Some(130));
+        less_freed(&mut count, local, 60);
+        assert_eq!(count, Some((local.to_path_buf(), 70)));
+        // Another workspace's count is not this trim's to change.
+        let other = Path::new("C:/other/.lilith-local");
+        let mut count = Some((other.to_path_buf(), 50));
+        less_freed(&mut count, local, 60);
+        assert_eq!(count, Some((other.to_path_buf(), 50)));
+        assert_eq!(wrote(&mut count, local, 5), None, "not known for `local`");
+        // Never below nothing.
+        let mut count = Some((local.to_path_buf(), 10));
+        less_freed(&mut count, local, 60);
+        assert_eq!(count, Some((local.to_path_buf(), 0)));
+    }
 
     /// Fix round 2: while the default workspace can't be opened, clean-up's tries back off,
     /// doubling from the tick up to a minute.

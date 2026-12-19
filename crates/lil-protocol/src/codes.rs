@@ -27,6 +27,7 @@ impl ErrorBody {
             detail: None,
             fix: None,
             data: None,
+            data_truncated: false,
             trace_id: trace_id.into(),
             retry: spec.retry,
         }

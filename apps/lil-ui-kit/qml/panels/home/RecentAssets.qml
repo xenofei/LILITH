@@ -1,6 +1,7 @@
 // Home's recent assets (APP-111): the workspace's 12 newest by `updated`, each with its project, its
 // status (a candidate is a take, APP-163) and its time in the local calendar. With no workspace this
-// is the recent loose files instead (APP-016), which plan 5 fills.
+// is the recent loose files instead (APP-016), which plan 5 fills. An asset too large to list comes
+// as a stub of its ids (`row_cut`, ARCH-025): its id and project, then "too large to list".
 import QtQuick
 import Lilith.UiKit
 import "../../core/StatusWords.js" as StatusWords
@@ -39,8 +40,10 @@ LCard {
             delegate: Text {
                 required property var modelData
                 width: parent.width
-                text: [root.panel.shown(modelData.asset_id), root.panel.shown(modelData.project),
-                       root.statusWord(modelData.status), root.panel.localStamp(modelData.updated)]
+                text: (modelData.row_cut
+                       ? [root.panel.shown(modelData.asset_id), root.panel.shown(modelData.project), "too large to list"]
+                       : [root.panel.shown(modelData.asset_id), root.panel.shown(modelData.project),
+                          root.statusWord(modelData.status), root.panel.localStamp(modelData.updated)])
                       .filter(p => p !== "").join(" · ")
                 textFormat: Text.PlainText
                 color: root.panel.isStale("assets") ? Theme.textMuted : Theme.text

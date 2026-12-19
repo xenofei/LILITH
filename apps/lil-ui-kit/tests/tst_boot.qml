@@ -1,6 +1,6 @@
 // The shell boots offscreen: Theme loads, ShellWindow opens with a KDDockWidgets main window
 // that a dock can join, float from and return to, and the Rust bridge's Lilith.Core module
-// answers. A broad smoke test of the pinned stack (Qt 6.12.0, cxx-qt 0.10.0, KDDockWidgets
+// answers. A broad smoke test of the pinned stack (Qt 6.12.1, cxx-qt 0.10.0, KDDockWidgets
 // 2.5.0), which no upstream CI covers yet.
 import QtQuick
 import QtTest

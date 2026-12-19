@@ -50,7 +50,13 @@
 //!   the call; without the `thumbs` service, or when `ensure` doesn't give a ready thumbnail of
 //!   that hash in time, the line stands without the copy. The service renders from the default
 //!   workspace; the hash it answers must equal the line's, so a copy is always of those bytes.
-//!   The copies are never cleaned (the log stays usable after candidates are purged, CORE-032).
+//!   The copies stay when candidates are purged (the log stays usable after that, CORE-032).
+//! - **A deleted asset's copies go** (CORE-176, owner decision 2026-12-18): when its trash
+//!   entry is purged, the daily maintenance calls [`forget_asset_copies`], which removes the
+//!   thumbnail copies and recipes its lines name, except those a line of another asset still
+//!   names. Its lines are those of its name and of the names it had before, found through
+//!   `registry/redirects.yaml` (CORE-153), since a line holds nothing that outlives a rename.
+//!   The lines stay.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -66,7 +72,11 @@ use serde_json::Value;
 
 use super::registry::CallCtx;
 use super::services::Thumbnails;
+use crate::graph::redirects::{MAX_HOPS, Name, Redirect, instant};
 use crate::pipeline::Chosen;
+
+/// An RFC 3339 time as [`instant`] reads it.
+type Instant = (i64, u32);
 use crate::store::{WsPath, append_local_line, fsops};
 
 /// The log's file name in the workspace's local data folder.
@@ -378,6 +388,108 @@ fn copy_path(local: &Path, sha: &str) -> PathBuf {
         .join("picks")
         .join("thumbs")
         .join(format!("{sha}.png"))
+}
+
+/// Removes the pick log's copies of a deleted asset that left the trash for good (CORE-176):
+/// the thumbnail copies (`sha256`) and recipes (`recipe`) named by the asset's lines, except a
+/// copy or recipe a line of another asset still names. The lines of `<local>\picks.jsonl` stay
+/// as they are; a line that doesn't parse is passed over. Removal goes through
+/// [`fsops::remove_pick_copy`]; a copy already gone is no error. Returns how many files it
+/// removed.
+///
+/// A line carries no id that outlives a rename (only `project`, `asset_id` and the run's id),
+/// so the asset's lines are found by name and time ([`names_held`]): those of `project` /
+/// `asset_id` written up to `moved_utc` (when it went to the trash; a later line of that name is
+/// another asset's), and those of each name it had before, followed back along `redirects`
+/// (`registry/redirects.yaml`, CORE-153), each up to when the asset left that name. A name's
+/// lines from before the asset took it are another asset's too.
+///
+/// # Errors
+/// The log's read error (none for a missing log), a removal's error.
+pub fn forget_asset_copies(
+    local: &Path,
+    project: &str,
+    asset_id: &str,
+    moved_utc: &str,
+    redirects: &[Redirect],
+) -> std::io::Result<usize> {
+    use std::collections::BTreeSet;
+    let text = match std::fs::read(local.join(PICKS_FILE)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let held = names_held(project, asset_id, moved_utc, redirects);
+    let (mut gone, mut kept) = (BTreeSet::new(), BTreeSet::new());
+    for line in text.split(|b| *b == b'\n') {
+        let Ok(line) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let text_of = |key: &str| line.get(key).and_then(Value::as_str);
+        let names = [
+            text_of("sha256")
+                .filter(|sha| bare_sha256(sha) == Some(*sha))
+                .map(|sha| copy_path(local, sha)),
+            text_of("recipe").and_then(bare_sha256).map(|hex| {
+                local
+                    .join("picks")
+                    .join("recipes")
+                    .join(format!("{hex}.json"))
+            }),
+        ];
+        let written = text_of("utc").and_then(instant);
+        let its_own = written.is_some_and(|w| {
+            held.iter().any(|(name, from, until)| {
+                text_of("project") == Some(name.0.as_str())
+                    && text_of("asset_id") == Some(name.1.as_str())
+                    && from.is_none_or(|f| f <= w)
+                    && w <= *until
+            })
+        });
+        let set = if its_own { &mut gone } else { &mut kept };
+        set.extend(names.into_iter().flatten());
+    }
+    let mut removed = 0;
+    for path in gone.difference(&kept) {
+        match fsops::remove_pick_copy(local, path) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(removed)
+}
+
+/// The names an asset held, each with when it took it (`None`: since it was made) and when it
+/// left it: `(project, asset_id)` until `moved_utc`, then back along `redirects` the newest
+/// entry into each name at or before the time it was left (on a tie the later entry, as a
+/// resolution picks), at most [`MAX_HOPS`] of them. None when `moved_utc` doesn't parse.
+fn names_held(
+    project: &str,
+    asset_id: &str,
+    moved_utc: &str,
+    redirects: &[Redirect],
+) -> Vec<(Name, Option<Instant>, Instant)> {
+    let mut held = Vec::new();
+    let Some(mut until) = instant(moved_utc) else {
+        return held;
+    };
+    let mut name: Name = (project.to_string(), asset_id.to_string());
+    for _ in 0..=MAX_HOPS {
+        let into = redirects
+            .iter()
+            .filter(|r| r.to == name)
+            .filter_map(|r| instant(&r.moved_utc).map(|at| (at, r)))
+            .filter(|(at, _)| *at <= until)
+            .max_by_key(|(at, _)| *at);
+        held.push((name, into.map(|(at, _)| at), until));
+        let Some((at, r)) = into else {
+            break;
+        };
+        name = r.from.clone();
+        until = at;
+    }
+    held
 }
 
 /// Copies the 96 px thumbnail of `path` (bytes of hash `sha`) to [`copy_path`], unless one is

@@ -129,6 +129,7 @@ Rectangle {
 
     readonly property alias banner: panelBanner
     readonly property alias statusLine: statusLine
+    readonly property alias listRead: listRead
     readonly property alias readAgainButton: readAgainButton
     readonly property alias scopeLine: scopeLine
     readonly property alias kindList: kindList
@@ -440,6 +441,9 @@ Rectangle {
         id: listRead
         core: root.core
         tool: "resource.list"
+        // Every page (ARCH-025): a resource is its scope, kind and id.
+        pagesOf: "resources"
+        rowId: r => root.key(r)
         topic: "resources"
         active: root.shown
         onTopicEvent: data => {

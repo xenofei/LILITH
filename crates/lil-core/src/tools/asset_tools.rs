@@ -3491,6 +3491,7 @@ async fn trash_facts(
         versions,
         locked_total: u32::try_from(locked.len()).unwrap_or(u32::MAX),
         locked,
+        versions_truncated: false,
     }))
 }
 

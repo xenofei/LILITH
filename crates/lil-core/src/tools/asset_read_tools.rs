@@ -5,7 +5,7 @@
 //!
 //! | Tool | Effect | Arguments | `structured` result |
 //! |---|---|---|---|
-//! | `assets.query` | read | `{project?, status?, type?, text?, tags?, rating_min?, label?, flag?, collection?, duplicates?, deprecated?, notes?, stale?, facets?, sort?, limit?, cursor?}` | `{assets: [AssetSummary], next_cursor: string\|null, total, facets?, tags_more?}` |
+//! | `assets.query` | read | `{project?, status?, type?, text?, tags?, rating_min?, label?, flag?, collection?, duplicates?, deprecated?, notes?, stale?, runs_waiting?, facets?, sort?, limit?, cursor?}` | `{assets: [AssetSummary], next_cursor: string\|null, total, facets?, tags_more?}` |
 //! | `asset.get` | read | `{project?, asset_id}` | `AssetDetail` |
 //! | `asset.get_version` | read | `{project?, asset_id, version}` | `{version, ref, files: [{path, sha256, media_kind, primary}], companions, recipe, inputs, signed_off, restored_from?, trust}` |
 //!
@@ -14,16 +14,18 @@
 //! `label` takes `none` for an unlabelled asset; `deprecated` defaults to `show` (Appendix H
 //! "`assets.query`"; CORE-152, CORE-168, CORE-170, P4b-R10, P4b-R11); `notes` is `open`, `any`
 //! or `none` over the counted region notes (CORE-180, P4c-R6); `stale` is `true` or `false` over
-//! the index's derived flag (CORE-048), with no facet. `collection` is a saved
+//! the index's derived flag (CORE-048), with no facet; `runs_waiting` is `true` or `false` over
+//! the count of runs waiting for review (CORE-023). `collection` is a saved
 //! search's or collection's id (CORE-155): a search adds its rule's filters, a collection its
 //! refs, resolved through the redirects (`collection.unknown` for an id no entry has; the
 //! quick collection is known before its first save). [`rule_query`] validates a saved search's
 //! rule as this filter set. With `facets: true` the
-//! result has `facets: {status, type, tags, rating, label, flag, notes}` and, beside it,
+//! result has `facets: {status, type, tags, rating, label, flag, notes, runs_waiting}` and,
+//! beside it,
 //! `tags_more`
 //! (PR #89 audit, L3). `asset.get`'s omitted `project` is the call's resolved project
-//! (`CallCtx::project`: the session's active project, else the workspace's hint, else
-//! `sketchbook`).
+//! (`CallCtx::project`: the session's active project, else the workspace's hint, else its
+//! default project).
 //!
 //! `asset.get_version` (CORE-177, APP-141; Appendix H) reads one sealed version from its
 //! folder and its `manifest.snapshot.json`, through the store (no index wait, no lock): every
@@ -40,7 +42,7 @@
 //! an unknown version is `asset.unknown`.
 
 use lil_protocol::codes::{ASSET_UNKNOWN, PARAMS_INVALID};
-use lil_protocol::{EffectClass, ErrorBody};
+use lil_protocol::{EffectClass, ErrorBody, LIST_ROWS_BYTES, Listed, listed_row, rows_within};
 use lil_schema::{AssetRef, Flag, Label, Manifest, Version, media_kind_of};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -50,8 +52,8 @@ use super::collection_tools::collection_filter;
 use super::registry::{CallCtx, Registry, typed_tool};
 use super::workspace_tools::WORKSPACE_MODULE;
 use crate::index::{
-    AssetQuery, Choice, DeprecatedFilter, FacetCount, Facets, NotesFilter, SortDir, SortField,
-    decode_cursor, encode_cursor,
+    AssetQuery, Choice, DeprecatedFilter, FacetCount, Facets, Keyset, NotesFilter, SortDir,
+    SortField, decode_cursor, encode_cursor,
 };
 use crate::pipeline::detail::not_indexed;
 use crate::pipeline::{AssetDetail, AssetSummary, asset_detail, asset_summary};
@@ -76,13 +78,17 @@ const QUERY_DESCRIPTION: &str = "List the workspace's assets, a page at a time. 
     resolved; none: no counted note; a note counts when it is on a sealed version or on a file \
     of an open run), stale (true: only assets with an input that names an older version of an \
     indexed asset than that asset's approved_version and isn't pinned; false: only the \
+    others), runs_waiting (true: only assets with runs waiting for review; false: only the \
     others). facets: true also counts status, type, tags (the 100 largest, with tags_more), \
-    rating, label, flag and notes ([{value: \"open\", count}], or [] when no asset \
-    has a counted open note), each over every filter but its own. sort is {field: \
+    rating, label, flag, notes ([{value: \"open\", count}], or [] when no asset \
+    has a counted open note) and runs_waiting ([{value: true, count}] or []), each over every \
+    filter but its own. sort is {field: \
     asset_id|updated|status|type, dir: asc|desc}, default asset_id asc; ties break on project, \
-    then asset_id. limit is 1-1000 (default 200). Pass the previous page's next_cursor as \
+    then asset_id. limit is 1-1000 (default 200; a page may end sooner, under 3 MiB). Pass the \
+    previous page's next_cursor as \
     cursor, with the same filters, to get the next page; next_cursor is null on the last page. \
-    total counts every matching asset.";
+    total counts every matching asset. A row over 64 KiB of JSON is listed as its ref, project \
+    and asset_id with row_cut: true; asset.get reads it whole.";
 
 const GET_DESCRIPTION: &str = "Get one asset by project and asset_id: its summary, sealed \
     versions (with legacy and content-hash refs), the next version of each bump and the \
@@ -225,6 +231,8 @@ struct QueryArgs {
     notes: Option<NotesArg>,
     /// `true`: only the derived-stale assets; `false`: only the others.
     stale: Option<bool>,
+    /// `true`: only the assets with runs waiting for review; `false`: only the others.
+    runs_waiting: Option<bool>,
     /// Count the facets too.
     facets: Option<bool>,
     sort: Option<SortArg>,
@@ -254,6 +262,8 @@ struct FacetsResult {
     flag: Vec<FacetEntry>,
     /// `[{value: "open", count}]`, or `[]` when no asset has a counted open note.
     notes: Vec<FacetEntry>,
+    /// `[{value: true, count}]`, or `[]` when no asset has runs waiting for review.
+    runs_waiting: Vec<FacetEntry>,
 }
 
 fn entries(counts: Vec<FacetCount>) -> Vec<FacetEntry> {
@@ -276,13 +286,16 @@ impl From<Facets> for FacetsResult {
             label: entries(f.label),
             flag: entries(f.flag),
             notes: entries(f.notes),
+            runs_waiting: entries(f.runs_waiting),
         }
     }
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 struct QueryResult {
-    assets: Vec<AssetSummary>,
+    /// A row whose JSON passes `ROW_LISTED_BYTES` is a stub of its `ref`, `project` and
+    /// `asset_id` (`row_cut: true`, ARCH-025); `asset.get` reads it whole.
+    assets: Vec<Listed<AssetSummary>>,
     next_cursor: Option<String>,
     total: u64,
     /// With `facets: true`.
@@ -398,6 +411,7 @@ fn filters(args: &mut QueryArgs) -> Result<AssetQuery, String> {
             NotesArg::None => NotesFilter::None,
         }),
         stale: args.stale,
+        runs_waiting: args.runs_waiting,
         ..AssetQuery::default()
     })
 }
@@ -476,16 +490,30 @@ async fn query(ctx: &CallCtx, mut args: QueryArgs) -> Result<(QueryResult, Strin
         .assets(q.clone())
         .await
         .map_err(|e| e.to_error(&ctx.trace_id))?;
-    let assets: Vec<AssetSummary> = page
+    let mut assets: Vec<Listed<AssetSummary>> = page
         .rows
         .iter()
-        .map(|row| asset_summary(&open.ws.id, row))
+        .map(|row| {
+            listed_row(
+                asset_summary(&open.ws.id, row),
+                &["ref", "project", "asset_id"],
+            )
+        })
         .collect();
+    // A page also ends before its rows' JSON passes the list budget (ARCH-025), with the
+    // cursor just after its last row; a row past `ROW_LISTED_BYTES` is a stub.
+    let take = rows_within(&assets, LIST_ROWS_BYTES);
+    let next = if take < assets.len() {
+        assets.truncate(take);
+        Some(Keyset::after(&page.rows[take - 1], q.sort.0))
+    } else {
+        page.next
+    };
     let summary = format!("{} of {} assets", assets.len(), page.total);
     let tags_more = page.facets.as_ref().map(|f| f.tags_more);
     Ok((
         QueryResult {
-            next_cursor: page.next.as_ref().map(|k| encode_cursor(&q, k)),
+            next_cursor: next.as_ref().map(|k| encode_cursor(&q, k)),
             assets,
             total: page.total,
             facets: page.facets.map(FacetsResult::from),

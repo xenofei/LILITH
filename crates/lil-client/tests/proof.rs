@@ -590,8 +590,10 @@ fn got(lines: &[String]) -> Vec<Value> {
         .collect()
 }
 
+/// An elevated client stops at a failed proof (owner decision 2026-12-18; any other client
+/// carries on with a warning, which `connect`'s unit tests cover).
 #[test] // spec: ARCH-027, ARCH-029
-fn a_low_holder_of_the_core_pipe_fails_the_proof_and_reads_nothing_more() {
+fn a_low_holder_of_the_core_pipe_fails_an_elevated_clients_proof_and_reads_nothing_more() {
     let env = TestEnv::new();
     let low_dir = tempfile::tempdir().unwrap();
     label_low(low_dir.path());
@@ -601,7 +603,8 @@ fn a_low_holder_of_the_core_pipe_fails_the_proof_and_reads_nothing_more() {
     wait_line(|| holder.lines(), "ready");
     let _creator = hand_pipe(low_dir.path(), &pipe, holder.pid(), &handed);
     wait_line(|| holder.lines(), "listening");
-    let cfg = client_config(&env);
+    let mut cfg = client_config(&env);
+    cfg.proof_required = true;
 
     // `Client::connect` is `greet`, and `send_deny` goes through it with its token; a stop is
     // `drain_and_wait`.

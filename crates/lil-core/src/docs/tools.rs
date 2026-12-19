@@ -2,7 +2,10 @@
 //!
 //! | Tool | Effect | Arguments | `structured` |
 //! |---|---|---|---|
-//! | `doc.list_open` | read | `{}` | `{documents: [{doc_id, path, held_by}]}` |
+//! | `doc.list_open` | read | `{cursor?}` | `{documents: [{doc_id, path, held_by}], next_cursor?}` |
+//!
+//! It pages by offset (`tools::paging`: a page ends before its rows' JSON passes
+//! `LIST_ROWS_BYTES`, ARCH-025).
 //!
 //! Documents themselves, and the `doc.*` tools that open and change them, are plan 5.
 
@@ -10,23 +13,32 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use lil_protocol::{CallerKind, EffectClass, ErrorBody, codes};
+use lil_protocol::{CallerKind, EffectClass, ErrorBody, Listed, codes};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::DOCS_MODULE;
 use super::holds::{HoldGuard, HoldOwner, HoldView, Holds};
 use crate::session::Session;
-use crate::tools::{Registry, TEST_MODULE, typed_tool};
+use crate::tools::{Registry, TEST_MODULE, offset_of, offset_page, typed_tool};
 use crate::transport::ConnObserver;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct NoArgs {}
+struct ListOpenArgs {
+    /// The previous page's `next_cursor`.
+    cursor: Option<String>,
+}
+
+/// What a document too large to list keeps (`lil_protocol::RowStub`, ARCH-025).
+const LISTED_IDS: &[&str] = &["doc_id"];
 
 #[derive(Debug, Serialize, JsonSchema)]
 struct ListOpenResult {
-    documents: Vec<HoldView>,
+    documents: Vec<Listed<HoldView>>,
+    /// Pass it as `cursor` for the next page; absent on the last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
 }
 
 /// Registers `doc.list_open` on `reg`.
@@ -38,16 +50,26 @@ pub fn register_doc_tools(reg: &mut Registry, holds: &Arc<Holds>) {
          belong to none: each has a doc_id, its path and held_by, the app \
          that holds it (the first app to open a document holds it, and others open it \
          read-only), or `core` while the core is operating on a closed document. A write to a \
-         held document from anyone but its holder fails with doc.held_elsewhere.",
+         held document from anyone but its holder fails with doc.held_elsewhere. A row over \
+         64 KiB of JSON is listed as its doc_id with row_cut: true. A page may end before the \
+         list does (under 3 MiB): pass its next_cursor as cursor for the rest.",
         EffectClass::Read,
         DOCS_MODULE,
-        move |ctx, _args: NoArgs| {
+        move |ctx, args: ListOpenArgs| {
             let holds = holds.clone();
             Box::pin(async move {
+                let skip = offset_of(args.cursor.as_deref(), "doc.list_open", &ctx.trace_id)?;
                 let workspace = ctx.session.workspace.as_ref().map(|w| w.id.as_str());
-                let documents = holds.list_for(workspace);
+                let (documents, next_cursor) =
+                    offset_page(holds.list_for(workspace), skip, LISTED_IDS);
                 let summary = format!("{} open document(s)", documents.len());
-                Ok((ListOpenResult { documents }, summary))
+                Ok((
+                    ListOpenResult {
+                        documents,
+                        next_cursor,
+                    },
+                    summary,
+                ))
             })
         },
     ));
@@ -119,7 +141,8 @@ pub fn register_test_hold(reg: &mut Registry, holds: &Arc<Holds>, test: &Arc<Tes
                 lock(&test.guards).push(guard);
                 Ok((
                     ListOpenResult {
-                        documents: holds.list(),
+                        documents: holds.list().into_iter().map(Listed::Row).collect(),
+                        next_cursor: None,
                     },
                     "held".to_string(),
                 ))

@@ -38,8 +38,9 @@ use crate::live_jobs::{JobChange, LiveJobs, LiveRow, Op, apply};
 /// `Qt::UserRole`: the first role.
 const USER_ROLE: i32 = 0x0100;
 
-/// The roles, in order.
-pub const ROLES: [&str; 34] = [
+/// The roles, in order. `row_cut`: the job came as a stub of its `job_id` and `status`
+/// (ARCH-025, too large to list); its other roles are empty until an event brings it whole.
+pub const ROLES: [&str; 35] = [
     "job_id",
     "kind",
     "lane",
@@ -74,6 +75,7 @@ pub const ROLES: [&str; 34] = [
     "elapsed_text",
     "batch_size",
     "project",
+    "row_cut",
 ];
 
 #[cxx_qt::bridge]

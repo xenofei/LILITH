@@ -1035,6 +1035,28 @@ TestCase {
         verify(tip.text.indexOf(all[4].asset_id) < 0, "not the row that moved up: " + tip.text)
     }
 
+    // Appendix J "Following events": changes to assets not listed are counted, and "n changes:
+    // refresh" reloads the source.
+    function test_ignored_changes_offer_a_refresh() { // spec: APP-157
+        const core = makeCore()
+        const all = plain(3)
+        const panel = makePanel(core)
+        loadPanel(core, panel, all)
+        verify(!panel.changesLine.visible, "nothing ignored yet")
+        core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: "not_listed", change: "status"})
+        const refresh = find(panel.changesLine, "changesRefresh")
+        tryVerify(() => panel.changesLine.visible && refresh.text === "1 change: refresh", 2000, refresh.text)
+        core.emit("workspace", "event", {kind: "asset_changed", project: "p", asset_id: "not_listed", change: "mark"})
+        tryVerify(() => refresh.text === "2 changes: refresh", 2000, refresh.text)
+        compare(open(core, "asset.get").length, 0, "nothing listed to re-read")
+        const asked = () => core.calls.filter(c => c.name === "assets.query" && c.args.limit !== 1).length
+        const n = asked()
+        mouseClick(refresh)
+        tryVerify(() => asked() > n, 2000, "the source is read again")
+        tryVerify(() => !panel.changesLine.visible, 2000, "the count is cleared")
+        answerQueries(core, all)
+    }
+
     function test_a_wide_stack_scrolls_its_takes_inside_the_grid_data() {
         return [{tag: "9 takes at 160 px", takes: 9, px: 160}, {tag: "3 takes at 512 px", takes: 3, px: 512}]
     }

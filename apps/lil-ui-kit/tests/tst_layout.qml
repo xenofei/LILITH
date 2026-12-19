@@ -2,7 +2,8 @@
 // fall-back to the Default layout, a maximized round trip (KDDockWidgets #757), floating and
 // re-docking, the window title and the shortcut map's keys. Plan 4c's part (P4c-R16 to P4c-R18,
 // P4c-R30): layout version 2 and its `known`, the four new panels at their default places, only
-// the global keys as application shortcuts, the new panels' `shown`, and the one Selection. Each
+// the global keys as application shortcuts, the new panels' `shown`, the one Selection, and the
+// shared panels' state folder (Appendix J "Shared panels keep one state"). Each
 // test that keeps a layout gives the shell its own temporary folder (TestFiles), never the app's
 // real state folder.
 import QtQuick
@@ -655,6 +656,19 @@ TestCase {
         shell.docks.libraries.forceClose()
         tryVerify(() => !shell.docks.libraries.isOpen, 5000, "Libraries closes")
         verify(shell.docks.libraries.content.shown, "and stays shown: its reads have started")
+    }
+
+    // The shared panels keep one state (Appendix J): the Asset browser, Review, Settings (the
+    // Loupe's setting in browser.json) and Jobs take the shared folder; Home keeps the app's.
+    function test_shared_panels_take_the_shared_state_folder() { // spec: APP-157, APP-114
+        const dir = TestFiles.newDir("app-state")
+        const shared = TestFiles.newDir("shared-state")
+        const shell = createTemporaryObject(shellComponent, tc, {stateDir: dir, sharedStateDir: shared})
+        verify(shell, "ShellWindow created")
+        for (const id of ["browser", "review", "jobs", "settings"])
+            compare(shell.docks[id].content.stateDir, shared, id + "'s stateDir is the shared folder")
+        compare(shell.docks.home.content.stateDir, dir, "Home keeps the app's")
+        compare(Panels.all.filter(p => p.sharedState).map(p => p.id).sort(), ["browser", "jobs", "review", "settings"])
     }
 
     // A window that starts minimised shows no panel: `shown` waits until the window is restored.

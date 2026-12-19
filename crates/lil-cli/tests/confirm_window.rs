@@ -1,8 +1,8 @@
-//! `lil confirm-window [<id>]` (APP-049, ARCH-016; Appendix G "The `lil` commands this plan
-//! adds", P4a-R4): it starts the `lil-image.exe` beside `lil.exe` with `--confirm [<id>]` and
-//! says so, refuses with `--non-interactive`, without the app beside it, or for an id that isn't
-//! a confirmation id. Driven through a copy of the real `lil` beside `lil-fake-image` (as
-//! `lil-image.exe`), which records how it was started (QA-066).
+//! `lil confirm-window [<id>]` (APP-049, ARCH-016, ARCH-053; Appendix G "The `lil` commands this
+//! plan adds", P4a-R4): it starts the `lil-image.exe` beside `lil.exe` with `--confirm [<id>]`,
+//! without the focus, and says so, refuses with `--non-interactive`, without the app beside it,
+//! or for an id that isn't a confirmation id. Driven through a copy of the real `lil` beside
+//! `lil-fake-image` (as `lil-image.exe`), which records how it was started (QA-066).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -90,7 +90,7 @@ fn started_pid(out: &LilOutput) -> u32 {
         .unwrap_or_else(|| panic!("{out:?}"))
 }
 
-#[test] // spec: APP-049
+#[test] // spec: APP-049, ARCH-053
 fn starts_the_app_with_confirm_and_an_id() {
     let env = TestEnv::new();
     let lil = lil_in_bin(&env, true);
@@ -99,8 +99,10 @@ fn starts_the_app_with_confirm_and_an_id() {
     assert!(started_pid(&out) > 0, "{out:?}");
     let line = the_record(&env);
     assert_eq!(line["args"], json!(["--confirm", ID]), "{line}");
-    // Started for you at your terminal: shown as Windows starts any program, not without focus.
-    assert_eq!(line["use_show_window"], false, "{line}");
+    // An agent's shell can run it too: the window never takes the focus, shown with
+    // SW_SHOWNOACTIVATE (4), and the app takes none in `--confirm` mode either.
+    assert_eq!(line["use_show_window"], true, "{line}");
+    assert_eq!(line["show_window"], 4, "{line}");
 }
 
 #[test] // spec: APP-049

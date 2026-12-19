@@ -27,6 +27,10 @@
 //   answer in hand for that to overwrite.
 // - `result` is the last good answer's `structured`, and stays through a later failure; `error` is
 //   the last read's ErrorBody, null once a read succeeds.
+// - A tool that pages with `next_cursor` (ARCH-025) names the list it pages in `pagesOf` and how a row
+//   is known in `rowId`: a read is then every page (CoreCall.callPages), each row once. A later page
+//   that fails is answered with the rows read so far (`answered`, and `result`), then fails as any
+//   read does.
 import QtQuick
 import Lilith.UiKit
 
@@ -38,6 +42,9 @@ QtObject {
     property var args: ({})
     property string topic
     property bool active: true
+    // The key of the list the tool pages, and a row's id in it; "" for a tool read in one answer.
+    property string pagesOf: ""
+    property var rowId: null
 
     property var result: null
     property var error: null
@@ -75,7 +82,7 @@ QtObject {
         }
         _reading = true
         _eventsAtStart = _events
-        CoreCall.call(core, tool, args, {
+        const handlers = {
             owner: root,
             ok: r => {
                 const current = root._events === root._eventsAtStart
@@ -91,7 +98,12 @@ QtObject {
                     root._due = true
                 root._settled()
             },
-            error: e => {
+            error: (e, partial) => {
+                if (partial) {
+                    root.result = partial.structured || null
+                    root.answered(root.result, root._events === root._eventsAtStart)
+                    root.loaded = true
+                }
                 root.error = e
                 root._failDelayMs = root._failDelayMs === 0 ? root.backoffStartMs
                                                             : Math.min(root._failDelayMs * 2, root.backoffMaxMs)
@@ -104,7 +116,11 @@ QtObject {
                 }
                 root._settled()
             }
-        })
+        }
+        if (pagesOf !== "")
+            CoreCall.callPages(core, tool, args, pagesOf, rowId, handlers)
+        else
+            CoreCall.call(core, tool, args, handlers)
     }
 
     function _settled() {

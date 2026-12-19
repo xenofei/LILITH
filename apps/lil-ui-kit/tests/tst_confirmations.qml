@@ -842,6 +842,227 @@ TestCase {
         verify(!panel.history.errorItem.visible)
     }
 
+    // ARCH-025: a page ends by bytes too. Every pending page is read before the lists count as in,
+    // each row kept once (the cursor is an offset); the history's next page comes on "Show more".
+    function test_every_pending_page_is_read_and_history_pages_on_request() { // spec: ARCH-025, APP-046
+        const panel = createTemporaryObject(panelComponent, tc)
+        verify(panel, "the panel")
+        const open = state => fake.calls.filter(c => c.kind === "appCall" && c.name === "app/confirmations.list"
+                                                     && !c.answered && c.args.state === state)
+        const answer = (state, rows, next) => {
+            tryVerify(() => open(state).length === 1, 2000, "a read of " + state)
+            const c = open(state)[0]
+            c.answered = true
+            const r = Shapes.listAnswer(rows)
+            if (next)
+                r.next_cursor = next
+            fake.respond(c.id, r)
+            return c
+        }
+        const old = i => Shapes.answeredView(Shapes.view({id: "cf_000000000000031" + i, tool: "old.tool"}), "approved")
+        answer("history", [old(0)], "1")
+        const first = answer("pending", [crane], "1")
+        verify(!("cursor" in first.args), "the first page has no cursor")
+        verify(!panel.list.loaded, "not before every pending page is in")
+        // A new confirmation shifted the rows: crane comes again, and is kept once.
+        const second = answer("pending", [crane, heron], "")
+        compare(second.args.cursor, "1")
+        tryVerify(() => panel.list.loaded, 2000, "the lists are in")
+        compare(panel.cardRepeater.count, 2, "each pending one once")
+        panel.historyTab.clicked()
+        tryCompare(panel.history, "count", 1)
+        verify(panel.list.historyMore)
+        tryVerify(() => panel.history.moreButton && panel.history.moreButton.visible, 2000, "Show more")
+        compare(panel.history.moreButton.text, "Show more")
+        mouseClick(panel.history.moreButton)
+        compare(panel.history.moreButton.text, "Reading more…")
+        const more = answer("history", [old(0), old(1)], "")
+        compare(more.args.cursor, "1")
+        tryCompare(panel.history, "count", 2)
+        verify(!panel.list.historyMore, "the last page")
+        compare(walk.report(panel), [])
+    }
+
+    // ARCH-025: a listed row may come cut. The card shows the cut arguments as the text that came and
+    // says so, and a cut list of paths ends with "and more"; the dialog reads the whole confirmation,
+    // shows that, and only then can it be approved.
+    function test_a_cut_row_shows_cut_and_the_dialog_reads_it_whole() { // spec: ARCH-025, APP-115
+        const files = []
+        for (let i = 0; i < 100; ++i)
+            files.push({path: "projects/p/assets/a" + i + "/", access: "delete"})
+        const cutText = '{"script":"' + "x".repeat(4000)
+        const listed = Shapes.view({id: "cf_00000000000000c1", tool: "asset.trash", arguments: cutText,
+                                    arguments_truncated: true, files: files, files_truncated: true})
+        const panel = makePanel([listed])
+        const card = panel.cardRepeater.itemAt(0)
+        verify(card.argumentsCut)
+        verify(card.argumentsCutLine.visible)
+        compare(card.argumentsCutLine.text, "Cut: showing the first 4 KB of the request. Review and answer shows all of it.")
+        compare(card.argumentRows.length, 1)
+        compare(card.argumentRows[0].key, "")
+        compare(card.argumentRows[0].text, cutText)
+        compare(card.factRows.map(f => f.key), ["files"])
+        const touched = card.factItems.itemAt(0)
+        compare(touched.objectName, "factFiles")
+        compare(plain(touched.headingItem.text), "It touches more than 100 paths:")
+        compare(touched.valueItems.count, 10)
+        compare(plain(touched.valueItems.itemAt(0).text), "\u2068delete: projects/p/assets/a0/\u2069")
+        compare(plain(touched.moreItem.text), "and more: the list came cut, and Review and answer reads all of it.")
+
+        const gets = () => fake.calls.filter(c => c.kind === "appCall" && c.name === "app/confirmation.get")
+        openDialog(panel, listed.id)
+        const dialog = panel.dialog
+        tryVerify(() => gets().length === 1, 2000, "the dialog reads the whole confirmation")
+        compare(gets()[0].args, {confirmation_id: listed.id})
+        verify(dialog.cut)
+        verify(!dialog.approvable)
+        verify(!dialog.approveButton.enabled)
+        verify(dialog.blockedLine.text.indexOf("Reading the whole request") === 0, dialog.blockedLine.text)
+        compare(dialog.card.argumentsCutLine.text, "Cut: showing the first 4 KB of the request. LILITH is reading all of it.")
+
+        const allFiles = []
+        for (let i = 0; i < 250; ++i)
+            allFiles.push({path: "projects/p/assets/a" + i + "/", access: "delete"})
+        const whole = Shapes.view({id: listed.id, tool: "asset.trash", files: allFiles,
+                                   arguments: {script: "x".repeat(5000) + " ; the end"}})
+        fake.respond(gets()[0].id, {status: "ok", confirmation: whole})
+        tryVerify(() => !dialog.cut, 2000, "the whole one is in")
+        compare(dialog.card.argumentRows.map(r => r.key), ["script"])
+        verify(dialog.card.argumentRows[0].text.endsWith(" ; the end"))
+        verify(!dialog.card.argumentsCutLine.visible)
+        compare(plain(dialog.card.factItems.itemAt(0).headingItem.text), "It touches 250 paths:")
+        compare(plain(dialog.card.factItems.itemAt(0).moreItem.text), "and 240 more")
+        verify(!panel.cardRepeater.itemAt(0).argumentsCut, "the panel's card has the whole one too")
+        scrollThrough(dialog.scroller)
+        tryVerify(() => dialog.approvable, 3000, "approvable once all of the whole one has been seen")
+        compare(gets().length, 1, "read once")
+        closeDialog(panel)
+    }
+
+    // ARCH-025's backstop: a row too large to list comes as a stub of its id and state. The card
+    // names it by its id and says it is too large to list, with no action, kind or countdown
+    // made up from what it lacks; the dialog reads it whole, and only then can it be approved.
+    function test_a_stub_row_is_named_by_its_id_and_the_dialog_reads_it_whole() { // spec: ARCH-025, APP-115
+        const stub = {id: "cf_00000000000000c3", state: "pending", row_cut: true}
+        const panel = makePanel([stub])
+        const card = panel.cardRepeater.itemAt(0)
+        verify(card.rowCut)
+        compare(plain(card.actionTitle).replace(/[\u2068\u2069]/g, ""), "Request cf_00000000000000c3")
+        verify(card.rowCutLine.visible)
+        compare(card.rowCutLine.text, "This request is too large to list. Review and answer reads all of it.")
+        compare(card.kindText, "")
+        compare(card.countdownText, "")
+        verify(!card.ranOut, "no expiry is made up")
+        compare(card.argumentRows.length, 0)
+
+        const gets = () => fake.calls.filter(c => c.kind === "appCall" && c.name === "app/confirmation.get")
+        openDialog(panel, stub.id)
+        const dialog = panel.dialog
+        tryVerify(() => gets().length === 1, 2000, "the dialog reads the whole confirmation")
+        verify(dialog.cut)
+        verify(!dialog.approveButton.enabled)
+        verify(dialog.blockedLine.text.indexOf("Reading the whole request") === 0, dialog.blockedLine.text)
+        const whole = Shapes.view({id: stub.id, tool: "asset.trash", arguments: {note: "n".repeat(70000)}})
+        fake.respond(gets()[0].id, {status: "ok", confirmation: whole})
+        tryVerify(() => !dialog.cut, 2000, "the whole one is in")
+        verify(!dialog.card.rowCut)
+        verify(!dialog.card.rowCutLine.visible)
+        compare(dialog.card.argumentRows.map(r => r.key), ["note"])
+        verify(!panel.cardRepeater.itemAt(0).rowCut, "the panel's card has the whole one too")
+        closeDialog(panel)
+    }
+
+    // ARCH-025: the whole read comes in pages within the line cap. The dialog follows
+    // `next_cursor`, puts `files` and `facts.versions` together, and only then hands the view on
+    // and lets Approve on; a page that fails keeps Approve off, and Deny works.
+    function test_the_whole_read_follows_its_pages_before_approve() { // spec: ARCH-025, APP-115
+        const paths = n => {
+            const out = []
+            for (let i = 0; i < n; ++i)
+                out.push({path: "projects/p/assets/a" + i + "/", access: "delete"})
+            return out
+        }
+        const listed = Shapes.view({id: "cf_00000000000000c4", tool: "asset.trash", files: paths(100),
+                                    files_truncated: true})
+        const panel = makePanel([listed])
+        const gets = () => fake.calls.filter(c => c.kind === "appCall" && c.name === "app/confirmation.get")
+        openDialog(panel, listed.id)
+        const dialog = panel.dialog
+        const all = paths(250)
+        const versions = ["1.0.0", "1.0.1", "1.0.2"]
+        const pageOf = (files, vers, next) => {
+            const out = {status: "ok", confirmation: Shapes.view({id: listed.id, tool: "asset.trash", files: files,
+                                                                  facts: {dependents: [], dependents_total: 0,
+                                                                          versions: vers}})}
+            if (next)
+                out.next_cursor = next
+            return out
+        }
+        tryVerify(() => gets().length === 1, 2000, "the first page is read")
+        compare(gets()[0].args, {confirmation_id: listed.id})
+        fake.respond(gets()[0].id, pageOf(all.slice(0, 200), [], "200"))
+        tryVerify(() => gets().length === 2, 2000, "the next page is read")
+        compare(gets()[1].args, {confirmation_id: listed.id, cursor: "200"})
+        verify(dialog.cut, "not whole before the last page")
+        verify(!dialog.approveButton.enabled)
+        fake.respond(gets()[1].id, pageOf(all.slice(200), versions.slice(0, 1), "251"))
+        tryVerify(() => gets().length === 3, 2000, "the last page is read")
+        fake.respond(gets()[2].id, pageOf([], versions.slice(1)))
+        tryVerify(() => !dialog.cut, 2000, "the whole one is in")
+        compare(plain(dialog.card.factItems.itemAt(0).headingItem.text), "It touches 250 paths:")
+        compare(dialog.view.files.length, 250)
+        compare(dialog.view.facts.versions, versions)
+        scrollThrough(dialog.scroller)
+        tryVerify(() => dialog.approvable, 3000, "approvable once the pages are in and seen")
+        closeDialog(panel)
+
+        // A page that fails: Approve stays off, Deny works.
+        const other = Shapes.view({id: "cf_00000000000000c5", files: paths(100), files_truncated: true})
+        const panel2 = makePanel([other], [], undefined)
+        const gets2 = () => fake.calls.filter(c => c.kind === "appCall" && c.name === "app/confirmation.get"
+                                                   && c.args.confirmation_id === other.id)
+        openDialog(panel2, other.id)
+        const dialog2 = panel2.dialog
+        tryVerify(() => gets2().length === 1, 2000)
+        fake.respond(gets2()[0].id, pageOf(all.slice(0, 200), [], "200"))
+        tryVerify(() => gets2().length === 2, 2000)
+        fake.respond(gets2()[1].id, {status: "error", error: {code: "state.unavailable", category: "transient",
+                                                             message: "The core's state database is not available; read it again.",
+                                                             trace_id: "t_0123456789abcdef", retry: "safe"}})
+        tryVerify(() => dialog2.wholeError !== null, 2000, "the page failed")
+        verify(dialog2.cut)
+        verify(dialog2.blockedLine.text.indexOf("Couldn't read the whole request") === 0, dialog2.blockedLine.text)
+        scrollThrough(dialog2.scroller)
+        wait(50)
+        verify(!dialog2.approvable)
+        mouseClick(dialog2.denyButton)
+        const denies = Shapes.answers(fake).filter(c => c.args.confirmation_id === other.id)
+        compare(denies.length, 1, "Deny works")
+        compare(denies[0].args.answer, "deny")
+    }
+
+    function test_a_failed_whole_read_keeps_approve_off_and_deny_works() { // spec: ARCH-025, APP-115
+        const listed = Shapes.view({id: "cf_00000000000000c2", arguments: '{"a":"' + "y".repeat(4000),
+                                    arguments_truncated: true})
+        const panel = makePanel([listed])
+        openDialog(panel, listed.id)
+        const dialog = panel.dialog
+        const gets = () => fake.calls.filter(c => c.kind === "appCall" && c.name === "app/confirmation.get")
+        tryVerify(() => gets().length === 1, 2000, "the dialog reads the whole confirmation")
+        fake.respond(gets()[0].id, {status: "error", error: {code: "state.unavailable", category: "transient",
+                                                            message: "The core's state database is not available; read it again.",
+                                                            trace_id: "t_0123456789abcdef", retry: "safe"}})
+        tryVerify(() => dialog.wholeError !== null, 2000, "the read failed")
+        verify(dialog.blockedLine.text.indexOf("Couldn't read the whole request") === 0, dialog.blockedLine.text)
+        verify(dialog.blockedLine.text.indexOf("state database") > 0, dialog.blockedLine.text)
+        scrollThrough(dialog.scroller)
+        wait(50)
+        verify(!dialog.approvable)
+        mouseClick(dialog.denyButton)
+        compare(Shapes.answers(fake).length, 1, "Deny works")
+        compare(Shapes.answers(fake)[0].args.answer, "deny")
+    }
+
     // N-1: a long message wraps above the rows the tab still holds, never over them.
     function test_a_long_read_error_sits_above_the_history_rows() { // spec: APP-046
         failOnWarning(/Binding loop/)

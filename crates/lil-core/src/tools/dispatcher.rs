@@ -21,7 +21,7 @@
 //!    `cap.exceeded`, `ConfirmStage::cap_needed`): the [`PipelineHooks`]. Before the settings, the Resolve stage's project part runs on the
 //!    valid arguments (ARCH-088, ARCH-098): with a session workspace, `CallCtx::project` is
 //!    the `project` argument of a tool that declares one, else the session's active project,
-//!    else the workspace's `state.json` hint, else `sketchbook`. `assets.query`'s `project` is a filter, so it is
+//!    else the workspace's `state.json` hint, else its default project (CORE-182). `assets.query`'s `project` is a filter, so it is
 //!    never the call's project. The settings stage gets that project and, as the request
 //!    layer, the `settings` argument of a tool that declares one (only `test.settings` in
 //!    plan 2b, CORE-057); its error (`params.invalid`) is the call's.
@@ -66,8 +66,9 @@
 //!
 //! [`ConfirmStage::on_replay`]: super::stages::ConfirmStage::on_replay
 //!
-//! Then the line cap (ARCH-025): an outcome too large to send in one line (with room for its
-//! response envelope) becomes `core.bug`. Then the idempotency row is finished: `ok` and
+//! Then the line cap (ARCH-025): a mutating tool's `ok` too large to send in one line (with
+//! room for its response envelope) becomes `ok` with `structured: {truncated: true}` and its
+//! artifacts; any other outcome too large to send becomes `core.bug`. Then the idempotency row is finished: `ok` and
 //! `pending_confirmation` outcomes are stored, an error releases the key, except the
 //! too-large `core.bug`, which is stored (the tool ran; a retry must not run it again). The
 //! size is decided before the row is written, so the stored outcome and every replay agree.
@@ -116,7 +117,7 @@ use crate::events::EventBus;
 use crate::jobs::{JobId, JobSummary, Jobs, RetryPlan, SubmittedSlot};
 use crate::lifecycle::{CallGuard, FollowUp, Lifecycle};
 use crate::pipeline::RecordSlot;
-use crate::projects::{ActiveProjects, read_hint, remember_project, resolve_project};
+use crate::projects::{ActiveProjects, default_project, read_hint, remember_project};
 use crate::session::Session;
 use crate::state::{IdemBegin, StateDb, StateError, StateRegistry};
 use crate::store::StoreError;
@@ -251,7 +252,7 @@ impl Dispatcher {
     /// `app/set_context` (ARCH-088; Appendix G "Session and listing tools"): `project` becomes
     /// the session's active project as a call naming it would make it (and so the hint, on a
     /// read-write workspace); `Some(None)` forgets the session's, so its calls fall back to the
-    /// hint, then `sketchbook`; `None` (no `project` given) changes nothing and answers the
+    /// hint, then the default project; `None` (no `project` given) changes nothing and answers the
     /// project the session has set, if any. The workspace is the session's, chosen by its
     /// `core/hello`. `effective_project` in each answer is the project a call naming none would
     /// use now, read without writing anything, and `None` when there is no workspace to open.
@@ -534,6 +535,14 @@ impl Inner {
         self.sink_error(&error.code, tool, &error.message);
     }
 
+    /// The clock's now in Unix seconds: the idempotency rows' times.
+    fn now_secs(&self) -> i64 {
+        self.clock
+            .utc_now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    }
+
     /// Hands `code` and `message`, of a call of `tool`, to the error sink, at the clock's now.
     fn sink_error(&self, code: &str, tool: &str, message: &str) {
         if let Some(sink) = self.errors.get() {
@@ -677,11 +686,29 @@ impl Inner {
             )
             .await;
 
-        // The line cap (ARCH-025), decided once, before anything is stored: an outcome too
-        // large to send becomes `core.bug`, and that error is what the row keeps, so every
-        // replay gets it too. The tool has run, so the key is not released.
+        // The line cap (ARCH-025), decided once, before anything is stored: a mutating tool's
+        // `ok` too large to send is cut to `structured: {truncated: true}` with its artifacts
+        // (the work is done and recorded, and a retry must not repeat it); any other outcome
+        // too large to send becomes `core.bug`. What the row keeps is what every replay gets.
+        // The tool has run, so the key is not released.
         let encoded = serde_json::to_string(&outcome).expect("an Outcome serialises");
-        let (outcome, encoded, keep) = if fits_response_result(&encoded) {
+        let cut = match &outcome {
+            Outcome::Ok(output)
+                if effect != EffectClass::Read && !fits_response_result(&encoded) =>
+            {
+                truncated(output)
+            }
+            _ => None,
+        };
+        let (outcome, encoded, keep) = if let Some((cut, cut_encoded)) = cut {
+            tracing::warn!(
+                tool = %p.name,
+                trace_id,
+                bytes = encoded.len(),
+                "a tool's result was too large to send; the caller gets it cut (truncated: true)"
+            );
+            (cut, cut_encoded, true)
+        } else if fits_response_result(&encoded) {
             let keep = !matches!(outcome, Outcome::Error { .. });
             (outcome, encoded, keep)
         } else {
@@ -701,7 +728,7 @@ impl Inner {
         // tool ran stays `running`: the tool must not run again for this key.
         match claim {
             None => outcome,
-            Some(claim) => match claim.finish(keep.then_some(encoded)).await {
+            Some(claim) => match claim.finish(keep.then(|| (encoded, self.now_secs()))).await {
                 Ok(()) => outcome,
                 Err(e) if keep => ran_but_not_saved(&e, &p.name, trace_id),
                 Err(e) => state_unavailable(&e, trace_id),
@@ -748,11 +775,7 @@ impl Inner {
             Some(open) => DbHandle::Workspace(open.clone()),
             None => DbHandle::Suite(self.states.clone()),
         };
-        let now = self
-            .clock
-            .utc_now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        let now = self.now_secs();
         Ok(match db.get().idem_begin(&scope, &key, hash, now).await? {
             IdemBegin::Fresh => Begun::Fresh(Claim {
                 db,
@@ -1211,7 +1234,7 @@ impl Inner {
     }
 
     /// The call's project in `open`: `named`, else the session's active project, else the
-    /// workspace's `state.json` hint, else `sketchbook` (ARCH-088, ARCH-098).
+    /// workspace's `state.json` hint, else its default project (ARCH-088, ARCH-098, CORE-182).
     async fn project_of(
         &self,
         session: &Session,
@@ -1221,12 +1244,13 @@ impl Inner {
         if let Some(named) = named {
             return named.to_string();
         }
-        let active = self.active.get(&session.id);
-        let hint = match active {
-            Some(_) => None,
-            None => read_hint(&open.store).await,
-        };
-        resolve_project(None, active, hint)
+        if let Some(active) = self.active.get(&session.id) {
+            return active;
+        }
+        match read_hint(&open.store).await {
+            Some(hint) => hint,
+            None => default_project(&open.store).await,
+        }
     }
 }
 
@@ -1470,8 +1494,8 @@ struct Claim {
 }
 
 impl Claim {
-    /// Stores `outcome` (`Some`) or releases the key (`None`).
-    async fn finish(mut self, outcome: Option<String>) -> Result<(), StateError> {
+    /// Stores `outcome`, finished at the given time (`Some`), or releases the key (`None`).
+    async fn finish(mut self, outcome: Option<(String, i64)>) -> Result<(), StateError> {
         self.finished = true;
         self.db
             .get()
@@ -1498,6 +1522,25 @@ impl Drop for Claim {
             });
         }
     }
+}
+
+/// A mutating tool's `ok` cut to fit one line (ARCH-025, "bounded in bytes"):
+/// `structured: {truncated: true}`, its artifacts, and its summary (a short one if the summary
+/// is what doesn't fit). `None` when even that doesn't fit.
+fn truncated(output: &ToolOutput) -> Option<(Outcome<ToolOutput>, String)> {
+    let summaries = [
+        output.summary_text.clone(),
+        "The result was too large to send, so it was cut; the work is done.".to_string(),
+    ];
+    summaries.into_iter().find_map(|summary_text| {
+        let cut = Outcome::Ok(ToolOutput {
+            structured: json!({"truncated": true}),
+            artifacts: output.artifacts.clone(),
+            summary_text,
+        });
+        let encoded = serde_json::to_string(&cut).expect("an Outcome serialises");
+        fits_response_result(&encoded).then_some((cut, encoded))
+    })
 }
 
 /// `core.bug` for an outcome of `tool` too large to send in one line (ARCH-025).

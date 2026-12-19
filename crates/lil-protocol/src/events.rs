@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 pub const HISTORY_SECS: u64 = 600;
 /// Events queued per client before it gets `resync_required`.
 pub const CLIENT_QUEUE: usize = 1024;
+/// Bytes of event lines queued per client before it gets `resync_required`, beside
+/// [`CLIENT_QUEUE`]'s count: a queue is bounded in bytes too (ARCH-025, ARCH-032).
+pub const CLIENT_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 /// History kept per topic, by count (ARCH-032 clarification): the newest events, at most.
 pub const HISTORY_MAX_EVENTS: usize = 1024;
 

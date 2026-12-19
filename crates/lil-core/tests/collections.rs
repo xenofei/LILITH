@@ -2241,3 +2241,203 @@ async fn restoring_a_list_identical_to_the_live_one_swaps_nothing() {
     assert_eq!(*event, json!({"kind": "collection", "id": id}));
     fx.shutdown().await;
 }
+
+/// ARCH-025 ("bounded in bytes"): `collections.list` pages its entries by bytes. 800 saved
+/// searches whose rule texts are 8 KiB each (written in the file by hand) list each cut to
+/// 4 KiB, more than 3 MiB in all: after the quick collection they take two pages, each under the
+/// line cap, and the cursors reach every entry once, in order; a cursor no page gave is
+/// `params.invalid`.
+#[tokio::test] // spec: ARCH-025, CORE-155
+async fn collections_list_pages_large_entries_by_bytes() {
+    let ids: Vec<String> = (0..800)
+        .map(|n| format!("aaaaaaaa-aaaa-4aaa-8aaa-{n:012}"))
+        .collect();
+    let mut text = String::from("collections:\n");
+    for (n, id) in ids.iter().enumerate() {
+        text.push_str(&format!(
+            "  - id: {id}\n    name: Search {n}\n    rule: {{text: {}}}\n",
+            "s".repeat(8 * 1024)
+        ));
+    }
+    let fx = Fx::new(|ws| write_file(&ws_file(ws, FILE), text.as_bytes())).await;
+    let mut seen = Vec::new();
+    let mut sizes = Vec::new();
+    let mut args = json!({});
+    loop {
+        let page = fx.ok("collections.list", args.clone()).await;
+        let bytes = page.to_string().len();
+        assert!(bytes < lil_protocol::MAX_LINE_BYTES, "{bytes}");
+        let entries = page["collections"].as_array().unwrap();
+        sizes.push(entries.len());
+        seen.extend(
+            entries
+                .iter()
+                .map(|e| e["id"].as_str().unwrap().to_string()),
+        );
+        match page.get("next_cursor") {
+            Some(cursor) => args["cursor"] = cursor.clone(),
+            None => break,
+        }
+    }
+    assert_eq!(
+        sizes.len(),
+        2,
+        "801 rows of over 4 KiB pass 3 MiB once: {sizes:?}"
+    );
+    let mut all = vec![QUICK.to_string()];
+    all.extend(ids);
+    assert_eq!(seen, all);
+
+    let e = fx.err("collections.list", json!({"cursor": "x"})).await;
+    assert_eq!(e.code, "params.invalid", "{e:?}");
+    fx.shutdown().await;
+}
+
+/// ARCH-025 ("no one row breaks the budget"): a saved search's `rule.text` (any length in a
+/// file edited by hand) is listed in `collections.list` as its first 4 KiB, stopped on a
+/// character boundary, with `rule.text_truncated`; `collection.get {id}` gives it whole, with
+/// no flag. A text of exactly 4 KiB lists whole.
+#[tokio::test] // spec: ARCH-025, CORE-155
+async fn a_long_rule_text_lists_cut_and_reads_whole_by_its_id() {
+    const LONG: &str = "aaaaaaaa-aaaa-4aaa-8aaa-000000000001";
+    const AT: &str = "aaaaaaaa-aaaa-4aaa-8aaa-000000000002";
+    // 3-byte characters: byte 4096 falls inside the 1366th.
+    let long = "\u{2603}".repeat(100_000);
+    let at = "s".repeat(4096);
+    let text = format!(
+        "collections:\n  - id: {LONG}\n    name: Long\n    rule: {{text: {long}, tags: [x]}}\n  - id: {AT}\n    name: At\n    rule: {{text: {at}}}\n"
+    );
+    let fx = Fx::new(|ws| write_file(&ws_file(ws, FILE), text.as_bytes())).await;
+    let list = fx.ok("collections.list", json!({})).await;
+    let row = |id: &str| {
+        list["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    let cut = row(LONG);
+    assert_eq!(
+        cut["rule"]["text_truncated"], true,
+        "{}",
+        cut["rule"]["tags"]
+    );
+    assert_eq!(cut["rule"]["text"], "\u{2603}".repeat(1365));
+    assert_eq!(
+        cut["rule"]["tags"],
+        json!(["x"]),
+        "the rest of the rule stays"
+    );
+    let whole_at = row(AT);
+    assert!(
+        whole_at["rule"].get("text_truncated").is_none(),
+        "{}",
+        whole_at["rule"]
+    );
+    assert_eq!(whole_at["rule"]["text"], at);
+
+    let got = fx.ok("collection.get", json!({"id": LONG})).await;
+    let rule = &got["collection"]["rule"];
+    assert!(rule.get("text_truncated").is_none());
+    assert_eq!(rule["text"], long);
+    fx.shutdown().await;
+}
+
+/// ARCH-025's backstop: an entry whose JSON still passes `ROW_LISTED_BYTES` after the list's
+/// cuts (a 1 MiB `name`, written in the file by hand) is listed as a stub of its `id`, `name`
+/// (cut to 4 KiB on a character boundary) and `kind`, with `row_cut: true`, between whole rows;
+/// `collection.get {id}` gives it whole.
+#[tokio::test] // spec: ARCH-025, CORE-155
+async fn a_huge_entry_lists_as_a_stub_and_reads_whole_by_its_id() {
+    const HUGE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-000000000001";
+    const SMALL: &str = "aaaaaaaa-aaaa-4aaa-8aaa-000000000002";
+    let name = "\u{2603}".repeat(350_000);
+    let text = format!(
+        "collections:\n  - id: {HUGE}\n    name: {name}\n    refs: [sketchbook/a_0001]\n  - id: {SMALL}\n    name: Small\n    rule: {{text: cat}}\n"
+    );
+    let fx = Fx::new(|ws| write_file(&ws_file(ws, FILE), text.as_bytes())).await;
+    let list = fx.ok("collections.list", json!({})).await;
+    let rows = list["collections"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{list:.300}");
+    assert_eq!(rows[0]["id"], QUICK);
+    assert_eq!(
+        rows[1],
+        json!({"id": HUGE, "name": "\u{2603}".repeat(1365), "kind": "collection", "row_cut": true})
+    );
+    assert_eq!(rows[2]["name"], "Small");
+    assert!(rows[2].get("row_cut").is_none());
+
+    let got = fx.ok("collection.get", json!({"id": HUGE})).await;
+    assert_eq!(got["collection"]["name"], name);
+    assert!(got["collection"].get("row_cut").is_none());
+    fx.shutdown().await;
+}
+
+/// ARCH-025 ("no one row breaks the budget"): a collection's `refs` in `collections.list` are
+/// its first 100, with `refs_truncated`; `collection.get {id}` gives the whole entry, refs and
+/// states and all, with no flag. A collection of 100 lists whole; an unknown id is
+/// `collection.unknown`.
+#[tokio::test] // spec: ARCH-025, CORE-155
+async fn a_long_collection_lists_cut_and_reads_whole_by_its_id() {
+    let refs: Vec<String> = (0..250).map(|n| format!("sketchbook/a_{n:04}")).collect();
+    let at: Vec<String> = refs[..100].to_vec();
+    let mut text = String::from("collections:\n");
+    for (id, name, list) in [
+        ("aaaaaaaa-aaaa-4aaa-8aaa-000000000001", "Long", &refs),
+        ("aaaaaaaa-aaaa-4aaa-8aaa-000000000002", "At", &at),
+    ] {
+        text.push_str(&format!("  - id: {id}\n    name: {name}\n    refs:\n"));
+        for r in list {
+            text.push_str(&format!("      - {r}\n"));
+        }
+    }
+    let fx = Fx::new(|ws| write_file(&ws_file(ws, FILE), text.as_bytes())).await;
+    let list = fx.ok("collections.list", json!({})).await;
+    let long = list["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Long")
+        .unwrap()
+        .clone();
+    assert_eq!(long["refs_truncated"], true);
+    let listed = long["refs"].as_array().unwrap();
+    assert_eq!(listed.len(), 100);
+    assert_eq!(listed[0]["ref"], "sketchbook/a_0000", "the first ones");
+    let at_row = list["collections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "At")
+        .unwrap()
+        .clone();
+    assert!(at_row.get("refs_truncated").is_none(), "{at_row}");
+    assert_eq!(at_row["refs"].as_array().unwrap().len(), 100);
+
+    let got = fx
+        .ok(
+            "collection.get",
+            json!({"id": "aaaaaaaa-aaaa-4aaa-8aaa-000000000001"}),
+        )
+        .await;
+    let whole = &got["collection"];
+    assert_eq!(whole["name"], "Long");
+    assert!(whole.get("refs_truncated").is_none());
+    let all = whole["refs"].as_array().unwrap();
+    assert_eq!(all.len(), 250);
+    assert_eq!(all[249]["ref"], "sketchbook/a_0249");
+    assert_eq!(all[249]["state"], "missing");
+    // The quick collection before its first save is there too, empty.
+    let quick = fx.ok("collection.get", json!({"id": QUICK})).await;
+    assert_eq!(quick["collection"]["builtin"], "quick");
+    let e = fx
+        .err(
+            "collection.get",
+            json!({"id": "aaaaaaaa-aaaa-4aaa-8aaa-000000000009"}),
+        )
+        .await;
+    assert_eq!(e.code, "collection.unknown", "{e:?}");
+    fx.shutdown().await;
+}

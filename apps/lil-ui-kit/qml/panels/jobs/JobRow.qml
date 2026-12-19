@@ -83,6 +83,9 @@ Rectangle {
     readonly property bool hasControls: active || retryable || (!!fixAction && fixAction.id === "show_job")
 
     readonly property string titleText: {
+        // A job too large to list comes as a stub of its id and status (`row_cut`, ARCH-025).
+        if (model.row_cut)
+            return "Job " + panel.shown(String(model.job_id)) + " · too large to list"
         const parts = [panel.kindLabel(model.kind)]
         parts.push(panel.originLabel(model.origin))
         parts.push(panel.classLabel(model.priority))

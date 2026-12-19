@@ -1,7 +1,8 @@
 //! `ShellState`, a QML singleton of module `Lilith.Core`: the shell's layout file and shortcut
 //! map for QML (APP-002, APP-003, APP-011; P4a-R16). Every call names the folder it works in
-//! (`dir`): the app's state folder, which `main.cpp` hands the shell (`app_state_dir`), or a
-//! test's own temporary folder, so a QML test never touches real state.
+//! (`dir`): the app's state folder, which `main.cpp` hands the shell (`app_state_dir`), the shared
+//! panels' state folder for `browser.json` and `jobs.json` (`shared_state_dir`), or a test's own
+//! temporary folder, so a QML test never touches real state.
 //!
 //! - `loadLayout(dir)`: `{"status": "ok", "layout": {...}}`, `{"status": "missing"}` (no
 //!   `layout.json`; its `.bak` is only `replace_file`'s backup and is never read), for a file
@@ -162,6 +163,12 @@ pub mod qobject {
         /// The app's state folder, `<local dir>\apps\image` (P4a-R16); empty when this process
         /// can't tell its LILITH folders.
         fn app_state_dir() -> String;
+
+        /// The shared panels' state folder, `<local dir>\shell` (Appendix J "Shared panels keep
+        /// one state"), once the files an earlier build kept in the app's folder are adopted
+        /// ([`crate::shared_state::adopt`]); empty when this process can't tell its LILITH
+        /// folders.
+        fn shared_state_dir() -> String;
     }
 }
 
@@ -453,6 +460,20 @@ fn app_state_dir() -> String {
         Ok(env) => env.app_state_dir(crate::APP).display().to_string(),
         Err(e) => {
             tracing::warn!(error = %e, "no LILITH folders: the layout isn't kept");
+            String::new()
+        }
+    }
+}
+
+fn shared_state_dir() -> String {
+    match lil_platform::Env::from_process() {
+        Ok(env) => {
+            let shared = crate::shared_state::shared_state_dir(&env);
+            crate::shared_state::adopt(&env.app_state_dir(crate::APP), &shared);
+            shared.display().to_string()
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "no LILITH folders: the shared panels' state isn't kept");
             String::new()
         }
     }

@@ -1,5 +1,6 @@
 //! The Jobs panel's own state (APP-114; P4c-R22, Appendix J "App state"):
-//! `<local dir>\apps\<app>\jobs.json`, `{"version": 1, "cleared_before": {"<workspace id>": "<utc>"}}`.
+//! `<local dir>\shell\jobs.json`, one for every app that shows the panel
+//! ([`crate::shared_state`]), `{"version": 1, "cleared_before": {"<workspace id>": "<utc>"}}`.
 //!
 //! "Clear inactive" keeps a time per workspace here, and the panel's Finished list hides the jobs
 //! that finished before it. No record is deleted and no core call is made. A file that doesn't
@@ -20,7 +21,7 @@ use crate::layout_file::{retry_shared, set_aside, write_replacing};
 /// The `version` this build reads and writes.
 pub const JOBS_VERSION: u64 = 1;
 
-/// The file's name in the app's state folder.
+/// The file's name in the shared panels' state folder.
 pub const JOBS_FILE: &str = "jobs.json";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

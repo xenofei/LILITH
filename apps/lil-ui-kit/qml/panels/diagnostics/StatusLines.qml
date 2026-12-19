@@ -1,6 +1,7 @@
 // The status lines: the backups (APP-134, with the button that opens the Backups panel), the
-// keep-awake (ARCH-127, which says so when this PC can't hold it) and this start's times (APP-136,
-// `Core.startTimes`).
+// keep-awake (ARCH-127, which says so when this PC can't hold it), this start's times (APP-136,
+// `Core.startTimes`) and, when the app carried on with a core that didn't prove it holds its pipe,
+// that warning (ARCH-027, `Core.proofWarning`).
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -54,5 +55,11 @@ LCard {
         }
         LineText { text: root.keepAwakeText }
         LineText { text: root.startText }
+        LineText {
+            objectName: "proofWarning"
+            visible: text !== ""
+            tone: "warning"
+            text: (root.core && root.core.proofWarning) || ""
+        }
     }
 }

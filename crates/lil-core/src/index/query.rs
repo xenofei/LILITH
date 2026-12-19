@@ -15,13 +15,18 @@
 //! (CORE-168); `deprecated` is `show` (no filter, the default), `hide` or `only` (P4b-R11);
 //! `notes` is `open`, `any` or `none` over the asset's counted region notes, which the index
 //! keeps (`open_notes`, `notes_any`; P4c-R6); `stale` is `true` (only the derived-stale assets)
-//! or `false` (only the others), over the flag the index derives from the edges (CORE-048).
+//! or `false` (only the others), over the flag the index derives from the edges (CORE-048);
+//! `runs_waiting` is `true` (assets with an open run: `runs_waiting > 0`) or `false` (the
+//! others), over the count the index keeps (CORE-023); an open run is one
+//! `CandidateRun::is_open` says is, whose status is absent or `open` and which has no
+//! `trashed_utc`, so a trashed run never counts.
 //!
 //! **Facets** (`facets: true`): the counts of `status`, `type`, `tags`, `rating`, `label`,
 //! `flag` and `notes`, each over the set filtered by every filter but its own (P4b-R10), by
 //! count (largest first), then value; `tags` keeps the 100 largest and says whether more exist;
 //! `notes` is `[{value: "open", count}]`, the assets with a counted open note, and `[]` when
-//! there are none, since no zero count is listed (as for `flag`). They
+//! there are none, since no zero count is listed (as for `flag`); `runs_waiting` is
+//! `[{value: true, count}]`, the assets with runs waiting, or `[]` (CORE-023). They
 //! are counted in the page's read transaction, so the page, `total` and the facets see one
 //! state of the index.
 //!
@@ -30,7 +35,8 @@
 //! `canonical_json({project, status, type, text, sort})`, each argument in the form it was given
 //! (a `status` or `type` string hashes as before plan 4b, a list as the list), plus each new
 //! filter key that is present (`tags`, `rating_min`, `label`, `flag`, `collection`,
-//! `duplicates`, `deprecated`, `notes`, `stale`), so a cursor made before those keys existed
+//! `duplicates`, `deprecated`, `notes`, `stale`, `runs_waiting`), so a cursor made before
+//! those keys existed
 //! stays valid.
 //! `collection` hashes as its id when the query carries it (`collection_id`), so a change to
 //! the collection's members or rule between pages keeps the cursor valid. `limit`
@@ -202,6 +208,9 @@ pub struct AssetQuery {
     pub notes: Option<NotesFilter>,
     /// `Some(true)`: only the derived-stale assets; `Some(false)`: only the others (CORE-048).
     pub stale: Option<bool>,
+    /// `Some(true)`: only the assets with runs waiting for review; `Some(false)`: only the
+    /// others (CORE-023).
+    pub runs_waiting: Option<bool>,
     pub sort: (SortField, SortDir),
     pub limit: usize,
     /// The position after which the page starts.
@@ -228,6 +237,7 @@ impl Default for AssetQuery {
             deprecated: None,
             notes: None,
             stale: None,
+            runs_waiting: None,
             sort: (SortField::AssetId, SortDir::Asc),
             limit: 200,
             after: None,
@@ -243,6 +253,18 @@ pub struct Keyset {
     pub sort_value: Value,
     pub project: String,
     pub asset_id: String,
+}
+
+impl Keyset {
+    /// The position just after `row` in a list sorted on `field`: a page that ends at `row`
+    /// gives it as its next cursor.
+    pub fn after(row: &AssetRow, field: SortField) -> Keyset {
+        Keyset {
+            sort_value: sort_value(row, field),
+            project: row.project.clone(),
+            asset_id: row.asset_id.clone(),
+        }
+    }
 }
 
 /// One value of a facet and how many assets have it; `value` is `null` for none.
@@ -267,6 +289,9 @@ pub struct Facets {
     pub flag: Vec<FacetCount>,
     /// `[{value: "open", count}]`: the assets with a counted open note; `[]` for none.
     pub notes: Vec<FacetCount>,
+    /// `[{value: true, count}]`: the assets with runs waiting for review; `[]` for none
+    /// (CORE-023).
+    pub runs_waiting: Vec<FacetCount>,
 }
 
 /// The most tags the `tags` facet lists.
@@ -336,6 +361,9 @@ fn filter_json(q: &AssetQuery) -> serde_json::Map<String, Value> {
     }
     if let Some(s) = q.stale {
         f.insert("stale".into(), json!(s));
+    }
+    if let Some(w) = q.runs_waiting {
+        f.insert("runs_waiting".into(), json!(w));
     }
     f
 }
@@ -513,6 +541,7 @@ enum Key {
     Label,
     Flag,
     Notes,
+    RunsWaiting,
     /// Every filter no facet is about.
     Other,
 }
@@ -724,6 +753,18 @@ fn conditions(q: &AssetQuery) -> Vec<Cond> {
         Some(true) => c.push(Cond::other("a.stale <> 0")),
         Some(false) => c.push(Cond::other("a.stale = 0")),
     }
+    if let Some(waiting) = q.runs_waiting {
+        c.push(Cond {
+            key: Key::RunsWaiting,
+            sql: if waiting {
+                "a.runs_waiting > 0"
+            } else {
+                "a.runs_waiting = 0"
+            }
+            .into(),
+            args: Vec::new(),
+        });
+    }
     c
 }
 
@@ -864,6 +905,24 @@ fn notes_facet(tx: &Transaction<'_>, conds: &[Cond]) -> rusqlite::Result<Vec<Fac
     })
 }
 
+/// The runs-waiting facet: `[{value: true, count}]`, the assets with runs waiting for review
+/// over every filter but `runs_waiting`; `[]` when there are none (CORE-023).
+fn runs_waiting_facet(tx: &Transaction<'_>, conds: &[Cond]) -> rusqlite::Result<Vec<FacetCount>> {
+    let (w, args) = clause(conds, Some(Key::RunsWaiting));
+    let waiting: Option<i64> = tx
+        .prepare_cached(&format!("SELECT sum(a.runs_waiting > 0) FROM assets a{w}"))?
+        .query_row(params_from_iter(args.iter()), |r| r.get(0))?;
+    let waiting = count(waiting.unwrap_or(0));
+    Ok(if waiting > 0 {
+        vec![FacetCount {
+            value: json!(true),
+            count: waiting,
+        }]
+    } else {
+        Vec::new()
+    })
+}
+
 /// `null` first, then strings in order.
 fn by_value(a: &Value, b: &Value) -> Ordering {
     match (a.as_str(), b.as_str()) {
@@ -874,7 +933,7 @@ fn by_value(a: &Value, b: &Value) -> Ordering {
     }
 }
 
-/// The seven facets of `conds` (P4b-R10, P4c-R6).
+/// The eight facets of `conds` (P4b-R10, P4c-R6, CORE-023).
 fn facets(tx: &Transaction<'_>, conds: &[Cond]) -> rusqlite::Result<Facets> {
     let (tags, tags_more) = tags_facet(tx, conds)?;
     Ok(Facets {
@@ -886,6 +945,7 @@ fn facets(tx: &Transaction<'_>, conds: &[Cond]) -> rusqlite::Result<Facets> {
         label: grouped(tx, conds, Key::Label, "a.label")?,
         flag: flag_facet(tx, conds)?,
         notes: notes_facet(tx, conds)?,
+        runs_waiting: runs_waiting_facet(tx, conds)?,
     })
 }
 
@@ -946,11 +1006,7 @@ pub(super) fn page(conn: &mut Connection, q: &AssetQuery) -> rusqlite::Result<As
 
     let next = if rows.len() > limit {
         rows.truncate(limit);
-        rows.last().map(|last| Keyset {
-            sort_value: sort_value(last, field),
-            project: last.project.clone(),
-            asset_id: last.asset_id.clone(),
-        })
+        rows.last().map(|last| Keyset::after(last, field))
     } else {
         None
     };

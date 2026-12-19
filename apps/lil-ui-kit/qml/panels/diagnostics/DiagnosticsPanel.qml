@@ -1,7 +1,8 @@
 // The Diagnostics panel (ARCH-121, ARCH-126, ARCH-127, APP-134, APP-136, CORE-164, QA-083): the
 // versions, the engines with their launch profile, the queue, the telemetry summary, the status
 // lines (backups, keep-awake, this start's times), the notification path, the recent errors by
-// code, the event log and the model inventory, with "Export diagnostics bundle".
+// code, the event log, the model inventory and the thumbnail cache (APP-038), with "Export
+// diagnostics bundle".
 //
 // Each card reads its tools when the panel is first shown, reads them again each time it is shown
 // again (at most once in 2 s, so "Run lil doctor to fix" clears once you have), and follows its
@@ -59,6 +60,7 @@ Rectangle {
     readonly property alias errors: recentErrors
     readonly property alias log: eventLogCard
     readonly property alias models: modelsCard
+    readonly property alias thumbCache: thumbCacheCard
     readonly property alias ownLog: ownEventLog
     readonly property alias banner: panelBanner
     readonly property alias exportButton: exportButton
@@ -398,6 +400,13 @@ Rectangle {
                     active: root.shown
                     enginesKnown: enginesCard.known
                     noModelsFolder: enginesCard.noModelsFolder
+                }
+
+                ThumbCacheCard {
+                    id: thumbCacheCard
+                    width: parent.width
+                    core: root.core
+                    active: root.shown
                 }
             }
         }

@@ -34,10 +34,12 @@
 //!      pending from this call), the snapshot is queued at seq `s0`, then the history's events
 //!      after `s0` (or `resync_required` when the history no longer holds them all), and the
 //!      topic stops being pending.
-//! - **Delivery.** Each client has its own queue of at most [`CLIENT_QUEUE`] events, separate
+//! - **Delivery.** Each client has its own queue of at most [`CLIENT_QUEUE`] events and
+//!   [`CLIENT_QUEUE_BYTES`] bytes of lines (ARCH-025: bounded in bytes too), separate
 //!   from the connection's outbound channel that responses share. A forwarder task per client
 //!   moves events from the queue into that channel in order, as `lil/event` lines; only it
-//!   ever waits on a slow client. When [`EventBus::publish`] finds a client's queue full, it
+//!   ever waits on a slow client. When [`EventBus::publish`] finds a client's queue full (either
+//!   bound), it
 //!   clears the queue and queues one `resync_required` per topic the client subscribes to, at
 //!   that topic's current seq. Responses are never dropped: only the bus queue overflows.
 //! - **Line cap** (ARCH-025). Each event's line is encoded once, when it is published (or
@@ -82,8 +84,8 @@ use std::time::Duration;
 
 use lil_platform::Clock;
 use lil_protocol::{
-    CLIENT_QUEUE, EventKind, EventParams, HISTORY_MAX_EVENTS, HISTORY_SECS, TopicState,
-    encode_notification, fits_line, method,
+    CLIENT_QUEUE, CLIENT_QUEUE_BYTES, EventKind, EventParams, HISTORY_MAX_EVENTS, HISTORY_SECS,
+    TopicState, encode_notification, fits_line, method,
 };
 use lil_schema::SCHEME;
 use serde_json::{Value, json};
@@ -249,15 +251,54 @@ struct Client {
     forwarder: Option<CancellationToken>,
 }
 
+/// A client's queued events and the bytes of their lines.
+#[derive(Default)]
+struct EventQueue {
+    items: VecDeque<Queued>,
+    bytes: usize,
+}
+
+impl EventQueue {
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    fn push_back(&mut self, item: Queued) {
+        self.bytes += item.line.len();
+        self.items.push_back(item);
+    }
+
+    fn pop_front(&mut self) -> Option<Queued> {
+        let item = self.items.pop_front()?;
+        self.bytes -= item.line.len();
+        Some(item)
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+        self.bytes = 0;
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&Queued) -> bool) {
+        self.items.retain(keep);
+        self.bytes = self.items.iter().map(|q| q.line.len()).sum();
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &Queued> {
+        self.items.iter()
+    }
+}
+
 /// A client's queue, shared with its forwarder.
 #[derive(Default)]
 struct Pending {
-    queue: Mutex<VecDeque<Queued>>,
+    queue: Mutex<EventQueue>,
     wake: Notify,
 }
 
 impl Pending {
-    fn lock(&self) -> MutexGuard<'_, VecDeque<Queued>> {
+    fn lock(&self) -> MutexGuard<'_, EventQueue> {
         // Every update is a single push, pop or clear: a panicking holder leaves it usable.
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -747,17 +788,17 @@ fn publish_locked(inner: &mut Inner, now: Duration, topic: &str, data: Value) ->
     seq
 }
 
-/// Queues `item` unless the queue is full; a full queue is cleared and gets one
-/// `resync_required` per topic in `subscribed`, at its current seq in `logs`. Returns whether
-/// it overflowed.
+/// Queues `item` unless the queue is full ([`CLIENT_QUEUE`] events, or `item` would take it
+/// past [`CLIENT_QUEUE_BYTES`]); a full queue is cleared and gets one `resync_required` per
+/// topic in `subscribed`, at its current seq in `logs`. Returns whether it overflowed.
 fn enqueue(
-    queue: &mut VecDeque<Queued>,
+    queue: &mut EventQueue,
     item: Queued,
     subscribed: &BTreeSet<String>,
     logs: &HashMap<String, Topic>,
     forgotten: &Forgotten,
 ) -> bool {
-    if queue.len() < CLIENT_QUEUE {
+    if queue.len() < CLIENT_QUEUE && queue.bytes + item.line.len() <= CLIENT_QUEUE_BYTES {
         queue.push_back(item);
         return false;
     }
@@ -857,7 +898,7 @@ async fn forward(pending: Arc<Pending>, stop: CancellationToken, outbound: mpsc:
 mod tests {
     use std::time::Duration;
 
-    use lil_protocol::{CLIENT_QUEUE, EventKind, EventParams, method};
+    use lil_protocol::{CLIENT_QUEUE, CLIENT_QUEUE_BYTES, EventKind, EventParams, method};
     use lil_testkit::FakeClock;
     use serde_json::{Value, json};
     use tokio::sync::mpsc;
@@ -1120,6 +1161,35 @@ mod tests {
         // Later events queue normally behind them.
         bus.publish("test:b", json!("after"));
         assert_eq!(bus.queued(7), 3);
+    }
+
+    /// The queue is bounded in bytes as well as in events: large events overflow it long
+    /// before 1,024 of them are queued (ARCH-025's "bounded in bytes").
+    #[tokio::test] // spec: ARCH-032, ARCH-025
+    async fn a_queue_of_large_events_overflows_by_bytes() {
+        let (_clock, bus) = bus();
+        let (tx, _rx) = mpsc::channel(1);
+        bus.attach(7, tx);
+        bus.subscribe(7, &names(&["test:a"]), &cursors(&[])).await;
+        bus.publish("test:a", json!(1));
+        bus.publish("test:a", json!(2));
+        drained(&bus, 7).await;
+        let big = "x".repeat(1024 * 1024);
+        let fit = CLIENT_QUEUE_BYTES / (big.len() + 100);
+        assert!(fit < CLIENT_QUEUE, "the byte bound comes first here");
+        for _ in 0..fit - 1 {
+            bus.publish("test:a", json!(big));
+        }
+        assert_eq!(bus.queued(7), fit - 1);
+        // The events whose bytes pass the bound overflow it: only `resync_required` is left.
+        bus.publish("test:a", json!(big));
+        bus.publish("test:a", json!(big));
+        let queued = bus.queued_events(7);
+        assert!(
+            queued.len() <= 2 && queued.iter().any(|e| e.kind == EventKind::ResyncRequired),
+            "{} queued",
+            queued.len()
+        );
     }
 
     #[tokio::test] // spec: ARCH-032

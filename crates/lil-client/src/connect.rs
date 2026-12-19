@@ -16,11 +16,14 @@
 //! 3. **`core/prove`** (Appendix G "Connections"): the pid names the pipe's creator, whoever holds
 //!    the pipe now, so the holder proves itself before it hears anything about this client. The
 //!    client calls `core/prove` with the name of a fresh event ([`ProofEvent`]) and then looks at
-//!    the event: whatever the server answered, without the event set it is
-//!    [`ClientError::Untrusted`], and nothing more is sent. So there is no fallback: a core from
-//!    before protocol 1.3 answers -32001, and this client can't talk to it. The proof shares the
-//!    hello's deadline and its early close (below), so a slow start of this client's own core is
-//!    [`ClientError::Timeout`] at worst, never untrusted.
+//!    the event: whatever the server answered, only the event set is a proof. A failed proof
+//!    warns and doesn't block (ARCH-027, owner decision 2026-12-18): the client logs it, keeps
+//!    it ([`Client::proof_warning`], for Diagnostics and `lil status`) and carries on with the
+//!    hello, so a core from before protocol 1.3, which answers -32001, still serves it. Only an
+//!    elevated client ([`ClientConfig::proof_required`]) stops there: [`ClientError::Untrusted`],
+//!    and nothing more is sent. The proof shares the hello's deadline and its early close
+//!    (below), so a slow start of this client's own core is [`ClientError::Timeout`] at worst,
+//!    never untrusted.
 //! 4. **`core/hello`.** The core claims its pipe before it opens the suite `state.db`, so the
 //!    connection may close before the hello reply when that core then fails to start. If this
 //!    client spawned that core, its exit code (waited for up to 10 s) says why. Otherwise the
@@ -82,6 +85,7 @@ const REPLACE_WAIT: Duration = Duration::from_secs(60);
 pub struct Client {
     conn: Arc<Conn>,
     hello: HelloResult,
+    proof_warning: Option<String>,
 }
 
 impl std::fmt::Debug for Client {
@@ -143,6 +147,12 @@ impl Client {
         &self.hello
     }
 
+    /// Why the core's `core/prove` failed, when it did and this client carried on all the same
+    /// (module docs, step 3); `None` when it proved that it holds its pipe.
+    pub fn proof_warning(&self) -> Option<&str> {
+        self.proof_warning.as_deref()
+    }
+
     /// Whether the connection has closed: every later call is [`ClientError::Closed`], and a
     /// new [`Client::connect`] is needed (it starts a core if none runs).
     pub fn is_closed(&self) -> bool {
@@ -189,7 +199,11 @@ impl Client {
         &self,
         state: lil_protocol::app::ListWhich,
     ) -> Result<Outcome<lil_protocol::app::ConfirmationsListResult>, ClientError> {
-        let params = lil_protocol::app::ConfirmationsListParams { state, limit: None };
+        let params = lil_protocol::app::ConfirmationsListParams {
+            state,
+            limit: None,
+            cursor: None,
+        };
         let method = lil_protocol::app::CONFIRMATIONS_LIST;
         let result = self.conn.call(method, to_value(&params)).await?;
         decode(result, method)
@@ -367,14 +381,17 @@ pub async fn drain_and_wait(
     };
 
     let conn = Conn::start(pipe);
-    match prove(&conn, deadline, &info).await {
+    match prove(&conn, deadline, &info, cfg.proof_required).await {
         // The server went away under us.
         Err(ClientError::Closed) => {
             drop(conn);
             wait_gone(&pipe_name, deadline).await?;
             return Ok(DrainOutcome::Stopped);
         }
-        proved => proved?,
+        // A failed proof is logged; the stop goes on.
+        proved => {
+            proved?;
+        }
     }
     let hello = hello_params(cfg, NO_WORKSPACE);
     match timeout_at(deadline, conn.call(method::HELLO, hello)).await {
@@ -403,10 +420,16 @@ pub async fn drain_and_wait(
     Ok(DrainOutcome::Stopped)
 }
 
-/// Step 3 of the module docs on `conn`, whose server was reported as `server`: `Ok` only with the
-/// event set. [`ClientError::Closed`] is the connect race, for the caller to take as it takes a
-/// hello's.
-async fn prove(conn: &Conn, deadline: Instant, server: &ProcessInfo) -> Result<(), ClientError> {
+/// Step 3 of the module docs on `conn`, whose server was reported as `server`: `Ok(None)` with
+/// the event set. Without it, [`ClientError::Untrusted`] when `required` (an elevated client),
+/// else `Ok` with the warning, which is logged. [`ClientError::Closed`] is the connect race, for
+/// the caller to take as it takes a hello's.
+async fn prove(
+    conn: &Conn,
+    deadline: Instant,
+    server: &ProcessInfo,
+    required: bool,
+) -> Result<Option<String>, ClientError> {
     let proof = ProofEvent::new().map_err(ClientError::Io)?;
     let params = to_value(&ProveParams {
         name: proof.name().to_string(),
@@ -418,13 +441,22 @@ async fn prove(conn: &Conn, deadline: Instant, server: &ProcessInfo) -> Result<(
         Ok(_) => {}
     }
     if proof.is_set() {
-        return Ok(());
+        return Ok(None);
     }
-    Err(ClientError::Untrusted {
-        pid: server.pid,
-        image: server.image.clone(),
-        reason: NOT_PROVED.to_string(),
-    })
+    if required {
+        return Err(ClientError::Untrusted {
+            pid: server.pid,
+            image: server.image.clone(),
+            reason: NOT_PROVED.to_string(),
+        });
+    }
+    let warning = format!(
+        "The LILITH core (pid {}) didn't prove that it holds its pipe; LILITH carries on with it. \
+         A core in another Windows session, or from a build older than protocol 1.3, can't prove it.",
+        server.pid
+    );
+    tracing::warn!(pid = server.pid, image = %server.image.display(), "{warning}");
+    Ok(Some(warning))
 }
 
 /// Sends `core/drain` on `conn`: `true` once it drains, `false` when it waits for your
@@ -517,10 +549,10 @@ async fn greet(
 
     let conn = Conn::start(pipe);
     let deadline = finder.hello_deadline(pid);
-    match prove(&conn, deadline, &info).await {
+    let proof_warning = match prove(&conn, deadline, &info, cfg.proof_required).await {
         Err(ClientError::Closed) => return Err(finder.closed_early(Some(pid)).await),
         proved => proved?,
-    }
+    };
     let hello = hello_params(cfg, &cfg.workspace);
     let result = match timeout_at(deadline, conn.call(method::HELLO, hello)).await {
         Err(_) => return Err(ClientError::Timeout),
@@ -529,7 +561,11 @@ async fn greet(
         Ok(Ok(result)) => result,
     };
     match decode::<HelloResult>(result, method::HELLO)? {
-        Outcome::Ok(hello) => Ok(Handshake::Ready(Box::new(Client { conn, hello }))),
+        Outcome::Ok(hello) => Ok(Handshake::Ready(Box::new(Client {
+            conn,
+            hello,
+            proof_warning,
+        }))),
         Outcome::Error { error } if error.code == PROTOCOL_INCOMPATIBLE.code => {
             match core_protocol(&error.data) {
                 Some(core_protocol) => Ok(Handshake::Incompatible {
@@ -896,6 +932,7 @@ mod tests {
         let client = Client {
             conn: Conn::start(pipe),
             hello: fake_hello(),
+            proof_warning: None,
         };
         (client, server)
     }
@@ -1097,10 +1134,10 @@ mod tests {
         );
     }
 
-    /// A server that holds the pipe and doesn't set the event, whatever it answers: `greet` and
-    /// the stop path call it untrusted, and it hears nothing but the proof.
+    /// A server that holds the pipe and doesn't set the event, whatever it answers: an elevated
+    /// client's `greet` and stop path call it untrusted, and it hears nothing but the proof.
     #[test] // spec: ARCH-027
-    fn an_answer_without_the_event_set_is_no_proof() {
+    fn an_elevated_client_refuses_an_answer_without_the_event_set() {
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1144,6 +1181,7 @@ mod tests {
                 let env = TestEnv::new();
                 let mut cfg = ClientConfig::for_env(env.env.clone(), CallerKind::Cli).unwrap();
                 cfg.start = StartPolicy::NoStart;
+                cfg.proof_required = true;
                 let (greeted, got) = tokio::join!(
                     async { Client::connect(&cfg).await.map(|_| ()) },
                     exchange(&env)
@@ -1152,7 +1190,8 @@ mod tests {
                 assert_eq!(got, [method::PROVE], "{answer}");
 
                 let env = TestEnv::new();
-                let cfg = ClientConfig::for_env(env.env.clone(), CallerKind::Cli).unwrap();
+                let mut cfg = ClientConfig::for_env(env.env.clone(), CallerKind::Cli).unwrap();
+                cfg.proof_required = true;
                 let (stopped, got) = tokio::join!(
                     async {
                         drain_and_wait(&cfg, Duration::from_secs(30))
@@ -1167,8 +1206,94 @@ mod tests {
         }
     }
 
-    /// The core this client started has to prove itself like any other: `greet`, on a client's
-    /// own core, sends the proof, and without the event set says nothing more.
+    /// Owner decision 2026-12-18: a client that isn't elevated takes a failed proof (the event
+    /// not set, whatever the server answered: a 1.3+ core's `proved`, or an older core's -32601
+    /// or -32001) as a warning, which the client keeps, and carries on with the hello; so does
+    /// the stop path.
+    #[test] // spec: ARCH-027
+    fn a_failed_proof_warns_and_the_client_carries_on_with_the_hello() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for answer in [
+            json!({"result": {"status": "ok", "proved": true}}),
+            json!({"error": {"code": rpc_code::METHOD_NOT_FOUND, "message": "method not found"}}),
+            json!({"error": {"code": rpc_code::HANDSHAKE_REQUIRED, "message": "call core/hello"}}),
+        ] {
+            // A fake on `env`'s pipe that gives `answer` to the proof, without setting its
+            // event, and `hello` to the hello; it says what it read.
+            let exchange = |env: &TestEnv, hello: Value| {
+                let server = lil_platform::pipe::create_instance(&env.env.pipe_name(), true);
+                let answer = answer.clone();
+                async move {
+                    let server = server.expect("fake server");
+                    server.connect().await.expect("accept");
+                    let (read, mut write) = tokio::io::split(server);
+                    let mut lines = BufReader::new(read).lines();
+                    let mut got = Vec::new();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let request: Value = serde_json::from_str(&line).unwrap();
+                        let mut reply = if request["method"] == method::PROVE {
+                            answer.clone()
+                        } else {
+                            json!({"result": hello})
+                        };
+                        reply["jsonrpc"] = json!("2.0");
+                        reply["id"] = request["id"].clone();
+                        let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+                        let _ = write.flush().await;
+                        got.push(request["method"].clone());
+                    }
+                    got
+                }
+            };
+            rt.block_on(async {
+                let env = TestEnv::new();
+                let mut cfg = ClientConfig::for_env(env.env.clone(), CallerKind::Cli).unwrap();
+                cfg.start = StartPolicy::NoStart;
+                cfg.proof_required = false;
+                // The client is dropped once it is read, so the fake's loop ends.
+                let greeted = async {
+                    Client::connect(&cfg)
+                        .await
+                        .map(|client| client.proof_warning().map(str::to_string))
+                };
+                let hello = json!(Outcome::Ok(fake_hello()));
+                let (warning, got) = tokio::join!(greeted, exchange(&env, hello));
+                let warning = warning.expect("the client carried on").expect("a warning");
+                assert!(
+                    warning.contains(&std::process::id().to_string()),
+                    "{warning}"
+                );
+                assert_eq!(got, [method::PROVE, method::HELLO], "{answer}");
+
+                let env = TestEnv::new();
+                let mut cfg = ClientConfig::for_env(env.env.clone(), CallerKind::Cli).unwrap();
+                cfg.proof_required = false;
+                let draining = lil_protocol::ErrorBody::new(
+                    &CORE_DRAINING,
+                    "The core is shutting down.",
+                    "t_0000000000000001",
+                );
+                let hello = json!(Outcome::<HelloResult>::Error { error: draining });
+                let (stopped, got) = tokio::join!(
+                    drain_and_wait(&cfg, Duration::from_secs(30)),
+                    exchange(&env, hello)
+                );
+                assert_eq!(
+                    stopped.expect("the stop"),
+                    DrainOutcome::Stopped,
+                    "{answer}"
+                );
+                assert_eq!(got, [method::PROVE, method::HELLO], "{answer}");
+            });
+        }
+    }
+
+    /// The core this client started has to prove itself like any other: `greet`, on an
+    /// elevated client's own core, sends the proof, and without the event set says nothing more.
     #[test] // spec: ARCH-027
     fn a_clients_own_core_is_asked_for_the_proof_too() {
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -1178,7 +1303,8 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let env = TestEnv::new();
-            let cfg = ClientConfig::for_env(env.env.clone(), CallerKind::Cli).unwrap();
+            let mut cfg = ClientConfig::for_env(env.env.clone(), CallerKind::Cli).unwrap();
+            cfg.proof_required = true;
             let name = env.env.pipe_name();
             let server = lil_platform::pipe::create_instance(&name, true).expect("fake server");
             let pipe = open_client(&name).expect("open the fake server");

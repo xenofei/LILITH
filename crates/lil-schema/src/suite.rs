@@ -9,12 +9,12 @@ use serde::{Deserialize, Serialize};
 /// The suite `state.db` schema this build knows: its `PRAGMA user_version` after every suite
 /// migration (CORE-004, QA-062). `lil-core` applies the migrations and checks its own count
 /// against this; `lil doctor` reads it to tell a database from a newer version apart.
-pub const SUITE_STATE_SCHEMA: i64 = 13;
+pub const SUITE_STATE_SCHEMA: i64 = 14;
 
 /// The same for a workspace `state.db` (in the workspace's local folder): its `user_version`
 /// after every workspace migration. `lil doctor` reads it when it checks the default
 /// workspace's database.
-pub const WORKSPACE_STATE_SCHEMA: i64 = 11;
+pub const WORKSPACE_STATE_SCHEMA: i64 = 12;
 
 /// The whole file. Unknown keys are preserved in `other`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -61,6 +61,17 @@ impl SuiteToml {
             .and_then(|jobs| jobs.get("preempt_agent_batches"))
             .and_then(toml::Value::as_bool)
             .unwrap_or(false)
+    }
+
+    /// `[thumbnails] cache_cap_mib` (APP-038): the thumbnail cache's size cap in MiB, when it is
+    /// a whole number from 1 up; `None` (the default applies) when it is missing or isn't.
+    pub fn thumbnail_cache_cap_mib(&self) -> Option<u64> {
+        self.other
+            .get("thumbnails")
+            .and_then(|t| t.get("cache_cap_mib"))
+            .and_then(toml::Value::as_integer)
+            .and_then(|mib| u64::try_from(mib).ok())
+            .filter(|mib| *mib > 0)
     }
 
     /// The `[power]` table (CORE-064): each value as the decimal text it was written as (a TOML
@@ -199,6 +210,20 @@ impl SuiteToml {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test] // spec: APP-038
+    fn the_thumbnail_cache_cap_is_a_whole_number_of_mib() {
+        let cap = |text: &str| SuiteToml::parse(text).unwrap().thumbnail_cache_cap_mib();
+        assert_eq!(cap(""), None);
+        assert_eq!(cap("[thumbnails]\ncache_cap_mib = 512\n"), Some(512));
+        for odd in ["0", "-1", "\"512\"", "1.5", "true"] {
+            assert_eq!(
+                cap(&format!("[thumbnails]\ncache_cap_mib = {odd}\n")),
+                None,
+                "{odd}"
+            );
+        }
+    }
 
     #[test] // spec: APP-146, CORE-160, ARCH-127
     fn desktop_settings_default_and_ignore_unknown_or_odd_keys() {

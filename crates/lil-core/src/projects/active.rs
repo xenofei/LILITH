@@ -2,9 +2,14 @@
 //! `{"active_project":"<slug>"}` as the untracked last-used hint of the workspace.
 //!
 //! A call's project is, in this order: its `project` argument; the session's active project;
-//! the hint; `sketchbook` ([`resolve_project`]). A call that names a project and ends `ok` makes
-//! it the session's active project and, on a read-write workspace, the hint (the dispatcher
-//! does both). A session's active project is forgotten when its connection closes.
+//! the hint; the workspace's default project ([`default_project`]). A call that names a project
+//! and ends `ok` makes it the session's active project and, on a read-write workspace, the hint
+//! (the dispatcher does both). A session's active project is forgotten when its connection
+//! closes.
+//!
+//! The default project (CORE-182) is `gallery`, which a new workspace is made with. An older
+//! workspace was made with `sketchbook` instead: when it has no `gallery` project and has a
+//! `sketchbook` one, that is its default. Nothing is renamed or rewritten.
 //!
 //! The hint is read from `.lilith\state.json`, or, when that file is missing, from the legacy
 //! workspace data folder's `state.json` (`names::LEGACY_WORKSPACE_DIR`, R4). It is written only
@@ -20,8 +25,12 @@ use serde_json::{Map, Value};
 use crate::store::{Store, StoreError, Writer, WsPath};
 use crate::workspace::{Access, OpenWorkspace};
 
-/// The project of a call that names none, with no active project and no hint (ARCH-098).
-pub const DEFAULT_PROJECT: &str = "sketchbook";
+/// The project of a call that names none, with no active project and no hint (ARCH-098,
+/// CORE-182): a new workspace's default project, and [`default_project`]'s answer unless the
+/// workspace is an older one.
+pub const DEFAULT_PROJECT: &str = "gallery";
+/// The default project of a workspace made before `gallery` was (CORE-182).
+pub const OLDER_DEFAULT_PROJECT: &str = "sketchbook";
 /// The hint file, workspace-relative.
 pub const STATE_JSON: &str = ".lilith/state.json";
 
@@ -58,17 +67,19 @@ impl ActiveProjects {
     }
 }
 
-/// The project of a call: `explicit`, else `active`, else `hint`, else `sketchbook`.
-pub fn resolve_project(
-    explicit: Option<&str>,
-    active: Option<String>,
-    hint: Option<String>,
-) -> String {
-    explicit
-        .map(str::to_string)
-        .or(active)
-        .or(hint)
-        .unwrap_or_else(|| DEFAULT_PROJECT.to_string())
+/// The workspace's default project (module docs): [`DEFAULT_PROJECT`], unless it has no
+/// `projects/gallery/project.yaml` and has `projects/sketchbook/project.yaml`
+/// ([`OLDER_DEFAULT_PROJECT`]). A file that can't be read counts as missing.
+pub async fn default_project(store: &Store) -> String {
+    let exists = |slug: &'static str| async move {
+        let rel = WsPath::parse(&format!("projects/{slug}/project.yaml"))
+            .expect("the default projects' paths are valid");
+        matches!(store.read(&rel).await, Ok(Some(_)))
+    };
+    if !exists(DEFAULT_PROJECT).await && exists(OLDER_DEFAULT_PROJECT).await {
+        return OLDER_DEFAULT_PROJECT.to_string();
+    }
+    DEFAULT_PROJECT.to_string()
 }
 
 fn state_json() -> WsPath {
@@ -181,14 +192,8 @@ pub async fn remember_project(
 mod tests {
     use super::*;
 
-    #[test] // spec: ARCH-088, ARCH-098
-    fn explicit_then_active_then_hint_then_sketchbook() {
-        let s = |x: &str| Some(x.to_string());
-        assert_eq!(resolve_project(Some("a"), s("b"), s("c")), "a");
-        assert_eq!(resolve_project(None, s("b"), s("c")), "b");
-        assert_eq!(resolve_project(None, None, s("c")), "c");
-        assert_eq!(resolve_project(None, None, None), "sketchbook");
-
+    #[test] // spec: ARCH-088
+    fn a_sessions_active_project_is_kept_until_forgotten() {
         let active = ActiveProjects::new();
         active.set("s_1", "harbor");
         active.set("s_2", "sketchbook");

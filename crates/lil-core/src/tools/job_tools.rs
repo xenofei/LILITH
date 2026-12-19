@@ -10,6 +10,11 @@
 //! | `job.move` | write | `{job_id, to: "next" \| "last"}` | `{job}` |
 //! | `job.estimate` | read | `{tool, args?}` (default `{}`) | the `Estimate` of that call (CORE-161) |
 //!
+//! A `jobs.list` row is [`JobSummary::listed`](crate::jobs::JobSummary::listed): its unbounded
+//! fields cut (`result.structured` and `error.data` over 4 KiB to a string, `result.artifacts`,
+//! `cache_hit_nodes` and `subtasks` to 100), each with `<field>_truncated: true`, so no one row
+//! passes the page's byte budget (ARCH-025); `job.wait` gives the whole job.
+//!
 //! `job.estimate` checks `args` as a call of `tool` would (`tool.unknown` for a tool the
 //! caller can't call, `params.invalid` for arguments it refuses) and estimates the job that
 //! call would submit from its history (Appendix G "Estimates"); a tool with no estimate key
@@ -33,14 +38,14 @@ use std::time::Duration;
 
 use lil_protocol::app::QueueState;
 use lil_protocol::estimate::Estimate;
-use lil_protocol::{EffectClass, ErrorBody, codes};
+use lil_protocol::{EffectClass, ErrorBody, Listed, codes, listed_row};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::registry::{Registry, typed_tool};
 use crate::jobs::{
-    CancelSelector, JOBS_MODULE, JobFilter, JobId, JobSummary, Lane, MAX_WAIT, MoveTo,
-    NOTHING_CHANGED, RetryBatch,
+    CancelSelector, JOB_LISTED_IDS, JOBS_MODULE, JobFilter, JobId, JobSummary, Lane, MAX_WAIT,
+    MoveTo, NOTHING_CHANGED, RetryBatch,
 };
 
 /// The retry tool's name: the dispatcher re-dispatches the call it retries.
@@ -48,7 +53,9 @@ pub const JOB_RETRY: &str = "job.retry";
 
 #[derive(Debug, Serialize, JsonSchema)]
 struct ListResult {
-    jobs: Vec<JobSummary>,
+    /// A job whose JSON still passes `ROW_LISTED_BYTES` after its cuts is a stub of its
+    /// `job_id` and `status` (`row_cut: true`); `job.wait` gives it whole.
+    jobs: Vec<Listed<JobSummary>>,
     /// Pass it as `cursor` for the next page; `null` on the last.
     next_cursor: Option<String>,
     /// Each lane's pause (Appendix G `QueueState`).
@@ -194,7 +201,7 @@ fn params_invalid(message: String, trace_id: &str) -> ErrorBody {
 pub fn register_job_tools(reg: &mut Registry) {
     reg.register(typed_tool(
         "jobs.list",
-        "Lists jobs, newest first, or with `order: \"queue\"` the queued jobs in queue order (by lane, then `queue_position`): `status` (a status, a list of them, or \"finished\": succeeded, failed, cancelled, interrupted and interrupted_unknown), `origin` (the surface that started it, such as panel, mcp, agent_session, cli or core, or a list), `dispatched` (true: running or holding an engine id; false: neither), `kind`, `project`, `ids`, `since` (RFC 3339: updated later) and `batch_id` filter them, all together; `limit` (1–500, default 100; a page may end sooner, under 3 MiB) and `cursor` (the previous page's `next_cursor`) page through them. `lanes` gives each lane's pause.",
+        "Lists jobs, newest first, or with `order: \"queue\"` the queued jobs in queue order (by lane, then `queue_position`): `status` (a status, a list of them, or \"finished\": succeeded, failed, cancelled, interrupted and interrupted_unknown), `origin` (the surface that started it, such as panel, mcp, agent_session, cli or core, or a list), `dispatched` (true: running or holding an engine id; false: neither), `kind`, `project`, `ids`, `since` (RFC 3339: updated later) and `batch_id` filter them, all together; `limit` (1–500, default 100; a page may end sooner, under 3 MiB) and `cursor` (the previous page's `next_cursor`) page through them. `lanes` gives each lane's pause. A listed job's long `result.structured` is cut to its first 4 KB as a string (`result.structured_truncated`), and `result.artifacts`, `cache_hit_nodes` and `subtasks` to 100 entries (`<field>_truncated`; the newest subtasks), and a long `error.data` as `result.structured` is (`error.data_truncated`); a job still over 64 KiB of JSON is listed as its `job_id` and `status` with `row_cut: true`; `job.wait` gives the whole job.",
         EffectClass::Read,
         JOBS_MODULE,
         |ctx, f: JobFilter| {
@@ -207,7 +214,10 @@ pub fn register_job_tools(reg: &mut Registry) {
                 let summary = format!("{} job(s)", jobs.len());
                 Ok((
                     ListResult {
-                        jobs,
+                        jobs: jobs
+                            .into_iter()
+                            .map(|job| listed_row(job, JOB_LISTED_IDS))
+                            .collect(),
                         next_cursor,
                         lanes,
                     },
@@ -406,6 +416,138 @@ mod tests {
         assert_eq!(
             wait_summary(&job("waiting", &[]), false),
             "job j_1 is queued"
+        );
+    }
+
+    /// ARCH-025: a listed failed job's `error.data` over 4 KiB of JSON is the string of its first
+    /// bytes, cut on a character boundary, with `error.data_truncated`; `job.wait`'s whole job and a
+    /// small `data` carry no flag.
+    #[test] // spec: ARCH-025
+    fn a_listed_job_cuts_its_error_data() {
+        use lil_protocol::app::JSON_LISTED_BYTES;
+        let mut failed = job("waiting", &[]);
+        let mut error = ErrorBody::new(&lil_protocol::codes::STORE_IO, "no", "t_1");
+        // Two-byte characters, so 4096 falls inside one: the cut ends before it.
+        error.data = Some(serde_json::json!({"log": "é".repeat(5000)}));
+        failed.error = Some(error);
+        let wire = serde_json::to_value(failed.clone().listed()).unwrap();
+        assert_eq!(wire["error"]["data_truncated"], true);
+        let text = wire["error"]["data"].as_str().unwrap();
+        assert!(
+            text.len() <= JSON_LISTED_BYTES && text.len() > JSON_LISTED_BYTES - 4,
+            "{}",
+            text.len()
+        );
+        assert!(text.starts_with(r#"{"log":"éé"#), "{text}");
+
+        let whole = serde_json::to_value(&failed).unwrap();
+        assert!(whole["error"].get("data_truncated").is_none());
+        assert_eq!(
+            whole["error"]["data"]["log"].as_str().unwrap().len(),
+            10_000
+        );
+        let mut small = failed;
+        small.error.as_mut().unwrap().data = Some(serde_json::json!({"node": "3"}));
+        let wire = serde_json::to_value(small.listed()).unwrap();
+        assert!(wire["error"].get("data_truncated").is_none());
+        assert_eq!(wire["error"]["data"]["node"], "3");
+    }
+
+    /// ARCH-025's backstop: a job whose JSON still passes `ROW_LISTED_BYTES` after
+    /// [`JobSummary::listed`]'s cuts (here a 1 MiB error message) is listed as a stub of its
+    /// `job_id` and `status`, with `row_cut: true`; `job.wait` gives the whole job.
+    #[test] // spec: ARCH-025
+    fn a_huge_listed_job_is_a_stub() {
+        let mut failed = job("waiting", &[]);
+        failed.error = Some(ErrorBody::new(
+            &lil_protocol::codes::STORE_IO,
+            "m".repeat(1024 * 1024),
+            "t_1",
+        ));
+        let wire =
+            serde_json::to_value(listed_row(failed.clone().listed(), JOB_LISTED_IDS)).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"job_id": "j_1", "status": failed.status, "row_cut": true})
+        );
+        let small =
+            serde_json::to_value(listed_row(job("waiting", &[]).listed(), JOB_LISTED_IDS)).unwrap();
+        assert_eq!(small["job_id"], "j_1");
+        assert!(small.get("row_cut").is_none() && small.get("kind").is_some());
+    }
+
+    /// ARCH-025 ("bounded in bytes": no one row breaks the budget): a `jobs.list` row cuts a
+    /// long `result.structured` to its first 4 KiB as a string, and `result.artifacts`,
+    /// `cache_hit_nodes` and `subtasks` to 100 (the newest subtasks), each with its
+    /// `<field>_truncated` flag; a small job lists as it is, with no flag on the wire.
+    #[test] // spec: ARCH-025
+    fn a_listed_job_cuts_its_unbounded_fields() {
+        use lil_protocol::app::{ITEMS_LISTED, JSON_LISTED_BYTES};
+        let mut big = job("waiting", &[]);
+        big.result = Some(serde_json::from_value(serde_json::json!({
+            "structured": {"text": "s".repeat(10_000)},
+            "artifacts": (0..5000).map(|i| serde_json::json!({"path": format!("out/{i:05}.png")}))
+                .collect::<Vec<_>>(),
+        })).unwrap());
+        big.cache_hit_nodes = Some((0..5000).map(|i| format!("node{i}")).collect());
+        big.subtasks = serde_json::from_value(serde_json::json!(
+            (0..300)
+                .map(|i| serde_json::json!({"name": format!("phase{i}")}))
+                .collect::<Vec<_>>()
+        ))
+        .unwrap();
+        let listed = big.clone().listed();
+        let wire = serde_json::to_value(&listed).unwrap();
+        let result = &wire["result"];
+        assert_eq!(result["structured_truncated"], true);
+        let text = result["structured"].as_str().unwrap();
+        assert_eq!(text.len(), JSON_LISTED_BYTES);
+        assert!(text.starts_with(r#"{"text":"sss"#), "{text}");
+        assert_eq!(result["artifacts_truncated"], true);
+        assert_eq!(result["artifacts"].as_array().unwrap().len(), ITEMS_LISTED);
+        assert_eq!(
+            result["artifacts"][0]["path"], "out/00000.png",
+            "the first ones"
+        );
+        assert_eq!(wire["cache_hit_nodes_truncated"], true);
+        assert_eq!(
+            wire["cache_hit_nodes"].as_array().unwrap().len(),
+            ITEMS_LISTED
+        );
+        assert_eq!(wire["subtasks_truncated"], true);
+        let subtasks = wire["subtasks"].as_array().unwrap();
+        assert_eq!(subtasks.len(), ITEMS_LISTED);
+        assert_eq!(subtasks[0]["name"], "phase200", "the newest ones");
+        assert_eq!(
+            subtasks[ITEMS_LISTED - 1]["name"],
+            "phase299",
+            "the current phase is kept"
+        );
+        assert!(
+            wire.to_string().len() < 64 * 1024,
+            "{}",
+            wire.to_string().len()
+        );
+
+        // The whole job, as job.wait gives it, and a small one listed: no flag.
+        for whole in [
+            serde_json::to_value(&big).unwrap(),
+            serde_json::to_value(job("waiting", &[]).listed()).unwrap(),
+        ] {
+            for flag in ["cache_hit_nodes_truncated", "subtasks_truncated"] {
+                assert!(whole.get(flag).is_none(), "{flag}");
+            }
+            if let Some(result) = whole.get("result") {
+                assert!(result.get("structured_truncated").is_none());
+                assert!(result.get("artifacts_truncated").is_none());
+            }
+        }
+        assert_eq!(
+            serde_json::to_value(&big).unwrap()["result"]["artifacts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5000
         );
     }
 }

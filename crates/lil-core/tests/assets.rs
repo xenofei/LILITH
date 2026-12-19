@@ -1736,7 +1736,7 @@ fn assert_newest(fx: &Fx, asset: &str, len: usize, from: &str, to: &str, by: &st
     e
 }
 
-#[tokio::test] // spec: CORE-156, CORE-048, CORE-170
+#[tokio::test] // spec: CORE-156, CORE-048, CORE-170, CORE-023
 async fn every_status_path_writes_one_log_entry() {
     let fx = Fx::with(|ws| write_dependent(ws, "prop_kite_stand", "prop_kite@1.0.0"));
     let deprecate = |deprecated: bool| json!({"project": "sketchbook", "asset_id": KITE, "deprecated": deprecated});
@@ -1769,12 +1769,13 @@ async fn every_status_path_writes_one_log_entry() {
     // Signoff.
     fx.signoff(KITE, &first, &["kite_ext.png"], json!({})).await;
     assert_newest(&fx, KITE, 4, "in_review", "approved", "cli");
-    // CandidateRun on an approved asset, then a Signoff that makes the dependent stale: the
-    // core's MarkStale names the input.
+    // A run on an approved asset leaves its status, with no entry (CORE-023); a Signoff of it
+    // (approved to approved, ruling PF-5) makes the dependent stale: the core's MarkStale names
+    // the input.
     let second = fx.import_run(KITE, "kite.png", b"kite two").await;
-    assert_newest(&fx, KITE, 5, "approved", "candidate", "cli");
+    assert_newest(&fx, KITE, 4, "in_review", "approved", "cli");
     fx.signoff(KITE, &second, &["kite.png"], json!({})).await;
-    assert_newest(&fx, KITE, 6, "candidate", "approved", "cli");
+    assert_newest(&fx, KITE, 5, "approved", "approved", "cli");
     let stale = assert_newest(&fx, "prop_kite_stand", 1, "approved", "stale", "core");
     assert_eq!(
         stale["reason"],
@@ -1791,11 +1792,11 @@ async fn every_status_path_writes_one_log_entry() {
         )
         .await;
     assert!(matches!(out, Outcome::Ok(_)), "{out:?}");
-    assert_newest(&fx, KITE, 7, "approved", "deprecated", "user");
+    assert_newest(&fx, KITE, 6, "approved", "deprecated", "user");
     assert_eq!(fx.manifest(KITE)["status_before_deprecated"], "approved");
     let back = fx.ok("asset.deprecate", deprecate(false)).await;
     assert_eq!(back, json!({"status": "approved"}));
-    let e = assert_newest(&fx, KITE, 8, "deprecated", "approved", "cli");
+    let e = assert_newest(&fx, KITE, 7, "deprecated", "approved", "cli");
     let m = fx.manifest(KITE);
     assert!(
         m.get("status_before_deprecated").is_none(),
@@ -1918,8 +1919,8 @@ async fn deprecate_keeps_files_and_dependents() {
             dependent_detail
         );
     }
-    // Back where it was: the open run's work goes on.
-    assert_eq!(fx.manifest(KITE)["status"], "candidate");
+    // Back where it was: approved, with the open run's work going on (CORE-023).
+    assert_eq!(fx.manifest(KITE)["status"], "approved");
     fx.shutdown().await;
 }
 

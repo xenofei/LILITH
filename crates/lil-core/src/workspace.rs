@@ -1010,12 +1010,16 @@ pub const MAINTENANCE_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
 /// The task holds no reference to the [`OpenWorkspace`], only a weak one to its store and the
 /// workspace's `shut` flag, so a close (or a reopen, which waits for the close) is never held
 /// up by a pass. A pass stops between trash entries and between assets once the workspace is
-/// closed, and a closed workspace ends the task.
+/// closed, and a closed workspace ends the task. The pick log's copies of each deleted asset
+/// the pass purged go next (`pick_log::forget_asset_copies`, CORE-176), under the names
+/// `registry/redirects.yaml` says it had too; a failure there is a warning, and the copies
+/// stay.
 fn spawn_daily_maintenance(open: &Arc<OpenWorkspace>) {
-    let (store, shut, path) = (
+    let (store, shut, path, local) = (
         Arc::downgrade(&open.store),
         open.shut.clone(),
         open.ws.path.clone(),
+        open.local_dir.clone(),
     );
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(MAINTENANCE_PERIOD);
@@ -1035,6 +1039,19 @@ fn spawn_daily_maintenance(open: &Arc<OpenWorkspace>) {
                     if !report.purged.is_empty() || !report.runs_trashed.is_empty() {
                         tracing::info!(workspace = %path.display(), ?report, "workspace maintenance");
                     }
+                    if let Some(local) = local.clone()
+                        && !report.purged_assets.is_empty()
+                    {
+                        // The names each asset had before (CORE-153); without them only the
+                        // lines of its last name are found.
+                        let redirects = crate::projects::read_redirects(&store)
+                            .await
+                            .unwrap_or_else(|e| {
+                                tracing::warn!(workspace = %path.display(), error = %e, "the redirects couldn't be read; only the pick log lines of a deleted asset's last name are cleaned up");
+                                Vec::new()
+                            });
+                        forget_pick_copies(local, report.purged_assets, redirects).await;
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(workspace = %path.display(), error = %e, "the workspace maintenance stopped; it runs again later");
@@ -1042,6 +1059,39 @@ fn spawn_daily_maintenance(open: &Arc<OpenWorkspace>) {
             }
         }
     });
+}
+
+/// Removes the pick log's copies of each of `purged` from the local data folder `local`
+/// (CORE-176), under its names now and before (`redirects`), off the async threads; a failure
+/// is a warning.
+async fn forget_pick_copies(
+    local: PathBuf,
+    purged: Vec<crate::store::PurgedAsset>,
+    redirects: Vec<crate::projects::Redirect>,
+) {
+    let done = tokio::task::spawn_blocking(move || {
+        for asset in purged {
+            match crate::tools::pick_log::forget_asset_copies(
+                &local,
+                &asset.project,
+                &asset.asset_id,
+                &asset.moved_utc,
+                &redirects,
+            ) {
+                Ok(0) => {}
+                Ok(removed) => {
+                    tracing::info!(project = %asset.project, asset = %asset.asset_id, removed, "a deleted asset's pick log copies removed");
+                }
+                Err(e) => {
+                    tracing::warn!(project = %asset.project, asset = %asset.asset_id, error = %e, "a deleted asset's pick log copies couldn't be removed");
+                }
+            }
+        }
+    })
+    .await;
+    if let Err(e) = done {
+        tracing::warn!(error = %e, "the pick log clean-up stopped");
+    }
 }
 
 /// How often the index hashes files whose hash it took on trust (a cold rebuild's manifest

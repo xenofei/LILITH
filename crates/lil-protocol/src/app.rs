@@ -8,8 +8,19 @@
 //! project; and of protocol 1.4 (Appendix H), `app/thumbs.request`, `app/asset.trust` and
 //! `app/asset.ai_edit`, which need `assets.v1`, and a confirmation's `files` and `facts`.
 //!
+//! The confirmation list is bounded in bytes (Appendix D "Framing", "bounded in bytes"): a
+//! row's `arguments` longer than [`JSON_LISTED_BYTES`] of JSON are cut, with
+//! `arguments_truncated: true`, and the lists that can grow without bound (`files` and the
+//! facts' `versions`) are cut to their first [`ITEMS_LISTED`], with `files_truncated: true` or
+//! `facts.versions_truncated: true`, so no one row passes the budget; `app/confirmation.get`
+//! reads the whole confirmation. The rows end before their JSON passes `LIST_ROWS_BYTES`, with
+//! a `next_cursor` for the rest. `app/confirmation.get` pages too: each page is the whole
+//! view, its arguments whole, with as much of `files`, then of `facts.versions`, as keeps the
+//! response line within `MAX_LINE_BYTES`, and a `next_cursor` (an offset across the two lists)
+//! while any are left; the pages together hold all of both, in order.
+//!
 //! Every `app/*` method is for verified `ui:*` connections only, except the read-only
-//! `app/confirmations.list`, which `cli` may call too; the confirmation methods need
+//! `app/confirmations.list` and `app/confirmation.get`, which `cli` may call too; the confirmation methods need
 //! `confirmations.v1` or `caps.v1` in the session's shared capabilities, and `app/caps.set`
 //! needs `caps.v1`. Params are parsed strictly: an unknown field
 //! is -32602 (a caller-supplied `confirm: true` is never accepted anywhere, CORE-111).
@@ -23,6 +34,43 @@ use crate::outcome::Cover;
 pub const CONFIRMATIONS_LIST: &str = "app/confirmations.list";
 /// `app/confirmation.answer`.
 pub const CONFIRMATION_ANSWER: &str = "app/confirmation.answer";
+/// `app/confirmation.get`: one confirmation with its whole arguments, by id.
+pub const CONFIRMATION_GET: &str = "app/confirmation.get";
+
+/// The most JSON of one value a listed row shows (ARCH-025, "bounded in bytes"): a
+/// confirmation's `arguments` in `app/confirmations.list` (`arguments_truncated`), a job's
+/// `result.structured` and `error.data` in `jobs.list`. Longer is cut by [`json_cut`]. The
+/// same figure bounds a listed row's long text, cut by [`str_cut`]: a saved search's
+/// `rule.text` in `collections.list` (`rule.text_truncated`) and a trash entry's `reason` in
+/// `trash.list` (`reason_truncated`).
+pub const JSON_LISTED_BYTES: usize = 4096;
+
+/// `value`'s JSON text cut to its first [`JSON_LISTED_BYTES`], stopped before a character that
+/// figure would split, as a string; `None` when the text is no longer than that.
+#[must_use]
+pub fn json_cut(value: &serde_json::Value) -> Option<serde_json::Value> {
+    str_cut(&value.to_string()).map(serde_json::Value::String)
+}
+
+/// `text` cut to its first [`JSON_LISTED_BYTES`], stopped before a character that figure would
+/// split; `None` when the text is no longer than that.
+#[must_use]
+pub fn str_cut(text: &str) -> Option<String> {
+    if text.len() <= JSON_LISTED_BYTES {
+        return None;
+    }
+    let mut end = JSON_LISTED_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(text[..end].to_string())
+}
+
+/// The most entries of a confirmation's `files`, or of its facts' `versions`, that
+/// `app/confirmations.list` shows: longer lists are cut, with `files_truncated: true` or
+/// `versions_truncated: true` (ARCH-025, "bounded in bytes"). `jobs.list` cuts a job's
+/// `result.artifacts`, `cache_hit_nodes` and `subtasks` at the same count.
+pub const ITEMS_LISTED: usize = 100;
 
 /// `app/caps.set`.
 pub const CAPS_SET: &str = "app/caps.set";
@@ -73,7 +121,7 @@ pub enum ListWhich {
     History,
 }
 
-/// `app/confirmations.list` params: `{state, limit? (1–500, default 100)}`.
+/// `app/confirmations.list` params: `{state, limit? (1–500, default 100), cursor?}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmationsListParams {
@@ -81,6 +129,9 @@ pub struct ConfirmationsListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 500))]
     pub limit: Option<u32>,
+    /// The `next_cursor` of the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
 }
 
 impl ConfirmationsListParams {
@@ -132,6 +183,42 @@ pub struct ConfirmationView {
     /// sealed versions), as the confirmation stored it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts: Option<ConfirmFacts>,
+    /// `true` when `arguments` is cut (in `app/confirmations.list` only): it is then the
+    /// first [`JSON_LISTED_BYTES`] of the arguments' JSON text, as a string.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub arguments_truncated: bool,
+    /// `true` when `files` is cut (in `app/confirmations.list` only): it then holds the first
+    /// [`ITEMS_LISTED`] paths.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files_truncated: bool,
+}
+
+impl ConfirmationView {
+    /// The view as `app/confirmations.list` shows it: `arguments` whose JSON is longer than
+    /// [`JSON_LISTED_BYTES`] become the string of its first bytes (cut on a character
+    /// boundary), with `arguments_truncated: true`; `files` and the facts' `versions` longer
+    /// than [`ITEMS_LISTED`] keep their first ones, with `files_truncated: true` or
+    /// `versions_truncated: true`.
+    #[must_use]
+    pub fn listed(mut self) -> ConfirmationView {
+        if let Some(files) = self.files.as_mut()
+            && files.len() > ITEMS_LISTED
+        {
+            files.truncate(ITEMS_LISTED);
+            self.files_truncated = true;
+        }
+        if let Some(facts) = self.facts.as_mut()
+            && facts.versions.len() > ITEMS_LISTED
+        {
+            facts.versions.truncate(ITEMS_LISTED);
+            facts.versions_truncated = true;
+        }
+        if let Some(cut) = json_cut(&self.arguments) {
+            self.arguments = cut;
+            self.arguments_truncated = true;
+        }
+        self
+    }
 }
 
 /// How a call touches a path (Appendix H "Confirmations"): wire `read`, `write`, `move`,
@@ -168,6 +255,10 @@ pub struct ConfirmFacts {
     pub locked: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub locked_total: u32,
+    /// `true` when `versions` is cut (in `app/confirmations.list` only): it then holds the first
+    /// [`ITEMS_LISTED`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub versions_truncated: bool,
 }
 
 fn is_zero_u32(n: &u32) -> bool {
@@ -177,8 +268,36 @@ fn is_zero_u32(n: &u32) -> bool {
 /// `app/confirmations.list` result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ConfirmationsListResult {
-    /// Newest first.
-    pub confirmations: Vec<ConfirmationView>,
+    /// Newest first. A row whose JSON still passes `ROW_LISTED_BYTES` after its cuts is a
+    /// `RowStub` of its `id` and `state` (`row_cut: true`); `app/confirmation.get` reads it whole.
+    pub confirmations: Vec<crate::jsonrpc::Listed<ConfirmationView>>,
+    /// The next page's cursor, when the list stopped before the limit's end or the limit left
+    /// rows; absent on the last page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// `app/confirmation.get` params.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmationGetParams {
+    pub confirmation_id: String,
+    /// A `next_cursor` an earlier page gave; none for the first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// `app/confirmation.get` result: one page of the confirmation (module docs). `confirmation`
+/// is the whole view, its arguments whole, with this page's part of `files` and of
+/// `facts.versions` (the files first, then the versions). Only when the arguments with the
+/// view's other fields can't fit a line are they cut, with `arguments_truncated`: the request
+/// can then be denied, never approved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfirmationGetResult {
+    pub confirmation: ConfirmationView,
+    /// The next page's cursor while `files` or `facts.versions` have more; absent on the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// An answer.
@@ -548,6 +667,76 @@ pub struct AiEditResult {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// ARCH-025: the one JSON cut every listed row uses: `None` for JSON of at most
+    /// [`JSON_LISTED_BYTES`]; past that, the string of its first bytes, stopped before a
+    /// character the figure would split.
+    #[test] // spec: ARCH-025
+    fn json_cut_stops_on_a_character_boundary() {
+        assert_eq!(
+            json_cut(&json!({"t": "a".repeat(JSON_LISTED_BYTES - 8)})),
+            None
+        );
+        // `{"t":"` is 6 bytes, then 3-byte characters: byte 4096 falls inside one.
+        let cut = json_cut(&json!({"t": "\u{2603}".repeat(2000)})).unwrap();
+        let text = cut.as_str().unwrap();
+        assert_eq!(text.len(), JSON_LISTED_BYTES - 1);
+        assert!(text.starts_with("{\"t\":\"\u{2603}"));
+        let ascii = json_cut(&json!("b".repeat(10_000))).unwrap();
+        assert_eq!(ascii.as_str().unwrap().len(), JSON_LISTED_BYTES);
+    }
+
+    /// ARCH-025: the string cut a listed row's long text field uses (a saved search's
+    /// `rule.text`, a trash entry's `reason`): `None` for a string of at most
+    /// [`JSON_LISTED_BYTES`]; past that, its first bytes, stopped before a character the figure
+    /// would split.
+    #[test] // spec: ARCH-025
+    fn str_cut_stops_on_a_character_boundary() {
+        assert_eq!(str_cut(&"a".repeat(JSON_LISTED_BYTES)), None);
+        assert_eq!(str_cut(""), None);
+        let cut = str_cut(&"\u{2603}".repeat(2000)).unwrap();
+        // 3-byte characters: byte 4096 falls inside the 1366th, so 1365 are kept.
+        assert_eq!(cut.len(), JSON_LISTED_BYTES - 1);
+        assert_eq!(cut, "\u{2603}".repeat(1365));
+        let ascii = str_cut(&"b".repeat(JSON_LISTED_BYTES + 1)).unwrap();
+        assert_eq!(ascii, "b".repeat(JSON_LISTED_BYTES));
+    }
+
+    /// A listed view cuts arguments over 4 KiB of JSON on a character boundary, and marks it.
+    #[test] // spec: ARCH-025
+    fn listed_arguments_are_cut_on_a_character_boundary() {
+        let view = |arguments| ConfirmationView {
+            id: "cf_1".into(),
+            tool: "x".into(),
+            arguments,
+            caller_kind: "agent:test".into(),
+            project: None,
+            covers: vec![],
+            cap: None,
+            state: "pending".into(),
+            confirmed_via: None,
+            created: String::new(),
+            expires_at: String::new(),
+            answered: None,
+            files: None,
+            facts: None,
+            arguments_truncated: false,
+            files_truncated: false,
+        };
+        // `{"t":"` is 6 bytes, then 3-byte characters: byte 4096 falls inside one.
+        let long = view(json!({"t": "\u{2603}".repeat(2000)})).listed();
+        assert!(long.arguments_truncated);
+        let text = long.arguments.as_str().unwrap();
+        assert_eq!(text.len(), 4095, "the cut stops before the split character");
+        assert!(text.starts_with(r#"{"t":""#));
+        let wire = serde_json::to_value(&long).unwrap();
+        assert_eq!(wire["arguments_truncated"], true);
+
+        let exact = view(json!({"t": "a".repeat(4096 - 8)})).listed();
+        assert!(!exact.arguments_truncated, "4096 bytes are shown whole");
+        let wire = serde_json::to_value(&exact).unwrap();
+        assert!(wire.get("arguments_truncated").is_none());
+    }
 
     #[test] // spec: ARCH-088, APP-043
     fn set_context_params_are_strict_and_the_result_serialises() {

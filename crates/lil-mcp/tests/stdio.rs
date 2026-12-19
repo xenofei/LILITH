@@ -145,7 +145,9 @@ fn descriptions_fit_2000_characters() {
     }
 }
 
-#[test] // spec: QA-002, CORE-091
+/// The token, prefixed with the server's session id, is the call's idempotency key (CORE-016):
+/// the same token in one session is the same call, and in another session another call.
+#[test] // spec: QA-002, CORE-091, CORE-016
 fn retry_token_becomes_the_idempotency_key() {
     let env = TestEnv::new();
     let ws = default_workspace(&env, "retry");
@@ -166,8 +168,13 @@ fn retry_token_becomes_the_idempotency_key() {
     let b = job(&mut mcp, json!({"lane": "cpu"}));
     assert_ne!(a, b, "without a token every call gets its own key");
     assert_ne!(a, first);
+    // Another Claude Code session (another server) with the same token: another call.
+    let mut other = crate::mcp(&env);
+    let elsewhere = job(&mut other, json!({"lane": "cpu", "retry_token": "k1"}));
+    assert_ne!(elsewhere, first, "a token belongs to one session");
 
-    // The core recorded k1 itself as the job's idempotency key (jobs log, workspace format I8).
+    // The core recorded `<session>:k1` as the job's idempotency key (jobs log, workspace format
+    // I8), each session's own.
     let queue = ws.join("queue");
     let lines: Vec<Value> = std::fs::read_dir(&queue)
         .unwrap_or_else(|e| panic!("{}: {e}", queue.display()))
@@ -195,7 +202,19 @@ fn retry_token_becomes_the_idempotency_key() {
     };
     let first_keys = keys(&first);
     assert!(!first_keys.is_empty(), "no log line for {first}");
-    assert!(first_keys.iter().all(|k| k == "k1"), "{first_keys:?}");
+    let key = first_keys[0].as_str().unwrap_or_default().to_string();
+    assert!(
+        key.starts_with("ms_") && key.ends_with(":k1"),
+        "{first_keys:?}"
+    );
+    assert!(first_keys.iter().all(|k| *k == key), "{first_keys:?}");
+    let other_keys = keys(&elsewhere);
+    assert!(
+        other_keys
+            .iter()
+            .all(|k| k.as_str().is_some_and(|k| k.ends_with(":k1") && k != key)),
+        "{other_keys:?}"
+    );
     assert_ne!(keys(&a).first(), keys(&b).first());
 }
 
