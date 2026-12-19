@@ -80,8 +80,17 @@
 //!   `resync_required` lines it held are not counted, nor the rest of a replay the overflow
 //!   stopped: the `resync_required` it queues covers those), and
 //!   [`DROP_PAYLOAD_TOO_LARGE`], each event whose line passed the 4 MiB cap and was replaced
-//!   by `resync_required` (once, when it was published or its snapshot taken). `diagnostics.health`
-//!   reports them, and the test kit fails a core test that dropped one.
+//!   by `resync_required` (once, when it was published or its snapshot taken), and
+//!   [`DROP_STORE_QUEUE_FULL`], each event the sink (below) didn't take: its queue was full, or
+//!   its store closed. `diagnostics.health` reports them, and the test kit fails a core test
+//!   that dropped one.
+//! - **The sink** (QA-106, PDF-R6). One [`EventSink`] may be set ([`EventBus::set_sink`]): each
+//!   event a publish records (an `asset_changed` announcement too) is handed to it with its seq
+//!   and its line, under the bus lock, so per topic in seq order. A sink never waits: the
+//!   diagnostics store's only queues the event for its writer, so `publish` never waits on the
+//!   disk, and an event it doesn't take is counted as dropped. Snapshots and the
+//!   `resync_required` of a full queue are not handed to it; an event too large to send is, as
+//!   the `resync_required` line that replaced it.
 //!
 //! **Locks.** One `std` mutex guards the topics and the clients; each client's queue has its
 //! own, taken after the bus lock when both are needed. Nothing is awaited while either is
@@ -120,6 +129,8 @@ pub type ClientId = u64;
 pub const DROP_CLIENT_QUEUE_FULL: &str = "client_queue_full";
 /// The reason an event whose line would pass 4 MiB is dropped (module docs, QA-117).
 pub const DROP_PAYLOAD_TOO_LARGE: &str = "payload_too_large";
+/// The reason an event the sink didn't take is dropped from the store (module docs, QA-117).
+pub const DROP_STORE_QUEUE_FULL: &str = "store_queue_full";
 
 /// The events the bus dropped since it was made, by reason (module docs, QA-117).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -128,14 +139,17 @@ pub struct Dropped {
     pub client_queue_full: u64,
     /// [`DROP_PAYLOAD_TOO_LARGE`].
     pub payload_too_large: u64,
+    /// [`DROP_STORE_QUEUE_FULL`].
+    pub store_queue_full: u64,
 }
 
 impl Dropped {
     /// Every reason with its count, in a fixed order.
-    pub fn by_reason(&self) -> [(&'static str, u64); 2] {
+    pub fn by_reason(&self) -> [(&'static str, u64); 3] {
         [
             (DROP_CLIENT_QUEUE_FULL, self.client_queue_full),
             (DROP_PAYLOAD_TOO_LARGE, self.payload_too_large),
+            (DROP_STORE_QUEUE_FULL, self.store_queue_full),
         ]
     }
 }
@@ -144,6 +158,14 @@ impl Dropped {
 /// covers. It runs with no bus lock held (module docs).
 pub trait SnapshotProvider: Send + Sync {
     fn snapshot<'a>(&'a self, topic: &'a str) -> Pin<Box<dyn Future<Output = Value> + Send + 'a>>;
+}
+
+/// Hears every event the bus publishes (module docs, "The sink"). Called under the bus lock:
+/// it must not wait, and must not call the bus.
+pub trait EventSink: Send + Sync {
+    /// `line` is the event's `lil/event` line, as subscribers get it. `false` when the sink
+    /// didn't take it, which the bus counts as [`DROP_STORE_QUEUE_FULL`].
+    fn published(&self, topic: &Arc<str>, seq: u64, line: &Arc<str>) -> bool;
 }
 
 /// The core's event bus (module docs).
@@ -170,6 +192,8 @@ struct Inner {
     dropped: Dropped,
     /// Whether an undeclared event is only counted, as in a stable build (module docs).
     stable: bool,
+    /// Hears every published event (module docs, "The sink").
+    sink: Option<Arc<dyn EventSink>>,
 }
 
 /// The seqs of forgotten per-job topics, as tombstones (re-review fix I-1): a topic published
@@ -460,6 +484,12 @@ impl EventBus {
     /// The events dropped so far, by reason (QA-117; module docs).
     pub fn dropped(&self) -> Dropped {
         self.lock().dropped
+    }
+
+    /// Hands every event published from now on to `sink` (module docs, "The sink"), in place
+    /// of any sink set before.
+    pub fn set_sink(&self, sink: Arc<dyn EventSink>) {
+        self.lock().sink = Some(sink);
     }
 
     /// Tests only: this bus treats an undeclared event as a stable build does, delivering
@@ -839,6 +869,12 @@ fn publish_locked(inner: &mut Inner, now: Duration, topic: &str, data: Value, ch
     log.seq += 1;
     let seq = log.seq;
     let line = event_line(topic, seq, EventKind::Event, data, &mut inner.dropped);
+    let topic_name: Arc<str> = Arc::from(topic);
+    if let Some(sink) = &inner.sink
+        && !sink.published(&topic_name, seq, &line)
+    {
+        inner.dropped.store_queue_full = inner.dropped.store_queue_full.saturating_add(1);
+    }
     log.history.push_back(Retained {
         at: now,
         seq,
@@ -866,7 +902,7 @@ fn publish_locked(inner: &mut Inner, now: Duration, topic: &str, data: Value, ch
     }
 
     let item = Queued {
-        topic: Arc::from(topic),
+        topic: topic_name,
         line,
         event: true,
     };
@@ -1327,6 +1363,7 @@ mod tests {
             Dropped {
                 client_queue_full: u64::try_from(CLIENT_QUEUE).unwrap() + 1,
                 payload_too_large: 0,
+                store_queue_full: 0,
             }
         );
         // A second overflow counts only the events it loses, not the two resyncs it held.
@@ -1484,6 +1521,7 @@ mod tests {
             Dropped {
                 client_queue_full: 0,
                 payload_too_large: 1,
+                store_queue_full: 0,
             }
         );
     }

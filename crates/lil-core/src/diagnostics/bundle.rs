@@ -128,6 +128,16 @@ impl Diagnostics {
             }
             None => (json!([]), Value::Null),
         };
+        let store = self.store.clone();
+        let errors = tokio::task::spawn_blocking(move || super::recent_uncut(&store, MAX_RECENT))
+            .await
+            .map_err(|e| {
+                ErrorBody::new(
+                    &codes::CORE_BUG,
+                    format!("the diagnostics bundle stopped: {e}. This is a bug in LILITH."),
+                    ctx.trace_id.clone(),
+                )
+            })?;
         let snapshot = self.sources.telemetry.as_ref().map(|t| t.snapshot());
         let comfyui = status
             .as_array()
@@ -168,10 +178,7 @@ impl Diagnostics {
                     "driver": driver,
                 }),
             ),
-            (
-                "errors.json",
-                json!({ "errors": self.recent_uncut(MAX_RECENT) }),
-            ),
+            ("errors.json", json!({ "errors": errors })),
             (
                 "hardware.json",
                 snapshot.map_or(Value::Null, |s| {

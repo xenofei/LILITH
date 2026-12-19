@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use lil_core::diagnostics::{
     DIAGNOSTICS_MODULE, DIAGNOSTICS_TOPIC, Diagnostics, DiagnosticsSources, RECENT_CAPACITY,
-    Redactor, register_diagnostics_tools,
+    Redactor, STORE_FILE, Store, register_diagnostics_tools,
 };
 use lil_core::events::EventBus;
 use lil_core::tools::Registry;
@@ -264,9 +264,10 @@ fn diagnostics(env: &TestEnv, events: &Arc<EventBus>) -> Arc<Diagnostics> {
     let clock: Arc<dyn Clock> = FakeClock::new();
     Diagnostics::new(
         env.env.clone(),
-        clock,
+        clock.clone(),
         events.clone(),
         DiagnosticsSources::default(),
+        Store::open(&env.env.local_dir().join(STORE_FILE), clock),
     )
 }
 
@@ -1146,6 +1147,7 @@ async fn a_bundle_a_second_later_trims_the_folder_back_to_ten() {
         clock.clone(),
         events.clone(),
         DiagnosticsSources::default(),
+        Store::open(&env.env.local_dir().join(STORE_FILE), clock.clone()),
     );
     let ctx = common::ctx(&env, lil_protocol::CallerKind::Cli, &events);
     let notes = env.env.diagnostics_dir().join("notes.txt");
@@ -1206,6 +1208,7 @@ async fn a_bundle_never_removes_the_one_made_just_before_it() {
         clock.clone(),
         events.clone(),
         DiagnosticsSources::default(),
+        Store::open(&env.env.local_dir().join(STORE_FILE), clock.clone()),
     );
     let ctx = common::ctx(&env, lil_protocol::CallerKind::Cli, &events);
     clock.shift_utc(3600);
@@ -1253,6 +1256,7 @@ async fn a_clock_moved_back_never_makes_a_bundle_remove_the_one_before_it() {
         clock.clone(),
         events.clone(),
         DiagnosticsSources::default(),
+        Store::open(&env.env.local_dir().join(STORE_FILE), clock.clone()),
     );
     let ctx = common::ctx(&env, lil_protocol::CallerKind::Cli, &events);
     // Ten bundles an hour ahead, made 2 minutes ago as far as the file system knows.

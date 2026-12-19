@@ -1,0 +1,1136 @@
+//! `diagnostics.db` (QA-105; PDF-R6; Appendix M "The store"): Diagnostics' own store in the
+//! local folder (`Env::local_dir()`, §1.6), SQLite in WAL mode, `user_version` [`USER_VERSION`].
+//!
+//! - **Tables:** `findings`, `occurrences`, `errors` (the error outcomes `diagnostics.recent`
+//!   reports), `events` (the event log's events), `env_records`, `runs`, `fix_runs`,
+//!   `heartbeats` and `meta`. A finding's `state` and `verified_fixed_at` are what pinning
+//!   reads; its state machine is plan DF Task 9's.
+//! - **One writer.** A thread of its own owns every write. [`Store::write`] only queues rows on
+//!   an unbounded channel, and the bus's [`EventSink`] only pushes each event's line onto a
+//!   buffer (waking the writer at a batch's first event and at its [`BATCH_ROWS`]th), so
+//!   neither a tool call nor `EventBus::publish` ever waits on the disk; the writer takes its
+//!   rows in batches ([`BATCH_ROWS`] or [`BATCH_EVERY`], whichever comes first), one
+//!   transaction each, parsing the events' lines there. The buffer holds at most
+//!   [`MAX_QUEUED_EVENTS`]; an event past it, or after the writer has stopped (closed, or
+//!   panicked), is not taken, and the bus counts it as dropped (`store_queue_full`).
+//!   Reads ([`Store::flush`] first, when they must see every queued row) share the writer's
+//!   connection behind a mutex, so a read waits at most for one batch.
+//! - **Migration:** forward only. Before a migration from an older version the writer copies
+//!   the file to `diagnostics.db.v<old version>` with `VACUUM INTO` (an existing copy of that
+//!   version is kept); a new, empty file is no migration. A migrated file is then vacuumed
+//!   into `auto_vacuum = INCREMENTAL`, as a new file is made. A file of a newer version is
+//!   left alone, as a store that can't open (below).
+//! - **Pruning** ([`Store::prune`]) runs when the writer starts and every [`PRUNE_EVERY`] of the
+//!   clock's monotonic time:
+//!   first the rows of `occurrences`, `errors` and `events` older than [`KEEP_FOR`], then the
+//!   oldest of them until the file's pages are under [`STORE_CAP`]. A pinned row is never
+//!   pruned by these: an occurrence of an open finding (any state but `verified_fixed` and
+//!   `dismissed`) or of one verified fixed less than [`PINNED_AFTER_FIX`] ago. When pinned
+//!   evidence passes [`PINNED_CAP`], the largest finding's middle occurrences go first (it
+//!   keeps its first [`KEEP_FIRST`] and last [`KEEP_LAST`]), then the next largest's, until
+//!   it is under the cap or every finding is down to its ends. Each finding's middle goes
+//!   oldest first, only as much of it as brings the evidence under the cap. The freed pages
+//!   are given back to the file system (`auto_vacuum = INCREMENTAL`).
+//! - **A store that can't open or write** (Appendix M): [`Store::open`] never fails. A file
+//!   that can't be opened, is read-only, is of a newer version or fails its migration gives a
+//!   store with the same tables in memory (SQLite `:memory:`) for the run; a write that fails
+//!   later moves the store to memory too, with a copy of what the file holds (as far as it
+//!   can still be read; empty tables when it can't) and that batch. [`Store::failed_writes`]
+//!   counts a failed open, each write that failed on the file, and each batch kept in memory
+//!   after that, and the first failure of the run is handed once to the hook
+//!   Diagnostics sets ([`Store::set_unavailable_hook`]), which raises
+//!   `diagnostics.store_unavailable`.
+//!
+//! Every other module reports through `Diagnostics`; none names the store.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use lil_platform::Clock;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde_json::Value;
+
+use crate::events::EventSink;
+use crate::store::fsops;
+
+/// The store's file name in the local folder.
+pub const STORE_FILE: &str = "diagnostics.db";
+/// `PRAGMA user_version` of `diagnostics.db`.
+pub const USER_VERSION: i64 = 1;
+/// The writer takes a batch once it holds this many rows (Appendix M "Values")…
+pub const BATCH_ROWS: usize = 500;
+/// …or this long after the batch's first row (Appendix M "Values").
+pub const BATCH_EVERY: Duration = Duration::from_millis(250);
+/// How long occurrences, error outcomes and events are kept (Appendix M "Values").
+pub const KEEP_FOR: Duration = Duration::from_secs(90 * 24 * 3600);
+/// The cap on the file's pages, the oldest rows going first (Appendix M "Values").
+pub const STORE_CAP: u64 = 100_000_000;
+/// The cap on pinned evidence, which [`KEEP_FOR`] and [`STORE_CAP`] don't prune (Appendix M
+/// "Values").
+pub const PINNED_CAP: u64 = 50_000_000;
+/// How long a finding's evidence stays pinned after it is verified fixed (Appendix M "Values").
+pub const PINNED_AFTER_FIX: Duration = Duration::from_secs(14 * 24 * 3600);
+/// The occurrences of a finding that pinned evidence over [`PINNED_CAP`] always keeps: its
+/// first ones…
+pub const KEEP_FIRST: u32 = 20;
+/// …and its last ones.
+pub const KEEP_LAST: u32 = 20;
+/// How often the writer prunes, after the prune at its start.
+pub const PRUNE_EVERY: Duration = Duration::from_secs(3600);
+
+/// The most events the bus's sink queues for the writer: 200 batches, far above what a burst
+/// leaves queued while the writer keeps up (at about 700 bytes a line, 70 MB at most).
+pub const MAX_QUEUED_EVENTS: usize = 100_000;
+/// How long a reader or the writer waits for the file's lock.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The tables of version 1 (PDF-R6).
+const SCHEMA_V1: &str = "
+CREATE TABLE findings (
+    key TEXT PRIMARY KEY NOT NULL,
+    id TEXT NOT NULL,
+    code TEXT NOT NULL,
+    place TEXT NOT NULL,
+    state TEXT NOT NULL,
+    first_at INTEGER NOT NULL,
+    last_at INTEGER NOT NULL,
+    occurrences INTEGER NOT NULL,
+    verified_fixed_at INTEGER
+);
+CREATE INDEX findings_id ON findings (id);
+CREATE TABLE occurrences (
+    id INTEGER PRIMARY KEY,
+    finding TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    message TEXT NOT NULL,
+    data TEXT,
+    env_record TEXT,
+    span TEXT,
+    repeats INTEGER NOT NULL
+);
+CREATE INDEX occurrences_finding ON occurrences (finding, at, seq);
+CREATE INDEX occurrences_at ON occurrences (at);
+CREATE TABLE errors (
+    id INTEGER PRIMARY KEY,
+    at INTEGER NOT NULL,
+    code TEXT NOT NULL,
+    tool TEXT,
+    job_id TEXT,
+    message TEXT NOT NULL
+);
+CREATE INDEX errors_at ON errors (at);
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY,
+    at INTEGER NOT NULL,
+    topic TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    kind TEXT,
+    data TEXT NOT NULL
+);
+CREATE INDEX events_at ON events (at);
+CREATE TABLE env_records (
+    hash TEXT PRIMARY KEY,
+    at INTEGER NOT NULL,
+    record TEXT NOT NULL
+);
+CREATE TABLE runs (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    key TEXT,
+    started INTEGER NOT NULL,
+    ended INTEGER,
+    env_hash TEXT,
+    ok INTEGER,
+    findings TEXT
+);
+CREATE TABLE fix_runs (
+    id TEXT PRIMARY KEY,
+    finding TEXT NOT NULL,
+    fix TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    result TEXT NOT NULL,
+    undo TEXT
+);
+CREATE TABLE heartbeats (
+    id TEXT PRIMARY KEY,
+    last_run INTEGER NOT NULL,
+    interval_s INTEGER NOT NULL
+);
+CREATE TABLE meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+";
+
+/// Entry `v` takes the file from version `v` to `v + 1`.
+const MIGRATIONS: [&str; 1] = [SCHEMA_V1];
+
+/// Every table of the current version.
+pub const TABLES: [&str; 9] = [
+    "findings",
+    "occurrences",
+    "errors",
+    "events",
+    "env_records",
+    "runs",
+    "fix_runs",
+    "heartbeats",
+    "meta",
+];
+
+/// The findings whose occurrences are pinned (module docs), with parameter `?{n}` the time
+/// (ms) at or before which a verification no longer pins.
+fn pinned(n: u8) -> String {
+    format!(
+        "SELECT key FROM findings WHERE state NOT IN ('verified_fixed', 'dismissed') \
+         OR (state = 'verified_fixed' AND verified_fixed_at > ?{n})"
+    )
+}
+
+/// An occurrence row's size as pinned evidence counts it against [`PINNED_CAP`]: its text
+/// columns' bytes and 32 for the rest of the row.
+const OCCURRENCE_BYTES: &str = "(length(CAST(message AS BLOB)) \
+     + COALESCE(length(CAST(data AS BLOB)), 0) + COALESCE(length(env_record), 0) \
+     + COALESCE(length(span), 0) + 32)";
+
+/// One error outcome (`diagnostics.recent`'s rows). Times are ms since the Unix epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorRow {
+    pub at_ms: i64,
+    pub code: String,
+    pub tool: Option<String>,
+    pub job_id: Option<String>,
+    pub message: String,
+}
+
+/// One published event (the event log).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventRow {
+    pub at_ms: i64,
+    pub topic: String,
+    pub seq: u64,
+    /// Its data's string `kind`, if it has one.
+    pub kind: Option<String>,
+    /// Its data, as JSON.
+    pub data: String,
+}
+
+/// A finding, written whole (an existing `key` is replaced). Its state machine is plan DF
+/// Task 9's; pinning reads `state` and `verified_fixed_at_ms`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindingRow {
+    /// The whole SHA-256 of its code, a line feed and its place.
+    pub key: String,
+    /// `F-` and the first 6 hex digits of `key`.
+    pub id: String,
+    pub code: String,
+    pub place: String,
+    /// `new`, `ongoing`, `came_back`, `snoozed`, `verifying`, `verified_fixed` or `dismissed`.
+    pub state: String,
+    pub first_at_ms: i64,
+    pub last_at_ms: i64,
+    pub occurrences: u64,
+    /// When it became `verified_fixed`.
+    pub verified_fixed_at_ms: Option<i64>,
+}
+
+/// One occurrence row of a finding (Appendix M "An occurrence").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OccurrenceRow {
+    /// Its finding's `key`.
+    pub finding: String,
+    pub at_ms: i64,
+    pub seq: u64,
+    pub message: String,
+    pub data: Option<String>,
+    pub env_record: Option<String>,
+    pub span: Option<String>,
+    pub repeats: u64,
+}
+
+/// A row for [`Store::write`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row {
+    Error(ErrorRow),
+    Event(EventRow),
+    Finding(FindingRow),
+    Occurrence(OccurrenceRow),
+}
+
+/// What the writer is asked to do, in order.
+enum Command {
+    Rows(Vec<Row>),
+    /// The bus's sink has events waiting ([`Shared::lines`]): the first of a batch, or
+    /// [`BATCH_ROWS`] of them.
+    Lines,
+    /// Commit what is queued, then answer.
+    Flush(Sender<()>),
+    /// Commit what is queued, prune as of `now_ms`, then answer.
+    Prune(i64, Sender<()>),
+    /// Commit what is queued, close the file and stop.
+    Close,
+}
+
+/// An event the bus published, as the sink queues it: its `lil/event` line, which the writer
+/// parses.
+struct Line {
+    at_ms: i64,
+    topic: Arc<str>,
+    seq: u64,
+    line: Arc<str>,
+}
+
+/// The store's state shared by the writer and every handle.
+struct Shared {
+    /// The one connection; `None` once closed.
+    conn: Mutex<Option<Connection>>,
+    /// The events the bus's sink queued for the writer. A buffer rather than a message each:
+    /// `publish` pays one uncontended lock and a push, and the writer is woken twice a batch.
+    lines: Mutex<Vec<Line>>,
+    /// The file, while the store is on it: a switch to memory copies it from here.
+    file: Option<PathBuf>,
+    /// The writer has stopped (closed, or panicked): the sink takes nothing more.
+    writer_gone: AtomicBool,
+    memory_only: AtomicBool,
+    failed_writes: AtomicU64,
+    /// Why the store went to memory, until the hook has been handed it.
+    unavailable: Mutex<Unavailable>,
+}
+
+#[derive(Default)]
+struct Unavailable {
+    why: Option<String>,
+    hook: Option<UnavailableHook>,
+    raised: bool,
+}
+
+impl Shared {
+    fn conn(&self) -> MutexGuard<'_, Option<Connection>> {
+        // A statement that failed leaves the connection usable.
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lines(&self) -> MutexGuard<'_, Vec<Line>> {
+        self.lines.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn unavailable(&self) -> MutexGuard<'_, Unavailable> {
+        self.unavailable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records that the store is in memory because of `why`; the first such reason of the run
+    /// goes to the hook, once. Called with no connection lock held.
+    fn went_to_memory(&self, why: String) {
+        self.memory_only.store(true, Ordering::SeqCst);
+        let raise = {
+            let mut u = self.unavailable();
+            u.why.get_or_insert(why);
+            u.take_raise()
+        };
+        if let Some((hook, why)) = raise {
+            hook(&why);
+        }
+    }
+}
+
+/// The hook that raises `diagnostics.store_unavailable`.
+pub type UnavailableHook = Box<dyn Fn(&str) + Send + Sync>;
+
+impl Unavailable {
+    /// The hook and the reason to hand it, once both are there; never twice.
+    fn take_raise(&mut self) -> Option<(UnavailableHook, String)> {
+        if self.raised || self.why.is_none() || self.hook.is_none() {
+            return None;
+        }
+        self.raised = true;
+        Some((self.hook.take()?, self.why.clone()?))
+    }
+}
+
+/// `diagnostics.db` (module docs).
+pub struct Store {
+    shared: Arc<Shared>,
+    tx: Sender<Command>,
+    clock: Arc<dyn Clock>,
+    writer: Mutex<Option<JoinHandle<()>>>,
+    path: PathBuf,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("path", &self.path)
+            .field("memory_only", &self.is_memory_only())
+            .finish_non_exhaustive()
+    }
+}
+
+/// `t` as ms since the Unix epoch.
+pub fn ms(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn ms_of(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+}
+
+impl Store {
+    /// Opens (creating, or migrating forward) the store at `path` and starts its writer, which
+    /// prunes first as of `clock`'s wall time. Never fails: a file that can't be had gives a
+    /// store in memory for the run (module docs), [`Store::is_memory_only`].
+    pub fn open(path: &Path, clock: Arc<dyn Clock>) -> Store {
+        let (conn, why) = match open_file(path) {
+            Ok(conn) => (conn, None),
+            Err(why) => (
+                memory().expect("SQLite opens in memory"),
+                Some(format!(
+                    "{STORE_FILE} can't be opened ({why}); this run's diagnostics are kept in \
+                     memory"
+                )),
+            ),
+        };
+        let shared = Arc::new(Shared {
+            conn: Mutex::new(Some(conn)),
+            lines: Mutex::new(Vec::with_capacity(BATCH_ROWS)),
+            file: why.is_none().then(|| path.to_path_buf()),
+            writer_gone: AtomicBool::new(false),
+            memory_only: AtomicBool::new(false),
+            failed_writes: AtomicU64::new(0),
+            unavailable: Mutex::new(Unavailable::default()),
+        });
+        if let Some(why) = why {
+            shared.failed_writes.fetch_add(1, Ordering::SeqCst);
+            shared.went_to_memory(why);
+        }
+        let (tx, rx) = mpsc::channel();
+        let writer = {
+            let shared = shared.clone();
+            let clock = clock.clone();
+            std::thread::Builder::new()
+                .name("diagnostics-store".into())
+                .spawn(move || {
+                    let _gone = WriterGone(&shared);
+                    write_loop(&shared, &rx, clock.as_ref());
+                })
+                .expect("the diagnostics store's writer starts")
+        };
+        Store {
+            shared,
+            tx,
+            clock,
+            writer: Mutex::new(Some(writer)),
+            path: path.to_path_buf(),
+        }
+    }
+
+    /// Queues `batch` for the writer; never waits.
+    pub fn write(&self, batch: Vec<Row>) {
+        if !batch.is_empty() {
+            let _ = self.tx.send(Command::Rows(batch));
+        }
+    }
+
+    /// Waits until every row queued before it is committed.
+    pub fn flush(&self) {
+        let (done, wait) = mpsc::channel();
+        if self.tx.send(Command::Flush(done)).is_ok() {
+            let _ = wait.recv();
+        }
+    }
+
+    /// Prunes as of `now` (module docs), after every row queued before it is committed, and
+    /// waits for it.
+    pub fn prune(&self, now: SystemTime) {
+        let (done, wait) = mpsc::channel();
+        if self.tx.send(Command::Prune(ms(now), done)).is_ok() {
+            let _ = wait.recv();
+        }
+    }
+
+    /// The bytes of the file's pages in use (the page size times the pages not on the free
+    /// list), what [`STORE_CAP`] caps.
+    pub fn bytes(&self) -> u64 {
+        let guard = self.shared.conn();
+        guard
+            .as_ref()
+            .and_then(|c| used_bytes(c).ok())
+            .map_or(0, |b| u64::try_from(b).unwrap_or(0))
+    }
+
+    /// Whether the store keeps this run's rows in memory only (module docs).
+    pub fn is_memory_only(&self) -> bool {
+        self.shared.memory_only.load(Ordering::SeqCst)
+    }
+
+    /// How many writes didn't reach the file this run: a failed open, each batch or prune that
+    /// failed on the file, and each batch kept in memory after that.
+    pub fn failed_writes(&self) -> u64 {
+        self.shared.failed_writes.load(Ordering::SeqCst)
+    }
+
+    /// Sets the hook that raises `diagnostics.store_unavailable`; it is called once per run,
+    /// with why, at once if the store is already in memory.
+    pub fn set_unavailable_hook(&self, hook: UnavailableHook) {
+        let raise = {
+            let mut u = self.shared.unavailable();
+            if u.raised {
+                return;
+            }
+            u.hook = Some(hook);
+            u.take_raise()
+        };
+        if let Some((hook, why)) = raise {
+            hook(&why);
+        }
+    }
+
+    /// The sink the event bus hands each published event to (`EventBus::set_sink`): it queues
+    /// the event for the writer and never waits.
+    pub fn event_sink(&self) -> Arc<dyn EventSink> {
+        Arc::new(StoreSink {
+            shared: self.shared.clone(),
+            tx: self.tx.clone(),
+            clock: self.clock.clone(),
+        })
+    }
+
+    /// The newest `n` error outcomes committed, oldest first.
+    pub(crate) fn recent_errors(&self, n: usize) -> Vec<ErrorRow> {
+        let guard = self.shared.conn();
+        let Some(conn) = guard.as_ref() else {
+            return Vec::new();
+        };
+        let rows = conn
+            .prepare_cached(
+                "SELECT at, code, tool, job_id, message FROM errors ORDER BY id DESC LIMIT ?1",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map([i64::try_from(n).unwrap_or(i64::MAX)], |r| {
+                    Ok(ErrorRow {
+                        at_ms: r.get(0)?,
+                        code: r.get(1)?,
+                        tool: r.get(2)?,
+                        job_id: r.get(3)?,
+                        message: r.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            });
+        let mut rows = rows.unwrap_or_default();
+        rows.reverse();
+        rows
+    }
+
+    /// Commits what is queued, closes the file and stops the writer (at the core's shutdown,
+    /// and on drop). Rows queued later are dropped.
+    pub fn close(&self) {
+        let writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(writer) = writer {
+            let _ = self.tx.send(Command::Close);
+            // On the writer's own thread (its hook dropped the last handle), it stops by itself
+            // after this command.
+            if writer.thread().id() != std::thread::current().id() {
+                let _ = writer.join();
+            }
+        }
+    }
+}
+
+/// Marks the writer stopped when its thread ends, however it ends, and lets its queue go.
+struct WriterGone<'a>(&'a Shared);
+
+impl Drop for WriterGone<'_> {
+    fn drop(&mut self) {
+        self.0.writer_gone.store(true, Ordering::SeqCst);
+        self.0.lines().clear();
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// [`Store::event_sink`].
+struct StoreSink {
+    shared: Arc<Shared>,
+    tx: Sender<Command>,
+    clock: Arc<dyn Clock>,
+}
+
+impl EventSink for StoreSink {
+    fn published(&self, topic: &Arc<str>, seq: u64, line: &Arc<str>) -> bool {
+        if self.shared.writer_gone.load(Ordering::SeqCst) {
+            return false;
+        }
+        let at_ms = ms(self.clock.utc_now());
+        let queued = {
+            let mut lines = self.shared.lines();
+            if lines.len() >= MAX_QUEUED_EVENTS {
+                return false;
+            }
+            lines.push(Line {
+                at_ms,
+                topic: topic.clone(),
+                seq,
+                line: line.clone(),
+            });
+            lines.len()
+        };
+        if queued == 1 || queued == BATCH_ROWS {
+            let _ = self.tx.send(Command::Lines);
+        }
+        true
+    }
+}
+
+/// A new in-memory store with the current tables.
+fn memory() -> rusqlite::Result<Connection> {
+    let conn = Connection::open_in_memory()?;
+    create(&conn)?;
+    Ok(conn)
+}
+
+fn create(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SCHEMA_V1)?;
+    conn.pragma_update(None, "user_version", USER_VERSION)
+}
+
+/// A new in-memory store holding what the file at `file` holds, as far as it can be read;
+/// with empty tables when it can't (module docs).
+fn memory_from(file: Option<&Path>) -> rusqlite::Result<Connection> {
+    let conn = memory()?;
+    match file.map(|f| copy_into(&conn, f)) {
+        Some(Err(_)) => {
+            drop(conn);
+            memory()
+        }
+        _ => Ok(conn),
+    }
+}
+
+/// Copies every table of the file at `file` into `conn`'s, in one transaction.
+fn copy_into(conn: &Connection, file: &Path) -> rusqlite::Result<()> {
+    let name = file
+        .to_str()
+        .ok_or_else(|| rusqlite::Error::InvalidPath(file.to_path_buf()))?;
+    conn.execute("ATTACH DATABASE ?1 AS disk", [name])?;
+    let copied = conn.unchecked_transaction().and_then(|tx| {
+        for table in TABLES {
+            tx.execute(
+                &format!("INSERT INTO main.{table} SELECT * FROM disk.{table}"),
+                [],
+            )?;
+        }
+        tx.commit()
+    });
+    let detached = conn.execute("DETACH DATABASE disk", []);
+    copied.and(detached.map(|_| ()))
+}
+
+/// The file at `path`, opened, migrated forward and checked; `Err` says why it can't be used.
+fn open_file(path: &Path) -> Result<Connection, String> {
+    if let Some(parent) = path.parent() {
+        fsops::ensure_dir(parent).map_err(|e| format!("its folder can't be made: {e}"))?;
+    }
+    let mut conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| e.to_string())?;
+    // SQLite opens a write-protected file read-only rather than failing.
+    if conn
+        .is_readonly(rusqlite::MAIN_DB)
+        .map_err(|e| e.to_string())?
+    {
+        return Err("the file is read-only".to_string());
+    }
+    conn.busy_timeout(BUSY_TIMEOUT).map_err(|e| e.to_string())?;
+    let version: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if version > USER_VERSION {
+        return Err(format!(
+            "user_version {version} is newer than this core's {USER_VERSION}"
+        ));
+    }
+    let tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let fresh = version == 0 && tables == 0;
+    if fresh {
+        // Only an empty file takes a new vacuum mode without a VACUUM.
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+            .map_err(|e| e.to_string())?;
+    }
+    let _mode: String = conn
+        .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "synchronous", "NORMAL")
+        .map_err(|e| e.to_string())?;
+    if version < USER_VERSION {
+        if !fresh {
+            copy_before_migration(&conn, path, version)?;
+        }
+        migrate(&mut conn, version)?;
+        let vacuum: i64 = conn
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if vacuum != 2 {
+            // An older file takes the vacuum mode of a new one with a VACUUM.
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+                .map_err(|e| format!("the vacuum after the migration failed: {e}"))?;
+        }
+    }
+    for table in TABLES {
+        conn.prepare(&format!("SELECT * FROM {table} LIMIT 0"))
+            .map_err(|e| format!("table {table}: {e}"))?;
+    }
+    Ok(conn)
+}
+
+/// `diagnostics.db.v<version>` beside `path`, the copy made before a migration.
+pub fn migration_copy(path: &Path, version: i64) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".v{version}"));
+    PathBuf::from(name)
+}
+
+/// Copies the file, at `version`, with `VACUUM INTO` (module docs).
+fn copy_before_migration(conn: &Connection, path: &Path, version: i64) -> Result<(), String> {
+    let copy = migration_copy(path, version);
+    if copy
+        .try_exists()
+        .map_err(|e| format!("cannot look at the copy: {e}"))?
+    {
+        // A copy of this version was made by an earlier attempt: it is kept as it is.
+        return Ok(());
+    }
+    let target = copy
+        .to_str()
+        .ok_or_else(|| "the copy's path isn't Unicode".to_string())?;
+    conn.execute("VACUUM INTO ?1", [target])
+        .map_err(|e| format!("the copy before the migration failed: {e}"))?;
+    Ok(())
+}
+
+/// Brings `conn` from `from` to [`USER_VERSION`], each step and its `user_version` in one
+/// transaction.
+fn migrate(conn: &mut Connection, from: i64) -> Result<(), String> {
+    for version in from..USER_VERSION {
+        let step = usize::try_from(version)
+            .ok()
+            .and_then(|v| MIGRATIONS.get(v))
+            .ok_or_else(|| format!("no migration from user_version {version}"))?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute_batch(step)
+            .and_then(|()| tx.pragma_update(None, "user_version", version + 1))
+            .and_then(|()| tx.commit())
+            .map_err(|e| format!("the migration from user_version {version} failed: {e}"))?;
+    }
+    Ok(())
+}
+
+/// The bytes of the pages in use.
+fn used_bytes(conn: &Connection) -> rusqlite::Result<i64> {
+    let pages: i64 = conn.pragma_query_value(None, "page_count", |r| r.get(0))?;
+    let free: i64 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
+    let size: i64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
+    Ok((pages - free) * size)
+}
+
+/// The writer (module docs).
+fn write_loop(shared: &Shared, rx: &Receiver<Command>, clock: &dyn Clock) {
+    run(shared, |conn| prune(conn, ms(clock.utc_now())));
+    let mut pending: Vec<Row> = Vec::new();
+    let mut batch_due: Option<Instant> = None;
+    let mut prune_due = clock.monotonic() + PRUNE_EVERY;
+    loop {
+        let to_prune = prune_due.saturating_sub(clock.monotonic());
+        let wait = batch_due.map_or(to_prune, |due| {
+            due.saturating_duration_since(Instant::now()).min(to_prune)
+        });
+        let command = rx.recv_timeout(wait);
+        // The hourly prune, by the clock, before the command: a flush that woke the writer
+        // past the hour answers after it.
+        if clock.monotonic() >= prune_due {
+            run(shared, |conn| prune(conn, ms(clock.utc_now())));
+            prune_due = clock.monotonic() + PRUNE_EVERY;
+        }
+        match command {
+            Ok(Command::Rows(rows)) => {
+                batch_due.get_or_insert_with(|| Instant::now() + BATCH_EVERY);
+                pending.extend(rows);
+            }
+            Ok(Command::Lines) => {
+                batch_due.get_or_insert_with(|| Instant::now() + BATCH_EVERY);
+            }
+            Ok(Command::Flush(done)) => {
+                commit(shared, &mut pending, &mut batch_due);
+                let _ = done.send(());
+            }
+            Ok(Command::Prune(now_ms, done)) => {
+                commit(shared, &mut pending, &mut batch_due);
+                run(shared, |conn| prune(conn, now_ms));
+                let _ = done.send(());
+            }
+            Ok(Command::Close) | Err(RecvTimeoutError::Disconnected) => {
+                commit(shared, &mut pending, &mut batch_due);
+                if let Some(conn) = shared.conn().take() {
+                    let _ = conn.close();
+                }
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        let now = Instant::now();
+        let waiting = pending.len() + shared.lines().len();
+        if waiting >= BATCH_ROWS || batch_due.is_some_and(|due| due <= now) {
+            commit(shared, &mut pending, &mut batch_due);
+        }
+    }
+}
+
+/// The row of an event the bus published, from its `lil/event` line.
+fn event_row(at_ms: i64, topic: &str, seq: u64, line: &str) -> EventRow {
+    let mut message: Value = serde_json::from_str(line).unwrap_or(Value::Null);
+    let data = message
+        .get_mut("params")
+        .and_then(|p| p.get_mut("data"))
+        .map_or(Value::Null, Value::take);
+    EventRow {
+        at_ms,
+        topic: topic.to_string(),
+        seq,
+        kind: data.get("kind").and_then(Value::as_str).map(str::to_string),
+        data: data.to_string(),
+    }
+}
+
+/// Commits the pending rows, and the events the sink queued, in one transaction (module docs:
+/// a failure moves the store to memory with them).
+fn commit(shared: &Shared, pending: &mut Vec<Row>, batch_due: &mut Option<Instant>) {
+    *batch_due = None;
+    let lines = std::mem::replace(&mut *shared.lines(), Vec::with_capacity(BATCH_ROWS));
+    let mut rows = std::mem::take(pending);
+    rows.extend(
+        lines
+            .iter()
+            .map(|l| Row::Event(event_row(l.at_ms, &l.topic, l.seq, &l.line))),
+    );
+    if rows.is_empty() {
+        return;
+    }
+    let in_memory = shared.memory_only.load(Ordering::SeqCst);
+    run(shared, |conn| insert(conn, &rows));
+    if in_memory {
+        // A batch that couldn't go to the file (module docs).
+        shared.failed_writes.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Runs `step` on the store's connection. When it fails on the file, the failure is counted,
+/// the store moves to memory with a copy of the file's rows, and `step` runs again there (a
+/// step that fails in memory too is given up).
+fn run(shared: &Shared, step: impl Fn(&mut Connection) -> rusqlite::Result<()>) {
+    let failed = {
+        let mut guard = shared.conn();
+        let Some(conn) = guard.as_mut() else {
+            return;
+        };
+        match step(conn) {
+            Ok(()) => None,
+            // Memory itself failed: there is nothing more to fall back to.
+            Err(_) if shared.memory_only.load(Ordering::SeqCst) => None,
+            Err(e) => {
+                shared.failed_writes.fetch_add(1, Ordering::SeqCst);
+                match memory_from(shared.file.as_deref()) {
+                    Ok(mut fresh) => {
+                        let _ = step(&mut fresh);
+                        if let Some(old) = guard.replace(fresh) {
+                            let _ = old.close();
+                        }
+                    }
+                    Err(_) => {
+                        guard.take();
+                    }
+                }
+                Some(e)
+            }
+        }
+    };
+    if let Some(e) = failed {
+        shared.went_to_memory(format!(
+            "a write to {STORE_FILE} failed ({e}); this run's diagnostics are kept in memory"
+        ));
+    }
+}
+
+fn insert(conn: &mut Connection, rows: &[Row]) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    for row in rows {
+        match row {
+            Row::Error(r) => {
+                tx.prepare_cached(
+                    "INSERT INTO errors (at, code, tool, job_id, message) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?
+                .execute(params![r.at_ms, r.code, r.tool, r.job_id, r.message])?;
+            }
+            Row::Event(r) => {
+                tx.prepare_cached(
+                    "INSERT INTO events (at, topic, seq, kind, data) VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?
+                .execute(params![
+                    r.at_ms,
+                    r.topic,
+                    i64::try_from(r.seq).unwrap_or(i64::MAX),
+                    r.kind,
+                    r.data
+                ])?;
+            }
+            Row::Finding(r) => {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO findings (key, id, code, place, state, first_at, \
+                     last_at, occurrences, verified_fixed_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )?
+                .execute(params![
+                    r.key,
+                    r.id,
+                    r.code,
+                    r.place,
+                    r.state,
+                    r.first_at_ms,
+                    r.last_at_ms,
+                    i64::try_from(r.occurrences).unwrap_or(i64::MAX),
+                    r.verified_fixed_at_ms
+                ])?;
+            }
+            Row::Occurrence(r) => {
+                tx.prepare_cached(
+                    "INSERT INTO occurrences (finding, at, seq, message, data, env_record, span, \
+                     repeats) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )?
+                .execute(params![
+                    r.finding,
+                    r.at_ms,
+                    i64::try_from(r.seq).unwrap_or(i64::MAX),
+                    r.message,
+                    r.data,
+                    r.env_record,
+                    r.span,
+                    i64::try_from(r.repeats).unwrap_or(i64::MAX)
+                ])?;
+            }
+        }
+    }
+    tx.commit()
+}
+
+/// Prunes as of `now_ms` (module docs).
+fn prune(conn: &mut Connection, now_ms: i64) -> rusqlite::Result<()> {
+    let old = now_ms.saturating_sub(ms_of(KEEP_FOR));
+    let fixed = now_ms.saturating_sub(ms_of(PINNED_AFTER_FIX));
+    // 1. Older than 90 days.
+    let mut deleted = conn.execute("DELETE FROM errors WHERE at < ?1", [old])?;
+    deleted += conn.execute("DELETE FROM events WHERE at < ?1", [old])?;
+    deleted += conn.execute(
+        &format!(
+            "DELETE FROM occurrences WHERE at < ?1 AND finding NOT IN ({})",
+            pinned(2)
+        ),
+        params![old, fixed],
+    )?;
+    // 2. Pinned evidence over its cap: the largest finding's middle first.
+    deleted += trim_pinned(conn, fixed)?;
+    // 3. The oldest unpinned rows until the pages in use are under the cap.
+    deleted += trim_to_cap(conn, fixed)?;
+    if deleted > 0 {
+        // The pragma frees one page per step: it runs to its end.
+        let mut vacuum = conn.prepare("PRAGMA incremental_vacuum")?;
+        let mut freeing = vacuum.query([])?;
+        while freeing.next()?.is_some() {}
+        drop(freeing);
+        drop(vacuum);
+        let _: Option<i64> = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .optional()?;
+    }
+    Ok(())
+}
+
+fn trim_pinned(conn: &Connection, fixed: i64) -> rusqlite::Result<usize> {
+    let mut deleted = 0;
+    let keep = i64::from(KEEP_FIRST + KEEP_LAST);
+    let cap = i64::try_from(PINNED_CAP).unwrap_or(i64::MAX);
+    loop {
+        let pinned_bytes: i64 = conn.query_row(
+            &format!(
+                "SELECT COALESCE(SUM({OCCURRENCE_BYTES}), 0) FROM occurrences \
+                 WHERE finding IN ({})",
+                pinned(1)
+            ),
+            [fixed],
+            |r| r.get(0),
+        )?;
+        if pinned_bytes <= cap {
+            return Ok(deleted);
+        }
+        let largest: Option<(String, i64)> = conn
+            .query_row(
+                &format!(
+                    "SELECT finding, COUNT(*) FROM occurrences WHERE finding IN ({}) \
+                     GROUP BY finding HAVING COUNT(*) > ?2 \
+                     ORDER BY SUM({OCCURRENCE_BYTES}) DESC LIMIT 1",
+                    pinned(1)
+                ),
+                params![fixed, keep],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((finding, count)) = largest else {
+            // Every pinned finding is down to its first and last occurrences.
+            return Ok(deleted);
+        };
+        // Its middle, oldest first, as far as brings the evidence under the cap.
+        let middle: Vec<(i64, i64)> = conn
+            .prepare(&format!(
+                "SELECT id, {OCCURRENCE_BYTES} FROM occurrences WHERE finding = ?1 \
+                 ORDER BY at, seq, id LIMIT ?2 OFFSET ?3"
+            ))?
+            .query_map(params![finding, count - keep, i64::from(KEEP_FIRST)], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut excess = pinned_bytes - cap;
+        let mut delete = conn.prepare_cached("DELETE FROM occurrences WHERE id = ?1")?;
+        for (id, bytes) in middle {
+            if excess <= 0 {
+                break;
+            }
+            deleted += delete.execute([id])?;
+            excess -= bytes;
+        }
+    }
+}
+
+fn trim_to_cap(conn: &Connection, fixed: i64) -> rusqlite::Result<usize> {
+    let cap = i64::try_from(STORE_CAP).unwrap_or(i64::MAX);
+    let mut deleted = 0;
+    loop {
+        let used = used_bytes(conn)?;
+        if used < cap {
+            return Ok(deleted);
+        }
+        let rows: i64 = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM errors) + (SELECT COUNT(*) FROM events) \
+             + (SELECT COUNT(*) FROM occurrences)",
+            [],
+            |r| r.get(0),
+        )?;
+        if rows == 0 {
+            return Ok(deleted);
+        }
+        // Enough of the oldest rows, at the average row's size, to come under the cap, and a
+        // tenth more; the loop measures again.
+        let average = (used / rows).max(1);
+        let n = ((used - cap) / average + 1) * 11 / 10 + 16;
+        let cutoff: Option<i64> = conn
+            .query_row(
+                &format!(
+                    "SELECT at FROM (SELECT at FROM errors UNION ALL SELECT at FROM events \
+                     UNION ALL SELECT at FROM occurrences WHERE finding NOT IN ({})) \
+                     ORDER BY at LIMIT 1 OFFSET ?2",
+                    pinned(1)
+                ),
+                params![fixed, n - 1],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let cutoff = cutoff.unwrap_or(i64::MAX);
+        let mut gone = conn.execute("DELETE FROM errors WHERE at <= ?1", [cutoff])?;
+        gone += conn.execute("DELETE FROM events WHERE at <= ?1", [cutoff])?;
+        gone += conn.execute(
+            &format!(
+                "DELETE FROM occurrences WHERE at <= ?1 AND finding NOT IN ({})",
+                pinned(2)
+            ),
+            params![cutoff, fixed],
+        )?;
+        if gone == 0 {
+            // Only pinned rows are left.
+            return Ok(deleted);
+        }
+        deleted += gone;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test] // spec: QA-105
+    fn an_event_line_gives_its_kind_and_data() {
+        let line = r#"{"jsonrpc":"2.0","method":"lil/event","params":{"topic":"t","seq":3,"kind":"event","data":{"kind":"error","code":"x"}}}"#;
+        let row = event_row(5, "t", 3, line);
+        assert_eq!(row.kind.as_deref(), Some("error"));
+        assert_eq!(row.data, r#"{"kind":"error","code":"x"}"#);
+        let row = event_row(5, "t", 3, "not json");
+        assert_eq!((row.kind, row.data.as_str()), (None, "null"));
+    }
+
+    #[test] // spec: QA-105, QA-117
+    fn the_sink_takes_no_more_than_its_bound() {
+        let shared = Arc::new(Shared {
+            conn: Mutex::new(None),
+            lines: Mutex::new(Vec::new()),
+            file: None,
+            writer_gone: AtomicBool::new(false),
+            memory_only: AtomicBool::new(false),
+            failed_writes: AtomicU64::new(0),
+            unavailable: Mutex::new(Unavailable::default()),
+        });
+        let (tx, _rx) = mpsc::channel();
+        let sink = StoreSink {
+            shared: shared.clone(),
+            tx,
+            clock: Arc::new(lil_platform::SystemClock::new()),
+        };
+        let (topic, line): (Arc<str>, Arc<str>) = (Arc::from("t"), Arc::from("{}"));
+        for seq in 0..MAX_QUEUED_EVENTS {
+            assert!(sink.published(&topic, seq as u64, &line));
+        }
+        assert!(!sink.published(&topic, 0, &line), "one past the bound");
+        assert_eq!(shared.lines().len(), MAX_QUEUED_EVENTS);
+        // A stopped writer takes nothing, even with room.
+        shared.lines().clear();
+        shared.writer_gone.store(true, Ordering::SeqCst);
+        assert!(!sink.published(&topic, 0, &line));
+    }
+
+    #[test] // spec: QA-105
+    fn the_copy_is_named_after_the_old_version() {
+        let copy = migration_copy(&Path::new("x").join("diagnostics.db"), 0);
+        assert_eq!(copy, Path::new("x").join("diagnostics.db.v0"));
+    }
+}

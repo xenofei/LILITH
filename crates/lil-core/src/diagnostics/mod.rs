@@ -10,10 +10,16 @@
 //!
 //! [`tools`] registers them.
 //!
+//! - **The store** ([`store`], QA-105, PDF-R6): `diagnostics.db` in the local folder, opened by
+//!   the server at start and handed to [`Diagnostics::new`], closed at the end of its shutdown.
+//!   When it can't be opened or written it keeps the run's rows in memory, and the first
+//!   failure is raised once as `diagnostics.store_unavailable`, a recent error with no tool
+//!   (plan DF Task 9 makes it a finding).
 //! - **Recent errors** ([`recent`]): the dispatcher tells [`Diagnostics::record_error`] of
 //!   every error outcome of a `tools/call` (through `tools`' `ErrorSink`, so `tools` names no
-//!   type of this module); the last [`RECENT_CAPACITY`] are kept in memory, grouped by code,
-//!   and each is published on the `diagnostics` topic as `{kind: "error", code, tool?, at}`.
+//!   type of this module); each is written to the store's `errors` table, `diagnostics.recent`
+//!   groups the last [`RECENT_CAPACITY`] by code, and each is published on the `diagnostics`
+//!   topic as `{kind: "error", code, tool?, at}`.
 //!   A job's final failure is one too (Checkpoint A ruling): as a [`JobCompletion`] it records
 //!   the error with the job's kind as the tool and the job's id; a cancel, a job that never
 //!   started and a resolved unknown job are not failures. Every message is kept redacted as a
@@ -35,6 +41,7 @@
 
 pub mod bundle;
 pub mod recent;
+pub mod store;
 pub mod tools;
 
 use std::collections::{BTreeMap, HashSet};
@@ -42,16 +49,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lil_platform::{Clock, Env};
-use lil_protocol::{CallerKind, ErrorBody, Outcome, ToolOutput};
+use lil_protocol::{CallerKind, ErrorBody, Outcome, ToolOutput, codes};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::json;
 
 pub use crate::redact::Redactor;
 pub use bundle::{BundleResult, LOG_TAIL_BYTES};
+use recent::STORED_MESSAGE_CHARS;
 pub use recent::{
     DEFAULT_RECENT, ErrorGroup, MAX_MESSAGE_CHARS, MAX_RECENT, RECENT_CAPACITY, cut_message,
 };
+use store::{ErrorRow, Row};
+pub use store::{STORE_FILE, Store};
 pub use tools::register_diagnostics_tools;
 
 use crate::engines::tools::EnginesSlot;
@@ -74,8 +84,8 @@ pub const DIAGNOSTICS_TOPIC: &str = "diagnostics";
 /// with Task 18.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct Health {
-    /// The events the core dropped since it started, by reason: `client_queue_full` and
-    /// `payload_too_large`, each listed.
+    /// The events the core dropped since it started, by reason: `client_queue_full`,
+    /// `payload_too_large` and `store_queue_full`, each listed.
     pub dropped: BTreeMap<String, u64>,
     /// The events the core published of a kind the event registry doesn't declare.
     pub unknown_kinds: u64,
@@ -94,7 +104,8 @@ pub struct Diagnostics {
     clock: Arc<dyn Clock>,
     events: Arc<EventBus>,
     sources: DiagnosticsSources,
-    errors: Mutex<recent::Ring>,
+    /// `diagnostics.db` (module docs); shared with the bundle's blocking read.
+    store: Arc<Store>,
     /// Each app that said hello, with its `build_id`.
     apps: Mutex<BTreeMap<String, String>>,
     /// Every bundle path handed out (lower-cased): never handed out again.
@@ -113,25 +124,43 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Diagnostics {
+    /// Diagnostics over `store` (module docs); a store that is already in memory raises
+    /// `diagnostics.store_unavailable` at once, one that goes to memory later when it does.
     pub fn new(
         env: Env,
         clock: Arc<dyn Clock>,
         events: Arc<EventBus>,
         sources: DiagnosticsSources,
+        store: Store,
     ) -> Arc<Diagnostics> {
-        Arc::new(Diagnostics {
+        let diagnostics = Arc::new(Diagnostics {
             env,
             clock,
             events,
             sources,
-            errors: Mutex::new(recent::Ring::default()),
+            store: Arc::new(store),
             apps: Mutex::new(BTreeMap::new()),
             handed: Arc::new(Mutex::new(HashSet::new())),
-        })
+        });
+        let weak = Arc::downgrade(&diagnostics);
+        diagnostics
+            .store
+            .set_unavailable_hook(Box::new(move |why: &str| {
+                if let Some(d) = weak.upgrade() {
+                    let at_ms = store::ms(d.clock.utc_now());
+                    d.record_error(codes::DIAGNOSTICS_STORE_UNAVAILABLE.code, None, why, at_ms);
+                }
+            }));
+        diagnostics
     }
 
-    /// Keeps an error outcome (at most the last [`RECENT_CAPACITY`]) and publishes it on the
-    /// `diagnostics` topic as `{kind: "error", code, tool?, at}`.
+    /// The store (module docs).
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Writes an error outcome to the store and publishes it on the `diagnostics` topic as
+    /// `{kind: "error", code, tool?, at}`.
     pub fn record_error(&self, code: &str, tool: Option<&str>, message: &str, at_ms: i64) {
         self.record(code, tool, None, message, at_ms);
     }
@@ -153,7 +182,13 @@ impl Diagnostics {
         let suite_toml = self.env.read_suite_toml().ok();
         let (message, _) =
             crate::redact::redactor_for(&self.env, suite_toml.as_deref()).text(message);
-        lock(&self.errors).push(code, tool, job_id, &message, at_ms);
+        self.store.write(vec![Row::Error(ErrorRow {
+            at_ms,
+            code: code.to_string(),
+            tool: tool.map(str::to_string),
+            job_id: job_id.map(str::to_string),
+            message: cut_message(&message, STORED_MESSAGE_CHARS),
+        })]);
         let mut data = json!({"kind": "error", "code": code});
         if let Some(tool) = tool {
             data["tool"] = json!(tool);
@@ -167,11 +202,7 @@ impl Diagnostics {
 
     /// Records job `job`'s final failure `error` (module docs).
     fn record_job_error(&self, job: &JobCtx, error: &ErrorBody) {
-        let at_ms = self
-            .clock
-            .utc_now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        let at_ms = store::ms(self.clock.utc_now());
         self.record(
             &error.code,
             Some(job.spec.kind),
@@ -182,19 +213,14 @@ impl Diagnostics {
     }
 
     /// The kept errors, one group per code, the one whose last error is newest first; at most
-    /// `limit` groups, each `last_message` cut at [`MAX_MESSAGE_CHARS`].
+    /// `limit` groups, each `last_message` cut at [`MAX_MESSAGE_CHARS`]. It waits for the
+    /// store's writer ([`recent_uncut`]): on the runtime, call it with `spawn_blocking`.
     pub fn recent(&self, limit: u32) -> Vec<ErrorGroup> {
-        let mut groups = self.recent_uncut(limit);
+        let mut groups = recent_uncut(&self.store, limit);
         for g in &mut groups {
             g.last_message = cut_message(&g.last_message, MAX_MESSAGE_CHARS);
         }
         groups
-    }
-
-    /// [`Diagnostics::recent`] with each `last_message` as kept, for the bundle to redact
-    /// before it cuts.
-    pub(crate) fn recent_uncut(&self, limit: u32) -> Vec<ErrorGroup> {
-        lock(&self.errors).groups(limit)
     }
 
     /// The apps that said hello, by app, with their `build_id`.
@@ -249,4 +275,13 @@ impl ConnObserver for Diagnostics {
     }
 
     fn closed(&self, _conn_id: u64) {}
+}
+
+/// [`Diagnostics::recent`] with each `last_message` as kept, for the bundle to redact before
+/// it cuts. It waits for the store's writer to commit every error queued before it, so it reads
+/// them all (a just-recorded error too); it blocks, so the tool and the bundle run it with
+/// `spawn_blocking`.
+pub(crate) fn recent_uncut(store: &Store, limit: u32) -> Vec<ErrorGroup> {
+    store.flush();
+    recent::groups(&store.recent_errors(RECENT_CAPACITY), limit)
 }

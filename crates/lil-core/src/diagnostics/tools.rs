@@ -37,8 +37,9 @@ const BUNDLE_DESCRIPTION: &str = "Writes a diagnostics bundle, one zip in the su
 
 const HEALTH_DESCRIPTION: &str = "Returns Diagnostics' own health: how many events the core \
     dropped since it started, by reason (client_queue_full: a subscriber's event queue was full; \
-    payload_too_large: an event too large to send), and how many events it published of a kind \
-    the event registry doesn't declare.";
+    payload_too_large: an event too large to send; store_queue_full: an event the diagnostics \
+    store's queue didn't take), and how many events it published of a kind the event registry \
+    doesn't declare.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -85,7 +86,16 @@ pub fn register_diagnostics_tools(reg: &mut Registry, diagnostics: &Arc<Diagnost
                         ctx.trace_id.clone(),
                     ));
                 }
-                let errors = d.recent(limit);
+                // The read waits for the store's writer: off the runtime's workers.
+                let errors = tokio::task::spawn_blocking(move || d.recent(limit))
+                    .await
+                    .map_err(|e| {
+                        ErrorBody::new(
+                            &codes::CORE_BUG,
+                            format!("diagnostics.recent stopped: {e}. This is a bug in LILITH."),
+                            ctx.trace_id.clone(),
+                        )
+                    })?;
                 let summary = format!("{} error code(s)", errors.len());
                 Ok((RecentResult { errors }, summary))
             })

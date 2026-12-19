@@ -1,0 +1,729 @@
+//! `diagnostics.db` (QA-105; PDF-R6; Appendix M "The store"): pruning by age and by size, the
+//! pinned evidence of open and recently fixed findings, the hourly prune, the copy before a
+//! migration, a store that can't open (a read-only file, a newer version: the core runs on, in
+//! memory, and raises `diagnostics.store_unavailable` once) or stops writing mid-run (it keeps
+//! what it had), a closed store's sink, recent errors that outlast a restart, and Review Focus
+//! 1's burst of 200,000 events.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use lil_core::diagnostics::store::{
+    ErrorRow, EventRow, FindingRow, OccurrenceRow, PINNED_CAP, PRUNE_EVERY, Row, STORE_CAP, TABLES,
+    USER_VERSION, migration_copy, ms,
+};
+use lil_core::diagnostics::{
+    DIAGNOSTICS_TOPIC, Diagnostics, DiagnosticsSources, STORE_FILE, Store,
+};
+use lil_core::events::EventBus;
+use lil_platform::{Clock, SystemClock};
+use lil_testkit::files::write_file;
+use lil_testkit::{CoreFixture, FakeClock, RawPipe, TestEnv};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{Value, json};
+
+const DAY_MS: i64 = 86_400_000;
+/// "Now" for the pruning tests.
+const NOW_MS: i64 = 1_790_000_000_000;
+const MB: usize = 1_000_000;
+
+fn at(ms: i64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(u64::try_from(ms).unwrap())
+}
+
+fn store_path(env: &TestEnv) -> PathBuf {
+    env.env.local_dir().join(STORE_FILE)
+}
+
+fn open(env: &TestEnv) -> Store {
+    Store::open(&store_path(env), FakeClock::new())
+}
+
+/// The pinned evidence in the file, in bytes as the cap counts them: a message of `n` bytes
+/// and nothing else is `n` + 32.
+fn pinned_bytes(path: &Path) -> i64 {
+    query(path, "SELECT SUM(length(message) + 32) FROM occurrences")
+}
+
+/// The first column of the first row of `sql`, read from the file by a connection of its own.
+fn query(path: &Path, sql: &str) -> i64 {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// The seqs of `finding`'s occurrences left in the file, in order.
+fn occurrence_seqs(path: &Path, finding: &str) -> Vec<i64> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT seq FROM occurrences WHERE finding = ?1 ORDER BY at, seq")
+        .unwrap();
+    stmt.query_map([finding], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<i64>>>()
+        .unwrap()
+}
+
+fn error(at_ms: i64, message: String) -> Row {
+    Row::Error(ErrorRow {
+        at_ms,
+        code: "store.io".into(),
+        tool: Some("x.tool".into()),
+        job_id: None,
+        message,
+    })
+}
+
+fn event(at_ms: i64, seq: u64, data: String) -> Row {
+    Row::Event(EventRow {
+        at_ms,
+        topic: DIAGNOSTICS_TOPIC.into(),
+        seq,
+        kind: Some("error".into()),
+        data,
+    })
+}
+
+fn finding(key: &str, state: &str, verified_fixed_at_ms: Option<i64>) -> Row {
+    Row::Finding(FindingRow {
+        key: key.into(),
+        id: format!("F-{}", &key[..6]),
+        code: "store.io".into(),
+        place: format!("check:{key}"),
+        state: state.into(),
+        first_at_ms: NOW_MS - 200 * DAY_MS,
+        last_at_ms: NOW_MS,
+        occurrences: 1,
+        verified_fixed_at_ms,
+    })
+}
+
+/// `n` occurrences of `key`, seq 1..=n, one a minute from `from_ms`, each `bytes` long.
+fn occurrences(key: &str, n: u64, from_ms: i64, bytes: usize) -> Vec<Row> {
+    (1..=n)
+        .map(|seq| {
+            Row::Occurrence(OccurrenceRow {
+                finding: key.into(),
+                at_ms: from_ms + i64::try_from(seq).unwrap() * 60_000,
+                seq,
+                message: "m".repeat(bytes),
+                data: None,
+                env_record: None,
+                span: None,
+                repeats: 1,
+            })
+        })
+        .collect()
+}
+
+/// `n` unpinned rows of about `bytes` each, alternating errors and events, one a second from
+/// `from_ms` (the oldest first).
+fn filler(n: usize, from_ms: i64, bytes: usize) -> Vec<Row> {
+    (0..n)
+        .map(|i| {
+            let at_ms = from_ms + i64::try_from(i).unwrap() * 1000;
+            if i % 2 == 0 {
+                error(at_ms, "e".repeat(bytes))
+            } else {
+                event(at_ms, i as u64, format!("\"{}\"", "v".repeat(bytes)))
+            }
+        })
+        .collect()
+}
+
+/// The file's size on disk.
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).unwrap().len()
+}
+
+#[test] // spec: QA-105
+fn prunes_rows_older_than_90_days() {
+    let env = TestEnv::new();
+    let store = open(&env);
+    let path = store_path(&env);
+    let (old, young) = (NOW_MS - 91 * DAY_MS, NOW_MS - 89 * DAY_MS);
+    let mut rows = vec![finding("aaaaaa01", "dismissed", None)];
+    for t in [old, young] {
+        rows.push(error(t, "x".into()));
+        rows.push(event(t, 1, "{}".into()));
+        rows.extend(occurrences("aaaaaa01", 1, t - 60_000, 10));
+    }
+    store.write(rows);
+    store.prune(at(NOW_MS));
+    for table in ["errors", "events", "occurrences"] {
+        assert_eq!(
+            query(&path, &format!("SELECT COUNT(*) FROM {table}")),
+            1,
+            "{table}"
+        );
+        assert_eq!(
+            query(&path, &format!("SELECT MIN(at) FROM {table}")),
+            young,
+            "{table}"
+        );
+    }
+}
+
+#[test] // spec: QA-105
+fn keeps_store_under_100_mb_oldest_first() {
+    let env = TestEnv::new();
+    let store = open(&env);
+    let path = store_path(&env);
+    // 130 rows of 1 MB, all younger than 90 days.
+    let rows = filler(130, NOW_MS - 10 * DAY_MS, MB);
+    for chunk in rows.chunks(10) {
+        store.write(chunk.to_vec());
+    }
+    store.flush();
+    assert!(store.bytes() > STORE_CAP, "{}", store.bytes());
+    store.prune(at(NOW_MS));
+    assert!(store.bytes() < STORE_CAP, "{}", store.bytes());
+    assert!(file_len(&path) < STORE_CAP, "{}", file_len(&path));
+    // The rows left are the newest, from both tables.
+    let left = query(
+        &path,
+        "SELECT (SELECT COUNT(*) FROM errors) + (SELECT COUNT(*) FROM events)",
+    );
+    assert!((80..130).contains(&left), "{left}");
+    let oldest_left = query(
+        &path,
+        "SELECT MIN(at) FROM (SELECT at FROM errors UNION ALL SELECT at FROM events)",
+    );
+    let first_kept = usize::try_from(130 - left).unwrap();
+    assert_eq!(
+        oldest_left,
+        NOW_MS - 10 * DAY_MS + i64::try_from(first_kept).unwrap() * 1000
+    );
+    assert!(query(&path, "SELECT COUNT(*) FROM errors") > 0);
+    assert!(query(&path, "SELECT COUNT(*) FROM events") > 0);
+}
+
+#[test] // spec: QA-105, QA-113
+fn open_finding_evidence_outlives_pruning() {
+    let env = TestEnv::new();
+    let store = open(&env);
+    let path = store_path(&env);
+    // Each open state pins; its evidence is 200 days old, the oldest rows in the file.
+    let open_states = ["new", "ongoing", "came_back", "snoozed", "verifying"];
+    let mut rows = Vec::new();
+    for (i, state) in open_states.iter().enumerate() {
+        let key = format!("bbbbbb0{i}");
+        rows.push(finding(&key, state, None));
+        rows.extend(occurrences(&key, 30, NOW_MS - 200 * DAY_MS, 1000));
+    }
+    store.write(rows);
+    // Then 110 MB of newer rows, so the size cap prunes too.
+    for chunk in filler(110, NOW_MS - 10 * DAY_MS, MB).chunks(10) {
+        store.write(chunk.to_vec());
+    }
+    store.prune(at(NOW_MS));
+    assert!(store.bytes() < STORE_CAP, "{}", store.bytes());
+    for (i, state) in open_states.iter().enumerate() {
+        let seqs = occurrence_seqs(&path, &format!("bbbbbb0{i}"));
+        assert_eq!(seqs, (1..=30).collect::<Vec<i64>>(), "{state}");
+    }
+    assert!(query(&path, "SELECT COUNT(*) FROM errors") < 55);
+}
+
+#[test] // spec: QA-105, QA-114
+fn verified_fixed_evidence_goes_after_14_days() {
+    let env = TestEnv::new();
+    let store = open(&env);
+    let path = store_path(&env);
+    let mut rows = vec![
+        finding("cccccc01", "verified_fixed", Some(NOW_MS)),
+        finding("cccccc02", "dismissed", None),
+    ];
+    rows.extend(occurrences("cccccc01", 50, NOW_MS - 100 * DAY_MS, 100));
+    rows.extend(occurrences("cccccc02", 50, NOW_MS - 100 * DAY_MS, 100));
+    store.write(rows);
+    // A dismissed finding's evidence is not pinned; a fixed one's is, for 14 days: still at
+    // 13 days 23 hours, no longer at 14 days exactly.
+    store.prune(at(NOW_MS + 14 * DAY_MS - 3_600_000));
+    assert_eq!(occurrence_seqs(&path, "cccccc01").len(), 50);
+    assert_eq!(occurrence_seqs(&path, "cccccc02").len(), 0);
+    store.prune(at(NOW_MS + 14 * DAY_MS));
+    assert_eq!(occurrence_seqs(&path, "cccccc01").len(), 0);
+    // The finding itself is kept.
+    assert_eq!(query(&path, "SELECT COUNT(*) FROM findings"), 2);
+}
+
+#[test] // spec: QA-105
+fn pinned_evidence_over_50_mb_keeps_first_and_last_20() {
+    let env = TestEnv::new();
+    let store = open(&env);
+    let path = store_path(&env);
+    // 70 MB in the larger finding, 15 MB in the smaller: 85 MB pinned.
+    let mut rows = vec![
+        finding("dddddd01", "ongoing", None),
+        finding("dddddd02", "new", None),
+    ];
+    rows.extend(occurrences("dddddd01", 100, NOW_MS - DAY_MS, 700_000));
+    rows.extend(occurrences("dddddd02", 50, NOW_MS - DAY_MS, 300_000));
+    for chunk in rows.chunks(10) {
+        store.write(chunk.to_vec());
+    }
+    store.prune(at(NOW_MS));
+    // The largest loses its middle oldest first, only as much as brings the pinned evidence
+    // under the cap: 35,004,800 bytes over, 51 occurrences of 700,032 (seqs 21 to 71). The
+    // smaller one keeps all of its occurrences.
+    let mut kept: Vec<i64> = (1..=20).collect();
+    kept.extend(72..=100);
+    assert_eq!(occurrence_seqs(&path, "dddddd01"), kept);
+    assert_eq!(
+        occurrence_seqs(&path, "dddddd02"),
+        (1..=50).collect::<Vec<i64>>()
+    );
+    let pinned = u64::try_from(pinned_bytes(&path)).unwrap();
+    assert!(pinned <= PINNED_CAP, "{pinned}");
+    assert!(
+        pinned + 700_032 > PINNED_CAP,
+        "{pinned}: one occurrence too many went"
+    );
+}
+
+#[test] // spec: QA-105
+fn pinned_trim_goes_on_to_the_next_largest_finding() {
+    let env = TestEnv::new();
+    let store = open(&env);
+    let path = store_path(&env);
+    // 60 MB in one finding, 50 MB in the other: 110 MB pinned, 60 MB over.
+    let mut rows = vec![
+        finding("ffffff01", "ongoing", None),
+        finding("ffffff02", "new", None),
+    ];
+    rows.extend(occurrences("ffffff01", 100, NOW_MS - DAY_MS, 600_000));
+    rows.extend(occurrences("ffffff02", 100, NOW_MS - DAY_MS, 500_000));
+    for chunk in rows.chunks(10) {
+        store.write(chunk.to_vec());
+    }
+    store.prune(at(NOW_MS));
+    // The largest loses its whole middle (60 occurrences, 36,001,920 bytes), which isn't
+    // enough; the next largest then loses the oldest 49 of its middle (seqs 21 to 69), the
+    // fewest that bring the rest, 24,004,480 bytes, under the cap.
+    let mut ends: Vec<i64> = (1..=20).collect();
+    ends.extend(81..=100);
+    assert_eq!(occurrence_seqs(&path, "ffffff01"), ends);
+    let mut kept: Vec<i64> = (1..=20).collect();
+    kept.extend(70..=100);
+    assert_eq!(occurrence_seqs(&path, "ffffff02"), kept);
+    let pinned = u64::try_from(pinned_bytes(&path)).unwrap();
+    assert!(pinned <= PINNED_CAP, "{pinned}");
+}
+
+#[test] // spec: QA-105
+fn pinned_trim_stops_once_every_finding_is_down_to_its_ends() {
+    let env = TestEnv::new();
+    let store = open(&env);
+    let path = store_path(&env);
+    // 75 MB in one finding of 50 occurrences: its middle is only 10 of them.
+    let mut rows = vec![finding("ffffff03", "verifying", None)];
+    rows.extend(occurrences("ffffff03", 50, NOW_MS - DAY_MS, 1_500_000));
+    for chunk in rows.chunks(10) {
+        store.write(chunk.to_vec());
+    }
+    store.prune(at(NOW_MS));
+    // Its first and last 20 stay, though the evidence is still over the cap.
+    let mut ends: Vec<i64> = (1..=20).collect();
+    ends.extend(31..=50);
+    assert_eq!(occurrence_seqs(&path, "ffffff03"), ends);
+    assert!(u64::try_from(pinned_bytes(&path)).unwrap() > PINNED_CAP);
+    // A second prune finds nothing more to trim.
+    store.prune(at(NOW_MS));
+    assert_eq!(occurrence_seqs(&path, "ffffff03"), ends);
+}
+
+#[test] // spec: QA-105
+fn prunes_every_hour_by_the_clock() {
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let store = Store::open(&store_path(&env), clock.clone());
+    let path = store_path(&env);
+    // Written after the start's prune: an error 91 days old.
+    let now = ms(clock.utc_now());
+    store.write(vec![error(now - 91 * DAY_MS, "old".into())]);
+    store.flush();
+    assert_eq!(query(&path, "SELECT COUNT(*) FROM errors"), 1);
+    // Not yet an hour: no prune.
+    clock.advance(PRUNE_EVERY - Duration::from_secs(1));
+    store.flush();
+    assert_eq!(query(&path, "SELECT COUNT(*) FROM errors"), 1);
+    // The hour is up: the next time the writer wakes, it prunes before it answers.
+    clock.advance(Duration::from_secs(1));
+    store.flush();
+    assert_eq!(query(&path, "SELECT COUNT(*) FROM errors"), 0);
+}
+
+#[test] // spec: QA-105
+fn migration_copies_the_file_first() {
+    let env = TestEnv::new();
+    let path = store_path(&env);
+    write_file(&path, b"");
+    {
+        // An older file: version 0, with a table of its own.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE legacy (x TEXT); INSERT INTO legacy VALUES ('kept');")
+            .unwrap();
+    }
+    let store = open(&env);
+    assert!(!store.is_memory_only());
+    store.flush();
+    let copy = migration_copy(&path, 0);
+    assert_eq!(copy, env.env.local_dir().join("diagnostics.db.v0"));
+    // The copy is the file as it was before the migration: version 0, its table, no new ones.
+    assert_eq!(query(&copy, "PRAGMA user_version"), 0);
+    assert_eq!(query(&copy, "SELECT COUNT(*) FROM legacy"), 1);
+    assert_eq!(
+        query(
+            &copy,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'findings'"
+        ),
+        0
+    );
+    // The file itself is at the current version, with every table.
+    assert_eq!(query(&path, "PRAGMA user_version"), USER_VERSION);
+    for table in TABLES {
+        assert_eq!(query(&path, &format!("SELECT COUNT(*) FROM {table}")), 0);
+    }
+    assert_eq!(query(&path, "SELECT COUNT(*) FROM legacy"), 1);
+    // It is vacuumed into the vacuum mode of a new file (2: incremental).
+    assert_eq!(query(&path, "PRAGMA auto_vacuum"), 2);
+    // A new file is no migration: nothing is copied.
+    let fresh = TestEnv::new();
+    drop(open(&fresh));
+    assert!(!migration_copy(&store_path(&fresh), 0).exists());
+}
+
+/// Sets or clears the read-only attribute of `path`.
+#[allow(clippy::disallowed_methods)]
+fn set_readonly(path: &Path, readonly: bool) {
+    let mut perms = std::fs::metadata(path).unwrap().permissions();
+    perms.set_readonly(readonly);
+    std::fs::set_permissions(path, perms).unwrap();
+}
+
+/// A `cli` session of `env`'s core.
+fn session(env: &TestEnv) -> RawPipe {
+    let mut pipe = RawPipe::connect(env);
+    let hello = pipe.hello(json!({ "workspace": "none" }));
+    assert_eq!(hello["result"]["status"], "ok", "hello: {hello}");
+    pipe
+}
+
+/// `diagnostics.recent`'s groups, by code: `(count, last_tool)`.
+fn recent_by_code(pipe: &mut RawPipe) -> Vec<(String, u64, Value)> {
+    let recent = pipe.tool_ok("diagnostics.recent", json!({}), None);
+    recent["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| {
+            (
+                g["code"].as_str().unwrap().to_string(),
+                g["count"].as_u64().unwrap(),
+                g["last_tool"].clone(),
+            )
+        })
+        .collect()
+}
+
+#[test] // spec: QA-105, QA-116
+fn store_failure_keeps_core_running_in_memory() {
+    let env = TestEnv::new();
+    let path = store_path(&env);
+    write_file(&path, b"");
+    set_readonly(&path, true);
+
+    // In process: the store is in memory, keeps its rows, and raises once.
+    let clock: Arc<dyn Clock> = FakeClock::new();
+    let store = Store::open(&path, clock.clone());
+    assert!(store.is_memory_only());
+    let d = Diagnostics::new(
+        env.env.clone(),
+        clock.clone(),
+        Arc::new(EventBus::new(clock.clone())),
+        DiagnosticsSources::default(),
+        store,
+    );
+    for i in 0..3 {
+        d.record_error("store.io", Some("x.tool"), "kept in memory", NOW_MS + i);
+    }
+    let mut groups: Vec<(String, u32)> = d
+        .recent(50)
+        .into_iter()
+        .map(|g| (g.code, g.count))
+        .collect();
+    groups.sort();
+    assert_eq!(
+        groups,
+        [
+            ("diagnostics.store_unavailable".to_string(), 1),
+            ("store.io".to_string(), 3),
+        ]
+    );
+    let raised = d
+        .recent(50)
+        .into_iter()
+        .find(|g| g.code == "diagnostics.store_unavailable")
+        .unwrap();
+    assert!(raised.last_message.contains("read-only"), "{raised:?}");
+    assert_eq!(raised.last_tool, None);
+    drop(d);
+
+    // A core on the same folder answers, and raises it once.
+    {
+        let _core = CoreFixture::start(&env);
+        let mut pipe = session(&env);
+        for _ in 0..2 {
+            let refused = pipe.tool("diagnostics.recent", json!({"limit": 0}), None);
+            assert_eq!(refused["error"]["code"], "params.invalid", "{refused}");
+        }
+        let groups = recent_by_code(&mut pipe);
+        assert_eq!(
+            groups,
+            [
+                ("params.invalid".to_string(), 2, json!("diagnostics.recent")),
+                ("diagnostics.store_unavailable".to_string(), 1, Value::Null),
+            ]
+        );
+    }
+    // The file was never written.
+    assert_eq!(file_len(&path), 0);
+    set_readonly(&path, false);
+}
+
+#[test] // spec: QA-105, QA-116
+fn a_file_of_a_newer_version_is_left_alone() {
+    let env = TestEnv::new();
+    let path = store_path(&env);
+    write_file(&path, b"");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE later (x TEXT); INSERT INTO later VALUES ('theirs'); \
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+    }
+    let before = std::fs::read(&path).unwrap();
+    let store = open(&env);
+    assert!(store.is_memory_only());
+    // The failed open is counted, and each batch kept in memory after it.
+    assert_eq!(store.failed_writes(), 1);
+    store.write(vec![error(NOW_MS, "kept in memory".into())]);
+    store.flush();
+    assert_eq!(store.failed_writes(), 2);
+    drop(store);
+    // The file is as it was, and nothing was copied.
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(query(&path, "PRAGMA user_version"), 2);
+    assert!(!migration_copy(&path, 2).exists());
+}
+
+#[test] // spec: QA-105, QA-116
+fn a_write_that_fails_mid_run_keeps_what_the_file_held() {
+    let env = TestEnv::new();
+    let path = store_path(&env);
+    let clock: Arc<dyn Clock> = FakeClock::new();
+    let d = Diagnostics::new(
+        env.env.clone(),
+        clock.clone(),
+        Arc::new(EventBus::new(clock.clone())),
+        DiagnosticsSources::default(),
+        Store::open(&path, clock.clone()),
+    );
+    for i in 0..3 {
+        d.record_error("store.io", Some("x.tool"), "on the file", NOW_MS + i);
+    }
+    assert_eq!(d.recent(50).len(), 1);
+    assert!(!d.store().is_memory_only());
+    assert_eq!(d.store().failed_writes(), 0);
+    // From now on the file refuses one error: the batch holding it fails on the file.
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON errors WHEN NEW.message = 'refused' \
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+        )
+        .unwrap();
+    }
+    d.record_error("job.failed", None, "refused", NOW_MS + 10);
+    // A read commits the refused batch (if the writer hasn't yet), which moves the store to
+    // memory; the writer raises the store's own error as it moves, which may queue behind that
+    // read, so the read after it has it.
+    d.recent(50);
+    let mut groups: Vec<(String, u32)> = d
+        .recent(50)
+        .into_iter()
+        .map(|g| (g.code, g.count))
+        .collect();
+    groups.sort();
+    // The three errors from before the switch are still there, with the one that failed and
+    // the store's own, raised once.
+    assert_eq!(
+        groups,
+        [
+            ("diagnostics.store_unavailable".to_string(), 1),
+            ("job.failed".to_string(), 1),
+            ("store.io".to_string(), 3),
+        ]
+    );
+    assert!(d.store().is_memory_only());
+    let raised = d
+        .recent(50)
+        .into_iter()
+        .find(|g| g.code == "diagnostics.store_unavailable")
+        .unwrap();
+    assert!(
+        raised
+            .last_message
+            .contains("a write to diagnostics.db failed"),
+        "{raised:?}"
+    );
+    // The failed batch is counted, and each batch after it, kept in memory.
+    let failed = d.store().failed_writes();
+    assert!(failed >= 1, "{failed}");
+    d.record_error("store.io", None, "in memory", NOW_MS + 11);
+    d.recent(50);
+    assert_eq!(d.store().failed_writes(), failed + 1);
+    // The file keeps only what it took before the failure.
+    assert_eq!(query(&path, "SELECT COUNT(*) FROM errors"), 3);
+}
+
+#[test] // spec: QA-105, QA-117
+fn a_closed_store_takes_no_more_events_and_the_bus_counts_them() {
+    let env = TestEnv::new();
+    let clock: Arc<dyn Clock> = FakeClock::new();
+    let store = Store::open(&store_path(&env), clock.clone());
+    let bus = EventBus::new(clock.clone());
+    bus.set_sink(store.event_sink());
+    bus.publish(
+        DIAGNOSTICS_TOPIC,
+        json!({"kind": "error", "code": "store.io"}),
+    );
+    store.close();
+    assert_eq!(query(&store_path(&env), "SELECT COUNT(*) FROM events"), 1);
+    bus.publish(
+        DIAGNOSTICS_TOPIC,
+        json!({"kind": "error", "code": "store.io"}),
+    );
+    bus.publish(
+        DIAGNOSTICS_TOPIC,
+        json!({"kind": "error", "code": "store.io"}),
+    );
+    assert_eq!(bus.dropped().store_queue_full, 2);
+    assert_eq!(bus.dropped().client_queue_full, 0);
+}
+
+#[test] // spec: QA-105, QA-083
+fn recent_errors_outlast_a_core_restart() {
+    let env = TestEnv::new();
+    {
+        let _core = CoreFixture::start(&env);
+        let mut pipe = session(&env);
+        let refused = pipe.tool("diagnostics.recent", json!({"limit": 0}), None);
+        assert_eq!(refused["error"]["code"], "params.invalid", "{refused}");
+        // No read before the core stops: its shutdown commits the error.
+    }
+    let _core = CoreFixture::start(&env);
+    let mut pipe = session(&env);
+    assert_eq!(
+        recent_by_code(&mut pipe),
+        [("params.invalid".to_string(), 1, json!("diagnostics.recent"))]
+    );
+}
+
+/// The burst's size: Review Focus 1.
+const BURST: u64 = 200_000;
+/// The events each bus publishes before the burst is timed.
+const WARM_UP: u64 = 10_000;
+
+/// The 99th percentile of `took`.
+fn p99(mut took: Vec<Duration>) -> Duration {
+    took.sort();
+    took[took.len() * 99 / 100]
+}
+
+/// Publishes `n` events of about 600 bytes on each of `off` and `on`, one on each in turn (the
+/// first of each pair alternating), and returns `publish`'s 99th percentile on each.
+fn twin_burst(off: &EventBus, on: &EventBus, n: u64) -> (Duration, Duration) {
+    let pad = "p".repeat(560);
+    let len = usize::try_from(n).unwrap();
+    let (mut took_off, mut took_on) = (Vec::with_capacity(len), Vec::with_capacity(len));
+    for i in 0..n {
+        let data = json!({"kind": "error", "code": "store.io", "at": i, "pad": pad});
+        for (bus, took) in if i % 2 == 0 {
+            [(off, &mut took_off), (on, &mut took_on)]
+        } else {
+            [(on, &mut took_on), (off, &mut took_off)]
+        } {
+            let data = data.clone();
+            let start = Instant::now();
+            bus.publish(DIAGNOSTICS_TOPIC, data);
+            took.push(start.elapsed());
+        }
+    }
+    (p99(took_off), p99(took_on))
+}
+
+/// Review Focus 1: 200,000 events in a burst. `publish`'s 99th percentile with the store on
+/// is within 10% of the same burst with it off, every event reaches the store, and after
+/// pruning the file is under 100 MB, the newest events kept; an open finding's evidence stays
+/// and a finding verified fixed 15 days ago loses its.
+///
+/// The one test that times anything. The two bursts run in the same process, interleaved
+/// event by event on two buses, because two bursts one after the other differ by more than
+/// 10% at the 99th percentile with nothing changed between them (other work on the machine).
+/// So the writer's own work during the burst weighs on both buses alike: this measures what
+/// the store adds to `publish` itself.
+#[test] // spec: QA-105, QA-106
+fn a_burst_of_events_neither_slows_publish_nor_outgrows_the_cap() {
+    let env = TestEnv::new();
+    let path = store_path(&env);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+    let store = Store::open(&path, clock.clone());
+    let now = ms(SystemTime::now());
+    let mut rows = vec![
+        finding("eeeeee01", "ongoing", None),
+        finding("eeeeee02", "verified_fixed", Some(now - 15 * DAY_MS)),
+        finding("eeeeee03", "verified_fixed", Some(now - 13 * DAY_MS)),
+    ];
+    for key in ["eeeeee01", "eeeeee02", "eeeeee03"] {
+        rows.extend(occurrences(key, 60, now - 120 * DAY_MS, 100));
+    }
+    store.write(rows);
+
+    // Two buses, one without the store and one with it, warmed up, then the burst on both at
+    // once, event by event in turn, so both meet the same load from the rest of the machine.
+    let off_bus = EventBus::new(clock.clone());
+    let on_bus = EventBus::new(clock.clone());
+    on_bus.set_sink(store.event_sink());
+    twin_burst(&off_bus, &on_bus, WARM_UP);
+    let (off, on) = twin_burst(&off_bus, &on_bus, BURST);
+    eprintln!("publish p99: store off {off:?}, store on {on:?}");
+    assert!(
+        on.as_nanos() * 10 <= off.as_nanos() * 11,
+        "publish's p99 with the store on ({on:?}) is more than 10% over the store off ({off:?})"
+    );
+
+    store.flush();
+    let published = i64::try_from(WARM_UP + BURST).unwrap();
+    assert_eq!(on_bus.dropped().store_queue_full, 0);
+    assert_eq!(query(&path, "SELECT COUNT(*) FROM events"), published);
+    assert!(store.bytes() > STORE_CAP, "{}", store.bytes());
+    store.prune(SystemTime::now());
+    assert!(store.bytes() < STORE_CAP, "{}", store.bytes());
+    assert!(file_len(&path) < STORE_CAP, "{}", file_len(&path));
+    // The events left are the newest.
+    let left = query(&path, "SELECT COUNT(*) FROM events");
+    assert!(left > 0);
+    assert_eq!(
+        query(&path, "SELECT MIN(seq) FROM events"),
+        published - left + 1
+    );
+    // The open finding's and the one fixed 13 days ago keep their evidence, the oldest rows in
+    // the file; the one fixed 15 days ago, older than 90 days, loses it.
+    assert_eq!(occurrence_seqs(&path, "eeeeee01").len(), 60);
+    assert_eq!(occurrence_seqs(&path, "eeeeee03").len(), 60);
+    assert_eq!(occurrence_seqs(&path, "eeeeee02").len(), 0);
+}

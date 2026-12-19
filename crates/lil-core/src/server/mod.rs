@@ -67,7 +67,9 @@
 //!   with Diagnostics' own.
 //! - The diagnostics ([`crate::diagnostics`], P4a-R24) are built with the telemetry and the
 //!   engines' slot before the dispatcher; they are its error sink (each error outcome is a
-//!   recent error) and a router observer (the apps' build ids for the bundle).
+//!   recent error) and a router observer (the apps' build ids for the bundle). Their store,
+//!   `diagnostics.db` in the local folder (PDF-R6), is opened here and closed once the pipe
+//!   is.
 //! - The ComfyUI inbox ([`crate::inbox`], CORE-179, P4b-R32) is built before the dispatcher,
 //!   with `suite.toml`'s `[engines.comfyui] watch_output` as read at start and the asset
 //!   services' `thumbs` slot; its tools are registered there. It learns the owned engine's
@@ -94,7 +96,9 @@ use crate::desktop::{
     AutoPause, DesktopSettingsStore, DesktopWatch, KeepAwake, UiApps, start_autopause,
     start_keep_awake,
 };
-use crate::diagnostics::{Diagnostics, DiagnosticsSources, register_diagnostics_tools};
+use crate::diagnostics::{
+    Diagnostics, DiagnosticsSources, STORE_FILE, Store, register_diagnostics_tools,
+};
 use crate::docs::{Holds, TestHolds, register_doc_tools, register_test_hold};
 use crate::engines::tools::{EnginesSlot, register_engine_test_tools, register_engine_tools};
 use crate::engines::{ComfyConfig, EngineClass, EngineState, Engines};
@@ -685,6 +689,7 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
             telemetry: Some(telemetry.clone()),
             engines: Some(engine_slot.clone()),
         },
+        Store::open(&cfg.env.local_dir().join(STORE_FILE), cfg.clock.clone()),
     );
     register_diagnostics_tools(&mut registry, &diagnostics);
     register_thumbs_tools(&mut registry, &thumbs);
@@ -972,7 +977,7 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         .with_observer(ui_apps.clone())
         .with_observer(holds)
         .with_observer(interchange)
-        .with_observer(diagnostics)
+        .with_observer(diagnostics.clone())
         .with_observer(Arc::new(AppTracker::new(telemetry.clone())));
     if cfg.test_tools {
         router = router.with_observer(test_holds);
@@ -1060,6 +1065,7 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
         serving,
         helpers,
         telemetry: telemetry.clone(),
+        diagnostics,
         session_end: session_end.clone(),
         desktop_tasks: (autopause, keep_awake),
     }));
@@ -1137,6 +1143,8 @@ struct Supervised {
     serving: JoinHandle<io::Result<()>>,
     helpers: Vec<JoinHandle<()>>,
     telemetry: Arc<Telemetry>,
+    /// Its store is closed once the pipe is.
+    diagnostics: Arc<Diagnostics>,
     session_end: Option<Arc<SessionEndWatcher>>,
     /// Stopped once the pipe is closed; keep-awake releases its request then.
     desktop_tasks: (Arc<AutoPause>, Arc<KeepAwake>),
@@ -1153,6 +1161,7 @@ async fn supervise(s: Supervised) -> ShutdownReport {
         mut serving,
         helpers,
         telemetry,
+        diagnostics,
         session_end,
         desktop_tasks,
     } = s;
@@ -1195,6 +1204,8 @@ async fn supervise(s: Supervised) -> ShutdownReport {
         }
     }
     report.steps.push("pipe.close");
+    // No call is left to record an error: the store commits what it holds and closes.
+    let _ = tokio::task::spawn_blocking(move || diagnostics.store().close()).await;
 
     for helper in helpers {
         helper.abort();

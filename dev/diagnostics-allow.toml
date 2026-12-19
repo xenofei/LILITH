@@ -56,7 +56,7 @@ reason = "not an event: the kind of the alert object inside a telemetry alert ev
 #   names (a file under `crates/*/tests/`, a `#[cfg(test)]` module or the file of one, leaving out
 #   the catalogue's own test and `codes.rs`'s table test).
 # Every code is defined in `codes.rs`, and a file has one row per check, so the second row names
-# plan DF, whose Tasks 8 to 30 make 45 of its codes; the other 6 come with later plans. Its
+# plan DF, whose Tasks 9 to 30 make 44 of its codes; the other 6 come with later plans. Its
 # reason names every code it lets through with its task or plan, and the test holds the reason to
 # exactly those codes: a task that adds a test making a code lowers the count and takes the code
 # out of the reason.
@@ -71,11 +71,10 @@ reason = "the explanation pages are written by plan DF Task 21"
 [[allow]]
 check = "error-catalogue"
 file = "crates/lil-protocol/src/codes.rs"
-count = 51
+count = 50
 plan = "plan DF"
 reason = '''
 codes no test makes yet, each named by the task or plan that first returns it:
-plan DF Task 8: diagnostics.store_unavailable;
 plan DF Task 9: diagnostics.finding_unknown;
 plan DF Task 10: index.unavailable, watch.lost, watch.rescan_failed, inbox.watch_failed,
 thumbs.failed, cap.alert, hardware.alert;
