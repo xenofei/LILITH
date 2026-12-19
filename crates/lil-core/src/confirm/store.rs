@@ -245,6 +245,30 @@ pub(super) async fn pending(db: &StateDb) -> Result<Vec<ConfirmationRow>, StateE
     .await
 }
 
+/// The pending confirmations a list ends before it reads (`Confirm::list`): those expired by
+/// `now`, and an app's (`ui:*`) made before `started` (this core run's start), which may be
+/// questions of an earlier run. Oldest first.
+pub(super) async fn pending_due(
+    db: &StateDb,
+    now: i64,
+    started: i64,
+) -> Result<Vec<ConfirmationRow>, StateError> {
+    db.call(move |conn| {
+        let read = || -> rusqlite::Result<Vec<ConfirmationRow>> {
+            conn.prepare(&format!(
+                "SELECT {COLUMNS} FROM confirmations
+                 WHERE state = 'pending'
+                   AND (expires_utc <= ?1 OR (caller_kind LIKE 'ui:%' AND created_utc < ?2))
+                 ORDER BY seq"
+            ))?
+            .query_map(params![now, started], read_row)?
+            .collect()
+        };
+        read().map_err(|e| sql(&e))
+    })
+    .await
+}
+
 /// At most `limit` confirmations, newest first: the pending ones, or the others (the history).
 pub(super) async fn list(
     db: &StateDb,

@@ -1515,7 +1515,7 @@ const CONFIRMATION_IDS: &[&str] = &["id", "state"];
 /// (ARCH-025, "bounded in bytes"); `next_cursor` is the count listed so far when rows are
 /// left. The cursor is an offset: a confirmation made, or answered, between two pages shifts
 /// the rows after it by one.
-fn confirmations_page(
+pub(crate) fn confirmations_page(
     rows: &[ConfirmationRow],
     skip: u32,
     limit: u32,

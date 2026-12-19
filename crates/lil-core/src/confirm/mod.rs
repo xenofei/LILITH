@@ -1040,8 +1040,11 @@ impl Confirm {
     }
 
     /// At most `limit` confirmations of every writable database open now, newest first: the
-    /// pending ones (expired ones are marked so first), or the history (approvals whose call
-    /// wasn't retried by their `expires_at` are marked expired first).
+    /// pending ones, or the history. Before the read, each database's due rows are ended:
+    /// approvals whose call wasn't retried by their `expires_at` are marked expired, pending
+    /// ones past their `expires_at` expire, and an app's question of an earlier core run is
+    /// cancelled. So the read's LIMIT counts only rows the list keeps, and a page is never
+    /// short of rows that are left (ARCH-025).
     ///
     /// # Errors
     /// `state.unavailable`.
@@ -1069,30 +1072,26 @@ impl Confirm {
                 tracing::info!(confirmation = %row.id, "an approval expired before its call ran");
                 self.publish("expired", row);
             }
+            let due = store::pending_due(&db, now, self.started_utc)
+                .await
+                .map_err(|e| state_error(&e))?;
+            for row in due {
+                if row.expires_utc <= now {
+                    self.expire(&db, &row.id)
+                        .await
+                        .map_err(|e| state_error(&e))?;
+                } else if self.made_in_an_earlier_run(&row) {
+                    // An app's question of an earlier core run, first seen now: it ends, and
+                    // a history list shows it cancelled (re-check RL-1).
+                    self.cancel_earlier_run(&db, &row)
+                        .await
+                        .map_err(|e| state_error(&e))?;
+                }
+            }
             let found = store::list(&db, state == ListState::Pending, limit)
                 .await
                 .map_err(|e| state_error(&e))?;
             for row in found {
-                if row.state == ConfState::Pending && row.expires_utc <= now {
-                    self.expire(&db, &row.id)
-                        .await
-                        .map_err(|e| state_error(&e))?;
-                    continue;
-                }
-                if self.made_in_an_earlier_run(&row) {
-                    // An app's question of an earlier core run, first seen now: it ends, and
-                    // a history list shows it cancelled (re-check RL-1).
-                    let ended = self
-                        .cancel_earlier_run(&db, &row)
-                        .await
-                        .map_err(|e| state_error(&e))?;
-                    if state == ListState::History
-                        && let Some(ended) = ended
-                    {
-                        rows.push(ended);
-                    }
-                    continue;
-                }
                 if row.state == ConfState::Pending {
                     self.track(&row);
                 }
@@ -1374,6 +1373,72 @@ mod tests {
             FailPoints::none(),
         );
         (confirm, env)
+    }
+
+    /// ARCH-025 (the pending list's pages): the expired rows are ended before the rows are
+    /// read, so the read's LIMIT counts only rows the list keeps, and the pages, read as
+    /// `app/confirmations.list` reads them, reach every row that is left. 102 pending rows, the
+    /// newest just expired, pages of 100: 101 rows, each once.
+    #[tokio::test] // spec: ARCH-025, CORE-115
+    async fn every_pending_row_left_after_an_expiry_is_reached_through_the_cursor() {
+        let (confirm, _env) = confirm();
+        let now = confirm.now();
+        let db = confirm.states.writable_dbs()[0].1.clone();
+        let mut want = Vec::new();
+        for n in 0..102_i64 {
+            let row = ConfirmationRow {
+                id: format!("cf_{n:016x}"),
+                scope: "agent:test|none".into(),
+                idem_key: format!("k{n}"),
+                tool: "x.exec".into(),
+                args_hash: "ab".repeat(32),
+                arguments: json!({}),
+                caller_kind: "agent:test".into(),
+                covers: vec![Cover::Confirm],
+                cap: None,
+                state: ConfState::Pending,
+                confirmed_via: None,
+                // Row 0 the newest; it expired just now.
+                created_utc: now - 1 - n,
+                expires_utc: if n == 0 { now } else { now + 1800 },
+                answered_utc: None,
+                cap_action: None,
+                session_id: "s1".into(),
+                project: None,
+                files: None,
+                facts: None,
+                facts_sha256: None,
+            };
+            if n > 0 {
+                want.push(row.id.clone());
+            }
+            store::insert_row(&db, row).await.unwrap();
+        }
+        let (limit, mut skip, mut seen) = (100_u32, 0_u32, Vec::new());
+        loop {
+            let rows = confirm
+                .list(ListState::Pending, skip + limit + 1)
+                .await
+                .unwrap();
+            let page = crate::rpc::confirmations_page(&rows, skip, limit);
+            seen.extend(
+                page.confirmations
+                    .iter()
+                    .map(|c| c.row().unwrap().id.clone()),
+            );
+            let Some(cursor) = page.next_cursor else {
+                break;
+            };
+            skip = cursor.parse().unwrap();
+        }
+        seen.sort();
+        want.sort();
+        assert_eq!(seen, want);
+        let gone = store::get(&db, "cf_0000000000000000")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(gone.state, ConfState::Expired);
     }
 
     /// Ruling P4b-R33 (and the single prompt of P3-R10): under `mcp_confirmation =
