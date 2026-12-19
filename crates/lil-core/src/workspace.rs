@@ -1011,8 +1011,9 @@ pub const MAINTENANCE_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
 /// workspace's `shut` flag, so a close (or a reopen, which waits for the close) is never held
 /// up by a pass. A pass stops between trash entries and between assets once the workspace is
 /// closed, and a closed workspace ends the task. The pick log's copies of each deleted asset
-/// the pass purged go next (`pick_log::forget_asset_copies`, CORE-176); a failure there is a
-/// warning, and the copies stay.
+/// the pass purged go next (`pick_log::forget_asset_copies`, CORE-176), under the names
+/// `registry/redirects.yaml` says it had too; a failure there is a warning, and the copies
+/// stay.
 fn spawn_daily_maintenance(open: &Arc<OpenWorkspace>) {
     let (store, shut, path, local) = (
         Arc::downgrade(&open.store),
@@ -1041,7 +1042,15 @@ fn spawn_daily_maintenance(open: &Arc<OpenWorkspace>) {
                     if let Some(local) = local.clone()
                         && !report.purged_assets.is_empty()
                     {
-                        forget_pick_copies(local, report.purged_assets).await;
+                        // The names each asset had before (CORE-153); without them only the
+                        // lines of its last name are found.
+                        let redirects = crate::projects::read_redirects(&store)
+                            .await
+                            .unwrap_or_else(|e| {
+                                tracing::warn!(workspace = %path.display(), error = %e, "the redirects couldn't be read; only the pick log lines of a deleted asset's last name are cleaned up");
+                                Vec::new()
+                            });
+                        forget_pick_copies(local, report.purged_assets, redirects).await;
                     }
                 }
                 Err(e) => {
@@ -1053,8 +1062,13 @@ fn spawn_daily_maintenance(open: &Arc<OpenWorkspace>) {
 }
 
 /// Removes the pick log's copies of each of `purged` from the local data folder `local`
-/// (CORE-176), off the async threads; a failure is a warning.
-async fn forget_pick_copies(local: PathBuf, purged: Vec<crate::store::PurgedAsset>) {
+/// (CORE-176), under its names now and before (`redirects`), off the async threads; a failure
+/// is a warning.
+async fn forget_pick_copies(
+    local: PathBuf,
+    purged: Vec<crate::store::PurgedAsset>,
+    redirects: Vec<crate::projects::Redirect>,
+) {
     let done = tokio::task::spawn_blocking(move || {
         for asset in purged {
             match crate::tools::pick_log::forget_asset_copies(
@@ -1062,6 +1076,7 @@ async fn forget_pick_copies(local: PathBuf, purged: Vec<crate::store::PurgedAsse
                 &asset.project,
                 &asset.asset_id,
                 &asset.moved_utc,
+                &redirects,
             ) {
                 Ok(0) => {}
                 Ok(removed) => {

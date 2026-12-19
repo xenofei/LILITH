@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use lil_core::events::EventBus;
 use lil_core::interchange::thumbs::{ThumbOptions, ThumbService};
+use lil_core::projects::Redirect;
 use lil_core::session::Session;
 use lil_core::state::StateRegistry;
 use lil_core::store::{FailPoints, append_local_line, fsops};
@@ -1023,7 +1024,8 @@ fn a_purged_assets_copies_go_unless_another_asset_names_them() {
         write_file(&path, b"kept bytes");
     }
 
-    let removed = forget_asset_copies(&local, "sketchbook", KITE, "2026-11-02T00:00:00Z").unwrap();
+    let removed =
+        forget_asset_copies(&local, "sketchbook", KITE, "2026-11-02T00:00:00Z", &[]).unwrap();
     assert_eq!(removed, 2);
     assert!(
         !thumb('a').exists() && !recipe('1').exists(),
@@ -1039,7 +1041,7 @@ fn a_purged_assets_copies_go_unless_another_asset_names_them() {
     );
     // Once more: nothing left to remove; another workspace's log never existed.
     assert_eq!(
-        forget_asset_copies(&local, "sketchbook", KITE, "2026-11-02T00:00:00Z").unwrap(),
+        forget_asset_copies(&local, "sketchbook", KITE, "2026-11-02T00:00:00Z", &[]).unwrap(),
         0
     );
     assert_eq!(
@@ -1047,11 +1049,76 @@ fn a_purged_assets_copies_go_unless_another_asset_names_them() {
             &env.root().join("no-log"),
             "sketchbook",
             KITE,
-            "2026-11-02T00:00:00Z"
+            "2026-11-02T00:00:00Z",
+            &[]
         )
         .unwrap(),
         0
     );
+}
+
+/// The pick log's lines carry no id that outlives a rename (only `project`, `asset_id` and the
+/// run's id), so the names the asset had before are found through `registry/redirects.yaml`
+/// (CORE-153): picked as `kite`, renamed to `kite2`, trashed and purged, the `kite` lines'
+/// copies go too. A line of `kite` after the rename (another asset given the free name) and a
+/// line of `kite2` before it (another asset of that name then) are not this asset's.
+#[test] // spec: CORE-176, CORE-153
+fn a_purged_assets_copies_go_under_the_names_it_had_before() {
+    let env = TestEnv::new();
+    let local = env.root().join("local");
+    let hex = |c: char| c.to_string().repeat(64);
+    let line = |utc: &str, asset: &str, sha: char| {
+        json!({"utc": utc, "project": "sketchbook", "asset_id": asset, "run_id": RUN,
+               "file": "x.png", "sha256": hex(sha), "take": 1, "primary": true,
+               "take_sha256": null, "decision": "pick", "view": "grid", "recipe": null})
+    };
+    const KITE2: &str = "prop_kite2";
+    let lines = [
+        // Another asset called kite2 before ours took the name (it was renamed away).
+        line("2026-10-30T09:00:00Z", KITE2, 'e'),
+        // Ours: picked as kite, then as kite2 after the rename at 2026-11-01T10:00:00Z.
+        line("2026-11-01T09:00:00Z", KITE, 'a'),
+        line("2026-11-01T11:00:00Z", KITE2, 'b'),
+        // A new kite, made after the rename freed the name.
+        line("2026-11-01T12:00:00Z", KITE, 'c'),
+    ];
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    write_file(&local.join(PICKS_FILE), text.as_bytes());
+    let thumb = |c: char| {
+        local
+            .join("picks")
+            .join("thumbs")
+            .join(format!("{}.png", hex(c)))
+    };
+    for c in ['a', 'b', 'c', 'e'] {
+        write_file(&thumb(c), b"kept bytes");
+    }
+    let name = |id: &str| ("sketchbook".to_string(), id.to_string());
+    let redirect = |from: &str, to: &str, at: &str| Redirect {
+        from: name(from),
+        to: name(to),
+        moved_utc: at.to_string(),
+        by: "user".to_string(),
+        actor: None,
+    };
+    let redirects = [
+        redirect(KITE2, "prop_other", "2026-10-31T09:00:00Z"),
+        redirect(KITE, KITE2, "2026-11-01T10:00:00Z"),
+    ];
+
+    let removed = forget_asset_copies(
+        &local,
+        "sketchbook",
+        KITE2,
+        "2026-11-02T00:00:00Z",
+        &redirects,
+    )
+    .unwrap();
+    assert_eq!(removed, 2);
+    assert!(!thumb('a').exists(), "picked as kite");
+    assert!(!thumb('b').exists(), "picked as kite2");
+    assert!(thumb('c').exists(), "the new kite's");
+    assert!(thumb('e').exists(), "the earlier kite2's");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)] // spec: CORE-176, ARCH-081
