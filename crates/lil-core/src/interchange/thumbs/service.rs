@@ -1010,6 +1010,28 @@ async fn entries_of(local: &Path) -> Vec<Entry> {
         .unwrap_or_default()
 }
 
+/// A write of `bytes` to the cache of `local`, added to `count`: the new count, or `None` when
+/// the count isn't `local`'s (not known yet, or another workspace's).
+fn wrote(count: &mut Option<(PathBuf, u64)>, local: &Path, bytes: u64) -> Option<u64> {
+    match count.as_mut() {
+        Some((dir, n)) if dir == local => {
+            *n = n.saturating_add(bytes);
+            Some(*n)
+        }
+        _ => None,
+    }
+}
+
+/// A trim of `local` freed `freed` bytes: taken off the live `count`, so a write that landed
+/// during the trim stays counted. A count of another workspace is left as it is.
+fn less_freed(count: &mut Option<(PathBuf, u64)>, local: &Path, freed: u64) {
+    if let Some((dir, n)) = count.as_mut()
+        && dir == local
+    {
+        *n = n.saturating_sub(freed);
+    }
+}
+
 /// Removes `doomed` from the cache of `local`; how many went, and their bytes.
 async fn remove_counted(local: &Path, doomed: Vec<Entry>) -> (u64, u64) {
     if doomed.is_empty() {
@@ -1060,13 +1082,8 @@ impl ThumbService {
     /// A write of `bytes` to the cache of `local`: added to the count, and a trim in the
     /// background when the count is over the cap or not known for `local` yet.
     fn grew(&self, local: &Path, bytes: u64) {
-        let over = match lock(&self.cache_bytes).as_mut() {
-            Some((dir, count)) if dir == local => {
-                *count = count.saturating_add(bytes);
-                *count > self.cap_bytes
-            }
-            _ => true,
-        };
+        let over =
+            wrote(&mut lock(&self.cache_bytes), local, bytes).is_none_or(|n| n > self.cap_bytes);
         if over && !self.trimming.swap(true, Ordering::AcqRel) {
             let (me, local) = (self.me.clone(), local.to_path_buf());
             tokio::spawn(async move {
@@ -1079,16 +1096,17 @@ impl ThumbService {
     }
 
     /// Lists the cache of `local`, counts it, and removes what [`cache::over_cap`] picks so the
-    /// rest fits in the cap; how many entries went.
+    /// rest fits in the cap; how many entries went. The count is the listing's, less what the
+    /// removals freed, plus any write that landed meanwhile ([`less_freed`]).
     async fn trim_now(&self, local: &Path) -> u64 {
         let entries = entries_of(local).await;
         let size = CacheSize {
             bytes: entries.iter().map(|e| e.bytes).sum(),
             entries: u64::try_from(entries.len()).unwrap_or(u64::MAX),
         };
+        self.counted(local, size.bytes);
         let doomed = cache::over_cap(entries, self.cap_bytes);
         if doomed.is_empty() {
-            self.counted(local, size.bytes);
             return 0;
         }
         tracing::info!(
@@ -1098,7 +1116,7 @@ impl ThumbService {
             "the thumbnail cache is over its cap; its least recently used entries go"
         );
         let (removed, freed) = remove_counted(local, doomed).await;
-        self.counted(local, size.bytes.saturating_sub(freed));
+        less_freed(&mut lock(&self.cache_bytes), local, freed);
         removed
     }
 
@@ -1133,8 +1151,22 @@ impl ThumbService {
     /// Diagnostics' "Clear": removes every entry of the default workspace's cache (a hard delete
     /// of local cache files, restricted to `thumbs\`); how many went, and the cache as it is
     /// then. `None` without a default workspace.
+    ///
+    /// It holds the `trimming` flag as a trim does, so the two never list and remove at once: a
+    /// trim that would start meanwhile is skipped, and a clear waits for a trim that runs.
     pub async fn clear(&self) -> Option<(u64, CacheSize)> {
         let local = self.default_local_dir()?;
+        while self.trimming.swap(true, Ordering::AcqRel) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Let go of the flag however this ends (a cancelled call included).
+        struct Release<'a>(&'a AtomicBool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _held = Release(&self.trimming);
         let entries = entries_of(&local).await;
         let (removed, _) = remove_counted(&local, entries).await;
         tracing::info!(removed, "the thumbnail cache was cleared");
@@ -1613,6 +1645,28 @@ impl Thumbnails for ThumbService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A write that lands while a trim removes entries stays counted: the trim takes off only
+    /// what it freed from the live count, rather than setting it to the listing less that.
+    #[test] // spec: APP-038
+    fn a_write_during_a_trim_stays_counted() {
+        let local = Path::new("C:/ws/.lilith-local");
+        let mut count = Some((local.to_path_buf(), 100));
+        // The write, between the trim's listing and its removals.
+        assert_eq!(wrote(&mut count, local, 30), Some(130));
+        less_freed(&mut count, local, 60);
+        assert_eq!(count, Some((local.to_path_buf(), 70)));
+        // Another workspace's count is not this trim's to change.
+        let other = Path::new("C:/other/.lilith-local");
+        let mut count = Some((other.to_path_buf(), 50));
+        less_freed(&mut count, local, 60);
+        assert_eq!(count, Some((other.to_path_buf(), 50)));
+        assert_eq!(wrote(&mut count, local, 5), None, "not known for `local`");
+        // Never below nothing.
+        let mut count = Some((local.to_path_buf(), 10));
+        less_freed(&mut count, local, 60);
+        assert_eq!(count, Some((local.to_path_buf(), 0)));
+    }
 
     /// Fix round 2: while the default workspace can't be opened, clean-up's tries back off,
     /// doubling from the tick up to a minute.
