@@ -19,7 +19,7 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Hub | The later `lil-hub` app that takes the shared panels over from the Image studio once a second app exists. Also the H in the suite's name, which is not a component. | Home panel, core | ARCH-011, ARCH-010 |
 | Shared panels | The suite-wide panels (Home, Asset browser, Inspector, Review, Libraries, Jobs, Confirmations, Usage & spend and others) that the Image studio hosts in M1. | studio panels | ARCH-010, APP-008 |
 | Module (core) | One part of `lil-core` with one job, such as `store`, `jobs` or `meter`. | app, service | CORE-014 |
-| `lil` | The suite's CLI: debugging, hooks, setup checks, scheduled tasks and the test harness; caller kind `cli`. | | ARCH-016 |
+| `lil` | The suite's CLI: debugging, hooks, setup checks and the test harness; caller kind `cli`. | | ARCH-016 |
 | `lil-mcp` | The stdio MCP server Claude Code spawns; protocol adaptation only, no policy or state. | MCP plugin | ARCH-012, ARCH-014 |
 | Plugin 1.3 | The suite's Claude Code plugin (MCP server plus hooks), shipped with the suite; its id keeps the pre-rename name. | marketplace, extension | ARCH-101, CORE-151 |
 | Toast | A Windows notification the core posts under the channel's AUMID; Windows draws it, and a click opens a `lil:` URL in an app. | popup, alert (an alert is a Hardware or cap event, and it opens a finding) | APP-022, ARCH-005 |
