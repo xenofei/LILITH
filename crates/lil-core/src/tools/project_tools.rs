@@ -64,21 +64,22 @@ use crate::store::{Expect, StoreError, Writer};
 /// The LILITH module of `projects.list` (Appendix G).
 pub const PROJECTS_MODULE: &str = "projects";
 
-/// I4's project types.
+/// I4's project types. `media` is withdrawn (CORE-182): a project of that type is read as a
+/// gallery project, and no new one is made.
 pub const PROJECT_TYPES: &[&str] = &[
     "game",
     "asset-pack",
     "vtuber",
     "animation",
     "audio",
-    "media",
+    "gallery",
     "custom",
 ];
 
 const CREATE_DESCRIPTION: &str = "Create a project in the workspace: projects/<project>/ with \
     project.yaml (name, type, status active, no links) and progress.md, whose Done list gets \
     the entry 'project created'. project is the slug (lowercase letters, digits and '-'); \
-    type is one of game, asset-pack, vtuber, animation, audio, media and custom (default \
+    type is one of game, asset-pack, vtuber, animation, audio, gallery and custom (default \
     custom). A slug that is taken fails with project.exists.";
 
 const SET_STATUS_DESCRIPTION: &str = "Set a project's status to active, paused or archived in \

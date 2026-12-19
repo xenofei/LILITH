@@ -304,6 +304,58 @@ async fn resolve_explicit_then_session_then_hint_then_sketchbook() {
     assert_removed(env);
 }
 
+/// The default project (CORE-182, ARCH-098): `gallery`, unless the workspace has no `gallery`
+/// project and an older workspace's `sketchbook` one, which is then its default.
+#[tokio::test] // spec: CORE-182, ARCH-098
+async fn the_default_project_is_gallery_else_an_older_workspaces_sketchbook() {
+    let default_of = |setup: &dyn Fn(&Path)| {
+        let env = TestEnv::new();
+        let ws = workspace(&env, setup);
+        (env, ws)
+    };
+    let gallery = new_project_yaml("gallery", "Gallery", "gallery", "2026-12-18");
+    for (setup, expected) in [
+        // The fixture is an older workspace: `sketchbook` only.
+        (&(|_: &Path| {}) as &dyn Fn(&Path), "sketchbook"),
+        (
+            &|ws: &Path| {
+                write_file(
+                    &file(ws, "projects/gallery/project.yaml"),
+                    gallery.as_bytes(),
+                )
+            },
+            "gallery",
+        ),
+        (
+            &|ws: &Path| outside_remove(&file(ws, "projects/sketchbook/project.yaml")),
+            "gallery",
+        ),
+    ] {
+        let (env, ws) = default_of(setup);
+        let fx = fx_with(&env, &ws, None);
+        let read = fx
+            .dispatcher
+            .set_context(
+                &Session {
+                    id: "s_d".into(),
+                    caller: CallerKind::Cli,
+                    non_interactive: false,
+                    workspace: Some(fx.ws.clone()),
+                    capabilities: Vec::new(),
+                    client_pid: 1,
+                    profile_id: None,
+                },
+                None,
+                "t_1",
+            )
+            .await
+            .expect("app/set_context");
+        assert_eq!(read.effective_project.as_deref(), Some(expected));
+        fx.shutdown().await;
+        assert_removed(env);
+    }
+}
+
 #[test] // spec: ARCH-088
 fn active_project_is_forgotten_when_the_connection_closes() {
     let env = TestEnv::new();
@@ -482,7 +534,7 @@ async fn progress_entry_goes_first_under_done_and_other_sections_are_untouched()
     assert_removed(env);
 }
 
-#[tokio::test] // spec: CORE-055
+#[tokio::test] // spec: CORE-055, CORE-182
 async fn project_create_refuses_existing_and_bad_slugs() {
     let env = TestEnv::new();
     let ws = workspace(&env, |_| {});
@@ -518,6 +570,8 @@ async fn project_create_refuses_existing_and_bad_slugs() {
         ("", "game"),
         ("Two\nlines", "game"),
         ("Harbor", "spaceship"),
+        // Withdrawn: an existing one is read as a gallery project (CORE-182).
+        ("Harbor", "media"),
     ] {
         assert_eq!(
             fx.code(
@@ -560,6 +614,12 @@ async fn project_create_refuses_existing_and_bad_slugs() {
         .await,
         "project.exists"
     );
+    fx.ok(
+        "s_1",
+        "project.create",
+        json!({"project": "pictures", "name": "Pictures", "type": "gallery"}),
+    )
+    .await;
     // Unknown arguments are refused.
     assert_eq!(
         fx.code(

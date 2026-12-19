@@ -42,7 +42,7 @@ pub struct CallCtx {
     pub workspace: Option<Arc<OpenWorkspace>>,
     /// The call's project, resolved by the dispatcher (ARCH-088, ARCH-098): its `project`
     /// argument, else the session's active project, else the workspace's `state.json` hint,
-    /// else `sketchbook`. `None` without a workspace.
+    /// else the workspace's default project (CORE-182). `None` without a workspace.
     pub project: Option<String>,
     /// Where the tool leaves what the Record stage writes (CORE-020): a tool that records an
     /// operation sets its [`RecordPlan`](crate::pipeline::RecordPlan) here during Execute.
@@ -72,7 +72,7 @@ pub struct CallCtx {
 }
 
 impl CallCtx {
-    /// [`CallCtx::project`], or `sketchbook` when the call has none.
+    /// [`CallCtx::project`], or `gallery` when the call has none.
     pub fn project_or_default(&self) -> String {
         self.project
             .clone()

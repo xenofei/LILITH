@@ -36,8 +36,8 @@ use crate::store::{Store, StoreError, WsPath};
 use crate::workspace::OpenWorkspace;
 
 pub use active::{
-    ActiveProjects, DEFAULT_PROJECT, HintWrite, STATE_JSON, read_hint, remember_project,
-    resolve_project, write_hint,
+    ActiveProjects, DEFAULT_PROJECT, HintWrite, OLDER_DEFAULT_PROJECT, STATE_JSON, default_project,
+    read_hint, remember_project, write_hint,
 };
 pub use progress::add_done_entry;
 pub use redirects::{REDIRECTS_YAML, Redirect, append_redirect, read_redirects};

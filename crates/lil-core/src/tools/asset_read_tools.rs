@@ -22,8 +22,8 @@
 //! result has `facets: {status, type, tags, rating, label, flag, notes}` and, beside it,
 //! `tags_more`
 //! (PR #89 audit, L3). `asset.get`'s omitted `project` is the call's resolved project
-//! (`CallCtx::project`: the session's active project, else the workspace's hint, else
-//! `sketchbook`).
+//! (`CallCtx::project`: the session's active project, else the workspace's hint, else its
+//! default project).
 //!
 //! `asset.get_version` (CORE-177, APP-141; Appendix H) reads one sealed version from its
 //! folder and its `manifest.snapshot.json`, through the store (no index wait, no lock): every

@@ -21,7 +21,7 @@
 //!    `cap.exceeded`, `ConfirmStage::cap_needed`): the [`PipelineHooks`]. Before the settings, the Resolve stage's project part runs on the
 //!    valid arguments (ARCH-088, ARCH-098): with a session workspace, `CallCtx::project` is
 //!    the `project` argument of a tool that declares one, else the session's active project,
-//!    else the workspace's `state.json` hint, else `sketchbook`. `assets.query`'s `project` is a filter, so it is
+//!    else the workspace's `state.json` hint, else its default project (CORE-182). `assets.query`'s `project` is a filter, so it is
 //!    never the call's project. The settings stage gets that project and, as the request
 //!    layer, the `settings` argument of a tool that declares one (only `test.settings` in
 //!    plan 2b, CORE-057); its error (`params.invalid`) is the call's.
@@ -116,7 +116,7 @@ use crate::events::EventBus;
 use crate::jobs::{JobId, JobSummary, Jobs, RetryPlan, SubmittedSlot};
 use crate::lifecycle::{CallGuard, FollowUp, Lifecycle};
 use crate::pipeline::RecordSlot;
-use crate::projects::{ActiveProjects, read_hint, remember_project, resolve_project};
+use crate::projects::{ActiveProjects, default_project, read_hint, remember_project};
 use crate::session::Session;
 use crate::state::{IdemBegin, StateDb, StateError, StateRegistry};
 use crate::store::StoreError;
@@ -251,7 +251,7 @@ impl Dispatcher {
     /// `app/set_context` (ARCH-088; Appendix G "Session and listing tools"): `project` becomes
     /// the session's active project as a call naming it would make it (and so the hint, on a
     /// read-write workspace); `Some(None)` forgets the session's, so its calls fall back to the
-    /// hint, then `sketchbook`; `None` (no `project` given) changes nothing and answers the
+    /// hint, then the default project; `None` (no `project` given) changes nothing and answers the
     /// project the session has set, if any. The workspace is the session's, chosen by its
     /// `core/hello`. `effective_project` in each answer is the project a call naming none would
     /// use now, read without writing anything, and `None` when there is no workspace to open.
@@ -1211,7 +1211,7 @@ impl Inner {
     }
 
     /// The call's project in `open`: `named`, else the session's active project, else the
-    /// workspace's `state.json` hint, else `sketchbook` (ARCH-088, ARCH-098).
+    /// workspace's `state.json` hint, else its default project (ARCH-088, ARCH-098, CORE-182).
     async fn project_of(
         &self,
         session: &Session,
@@ -1221,12 +1221,13 @@ impl Inner {
         if let Some(named) = named {
             return named.to_string();
         }
-        let active = self.active.get(&session.id);
-        let hint = match active {
-            Some(_) => None,
-            None => read_hint(&open.store).await,
-        };
-        resolve_project(None, active, hint)
+        if let Some(active) = self.active.get(&session.id) {
+            return active;
+        }
+        match read_hint(&open.store).await {
+            Some(hint) => hint,
+            None => default_project(&open.store).await,
+        }
     }
 }
 

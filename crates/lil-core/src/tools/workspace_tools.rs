@@ -42,8 +42,9 @@
 //!    edit, and a copy of a registered workspace (ruling R5: its id is that of a registered
 //!    folder that still exists elsewhere and still carries it) gets its own id, the hash of its
 //!    path, with a warning. A legacy workspace file is never written.
-//! 4. Otherwise the hub opens it and its store writes `projects/sketchbook/project.yaml`,
-//!    `projects/sketchbook/progress.md` (ARCH-098), the five `.gitignore` entries and the
+//! 4. Otherwise the hub opens it and its store writes `projects/gallery/project.yaml` (the
+//!    default project, a gallery project named "Gallery"), `projects/gallery/progress.md`
+//!    (ARCH-098, CORE-182), the five `.gitignore` entries and the
 //!    `.gitattributes` entry `projects/** -text` (CORE-040), each appended to a file that
 //!    exists, then the LFS baseline block ([`LFS_BASELINE_V1`], ARCH-086), appended as the
 //!    caller's write when `.gitattributes` has neither of its marker lines (with only one, or
@@ -364,8 +365,8 @@ exit 0
 /// Line 2 of [`PRE_COMMIT_V1`], by which `lil doctor` recognises the suite's hook (PF-31).
 pub const PRE_COMMIT_MARKER: &str = "# lilith-pre-commit v1";
 
-/// The first project of every workspace (ARCH-098).
-const SKETCHBOOK: &str = "sketchbook";
+/// The first project of every new workspace, its default project (ARCH-098, CORE-182).
+const GALLERY: &str = crate::projects::DEFAULT_PROJECT;
 
 // The volume check's warnings live with the check, in the workspace module, which every open
 // runs; the tools name them from there.
@@ -466,7 +467,7 @@ struct Tools {
 
 const CREATE_DESCRIPTION: &str = "Create a LILITH workspace in a folder, or register a \
     folder that already is one, in suite.toml. A new workspace gets lilith.yaml, the \
-    sketchbook project, .gitignore and .gitattributes entries. It becomes the default \
+    Gallery project (its default project), .gitignore and .gitattributes entries. It becomes the default \
     workspace when `default` is true, or when no default is set; the core serves only the \
     default workspace. Warnings name volumes where files can't be tracked by ID.";
 
@@ -1042,19 +1043,19 @@ async fn write_layout(
             })
         }
     };
-    let project = new_project_yaml(SKETCHBOOK, "Sketchbook", "media", &today);
+    let project = new_project_yaml(GALLERY, "Gallery", "gallery", &today);
     store
         .edit_text(
-            &rel("projects/sketchbook/project.yaml"),
+            &rel("projects/gallery/project.yaml"),
             &keep_or(project),
             Writer::Other,
         )
         .await
         .map_err(error)?;
-    let progress = PROGRESS_TEMPLATE.replace("<name>", "Sketchbook");
+    let progress = PROGRESS_TEMPLATE.replace("<name>", "Gallery");
     store
         .edit_text(
-            &rel("projects/sketchbook/progress.md"),
+            &rel("projects/gallery/progress.md"),
             &keep_or(progress),
             Writer::Other,
         )
