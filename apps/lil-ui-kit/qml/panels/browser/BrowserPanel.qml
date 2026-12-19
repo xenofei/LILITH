@@ -45,7 +45,9 @@
 // States, in words: loading ("Reading the assets…"), empty ("Nothing here yet.", or with filters
 // "Nothing here matches the filters."; each saying it may be out of date while the core isn't
 // connected), a read that failed with nothing to show (the core's message, and "Try again"), and
-// stale rows (a line over the grid). With no workspace or no project it says so.
+// stale rows (a line over the grid). With no workspace or no project it says so. Changes the list
+// ignored, to assets it doesn't list, are counted: "n changes: refresh" over the grid reloads the
+// source (Appendix J "Following events").
 //
 // Keys: the panel's root is a ScopeKeys (P4c-R16, scope "browser_review"), so the browser and Review
 // scope's keys reach it only through the focus chain, never while the search field has the focus.
@@ -174,6 +176,7 @@ ScopeKeys {
     readonly property alias detail: detail
     readonly property alias stateLine: stateLine
     readonly property alias staleLine: staleLine
+    readonly property alias changesLine: changesLine
     readonly property alias sources: sourceList
     readonly property alias facets: facetPanel
     readonly property alias chips: chips
@@ -2094,10 +2097,33 @@ ScopeKeys {
         }
     }
 
+    // Changes to assets the list doesn't show were ignored: a reload shows them.
+    Rectangle {
+        id: changesLine
+        objectName: "changesLine"
+        anchors.top: staleLine.bottom
+        anchors.left: leftColumn.right
+        anchors.right: parent.right
+        height: visible ? changesRefresh.implicitHeight + Theme.spacing : 0
+        visible: assets.ignoredChanges > 0
+        color: Theme.surfaceRaised
+
+        LButton {
+            id: changesRefresh
+            objectName: "changesRefresh"
+            x: Theme.spacing
+            anchors.verticalCenter: parent.verticalCenter
+            text: MoneyText.count(String(assets.ignoredChanges))
+                  + (assets.ignoredChanges === 1 ? " change" : " changes") + ": refresh"
+            Accessible.description: "Reads the source again, to show the changes to assets it doesn't list"
+            onClicked: assets.reload()
+        }
+    }
+
     // The Inbox bar: made only while the Inbox is shown.
     Loader {
         id: inboxBarLoader
-        anchors.top: staleLine.bottom
+        anchors.top: changesLine.bottom
         anchors.left: leftColumn.right
         anchors.right: parent.right
         height: item ? item.implicitHeight : 0

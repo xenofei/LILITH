@@ -33,8 +33,10 @@
 //!   with the others of that frame: [`AssetList::take_removal_runs`]); `moved` reloads whatever
 //!   the project; `created` and `untrashed` reload when the source covers the project (a project
 //!   source its own, every other asset source all); any other change to an asset that isn't
-//!   listed is ignored. The shown collection's `collection` event, `rescan`, `git_resumed`,
-//!   `default_changed` (P4c-R31) and a `snapshot` or `resync_required` of a topic followed
+//!   listed is ignored, and counted ([`AssetList::ignored_changes`], the browser's "n changes:
+//!   refresh") when the source covers its project and no load or page is out (one that is reads
+//!   it anew); a load's start clears the count. The shown collection's `collection` event,
+//!   `rescan`, `git_resumed`, `default_changed` (P4c-R31) and a `snapshot` or `resync_required` of a topic followed
 //!   ([`AssetList::apply_resync`]) reload. For the Inbox, `inbox`'s `new`, `kept` and `dismissed`
 //!   reload (`inbox.list` has no read of one entry), and `asset_changed` and `collection` are not
 //!   its rows.
@@ -702,6 +704,8 @@ pub struct AssetList {
     /// One past the last row in view, once the view has said.
     view_end: Option<usize>,
     forgets: Vec<String>,
+    /// The `asset_changed` events ignored since the last load started (module docs, "Events").
+    ignored: u64,
 }
 
 fn reload_ok(last: Option<u64>, now_ms: u64, min: u64) -> bool {
@@ -777,6 +781,7 @@ impl AssetList {
             batch_applied: 0,
             view_end: None,
             forgets: Vec::new(),
+            ignored: 0,
         }
     }
 
@@ -833,6 +838,12 @@ impl AssetList {
     /// `assets.query`'s `total`, less the rows removed since (the Inbox: the rows listed).
     pub fn total(&self) -> u64 {
         self.total
+    }
+
+    /// How many `asset_changed` events for assets not listed were ignored since the last load
+    /// started (module docs, "Events"): what a reload would show.
+    pub fn ignored_changes(&self) -> u64 {
+        self.ignored
     }
 
     /// The last facets read, with `tags_more` beside them; `None` before any (and for the Inbox).
@@ -990,6 +1001,7 @@ impl AssetList {
         self.failed = None;
         self.reload_wanted = false;
         self.last_load_ms = Some(now_ms);
+        self.ignored = 0;
         self.since_ask.clear();
         self.since_overflow = false;
         self.staged = None;
@@ -1437,7 +1449,8 @@ impl AssetList {
                         return Action::None;
                     };
                     let key = format!("{project}/{asset_id}");
-                    if (self.out.is_some() || self.load.is_some()) && self.source.covers(project) {
+                    let reading = self.out.is_some() || self.load.is_some();
+                    if reading && self.source.covers(project) {
                         if self.since_ask.contains(&key) || self.since_ask.len() < SINCE_ASK_MAX {
                             self.since_ask.insert(key.clone());
                         } else {
@@ -1470,7 +1483,12 @@ impl AssetList {
                             self.want_reload()
                         }
                         _ if listed => self.queue_reread(key),
-                        _ => Action::None,
+                        _ => {
+                            if !reading && self.source.covers(project) {
+                                self.ignored += 1;
+                            }
+                            Action::None
+                        }
                     }
                 }
                 "collection" => match (&self.source, event.get("id").and_then(Value::as_str)) {
@@ -2459,6 +2477,37 @@ mod tests {
         }
         assert!(list.take_rereads().is_empty());
         assert!(!list.reload_wanted());
+    }
+
+    /// Appendix J "Following events": the ignored changes are counted for "n changes: refresh";
+    /// a reload clears the count.
+    #[test] // spec: APP-157
+    fn the_ignored_changes_are_counted_until_a_reload() {
+        let mut list = three_pages();
+        assert_eq!(list.ignored_changes(), 0);
+        for change in ["mark", "status", "mark"] {
+            list.apply_event("workspace", &changed("p", "zz", change));
+        }
+        assert_eq!(list.ignored_changes(), 3, "each event");
+        // Not counted: a listed asset (re-read), another project's asset (no reload shows it), a
+        // trashed one (a reload doesn't list it).
+        list.apply_event("workspace", &changed("p", "a0", "mark"));
+        list.apply_event("workspace", &changed("other", "zz", "mark"));
+        list.apply_event("workspace", &changed("p", "zy", "trashed"));
+        assert_eq!(list.ignored_changes(), 3);
+        // A load that starts reads them all: the count is cleared, and an event while it is out
+        // isn't counted (the load's pages, or a re-read after the swap, show it).
+        let ask = list.start(5000, None);
+        assert_eq!(list.ignored_changes(), 0);
+        list.apply_event("workspace", &changed("p", "zz", "mark"));
+        assert_eq!(list.ignored_changes(), 0);
+        land(&mut list, &ask, &page(named("a", 0..2), None, 2));
+        list.apply_event("workspace", &changed("p", "zz", "mark"));
+        assert_eq!(list.ignored_changes(), 1);
+        // All covers every project.
+        let mut all = held(Source::All, 2);
+        all.apply_event("workspace", &changed("other", "zz", "mark"));
+        assert_eq!(all.ignored_changes(), 1);
     }
 
     #[test]
