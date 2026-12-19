@@ -20,7 +20,7 @@ use lil_core::interchange::thumbs::{ThumbOptions, ThumbService};
 use lil_core::session::Session;
 use lil_core::state::StateRegistry;
 use lil_core::store::{FailPoints, append_local_line, fsops};
-use lil_core::tools::pick_log::{Decision, PickLine};
+use lil_core::tools::pick_log::{Decision, PICKS_FILE, PickLine, forget_asset_copies};
 use lil_core::tools::{
     AssetServices, Dispatcher, ErrorSink, PipelineHooks, TestGates, Thumbnails, core_registry,
 };
@@ -967,6 +967,91 @@ async fn a_failed_append_is_a_diagnostics_error_and_the_mark_stands() {
     assert_eq!(failed[0].1.as_deref(), Some("asset.mark"), "{errors:?}");
     assert!(fx.log().is_dir());
     fx.shutdown().await;
+}
+
+/// When a deleted asset leaves the trash for good, the thumbnail copies and recipes its lines
+/// name go, except those a line of another asset still names (a later asset of the same id
+/// included: its lines come after the trash); the lines stay as they are.
+#[test] // spec: CORE-176
+fn a_purged_assets_copies_go_unless_another_asset_names_them() {
+    let env = TestEnv::new();
+    let local = env.root().join("local");
+    let hex = |c: char| c.to_string().repeat(64);
+    let line = |utc: &str, asset: &str, sha: &str, recipe: Option<&str>| {
+        json!({"utc": utc, "project": "sketchbook", "asset_id": asset, "run_id": RUN,
+               "file": "x.png", "sha256": sha, "take": 1, "primary": true, "take_sha256": null,
+               "decision": "pick", "view": "grid",
+               "recipe": recipe.map(|h| format!("sha256:{h}"))})
+    };
+    let lines = [
+        // The kite's own copy and recipe.
+        line("2026-11-01T09:00:00Z", KITE, &hex('a'), Some(&hex('1'))),
+        // A copy and recipe the lamp names too.
+        line("2026-11-01T09:01:00Z", KITE, &hex('b'), Some(&hex('2'))),
+        line(
+            "2026-11-01T09:02:00Z",
+            "prop_lamp",
+            &hex('b'),
+            Some(&hex('2')),
+        ),
+        // A kite of the same id made after the trash: another asset.
+        line("2026-11-03T09:00:00Z", KITE, &hex('c'), None),
+    ];
+    // A torn or foreign line is passed over.
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect::<String>() + "{not json\n";
+    write_file(&local.join(PICKS_FILE), text.as_bytes());
+    let thumb = |c: char| {
+        local
+            .join("picks")
+            .join("thumbs")
+            .join(format!("{}.png", hex(c)))
+    };
+    let recipe = |c: char| {
+        local
+            .join("picks")
+            .join("recipes")
+            .join(format!("{}.json", hex(c)))
+    };
+    for path in [
+        thumb('a'),
+        thumb('b'),
+        thumb('c'),
+        thumb('d'),
+        recipe('1'),
+        recipe('2'),
+    ] {
+        write_file(&path, b"kept bytes");
+    }
+
+    let removed = forget_asset_copies(&local, "sketchbook", KITE, "2026-11-02T00:00:00Z").unwrap();
+    assert_eq!(removed, 2);
+    assert!(
+        !thumb('a').exists() && !recipe('1').exists(),
+        "the kite's own"
+    );
+    for kept in [thumb('b'), recipe('2'), thumb('c'), thumb('d')] {
+        assert!(kept.exists(), "{}", kept.display());
+    }
+    assert_eq!(
+        std::fs::read_to_string(local.join(PICKS_FILE)).unwrap(),
+        text,
+        "the lines stay"
+    );
+    // Once more: nothing left to remove; another workspace's log never existed.
+    assert_eq!(
+        forget_asset_copies(&local, "sketchbook", KITE, "2026-11-02T00:00:00Z").unwrap(),
+        0
+    );
+    assert_eq!(
+        forget_asset_copies(
+            &env.root().join("no-log"),
+            "sketchbook",
+            KITE,
+            "2026-11-02T00:00:00Z"
+        )
+        .unwrap(),
+        0
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)] // spec: CORE-176, ARCH-081

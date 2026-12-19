@@ -27,8 +27,8 @@ use lil_core::index::Scope as IndexScope;
 use lil_core::session::Session;
 use lil_core::state::{StateDb, StateRegistry, StateScope};
 use lil_core::store::{
-    ASSET_TRASH_REASON, FailPoints, SealRequest, Store, StoreError, TRASH_KEEP_DAYS, TrashRecord,
-    Writer, WsPath,
+    ASSET_TRASH_REASON, FailPoints, PurgedAsset, SealRequest, Store, StoreError, TRASH_KEEP_DAYS,
+    TrashRecord, Writer, WsPath,
 };
 use lil_core::tools::{
     AssetServices, AssetSnapshots, AssetUse, Dispatcher, InUse, PipelineHooks, TestGates,
@@ -465,6 +465,7 @@ async fn trash_purges_after_30_days_only() {
 
     let purged = store.maintenance(ws.after_days(2)).await.unwrap();
     assert_eq!(purged.purged, std::slice::from_ref(&record.entry_id));
+    assert!(purged.purged_assets.is_empty(), "not an asset: {purged:?}");
     assert!(!dir.exists());
     assert!(
         !dir.parent().unwrap().exists(),
@@ -3797,8 +3798,9 @@ async fn a_held_handle_makes_the_restore_of_a_folder_busy() {
 }
 
 /// CORE-157, ARCH-058: a whole asset's entry is purged after 30 days like any entry, its
-/// read-only sealed files included (the purge clears read-only first); not a day before.
-#[tokio::test(start_paused = true)] // spec: CORE-157, ARCH-058, CORE-110
+/// read-only sealed files included (the purge clears read-only first); not a day before. The
+/// report names the asset that left the trash for good (CORE-176: its pick copies go next).
+#[tokio::test(start_paused = true)] // spec: CORE-157, ARCH-058, CORE-110, CORE-176
 async fn purge_clears_read_only_after_30_days() {
     let ws = workspace();
     let store = ws.store();
@@ -3809,9 +3811,18 @@ async fn purge_clears_read_only_after_30_days() {
     assert!(read_only(&sealed));
     let report = store.maintenance(ws.after_days(29)).await.unwrap();
     assert!(report.purged.is_empty(), "{report:?}");
+    assert!(report.purged_assets.is_empty(), "{report:?}");
     assert!(sealed.exists());
     let report = store.maintenance(ws.after_days(1)).await.unwrap();
     assert_eq!(report.purged, std::slice::from_ref(&record.entry_id));
+    assert_eq!(
+        report.purged_assets,
+        [PurgedAsset {
+            project: "sketchbook".into(),
+            asset_id: "crane".into(),
+            moved_utc: record.moved_utc.clone(),
+        }]
+    );
     assert!(!sealed.exists());
     assert!(!entry_dir(&ws, &record).exists());
 }

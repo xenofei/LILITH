@@ -228,6 +228,9 @@ pub fn remove_suite_cache_file(env: &lil_platform::Env, path: &Path) -> std::io:
 const LOCAL_WRITE_DIRS: [&[&str]; 3] = [&["thumbs"], &["picks", "thumbs"], &["picks", "recipes"]];
 /// The one folder [`remove_workspace_local_file`] removes from: the thumbnail cache (P4b-R36).
 const LOCAL_REMOVE_DIRS: [&[&str]; 1] = [&["thumbs"]];
+/// The folders [`remove_pick_copy`] removes from: the pick log's thumbnails and recipes
+/// (CORE-176).
+const PICK_COPY_DIRS: [&[&str]; 2] = [&["picks", "thumbs"], &["picks", "recipes"]];
 
 /// Writes `bytes` as the file `path` of a workspace's local data folder `local_dir`
 /// (ARCH-097): only below `<local dir>\thumbs\`, `<local dir>\picks\thumbs\` or
@@ -337,14 +340,30 @@ pub fn touch_workspace_local_file(
 /// # Errors
 /// `PermissionDenied` for a path outside `<local dir>\thumbs\` (or reached through a link), a
 /// folder, or a file with more than one name; the removal's error.
-#[allow(clippy::disallowed_methods)]
 pub fn remove_workspace_local_file(local_dir: &Path, path: &Path) -> std::io::Result<()> {
+    remove_local_file_in(local_dir, path, &LOCAL_REMOVE_DIRS)
+}
+
+/// Removes the file `path` of the pick log's copies, `<local dir>\picks\thumbs\` or
+/// `<local dir>\picks\recipes\` (CORE-176: a deleted asset's copies when it leaves the trash
+/// for good), with the checks of [`remove_workspace_local_file`] restricted to those two
+/// folders.
+///
+/// # Errors
+/// As [`remove_workspace_local_file`], for a path outside those two folders.
+pub fn remove_pick_copy(local_dir: &Path, path: &Path) -> std::io::Result<()> {
+    remove_local_file_in(local_dir, path, &PICK_COPY_DIRS)
+}
+
+/// [`remove_workspace_local_file`]'s removal, below one of `allowed`.
+#[allow(clippy::disallowed_methods)]
+fn remove_local_file_in(local_dir: &Path, path: &Path, allowed: &[&[&str]]) -> std::io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt as _;
     /// `FILE_READ_ATTRIBUTES`: enough to count its names.
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     /// `FILE_FLAG_OPEN_REPARSE_POINT`: a link is opened itself, never followed.
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    check_local_path(local_dir, path, &LOCAL_REMOVE_DIRS)?;
+    check_local_path(local_dir, path, allowed)?;
     if std::fs::symlink_metadata(long_path(path))?.is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,

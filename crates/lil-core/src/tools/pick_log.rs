@@ -50,7 +50,11 @@
 //!   the call; without the `thumbs` service, or when `ensure` doesn't give a ready thumbnail of
 //!   that hash in time, the line stands without the copy. The service renders from the default
 //!   workspace; the hash it answers must equal the line's, so a copy is always of those bytes.
-//!   The copies are never cleaned (the log stays usable after candidates are purged, CORE-032).
+//!   The copies stay when candidates are purged (the log stays usable after that, CORE-032).
+//! - **A deleted asset's copies go** (CORE-176, owner decision 2026-12-18): when its trash
+//!   entry is purged, the daily maintenance calls [`forget_asset_copies`], which removes the
+//!   thumbnail copies and recipes its lines name, except those a line of another asset still
+//!   names. The lines stay.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -378,6 +382,65 @@ fn copy_path(local: &Path, sha: &str) -> PathBuf {
         .join("picks")
         .join("thumbs")
         .join(format!("{sha}.png"))
+}
+
+/// Removes the pick log's copies of a deleted asset that left the trash for good (CORE-176):
+/// the thumbnail copies (`sha256`) and recipes (`recipe`) named by the lines of `project` /
+/// `asset_id` written up to `moved_utc` (when it went to the trash; a later line of that id is
+/// another asset's), except a copy or recipe a line of another asset still names. The lines of
+/// `<local>\picks.jsonl` stay as they are; a line that doesn't parse is passed over. Removal
+/// goes through [`fsops::remove_pick_copy`]; a copy already gone is no error. Returns how many
+/// files it removed.
+///
+/// # Errors
+/// The log's read error (none for a missing log), a removal's error.
+pub fn forget_asset_copies(
+    local: &Path,
+    project: &str,
+    asset_id: &str,
+    moved_utc: &str,
+) -> std::io::Result<usize> {
+    use crate::store::parse_rfc3339;
+    use std::collections::BTreeSet;
+    let text = match std::fs::read(local.join(PICKS_FILE)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let moved = parse_rfc3339(moved_utc);
+    let (mut gone, mut kept) = (BTreeSet::new(), BTreeSet::new());
+    for line in text.split(|b| *b == b'\n') {
+        let Ok(line) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let text_of = |key: &str| line.get(key).and_then(Value::as_str);
+        let names = [
+            text_of("sha256")
+                .filter(|sha| bare_sha256(sha) == Some(*sha))
+                .map(|sha| copy_path(local, sha)),
+            text_of("recipe").and_then(bare_sha256).map(|hex| {
+                local
+                    .join("picks")
+                    .join("recipes")
+                    .join(format!("{hex}.json"))
+            }),
+        ];
+        let written = text_of("utc").and_then(parse_rfc3339);
+        let its_own = text_of("project") == Some(project)
+            && text_of("asset_id") == Some(asset_id)
+            && matches!((written, moved), (Some(w), Some(m)) if w <= m);
+        let set = if its_own { &mut gone } else { &mut kept };
+        set.extend(names.into_iter().flatten());
+    }
+    let mut removed = 0;
+    for path in gone.difference(&kept) {
+        match fsops::remove_pick_copy(local, path) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(removed)
 }
 
 /// Copies the 96 px thumbnail of `path` (bytes of hash `sha`) to [`copy_path`], unless one is
