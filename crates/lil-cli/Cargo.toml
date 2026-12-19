@@ -22,6 +22,8 @@ roxmltree.workspace = true
 rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# `lil dev fetch-tools`: the pinned tools' SHA-256 and the release zip (OPS-049).
+sha2.workspace = true
 toml.workspace = true
 lil-client = { path = "../lil-client" }
 # `lil dev notes` (Point and note's runner and queue).
@@ -29,6 +31,7 @@ lil-notes = { path = "../lil-notes" }
 lil-platform = { path = "../lil-platform" }
 lil-protocol = { path = "../lil-protocol" }
 zeroize.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 aws-lc-rs.workspace = true

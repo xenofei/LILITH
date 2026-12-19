@@ -1,0 +1,72 @@
+//! `lil-test-restic`: the stand-in for `restic.exe` that unit and E2E tests run instead of the
+//! real tool (OPS-090).
+//!
+//! Each call first appends one JSON line `{"args": [...], "env": [...]}` to the file
+//! `LIL_TEST_RESTIC_LOG` names: its arguments and the sorted names of the environment variables
+//! it was started with. Never their values, so a test can check that no secret reached the
+//! child's command line, and that a variable reached it only by name.
+//!
+//! It then reads the script `LIL_TEST_RESTIC_SCRIPT` names, a JSON array of rows
+//! `{ "args_contain": [...], "stdout": [...], "exit": n }`, takes the first row each of whose
+//! `args_contain` strings is one of its arguments (an empty list matches any call), writes that
+//! row's `stdout` lines to its standard output and exits with its `exit`. When a variable is
+//! unset, the log or the script can't be used, or no row matches, it says so on its standard
+//! error and exits 2.
+
+use std::io::Write as _;
+
+use serde_json::Value;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(code) => std::process::exit(code),
+        Err(why) => {
+            eprintln!("lil-test-restic: {why}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<i32, String> {
+    let var = |name: &str| std::env::var_os(name).ok_or_else(|| format!("{name} isn't set"));
+    let log = var("LIL_TEST_RESTIC_LOG")?;
+    let mut names: Vec<String> = std::env::vars_os()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let line = serde_json::json!({ "args": args, "env": names }).to_string();
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .and_then(|mut f| writeln!(f, "{line}"))
+        .map_err(|e| format!("can't append to the log: {e}"))?;
+
+    let script = var("LIL_TEST_RESTIC_SCRIPT")?;
+    let text =
+        std::fs::read_to_string(&script).map_err(|e| format!("can't read the script: {e}"))?;
+    let rows: Value =
+        serde_json::from_str(&text).map_err(|e| format!("the script isn't JSON: {e}"))?;
+    let rows = rows.as_array().ok_or("the script isn't a JSON array")?;
+    for row in rows {
+        let wanted = row["args_contain"]
+            .as_array()
+            .ok_or("a row has no args_contain list")?;
+        let matches = wanted
+            .iter()
+            .all(|w| w.as_str().is_some_and(|w| args.iter().any(|a| a == w)));
+        if !matches {
+            continue;
+        }
+        let mut out = std::io::stdout().lock();
+        for l in row["stdout"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+            let l = l.as_str().ok_or("a stdout line isn't a string")?;
+            writeln!(out, "{l}").map_err(|e| format!("can't write: {e}"))?;
+        }
+        out.flush().map_err(|e| format!("can't write: {e}"))?;
+        let code = row["exit"].as_i64().ok_or("a row has no exit code")?;
+        return i32::try_from(code).map_err(|_| "a row's exit code is out of range".to_string());
+    }
+    Err(format!("no script row matches {args:?}"))
+}
