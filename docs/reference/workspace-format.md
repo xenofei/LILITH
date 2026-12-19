@@ -106,7 +106,7 @@ projects/<slug>/
 
 Every project type uses the same layout; avatars, personal images and videos are assets like any other, with `type` set accordingly (for example `avatar_vrm`, `image`, `video`). Folders a project doesn't need can be left out.
 
-**Default project and the `media` type** (owner decision 2026-12-18; spec CORE-182). A new workspace's default project is a gallery project named "Gallery" (`projects/gallery/`), where work lands when no project is chosen. The `media` type is withdrawn: a project whose `type` is `media`, and the `projects/sketchbook/` project an older workspace has, is read as a gallery project and keeps its name.
+**Default project and the `media` type** (owner decision 2026-12-18; spec CORE-182). A new workspace's default project has type `gallery`, slug `gallery` and name "Gallery" (`projects/gallery/`), where work lands when no project is chosen; that holds already, before plan 6a. The gallery behaviour (keeping a take with one key, no export or release steps) comes with plan 6a. The `media` type is withdrawn: a project whose `type` is `media`, and the `projects/sketchbook/` project an older workspace has, is read as a gallery project when the workspace is loaded and keeps its name; nothing on disk is rewritten, and there is no migration step.
 
 **Reserved names** (CORE-178; plan 4b clarification: spec Appendix H). `plan/assets.csv`, `plan/schedule.md` and `plan/open-questions.md` are reserved; not read by the core. The asset type names `feature`, `level` and `system` are reserved too.
 
@@ -117,7 +117,7 @@ Every project type uses the same layout; avatars, personal images and videos are
 ```yaml
 name: Ember Knight
 slug: ember-knight
-type: game               # game | asset-pack | vtuber | animation | audio | gallery | custom  (gallery: from plan 6a, spec CORE-182)
+type: game               # game | asset-pack | vtuber | animation | audio | gallery | custom  (gallery: already the default project's type; its behaviour from plan 6a, spec CORE-182)
 status: active           # active | paused | archived
 engine: godot-4.7        # godot-4.x | unity-6.x | unreal-5.x | bevy | defold | web | none
 engine_project_path: ../../../ember-knight-godot   # engine repository Engine Bridge copies exports into (relative to this folder, or absolute); null if none
@@ -134,7 +134,7 @@ pipeline:
 links: [lib:pal_ember, proj:ember-knight]   # sources this project may draw on; a new lib: or proj: source
                          # needs the user's OK the first time, and is then added here
 vcs: git+lfs             # git+lfs | perforce | unity-vc | diversion | none
-hardware: inherit        # or a profile like the workspace's, e.g. for a project rendered on another machine
+hardware: inherit        # or a profile like the workspace's, e.g. to plan a project for a smaller GPU than this PC's
 created: 2026-10-12
 ```
 
@@ -348,7 +348,7 @@ One JSON object per line; append a new line for every state change, and read the
 
 Status values: `queued`, `running`, `succeeded`, `failed`, `cancelled`, `downloaded`. The optional `substatus` is free text that adds detail without changing the status, for example `waiting_for_gpu`, `rendering`, `polling`, `downloading` or `retry_2`. Before resubmitting a job, check its status with the provider using `external_id`. Download outputs into the job's run folder as soon as it succeeds, since many hosts expire output URLs. Every paid job also gets a line in the usage log (I10) with the same `job_id`.
 
-**Lines the suite writes** (plan 3 clarification: spec Appendix F). The suite's core writes one line per job state change to `queue/jobs.<machine>.<yyyy-mm>.jsonl`, with `machine` and `seq` first, then `job_id`, `kind`, `lane`, `priority`, `project`, `asset_id`, `module`, `run_id`, `doc_id`, `status`, `substatus`, `attempt`, `submitted`, `updated`, `outputs`, `error`, `idempotency_key`, `trace_id`, `usage` and `hardware`. Its job ids are `j_<16 hex>`, its lanes `gpu-heavy` and `cpu`, and its priorities `interactive`, `user` and `agent`. Its `status` is one of `queued`, `running`, `succeeded`, `failed` and `cancelled`, and each `substatus` belongs to one status:
+**Lines the suite writes** (plan 3 clarification: spec Appendix F). The suite's core writes one line per job state change to `queue/jobs.<machine>.<yyyy-mm>.jsonl` (plan 6a replaces `<machine>` with the per-folder id, spec CORE-009), with `machine` and `seq` first, then `job_id`, `kind`, `lane`, `priority`, `project`, `asset_id`, `module`, `run_id`, `doc_id`, `status`, `substatus`, `attempt`, `submitted`, `updated`, `outputs`, `error`, `idempotency_key`, `trace_id`, `usage` and `hardware`. Its job ids are `j_<16 hex>`, its lanes `gpu-heavy` and `cpu`, and its priorities `interactive`, `user` and `agent`. Its `status` is one of `queued`, `running`, `succeeded`, `failed` and `cancelled`, and each `substatus` belongs to one status:
 
 | `substatus` | `status` |
 |---|---|
@@ -452,7 +452,7 @@ Examples:
 {"ts": "2026-10-12T15:20:42Z", "workspace": "LILITH", "project": "gallery", "asset": "vid_lighthouse", "job_id": "j_20261012_0007", "tool": "curl", "provider": "fal", "model": "bytedance/seedance-2.5/text-to-video", "route": "direct", "billing_basis": "prepaid_credits", "seconds": 15, "est_cost": 1.80, "cost": 1.80, "cost_source": "computed_from_usage", "currency": "USD", "latency_ms": 184000, "status": "succeeded"}
 ```
 
-**Lines the suite writes** (plan 3 clarification: spec Appendix F). The suite's core writes one line per call to `registry/usage.<machine>.<yyyy-mm>.jsonl` (or to its own `usage-loose.jsonl` for a call without a workspace), with `machine` and `seq` first, then:
+**Lines the suite writes** (plan 3 clarification: spec Appendix F). The suite's core writes one line per call to `registry/usage.<machine>.<yyyy-mm>.jsonl` (plan 6a replaces `<machine>` with the per-folder id, spec CORE-009; or to its own `usage-loose.jsonl` for a call without a workspace), with `machine` and `seq` first, then:
 - context: `ts`, `workspace` (the workspace id, or `"loose"`), `project`, `asset`, `job_id`, `tool`, `caller_kind`, `account` (an opaque id, never a label or an e-mail address);
 - `provider`, `model`, `route`, `service_tier`, `region` and `billing_basis` (`payg`, `prepaid_credits`, `subscription_quota`, `free_tier`, `byok` or `local`);
 - the usage units that apply: `input_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cache_ttl`, `output_tokens`, `reasoning_tokens`, `images`, `seconds`, `characters`, `requests`, `gpu_seconds`, `energy_wh_gross`, `energy_wh_above_idle`, and `idle_unknown: true` when no idle baseline existed;

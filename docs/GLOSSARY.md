@@ -95,7 +95,7 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Agent caller | A caller of kind `assistant`, `mcp` or `cli`, as opposed to your own actions in an app (`ui:*`). | bot, AI user | ARCH-052, CORE-109 |
 | Effect class | A tool's `read`, `write`, `destructive` or `exec` class, which decides whether an agent's call needs your confirmation. | permission level, risk level | CORE-108 |
 | Egress class | A tool's `none`, `own_provider`, `allowlisted_host` or `arbitrary` class: where its data may go. | effect class | AI-219 |
-| Confirmation | Your yes or no to an agent's `destructive` or `exec` call (or an egress or large-expansion call), answered only in an app or Claude Code's own prompt. | approval, permission prompt (Claude Code's own), sign-off | ARCH-052, ARCH-053, ARCH-055, CORE-109 |
+| Confirmation | Your yes or no to an agent's `destructive` or `exec` call (or an egress or large-expansion call), answered only in an app, never in Claude Code's own prompt. | approval, permission prompt (Claude Code's own), sign-off | ARCH-052, ARCH-053, ARCH-055, CORE-109, CORE-112 |
 | Cap confirmation | A confirmation that lets a call go over a spending cap. | cap override | ARCH-053, ARCH-055, APP-054 |
 | Confirm window | The minimal `lil-image --confirm` window that answers confirmations without the shell. | dialog (alone), popup | APP-048, APP-049 |
 | Retry token | The token a `pending_confirmation` result carries; a retry with it re-evaluates the stored confirmation, and it is the call's idempotency key. | confirmation id | CORE-017, CORE-016 |
@@ -123,7 +123,7 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 | Engine A / B / C | The assistant's engines: A is the unmodified `claude` CLI on your own sign-in, B is Claude through the Anthropic API, C is any `openai_chat` route, hosted or local. | backend, model | AI-003, AI-047, AI-199 |
 | Game engine | A program that builds and runs games, such as Unity or Godot, which the suite exports to. | engine (alone: the suite's engines are ComfyUI and the like) | APP-162, roadmap N38 |
 | Engine target | One game engine and version, with its settings, that a project exports to. | platform, build target | APP-162, roadmap N38 |
-| Engine adapter | The suite's code and capability table for one game engine and version, which writes and checks its exports. | plugin, bridge, exporter (alone) | roadmap N38 |
+| Engine adapter | The suite's code and capability table for one game engine and version, which writes and checks its exports. | plugin, bridge, exporter (alone) | (not yet specified; roadmap N38) |
 
 ## AI, providers and money
 
@@ -209,10 +209,10 @@ The one home for the suite's settled terms. Each row gives a term one meaning an
 
 | Term | Meaning | Avoid | Defined in |
 |---|---|---|---|
-| Add-on | A file used on top of a base model (a LoRA or slider, an embedding, an upscaler, a ControlNet, a detailer model, a VAE or a wildcard list), with one or more kinds and one base family. | LoRA (one kind of add-on), extension, plugin | roadmap N55 |
-| Character | A saved character for pictures: body traits as plain values mapped per base family to add-ons and weights, pinned add-ons, trigger words and optional reference pictures. | avatar (the Avatar studio's), persona | roadmap N55, N57 |
-| Template | A saved picture setup: characters by link, scene, look, effects, the add-on stack with weights, prompt, model settings and a seed rule. | preset (a style or prompt preset is a Library resource), recipe (the exact record of one run) | roadmap N55 |
-| Add-on check | The opt-in weekly look, or "Check now", for updates, new add-ons and better replacements on the hubs; it suggests and never installs without your tick. | auto-update, update check | roadmap N56 |
+| Add-on | A file used on top of a base model (a LoRA or slider, an embedding, an upscaler, a ControlNet, a detailer model, a VAE or a wildcard list), with one or more kinds and one base family. | LoRA (one kind of add-on), extension, plugin | (not yet specified; roadmap N55) |
+| Character | A saved character for pictures: body traits as plain values mapped per base family to add-ons and weights, pinned add-ons, trigger words and optional reference pictures. | avatar (the Avatar studio's), persona | (not yet specified; roadmap N55, N57) |
+| Template | A saved picture setup: characters by link, scene, look, effects, the add-on stack with weights, prompt, model settings and a seed rule. | preset (a style or prompt preset is a Library resource), recipe (the exact record of one run) | (not yet specified; roadmap N55) |
+| Add-on check | The opt-in weekly look, or "Check now", for updates, new add-ons and better replacements on the hubs; it suggests and never installs without your tick. | auto-update, update check | (not yet specified; roadmap N56) |
 
 ## Storage and backup
 
