@@ -6,5 +6,626 @@
 #   matters = "Why it matters."
 #   todo = "What to do."
 #
-# The wording rules of Appendix M hold for every page. Plan DF Task 21 writes the pages; until
-# then the error catalogue's allow-list row for this file counts the codes without one.
+# The wording rules of Appendix M hold for every page; the error catalogue's test
+# `every_page_follows_the_wording_rules` checks them. A code added later gets its page in the
+# change that adds it.
+
+["confirm.denied"]
+happened = "You answered no to a confirmation, so the call that asked for it was not made."
+matters = "Nothing was changed, and the call is not tried again."
+todo = "Make the request again if you change your mind; you will be asked again."
+
+["confirm.expired"]
+happened = "A confirmation waited 30 minutes without an answer, so it expired and the call was not made."
+matters = "Nothing was changed. The caller can ask again, and you then get a new confirmation."
+todo = "Answer the new confirmation when it comes, in the LILITH app or from its notification."
+
+["confirm.unavailable"]
+happened = "A call needed your confirmation, and the caller had no way to ask you for it."
+matters = "The call was not made, so the work it was for has not happened yet."
+todo = "Open the LILITH app, answer any confirmation waiting there, and make the call again from where you can answer."
+
+["cap.exceeded"]
+happened = "A call would have gone over one of your spending caps, and there was no way to ask you to allow it."
+matters = "The call was not made, and nothing was spent on it."
+todo = "Raise the spending cap or allow the call once in the LILITH app, or make the call where you can answer."
+
+["doc.held_elsewhere"]
+happened = "The document is being edited somewhere else, so it could not be opened for editing here."
+matters = "Only one place edits a document at a time, so two sets of changes never overwrite each other."
+todo = "Open it read-only, make a copy, or close it where it is being edited, then try again."
+
+["store.hash_conflict"]
+happened = "The file the suite was about to save over had changed outside the suite since it was read, so the suite didn't overwrite it."
+matters = "Your outside change is kept, and the suite's save didn't happen. Any outside copies it had to move are kept beside the original."
+todo = "Look at the outside change, keep what you want, then make the change in the suite again."
+
+["workspace.required"]
+happened = "This needs a workspace, and none was in use for it."
+matters = "Projects, assets and sign-offs live in a workspace, so the suite can't do this without one."
+todo = "Open a workspace or create one, or set a default workspace, then try again."
+
+["protocol.incompatible"]
+happened = "This app and the core it reached come from different suite builds that can't work together."
+matters = "Until they match, the app can't make calls, and Claude Code sees only the suite's status."
+todo = "Update the suite so the app and the core match, then start the app again."
+
+["engine.claude_code.untested_version"]
+happened = "The installed Claude Code is older than the suite needs, or newer than any build the suite has tested."
+matters = "The suite won't use it for the assistant, because it may behave differently from what the suite relies on."
+todo = "Update Claude Code, or install a build the suite supports, then try again."
+
+["engine.claude_code.not_signed_in"]
+happened = "Claude Code's sign-in has expired and can't be renewed by itself."
+matters = "Chats that use Claude Code fail, and director tasks wait until you sign in."
+todo = "Sign in to Claude Code again, then try again."
+
+["comfyui.unreachable"]
+happened = "ComfyUI didn't answer the suite, or stopped answering while a job used it."
+matters = "The job couldn't reach ComfyUI. A job with paid parts that may have reached it is not sent again, so it is never charged twice."
+todo = "Wait: the suite tries again by itself. If it keeps happening, make sure ComfyUI is started."
+
+["model.missing"]
+happened = "The request names model files that aren't installed where the engine looks for them."
+matters = "The job can't start without them."
+todo = "Install the missing model files, or choose others you have, then try again."
+
+["provider.rate_limited"]
+happened = "The provider asked the suite to slow down, because too many requests reached it in a short time."
+matters = "The request was not carried out yet. The suite waits and sends it again when that is safe."
+todo = "Nothing to do: the suite recovers by itself."
+
+["provider.spend_limit"]
+happened = "The provider refused the call because your account there has no credit left, or reached the most you allowed it to spend."
+matters = "The call was not made, and the suite doesn't try again, so calls to that provider keep failing until you act."
+todo = "Add credit or raise the allowance on the provider's website, then try again."
+
+["provider.content_refused"]
+happened = "The provider declined the request because of what it asked for."
+matters = "A refusal is its own result, not a fault. The suite never tries it again or sends it elsewhere without you."
+todo = "Change the request, or choose one of the other routes the suite lists, then try again."
+
+["quota.plan_limit"]
+happened = "Your Claude Code plan has used up its allowance for now."
+matters = "Chats through Claude Code fail until the allowance resets; director tasks wait instead."
+todo = "Wait for your plan's allowance to reset, or use another route meanwhile."
+
+["workspace.unknown"]
+happened = "The workspace that was asked for is not one this core knows."
+matters = "The core serves only workspaces registered in the suite's settings, so nothing was opened."
+todo = "Register the workspace, or choose one the suite already knows, then connect again."
+
+["workspace.unsupported"]
+happened = "This core serves a different workspace from the one that was asked for."
+matters = "One core serves one workspace at a time, so the request was not served."
+todo = "Make the workspace you want the default, then connect again."
+
+["tool.unknown"]
+happened = "A program that talks to the suite asked the suite for something it can't do."
+matters = "Nothing happened. This often means that program and the suite come from different versions of the suite."
+todo = "Update the suite and that program so they match, then try again."
+
+["params.invalid"]
+happened = "A call reached the core with details that are missing, of the wrong kind or out of range."
+matters = "The core refused it before doing anything, so nothing was changed."
+todo = "Correct the details the message names, then try again."
+
+["idempotency.key_required"]
+happened = "A program that talks to the suite asked for a change without the key that keeps a change from being made twice."
+matters = "The suite refused it, so a change repeated after a lost connection is never made twice."
+todo = "Update the program that sent it, if you set it up yourself; the LILITH apps and Claude Code add that key themselves."
+
+["idempotency.conflict"]
+happened = "A call reused a key that an earlier call with different details had already used."
+matters = "The core keeps one result per key, so it refused rather than guess which call was meant."
+todo = "Make the call again with a new key."
+
+["idempotency.in_progress"]
+happened = "The same call is still being carried out from an earlier attempt."
+matters = "The core works on each call once, so this attempt gets that result instead of starting again."
+todo = "Try again shortly with the same key to get the result."
+
+["caller.not_allowed"]
+happened = "The caller isn't allowed to do this: some things only you can do, from the LILITH app."
+matters = "Answering confirmations, changing spending caps and some repairs are kept for you, so no AI or script can do them."
+todo = "Do it yourself in the LILITH app, or in a terminal where the suite can ask you."
+
+["caller.engine_token_invalid"]
+happened = "A program that talks to the suite said the suite had started it, but its proof of that wasn't valid."
+matters = "The suite refused the connection, so no program can pose as one the suite started."
+todo = "Start that work again from the LILITH app, so the suite starts the program with fresh proof."
+
+["core.draining"]
+happened = "The core was shutting down when the call arrived, or it shut down while a job was under way."
+matters = "Nothing new starts while it shuts down. A call sent again with the same key is never done twice."
+todo = "Wait for the core to start again, then try again with the same key; the LILITH apps do this themselves."
+
+["core.unreachable"]
+happened = "No core could be reached or started, or the connection dropped before the call's answer came."
+matters = "The call may not have been sent. If the connection dropped after it was sent, it may have been carried out."
+todo = "Wait a moment, then try again; the same call is never done twice."
+
+["core.bug"]
+happened = "The core met a fault in its own code while it handled this."
+matters = "This is a fault in the suite, not in your work. The call or job ended, and its details are kept."
+todo = "Try again once. If it keeps happening, save a shareable bundle from the Diagnostics panel so it can be fixed."
+
+["state.unavailable"]
+happened = "The core's own database couldn't be read or written for a moment."
+matters = "The call didn't complete."
+todo = "Try again; the suite does the work only once. If it keeps happening, choose Restart the core, which ends the work it was doing."
+
+["store.busy"]
+happened = "Another program was using the file the suite needed to write for more than 10 seconds."
+matters = "The suite never forces a write over another program, so the change was not saved."
+todo = "Close the other program, or wait until it lets go, then try again."
+
+["store.path_invalid"]
+happened = "The suite refused to write there: the name is reserved or too long, or the place is outside the workspace or inside a sealed version. Names that Claude Code reads as instructions are kept for you alone."
+matters = "Writing there could break the workspace, change sealed work, or give an AI new instructions."
+todo = "Choose another name or place, then try again."
+
+["store.disk_full"]
+happened = "The disk is full, so the suite couldn't save, or a job didn't start because it needs more free space."
+matters = "Nothing was half-written: the change was not made, and your work stays as it was."
+todo = "Free space on that disk, then try again."
+
+["store.io"]
+happened = "Windows reported a problem while the suite read or wrote on disk."
+matters = "The change didn't happen, and nothing was left half-written."
+todo = "Try again. If it keeps happening, look at the disk's health and whether it is still connected."
+
+["store.git_busy"]
+happened = "Git was still working on the workspace after 60 seconds, so the suite gave up waiting to save."
+matters = "The suite never writes while Git works, so the change was not saved."
+todo = "Wait for Git to finish, then try again."
+
+["store.locked"]
+happened = "That file, or a file in that folder, is locked in its asset's manifest, so the suite won't change it."
+matters = "Locked files are secured work: they stay exactly as you left them, whoever asks to change them."
+todo = "Remove the lock from the asset's manifest if you want it changed, then try again."
+
+["workspace.read_only"]
+happened = "Another LILITH core already serves this workspace, so this one may only read it."
+matters = "One core writes a workspace at a time, so you can look but not change anything here."
+todo = "Close the LILITH programs that use the other core, then connect again."
+
+["workspace.path_invalid"]
+happened = "That place can't be used as a workspace, for the reason the message gives."
+matters = "Nothing was created or registered."
+todo = "Choose another place on a local disk, then try again."
+
+["project.unknown"]
+happened = "The workspace has no project by that name."
+matters = "Nothing was changed."
+todo = "Choose a project from the workspace's list, or create it first."
+
+["project.exists"]
+happened = "A project with that name already exists in this workspace."
+matters = "Nothing was created, so the existing project is untouched."
+todo = "Choose another name, or open the existing project."
+
+["asset.unknown"]
+happened = "The asset, or the take or part of it that was named, isn't in this project."
+matters = "Nothing was changed. It may have been renamed, moved or put in the trash."
+todo = "Choose it again in the Asset browser, or look in the trash."
+
+["asset.link_external"]
+happened = "The asset links to pictures or other parts outside the workspace, so it can't be signed off."
+matters = "A sealed version must contain everything it uses, or it would change when those outside parts change."
+todo = "Use Collect into workspace on the asset, then sign it off again."
+
+["version.exists"]
+happened = "That version number is already signed off, or isn't above the newest version the asset has signed off."
+matters = "A sign-off only seals a new, higher version, so nothing was sealed."
+todo = "Choose a higher version number, or restore the older version if you want it back."
+
+["status.invalid_transition"]
+happened = "The asset can't move from its current status to the one asked for."
+matters = "Status changes follow a fixed order, so nothing was changed."
+todo = "Move it through the steps in between, or choose a status it can move to."
+
+["manifest.needs_repair"]
+happened = "An asset's manifest, or the list of renamed assets, can't be read or has gone missing."
+matters = "The suite never rewrites it itself, so changes to that asset, or links through that list, wait until it is repaired."
+todo = "Repair it yourself or take it back from Git, then try again."
+
+["yaml.unsupported_edit"]
+happened = "The suite couldn't make a small, exact change to one of its YAML files, because of how that file is written."
+matters = "The suite only changes YAML it can edit precisely, so your own layout and remarks are never lost."
+todo = "Make the change in that YAML file yourself; the suite reads it from there."
+
+["ref.invalid"]
+happened = "A link to an asset is not written in a form the suite can follow."
+matters = "Nothing was changed, and nothing the link would have named was used."
+todo = "Copy the link again from the asset, then try again."
+
+["ref.hash_mismatch"]
+happened = "A link names a version whose content no longer matches, or a linked outside file changed while it was being collected."
+matters = "The suite never uses content that differs from what the link promised."
+todo = "Choose the version again from the asset's list, or link the outside file again."
+
+["trash.unknown"]
+happened = "The trash has no entry with that name."
+matters = "Nothing was restored. Entries leave the trash after 30 days."
+todo = "Choose the entry from the trash's own list."
+
+["trash.restore_conflict"]
+happened = "Something else now sits where the entry used to be, so it was not restored."
+matters = "A restore never replaces anything, so what is there now is safe."
+todo = "Move or rename what is there, or restore the entry under a new name."
+
+["job.unknown"]
+happened = "There is no job, or group of jobs, with that id here."
+matters = "Nothing was changed."
+todo = "Choose the job from the Jobs panel."
+
+["job.not_retryable"]
+happened = "This job can't be tried again: it is still waiting or running, it succeeded, or it was tried again already."
+matters = "Trying it again would repeat work, so nothing was started."
+todo = "Retry the newer job instead, or wait until this one ends."
+
+["engine.unknown"]
+happened = "The call named an engine the core doesn't manage; it manages ComfyUI."
+matters = "Nothing was changed."
+todo = "Name ComfyUI instead, then try again."
+
+["engine.attached"]
+happened = "This ComfyUI was started outside the suite, so the suite never shuts it down or restarts it."
+matters = "The suite only uses an attached ComfyUI and leaves starting and closing it to you."
+todo = "Close or restart it where you started it."
+
+["engine.not_configured"]
+happened = "ComfyUI isn't set up in the suite's settings, or the place they name doesn't exist."
+matters = "The suite can't start ComfyUI, install nodes or read its model files until it is set up."
+todo = "Set where ComfyUI is installed in the suite's settings, then try again."
+
+["comfyui.not_loopback"]
+happened = "The suite was told to reach ComfyUI at an address outside this PC, or to make ComfyUI listen on the network."
+matters = "The suite talks to ComfyUI on this PC only, so nobody on the network can use it."
+todo = "Set ComfyUI's address to this PC, and remove any listen setting from its extra start options."
+
+["comfyui.start_failed"]
+happened = "ComfyUI exited before it answered, or didn't answer in time after the suite started it."
+matters = "Jobs that need ComfyUI can't start until it does."
+todo = "Read ComfyUI's last lines in the details, fix what they name, then start it again."
+
+["comfyui.out_of_memory"]
+happened = "ComfyUI ran out of GPU memory while it worked on the job."
+matters = "The suite frees the card and tries a local job twice more. Paid work is never tried again by itself."
+todo = "Close other programs that use the graphics card, or choose a lighter variant, then retry if it still fails."
+
+["comfyui.execution_failed"]
+happened = "ComfyUI couldn't carry out the job: it refused the graph, lacked model files the graph names, or reported a fault of its own."
+matters = "The job ended without results. For paid work, whether it was carried out and charged is unknown, so it is not sent again."
+todo = "Read ComfyUI's own words in the details, fix the graph or install what is missing, then retry."
+
+["comfyui.node_install_failed"]
+happened = "Installing a ComfyUI node pack didn't finish."
+matters = "Graphs that need those nodes won't work until the install succeeds."
+todo = "Read the installer's output in the details, fix what it names, then install again."
+
+["comfyui.partner_nodes"]
+happened = "The graph uses partner nodes, which call paid online APIs, and the suite can't use them yet."
+matters = "Nothing was sent, so nothing was charged."
+todo = "Remove those nodes, or use the graph in ComfyUI itself."
+
+["resource.unknown"]
+happened = "There is no library resource of that kind with that name."
+matters = "Nothing was changed."
+todo = "Choose it from the list in the Libraries panel."
+
+["resource.kind_unknown"]
+happened = "That isn't a kind of library resource the suite knows."
+matters = "Nothing was changed."
+todo = "Choose one of the kinds the message lists."
+
+["resource.ambiguous_scope"]
+happened = "A library resource with that name exists both in the workspace and in your personal library."
+matters = "The suite won't guess which one you meant, so nothing was changed."
+todo = "Say which one you mean, the workspace's or your personal one, then try again."
+
+["handler.none"]
+happened = "No LILITH app is registered to open this, or the app that was named can't open it."
+matters = "Nothing was opened."
+todo = "Open it with another app that handles it, or install the LILITH app that does."
+
+["confirm.unknown"]
+happened = "The confirmation that was answered no longer exists, or never did."
+matters = "It was answered elsewhere, it expired, or its notification button was out of date."
+todo = "Open the Confirmations panel to see what still waits for you."
+
+["confirm.already_answered"]
+happened = "That confirmation was already answered."
+matters = "The first answer stands, and a later one changes nothing."
+todo = "Open the Confirmations panel if you want to see the answer that was given."
+
+["caps.invalid"]
+happened = "A spending cap or a call's cost couldn't be read: an amount isn't valid, or no exchange rate covers its currency."
+matters = "The suite treats a spending cap it can't read as reached, so calls that cost money wait."
+todo = "Enter the amount as a plain number, or add the missing exchange rate in the LILITH app."
+
+["job.not_queued"]
+happened = "Only a job that is waiting its turn can be moved, and this one has started or finished."
+matters = "Its place can't change any more, so nothing was moved."
+todo = "Move a job that is still waiting, or let this one finish."
+
+["asset.in_use"]
+happened = "The asset is in use by a job, a sign-off or a document being edited."
+matters = "Moving it to the trash now could break that work, so nothing was moved."
+todo = "Try again when that work is done."
+
+["asset.trashed"]
+happened = "The link leads to an asset that is in the trash."
+matters = "Anything that uses the asset can't find it until it is restored."
+todo = "Restore the asset from the trash, or point the link at another asset."
+
+["ref.redirect_broken"]
+happened = "An asset was renamed or moved, and the record of where it went loops back or leads nowhere."
+matters = "Links to the old name can't be followed to the asset."
+todo = "Point the links at the asset's current name, or restore the asset it should lead to."
+
+["collection.unknown"]
+happened = "There is no collection or saved search with that id."
+matters = "Nothing was changed."
+todo = "Choose it from the list in the Asset browser."
+
+["collection.name_taken"]
+happened = "A saved search or collection already has that name, ignoring capitals."
+matters = "Two with one name would be confused, so nothing was saved."
+todo = "Choose another name."
+
+["repair.not_needed"]
+happened = "The asset doesn't need that repair: it wasn't moved or copied in the way the repair fixes."
+matters = "Nothing was changed."
+todo = "Choose the repair that matches the asset's state, or leave it as it is."
+
+["inbox.unknown"]
+happened = "The Inbox has no entry with that id."
+matters = "It may have been kept or dismissed already, so nothing was changed."
+todo = "Choose the entry from the list in the Inbox."
+
+["pick_log.append_failed"]
+happened = "A choice you made in Review couldn't be added to the pick log."
+matters = "Your choice stands; only its line in the pick log is missing, and it is not added later."
+todo = "Keep working: nothing about your assets changed."
+
+["note.unknown"]
+happened = "The asset has no region note with that id."
+matters = "It may have been removed, so nothing was changed."
+todo = "Choose the region note from the asset's own list."
+
+["note.limit"]
+happened = "The asset already has 500 region notes, the most it can have."
+matters = "No more region notes can be added to it until there are fewer."
+todo = "Remove region notes you no longer need, then add the new one."
+
+["diagnostics.store_unavailable"]
+happened = "Diagnostics couldn't open its database on disk or write to it, so it keeps its records in memory only until the core exits."
+matters = "Findings and their details from now on are lost when the core exits."
+todo = "Save a bundle from the Diagnostics panel to keep them. If the disk is full, free space on it, then choose Restart the core."
+
+["diagnostics.heartbeat_missed"]
+happened = "One of the detectors or diagnostics checks has been silent for twice its usual interval."
+matters = "Problems it watches for may go unnoticed meanwhile. This is a fault in the suite, not in your setup."
+todo = "Choose Restart the core if it continues, which ends the work it was doing; the finding keeps the details needed to fix the fault."
+
+["diagnostics.finding_unknown"]
+happened = "Diagnostics doesn't have the finding, fix, diagnostics check or bundle preview that was asked for."
+matters = "It may have been removed by age, or the panel was out of date. Nothing was changed."
+todo = "Open the Diagnostics panel again and choose from what it shows now."
+
+["diagnostics.fix_failed"]
+happened = "A fix from the Diagnostics panel started but didn't finish its work."
+matters = "It changed nothing more, and the problem it was meant to fix is still there."
+todo = "Follow the steps on the page of the finding the fix was for, then choose Mark as fixed there."
+
+["index.unavailable"]
+happened = "The workspace index isn't ready or is being rebuilt, so background work that needed it was skipped."
+matters = "Search, lists and counts may be incomplete until the rebuild finishes."
+todo = "Nothing to do: the suite recovers by itself."
+
+["watch.lost"]
+happened = "The suite lost its watch on the workspace folder, so it no longer hears about outside changes."
+matters = "Edits made outside the suite are found later, when the workspace next opens, and are still never overwritten."
+todo = "Reopen the workspace after editing its contents with other programs."
+
+["watch.rescan_failed"]
+happened = "A full scan of the workspace, after many outside changes at once or after Git, didn't finish."
+matters = "Some outside changes may not be recorded yet, but the suite still never overwrites an outside edit."
+todo = "Reopen the workspace so it is scanned again."
+
+["telemetry.memory_only"]
+happened = "The suite couldn't open its database of hardware readings, so it keeps them in memory only until the core exits."
+matters = "The earlier readings in the Hardware panel are lost when the core exits."
+todo = "Free space on the disk with the suite's local data if it is full. Then choose Restart the core, which ends the work it was doing."
+
+["inbox.watch_failed"]
+happened = "The Inbox couldn't watch ComfyUI's output folder for new pictures."
+matters = "New ComfyUI outputs reach the Inbox later; its next scan catches up on what it missed."
+todo = "Nothing to do: the suite recovers by itself."
+
+["usage.pending"]
+happened = "A paid call was under way when the core stopped, so its final cost never came back."
+matters = "Its usage line stays marked pending, and its reserved amount still counts against your spending caps."
+todo = "Compare with the provider's own bill if the exact amount matters to you."
+
+["thumbs.failed"]
+happened = "A small preview of a picture couldn't be made."
+matters = "Lists show a placeholder instead. The picture itself is not changed."
+todo = "Open the picture to see whether it is damaged; otherwise nothing is needed."
+
+["log.capped"]
+happened = "A suite program filled today's 64 MiB log file, so its further lines are dropped until tomorrow."
+matters = "Details of what it does for the rest of today are missing, which makes later problems harder to trace."
+todo = "Save a shareable bundle from the Diagnostics panel if the cause should be looked at; writing resumes tomorrow."
+
+["engine.exited"]
+happened = "ComfyUI exited without the suite asking it to, or an attached ComfyUI stopped answering."
+matters = "Jobs that need ComfyUI wait or fail until it is back."
+todo = "Read what ComfyUI wrote last in the details, fix what it names, then start it again."
+
+["disk.filling"]
+happened = "A drive the suite writes to will be full within an hour at the current rate, or has under 1 GiB free."
+matters = "When it fills, saves and jobs fail, and work in progress can be lost."
+todo = "Free space on that drive now, or move what you can to another drive."
+
+["job.held"]
+happened = "A job has waited over 10 minutes without starting. GPU work is paused, by you or the fullscreen auto-pause, or the job is in the restart hold after a core restart."
+matters = "Nothing in that line starts until GPU work goes on, so its results don't arrive."
+todo = "Show the job, then resume GPU work, let the job out of the restart hold, or cancel it."
+
+["ui.frozen"]
+happened = "A LILITH app's window didn't respond for more than 5 seconds."
+matters = "The app looked stuck meanwhile. This is a fault in the app, not in your work."
+todo = "Keep working if it responds again; the finding keeps the details needed to fix it."
+
+["ui.qt_warning"]
+happened = "A LILITH app's interface toolkit, Qt, reported a warning."
+matters = "Usually nothing you can see changes, but it points to a fault in the app's own code."
+todo = "Keep working; the finding keeps the details needed to fix it."
+
+["core.not_answering"]
+happened = "The core is connected but hasn't answered the app for 15 seconds."
+matters = "Calls from the app wait while the core is silent."
+todo = "Wait a little longer. If it still doesn't answer, choose Restart the core, which ends the work it was doing."
+
+["git.lock_stale"]
+happened = "Git's lock on the workspace's repository is still there, but no Git program has worked on it for over a minute."
+matters = "The suite waits for Git while the lock is there, so your changes can't be saved."
+todo = "Choose Remove the stale lock; it first makes sure no Git program is running, and asks you before it removes the lock."
+
+["store.orphan"]
+happened = "The suite found an orphan: output files on disk that no asset lists, probably left by a crash while they were being saved."
+matters = "They take space and don't show in your projects. Nothing removes them without you."
+todo = "Choose Put the orphan back if it matches a candidate run, or Move the orphan to the trash; both can be undone."
+
+["cap.alert"]
+happened = "Your spending reached 50, 80 or 100 percent of one of your spending caps."
+matters = "Once a spending cap is reached, calls that would pass it wait for your yes, or are refused where you can't answer."
+todo = "Look at the Usage & spend panel, and raise the spending cap if you want to keep going."
+
+["hardware.alert"]
+happened = "The graphics card got too hot, slowed itself down, or a job spilled out of GPU memory into slower shared memory."
+matters = "Jobs take longer while it lasts."
+todo = "Look at the Hardware panel, then improve the cooling or close other programs that use the graphics card."
+
+["check.git_floor"]
+happened = "Git older than 2.38, or Git LFS older than 3.8, is installed on this PC."
+matters = "The suite keeps workspaces in Git and relies on what these builds do."
+todo = "Update Git and Git LFS, then choose Run the check again."
+
+["check.torch_build"]
+happened = "ComfyUI's PyTorch is built for a CUDA below 13."
+matters = "Some model files the suite uses are several times slower on that build, because their optimised GPU code needs CUDA 13."
+todo = "Install ComfyUI's CUDA 13 build of PyTorch, then choose Run the check again."
+
+["check.git.repository"]
+happened = "The diagnostics check of the workspace's Git repository didn't pass."
+matters = "The suite keeps the workspace in Git, and the other Git tests need a working repository."
+todo = "Read the details in the Diagnostics panel, repair the repository, then choose Run the check again."
+
+["check.git.core_longpaths"]
+happened = "The workspace's Git repository isn't set to handle file paths longer than 260 characters."
+matters = "Git can then fail on deeply nested assets, so saving or Sync may not work."
+todo = "Open a terminal and type lil doctor, which sets it, then choose Run the check again."
+
+["check.git.lfs_setlockablereadonly"]
+happened = "Git LFS in the workspace's repository may make some files read-only when it fetches them."
+matters = "The suite then can't write those files, and saving them fails."
+todo = "Open a terminal and type lil doctor, which changes the setting, then choose Run the check again."
+
+["check.git.core_autocrlf"]
+happened = "Git is set to change line endings in text files when it saves them to the repository and when it writes them back."
+matters = "Settings and records outside your projects can come back different from what the suite wrote."
+todo = "Open a terminal and type lil doctor, which asks before it turns this off for this repository only; then choose Run the check again."
+
+["check.gitignore.entries"]
+happened = "The workspace's Git ignore list lacks entries the suite needs."
+matters = "Git may then track the suite's local, temporary or trash files with your work."
+todo = "Open a terminal and type lil doctor, which adds them, then choose Run the check again."
+
+["check.gitattributes.entries"]
+happened = "The workspace's Git attributes lack the entry that keeps project files exactly as written."
+matters = "Git may then change line endings inside your projects."
+todo = "Open a terminal and type lil doctor, which adds it, then choose Run the check again."
+
+["check.lfs.baseline"]
+happened = "The workspace's Git attributes lack the suite's Git LFS rows for images, audio and other large files."
+matters = "Large files would then go into Git itself, which makes the repository slow and very large."
+todo = "Use the fix button to add the rows; it asks you first."
+
+["check.git.pre_commit"]
+happened = "The workspace's Git repository has no guard against adding very large files to Git outside Git LFS."
+matters = "A large file could slip into Git itself, which is hard to undo."
+todo = "Use the fix button to install the suite's guard; it asks you first."
+
+["check.git.plain_binaries"]
+happened = "Some images or other large files in the repository are kept in plain Git, not in Git LFS."
+matters = "The repository grows larger and slower with each change to them."
+todo = "Follow the details if you want them moved to Git LFS, which rewrites the repository's past; then choose Run the check again."
+
+["check.sealed.readonly"]
+happened = "Some sealed files in the workspace are no longer read-only, or were edited outside the suite."
+matters = "Sealed versions are meant never to change, and an edited one no longer matches its record."
+todo = "Open a terminal and type lil doctor to make unchanged files read-only again. Keep any edit as a new version, then choose Run the check again."
+
+["check.workspace.volume"]
+happened = "The workspace is on a network or cloud drive, or on one without stable file IDs."
+matters = "The suite may then miss outside edits or confuse moved files; a local NTFS or ReFS disk outside synced folders is safest."
+todo = "Move the workspace to a local disk outside synced folders, then choose Run the check again."
+
+["check.workspace.watcher"]
+happened = "The workspace folder isn't being watched for changes made outside the suite."
+matters = "Outside edits are found only when the workspace opens or when they are reported to the suite."
+todo = "Reopen the workspace, then choose Run the check again."
+
+["check.workspace.orphans"]
+happened = "The workspace has orphans: output files that no asset lists, probably left by a crash."
+matters = "They take space and stay hidden from your projects, and the suite never removes them by itself."
+todo = "Put each orphan back or move it to the trash from its own finding, then choose Run the check again."
+
+["check.workspace.needs_repair"]
+happened = "Some manifests or other files in the workspace can't be read, so the suite leaves them untouched."
+matters = "The assets they belong to can't change until they are repaired."
+todo = "Repair them yourself or take them back from Git, then choose Run the check again."
+
+["check.workspace.missing"]
+happened = "Files the suite expects in the workspace have disappeared outside the suite."
+matters = "Assets that use them are incomplete until they return."
+todo = "Put them back, where the same content is recognised, or record their removal; then choose Run the check again."
+
+["check.legacy.names"]
+happened = "The workspace still uses names from before the suite was renamed."
+matters = "The suite still reads the old names for now, but that support is temporary."
+todo = "Use the fix button to rename them; it asks you first."
+
+["check.legacy.unreadable"]
+happened = "Some manifests can't be read right now, often because they are cloud-only, so the suite couldn't look for old names in them."
+matters = "Those assets keep their old names until they can be read."
+todo = "Make them available offline, then choose Run the check again."
+
+["check.legacy.stray_file"]
+happened = "The workspace has both its current workspace file and the one from before the rename."
+matters = "The suite reads the current file and never touches the old one."
+todo = "Remove the old file yourself once you no longer need it, then choose Run the check again."
+
+["check.legacy.sealed_refs"]
+happened = "Some sealed versions still contain links in the old form from before the rename."
+matters = "Sealed versions are never rewritten, and those links still work."
+todo = "Leave them as they are; nothing needs to change. Choose Run the check again to look at the workspace anew."
+
+["check.claude.rules"]
+happened = "Claude Code's permission rules in the workspace lack entries for some of the suite's tools, or can't be read."
+matters = "Claude Code may then ask you about everyday tools; the suite's own confirmations still apply."
+todo = "Use the fix button to add the missing rules; it asks you first and keeps your own rules."
+
+["check.instruction.workspace_folder"]
+happened = "The workspace is inside a folder that Claude Code reads as instructions or settings."
+matters = "Everything the suite writes in the workspace lands where Claude Code would read it as instructions."
+todo = "Move the workspace out of that folder and register it again, then choose Run the check again."
+
+["check.instruction.files"]
+happened = "The workspace contains files that Claude Code loads as instructions or settings."
+matters = "Anything there shapes what Claude Code does when it works in the workspace."
+todo = "Look through the list in the details and remove what you don't want there, then choose Run the check again."

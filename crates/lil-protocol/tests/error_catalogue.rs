@@ -12,6 +12,9 @@
 //! reads the rows with `toml` instead of taking `lil-testkit` as a dev-dependency, which would
 //! make a cycle. The rows' shape is checked by that reader (the event registry's test reads the
 //! whole file).
+//!
+//! Every page also follows Appendix M's five wording rules (PDF-R13), checked part by part by
+//! `every_page_follows_the_wording_rules`; [`wording`] holds each rule's check.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -29,6 +32,8 @@ const CODES_FILE: &str = "crates/lil-protocol/src/codes.rs";
 const EXPLANATIONS_FILE: &str = "crates/lil-protocol/src/explanations.toml";
 /// This test, which names every code and so is no test that makes one.
 const THIS_TEST: &str = "crates/lil-protocol/tests/error_catalogue.rs";
+/// Where the "Avoid" words of rule 4 are read from.
+const GLOSSARY: &str = "docs/GLOSSARY.md";
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
@@ -525,6 +530,675 @@ fn a_page_is_a_table_named_by_its_code() {
         )
         .is_err()
     );
+}
+
+/// Appendix M's wording rules for explanation pages (QA-111; PDF-R13), one check per rule. Each
+/// check takes one part of a page (`happened`, `matters` or `todo`) and returns what breaks the
+/// rule, empty when nothing does.
+mod wording {
+    use std::collections::BTreeSet;
+
+    /// The one `todo` that doesn't start with a verb (rule 3).
+    pub const RECOVERS: &str = "Nothing to do: the suite recovers by itself.";
+    /// Rule 1: at most this many sentences in a part, and at least one.
+    pub const MAX_SENTENCES: usize = 3;
+    /// Rule 1: at most this many words in a sentence.
+    pub const MAX_WORDS: usize = 25;
+    /// Rule 3: the verbs a `todo` may start with, compared with its first word. A page that
+    /// starts with another verb adds it here.
+    pub const TODO_VERBS: &[&str] = &[
+        "Add", "Answer", "Change", "Choose", "Close", "Compare", "Copy", "Correct", "Do", "Enter",
+        "Follow", "Free", "Install", "Keep", "Leave", "Look", "Make", "Move", "Name", "Open",
+        "Point", "Put", "Raise", "Read", "Register", "Remove", "Reopen", "Repair", "Restart",
+        "Restore", "Retry", "Save", "Say", "Send", "Set", "Show", "Sign", "Start", "Take", "Try",
+        "Update", "Use", "Wait",
+    ];
+    /// Rule 4: the glossary's Avoid list names what new text must not call a term, so an Avoid
+    /// word in its own ordinary sense is fine. These are the ones the pages use that way: (word or
+    /// phrase, the term(s) it is avoided for, the sense the pages use). Every other Avoid word is
+    /// refused, and an entry no page uses is refused too.
+    /// "open" is listed only as the verb's phrases and forms the pages use, so "stays open" or
+    /// "is open" (a finding's state) is still refused.
+    pub const OWN_SENSE: &[(&str, &str, &str)] = &[
+        ("charged", "Reservation", "a provider billing for paid work"),
+        ("file", "Asset", "a file on disk"),
+        ("folder", "Collection, Browser source", "a folder on disk"),
+        (
+            "lock",
+            "Seal, Claim, GPU lease, Checkout lease",
+            "Git's own lock on a repository, or a lock in an asset's manifest, which the \
+             glossary's Secured work names as one kind of it",
+        ),
+        ("log", "Step ledger, Journal", "a program's log file"),
+        (
+            "memory",
+            "Memory file",
+            "a computer's memory: RAM or GPU memory",
+        ),
+        (
+            "model",
+            "Engine A / B / C",
+            "the model files an engine loads",
+        ),
+        (
+            "open a",
+            "Finding states",
+            "the verb: opening an app, a panel, a file, a database or a workspace",
+        ),
+        (
+            "open it",
+            "Finding states",
+            "the verb: opening an app, a panel, a file, a database or a workspace",
+        ),
+        (
+            "open its",
+            "Finding states",
+            "the verb: opening an app, a panel, a file, a database or a workspace",
+        ),
+        (
+            "open the",
+            "Finding states",
+            "the verb: opening an app, a panel, a file, a database or a workspace",
+        ),
+        (
+            "open this",
+            "Finding states",
+            "the verb: opening an app, a panel, a file, a database or a workspace",
+        ),
+        (
+            "opened",
+            "Finding states",
+            "the verb: opening an app, a panel, a file, a database or a workspace",
+        ),
+        (
+            "opens",
+            "Finding states",
+            "the verb: opening an app, a panel, a file, a database or a workspace",
+        ),
+        ("path", "Path guard, Route", "where a file is on disk"),
+        (
+            "paused",
+            "Restart hold",
+            "GPU work paused by you or by the fullscreen auto-pause (Pause GPU work)",
+        ),
+        ("ran", "Job, Candidate run", "the verb, in \"ran out of\""),
+        (
+            "run the check again",
+            "Job, Diagnostics check",
+            "the label of the fix that runs a diagnostics check again",
+        ),
+        (
+            "running",
+            "Job, Candidate run",
+            "the verb: a job or a program at work",
+        ),
+        (
+            "stopped",
+            "Pause GPU work, Stop record",
+            "a program that stopped answering or ended",
+        ),
+    ];
+    /// Rule 5: words that make light of a problem, as whole words.
+    pub const SOFTENERS: &[&str] = &["simply", "just"];
+    /// Rule 5: phrases that blame you, anywhere in a part.
+    pub const BLAME: &[&str] = &[
+        "you broke",
+        "your fault",
+        "you forgot",
+        "you should have",
+        "you failed to",
+        "you made a mistake",
+        "you messed up",
+        "you didn't",
+        "you did not",
+        "your mistake",
+        "you shouldn't have",
+        "you caused",
+        "because of you",
+    ];
+    /// Rule 2: the words with a capital after a small letter that are product names or units,
+    /// not identifiers.
+    pub const PRODUCT_NAMES: &[&str] = &["ComfyUI", "GiB", "MiB", "PyTorch", "ReFS"];
+    /// Rule 2: the hyphenated words the pages use, which are English, not ids.
+    pub const COMPOUNDS: &[&str] = &[
+        "cloud-only",
+        "half-written",
+        "read-only",
+        "sign-in",
+        "sign-off",
+        "sign-offs",
+        "auto-pause",
+    ];
+    /// Rule 4: the forms of Avoid words that [`matches`] can't make from a word's endings.
+    const IRREGULAR: &[(&str, &str)] = &[
+        ("hold", "held"),
+        ("run", "ran"),
+        ("freeze", "froze"),
+        ("freeze", "frozen"),
+    ];
+
+    /// The sentences of a part, trimmed. A sentence ends at `.`, `!` or `?` followed by white
+    /// space or the end of the part; text after the last end is a sentence too (rule 1 reports
+    /// it). Rule 2 refuses a `.` followed by anything but white space (save between two digits,
+    /// as in "2.38"), so an abbreviation such as "e.g." can't cut a sentence short.
+    pub fn sentences(part: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        let mut chars = part.char_indices().peekable();
+        while let Some((at, c)) = chars.next() {
+            let ends = matches!(c, '.' | '!' | '?')
+                && chars.peek().is_none_or(|(_, next)| next.is_whitespace());
+            if ends {
+                out.push(part[start..at + c.len_utf8()].trim());
+                start = at + c.len_utf8();
+            }
+        }
+        let rest = part[start..].trim();
+        if !rest.is_empty() {
+            out.push(rest);
+        }
+        out
+    }
+
+    /// Rule 1: 1 to 3 sentences, each of at most 25 words (split at white space), the last one
+    /// ended.
+    pub fn length(part: &str) -> Vec<String> {
+        let found = sentences(part);
+        let mut out = Vec::new();
+        if found.is_empty() || found.len() > MAX_SENTENCES {
+            out.push(format!(
+                "{} sentence(s), not 1 to {MAX_SENTENCES}",
+                found.len()
+            ));
+        }
+        for sentence in &found {
+            let words = sentence.split_whitespace().count();
+            if words > MAX_WORDS {
+                out.push(format!(
+                    "{words} words, more than {MAX_WORDS}: \"{sentence}\""
+                ));
+            }
+        }
+        if !part.trim_end().ends_with(['.', '?', '!']) {
+            out.push("its last sentence doesn't end".to_string());
+        }
+        out
+    }
+
+    /// Rule 2: nothing shaped like a code (`store.busy`), a file name (`.toml`), a path (`/`,
+    /// `\`), an identifier (`snake_case`, `a::b`, `CamelCase` but for [`PRODUCT_NAMES`]), an id
+    /// (`kebab-case` but for [`COMPOUNDS`], a finding's `F-` and 6 hex digits) or quoted code
+    /// (backticks). A `.` is allowed only before white space or the end, or between two digits.
+    pub fn internal_names(part: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for (c, what) in [
+            ('`', "a backtick"),
+            ('/', "a slash"),
+            ('\\', "a backslash"),
+            ('_', "an underscore"),
+        ] {
+            if part.contains(c) {
+                out.push(format!("{what} (code, a path or an identifier)"));
+            }
+        }
+        if part.contains("::") {
+            out.push("`::` (an identifier)".to_string());
+        }
+        let chars: Vec<char> = part.chars().collect();
+        for (i, c) in chars.iter().enumerate() {
+            if *c != '.' {
+                continue;
+            }
+            let (before, after) = (i.checked_sub(1).map(|j| chars[j]), chars.get(i + 1));
+            let ends = after.is_none_or(|a| a.is_whitespace());
+            let number = before.is_some_and(|b| b.is_ascii_digit())
+                && after.is_some_and(|a| a.is_ascii_digit());
+            if !ends && !number {
+                let shown: String = chars[i.saturating_sub(12)..(i + 12).min(chars.len())]
+                    .iter()
+                    .collect();
+                out.push(format!(
+                    "a `.` inside a word (a code, a file name or an abbreviation): \"{shown}\""
+                ));
+            }
+        }
+        let words = part
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .map(|w| w.trim_matches('-'))
+            .filter(|w| !w.is_empty());
+        for word in words {
+            let finding = word
+                .strip_prefix("F-")
+                .is_some_and(|h| h.len() == 6 && h.chars().all(|c| c.is_ascii_hexdigit()));
+            let camel = word
+                .as_bytes()
+                .windows(2)
+                .any(|p| p[0].is_ascii_lowercase() && p[1].is_ascii_uppercase());
+            if finding {
+                out.push(format!("a finding id: \"{word}\""));
+            } else if word.contains('-') && !COMPOUNDS.contains(&word) {
+                out.push(format!(
+                    "a hyphenated id, not a listed English compound: \"{word}\""
+                ));
+            } else if camel && !PRODUCT_NAMES.contains(&word) {
+                out.push(format!(
+                    "a CamelCase identifier, not a listed product name: \"{word}\""
+                ));
+            }
+        }
+        out
+    }
+
+    /// Rule 3: `todo` is [`RECOVERS`] or starts with one of [`TODO_VERBS`].
+    pub fn starts_with_a_verb(todo: &str) -> Vec<String> {
+        if todo == RECOVERS {
+            return Vec::new();
+        }
+        let first = todo
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches([',', ':', ';']);
+        if TODO_VERBS.contains(&first) {
+            Vec::new()
+        } else {
+            vec![format!(
+                "starts with {first:?}, which is not one of the verbs a `todo` starts with \
+                 (TODO_VERBS), and it is not \"{RECOVERS}\""
+            )]
+        }
+    }
+
+    /// A glossary's terms and "Avoid" words (rule 4), lowercased.
+    pub struct Glossary {
+        /// Every term's name, its qualifier in parentheses left out, so the term's own name is
+        /// never one of its Avoid words: "Spending cap" may be written though "cap" alone may
+        /// not. A name in backticks is code and isn't one.
+        pub terms: Vec<String>,
+        /// Every name of every row's Avoid column, its note in parentheses left out, split at `,`
+        /// and `/` ("open/closed" is "open" and "closed").
+        pub avoid: BTreeSet<String>,
+    }
+
+    /// `text` without what is in parentheses.
+    fn without_parentheses(text: &str) -> String {
+        let mut depth = 0usize;
+        let mut out = String::new();
+        for c in text.chars() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ if depth == 0 => out.push(c),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The terms and Avoid words of a glossary's text: the rows of every table whose header
+    /// has the columns `Term` and `Avoid`.
+    pub fn glossary(text: &str) -> Glossary {
+        let mut terms = BTreeSet::new();
+        let mut avoid = BTreeSet::new();
+        let mut columns: Option<(usize, usize)> = None;
+        for line in text.lines() {
+            let line = line.trim();
+            if !line.starts_with('|') {
+                columns = None;
+                continue;
+            }
+            let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+            if let (Some(t), Some(a)) = (
+                cells.iter().position(|c| *c == "Term"),
+                cells.iter().position(|c| *c == "Avoid"),
+            ) {
+                columns = Some((t, a));
+                continue;
+            }
+            let Some((t, a)) = columns else { continue };
+            if cells.iter().all(|c| c.chars().all(|ch| ch == '-')) {
+                continue;
+            }
+            for name in without_parentheses(cells[t]).split([',', '/']) {
+                let name = name.trim().replace('"', "");
+                if !name.is_empty() && !name.starts_with('`') {
+                    terms.insert(name.to_ascii_lowercase());
+                }
+            }
+            for word in without_parentheses(cells[a]).split([',', '/']) {
+                let word = word.trim().trim_matches('`').trim();
+                if !word.is_empty() {
+                    avoid.insert(word.to_ascii_lowercase());
+                }
+            }
+        }
+        let terms: Vec<String> = terms.into_iter().collect();
+        Glossary { terms, avoid }
+    }
+
+    /// A word character: an ASCII letter or digit, or a hyphen (so "re-open" is one word).
+    fn word_char(c: u8) -> bool {
+        c.is_ascii_alphanumeric() || c == b'-'
+    }
+
+    /// The phrase exactly.
+    const BARE: &[&str] = &[""];
+    /// A noun's plural.
+    const PLURAL: &[&str] = &["es", "s", ""];
+    /// A word's simple forms: its plural or third person, its past and its `-ing`.
+    const ENDINGS: &[&str] = &["ing", "es", "ed", "s", "d", ""];
+
+    /// Where `phrase` stands as whole words in `text` (both lowercased), as byte ranges, with one
+    /// of `endings` after it counted as part of it.
+    fn whole(text: &str, phrase: &str, endings: &[&str]) -> Vec<(usize, usize)> {
+        let bytes = text.as_bytes();
+        let free = |at: usize| at >= bytes.len() || !word_char(bytes[at]);
+        text.match_indices(phrase)
+            .filter(|(at, _)| *at == 0 || !word_char(bytes[at - 1]))
+            .filter_map(|(at, _)| {
+                let end = at + phrase.len();
+                endings
+                    .iter()
+                    .find(|e| text[end..].starts_with(**e) && free(end + e.len()))
+                    .map(|e| (at, end + e.len()))
+            })
+            .collect()
+    }
+
+    /// Where `word` (lowercased) stands in `text` in any of its forms. A phrase of several words
+    /// takes a plural on its last word. A single word takes [`ENDINGS`], `-ing` and `-ed` with
+    /// its final `e` dropped or its last consonant doubled ("storing", "logged"), and the forms
+    /// [`IRREGULAR`] gives ("held").
+    fn matches(text: &str, word: &str) -> Vec<(usize, usize)> {
+        if word.contains(' ') {
+            return whole(text, word, PLURAL);
+        }
+        let mut found = whole(text, word, ENDINGS);
+        let mut stems = Vec::new();
+        if let Some(stem) = word.strip_suffix('e') {
+            stems.push(stem.to_string());
+        }
+        if let Some(last) = word.chars().last().filter(|c| !"aeiouwxy".contains(*c)) {
+            stems.push(format!("{word}{last}"));
+        }
+        for stem in &stems {
+            found.extend(whole(text, stem, &["ing", "ed"]));
+        }
+        for (_, form) in IRREGULAR.iter().filter(|(base, _)| *base == word) {
+            found.extend(whole(text, form, BARE));
+        }
+        found
+    }
+
+    /// Where the glossary's term names (and their plurals) stand in `text` (lowercased).
+    fn terms_in(text: &str, glossary: &Glossary) -> Vec<(usize, usize)> {
+        glossary
+            .terms
+            .iter()
+            .flat_map(|term| whole(text, term, PLURAL))
+            .collect()
+    }
+
+    /// Whether `range` lies wholly inside one of `ranges`.
+    fn inside(range: &(usize, usize), ranges: &[(usize, usize)]) -> bool {
+        ranges.iter().any(|(f, t)| *f <= range.0 && range.1 <= *t)
+    }
+
+    /// Rule 4: none of the glossary's Avoid words, in any of their forms ([`matches`]), ignoring
+    /// case. A match is excused only when it lies wholly inside a term's name (or its plural) or
+    /// an [`OWN_SENSE`] entry: "cap" in "spending cap", "folder" on its own. A match around them
+    /// is not: "foreign job" around the term "job", "smart folder" around "folder".
+    pub fn avoid_words(part: &str, glossary: &Glossary) -> Vec<String> {
+        let text = part.to_ascii_lowercase();
+        let mut excusing = terms_in(&text, glossary);
+        excusing.extend(
+            OWN_SENSE
+                .iter()
+                .flat_map(|(word, _, _)| matches(&text, word)),
+        );
+        glossary
+            .avoid
+            .iter()
+            .filter(|word| !matches(&text, word).iter().all(|m| inside(m, &excusing)))
+            .map(|word| format!("\"{word}\", a glossary Avoid word"))
+            .collect()
+    }
+
+    /// Whether `part` holds `word` in one of its forms ([`matches`]) outside the glossary's terms.
+    pub fn uses(part: &str, word: &str, glossary: &Glossary) -> bool {
+        let text = part.to_ascii_lowercase();
+        let terms = terms_in(&text, glossary);
+        matches(&text, word).iter().any(|m| !inside(m, &terms))
+    }
+
+    /// Whether `phrase` holds `word` in one of its forms ([`matches`]).
+    pub fn holds(phrase: &str, word: &str) -> bool {
+        !matches(&phrase.to_ascii_lowercase(), word).is_empty()
+    }
+
+    /// Rule 5: no blame, no "simply" or "just", and (calm) no exclamation mark.
+    pub fn calm(part: &str) -> Vec<String> {
+        let text = part.to_ascii_lowercase();
+        let mut out: Vec<String> = SOFTENERS
+            .iter()
+            .filter(|w| !whole(&text, w, BARE).is_empty())
+            .map(|w| format!("\"{w}\""))
+            .collect();
+        out.extend(
+            BLAME
+                .iter()
+                .filter(|p| text.contains(*p))
+                .map(|p| format!("blame: \"{p}\"")),
+        );
+        if part.contains('!') {
+            out.push("an exclamation mark".to_string());
+        }
+        out
+    }
+}
+
+#[test] // spec: QA-111
+fn every_page_follows_the_wording_rules() {
+    let glossary = wording::glossary(&read(GLOSSARY));
+    assert!(
+        glossary.avoid.len() > 100 && glossary.terms.len() > 100,
+        "{GLOSSARY} read as {} terms and {} Avoid words",
+        glossary.terms.len(),
+        glossary.avoid.len()
+    );
+    let mut broken = Vec::new();
+    for spec in codes::ALL {
+        let Some(page) = explanations::page(spec.code) else {
+            continue; // every_code_has_an_explanation counts it
+        };
+        for (part, text) in [
+            ("happened", &page.happened),
+            ("matters", &page.matters),
+            ("todo", &page.todo),
+        ] {
+            let mut rules = vec![
+                (
+                    "rule 1 (1 to 3 sentences of at most 25 words)",
+                    wording::length(text),
+                ),
+                (
+                    "rule 2 (no code names, file paths or internal names)",
+                    wording::internal_names(text),
+                ),
+                (
+                    "rule 4 (none of the glossary's Avoid words)",
+                    wording::avoid_words(text, &glossary),
+                ),
+                (
+                    "rule 5 (no blame, no \"simply\" or \"just\")",
+                    wording::calm(text),
+                ),
+            ];
+            if part == "todo" {
+                rules.push((
+                    "rule 3 (`todo` starts with a verb)",
+                    wording::starts_with_a_verb(text),
+                ));
+            }
+            for (rule, problems) in rules {
+                for problem in problems {
+                    broken.push(format!("{} {part}: {rule}: {problem}", spec.code));
+                }
+            }
+        }
+    }
+    for (entry, _, _) in wording::OWN_SENSE {
+        if !glossary
+            .avoid
+            .iter()
+            .any(|word| wording::holds(entry, word))
+        {
+            broken.push(format!(
+                "own-sense entry \"{entry}\": holds no glossary Avoid word"
+            ));
+        }
+        let used = codes::ALL
+            .iter()
+            .filter_map(|spec| explanations::page(spec.code))
+            .any(|page| {
+                [&page.happened, &page.matters, &page.todo]
+                    .iter()
+                    .any(|t| wording::uses(t, entry, &glossary))
+            });
+        if !used {
+            broken.push(format!("own-sense entry \"{entry}\": no page uses it"));
+        }
+    }
+    assert!(
+        broken.is_empty(),
+        "{} wording problem(s) in {EXPLANATIONS_FILE}:\n{}",
+        broken.len(),
+        broken.join("\n")
+    );
+}
+
+#[test]
+fn the_wording_rules_catch_what_they_forbid() {
+    use wording::*;
+
+    assert_eq!(sentences("A b. C d? E"), ["A b.", "C d?", "E"]);
+    assert_eq!(sentences("Git 2.38 is old."), ["Git 2.38 is old."]);
+
+    // Rule 1.
+    assert!(length("One. Two. Three.").is_empty());
+    assert!(!length("One. Two. Three. Four.").is_empty());
+    assert!(!length("").is_empty());
+    assert!(!length("No end").is_empty());
+    let long = format!("{}.", vec!["word"; MAX_WORDS + 1].join(" "));
+    assert!(!length(&long).is_empty());
+    assert!(length(&format!("{}.", vec!["word"; MAX_WORDS].join(" "))).is_empty());
+
+    // Rule 2.
+    for bad in [
+        "See store.busy now.",
+        "Open a/b.",
+        "Open a\\b.",
+        "Edit suite.toml.",
+        "Set snake_case.",
+        "Use `x`.",
+        "Call a::b.",
+        "Open it, e.g. now.",
+        "See DiskFull now.",
+        "See storeBusy now.",
+        "Run error-catalogue.",
+        "Open F-1a2b3c.",
+    ] {
+        assert!(!internal_names(bad).is_empty(), "{bad}");
+    }
+    assert!(internal_names("Install Git 2.38 or later. Then wait.").is_empty());
+    assert!(internal_names("ComfyUI's PyTorch is read-only.").is_empty());
+
+    // Rule 3.
+    assert!(starts_with_a_verb(RECOVERS).is_empty());
+    assert!(starts_with_a_verb("Wait, then try again.").is_empty());
+    assert!(!starts_with_a_verb("The suite waits.").is_empty());
+    assert!(!starts_with_a_verb("Nothing to do.").is_empty());
+
+    // Rule 4: Avoid words as whole words, any case; a term's own name stands.
+    let g = glossary(
+        "| Term | Meaning | Avoid | Defined in |\n|---|---|---|---|\n\
+         | Spending cap | m | budget, limit | X |\n\
+         | Work limits | m | budget (the money limit), cap | X |\n\
+         | Job | m | task (unless it is a director task), run | X |\n\
+         | `store` (module) | m | storage | X |\n\
+         | Collection | m | album, folder | X |\n\
+         | Saved search | m | smart folder, view | X |\n\
+         | Core | m | server, daemon | X |\n\
+         | Diagnostics check | m | check (alone), health check | X |\n\
+         | Seal | m | freeze, commit | X |\n\
+         | Claim | m | hold | X |\n\
+         | Engine | m | foreign job | X |\n\
+         | Finding states | m | open/closed (alone) | X |\n\nNot a table.\n| a | b |\n",
+    );
+    assert!(g.avoid.contains("cap") && g.avoid.contains("task"));
+    assert!(!g.avoid.contains("unless it is a director task"));
+    assert!(
+        g.avoid.contains("open") && g.avoid.contains("closed"),
+        "split at /"
+    );
+    assert!(
+        !g.terms.contains(&"store".to_string()),
+        "a term in backticks is code"
+    );
+    assert!(avoid_words("Raise the spending cap.", &g).is_empty());
+    assert!(avoid_words("Raise your spending caps.", &g).is_empty());
+    assert!(!avoid_words("Raise the cap.", &g).is_empty());
+    assert!(!avoid_words("Over Budget.", &g).is_empty());
+    assert!(!avoid_words("The task's end.", &g).is_empty());
+    assert!(avoid_words("A capable tasker.", &g).is_empty());
+    assert!(
+        avoid_words("The jobs ended.", &g).is_empty(),
+        "a term's plural"
+    );
+    // Plurals and verb forms are Avoid words too; a phrase holding a term's name is matched
+    // around it.
+    for bad in [
+        "Raise the caps.",
+        "The job runs.",
+        "The tasks ran.",
+        "It was held.",
+        "It was committed.",
+        "Freezing it.",
+        "It froze.",
+        "A foreign job ended.",
+        "The finding is closed.",
+        "The finding stays open.",
+        "It is still open.",
+    ] {
+        assert!(!avoid_words(bad, &g).is_empty(), "{bad}");
+    }
+    // An own-sense word passes; an Avoid entry around it, and every other Avoid word, doesn't.
+    assert!(avoid_words("Open the folder.", &g).is_empty());
+    assert!(avoid_words("Open it; nothing was opened.", &g).is_empty());
+    assert!(avoid_words("Choose Run the check again.", &g).is_empty());
+    for bad in [
+        "Open the smart folder.",
+        "Open the album.",
+        "The server stopped.",
+        "The check ended.",
+        "Run a health check.",
+        "The run ended.",
+    ] {
+        assert!(!avoid_words(bad, &g).is_empty(), "{bad}");
+    }
+
+    // Rule 5.
+    assert!(calm("Wait, then try again.").is_empty());
+    for bad in [
+        "Just wait.",
+        "Simply retry.",
+        "You forgot it.",
+        "You didn't save it.",
+        "It was your mistake.",
+        "Wait!",
+    ] {
+        assert!(!calm(bad).is_empty(), "{bad}");
+    }
 }
 
 /// A code is made by a test when its string (`"store.busy"`, quotes included) or its constant

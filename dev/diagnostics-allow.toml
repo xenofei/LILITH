@@ -55,18 +55,11 @@ reason = "not an event: the kind of the alert object inside a telemetry alert ev
 # - `crates/lil-protocol/src/codes.rs`: the codes it defines whose string or constant no test
 #   names (a file under `crates/*/tests/`, a `#[cfg(test)]` module or the file of one, leaving out
 #   the catalogue's own test and `codes.rs`'s table test).
-# Every code is defined in `codes.rs`, and a file has one row per check, so the second row names
-# plan DF, whose Tasks 9 to 30 make 44 of its codes; the other 6 come with later plans. Its
-# reason names every code it lets through with its task or plan, and the test holds the reason to
-# exactly those codes: a task that adds a test making a code lowers the count and takes the code
-# out of the reason.
-
-[[allow]]
-check = "error-catalogue"
-file = "crates/lil-protocol/src/explanations.toml"
-count = 124
-plan = "plan DF Task 21"
-reason = "the explanation pages are written by plan DF Task 21"
+# Every code has an explanation page, so `explanations.toml` has no row. Every code is defined in
+# `codes.rs`, and a file has one row per check, so its row names plan DF, whose Tasks 9 to 30
+# make 44 of its codes; the other 6 come with later plans. Its reason names every code it lets
+# through with its task or plan, and the test holds the reason to exactly those codes: a task that
+# adds a test making a code lowers the count and takes the code out of the reason.
 
 [[allow]]
 check = "error-catalogue"

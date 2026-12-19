@@ -84,13 +84,16 @@ const NEEDS_YOU: CodeMeta = CodeMeta {
     needs_you: true,
     ..QUIET
 };
-/// A background failure (QA-106) the suite recovers from.
+/// A background failure (QA-106) that doesn't need you: the suite recovers from it, or there is
+/// nothing to do about it (a lost pick log line, a usage line left pending).
 const BACKGROUND: CodeMeta = CodeMeta {
     background: true,
     ..QUIET
 };
-/// A background failure (QA-106) that needs you: an engine that exited (QA-115's example of a
-/// finding that causes others).
+/// A background failure (QA-106) the suite doesn't recover from by itself, so it needs you: an
+/// engine that exited (QA-115's example of a finding that causes others), a folder watch lost or
+/// a rescan failed (both last until the workspace is opened again), hardware readings kept in
+/// memory (until the core restarts).
 const BACKGROUND_NEEDS_YOU: CodeMeta = CodeMeta {
     needs_you: true,
     ..BACKGROUND
@@ -138,7 +141,10 @@ pub const META: &[(&CodeSpec, CodeMeta)] = &[
     (&c::CORE_DRAINING, QUIET),
     (&c::CORE_UNREACHABLE, QUIET),
     (&c::CORE_BUG, QUIET),
-    (&c::STATE_UNAVAILABLE, QUIET),
+    (
+        &c::STATE_UNAVAILABLE,
+        QUIET.with_fixes(&[FixId::RestartCore]),
+    ),
     (&c::STORE_BUSY, QUIET),
     (&c::STORE_PATH_INVALID, QUIET),
     (&c::STORE_DISK_FULL, NEEDS_YOU),
@@ -188,14 +194,23 @@ pub const META: &[(&CodeSpec, CodeMeta)] = &[
     (&c::PICK_LOG_APPEND_FAILED, BACKGROUND),
     (&c::NOTE_UNKNOWN, QUIET),
     (&c::NOTE_LIMIT, NEEDS_YOU),
-    (&c::DIAGNOSTICS_STORE_UNAVAILABLE, IMMINENT_LOSS),
-    (&c::DIAGNOSTICS_HEARTBEAT_MISSED, QUIET),
+    (
+        &c::DIAGNOSTICS_STORE_UNAVAILABLE,
+        IMMINENT_LOSS.with_fixes(&[FixId::RestartCore]),
+    ),
+    (
+        &c::DIAGNOSTICS_HEARTBEAT_MISSED,
+        QUIET.with_fixes(&[FixId::RestartCore]),
+    ),
     (&c::DIAGNOSTICS_FINDING_UNKNOWN, QUIET),
     (&c::DIAGNOSTICS_FIX_FAILED, NEEDS_YOU),
     (&c::INDEX_UNAVAILABLE, BACKGROUND),
-    (&c::WATCH_LOST, BACKGROUND),
-    (&c::WATCH_RESCAN_FAILED, BACKGROUND),
-    (&c::TELEMETRY_MEMORY_ONLY, BACKGROUND),
+    (&c::WATCH_LOST, BACKGROUND_NEEDS_YOU),
+    (&c::WATCH_RESCAN_FAILED, BACKGROUND_NEEDS_YOU),
+    (
+        &c::TELEMETRY_MEMORY_ONLY,
+        BACKGROUND_NEEDS_YOU.with_fixes(&[FixId::RestartCore]),
+    ),
     (&c::INBOX_WATCH_FAILED, BACKGROUND),
     (&c::USAGE_PENDING, BACKGROUND),
     (&c::THUMBS_FAILED, BACKGROUND),
