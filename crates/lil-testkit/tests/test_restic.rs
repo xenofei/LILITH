@@ -72,4 +72,8 @@ fn the_stand_in_replays_its_script_and_logs_each_call_without_values() {
     assert!(names.contains(&"LIL_TEST_RESTIC_SAMPLE_SECRET"));
     assert!(names.contains(&"LIL_TEST_RESTIC_SCRIPT"));
     assert!(names.is_sorted());
+    // Each call names the process that started it: this test.
+    for call in &calls {
+        assert_eq!(call["parent"], std::process::id(), "{call}");
+    }
 }

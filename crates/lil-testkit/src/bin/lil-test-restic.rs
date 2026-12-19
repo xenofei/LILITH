@@ -1,10 +1,12 @@
 //! `lil-test-restic`: the stand-in for `restic.exe` that unit and E2E tests run instead of the
 //! real tool (OPS-090).
 //!
-//! Each call first appends one JSON line `{"args": [...], "env": [...]}` to the file
-//! `LIL_TEST_RESTIC_LOG` names: its arguments and the sorted names of the environment variables
-//! it was started with. Never their values, so a test can check that no secret reached the
-//! child's command line, and that a variable reached it only by name.
+//! Each call first appends one JSON line `{"args": [...], "env": [...], "parent": n | null}` to
+//! the file `LIL_TEST_RESTIC_LOG` names: its arguments, the sorted names of the environment
+//! variables it was started with, and its parent's process id. Never the variables' values, so a
+//! test can check that no secret reached the child's command line, and that a variable reached
+//! it only by name. The parent shows which process ran it: run as restic's
+//! `--password-command`, it tells whether restic started it directly or through a shell.
 //!
 //! It then reads the script `LIL_TEST_RESTIC_SCRIPT` names, a JSON array of rows
 //! `{ "args_contain": [...], "stdout": [...], "exit": n }`, takes the first row each of whose
@@ -15,6 +17,7 @@
 
 use std::io::Write as _;
 
+use lil_platform::process::{ProcessInspector as _, SystemInspector};
 use serde_json::Value;
 
 fn main() {
@@ -35,7 +38,11 @@ fn run(args: &[String]) -> Result<i32, String> {
         .map(|(name, _)| name.to_string_lossy().into_owned())
         .collect();
     names.sort();
-    let line = serde_json::json!({ "args": args, "env": names }).to_string();
+    let parent = SystemInspector
+        .inspect(std::process::id())
+        .ok()
+        .and_then(|me| me.parent_pid);
+    let line = serde_json::json!({ "args": args, "env": names, "parent": parent }).to_string();
     std::fs::OpenOptions::new()
         .create(true)
         .append(true)
