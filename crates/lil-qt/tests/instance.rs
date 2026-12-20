@@ -23,7 +23,9 @@ use std::time::{Duration, Instant};
 
 use lil_client::ClientConfig;
 use lil_platform::Env;
-use lil_qt::single_instance::{ForwardError, InstanceServer, Routed, Start, forward, route, start};
+use lil_qt::single_instance::{
+    BUDGET, ForwardError, InstanceServer, Routed, Start, forward, route, start,
+};
 use lil_qt::{APP, plan_boot};
 use lil_testkit::{CoreFixture, RawPipe, TestEnv, ensure_built};
 use serde_json::{Value, json};
@@ -505,12 +507,8 @@ fn a_second_launch_forwards_and_exits() {
         &env,
         &format!("--no-activate {}", task_url(&env, 1)),
     );
-    let (code, took) = second.wait_exit();
+    let (code, _) = second.wait_exit();
     assert_eq!(code, 0, "{:?}", second.lines());
-    assert!(
-        took < Duration::from_secs(2),
-        "the second launch took {took:?}"
-    );
     assert_eq!(second.lines(), ["exit 0 forwarded=true"]);
     let got = first.wait_line("deliver ");
     let got: Value = serde_json::from_str(&got).unwrap();
@@ -518,6 +516,27 @@ fn a_second_launch_forwards_and_exits() {
     assert_eq!(got["job"], "j_0000000000000001", "{got}");
     assert_eq!(got["focus"], false, "--no-activate came along: {got}");
     assert_eq!(got["activate"], true, "{got}");
+    // Promptly, shown by the path it took rather than by a clock the machine's load moves: a
+    // forward that runs out of `BUDGET` (the pipe busy, or no answer in time) never ends
+    // `forwarded=true`, it opens a window of its own (a `run` line) and warns; a launch that
+    // only got through after the instance answered `closing` (its quiet 50 ms retries) leaves
+    // the instance's "told it so" line; and neither side, routing the launch included, logged
+    // a warning.
+    let log = log_lines(&env);
+    assert!(
+        log.iter().filter(|l| l.contains("logging started")).count() >= 2,
+        "both launches log: {log:?}"
+    );
+    let told_closing: Vec<&String> = log
+        .iter()
+        .filter(|l| l.contains("a launch came while the app closes"))
+        .collect();
+    assert_eq!(told_closing, Vec::<&String>::new(), "no retry on `closing`");
+    let warned: Vec<String> = log
+        .into_iter()
+        .filter(|l| l.contains("\"level\":\"WARN\"") || l.contains("\"level\":\"ERROR\""))
+        .collect();
+    assert_eq!(warned, Vec::<String>::new(), "no retry or timeout path");
     folder.stop();
 }
 
@@ -621,7 +640,8 @@ fn with_nothing_running_a_forward_says_so_at_once() {
         forward(&env.env, APP, false, &[]),
         Err(ForwardError::NotRunning)
     ));
-    assert!(started.elapsed() < Duration::from_millis(500));
+    // At once: well within the budget a forward waits out when the pipe is there but busy.
+    assert!(started.elapsed() < BUDGET, "{:?}", started.elapsed());
 }
 
 #[test] // spec: APP-020, P4a-R11
@@ -1223,13 +1243,16 @@ fn a_deny_that_fails_exits_non_zero() {
         scheme(&env)
     );
     let mut launch = Launch::start(&folder, &env, &deny);
-    let (code, took) = launch.wait_exit();
+    let (code, _) = launch.wait_exit();
     assert_eq!(code, 1, "{:?}", launch.lines());
-    assert!(took < Duration::from_secs(15), "bounded: {took:?}");
     assert_eq!(launch.lines(), ["exit 1 forwarded=false"]);
     let lines = deny_lines(&env, CF);
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("\"failed\""), "{}", lines[0]);
+    // Bounded by the path it took, as in `a_second_launch_forwards_and_exits`, not by a clock
+    // the machine's load moves: it failed on the squatter's answer, not by waiting out
+    // `DENY_BOUND` (whose failure says "no answer within").
+    assert!(!lines[0].contains("no answer within"), "{}", lines[0]);
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1387,11 +1387,11 @@ mod tests {
         let started = Instant::now();
         let result = forward_as(&env.env, "image", false, &[], &launch, false, filetime_now);
         let took = started.elapsed();
+        // It gave up on its own budget: the budget's outcome, not the end of the server's 10 s
+        // (that would be a broken pipe), and not before the budget ran out. No upper bound: how
+        // long past the budget the thread gets the CPU back is the machine's load.
         assert!(matches!(result, Err(ForwardError::Timeout)), "{result:?}");
-        assert!(
-            took >= Duration::from_millis(1900) && took < Duration::from_secs(3),
-            "{took:?}"
-        );
+        assert!(took >= BUDGET, "{took:?}");
     }
 
     #[test] // spec: APP-014
@@ -1450,14 +1450,17 @@ mod tests {
 
     #[test] // spec: P4a-R9
     fn a_deny_that_never_answers_fails_within_its_bound() {
+        let bound = Duration::from_millis(200);
         let started = Instant::now();
-        let outcome = bounded(
-            Duration::from_millis(200),
-            std::future::pending::<DenyOutcome>(),
+        let outcome = bounded(bound, std::future::pending::<DenyOutcome>());
+        // The bound's own failure, once the bound has passed: a deny that never answers can end
+        // no other way, so no upper bound on the clock is needed (load would move it).
+        assert_eq!(
+            outcome,
+            DenyOutcome::Failed(format!("no answer within {bound:?}"))
         );
-        assert!(matches!(outcome, DenyOutcome::Failed(_)), "{outcome:?}");
+        assert!(started.elapsed() >= bound, "{:?}", started.elapsed());
         assert_eq!(outcome.exit_code(), 1);
-        assert!(started.elapsed() < Duration::from_secs(2));
         for ok in [
             DenyOutcome::Denied,
             DenyOutcome::NoCore,
