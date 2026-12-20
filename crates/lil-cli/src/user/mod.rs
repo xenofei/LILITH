@@ -2,7 +2,7 @@
 //! `events --follow`, `core stop`, `workspace init|use`, `notify`, `note`, `doctor`, `confirm-window` and `test --real`. Spec Appendix D, "The `lil` user
 //! commands", and Appendices E and F, "The `lil` commands this plan adds", are the contract for
 //! their flags, output and exit codes. `hook` runs the Claude Code plugin's hooks. `backup
-//! password-command` is restic's (Appendix L "`lil backup`").
+//! status|run|list` are Appendix L's "`lil backup`", and `backup password-command` is restic's.
 //!
 //! Every command builds its [`ClientConfig`] for the process's channel as a `cli` caller
 //! ([`config`]). `status`, `call` and `events` name the workspace the `cli` chain resolves
@@ -167,7 +167,7 @@ pub enum UserCommand {
         #[arg(value_enum)]
         event: hook::HookEvent,
     },
-    /// Backups (Appendix L). This version has restic's own command only.
+    /// Backups to a drive: their status, a backup now, and a drive's list of backups.
     #[command(subcommand)]
     Backup(BackupCommand),
     /// Run the tests that need real engines and hardware, from the source checkout: the
@@ -206,6 +206,26 @@ pub enum WorkspaceCommand {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum BackupCommand {
+    /// Show the backup status line, then each backup drive: its last backup and whether it is
+    /// connected.
+    Status {
+        /// Print the backup.status answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Back up now, to every backup drive in turn or to the one named. Needs LILITH running:
+    /// it starts no core. Exits 0 when every backup is whole, 3 when one is partial and none
+    /// failed, else 1.
+    Run {
+        /// The backup drive's destination id (dst_ and 8 lowercase hex characters).
+        #[arg(long, value_name = "ID")]
+        destination: Option<String>,
+    },
+    /// List the backups on a backup drive, newest first.
+    List {
+        /// The destination id (dst_ and 8 lowercase hex characters).
+        destination: String,
+    },
     /// restic's password command, not for people: prints the backup password for a restic
     /// LILITH started, and nothing for anyone else.
     PasswordCommand {
@@ -260,6 +280,13 @@ pub fn run(cmd: UserCommand, global: &GlobalArgs) -> i32 {
         UserCommand::ConfirmWindow { id } => confirm_window::run(global, id.as_deref()),
         UserCommand::Hook { event } => Ok(hook::run(event, global)),
         UserCommand::Test { real: _, record } => test_real::run(record.as_deref()),
+        UserCommand::Backup(BackupCommand::Status { json }) => backup::status(global, json),
+        UserCommand::Backup(BackupCommand::Run { destination }) => {
+            backup::run(global, destination.as_deref())
+        }
+        UserCommand::Backup(BackupCommand::List { destination }) => {
+            backup::list(global, &destination)
+        }
         UserCommand::Backup(BackupCommand::PasswordCommand { destination }) => {
             Ok(backup::password_command(global, &destination))
         }
@@ -694,6 +721,33 @@ mod tests {
             Cli::try_parse_from(["lil", "doctor", "extra"]).is_err(),
             "doctor takes no argument"
         );
+    }
+
+    #[test] // spec: OPS-078
+    fn backup_commands_parse() {
+        assert!(matches!(
+            user(parse(&["lil", "backup", "status", "--json"])),
+            UserCommand::Backup(BackupCommand::Status { json: true })
+        ));
+        assert!(matches!(
+            user(parse(&["lil", "backup", "run"])),
+            UserCommand::Backup(BackupCommand::Run { destination: None })
+        ));
+        assert!(matches!(
+            user(parse(&["lil", "backup", "run", "--destination", "dst_0123abcd"])),
+            UserCommand::Backup(BackupCommand::Run { destination: Some(d) }) if d == "dst_0123abcd"
+        ));
+        assert!(matches!(
+            user(parse(&["lil", "backup", "list", "dst_0123abcd"])),
+            UserCommand::Backup(BackupCommand::List { destination }) if destination == "dst_0123abcd"
+        ));
+        for bad in [
+            &["lil", "backup"][..],
+            &["lil", "backup", "list"],
+            &["lil", "backup", "run", "dst_0123abcd"],
+        ] {
+            assert!(Cli::try_parse_from(bad).is_err(), "{bad:?} parsed");
+        }
     }
 
     #[test] // spec: ARCH-016
