@@ -12,7 +12,8 @@
 //! - [`staging`]: staging handles;
 //! - [`suite_toml`]: `suite.toml` writes (the core is the file's only writer, CORE-007);
 //! - [`git_config`]: [`Store::git`], the core's only `git` runner (the repository-config reads
-//!   and writes of `workspace.doctor`, CORE-040);
+//!   and writes of `workspace.doctor`, CORE-040; with no workspace, the diagnostics check
+//!   `git_floor`'s version reads, OPS-006);
 //! - [`paths`]: workspace-relative paths and the paths the store never writes;
 //! - [`failpoints`]: the test-channel fail points (QA-066);
 //! - [`fsops`]: every file-mutating call of the crate, one

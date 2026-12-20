@@ -1,5 +1,6 @@
 //! The ComfyUI HTTP client (Appendix F "ComfyUI client"): loopback URLs only (ARCH-068):
-//! `GET /system_stats` (attached detection and readiness), `POST /free` (the idle free, the
+//! `GET /system_stats` (attached detection and readiness; the PyTorch build the diagnostics
+//! check `torch_build` reads, [`TorchBuild`]), `POST /free` (the idle free, the
 //! scheduler's unload, an out-of-memory retry), and for the `comfy.prompt` jobs `POST /prompt`
 //! with the channel's stable `client_id` ([`ComfyClient::with_client_id`]), the per-job cancel
 //! `POST /api/jobs/{id}/cancel` (never a bare `/interrupt`, ARCH-021), where a prompt is
@@ -110,6 +111,66 @@ pub struct QueueEntry {
 pub struct QueueView {
     pub running: Vec<QueueEntry>,
     pub pending: Vec<QueueEntry>,
+}
+
+/// The PyTorch build a `/system_stats` answer names (`system.pytorch_version`, IMG-116). The
+/// version carries its build after the `+`: `2.11.0+cu130` is built for CUDA 13.0, `+cu128`
+/// for CUDA 12.8 (the last digit is the minor version), `+cpu` for no CUDA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TorchBuild {
+    /// Built for CUDA `major.minor`.
+    Cuda {
+        version: String,
+        major: u32,
+        minor: u32,
+    },
+    /// A CPU-only build (`+cpu`).
+    Cpu { version: String },
+    /// A build that names no CUDA version: no `+`, or another one (`+rocm6.2`, `+xpu`).
+    NoCuda { version: String },
+    /// The answer names no PyTorch version.
+    Missing,
+}
+
+impl TorchBuild {
+    /// The build `stats` (a `/system_stats` answer) names.
+    pub fn of(stats: &Value) -> TorchBuild {
+        let Some(version) = stats["system"]["pytorch_version"]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        else {
+            return TorchBuild::Missing;
+        };
+        let owned = version.to_string();
+        let tag = version
+            .split_once('+')
+            .map(|(_, tag)| tag.to_ascii_lowercase());
+        match tag.as_deref() {
+            Some("cpu") => TorchBuild::Cpu { version: owned },
+            Some(tag) => match tag
+                .strip_prefix("cu")
+                .filter(|d| d.len() >= 2 && d.bytes().all(|b| b.is_ascii_digit()))
+            {
+                Some(digits) => {
+                    // The last digit is the minor version, as every CUDA tag PyTorch has
+                    // published uses (cu92, cu118, cu128, cu130); a two-digit minor would be
+                    // read wrongly.
+                    let (major, minor) = digits.split_at(digits.len() - 1);
+                    match (major.parse(), minor.parse()) {
+                        (Ok(major), Ok(minor)) => TorchBuild::Cuda {
+                            version: owned,
+                            major,
+                            minor,
+                        },
+                        _ => TorchBuild::NoCuda { version: owned },
+                    }
+                }
+                None => TorchBuild::NoCuda { version: owned },
+            },
+            None => TorchBuild::NoCuda { version: owned },
+        }
+    }
 }
 
 /// One entry of `GET /api/jobs`.
@@ -265,6 +326,14 @@ impl ComfyClient {
             ));
         }
         Ok(stats)
+    }
+
+    /// The PyTorch build ComfyUI runs, read now from `GET /system_stats` (IMG-116).
+    ///
+    /// # Errors
+    /// [`ComfyError`].
+    pub async fn torch_build(&self) -> Result<TorchBuild, ComfyError> {
+        Ok(TorchBuild::of(&self.system_stats().await?))
     }
 
     /// `POST /free {unload_models, free_memory}`.

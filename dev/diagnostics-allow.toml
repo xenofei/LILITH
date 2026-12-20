@@ -58,14 +58,14 @@ reason = "not an event: the kind of the alert object inside a telemetry alert ev
 #   (`crates/lil-core/tests/failure_modes.toml`) forces.
 # Every code has an explanation page, so `explanations.toml` has no row. Every code is defined in
 # `codes.rs`, and a file has one row per check, so its row names plan DF, whose Tasks 10 to 30
-# make 41 of its codes; the other 6 come with later plans. Its reason names every code it lets
+# make 39 of its codes; the other 6 come with later plans. Its reason names every code it lets
 # through with its task or plan, and the test holds the reason to exactly those codes: a task that
 # adds a test making a code lowers the count and takes the code out of the reason.
 
 [[allow]]
 check = "error-catalogue"
 file = "crates/lil-protocol/src/codes.rs"
-count = 47
+count = 45
 plan = "plan DF"
 reason = '''
 codes no test makes yet, each named by the task or plan that first returns it:
@@ -78,7 +78,6 @@ check.workspace.volume, check.workspace.watcher, check.workspace.orphans,
 check.workspace.needs_repair, check.workspace.missing, check.legacy.names,
 check.legacy.unreadable, check.legacy.stray_file, check.legacy.sealed_refs, check.claude.rules,
 check.instruction.workspace_folder;
-plan DF Task 14: check.git_floor, check.torch_build;
 plan DF Task 15: telemetry.memory_only, log.capped, engine.exited, disk.filling, job.held;
 plan DF Task 16: ui.frozen;
 plan DF Task 17: ui.qt_warning;

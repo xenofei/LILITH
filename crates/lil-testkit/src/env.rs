@@ -33,11 +33,16 @@ use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use lil_platform::{
-    Channel, ENV_CHANNEL, ENV_TEST_DOCTOR_STDIN, ENV_TEST_PARENT_PID, ENV_TEST_ROOT, Env,
-    RealLocations, Roots, TEST_PIPE_SID, arm_test_guard, names,
+    Channel, ENV_CHANNEL, ENV_TEST_DOCTOR_STDIN, ENV_TEST_GIT_VERSIONS, ENV_TEST_PARENT_PID,
+    ENV_TEST_ROOT, Env, RealLocations, Roots, TEST_PIPE_SID, arm_test_guard, names,
 };
 
 use crate::bins::ensure_built;
+
+/// The Git and Git LFS versions every child of a test env gives the diagnostics check
+/// `git_floor` (`LIL_TEST_GIT_VERSIONS`): both at or above the floor (OPS-006), so no test
+/// depends on the machine's Git. A test that needs others replaces the variable.
+pub const PASSING_GIT_VERSIONS: &str = "2.47.1.windows.1|3.8.0";
 use crate::core::DrainCounts;
 use crate::gitops::LEAKY_GIT_VARS;
 
@@ -141,7 +146,8 @@ impl TestEnv {
     }
 
     /// The variables that put a child process on this test channel: `LIL_CHANNEL=test-<id>`,
-    /// `LIL_TEST_ROOT=<root>` and `LIL_TEST_PARENT_PID=<this process>`, then
+    /// `LIL_TEST_ROOT=<root>` and `LIL_TEST_PARENT_PID=<this process>`, the test answers of
+    /// `lil doctor` and the Git versions of `git_floor` ([`PASSING_GIT_VERSIONS`]), then
     /// [`TestEnv::git_env`], so every `lil` and core a test starts, and every `git` they run,
     /// is isolated from the system and user git config (QA-038). The same type as
     /// `SpawnRequest::extra_env`.
@@ -162,6 +168,11 @@ impl TestEnv {
             // Tests answer `lil doctor` through a pipe (a person's `lil doctor` takes answers
             // only from a terminal).
             (OsString::from(ENV_TEST_DOCTOR_STDIN), OsString::from("1")),
+            // The diagnostics check `git_floor` reads these instead of the machine's Git.
+            (
+                OsString::from(ENV_TEST_GIT_VERSIONS),
+                OsString::from(PASSING_GIT_VERSIONS),
+            ),
         ];
         vars.extend(self.git_env());
         vars
@@ -1208,10 +1219,14 @@ mod tests {
             OsString::from(std::process::id().to_string())
         );
         assert_eq!(get("LIL_TEST_DOCTOR_STDIN"), OsString::from("1"));
-        // The three channel variables and the doctor's test override come first; the git
-        // isolation follows them.
-        assert_eq!(vars.len(), 4 + t.git_env().len(), "{vars:?}");
-        assert_eq!(&vars[4..], t.git_env().as_slice(), "{vars:?}");
+        assert_eq!(
+            get("LIL_TEST_GIT_VERSIONS"),
+            OsString::from(PASSING_GIT_VERSIONS)
+        );
+        // The three channel variables and the two test overrides come first; the git isolation
+        // follows them.
+        assert_eq!(vars.len(), 5 + t.git_env().len(), "{vars:?}");
+        assert_eq!(&vars[5..], t.git_env().as_slice(), "{vars:?}");
 
         // A child given these variables resolves the same isolated folders.
         let child = Env::from_vars("dev", &|name| {

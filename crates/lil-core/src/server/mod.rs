@@ -712,8 +712,10 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
     // `workspace.doctor`'s passing checks verify their findings (QA-114).
     let _ = asset_services.doctor_results.set(diagnostics.clone());
     // The diagnostics checks (QA-108): the doctor's, in the default workspace; a check that
-    // needs the engine reads whether it is ready.
+    // needs the engine reads whether it is ready; `git_floor` runs git with the core's git
+    // environment, and `torch_build` reads ComfyUI's `/system_stats` at each run.
     let ready_slot = engine_slot.clone();
+    let stats_slot = engine_slot.clone();
     diagnostics.set_checks(
         crate::diagnostics::checks::registry(),
         CheckSources {
@@ -727,6 +729,17 @@ pub async fn start_claimed(cfg: CoreConfig, listener: Listener) -> Result<Runnin
                 ready_slot
                     .get()
                     .is_some_and(|e| e.comfy().ready_rx().borrow().1)
+            }),
+            git_env: cfg.git_env.clone(),
+            git_versions: cfg.git_versions.clone(),
+            torch_build: Arc::new(move || {
+                let client = stats_slot.get().and_then(|e| e.comfy().client().cloned());
+                Box::pin(async move {
+                    match client {
+                        Some(client) => client.torch_build().await.map_err(|e| e.to_string()),
+                        None => Err("ComfyUI isn't set up".to_string()),
+                    }
+                })
             }),
         },
     );

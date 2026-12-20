@@ -37,7 +37,7 @@ pub mod workspace;
 pub use bins::{Bins, ensure_built};
 pub use clock::FakeClock;
 pub use core::{CoreFixture, KillOnDrop};
-pub use env::{HOT_JOURNAL_ROWS, LilChild, LilOutput, TestEnv};
+pub use env::{HOT_JOURNAL_ROWS, LilChild, LilOutput, PASSING_GIT_VERSIONS, TestEnv};
 pub use fake_comfy::{FakeComfy, FakeFailure, FakeRequest, Stall};
 pub use fake_hw::FakeHwScript;
 pub use files::{sha256_bytes, sha256_file};

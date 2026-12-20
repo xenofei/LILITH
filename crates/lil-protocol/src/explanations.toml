@@ -536,13 +536,13 @@ matters = "Jobs take longer while it lasts."
 todo = "Look at the Hardware panel, then improve the cooling or close other programs that use the graphics card."
 
 ["check.git_floor"]
-happened = "Git older than 2.38, or Git LFS older than 3.8, is installed on this PC."
-matters = "The suite keeps workspaces in Git and relies on what these builds do."
-todo = "Update Git and Git LFS, then choose Run the check again."
+happened = "Git older than 2.38 or Git LFS older than 3.8 is installed on this PC, or one of them is missing."
+matters = "The suite keeps workspaces in Git and relies on what these versions do."
+todo = "Update Git for Windows, which includes Git LFS, then choose Run the check again."
 
 ["check.torch_build"]
-happened = "ComfyUI's PyTorch is built for a CUDA below 13."
-matters = "Some model files the suite uses are several times slower on that build, because their optimised GPU code needs CUDA 13."
+happened = "ComfyUI's PyTorch is built for a CUDA version below 13, or without CUDA."
+matters = "Some model files the suite uses are several times slower below CUDA 13, because their optimised GPU code needs it. Without CUDA, ComfyUI can't use an NVIDIA graphics card."
 todo = "Install ComfyUI's CUDA 13 build of PyTorch, then choose Run the check again."
 
 ["check.git.repository"]

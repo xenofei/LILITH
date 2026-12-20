@@ -1,15 +1,19 @@
 //! The core's only `git` runner (CORE-040, ARCH-085): `workspace.doctor` reads and writes the
 //! workspace repository's own config through [`Store::git`], so a repository-config write is
-//! the store's, like every other workspace write (ARCH-002, the intent of ARCH-112).
+//! the store's, like every other workspace write (ARCH-002, the intent of ARCH-112). The one use
+//! that needs no workspace, the diagnostics check `git_floor` (OPS-006), reads the Git and
+//! git-lfs versions through [`run_git`] in a folder of its own.
 //!
-//! Each run is `run_hidden` (no console window, stdin empty, output captured) of the `git` on
-//! `PATH`, in the workspace root, with the caller's git environment added (`CoreConfig.git_env`:
-//! empty in production, the test profile in in-process tests, QA-038) and the variables that
-//! would point `git` at another repository removed (`GIT_REPO_VARS`), for at most 30 s. A
-//! timeout kills `git` itself, not processes it started.
+//! Each run is `run_hidden` (no console window, stdin empty or the caller's input, output
+//! captured) of the `git` on `PATH`, in the workspace root (or the caller's folder), with the
+//! caller's git environment added (`CoreConfig.git_env`: empty in production, the test profile
+//! in in-process tests, QA-038) and the variables that would point `git` at another repository
+//! removed (`GIT_REPO_VARS`), for at most 30 s. A timeout kills `git` itself, not processes it
+//! started, and is logged.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use lil_platform::process::{
@@ -20,6 +24,119 @@ use super::write::{Store, StoreError, blocking};
 
 /// How long one `git` run may take before it is killed.
 pub const GIT_RUN_LIMIT: Duration = Duration::from_secs(30);
+
+/// Why a `git` run gave no exit code.
+#[derive(Debug)]
+pub(crate) enum GitRunError {
+    /// No `git` on `PATH`.
+    Missing,
+    /// It couldn't be started.
+    Start(io::Error),
+    /// It ran past [`GIT_RUN_LIMIT`] and was stopped.
+    TimedOut,
+}
+
+impl GitRunError {
+    /// What went wrong with `` `shown` `` (the command as typed).
+    pub(crate) fn why(&self, shown: &str) -> String {
+        match self {
+            GitRunError::Missing => format!("`{shown}` could not run: git is not on PATH"),
+            GitRunError::Start(e) => format!("`{shown}` could not run: {e}"),
+            GitRunError::TimedOut => format!(
+                "`{shown}` did not finish within {} s and was stopped",
+                GIT_RUN_LIMIT.as_secs()
+            ),
+        }
+    }
+}
+
+/// Runs `git <args>` in `cwd` (module docs) and returns what it printed and its exit code (a
+/// non-zero code is the caller's to read).
+///
+/// # Errors
+/// [`GitRunError`] when `git` isn't on `PATH`, can't be started, or runs past 30 s.
+pub(crate) async fn run_git(
+    cwd: &Path,
+    args: &[&str],
+    git_env: &[(OsString, OsString)],
+) -> Result<Captured, GitRunError> {
+    run_with(
+        cwd,
+        args,
+        git_env,
+        |git, args, cwd, env| run_hidden_without(git, args, cwd, env, GIT_REPO_VARS, GIT_RUN_LIMIT),
+        |c: &Captured| c.code,
+    )
+    .await
+}
+
+/// [`run_git`] with `input` on `git`'s stdin and the output kept as bytes.
+///
+/// # Errors
+/// As [`run_git`].
+pub(crate) async fn run_git_with_input(
+    cwd: &Path,
+    args: &[&str],
+    input: Vec<u8>,
+    git_env: &[(OsString, OsString)],
+) -> Result<CapturedBytes, GitRunError> {
+    run_with(
+        cwd,
+        args,
+        git_env,
+        move |git, args, cwd, env| {
+            run_hidden_with_input(git, args, cwd, env, GIT_REPO_VARS, &input, GIT_RUN_LIMIT)
+        },
+        |c: &CapturedBytes| c.code,
+    )
+    .await
+}
+
+/// Finds `git` and calls `run` with it off the async threads; a run with no exit `code` ran past
+/// its limit, which is logged.
+async fn run_with<T, F>(
+    cwd: &Path,
+    args: &[&str],
+    git_env: &[(OsString, OsString)],
+    run: F,
+    code: fn(&T) -> Option<i32>,
+) -> Result<T, GitRunError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Path, &[&OsStr], &Path, &[(OsString, OsString)]) -> io::Result<T> + Send + 'static,
+{
+    let cwd: PathBuf = cwd.to_path_buf();
+    let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let env = git_env.to_vec();
+    let ran = blocking(move || {
+        let Some(git) = find_on_path("git") else {
+            return Ok(Err(GitRunError::Missing));
+        };
+        let args: Vec<&OsStr> = owned.iter().map(OsString::as_os_str).collect();
+        Ok(run(&git, &args, &cwd, &env).map_err(GitRunError::Start))
+    })
+    .await;
+    let captured = ran.map_err(GitRunError::Start)??;
+    if code(&captured).is_none() {
+        let shown = shown(args);
+        tracing::warn!(answered = true, command = %shown, "git ran past its time limit and was stopped");
+        return Err(GitRunError::TimedOut);
+    }
+    Ok(captured)
+}
+
+/// `git <args>`, as typed.
+fn shown(args: &[&str]) -> String {
+    format!("git {}", args.join(" "))
+}
+
+/// A failed run as the store's error.
+fn store_error(args: &[&str], e: &GitRunError) -> StoreError {
+    StoreError::Io {
+        path: ".git".to_string(),
+        why: e.why(&shown(args)),
+    }
+}
 
 impl Store {
     /// Runs `git <args>` in the workspace root with `git_env` added to its environment, and
@@ -33,32 +150,9 @@ impl Store {
         args: &[&str],
         git_env: &[(OsString, OsString)],
     ) -> Result<Captured, StoreError> {
-        let shown = format!("git {}", args.join(" "));
-        let root = self.root().to_path_buf();
-        let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
-        let env = git_env.to_vec();
-        let run = blocking(move || {
-            let git = find_on_path("git")
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "git is not on PATH"))?;
-            let args: Vec<&OsStr> = owned.iter().map(OsString::as_os_str).collect();
-            run_hidden_without(&git, &args, &root, &env, GIT_REPO_VARS, GIT_RUN_LIMIT)
-        })
-        .await;
-        let captured = run.map_err(|e| StoreError::Io {
-            path: ".git".to_string(),
-            why: format!("`{shown}` could not run: {e}"),
-        })?;
-        if captured.code.is_none() {
-            tracing::warn!(answered = true, command = %shown, "git ran past its time limit and was stopped");
-            return Err(StoreError::Io {
-                path: ".git".to_string(),
-                why: format!(
-                    "`{shown}` did not finish within {} s and was stopped",
-                    GIT_RUN_LIMIT.as_secs()
-                ),
-            });
-        }
-        Ok(captured)
+        run_git(self.root(), args, git_env)
+            .await
+            .map_err(|e| store_error(args, &e))
     }
 
     /// [`Store::git`] with `input` on `git`'s stdin and the output kept as bytes
@@ -72,39 +166,8 @@ impl Store {
         input: Vec<u8>,
         git_env: &[(OsString, OsString)],
     ) -> Result<CapturedBytes, StoreError> {
-        let shown = format!("git {}", args.join(" "));
-        let root = self.root().to_path_buf();
-        let owned: Vec<OsString> = args.iter().map(OsString::from).collect();
-        let env = git_env.to_vec();
-        let run = blocking(move || {
-            let git = find_on_path("git")
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "git is not on PATH"))?;
-            let args: Vec<&OsStr> = owned.iter().map(OsString::as_os_str).collect();
-            run_hidden_with_input(
-                &git,
-                &args,
-                &root,
-                &env,
-                GIT_REPO_VARS,
-                &input,
-                GIT_RUN_LIMIT,
-            )
-        })
-        .await;
-        let captured = run.map_err(|e| StoreError::Io {
-            path: ".git".to_string(),
-            why: format!("`{shown}` could not run: {e}"),
-        })?;
-        if captured.code.is_none() {
-            tracing::warn!(answered = true, command = %shown, "git ran past its time limit and was stopped");
-            return Err(StoreError::Io {
-                path: ".git".to_string(),
-                why: format!(
-                    "`{shown}` did not finish within {} s and was stopped",
-                    GIT_RUN_LIMIT.as_secs()
-                ),
-            });
-        }
-        Ok(captured)
+        run_git_with_input(self.root(), args, input, git_env)
+            .await
+            .map_err(|e| store_error(args, &e))
     }
 }

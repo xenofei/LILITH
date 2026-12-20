@@ -13,6 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
+use lil_platform::ENV_TEST_GIT_VERSIONS;
 use lil_testkit::{LilOutput, TestEnv, sha256_file};
 
 /// `y` to every question: the one a test is about, the LFS baseline block's and the
@@ -498,6 +499,7 @@ fn doctor_list_names_every_check() {
             };
             format!("{id} check.{id} {runs}")
         })
+        .chain(["git_floor", "torch_build"].map(|id| format!("{id} check.{id} start")))
         .collect();
     assert_eq!(lines, want, "{out:?}");
 }
@@ -531,4 +533,69 @@ fn doctor_check_runs_one() {
     let unknown = env.lil(&["doctor", "--check", "no.such"]);
     assert_eq!(unknown.code, 2, "{unknown:?}");
     assert!(unknown.stderr.contains("no check no.such"), "{unknown:?}");
+}
+
+#[test] // spec: OPS-006, QA-108
+fn doctor_runs_the_git_floor_check() {
+    let env = TestEnv::new();
+    let ws = env.make_workspace("floored");
+    env.register_workspace(&ws, true);
+    env.git_init(&ws);
+
+    // Plain `lil doctor` prints the same line as `--check git_floor`, beside the workspace
+    // checks. The test env gives passing versions, not the machine's.
+    let one = env.lil(&["doctor", "--check", "git_floor"]);
+    let line = printed(&one);
+    assert_eq!(
+        line,
+        ["ok: Git 2.47.1.windows.1 and Git LFS 3.8.0 meet the floor (Git 2.38, Git LFS 3.8)"],
+        "{one:?}"
+    );
+    let out = env.lil(&["--non-interactive", "doctor"]);
+    let lines = printed(&out);
+    assert_eq!(
+        lines.iter().filter(|l| **l == line[0]).count(),
+        1,
+        "{out:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("workspace is a git repository")),
+        "{out:?}"
+    );
+}
+
+#[test] // spec: OPS-006, QA-108
+fn doctor_shows_git_lfs_below_the_floor_as_a_problem() {
+    let env = TestEnv::new();
+    let ws = env.make_workspace("old lfs");
+    env.register_workspace(&ws, true);
+    env.git_init(&ws);
+    // With the test env's passing versions, every other problem is fixed with `y`s.
+    let fixed = env.lil_with_stdin(&["doctor"], YES);
+    assert_eq!(fixed.code, 0, "{fixed:?}");
+    let stop = env.lil(&["core", "stop"]);
+    assert_eq!(stop.code, 0, "{stop:?}");
+
+    // Git LFS below 3.8: the one problem left is `git_floor`'s, and `lil doctor` exits 1.
+    let out = env.lil_in_with(
+        env.root(),
+        &["doctor"],
+        &[(ENV_TEST_GIT_VERSIONS, "2.47.1.windows.1|3.6.1".into())],
+        Some(YES),
+    );
+    assert_eq!(out.code, 1, "{out:?}");
+    let problems: Vec<&str> = printed(&out)
+        .into_iter()
+        .filter(|l| l.starts_with("problem:"))
+        .collect();
+    assert_eq!(
+        problems,
+        [
+            "problem: Git LFS 3.6.1 is older than 3.8. The check installs nothing: update Git for \
+             Windows, which includes Git LFS"
+        ],
+        "{out:?}"
+    );
 }

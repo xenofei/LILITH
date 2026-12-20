@@ -31,7 +31,9 @@
 //!    `pre_commit`; ARCH-086) is asked about the same way, and only a `y` calls
 //!    `workspace.doctor {fix: true, offers: [<offer>]}`, so the core appends the LFS baseline
 //!    block to `.gitattributes` or installs the pre-commit size guard; never with
-//!    `--non-interactive`.
+//!    `--non-interactive`. Beside `workspace.doctor`'s checks, the diagnostics check `git_floor`
+//!    (OPS-006: Git 2.38 and Git LFS 3.8 or later) runs over the same connection as
+//!    `--check git_floor` runs it, printing `<state>: <detail>`; it only reports.
 //! 4. Claude Code (AI-114, AI-117, ARCH-104, ARCH-108): `claude.exe` on `PATH` (on a test channel
 //!    only the test kit's, in this executable's folder); the plugin `worldwright@lilith` at
 //!    1.3.1 in the default profile (the folder `CLAUDE_CONFIG_DIR` names, else Claude Code's
@@ -94,6 +96,9 @@ use super::{EXIT_ERROR_RESULT, EXIT_OK, Exit, GlobalArgs, cannot_run, config, pr
 
 /// The check whose fix only the person may confirm.
 const AUTOCRLF_CHECK: &str = "git.core_autocrlf";
+/// The diagnostics check of the Git and Git LFS versions (OPS-006), run beside
+/// `workspace.doctor`'s checks.
+const GIT_FLOOR_CHECK: &str = "git_floor";
 /// The check whose rename runs only as an offer, after the person's `y` (owner question 1).
 const LEGACY_CHECK: &str = "legacy.names";
 /// The checks the legacy-name offer reports on.
@@ -459,8 +464,8 @@ const WORKSPACE_SET_ASIDE_EXPLAINED: &str = "The core can't open the workspace w
 const STOP_THE_CORE: &str = "a LILITH core is running and holds it open; stop it first \
     (lil core stop), then run lil doctor again";
 
-/// Step 3: `workspace.doctor {fix: true}` in the default workspace, then the `core.autocrlf`,
-/// legacy-name, Claude Code rules and offer questions. The `claude.*` checks are left out when
+/// Step 3: `workspace.doctor {fix: true}` in the default workspace and the `git_floor` check,
+/// then the `core.autocrlf`, legacy-name, Claude Code rules and offer questions. The `claude.*` checks are left out when
 /// Claude Code isn't here (`claude_here`).
 fn workspace_checks(
     global: &GlobalArgs,
@@ -524,6 +529,7 @@ fn workspace_checks(
         }
         report.line(state, detail);
     }
+    run_check(&client, GIT_FLOOR_CHECK, report)?;
     if autocrlf_problem && interactive {
         say(
             "Git converts line endings of text files outside projects/ because core.autocrlf \
@@ -1703,19 +1709,26 @@ pub(super) fn list(global: &GlobalArgs) -> Result<i32, Exit> {
 /// nothing, and prints `<state>: <detail>`; a `problem` exits 1, as `lil doctor` does.
 pub(super) fn check(global: &GlobalArgs, id: &str) -> Result<i32, Exit> {
     let client = checks_client(global)?;
-    let mut args = Map::new();
-    args.insert("id".into(), Value::String(id.to_string()));
-    let ran = checks_call(&client, "diagnostics.check_run", args)?;
     let mut report = Report::default();
-    report.line(
-        ran["check"]["state"].as_str().unwrap_or("problem"),
-        ran["check"]["detail"].as_str().unwrap_or_default(),
-    );
+    run_check(&client, id, &mut report)?;
     Ok(if report.problems > 0 {
         EXIT_ERROR_RESULT
     } else {
         EXIT_OK
     })
+}
+
+/// Runs diagnostics check `id` through `client` (`diagnostics.check_run`), which changes
+/// nothing, and reports `<state>: <detail>`.
+fn run_check(client: &BlockingClient, id: &str, report: &mut Report) -> Result<(), Exit> {
+    let mut args = Map::new();
+    args.insert("id".into(), Value::String(id.to_string()));
+    let ran = checks_call(client, "diagnostics.check_run", args)?;
+    report.line(
+        ran["check"]["state"].as_str().unwrap_or("problem"),
+        ran["check"]["detail"].as_str().unwrap_or_default(),
+    );
+    Ok(())
 }
 
 /// Whether `suite.toml` has an `[engines.comfyui]` table; `None` when it can't be read or

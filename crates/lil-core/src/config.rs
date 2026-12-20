@@ -11,7 +11,7 @@ use std::time::Duration;
 use lil_platform::fs::{Probe, SystemProbe};
 use lil_platform::process::{ProcessInspector, SystemInspector, current_exe_dir};
 use lil_platform::sockets::{OsSockets, SocketTable};
-use lil_platform::{Channel, Clock, Env, IdSource, RandomIds, SystemClock};
+use lil_platform::{Channel, Clock, ENV_TEST_GIT_VERSIONS, Env, IdSource, RandomIds, SystemClock};
 
 use crate::identity::{EngineTokens, NoEngineTokens, TrustedDirs};
 use crate::store::FailPoints;
@@ -61,6 +61,8 @@ struct TestKnobs {
     thumb_slow: Option<Duration>,
     /// `LIL_TEST_INBOX_STABLE_MS`; a value that does not parse, or 0, is `None`.
     inbox_stable: Option<Duration>,
+    /// `LIL_TEST_GIT_VERSIONS`; an empty value is `None`.
+    git_versions: Option<String>,
 }
 
 fn test_knobs(channel: &Channel, var: &dyn Fn(&str) -> Option<String>) -> TestKnobs {
@@ -89,6 +91,7 @@ fn test_knobs(channel: &Channel, var: &dyn Fn(&str) -> Option<String>) -> TestKn
             .and_then(|v| v.trim().parse().ok())
             .filter(|ms| *ms > 0)
             .map(Duration::from_millis),
+        git_versions: var(ENV_TEST_GIT_VERSIONS).filter(|v| !v.trim().is_empty()),
     }
 }
 
@@ -196,6 +199,9 @@ pub struct CoreConfig {
     pub sockets: Arc<dyn SocketTable>,
     /// The channel is `test-*`: the test tools are registered.
     pub test_tools: bool,
+    /// Test channels only: the Git and Git LFS versions the diagnostics check `git_floor` takes
+    /// instead of running git (`LIL_TEST_GIT_VERSIONS`, `<git>|<lfs>`), else `None`.
+    pub git_versions: Option<String>,
     /// How often the diagnostics checks look whether checks are due (QA-108;
     /// `diagnostics::checks::run_by_themselves`): [`CHECKS_EVERY`] on stable and dev; `None` on
     /// a test channel, where a check runs only when asked, unless an in-process test sets it.
@@ -238,7 +244,8 @@ impl CoreConfig {
     /// `env` (the running executable's folder on dev and test channels) and no engine tokens,
     /// with the `LIL_TEST_*` overrides from the process environment (read through
     /// `env.test_overrides`, so they apply on test channels only), `LIL_TEST_FAKE_HW`,
-    /// `LIL_TEST_CONFIRM_LIFETIME_SECS` and `LIL_TEST_FAKE_SOCKETS` (test channels only too),
+    /// `LIL_TEST_CONFIRM_LIFETIME_SECS`, `LIL_TEST_FAKE_SOCKETS` and `LIL_TEST_GIT_VERSIONS`
+    /// (test channels only too),
     /// the system socket table, the fail points of
     /// `LIL_TEST_FAILPOINTS` (`FailPoints::from_env`), and the real probe.
     ///
@@ -278,6 +285,7 @@ impl CoreConfig {
             fake_hw: knobs.fake_hw,
             sockets,
             test_tools,
+            git_versions: knobs.git_versions,
             checks_every: (!test_tools).then_some(CHECKS_EVERY),
             test_parent_pid: overrides.parent_pid,
             failpoints,
@@ -369,8 +377,8 @@ mod tests {
     }
 
     /// `LIL_TEST_FAKE_HW`, `LIL_TEST_CONFIRM_LIFETIME_SECS`, `LIL_TEST_FAKE_SOCKETS`,
-    /// `LIL_TEST_STALL_SECS`, `LIL_TEST_DESKTOP_POLL_MS`, `LIL_TEST_THUMB_SLOW_MS` and
-    /// `LIL_TEST_INBOX_STABLE_MS` count on
+    /// `LIL_TEST_STALL_SECS`, `LIL_TEST_DESKTOP_POLL_MS`, `LIL_TEST_THUMB_SLOW_MS`,
+    /// `LIL_TEST_INBOX_STABLE_MS` and `LIL_TEST_GIT_VERSIONS` count on
     /// test channels only; a lifetime that does not parse is ignored.
     #[test] // spec: QA-066, CORE-115
     fn test_knobs_are_read_on_test_channels_only() {
@@ -382,6 +390,7 @@ mod tests {
             ENV_TEST_DESKTOP_POLL_MS => Some("50".to_string()),
             ENV_TEST_THUMB_SLOW_MS => Some("2000".to_string()),
             ENV_TEST_INBOX_STABLE_MS => Some("300".to_string()),
+            ENV_TEST_GIT_VERSIONS => Some("2.37.1|missing".to_string()),
             _ => None,
         };
         let test = Channel::Test("ab12cd34".into());
@@ -395,6 +404,7 @@ mod tests {
                 desktop_poll: Some(Duration::from_millis(50)),
                 thumb_slow: Some(Duration::from_millis(2000)),
                 inbox_stable: Some(Duration::from_millis(300)),
+                git_versions: Some("2.37.1|missing".to_string()),
             }
         );
         let unparsable =

@@ -3,7 +3,9 @@
 //! sets), how often (a `skipped` run not counted, a clock gone back), that they never keep the
 //! core running (a slow one neither), the findings a run, or `workspace.doctor`, opens and
 //! verifies, a check that needs the engine, and that every git command a check runs takes no
-//! optional lock (through a real test-channel core, `diagnostics.check_run`).
+//! optional lock (through a real test-channel core, `diagnostics.check_run`). The core's own
+//! checks: `git_floor` (OPS-006) on versions as Git for Windows and git-lfs print them, and that
+//! it never installs; `torch_build` (IMG-116) on `/system_stats` answers.
 //!
 //! Durations are failure deadlines, and the short pauses that show something did *not* happen
 //! (QA-031).
@@ -15,20 +17,22 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lil_core::diagnostics::checks::{
-    CHECK_IDS, CHECK_INTERVAL, CheckFuture, IDLE_AFTER, Quiet, RETRY_SKIPPED, code_of,
-    run_by_themselves,
+    CHECK_IDS, CHECK_INTERVAL, CheckFuture, IDLE_AFTER, Quiet, RETRY_SKIPPED, TorchBuildFuture,
+    code_of, fixed_git_floor, git_floor_of, registry, run_by_themselves, torch_build_of,
 };
 use lil_core::diagnostics::{
     Check, CheckRun, CheckSources, CheckState, DIAGNOSTICS_TOPIC, Diagnostics, DiagnosticsSources,
     Runs, STORE_FILE, Store,
 };
+use lil_core::engines::comfyui::client::{ComfyClient, TorchBuild};
 use lil_core::events::EventBus;
 use lil_core::identity::TrustedDirs;
 use lil_core::lifecycle::{DrainReason, IDLE_EXIT_AFTER, Lifecycle};
 use lil_core::{CoreConfig, CoreThread, start_in_thread};
 use lil_platform::Clock;
+use lil_protocol::codes_meta::{self, FixId};
 use lil_testkit::files::write_file;
-use lil_testkit::{FakeClock, RawPipe, TestApp, TestEnv, ensure_built};
+use lil_testkit::{FakeClock, FakeComfy, RawPipe, TestApp, TestEnv, ensure_built};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -561,7 +565,12 @@ fn a_failing_check_opens_its_finding_and_passing_verifies_it() {
     let listed = pipe.tool_ok("diagnostics.checks", json!({}), None);
     let checks = listed["checks"].as_array().expect("checks");
     let ids: Vec<&str> = checks.iter().map(|c| c["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, CHECK_IDS);
+    let want: Vec<&str> = CHECK_IDS
+        .iter()
+        .copied()
+        .chain(["git_floor", "torch_build"])
+        .collect();
+    assert_eq!(ids, want);
     let gi = &checks[4];
     assert_eq!(
         (&gi["state"], &gi["code"]),
@@ -598,8 +607,8 @@ async fn engine_check_is_skipped_while_stopped() {
     d.set_checks(
         vec![torch],
         CheckSources {
-            doctor: None,
             engine_ready: Arc::new(move || engine.load(Ordering::SeqCst)),
+            ..CheckSources::default()
         },
     );
     let skipped = d.run_check("torch_build").await.expect("a check");
@@ -674,7 +683,7 @@ fn check_git_commands_take_no_optional_locks() {
         ],
     );
     let mut pipe = session(&env, Some(&ws));
-    for id in CHECK_IDS {
+    for id in CHECK_IDS.iter().copied().chain(["git_floor"]) {
         pipe.tool_ok("diagnostics.check_run", json!({ "id": id }), Some(&key()));
     }
     let runs = git_runs(&trace);
@@ -682,7 +691,7 @@ fn check_git_commands_take_no_optional_locks() {
         .iter()
         .filter_map(|(argv, _)| argv.get(2).map(String::as_str))
         .collect();
-    for command in ["config", "ls-files", "cat-file"] {
+    for command in ["config", "ls-files", "cat-file", "version", "lfs"] {
         assert!(commands.contains(&command), "no git {command}: {runs:?}");
     }
     for (argv, locks) in &runs {
@@ -693,4 +702,340 @@ fn check_git_commands_take_no_optional_locks() {
         );
         assert_eq!(locks.as_deref(), Some("0"), "{argv:?}");
     }
+}
+
+/// What Git for Windows and git-lfs print, at or above the floor.
+const GIT_PRINTS: &str = "git version 2.47.1.windows.1\n";
+const LFS_PRINTS: &str = "git-lfs/3.8.0 (GitHub; windows amd64; go 1.24.4)\n";
+
+/// A check of `id` whose run gives `result`.
+fn giving(id: &'static str, result: (CheckState, String)) -> Check {
+    let run = CheckRun::Own(Arc::new(move || -> CheckFuture {
+        let result = result.clone();
+        Box::pin(async move { result })
+    }));
+    Check::new(id, Runs::Start, run).expect("a check code")
+}
+
+#[tokio::test] // spec: OPS-006, QA-108
+async fn git_below_2_38_fails_the_floor() {
+    let (state, detail) = git_floor_of(Ok("git version 2.37.3.windows.1\n"), Some(Ok(LFS_PRINTS)));
+    assert_eq!(state, CheckState::Problem, "{detail}");
+    assert!(
+        detail.contains("Git 2.37.3.windows.1 is older than 2.38"),
+        "{detail}"
+    );
+    // At the floor, and above it: a pass.
+    for git in [
+        "git version 2.38.0.windows.1\n",
+        GIT_PRINTS,
+        "git version 3.0.0\n",
+    ] {
+        let (state, detail) = git_floor_of(Ok(git), Some(Ok(LFS_PRINTS)));
+        assert_eq!(state, CheckState::Ok, "{git}: {detail}");
+    }
+    // No Git at all is below the floor too, named once (git-lfs isn't read without Git); a
+    // version that can't be read is skipped.
+    let (state, detail) = git_floor_of(Err("Git isn't installed (no git on PATH)"), None);
+    assert_eq!(state, CheckState::Problem, "{detail}");
+    assert_eq!(detail.matches("Git isn't installed").count(), 1, "{detail}");
+    assert!(detail.contains("Git 2.38 or later is needed"), "{detail}");
+    assert!(!detail.contains("Git LFS 3.8 or later"), "{detail}");
+    let (state, _) = git_floor_of(Ok("something else\n"), Some(Ok(LFS_PRINTS)));
+    assert_eq!(state, CheckState::Skipped);
+
+    // Through Diagnostics: the failing result opens the finding of `check.git_floor`.
+    let env = TestEnv::new();
+    let clock = FakeClock::new();
+    let (d, _events) = diagnostics(&env, &clock).await;
+    let below = git_floor_of(Ok("git version 2.30.0.windows.2\n"), Some(Ok(LFS_PRINTS)));
+    d.set_checks(vec![giving("git_floor", below)], CheckSources::default());
+    let ran = d.run_check("git_floor").await.expect("a check");
+    assert_eq!(ran.check.state, CheckState::Problem);
+    let finding = ran.finding.expect("a finding");
+    assert_eq!(finding.code, "check.git_floor");
+    assert_eq!(finding.place, "check:git_floor");
+    assert!(finding.needs_you);
+}
+
+#[test] // spec: OPS-006, QA-108
+fn git_lfs_below_3_8_fails_the_floor() {
+    let (state, detail) = git_floor_of(
+        Ok(GIT_PRINTS),
+        Some(Ok("git-lfs/3.6.1 (GitHub; windows amd64; go 1.23.3)\n")),
+    );
+    assert_eq!(state, CheckState::Problem, "{detail}");
+    assert!(
+        detail.contains("Git LFS 3.6.1 is older than 3.8"),
+        "{detail}"
+    );
+    let (state, detail) = git_floor_of(
+        Ok(GIT_PRINTS),
+        Some(Ok(
+            "git-lfs/3.7.1 (GitHub; windows amd64; go 1.24.4; git 1234abcd)\n",
+        )),
+    );
+    assert_eq!(state, CheckState::Problem, "{detail}");
+    // Both below: both named.
+    let (state, detail) = git_floor_of(
+        Ok("git version 2.37.0.windows.1\n"),
+        Some(Ok("git-lfs/3.6.1 (GitHub; windows amd64; go 1.23.3)\n")),
+    );
+    assert_eq!(state, CheckState::Problem);
+    assert!(
+        detail.contains("Git 2.37.0.windows.1") && detail.contains("Git LFS 3.6.1"),
+        "{detail}"
+    );
+    // At the floor, and above it: a pass.
+    for lfs in [
+        LFS_PRINTS,
+        "git-lfs/3.10.2 (GitHub; windows amd64; go 1.25.0)\n",
+        "git-lfs/4.0.0 (GitHub; windows arm64; go 1.26.1)\n",
+    ] {
+        let (state, detail) = git_floor_of(Ok(GIT_PRINTS), Some(Ok(lfs)));
+        assert_eq!(state, CheckState::Ok, "{lfs}: {detail}");
+    }
+    // No git-lfs: `git lfs` isn't a git command.
+    let (state, detail) = git_floor_of(
+        Ok(GIT_PRINTS),
+        Some(Err(
+            "`git lfs version` failed (exit code 1): git: 'lfs' is not a git command.",
+        )),
+    );
+    assert_eq!(state, CheckState::Problem, "{detail}");
+    assert!(
+        detail.contains("Git LFS 3.8 or later is needed"),
+        "{detail}"
+    );
+}
+
+#[test] // spec: OPS-006, OPS-007, QA-108
+#[allow(clippy::disallowed_methods)] // the test makes git's trace folder
+fn floor_check_never_installs() {
+    // Its only fix runs it again: the upgrade stays OPS-007's offer, which asks first.
+    let meta = codes_meta::meta("check.git_floor").expect("its meta");
+    assert_eq!(meta.fixes, [FixId::RunCheckAgain]);
+    let (_, detail) = git_floor_of(Ok("git version 2.30.0\n"), Some(Ok(LFS_PRINTS)));
+    assert!(detail.contains("The check installs nothing"), "{detail}");
+
+    // Run by a real core: it only reads the two versions, whatever this PC has.
+    let env = TestEnv::new();
+    let trace = env.root().join("git trace");
+    std::fs::create_dir_all(&trace).unwrap();
+    let _core = core_on(
+        &env,
+        FakeClock::new(),
+        None,
+        &[
+            ("GIT_TRACE2_EVENT", &trace),
+            ("GIT_TRACE2_ENV_VARS", Path::new("GIT_OPTIONAL_LOCKS")),
+        ],
+    );
+    let mut pipe = session(&env, None);
+    let ran = pipe.tool_ok(
+        "diagnostics.check_run",
+        json!({"id": "git_floor"}),
+        Some(&key()),
+    );
+    let state = ran["check"]["state"].as_str().expect("a state");
+    assert!(state == "ok" || state == "problem", "{ran}");
+    let mut commands: Vec<Vec<String>> = git_runs(&trace)
+        .into_iter()
+        .map(|(argv, locks)| {
+            assert_eq!(locks.as_deref(), Some("0"), "{argv:?}");
+            argv.into_iter().skip(1).collect()
+        })
+        .collect();
+    commands.sort();
+    assert_eq!(
+        commands,
+        [
+            vec!["--no-optional-locks", "lfs", "version"],
+            vec!["--no-optional-locks", "version"],
+        ],
+        "{ran}"
+    );
+}
+
+/// A `/system_stats` answer as ComfyUI gives it, with `pytorch_version` (none: left out).
+fn system_stats(pytorch: Option<&str>) -> Value {
+    let mut stats = json!({
+        "system": {
+            "os": "nt",
+            "ram_total": 34_359_738_368_u64,
+            "ram_free": 17_179_869_184_u64,
+            "comfyui_version": "0.42.1",
+            "required_frontend_version": "1.0.0",
+            "python_version": "3.12.11 (main) [MSC v.1943 64 bit (AMD64)]",
+            "embedded_python": false,
+            "argv": ["main.py", "--listen", "127.0.0.1", "--port", "8188"],
+        },
+        "devices": [{
+            "name": "cuda:0 Fake GPU : cudaMallocAsync",
+            "type": "cuda",
+            "index": 0,
+            "vram_total": 17_179_869_184_u64,
+            "vram_free": 16_106_127_360_u64,
+            "torch_vram_total": 0,
+            "torch_vram_free": 0,
+        }],
+    });
+    if let Some(version) = pytorch {
+        stats["system"]["pytorch_version"] = json!(version);
+    }
+    stats
+}
+
+/// Diagnostics whose only check is the registry's `torch_build`, the engine ready and its
+/// build read through `read`.
+async fn torch_checked(
+    env: &TestEnv,
+    read: impl Fn() -> TorchBuildFuture + Send + Sync + 'static,
+) -> Arc<Diagnostics> {
+    let (d, _events) = diagnostics(env, &FakeClock::new()).await;
+    let torch = registry()
+        .into_iter()
+        .find(|c| c.id == "torch_build")
+        .expect("the torch_build check");
+    assert!(torch.needs_engine);
+    d.set_checks(
+        vec![torch],
+        CheckSources {
+            engine_ready: Arc::new(|| true),
+            torch_build: Arc::new(read),
+            ..CheckSources::default()
+        },
+    );
+    d
+}
+
+#[tokio::test] // spec: IMG-116, IMG-111, QA-108
+async fn cuda_12_8_build_fails_the_torch_check() {
+    let stats = system_stats(Some("2.11.0+cu128"));
+    assert_eq!(
+        TorchBuild::of(&stats),
+        TorchBuild::Cuda {
+            version: "2.11.0+cu128".to_string(),
+            major: 12,
+            minor: 8
+        }
+    );
+    let env = TestEnv::new();
+    let d = torch_checked(&env, move || -> TorchBuildFuture {
+        let stats = stats.clone();
+        Box::pin(async move { Ok(TorchBuild::of(&stats)) })
+    })
+    .await;
+    let ran = d.run_check("torch_build").await.expect("a check");
+    assert_eq!(ran.check.state, CheckState::Problem, "{:?}", ran.check);
+    assert!(
+        ran.check.detail.contains("CUDA 12.8, below 13"),
+        "{:?}",
+        ran.check
+    );
+    let finding = ran.finding.expect("a finding");
+    assert_eq!(finding.code, "check.torch_build");
+    assert_eq!(finding.place, "check:torch_build");
+    assert!(finding.needs_you);
+
+    // Older CUDA builds, a CPU-only build and one that names no CUDA build fail it too.
+    for (version, says) in [
+        ("2.7.1+cu118", "CUDA 11.8, below 13"),
+        ("2.11.0+cpu", "a CPU-only build, without CUDA"),
+        ("2.11.0", "names no CUDA build"),
+        ("2.9.0+rocm6.4", "names no CUDA build"),
+    ] {
+        let (state, detail) = torch_build_of(&TorchBuild::of(&system_stats(Some(version))));
+        assert_eq!(state, CheckState::Problem, "{version}: {detail}");
+        assert!(detail.contains(says), "{version}: {detail}");
+    }
+    assert!(matches!(
+        TorchBuild::of(&system_stats(Some("2.11.0+cpu"))),
+        TorchBuild::Cpu { .. }
+    ));
+    // An answer that names no PyTorch version can't be judged: skipped.
+    assert_eq!(TorchBuild::of(&system_stats(None)), TorchBuild::Missing);
+    assert_eq!(torch_build_of(&TorchBuild::Missing).0, CheckState::Skipped);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)] // spec: IMG-116, QA-108
+async fn cuda_13_build_passes() {
+    for (version, major, minor) in [("2.11.0+cu130", 13, 0), ("2.12.0+cu131", 13, 1)] {
+        let build = TorchBuild::of(&system_stats(Some(version)));
+        assert_eq!(
+            build,
+            TorchBuild::Cuda {
+                version: version.to_string(),
+                major,
+                minor
+            }
+        );
+        assert_eq!(torch_build_of(&build).0, CheckState::Ok, "{version}");
+    }
+    // Read at each run through the client, from a ComfyUI that answers as a CUDA 13 build.
+    let fake = FakeComfy::start();
+    let client = ComfyClient::new(&fake.url()).expect("a loopback client");
+    let env = TestEnv::new();
+    let d = torch_checked(&env, move || -> TorchBuildFuture {
+        let client = client.clone();
+        Box::pin(async move { client.torch_build().await.map_err(|e| e.to_string()) })
+    })
+    .await;
+    let ran = d.run_check("torch_build").await.expect("a check");
+    assert_eq!(ran.check.state, CheckState::Ok, "{:?}", ran.check);
+    assert!(ran.check.detail.contains("CUDA 13.0"), "{:?}", ran.check);
+    assert!(ran.finding.is_none());
+}
+
+#[test] // spec: OPS-006, QA-108
+#[allow(clippy::disallowed_methods)] // the test makes git's trace folder
+fn fixed_git_versions_stand_in_for_git_on_a_test_channel() {
+    // The test channel's versions are judged as printed ones are.
+    let (state, detail) = fixed_git_floor("2.47.1.windows.1|3.8.0");
+    assert_eq!(state, CheckState::Ok, "{detail}");
+    let (state, detail) = fixed_git_floor("2.47.1.windows.1|3.6.1");
+    assert_eq!(state, CheckState::Problem, "{detail}");
+    assert!(
+        detail.contains("Git LFS 3.6.1 is older than 3.8"),
+        "{detail}"
+    );
+    let (state, detail) = fixed_git_floor("2.47.1.windows.1|missing");
+    assert_eq!(state, CheckState::Problem, "{detail}");
+    assert!(
+        detail.contains("Git LFS 3.8 or later is needed"),
+        "{detail}"
+    );
+    assert_eq!(fixed_git_floor("2.47.1").0, CheckState::Skipped);
+
+    // "missing" through a core's override: a problem naming Git once, and no git runs.
+    let env = TestEnv::new();
+    let trace = env.root().join("git trace");
+    std::fs::create_dir_all(&trace).unwrap();
+    let mut git_env = env.git_env();
+    git_env.push(("GIT_TRACE2_EVENT".into(), trace.as_os_str().to_owned()));
+    let base = CoreConfig::for_env(env.env.clone()).expect("core config");
+    let _core = start_in_thread(CoreConfig {
+        clock: FakeClock::new(),
+        test_parent_pid: None,
+        git_env,
+        checks_every: None,
+        git_versions: Some("missing|missing".to_string()),
+        ..base
+    });
+    let mut pipe = session(&env, None);
+    let ran = pipe.tool_ok(
+        "diagnostics.check_run",
+        json!({"id": "git_floor"}),
+        Some(&key()),
+    );
+    assert_eq!(ran["check"]["state"], "problem", "{ran}");
+    let detail = ran["check"]["detail"].as_str().expect("a detail");
+    assert_eq!(detail.matches("Git isn't installed").count(), 1, "{detail}");
+    assert!(!detail.contains("Git LFS 3.8 or later"), "{detail}");
+    assert_eq!(ran["finding"]["code"], "check.git_floor", "{ran}");
+    assert!(
+        git_runs(&trace).is_empty(),
+        "git ran: {:?}",
+        git_runs(&trace)
+    );
 }
