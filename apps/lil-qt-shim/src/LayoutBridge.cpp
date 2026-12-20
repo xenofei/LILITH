@@ -71,8 +71,14 @@ LayoutBridge::LayoutBridge(QObject *parent)
     // An application filter runs before every object's own, KDDockWidgets' close filter among
     // them, whatever order they were installed in.
     qGuiApp->installEventFilter(this);
-    // A logoff or shutdown quits without a close event: the shell saves then too.
-    connect(qGuiApp, &QGuiApplication::commitDataRequest, this, [this](QSessionManager &) { emit saveRequested(); });
+    // A logoff or shutdown quits without a close event: the shell saves then too, and a window
+    // that holds its close holds the end of the session when the session manager lets it ask.
+    // The ask shows after this returns; release() isn't called, since on Windows it would block
+    // the user's input to the ask until the session manager is done.
+    connect(qGuiApp, &QGuiApplication::commitDataRequest, this, [this](QSessionManager &manager) {
+        if (endSession([&manager] { return manager.allowsInteraction(); }))
+            manager.cancel();
+    });
     connect(qGuiApp, &QCoreApplication::aboutToQuit, this, &LayoutBridge::saveRequested);
 }
 
@@ -111,9 +117,7 @@ bool LayoutBridge::eventFilter(QObject *watched, QEvent *event)
     if (type == QEvent::Close) {
         // A window that holds its close keeps it, before anything closes a dock or saves. A window
         // with no holdsClose() function holds nothing.
-        QVariant holds;
-        if (w->metaObject()->indexOfMethod("holdsClose()") >= 0
-            && QMetaObject::invokeMethod(w, "holdsClose", Q_RETURN_ARG(QVariant, holds)) && holds.toBool()) {
+        if (holdsClose(w)) {
             event->ignore();
             emit closeHeld(it.value());
             return true;
@@ -123,6 +127,33 @@ bool LayoutBridge::eventFilter(QObject *watched, QEvent *event)
     else if (w->windowStates() == Qt::WindowNoState)
         m_normal.insert(w, w->geometry());
     return false;
+}
+
+bool LayoutBridge::holdsClose(QWindow *w)
+{
+    QVariant holds;
+    return w && w->metaObject()->indexOfMethod("holdsClose()") >= 0
+           && QMetaObject::invokeMethod(w, "holdsClose", Q_RETURN_ARG(QVariant, holds)) && holds.toBool();
+}
+
+bool LayoutBridge::endSession(const std::function<bool()> &mayInteract)
+{
+    // Saved first: whether the end goes on or is cancelled, the layout is the one on screen.
+    emit saveRequested();
+    for (auto it = m_watched.cbegin(); it != m_watched.cend(); ++it) {
+        if (!holdsClose(qobject_cast<QWindow *>(it.key())))
+            continue;
+        if (!mayInteract())
+            return false;
+        emit closeHeld(it.value());
+        return true;
+    }
+    return false;
+}
+
+bool LayoutBridge::sessionEnding(bool interactionAllowed)
+{
+    return endSession([interactionAllowed] { return interactionAllowed; });
 }
 
 // The geometry the window has when it isn't maximized: the platform's normal geometry (in

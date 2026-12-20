@@ -517,8 +517,9 @@ Window {
     // stored this" isn't checked (OPS-050; Appendix L "The recovery sheet"): DockLayout asks
     // holdsClose() before anything closes a dock or saves, and on closeHeld the ask below shows.
     // "Back to the recovery sheet" (and Escape) brings the sheet to the front; "Quit anyway" closes
-    // the window for real. A logoff, a shutdown, a crash or a forced end sends no close event and
-    // isn't held.
+    // the window for real. A logoff or a shutdown is held the same way when the session manager lets
+    // the app ask (DockLayout cancels the end of the session, then closeHeld); a crash, or an end
+    // the session manager doesn't let the app answer, isn't held.
     property bool _quitAnyway: false
     readonly property alias quitAsk: quitAsk
 

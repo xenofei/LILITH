@@ -478,6 +478,46 @@ TestCase {
         dropShell(shell)
     }
 
+    // The end of the session (a logoff or a shutdown) as the commitDataRequest handler runs it, with
+    // the session manager's answer given (DockLayout.sessionEnding): no real end is faked.
+    function test_an_unstored_recovery_sheet_holds_the_end_of_the_session() { // spec: OPS-050, APP-002
+        const dir = TestFiles.newDir("session-end")
+        const shell = makeShell(dir)
+        showShell(shell)
+        const file = dir + "/layout.json"
+        shell.docks.diagnostics.setAsCurrentTab()
+        tryVerify(() => shown(shell, "diagnostics"), 5000, "Diagnostics is the tab in front")
+        // No sheet: saved, not held.
+        verify(!DockLayout.sessionEnding(true), "nothing holds it")
+        verify(TestFiles.read(file), "the layout is saved")
+        verify(!shell.quitAsk.visible)
+        const panel = openSheet(shell)   // the layout changes: Backups opens
+        // The session manager won't let the app ask: saved, not held.
+        verify(TestFiles.write(file, ""))
+        verify(!DockLayout.sessionEnding(false), "no interaction, no hold")
+        verify(TestFiles.read(file), "saved again")
+        wait(50)
+        verify(!shell.quitAsk.visible, "no ask")
+        // It may ask: saved, then held, and the same ask shows. (A save writes only a changed layout.)
+        shell.docks.usage.setAsCurrentTab()
+        tryVerify(() => shown(shell, "usage"), 5000, "Usage is the tab in front")
+        verify(TestFiles.write(file, ""))
+        shell.requestActivate()
+        verify(DockLayout.sessionEnding(true), "held")
+        verify(TestFiles.read(file), "saved once more, the hold notwithstanding")
+        tryVerify(() => shell.quitAsk.opened, 2000, "the ask shows")
+        tryVerify(() => shell.quitAsk.backButton.activeFocus, 2000, "Back has the keyboard")
+        verify(shell.visible && shell.docks.backups.isOpen, "nothing closed")
+        shell.quitAsk.backButton.click()
+        sheetInFront(shell, panel)
+        // Stored, it isn't held.
+        panel.sheetLoader.item.storedBox.click()
+        verify(!DockLayout.sessionEnding(true), "a stored sheet doesn't hold it")
+        wait(50)
+        verify(!shell.quitAsk.visible)
+        dropShell(shell)
+    }
+
     function test_a_stored_sheet_or_none_closes_without_asking() { // spec: OPS-050
         let shell = makeShell()
         showShell(shell)
