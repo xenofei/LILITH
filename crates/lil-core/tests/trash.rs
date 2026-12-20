@@ -548,6 +548,39 @@ async fn a_held_payload_file_keeps_the_record_until_a_later_purge() {
     assert!(store.trash_list().await.unwrap().is_empty());
 }
 
+/// A purge waiting out a held payload file gives up as soon as the pass is asked to stop (a
+/// workspace closing), instead of using the whole retry budget; the entry stays whole for the
+/// next pass. The clock is tokio's paused one, so the time measured is the retries' own pauses.
+#[tokio::test(start_paused = true)] // spec: CORE-110, ARCH-058
+async fn a_purge_retrying_a_held_file_stops_when_the_pass_is_stopped() {
+    let ws = workspace();
+    write_file(&ws.file("notes/pile/a.txt"), b"a");
+    let store = ws.store();
+    let record = store.trash(&p("notes/pile"), "test").await.unwrap();
+    let dir = entry_dir(&ws, &record);
+    let held = HandleHolder::hold(&dir.join("payload/pile/a.txt"), Share::None);
+    // The pass checks `stop` once before the entry; the close comes right after that.
+    let asked = AtomicU64::new(0);
+    let stop = move || asked.fetch_add(1, Ordering::SeqCst) > 0;
+
+    let start = tokio::time::Instant::now();
+    let report = store
+        .maintenance_until(ws.after_days(31), &stop)
+        .await
+        .unwrap();
+    let took = start.elapsed();
+    assert!(report.purged.is_empty(), "{report:?}");
+    assert!(
+        took < Duration::from_secs(1),
+        "the purge kept retrying for {took:?}"
+    );
+    assert!(dir.join("payload/pile/a.txt").exists() && dir.join("restore.json").exists());
+
+    held.release();
+    let purged = store.maintenance(ws.now()).await.unwrap();
+    assert_eq!(purged.purged, std::slice::from_ref(&record.entry_id));
+}
+
 /// CORE-110: a stray file in an entry folder (a temp left by a crash) held while the purge
 /// runs keeps the record: the stray goes before the record, so the entry is still listed and
 /// the next pass purges it. The test guards that order: had the record gone first, the folder

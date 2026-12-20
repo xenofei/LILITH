@@ -1381,6 +1381,22 @@ impl Store {
         T: Send + 'static,
         F: Fn() -> io::Result<T> + Send + Sync + 'static,
     {
+        self.fs_retry_move_until(point, from, &|| false, f).await
+    }
+
+    /// [`Store::fs_retry_move`], giving up before its next pause once `stop` returns true (the
+    /// last error is returned then): a maintenance pass ends soon after its workspace closes.
+    pub(super) async fn fs_retry_move_until<T, F>(
+        &self,
+        point: Option<&'static str>,
+        from: &Path,
+        stop: &(dyn Fn() -> bool + Send + Sync),
+        f: F,
+    ) -> io::Result<T>
+    where
+        T: Send + 'static,
+        F: Fn() -> io::Result<T> + Send + Sync + 'static,
+    {
         let folder = {
             let from = from.to_path_buf();
             blocking(move || {
@@ -1398,6 +1414,7 @@ impl Store {
                 Err(e)
                     if lil_platform::fs::classify_move(&e, folder)
                         == RetryClass::SharingViolation
+                        && !stop()
                         && backoff.wait().await => {}
                 done => return done,
             }

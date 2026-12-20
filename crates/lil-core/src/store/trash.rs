@@ -1700,7 +1700,9 @@ impl Store {
 
     /// [`Store::maintenance`], checking `stop` before each trash entry and each asset: once it
     /// returns true the pass ends there with what it did so far (the core passes its
-    /// workspace's "closed" flag, so a close never waits for a pass).
+    /// workspace's "closed" flag, so a close never waits for a pass). A purge waiting out a held
+    /// file gives up at its next pause once `stop` returns true; the entry stays whole for the
+    /// next pass.
     ///
     /// # Errors
     /// As [`Store::maintenance`].
@@ -1757,7 +1759,7 @@ impl Store {
                 let from = dir.join(PAYLOAD);
                 let (root, probe, dir, day) =
                     (root.clone(), probe.clone(), dir.clone(), day.clone());
-                self.fs_retry_move(None, &from, move || {
+                self.fs_retry_move_until(None, &from, stop, move || {
                     purge_payload(&root, probe.as_ref(), &dir, &day)
                 })
                 .await
