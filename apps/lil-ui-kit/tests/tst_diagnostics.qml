@@ -11,6 +11,7 @@ import Lilith.Core
 import Lilith.Shim
 import Lilith.UiKit
 import "../qml/panels/diagnostics/NotificationText.js" as NotificationText
+import "CoreShapes.js" as Shapes
 
 TestCase {
     id: tc
@@ -233,6 +234,8 @@ TestCase {
                of("jobs.running", {jobs: [], next_cursor: null, lanes: []}))
         answer(core, c => c.name === "jobs.list" && c.args.status === "queued",
                of("jobs.queued", {jobs: [], next_cursor: null, lanes: []}))
+        answer(core, isTool("backup.status"), "backup.status" in given ? given["backup.status"]
+               : Shapes.backupStatus("none", "No backups yet: your work exists only on this disk"))
     }
 
     // The visible texts under `item`.
@@ -1213,26 +1216,93 @@ TestCase {
         tryVerify(() => !shows(panel.status, "didn't prove"), 5000, texts(panel.status).join(" | "))
     }
 
+    // The status card's backup line.
+    function backupLine(panel) {
+        return find(panel.status, i => i.objectName === "backupLine")
+    }
+
     function test_backup_status_line_and_the_backups_panel_empty_state() { // spec: APP-133, APP-134
-        const line = "No backups yet: backups arrive in a later version of LILITH"
+        const line = "No backups yet: your work exists only on this disk"
         const core = makeCore()
         const shell = fakeShellComponent.createObject(tc)
         const panel = makePanel(core, {shell: shell})
         load(core)
-        verify(shows(panel.status, line), texts(panel.status).join(" | "))
+        tryVerify(() => shows(panel.status, line), 5000, texts(panel.status).join(" | "))
+        verify(!shows(panel.status, "later version of LILITH"), "plan 4a's placeholder is gone")
+        compare(backupLine(panel).tone, "")
         const open = button(panel.status, "Open Backups")
         verify(open, "the status line's button")
         open.click()
         compare(shell.opened, [{id: "backups", method: "", arg: "", focus: true}])
 
-        // The Backups panel reads the core's own status line (Appendix L; tst_backups has the rest).
+        // The Backups panel reads the core's own status line too (Appendix L; tst_backups has the rest).
         const host = createTemporaryObject(backupsComponent, tc, {core: core})
-        answer(core, isTool("backup.status"),
-               ok({state: "none", line: "No backups yet: your work exists only on this disk", destinations: [], running: null}))
-        tryVerify(() => shows(host.panel, "No backups yet: your work exists only on this disk"), 5000,
-                  texts(host.panel).join(" | "))
+        answer(core, isTool("backup.status"), Shapes.backupStatus("none", line))
+        tryVerify(() => shows(host.panel, line), 5000, texts(host.panel).join(" | "))
         compare(host.panel.Accessible.name, "Backups")
         compare(walk.report(host.panel), [])
+    }
+
+    // Each state's line as the core words it, read again on each `backup_changed`; `warning` and
+    // `failed` in the warning tone.
+    function test_the_backup_status_line_follows_each_state() { // spec: APP-134, OPS-085
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core)
+        tryVerify(() => shows(panel.status, "No backups yet: your work exists only on this disk"), 5000)
+        const blue = Shapes.backupDestination("dst_aaaaaaaa", "Blue")
+        for (const [state, line, warns] of [
+                 ["ok", "Backed up 3 days ago", false],
+                 ["running", "Backing up… 42%", false],
+                 ["warning", "Not backed up for 9 days", true],
+                 ["warning", "Backup drive not seen for 7 days", true],
+                 ["failed", "Last backup failed: open the Backups panel to see why", true],
+                 ["ok", "Backed up just now", false],
+                 ["none", "No backups yet: your work exists only on this disk", false]]) {
+            const reads = callsOf(core, "backup.status").length
+            core.emit("backups", "event", Shapes.backupChanged(state, line, state === "none" ? null : "dst_aaaaaaaa"))
+            tryVerify(() => callsOf(core, "backup.status").length === reads + 1, 5000, "an event reads again: " + line)
+            answer(core, isTool("backup.status"), Shapes.backupStatus(state, line, state === "none" ? [] : [blue],
+                   state === "running" ? {destination: "dst_aaaaaaaa", phase: "backup", percent: 42} : null))
+            tryCompare(backupLine(panel), "text", line, 5000)
+            compare(backupLine(panel).tone, warns ? "warning" : "", line)
+            verify(Qt.colorEqual(backupLine(panel).color, warns ? Theme.warning : Theme.text), line)
+        }
+        // An integrity finding on the topic isn't a change of the line.
+        const reads = callsOf(core, "backup.status").length
+        core.emit("backups", "event", {kind: "integrity_mismatch", code: "integrity.mismatch", mismatch: "missing",
+                                       at: "2026-12-19T10:00:00Z"})
+        wait(1200)
+        compare(callsOf(core, "backup.status").length, reads)
+    }
+
+    // A read that fails says so in a short plain line: the core's message, "The core didn't
+    // answer." with none, and an old core with no backup tools that it is too old.
+    function test_the_backup_status_line_when_the_read_fails() { // spec: APP-134
+        const cases = [
+            [Shapes.refusal("backup.tool", "The backup tool failed: it stopped."), "The backup tool failed: it stopped."],
+            [failed({code: "core.unreachable", message: ""}), "The core didn't answer."],
+            [failed({code: "tool.unknown", message: "There is no tool called \"backup.status\"."}),
+             "This LILITH core is too old for backups. Update LILITH."]]
+        for (const [error, line] of cases) {
+            // A new core numbers its calls from the start again.
+            answered = {}
+            const failing = makePanel(makeCore())
+            load(failing.core, {"backup.status": error})
+            tryCompare(backupLine(failing), "text", line, 5000)
+            compare(backupLine(failing).tone, "", line)
+            verify(button(failing.status, "Open Backups"), "the button stays")
+        }
+        // A later failure leaves the last line read.
+        answered = {}
+        const core = makeCore()
+        const panel = makePanel(core)
+        load(core, {"backup.status": Shapes.backupStatus("ok", "Backed up 2 hours ago")})
+        tryCompare(backupLine(panel), "text", "Backed up 2 hours ago", 5000)
+        core.emit("backups", "event", Shapes.backupChanged("ok", "Backed up 2 hours ago"))
+        answer(core, isTool("backup.status"), failed({code: "core.unreachable", message: "Not connected."}))
+        wait(100)
+        compare(backupLine(panel).text, "Backed up 2 hours ago")
     }
 
     function test_open_backups_opens_the_closed_panel_in_the_shell() { // spec: APP-008, APP-133
@@ -1252,7 +1322,14 @@ TestCase {
         tryVerify(() => shell.docks.backups.isOpen, 5000)
         // Shown, it reads the backup status through the shell's core.
         tryVerify(() => shell.docks.backups.content.shown, 5000, shell.docks.backups.onScreenTerms())
-        tryVerify(() => core.calls.some(c => c.name === "backup.status"), 5000, "it reads the status")
+        // The Diagnostics panel may read it too: every read is answered until the Backups panel shows it.
+        tryVerify(() => {
+            for (const c of core.calls.filter(c => c.name === "backup.status" && !answered[c.id])) {
+                answered[c.id] = true
+                core.respond(c.id, Shapes.backupStatus("ok", "Backed up 2 hours ago"))
+            }
+            return shows(shell.docks.backups.content, "Backed up 2 hours ago")
+        }, 5000, "it reads the status")
         tryVerify(() => shows(shell.docks.backups.content, "Add a backup drive"), 5000, "its buttons")
     }
 
@@ -1262,7 +1339,7 @@ TestCase {
         const core = makeCore()
         const panel = makePanel(core)
         load(core)
-        for (const topic of ["engines", "diagnostics", "desktop", "telemetry", "jobs"])
+        for (const topic of ["engines", "diagnostics", "desktop", "telemetry", "jobs", "backups"])
             verify(core.subscriberCount(topic) >= 1, topic)
         const reads = name => callsOf(core, name).length
         const before = reads("engines.status")

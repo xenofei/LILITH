@@ -450,6 +450,45 @@ mod tests {
         assert_eq!(line(&[other, empty]).0, State::Ok);
     }
 
+    /// The age in days: `ok` says it, and past seven days the warning counts whole days, rounded
+    /// down. A drive that holds backups and was never recorded as seen warns too; a failed
+    /// retention warns as a failed prune does.
+    #[test] // spec: OPS-085, APP-134
+    fn the_age_in_days_and_the_other_warning_steps() {
+        assert_eq!(
+            line(&[backed_up("dst_aaaaaaaa", "Blue", 3 * DAY + 5 * 3_600)]),
+            (State::Ok, "Backed up 3 days ago".to_string())
+        );
+        assert_eq!(
+            line(&[backed_up("dst_aaaaaaaa", "Blue", 9 * DAY + 23 * 3_600)]),
+            (State::Warning, "Not backed up for 9 days".to_string())
+        );
+        let mut unseen = backed_up("dst_aaaaaaaa", "Blue", DAY);
+        unseen.seen = false;
+        unseen.learned.last_seen = None;
+        assert_eq!(
+            line(&[unseen]),
+            (
+                State::Warning,
+                "Backup drive not seen for 7 days".to_string()
+            )
+        );
+        let mut retention = backed_up("dst_aaaaaaaa", "Blue", DAY);
+        retention.learned.last_run = Some(LastRun {
+            message: Some("The backup tool failed: locked".into()),
+            failed_step: Some(Step::Retention),
+            ..run(RunOutcome::Ok)
+        });
+        assert_eq!(
+            line(&[retention]),
+            (
+                State::Warning,
+                "Old backups on Blue couldn't be removed: The backup tool failed: locked"
+                    .to_string()
+            )
+        );
+    }
+
     /// A failed check warns first, with its own message, even when a later run's earlier
     /// failed step took `failed_step` (first-step-wins masks it).
     #[test] // spec: OPS-080, OPS-081, APP-134

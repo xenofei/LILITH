@@ -1,7 +1,13 @@
-// The status lines: the backups (APP-134, with the button that opens the Backups panel), the
-// keep-awake (ARCH-127, which says so when this PC can't hold it), this start's times (APP-136,
-// `Core.startTimes`) and, when the app carried on with a core that didn't prove it holds its pipe,
-// that warning (ARCH-027, `Core.proofWarning`).
+// The status lines: the backups (APP-134: `backup.status`' line, with the button that opens the
+// Backups panel), the keep-awake (ARCH-127, which says so when this PC can't hold it), this start's
+// times (APP-136, `Core.startTimes`) and, when the app carried on with a core that didn't prove it
+// holds its pipe, that warning (ARCH-027, `Core.proofWarning`).
+//
+// The backup line is read each time the panel is shown and follows the `backups` topic while it is
+// (ToolRead): each `backup_changed` reads it again. A `warning` or `failed` state is in the warning
+// tone. A read that failed says its error's message, or "The core didn't answer." with none, and a
+// core with no backup tools (`tool.unknown`: it doesn't share `backups.v1`) says it is too old; a
+// later failure leaves the last line read.
 import QtQuick
 import Lilith.Core
 import Lilith.UiKit
@@ -11,6 +17,8 @@ LCard {
     id: root
 
     required property var core
+    // Whether the panel is shown: the backup line is read and followed only then.
+    property bool active: true
     // desktop.get's settings, null until they are read.
     property var settings: null
     // Whether the panel has a shell to open Backups in.
@@ -20,6 +28,33 @@ LCard {
 
     function ms(value) {
         return MoneyText.count(String(Math.round(value))) + " ms"
+    }
+
+    readonly property ToolRead backupRead: ToolRead {
+        core: root.core
+        tool: "backup.status"
+        topic: "backups"
+        active: root.active
+        onTopicEvent: data => {
+            if (data && data.kind === "backup_changed")
+                root.backupRead.request()
+        }
+    }
+
+    readonly property string backupText: {
+        if (backupRead.result)
+            return Words.shown(core, backupRead.result.line, 400)
+        const error = backupRead.error
+        if (!error)
+            return ""
+        if (error.code === "tool.unknown")
+            return "This LILITH core is too old for backups. Update LILITH."
+        return error.message ? Words.shown(core, error.message, 400) : "The core didn't answer."
+    }
+
+    readonly property bool backupWarns: {
+        const state = backupRead.result ? backupRead.result.state : ""
+        return state === "warning" || state === "failed"
     }
 
     readonly property string keepAwakeText: {
@@ -47,7 +82,12 @@ LCard {
         width: parent.width
         spacing: Theme.spacing
 
-        LineText { text: Words.noBackups }
+        LineText {
+            objectName: "backupLine"
+            visible: text !== ""
+            tone: root.backupWarns ? "warning" : ""
+            text: root.backupText
+        }
         LButton {
             text: "Open Backups"
             enabled: root.canOpenBackups

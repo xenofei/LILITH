@@ -356,6 +356,7 @@ Rectangle {
                     id: statusLines
                     width: parent.width
                     core: root.core
+                    active: root.shown
                     settings: root.desktopRead.result
                     canOpenBackups: !!root.shell
                     onOpenBackups: {
