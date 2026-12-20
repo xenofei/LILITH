@@ -662,35 +662,54 @@ fn a_closed_store_takes_no_more_events_and_the_bus_counts_them() {
 
 /// An event the sink takes is never lost at close: the writer stops taking events, under the
 /// buffer's lock, before its last commit.
+///
+/// The store closes once every publisher has had an event taken, and the publishers stop once
+/// every one has had one refused after that, so each publishes on both sides of the close
+/// however the machine's load schedules them.
 #[test] // spec: QA-105, QA-117
 fn every_event_the_sink_takes_before_it_closes_is_kept() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    const PUBLISHERS: usize = 4;
     let env = TestEnv::new();
     let store = Store::open(&store_path(&env), FakeClock::new());
     let sink = store.event_sink();
     let line: Arc<str> = Arc::from(r#"{"jsonrpc":"2.0","method":"lil/event","params":{}}"#);
-    let stop = std::sync::atomic::AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
+    let (began, refused) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let taken: u64 = std::thread::scope(|s| {
-        let publishers: Vec<_> = (0..4)
+        let publishers: Vec<_> = (0..PUBLISHERS)
             .map(|t| {
-                let (sink, line, stop) = (sink.clone(), line.clone(), &stop);
+                let (sink, line) = (sink.clone(), line.clone());
+                let (stop, began, refused) = (&stop, &began, &refused);
                 s.spawn(move || {
                     let topic: Arc<str> = Arc::from(format!("test:{t}"));
                     let mut taken = 0;
                     let mut seq = 0;
-                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let mut was_refused = false;
+                    while !stop.load(SeqCst) {
                         seq += 1;
                         if sink.published(&topic, seq, None, false, &line) {
+                            if taken == 0 {
+                                began.fetch_add(1, SeqCst);
+                            }
                             taken += 1;
+                        } else if !was_refused {
+                            was_refused = true;
+                            refused.fetch_add(1, SeqCst);
                         }
                     }
                     taken
                 })
             })
             .collect();
-        std::thread::sleep(Duration::from_millis(50));
+        while began.load(SeqCst) < PUBLISHERS {
+            std::thread::yield_now();
+        }
         store.close();
-        std::thread::sleep(Duration::from_millis(20));
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        while refused.load(SeqCst) < PUBLISHERS {
+            std::thread::yield_now();
+        }
+        stop.store(true, SeqCst);
         publishers.into_iter().map(|p| p.join().unwrap()).sum()
     });
     assert!(taken > 0);
