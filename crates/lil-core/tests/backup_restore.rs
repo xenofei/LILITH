@@ -1228,8 +1228,9 @@ fn rows_changed(before: &[String], after: &[String]) -> Vec<String> {
 /// original's local data folder stays as it was, byte for byte. In both, the staged local data
 /// stays in the side folder, and nothing outside the side folder and the new local data folder
 /// changes: not the original workspace, its local data, the settings or the suite's local data
-/// (its stage folder and its `state.db`). The one write a restore makes outside its folder is
-/// its job's own bookkeeping, in the session workspace's job log and live `state.db`.
+/// (its stage folder and its `state.db`). The only writes a restore makes outside its folder are
+/// its job's own bookkeeping: the session workspace's job log, its rows in that workspace's live
+/// `state.db`, the job log's row in its `index.db`, and the suite `state.db`'s job counter.
 #[test] // spec: OPS-075, OPS-087, CORE-005
 #[ignore = "restic"]
 fn the_real_restic_brings_a_workspace_back_beside_and_in_place_of_its_original() {
@@ -1345,6 +1346,13 @@ fn the_real_restic_brings_a_workspace_back_beside_and_in_place_of_its_original()
         .cloned()
         .chain([fx.env.env.local_dir().join("state.db")])
         .collect();
+    assert!(
+        databases
+            .iter()
+            .any(|d| d.ends_with("state.db") && d.starts_with(&original_local))
+            && databases.iter().any(|d| d.ends_with("index.db")),
+        "{databases:?}"
+    );
     let suite_stage = fx.env.env.local_dir().join("backup-stage");
     let core_lock = fx.ws.join(".lilith").join("core.lock");
     let watched = |fx: &Fx| {
@@ -1357,11 +1365,9 @@ fn the_real_restic_brings_a_workspace_back_beside_and_in_place_of_its_original()
         )
     };
     let before = watched(&fx);
-    let mut bookkeeping: Vec<String> = vec![
-        "queue/jobs.".to_string(),
-        "sqlite_sequence: jobs |".to_string(),
-        "job_order: ".to_string(),
-    ];
+    let suite_db = fx.env.env.local_dir().join("state.db");
+    // Each restore's job id and its call's idempotency key.
+    let mut restores: Vec<String> = Vec::new();
     let rows_before: Vec<Vec<String>> = databases.iter().map(|d| rows_of(d, &[])).collect();
     let beside = fx.env.root().join("restored-beside");
     let in_place = fx.env.root().join("restored-in-place");
@@ -1379,7 +1385,7 @@ fn the_real_restic_brings_a_workspace_back_beside_and_in_place_of_its_original()
         );
         assert_eq!(out["status"], "ok", "{out}");
         let job_id = out["structured"]["job"]["job_id"].as_str().unwrap();
-        bookkeeping.extend([job_id.to_string(), key]);
+        restores.extend([job_id.to_string(), key]);
         let job = wait_job(&mut cli, job_id, 600);
         assert_eq!(job["status"], "succeeded", "{job}");
         let result = &job["result"]["structured"];
@@ -1424,16 +1430,39 @@ fn the_real_restic_brings_a_workspace_back_beside_and_in_place_of_its_original()
     drop(cli);
     drop(app);
     fx.stop();
-    // The databases, row by row, with the core stopped: only the restores' own bookkeeping.
-    let left = |rows: &[String]| -> Vec<String> {
-        rows.iter()
-            .filter(|r| !bookkeeping.iter().any(|b| r.contains(b.as_str())))
-            .cloned()
-            .collect()
+    // The databases, row by row, with the core stopped: only the restores' own bookkeeping,
+    // each database's own.
+    let bookkeeping = |db: &Path| -> Vec<String> {
+        if db == suite_db {
+            vec!["job_order: ".to_string()]
+        } else if db.file_name().is_some_and(|n| n == "index.db") {
+            vec!["files: QUEUE/JOBS.".to_string()]
+        } else if db.file_name().is_some_and(|n| n == "state.db") {
+            let mut own = restores.clone();
+            own.push("sqlite_sequence: jobs |".to_string());
+            own
+        } else {
+            Vec::new()
+        }
     };
     for (db, rows) in databases.iter().zip(&rows_before) {
+        let after = rows_of(db, &[]);
+        if *db == suite_db {
+            // The counter is one row, before and after.
+            for rows in [rows, &after] {
+                let counters = rows.iter().filter(|r| r.starts_with("job_order: ")).count();
+                assert_eq!(counters, 1, "{rows:?}");
+            }
+        }
+        let own = bookkeeping(db);
+        let left = |rows: &[String]| -> Vec<String> {
+            rows.iter()
+                .filter(|r| !own.iter().any(|b| r.contains(b.as_str())))
+                .cloned()
+                .collect()
+        };
         assert_eq!(
-            rows_changed(&left(rows), &rows_of(db, &bookkeeping)),
+            rows_changed(&left(rows), &left(&after)),
             Vec::<String>::new(),
             "{}",
             db.display()

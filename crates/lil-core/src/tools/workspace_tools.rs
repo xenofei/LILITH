@@ -74,7 +74,8 @@
 //! ([`volume_warnings`]) runs at `workspace.set_default`, which returns its warnings, and at
 //! every open of a workspace (`WorkspaceHub::open`), which publishes them, with the workspace's id
 //! and path, as a `volume_warning` event. A restored workspace whose new local data folder
-//! couldn't be filled gives a warning too, at either call (Appendix L "Bringing work back").
+//! couldn't be filled gives a warning too, from a `workspace.create` that doesn't open it; a
+//! call that would open it is refused instead (Appendix L "Bringing work back").
 //!
 //! **`workspace.set_default`:** the folder must hold a workspace file (`lilith.yaml`, or the
 //! legacy one), and is refused like `workspace.create`'s under an instruction-named component
@@ -803,10 +804,17 @@ async fn adopt(
 /// data folder doesn't exist yet, as a copy beside its original or in place of it on another
 /// volume: that folder is filled from the side folder's `local-data\workspace\` before its first
 /// open ([`crate::backup::restore::fill_local_data`]). An existing local data folder, the
-/// original's, is left as it is. A fill that fails leaves no local data folder, is logged by the
-/// workspace's id only, and gives the call's warning: `opens`, when the call then opens the
-/// workspace (which makes it a new local data folder), else that it is tried again.
-async fn fill_restored(t: &Tools, ws: &WorkspaceRef, opens: bool) -> Option<String> {
+/// original's, is left as it is. A fill that fails leaves no local data folder and is logged by
+/// the workspace's id only. When the call would open the workspace (`opens`), which would make
+/// it a new local data folder, the call is refused (`store.disk_full` with no room, else
+/// `store.io`) before anything is registered, so trying it again fills the folder; otherwise the
+/// call goes on with a warning that the fill is tried again.
+async fn fill_restored(
+    t: &Tools,
+    ws: &WorkspaceRef,
+    opens: bool,
+    trace_id: &str,
+) -> Result<Option<String>, ErrorBody> {
     use crate::backup::restore::{FillError, fill_local_data};
     let (env, path, id) = (t.env.clone(), ws.path.clone(), ws.id.clone());
     let fp = t.hub.failpoints().clone();
@@ -824,17 +832,24 @@ async fn fill_restored(t: &Tools, ws: &WorkspaceRef, opens: bool) -> Option<Stri
                 id = %ws.id,
                 "a restored workspace's new local data folder was filled from its side folder"
             );
-            None
+            Ok(None)
         }
-        Ok(false) => None,
+        Ok(false) => Ok(None),
         Err(e) => {
             tracing::warn!(
                 id = %ws.id,
                 why = %e.why(),
-                opens,
+                refused = opens,
                 "a restored workspace's new local data folder couldn't be filled"
             );
-            Some(e.warning(opens))
+            if !opens {
+                return Ok(Some(e.warning()));
+            }
+            let code = match e {
+                FillError::NoRoom { .. } => &codes::STORE_DISK_FULL,
+                FillError::Io(_) => &codes::STORE_IO,
+            };
+            Err(ErrorBody::new(code, e.refusal(), trace_id))
         }
     }
 }
@@ -1335,7 +1350,7 @@ async fn create(
             t.hub.refresh_default();
             t.hub.default_ref().is_none()
         });
-        warnings.extend(fill_restored(t, &ws, opens).await);
+        warnings.extend(fill_restored(t, &ws, opens, trace_id).await?);
         ws
     };
     if created {
@@ -1419,7 +1434,7 @@ async fn set_default(
     let mut warnings = volume_warnings(t.probe.as_ref(), &ws.path);
     let (ws, copied) = adopt(t, ws, trace_id).await?;
     warnings.extend(copied);
-    warnings.extend(fill_restored(t, &ws, true).await);
+    warnings.extend(fill_restored(t, &ws, true, trace_id).await?);
     t.hub.refresh_default();
     let old = t.hub.default_ref();
     let registered = register_workspace_moving(&t.env, &ws.path, true, t.hub.failpoints())

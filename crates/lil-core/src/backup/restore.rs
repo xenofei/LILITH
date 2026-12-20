@@ -825,23 +825,45 @@ impl FillError {
         }
     }
 
-    /// The warning of `workspace.create` and `workspace.set_default` (Appendix L "Bringing work
-    /// back"): `opened`, when the call then opens the workspace, which makes it a new local data
-    /// folder; else it is tried again at the next call.
-    pub fn warning(&self, opened: bool) -> String {
-        let why = self.why();
-        if opened {
-            format!(
-                "The restored local data couldn't be put in place ({why}), so this workspace \
-                 opened with new local data. The restored copy stays in the restore folder."
-            )
-        } else {
-            format!(
-                "The restored local data couldn't be put in place ({why}). It is tried again \
-                 when this workspace is next added or made the default."
-            )
-        }
+    /// The warning of a `workspace.create` that doesn't open the workspace (Appendix L
+    /// "Bringing work back"): the fill is tried again at the next call.
+    pub fn warning(&self) -> String {
+        format!(
+            "The restored local data couldn't be put in place ({}). It is tried again when this \
+             workspace is next added or made the default.",
+            self.why()
+        )
     }
+
+    /// The refusal's words of a call that would open the workspace (`workspace.set_default`, a
+    /// `workspace.create` that makes it the default; Appendix L "Bringing work back"): with no
+    /// room `store.disk_full`, else `store.io`.
+    pub fn refusal(&self) -> String {
+        let then = match self {
+            FillError::NoRoom { .. } => "Free some space, then try again.",
+            FillError::Io(_) => "Check the drive, then try again.",
+        };
+        format!(
+            "The restored local data couldn't be put in place ({}). {then}",
+            self.why()
+        )
+    }
+}
+
+/// The lock of the fill of the local data folder `local` (named by its workspace's id): one
+/// fill at a time per folder in this process, so two calls on one restored workspace never
+/// share its temporary folder ([`fill_local_data`]).
+fn fill_lock(local: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    LOCKS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(folder_key(local))
+        .or_default()
+        .clone()
 }
 
 /// The bytes of the files under `dir`.
@@ -865,8 +887,9 @@ fn bytes_in(dir: &Path) -> io::Result<u64> {
 /// (`free_bytes`), and that folder is renamed to `local` only once it is whole, so a fill that
 /// fails leaves no `local`, and the next call tries again. The temporary folder is the core's
 /// own copy of what the side folder keeps: one left by an earlier fill, and one a failed fill
-/// made, is deleted (CORE-110). The fail point `restore.before_fill_rename` is hit before the
-/// rename.
+/// made, is deleted (CORE-110). Fills of one folder take turns ([`fill_lock`]), the check that
+/// `local` exists included, so a second call finds the first's folder and leaves it. The fail
+/// point `restore.before_fill_rename` is hit before the rename.
 ///
 /// # Errors
 /// [`FillError`].
@@ -880,6 +903,10 @@ pub fn fill_local_data(
     let Some(side) = side_folder_of(workspace) else {
         return Ok(false);
     };
+    let lock = fill_lock(local);
+    let _turn = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     match std::fs::symlink_metadata(lil_platform::fs::long_path(local)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Ok(_) => return Ok(false),
@@ -1368,6 +1395,76 @@ mod tests {
         assert!(!fill_local_data(&ws, &live, &room, &none).unwrap());
         assert_eq!(std::fs::read(live.join("state.db")).unwrap(), b"live");
         assert_eq!(stage::files_in(&live).unwrap(), ["state.db"]);
+    }
+
+    /// Two fills of one restored workspace at once (a `workspace.create` and a
+    /// `workspace.set_default`) take turns: the first fills the folder, held a while before its
+    /// rename; the second then finds the folder and leaves it, instead of deleting the first's
+    /// temporary folder under it.
+    #[test] // spec: OPS-087, CORE-110
+    fn two_fills_of_one_workspace_take_turns() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        let root = tempfile::tempdir().unwrap();
+        let side = root.path().join("side");
+        let ws = side.join("workspace");
+        put(&ws.join("lilith.yaml"), b"id: x\n");
+        put(
+            &side
+                .join("local-data")
+                .join("workspace")
+                .join("snapshots")
+                .join("s1"),
+            b"snap",
+        );
+        write_restore_file(
+            &side,
+            &RestoreFile {
+                version: RESTORE_VERSION,
+                destination: "dst_0123abcd".into(),
+                backup_id: "ab".repeat(32),
+                backup_time: "2026-12-19T00:00:00Z".into(),
+                workspace_id: None,
+                made: "2026-12-19T00:00:00Z".into(),
+            },
+        )
+        .unwrap();
+        let local = root.path().join("local").join("workspaces").join("raced");
+        // The first to reach the rename waits there, so the other call comes in meanwhile.
+        let entered = Arc::new(AtomicUsize::new(0));
+        let fp = crate::store::FailPoints::none();
+        {
+            let entered = entered.clone();
+            fp.on(
+                "restore.before_fill_rename",
+                Box::new(move || {
+                    if entered.fetch_add(1, Ordering::SeqCst) == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                    }
+                    Ok(())
+                }),
+            );
+        }
+        let start = Arc::new(Barrier::new(2));
+        let fills: Vec<_> = (0..2)
+            .map(|_| {
+                let (ws, local, fp, start) = (ws.clone(), local.clone(), fp.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    fill_local_data(&ws, &local, &|_: &Path| Ok(1u64 << 40), &fp)
+                })
+            })
+            .collect();
+        let mut ended: Vec<Result<bool, FillError>> =
+            fills.into_iter().map(|t| t.join().unwrap()).collect();
+        ended.sort_by_key(|r| !matches!(r, Ok(true)));
+        assert_eq!(ended, [Ok(true), Ok(false)]);
+        assert_eq!(entered.load(Ordering::SeqCst), 1, "one copy was made");
+        assert_eq!(
+            std::fs::read(local.join("snapshots").join("s1")).unwrap(),
+            b"snap"
+        );
+        assert!(!filling_folder(&local).unwrap().exists());
     }
 
     /// The folder checks, in order, before restic runs.
